@@ -51,11 +51,11 @@ export function endedSteps(steps: DeployStep[], as: 'failed' | 'skipped'): Deplo
 
 export const runningStep = (steps: DeployStep[]): DeployStepName | null => steps.find((s) => s.status === 'running')?.name ?? null;
 
-export type SwitchResult = { ok: true } | { ok: false; reason: 'deleted' | 'newer_live' };
+export type SwitchResult = { ok: true } | { ok: false; reason: 'deleted' | 'stopped' | 'newer_live' };
 
 /**
  * THE SWITCH: one statement points the app's URL at this release. Refused when
- * the app was deleted, and when a release with a higher number is already live:
+ * the app was deleted or stopped, and when a release with a higher number is already live:
  * whatever order deploys finish in, older code never replaces newer code.
  * Idempotent, so a control plane that died right after it can run it again.
  */
@@ -68,10 +68,11 @@ export async function switchApp(appId: string, d: { id: string; seq: number; san
     ...(c?.sleep_replaces !== undefined ? {
       sleepAfterMinutes: sql`CASE WHEN ${apps.sleepAfterMinutes} IS NOT DISTINCT FROM ${c.sleep_replaces}::int THEN ${c.sleep_after_minutes ?? null}::int ELSE ${apps.sleepAfterMinutes} END`,
     } : {}),
-  }).where(and(eq(apps.id, appId), isNull(apps.deletedAt), sql`COALESCE(${apps.currentSeq}, 0) <= ${d.seq}`)).returning({ id: apps.id });
+  }).where(and(eq(apps.id, appId), isNull(apps.deletedAt), sql`COALESCE(${apps.currentSeq}, 0) <= ${d.seq}`,
+    sql`(${apps.stoppedAt} IS NULL OR ${apps.currentDeploymentId} = ${d.id})`)).returning({ id: apps.id });
   if (moved.length) return { ok: true };
-  const [a] = await dbGlobal.select({ deletedAt: apps.deletedAt }).from(apps).where(eq(apps.id, appId)).limit(1);
-  return { ok: false, reason: !a || a.deletedAt ? 'deleted' : 'newer_live' };
+  const [a] = await dbGlobal.select({ deletedAt: apps.deletedAt, stoppedAt: apps.stoppedAt }).from(apps).where(eq(apps.id, appId)).limit(1);
+  return { ok: false, reason: !a || a.deletedAt ? 'deleted' : a.stoppedAt ? 'stopped' : 'newer_live' };
 }
 
 export type AppState = 'created' | 'deploying' | 'running' | 'sleeping' | 'degraded' | 'stopped' | 'failed';
@@ -99,8 +100,8 @@ export function appStateOf(f: {
  * app_runtime.detail while the owner's restart, start or switch to always on is
  * carried out (apps/monitor.ts carryOut): written before the VM is touched, so
  * whatever process looks next goes on with it.
- *   RESTARTING    down without its memory, or a memory worth keeping: start it
- *   COLD_RESTART  up, or asleep with its memory: it must stop without it first
+ *   RESTARTING    start it, from its memory if a stop kept one
+ *   COLD_RESTART  its memory is to go first: a stop without it, then a start
  */
 export const RESTARTING = 'restarting';
 export const COLD_RESTART = 'restarting without its memory';
