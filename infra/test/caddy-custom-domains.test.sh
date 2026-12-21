@@ -24,7 +24,7 @@ s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); print(s.server_port, f
 PY
 python3 "$T/api.py" > "$T/port" & STUB=$!
 for _ in $(seq 50); do [ -s "$T/port" ] && break; sleep 0.1; done
-export PT_CP_API="http://127.0.0.1:$(cat "$T/port")" PT_CP_NODES=1 NO_RELOAD=1 CADDY=true
+export PT_CP_API="http://127.0.0.1:$(cat "$T/port")" PT_DOMAIN_NODES=1 NO_RELOAD=1 CADDY=true
 ASK="$PT_CP_API/internal/edge/tls-ask"
 
 main() { # main [extra global line] — a control plane's Caddyfile
@@ -52,7 +52,7 @@ main; W=$(state); run --check
 [ $RC -eq 0 ] && [ "$(state)" = "$W" ] && echo "$OUT" | grep -q "ask $ASK" && echo "$OUT" | grep -q 'https:// {' && pass "--check shows what it would do and changes nothing" || fail "check: exit $RC $OUT"
 main; W=$(state); CADDY=false run --check
 [ $RC -eq 1 ] && [ "$(state)" = "$W" ] && echo "$OUT" | grep -q 'does NOT accept' && pass "--check says when Caddy would not take it, and changes nothing" || fail "check, invalid: exit $RC $OUT"
-main; W=$(state); PT_CP_NODES=2 run --check
+main; W=$(state); PT_DOMAIN_NODES=2 run --check
 [ $RC -eq 3 ] && [ "$(state)" = "$W" ] && pass "--check refuses what the install would refuse" || fail "check, two nodes: exit $RC $OUT"
 [ -z "$(grep -rlE 'install-custom-domains|custom-domains\.caddy' "$HERE/../.github" "$HERE"/*.sh "$HERE/scripts" "$HERE/systemd" "$HERE/caddy/install-sbx-edge.sh" 2>/dev/null)" ] && pass "no deploy, workflow or unit runs it" || fail "something runs the installer by itself"
 
@@ -87,17 +87,17 @@ printf 'api.example {\n\trespond "api"\n}\n' > "$T/Caddyfile"; rm -rf "$T/conf.d
 [ $RC -eq 0 ] && [ "$(head -1 "$T/Caddyfile")" = '{' ] && grep -q "ask $ASK" "$T/Caddyfile" && pass "a file with no global block gets one, first" || fail "no global block: exit $RC $OUT"
 
 # More than one control plane.
-main; PT_CP_NODES=2 run
-[ $RC -eq 3 ] && untouched && echo "$OUT" | grep -q '2 control-plane nodes' && echo "$OUT" | grep -q 'storage' && pass "two nodes without shared storage are refused, and told why" || fail "two nodes: exit $RC $OUT"
-main "storage file_system /var/lib/caddy"; PT_CP_NODES=2 run
+main; PT_DOMAIN_NODES=2 run
+[ $RC -eq 3 ] && untouched && echo "$OUT" | grep -q '2 nodes answer' && echo "$OUT" | grep -q 'storage' && pass "two nodes without shared storage are refused, and told why" || fail "two nodes: exit $RC $OUT"
+main "storage file_system /var/lib/caddy"; PT_DOMAIN_NODES=2 run
 [ $RC -eq 3 ] && untouched && pass "two nodes with storage on disk are refused" || fail "file_system: exit $RC $OUT"
-main "# storage shared_kv is not configured yet"; PT_CP_NODES=2 run
+main "# storage shared_kv is not configured yet"; PT_DOMAIN_NODES=2 run
 [ $RC -eq 3 ] && untouched && pass "a storage line in a comment does not count" || fail "comment: exit $RC $OUT"
 main "storage shared_kv {
 		address 10.0.0.2
-	}"; PT_CP_NODES=2 run
+	}"; PT_DOMAIN_NODES=2 run
 [ $RC -eq 0 ] && grep -q "ask $ASK" "$T/Caddyfile" && pass "two nodes that share a storage module are installed" || fail "shared storage: exit $RC $OUT"
-main; PT_CP_NODES= run
+main; PT_DOMAIN_NODES= run
 [ $RC -eq 3 ] && untouched && pass "not knowing how many nodes there are is refused" || fail "unknown nodes: exit $RC $OUT"
 
 # An API from before the ask, and none at all.
