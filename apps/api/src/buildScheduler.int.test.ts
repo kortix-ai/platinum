@@ -8,7 +8,7 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, cleanupOrg } from './test/factories';
-import { reconcileQueuedBuilds, lineageAvoidHosts, BUILD_REBALANCE_AFTER_S } from './buildScheduler';
+import { reconcileQueuedBuilds, lineageAvoidHosts, buildMoveTarget, BUILD_REBALANCE_AFTER_S } from './buildScheduler';
 import { pickHealthyBuildHost } from './api/templates';
 import { DEFAULT_HOST_BUILD_SLOTS as SLOTS } from './buildOps';
 
@@ -216,4 +216,70 @@ dbTest('END TO END: 8 builds over 2 hosts — placed by load, claimed by slot, d
   expect(await poll(b)).toBe(SLOTS);
   const [{ n: leftOnA }] = await pg!`SELECT count(*)::int n FROM host_commands WHERE host_id = ${a} AND status = 'pending'`;
   expect(leftOnA).toBe(0);
+});
+
+dbTest('a move skips full and lineage-avoided hosts without a GPU for a GPU host with a free slot', async () => {
+  await isolate();
+  const src = await host();
+  for (let i = 0; i < SLOTS; i++) await build(src, { status: 'in_progress' });
+  const { cmd } = await build(src, { ageS: BUILD_REBALANCE_AFTER_S + 60 });
+  const full = await host();
+  for (let i = 0; i < SLOTS; i++) await build(full, { status: 'in_progress' });
+  const gpu = await host();
+  await pg!`UPDATE hosts SET gpu_total = 1 WHERE id = ${gpu}`;
+  // A first pick still prefers the host without a GPU, full or not: the build waits there.
+  expect((await pickHealthyBuildHost(REGION, src))?.id).toBe(full);
+  // The move ranks GPU hosts last only among the hosts that can run it now.
+  expect(await buildMoveTarget({ orgId: null, name: 'gpu-move', region: REGION }, src)).toBe(gpu);
+  await reconcileQueuedBuilds();
+  expect(await hostOf(cmd)).toBe(gpu);
+  // A host the lineage keeps failing on does not hide it either, free slot or not.
+  await isolate();
+  const src2 = await host();
+  const bad = await host();
+  const gpu2 = await host();
+  await pg!`UPDATE hosts SET gpu_total = 1 WHERE id = ${gpu2}`;
+  for (let i = 0; i < 3; i++) await build(bad, { status: 'failed', finished: true, name: `gpumove-image-${(0xa1000000 + i).toString(16)}`, orgId: ORG });
+  await build(src2, { status: 'done', finished: true, name: 'gpumove-image-b1000001', orgId: ORG });
+  const lineage = { orgId: ORG, name: 'gpumove-image-c1000002', region: REGION };
+  expect(await lineageAvoidHosts(ORG, lineage.name)).toEqual([bad]);
+  expect(await buildMoveTarget(lineage, src2)).toBe(gpu2);
+});
+
+dbTest('a first pick takes a healthy GPU host over a host without one the lineage keeps failing on', async () => {
+  await isolate();
+  const bad = await host();
+  const gpu = await host();
+  await pg!`UPDATE hosts SET gpu_total = 1 WHERE id = ${gpu}`;
+  const pick = async () => (await pickHealthyBuildHost(REGION, null, { avoidHostIds: [bad] }))?.id;
+  expect(await pick()).toBe(gpu);
+  // Another host without a GPU still comes before the GPU host, and a cordoned GPU host after every other.
+  const good = await host();
+  await build(good, { status: 'in_progress' });
+  expect(await pick()).toBe(good);
+  await pg!`UPDATE hosts SET state = 'draining' WHERE id = ${good}`;
+  await pg!`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"cordoned":"true"}'::jsonb WHERE id = ${gpu}`;
+  expect(await pick()).toBe(bad);
+});
+
+dbTest('a host without a GPU and with a free slot still beats a GPU host for a move', async () => {
+  await isolate();
+  const src = await host();
+  const gpu = await host();
+  await pg!`UPDATE hosts SET gpu_total = 1 WHERE id = ${gpu}`;
+  const cpu = await host();
+  await build(cpu, { status: 'in_progress' });   // busier than the GPU host, one slot left
+  expect(await buildMoveTarget({ orgId: null, name: 'cpu-first', region: REGION }, src)).toBe(cpu);
+});
+
+dbTest('with every healthy host full, a build waits rather than move to a cordoned or stale host', async () => {
+  await isolate();
+  const src = await host();
+  const full = await host();
+  for (let i = 0; i < SLOTS; i++) await build(full, { status: 'in_progress' });
+  const cordoned = await host();
+  await pg!`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"cordoned":"true"}'::jsonb WHERE id = ${cordoned}`;
+  const stale = await host();
+  await pg!`UPDATE hosts SET last_heartbeat = now() - interval '120 seconds' WHERE id = ${stale}`;
+  expect(await buildMoveTarget({ orgId: null, name: 'wait-here', region: REGION }, src)).toBeNull();
 });

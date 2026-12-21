@@ -4,7 +4,7 @@
 // Off by default: a request without a factor, or with 1 or anything out of
 // range, must send today's statements byte for byte, so no org that has not
 // opted in is placed any differently. With a factor F, the statements differ
-// from today's by exactly ` * F::float8` on the RAM line, in the places a create
+// from today's by exactly the factor on the RAM line (1 on a GPU host), in the places a create
 // judges room: the candidate WHERE and the atomic re-check of the reservation
 // (two in allocationStatement, so they can never disagree), and the WHERE of the
 // burst-spread pick's ranking read. Nothing else changes: not the booking
@@ -60,12 +60,14 @@ const statementsOf = (req: any): Q[] => [
 ];
 
 /**
- * `q` with every ` * $k::float8` whose parameter is `f` taken out and the
- * parameters renumbered: what the statement would be without the factor.
+ * `q` with every factor whose parameter is `f` taken out and the parameters
+ * renumbered: what the statement would be without the factor. The factor is
+ * ` * (CASE WHEN gpu_total > 0 THEN 1::float8 ELSE $k::float8 END)`: a GPU host never
+ * takes it (scheduler.ts, NO RAM OVERCOMMIT ON A GPU HOST).
  */
 function withoutFactor(q: Q, f: number): { q: Q; dropped: number } {
   const drop = new Set<number>();
-  const text = q.sql.replace(/ \* \$(\d+)::float8/g, (m, k) => {
+  const text = q.sql.replace(/ \* \(CASE WHEN gpu_total > 0 THEN 1::float8 ELSE \$(\d+)::float8 END\)/g, (m, k) => {
     if (q.params[Number(k) - 1] !== f) return m;
     drop.add(Number(k));
     return '';
@@ -128,7 +130,7 @@ describe('with a factor, only the RAM room line changes', () => {
 
   test('the burst-spread pick: its ranking read and its pinned reservation carry the same factor', async () => {
     const seen: Q[] = [];
-    const fake = { execute: async (q: any) => { seen.push(render(q)); return seen.length === 1 ? [{ id: 'h1', k_snapshot: 0, k_template: 0, k_prefer: 0, k_polling: 0, depth: 0, score: 1 }] : [{ id: 'h1' }]; } };
+    const fake = { execute: async (q: any) => { seen.push(render(q)); return seen.length === 1 ? [{ id: 'h1', k_no_gpu: 1, k_snapshot: 0, k_template: 0, k_prefer: 0, k_polling: 0, depth: 0, score: 1 }] : [{ id: 'h1' }]; } };
     const spread = newBurstSpread();
     const r = await reserveHost({ cpu: 2, ramMb: 16384, diskGb: 20, burstSpread: spread, ramOvercommit: F } as any, fake);
     settleBurstSpread(spread, null);
@@ -140,7 +142,7 @@ describe('with a factor, only the RAM room line changes', () => {
     expect(withoutFactor(seen[2]!, F).dropped).toBe(1);   // its apply: the atomic re-check
     // ...and without the factor the pick sends what it sends today.
     const plain: Q[] = [];
-    const fake2 = { execute: async (q: any) => { plain.push(render(q)); return plain.length === 1 ? [{ id: 'h1', k_snapshot: 0, k_template: 0, k_prefer: 0, k_polling: 0, depth: 0, score: 1 }] : [{ id: 'h1' }]; } };
+    const fake2 = { execute: async (q: any) => { plain.push(render(q)); return plain.length === 1 ? [{ id: 'h1', k_no_gpu: 1, k_snapshot: 0, k_template: 0, k_prefer: 0, k_polling: 0, depth: 0, score: 1 }] : [{ id: 'h1' }]; } };
     const spread2 = newBurstSpread();
     await reserveHost({ cpu: 2, ramMb: 16384, diskGb: 20, burstSpread: spread2 } as any, fake2);
     settleBurstSpread(spread2, null);

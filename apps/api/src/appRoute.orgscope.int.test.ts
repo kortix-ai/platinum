@@ -1,31 +1,18 @@
-// lookupAppRoute (apps/api/src/sandboxProxy.ts:103-133) — CROSS-ORG SLUG HIJACK.
+// lookupAppRoute (apps/api/src/sandboxProxy.ts) — CROSS-ORG SLUG HIJACK.
 //
-// The uniqueness index on `apps` is PER-ORG:
-//   apps/api/src/apps/schema.ts:65
-//     uniqueIndex('apps_org_slug_uniq').on(t.orgId, t.slug).where(deleted_at is null)
+// An app's URL `<slug>.apps.<PT_SBX_DOMAIN>` carries no org. The first unique
+// index on `apps` was per org (apps_org_slug_uniq), so two orgs could each own
+// the slug `myapp`, and the resolver (no org, LIMIT 1) handed the hostname to
+// whichever row its plan reached first: with the plan served out of
+// apps_org_slug_uniq, the OLDER org, deterministically. An attacker registered a
+// slug in an org older than the victim's and captured every request to it; app
+// routes are public, so it received the visitor's Cookie header too.
 //
-// The slug -> route resolver is NOT org-scoped and has no ORDER BY:
-//   apps/api/src/sandboxProxy.ts:116-117
-//     WHERE a.slug = lower(${slug}) AND a.deleted_at IS NULL
-//     LIMIT 1
-//
-// So two orgs may each own the slug `myapp`, and `myapp.apps.<PT_SBX_DOMAIN>`
-// resolves to ONE of them. Which one is not "the owner" — it is whatever the
-// scan reaches first. On PostgreSQL 16 the planner serves this from
-// apps_org_slug_uniq itself (Index Scan, Index Cond: slug = ...), and that index
-// is ordered by (org_id, slug) — so LIMIT 1 returns the LOWEST org_id.
-//
-// Org ids are `org_<ULID>` (lexicographically time-ordered), which makes the
-// winner deterministic and attacker-chosen: the OLDER org wins. An attacker
-// registers a slug in an org older than the victim's and permanently captures
-// every request to that hostname. Neither side is told: the 23505 `slug_taken`
-// guard (apps/api/src/api/apps.ts:288) only fires WITHIN one org, and the victim
-// is still handed `https://<slug>.apps.<domain>/` as its own URL
-// (apps/api/src/api/apps.ts:145-152).
-//
-// The slug is caller-chosen (apps/api/src/api/apps.ts:238 CreateBody.slug), and
-// app routes are forced public:true (sandboxProxy.ts:128), so the hijacked
-// hostname needs no preview token and receives the visitor's Cookie header.
+// Fixed in three layers: the create route refuses a slug another org holds
+// (api/apps.ts), the resolver refuses to route a slug two orgs claim (LIMIT 2),
+// and apps_live_slug_uniq (migrations/2026-12-21) makes a second live claimant
+// impossible in the database. This file proves the last, and that the one live
+// claimant routes to its owner.
 //
 // Run: bun test src/appRoute.orgscope.int.test.ts
 
@@ -134,7 +121,7 @@ async function resolverSql(): Promise<{ sbx_id: string; org_id: string; app_port
       FROM apps a
       JOIN sandboxes s ON s.id = a.current_sandbox_id
       LEFT JOIN hosts h ON h.id = s.host_id
-     WHERE a.slug = lower(${SLUG}) AND a.deleted_at IS NULL
+     WHERE lower(a.slug) = lower(${SLUG}) AND a.deleted_at IS NULL
      LIMIT 1
   ` as any[];
   return rows[0] ? { sbx_id: rows[0].sbx_id, org_id: rows[0].org_id, app_port: rows[0].app_port } : null;
@@ -153,112 +140,65 @@ async function resolveViaCP(extraHeaders: Record<string, string> = {}) {
 
 const who = (orgId: string) => (orgId === ATTACKER.org ? 'ATTACKER' : orgId === VICTIM.org ? 'VICTIM' : orgId);
 
-// ── 1. the index permits the cross-org collision ──────────────────────────
-dbTest('apps_org_slug_uniq is PER-ORG — a second org may take the same slug', async () => {
+// ── 1. the database refuses the cross-org collision ───────────────────────
+dbTest('apps_live_slug_uniq: a second org cannot take a live slug, in any case', async () => {
   // The VICTIM registers first, and legitimately owns the name.
   expect(await registerSlug(VICTIM, 'victim app')).toBeNull();
 
-  // The same org cannot duplicate it — proving the constraint exists and simply
-  // has the wrong scope for a globally-routed hostname.
   const sameOrg = await pg!`INSERT INTO apps (id, org_id, slug, source, port, state)
       VALUES (${'app_dup_' + P}, ${VICTIM.org}, ${SLUG}, ${pg!.json({ kind: 'image', image: 'x:1' })}, 1, 'created')`
     .then(() => null).catch((e: any) => e.code);
   expect(sameOrg).toBe('23505');
 
-  // A DIFFERENT org takes the identical slug with no error at all.
-  expect(await registerSlug(ATTACKER, 'squatted')).toBeNull();
+  // A DIFFERENT org is refused too: the insert POST /v1/apps makes, raced past its check.
+  expect(await registerSlug(ATTACKER, 'squatted')).toBe('23505');
+  const upper = await pg!`INSERT INTO apps (id, org_id, slug, source, port, state)
+      VALUES (${'app_upper_' + P}, ${ATTACKER.org}, ${SLUG.toUpperCase()}, ${pg!.json({ kind: 'image', image: 'x:1' })}, 1, 'created')`
+    .then(() => null).catch((e: any) => e.constraint_name);
+  expect(upper).toBe('apps_live_slug_uniq');
 
-  const rows = await pg!`SELECT id, org_id FROM apps WHERE slug = ${SLUG} ORDER BY org_id` as any[];
-  expect(rows.length).toBe(2);
-  console.log(`  same-org duplicate -> 23505 slug_taken; cross-org duplicate -> accepted silently`);
-  console.log(`  live rows: ${rows.map((r: any) => `${r.id} (${who(r.org_id)})`).join('  |  ')}`);
+  const rows = await pg!`SELECT org_id FROM apps WHERE lower(slug) = ${SLUG} AND deleted_at IS NULL` as any[];
+  expect(rows.map((r: any) => r.org_id)).toEqual([VICTIM.org]);
 });
 
-// ── 2. the unscoped LIMIT 1 silently awards the hostname to ONE of them ───
-dbTest('the old unscoped query silently picks a winner from two claimants', async () => {
-  const plan = await pg!`EXPLAIN (COSTS OFF) SELECT id FROM apps WHERE slug = lower(${SLUG}) AND deleted_at IS NULL LIMIT 1` as any[];
-  console.log('  plan: ' + plan.map((r: any) => r['QUERY PLAN'].trim()).join(' / '));
-
-  // Deliberately NOT asserting WHICH org wins. When this was first reproduced
-  // the planner served the LIMIT 1 out of apps_org_slug_uniq, which is ordered
-  // by (org_id, slug), so the lowest org_id won 20/20 — and org ids are
-  // time-ordered ULIDs, so the older org captured a newer org's hostname
-  // deterministically. After an unrelated merge changed the table's stats the
-  // planner switched to a Seq Scan and the other org started winning.
-  //
-  // That instability is the point, and pinning either outcome makes this test
-  // fail on a query-plan change rather than on a behaviour change. What is
-  // stable and worth asserting: two orgs hold the slug, and the unscoped query
-  // hands the hostname to exactly one of them without saying so.
-  const w = await resolverSql();
-  expect(w).not.toBeNull();
-  expect([ATTACKER.org, VICTIM.org]).toContain(w!.org_id);
-  console.log(`  resolver -> sbx=${w!.sbx_id} org=${who(w!.org_id)}  (planner's choice, not the owner's)`);
-
-  // Whoever it picks, it picks consistently — so the loser's hostname is
-  // captured for as long as the plan holds. Not a flaky race the victim could
-  // wait out; a stable, silent misdirection.
-  const seen = new Set<string>();
-  for (let i = 0; i < 20; i++) seen.add((await resolverSql())!.org_id);
-  expect(seen.size).toBe(1);
-  console.log(`  20/20 resolutions went to ${who([...seen][0])} — stable capture, not a coin flip`);
-
-  // And the query genuinely cannot tell them apart: both rows match its filter.
-  const all = await pg!`SELECT org_id FROM apps WHERE slug = lower(${SLUG}) AND deleted_at IS NULL` as any[];
-  expect(all.length).toBe(2);
-});
-
-// ── 3. remove the collision and the sole claimant resolves normally ───────
+// ── 2. the one live claimant resolves, and a freed slug moves with its owner ─
 dbTest('with one claimant the hostname resolves to its owner', async () => {
-  await pg!`UPDATE apps SET deleted_at = now() WHERE id = ${ATTACKER.app}`;
   expect((await resolverSql())!.org_id).toBe(VICTIM.org);
-  console.log('  attacker row soft-deleted -> resolver returns VICTIM (the real owner)');
 
-  // Symmetric: the point is "one claimant resolves cleanly", not "the attacker
-  // wins" — which claimant is left is irrelevant to the property.
-  await pg!`UPDATE apps SET deleted_at = NULL WHERE id = ${ATTACKER.app}`;
+  // Deleted, the slug is free (to another org past the create route's hold),
+  // and resolves to whoever holds it now.
   await pg!`UPDATE apps SET deleted_at = now() WHERE id = ${VICTIM.app}`;
+  expect(await registerSlug(ATTACKER, 'next owner')).toBeNull();
   expect((await resolverSql())!.org_id).toBe(ATTACKER.org);
-  console.log('  victim row soft-deleted instead -> resolver returns ATTACKER');
 
+  await pg!`UPDATE apps SET deleted_at = now() WHERE id = ${ATTACKER.app}`;
   await pg!`UPDATE apps SET deleted_at = NULL WHERE id = ${VICTIM.app}`;
+  expect((await resolverSql())!.org_id).toBe(VICTIM.org);
 });
 
-// ── 4. end-to-end through the real CP entry point ─────────────────────────
-dbTest('the CP REFUSES to route a slug two orgs claim — no silent hijack', async () => {
+// ── 3. end-to-end through the real CP entry point ─────────────────────────
+dbTest('the CP routes the hostname to its one live owner', async () => {
   expect(matchProxyHost(`${SLUG}.apps.${DOMAIN}`)).toBe(true);
   expect(matchAppHost(`${SLUG}.apps.${DOMAIN}`)).toEqual({ slug: SLUG });
-
-  const r = await resolveViaCP({ cookie: 'better-auth.session_token=VICTIM_USER_SESSION' });
-
-  // BEFORE the fix this returned kind:'upgrade' with a CP-SIGNED route hint
-  // naming the ATTACKER's org, dialling ws://<attacker-ip>:80, with
-  // exposures {public:true, has_token:false} (app routes skip the edge's HMAC
-  // gate entirely) — and the visitor's Cookie header rode along into the
-  // attacker's VM. The victim's own hostname, serving the squatter's code.
-  //
-  // Now the resolver detects that more than one org claims the slug and routes
-  // nowhere. A clean 404 for both orgs is the correct failure: it is loud,
-  // symmetric, and cannot be steered by whoever registered first.
-  expect(r.refused).not.toBeNull();
-  expect(r.refused!.status).toBe(404);
-  console.log(`  ambiguous slug -> ${r.refused!.status}, no hint minted, no upstream dialled`);
-
-  // And with the collision removed, the real owner routes normally again.
-  // Past ROUTE_CACHE_TTL_MS first — the refusal is cached like any other route
-  // result, so resolution does not flip back within the same second.
-  await pg!`UPDATE apps SET deleted_at = now() WHERE id = ${ATTACKER.app}`;
-  await Bun.sleep(1100);
-  const ok = await resolveViaCP();
+  await Bun.sleep(1100); // past ROUTE_CACHE_TTL_MS
+  const ok = await resolveViaCP({ cookie: 'better-auth.session_token=VICTIM_USER_SESSION' });
   expect(ok.refused).toBeNull();
   expect(ok.hint.orgId).toBe(VICTIM.org);
-  console.log(`  collision removed -> resolves to ${who(ok.hint.orgId)} (the real owner)`);
-  await pg!`UPDATE apps SET deleted_at = NULL WHERE id = ${ATTACKER.app}`;
+  console.log(`  resolves to ${who(ok.hint.orgId)} (the real owner)`);
 });
 
-// ── 5. the feature flag gates routing, not only the /v1/apps API ──────────
+dbTest('a slug kept in capitals routes: a host name has no case', async () => {
+  await pg!`UPDATE apps SET slug = ${SLUG.toUpperCase()} WHERE id = ${VICTIM.app}`;
+  try {
+    await Bun.sleep(1100); // past ROUTE_CACHE_TTL_MS
+    const ok = await resolveViaCP();
+    expect(ok.refused).toBeNull();
+    expect(ok.hint.orgId).toBe(VICTIM.org);
+  } finally { await pg!`UPDATE apps SET slug = ${SLUG} WHERE id = ${VICTIM.app}`; }
+});
+
+// ── 4. the feature flag gates routing, not only the /v1/apps API ──────────
 dbTest('with flags.apps_enabled off an app host routes nowhere, even with one live claimant', async () => {
-  await pg!`UPDATE apps SET deleted_at = now() WHERE id = ${ATTACKER.app}`;
   try {
     await Bun.sleep(1100); // past the route cache
     expect((await resolveViaCP()).refused).toBeNull();
@@ -273,6 +213,5 @@ dbTest('with flags.apps_enabled off an app host routes nowhere, even with one li
     expect(off.refused!.status).toBe(404);
   } finally {
     await setConfig(K.APPS_ENABLED, true, CFG_ACTOR);
-    await pg!`UPDATE apps SET deleted_at = NULL WHERE id = ${ATTACKER.app}`;
   }
 });

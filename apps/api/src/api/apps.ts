@@ -25,12 +25,11 @@ import { appAuthority, appScheme, appsDomain } from '../appDomain';
 import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, sealEnv } from '../apps/env';
 import { refusalText } from '../apps/loopback';
 import {
-  AppGone, appSource, baseRelease, canRollBack, cancelDeploy, cancelPending, configOf, deploymentRef, deploymentView,
-  enqueueDeploy, errorText, liveRelease, maskSource, releaseConfig, releaseDeletedApp, sameAs, waitForEnd, withoutSecrets,
+  AppGone, baseRelease, cancelDeploy, cancelPending, configOf, deploymentRef, deploymentView, enqueueDeploy,
+  liveRelease, maskSource, releaseConfig, releaseDeletedApp, sameAs, waitForEnd,
 } from '../apps/deploys';
-import { logPage, logText, readLog, wholeWords } from '../apps/log';
+import { logPage, logText, readLog } from '../apps/log';
 import { GitSourceError, resolveCommit } from '../apps/git';
-import { plainRepoUrl } from '../apps/redact';
 import { markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { Refused, platform } from '../apps/platform';
 import { PENDING, liveVmState, refreshAppState, type AppRow, type DeploymentRow } from '../apps/state';
@@ -209,7 +208,7 @@ function appView(a: AppRow, x: { health?: string; deployments?: DeploymentRow[] 
     auto_deploy_paused_by: autoDeployHold,
     stopped_at: stoppedAt,
     health: x.health ?? 'unknown',
-    ...(x.deployments ? { deployments: x.deployments.map((d) => deploymentView(d, a)) } : {}),
+    ...(x.deployments ? { deployments: x.deployments.map(deploymentView) } : {}),
   };
 }
 
@@ -461,10 +460,6 @@ const PatchBody = z.object({
 function sourceRefusal(auth: AuthCtx, source: SourceIn | undefined) {
   const unpinned = unpinnedImage(source);
   if (unpinned) return unpinned;
-  // The URL is shown in every response: a credential in it would be too.
-  if (source?.kind === 'git' && plainRepoUrl(source.repo) !== source.repo) {
-    return { error: 'the repository URL must not carry a user, a password, a query or a fragment', code: 'bad_source', hint: 'Send an access token as source.token, or use source.connection_id. Name a branch with source.ref.' };
-  }
   return source?.kind === 'source' && isForeignBuildContextKey(auth, source.context_s3_key) ? FOREIGN_CONTEXT_KEY : null;
 }
 
@@ -484,10 +479,10 @@ async function refusals(c: any, work: () => Promise<Response>): Promise<Response
 }
 
 /** Answer for a release just queued: at once, or with ?wait_for_state=live once it ended. */
-async function queued(c: any, a: AppRow, d: DeploymentRow, extra: Record<string, unknown> = {}): Promise<Response> {
+async function queued(c: any, d: DeploymentRow, extra: Record<string, unknown> = {}): Promise<Response> {
   if (c.req.query('wait_for_state') !== 'live') return c.json({ queued: true, ...extra, deployment: deploymentRef(d) }, 202);
   const end = await waitForEnd(d.id);
-  return c.json({ ...deploymentRef(end), error: errorText(end, a), ...extra, deployment: deploymentRef(end) }, end.status === 'live' ? 200 : 502);
+  return c.json({ ...deploymentRef(end), error: end.errorMessage, ...extra, deployment: deploymentRef(end) }, end.status === 'live' ? 200 : 502);
 }
 
 export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -522,18 +517,16 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // an app-enabled org squat another org's hostname and receive its traffic
     // and cookies. Reject the collision here so no new one can form.
     //
-    // Racy by construction (two orgs claiming the same new slug in the same
-    // instant both pass this check), but lookupAppRoute fails closed on an
-    // ambiguous slug, so the race degrades to "neither routes" rather than
-    // "the wrong one routes". A global unique index is the durable fix and
-    // wants its own expand-only migration.
+    // Two orgs claiming the same new slug in the same instant both pass this
+    // check; apps_live_slug_uniq (migrations/2026-12-21) then fails the second
+    // insert, answered with the same 409 below.
     // A slug another org DELETED stays theirs for SLUG_HOLD_DAYS: its
     // <slug>.apps.<domain> sits in their links, OAuth redirect URIs and
     // webhook registrations elsewhere, and a new owner claiming it at once
     // would receive that traffic (review 2026-11-16).
     const [taken] = await db.execute(sqlExpr`
       SELECT org_id FROM apps
-       WHERE slug = lower(${body.slug}) AND org_id <> ${auth.orgId}
+       WHERE lower(slug) = lower(${body.slug}) AND org_id <> ${auth.orgId}
          AND (deleted_at IS NULL OR deleted_at > now() - make_interval(days => ${SLUG_HOLD_DAYS}))
        LIMIT 1`) as any[];
     if (taken) {
@@ -559,7 +552,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         state: 'created', createdBy: auth.userId ?? null,
       });
     } catch (e) {
-      if (isUniqueViolation(e)) return c.json({ error: `slug '${body.slug}' already in use in this org`, code: 'slug_taken' }, 409);
+      // This org's own index or the global one: the answer does not say which org holds it.
+      if (isUniqueViolation(e)) return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
       throw e;
     }
     await audit(auth, 'app.create', id, c);
@@ -569,7 +563,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const d = await enqueueDeploy(id, { trigger: 'create', createdBy: auth.userId ?? null, commit });
     if (c.req.query('wait_for_state') !== 'live') return c.json({ ...await currentView(id), deployment: deploymentRef(d) }, 201);
     const end = await waitForEnd(d.id);
-    return c.json({ ...await currentView(id), deployment: { ...deploymentRef(end), error: errorText(end) } }, end.status === 'live' ? 201 : 502);
+    return c.json({ ...await currentView(id), deployment: { ...deploymentRef(end), error: end.errorMessage } }, end.status === 'live' ? 201 : 502);
   }))
 
   .get('/', async (c) => {
@@ -599,7 +593,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const byId = new Map(mine.map((a) => [a.id, a]));
     return c.json(rows.map((d) => {
       const a = byId.get(d.appId)!;
-      return { ...deploymentView(d, a), app: { id: a.id, slug: a.slug, name: a.name, state: a.state } };
+      return { ...deploymentView(d), app: { id: a.id, slug: a.slug, name: a.name, state: a.state } };
     }));
   })
 
@@ -737,7 +731,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     if (c.req.query('wait_for_state') === 'live') {
       const end = await waitForEnd(d.id);
-      return c.json({ ...await currentView(now.id), redeployed: true, redeploy_queued: true, deployment: { ...deploymentRef(end), error: errorText(end, now) } });
+      return c.json({ ...await currentView(now.id), redeployed: true, redeploy_queued: true, deployment: { ...deploymentRef(end), error: end.errorMessage } });
     }
     return c.json({ ...await currentView(now.id), redeploy_queued: true, deployment: deploymentRef(d) });
   }))
@@ -771,7 +765,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Deploying by hand starts a stopped app and ends a rollback's pause.
     await dbGlobal.update(apps).set({ ...(body.source ? { source } : {}), stoppedAt: null, autoDeployHold: null, updatedAt: new Date() }).where(eq(apps.id, app.id));
     await audit(auth, 'app.deploy', app.id, c);
-    return queued(c, app, await enqueueDeploy(app.id, { trigger: 'manual', createdBy: auth.userId ?? null, commit }));
+    return queued(c, await enqueueDeploy(app.id, { trigger: 'manual', createdBy: auth.userId ?? null, commit }));
   }))
 
   .get('/:id/deployments', async (c) => {
@@ -780,24 +774,24 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!app) return c.json({ error: 'app not found' }, 404);
     const rows = await db.select().from(appDeployments).where(eq(appDeployments.appId, app.id))
       .orderBy(desc(appDeployments.seq)).limit(200);
-    return c.json(rows.map((d) => deploymentView(d, app)));
+    return c.json(rows.map(deploymentView));
   })
 
   .get('/:id/deployments/:d', async (c) => {
     const g = gate(c); if (g) return g;
-    const { app, d } = await loadRelease(c);
-    if (!app || !d) return c.json({ error: 'deployment not found' }, 404);
-    return c.json({ ...deploymentView(d, app), build_logs: await releaseLog(app, d) });
+    const { d } = await loadRelease(c);
+    if (!d) return c.json({ error: 'deployment not found' }, 404);
+    return c.json({ ...deploymentView(d), build_logs: await buildLogOf(d) });
   })
 
   // A release's log after ?cursor=: the build's output, then the app's own when
   // its health check failed. Poll it with the cursor it returned until `done`.
   .get('/:id/deployments/:d/logs', async (c) => {
     const g = gate(c); if (g) return g;
-    const { app, d } = await loadRelease(c);
-    if (!app || !d) return c.json({ error: 'deployment not found' }, 404);
+    const { d } = await loadRelease(c);
+    if (!d) return c.json({ error: 'deployment not found' }, 404);
     // `d` was read before the log: a release that was over then has written all of it.
-    const page = logPage(await releaseLog(app, d), Number(c.req.query('cursor') ?? 0));
+    const page = logPage(await buildLogOf(d), Number(c.req.query('cursor') ?? 0));
     return c.json({ ...page, done: !(PENDING as string[]).includes(d.status) });
   })
 
@@ -826,18 +820,18 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const target = await rollbackTarget(app, body);
     if (!target) return c.json({ error: 'no earlier release to roll back to', code: 'no_rollback_target' }, 409);
     if (target.id === app.currentDeploymentId) return c.json({ error: `release ${target.seq} is the one running`, code: 'already_live' }, 409);
-    if (!canRollBack(target)) return c.json({ error: `release ${target.seq} cannot be restored: ${target.templateDeletedAt ? 'its image is no longer kept' : 'it never went live'}`, code: 'no_rollback_target' }, 409);
+    if (!deploymentView(target).can_rollback) return c.json({ error: `release ${target.seq} cannot be restored: ${target.templateDeletedAt ? 'its image is no longer kept' : 'it never went live'}`, code: 'no_rollback_target' }, 409);
     // What is building now would be replaced the moment it went live.
     await cancelPending(app.id, `replaced by a rollback to release ${target.seq}`);
     const cfg = releaseConfig(target, app);
     await dbGlobal.update(apps).set({
-      source: appSource(target.source), runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
+      source: target.source, runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
       port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb,
       autoDeployHold: 'rollback', stoppedAt: null, updatedAt: new Date(),
     }).where(eq(apps.id, app.id));
     await audit(auth, 'app.rollback', app.id, c);
     const d = await enqueueDeploy(app.id, { trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id });
-    return queued(c, app, d, c.req.query('wait_for_state') === 'live' ? { rolled_back_to: target.seq } : { rolling_back_to: target.seq });
+    return queued(c, d, c.req.query('wait_for_state') === 'live' ? { rolled_back_to: target.seq } : { rolling_back_to: target.seq });
   }))
 
   .post('/:id/stop', (c) => refusals(c, () => stopApp(c)))
@@ -874,7 +868,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { execInvm } = await import('../invmAgent');
     try {
       const r = await execInvm(app.currentSandboxId, ['sh', '-c', `tail -n ${lines} /var/log/pt-app.log 2>/dev/null || true`], 15000);
-      return c.json({ logs: withoutSecrets(String((r as any)?.stdout ?? ''), await liveRelease(app), app), exit_code: (r as any)?.exit_code });
+      return c.json({ logs: String((r as any)?.stdout ?? ''), exit_code: (r as any)?.exit_code });
     } catch (e: any) {
       return c.json({ error: 'log fetch failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
     }
@@ -890,19 +884,11 @@ async function loadRelease(c: any): Promise<{ app?: AppRow; d?: DeploymentRow; a
   return { app, d, auth };
 }
 
-/**
- * A release's whole log, for a response. The worker takes secrets out as it
- * copies; this also covers a log kept before it did, and a secret added since.
- */
-async function releaseLog(app: AppRow, d: DeploymentRow): Promise<string> {
-  return withoutSecrets(await buildLogOf(d), d, app);
-}
-
 /** A release's whole log. One from before releases kept their own still reads its template's. */
 async function buildLogOf(d: DeploymentRow): Promise<string> {
   const text = logText(await readLog(d.id));
   if (text || !d.templateId || d.steps.length) return text;
-  return wholeWords((await platform.buildState(d.templateId)).logs);
+  return (await platform.buildState(d.templateId)).logs;
 }
 
 /**
@@ -922,7 +908,7 @@ async function rollbackTarget(app: AppRow, want: { to_release?: number; to_deplo
   }
   const rows = await db.select().from(appDeployments).where(and(ofApp, eq(appDeployments.status, 'superseded'), isNull(appDeployments.rollbackOf),
     ...(at ? [sqlExpr`${appDeployments.seq} < ${at.seq}`] : []))).orderBy(desc(appDeployments.seq)).limit(50);
-  return rows.find(canRollBack);
+  return rows.find((d) => deploymentView(d).can_rollback);
 }
 
 // ── stop, start, restart ──────────────────────────────────────────────────
@@ -962,7 +948,7 @@ async function startApp(c: any): Promise<Response> {
   const [now] = await dbGlobal.update(apps).set({ stoppedAt: null, updatedAt: new Date() }).where(eq(apps.id, app.id)).returning();
   await markRestarting(app.id);
   // Edited while it was stopped: what starts is the app as it is now.
-  const stale = !sameAs([appSource(d.source), d.buildEnv ?? now!.buildEnv, d.envSnapshot ?? now!.runtimeEnv, releaseConfig(d, app)], recipe(now!));
+  const stale = !sameAs([d.source, d.buildEnv ?? now!.buildEnv, d.envSnapshot ?? now!.runtimeEnv, releaseConfig(d, app)], recipe(now!));
   if (stale) return c.json({ id: app.id, op: 'start', state: 'deploying', deployment: deploymentRef(await enqueueDeploy(app.id, { ...restart, trigger: 'env' })) }, 202);
   const vm = await platform.vmState(app.currentSandboxId!);
   const r = vm.state === 'running' ? null : await platform.startVm(d, app.currentSandboxId!);

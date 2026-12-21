@@ -69,7 +69,7 @@ describe('routeGlobalWrites', () => {
     // drizzle adapter's `transaction` option on would undo this silently.
     const src = readFileSync(join(import.meta.dir, '../auth/index.ts'), 'utf8');
     const call = src.slice(src.indexOf('drizzleAdapter('), src.indexOf('emailAndPassword:'));
-    expect(call).toContain('drizzleAdapter(routeGlobalWrites(db, dbGlobal),');
+    expect(call).toContain('drizzleAdapter(keepPlatformKeys(routeGlobalWrites(db, dbGlobal)),');
     expect(call).not.toMatch(/\btransaction\s*:/);
   });
 });

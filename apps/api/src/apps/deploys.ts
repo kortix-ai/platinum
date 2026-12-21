@@ -7,8 +7,7 @@ import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { canonicalJson, sha256hex } from '../idempotency';
-import { maskEnv, secretsOf, sourceSecrets } from './env';
-import { plainRepoUrl, redact } from './redact';
+import { maskEnv } from './env';
 import { apps, appDeployments, appRuntime } from './schema';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
 import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, runningStep, type AppRow, type DeploymentRow } from './state';
@@ -53,20 +52,6 @@ const madeOfApp = (a: AppRow): Made => ({ source: a.source, envSnapshot: a.runti
 /** A release again, as it was made: never an edit saved since (one a failed deploy carried, say). */
 const madeOfRelease = (d: DeploymentRow, a: AppRow): Made =>
   ({ source: d.source, envSnapshot: d.envSnapshot ?? a.runtimeEnv, buildEnv: d.buildEnv ?? a.buildEnv, config: releaseConfig(d, a) });
-
-/** A release's source as its app holds it: without the tokens only a release records (schema.ts given_enc). */
-export function appSource(source: AppSource): AppSource {
-  if (source.kind !== 'git' || !source.given_enc) return source;
-  const { given_enc: _, ...rest } = source;
-  return rest;
-}
-/** `source` for a release that runs the image `from` was built into: the tokens of that build are its as well. */
-export function withTokensOf(source: AppSource, from: AppSource): AppSource {
-  if (source.kind !== 'git' || from.kind !== 'git') return source;
-  const all = [...(source.given_enc ?? []), ...(from.token_enc ? [from.token_enc] : []), ...(from.given_enc ?? [])];
-  const given = all.filter((t, i) => t.c !== source.token_enc?.c && all.findIndex((u) => u.c === t.c) === i);
-  return given.length ? { ...source, given_enc: given } : source;
-}
 
 export class AppGone extends Error { constructor() { super('the app was deleted'); } }
 
@@ -203,41 +188,30 @@ export async function baseRelease(a: AppRow): Promise<DeploymentRow | null> {
 
 // ── the public shape ──────────────────────────────────────────────────────
 
-/** Strip a source's stored tokens, and any credential in its URL, before returning it (has_token says it has a token of its own). */
+/** Strip a source's stored token before returning it (has_token says there is one). */
 export function maskSource(source: AppSource): unknown {
   if (source?.kind !== 'git') return source;
-  const { token_enc, given_enc: _, ...rest } = source;
-  return { ...rest, repo: plainRepoUrl(rest.repo), has_token: !!token_enc };
+  const { token_enc, ...rest } = source;
+  return { ...rest, has_token: !!token_enc };
 }
 
 const iso = (d: Date | null) => d?.toISOString() ?? null;
 
-/** What a release or its app printed, as it may be shown: without the secrets of either, whenever it was kept. */
-export const withoutSecrets = (text: string, d: DeploymentRow | null, a?: AppRow): string =>
-  redact(text, [...secretsOf(d?.buildEnv, d?.envSnapshot, a?.buildEnv, a?.runtimeEnv), ...sourceSecrets(d?.source), ...sourceSecrets(a?.source)]);
-
-/** Why a release ended, for a response. An app just created has only what its release has, so it can be left out. */
-export const errorText = (d: DeploymentRow, a?: AppRow): string | null => d.errorMessage && withoutSecrets(d.errorMessage, d, a);
-
 /** A failed release from before errors were structured still says what went wrong. */
-function errorOf(d: DeploymentRow, a: AppRow): DeployError | null {
-  if (d.error) return { ...d.error, message: withoutSecrets(d.error.message, d, a), hint: d.error.hint && withoutSecrets(d.error.hint, d, a) };
-  return d.status === 'failed' ? { code: 'internal', step: null, message: errorText(d, a) ?? 'the deploy failed', hint: null } : null;
-}
+const errorOf = (d: DeploymentRow): DeployError | null => d.error
+  ?? (d.status === 'failed' ? { code: 'internal', step: null, message: d.errorMessage ?? 'the deploy failed', hint: null } : null);
 
-/** A superseded release can be restored while its template is kept. */
-export const canRollBack = (d: DeploymentRow): boolean => d.status === 'superseded' && !!d.templateId && !d.templateDeletedAt;
-
-export function deploymentView(d: DeploymentRow, a: AppRow) {
+export function deploymentView(d: DeploymentRow) {
   return {
     id: d.id, appId: d.appId, orgId: d.orgId, seq: d.seq, status: d.status, source: maskSource(d.source),
-    templateId: d.templateId, sandboxId: d.sandboxId, errorMessage: errorText(d, a),
+    templateId: d.templateId, sandboxId: d.sandboxId, errorMessage: d.errorMessage,
     createdAt: d.createdAt, createdBy: d.createdBy, env_snapshot: maskEnv(d.envSnapshot),
     trigger: d.trigger, commit: d.commit, rollback_of: d.rollbackOf,
-    steps: d.steps, error: errorOf(d, a),
+    steps: d.steps, error: errorOf(d),
     started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),
     duration_ms: d.startedAt ? (d.finishedAt ?? new Date()).getTime() - d.startedAt.getTime() : null,
-    can_rollback: canRollBack(d),
+    // A superseded release can be restored while its template is kept.
+    can_rollback: d.status === 'superseded' && !!d.templateId && !d.templateDeletedAt,
   };
 }
 
