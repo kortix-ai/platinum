@@ -324,6 +324,12 @@ export const SUMMARIES: Record<string, string> = {
   'DELETE /v1/secrets/bindings/{id}':      'Delete a secret binding rule',
 
   // Webhooks
+  'GET /v1/workers':                       'List Workers',
+  'GET /v1/workers/{name}':                'Get a Worker',
+  'DELETE /v1/workers/{name}':             'Delete a Worker',
+  'POST /v1/workers/{name}/versions':      'Upload a Worker version',
+  'POST /v1/workers/{name}/activate':      'Activate a Worker version',
+  'POST /v1/workers/{name}/storage-credentials': 'Mint storage credentials for a Worker',
   'GET /v1/webhooks':                      'List organization webhooks',
   'POST /v1/webhooks':                     'Create a webhook subscription',
   'PATCH /v1/webhooks/{id}':               'Update a webhook URL, events or enabled state',
