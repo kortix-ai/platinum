@@ -72,6 +72,7 @@ async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = 
     `${PREFIX}/templates/${templateId}/rootfs.manifest`,
     `${PREFIX}/backups/sbx_gone_${orgId.slice(-6)}.tar.zst`,
     `${PREFIX}/${await siteHome()}apps/sites/${orgId}/site_x/${'c'.repeat(64)}`,
+    `${PREFIX}/${await siteHome()}static-bundles/${orgId}/01JTESTKEY0000000000000000.tar.gz`,
   ];
   for (const k of keys) objects.add(k);
   s.keys = keys;
@@ -254,7 +255,7 @@ describe('org erasure (DPA Section 6)', () => {
       expect(r.remaining.sandboxes).toBe(3);
       expect(r.remaining.api_keys).toBe(1);
       expect(r.remaining.volume_objects).toBe(2);
-      expect(r.remaining.static_site_objects).toBe(1);
+      expect(r.remaining.static_site_objects).toBe(2);
     }
     for (const s of [A, B, C, I]) {
       expect(nonZero(await orgErasureInventory(s.orgId, { home: true }))).toEqual(nonZero(before[s.orgId]));

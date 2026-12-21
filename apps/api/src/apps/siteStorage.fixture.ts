@@ -8,11 +8,20 @@ export function memoryStorage() {
   const objects = new Map<string, Buffer>();
   const s = {
     objects,
-    /** Keys read since the reset. */
+    /** Keys read, and written, since the reset; and writes that have begun and not ended. */
     gets: [] as string[],
-    /** `read` may answer with bytes of its own. */
-    during: {} as { read?: (key: string, range: ByteRange, signal?: AbortSignal) => Promise<Uint8Array | void>; delete?: (key: string) => Promise<void> },
-    reset() { objects.clear(); s.gets = []; s.during = {}; },
+    puts: [] as string[],
+    writing: 0,
+    /** `read` may answer with bytes of its own, `get` with a stream. */
+    during: {} as { read?: (key: string, range: ByteRange, signal?: AbortSignal) => Promise<Uint8Array | void>; get?: (key: string) => Promise<ReadableStream<Uint8Array> | void>; put?: (key: string, signal?: AbortSignal) => Promise<void>; list?: (prefix: string) => Promise<unknown>; delete?: (key: string) => Promise<void> },
+    reset() { objects.clear(); s.gets = []; s.puts = []; s.during = {}; },
+    async get(key: string) {
+      s.gets.push(key);
+      const own = await s.during.get?.(key);
+      if (own) return own;
+      const b = objects.get(key);
+      return b ? new Blob([b]).stream() as ReadableStream<Uint8Array> : null;
+    },
     async read(key: string, range: ByteRange, signal?: AbortSignal) {
       s.gets.push(key);
       const own = await s.during.read?.(key, range, signal);
@@ -20,7 +29,12 @@ export function memoryStorage() {
       const b = objects.get(key);
       return b ? new Uint8Array(b.subarray(range.start, range.end)) : null;
     },
+    async put(key: string, bytes: Uint8Array, _type: string, signal?: AbortSignal) {
+      s.puts.push(key); s.writing++;
+      try { await s.during.put?.(key, signal); objects.set(key, Buffer.from(bytes)); } finally { s.writing--; }
+    },
     async list(prefix: string, o: { folders?: boolean; after?: string } = {}) {
+      await s.during.list?.(prefix);
       const under = [...objects.keys()].filter((k) => k.startsWith(prefix)).sort();
       const slash = (k: string) => (o.folders ? k.indexOf('/', prefix.length) : -1);
       const all = [...new Set(under.map((k) => (slash(k) < 0 ? k : k.slice(0, slash(k) + 1))))].filter((k) => !o.after || k > o.after);

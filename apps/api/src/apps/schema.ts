@@ -25,7 +25,10 @@ export type AppSource =
   // at build time, injected as x-access-token into the clone URL, never logged.
   // connection_id: a reusable git_connections row (PAT or GitHub App install) —
   // resolved to a fresh token at build time. Preferred over inline token_enc.
-  | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; token_enc?: { n: string; c: string }; connection_id?: string };
+  | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; token_enc?: { n: string; c: string }; connection_id?: string }
+  // static: an uploaded folder served as it is, with no VM (apps/siteUpload.ts). The key names its org.
+  // spa: a path with no file and no extension answers with index.html.
+  | { kind: 'static'; bundle_s3_key: string; spa?: boolean };
 
 // runtime_env value: a secret value is encrypted at rest (EncryptedSecret shape
 // {n,c}); a plain value is a string. GET masks secrets (write-only).

@@ -66,9 +66,10 @@ export type SwitchResult = { ok: true; app: { id: string; slug: string } } | { o
  * the app was deleted or stopped, and when a release with a higher number is already live:
  * whatever order deploys finish in, older code never replaces newer code.
  * Idempotent, so a control plane that died right after it can run it again.
+ * A static release has no VM: the URL then serves its site (sandboxProxy.ts).
  * It knows nothing of who holds the release: that is the caller's (worker.ts switchOver).
  */
-export async function switchApp(appId: string, d: { id: string; seq: number; sandboxId: string; config?: ReleaseConfig | null }, on: Pick<typeof db, 'update' | 'select'> = dbGlobal): Promise<SwitchResult> {
+export async function switchApp(appId: string, d: { id: string; seq: number; sandboxId: string | null; config?: ReleaseConfig | null }, on: Pick<typeof db, 'update' | 'select'> = dbGlobal): Promise<SwitchResult> {
   const c = d.config;
   const moved = await on.update(apps).set({
     currentDeploymentId: d.id, currentSandboxId: d.sandboxId, currentSeq: d.seq, state: 'running', updatedAt: new Date(),
@@ -97,9 +98,12 @@ export function appStateOf(f: {
   health: AppHealth;
   /** It sleeps when idle (apps.sleep_after_minutes): a stopped VM is then asleep, not down. */
   sleepEnabled?: boolean;
+  /** The live release is a static site: it runs with no VM, and never sleeps. */
+  isStatic: boolean;
 }): AppState {
   if (f.pending) return 'deploying';
   if (f.stopped) return 'stopped';
+  if (f.isStatic) return 'running';
   if (f.vm === null) return f.latest?.status === 'failed' ? 'failed' : 'created';
   if (f.sleepEnabled && f.vm === 'stopped' && f.health !== 'unhealthy') return 'sleeping';
   return f.vm === 'running' && f.health !== 'unhealthy' ? 'running' : 'degraded';
@@ -131,17 +135,19 @@ export async function liveVmState(sandboxId: string | null): Promise<string | nu
 export async function refreshAppState(appId: string): Promise<AppState | null> {
   const [a] = await dbGlobal.select().from(apps).where(and(eq(apps.id, appId), isNull(apps.deletedAt))).limit(1);
   if (!a) return null;
-  const [[pending], [latest], [rt], vm] = await Promise.all([
+  const [[pending], [latest], [rt], vm, [live]] = await Promise.all([
     db.select({ id: appDeployments.id }).from(appDeployments)
       .where(and(eq(appDeployments.appId, appId), inArray(appDeployments.status, PENDING as string[]))).limit(1),
     db.select({ status: appDeployments.status }).from(appDeployments)
       .where(and(eq(appDeployments.appId, appId), sql`${appDeployments.status} <> 'cancelled'`)).orderBy(desc(appDeployments.seq)).limit(1),
     db.select({ health: appRuntime.health, detail: appRuntime.detail }).from(appRuntime).where(eq(appRuntime.appId, appId)).limit(1),
     liveVmState(a.currentSandboxId),
+    db.select({ siteId: appDeployments.siteId }).from(appDeployments).where(eq(appDeployments.id, a.currentDeploymentId ?? '')).limit(1),
   ]);
   const state = appStateOf({
     stopped: !!a.stoppedAt, pending: !!pending, latest: latest ?? null, vm, health: rt?.health ?? 'unknown',
     sleepEnabled: (a.sleepAfterMinutes ?? 0) > 0 && !isRestarting(rt?.detail),
+    isStatic: !!live?.siteId,
   });
   if (state !== a.state) {
     await dbGlobal.update(apps).set({ state }).where(and(eq(apps.id, appId), isNull(apps.deletedAt)));
