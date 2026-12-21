@@ -36,7 +36,7 @@ import { GENERAL_POOL } from '../hostPools';
 import { PT_REGION } from '../cpRegion';
 import { servedHere } from '../crossRegionProxy';
 import { requestResidency, residencyFor } from '../templateResidency';
-import { cpuAllocRatio, hostHealthGate, ramAllocRatioFor } from '../scheduler';
+import { cpuAllocRatio, hostHealthGate, ramAllocRatioSql } from '../scheduler';
 import { regionScope } from '../regionSql';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { announceBrowserEvents, browserEventInsert, recordBrowserEvent, type RawBrowserEvent } from './events';
@@ -305,7 +305,7 @@ async function currentTemplate(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BR
   return keep ? keptTemplate(kind, vcpu) : readCurrentTemplate(kind, vcpu);
 }
 async function readCurrentTemplate(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU) {
-  const [t] = await db.select({ id: templates.id, state: templates.state, region: templates.region }).from(templates)
+  const [t] = await db.select({ id: templates.id, state: templates.state, region: templates.region, hostId: templates.hostId }).from(templates)
     .where(and(isNull(templates.orgId), eq(templates.name, kindSpec(kind, vcpu).template), inArray(templates.state, ['ready', 'building'])))
     .orderBy(sql`CASE ${templates.state} WHEN 'ready' THEN 0 ELSE 1 END`, desc(templates.createdAt)).limit(1);
   return t ?? null;
@@ -2380,6 +2380,12 @@ export async function poolBucketAdmits(orgId: string, b: PoolBucket): Promise<bo
   return poolAdmits(orgId, b, poolRegion(t?.region ?? null));
 }
 
+/** Where a fill of the bucket is placed: its region, and the one host its template is pinned to, if any. */
+export async function poolFillTarget(orgId: string, b: PoolBucket): Promise<{ region: string | null; hostId: string | null }> {
+  const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
+  return { region: poolRegion(t?.region ?? null), hostId: t?.hostId ?? null };
+}
+
 /** The key the org's pool of a bucket has now (warmPool.ts poolClass), or null while the bucket's
  *  current template is not ready, or has no ready copy in this region yet (no fill then: a pooled
  *  browser is always on the current recipe, restored from this region's own copy). */
@@ -2516,7 +2522,7 @@ export async function evictPooledFor(req: { cpu: number; ramMb: number; pool: st
   const rows = await db.execute(sql`
     SELECT b.id, b.org_id, s.host_id, s.cpu, s.ram_mb,
            FLOOR(h.cpu_total * ${cpuAllocRatio()}::float8) - h.cpu_allocated AS cpu_free,
-           FLOOR(h.ram_total_mb * ${ramAllocRatioFor(pool)}::float8) - h.ram_allocated_mb AS ram_free
+           FLOOR(h.ram_total_mb * ${ramAllocRatioSql(sql`h.pool`, sql`h.gpu_total`)}) - h.ram_allocated_mb AS ram_free
       FROM ${browsers} b JOIN ${sandboxes} s ON s.id = b.sandbox_id JOIN ${hosts} h ON h.id = s.host_id
      WHERE b.pool_key IS NOT NULL AND b.deleted_at IS NULL AND s.deleted_at IS NULL AND s.metadata->>'pool' = 'true'
        AND s.host_id IN (SELECT id FROM ${hosts}

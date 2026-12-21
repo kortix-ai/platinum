@@ -130,7 +130,7 @@ export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promis
       SELECT region, COALESCE(pool, 'general') AS pool,
              (state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'
                AND last_heartbeat > now() - interval '2 minutes') AS ready,
-             cpu_total, ram_total_mb, disk_total_gb, cpu_allocated, ram_allocated_mb, disk_allocated_gb
+             cpu_total, ram_total_mb, disk_total_gb, cpu_allocated, ram_allocated_mb, disk_allocated_gb, gpu_total
         FROM hosts WHERE state <> 'lost' AND state <> 'terminated'`),
     ex.execute(sql`
       SELECT ts, region, pool, org_id, cpu, ram_mb, disk_gb FROM capacity_samples
@@ -144,6 +144,7 @@ export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promis
     region: regionOf(h.region), pool: String(h.pool), ready: Boolean(h.ready),
     cpuTotal: Number(h.cpu_total), ramTotalMb: Number(h.ram_total_mb), diskTotalGb: Number(h.disk_total_gb),
     cpuAllocated: Number(h.cpu_allocated), ramAllocatedMb: Number(h.ram_allocated_mb), diskAllocatedGb: Number(h.disk_allocated_gb),
+    gpuTotal: Number(h.gpu_total ?? 0),
   }));
   const samples: PlanSample[] = rows(sampleRows).map((s) => ({
     ts: new Date(s.ts).toISOString(), region: regionOf(s.region), pool: String(s.pool), orgId: String(s.org_id),

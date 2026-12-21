@@ -7820,6 +7820,11 @@ func teardownVM(sandboxID string, keepDisk bool) {
 			teardownTAPBehindStarts(v.tapName)
 		}()
 	}
+	// PT_TEARDOWN_IDLE_WEIGHT=1 (teardown_idle.go): an exec-priority boost ends
+	// before killCHAndWait lowers the scope, so its put-back cannot undo that.
+	if teardownIdleWeightOn() {
+		endExecPriority(sandboxID, "teardown")
+	}
 	survivors := killCHAndWait(v.cmd, v.jailDir)
 	if len(survivors) == 0 {
 		chUIDJailReleased(sandboxID) // ch_pervm_uid.go: a per-VM uid's jail is root's again

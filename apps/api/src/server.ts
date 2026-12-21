@@ -93,6 +93,10 @@ import { makeAdminGate, adminAllowlistEnabled, adminIpAllowed, adminIpAllowedFor
 import { providersRoute } from './api/providers';
 import { adminImagePrebuildRoute } from './api/adminImagePrebuild';
 import { secretsRoute } from './api/secrets';
+import { agentProfilesRoute } from './api/agentProfiles';
+import { chatgptLoginRoute } from './api/chatgptLogin';
+import { startChatgptLoginLoops } from './agentProfiles/chatgpt/service';
+import { agentRunsRoute } from './api/agentRuns';
 import { inferenceRoute, refreshBoxModels } from './api/inference';
 import { startPromotionExpiry } from './promotionExpiry';
 import { adminInferenceRoute } from './api/adminInference';
@@ -171,7 +175,7 @@ import { startStorageReclaimLoop } from './storageReclaim';
 import { startOrgErasureLoop } from './orgErasure';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled, agentsOnAnywhere, appsEnabled } from './config';
+import { AGENT_PROFILES, loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled, agentsOnAnywhere, appsEnabled } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -992,7 +996,7 @@ fi
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
 # Usage:  curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" ${apiUrl}/install.sh \\
-#           | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE] [HOST_IP]
+#           | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE] [HOST_IP] [--gpu]
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
 # Keep a copy of everything this script prints: it ends in a reboot, which takes
@@ -1002,6 +1006,16 @@ PT_INSTALL_LOG="\${PT_INSTALL_LOG:-/var/log/platinum-install.log}"
 ( umask 077; : >> "\$PT_INSTALL_LOG" )
 exec > >(tee -a "\$PT_INSTALL_LOG") 2>&1
 echo "[install] \$(date -u +%Y-%m-%dT%H:%M:%SZ) start — full log: \$PT_INSTALL_LOG"
+
+# --gpu (anywhere in the args, or PT_GPU_PREP=1): also bind this host's GPUs to
+# vfio-pci for the reboot below (infra/scripts/prep-gpu-vfio.sh). Taken out of the
+# args first, so the positional ones keep their places.
+PT_GPU_PREP="\${PT_GPU_PREP:-0}"
+PT_ARGS=()
+for PT_ARG in "\$@"; do
+  if [ "\$PT_ARG" = --gpu ]; then PT_GPU_PREP=1; else PT_ARGS+=("\$PT_ARG"); fi
+done
+set -- \${PT_ARGS[@]+"\${PT_ARGS[@]}"}
 
 TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
 API_URL="\${2:-${apiUrl}}"
@@ -1027,6 +1041,7 @@ echo "[install] Platinum host installer"
 echo "[install]   API_URL  = $API_URL"
 echo "[install]   target   = $INSTALL_DIR"
 [ -z "\$PT_HOST_IP" ] || echo "[install]   host IP  = \$PT_HOST_IP (explicit; public-IP auto-detect off)"
+[ "\$PT_GPU_PREP" != 1 ] || echo "[install]   GPU prep = on (GPUs bound to vfio-pci at the reboot)"
 
 # Pre-flight
 [ -e /dev/kvm ] || { echo "[install] /dev/kvm not present — enable virtualisation in BIOS"; exit 2; }
@@ -1224,6 +1239,12 @@ cd "$INSTALL_DIR"
 # would set PT_HOST_ROLE=cp (or unset, which defaults to "all").
 stage "2/10 bootstrap (apt + sysctls + XFS + GRUB)"
 PT_HOST_ROLE=sandbox bash infra/01-bootstrap.sh
+# GPU hosts: bind the GPUs to vfio-pci at the reboot this install ends with.
+# Fails the install on a host with no GPU rather than enroll it without one.
+if [ "\$PT_GPU_PREP" = 1 ]; then
+  stage "2b/10 GPU passthrough prep (vfio-pci)"
+  bash infra/scripts/prep-gpu-vfio.sh
+fi
 
 # invm-agent MUST land AFTER 01-bootstrap.sh because that's the script that
 # creates /var/platinum/data.xfs + mounts it over /var/platinum/data. If we drop the
@@ -2390,6 +2411,8 @@ app.use('/v1/sandboxes/:id/*', sandboxRegionRouter);
 // Volume mounts of a sandbox live in api/volumes.ts; registered first so the
 // /:id/volumes* paths never reach the sandbox catch-alls.
 app.route('/v1/sandboxes', sandboxVolumesRoute);
+// EXPERIMENTAL agent runs (api/agentRuns.ts): 404 unless Platinum Agents and agent profiles are on for the caller.
+app.route('/v1/sandboxes', agentRunsRoute);
 app.route('/v1/sandboxes', sandboxesRoute);
 // A volume another region holds, addressed by its id, is forwarded there when the
 // org follows placement (flags.volumes_follow_placement; volumeRegionRouter in
@@ -2418,6 +2441,9 @@ app.route('/v1/workers', workersRoute);
 // router 503s as a whole until a keyring (PT_SECRETS_ACTIVE_KID +
 // PT_SECRETS_KEY_<KID>) is configured, which is a louder and more debuggable
 // "off" than a 404 for a credential surface.
+// Ahead of secretsRoute, so `profiles` is never read as a secret id.
+app.route('/v1/secrets/profiles', chatgptLoginRoute);
+app.route('/v1/secrets/profiles', agentProfilesRoute);
 app.route('/v1/secrets', secretsRoute);
 // EXPERIMENTAL on-demand apps (flags.apps_enabled). When the master flag is OFF
 // the whole namespace 404s BEFORE any apps handler/service/DB query runs —
@@ -3616,6 +3642,9 @@ const hiddenApiPrefixes = (): string[] => [
   // answer 404): out of the public spec, the docs and the SDKs unless PTXP is
   // on for everyone.
   ...(cfgBool(K.PTXP) ? [] : ['/v1/sandboxes/{id}/layout']),
+  // Agent profiles (api/agentProfiles.ts): per org at runtime, so out of the
+  // public spec unless they are on for everyone.
+  ...(cfgBool(AGENT_PROFILES) ? [] : ['/v1/secrets/profiles']),
   // The PTXP internal-beta switch (api/ptxpAdmin.ts): an operator surface that
   // names PTXP, so never in the public spec, whatever the flag says.
   PTXP_ADMIN_PATH,
@@ -3632,6 +3661,8 @@ const hiddenApiPrefixes = (): string[] => [
   // or the SDKs yet; /agent-worker is the session sandboxes' machine channel.
   '/v1/agents',
   '/v1/sessions',
+  // Agent runs (api/agentRuns.ts): behind the same grant plus flags.agent_profiles.
+  '/v1/sandboxes/{id}/agent-runs',
   '/agent-worker',
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
@@ -4008,6 +4039,8 @@ startCaptchaLoops();
 // Promotion credit with a lifetime (billing_promotions.credit_ttl_seconds): take
 // back what is left unspent once it expires. Global tables, so the global leader.
 startPromotionExpiry(() => globalLeader.isLeader());
+// ChatGPT sign-ins behind agent profiles: the one place their tokens are refreshed (agentProfiles/chatgpt/).
+startChatgptLoginLoops(() => globalLeader.isLeader(), () => regionLeader.isLeader());
 // Volume GC, retention and reapers: region-local data, one CP per region.
 startVolumeLoops(() => regionLeader.isLeader());
 // A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
