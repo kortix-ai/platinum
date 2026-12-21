@@ -7790,6 +7790,11 @@ func teardownVM(sandboxID string, keepDisk bool) {
 			teardownTAPBehindStarts(v.tapName)
 		}()
 	}
+	// PT_TEARDOWN_IDLE_WEIGHT=1 (teardown_idle.go): the kernel's teardown of the
+	// killed VM yields its CPU to the VMs still restoring in a burst.
+	if teardownIdleWeightOn() && v.cmd != nil && v.cmd.Process != nil {
+		lowerScopeForTeardown(sandboxID, v.cmd.Process.Pid)
+	}
 	survivors := killCHAndWait(v.cmd, v.jailDir)
 	if len(survivors) == 0 {
 		chUIDJailReleased(sandboxID) // ch_pervm_uid.go: a per-VM uid's jail is root's again
