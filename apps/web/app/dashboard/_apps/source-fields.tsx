@@ -4,6 +4,7 @@
 // and Settings share these fields.
 
 import { useEffect, useRef, useState } from 'react';
+import { Lock } from '@phosphor-icons/react';
 import { GithubMark } from '@/components/github-mark';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
@@ -93,7 +94,7 @@ export function SourceFields({ form, onChange, showErrors }: { form: SourceForm;
       {(!form.connection && !priv || installable || !!conns?.length) && (
         <div className="flex flex-wrap items-center gap-2">
           {installable && <Button size="sm" onClick={connect}><GithubMark size={14} />{conns?.length ? 'Connect another account' : 'Connect GitHub'}</Button>}
-          {!form.connection && !priv && <Button size="sm" variant="ghost" onClick={() => setPriv(true)}>Private repository</Button>}
+          {!form.connection && !priv && <Button size="sm" onClick={() => setPriv(true)}><Lock aria-hidden />Private repository</Button>}
           {!!conns?.length && <LinkButton size="sm" variant="ghost" href={appsHref({ page: 'github' })}>Manage accounts</LinkButton>}
         </div>
       )}

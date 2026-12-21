@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { RELEASE_SH, releaseArgv } from './releaseCmd';
 
 let root = '';
-beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), 'release-sh-'))); for (const d of ['etc', 'sbin', 'bin', 'app dir', 'old']) mkdirSync(join(root, d)); });
+beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), 'release-sh-'))); for (const d of ['etc', 'sbin', 'bin', 'app dir', 'old']) mkdirSync(join(root, d)); file('sbin/pt-app', PT_APP('/')); });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 const file = (path: string, text: string) => writeFileSync(join(root, path), text);
 /** A stand-in for a tool, first on PATH. */
@@ -33,10 +33,20 @@ describe('where it starts', () => {
     expect(run(['pwd']).out).toBe(`${root}/app dir\n`);
     expect(readFileSync(`${import.meta.dir}/../../../../infra/scripts/template-from-docker.sh`, 'utf8')).toContain('\ncd "$WORKDIR" 2>/dev/null || true\n');
   });
-  test('at / when neither says, or the directory is not there', () => {
-    expect(run(['pwd']).out).toBe('/\n');
+  test('at / for an image that names no WORKDIR', () => { expect(run(['pwd'])).toEqual({ out: '/\n', err: '', code: 0 }); });
+  test('nowhere else: with that folder missing, or not named, the command is not run, and it says why', () => {
+    const gone = { out: '', err: `pt-release: the image's working folder ${root}/nowhere is not there, and a deploy by hand builds the image again; the release command was not run\n`, code: 126 };
+    file('sbin/pt-app', PT_APP(`${root}/nowhere`));
+    expect(run(['pwd'])).toEqual(gone);
     file('etc/pt-app-workdir', `${root}/nowhere\n`);
-    expect(run(['pwd']).out).toBe('/\n');
+    file('sbin/pt-app', PT_APP('/'));
+    expect(run(['pwd'])).toEqual(gone);
+    // An image with nothing to start has no pt-app.
+    rmSync(join(root, 'etc/pt-app-workdir')); rmSync(join(root, 'sbin/pt-app'));
+    const unsaid = { out: '', err: 'pt-release: this image does not say which folder it runs in: it names no command to start; the release command was not run\n', code: 126 };
+    expect(run(['pwd'])).toEqual(unsaid);
+    file('etc/pt-app-workdir', '\n');
+    expect(run(['pwd'])).toEqual(unsaid);
   });
 });
 

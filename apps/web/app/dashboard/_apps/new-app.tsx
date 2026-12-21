@@ -74,7 +74,7 @@ export function NewApp() {
         <SourceFields form={source} onChange={changeSource} showErrors={tried} />
       </section>
       <section>
-        <Field label="Name" error={nameErr ?? undefined} help={nameErr ? undefined : 'The start of the app’s permanent URL.'}>
+        <Field label="Name" error={nameErr ?? undefined}>
           <InputGroup value={name} maxLength={SLUG_MAX + 10} placeholder="my-app" suffix={suffix || undefined} spellCheck={false} autoComplete="off" autoCapitalize="none" onChange={(e) => setSlug(e.target.value.toLowerCase().replace(/[\s_]+/g, '-'))} />
         </Field>
       </section>

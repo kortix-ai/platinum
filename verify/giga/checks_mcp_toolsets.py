@@ -2,7 +2,7 @@
 
 The target's own MCP endpoint (POST /mcp, mcpHttp.ts) registers tools by permission group
 (?permissions=) and, orthogonally, by product area (?toolsets=: sandbox, volumes, browser, runners,
-secrets, or all). This walks what a client configures and asserts the listed tools: an area alone
+secrets, apps, or all). This walks what a client configures and asserts the listed tools: an area alone
 lists only that area's tools, ?toolsets=all lists every area, manage is granted only when asked for,
 a bad value is a 400 that names the valid ones, and a combination with no tool is a 400 (no_tools).
 It also records how many bytes of tool definitions (description + input schema, what a model reads)
@@ -25,6 +25,8 @@ def _area(name):
         return "runners"
     if name.startswith("secret_") or name == "sandbox_secrets_list":
         return "secrets"
+    if name.startswith("app_"):
+        return "apps"
     return "sandbox"
 
 
@@ -45,8 +47,11 @@ def mcp_hosted_toolsets(ctx):
     """?toolsets= and ?permissions=...,manage shape the hosted endpoint's tools/list."""
     full = _tools(ctx, "?toolsets=all")
     areas = {_area(t["name"]) for t in full}
-    if areas != {"sandbox", "volumes", "browser", "runners", "secrets"}:
+    if areas != {"sandbox", "volumes", "browser", "runners", "secrets", "apps"}:
         raise Fail(f"?toolsets=all lists areas {sorted(areas)}")
+    unasked = sorted(t["name"] for t in _tools(ctx, "") if _area(t["name"]) == "apps")
+    if unasked:
+        raise Fail(f"app tools load only when asked for, yet with no ?toolsets= the list has {unasked}")
     if any(t["name"] in ("sandbox_create", "browser_create") for t in full):
         raise Fail("the default grant lists manage tools without ?permissions=...,manage")
 
