@@ -1,0 +1,174 @@
+// platinum.toml, the settings beside an app's code: how it is read, and what `pt app deploy .` makes of it.
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { readAppFile } from '../src/commands/appConfig';
+
+const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
+let root = '', dir = '', n = 0;
+beforeAll(() => { root = mkdtempSync(join(tmpdir(), 'pt-app-config-')); });
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+beforeEach(() => { dir = join(root, `f${n++}`); mkdirSync(dir); writeFileSync(join(dir, 'Dockerfile'), 'FROM nginx:1.27\nEXPOSE 8080\n'); });
+const toml = (text: string | Uint8Array) => writeFileSync(join(dir, 'platinum.toml'), text);
+
+const FULL = `# shop
+name = "shop"
+port = 3000
+health_path = "healthz"
+cpu = 2
+ram = 1024
+region = "eu"
+dockerfile = "docker/web.Dockerfile"
+
+[env]
+LOG_LEVEL = "info"
+LIST = "a,b=c"
+EMPTY = ""
+`;
+
+test('the file reads as the flags it stands for, and its variables whole', () => {
+  toml(FULL);
+  expect(readAppFile(dir)).toMatchObject({
+    args: { app: 'shop', port: '3000', 'health-path': 'healthz', cpu: '2', ram: '1024', region: 'eu', dockerfile: 'docker/web.Dockerfile' },
+    env: { LOG_LEVEL: 'info', LIST: 'a,b=c', EMPTY: '' },
+  });
+  rmSync(join(dir, 'platinum.toml'));
+  expect(readAppFile(dir)).toMatchObject({ args: {}, env: {} });
+  toml('\ufeff');
+  expect(readAppFile(dir)).toMatchObject({ args: {}, env: {} });
+});
+
+const S = 'hunter2value';
+test('what it cannot mean is refused by name and line, and no value is repeated', () => {
+  for (const [text, says, line] of [
+    [`name = "shop"\n\nprot = "${S}"\n`, 'unknown key "prot"', 3], [`name = "shop"\n[enviroment]\nA = "${S}"\n`, 'unknown key "enviroment"', 2], [`# x\nname = """\n${S}"""\nsleep = "${S}"`, 'unknown key "sleep"', 4],
+    [`port = "${S}"`, 'port must be a whole number, without quotes', 1], [`cpu = 2\nname = 5`, 'name must be text, in quotes', 2], [`region = ["${S}"]`, 'region must be text, in quotes', 1], [`name = ""`, 'name is empty', 1],
+    [`port = 3000\nname = "${S}"\nport = 80`, '"port" is there twice', 3], [`[env]\nA = "${S}"\nB = "x"\n"A" = "${S}"`, '"A" is there twice', 4], [`[env]\nA = "${S}"\n[env]\nB = "x"`, '"env" is there twice', 3],
+    [`env = "${S}"`, 'env must be a table: [env]', 1], [`[[env]]\nA = "${S}"`, 'env must be a table: [env]', 1],
+    [`[env]\nA = "x"\nPORT = 3000`, 'PORT in [env] must be text, in quotes', 3], [`[env.web]\nA = "${S}"`, 'web in [env] must be text, in quotes', 1], [`[env]\n\n"1A" = "${S}"`, '"1A" in [env] is not a variable name', 3],
+    [`[env]\n__proto__ = "${S}"`, '"__proto__" in [env] is not a variable name', 2], [`[env]\nA = "${S}\\u0000"`, 'A in [env] must not contain NUL', 2],
+    [`port = 3000\nname = "${S}`, 'not valid TOML', 2], [`port = 3000\n${S}`, 'not valid TOML', 2],
+  ] as const) {
+    toml(text);
+    let said = '';
+    try { readAppFile(dir); } catch (e: any) { said = `${e.message}\n${e.hint ?? ''}`; }
+    expect([text, said.includes(`platinum.toml line ${line}: ${says}`) || said, said.includes(S)]).toEqual([text, true, false]);
+  }
+  toml(new Uint8Array([0x61, 0xff]));
+  expect(() => readAppFile(dir)).toThrow('platinum.toml is not UTF-8 text');
+  rmSync(join(dir, 'platinum.toml'));
+  mkdirSync(join(dir, 'platinum.toml'));
+  expect(() => readAppFile(dir)).toThrow('platinum.toml cannot be read');
+});
+
+test('a secret is refused wherever it is put, and says where it goes', () => {
+  for (const [text, line] of [
+    [`[secrets]\nA = "${S}"`, 1], [`port = 80\n[secret]\nA = "${S}"`, 2], [`API_KEY = "${S}"`, 1],
+    ...['API_KEY', 'STRIPE_SECRET', 'DB_PASSWORD', 'GITHUB_TOKEN', 'SECRET_KEY_BASE', 'AWS_ACCESS_KEY_ID', 'apiKey', 'privateKey', 'DB_PWD', 'GCP_CREDENTIALS'].map((k) => [`[env]\n${k} = "${S}"`, 2] as const),
+    [`[env]\nDATABASE_URL = "postgres://me:${S}@db.example.com/shop"`, 2], [`[env]\nX = "redis://:${S}@cache:6379"`, 2],
+  ] as const) {
+    toml(text);
+    let e: any;
+    try { readAppFile(dir); } catch (x) { e = x; }
+    expect([text, e?.message.startsWith(`platinum.toml line ${line}: `), e?.hint?.includes('pt app env'), e?.hint?.includes('--secret'), `${e?.message}${e?.hint}`.includes(S)]).toEqual([text, true, true, true, false]);
+  }
+  toml('[env]\nMAX_TOKENS = "5"\nTOKEN_LIMIT = "5"\nSTRIPE_PUBLISHABLE_KEY = "pk"\nNEXT_PUBLIC_API_KEY = "x"\nDATABASE_URL = "postgres://db.example.com/shop"\nMONKEY = "x"\nAUTHOR = "me"\nSITE = "https://a.example/x:y@z"');
+  expect(Object.keys(readAppFile(dir).env)).toHaveLength(8);
+});
+
+// ── the deploy, against an API that answers as apps/api does ──
+let server: ReturnType<typeof Bun.serve>;
+let calls: { method: string; path: string; body: any }[] = [];
+let app: Record<string, any> | null = null;
+const LIVE = {
+  id: 'app_9', slug: 'shop', url: 'https://shop.apps.test/', source: { kind: 'source', context_s3_key: 'old' }, region: null, stopped_at: null,
+  port: 8080, healthPath: '/', cpu: null, ramMb: null, runtime_env: { LOG_LEVEL: { secret: false, value: 'debug' }, MINE: { secret: false, value: 'kept' }, TOKEN: { secret: true } }, build_env: {},
+};
+beforeAll(() => {
+  server = Bun.serve({ port: 0, async fetch(req) {
+    const path = new URL(req.url).pathname;
+    if (path === '/') return new Response('');   // something on the machine that looks at every port that opens
+    if (path === '/upload') { calls.push({ method: 'PUT', path, body: null }); return new Response(''); }
+    const body = req.method === 'GET' ? null : await req.json().catch(() => null);
+    calls.push({ method: req.method, path, body });
+    const deployment = { id: 'dpl_1', seq: 4, status: 'queued' };
+    if (path.endsWith('/presign')) return Response.json({ context_s3_key: 'new', upload_url: `http://127.0.0.1:${server.port}/upload` });
+    if (req.method === 'GET') return Response.json(app ? [app] : []);
+    // An edit of a stopped app is kept for its start: it queues no release.
+    if (req.method === 'PATCH') return Response.json(app!.stopped_at ? { ...app, redeploy_queued: false } : { ...app, redeploy_queued: true, deployment });
+    return Response.json({ id: 'app_9', slug: 'shop', deployment }, { status: 202 });
+  } });
+});
+afterAll(() => server?.stop(true));
+afterEach(() => { calls = []; app = null; });
+async function deploy(...flags: string[]) {
+  const p = Bun.spawn([process.execPath, MAIN, 'app', 'deploy', dir, ...flags], {
+    stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, PLATINUM_OUTPUT: 'json', NO_COLOR: '1', HOME: root },
+  });
+  const [, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+  return { code, err };
+}
+const writes = () => calls.filter((c) => c.path.startsWith('/v1/apps') && c.method !== 'GET');
+const NEW = { kind: 'source', context_s3_key: 'new' };
+
+test('the first deploy creates the app the file describes; a flag wins over it', async () => {
+  mkdirSync(join(dir, 'docker'));
+  writeFileSync(join(dir, 'docker/web.Dockerfile'), 'FROM nginx:1.27\n');
+  toml(FULL);
+  const r = await deploy();
+  expect([r.code, writes()]).toEqual([0, [{ method: 'POST', path: '/v1/apps', body: {
+    slug: 'shop', port: 3000, health_path: '/healthz', cpu: 2, ram_mb: 1024, region: 'eu', source: { ...NEW, dockerfile: 'docker/web.Dockerfile' },
+    runtime_env: { LOG_LEVEL: { value: 'info' }, LIST: { value: 'a,b=c' }, EMPTY: { value: '' } } } }]]);
+  calls = [];
+  await deploy('--app', 'other', '--port', '81', '--dockerfile', 'Dockerfile', '--env', 'LOG_LEVEL=warn', '--secret', 'EMPTY=x');
+  expect(writes()[0]!.body).toMatchObject({ slug: 'other', port: 81, health_path: '/healthz', source: { dockerfile: 'Dockerfile' },
+    runtime_env: { LOG_LEVEL: { value: 'warn' }, LIST: { value: 'a,b=c' }, EMPTY: { value: 'x', secret: true } } });
+}, 30_000);
+
+test('a later deploy changes what differs in the same release, says what, and leaves the rest', async () => {
+  app = LIVE;
+  toml('name = "shop"\nport = 3000\nhealth_path = "/"\n[env]\nLOG_LEVEL = "info"\nNEW = "1"\n');
+  const r = await deploy();
+  expect(r.code).toBe(0);
+  // One request, so one release. MINE is only on the app: kept, by a control plane that knows env_mode and by one that does not.
+  expect(writes()).toEqual([{ method: 'PATCH', path: '/v1/apps/app_9', body: { source: NEW, port: 3000, env_mode: 'merge',
+    runtime_env: { LOG_LEVEL: { value: 'info' }, MINE: { keep: true }, TOKEN: { keep: true }, NEW: { value: '1' } } } }]);
+  expect(r.err).toContain('changes port, LOG_LEVEL, NEW');
+  expect(r.err).toContain('release 4 (dpl_1)');
+  calls = [];
+  toml('name = "shop"\nport = 8080\n[env]\nLOG_LEVEL = "debug"\n');
+  const same = await deploy();
+  expect(writes()).toEqual([{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } }]);
+  expect(same.err).not.toContain('changes');
+  calls = [];
+  await deploy('--port', '90', '--secret', 'TOKEN=t2');
+  expect(writes()).toEqual([{ method: 'PATCH', path: '/v1/apps/app_9', body: { source: NEW, port: 90, env_mode: 'merge',
+    runtime_env: { LOG_LEVEL: { keep: true }, MINE: { keep: true }, TOKEN: { value: 't2', secret: true } } } }]);
+}, 30_000);
+
+test('a stopped app takes the change and then the deploy that starts it: still one release', async () => {
+  app = { ...LIVE, stopped_at: '2026-12-21T00:00:00Z' };
+  toml('name = "shop"\nport = 3000\n');
+  const r = await deploy();
+  expect(writes()).toEqual([{ method: 'PATCH', path: '/v1/apps/app_9', body: { source: NEW, port: 3000 } }, { method: 'POST', path: '/v1/apps/app_9/deploy', body: {} }]);
+  expect([r.code, r.err.includes('release 4 (dpl_1)')]).toEqual([0, true]);
+}, 30_000);
+
+test('what cannot be applied is refused before anything is uploaded or changed, with the line it is on', async () => {
+  for (const [on, text, says, asked] of [
+    [null, 'name = "shop"\nprot = 1', 'platinum.toml line 2: unknown key "prot"', 0], [null, 'name = "shop"\n\nport = 99999', 'the port must be a whole number from 1 to 65535', 1], [null, 'name = "My Shop"', 'an app name is', 1],
+    [null, 'name = "shop"\ndockerfile = "nope"', 'platinum.toml line 2', 0],
+    [LIVE, 'name = "shop"\nregion = "eu"', 'platinum.toml line 2: the region is fixed when an app is created', 1], [LIVE, 'name = "shop"\n[env]\nTOKEN_A = "1"\nTOKEN = "x"', 'platinum.toml line 4', 0],
+    [{ ...LIVE, runtime_env: { MODE: { secret: true } } }, 'name = "shop"\n[env]\nMODE = "x"', 'platinum.toml line 3: MODE is a secret on the app', 1],
+    [{ ...LIVE, source: { kind: 'git' } }, 'name = "shop"', 'deploys from a repository', 1],
+  ] as const) {
+    app = on as any; calls = []; toml(text);
+    const r = await deploy();
+    expect([text, r.code, r.err.includes(says) || r.err, calls.map((c) => c.method)]).toEqual([text, 1, true, asked ? ['GET'] : []]);
+  }
+  calls = []; app = null;
+  toml('name = "shop"\n\nport = 99999');
+  expect((await deploy()).err).toContain('platinum.toml line 3');
+  expect((await deploy('--port', '99999')).err).not.toContain('platinum.toml line');
+}, 60_000);

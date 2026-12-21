@@ -7,7 +7,8 @@ import { getToken } from '../auth';
 import { resolveSettings } from '../config';
 import { readCommand, type Typed } from '../flags';
 import { dockerfileOf, exposedPort, isFolder, pack, slugOf } from './appFolder';
-import { checkSettings, entriesOf, parseEnv, settingsOf } from './appSettings';
+import { APP_FILE, readAppFile } from './appConfig';
+import { changesTo, checkSettings, entriesOf, parseEnv, settingsOf } from './appSettings';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
 
@@ -100,25 +101,37 @@ const create = defineCommand({
     render(r, ctx.output);
   }),
 });
-const FIRST_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram'] as const;
+const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram'] as const;
 
-/** Pack the folder, upload it and deploy it: to the app it names, which the first deploy creates. */
-async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): Promise<void> {
-  if (args.image || args.repo || args.branch || args.subdir || args.connection) throw new CliError('a folder is the source; leave --image, --repo and their options out');
+/** Pack the folder, upload it and deploy it: to the app it names, which the first deploy creates. The settings are what
+ *  its platinum.toml says and the flags say over it; a later deploy changes what differs in the app, in the one release. */
+async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): Promise<void> {
+  if (flags.image || flags.repo || flags.branch || flags.subdir || flags.connection) throw new CliError('a folder is the source; leave --image, --repo and their options out');
+  const file = readAppFile(dir), args: Record<string, any> = { ...file.args, ...flags };
+  /** Where the file sets this, when no flag does. */
+  const written = (flag: string) => (flags[flag] === undefined && !(flag === 'env' && flags.secret) ? file.at(flag) : '');
   const slug = args.app ?? slugOf(dir);
-  const dockerfile = dockerfileOf(dir, args.dockerfile);
-  const app = (await ctx.client.get('/v1/apps')).find((a: any) => a.slug === slug || (args.app && a.id === args.app));
+  const dockerfile = dockerfileOf(dir, args.dockerfile, written('dockerfile'));
+  const settings = settingsOf(args, file.env);
+  const app = (await ctx.client.get('/v1/apps')).find((a: any) => a.slug === slug || (flags.app && a.id === flags.app));
   if (app) {
-    // An app that deploys from elsewhere and only shares the folder's name is not replaced by accident.
-    if (!args.app && app.source?.kind !== 'source') throw new CliError(`the app ${slug} deploys from ${app.source?.kind === 'git' ? 'a repository' : 'an image'}`, `to replace that with this folder: --app ${slug}; for another app: --app other-name`);
-    const given = FIRST_ONLY.filter((k) => args[k] !== undefined);
-    if (given.length) throw new CliError(`${given.map((k) => `--${k}`).join(', ')}: only for an app's first deploy, and this one exists`, 'change variables with `pt app env`, the rest in the app\'s settings');
+    // An app that deploys from elsewhere and only shares the folder's name is not replaced by accident. The file does
+    // not say it is meant: it is in the repository the app may deploy from.
+    if (!flags.app && app.source?.kind !== 'source') throw new CliError(`the app ${slug} deploys from ${app.source?.kind === 'git' ? 'a repository' : 'an image'}`, `to replace that with this folder: --app ${slug}; for another app: --app other-name`);
+    if (settings.region !== undefined && settings.region !== app.region) throw new CliError(`${written('region')}the region is fixed when an app is created, and this app was not created in that one`, 'leave the region out, or deploy to a new app with --app other-name');
+    const secret = Object.keys(file.env).find((k) => app.runtime_env?.[k]?.secret && !(settings.runtime_env as any)[k].secret);
+    if (secret) throw new CliError(`${file.at('env', secret)}${secret} is a secret on the app, and would become a plain variable`, `take it out of [env]; if it is meant, remove the secret first: pt app env ${app.id} --unset ${secret}`);
   }
   const port = exposedPort(dockerfile);
   if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', 'give --port 3000, or add EXPOSE to the Dockerfile');
-  // What will be sent, all of it but the upload's key.
+  // All that will be sent but the upload's key; of an app that exists, what differs is.
   const from = { kind: 'source', ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
-  const body = checkSettings(app ? { source: from } : { slug, port, ...settingsOf(args), source: from });
+  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', source: 'dockerfile' };
+  const body = checkSettings(app ? { ...settings, source: from } : { slug, port, ...settings, source: from }, (k) => written(FLAG[k] ?? k));
+  const { edit, names } = app ? changesTo(app, settings) : { edit: {}, names: [] };
+  const moved = app?.source?.kind === 'source' && (app.source.dockerfile ?? 'Dockerfile') !== (args.dockerfile ?? 'Dockerfile');
+  const said = moved ? [...names, 'dockerfile'] : names;
+  if (said.length) note(ctx, paint.yellow('•') + ` this deploy also changes ${said.join(', ')}`);
 
   const packed = await pack(dir);
   if (packed.left.length) note(ctx, paint.yellow('•') + ` left out ${packed.left.join(', ')}; set them with --secret or \`pt app env\``);
@@ -127,7 +140,15 @@ async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): P
   if (!put.ok) throw new CliError(`the upload failed (${put.status})`, 'try again');
   note(ctx, paint.green('✓') + ` uploaded ${packed.files} files (${(packed.bytes.length / 1024 ** 2).toFixed(1)} MB)`);
 
-  const r = await ctx.client.post(app ? `/v1/apps/${app.id}/deploy` : '/v1/apps', { ...body, source: { ...from, context_s3_key: up.context_s3_key } });
+  const source = { ...from, context_s3_key: up.context_s3_key };
+  let r: any;
+  if (!app) r = await ctx.client.post('/v1/apps', { ...body, source });
+  else {
+    // An edit that brings a new source queues the release for both. A stopped app, or one with no release yet, keeps
+    // the edit and queues none: the deploy that starts it is then the one release.
+    if (names.length) r = await ctx.client.patch(`/v1/apps/${app.id}`, { ...edit, source });
+    if (!r?.deployment) r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, names.length ? {} : { source });
+  }
   const now = app ?? r;
   await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
   if (now.url) note(ctx, `  ${now.url}`);
@@ -135,18 +156,23 @@ async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): P
 }
 
 const deploy = defineCommand({
-  meta: { name: 'deploy', description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one.' },
+  meta: {
+    name: 'deploy',
+    description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one. '
+      + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, and plain variables under [env]. `
+      + 'A flag wins over the file; what neither says stays as it is on the app. Only folder deploys read the file so far, not builds from a repository.',
+  },
   args: {
     ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'A folder with a Dockerfile, or an app id' }, ...SOURCE_ARGS,
-    app: { type: 'string', description: 'Folder only: the app to deploy to (default: the folder\'s name); created if there is none' },
-    port: { type: 'string', description: 'Folder, first deploy: port the app listens on (default: the Dockerfile\'s EXPOSE)' },
+    app: { type: 'string', description: `Folder only: the app to deploy to (default: the name in ${APP_FILE}, else the folder's); created if there is none` },
+    port: { type: 'string', description: 'Folder only: port the app listens on (default for a new app: the Dockerfile\'s EXPOSE)' },
     ...RUNTIME_ARGS, ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
     if (isFolder(args.id)) return deployFolder(ctx, args.id, args);
     const id = resourceIdSegment(args.id);
     const source = sourceOf(args);
-    const only = ['app', ...FIRST_ONLY].filter((k) => args[k] !== undefined);
+    const only = ['app', ...FOLDER_ONLY].filter((k) => args[k] !== undefined);
     if (only.length) throw new CliError(`${only.map((k) => `--${k}`).join(', ')}: only when deploying a folder`, 'for a folder give its path, e.g. `pt app deploy .`');
     const r = await ctx.client.post(`/v1/apps/${id}/deploy`, source ? { source } : {});
     await queued(ctx, args, id, r.deployment, 'queued');
