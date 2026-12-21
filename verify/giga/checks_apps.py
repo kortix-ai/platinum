@@ -393,6 +393,11 @@ def _cli_protects(ctx, apps, domain):
             code, said = deploy.result()
         finally:
             a = _named(apps, slug)
+        # The API answers a visitor for up to a second from its last look, when there was no app yet.
+        end = time.monotonic() + 5
+        while got[-1:] != [401] and time.monotonic() < end:
+            got.append(apps.visit(visitor)[0])
+            time.sleep(0.2)
         got += [apps.visit(visitor)[0] for _ in range(5)]
     ctx.metric("apps_cli_unauthorized_asked", len(got))
     ctx.metric("apps_cli_unauthorized_served", got.count(200))
