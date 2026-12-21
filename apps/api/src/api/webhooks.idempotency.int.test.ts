@@ -183,12 +183,12 @@ dbTest('a stale regional replica never supplies the replay or its signing secret
     const app = new Hono();
     app.use('*', async (c, next) => { c.set('auth', { orgId: process.env.TEST_ORG, role: 'org', apiKeyId: 'key_regional', scopes: [], orgRole: 'owner' }); await next(); });
     app.route('/v1/webhooks', webhooksRoute);
-    const r = await app.request('/v1/webhooks', { method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': 'regional-key-0001' }, body: process.env.TEST_BODY });
+    const r = await app.request('/v1/webhooks', { method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': process.env.TEST_KEY }, body: process.env.TEST_BODY });
     const b = await r.json();
     console.log('RESULT ' + JSON.stringify({ separate: GLOBAL_DB_IS_SEPARATE, status: r.status, id: b.id, sameSecret: b.secret_returned_once === process.env.TEST_SECRET }));
     process.exit(0);
   `], { env: { ...process.env, DATABASE_URL: regional.toString(), PT_DATABASE_URL_GLOBAL: url,
-    TEST_ORG: org, TEST_BODY: JSON.stringify(body), TEST_SECRET: String(a.body.secret_returned_once) }, stdout: 'pipe', stderr: 'pipe' });
+    TEST_ORG: org, TEST_KEY: 'regional-key-0001', TEST_BODY: JSON.stringify(body), TEST_SECRET: String(a.body.secret_returned_once) }, stdout: 'pipe', stderr: 'pipe' });
   const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   const line = stdout.split('\n').find((l) => l.startsWith('RESULT '));
   if (exit || !line) throw new Error(`regional child failed: ${stderr.slice(-1000)}`);
