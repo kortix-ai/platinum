@@ -54,13 +54,13 @@ export function DeploymentPage({ app, id, actions }: { app: App; id: string; act
       <div className="ap-stack">
         {e && d.status === 'failed' && (
           <Alert variant="destructive" title={(e.code && ERROR_TITLE[e.code]) || 'This deployment failed'}
-            actions={e.code === 'health_failed' && <LinkButton size="sm" href={appsHref({ page: 'app', id: app.id, tab: 'settings' })}>Settings</LinkButton>}>
-            <span className="block whitespace-pre-wrap break-words">{e.message}</span>{e.hint && <span className="mt-1 block font-medium">{e.hint}</span>}
+            actions={(e.code === 'health_failed' || e.code === 'release_failed') && <LinkButton size="sm" href={appsHref({ page: 'app', id: app.id, tab: 'settings' })}>Settings</LinkButton>}>
+            <span className="block whitespace-pre-wrap break-words">{sentence(e.message)}</span>{e.hint && <span className="mt-1 block font-medium">{e.hint}</span>}
           </Alert>
         )}
-        {e && d.status === 'cancelled' && <p className="ap-sub">{e.message[0].toUpperCase() + e.message.slice(1)}.</p>}
+        {e && d.status === 'cancelled' && <p className="ap-sub">{sentence(e.message)}.</p>}
         {ahead && <Alert title={`Waiting for #${ahead.seq} to finish`} actions={<LinkButton size="sm" href={appsHref({ page: 'deployment', id: app.id, deployment: ahead.id })}>View #{ahead.seq}</LinkButton>}>An app deploys one release at a time. A newer deploy takes this one’s place.</Alert>}
-        <ol className="ap-steps" aria-label="Steps">{stepsOf(d).map((s) => <StepCell key={s.name} s={s} now={now} />)}</ol>
+        <ol className="ap-steps" aria-label="Steps">{stepsOf(d, !!app.release_cmd).map((s) => <StepCell key={s.name} s={s} now={now} />)}</ol>
         <LogView label="Build log" text={log.text} streaming={active}
           empty={log.error ? 'The log could not be loaded. Trying again…' : d.status === 'queued' ? 'The log starts when the build does.' : active || !log.done ? 'Waiting for output…' : deploymentState(d).label === 'Skipped' ? 'A newer deploy took this one’s place before it started.' : 'This deployment wrote no log.'}
           note={log.error && log.text ? <span className="ap-log-note">Reconnecting…</span> : undefined} />
@@ -69,6 +69,7 @@ export function DeploymentPage({ app, id, actions }: { app: App; id: string; act
   );
 }
 
+const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const STEP_WORD = { pending: 'Waiting', running: 'Running', done: 'Done', failed: 'Failed', skipped: 'Skipped' } as const;
 function StepCell({ s, now }: { s: Step; now: number }) {
   const t = s.status === 'running' ? elapsed(s.started_at, null, now) : s.finished_at ? elapsed(s.started_at, s.finished_at, now) : null;
@@ -76,8 +77,9 @@ function StepCell({ s, now }: { s: Step; now: number }) {
     <li className="ap-step" data-status={s.status}>
       <StepIcon status={s.status} />
       <span className="ap-step-name">{STEP_LABEL[s.name]}</span>
-      {/* A finished step shows its time; the word is said only where there is none, and to a screen reader always. */}
-      <span className="ap-step-time tabular-nums">{t != null && s.status !== 'skipped' ? <>{fmtDuration(t)}<span className="sr-only"> {STEP_WORD[s.status]}</span></> : STEP_WORD[s.status]}</span>
+      {/* A finished step shows its time; the word is said only where there is none, and to a screen reader always. One
+          that a cancel cut short had begun, so it was not skipped. */}
+      <span className="ap-step-time tabular-nums">{t != null && s.status !== 'skipped' ? <>{fmtDuration(t)}<span className="sr-only"> {STEP_WORD[s.status]}</span></> : s.status === 'skipped' && s.started_at ? 'Stopped' : STEP_WORD[s.status]}</span>
     </li>
   );
 }

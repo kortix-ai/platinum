@@ -14,13 +14,14 @@ let calls: { method: string; path: string; body: any }[] = [];
 let end: Record<string, unknown> = {};
 let mine: Record<string, unknown>[] = [];
 let uploaded: Buffer | null = null;
-/** An API from before access rules: it ignores the fields and answers without them. */
+/** An API from before access rules and release commands: it ignores the fields and answers without them. */
 let old = false;
 /** Requests that are refused. */
 let broken: string[] = [];
 let stopped = false;
 let verify: 'missing' | 'timeout' | 'failing' | 'ok' = 'missing';
 const DNS = { txt: { type: 'TXT', host: '_platinum-verify.shop.dev', value: 'pt-verify=abc' }, cname: { type: 'CNAME', host: 'shop.dev', target: 'shop.apps.test' }, is_apex: true, apex_note: 'Use an ALIAS record at the root.' };
+let sentCmd = false; // the API says the release command of what was ended may have run
 
 beforeAll(() => {
   server = Bun.serve({ port: 0, async fetch(req) {
@@ -29,7 +30,7 @@ beforeAll(() => {
     if (u.pathname === '/upload') { uploaded = Buffer.from(await req.arrayBuffer()); calls.push({ method: 'PUT', path: '/upload', body: req.headers.get('authorization') }); return new Response(''); }
     const body = req.method === 'GET' ? null : await req.json().catch(() => null);
     calls.push({ method: req.method, path: u.pathname + u.search, body });
-    const d = { id: 'dpl_1', seq: 4, status: 'queued' };
+    const d = { id: 'dpl_1', seq: 4, status: 'queued' }, ran = sentCmd ? { release_cmd_may_have_run: true } : {};
     if (broken.includes(`${req.method} ${u.pathname}`)) return Response.json({ error: 'it broke' }, { status: 400 });
     if (u.pathname === '/v1/apps' && req.method === 'GET') return Response.json(mine);
     if (u.pathname.endsWith('/domains') && req.method === 'POST' && body?.hostname === 'full.dev') return Response.json({ error: 'an app can have at most 10 custom domains', code: 'domain_limit_exceeded', max: 10 }, { status: 429 });
@@ -46,20 +47,21 @@ beforeAll(() => {
     }
     if (u.pathname.endsWith('/deployments')) return Response.json([{ ...d, status: 'building' }, { ...d, id: 'dpl_0', status: 'live' }]);
     if (u.pathname.includes('/deployments/dpl_1') && req.method === 'GET') return Response.json({ ...d, ...end });
-    if (u.pathname.endsWith('/cancel')) return Response.json({ deployment: d }, { status: 202 });
-    if (u.pathname.endsWith('/rollback')) return Response.json({ queued: true, rolling_back_to: 2, deployment: d }, { status: 202 });
+    if (u.pathname.endsWith('/cancel')) return Response.json({ deployment: d, ...ran }, { status: 202 });
+    if (u.pathname.endsWith('/rollback')) return Response.json({ queued: true, rolling_back_to: 2, deployment: d, ...ran }, { status: 202 });
     if (req.method === 'PATCH' && body?.access_mode) return Response.json({ id: 'app_1', redeploy_queued: false, ...(old ? {} : { access_mode: body.access_mode, has_access_secret: !!body.access_secret }) });
     if (req.method === 'PATCH' && body?.volumes) return Response.json({ id: 'app_1', source: { kind: 'git', repo: 'https://github.com/me/shop' }, redeploy_queued: false });
     if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
     if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } } });
-    if (u.pathname === '/v1/apps' && !old && body?.access_mode) {
-      return Response.json({ id: 'app_1', slug: 'shop', url: 'https://shop.apps.test/', access_mode: body.access_mode, has_access_secret: !!body.access_secret, ...(body.source ? { deployment: d } : {}) }, { status: 201 });
+    if (u.pathname === '/v1/apps' && !old && (body?.access_mode || body?.release_cmd)) {
+      return Response.json({ id: 'app_1', slug: 'shop', url: 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, ...(body.source ? { deployment: d } : {}) }, { status: 201 });
     }
+    if (req.method === 'DELETE' || u.pathname.endsWith('/stop')) return Response.json({ id: 'app_1', ...ran });
     return Response.json({ id: 'app_1', slug: 'shop', deployment: d }, { status: 202 });
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; });
+beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -272,6 +274,22 @@ describe('pt app', () => {
     await pt('cancel', 'app_1');
     expect(calls.at(-1)!.path).toBe('/v1/apps/app_1/deployments/dpl_1/cancel');
   });
+
+  test('cancel, rm, stop and rollback say when the release command they ended may have run, however quiet', async () => {
+    const all = [['cancel', 'app_1'], ['rm', 'app_1'], ['delete', 'app_1'], ['stop', 'app_1'], ['rollback', 'app_1'], ['cancel', 'app_1', '-q']];
+    for (const said of [false, true]) {
+      sentCmd = said;
+      const now = await Promise.all(all.map((line) => pt(...line)));
+      expect(all.map((line, i) => [line.join(' '), now[i]!.code, now[i]!.err.includes('release command had been sent, and may have run')])).toEqual(all.map((line) => [line.join(' '), 0, said]));
+    }
+  }, 30_000);
+
+  test('--release-cmd is run by a shell, as one string', async () => {
+    const r = await pt('create', 'shop', '--image', 'shop:1', '--port', '3000', '--release-cmd', 'npm run migrate && echo done');
+    expect(r.code).toBe(0);
+    expect(calls[0]!.body.release_cmd).toEqual(['sh', '-c', 'npm run migrate && echo done']);
+    expect((await pt('deploy', 'app_1', '--release-cmd', 'x')).err).toContain('--release-cmd: only when deploying a folder');
+  });
 });
 
 test('flags that contradict or say nothing are refused', () => {
@@ -336,6 +354,54 @@ describe('pt app deploy <folder>', () => {
     return Bun.spawnSync(['tar', '-tzf', at]).stdout.toString().trim().split('\n').map((f) => f.replace(/^\.\//, '')).sort();
   };
   const APP = { Dockerfile: 'FROM nginx:1.27\nEXPOSE 8080/tcp\n', 'src/index.html': 'hi', '-rf': 'a name tar could take for an option', '.env': 'KEY=secret', '.env.example': 'KEY=' };
+
+  test('--release-cmd with nothing to run, or too much, is refused before anything is created or uploaded', async () => {
+    const dir = folder('rc', APP);
+    const lines = [['--release-cmd'], ['--release-cmd', '--wait'], ['--release-cmd', ''], ['--release-cmd', '  \n'], ['--release-cmd', 'a', '--release-cmd', 'b'], ['--release-cmd', 'x'.repeat(4097)]]
+      .flatMap((flag) => [['create', 'shop', '--image', 'shop:1', '--port', '3000', ...flag], ['deploy', dir, ...flag]]);
+    const now = await Promise.all(lines.map((line) => pt(...line)));
+    expect(now.map((r) => [r.code, r.err.includes('--release-cmd'), r.err.includes('unknown flag')])).toEqual(lines.map(() => [1, true, false]));
+    expect(calls.filter((c) => c.method !== 'GET')).toEqual([]);
+    expect((await pt('deploy', dir, '--release-cmd', 'x'.repeat(4096))).code).toBe(0);
+    expect(calls.find((c) => c.method === 'POST')!.body.release_cmd).toEqual(['sh', '-c', 'x'.repeat(4096)]);
+  }, 30_000);
+
+  test('a first deploy with --release-cmd sends its source only once the answer shows the command; an API that would ignore it is left with no app', async () => {
+    const dir = folder('rc-first', APP), release_cmd = ['sh', '-c', 'npm run migrate'];
+    const git = { kind: 'git', repo: 'https://github.com/me/shop' }, sent = { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' };
+    for (const [args, slug, port, source] of [
+      [['deploy', dir], 'rc-first', 8080, sent], [['create', 'shop', '--image', 'nginx:1.27', '--port', '80'], 'shop', 80, { kind: 'image', image: 'nginx:1.27' }],
+      [['create', 'shop', '--repo', git.repo, '--port', '80'], 'shop', 80, git],
+    ] as const) {
+      for (const access of [{}, { access_mode: 'password', access_secret: 'open-sesame' }]) for (const api of ['new', 'old']) {
+        old = api === 'old'; calls = []; uploaded = null;
+        const r = await pt(...args, '--release-cmd', 'npm run migrate', ...('access_mode' in access ? ['--access', 'password', '--access-secret', 'open-sesame'] : []));
+        const made = { method: 'POST', path: '/v1/apps', body: { slug, port, release_cmd, ...access } };
+        const writes = calls.filter((c) => c.path.startsWith('/v1/apps') && c.method !== 'GET');
+        expect([api, r.code, writes]).toEqual(old ? [api, 1, [made, { method: 'DELETE', path: '/v1/apps/app_1', body: null }]]
+          : [api, 0, [made, { method: 'POST', path: '/v1/apps/app_1/deploy', body: { source } }]]);
+        expect([r.err.includes('does not support'), uploaded === null]).toEqual([old, old || args[0] === 'create']);
+        if (old && !('access_mode' in access)) expect(r.err).toContain('does not support release commands, so nothing was deployed');
+      }
+    }
+  }, 60_000);
+
+  test('--release-cmd changes the one an app has, in the release that brings the folder; an API that would ignore it gets nothing', async () => {
+    const dir = folder('rc-again', APP), line = ['deploy', dir, '--release-cmd', 'npm run migrate'];
+    const source = { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' }, release_cmd = ['sh', '-c', 'npm run migrate'];
+    for (const [has, wrote] of [
+      [{ release_cmd: null }, [{ method: 'PATCH', path: '/v1/apps/app_9', body: { release_cmd, source } }]],
+      [{ release_cmd: ['sh', '-c', 'old'] }, [{ method: 'PATCH', path: '/v1/apps/app_9', body: { release_cmd, source } }]],
+      [{ release_cmd }, [{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source } }]],
+      [{}, []],
+    ] as const) {
+      mine = [{ id: 'app_9', slug: 'rc-again', source: { kind: 'source' }, ...has }]; calls = [];
+      const r = await pt(...line);
+      expect([has, r.code, r.err.includes('does not support release commands')]).toEqual([has, wrote.length ? 0 : 1, !wrote.length]);
+      expect(calls.filter((c) => c.path.startsWith('/v1/apps') && c.method !== 'GET')).toEqual(wrote as any);
+      expect(calls.some((c) => c.path === '/upload')).toBe(wrote.length > 0);
+    }
+  }, 30_000);
 
   test('the first deploy creates an app named after the folder, on the Dockerfile\'s port', async () => {
     const r = await pt('deploy', `${folder('My Shop', { ...APP, 'node_modules/x/index.js': '' })}/`, '--secret', 'KEY=v');
@@ -476,7 +542,7 @@ describe('pt app deploy <folder>', () => {
     calls = []; uploaded = null;
     expect((await pt('deploy', dir, '--static', '--app', 'Not A Name')).err).toContain('an app name is up to 63');
     expect(uploaded).toBeNull();
-    for (const [flag, value] of [['--port', '80'], ['--sleep-after', '80'], ['--volume', 'data:/data']]) expect((await pt('deploy', dir, '--static', flag!, value!)).err).toContain(`${flag}: a static site runs no process`);
+    for (const [flag, value] of [['--port', '80'], ['--sleep-after', '80'], ['--volume', 'data:/data'], ['--release-cmd', 'x']]) expect((await pt('deploy', dir, '--static', flag!, value!)).err).toContain(`${flag}: a static site runs no process`);
     expect((await pt('deploy', 'app_7', '--static')).err).toContain('only when deploying a folder');
   });
 

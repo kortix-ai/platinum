@@ -10,7 +10,7 @@ import { Alert, Skeleton } from '@/components/ui/feedback';
 import { Button } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import {
-  APP_TABS, appsHref, errorOf, ERROR_TITLE, fmtMem, fmtSleep, isActive, isAsleep, releaseTitle, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
+  APP_TABS, appsHref, errorOf, ERROR_TITLE, fmtMem, fmtSleep, isActive, isAsleep, releaseTitle, runsInVm, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
 } from '@/lib/apps';
 import {
   Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useDraft, useLive, type AppActions, type Change,
@@ -42,13 +42,15 @@ export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }
   const stale = error && <StaleNote error={error} retry={reload} />;
   if (route.page === 'deployment') return <>{stale}<DeploymentPage key={route.deployment} app={app} id={route.deployment} actions={actions} /></>;
 
-  const tab = route.tab;
+  // Files served as they are write no log and read no variables.
+  const tabs = runsInVm(app) ? APP_TABS : APP_TABS.filter((t) => t !== 'logs' && t !== 'variables');
+  const tab = tabs.find((t) => t === route.tab) ?? 'overview';
   return (
     <div className="ap-page">
       {stale}
       <Header app={app} actions={actions} />
       <nav className="ap-tabs" aria-label="App pages">
-        {APP_TABS.map((t) => (
+        {tabs.map((t) => (
           <a key={t} href={appsHref({ page: 'app', id: app.id, tab: t })} aria-current={t === tab ? 'page' : undefined}>
             {TAB_LABEL[t]}{((t === 'variables' && env.draft) || (t === 'settings' && settings.draft)) && <span className="ap-unsaved" title="Unsaved changes"><span className="sr-only"> (unsaved changes)</span></span>}
           </a>
@@ -92,7 +94,7 @@ function Header({ app, actions }: { app: App; actions: AppActions }) {
           <Menu>
             <MenuTrigger asChild><Button icon aria-label="More actions" disabled={!!busy}><DotsThree weight="bold" aria-hidden /></Button></MenuTrigger>
             <MenuContent align="end">
-              <MenuItem icon={<ArrowClockwise size={15} />} onSelect={actions.restart}>Restart</MenuItem>
+              {runsInVm(app) && <MenuItem icon={<ArrowClockwise size={15} />} onSelect={actions.restart}>Restart</MenuItem>}
               <MenuItem icon={<Stop size={15} />} onSelect={actions.stop}>Stop</MenuItem>
             </MenuContent>
           </Menu>
@@ -127,7 +129,7 @@ function Overview({ app, actions, change, domains }: { app: App; actions: AppAct
       )}
       {(live || last) && <Facts app={app} />}
       <Domains app={app} domains={domains} />
-      {running && <UsageCharts key={app.id} app={app} />}
+      {running && runsInVm(app) && <UsageCharts key={app.id} app={app} />}
       {last && (
         <section>
           <div className="ap-hrow"><h2 className="ap-h">Recent deployments</h2>{all.length > 5 && <a className="ap-link" href={appsHref({ page: 'app', id: app.id, tab: 'deployments' })}>View all</a>}</div>
@@ -139,13 +141,15 @@ function Overview({ app, actions, change, domains }: { app: App; actions: AppAct
 }
 
 function Facts({ app }: { app: App }) {
-  const s = app.source;
+  const s = app.source, vm = runsInVm(app);
   const facts: Array<[string, React.ReactNode]> = [
     ['Source', <span key="s" className="ap-meta-item min-w-0"><SourceMark source={s} size={15} /><span className="truncate" title={sourceLabel(s)}>{sourceLabel(s)}</span></span>],
-    ['Health check', <span key="h" className="truncate font-mono">:{app.port}{app.healthPath || '/'}</span>],
-    ['Size', [app.cpu && `${app.cpu} vCPU`, fmtMem(app.ramMb), app.diskGb && `${app.diskGb} GiB disk`].filter(Boolean).join(', ') || 'Default'],
+    ...(vm ? [
+      ['Health check', <span key="h" className="truncate font-mono">:{app.port}{app.healthPath || '/'}</span>],
+      ['Size', [app.cpu && `${app.cpu} vCPU`, fmtMem(app.ramMb), app.diskGb && `${app.diskGb} GiB disk`].filter(Boolean).join(', ') || 'Default'],
+    ] as Array<[string, React.ReactNode]> : []),
     ['Region', app.region || 'Any'],
-    ...(app.sleep_after_minutes !== undefined ? [['Sleep', fmtSleep(app.sleep_after_minutes)] as [string, string]] : []),
+    ...(vm && app.sleep_after_minutes !== undefined ? [['Sleep', fmtSleep(app.sleep_after_minutes)] as [string, string]] : []),
   ];
   return <dl className="ap-facts">{facts.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>;
 }
