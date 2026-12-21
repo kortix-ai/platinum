@@ -1,0 +1,90 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-static-serve",
+  "pr": 4776,
+  "commit": "7ebac7191ef27de1b08d2781e00b60e7ee3c08fc",
+  "claim": "The control plane answers a static site's page itself in 0.16 ms at the median, and a 24 MiB file arrives whole at 201 MiB/s, with no VM.",
+  "metrics": [
+    {
+      "name": "time to answer a 2 KB page, median",
+      "unit": "ms",
+      "after": 0.16,
+      "n": 2000,
+      "where": "local",
+      "source": "one client over one connection to a control plane of 5a37941b988f, the last commit of the stack, with its own Postgres 17 and an S3-compatible store on the same machine, 2026-12-21; p95 0.23 ms, p99 0.36 ms"
+    },
+    {
+      "name": "download speed of a 24 MiB file, median",
+      "unit": "MiB/s",
+      "after": 201,
+      "n": 10,
+      "where": "local",
+      "source": "the same client and control plane, each download compared by its sha256"
+    },
+    {
+      "name": "tests of a static site's answers that pass",
+      "unit": "tests",
+      "before": 0,
+      "after": 20,
+      "n": 20,
+      "where": "local",
+      "source": "apps/api/src/apps/siteServe.int.test.ts on the commit before this one, where nothing serves a site, and on this commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/apps/siteServe.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/siteServe.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the commit before this one: 0 pass, 1 fail: Cannot find module './siteServe'"
+    },
+    {
+      "id": "apps/api/src/apps/siteStore.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/siteStore.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_apps.py::apps.deploys",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.deploys",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "7ebac7191ef27de1b08d2781e00b60e7ee3c08fc",
+      "result": "pass",
+      "detail": "siteServe.int.test.ts passes 20 of 20 on this commit: folders, 404, SPA, ETag and 304, gzip, ranges, passwords, slow and leaving clients.",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/siteServe.int.test.ts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of serving a static site",
+      "why": "apps.deploys ran on 5a37941b9, the last commit of the stack, and passes without this change too. No route reaches it before the third PR of the stack, which ships the live check apps.static_site; that check runs this code from there on"
+    },
+    {
+      "what": "a Content-Length on answers over 1 MiB",
+      "why": "the runtime drops it from a stream; HEAD gives the size"
+    },
+    {
+      "what": "speed over a real network",
+      "why": "client and control plane were on one machine"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit, after the change that deploys static sites. Nothing is stored by it."
+}
