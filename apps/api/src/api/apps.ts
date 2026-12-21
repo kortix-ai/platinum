@@ -1038,7 +1038,8 @@ async function rollbackTarget(app: AppRow, want: { to_release?: number; to_deplo
   let at = await liveRelease(app);
   for (let i = 0; at?.rollbackOf && i < 50; i++) {
     const [of] = await db.select().from(appDeployments).where(and(ofApp, eq(appDeployments.id, at.rollbackOf))).limit(1);
-    if (!of) break;
+    // Too old to be kept, so whatever served before it is gone too. Going to a newer one would be a guess.
+    if (!of) return undefined;
     at = of;
   }
   const rows = await db.select().from(appDeployments).where(and(ofApp, eq(appDeployments.status, 'superseded'), isNull(appDeployments.rollbackOf),
