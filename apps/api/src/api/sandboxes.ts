@@ -227,7 +227,8 @@ import {
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { stopMemoryOption } from '../stopMemoryOption';
-import { CPU_MAX_WITHOUT_GPU, gpuAccessRefusal, gpuUnsupported, RAM_MAX_MB_WITHOUT_GPU } from '../gpu';
+import { CPU_MAX_WITHOUT_GPU, gpuAccessRefusal, gpuTypeRefusal, gpuUnsupported, RAM_MAX_MB_WITHOUT_GPU } from '../gpu';
+import { GPU_TYPE_RE, hostServesGpuType } from '../gpuModels';
 import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
@@ -922,6 +923,8 @@ const CreateBody = z.object({
   disk_gb: z.number().int().min(1).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
   diskGb:  z.number().int().min(1).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
   gpus: z.number().int().min(0).max(8).default(0),
+  // Which model the GPUs are (gpuModels.ts): a name such as 'h100', or a PCI id.
+  gpu_type: z.string().trim().toLowerCase().regex(GPU_TYPE_RE, "a GPU model such as 'h100', or a PCI id such as '10de:2330'").optional(),
   // metadata serialized capped at 16 KiB so callers can't slip arbitrary blobs
   // (50 MiB JSON would land in sandboxes.metadata jsonb + pollute listings).
   // Keep it small; upload bulk data with the /files API instead.
@@ -2600,7 +2603,7 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   // Its scratch disk's full size is reserved beside the root disk (scratchDisk.ts).
   const placeDiskGb = sbx.diskGb + await scratchReserveGb(id);
   // The guest's RAM (a burst RAM sandbox's burst_ram_mb above ram_mb, scheduler.ts guestRamMb): placed and booted at it.
-  const shape = { cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: placeDiskGb, gpus: sbx.gpus ?? 0, minSecretPolicyV: o.minSecretPolicyV, ...volNeeds,
+  const shape = { cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: placeDiskGb, gpus: sbx.gpus ?? 0, gpuType: sbx.gpuType, minSecretPolicyV: o.minSecretPolicyV, ...volNeeds,
     // The volume's head was cut from the template's rootfs: same guest kernel (guestKernel.ts).
     guestKernel: tplRow.guestKernel,
     capacityReconcileExcludeSandboxId: id };
@@ -3180,7 +3183,7 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: SandboxRow, via
   const carried = opts.volumes === undefined ? await carriedMounts(sbx.id) : null;
   const body: Record<string, unknown> = {
     template: sbx.templateId, cpu: sbx.cpu, ram_mb: sbx.ramMb, disk_gb: sbx.diskGb,
-    ...(sbx.gpus ? { gpus: sbx.gpus } : {}),
+    ...(sbx.gpus ? { gpus: sbx.gpus, gpu_type: sbx.gpuType ?? undefined } : {}),
     ...copiedLifecycleBody(sbx),
     root_volume: { volume: fork.id, delete_with_sandbox: true },
     metadata: { ...carriedMetadata(sbx.metadata), ...(opts.metadata ?? {}), [via === 'clone' ? 'clonedFrom' : 'forkedFrom']: sbx.id },
@@ -6040,6 +6043,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // caller asked for.
     const capRefusal = createCapabilityRefusal(runtime, { gpus: raw.gpus, image: raw.image, sshKeys: raw.ssh_keys });
     if (capRefusal) return c.json(capRefusal.body, capRefusal.status);
+    if (raw.gpu_type && !raw.gpus) {
+      return c.json({ error: 'gpu_type is only meaningful with gpus', code: 'bad_request' }, 400);
+    }
 
     // A cell's runner is managed: no template means the cell runner template,
     // not the microVM default below (which cellTemplateRefusal would refuse).
@@ -6554,6 +6560,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const origin = apiOriginForRegion(landingRegion);
       if (origin) return forwardCreateToRegion(c, origin, landingRegion);
     }
+    if (body.gpu_type) {
+      const refused = await gpuTypeRefusal(body.gpu_type, {
+        region: effectiveRegion, pools: poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }), pinned: tpl.hostId ?? null,
+      });
+      if (refused) return c.json(refused, 400);
+    }
 
     // Can a host in that region READ this template? A host materializes only
     // from its own region's bucket, so a template built elsewhere is invisible
@@ -7054,7 +7066,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const unpinnedPlacement = (defer: CapacityReconcileDeferral | undefined, roomiest: string | null) => ({
       // The guest's RAM (BURST RAM above): what the host holds for it.
       cpu: body.cpu, ramMb: placeRamMb, diskGb: placeDiskGb,
-      gpus: body.gpus, region: effectiveRegion, preferTemplateDir,
+      gpus: body.gpus, gpuType: body.gpu_type ?? null, region: effectiveRegion, preferTemplateDir,
       preferTemplateId: tpl.id,
       // Only hosts that boot the guest kernel this template was built
       // with (guestKernel.ts). Null for templates from before it was
@@ -7564,7 +7576,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           : pinnedHostId
             ? await scheduleOnHost(pinnedHostId, {
               cpu: body.cpu, ramMb: placeRamMb, diskGb: placeDiskGb,
-              gpus: body.gpus, minSecretPolicyV, runtime,
+              gpus: body.gpus, gpuType: body.gpu_type ?? null, minSecretPolicyV, runtime,
               // A pinned host is still refused when it cannot boot the template.
               guestKernel: tpl.guestKernel,
               ...mountNeeds,
@@ -7694,6 +7706,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         ramMb: body.ram_mb,
         diskGb: body.disk_gb,
         gpus: body.gpus,
+        gpuType: body.gpu_type,
         // The guest's RAM above ram_mb when its burst landed (BURST RAM above), counted by its host and the org's pool.
         ...(landedRam ? { burstRamMb: landedRam.ramMb } : {}),
         vsockCid: placement.vsockCid,
@@ -8647,7 +8660,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // their allocation counters, i.e. every tenant's aggregate usage. The
       // caller gets `resource`, the one answer derived from it.
       const excluded = await placementExclusions(effectiveRegion, db, {
-        cpu: body.cpu, ramMb: placeRamMb, diskGb: placeDiskGb, gpus: body.gpus,
+        cpu: body.cpu, ramMb: placeRamMb, diskGb: placeDiskGb, gpus: body.gpus, gpuType: body.gpu_type ?? null,
         pinnedHostId: outcome.pinnedHostId,
         pool: reqPool, poolFallback: reqPoolFallback,
         vol: mountNeeds,
@@ -8659,7 +8672,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // request shape alone cannot distinguish an allocation limit from a
       // health gate. Keep the existing action/resource ID for alert consumers.
       fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${outcome.pinnedHostId ? `@host=${outcome.pinnedHostId}` : ''}`, c, {
-        requested: { cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, gpus: body.gpus ?? 0 },
+        requested: { cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, gpus: body.gpus ?? 0, ...(body.gpu_type ? { gpu_type: body.gpu_type } : {}) },
         region: effectiveRegion, pinned_host: outcome.pinnedHostId, excluded_hosts: excluded,
         ...(shortfall ? { resource: shortfall } : {}),
         ...(reqPool ? { pool: reqPool, pool_fallback: reqPoolFallback } : {}),
@@ -8829,6 +8842,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Host pool: what was asked for and where it landed (pool 'fast' +
       // placed_pool 'general' = spilled to the general fleet).
       pool: reqPool, pool_fallback: reqPoolFallback, placed_pool: placedPool,
+      ...(body.gpu_type ? { gpu_type: body.gpu_type } : {}),
       // Where the control plane's lookup saw a targeted residential exit (residentialExit.ts).
       ...(residentialExit ? { residential_exit: residentialExit } : {}),
       ...(ttlExpiresAt ? { expires_at: expiresAtJson(ttlExpiresAt) } : {}),
@@ -11073,7 +11087,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const sched = await schedule({
       // The guest's RAM, booted at it below (scheduler.ts guestRamMb).
       cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb,
-      gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined,
+      gpus: sbx.gpus ?? 0, gpuType: sbx.gpuType, region: normalizeToPublicRegion(sbx.region) ?? undefined,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: sbx.runtime,
       family, minSecretPolicyV, ...volNeeds,
@@ -11737,6 +11751,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
           && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
           && hostMeetsVol(origHost, volNeeds);
+        const wrongGpu = !!sbx.gpuType && !hostServesGpuType(origHost?.metadata, sbx.gpuType);
         const ipConflict = isGuestIpConflict(sbx.errorMessage) || (!!sbx.hostId && !!sbx.internalIp && (await db.select({ id: sandboxes.id })
           .from(sandboxes).where(and(
             eq(sandboxes.hostId, sbx.hostId), eq(sandboxes.internalIp, sbx.internalIp),
@@ -11755,7 +11770,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // query is skipped by short-circuit when we are already spilling.
         const homeSpill = origAlive && !ipConflict
           && (await hostInflightUnarchiveCount(db, sbx.hostId!)) >= unarchiveHomeSpillMax();
-        if (!origAlive || ipConflict || homeSpill) {
+        if (!origAlive || ipConflict || wrongGpu || homeSpill) {
           try {
             // MUST pin to the source CPU family: the archive carries a CH
             // memory snapshot (stop-snap), so unarchive→start does --restore
@@ -11767,7 +11782,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // /restore-from-backup). No-op on a single-region fleet.
             const sched = await scheduleAvoidingGuestIp({
               cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb,
-              gpus: sbx.gpus ?? 0,
+              gpus: sbx.gpus ?? 0, gpuType: sbx.gpuType,
               region: normalizeToPublicRegion(sbx.region) ?? undefined,
               // Re-place onto a host that can RUN this backend, not merely fit it.
               runtime: sbx.runtime,
@@ -11783,6 +11798,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             }, sbx, 'unarchive');
             if (sched) targetHostId = sched.hostId;
           } catch { /* keep original host id and let it fail loudly */ }
+          if (targetHostId === sbx.hostId && wrongGpu) {
+            await dropStartClaim(id, claim, sbx.state as SandboxState);
+            return c.json({ error: `no host has a free ${sbx.gpuType} GPU for this sandbox right now`, code: 'capacity', resource: 'gpu', state: sbx.state, retry_after: 10 },
+              503, { 'Retry-After': '10' });
+          }
           if (targetHostId === sbx.hostId && ipConflict) {
             // The source is known to refuse. Keep the durable archive retryable
             // instead of downloading it there and spending a failed start.
@@ -12027,7 +12047,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           const queued = await prepared.insertStartIfClaim(sqlExpr`
             ${startClaimHeld(claim)} AND deleted_at IS NULL
             AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}`, {
-              cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
+              cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, gpuType: sbx.gpuType,
               minSecretPolicyV, ...volNeeds,
             });
           if (queued) return finishStart(sbx.hostId);
@@ -12044,7 +12064,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           nsm.startMountPins(id, sbx.hostId),
           reserveResidentStart(sbx.hostId, {
             cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb,
-            gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
+            gpus: sbx.gpus ?? 0, gpuType: sbx.gpuType, minSecretPolicyV, ...volNeeds,
           }, admitCtx),
         ]);
         // Drain both before error/return. A successful booking belongs to us
@@ -12090,7 +12110,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             const queued = await prepared.insertStartIfClaim(sqlExpr`
               ${startClaimHeld(claim)} AND deleted_at IS NULL
               AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}`, {
-                cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
+                cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, gpuType: sbx.gpuType,
                 minSecretPolicyV, ...volNeeds,
               });
             if (queued) return finishStart(sbx.hostId);
@@ -12109,7 +12129,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         }
         sourceReservation ??= await reserveResidentStart(sbx.hostId, {
           cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb,
-          gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
+          gpus: sbx.gpus ?? 0, gpuType: sbx.gpuType, minSecretPolicyV, ...volNeeds,
         }, admitCtx);
         timing.mark('reserve');
         // The same anti-flap rule a stale IP refusal follows: a box that already
@@ -12140,7 +12160,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // refuses the resume (guestIpPlacement.ts). Steer around those.
           let sched = await scheduleAvoidingGuestIp({
             cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb,
-            gpus: sbx.gpus ?? 0,
+            gpus: sbx.gpus ?? 0, gpuType: sbx.gpuType,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
             // Re-place onto a host that can RUN this backend, not merely fit it.
             runtime: sbx.runtime,
@@ -12308,7 +12328,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (fresh!.hostId === sbx.hostId && !sourceReservation?.ok) {
       const res = sourceReservation ?? await reserveResidentStart(fresh!.hostId!, {
         cpu: fresh!.cpu, ramMb: guestRamMb(fresh!), diskGb: fresh!.diskGb,
-        gpus: fresh!.gpus ?? 0, minSecretPolicyV, ...volNeeds,
+        gpus: fresh!.gpus ?? 0, gpuType: fresh!.gpuType, minSecretPolicyV, ...volNeeds,
       }, admitCtx);
       timing.mark('reserve');
       if (!res.ok) {
@@ -12684,7 +12704,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const volNeeds = await sandboxMountPlacement(id);
     const ok = await reserveCapacity(sbx.hostId!, {
       cpu: newCpu, ramMb: bootRam, diskGb: newDisk,
-      gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
+      gpus: sbx.gpus ?? 0, gpuType: sbx.gpuType, minSecretPolicyV, ...volNeeds,
     });
     if (!ok) {
       await dropStartClaim(id, resizeClaim, resizeFrom);
@@ -13852,7 +13872,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // a single-region fleet.
           const sched = await schedule({
             cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb,
-            gpus: sbx.gpus ?? 0,
+            gpus: sbx.gpus ?? 0, gpuType: sbx.gpuType,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
             // Re-place onto a host that can RUN this backend, not merely fit it.
             runtime: sbx.runtime,
@@ -14080,7 +14100,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // schedule() path performs.
             const placement = await scheduleOnHost(replicas[0].hostId, {
               cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb,
-              gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
+              gpus: sbx.gpus ?? 0, gpuType: sbx.gpuType, minSecretPolicyV, ...volNeeds,
               // A warm replica is still a NAMED host that has to be able to run
               // this backend. The replica was chosen for its warm rootfs, which
               // says nothing about which runners the host advertises.
@@ -14099,7 +14119,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // Same rule as /start: the carried guest IP must be free on the target.
           sched = await scheduleAvoidingGuestIp({
             cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb,
-            gpus: sbx.gpus ?? 0,
+            gpus: sbx.gpus ?? 0, gpuType: sbx.gpuType,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
             // Re-place onto a host that can RUN this backend, not merely fit it.
             runtime: sbx.runtime,

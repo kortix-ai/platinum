@@ -29,7 +29,7 @@ const VARIANTS: Array<Record<string, unknown>> = [
   { preferHostIds: ['host_a', 'host_b'], preferYieldsAtRamLine: true },
   { excludeHostIds: ['host_x'], family: 'fam', guestKernel: 'k1' },
   { requireS3Configured: true, requiredVsockCid: 7 },
-  { ramOvercommit: 2, gpus: 1, region: 'eu-west', returnHostFacts: true },
+  { ramOvercommit: 2, gpus: 1, gpuType: 'h100', region: 'eu-west', returnHostFacts: true },
   { preferTemplateDir: 'd', preferTemplateId: 't', preferSnapshotName: 's', preferHostIds: ['a'], excludeHostIds: ['x'], ramOvercommit: 2 },
 ];
 
