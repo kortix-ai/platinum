@@ -22,7 +22,8 @@ import { orgScope, refuseOAuth } from './_helpers';
 import { assertDeliverableUrl, deliverToHook, invalidateWebhookSubs, MANUAL_RETRY_TAG, WEBHOOK_EVENTS } from '../webhookEmitter';
 import { openWebhookSecret, sealWebhookSecret } from '../webhookSecret';
 import { canonicalJson, idemKeyInvalid, sha256hex } from '../idempotency';
-import { cfgBool, K, webhookCreateIdempotencyEnabled } from '../config';
+import { cfgBool, K, globalCreateIdempotencyEnabled, webhookCreateIdempotencyEnabled } from '../config';
+import { createKeyReused, globalCreateReceipt, lockGlobalCreate } from '../globalCreateReceipt';
 import type { AuthCtx } from '../auth';
 import { rateCheck } from '../rateLimit';
 import { finiteInt } from './queryInt';
@@ -104,7 +105,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // decides where it goes (a member repointing one hands the stream to anyone).
     if (auth.orgRole === 'member') return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
     const raw: unknown = await c.req.json();
-    const enabled = webhookCreateIdempotencyEnabled(auth.orgId);
+    const enabled = globalCreateIdempotencyEnabled(auth.orgId) || webhookCreateIdempotencyEnabled(auth.orgId);
     const key = enabled ? c.req.header('idempotency-key') : undefined;
     if (key !== undefined && idemKeyInvalid(key)) {
       return c.json({ error: 'Idempotency-Key must have 8-255 characters', code: 'idempotency_key_invalid' }, 400);
@@ -114,13 +115,9 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const requestHash = sha256hex(canonicalJson(raw));
     const replay = async (tx: DbTx | typeof dbGlobal) => {
       if (key !== undefined) {
-        const [prior] = await tx.select().from(webhookCreateReceipts).where(and(
-          eq(webhookCreateReceipts.orgId, auth.orgId), eq(webhookCreateReceipts.key, key),
-          sqlExpr`${webhookCreateReceipts.createdAt} > now() - interval '24 hours'`,
-        ));
+        const prior = await globalCreateReceipt(tx, auth.orgId, key);
         if (prior) {
-          if (prior.requestHash !== requestHash) return { status: 422 as const,
-            response: { error: 'Idempotency-Key was used for a different request', code: 'idempotency_key_reused' } };
+          if (prior.operation !== 'webhook' || prior.requestHash !== requestHash) return createKeyReused;
           const [hook] = await tx.select().from(webhooks).where(and(
             eq(webhooks.orgId, auth.orgId), eq(webhooks.id, prior.webhookId),
           ));
@@ -149,7 +146,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const create = async (tx: DbTx | typeof dbGlobal) => {
       // All opted-in creates share one GLOBAL org lock, including unkeyed
       // creates, so admission and the key check observe the same quota.
-      if (enabled) await tx.execute(sqlExpr`SELECT pg_advisory_xact_lock(hashtextextended(${`webhook-create:${auth.orgId}`}, 0))`);
+      if (enabled) await lockGlobalCreate(tx, auth.orgId);
       const prior = key === undefined ? undefined : await replay(tx);
       if (prior) return prior;
       const [{ n }] = await tx.execute(sqlExpr`SELECT count(*)::int AS n FROM webhooks WHERE org_id = ${auth.orgId}`);
@@ -165,10 +162,10 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (key !== undefined) {
         // Conflict can only be an expired receipt: the org lock serialized the
         // lookup and creation. No pending state or distributed-commit window.
-        await tx.insert(webhookCreateReceipts).values({ orgId: auth.orgId, key,
-          requestHash, webhookId: id, response,
+        await tx.insert(webhookCreateReceipts).values({ orgId: auth.orgId, key, operation: 'webhook',
+          requestHash, webhookId: id, response, createdAt: sqlExpr`clock_timestamp()`,
         }).onConflictDoUpdate({ target: [webhookCreateReceipts.orgId, webhookCreateReceipts.key],
-          set: { requestHash, webhookId: id, response, createdAt: sqlExpr`now()` } });
+          set: { operation: 'webhook', requestHash, webhookId: id, response, createdAt: sqlExpr`clock_timestamp()` } });
       }
       return { status: 201 as const, createdId: id, response: { ...response, secret_returned_once: secret } };
     };
