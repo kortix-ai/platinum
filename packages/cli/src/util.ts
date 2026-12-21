@@ -113,18 +113,22 @@ export async function ask(question: string): Promise<string> {
 // readline: readline echoes, and the usual workaround overrides a private node
 // internal (`_writeToOutput`) that no runtime guarantees. Prompt and newline go
 // to stderr so `pt … > file` never captures them.
+// The echo goes off BEFORE the question is written, or what is typed the moment
+// it appears still shows; and it comes back on every way out.
 export async function promptHidden(question: string): Promise<string> {
   const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };
-  process.stderr.write(question);
+  const hide = (on: boolean) => { try { stdin.setRawMode?.(on); } catch { /* not a TTY, or not any more */ } };
   let buf = '';
   return await new Promise<string>((resolve, reject) => {
     const finish = (fn: () => void) => {
-      try { stdin.setRawMode?.(false); } catch { /* not a TTY any more */ }
+      hide(false);
       stdin.pause();
-      stdin.removeListener('data', onData);
+      stdin.removeListener('data', onData).removeListener('error', onError).removeListener('end', onEnd);
       process.stderr.write('\n');
       fn();
     };
+    const onError = (e: Error) => finish(() => reject(e));
+    const onEnd = () => finish(() => reject(new CliError('cancelled')));               // the terminal went away
     const onData = (chunk: Buffer) => {
       for (const ch of chunk.toString('utf8')) {
         if (ch === '\r' || ch === '\n') return finish(() => resolve(buf));
@@ -135,9 +139,12 @@ export async function promptHidden(question: string): Promise<string> {
         buf += ch;
       }
     };
-    try { stdin.setRawMode?.(true); } catch { /* best effort */ }
-    stdin.resume();
-    stdin.on('data', onData);
+    hide(true);
+    try {
+      process.stderr.write(question);
+      stdin.on('data', onData).on('error', onError).on('end', onEnd);
+      stdin.resume();
+    } catch (e) { onError(e as Error); }
   });
 }
 

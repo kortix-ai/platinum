@@ -754,6 +754,7 @@ class _Sandboxes:
                ram_mb: Optional[int] = None,
                disk_gb: Optional[int] = None,
                gpus: Optional[int] = None,
+               gpu_type: Optional[str] = None,
                env: Optional[dict[str, Any]] = None,
                env_vars: Optional[dict[str, Any]] = None,
                ssh_keys: Optional[List[str]] = None,
@@ -821,6 +822,10 @@ class _Sandboxes:
         with a ``root_volume`` can be forked and cloned: the copy gets its own
         GPUs.
 
+        ``gpu_type``: which model the ``gpus`` are, a name such as ``"h100"`` or
+        a PCI id such as ``"10de:2330"``; kept for every later start. Omitted =
+        any model.
+
         ``volumes``: volumes to mount before first boot, keyed by guest mount
         path (max 8). A value is a :class:`Volume`, a
         ``vol.subdir("/users/42").read_only()`` spec, or a volume name or id::
@@ -847,7 +852,7 @@ class _Sandboxes:
         for k, v in (
             ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("pool", pool), ("pool_fallback", pool_fallback),
-            ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
+            ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus), ("gpu_type", gpu_type),
             ("env", env), ("envVars", env_vars),
             ("ssh_keys", ssh_keys), ("language", language),
             ("parent_id", parent_id),

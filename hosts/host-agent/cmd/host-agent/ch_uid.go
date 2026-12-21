@@ -31,6 +31,9 @@ package main
 //     userfaultfd(2) syscall, which an unprivileged process may call because
 //     vm.unprivileged_userfaultfd=1 (01-bootstrap.sh). Proven on Dev (see the PR).
 //
+// NEVER A GPU: this user runs every VM on the host, so what opens a VFIO group to
+// one opens it to all. A host offers GPUs only under PT_CH_UID_PER_VM.
+//
 // NOT widened: /var/platinum stays 0750 and host.env stays 0600 root — the whole
 // point is that the dedicated uid cannot read host.env.
 //
@@ -46,11 +49,6 @@ package main
 // which is 0700 root — a non-root exec cannot even traverse it — so when this is
 // on, capFreeCH also opens /var/lib/platinum to 0711 (traverse only; the files
 // inside keep their own modes, host-api-key stays 0600 root). See capFreeCH.
-//
-// VFIO/GPU IS LEFT ON TODAY'S PATH. Passthrough needs CAP_IPC_LOCK to mlock all
-// guest RAM, which a non-root exec cannot hold (no file caps, ambient cleared),
-// so a launch carrying --device stays on the uid-0 privdrop path (which keeps
-// ipc_lock). Dev has no GPU host, so the uid path there is unproven for VFIO.
 
 import (
 	"fmt"
@@ -113,8 +111,8 @@ var chLchown = os.Lchown
 // launched with, whatever PT_CH_UID says now.
 //
 // Under PT_CH_UID_PER_VM there is no configured user: the next launch's uid is
-// allocated by startCH, which hands it its own inputs (chPerVMPrepareLaunch),
-// and a VFIO launch runs as uid 0, which owns the root-owned paths. So no-op.
+// allocated by startCH, which hands it its own inputs (chPerVMPrepareLaunch).
+// So no-op.
 func chownForCH(path string) {
 	if chPerVMEnabled() {
 		return
@@ -227,12 +225,10 @@ func chownTreeForCH(dir string) {
 	if chPerVMEnabled() {
 		return
 	}
-	if uid, gid, ok := chUIDForDrop(); ok {
-		chownTreeTo(dir, uid, gid)
+	uid, gid, ok := chUIDForDrop()
+	if !ok {
+		return
 	}
-}
-
-func chownTreeTo(dir string, uid, gid int) {
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && !chOwnedBy(d, uid, gid) {
 			_ = chLchown(p, uid, gid)
@@ -252,31 +248,21 @@ func chOwnedBy(d fs.DirEntry, uid, gid int) bool {
 	return ok && int(st.Uid) == uid && int(st.Gid) == gid
 }
 
-// chownJailForCH gives the per-sandbox jail (its rootfs, stop-snap, sockets,
-// console log, volume nodes and the clone symlinks) to the user the launch with
-// chArgs runs CH as. Called right before every launch so ownership is correct
-// however the jail got here.
-//
-// A launch with GPUs runs as uid 0 without capabilities, under PT_CH_UID and
-// PT_CH_UID_PER_VM alike: it must own its jail, or it cannot even create its API
-// socket in it.
-func chownJailForCH(jailDir string, chArgs []string) {
-	if _, _, ok := chUIDForDrop(); jailDir == "" || (!ok && !chPerVMEnabled()) {
-		return
+// chownJailForCH gives the CH user the per-sandbox jail: its rootfs, stop-snap,
+// sockets, console log, volume nodes and the clone symlinks. Called right before
+// every launch so ownership is correct however the jail got here.
+func chownJailForCH(jailDir string) {
+	if jailDir != "" {
+		chownTreeForCH(jailDir)
 	}
-	uid, gid := chLaunchOwner(chArgs)
-	chownTreeTo(jailDir, uid, gid)
 }
 
-// chLaunchOwner is the uid/gid a launch with these args runs CH as when it was
-// not given a uid of its own (PT_CH_UID_PER_VM): the PT_CH_UID user, or uid 0
-// for a VFIO launch (CAP_IPC_LOCK, see chPrivDropPrefixAs), a capability drop
+// chLaunchOwner is the uid/gid a launch runs CH as when it was not given a uid of
+// its own (PT_CH_UID_PER_VM): the PT_CH_UID user, or uid 0 for a capability drop
 // without a user, or no drop at all.
-func chLaunchOwner(chArgs []string) (uid, gid int) {
-	if len(chKeepCaps(chArgs)) == 0 {
-		if uid, gid, ok := chUIDForDrop(); ok {
-			return uid, gid
-		}
+func chLaunchOwner() (uid, gid int) {
+	if uid, gid, ok := chUIDForDrop(); ok {
+		return uid, gid
 	}
 	return 0, 0
 }
@@ -294,7 +280,7 @@ func chLaunchOwner(chArgs []string) (uid, gid int) {
 // set to that user's primary gid (0710). A launch with a uid of its own is
 // handled by chPerVMPrepareLaunch (a file chown and an ACL entry per uid).
 func chScratchForLaunch(sandboxID string, chArgs []string) error {
-	if chPerVMEnabled() && len(chKeepCaps(chArgs)) == 0 {
+	if chPerVMEnabled() {
 		return nil
 	}
 	if !scratchIDRe.MatchString(sandboxID) {
@@ -304,7 +290,7 @@ func chScratchForLaunch(sandboxID string, chArgs []string) error {
 	if !chArgsNamePath(chArgs, sp) {
 		return nil
 	}
-	uid, gid := chLaunchOwner(chArgs)
+	uid, gid := chLaunchOwner()
 	if err := chLchown(sp, uid, gid); err != nil {
 		return fmt.Errorf("scratch disk %s: %w", sp, err)
 	}
