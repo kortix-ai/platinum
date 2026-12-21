@@ -996,7 +996,7 @@ fi
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
 # Usage:  curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" ${apiUrl}/install.sh \\
-#           | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE] [HOST_IP]
+#           | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE] [HOST_IP] [--gpu]
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
 # Keep a copy of everything this script prints: it ends in a reboot, which takes
@@ -1006,6 +1006,16 @@ PT_INSTALL_LOG="\${PT_INSTALL_LOG:-/var/log/platinum-install.log}"
 ( umask 077; : >> "\$PT_INSTALL_LOG" )
 exec > >(tee -a "\$PT_INSTALL_LOG") 2>&1
 echo "[install] \$(date -u +%Y-%m-%dT%H:%M:%SZ) start — full log: \$PT_INSTALL_LOG"
+
+# --gpu (anywhere in the args, or PT_GPU_PREP=1): also bind this host's GPUs to
+# vfio-pci for the reboot below (infra/scripts/prep-gpu-vfio.sh). Taken out of the
+# args first, so the positional ones keep their places.
+PT_GPU_PREP="\${PT_GPU_PREP:-0}"
+PT_ARGS=()
+for PT_ARG in "\$@"; do
+  if [ "\$PT_ARG" = --gpu ]; then PT_GPU_PREP=1; else PT_ARGS+=("\$PT_ARG"); fi
+done
+set -- \${PT_ARGS[@]+"\${PT_ARGS[@]}"}
 
 TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
 API_URL="\${2:-${apiUrl}}"
@@ -1031,6 +1041,7 @@ echo "[install] Platinum host installer"
 echo "[install]   API_URL  = $API_URL"
 echo "[install]   target   = $INSTALL_DIR"
 [ -z "\$PT_HOST_IP" ] || echo "[install]   host IP  = \$PT_HOST_IP (explicit; public-IP auto-detect off)"
+[ "\$PT_GPU_PREP" != 1 ] || echo "[install]   GPU prep = on (GPUs bound to vfio-pci at the reboot)"
 
 # Pre-flight
 [ -e /dev/kvm ] || { echo "[install] /dev/kvm not present — enable virtualisation in BIOS"; exit 2; }
@@ -1228,6 +1239,12 @@ cd "$INSTALL_DIR"
 # would set PT_HOST_ROLE=cp (or unset, which defaults to "all").
 stage "2/10 bootstrap (apt + sysctls + XFS + GRUB)"
 PT_HOST_ROLE=sandbox bash infra/01-bootstrap.sh
+# GPU hosts: bind the GPUs to vfio-pci at the reboot this install ends with.
+# Fails the install on a host with no GPU rather than enroll it without one.
+if [ "\$PT_GPU_PREP" = 1 ]; then
+  stage "2b/10 GPU passthrough prep (vfio-pci)"
+  bash infra/scripts/prep-gpu-vfio.sh
+fi
 
 # invm-agent MUST land AFTER 01-bootstrap.sh because that's the script that
 # creates /var/platinum/data.xfs + mounts it over /var/platinum/data. If we drop the
