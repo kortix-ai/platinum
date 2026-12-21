@@ -25,7 +25,7 @@ const sandboxIds: string[] = [];
 let seq = 0;
 
 /** An orphan past retention, with the billing evidence adopt needs. */
-async function orphan(): Promise<{ sandboxId: string; key: string; templateId: string }> {
+async function orphan(sizeClass = '2vcpu_2048mb_10gb'): Promise<{ sandboxId: string; key: string; templateId: string }> {
   const orgId = await makeOrg(pg);
   orgs.push(orgId);
   const templateId = await makeTemplate(pg);
@@ -34,7 +34,7 @@ async function orphan(): Promise<{ sandboxId: string; key: string; templateId: s
   sandboxIds.push(sandboxId);
   const key = `test/backups/${sandboxId}.tar.zst`;
   await pg`INSERT INTO billing_events (id, org_id, sandbox_id, event_type, size_class, quantity, unit_price_micros, ts)
-           VALUES (${`be_${sandboxId}`}, ${orgId}, ${sandboxId}, 'compute', '2vcpu_2048mb_10gb', 1, 1, now() - interval '40 days')`;
+           VALUES (${`be_${sandboxId}`}, ${orgId}, ${sandboxId}, 'compute', ${sizeClass}, 1, 1, now() - interval '40 days')`;
   await pg`INSERT INTO orphan_backups (s3_key, sandbox_id, bucket, size_bytes, org_id, first_seen_at, last_seen_at)
            VALUES (${key}, ${sandboxId}, null, 1024, ${orgId}, now() - interval '40 days', now())`;
   return { sandboxId, key, templateId };
@@ -50,6 +50,7 @@ afterAll(async () => {
       await pg`DELETE FROM sandboxes WHERE id = ${id}`;
       await pg`DELETE FROM orphan_backups WHERE sandbox_id = ${id}`;
       await pg`DELETE FROM billing_events WHERE sandbox_id = ${id}`;
+      await pg`DELETE FROM billing_usage_segments WHERE sandbox_id = ${id}`;
     }
     for (const t of templates) await pg`DELETE FROM templates WHERE id = ${t}`;
     for (const o of orgs) await cleanupOrg(pg, o);
@@ -102,4 +103,31 @@ describe('reap vs adopt', () => {
     expect(deleted).not.toContain(o.key);
     expect((await manifest(o.key)).adopted_at).not.toBeNull();
   }, 30_000);
+});
+
+describe('adopting the backup of a sandbox that had GPUs', () => {
+  const adopt = (o: { sandboxId: string; templateId: string }) =>
+    adoptOrphanBackup({ sandboxId: o.sandboxId, templateId: o.templateId, verify: async () => 'present' });
+
+  dbTest('is refused, and claims nothing, when how many it had is not on record', async () => {
+    // A size only a GPU sandbox can have, by cpu and by RAM; and a small one whose minute rows carry GPU-seconds.
+    const small = await orphan('4vcpu_16384mb_40gb');
+    await pg`UPDATE billing_events SET gpu_secs = 60 WHERE sandbox_id = ${small.sandboxId}`;
+    for (const o of [await orphan('17vcpu_1024mb_10gb'), await orphan('4vcpu_262144mb_100gb'), small]) {
+      expect(await adopt(o)).toMatchObject({ ok: false, status: 409, code: 'gpus_unprovable' });
+      expect(await hasRow(o.sandboxId)).toBe(false);
+      expect((await manifest(o.key)).adopted_at).toBeNull();
+    }
+  });
+
+  dbTest('gives it back the count its compute segment holds; one without any gets none', async () => {
+    const big = await orphan('64vcpu_262144mb_100gb'), plain = await orphan('16vcpu_32768mb_100gb');
+    for (const [o, gpus] of [[big, 2], [plain, 0]] as const) {
+      await pg`INSERT INTO billing_usage_segments (id, sandbox_id, org_id, started_at, period_start, bill_state, settled_through, segment_version, gpus)
+               SELECT ${`seg_${o.sandboxId}`}, ${o.sandboxId}, org_id, now() - interval '40 days', now() - interval '40 days', 'compute', now() - interval '39 days', 1, ${gpus}
+                 FROM billing_events WHERE sandbox_id = ${o.sandboxId}`;
+      expect(await adopt(o)).toMatchObject({ ok: true, gpus });
+      expect((await pg`SELECT gpus FROM sandboxes WHERE id = ${o.sandboxId}`)[0]!.gpus).toBe(gpus);
+    }
+  });
 });

@@ -10,7 +10,7 @@ import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../tes
 import { sandboxesRoute, invalidateSbx } from './sandboxes';
 import { hostsRoute } from './hosts';
 import { migrateSandbox } from '../migration';
-import { K, loadConfig } from '../config';
+import { __setConfigValueForTest, K, loadConfig } from '../config';
 import { reconcileFailedColdBoots, reconcileLostHostSandboxes, reconcileRestoringFailures, restoreLostStopSnap, restorePhantomReaped } from '../reconciler';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -78,6 +78,58 @@ afterAll(async () => {
   await pg`DELETE FROM hosts WHERE id = ${HOST}`;
   await cleanupOrg(pg, ORG).catch(() => {});
   await pg.end();
+});
+
+dbTest('bigger with a GPU than without: created, started and resized at the ceilings, and refused past them', async () => {
+  const make = async (spec: Record<string, number>) => {
+    const r = await post(org, '/v1/sandboxes', { template: TPL, disk_gb: 40, ...spec });
+    return { status: r.status, body: await r.json() as any };
+  };
+  await pg`UPDATE hosts SET cpu_total = 200, ram_total_mb = 1048576 WHERE id = ${HOST}`;
+  await access(true);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { tier: 'enterprise', maxCpu: 64, maxRamMb: 262144 } });
+  try {
+    const refused: Array<[Record<string, number>, string, number]> = [
+      [{ cpu: 17, ram_mb: 1024 }, 'cpu', 16], [{ cpu: 1, ram_mb: 32769 }, 'ram_mb', 32768],
+      [{ cpu: 1, ram_mb: 1024, disk_gb: 101, gpus: 1 }, 'disk_gb', 100],
+    ];
+    for (const [spec, field, cap] of refused) expect((await make(spec)).body).toMatchObject({ code: 'spec_over_tier_cap', field, cap });
+    expect((await make({ cpu: 65, ram_mb: 1024, gpus: 1 })).status).toBe(400);
+    // Refused before an inline image is built for it: no template, so no build and no charge.
+    const built = async () => Number((await pg`SELECT count(*) AS n FROM templates WHERE org_id = ${ORG}`)[0].n);
+    const before = await built();
+    for (const spec of [{ cpu: 17 }, { ram_mb: 32769 }, { disk_gb: 101 }]) {
+      const r = await post(org, '/v1/sandboxes', { image: { base_image: 'python:3.12-slim' }, ...spec });
+      expect([r.status, (await r.json() as any).code]).toEqual([400, 'spec_over_tier_cap']);
+    }
+    expect(await built()).toBe(before);
+
+    const big = await make({ cpu: 64, ram_mb: 262144, gpus: 1 });
+    expect(big.status, JSON.stringify(big.body)).toBe(201);
+    SBX = big.body.id;
+    const cmd = await hostReports('running');
+    expect([cmd.payload.cpu, cmd.payload.ramMb]).toEqual([64, 262144]);
+    await call('stop');
+    await hostReports('stopped');
+    expect((await call('start')).status).toBe(200);
+    // Two boot attempts of 30 s and a second per GiB each, on the host (gpuReadyTimeout).
+    const [start] = await pg`SELECT visibility_timeout_s AS s FROM host_commands WHERE sandbox_id = ${SBX} AND op = 'sandbox.start'`;
+    expect(Number(start.s)).toBeGreaterThan(2 * (30 + 256));
+    await hostReports('running');
+    await call('stop');
+    await hostReports('stopped');
+    const shrunk = await call('resize', { cpu: 32, ram_mb: 131072 });
+    expect([shrunk.status, shrunk.body.cpu, shrunk.body.ram_mb]).toEqual([200, 32, 131072]);
+    await hostReports('running');
+    await call('stop');
+    await hostReports('stopped');
+    // The org's own cap still applies on top.
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { tier: 'enterprise' } });
+    expect((await call('resize', { cpu: 17 })).body).toMatchObject({ code: 'spec_over_tier_cap', field: 'cpu', cap: 16 });
+  } finally {
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+    await pg`UPDATE bauth_organization SET metadata = NULL WHERE id = ${ORG}`;
+  }
 });
 
 dbTest('create: refused without access, then takes the host\'s only GPU; a second finds none', async () => {

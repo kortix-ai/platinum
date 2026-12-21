@@ -81,14 +81,15 @@ async function totals(tx: Pg, after: string, through: string): Promise<Map<strin
   const rows = await tx`
     SELECT sandbox_id, bill_state, org_id, COALESCE(user_id, '') AS user_id, period_start::text AS p,
            SUM(accrued_micros)::text AS micros, SUM(billed_secs)::text AS secs,
-           SUM(cpu_secs)::text AS cpu, SUM(ram_gib_secs)::text AS ram, SUM(storage_gib_secs)::text AS gib
+           SUM(cpu_secs)::text AS cpu, SUM(ram_gib_secs)::text AS ram, SUM(storage_gib_secs)::text AS gib,
+           SUM(billed_secs * gpus)::text AS gpu
       FROM billing_usage_segments
      WHERE sandbox_id > ${after} AND sandbox_id <= ${through}
      GROUP BY 1, 2, 3, 4, 5`;
   const m = new Map<string, string>();
   for (const r of rows as any[]) {
     m.set([r.sandbox_id, r.bill_state, r.org_id, r.user_id, r.p].join('|'),
-          [r.micros, r.secs, r.cpu, r.ram, r.gib].join('|'));
+          [r.micros, r.secs, r.cpu, r.ram, r.gib, r.gpu].join('|'));
   }
   return m;
 }
@@ -124,7 +125,7 @@ function runsCte(tx: Pg, after: string, through: string) {
                WHERE key = 'billing.compact_read_from') AS c
     ), cand AS (
       SELECT g.id, g.sandbox_id, g.bill_state, g.org_id, g.user_id, g.period_start,
-             g.cpu, g.ram_mb, g.disk_gb, g.cpu_price_micros, g.ram_price_micros, g.storage_price_micros,
+             g.cpu, g.ram_mb, g.disk_gb, g.gpus, g.cpu_price_micros, g.ram_price_micros, g.storage_price_micros,
              g.started_at, g.settled_through, g.segment_version,
              g.cpu_secs, g.ram_gib_secs, g.storage_gib_secs, g.accrued_micros, g.billed_secs, g.settle_count,
              (cfg.c IS NOT NULL AND g.settled_through >= cfg.c) AS above
@@ -139,7 +140,7 @@ function runsCte(tx: Pg, after: string, through: string) {
       SELECT cand.*, lag(settled_through) OVER w AS prev_end
         FROM cand
       WINDOW w AS (PARTITION BY sandbox_id, bill_state, org_id, user_id, period_start,
-                                cpu, ram_mb, disk_gb, cpu_price_micros, ram_price_micros,
+                                cpu, ram_mb, disk_gb, gpus, cpu_price_micros, ram_price_micros,
                                 storage_price_micros, above
                    ORDER BY started_at, segment_version)
     ), islands AS (
@@ -147,7 +148,7 @@ function runsCte(tx: Pg, after: string, through: string) {
              SUM(CASE WHEN prev_end = started_at THEN 0 ELSE 1 END) OVER w AS island
         FROM ordered
       WINDOW w AS (PARTITION BY sandbox_id, bill_state, org_id, user_id, period_start,
-                                cpu, ram_mb, disk_gb, cpu_price_micros, ram_price_micros,
+                                cpu, ram_mb, disk_gb, gpus, cpu_price_micros, ram_price_micros,
                                 storage_price_micros, above
                    ORDER BY started_at, segment_version ROWS UNBOUNDED PRECEDING)
     ), runs AS (
@@ -159,7 +160,7 @@ function runsCte(tx: Pg, after: string, through: string) {
              SUM(billed_secs) AS billed_secs, SUM(settle_count) AS settle_count
         FROM islands
        GROUP BY sandbox_id, bill_state, org_id, user_id, period_start,
-                cpu, ram_mb, disk_gb, cpu_price_micros, ram_price_micros,
+                cpu, ram_mb, disk_gb, gpus, cpu_price_micros, ram_price_micros,
                 storage_price_micros, above, island
       HAVING count(*) > 1
     )`;

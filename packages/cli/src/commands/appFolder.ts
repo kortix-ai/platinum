@@ -23,14 +23,14 @@ export function slugOf(dir: string): string {
 export function dockerfileOf(dir: string, file = 'Dockerfile'): string {
   if (!existsSync(dir) || !lstatSync(resolve(dir)).isDirectory()) throw new CliError(`${dir} is not a folder`);
   const path = join(dir, file);
-  if (!existsSync(path)) throw new CliError(`there is no ${file} in ${resolve(dir)}`, 'add one (a coding agent can write it), or name another with --dockerfile');
+  if (!existsSync(path)) throw new CliError(file === 'Dockerfile' ? `there is no Dockerfile in ${resolve(dir)}` : '--dockerfile names a file that is not in the folder', 'add one (a coding agent can write it), or name another with --dockerfile');
   return readFileSync(path, 'utf8');
 }
 
-/** The port of the last EXPOSE that names one as a number. */
+/** The port of the last EXPOSE that is a number (`3000`, `3000/tcp`, the first of `3000-3010`). In range or not is for the check of what is sent. */
 export function exposedPort(dockerfile: string): number | undefined {
-  const ports = [...dockerfile.matchAll(/^\s*EXPOSE\s+(\d+)/gim)].map((m) => Number(m[1]));
-  return ports.at(-1);
+  const ports = [...dockerfile.matchAll(/^\s*EXPOSE[ \t]+(\S+)/gim)].flatMap((m) => /^(\d+)(?:-\d+)?(?:\/\w+)?$/.exec(m[1]!)?.[1] ?? []);
+  return ports.length ? Number(ports.at(-1)) : undefined;
 }
 
 /** Files that hold credentials on a developer's machine. `.env.example` and its like are documentation. */

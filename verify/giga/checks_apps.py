@@ -20,6 +20,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
@@ -153,6 +154,30 @@ def newest_deploy_wins(ctx):
             raise Fail(f"{lost} of {asked} requests failed while the app was deployed again")
 
 
+@check("apps.scale_to_zero", "lifecycle", kind="correctness", cost="light", serial=True)
+def scale_to_zero(ctx):
+    """An app set to sleep after a minute idle sleeps, reads as sleeping, and the next visit wakes it and is answered."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE}, sleep_after_minutes=1)
+        apps.live(a["id"], a["deployment"]["id"])
+        vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
+
+        def policy():
+            code, s, _ = ctx.req("GET", f"/v1/sandboxes/{vm}", retry_503=False)
+            if code != 200:
+                return None
+            return s.get("autoStopMinutes", s.get("auto_stop_minutes"))
+        _until("the live VM to take the app's sleep policy", lambda: policy() == 1, 60, 2)
+        # Idle a minute, then the reconciler's next pass; nothing here may visit it.
+        _until("the app to fall asleep", lambda: apps.call("GET", f"/{a['id']}")["state"] == "sleeping", 300, 5)
+        t0 = time.monotonic()
+        code, _ = apps.visit(a)
+        ctx.metric("apps_wake_ms", round((time.monotonic() - t0) * 1000))
+        if code != 200:
+            raise Fail(f"the visit that should wake the sleeping app answered HTTP {code}")
+        _until("the woken app to read as running", lambda: apps.call("GET", f"/{a['id']}")["state"] == "running", 60, 2)
+
+
 @check("apps.recovers", "lifecycle", kind="correctness", cost="light", serial=True)
 def recovers(ctx):
     """An app whose VM is gone answers again on its own, with nobody deploying it."""
@@ -215,102 +240,6 @@ def own_address(ctx):
         ctx.metric("apps_told_their_name", int(body == want))
         if code != 200 or body != want:
             raise Fail(f"the app at {want} was told it is {body[:200]!r} (HTTP {code})")
-
-
-@check("apps.deploy_log", "lifecycle", kind="correctness", cost="light", serial=True)
-def deploy_log(ctx):
-    """A deploy's log can be read as it grows, a piece at a time, and the pieces are the log."""
-    marks = ("giga-step-one", "giga-step-two")
-    dockerfile = f"FROM {IMAGE}\n" + "".join(f"RUN echo {m}-{int(time.time())} && sleep 4\n" for m in marks)
-    with apps_on(ctx) as apps:
-        a = apps.create(_folder(ctx, {"Dockerfile": dockerfile}))
-        path, text, cursor, grew = f"/{a['id']}/deployments/{a['deployment']['id']}", "", 0, 0
-        end = time.monotonic() + DEPLOY_S
-        while True:
-            page = apps.call("GET", f"{path}/logs?cursor={cursor}")
-            text, cursor, grew = text + page["text"], page["cursor"], grew + bool(page["text"])
-            if page["done"]:
-                break
-            if time.monotonic() > end:
-                raise Fail("the deploy's log never said it was done")
-            time.sleep(1)
-        apps.live(a["id"], a["deployment"]["id"])
-        ctx.metric("apps_log_pieces", grew)
-        if grew < 2 or not all(m in text for m in marks):
-            raise Fail(f"the log came in {grew} piece(s) and has {[m for m in marks if m in text]} of {list(marks)}")
-        if apps.call("GET", path)["build_logs"] != text:
-            raise Fail("the pieces put together are not the deployment's log")
-        if not isinstance(apps.call("GET", f"/{a['id']}/metrics"), dict):
-            raise Fail("GET /metrics is not the app's CPU and memory")
-
-
-def _pt(ctx, cli, *args):
-    """`pt app ...` of this revision, signed in as this run; what it said on stderr and stdout."""
-    bun = shutil.which("bun")
-    if not bun:
-        raise Skip("requires Bun")
-    p = subprocess.run([bun, "src/main.ts", "app", *args], cwd=cli, capture_output=True, text=True, timeout=DEPLOY_S,
-                       env=dict(os.environ, PLATINUM_API_KEY=ctx.t.key, PLATINUM_API_URL=ctx.t.api, NO_COLOR="1"))
-    return p.returncode, p.stderr + p.stdout
-
-
-def _named(apps, slug):
-    """The app with this slug, deleted with the others at the end."""
-    a = next((a for a in apps.call("GET", "") if a["slug"] == slug), None)
-    if a and a["id"] not in apps.made:
-        apps.made.append(a["id"])
-    return a
-
-
-@check("apps.cli", "lifecycle", kind="correctness", cost="light", serial=True)
-def cli_deploys(ctx):
-    """pt app create --wait comes back when the app is live; pt app env changes one variable and keeps the others."""
-    slug = f"giga-cli-{int(time.time())}"
-    with _cli() as cli, apps_on(ctx) as apps:
-        code, said = _pt(ctx, cli, "create", slug, "--image", IMAGE, "--port", "80", "--secret", "TOKEN=s", "--env", "MODE=a", "--wait")
-        a = _named(apps, slug)
-        ctx.metric("apps_cli_live_when_it_returns", int(code == 0 and bool(a) and apps.visit(a)[0] == 200))
-        if code or not a or apps.visit(a)[0] != 200:
-            raise Fail(f"pt app create --wait exited {code} and the app is {a and a['state']}: {said[-300:]}")
-        code, said = _pt(ctx, cli, "env", a["id"], "--set", "MODE=b", "--wait")
-        env = apps.call("GET", f"/{a['id']}")["runtime_env"]
-        if code or env.get("MODE", {}).get("value") != "b" or not env.get("TOKEN", {}).get("secret"):
-            raise Fail(f"pt app env --set MODE=b exited {code} and left {env}: {said[-300:]}")
-
-
-@check("apps.cli_folder", "lifecycle", kind="correctness", cost="light", serial=True)
-def cli_folder(ctx):
-    """pt app deploy <folder> makes an app of it, deploys it again to the same URL, and never sends its .env."""
-    slug = f"giga-folder-{int(time.time())}"
-    with _cli() as cli, tempfile.TemporaryDirectory(prefix="giga-app-") as tmp, apps_on(ctx) as apps:
-        src = Path(tmp)
-        (src / "Dockerfile").write_text(f"FROM {IMAGE}\nEXPOSE 80\nCOPY . /usr/share/nginx/html/\nRUN chmod -R a+r /usr/share/nginx/html\n")
-        (src / ".env").write_text("KEY=giga-secret")
-        got = []
-        for v in ("one", "two"):
-            (src / "v").write_text(v)
-            code, said = _pt(ctx, cli, "deploy", str(src), "--app", slug, "--wait")
-            a = _named(apps, slug)
-            if code or not a:
-                raise Fail(f"pt app deploy <folder> exited {code}: {said[-300:]}")
-            got.append(apps.visit(a, "/v")[1])
-        ctx.metric("apps_folder_versions_served", sum(g == w for g, w in zip(got, ("one", "two"))))
-        if got != ["one", "two"]:
-            raise Fail(f"the folder held v=one, then two; the app served {got}")
-        if apps.visit(a, "/.env")[0] != 404:
-            raise Fail("the folder's .env is in the app")
-
-
-@check("apps.all_deployments", "lifecycle", kind="correctness", cost="light", serial=True)
-def all_deployments(ctx):
-    """GET /v1/apps/deployments lists the releases of every app, newest first, each with its app."""
-    with apps_on(ctx) as apps:
-        made = [apps.create({"kind": "image", "image": IMAGE}) for _ in range(2)]
-        rows = [(d["app"]["id"], d["id"]) for d in apps.call("GET", "/deployments")]
-        want = [(a["id"], a["deployment"]["id"]) for a in reversed(made)]
-        ctx.metric("apps_listed_together", sum(w in rows for w in want))
-        if [r for r in rows if r in want] != want:
-            raise Fail(f"two apps just deployed are not both there, newest first: {rows[:4]}")
 
 
 # Counts what reaches it under /asked, says which headers it was sent, and echoes over a WebSocket.
@@ -455,3 +384,123 @@ def _login(api, host, password):
         r = c.getresponse()
         r.read()
         return (r.getheader("Set-Cookie") or "").split(";")[0]
+
+
+@check("apps.deploy_log", "lifecycle", kind="correctness", cost="light", serial=True)
+def deploy_log(ctx):
+    """A deploy's log can be read as it grows, a piece at a time, and the pieces are the log."""
+    marks = ("giga-step-one", "giga-step-two")
+    dockerfile = f"FROM {IMAGE}\n" + "".join(f"RUN echo {m}-{int(time.time())} && sleep 4\n" for m in marks)
+    with apps_on(ctx) as apps:
+        a = apps.create(_folder(ctx, {"Dockerfile": dockerfile}))
+        path, text, cursor, grew = f"/{a['id']}/deployments/{a['deployment']['id']}", "", 0, 0
+        end = time.monotonic() + DEPLOY_S
+        while True:
+            page = apps.call("GET", f"{path}/logs?cursor={cursor}")
+            text, cursor, grew = text + page["text"], page["cursor"], grew + bool(page["text"])
+            if page["done"]:
+                break
+            if time.monotonic() > end:
+                raise Fail("the deploy's log never said it was done")
+            time.sleep(1)
+        apps.live(a["id"], a["deployment"]["id"])
+        ctx.metric("apps_log_pieces", grew)
+        if grew < 2 or not all(m in text for m in marks):
+            raise Fail(f"the log came in {grew} piece(s) and has {[m for m in marks if m in text]} of {list(marks)}")
+        if apps.call("GET", path)["build_logs"] != text:
+            raise Fail("the pieces put together are not the deployment's log")
+        if not isinstance(apps.call("GET", f"/{a['id']}/metrics"), dict):
+            raise Fail("GET /metrics is not the app's CPU and memory")
+
+
+def _pt(ctx, cli, *args):
+    """`pt app ...` of this revision, signed in as this run; what it said on stderr and stdout."""
+    bun = shutil.which("bun")
+    if not bun:
+        raise Skip("requires Bun")
+    p = subprocess.run([bun, "src/main.ts", "app", *args], cwd=cli, capture_output=True, text=True, timeout=DEPLOY_S,
+                       env=dict(os.environ, PLATINUM_API_KEY=ctx.t.key, PLATINUM_API_URL=ctx.t.api, NO_COLOR="1"))
+    return p.returncode, p.stderr + p.stdout
+
+
+def _named(apps, slug):
+    """The app with this slug, deleted with the others at the end."""
+    a = next((a for a in apps.call("GET", "") if a["slug"] == slug), None)
+    if a and a["id"] not in apps.made:
+        apps.made.append(a["id"])
+    return a
+
+
+@check("apps.cli", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_deploys(ctx):
+    """pt app create --wait comes back when the app is live; pt app env changes one variable and keeps the others."""
+    slug = f"giga-cli-{int(time.time())}"
+    with _cli() as cli, apps_on(ctx) as apps:
+        code, said = _pt(ctx, cli, "create", slug, "--image", IMAGE, "--port", "80", "--secret", "TOKEN=s", "--env", "MODE=a", "--wait")
+        a = _named(apps, slug)
+        ctx.metric("apps_cli_live_when_it_returns", int(code == 0 and bool(a) and apps.visit(a)[0] == 200))
+        if code or not a or apps.visit(a)[0] != 200:
+            raise Fail(f"pt app create --wait exited {code} and the app is {a and a['state']}: {said[-300:]}")
+        code, said = _pt(ctx, cli, "env", a["id"], "--set", "MODE=b", "--wait")
+        env = apps.call("GET", f"/{a['id']}")["runtime_env"]
+        if code or env.get("MODE", {}).get("value") != "b" or not env.get("TOKEN", {}).get("secret"):
+            raise Fail(f"pt app env --set MODE=b exited {code} and left {env}: {said[-300:]}")
+
+
+@check("apps.cli_folder", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_folder(ctx):
+    """pt app deploy <folder> makes an app of it, deploys it again to the same URL, and never sends its .env."""
+    slug = f"giga-folder-{int(time.time())}"
+    with _cli() as cli, tempfile.TemporaryDirectory(prefix="giga-app-") as tmp, apps_on(ctx) as apps:
+        src = Path(tmp)
+        (src / "Dockerfile").write_text(f"FROM {IMAGE}\nEXPOSE 80\nCOPY . /usr/share/nginx/html/\nRUN chmod -R a+r /usr/share/nginx/html\n")
+        (src / ".env").write_text("KEY=giga-secret")
+        got = []
+        for v in ("one", "two"):
+            (src / "v").write_text(v)
+            code, said = _pt(ctx, cli, "deploy", str(src), "--app", slug, "--wait")
+            a = _named(apps, slug)
+            if code or not a:
+                raise Fail(f"pt app deploy <folder> exited {code}: {said[-300:]}")
+            got.append(apps.visit(a, "/v")[1])
+        ctx.metric("apps_folder_versions_served", sum(g == w for g, w in zip(got, ("one", "two"))))
+        if got != ["one", "two"]:
+            raise Fail(f"the folder held v=one, then two; the app served {got}")
+        if apps.visit(a, "/.env")[0] != 404:
+            raise Fail("the folder's .env is in the app")
+
+
+@check("apps.all_deployments", "lifecycle", kind="correctness", cost="light", serial=True)
+def all_deployments(ctx):
+    """GET /v1/apps/deployments lists the releases of every app, newest first, each with its app."""
+    with apps_on(ctx) as apps:
+        made = [apps.create({"kind": "image", "image": IMAGE}) for _ in range(2)]
+        rows = [(d["app"]["id"], d["id"]) for d in apps.call("GET", "/deployments")]
+        want = [(a["id"], a["deployment"]["id"]) for a in reversed(made)]
+        ctx.metric("apps_listed_together", sum(w in rows for w in want))
+        if [r for r in rows if r in want] != want:
+            raise Fail(f"two apps just deployed are not both there, newest first: {rows[:4]}")
+
+
+@check("apps.env_merge", "lifecycle", kind="correctness", cost="light", serial=True)
+def env_merge(ctx):
+    """Two clients each set one variable at once, neither knowing the rest: the running app has both, and all it had."""
+    dockerfile = f"FROM {IMAGE}\nCMD env > /usr/share/nginx/html/env; exec nginx -g 'daemon off;'\n"
+    had = {"MODE": "a", "LEVEL": "info", "REGION": "one"}
+    with apps_on(ctx) as apps:
+        a = apps.create(_folder(ctx, {"Dockerfile": dockerfile}),
+                        runtime_env={**{k: {"value": v} for k, v in had.items()}, "TOKEN": {"value": "giga-token", "secret": True}})
+        apps.live(a["id"], a["deployment"]["id"])
+        merge = lambda env: apps.call("PATCH", f"/{a['id']}", {"env_mode": "merge", "runtime_env": env})
+        with ThreadPoolExecutor(2) as pool:
+            edits = list(pool.map(merge, ({"FIRST": {"value": "1"}}, {"SECOND": {"value": "2"}})))
+        apps.live(a["id"], max((e["deployment"] for e in edits), key=lambda d: d["seq"])["id"])
+        code, body = apps.visit(a, "/env")
+        runs = dict(line.split("=", 1) for line in body.splitlines() if "=" in line) if code == 200 else {}
+        ctx.metric("apps_env_kept", sum(runs.get(k) == v for k, v in had.items()))
+        want = {**had, "TOKEN": "giga-token", "FIRST": "1", "SECOND": "2"}
+        lost = sorted(k for k, v in want.items() if runs.get(k) != v)
+        if lost:
+            raise Fail(f"after two clients each set one variable, the running app (HTTP {code}) is without {lost}")
+        if merge({"MODE": {"value": "a"}})["redeploy_queued"]:
+            raise Fail("setting a variable to the value it has queued a release")

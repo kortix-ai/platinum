@@ -82,11 +82,11 @@ type chPrelaunch struct {
 }
 
 // prelaunchCH starts the gated launcher for a VM whose CH arguments are args
-// (nil for a create, which builds them later: only a VFIO launch's arguments
-// change its privilege drop, and a create with GPUs does not prelaunch), or
+// (nil for a create, which builds them later: only a launch with GPUs has more
+// in front of CH than the privilege drop, and that create does not prelaunch), or
 // returns nil when the classic launch must be used: the switch is off, there is
-// no systemd scope to hide, the launch keeps capabilities (VFIO), or an
-// argument cannot travel on one line.
+// no systemd scope to hide, the launch has GPUs, or an argument cannot travel on
+// one line.
 func prelaunchCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File) *chPrelaunch {
 	// nil arguments identifies CREATE; resume has a populated --restore argv
 	// and retains its measured, already-overlapped classic prelaunch.
@@ -117,7 +117,7 @@ func prelaunchRestoreCH(sandboxID string, cpu, ramMb int, chLog *os.File) *chPre
 // prelaunchCHVia is prelaunchCH with the scope's admission chosen: native first
 // tries the agent's own PID 1 connection, then systemd-run.
 func prelaunchCHVia(sandboxID string, cpu, ramMb int, args []string, chLog *os.File, kind string, native bool) *chPrelaunch {
-	if !chPrelaunchEnabled() || !useSystemdRun() || len(chKeepCaps(args)) > 0 {
+	if !chPrelaunchEnabled() || !useSystemdRun() || len(gpuArgs(args)) > 0 {
 		return nil
 	}
 	for _, a := range args {
@@ -133,7 +133,7 @@ func prelaunchCHVia(sandboxID string, cpu, ramMb int, args []string, chLog *os.F
 		}
 		p.id = id
 	}
-	exe := chExecArgvAs(args, p.id)
+	exe := chExecArgvAs(p.id)
 	p.bin = exe[len(exe)-1]
 	gate := chGateArgv(exe)
 	go func() {
