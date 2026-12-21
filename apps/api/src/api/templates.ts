@@ -1,6 +1,7 @@
 import { isLiveBrowserTemplate } from '../browsers/liveTemplate';
 import { Hono } from 'hono';
 import { publicTemplate } from './publicShape';
+import { plainRepoUrl } from '../repoUrl';
 import type { Context } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
@@ -1690,6 +1691,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
+    // The build clones the address it was given, a credential in it included. What
+    // is kept of it, on the template and in the audit log, is the address alone.
+    const shownRepo = plainRepoUrl(body.repo);
+
     const tplId = `tpl_${ulid()}`;
     const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
@@ -1704,7 +1709,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       rootfsPath: expectedRootfs,
       defaultCpu: body.default_cpu, defaultRamMb: body.default_ram_mb, defaultDiskGb: body.default_disk_gb,
       state: 'building',
-      image: `git:${body.repo}`.slice(0, 256),
+      image: `git:${shownRepo}`.slice(0, 256),
       entrypoint: null,
       capture: 'none',
       captureCondition: null,
@@ -1731,7 +1736,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
-      metadata: { name: body.name, source: 'git', repo: body.repo, ref: body.ref ?? null } });
+      metadata: { name: body.name, source: 'git', repo: shownRepo, ref: body.ref ?? null } });
     return c.json({
       id: tplId, name: body.name, state: 'building',
       message: 'build queued — poll GET /v1/templates for state=ready (or failed with build_logs)',

@@ -17,6 +17,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -305,3 +306,27 @@ def all_deployments(ctx):
         ctx.metric("apps_listed_together", sum(w in rows for w in want))
         if [r for r in rows if r in want] != want:
             raise Fail(f"two apps just deployed are not both there, newest first: {rows[:4]}")
+
+
+@check("apps.env_merge", "lifecycle", kind="correctness", cost="light", serial=True)
+def env_merge(ctx):
+    """Two clients each set one variable at once, neither knowing the rest: the running app has both, and all it had."""
+    dockerfile = f"FROM {IMAGE}\nCMD env > /usr/share/nginx/html/env; exec nginx -g 'daemon off;'\n"
+    had = {"MODE": "a", "LEVEL": "info", "REGION": "one"}
+    with apps_on(ctx) as apps:
+        a = apps.create(_folder(ctx, {"Dockerfile": dockerfile}),
+                        runtime_env={**{k: {"value": v} for k, v in had.items()}, "TOKEN": {"value": "giga-token", "secret": True}})
+        apps.live(a["id"], a["deployment"]["id"])
+        merge = lambda env: apps.call("PATCH", f"/{a['id']}", {"env_mode": "merge", "runtime_env": env})
+        with ThreadPoolExecutor(2) as pool:
+            edits = list(pool.map(merge, ({"FIRST": {"value": "1"}}, {"SECOND": {"value": "2"}})))
+        apps.live(a["id"], max((e["deployment"] for e in edits), key=lambda d: d["seq"])["id"])
+        code, body = apps.visit(a, "/env")
+        runs = dict(line.split("=", 1) for line in body.splitlines() if "=" in line) if code == 200 else {}
+        ctx.metric("apps_env_kept", sum(runs.get(k) == v for k, v in had.items()))
+        want = {**had, "TOKEN": "giga-token", "FIRST": "1", "SECOND": "2"}
+        lost = sorted(k for k, v in want.items() if runs.get(k) != v)
+        if lost:
+            raise Fail(f"after two clients each set one variable, the running app (HTTP {code}) is without {lost}")
+        if merge({"MODE": {"value": "a"}})["redeploy_queued"]:
+            raise Fail("setting a variable to the value it has queued a release")
