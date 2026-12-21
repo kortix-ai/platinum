@@ -22,6 +22,7 @@ import { appAuthority } from '../appDomain';
 import { cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
+import { recheckDomains } from './domainChecks';
 import { DRAIN_MS, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
 import { followBuildLog, saveAppLog } from './log';
 import { NotYet, Refused, platform, type Platform } from './platform';
@@ -488,9 +489,15 @@ export function startAppsWorker(isLeader: () => boolean, everyMs = 5000): void {
   started = true;
   let n = 0;
   setInterval(() => {
-    if (!isLeader() || !cfgBool(K.APPS_ENABLED)) return;
+    if (!isLeader()) return;
+    const minute = n++ % 12 === 0;
+    // With Apps off too: a domain proved before must not come back proved when Apps does, if its DNS moved on meanwhile.
+    if (minute) void recheckDomains().catch((e) => console.warn(`[apps] domain checks: ${e?.message ?? e}`));
+    if (!cfgBool(K.APPS_ENABLED)) return;
     kickApps();
-    if (n++ % 12 === 0) void sweepDeletedApps().then(() => closeAbandonedDeploys()).catch((e) => console.warn(`[apps] sweep: ${e?.message ?? e}`));
+    if (minute) {
+      void sweepDeletedApps().then(() => closeAbandonedDeploys()).catch((e) => console.warn(`[apps] sweep: ${e?.message ?? e}`));
+    }
   }, everyMs).unref?.();
 }
 onEnqueued(kickApps);
