@@ -47,6 +47,7 @@ export class Rig {
     this.edge = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req, srv) => this.serve(req, srv), idleTimeout: 60, websocket: { message(ws, m) { ws.send(m); } } });
     process.env.PT_EDGE_PORT = String(this.edge.port);
     const { appsRoute } = await import('../api/apps');
+    const { documented } = await import('./documented');
     const { apiOnError } = await import('../apiOnError');
     const { K, setConfig } = await import('../config');
     this.org = await makeOrg(this.pg);
@@ -59,6 +60,7 @@ export class Rig {
     await setConfig(K.ORG_OVERRIDES, { [this.org]: { tier: 'enterprise', apps: 20, templates: 2, inflight: 1000, maxTotalCpu: 100000, maxTotalRamMb: 100000000, maxTotalDiskGb: 10000000, spawnRatePerS: 1000, spawnBurst: 1000 } }, 'apps-rig');
     this.api = new Hono();
     this.api.use('*', async (c, next) => { c.set('auth', { orgId: this.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
+    this.api.use('*', documented);
     this.api.route('/', appsRoute);
     this.api.onError(apiOnError);
     this.agent = setInterval(() => {
@@ -89,6 +91,8 @@ export class Rig {
       await t`DELETE FROM credit_accounts WHERE org_id = ${this.org}`;
     });
     await cleanupOrg(this.pg, this.org);
+    const { undocumented } = await import('./documented');
+    if (undocumented.length) throw new Error(`the API reference is wrong (openapi/apps.ts): ${undocumented.join(' | ')}`);
   }
 
   // ── the host agent ──────────────────────────────────────────────────────

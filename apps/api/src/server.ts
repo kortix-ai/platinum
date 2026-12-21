@@ -1,6 +1,6 @@
 // Platinum control plane — Bun + Hono entry.
 
-import { configuredPublicAppOrigin, discoveryApiUrl, publicApiUrlForHost } from './publicUrl';
+import { configuredPublicAppOrigin, discoveryApiUrl, onHostedFleet, publicApiUrlForHost } from './publicUrl';
 import { trackCreatesFromTheStart } from './createCommit';
 import { capabilityLost } from './capabilityLoss';
 import { ensureVsockCaFile } from './vsockCa';
@@ -3653,7 +3653,7 @@ let bootOpenApiJSON: string | null = null;
 // their flag is off — a disabled feature is invisible, not merely 404.
 const hiddenApiPrefixes = (): string[] => [
   // Apps: granted per org at runtime (appsEnabled), so the public spec never names
-  // it. from-git is its build primitive, behind the same grant.
+  // it (openApiWithApps below is not the public one). from-git is its build primitive, behind the same grant.
   '/v1/apps', '/v1/templates/from-git',
   ...(cfgBool(K.BROWSERS_ENABLED) ? [] : ['/v1/browsers']),
   ...(cfgBool(K.RUNNERS_ENABLED) ? [] : ['/v1/runners']),
@@ -3693,7 +3693,20 @@ const hiddenApiPrefixes = (): string[] => [
   // them, so they are never in Platinum's spec or SDKs.
   ...compatBrowserPrefixes(),
 ];
+/**
+ * The spec with Apps in it, for a control plane of one's own (self-hosted, or a developer's) with flags.apps_enabled on:
+ * its /docs/api then shows them. The platinum.dev fleet never does, switched on or not: there only the organizations
+ * granted Apps may know of them. Made when first asked for, since the switch moves without a restart.
+ */
+let appsOpenApiJSON: string | null = null;
+async function openApiWithApps(): Promise<string | null> {
+  if (onHostedFleet() || !cfgBool(K.APPS_ENABLED)) return null;
+  const { appsOverlay } = await import('./openapi/apps');
+  return appsOpenApiJSON ??= JSON.stringify(generateOpenApi(app, hiddenApiPrefixes().filter((p) => p !== '/v1/apps'), appsOverlay()), null, 2);
+}
 app.get('/openapi.json', async (c) => {
+  const withApps = await openApiWithApps();
+  if (withApps !== null) return new Response(withApps, { headers: { 'cache-control': 'no-store', 'content-type': 'application/json' } });
   if (bootOpenApiJSON !== null) {
     return new Response(bootOpenApiJSON, { headers: { 'cache-control': 'public, max-age=300', 'content-type': 'application/json' } });
   }

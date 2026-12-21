@@ -7,6 +7,7 @@ import { cleanupOrg, makeOrg } from '../test/factories';
 
 process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
 const { appsRoute, pushTarget } = await import('./apps');
+const { documented } = await import('../apps/documented');
 const { apiOnError } = await import('../apiOnError');
 const { decryptEnv } = await import('../apps/env');
 const { releaseTemplateName } = await import('../apps/platform');
@@ -17,6 +18,7 @@ const pg = intPg(2);
 let org = '';
 const api = new Hono<{ Variables: { auth: any } }>();
 api.use('*', async (c, next) => { c.set('auth', { orgId: org, role: 'org', userId: null, apiKeyId: null }); await next(); });
+api.use('*', documented);
 api.route('/', appsRoute);
 api.onError(apiOnError);
 const call = async (method: string, path: string, body?: unknown) => {

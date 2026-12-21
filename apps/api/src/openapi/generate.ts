@@ -412,7 +412,10 @@ export function liveOps(app: Hono<any>, hidden: string[] = []): LiveOp[] {
   return out;
 }
 
-export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<string, unknown> {
+/** Operations and schemas that are not in the registry, for a document that is not the public one (openapi/apps.ts). */
+export type Overlay = { operations: Record<string, Record<string, unknown>>; components: Record<string, unknown> };
+
+export function generateOpenApi(app: Hono<any>, hidden: string[] = [], overlay?: Overlay): Record<string, unknown> {
   const paths: Record<string, Record<string, unknown>> = {};
   for (const { method, path, params } of liveOps(app, hidden)) {
     const m = method.toLowerCase();
@@ -443,6 +446,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
       ...(reqBody ? { requestBody: { content: { [REQUEST_MEDIA_TYPES[key] ?? 'application/json']: { schema: reqBody } } } } : {}),
       ...(secured ? { security: [{ bearerAuth: [] }] } : {}),
       responses,
+      ...overlay?.operations[key],
     };
   }
   const sortedPaths: Record<string, Record<string, unknown>> = {};
@@ -454,7 +458,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
     security: [{ bearerAuth: [] }],
     components: {
       securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer' } },
-      schemas: COMPONENTS,
+      schemas: overlay ? { ...COMPONENTS, ...overlay.components } : COMPONENTS,
     },
     paths: sortedPaths,
   };

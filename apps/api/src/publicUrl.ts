@@ -66,6 +66,15 @@ export function selfHostedApiOrigin(): string | undefined {
   return u.origin;
 }
 
+/**
+ * Whether this is one of the platinum.dev control planes, rather than a self-hosted one or a developer's: its public
+ * API URL is on platinum.dev or cannot be read, or it has none and runs in production. In doubt, yes.
+ */
+export function onHostedFleet(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (selfHostedApiOrigin()) return false;
+  return !!configuredPublicApiUrl()?.trim() || env.PT_PRODUCTION === '1';
+}
+
 /** The origins every control plane trusts: local dev servers and PT_AUTH_TRUSTED_ORIGINS. */
 export function baseTrustedOrigins(env: NodeJS.ProcessEnv = process.env): string[] {
   return [

@@ -15,6 +15,7 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, cleanupOrg } from '../test/factories';
 
 const { appsRoute, SLUG_HOLD_DAYS } = await import('./apps');
+const { documented } = await import('../apps/documented');
 const { setConfig, resetConfig, patchOrgOverride, K } = await import('../config');
 const ACTOR = 'test:apps-slughold';
 const SLUG = `held-${process.pid}`;
@@ -26,6 +27,7 @@ let orgA = '', orgB = '';
 const createAs = async (org: string, slug: string) => {
   const app = new Hono<any>();
   app.use('*', async (c: any, next: any) => { c.set('auth', { orgId: org, role: 'org', userId: null, apiKeyId: 'k_test', scopes: ['*'] }); await next(); });
+  app.use('*', documented);
   app.route('/v1/apps', appsRoute);
   const res = await app.request('/v1/apps', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ slug, port: 8080 }) });
   return { status: res.status, body: await res.json() as any };

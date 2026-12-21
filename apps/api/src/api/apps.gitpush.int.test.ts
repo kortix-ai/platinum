@@ -33,6 +33,7 @@ mock.module('../apps/deploys', () => ({
 
 const { Hono } = await import('hono');
 const { handleGitPush, appsRoute } = await import('./apps');
+const { documented } = await import('../apps/documented');
 const { setConfig, resetConfig, patchOrgOverride, K } = await import('../config');
 const { setUsageLimits } = await import('../spendLimits');
 const { setUserLimit } = await import('../userSpendLimits');
@@ -188,6 +189,7 @@ dbTest('billing enforced and the wallet is empty: 402 insufficient_credits, no r
 async function getAs(org: string, appId: string, scopes: string[] | undefined) {
   const view = new Hono<any>();
   view.use('*', async (c: any, next: any) => { c.set('auth', { orgId: org, role: 'org', userId: null, apiKeyId: 'k_test', scopes }); await next(); });
+  view.use('*', documented);
   view.route('/v1/apps', appsRoute);
   const res = await view.request(`/v1/apps/${appId}`);
   return { status: res.status, body: await res.json() as any };

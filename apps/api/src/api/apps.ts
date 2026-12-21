@@ -431,7 +431,9 @@ async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefi
   return { app, auth, id };
 }
 
-const CreateBody = z.object({
+// The bodies the routes take. The API reference is made from these (openapi/apps.ts), so a field added here needs its
+// line in FIELDS there.
+export const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
     .regex(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/, 'lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
   name: z.string().max(128).optional(),
@@ -450,7 +452,7 @@ const CreateBody = z.object({
   access_secret: z.string().min(8).max(512).nullable().optional(),
 });
 
-const PatchBody = z.object({
+export const PatchBody = z.object({
   name: z.string().max(128).nullable().optional(),
   source: SourceZ.optional(),
   port: z.number().int().min(1).max(65535).optional(),
@@ -467,6 +469,13 @@ const PatchBody = z.object({
   disk_gb: z.number().int().min(1).max(100).nullable().optional(),
   access_mode: z.enum(APP_ACCESS_MODES).optional(),
   access_secret: z.string().min(8).max(512).nullable().optional(),
+});
+
+export const DeployBody = z.object({ source: SourceZ.optional() });
+export const RollbackBody = z.object({ to_release: z.number().int().optional(), to_deployment_id: z.string().optional() });
+export const ConnectionBody = z.object({
+  name: z.string().max(128).optional(),
+  token: z.string().min(1).max(512),          // PAT (fine-grained github_pat_ or classic ghp_)
 });
 
 /** Why an access edit cannot be saved. */
@@ -660,10 +669,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/connections', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
-    const body = z.object({
-      name: z.string().max(128).optional(),
-      token: z.string().min(1).max(512),          // PAT (fine-grained github_pat_ or classic ghp_)
-    }).parse(await c.req.json());
+    const body = ConnectionBody.parse(await c.req.json());
     let login = '';
     try { login = (await patAccount(body.token)).login; }
     catch (e: any) { return c.json({ error: `token rejected by GitHub: ${String(e?.message ?? e)}`, code: 'bad_token' }, 400); }
@@ -825,7 +831,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const body = z.object({ source: SourceZ.optional() }).parse(await c.req.json().catch(() => ({})));
+    const body = DeployBody.parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source ?? app.source);
     if (bad) return c.json(bad, 400);
     const source = body.source ? sealSource(body.source, app.source) : app.source;
@@ -885,7 +891,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const body = z.object({ to_release: z.number().int().optional(), to_deployment_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
+    const body = RollbackBody.parse(await c.req.json().catch(() => ({})));
     const target = await rollbackTarget(app, body);
     if (!target) return c.json({ error: 'no earlier release to roll back to', code: 'no_rollback_target' }, 409);
     if (target.id === app.currentDeploymentId) return c.json({ error: `release ${target.seq} is the one running`, code: 'already_live' }, 409);
