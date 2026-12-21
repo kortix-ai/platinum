@@ -24,6 +24,22 @@
       "source": "the same script at b9bc9012d"
     },
     {
+      "name": "page reads that failed in one more kill, at the last commit of the stack",
+      "unit": "requests",
+      "after": 0,
+      "n": 7120,
+      "where": "local",
+      "source": "the same script at 81a500fcd, 15:40 to 15:41 UTC; 6,360 of them ended after the kill; 1 of 289 POSTs got the 503"
+    },
+    {
+      "name": "visits that failed while the host of one of two VMs never answered",
+      "unit": "visits",
+      "after": 0,
+      "n": 2346,
+      "where": "local",
+      "source": "a script on a local stack of 81a500fcd with real VMs, 15:47 to 15:49 UTC; the slowest took 2,019 ms"
+    },
+    {
       "name": "visits that failed while the host of one of two VMs refused connections",
       "unit": "visits",
       "after": 0,
@@ -67,12 +83,8 @@
   ],
   "not_measured": [
     {
-      "what": "a host that never answers, on real VMs",
-      "why": "measured in the test rig only, where the first visitor was sent on after two seconds and no one after was sent there"
-    },
-    {
-      "what": "the kills at the last commit of the stack",
-      "why": "they ran at b9bc9012d; sandboxProxy.ts and spread.ts are the same there"
+      "what": "the three kills of the first metric at the last commit of the stack",
+      "why": "they ran at b9bc9012d, where sandboxProxy.ts and spread.ts are the same; one more kill ran at 81a500fcd"
     },
     {
       "what": "pre-prod gate run on this head",
