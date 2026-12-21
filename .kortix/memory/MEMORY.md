@@ -37,6 +37,14 @@ any more (see "Access and keys" below). Read the prod DB on a CP with
 
 ## Non-obvious things that have burned us
 
+- **Zombie reaper events need their own context** (KRTX-5496, 2026-12-21):
+  console breadcrumbs are disabled. The aggregate's `pids`/`reportOnly` cannot
+  distinguish idle, aborted-transaction and active/ClientRead backends.
+  `flags.db_zombie_evidence` (off) retains up to 20 query-free samples with
+  fixed pool labels, ages and outcomes. `db/zombieBackends.test.ts` proves the
+  actual Sentry envelope; `db/zombieBackends.int.test.ts` proves Postgres recovery.
+  This diagnostic does not establish or fix the stuck-connection root cause.
+
 - **`invm-agent` is baked into the rootfs at build time.** Fixing it reaches
   sandboxes only when a template is **rebuilt** — existing boxes keep the old
   agent. Roll hosts so new builds pick it up.
