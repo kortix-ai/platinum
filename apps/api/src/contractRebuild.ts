@@ -94,7 +94,7 @@ export async function sweepRebuiltTemplates(now = Date.now()): Promise<string[] 
   const { internalRequest } = await import('./compat/core/dispatch');
   const gone: string[] = [];
   for (const t of rows.filter((r) => servedHere(r.region)).slice(0, SWEEP_MOST)) {
-    const auth: AuthCtx = { orgId: t.org_id, role: 'org', apiKeyId: null, scopes: ['templates:write'] };
+    const auth: AuthCtx = { orgId: t.org_id, role: 'org', apiKeyId: null, scopes: ['sandboxes:write'] }; // what the route is graded on
     const r = await internalRequest<{ error?: string }>(auth, 'DELETE', `/v1/templates/${t.id}`);
     if (r.status < 400) gone.push(t.id);
     else console.warn(`[templates] old copy ${t.id}: not deleted (${r.status}: ${r.body?.error ?? ''})`);

@@ -153,7 +153,7 @@ dbTest('nothing a caller sends makes a build free: a template named like an old 
 });
 
 dbTest('a rebuild refused before it began waits, and is not asked for at every create', async () => {
-  await pg`UPDATE hosts SET metadata = metadata || '{"cordoned": "true"}'::jsonb WHERE id = ${HOST}`; // no build host
+  await pg`UPDATE hosts SET state = 'draining' WHERE id = ${HOST}`; // no build host
   const spec = defaultImageSpec();
   const { resolveImageSpecToTemplate } = await import('./api/templates');
   const auth = { role: 'org', orgId: ORG, apiKeyId: null, userId: 'u_rebuild' } as any;
@@ -162,7 +162,7 @@ dbTest('a rebuild refused before it began waits, and is not asked for at every c
     expect(await ask()).toBe(OLD);
     await settle();
     expect(await rows()).toHaveLength(0);
-  } finally { await pg`UPDATE hosts SET metadata = metadata - 'cordoned' WHERE id = ${HOST}`; }
+  } finally { await pg`UPDATE hosts SET state = 'ready' WHERE id = ${HOST}`; }
   // The host is back; the rebuild still waits out its time.
   expect(await ask()).toBe(OLD);
   await settle();
