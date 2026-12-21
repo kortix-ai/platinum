@@ -47,6 +47,7 @@ export type ReleaseConfig = {
   port: number; health_path: string; health_allow_auth: boolean;
   cpu: number | null; ram_mb: number | null; disk_gb: number | null; region: string | null;
 };
+export type AppAccessMode = 'public' | 'password' | 'token';
 /** One sample of the live VM: epoch seconds, CPU % of its allocation, resident MB. */
 export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null };
 
@@ -86,6 +87,12 @@ export const apps = pgTable('apps', {
   autoDeployHold: text('auto_deploy_hold'),
   // The owner stopped the app: nothing but Start or a deploy of theirs wakes it.
   stoppedAt: timestamp('stopped_at', { withTimezone: true }),
+  // Who may open the app's URL (apps/access.ts): anyone, a visitor who knows the
+  // password, or a client sending the token. The secret is encrypted at rest
+  // and never returned. Read by the proxy, not by a release: a change applies
+  // at once, without a redeploy.
+  accessMode: text('access_mode').$type<AppAccessMode>().notNull().default('public'),
+  accessSecretEnc: jsonb('access_secret_enc').$type<{ n: string; c: string } | null>(),
   // created | deploying | running | degraded | stopped | failed
   state: text('state').notNull().default('created'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
