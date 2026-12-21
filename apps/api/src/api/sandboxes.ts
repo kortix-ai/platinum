@@ -9050,6 +9050,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(sbx.id), work_disk: await safeWorkDisk(sbx.id), recoverable: true });
     }
     if (!sbx) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // The edge asks whether a request may wake a VM that is down: for an app's, its app says.
+    if (hostAuth?.role === 'host' && sbx.autoResume === false && sbx.state !== 'running' && await (await import('../apps/sleep')).appWake(sbx)) sbx.autoResume = true;
     // Surface templateName (same field the list endpoint adds) so SDK
     // callers don't need a second fetch to render the template column.
     // Independent lookups, ONE round-trip latency instead of several. This
@@ -13506,15 +13508,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // treats as a definitive refusal (apps/edge/src/autoResume.ts REFUSED), so
     // it answers the request at once instead of polling for a start that will
     // never come. The owner's own /start and /resume are unaffected.
-    if (auth?.role === 'host' && sbx.autoResume === false) {
-      return c.json({ error: 'auto-resume is disabled for this sandbox; start it with POST /start', code: 'auto_resume_disabled', state: sbx.state }, 403);
-    }
-    // An app's VM: auto_resume alone does not say its app is still up on it
-    // (stopped, deleted, replaced, or its org lost Apps). See apps/sleep.ts.
-    const appId = (sbx.metadata as { app_id?: unknown } | null)?.app_id;
-    if (auth?.role === 'host' && typeof appId === 'string' && !(await (await import('../apps/sleep')).visitMayWake({ id, orgId: sbx.orgId, appId }))) {
-      return c.json({ error: 'the app this sandbox ran is not to be woken by a visit', code: 'auto_resume_disabled', state: sbx.state }, 403);
-    }
+    // An app's VM always has it off: its app says whether a visit may wake it
+    // (apps/sleep.ts), here, in the claim below and once it is claimed.
+    const byApp = auth?.role === 'host' && sbx.autoResume === false ? await (await import('../apps/sleep')).appWake(sbx) : null;
+    const notWoken = () => c.json({ error: 'auto-resume is disabled for this sandbox; start it with POST /start', code: 'auto_resume_disabled', state: sbx!.state }, 403);
+    if (auth?.role === 'host' && sbx.autoResume === false && !byApp) return notWoken();
     if (sbx.state !== 'running') { const refused = await restrictedStartRefusal(c, sbx); if (refused) return refused; }
     // A competing resume can observe the winner's claim during loadSbx, before
     // reaching our own UPDATE. Report the same typed conflict in both windows.
@@ -13553,7 +13551,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // route). The 402 leaves the box stopped; the edge logs and gives up.
     // A deleted organization must not be told it is short of credits: that
     // implies paying would fix it. One query, two distinct answers.
-    const gateReason = await creditGateBlockReason(sbx.orgId);
+    // The gate lets a start through when it cannot read the credit. Not for an
+    // app: anyone on the internet can ask for that one, again and again. 429 is
+    // a refusal the edge holds for 10 s and then asks about again.
+    const gate = byApp ? await (await import('../billingGate')).creditGateAnswer(sbx.orgId) : { reason: await creditGateBlockReason(sbx.orgId), looked: true };
+    if (!gate.looked) {
+      c.header('retry-after', '10');
+      return c.json({ error: "the organization's credit could not be checked; try again shortly", code: 'credit_check_unavailable' }, 429);
+    }
+    const gateReason = gate.reason;
     if (gateReason === 'org_deleted') {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
     }
@@ -13588,23 +13594,33 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
     // Every refusal below gives back exactly this claim (dropStartClaim, by its
     // token): a DELETE or a reaper that moved the row in between keeps it.
+    // A visit's leave to wake it is a condition of the claim: the owner may have
+    // taken it back since it was read, above, and been told so.
+    const leave = byApp ? byApp.claim() : auth?.role === 'host' ? sqlExpr`${sandboxes.autoResume}` : sqlExpr`true`;
     const resumeClaim = await db.execute(sqlExpr`
       WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
              lifecycle_claimed_at = NOW(), ${clockRestartSql()}
-       WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL AND ${notDeletingSql()}
+       WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL AND ${notDeletingSql()} AND ${leave}
        RETURNING id, state, lifecycle_claimed_at, extract(epoch from lifecycle_claimed_at)::text AS claim_token,
                  (SELECT billable_since FROM prev) AS prev_billable_since`);
     if (!(resumeClaim as any[]).length) {
       // The browsers expiry sweep holds its delete (browsers/lifetimeKey.ts): not a resume in flight.
       if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);
-      return (await joinOrRefuseStart(c, id, waitSince))
-        ?? c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
+      const joined = await joinOrRefuseStart(c, id, waitSince);
+      if (joined) return joined;
+      // Still down and nobody starting it: a visit's leave was taken back.
+      if (auth?.role === 'host' && ['stopped', 'archived'].includes((await loadResumeTarget())?.state ?? '')) return notWoken();
+      return c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
     }
     const claim: StartClaim = { state: (resumeClaim as any[])[0].state, token: (resumeClaim as any[])[0].claim_token };
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     await settleArchivedTail(sbx, (resumeClaim as any[])[0]);
+    if (byApp && !(await byApp.stands())) {
+      await dropStartClaim(id, claim, claim.state === 'unarchiving' ? 'archived' : 'stopped');
+      return notWoken();
+    }
     // The org pool, as on /start, for every caller including the edge's
     // auto-resume (orgPool.ts). Checked AFTER the claim, as /start does: the
     // claimed row is in the org's running sum, so concurrent resumes of an

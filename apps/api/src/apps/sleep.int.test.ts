@@ -2,8 +2,11 @@
 // The real routes, reconciler idle stop, monitor and proxy over a real Postgres
 // (apps/testRig.ts), with the host edge's wake played by the rig's edge.
 // Run: bun test src/apps/sleep.int.test.ts
+//
+// An app's VM keeps auto_resume off throughout: whether a visit wakes it is its app's to say (apps/sleep.ts).
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout } from 'bun:test';
 import { DB_READY, dbTest, intPg } from '../test/integration';
+import { makeSandbox } from '../test/factories';
 import { Rig } from './testRig';
 
 setDefaultTimeout(60_000);
@@ -49,7 +52,7 @@ describe('sleep when idle, wake on a request', () => {
     // Born always on, so its health check cannot find it asleep; the monitor gives it the policy.
     expect(await policy(a.vm)).toMatchObject({ auto_stop_minutes: 0, auto_resume: false });
     await monitorPass();
-    expect(await policy(a.vm)).toMatchObject({ state: 'running', auto_stop_minutes: 5, auto_resume: true, auto_archive_days: 0 });
+    expect(await policy(a.vm)).toMatchObject({ state: 'running', auto_stop_minutes: 5, auto_resume: false, auto_archive_days: 0 });
     expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ sleep_after_minutes: 5, state: 'running', health: 'healthy' });
 
     // A health probe neither wakes it nor counts as a visit.
@@ -119,7 +122,7 @@ describe('turning it on and off', () => {
 
     const on = await rig.call('PATCH', `/${a.id}`, { sleep_after_minutes: 10 });
     expect([on.status, on.body.sleep_after_minutes, on.body.redeploy_queued]).toEqual([200, 10, false]);
-    expect(await policy(a.vm)).toMatchObject({ auto_stop_minutes: 10, auto_resume: true });
+    expect(await policy(a.vm)).toMatchObject({ auto_stop_minutes: 10, auto_resume: false });
     const off = await rig.call('PATCH', `/${a.id}`, { sleep_after_minutes: null });
     expect([off.body.sleep_after_minutes, off.body.redeploy_queued]).toEqual([null, false]);
     expect(await policy(a.vm)).toMatchObject({ auto_stop_minutes: 0, auto_resume: false });
@@ -144,15 +147,18 @@ describe('turning it on and off', () => {
     // The edge was never asked, so nothing could wake it.
     expect([rig.hints.length, rig.wakes.length]).toEqual([hints, wakes]);
 
-    // An edit while it is stopped leaves its VM unwakeable; the monitor too.
+    // An edit while it is stopped leaves its VM as it is; the monitor too.
     await rig.call('PATCH', `/${a.id}`, { sleep_after_minutes: 7 });
     await monitorPass();
     expect(await policy(a.vm)).toMatchObject({ state: 'stopped', auto_stop_minutes: 5, auto_resume: false });
 
     const go = await rig.call('POST', `/${a.id}/start`);
     expect(go.status).toBe(200);
-    expect(await policy(a.vm)).toMatchObject({ auto_stop_minutes: 7, auto_resume: true });
     await rig.until('the VM to run', async () => (await policy(a.vm)).state === 'running');
+    await monitorPass();
+    expect(await policy(a.vm)).toMatchObject({ auto_stop_minutes: 7 });
+    await idle(a.vm);
+    expect((await rig.visit(a.slug)).status).toBe(200);
     await remove(a.id);
   });
 
@@ -168,6 +174,7 @@ describe('turning it on and off', () => {
     await rig.until('the VM to run', async () => (await policy(a.vm)).state === 'running');
 
     // A start that failed is a recovery, not sleep.
+    await monitorPass();
     await pg`UPDATE sandboxes SET state = 'failed-start' WHERE id = ${a.vm}`;
     await monitorPass();
     expect(await runtime(a.id)).toMatchObject({ detail: 'the VM is failed-start', restarts: 1 });
@@ -180,77 +187,193 @@ describe('turning it on and off', () => {
     await monitorPass();
     const back = await rig.until('a new VM', async () => { const x = await rig.app(a.id); return x.current_sandbox_id !== now.current_sandbox_id && x.state === 'running' && x; });
     await monitorPass();
-    expect(await policy(back.current_sandbox_id)).toMatchObject({ auto_stop_minutes: 5, auto_resume: true });
+    expect(await policy(back.current_sandbox_id)).toMatchObject({ auto_stop_minutes: 5, auto_resume: false });
     await remove(a.id);
   });
 });
 
-describe('who may wake it', () => {
-  /** Its preview URL and the edge's own /resume, both asked now; the cached route is dropped first. */
-  const tryWake = async (vm: string) => {
-    const { forgetPreviewRoute } = await import('../previewRouteCache');
-    // Exposed publicly, as POST /:id/expose leaves it.
-    await pg`UPDATE sandboxes SET exposed_ports = '[8080]', metadata = metadata || '{"exposures":{"8080":{"public":true,"has_token":false}}}' WHERE id = ${vm}`;
-    forgetPreviewRoute(vm);
-    const asked = rig.hints.length;
-    const visit = await rig.preview(vm);
-    const [hint] = rig.hints.slice(asked);
-    if (!hint) throw new Error(`the edge was not asked: ${visit.status} ${visit.body}`);
-    const resume = await rig.resume(vm);
-    return { visit: visit.status, mayWake: hint.autoResume, resume: resume.status, code: resume.body?.code };
-  };
-  const REFUSED = { visit: 503, mayWake: false, resume: 403, code: 'auto_resume_disabled' };
+const asleep = async (minutes = 5) => { const a = await live({ sleep_after_minutes: minutes }); await monitorPass(); await idle(a.vm); return a; };
 
-  dbTest('an organization that lost Apps: neither the preview URL of a sleeping app nor /resume wakes it, until it has Apps again', async () => {
+describe('who may wake it', () => {
+  const REFUSED = { status: 403, code: 'auto_resume_disabled' };
+  const resume = async (vm: string) => { const r = await rig.resume(vm); return { status: r.status, code: r.body?.code }; };
+  const starts = async (vm: string) => (await commands(vm, 'sandbox.start')).length;
+  /** Run `during` while the edge's /resume waits for the organization's credit, then let it go on. */
+  const whileWaking = async (vm: string, during: () => Promise<void>) => {
+    const held = await pg.reserve();
+    try {
+      await held`BEGIN`;
+      await held`LOCK TABLE credit_accounts IN ACCESS EXCLUSIVE MODE`;
+      const waking = resume(vm);
+      await rig.until('the wake to ask for credit', async () => (await pg`SELECT 1 FROM pg_locks WHERE relation = 'credit_accounts'::regclass AND NOT granted`).length > 0);
+      await during();
+      await held`COMMIT`;
+      return await waking;
+    } finally { await held`ROLLBACK`.catch(() => {}); held.release(); }
+  };
+
+  dbTest('a Stop, or a lost grant, that lands while a visit is waking the app wins', async () => {
     const { patchOrgOverride } = await import('../config');
-    const a = await live({ sleep_after_minutes: 5 });
-    await monitorPass();
-    await idle(a.vm);
+    const a = await asleep();
+    expect(await whileWaking(a.vm, async () => { expect((await rig.call('POST', `/${a.id}/stop`)).status).toBe(200); })).toEqual(REFUSED);
+    expect([(await policy(a.vm)).state, await starts(a.vm)]).toEqual(['stopped', 0]);
+
+    await pg`UPDATE apps SET stopped_at = NULL WHERE id = ${a.id}`;
+    let old: any;
+    try {
+      expect(await whileWaking(a.vm, async () => { ({ old } = await patchOrgOverride(rig.org, { unset: ['apps'] }, 'apps-rig')); })).toEqual(REFUSED);
+    } finally { await patchOrgOverride(rig.org, { set: { apps: old.apps as number } }, 'apps-rig'); }
+    expect([(await policy(a.vm)).state, await starts(a.vm)]).toEqual(['stopped', 0]);
+    expect((await resume(a.vm)).status).toBe(200);
+    await remove(a.id);
+  });
+
+  dbTest('a Stop in the same instant as the claim: the claim is given back, or the VM is stopped as soon as it is up', async () => {
+    const a = await asleep();
+    // Commits with the claim, so the claim itself cannot have seen it.
+    await pg.unsafe(`CREATE OR REPLACE FUNCTION rig_stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      UPDATE apps SET stopped_at = now() WHERE current_sandbox_id = NEW.id; RETURN NULL; END $$;
+      CREATE TRIGGER rig_stop AFTER UPDATE ON sandboxes FOR EACH ROW WHEN (OLD.state = 'stopped' AND NEW.state = 'starting') EXECUTE FUNCTION rig_stop()`);
+    try { expect(await resume(a.vm)).toEqual(REFUSED); } finally { await pg`DROP TRIGGER rig_stop ON sandboxes`; }
+    expect([(await policy(a.vm)).state, await starts(a.vm)]).toEqual(['stopped', 0]);
+
+    // The other order: the VM was already starting when the owner stopped it.
+    await pg`UPDATE apps SET stopped_at = NULL WHERE id = ${a.id}`;
+    await pg`UPDATE sandboxes SET state = 'starting' WHERE id = ${a.vm}`;
+    expect((await rig.call('POST', `/${a.id}/stop`)).body.state).toBe('stopped');
+    await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${a.vm}`;
+    await rig.until('the VM to stop', async () => (await policy(a.vm)).state === 'stopped');
+    expect((await commands(a.vm, 'sandbox.stop')).at(-1)!.payload.discardMemory).toBe(true);
+    await remove(a.id);
+  });
+
+  dbTest('only an app that is up on this VM, sleeps when idle and whose organization has Apps', async () => {
+    const { patchOrgOverride } = await import('../config');
+    const a = await asleep();
+    const edgeSees = async () => (await rig.asEdge('GET', `/${a.vm}`)).body.autoResume;
+    expect(await edgeSees()).toBe(true);
+
     const { old } = await patchOrgOverride(rig.org, { unset: ['apps'] }, 'apps-rig');
     try {
-      expect(await tryWake(a.vm)).toEqual(REFUSED);
-      expect(await policy(a.vm)).toMatchObject({ state: 'stopped', auto_resume: true });
+      expect(await resume(a.vm)).toEqual(REFUSED);
+      expect((await rig.visit(a.slug)).status).toBe(404);
     } finally { await patchOrgOverride(rig.org, { set: { apps: old.apps as number } }, 'apps-rig'); }
-    expect(await tryWake(a.vm)).toMatchObject({ visit: 200, mayWake: true });
+    for (const no of [{ stopped_at: new Date() }, { deleted_at: new Date() }, { sleep_after_minutes: null }, { current_sandbox_id: 'sbx_another' }]) {
+      const [was] = await pg`SELECT ${pg(Object.keys(no))} FROM apps WHERE id = ${a.id}`;
+      await pg`UPDATE apps SET ${pg(no as any)} WHERE id = ${a.id}`;
+      expect([await resume(a.vm), await edgeSees()]).toEqual([REFUSED, false]);
+      await pg`UPDATE apps SET ${pg(was as any)} WHERE id = ${a.id}`;
+    }
+
+    // The VM's own preview URL is not the app's: it wakes nothing.
+    await pg`UPDATE sandboxes SET exposed_ports = '[8080]', metadata = metadata || '{"exposures":{"8080":{"public":true,"has_token":false}}}' WHERE id = ${a.vm}`;
+    const asked = rig.hints.length;
+    expect((await rig.preview(a.vm)).status).not.toBe(200);
+    expect(rig.hints.slice(asked).map((h) => h.autoResume)).toEqual([false]);
+    expect(await starts(a.vm)).toBe(0);
+    expect((await rig.visit(a.slug)).status).toBe(200);
     await remove(a.id);
   });
 
-  dbTest('a stopped app, one made always on and a replaced VM are not woken, whatever auto_resume says; a metadata.app_id that names no app decides nothing', async () => {
-    const a = await live({ sleep_after_minutes: 5 });
-    await monitorPass();
-    await rig.call('POST', `/${a.id}/stop`);
-    await rig.until('the VM to stop', async () => (await policy(a.vm)).state === 'stopped');
-    await pg`UPDATE sandboxes SET auto_resume = true WHERE id = ${a.vm}`;
-    expect(await tryWake(a.vm)).toEqual(REFUSED);
+  dbTest('a customer\'s own sandbox: its auto_resume decides, whatever app_id its metadata says and whether or not credit can be read', async () => {
+    const a = await asleep();
+    const template = (await rig.release(a.d)).template_id;
+    const own = async (autoResume: boolean, appId: string) => {
+      const id = await makeSandbox(pg, { orgId: rig.org, templateId: template, hostId: rig.host }, { state: 'stopped' });
+      await pg`UPDATE sandboxes SET auto_resume = ${autoResume}, metadata = ${pg.json({ app_id: appId })} WHERE id = ${id}`;
+      return id;
+    };
+    expect((await resume(await own(true, a.id))).status).toBe(200);
+    expect((await resume(await own(true, 'customer-7'))).status).toBe(200);
+    expect(await resume(await own(false, a.id))).toEqual(REFUSED);
 
-    await pg`UPDATE apps SET stopped_at = NULL, sleep_after_minutes = NULL WHERE id = ${a.id}`;
-    expect(await tryWake(a.vm)).toEqual(REFUSED);
-    await pg`UPDATE apps SET sleep_after_minutes = 5, current_sandbox_id = 'sbx_another' WHERE id = ${a.id}`;
-    expect(await tryWake(a.vm)).toEqual(REFUSED);
-
-    // A customer's own app_id on a sandbox of theirs.
-    await pg`UPDATE sandboxes SET metadata = metadata || '{"app_id":"customer-7"}' WHERE id = ${a.vm}`;
-    expect(await tryWake(a.vm)).toMatchObject({ visit: 200, mayWake: true });
-    await pg`UPDATE apps SET current_sandbox_id = ${a.vm} WHERE id = ${a.id}`;
+    const plain = await own(true, a.id);
+    const { K, setConfig, resetConfig } = await import('../config');
+    await setConfig(K.BILLING_ENFORCED, true, 'apps-sleep-test');
+    await pg`ALTER TABLE credit_accounts RENAME TO credit_accounts_away`;
+    try {
+      expect(await resume(a.vm)).toEqual({ status: 429, code: 'credit_check_unavailable' });
+      expect([(await policy(a.vm)).state, await starts(a.vm)]).toEqual(['stopped', 0]);
+      expect((await resume(plain)).status).toBe(200);
+    } finally {
+      await pg`ALTER TABLE credit_accounts_away RENAME TO credit_accounts`;
+      await resetConfig(K.BILLING_ENFORCED, 'apps-sleep-test');
+    }
+    // They hold the app's template, which its deletion gives up.
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE org_id = ${rig.org} AND id <> ${a.vm} AND deleted_at IS NULL`;
     await remove(a.id);
   });
+});
 
-  dbTest('a Stop during a health pass wins: before the pass sets the sleep policy, or while it does', async () => {
+describe('the monitor and the owner', () => {
+  dbTest('a VM that falls asleep while the monitor looks at it stays asleep, and costs no recovery', async () => {
     const { __setMonitorPlatformForTests } = await import('./monitor');
     const { platform } = await import('./platform');
-    for (const during of ['vmState', 'syncSleepPolicy'] as const) {
-      // Just deployed, so the pass finds a VM without the policy.
+    for (const during of ['probe', 'stopVm'] as const) {
       const a = await live({ sleep_after_minutes: 5 });
-      let stops = 0;
-      const stop = async () => { if (!stops++) expect((await rig.call('POST', `/${a.id}/stop`)).status).toBe(200); };
-      __setMonitorPlatformForTests(during === 'vmState'
-        ? { vmState: async (id) => { const seen = await platform.vmState(id); await stop(); return seen; } }
-        : { syncSleepPolicy: async (d, id, minutes) => { await stop(); return platform.syncSleepPolicy(d, id, minutes); } });
+      await monitorPass();
+      await pg`UPDATE app_runtime SET unhealthy_since = now() - interval '5 minutes' WHERE app_id = ${a.id}`;
+      __setMonitorPlatformForTests(during === 'probe'
+        ? { probe: async () => { await idle(a.vm); return { kind: 'no_answer', detail: 'gone' }; } }
+        : { probe: async () => ({ kind: 'no_answer', detail: 'hung' }), stopVm: async (d, id) => { await idle(a.vm); return platform.stopVm(d, id); } });
       try { await monitorPass(); } finally { __setMonitorPlatformForTests(null); }
-      expect(stops).toBeGreaterThan(0);
-      expect((await policy(a.vm)).auto_resume).toBe(false);
+      await monitorPass();
+      expect(await commands(a.vm, 'sandbox.start')).toHaveLength(0);
+      expect(await runtime(a.id)).toMatchObject({ health: 'sleeping', restarts: 0, next_restart_at: null });
       await remove(a.id);
     }
+  });
+
+  dbTest('made always on while asleep, it is started though its recoveries ran out and the first tries fail', async () => {
+    const { HEALTH, __setMonitorPlatformForTests } = await import('./monitor');
+    const { platform } = await import('./platform');
+    const down = { status: 503, body: { error: 'try again' }, retryAfterS: null };
+    for (const failing of ['syncSleepPolicy', 'startVm'] as const) {
+      const a = await live({ sleep_after_minutes: 5 });
+      await monitorPass();
+      await idle(a.vm);
+      await pg`UPDATE app_runtime SET restarts = ${HEALTH.maxRecoveries} WHERE app_id = ${a.id}`;
+      let left = 2;
+      const real = platform[failing] as any;
+      const flaky = async (...x: any[]) => (left-- > 0 ? down : real(...x));
+      (platform as any)[failing] = flaky;
+      __setMonitorPlatformForTests({ [failing]: flaky });
+      try {
+        expect((await rig.call('PATCH', `/${a.id}`, { sleep_after_minutes: null })).status).toBe(200);
+        for (let i = 0; i < 3; i++) await monitorPass();
+      } finally { (platform as any)[failing] = real; __setMonitorPlatformForTests(null); }
+      await rig.until('the VM to run', async () => (await policy(a.vm)).state === 'running');
+      await monitorPass();
+      expect(await policy(a.vm)).toMatchObject({ auto_stop_minutes: 0 });
+      expect(await runtime(a.id)).toMatchObject({ health: 'healthy', restarts: 0 });
+      await remove(a.id);
+    }
+  });
+
+  dbTest('a restart of a sleeping app boots it cold from its own disk, also when the process that took it is gone', async () => {
+    const memory = async (vm: string) => (await pg`SELECT op, payload->>'discardMemory' AS cold FROM host_commands WHERE sandbox_id = ${vm} AND op IN ('sandbox.start', 'sandbox.stop') ORDER BY created_at`).map((c) => c.op === 'sandbox.start' ? 'start' : c.cold ? 'stop cold' : 'stop');
+    // Its memory can only be let go of by a stop, so it is woken for one.
+    const COLD: Awaited<ReturnType<typeof memory>> = ['stop', 'start', 'stop cold', 'start'];
+    const a = await asleep(5);
+    expect((await rig.call('POST', `/${a.id}/restart`)).status).toBe(202);
+    await rig.until('it to boot', async () => (await memory(a.vm)).length >= 4 && (await policy(a.vm)).state === 'running');
+    expect(await memory(a.vm)).toEqual(COLD);
+    expect((await rig.app(a.id)).current_sandbox_id).toBe(a.vm);
+    await rig.until('the restart to be over', async () => (await rig.call('GET', `/${a.id}`)).body.state === 'running');
+    await monitorPass();
+    expect(await runtime(a.id)).toMatchObject({ health: 'healthy', detail: null, restarts: 0 });
+    await remove(a.id);
+
+    // Only the health passes carry it on.
+    const b = await asleep(5);
+    await pg`UPDATE app_runtime SET detail = 'restarting without its memory' WHERE app_id = ${b.id}`;
+    for (let i = 0; i < 8; i++) {
+      await monitorPass();
+      await rig.until('settled', async () => ['running', 'stopped'].includes((await policy(b.vm)).state));
+    }
+    expect(await memory(b.vm)).toEqual(COLD);
+    expect(await runtime(b.id)).toMatchObject({ health: 'healthy', restarts: 0 });
+    await remove(b.id);
   });
 });
 
@@ -276,16 +399,43 @@ describe('across releases', () => {
       expect(v3.sandbox_id).not.toBe(v1.sandbox_id);
 
       await monitorPass();
-      expect(await policy(v3.sandbox_id)).toMatchObject({ auto_stop_minutes: 5, auto_resume: true });
+      expect(await policy(v3.sandbox_id)).toMatchObject({ auto_stop_minutes: 5, auto_resume: false });
       await deploy(a.id, 'web:2');
       const v5 = await rollback(a.id, 3);
       expect([v5.status, v5.sandbox_id]).toEqual(['live', v3.sandbox_id]);
       // Always on until the monitor sees it live, as a VM the deploy boots.
       expect(await policy(v3.sandbox_id)).toMatchObject({ state: 'running', auto_stop_minutes: 0, auto_resume: false });
       await monitorPass();
-      expect(await policy(v3.sandbox_id)).toMatchObject({ auto_stop_minutes: 5, auto_resume: true });
+      expect(await policy(v3.sandbox_id)).toMatchObject({ auto_stop_minutes: 5, auto_resume: false });
       await remove(a.id);
     } finally { TUNING.drainMs = 0; }
+  });
+
+  dbTest('until a rollback goes live the release it replaces sleeps and wakes by its own policy, and one the owner sets meanwhile stays', async () => {
+    const a = await live({});
+    await rig.call('PATCH', `/${a.id}`, { sleep_after_minutes: 5 });
+    const v2 = await deploy(a.id, 'web:2');
+    await monitorPass();
+    await idle(v2.sandbox_id);
+    for (const chosen of [undefined, 9]) {
+      rig.holdBoots = true;
+      const back = (await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body.deployment.id;
+      try {
+        await rig.until('the rollback to boot', async () => (await rig.release(back)).status === 'booting');
+        expect((await rig.app(a.id)).sleep_after_minutes).toBe(5);
+        if (chosen) await rig.call('PATCH', `/${a.id}`, { sleep_after_minutes: chosen });
+        expect(await rig.visit(a.slug)).toEqual({ status: 200, body: `sandbox ${(await rig.app(a.id)).current_sandbox_id}` });
+      } finally { rig.holdBoots = false; }
+      const d = await rig.ended(back);
+      expect(d.status).toBe('live');
+      expect((await rig.app(a.id)).sleep_after_minutes).toBe(chosen ?? null);
+      await monitorPass();
+      expect((await policy(d.sandbox_id)).auto_stop_minutes).toBe(chosen ?? 0);
+      // Again, from a sleeping release.
+      if (!chosen) { await rig.call('PATCH', `/${a.id}`, { sleep_after_minutes: 5 }); await monitorPass(); await idle(d.sandbox_id); }
+    }
+    await rig.settled(a.id);
+    await remove(a.id);
   });
 
   dbTest('a rollback to a release from before the policy is always on, whether or not its shape was recorded', async () => {

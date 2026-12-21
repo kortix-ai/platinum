@@ -319,8 +319,8 @@ def scale_to_zero(ctx):
             code, s, _ = ctx.req("GET", f"/v1/sandboxes/{vm}", retry_503=False)
             if code != 200:
                 return None
-            return (s.get("autoStopMinutes", s.get("auto_stop_minutes")), s.get("autoResume", s.get("auto_resume")))
-        _until("the live VM to take the app's sleep policy", lambda: policy() == (1, True), 60, 2)
+            return s.get("autoStopMinutes", s.get("auto_stop_minutes"))
+        _until("the live VM to take the app's sleep policy", lambda: policy() == 1, 60, 2)
         # Idle a minute, then the reconciler's next pass; nothing here may visit it.
         _until("the app to fall asleep", lambda: apps.call("GET", f"/{a['id']}")["state"] == "sleeping", 300, 5)
         t0 = time.monotonic()

@@ -14,7 +14,7 @@ import { resolveAppsRootSecret } from '../bootSecrets';
 import type { AppBuild } from '../api/templates';
 import { db } from '../db/client';
 import { gitConnections } from './schema';
-import { sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
+import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { execInvm } from '../invmAgent';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
@@ -79,11 +79,11 @@ export async function sourceToken(orgId: string, source: AppRow['source']): Prom
 }
 
 export type BuildState = { state: 'building' | 'ready' | 'failed' | 'gone'; logs: string };
-/** autoStopMinutes and autoResume: the VM's sleep policy as it is set now. */
+/** autoStopMinutes and autoResume: as they are set on the VM now. */
 export type VmState = { state: string; error: string | null; autoStopMinutes?: number | null; autoResume?: boolean };
 
-/** What a VM's sleep policy is for an app sleeping after `minutes` idle (0 = always on). */
-export const sleepPolicy = (minutes: number) => ({ auto_stop_minutes: minutes, auto_resume: minutes > 0 });
+/** An app's VM falls asleep after `minutes` idle (0 = never). Who wakes it is the app's to say, never auto_resume (apps/sleep.ts). */
+export const sleepPolicy = (minutes: number) => ({ auto_stop_minutes: minutes, auto_resume: false });
 
 export const platform = {
   /** Start this release's build, or find the one already started. Returns its template. */
@@ -202,14 +202,20 @@ export const platform = {
     const { sandboxesRoute } = await import('../api/sandboxes');
     return loopback(sandboxesRoute, releaseAuth(d), 'POST', `/${sandboxId}/stop?memory=discard`);
   },
+  /** Whether a VM that is down was last stopped without its memory, so its next start boots it fresh. */
+  async stoppedCold(sandboxId: string): Promise<boolean> {
+    const [stop] = await db.select({ discard: sql<boolean>`COALESCE((${hostCommands.payload}->>'discardMemory')::boolean, false)` }).from(hostCommands)
+      .where(and(eq(hostCommands.sandboxId, sandboxId), eq(hostCommands.op, 'sandbox.stop'))).orderBy(desc(hostCommands.createdAt)).limit(1);
+    return stop?.discard === true;
+  },
   async startVm(d: DeploymentRow, sandboxId: string): Promise<LoopbackResult> {
     const { sandboxesRoute } = await import('../api/sandboxes');
     return loopback(sandboxesRoute, releaseAuth(d), 'POST', `/${sandboxId}/start`);
   },
   /**
-   * Sleep after `minutes` idle and wake on the next request, or (0) stay on.
-   * Idle, the reconciler stops the VM with its memory, so the request that
-   * wakes it resumes the app as it was rather than booting it.
+   * Fall asleep after `minutes` idle, or (0) stay on. Idle, the reconciler stops
+   * the VM with its memory, so the request that wakes it resumes the app as it
+   * was rather than booting it.
    */
   async syncSleepPolicy(d: DeploymentRow, sandboxId: string, minutes: number): Promise<LoopbackResult> {
     const { sandboxesRoute } = await import('../api/sandboxes');

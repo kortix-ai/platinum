@@ -23,12 +23,12 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
 import { enqueueDeploy, liveRelease, releaseConfig } from './deploys';
-import { refusalText } from './loopback';
+import { refusalText, type LoopbackResult } from './loopback';
 import { platform, sleepPolicy, type Platform, type VmState } from './platform';
 import { appDeployments, appRuntime, apps } from './schema';
 import type { AppMetricPoint } from './schema';
-import { applySleepPolicy, sleepMinutesOf } from './sleep';
-import { PENDING, passes, refreshAppState, type AppRow, type DeploymentRow } from './state';
+import { sleepMinutesOf } from './sleep';
+import { COLD_RESTART, PENDING, RESTARTING, isRestarting, passes, refreshAppState, type AppRow, type DeploymentRow } from './state';
 
 export const HEALTH = {
   everyMs: 10_000,
@@ -55,12 +55,14 @@ const FRESH = { unhealthySince: null, restarts: 0, nextRestartAt: null, detail: 
 export const markLive = (appId: string) => write(appId, { ...FRESH, health: 'healthy', healthySince: new Date(), checkedAt: new Date() });
 /** The owner started or stopped the app: nothing is known yet, and recovery may run again. */
 export const markUnknown = (appId: string) => write(appId, { ...FRESH, health: 'unknown', healthySince: null });
-/** Its VM was asked to stop so that it can boot fresh; the next look starts it. */
-export const markRestarting = (appId: string) => write(appId, { ...FRESH, health: 'unknown', healthySince: null, detail: RESTARTING });
-const RESTARTING = 'restarting';
+/** The owner wants it up: started, or (cold) without the memory it has now. Carried out by carryOut, and by every health pass until it is. */
+export const markRestarting = (appId: string, cold = false) => write(appId, { ...FRESH, health: 'unknown', healthySince: null, detail: cold ? COLD_RESTART : RESTARTING });
 
 /** How long until the next recovery may run, after `done` of them. */
 export const backoffMs = (done: number): number => Math.min(HEALTH.maxBackoffMs, HEALTH.firstBackoffMs * 2 ** done);
+
+/** On its way to another state. */
+const MOVING = ['provisioning', 'starting', 'stopping', 'migrating', 'unarchiving', 'resuming', 'archiving'];
 
 /** One look at one app. */
 export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
@@ -75,12 +77,16 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
     return;
   }
   await keepSleepPolicy(app, d, vm);
+  if (isRestarting(rt?.detail) && (await step(app, d, rt!.detail!, vm)).took) return;
   if (vm.state === 'running') {
     const cfg = releaseConfig(d, app);
     const seen = await on.probe(app.currentSandboxId, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) });
     await sample(app, rt, now);
+    const ok = seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth);
+    // It went down after it was read, to sleep or stopped: the answer says nothing about the app.
+    if (!ok && (await on.vmState(app.currentSandboxId)).state !== 'running') return;
     if (seen.kind === 'unreachable') return write(app.id, { health: 'unknown', detail: seen.detail, checkedAt: now });
-    if (seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth)) {
+    if (ok) {
       const since = rt?.health === 'healthy' && rt.healthySince ? rt.healthySince : now;
       const settled = now.getTime() - since.getTime() >= HEALTH.settledMs;
       return write(app.id, { health: 'healthy', detail: null, checkedAt: now, healthySince: since, unhealthySince: null, ...(settled ? { restarts: 0, nextRestartAt: null } : {}) });
@@ -92,67 +98,141 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
     await write(app.id, { health: sick ? 'unhealthy' : rt?.health ?? 'unknown', detail, checkedAt: now, unhealthySince: since, healthySince: null });
     if (sick) await recover(app, rt, now, async () => {
       const r = await on.stopVm(d, app.currentSandboxId!);
+      if (r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress') return NOT_OURS;
       // The next look finds it stopped and starts it: nothing to lose if this process goes away in between.
-      return r.status < 400 || r.body?.code === 'sandbox_not_running' ? null : refusalText(r);
+      return r.status < 400 ? null : refusalText(r);
     }, 'restarted');
     return;
   }
-  if (['provisioning', 'starting', 'stopping', 'migrating', 'unarchiving', 'resuming', 'archiving'].includes(vm.state)) {
-    return write(app.id, { health: 'unknown', detail: rt?.detail === RESTARTING ? RESTARTING : `the VM is ${vm.state}`, checkedAt: now });
+  if (MOVING.includes(vm.state)) {
+    return write(app.id, { health: 'unknown', detail: isRestarting(rt?.detail) ? rt!.detail : `the VM is ${vm.state}`, checkedAt: now });
   }
   // Asleep: stopped for idleness, with its memory. The next request wakes it,
   // and the monitor must not. A cold restart's stop is not sleep.
-  if (vm.state === 'stopped' && sleepMinutesOf(app) > 0 && rt?.detail !== RESTARTING) {
+  if (vm.state === 'stopped' && sleepMinutesOf(app) > 0 && !isRestarting(rt?.detail)) {
     // Written once as it falls asleep, not on every look at a sleeping app.
     if (rt?.health !== 'sleeping') await write(app.id, { health: 'sleeping', detail: SLEEPING, checkedAt: now, unhealthySince: null, healthySince: null });
     return;
   }
-  // Down. A stop this monitor asked for is on its way back up, so the start
-  // after it is the same recovery, not another one.
+  // Down.
   const gone = vm.state === 'gone' || (vm.state !== 'stopped' && vm.state !== 'archived' && vm.state !== 'failed-start');
   await write(app.id, { health: 'unhealthy', detail: gone ? 'the VM no longer exists' : `the VM is ${vm.state}`, checkedAt: now, unhealthySince: rt?.unhealthySince ?? now, healthySince: null });
-  const rebuild = async () => {
-    const [pending] = await db.select({ id: appDeployments.id }).from(appDeployments)
-      .where(and(eq(appDeployments.appId, app.id), inArray(appDeployments.status, PENDING as string[]))).limit(1);
-    // A deploy under way brings its own VM.
-    if (!pending) await enqueueDeploy(app.id, { trigger: 'manual', createdBy: d.createdBy, commit: d.commit, restore: d });
-    return null;
-  };
+  const rebuild = () => bootAgain(app, d);
   const start = async () => {
-    const r = await on.startVm(d, app.currentSandboxId!);
-    // It never ran, so there is no disk to start again from.
-    if (r.body?.code === 'sandbox_not_startable') return rebuild();
-    if (r.status >= 400) return refusalText(r);
+    const r = await startLive(app, d);
+    if (r && r.status >= 400) return refusalText(r);
     await write(app.id, { health: 'unknown', unhealthySince: null });
     return null;
   };
-  if (!gone && rt?.detail === RESTARTING && await start() === null) return;
   await recover(app, rt, now, gone ? rebuild : start, gone ? 'booted again' : 'started');
+}
+
+/** Boot the live release again, from its template. */
+async function bootAgain(app: AppRow, d: DeploymentRow): Promise<null> {
+  const [pending] = await db.select({ id: appDeployments.id }).from(appDeployments)
+    .where(and(eq(appDeployments.appId, app.id), inArray(appDeployments.status, PENDING as string[]))).limit(1);
+  // A deploy under way brings its own VM.
+  if (!pending) await enqueueDeploy(app.id, { trigger: 'manual', createdBy: d.createdBy, commit: d.commit, restore: d });
+  return null;
+}
+
+/** Start the app's VM, unless the app was stopped, deleted or moved off it since it was read. null = nothing to answer for. */
+async function startLive(app: AppRow, d: DeploymentRow): Promise<LoopbackResult | null> {
+  const now = await fresh(app.id);
+  if (!now || now.stoppedAt || now.currentSandboxId !== app.currentSandboxId) return null;
+  const r = await on.startVm(d, app.currentSandboxId!);
+  // It never ran, so there is no disk to start again from.
+  if (r.body?.code === 'sandbox_not_startable') return bootAgain(app, d);
+  return r.body?.code === 'in_progress' ? null : r;
+}
+
+const fresh = async (appId: string): Promise<AppRow | undefined> =>
+  (await dbGlobal.select().from(apps).where(and(eq(apps.id, appId), isNull(apps.deletedAt))).limit(1))[0];
+
+// ── what the owner asked for ──────────────────────────────────────────────
+
+/**
+ * One move of the VM toward what app_runtime.detail says the owner asked for
+ * (state.ts RESTARTING, COLD_RESTART). None of it is a recovery, which run out.
+ * `took`: this look is over, the app's health is not the question yet.
+ * `refused`: what the VM's own route said no with, for the one who asked.
+ */
+async function step(app: AppRow, d: DeploymentRow, detail: string, vm: VmState): Promise<{ took: boolean; refused?: LoopbackResult }> {
+  if (vm.state === 'running') {
+    if (detail !== COLD_RESTART) return { took: false };
+    const r = await on.stopVm(d, app.currentSandboxId!);
+    if (r.status < 400) { await write(app.id, { detail: RESTARTING }); return { took: true }; }
+    // It is going down by itself, with its memory: wait for that, then wake it to stop it without.
+    if (r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress') return { took: true };
+    await write(app.id, { detail: refusalText(r) });
+    return { took: true, refused: r };
+  }
+  // Asleep with its memory, it is woken first: a stop is what lets go of the
+  // memory and keeps the disk, and only a running VM can be stopped.
+  if (vm.state !== 'stopped' && vm.state !== 'archived' && vm.state !== 'failed-start') return { took: false };
+  const r = await startLive(app, d);
+  if (!r || r.status < 400) { await write(app.id, { health: 'unknown', unhealthySince: null }); return { took: true }; }
+  // Nothing the app or its owner can change: asked again at the next look, however many it takes.
+  return { took: r.status >= 500, refused: r };
+}
+
+/**
+ * Do now what the next health passes would for an app its owner just stopped,
+ * started or restarted, so that it does not wait for them. Returns once the
+ * first move is made, with its refusal; the rest goes on by itself.
+ */
+export async function carryOut(appId: string): Promise<LoopbackResult | null> {
+  const move = async (): Promise<{ again: boolean; refused?: LoopbackResult }> => {
+    const app = await fresh(appId);
+    const d = app && await liveRelease(app);
+    if (!app?.currentSandboxId || !d) return { again: false };
+    const vm = await on.vmState(app.currentSandboxId);
+    const settling = MOVING.includes(vm.state);
+    if (app.stoppedAt) {
+      // Woken just before it was stopped: down as soon as it is up.
+      if (vm.state === 'running') await on.stopVm(d, app.currentSandboxId);
+      return { again: settling };
+    }
+    const [rt] = await db.select().from(appRuntime).where(eq(appRuntime.appId, appId)).limit(1);
+    if (!isRestarting(rt?.detail)) return { again: false };
+    if (settling) return { again: true };
+    const { took, refused } = await step(app, d, rt!.detail!, vm);
+    return { again: took && !refused, refused };
+  };
+  const first = await move();
+  if (first.again) void (async () => {
+    for (let i = 0; i < 240; i++) { await Bun.sleep(500); if (!(await move()).again) break; }
+    await refreshAppState(appId);
+  })().catch((e) => console.warn(`[apps] ${appId}: ${e?.message ?? e}`));
+  return first.refused ?? null;
 }
 
 const SLEEPING = 'sleeping until the next request';
 
 /**
  * Give the live VM the app's sleep policy when it has another: a deploy boots
- * it always on, and an edit or a start that could not reach it is put right
- * here. `app` and `vm` were read a moment ago and only say that it may differ:
- * what is set is the app's policy now, and nothing on a VM it no longer serves
- * from (a Stop during this pass).
+ * it always on, and an edit that could not reach it is put right here. Nothing
+ * but when it falls asleep hangs on it: whether a visit wakes it does not.
  */
 async function keepSleepPolicy(app: AppRow, d: DeploymentRow, vm: VmState): Promise<void> {
   if (vm.autoStopMinutes === undefined || (vm.state !== 'running' && vm.state !== 'stopped')) return;
   const want = sleepPolicy(sleepMinutesOf(app));
   if ((vm.autoStopMinutes ?? 0) === want.auto_stop_minutes && vm.autoResume === want.auto_resume) return;
-  await applySleepPolicy(on, d, app.currentSandboxId!);
+  const r = await on.syncSleepPolicy(d, app.currentSandboxId!, sleepMinutesOf(app));
+  if (r.status >= 400) console.warn(`[apps] ${app.id}: sleep policy not set on ${app.currentSandboxId}: ${refusalText(r)}`);
 }
 
+/** The VM went down before a recovery reached it. */
+const NOT_OURS = Symbol('not ours');
 /** Run one bounded recovery, if one is allowed now. */
-async function recover(app: AppRow, rt: Runtime | undefined, now: Date, act: () => Promise<string | null>, what: string): Promise<void> {
+async function recover(app: AppRow, rt: Runtime | undefined, now: Date, act: () => Promise<string | null | typeof NOT_OURS>, what: string): Promise<void> {
   const done = rt?.restarts ?? 0;
   if (done >= HEALTH.maxRecoveries || (rt?.nextRestartAt && rt.nextRestartAt > now)) return;
   // Counted before it runs: a recovery that takes this process down with it still counts.
   await write(app.id, { restarts: done + 1, nextRestartAt: new Date(now.getTime() + backoffMs(done)) });
   const why = await act();
+  // Asleep, or stopped by someone else: not a recovery, and nothing for the next look to start.
+  if (why === NOT_OURS) return write(app.id, { restarts: done, nextRestartAt: rt?.nextRestartAt ?? null });
   console.warn(`[apps] ${app.id}: unhealthy, ${why ? `could not be ${what}: ${why}` : `${what} (${done + 1}/${HEALTH.maxRecoveries})`}`);
   if (why) await write(app.id, { detail: why });
   else if (what === 'restarted') await write(app.id, { detail: RESTARTING, unhealthySince: null, health: 'unknown' });

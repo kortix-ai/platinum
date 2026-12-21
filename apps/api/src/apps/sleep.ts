@@ -1,57 +1,48 @@
-// Scale to zero: which VM may sleep, and who may wake it.
+// Scale to zero: may a visitor's request wake this app's VM now?
 //
-// An app's sleep policy lives on its VM (auto_stop_minutes, auto_resume), and
-// the VM outlives what allowed it: its app can be stopped, deleted, moved to
-// another VM or lose Apps. So the policy is set from the app as it is at that
-// moment, and a visit's wake asks the app again.
-import { and, eq } from 'drizzle-orm';
+// The app's row is the only answer. Its VM's own auto_resume stays off, so
+// nothing that copies, forgets or races a setting can let a visit wake it: what
+// is not proven from the row here is refused, as for any sandbox with
+// auto_resume off. The VM only carries when to fall asleep (auto_stop_minutes).
+import { and, eq, gt, isNull, sql, type SQL } from 'drizzle-orm';
 import { appsEnabled } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { apps } from './schema';
-import type { Platform } from './platform';
-import type { AppRow, DeploymentRow } from './state';
+import type { AppRow } from './state';
 
 /** Minutes the app's VM may idle before it sleeps; 0 = always on. */
 export const sleepMinutesOf = (a: Pick<AppRow, 'sleepAfterMinutes'>): number =>
   a.sleepAfterMinutes && a.sleepAfterMinutes > 0 ? a.sleepAfterMinutes : 0;
 
-/** The app is up, and this is the VM it is up on. */
-const servesFrom = (a: AppRow | undefined, sandboxId: string): a is AppRow =>
-  !!a && !a.deletedAt && !a.stoppedAt && a.currentSandboxId === sandboxId && appsEnabled(a.orgId);
+/** Leave to wake one app's VM for a visit, asked again as the wake goes on. */
+export type AppWake = {
+  /** The same leave as a condition of the statement that claims the start. */
+  claim(): SQL;
+  /**
+   * After the claim committed. A Stop writes the app first and then looks at
+   * the VM: either this read sees the Stop, or the Stop sees the VM starting.
+   * Read where apps are written: a region's own copy of the row may be behind.
+   */
+  stands(): Promise<boolean>;
+};
 
 /**
- * Whether a visitor's request may wake this sandbox, as far as the app it runs
- * is concerned. `appId` is its metadata.app_id, which anyone may set on a
- * sandbox of their own: one that names no app of its organization is not an
- * app's VM, and its own auto_resume decides.
+ * Leave to wake this sandbox, or null. metadata.app_id is the caller's own to
+ * set, so it only says which row to ask: the row must name this sandbox as the
+ * one its app is up on, which only a deploy writes.
  */
-export async function visitMayWake(s: { id: string; orgId: string; appId: string }): Promise<boolean> {
-  const [a] = await db.select().from(apps).where(and(eq(apps.id, s.appId), eq(apps.orgId, s.orgId))).limit(1);
-  return !a || (servesFrom(a, s.id) && sleepMinutesOf(a) > 0);
-}
-
-/**
- * Set the app's sleep policy, as it is now, on its VM. False = not set: the app
- * no longer serves from it, or the VM could not be changed, which the next
- * health pass puts right.
- *
- * A Stop writes stopped_at before it turns auto_resume off. So one that lands
- * while the policy is being set is seen by the second read, and undone here;
- * one that lands after that read turns auto_resume off after us.
- */
-export async function applySleepPolicy(on: Pick<Platform, 'syncSleepPolicy' | 'neverWakeOnVisit'>, d: DeploymentRow, sandboxId: string): Promise<boolean> {
-  const read = async () => (await dbGlobal.select().from(apps).where(eq(apps.id, d.appId)).limit(1))[0];
-  const app = await read();
-  if (!servesFrom(app, sandboxId)) return false;
-  try {
-    const r = await on.syncSleepPolicy(d, sandboxId, sleepMinutesOf(app));
-    if (r.status >= 400) throw new Error(r.body?.error ?? `request refused (${r.status})`);
-  } catch (e: any) {
-    console.warn(`[apps] ${d.appId}: sleep policy not set on ${sandboxId}: ${e?.message ?? e}`);
-    return false;
-  }
-  if (servesFrom(await read(), sandboxId)) return true;
-  await on.neverWakeOnVisit(d, sandboxId);
-  return false;
+export async function appWake(s: { id: string; orgId: string; metadata: unknown }): Promise<AppWake | null> {
+  const appId = (s.metadata as { app_id?: unknown } | null)?.app_id;
+  if (typeof appId !== 'string') return null;
+  const mayWake = and(
+    eq(apps.id, appId), eq(apps.orgId, s.orgId), eq(apps.currentSandboxId, s.id),
+    isNull(apps.deletedAt), isNull(apps.stoppedAt), gt(apps.sleepAfterMinutes, 0),
+  )!;
+  const ask = async (from: typeof db) => appsEnabled(s.orgId) && (await from.select({ id: apps.id }).from(apps).where(mayWake).limit(1)).length === 1;
+  if (!await ask(db)) return null;
+  return {
+    claim: () => (appsEnabled(s.orgId) ? sql`EXISTS (SELECT 1 FROM ${apps} WHERE ${mayWake})` : sql`false`),
+    stands: () => ask(dbGlobal as typeof db),
+  };
 }

@@ -161,11 +161,15 @@ export class Rig {
     return new Response(`sandbox ${hint.id}`, { status: plan.status ?? 200, headers: { 'x-pt-edge-served': '1' } });
   }
 
-  /** The edge's POST /v1/sandboxes/:id/resume, with its host's key. */
-  async resume(id: string): Promise<{ status: number; body: any }> {
+  /** A call to /v1/sandboxes as the edge makes it, with its host's key. */
+  async asEdge(method: string, path: string): Promise<{ status: number; body: any }> {
     const { sandboxesRoute } = await import('../api/sandboxes');
     const { loopback } = await import('./loopback');
-    const r = await loopback(sandboxesRoute, { role: 'host', hostId: this.host, orgId: 'org_admin', apiKeyId: 'key_rig' } as any, 'POST', `/${id}/resume`);
+    return loopback(sandboxesRoute, { role: 'host', hostId: this.host, orgId: 'org_admin', apiKeyId: 'key_rig' } as any, method, path);
+  }
+  /** The edge's POST /v1/sandboxes/:id/resume. */
+  async resume(id: string): Promise<{ status: number; body: any }> {
+    const r = await this.asEdge('POST', `/${id}/resume`);
     this.wakes.push({ sandboxId: id, status: r.status, code: r.body?.code ?? null });
     return r;
   }

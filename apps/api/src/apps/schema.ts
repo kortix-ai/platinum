@@ -48,6 +48,8 @@ export type ReleaseConfig = {
   cpu: number | null; ram_mb: number | null; disk_gb: number | null; region: string | null;
   /** Idle minutes before the VM sleeps; null = always on. Absent on releases from before it. */
   sleep_after_minutes?: number | null;
+  /** A rollback's: the app's policy its own takes the place of when it goes live (apps/state.ts switchApp). */
+  sleep_replaces?: number | null;
 };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';

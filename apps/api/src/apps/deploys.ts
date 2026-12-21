@@ -46,8 +46,8 @@ export const configOf = (a: AppRow): ReleaseConfig => ({
  * A release's shape without its sleep policy: what a VM must be rebuilt or
  * booted again for. The policy is set on the live VM in place (apps/monitor.ts).
  */
-export const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes'> => {
-  const { sleep_after_minutes: _sleep, ...shape } = c;
+export const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces'> => {
+  const { sleep_after_minutes: _sleep, sleep_replaces: _was, ...shape } = c;
   return shape;
 };
 
@@ -77,6 +77,8 @@ export async function enqueueDeploy(appId: string, o: {
   restore?: DeploymentRow;
   /** Recorded as a rollback to `restore` (a rebuild of the live release restores it without being one). */
   rollbackOf?: string | null;
+  /** The sleep policy the app gets when this goes live, in place of the one it has (null = always on). */
+  sleepAfterMinutes?: number | null;
 }): Promise<DeploymentRow> {
   const row = await db.transaction(async (tx) => {
     await lockApp(tx, appId);
@@ -90,7 +92,8 @@ export async function enqueueDeploy(appId: string, o: {
     const adopted = o.restore ? await adoptVm(tx, o.restore.id) : null;
     const [d] = await tx.insert(appDeployments).values({
       id: `dpl_${ulid()}`, appId, orgId: app.orgId, seq: (last?.seq ?? 0) + 1,
-      source: app.source, commit, envSnapshot: app.runtimeEnv, buildEnv: app.buildEnv, config: configOf(app),
+      source: app.source, commit, envSnapshot: app.runtimeEnv, buildEnv: app.buildEnv,
+      config: { ...configOf(app), ...(o.sleepAfterMinutes !== undefined ? { sleep_after_minutes: o.sleepAfterMinutes, sleep_replaces: app.sleepAfterMinutes } : {}) },
       buildKey: buildKeyOf(app.source, commit, app.buildEnv),
       templateId: o.restore?.templateId ?? null, sandboxId: adopted, rollbackOf: o.rollbackOf ?? null,
       status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,
@@ -127,7 +130,7 @@ async function adoptVm(tx: Tx, deploymentId: string): Promise<string | null> {
   if (!d?.sandboxId) return null;
   // Always on until it is live again, as a VM a deploy boots is (platform.ts
   // createVm): asleep before its health check, it would fail the rollback.
-  const [vm] = await tx.update(sandboxes).set({ autoStopMinutes: 0, autoResume: false })
+  const [vm] = await tx.update(sandboxes).set({ autoStopMinutes: 0 })
     .where(and(eq(sandboxes.id, d.sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
   if (!vm) return null;
   await tx.update(appDeployments).set({ vmRetiredAt: new Date() }).where(eq(appDeployments.id, deploymentId));
