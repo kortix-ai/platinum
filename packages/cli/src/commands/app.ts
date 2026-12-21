@@ -256,16 +256,20 @@ const SET_ARGS = {
   port: { type: 'string', description: 'Port the app listens on' },
   'health-path': { type: 'string', description: 'Health check path; it must answer 2xx or 3xx' },
   ...SLEEP_ARG,
+  access: { type: 'string', description: 'Who may open the URL: public, password or token' },
+  'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 const set = defineCommand({
-  meta: { name: 'set', description: 'Change an app\'s settings. A new port or health path deploys again; a name or --sleep-after needs no redeploy.' },
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port or health path deploys again; a name, --sleep-after or --access needs no redeploy.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
   run: handler(async (ctx, args) => {
     const body = checkSettings(settingsOfExisting(args));
     if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
     const r = await ctx.client.patch(`/v1/apps/${args.id}`, body);
+    // An API from before access rules ignores them, and the app would stay as open as it was.
+    if (body.access_mode && r?.access_mode !== body.access_mode) throw new CliError('this server does not support --access: who can open the app did not change', 'update the server');
     if (r?.redeploy_queued) return queued(ctx, args, args.id, r.deployment, 'saved, deploying');
-    const now = Object.keys(body).every((k) => k === 'name' || k === 'sleep_after_minutes');
+    const now = Object.keys(body).every((k) => ['name', 'sleep_after_minutes', 'access_mode', 'access_secret'].includes(k));
     note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));
     // A stopped app neither sleeps nor wakes on a request until it is started.
     if ('sleep_after_minutes' in body) note(ctx, paint.dim((r?.state === 'stopped' ? '  once started: ' : '  ') + (body.sleep_after_minutes ? `sleeps after ${body.sleep_after_minutes} idle minutes; the next request wakes it` : 'always on')));

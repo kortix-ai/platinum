@@ -39,9 +39,10 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   'user_spend_limits', 'cloud_providers',
   // configuration
   'app_config',
-  // org-owned definitions edited in the dashboard: apps and secrets (a
+  // org-owned definitions edited in the dashboard: apps (with their custom
+  // domains, written through dbGlobal in api/apps.ts) and secrets (a
   // sandbox's BINDINGS to a secret are regional, see below)
-  'apps', 'org_secrets', 'org_secret_versions',
+  'apps', 'app_custom_domains', 'org_secrets', 'org_secret_versions',
   // agent profiles: named sets of an org's secrets, used by creates in every region (agentProfiles/).
   'agent_profiles',
   // ChatGPT sign-ins behind a profile's Codex login: refreshed by the global leader only, through
