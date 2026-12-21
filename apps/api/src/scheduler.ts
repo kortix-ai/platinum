@@ -199,7 +199,8 @@ function liveHoldings(where: SQL): SQL {
              COALESCE(SUM(gpus), 0)::int     AS gpus
         FROM ${sandboxes}
        WHERE deleted_at IS NULL
-         AND state NOT IN (${sql.join(CAPACITY_FREE_STATES.map((st) => sql`${st}`), sql`, `)})
+         -- CAPACITY_FREE_STATES, spelled as the partial indexes are: they serve no other text (liveDiskIndex.int.test.ts).
+         AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
          AND ${where}
        GROUP BY host_id`;
 }
@@ -229,7 +230,7 @@ export async function reconcileHostCapacity(excludeSandboxId: string | null = nu
      WHERE NOT EXISTS (
        SELECT 1 FROM ${sandboxes} s
         WHERE s.host_id = h.id AND s.deleted_at IS NULL
-          AND s.state NOT IN (${sql.join(CAPACITY_FREE_STATES.map((st) => sql`${st}`), sql`, `)})
+          AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
           AND ${excludeSandboxId ? sql`s.id <> ${excludeSandboxId}` : sql`true`}
      )
        AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
@@ -2369,13 +2370,13 @@ type HeldSandbox = {
  * sandbox at its DELETE, before its host confirms it, and a sandbox resumed in place is counted only by the next one.
  * Subtracting then would take another's, so the counters stop at what everything else holds: the live sum without
  * this sandbox plus the reservations still in flight, the recompute's own bound. It can leave room booked for up to
- * RESERVATION_GRACE_S; it cannot book a host below what it holds. 'live' leaves the reservations out, for a sandbox
- * that is most likely booked and whose own reservation would hold its room. Always, in full, for a deleted row. `freedBefore`: a DELETE
+ * RESERVATION_GRACE_S (a sandbox created moments ago is itself among those reservations), until a recompute; it cannot
+ * book a host below what it holds. Always for a deleted row. `freedBefore`: a DELETE
  * marks the row 'stopping' whatever it was, so its command says when there was nothing left to give back
  * (hostCommandPolicy.ts enqueueDeleteWithTombstone).
  */
 export async function releaseSandboxCapacity(
-  row: HeldSandbox, tx: DBOrTx, o: { freedBefore?: boolean; maybeUnbooked?: boolean | 'live' } = {},
+  row: HeldSandbox, tx: DBOrTx, o: { freedBefore?: boolean; maybeUnbooked?: boolean } = {},
 ): Promise<void> {
   if (!row.hostId || o.freedBefore || (CAPACITY_FREE_STATES as readonly string[]).includes(row.state)) return;
   const held = { cpu: row.cpu, ram: guestRamMb(row), disk: row.diskGb, gpus: row.gpus ?? 0 };
@@ -2383,22 +2384,8 @@ export async function releaseSandboxCapacity(
   // The host's row first, on its own: a reservation that holds it commits before the statement below looks, so what
   // that statement reads as in flight includes it.
   await tx.execute(sql`SELECT 1 FROM ${hosts} WHERE id = ${row.hostId} FOR NO KEY UPDATE`);
-  // Created moments ago, its own reservation still reads as in flight, and it is not: its sandbox is the one leaving.
-  // Which row is its own is not recorded, so only when it must have one that still counts: a create the scheduler
-  // placed (a named host's writes none), young enough for the row not to have aged out. The oldest of its shape: one
-  // for a sandbox still to come was written later.
-  if (row.deletedAt) await tx.execute(sql`
-    DELETE FROM ${hostRecentReservations} WHERE id = (
-      SELECT r.id FROM ${hostRecentReservations} r, ${sandboxes} s
-       WHERE s.id = ${row.id} AND s.created_at > now() - make_interval(secs => ${RESERVATION_GRACE_S - 5})
-         AND EXISTS (SELECT 1 FROM ${templates} t WHERE t.id = s.template_id AND t.host_id IS NULL)
-         AND EXISTS (SELECT 1 FROM ${hostCommands} c WHERE c.sandbox_id = s.id AND c.op IN ('sandbox.create', 'sandbox.restore_clone'))
-         AND r.host_id = ${row.hostId} AND r.cpu = ${held.cpu} AND r.ram_mb = ${held.ram} AND r.gpus = ${held.gpus} AND r.disk_gb >= ${held.disk}
-         AND r.at > now() - make_interval(secs => ${RESERVATION_GRACE_S})
-       ORDER BY r.at LIMIT 1)`);
-  const inFlight = !!row.deletedAt || o.maybeUnbooked !== 'live';
   const give = (column: AllocColumn, n: number, live: SQL) =>
-    sql`GREATEST(h.${sql.raw(column)} - ${n}::int, LEAST(h.${sql.raw(column)}, ${live}${inFlight ? sql` + ${recentReserved(column)}` : sql``}), 0)`;
+    sql`GREATEST(h.${sql.raw(column)} - ${n}::int, LEAST(h.${sql.raw(column)}, ${live} + ${recentReserved(column)}), 0)`;
   await tx.execute(sql`
     UPDATE ${hosts} h
        SET cpu_allocated     = ${give('cpu_allocated', held.cpu, sql`COALESCE(l.cpu, 0)`)},
