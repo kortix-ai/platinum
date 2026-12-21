@@ -195,8 +195,9 @@ def test_a_waited_update_whose_release_failed_raises() -> None:
         assert isinstance(r, PlatinumError) and r.code == "release_not_live" and r.body == failed
         assert "health check failed" in str(r)
 
-    for no_proof in [{}, {"deployment": None}, {"deployment": {}}, {"deployment": {"id": "dep_9", "status": ""}},
-                     {"deployment": {"id": "dep_9"}}]:
+    no_proofs: List[Dict[str, Any]] = [{}, {"deployment": None}, {"deployment": {}},
+                                       {"deployment": {"id": "dep_9", "status": ""}}, {"deployment": {"id": "dep_9"}}]
+    for no_proof in no_proofs:
         answer = {"id": "app_1", "redeploy_queued": True, **no_proof}
         for r in _both(lambda a: a.update("app_1", port=3000, wait_for_live=True),
                        lambda req: httpx.Response(200, json=answer)):
