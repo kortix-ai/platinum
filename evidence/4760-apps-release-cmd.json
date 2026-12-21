@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-release-cmd",
   "pr": 4760,
-  "commit": "ed55c2159a959d2fe9b3d80477bb0cbe47a81d86",
+  "commit": "a7b05e29d5c4092e0088d44da62238858eaf6f92",
   "claim": "An app can run a command, such as a database migration, once before each release serves: 1 of 1 wrote its file on the app's volume before the release went live, where 0 of 1 did before.",
   "metrics": [
     {
@@ -18,14 +18,14 @@
       "name": "requests to the live release that failed while one command failed and one was cancelled",
       "unit": "requests",
       "after": 0,
-      "n": 12,
+      "n": 10,
       "where": "local",
       "source": "apps_release_cmd_lost of apps.release_cmd on this commit; n is apps_release_cmd_requests"
     },
     {
       "name": "three releases with a command (live, failed, cancelled), first create to last check",
       "unit": "s",
-      "after": 26.6,
+      "after": 24.5,
       "n": 1,
       "where": "local",
       "source": "apps_release_cmd_s of apps.release_cmd on this commit"
@@ -33,7 +33,7 @@
   ],
   "tests": [
     {
-      "id": "verify/giga/checks_apps.py::apps.release_cmd",
+      "id": "verify/giga/checks_apps_release_cmd.py::apps.release_cmd",
       "kind": "giga",
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.release_cmd",
       "result": "pass",
@@ -59,10 +59,10 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "ed55c2159a959d2fe9b3d80477bb0cbe47a81d86",
+      "commit": "a7b05e29d5c4092e0088d44da62238858eaf6f92",
       "result": "pass",
-      "detail": "apps.release_cmd passed on real VMs, one run, one app: a command wrote its file on the shared volume before the release served, one that exits 7 failed its release, and one was cancelled while it ran and its VM went. Each of the 3 ran once, and none of 12 requests to the live release failed.",
-      "source": "the giga command in tests[], on a local stack that serves shared volumes, 2026-12-21 08:07 UTC"
+      "detail": "apps.release_cmd passed on real VMs, one run, one app: a command wrote its file on the shared volume before the release served, one that exits 7 failed its release, and one was cancelled while it ran and its VM went. Each of the 3 ran once, and none of 10 requests to the live release failed. apps.volumes passed too. The check was in checks_apps.py then, and was moved word for word since.",
+      "source": "the giga command in tests[], on a local stack that serves shared volumes, 2026-12-21 10:09 to 10:12 UTC"
     }
   ],
   "not_measured": [
