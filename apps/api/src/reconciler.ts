@@ -49,7 +49,7 @@ import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { ENV_BY_REF_KEY } from './hostCommandEnv';
 import { BUILDER_ORG_ID, burstColdPayloadFor, inflightBuilders } from './seedBaker';
-import { GUEST_RAM_SQL, expiredRecentReservations, guestRamMb, recomputedAllocation, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { GUEST_RAM_SQL, expiredRecentReservations, guestRamMb, reconcileHostCapacity, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { poolPlacementForSandbox, poolTiers } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
@@ -3052,44 +3052,7 @@ async function cycle(): Promise<void> {
   // here, otherwise the reconciler undoes the release on its next tick
   // (verified bug: cap=21 → /stop releases → cap=17 → reconciler tick →
   // cap=21 again. Stopped sandboxes became permanent capacity ghosts.)
-  await db.execute(sql`
-    WITH live AS (
-      SELECT host_id,
-             COALESCE(SUM(cpu), 0)::int      AS cpu,
-             -- Its guest RAM: a burst RAM sandbox holds more than it asked for (scheduler.ts GUEST_RAM_SQL).
-             COALESCE(SUM(${GUEST_RAM_SQL}), 0)::int   AS ram_mb,
-             COALESCE(SUM(disk_gb), 0)::int  AS disk_gb,
-             COALESCE(SUM(gpus), 0)::int     AS gpus
-        FROM ${sandboxes}
-       WHERE deleted_at IS NULL
-         AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-       GROUP BY host_id
-    )
-    UPDATE hosts h
-       SET cpu_allocated      = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`)},
-           ram_allocated_mb   = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`)},
-           disk_allocated_gb  = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`)},
-           gpu_allocated      = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`)}
-      FROM live l
-     WHERE h.id = l.host_id
-       AND ${regionScope(sql`h.region`)}
-  `);
-  // Hosts with zero live sandboxes need to be zeroed too.
-  await db.execute(sql`
-    UPDATE hosts h
-       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`)},
-           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`)},
-           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`)},
-           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`)}
-     WHERE NOT EXISTS (
-       SELECT 1 FROM ${sandboxes} s
-        WHERE s.host_id = h.id
-          AND s.deleted_at IS NULL
-          AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-     )
-       AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
-       AND ${regionScope(sql`h.region`)}
-  `);
+  await reconcileHostCapacity(null, regionScope(sql`h.region`));
   // The recent reservations the recomputes no longer read (RESERVATION_GRACE_S).
   await db.execute(expiredRecentReservations());
 }

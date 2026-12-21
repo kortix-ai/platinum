@@ -4941,7 +4941,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             }
           }
           // Once: a sandbox that was already stopped when it was deleted gave its room back at the stop.
-          if (sbx) await releaseSandboxCapacity(sbx, tx, (origCmd?.payload as any)?.capacityFreed === true);
+          if (sbx) await releaseSandboxCapacity(sbx, tx, {
+            freedBefore: (origCmd?.payload as any)?.capacityFreed === true,
+            // A /resume in place books nothing; the reconciler's next recompute (every 10 s) does.
+            maybeUnbooked: !!sbx.lifecycleClaimedAt && Date.now() - sbx.lifecycleClaimedAt.getTime() < 60_000,
+          });
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
         // state='deleted' becomes a tombstone here, with no RESTORABLE check. It
