@@ -26,11 +26,18 @@ export type RouteCacheEntry<R extends CachedRoute = CachedRoute> = { row: R | nu
 /** Keyed by the preview's short id (the lowercase ULID of `sbx_<ULID>`) or `app:<slug>`. */
 export const routeCache = new Map<string, RouteCacheEntry<any>>();
 
+/**
+ * The route query running for a cache key: concurrent requests for one id share
+ * it. Forgetting the route drops it too: a request that arrives after the write
+ * starts a new one instead of joining a read that may predate it.
+ */
+export const routeQueries = new Map<string, Promise<any>>();
+
 /** The `app:<slug>` keys that resolved to each sandbox, so a forget reaches them without a scan. */
 const appKeysBySandbox = new Map<string, Set<string>>();
 /** Each forget's place in order. A counter, not a clock: two in one millisecond still order. */
 let forgets = 0;
-/** The last forget of each sandbox, by short id, and of each app, by its id. */
+/** The last forget of each sandbox, by short id, and of each app, by its id and by its cache key (a read that found no app knows no id). */
 const forgottenAt = new Map<string, { seq: number; at: number }>();
 /** A route read never takes this long; older forget marks are pruned. */
 const FORGET_FENCE_MS = 60_000;
@@ -58,6 +65,7 @@ export function cacheRoute(key: string, value: RouteCacheEntry<any>, readSeq?: n
   const appId = (value.row as CachedRoute | null)?.appAccess?.appId;
   if (readSeq !== undefined) {
     if (shortId !== null && forgottenSince(shortId, readSeq)) return;
+    if (isApp && forgottenSince(key, readSeq)) return;
     if (appId !== undefined && forgottenSince(appId, readSeq)) return;
   }
   routeCache.delete(key);
@@ -82,6 +90,7 @@ export function cacheRoute(key: string, value: RouteCacheEntry<any>, readSeq?: n
 export function forgetPreviewRoute(sbxId: string, now = Date.now()): void {
   const shortId = routeShortId(sbxId);
   routeCache.delete(shortId);
+  routeQueries.delete(shortId);
   const apps = appKeysBySandbox.get(shortId);
   if (apps) {
     for (const key of apps) {
@@ -106,11 +115,16 @@ function markForgotten(id: string, now: number): void {
 export const appRouteKey = (slug: string) => 'app:' + slug.toLowerCase();
 
 /**
- * Drop the app's cached route. As with a sandbox, a read that began before this
- * is not cached over it. A write calls apps/accessChange.ts, which also covers
- * lookups still running, sockets already open and other processes.
+ * Drop the app's cached route, and the lookup of it still running. As with a
+ * sandbox, a read that began before this is not cached over it. Called after a
+ * write that changed what the app's address answers: a release went live, it was
+ * stopped or started. A change to who may open it calls apps/accessChange.ts,
+ * which also covers sockets already open and other processes.
  */
 export function forgetAppRoute(app: { id: string; slug: string }, now = Date.now()): void {
-  routeCache.delete(appRouteKey(app.slug));
+  const key = appRouteKey(app.slug);
+  routeCache.delete(key);
+  routeQueries.delete(key);
   markForgotten(app.id, now);
+  markForgotten(key, now);
 }

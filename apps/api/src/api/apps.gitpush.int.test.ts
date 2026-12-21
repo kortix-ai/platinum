@@ -11,11 +11,11 @@
 // template build, which is compute in its own right.
 //
 // Real database, real gate state (usage limit + spend rows, user cap, tombstone,
-// suspension, balance). The queue is replaced with a recorder: what is being
-// asserted is whether the push QUEUES a release, not the release itself.
+// suspension, balance). What is being asserted is whether the push QUEUES a
+// release: no worker runs here, so nothing takes it off the queue.
 //
 // Run: bun test src/api/apps.gitpush.int.test.ts
-import { afterAll, beforeAll, beforeEach, expect, mock } from 'bun:test';
+import { afterAll, beforeAll, expect } from 'bun:test';
 import { createHmac } from 'node:crypto';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
@@ -23,13 +23,6 @@ import { makeOrg, makeCreditAccount, cleanupOrg } from '../test/factories';
 
 process.env.EDGE_HINT_SECRET = 'gitpush-int-test-root';
 process.env.MAILTRAP_API_TOKEN = '';
-
-const deployCalls: Array<{ appId: string }> = [];
-const actualDeploys = await import('../apps/deploys');
-mock.module('../apps/deploys', () => ({
-  ...actualDeploys,
-  enqueueDeploy: async (appId: string) => { deployCalls.push({ appId }); return { id: 'dpl_fake', seq: 1, status: 'queued' }; },
-}));
 
 const { Hono } = await import('hono');
 const { handleGitPush, appsRoute } = await import('./apps');
@@ -58,6 +51,10 @@ async function orgWithApp(opts: { createdBy?: string; granted?: boolean } = {}):
                     ${pg!.json({ kind: 'git', repo: 'https://github.com/x/y', ref: 'main' })}, 8080, ${opts.createdBy ?? null})`;
   return { org, appId };
 }
+
+/** The releases queued for an app. */
+const queuedFor = (appId: string) => pg!`SELECT trigger, status, commit->>'sha' AS sha FROM app_deployments WHERE app_id = ${appId} ORDER BY seq`;
+const ONE = [{ trigger: 'push', status: 'queued', sha: 'a'.repeat(40) }];
 
 async function push(appId: string, event = 'push') {
   const raw = JSON.stringify({ ref: 'refs/heads/main', after: 'a'.repeat(40) });
@@ -95,21 +92,19 @@ afterAll(async () => {
   await pg.end();
 });
 
-beforeEach(() => { deployCalls.length = 0; });
-
 dbTest('a healthy org: the push deploys (no regression for the legit path)', async () => {
   const { org, appId } = await orgWithApp();
   const r = await push(appId);
   expect(r.status).toBe(200);
   expect(r.body.deploying).toBe(true);
-  expect(deployCalls).toEqual([{ appId }]);
+  expect([...await queuedFor(appId)]).toEqual(ONE);
 });
 
 dbTest('an org without the Apps grant: its webhook is a 404 and starts nothing', async () => {
   const { appId } = await orgWithApp({ granted: false });
   const r = await push(appId);
   expect(r.status).toBe(404);
-  expect(deployCalls).toEqual([]);
+  expect(await queuedFor(appId)).toHaveLength(0);
 });
 
 dbTest('a ping still answers for a gated org (setting the webhook up is not spend)', async () => {
@@ -119,7 +114,7 @@ dbTest('a ping still answers for a gated org (setting the webhook up is not spen
   const r = await push(appId, 'ping');
   expect(r.status).toBe(200);
   expect(r.body.pong).toBe(true);
-  expect(deployCalls).toEqual([]);
+  expect(await queuedFor(appId)).toHaveLength(0);
 });
 
 dbTest('over the org hard limit: 402 usage_limit_exceeded, no rollout', async () => {
@@ -129,7 +124,7 @@ dbTest('over the org hard limit: 402 usage_limit_exceeded, no rollout', async ()
   const r = await push(appId);
   expect(r.status).toBe(402);
   expect(r.body.code).toBe('usage_limit_exceeded');
-  expect(deployCalls).toEqual([]);
+  expect(await queuedFor(appId)).toHaveLength(0);
 });
 
 dbTest("the app creator over their personal cap: 402 user_usage_limit_exceeded, no rollout", async () => {
@@ -140,7 +135,7 @@ dbTest("the app creator over their personal cap: 402 user_usage_limit_exceeded, 
   const r = await push(appId);
   expect(r.status).toBe(402);
   expect(r.body.code).toBe('user_usage_limit_exceeded');
-  expect(deployCalls).toEqual([]);
+  expect(await queuedFor(appId)).toHaveLength(0);
 });
 
 dbTest('a soft-deleted org: 410 organization_deleted, no rollout', async () => {
@@ -150,7 +145,7 @@ dbTest('a soft-deleted org: 410 organization_deleted, no rollout', async () => {
   const r = await push(appId);
   expect(r.status).toBe(410);
   expect(r.body.code).toBe('organization_deleted');
-  expect(deployCalls).toEqual([]);
+  expect(await queuedFor(appId)).toHaveLength(0);
 });
 
 dbTest('a suspended org: 403 organization_suspended, no rollout', async () => {
@@ -160,7 +155,7 @@ dbTest('a suspended org: 403 organization_suspended, no rollout', async () => {
   const r = await push(appId);
   expect(r.status).toBe(403);
   expect(r.body.code).toBe('organization_suspended');
-  expect(deployCalls).toEqual([]);
+  expect(await queuedFor(appId)).toHaveLength(0);
 });
 
 dbTest('billing enforced and the wallet is empty: 402 insufficient_credits, no rollout; a funded org still deploys', async () => {
@@ -171,13 +166,13 @@ dbTest('billing enforced and the wallet is empty: 402 insufficient_credits, no r
     const r = await push(empty.appId);
     expect(r.status).toBe(402);
     expect(r.body.code).toBe('insufficient_credits');
-    expect(deployCalls).toEqual([]);
+    expect(await queuedFor(empty.appId)).toHaveLength(0);
 
     const funded = await orgWithApp();
     await makeCreditAccount(pg!, funded.org, 10_000_000);
     const ok = await push(funded.appId);
     expect(ok.status).toBe(200);
-    expect(deployCalls).toEqual([{ appId: funded.appId }]);
+    expect([...await queuedFor(funded.appId)]).toEqual(ONE);
   } finally {
     await resetConfig(K.BILLING_ENFORCED, ACTOR);
   }

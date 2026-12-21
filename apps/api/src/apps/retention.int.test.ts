@@ -406,7 +406,7 @@ describe('old release rows', () => {
     const deploy = gate();
     try {
       for (const seq of [1, 2, 3, 4, 5]) await insert(id, seq, { daysOld: 100 });
-      // enqueueDeploy between reading the app and reading its last number.
+      // A deploy between reading the app and reading its last number.
       const counted = db.transaction(async (tx) => {
         await lockApp(tx, id);
         await deploy.pass();

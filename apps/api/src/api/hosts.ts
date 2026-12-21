@@ -21,6 +21,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
+import { redactError } from '../apps/redact';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
@@ -4157,6 +4158,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // visibility-timeout reaper can't re-enqueue a build that's merely PAUSED-for-boots
     // and STILL RUNNING → two builds racing one rootfs write.
     const isBuild = isBuildOp(origCmd?.op);
+    // An app's build can print what it was given. All of it, plain variables too,
+    // stays out of what is told on from here (events, alerts, this log): nothing
+    // can take it out of those later. What stays in the build's own rows is masked
+    // when its log is closed, and only of secrets, as the log is (apps/platform.ts).
+    const { appId, token, buildEnv } = (origCmd?.payload ?? {}) as { appId?: string; token?: string; buildEnv?: Record<string, string> };
+    const toldError = body.errorMessage && appId
+      ? redactError(body.errorMessage, [token ?? '', ...Object.values(buildEnv ?? {})]) : body.errorMessage;
     const buildTerminal = isBuild && body.status === 'failed'
       && isTerminalBuildFailure(body.errorMessage, (body.result as any)?.buildLogs);
     const snapshotStartRetryRefs = body.status === 'failed'
@@ -4332,7 +4340,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         } else {
           wakeHost(hostId);
         }
-        console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op}${restoreColdPayload ? ' → sandbox.create (cold-boot fallback)' : ''}${movedTo ? ` → host ${movedTo}` : ''} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
+        console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op}${restoreColdPayload ? ' → sandbox.create (cold-boot fallback)' : ''}${movedTo ? ` → host ${movedTo}` : ''} attempt=${attemptsAfter}/${effMaxAttempts} reason=${toldError}`);
       // EVERY retried op leaves a row, not just builds.
       //
       // A retry that later succeeds used to be invisible to anything but the
@@ -4369,7 +4377,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               ? `${origCmd!.op}: failed — cold-boot fallback (sandbox.create): ${(body.errorMessage ?? 'no error message').slice(0, 200)}`
               : `${origCmd!.op}: failed — retry ${attemptsAfter}/${effMaxAttempts}: ${(body.errorMessage ?? 'no error message').slice(0, 200)}`,
             context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op,
-              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), ...(movedTo ? { movedTo } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (body.errorMessage ?? '').slice(0, 300),
+              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), ...(movedTo ? { movedTo } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (toldError ?? '').slice(0, 300),
               ...(resumedSnapshotIdentity(body.result)?.from ? { resumedFrom: resumedSnapshotIdentity(body.result)!.from } : {}) },
           });
         }
@@ -5275,8 +5283,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         sandboxId: origCmd.sandboxId,
         kind: benign || deferredDelete ? 'cmd_failed_benign' : 'cmd_failed',
         severity: benign || deferredDelete ? 'warn' : 'error',
-        message: `${origCmd.op}: ${body.errorMessage ?? 'no error message'}`,
-        context: { commandId: origCmd.id, op: origCmd.op, attempts: attemptsAfter, errorMessage: body.errorMessage, benign: benign || deferredDelete, deferredDelete },
+        message: `${origCmd.op}: ${toldError ?? 'no error message'}`,
+        context: { commandId: origCmd.id, op: origCmd.op, attempts: attemptsAfter, errorMessage: toldError, benign: benign || deferredDelete, deferredDelete },
       });
     }
     if (body.sandboxStateUpdate?.state === 'failed-start') {
@@ -5598,7 +5606,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // `templates` is global (db/ownership.ts) — a build's outcome is written
       // once, in the home database, and reaches every region by replication.
       const ratified = await dbGlobal.update(templates).set(updateSet)
-        .where(and(eq(templates.id, boundTemplateId!), ne(templates.state, 'deprecated')))
+        .where(and(eq(templates.id, boundTemplateId!), ne(templates.state, 'deprecated'),
+          // An app's build that was cancelled since the finalize above is over: its
+          // release may be closed, and this output would be put back as it was sent.
+          isBuildOp(origCmd!.op) ? or(isNull(templates.appId), eq(templates.state, 'building')) : undefined))
         .returning({ id: templates.id, orgId: templates.orgId, createdBy: templates.createdBy });
       // Build minutes: the final attempt of a build or patch that ended ready,
       // or failed on the tenant's own input. Platform faults are forgiven, and

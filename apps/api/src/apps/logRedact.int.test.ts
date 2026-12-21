@@ -35,12 +35,12 @@ afterAll(async () => {
 });
 
 const done = async (id: string) => { await rig.call('DELETE', `/${id}`); await rig.settled(id, 30_000); };
-/** Deploy an app whose build shows these windows, one a look, and then fails with the last of them. */
-async function followed(looks: string[], extra: Record<string, unknown> = {}): Promise<{ id: string; d: any; log: string }> {
+/** Deploy an app whose build shows these windows, one a look, and then fails with `end`. */
+async function followed(looks: string[], extra: Record<string, unknown> = {}, end = `${looks.at(-1)}\n[build failed] exit 1`): Promise<{ id: string; d: any; log: string }> {
   const { __setAppsPlatformForTests } = await import('./worker');
   let n = 0;
   const { id } = (await rig.call('POST', '/', { slug: rig.slug(), port: 80, ...extra })).body;
-  __setAppsPlatformForTests({ buildState: async () => n < looks.length ? { state: 'building', logs: looks[n++]! } : { state: 'failed', logs: `${looks.at(-1)}\n[build failed] exit 1` } });
+  __setAppsPlatformForTests({ buildState: async () => n < looks.length ? { state: 'building', logs: looks[n++]! } : { state: 'failed', logs: end } });
   const d = await rig.ended((await rig.call('POST', `/${id}/deploy`, { source: { kind: 'image', image: 'split:1' } })).body.deployment.id);
   __setAppsPlatformForTests(null);
   expect(n).toBe(looks.length);
@@ -249,21 +249,25 @@ describe('a build that is stopped', () => {
     await done(a.id);
   });
 
-  dbTest('is closed by the build that is there, also when the release was cancelled as if it had none', async () => {
-    const { db } = await import('../db/client');
-    const { appDeployments } = await import('./schema');
-    const { newSteps } = await import('./state');
+  dbTest('is closed by the build that is there, also when the release was cancelled without its id', async () => {
     const { cancelDeploy } = await import('./deploys');
-    const { eq } = await import('drizzle-orm');
     const source = await connection('pat-of-a-raced-build');
     rig.builds.set(source.repo, { log: 'phase one\nlast pat-of-a-raced-build', ms: 60_000 });
     const a = await rig.create('unused', 'one', { source });
     await rig.until('the first look', () => kept(a.d));
-    const [d] = await db.select().from(appDeployments).where(eq(appDeployments.id, a.d));
-    // As a caller that read the release just before its build began.
-    expect(await cancelDeploy({ ...d!, status: 'queued', steps: newSteps(), templateId: null })).toBe(true);
+    const { template_id } = await rig.release(a.d);
+    // As a worker cut off between starting the build and writing its id down. The
+    // cancel waits for this row, so no other worker finds the build in between.
+    let cancelled!: Promise<boolean>;
+    await pg.begin(async (tx) => {
+      await tx`UPDATE app_deployments SET template_id = NULL WHERE id = ${a.d}`;
+      cancelled = cancelDeploy({ id: a.d, appId: a.id });
+      await rig.until('the cancel to wait', async () => (await pg`
+        SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%"app_deployments"%for update%'`).length > 0);
+    });
+    expect(await cancelled).toBe(true);
     expect((await closed(a.id, a.d)).text).toStartWith('phase one\nlast [REDACTED]\n[cancel] ');
-    await scrubbed(d!.templateId!);
+    await scrubbed(template_id);
     await done(a.id);
   });
 
@@ -379,6 +383,18 @@ describe('a stored log', () => {
 });
 
 describe('what a build printed is kept whole', () => {
+  dbTest('by the summary the host sends at the end, which has headings the stream has not', async () => {
+    const summary = '---- git clone (http://127.0.0.1:9/repo) ----\nCloning into repo\n\n---- podman build ----\nSTEP 1/2: FROM a\nSTEP 2/2: RUN make\nmissing header.h';
+    const { id, log } = await followed(['Cloning into repo\n', 'Cloning into repo\nSTEP 1/2: FROM a\n'], {}, `${summary}\n\n[build failed] exit 1`);
+    expect(log).toBe('Cloning into repo\nSTEP 1/2: FROM a\nSTEP 2/2: RUN make\nmissing header.h\n\n[build failed] exit 1');
+    await done(id);
+  });
+  dbTest('also a last line that reads like one of those headings', async () => {
+    const summary = '---- git clone (http://127.0.0.1:9/repo) ----\nCloning into repo\n\n---- podman build ----\nSTEP 2/2: RUN make\n---- podman build ----';
+    const { id, log } = await followed(['Cloning into repo\nSTEP 2/2: RUN make\n'], {}, `${summary}\n\n[build failed] exit 1`);
+    expect(log).toBe('Cloning into repo\nSTEP 2/2: RUN make\n---- podman build ----\n\n[build failed] exit 1');
+    await done(id);
+  });
   dbTest('a step that reads like the last one, and a long line below the limit', async () => {
     const steps = 'Step 1/3\nStep 2/3\nStep 3/3\n', line = `${'x'.repeat(31_000)}\n`;
     for (const looks of [['Step 1/3', steps], ['ok\n', 'ok\nok\nok\n'], [line]]) {

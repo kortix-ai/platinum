@@ -1,10 +1,12 @@
 // What commit a deploy builds, and what its build is given, over the real
 // routes, with a real git repository behind a real ref advertisement
 // (apps/testRig.ts for the rest). Run: bun test src/apps/git.int.test.ts
-import { afterAll, beforeAll, describe, expect, setDefaultTimeout } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, spyOn } from 'bun:test';
+import { createHmac } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
 
@@ -21,17 +23,30 @@ const commit = (text: string) => { git('commit', '-q', '--allow-empty', '-m', te
 let server: ReturnType<typeof Bun.serve>;
 let repo = '';
 const TOKEN = 'tok3n';
+/** What /slow waits for before it answers, and who to tell that it was asked. */
+let slow = Promise.resolve(), slowAsked = () => {};
+/** /slow does not answer until `answer`; `asked` is when it has been asked. */
+function holdSlow(): { asked: Promise<void>; answer: () => void } {
+  let answer!: () => void;
+  slow = new Promise((r) => { answer = r; });
+  return { asked: new Promise((r) => { slowAsked = r; }), answer };
+}
+let head = '', feature = '';
 
 beforeAll(async () => {
   git('init', '-q', '-b', 'trunk');
-  commit('first');
-  server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(req) {
+  head = commit('first');
+  git('checkout', '-q', '-b', 'feature/x'); feature = commit('on a branch');
+  git('tag', '-a', 'v1', '-m', 'annotated'); git('tag', 'light');
+  commit('after the tags'); git('checkout', '-q', 'trunk');
+  server = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const u = new URL(req.url);
     if (u.pathname === '/old/info/refs') return Response.redirect(`${u.origin}/repo/info/refs${u.search}`, 301);
     if (u.pathname === '/private/info/refs' && req.headers.get('authorization') !== `Basic ${btoa(`x-access-token:${TOKEN}`)}`) return new Response('', { status: 401 });
     if (u.pathname === '/broken/info/refs') return new Response('', { status: 503 });
     if (u.pathname === '/page/info/refs') return new Response('<!doctype html><p>not git</p>');
-    if (!['/repo/info/refs', '/private/info/refs'].includes(u.pathname)) return new Response('', { status: 404 });
+    if (u.pathname === '/slow/info/refs') { slowAsked(); await slow; }
+    if (!['/repo/info/refs', '/private/info/refs', '/slow/info/refs'].includes(u.pathname)) return new Response('', { status: 404 });
     const refs = Bun.spawnSync(['git', 'upload-pack', '--stateless-rpc', '--advertise-refs', dir]).stdout;
     return new Response(Buffer.concat([Buffer.from('001e# service=git-upload-pack\n0000'), refs]));
   } });
@@ -46,10 +61,6 @@ afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); server.st
 describe('reading a ref', () => {
   dbTest('a branch, a tag (the commit it points at), the default branch, and a moved repository', async () => {
     const { readRef } = await import('./git');
-    const head = git('rev-parse', 'trunk');
-    git('checkout', '-q', '-b', 'feature/x'); const feature = commit('on a branch');
-    git('tag', '-a', 'v1', '-m', 'annotated'); git('tag', 'light');
-    commit('after the tags'); git('checkout', '-q', 'trunk');
     expect(await readRef(`${repo}/repo`, undefined)).toEqual({ sha: head, branch: 'trunk' });
     expect((await readRef(`${repo}/repo`, 'feature/x')).branch).toBe('feature/x');
     expect(await readRef(`${repo}/repo`, 'v1')).toEqual({ sha: feature, branch: null });
@@ -112,4 +123,111 @@ describe('what is built', () => {
     expect(now.commit.sha).toBe(moved);
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
   });
+});
+
+describe('the commit is of the source that is deployed', () => {
+  dbTest('a deploy that waited for a repository the app no longer uses deploys what it uses now', async () => {
+    const a = await rig.create('unused', 'slow', { source: { kind: 'git', repo: `${repo}/slow` } });
+    await rig.ended(a.d);
+    const { asked, answer } = holdSlow();
+    const waiting = rig.call('POST', `/${a.id}/deploy`);
+    await asked;
+    await rig.ended((await rig.call('PATCH', `/${a.id}`, { source: { kind: 'image', image: 'web:9' } })).body.deployment.id);
+    answer();
+    const d = await rig.ended((await waiting).body.deployment.id);
+    expect([d.status, d.source, d.commit]).toEqual(['live', { kind: 'image', image: 'web:9' }, null]);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
+  dbTest('an app moved to another branch while it was stopped starts at that branch, not at the commit it ran', async () => {
+    const a = await rig.create('unused', 'moved', { source: { kind: 'git', repo: `${repo}/repo`, ref: 'trunk' } });
+    const first = await rig.ended(a.d);
+    await rig.call('POST', `/${a.id}/stop`);
+    expect((await rig.call('PATCH', `/${a.id}`, { source: { kind: 'git', repo: `${repo}/repo`, ref: 'feature/x' } })).body.redeploy_queued).toBe(false);
+    const d = await rig.ended((await rig.call('POST', `/${a.id}/start`)).body.deployment.id);
+    expect([d.status, d.commit.sha, d.template_id === first.template_id]).toEqual(['live', git('rev-parse', 'feature/x'), false]);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
+  dbTest('a push still on its way when the app was given another source deploys nothing', async () => {
+    const { handleGitPush } = await import('../api/apps');
+    const a = await rig.create('unused', 'push', { source: { kind: 'git', repo: `${repo}/repo`, ref: 'trunk' } });
+    await rig.ended(a.d);
+    const secret = (await rig.call('GET', `/${a.id}`)).body.git_webhook.secret;
+    const raw = JSON.stringify({ ref: 'refs/heads/trunk', after: git('rev-parse', 'trunk') });
+    let reached!: () => void, go!: () => void;
+    const there = new Promise<void>((r) => { reached = r; }), sent = new Promise<void>((r) => { go = r; });
+    // Read only once the app was looked up (no high-water mark: nothing is pulled ahead).
+    const body = new ReadableStream({ async pull(c) { reached(); await sent; c.enqueue(new TextEncoder().encode(raw)); c.close(); } }, { highWaterMark: 0 });
+    const pushed = new Hono().post('/:id', handleGitPush).request(`/${a.id}`, {
+      method: 'POST', body, duplex: 'half', headers: { 'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}` },
+    } as RequestInit);
+    await there;
+    await rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'web:9' } })).body.deployment.id);
+    go();
+    expect(await (await pushed).json()).toEqual({ ok: true, ignored: 'the app is built from something else now' });
+    expect(await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id}`).toHaveLength(2);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+});
+
+describe('a stop while a request waits', () => {
+  for (const what of ['a deploy', 'a source edit', 'a rollback'] as const) {
+    dbTest(`${what} does not undo it, and writes nothing`, async () => {
+      const a = await rig.create('unused', 'wait', { source: { kind: 'git', repo: `${repo}/repo`, ref: 'trunk' } });
+      await rig.ended(a.d);
+      // The next release is of the slow repository, which answers at once for now.
+      await rig.ended((await rig.call('PATCH', `/${a.id}`, { source: { kind: 'git', repo: `${repo}/slow`, ref: 'trunk' } })).body.deployment.id);
+      await rig.settled(a.id);
+      const { asked, answer } = holdSlow();
+      const gate = slow;
+      let waiting: Promise<{ status: number; body: any }>;
+      if (what === 'a rollback') { // asks no repository: its body is what is slow
+        const body = new ReadableStream({ async pull(c) { slowAsked(); await gate; c.enqueue(new TextEncoder().encode('{"to_release":1}')); c.close(); } }, { highWaterMark: 0 });
+        waiting = Promise.resolve(rig.api.request(`/${a.id}/rollback`, { method: 'POST', body, duplex: 'half' } as RequestInit)).then(async (r) => ({ status: r.status, body: await r.json() }));
+      } else {
+        waiting = what === 'a deploy' ? rig.call('POST', `/${a.id}/deploy`) : rig.call('PATCH', `/${a.id}`, { source: { kind: 'git', repo: `${repo}/slow`, ref: 'feature/x' }, port: 9090 });
+      }
+      await asked;
+      const before = await rig.app(a.id);
+      expect((await rig.call('POST', `/${a.id}/stop`)).status).toBe(200);
+      const stopped = await rig.app(a.id);
+      answer();
+      const r = await waiting;
+      expect([r.status, r.body.code, r.body.error]).toEqual([409, 'app_stopped', 'the app was stopped meanwhile']);
+      expect(await rig.app(a.id)).toMatchObject({ stopped_at: stopped.stopped_at, source: before.source, port: 8080, auto_deploy_hold: null });
+      expect(await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id}`).toHaveLength(2);
+      // Asked again of the app as it now is, it is done.
+      if (what === 'a deploy') expect((await rig.ended((await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id)).status).toBe('live');
+      await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+    });
+  }
+});
+
+dbTest('an app whose source is another each time its repository is read is answered, not kept waiting', async () => {
+  const { act } = await import('./deploys');
+  const a = await rig.create('web:1', 'moving');
+  await rig.ended(a.d);
+  const refs = ['trunk', 'v1', 'light', 'feature/x', 'trunk', 'v1'];
+  let reads = 0;
+  const e = await act(a.id, (x) => x.commitOf({ kind: 'git', repo: `${repo}/repo`, ref: refs[reads++]! })).catch((err) => err);
+  expect([e.message, reads]).toEqual([expect.stringContaining('try again'), 4]);
+  await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+});
+
+dbTest('a first release is of the source the app has when it is queued, at that source\'s commit', async () => {
+  const { db } = await import('../db/client');
+  const real = db.transaction.bind(db);
+  let reached!: () => void, go!: () => void;
+  const there = new Promise<void>((r) => { reached = r; }), wait = new Promise<void>((r) => { go = r; });
+  const spy = spyOn(db, 'transaction').mockImplementationOnce((async (...args: any[]) => { reached(); await wait; return (real as any)(...args); }) as any);
+  const slug = rig.slug();
+  const creating = rig.call('POST', '/', { slug, port: 8080, source: { kind: 'git', repo: `${repo}/repo`, ref: 'trunk' } });
+  await there;
+  const [app] = await pg`SELECT id FROM apps WHERE slug = ${slug}`; // there already only when the two databases are apart
+  if (app) expect((await rig.call('PATCH', `/${app.id}`, { source: { kind: 'git', repo: `${repo}/repo`, ref: 'v1' } })).status).toBe(200);
+  go(); spy.mockRestore();
+  const d = await rig.ended((await creating).body.deployment.id);
+  expect([d.status, d.source.ref, d.commit.sha]).toEqual(['live', app ? 'v1' : 'trunk', app ? feature : git('rev-parse', 'trunk')]);
+  await rig.call('DELETE', `/${d.app_id}`); await rig.settled(d.app_id);
 });
