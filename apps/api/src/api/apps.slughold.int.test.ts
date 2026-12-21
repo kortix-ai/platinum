@@ -4,6 +4,9 @@
 // counted only live apps: the moment org A deleted `shop`, org B could create
 // it and receive every request still pointed at A's hostname (links, OAuth
 // redirect URIs, webhooks registered elsewhere). Review 2026-11-16.
+//
+// And two orgs creating one new slug at once: both pass that check, and
+// apps_live_slug_uniq (migrations/2026-12-21) lets only one insert land.
 // Run: DATABASE_URL=... bun test src/api/apps.slughold.int.test.ts
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { Hono } from 'hono';
@@ -15,6 +18,7 @@ const { appsRoute, SLUG_HOLD_DAYS } = await import('./apps');
 const { setConfig, resetConfig, patchOrgOverride, K } = await import('../config');
 const ACTOR = 'test:apps-slughold';
 const SLUG = `held-${process.pid}`;
+const RACED = `raced-${process.pid}`;
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgA = '', orgB = '';
@@ -65,4 +69,40 @@ dbTest('another org cannot take a slug deleted less than SLUG_HOLD_DAYS ago; the
   // Past the hold it is free.
   const later = await createAs(orgB, SLUG);
   expect(later.status).toBe(201);
+});
+
+dbTest('two orgs creating the same new slug at once: one gets it, the other a 409 that does not say who holds it', async () => {
+  // Reads go on and writes wait, so both pass the create route's own check before either row exists.
+  let both!: Promise<Awaited<ReturnType<typeof createAs>>[]>;
+  await pg!.begin(async (tx) => {
+    await tx`LOCK TABLE apps IN SHARE MODE`;
+    both = Promise.all([createAs(orgA, RACED), createAs(orgB, RACED)]);
+    const waiting = async () => (await pg!`
+      SELECT count(*)::int AS n FROM pg_locks WHERE relation = 'apps'::regclass AND mode = 'RowExclusiveLock' AND NOT granted`)[0]!.n;
+    for (const by = Date.now() + 5000; await waiting() < 2; await Bun.sleep(20)) if (Date.now() > by) throw new Error('both inserts never waited');
+  });
+  const rs = await both;
+  expect(rs.map((r) => r.status).sort()).toEqual([201, 409]);
+  expect(rs.find((r) => r.status === 409)!.body).toEqual({ error: `slug '${RACED}' is already in use`, code: 'slug_taken' });
+  expect(await pg!`SELECT org_id FROM apps WHERE slug = ${RACED} AND deleted_at IS NULL`).toHaveLength(1);
+});
+
+dbTest('the database holds one live app per slug across orgs, whatever its case', async () => {
+  const slug = `${RACED}-db`;
+  expect((await createAs(orgA, slug)).status).toBe(201);
+  const insert = (org: string, s: string) => pg!`INSERT INTO apps (id, org_id, slug, source, port)
+      VALUES (${`app_${org}_${s}`}, ${org}, ${s}, ${pg!.json({ kind: 'image', image: 'x:1' })}, 8080)`
+    .then(() => null, (e: any) => [e.code, e.constraint_name]);
+  expect(await insert(orgB, slug)).toEqual(['23505', 'apps_live_slug_uniq']);
+  expect(await insert(orgB, slug.toUpperCase())).toEqual(['23505', 'apps_live_slug_uniq']);
+  // A deleted app holds nothing in the index (the hold is the create route's).
+  await pg!`UPDATE apps SET deleted_at = now() WHERE org_id = ${orgA} AND slug = ${slug}`;
+  expect(await insert(orgB, slug)).toBeNull();
+});
+
+dbTest('a slug kept in capitals from before the create route checked is still held against another org', async () => {
+  const slug = `${RACED}-case`;
+  await pg!`INSERT INTO apps (id, org_id, slug, source, port, deleted_at)
+      VALUES (${`app_case_${process.pid}`}, ${orgA}, ${slug.toUpperCase()}, ${pg!.json({ kind: 'image', image: 'x:1' })}, 8080, now())`;
+  expect((await createAs(orgB, slug)).body.code).toBe('slug_taken');
 });

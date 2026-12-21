@@ -66,12 +66,27 @@ func TestCHUIDSetReuidsCH(t *testing.T) {
 
 // A VFIO launch cannot run as a non-root uid (CAP_IPC_LOCK), so it stays on the
 // uid-0 path: ipc_lock kept, no --reuid, the platinum group when the host has one.
+// It has no CAP_DAC_OVERRIDE there, so its jail must be root's: given to the CH
+// user, the VMM died creating its API socket (found on the nested VFIO rig).
 func TestCHUIDVFIOStaysRoot(t *testing.T) {
 	pinCHUID(t) // pins uid AND clears the platinum group
 	t.Setenv(chPrivDropEnv, "1")
 	vfio := []string{"--api-socket", "/tmp/x.sock", "--device", "path=/sys/bus/pci/devices/0000:01:00.0,iommu=on"}
 	if got := chPrivDropPrefix(vfio); !reflect.DeepEqual(got, wantPrivDropVFIO) {
 		t.Fatalf("VFIO under PT_CH_UID:\n got %q\nwant %q (uid-0 path, ipc_lock, no --reuid)", got, wantPrivDropVFIO)
+	}
+	prev := chLchown
+	t.Cleanup(func() { chLchown = prev })
+	jailOwner := func(args []string) (owner [2]int) {
+		chLchown = func(_ string, uid, gid int) error { owner = [2]int{uid, gid}; return nil }
+		chownJailForCH(t.TempDir(), args)
+		return owner
+	}
+	if vmm := jailOwner(nil); vmm == [2]int{0, 0} {
+		t.Fatal("an ordinary launch's jail must be the CH user's")
+	}
+	if got := jailOwner(vfio); got != [2]int{0, 0} {
+		t.Fatalf("a VFIO launch's jail went to %v, want root", got)
 	}
 }
 
@@ -104,7 +119,7 @@ func TestChownForCHRespectsFlag(t *testing.T) {
 	t.Setenv(chUIDEnv, "")
 	chownForCH(target) // must not panic or change anything
 	chownTreeForCH(dir)
-	chownJailForCH(dir)
+	chownJailForCH(dir, nil)
 
 	// With the flag on, chownForCH attempts an lchown to 421:421. On CI (non-root)
 	// the lchown is refused by the kernel, which is fine — the call is wrapped and
