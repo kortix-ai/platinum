@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-config-file",
+  "pr": 4743,
+  "commit": "1aef05b1e5f15400202767d6984fa97ec6f06e19",
+  "claim": "New code and a changed setting reach an app in 1 release with platinum.toml, where doing it by hand queues 2.",
+  "metrics": [
+    {
+      "name": "releases queued by one change of code and a setting",
+      "unit": "releases",
+      "before": 2,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "by hand with main's CLI: pt app env --set, then pt app deploy; with this CLI: pt app deploy of the folder with its platinum.toml; counted in GET /v1/apps/:id/deployments"
+    },
+    {
+      "name": "requests sent by a deploy whose platinum.toml holds a secret",
+      "unit": "requests",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "the same pt app deploy pointed at a server that counts its requests; the folder without the secret did send some"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.cli_config",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.cli_config",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI and this commit's check, on a stack at c7adde33d: the app made from the folder had no MODE variable and its health path was /, so the file was not read"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "1aef05b1e5f15400202767d6984fa97ec6f06e19",
+      "result": "pass",
+      "detail": "apps.cli_config passed with this commit's CLI and check against a local stack whose control plane and host ran main b95200395. The branch is based on the older main ad21f9b94 and itself changes only the CLI and the live checks. A first deploy from the file alone made the app with its name, port, health path and variable; a later one kept the app's own variable and secret.",
+      "source": "the command in tests[], and the scripted deploys named in metrics[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit; the CLI is not released until a version is published. Apps keep the settings they have."
+}
