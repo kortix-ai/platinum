@@ -224,6 +224,7 @@ describe('app tools: git URL credentials', () => {
   it('a repo URL with userinfo or a credential parameter is refused before any request', async () => {
     const { m, client, close } = await connect([]);
     for (const repo of [`https://x:${URL_PASS}@github.com/o/r`, `https://github.com/o/r?access_token=${URL_PASS}`, `https://github.com/o/r.git?Token=${URL_PASS}`,
+      `https://github.com/o/r?next=https://s/?token=${URL_PASS}`, `https://github.com/o/r?next=https%3A%2F%2Fs%2F%3Ftoken%3D${URL_PASS}`,
       `https://github.com/o/r#access_token=${URL_PASS}`, `https://github.com/o/r#${URL_PASS}`,
       ...['client_secret', 'api_key', 'apikey', 'private_token', 'oauth_token', 'pat', 'sig', 'signature', 'credential', 'X-Amz-Signature'].map((k) => `https://github.com/o/r?a=1&${k}=${URL_PASS}`)]) {
       const t = await refused(client, 'app_deploy', { slug: 'web', port: 3000, source: { kind: 'git', repo } });
@@ -242,8 +243,35 @@ describe('app tools: git URL credentials', () => {
     expect(r.text).toContain('git https://git.example.org/o/r.git?x=1');
     expect((r.structuredContent as any).source).toBe('git https://git.example.org/o/r.git?x=1');
     expect(leaks(r)).toEqual([]);
+    expect(scrubRepoUrl(`https://h/r?next=https://s/?token=${URL_PASS}`)).toBe('https://h/r?next=https://s/?token=[redacted]');
     expect(scrubRepoUrl(`not a url //u:${URL_PASS}@host/x`)).not.toContain(URL_PASS);
     await close();
+  });
+});
+
+describe('app tools: stored credentials and the rollback pause', () => {
+  it('a nested credential in a stored repo URL and one in a health path are masked in both channels', async () => {
+    const stored = { source: { kind: 'git', repo: `https://h/r?next=https://s/?token=${URL_PASS}`, has_token: false }, healthPath: `/health?token=${URL_PASS}` };
+    const { client, close } = await connect([{ method: 'GET', path: `/v1/apps/${AID}`, respond: () => ({ json: app(stored) }) }]);
+    const r = await callTool(client, 'app_get', { app_id: AID });
+    expect(r.structuredContent).toMatchObject({ source: 'git https://h/r?next=https://s/?token=[redacted]', health_path: '/health?token=[redacted]' });
+    expect(r.text).toContain('health_path=/health?token=[redacted]');
+    expect(leaks(r)).toEqual([]);
+    await close();
+  });
+
+  it('app_deploy says when the edit it deployed left deploy-on-push paused, and deploys once', async () => {
+    for (const paused of ['rollback', null]) {
+      const { m, client, close } = await connect([
+        { method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ redeploy_queued: true, deployment: ref, auto_deploy: !paused, auto_deploy_paused_by: paused }) }) },
+      ]);
+      const r = await callTool(client, 'app_deploy', { app_id: AID, env: { MODE: PLAIN } });
+      expect(r.isError).toBeFalsy();
+      expect(m.calls.map((c) => c.method)).toEqual(['PATCH']);
+      expect(r.text.includes('still paused since a rollback')).toBe(!!paused);
+      expect('note' in (r.structuredContent as any)).toBe(!!paused);
+      await close();
+    }
   });
 });
 
@@ -493,6 +521,7 @@ describe('app tools: logs', () => {
       'ssh://git@github.com/o/r', 'http://h:3000/a?page=2&author=bob#top', 'mail a@b.com', 'git@github.com:o/r.git',
       'GET https://registry.example.org/@scope/pkg/-/pkg-1.2.3.tgz', 'http://localhost:4873/@scope/pkg', '{"u":"https://h/x","m":"a@b"}',
       'http://[::1]:3000/x@y', 'listening on http://localhost:3000, ok', 'https://h/?q=100%25&u=http%3A%2F%2Fh%3A3000%2Fcb', 'TOKEN=${TOKEN}',
+      'open http://localhost:3000,', 'open (http://localhost:3000).',
     ]) expect(scrubLogText(same)).toBe(same);
   });
 

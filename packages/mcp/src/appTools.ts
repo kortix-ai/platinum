@@ -16,9 +16,10 @@
 // - Free text from the API: a release's error message or an error answer can
 //   quote what the app or a build printed. Tools describe an error by its code
 //   (APP_ERROR_TEXT) and pass on only its code, status, step and ids.
-// - Build and runtime logs are the app's own output: credentials in URLs
-//   (user:password@, ?token=, #access_token=) are taken out here, word by word
-//   and before the text is cut; the API takes out the secrets it stores.
+// Logs are the exception: they are the build's and the app's own output. URL
+// credentials (user:password@, ?token=, #access_token=) are taken out here as a
+// best effort, word by word and before the text is cut; taking out the secrets
+// an app stores is the API's part.
 //
 // Env edits send only the keys they change, with env_mode 'merge': two edits
 // at once cannot remove each other's new variables.
@@ -182,10 +183,11 @@ export function repoUrlProblem(raw: string): string | null {
   // A git address has no use for a fragment, and one is where sign-in flows put tokens.
   if (raw.includes('#')) return 'repo must not carry a fragment (#...): name a branch with ref, and save a credential as a git connection';
   if ([...u.searchParams.keys()].some(isCredentialParam)) return 'repo must not carry a credential in its query: save it as a git connection and pass connection_id';
+  if (scrubLogText(raw) !== raw) return 'repo must not carry a credential, nor a URL that does: save it as a git connection and pass connection_id';
   return null;
 }
 
-/** A stored git URL as it may be shown: no userinfo, fragment or credential parameter. */
+/** A stored git URL as it may be shown: no userinfo, fragment or credential parameter, nor a nested URL's. */
 export function scrubRepoUrl(raw: string): string {
   try {
     const u = new URL(raw);
@@ -193,7 +195,7 @@ export function scrubRepoUrl(raw: string): string {
     u.password = '';
     u.hash = '';
     for (const k of [...u.searchParams.keys()]) if (isCredentialParam(k)) u.searchParams.delete(k);
-    return u.toString();
+    return scrubLogText(u.toString());
   } catch {
     // Not a URL: keep nothing after the first ? or #, nor anything before an @.
     return raw.replace(/[?#].*$/s, '').replace(/^.*@/s, '');
@@ -231,7 +233,7 @@ function scrubPlain(word: string, last: boolean): string {
     const colon = authority.indexOf(':', authority.startsWith('[') ? authority.indexOf(']') + 1 : 0);
     const password = colon >= 0 && !/^\d*$/.test(authority.slice(colon + 1));
     let end = -1;
-    if (password) end = lastAt >= start ? lastAt : last ? word.length : -1;
+    if (password) end = lastAt >= start ? lastAt : last && !/^\d+\W*$/.test(authority.slice(colon + 1)) ? word.length : -1;
     else if (/https?$/i.test(word.slice(Math.max(at, i - 5), i)) && authority.includes('@')) end = start + authority.lastIndexOf('@');
     if (end < 0) continue;
     out += word.slice(at, start) + REDACTED;
@@ -571,7 +573,8 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     annotations: { readOnlyHint: true },
   }, async ({ app_id }) => {
     try {
-      const a = await client.apps.get(app_id);
+      const got = await client.apps.get(app_id);
+      const a = { ...got, healthPath: scrubLogText(got.healthPath ?? '') };
       const deployments = recentDeployments(a, 10);
       const rt = envKeys(a.runtime_env), bt = envKeys(a.build_env);
       const lines = [...appLines(a, rt, bt), '--- releases ---', ...(deployments.length ? deployments.map(deploymentLine) : ['(none)'])];
@@ -613,14 +616,14 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       "Without deployment_id: the tail of the running app's own output (lines, default 200). With deployment_id: that "
       + "release's build log from cursor; pass next_cursor back for more, done=true once the release ended. "
       + 'While it is being written, a line shows up to its last finished word. '
-      + `Output is capped at ~${Math.round(MAX_TEXT_BYTES / 1000)} KB. Logs are what the build and the app printed: `
-      + 'credentials in URLs (user:password@, ?token=, #access_token=) are taken out here; any other scrubbing of stored '
-      + 'secrets is done by the API.',
+      + `Output is capped at ~${Math.round(MAX_TEXT_BYTES / 1000)} KB. Logs are what the build and the app printed and may `
+      + 'contain sensitive output: taking credentials out of URLs here is best effort, and stored secrets are the '
+      + "API's to take out.",
     inputSchema: {
       app_id: appIdSchema,
       deployment_id: deploymentIdSchema.optional(),
       lines: z.number().int().min(1).max(2000).optional().describe('Runtime log lines (default 200).'),
-      cursor: z.number().int().min(0).optional().describe('Build log position, from next_cursor (default 0).'),
+      cursor: z.number().int().min(0).optional().describe('Build log position: only a next_cursor this tool returned, never one of your own (default 0, the start).'),
     },
     annotations: { readOnlyHint: true },
   }, async ({ app_id, deployment_id, lines, cursor }) => {
@@ -715,7 +718,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     title: 'Roll back app',
     description:
       'Restore an earlier release: the one before the live one by default, or to_release / to_deployment_id. '
-      + 'Deploy-on-push stays paused until the next manual deploy.',
+      + 'Deploy-on-push is then paused until an app_deploy with only app_id, or with a changed source.',
     inputSchema: {
       app_id: appIdSchema,
       to_release: z.number().int().min(1).optional().describe('The release number to restore.'),
@@ -756,7 +759,8 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     description:
       'Without app_id: CREATE an app (slug and port required) and deploy its source; it bills while it runs. '
       + "With app_id: apply the given settings and deploy; with none, deploy the app's source again. A deploy "
-      + 'starts a stopped app and lifts the deploy-on-push pause a rollback set. env and build_env set only the '
+      + 'starts a stopped app. The deploy-on-push pause a rollback sets ends with a changed source, or a deploy with '
+      + 'only app_id; it stays when changed variables or settings are what is deployed, and the answer says so. env and build_env set only the '
       + 'variables named; values are never shown back. A git repo URL must not carry credentials: use connection_id. '
       + 'wait=true answers once the release is live (one that did not go live is an error; up to 20 minutes); '
       + 'otherwise follow it with app_status / app_logs.',
@@ -831,8 +835,10 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         return answer([`deploying ${app_id}: ${refLine(deployment)}`, `[${note}]`],
           { app_id, slug: '', name: null, state: 'unknown', health: 'unknown', url: '', created: false, deployment, env_keys: [] as string[], note }, ['env_keys']);
       }
-      return answer([`deploying ${app_id} (${app.slug}) at ${app.url || '(no apps domain)'}: ${refLine(deployment)}`],
-        { ...appSummary(app), created: false, deployment, env_keys: Object.keys(app.runtime_env ?? {}) }, ['env_keys']);
+      const note = app.auto_deploy_paused_by
+        ? 'deploy-on-push is still paused since a rollback; app_deploy with only app_id ends the pause and deploys again' : undefined;
+      return answer([`deploying ${app_id} (${app.slug}) at ${app.url || '(no apps domain)'}: ${refLine(deployment)}`, ...(note ? [`[${note}]`] : [])],
+        { ...appSummary(app), created: false, deployment, env_keys: Object.keys(app.runtime_env ?? {}), ...(note ? { note } : {}) }, ['env_keys']);
     } catch (e) { return errResult(e, a.app_id); }
   });
 

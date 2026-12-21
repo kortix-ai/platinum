@@ -7,8 +7,8 @@
   `app_lifecycle` (write); `app_deploy`, `app_delete`, `app_domain_add`, `app_domain_verify`, `app_domain_remove`
   (manage). An env edit sends only the keys it changes, with `env_mode: 'merge'`. No tool shows an env value, the
   push webhook's secret, credentials in a git URL (refused on input, taken out of stored URLs) or the API's free
-  text: errors and failed releases are described by their code. Logs have credentials in URLs taken out, and
-  each channel of an answer is at most 50,000 bytes as sent. A waited
+  text: errors and failed releases are described by their code. Taking credentials out of URLs in
+  logs is best effort: logs may contain sensitive output. Each channel of an answer is at most 50,000 bytes as sent. A waited
   release that did not go live is an error. None register under `--confine-sandbox`. A server built without
   toolsets registers every area but `apps`; the hosted endpoint's 401 challenge asks for `apps:read` (and
   `apps:write` with a write or manage group) when the URL names the apps toolset.
