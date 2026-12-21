@@ -504,6 +504,9 @@ type SecretBindingView struct {
 	// placeholder. Used in FallbackRank order (egressfailover.go).
 	FallbackFor  string
 	FallbackRank int
+	// RefuseWebsocket — a ChatGPT login: a WebSocket handshake to its hosts is
+	// answered 426 (egressproxy.go).
+	RefuseWebsocket bool
 }
 
 const (
@@ -968,6 +971,7 @@ type leasePayloadBind struct {
 	Mode        string          `json:"mode,omitempty"`
 	FallbackFor string          `json:"fallbackFor,omitempty"`
 	Rank        int             `json:"fallbackRank,omitempty"`
+	RefuseWS    bool            `json:"refuseWebsocket,omitempty"`
 	Value       json.RawMessage `json:"value"`
 }
 
@@ -1166,6 +1170,8 @@ func viewFromPayload(pb *leasePayloadBind) (SecretBindingView, error) {
 
 		FallbackFor:  pb.FallbackFor,
 		FallbackRank: pb.Rank,
+
+		RefuseWebsocket: pb.RefuseWS,
 	}
 	if v.BindingID == "" || v.Placeholder == "" {
 		return v, errors.New("binding is missing an id or placeholder")
