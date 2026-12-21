@@ -42,6 +42,37 @@ describe('app tools: volumes', () => {
     await close();
   });
 
+  it('takes what the API takes: 64 mounts and its path lengths, and an app with 17 mounts can be edited', async () => {
+    const mounts = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`/m${i}`, { volume: `vol_${i}`, read_only: true }]));
+    const long = { [`/${'d'.repeat(1023)}`]: { volume: 'vol_1', read_only: true, subdir: `/${'s'.repeat(4095)}` } };
+    const { m, client, close } = await connect([{ method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ redeploy_queued: true, deployment: ref }) }) }]);
+    for (const volumes of [mounts(17), mounts(64), long]) {
+      expect((await callTool(client, 'app_deploy', { app_id: AID, volumes })).isError).toBeFalsy();
+      expect(m.calls[m.calls.length - 1].body).toEqual({ volumes });
+    }
+    const n = m.calls.length;
+    const over = await callTool(client, 'app_deploy', { app_id: AID, volumes: mounts(65) }).catch((e) => ({ isError: true, text: String(e.message) }));
+    expect(over.isError).toBe(true);
+    expect(over.text).toContain('at most 64 mounts');
+    expect(m.calls).toHaveLength(n);
+    await close();
+  });
+
+  it('app_get says so when it does not show every mount, in both channels, and only then', async () => {
+    const mounts = (n: number, dir: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`/m${i}`, { volume: `vol_${i}`, subdir: `/${'s'.repeat(dir)}` }]));
+    // All shown; cut in the text alone; cut in both.
+    for (const [volumes, inText, inData] of [[mounts(17, 10), false, false], [mounts(64, 400), true, false], [mounts(64, 4000), true, true]] as const) {
+      const { client, close } = await connect([{ method: 'GET', path: `/v1/apps/${AID}`, respond: () => ({ json: { ...app({ volumes }), deployments: [] } }) }]);
+      const r = await callTool(client, 'app_get', { app_id: AID });
+      const data = r.structuredContent as any, n = Object.keys(volumes).length;
+      expect(r.text.startsWith(`[NOT all volumes are shown: the app has ${n} mounts.`)).toBe(inText);
+      expect(data.volumes_cut).toBe(inData);
+      expect(Object.keys(data.volumes).length === n).toBe(!inData);
+      for (const channel of [r.content, data]) expect(Buffer.byteLength(JSON.stringify(channel))).toBeLessThanOrEqual(50_000);
+      await close();
+    }
+  });
+
   it('a refused mount says what to do, and which scope is missing', async () => {
     const cases: Array<[number, Record<string, unknown>, string]> = [
       [400, { code: 'volume_not_shared', volume: 'vol_1' }, 'mount this one with read_only'],
