@@ -1,0 +1,105 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "burst-host-cpu",
+  "pr": 4700,
+  "commit": "74e708c4e86c29f259be701522f0e38ff2562193",
+  "claim": "PT_BRIDGE_NEIGH_RETRANS_MS=20: a restore's network check passes p90 19.2 ms after the guest moves, not 98.3; PT_TEARDOWN_IDLE_WEIGHT=1 runs VM teardown at weight 1.",
+  "metrics": [
+    {
+      "name": "verifyGuestOnIP passing after the guest takes its new address, real kernel",
+      "unit": "ms p90",
+      "before": 98.3,
+      "after": 19.2,
+      "n_before": 40,
+      "n_after": 40,
+      "where": "local",
+      "source": "sudo PT_BRIDGE_NETNS_TEST=1 unshare -n -m sh -c 'mount -t tmpfs tmpfs /run && mount -t sysfs sysfs /sys && ip link set lo up && ./host-agent.test -test.run TestBridgeNeighRetryNetns -test.v' (kernel 6.8.0-88, a bridge and a guest netns on a veth port adding its address 0-120 ms after the verify starts): default 100 ms p50/p90/max 57.4/98.3/103.8 ms; PT_BRIDGE_NEIGH_RETRANS_MS=20 11.6/19.2/20.4 ms"
+    },
+    {
+      "name": "verifyGuestOnIP passing after the guest takes its new address, real kernel",
+      "unit": "ms p50",
+      "before": 57.4,
+      "after": 11.6,
+      "n_before": 40,
+      "n_after": 40,
+      "where": "local",
+      "source": "same run as above (TestBridgeNeighRetryNetns), p50 of 40 per setting"
+    },
+    {
+      "name": "Prod restore net= in a cold 100-create burst (bench-lab, both us-east hosts)",
+      "unit": "ms p90",
+      "before": 370,
+      "after": null,
+      "n_before": 100,
+      "where": "prod",
+      "source": "journalctl -u platinum-host-agent on pt-us-east-fast-1 and us-node1, [perf] restoreClone TOTAL lines of the bench-lab c100 tti-off2-us (2026-12-21 00:53Z, @computesdk/platinum 1.0.15 in the us-east runner): net p50/p90 197/370 ms (OVH) and 96/195 ms (us-node1); restore TOTAL p50 613 / 551 ms"
+    },
+    {
+      "name": "Prod restore TOTAL in a cold 100-create burst (bench-lab)",
+      "unit": "ms p50",
+      "before": 613,
+      "after": null,
+      "n_before": 50,
+      "where": "prod",
+      "source": "same run, OVH host: TOTAL p50/p90/max 613/799/1067 ms; us-node1 551/740/888 ms; both hosts 95-99% busy for ~1.2 s in such bursts (12-14 sampler, /proc/stat)"
+    },
+    {
+      "name": "CPU of a killed VM's kernel teardown (unmap guest memory, destroy the KVM VM)",
+      "unit": "ms",
+      "before": 144,
+      "after": null,
+      "n_before": 51,
+      "where": "prod",
+      "source": "12-15 restore-storm sampler on us-node1 (per-thread schedstat of every cloud-hypervisor thread, c100 tti-split11): vmm threads ~144 ms of ~770 ms CPU per VM, mostly teardown/freeing; teardownVM's comment (2026-10-29): 124-270 ms after SIGTERM"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/teardown_idle_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -run 'TestLowerScopeForTeardown|TestTeardownVM|TestBridgeNeigh|TestEnsureBridgeNeigh|TestExecPriority' ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the teardownVM hook removed: 'flag on: lowered [], want the VM's pid ... once, before the kill'; without teardown_idle.go the package does not build; without bridgeNeighRetry the env test does not build."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/bridge_neigh_netns_test.go",
+      "kind": "integration",
+      "command": "sudo PT_BRIDGE_NETNS_TEST=1 unshare -n -m sh -c 'mount -t tmpfs tmpfs /run && mount -t sysfs sysfs /sys && ip link set lo up && ./host-agent.test -test.run TestBridgeNeighRetryNetns -test.v'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without bridgeNeighRetry's env parsing the PT_BRIDGE_NEIGH_RETRANS_MS=20 round keeps the 100 ms retry and its p90 (~98 ms) fails the 60 ms bound ('the retry is not taking effect')."
+    },
+    {
+      "id": "verify/giga/checks_burst_host_cpu.py::network.burst_teardown_overlap",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=(Dev targets) python3 -I giga.py run --target dev-proxy --check network.burst_teardown_overlap: PASS (run 20261221T012653-c56c5e, 16 sandboxes); python3 -m pytest -q test_burst_host_cpu.py (4 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main the check module does not exist. A guest of the second burst that cannot open a TCP connection to the internet on its retry, a create refused beside the deletes, or a failed delete fails it."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "74e708c4e86c29f259be701522f0e38ff2562193",
+      "result": "pass",
+      "detail": "network.burst_teardown_overlap on Dev (hosts without the knobs: the default path) PASS, run 20261221T012653-c56c5e; unit and netns tests pass; go vet, gofmt clean.",
+      "source": "cd verify/giga && python3 -I giga.py run --target dev-proxy --check network.burst_teardown_overlap"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Prod burst restore and TTI with PT_TEARDOWN_IDLE_WEIGHT=1 and PT_BRIDGE_NEIGH_RETRANS_MS=20",
+      "why": "needs this release on the us-east hosts and the host.env lines; this PR makes no Production write"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after merge"
+    }
+  ],
+  "rollback": "Remove PT_TEARDOWN_IDLE_WEIGHT / PT_BRIDGE_NEIGH_RETRANS_MS from host.env and restart the agent; the bridge's values return to 100 ms x 30 within 30 s.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4700"
+  ]
+}
