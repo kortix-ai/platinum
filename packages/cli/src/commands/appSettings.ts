@@ -4,6 +4,7 @@
 // No message repeats a value (flags.ts says why).
 import { isDeepStrictEqual } from 'node:util';
 import { CliError } from '../context';
+import { VOLUME_NAME } from './volume';
 
 type EnvIn = Record<string, { value: string; secret?: boolean }>;
 
@@ -28,6 +29,28 @@ export function parseEnv(raw: unknown, flag: string, secret = false): EnvIn {
   return env;
 }
 
+type Mounts = Record<string, { volume: string; read_only?: true; subdir?: string }>;
+/** Each NAME:/mount[:ro][:subdir=/path] as the API's map of mounts. A word given twice, or against another, is refused:
+ *  read either way it could mount more than was meant. */
+export function appVolumes(flags: string[]): Mounts {
+  const out: Mounts = {};
+  for (const [n, flag] of flags.entries()) {
+    const no = (why: string) => new CliError(`--volume${flags.length > 1 ? ` number ${n + 1}` : ''}: ${why}`, 'NAME:/mount[:ro][:subdir=/path]');
+    const [volume = '', path = '', ...words] = flag.split(':');
+    if (!VOLUME_NAME.test(volume)) throw no('it starts with the volume\'s name or id');
+    if (!path.startsWith('/')) throw no('where to mount it comes after the name');
+    if (Object.hasOwn(out, path)) throw no('another volume is mounted at the same place');
+    let mode: string | undefined, subdir: string | undefined;
+    for (const w of words) {
+      if (w === 'ro' || w === 'rw') { if (mode) throw no('give ro or rw once'); mode = w; }
+      else if (w.startsWith('subdir=')) { if (subdir !== undefined) throw no('give subdir once'); subdir = w.slice(7); if (!subdir) throw no('subdir needs a folder'); }
+      else throw no('an app\'s mount takes ro and subdir, nothing else');
+    }
+    out[path] = { volume, ...(mode === 'ro' ? { read_only: true } : {}), ...(subdir ? { subdir } : {}) };
+  }
+  return out;
+}
+
 /** Decimal digits, or NaN for the check below to refuse: Number() reads "", 1e2 and 0x10 too. */
 const digits = (s: string) => (/^\d+$/.test(s) ? Number(s) : NaN);
 
@@ -49,6 +72,7 @@ export function settingsOf(args: Record<string, any>, env: Record<string, string
   const plain = Object.fromEntries(Object.entries(env).map(([k, value]) => [k, { value }]));
   if (args.env || args.secret || Object.keys(env).length) body.runtime_env = { ...plain, ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
   if (args['build-env']) body.build_env = parseEnv(args['build-env'], 'build-env');
+  if (args.volume) body.volumes = appVolumes(args.volume);
   if (args.region !== undefined) body.region = args.region;
   if (args.access !== undefined) body.access_mode = args.access;
   // The variable is for a rule that needs it: `--access public` leaves it alone, no --access at all is refused below.
@@ -67,6 +91,37 @@ const variables = (what: string) => (env: EnvIn): string | null => {
   }
   return null;
 };
+const bytes = (s: string) => Buffer.byteLength(s, 'utf8');
+const SYSTEM = ['/bin', '/boot', '/dev', '/etc', '/lib', '/lib64', '/proc', '/root', '/run', '/sbin', '/sys', '/usr', '/var'];
+const under = (p: string, dir: string) => p === dir || p.startsWith(`${dir}/`);
+/** Where a volume may be mounted (apps/api/src/vol/paths.ts validateGuestMountPath). */
+function mountProblem(p: string): string | null {
+  if (bytes(p) > 1024) return `is ${bytes(p)} bytes long; the most is 1024`;
+  if (!/^(\/[^/]+)+$/.test(p) || /[\\%\u0000-\u0020\u007f]/.test(p) || p.normalize('NFC') !== p || p.split('/').some((s) => s === '.' || s === '..')) return 'is not a folder like /data';
+  const system = SYSTEM.find((d) => under(p, d));
+  return system ? `is in ${system}, which belongs to the system` : null;
+}
+/** Which folder of a volume may be mounted (vol/paths.ts normalizeVolPath): `..` may not climb out of the volume. */
+function folderProblem(p: string): string | null {
+  if (!p.startsWith('/')) return 'does not start with /';
+  if (bytes(p) > 4096) return `is ${bytes(p)} bytes long; the most is 4096`;
+  let depth = 0;
+  for (const s of p.split('/')) {
+    if (bytes(s) > 255) return 'has a name longer than 255 bytes';
+    if (s === '..') { if (--depth < 0) return 'leaves the volume'; } else if (s && s !== '.') depth++;
+  }
+  return null;
+}
+function mounts(v: Mounts): string | null {
+  const paths = Object.keys(v);
+  for (const [i, p] of paths.entries()) {
+    const which = `--volume${paths.length > 1 ? ` number ${i + 1}` : ''}`, bad = mountProblem(p), folder = v[p]!.subdir ? folderProblem(v[p]!.subdir!) : null;
+    if (bad) return `${which}: the mount path ${bad}`;
+    if (folder) return `${which}: subdir ${folder}`;
+    if (paths.slice(0, i).some((q) => under(p, q) || under(q, p))) return `${which}: its mount path is inside another's, or the other way round`;
+  }
+  return paths.length > 64 ? 'an app can mount at most 64 volumes' : null;
+}
 const isProtected = (mode: unknown) => mode === 'password' || mode === 'token';
 /** The API's limits (apps/api/src/api/apps.ts CreateBody, PatchBody and accessEdit, apps/env.ts, apps/access.ts), each given its value and the whole body. */
 const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string | null> = {
@@ -78,7 +133,7 @@ const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string |
   ram_mb: whole('ram', 128, 32768),
   sleep_after_minutes: (v) => (v === null ? null : whole('--sleep-after', 0, 1440)(v)),
   region: upTo('the region', 64),
-  runtime_env: variables('runtime variables'), build_env: variables('build variables'),
+  runtime_env: variables('runtime variables'), build_env: variables('build variables'), volumes: mounts,
   access_mode: (v, body) => (v !== 'public' && !isProtected(v) ? '--access is public, password or token'
     : isProtected(v) && body.access_secret === undefined ? `--access ${v} needs the ${v}: give --access-secret, or set PT_APP_ACCESS_SECRET` : null),
   // Refused, never dropped: without a rule that uses it, the app would be created open to anyone.

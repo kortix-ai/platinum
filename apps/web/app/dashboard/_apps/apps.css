@@ -226,6 +226,12 @@ html.pt-boot-light .ap-domain-why { color: #c01f1e; }
 .ap-domain-add { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .ap-domain-max { margin-top: 12px; }
 .ap-domain-add > input { flex: 1; min-width: 200px; max-width: 360px; }
+.ap-vols { display: flex; flex-direction: column; gap: 8px; }
+.ap-vol-row, .ap-vol-head { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) minmax(0, 2fr) 104px 36px; gap: 8px; align-items: center; }
+.ap-vol-head { font-size: 12px; line-height: 18px; color: var(--dx-muted); }
+.ap-vol-path { font-family: var(--font-mono); font-size: 13px; }
+.ap-vol-warn { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 6px 0 0; font-size: 13px; line-height: 20px; color: var(--dx-orange); }
+html.pt-boot-light .ap-vol-warn { color: #a14e00; }
 
 .ap-hooks { display: flex; flex-direction: column; gap: 8px; }
 .ap-hook { display: grid; grid-template-columns: 90px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 36px; font-size: 13px; color: var(--dx-muted); }
@@ -277,6 +283,10 @@ html.pt-boot-light .ap-domain-why { color: #c01f1e; }
   .ap-dns-row > :last-child { grid-column: 2; }
   .ap-dns-v::before { content: attr(data-label); flex: 0 0 40px; font-size: 12px; }
   .ap-dns-v code { flex: 1; }
+  .ap-vol-head { display: none; }
+  .ap-vol-row { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-bottom: 12px; border-bottom: 1px solid var(--dx-line); }
+  .ap-vol-row > :first-child { grid-column: 1 / -1; }
+  .ap-vol-row > :last-child { justify-self: end; }
   .ap-hook > :first-child { grid-column: 1 / -1; }
 }
 @media (max-width: 560px) {

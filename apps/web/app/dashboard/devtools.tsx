@@ -65,7 +65,8 @@ function templates(c: Config) {
 }
 function volumes(c: Config) {
   return Array.from({ length: Math.min(c.count, 6) }, (_, i) => ({
-    id: `vol_dev${i + 1}`, name: pick(['datasets', 'model-cache', 'workspace', 'artifacts', 'checkpoints', 'logs'], i),
+    id: `vol_01DEV00000000000000000000${i + 1}`, name: pick(['datasets', 'model-cache', 'workspace', 'artifacts', 'checkpoints', 'logs'], i),
+    type: i % 3 === 2 ? 'block' : 'sharedfs',
     region: pick(['eu-west', 'us-east'], i), logical_bytes: (i + 1) * 734_003_200, file_count: (i + 1) * 1_284,
     created_at: ago(60 * 24 * (i + 3)), last_commit_at: ago(30 * (i + 1)), live_mounts: i % 3, mounted_by: [], sync_mode: 'async',
   }));

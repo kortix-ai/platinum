@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { act } from 'react';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { NewApp } from '../app/dashboard/_apps/new-app';
-import type { App, AppCustomDomain, AppTab } from '../lib/apps';
+import type { App, AppCustomDomain, AppTab, OrgVolume } from '../lib/apps';
 import { held, mount } from './apps-rig';
 
 const APP: App = { id: 'app_1', slug: 'shop', state: 'running', port: 80, healthPath: '/', url: 'https://shop.apps.test/', source: { kind: 'image', image: 'nginx:1.27' }, sleep_after_minutes: null, runtime_env: { MODE: { value: 'a' } }, deployments: [] };
@@ -221,5 +221,70 @@ test('copying where the page has no clipboard says so', async () => {
     Object.defineProperty(globalThis.navigator, 'clipboard', { value: undefined, configurable: true });
     await press(/^Copy address$/);
     assert.deepEqual(toasts, ['error: Could not copy the address. Select it and copy it yourself.']);
+  });
+});
+
+const id = (n: number) => `vol_01TEST00000000000000000${String(n).padStart(3, '0')}`;
+const vol = (n: number, type = 'sharedfs'): OrgVolume => ({ id: id(n), name: `data-${n}`, type });
+
+test('a second save starts from what the first one saved: a removed mount stays removed', async () => {
+  const mounts = { '/data': { volume: id(1) }, '/cache': { volume: id(2) } }, app = { ...APP, state: 'stopped', volumes: mounts };
+  const slow = held(), sent: any[] = []; let first = true;
+  const get = reads(() => { if (first) { first = false; return app; } return slow.promise; });
+  await mount({ get, patch: async (_: string, body: any) => { sent.push(body.volumes); return { ...app, ...body, deployments: undefined, redeploy_queued: false }; } }, page('settings'), async ({ press, type }) => {
+    await press(new RegExp(`^Remove ${id(1)}$`)); await press(/^Save$/);
+    await type(`Where ${id(2)} is mounted`, '/second'); await press(/^Save$/);
+    assert.deepEqual(sent, [{ '/cache': { volume: id(2) } }, { '/second': { volume: id(2) } }]);
+  });
+});
+
+test('volumes that could not be listed are not called none, and Try again lists them', async () => {
+  let answer = async (): Promise<any> => { throw { body: { error: 'the database is away' } }; };
+  await mount({ get: reads(() => ({ ...APP, volumes: {} }), (p) => (p.startsWith('/v1/volumes') ? answer() : undefined)) }, page('settings'), async ({ text, press, button }) => {
+    assert.match(text(), /Could not list the volumes: the database is away/); assert.doesNotMatch(text(), /no volumes yet/i);
+    answer = async () => ({ volumes: [vol(1)], next_cursor: null });
+    await press(/^Try again$/);
+    assert.doesNotMatch(text(), /Could not list|no volumes yet/i); assert.equal(button(/^Add volume$/).disabled, false);
+  });
+  await mount({ get: reads(() => ({ ...APP, volumes: {} })) }, page('settings'), async ({ text }) => assert.match(text(), /no volumes yet/i));
+});
+
+test('a volume past the first page is found: the one mounted by itself, another by typing its name', async () => {
+  const asked: string[] = [], all = [vol(1), vol(301, 'block'), vol(302)];
+  const search = async (p: string) => {
+    const q = new URL(p, 'http://x').searchParams.get('q'); asked.push(q ?? '');
+    return q ? { volumes: all.filter((v) => v.id === q || v.name.includes(q)), next_cursor: null } : { volumes: [all[0]], next_cursor: id(1) };
+  };
+  await mount({ get: reads(() => ({ ...APP, volumes: { '/models': { volume: id(301), read_only: true } } }), (p) => (p.startsWith('/v1/volumes') ? search(p) : undefined)) }, page('settings'), async ({ node, type, press, settle }) => {
+    await settle();
+    assert.ok(node.querySelector('input[aria-label="Where data-301 is mounted"]'), 'the mounted volume has its name'); assert.deepEqual(asked, ['', id(301)]);
+    await press(/^Add volume$/);
+    await type('Volume of mount 2', '302');
+    await act(async () => { await new Promise((r) => setTimeout(r, 350)); });
+    assert.deepEqual(asked, ['', id(301), '302']);
+  });
+});
+
+test('Try again repeats the search that failed', async () => {
+  const asked: Array<string | null> = []; let down = true;
+  const more = (p: string) => {
+    if (!p.startsWith('/v1/volumes')) return undefined;
+    const q = new URL(p, 'http://x').searchParams.get('q'); asked.push(q);
+    if (q && down) throw { body: { error: 'away' } };
+    return q ? { volumes: [{ id: id(302), name: 'data-302', type: 'sharedfs' }], next_cursor: null } : { volumes: [{ id: id(1), name: 'data-1', type: 'sharedfs' }], next_cursor: id(1) };
+  };
+  await mount({ get: reads(() => ({ ...APP, volumes: {} }), more) }, page('settings'), async ({ press, type, text }) => {
+    await press(/^Add volume$/); await type('Volume of mount 1', '302');
+    await act(async () => { await new Promise((r) => setTimeout(r, 350)); });
+    assert.match(text(), /away/); down = false;
+    await press(/^Try again$/);
+    assert.deepEqual(asked, [null, '302', '302']); assert.doesNotMatch(text(), /away/);
+  });
+});
+
+test('a volume row left blank is nothing to save', async () => {
+  await mount({ get: reads(() => ({ ...APP, volumes: {} }), (p) => (p.startsWith('/v1/volumes') ? { volumes: [{ id: id(1), name: 'data-1' }], next_cursor: null } : undefined)) }, page('settings'), async ({ press, node }) => {
+    await press(/^Add volume$/);
+    assert.equal(!!node.querySelector('.ap-save'), false);
   });
 });

@@ -26,6 +26,8 @@ export type Deployment = {
 };
 
 export type EnvMask = Record<string, { secret?: boolean; value?: string }>;
+/** A volume in the app's VM, keyed by where it is mounted. */
+export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: string };
 
 export type App = {
   id: string; slug: string; name?: string | null; state: string; source?: AppSource | null; url?: string;
@@ -36,6 +38,7 @@ export type App = {
   git_webhook?: { path: string; secret: string | null } | null;
   /** Minutes with no requests before the app sleeps; null: always on. An older API leaves it out. */
   sleep_after_minutes?: number | null;
+  volumes?: Record<string, AppVolumeMount> | null;
   /** Who can open its URL. The secret itself is never sent back, only whether there is one. */
   access_mode?: AccessMode; has_access_secret?: boolean;
 };
@@ -160,7 +163,7 @@ export function canCancel(d: Deployment): boolean {
 }
 
 export const TRIGGER_LABEL: Record<string, string> = {
-  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Variables', rollback: 'Rollback',
+  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Settings', rollback: 'Rollback',
 };
 
 /* ── steps ────────────────────────────────────────────────────────────────── */
@@ -320,6 +323,55 @@ export function hostnameProblem(v: string): string | null {
   return ours ? `${h} is under ${ours}, a domain of this platform.` : null;
 }
 
+/* ── volumes ──────────────────────────────────────────────────────────────── */
+
+/** One mount in the editor. `volume` is how the API names the volume: its id as stored (`vol_…`), or a name it is
+ *  sent as. The API takes either and stores the id, so a renamed volume stays mounted. */
+export type VolumeRow = { path: string; volume: string; subdir: string; readOnly: boolean };
+/** A volume of the organization, as GET /v1/volumes lists it. `sharedfs` is a shared volume; `block` is not. */
+export type OrgVolume = { id: string; name: string; type?: string };
+
+/** The volume a mount names, by the API's rule (vol/paths.ts namesVolume): an id exactly, a name in any case. Undefined
+ *  when it is not in the list (deleted, or not loaded). */
+export const volumeOf = (vols: OrgVolume[], ref: string): OrgVolume | undefined =>
+  vols.find(/^vol_[0-9A-HJKMNP-TV-Z]{26}$/.test(ref) ? (v) => v.id === ref : (v) => v.name.toLowerCase() === ref.toLowerCase());
+export const volumeName = (vols: OrgVolume[], ref: string) => volumeOf(vols, ref)?.name ?? ref;
+
+/** Rows as the API stores them. A folder saved before the API kept it absolute (`public`) reads as `/public`. */
+export const volumeRows = (v?: Record<string, AppVolumeMount> | null): VolumeRow[] =>
+  Object.entries(v || {}).map(([path, m]) => ({ path, volume: m.volume, subdir: !m.subdir ? '' : m.subdir.startsWith('/') ? m.subdir : `/${m.subdir}`, readOnly: !!m.read_only }));
+const blank = (r: VolumeRow) => !r.volume && !r.path.trim() && r.subdir === '';
+/** The volumes body: every mount that stays. An empty map removes them all. A folder is sent as typed; '' is none. */
+export function volumesValue(rows: VolumeRow[]): Record<string, AppVolumeMount> {
+  return Object.fromEntries(rows.filter((r) => !blank(r)).map((r) => [r.path.trim(), {
+    volume: r.volume, ...(r.readOnly ? { read_only: true } : {}), ...(r.subdir !== '' ? { subdir: r.subdir } : {}),
+  }]));
+}
+/** Whether the mounts differ. Their order says nothing, so the same ones added again are no change. */
+export const volumesChanged = (a: VolumeRow[], b: VolumeRow[]) => {
+  const canon = (rows: VolumeRow[]) => JSON.stringify(Object.entries(volumesValue(rows)).sort(([x], [y]) => (x < y ? -1 : 1)));
+  return canon(a) !== canon(b);
+};
+
+/** A writable mount needs a shared volume: while a deploy switches over, the old and the new release both mount it.
+ *  A volume of unknown type (an older API, or one not in the list) is left to the API to judge. */
+export const needsReadOnly = (r: VolumeRow, vols: OrgVolume[]) => !r.readOnly && volumeOf(vols, r.volume)?.type === 'block';
+const absolute = (p: string) => p.startsWith('/') && !p.split('/').includes('..');
+export function volumesProblem(rows: VolumeRow[], vols: OrgVolume[]): string | null {
+  const seen = new Set<string>();
+  for (const r of rows) {
+    if (blank(r)) continue;
+    const path = r.path.trim(), name = volumeName(vols, r.volume);
+    if (!r.volume) return `Choose a volume for ${path || 'each mount'}.`;
+    if (!absolute(path) || path === '/') return `Mount ${name} at a folder like /data.`;
+    if (seen.has(path)) return `Two volumes are mounted at ${path}.`;
+    seen.add(path);
+    if (r.subdir !== '' && !absolute(r.subdir)) return `The folder inside ${name} starts with /, like /uploads.`;
+    if (needsReadOnly(r, vols)) return `${name} is a block volume: mount it read-only, or use a shared volume to write to it.`;
+  }
+  return null;
+}
+
 /* ── sources and names ────────────────────────────────────────────────────── */
 
 export const repoName = (repo = '') => repo.trim().replace(/^https?:\/\/(www\.)?(github\.com\/)?/i, '').replace(/\/+$/, '').replace(/\.git$/, '');
@@ -475,5 +527,6 @@ export function errText(e: any): string {
   const issues = Array.isArray(e?.body?.issues) ? e.body.issues : [];
   if (issues.length) return issues.map((i: any) => [Array.isArray(i?.path) ? i.path.join('.') : i?.path, i?.message].filter(Boolean).join(': ')).join('. ');
   if (e?.body?.code === 'slug_taken') return 'That name is taken. Pick another one.';
+  if (e?.body?.code === 'volume_not_shared') return 'A writable mount needs a shared volume. Mount the block volume read-only, or choose a shared one.';
   return String(e?.body?.error || e?.message || e || 'Something went wrong.');
 }
