@@ -1918,13 +1918,13 @@ export type {
   VolumeOwnLimits, VolumeMountedFolder, VolumeTransfer, VolumeFolderUsage,
   VolumeSource, VolumeSourceInput, VolumeSourceProvider, VolumeSourceRun,
 } from './volumes.js';
-export { AppsClient, AppDeploymentNotLiveError, APP_STATES, APP_HEALTHS } from './apps.js';
+export { AppsClient, AppDeploymentNotLiveError, APP_STATES, APP_HEALTHS, APP_ACCESS_MODES } from './apps.js';
 export type {
-  AppState, AppHealth, AppDeploymentStatus, AppSource, AppSourceView, AppEnvValue, AppEnvEdit, AppEnvView, AppVolumeMount,
+  AppState, AppHealth, AppAccessMode, AppDeploymentStatus, AppSource, AppSourceView, AppEnvValue, AppEnvEdit, AppEnvView,
   AppDeploymentRef, AppDeployment, AppInfo, AppDetail, AppMutation, AppCreateOptions, AppUpdateOptions, AppDeployOptions,
-  AppRollbackOptions, AppWaitOptions, AppQueued, AppOpResult, AppLogs, AppDeploymentLogPage, AppMetrics, AppCustomDomain,
-  AppCustomDomainStatus, AppDomainDnsInstructions, AppDeploymentStep, AppDeploymentStepName, AppDeploymentError,
-  GitConnection, GitConnectionList, GitRepository, DeployCommit, AppDeploymentWithApp,
+  AppRollbackOptions, AppWaitOptions, AppQueued, AppOpResult, AppExecOptions, AppExecResult, AppLogs, AppDeploymentLogPage,
+  AppMetrics, AppDeploymentStep, AppDeploymentStepName, AppDeploymentError, AppDeploymentWithApp, DeployCommit,
+  GitConnection, GitConnectionList, GitRepository,
 } from './apps.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export { SandboxAgents, AgentRun } from './agent-runs.js';

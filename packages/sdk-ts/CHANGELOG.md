@@ -3,20 +3,19 @@
 ## 0.14.0
 
 ### Added
-- `client.apps`: create, list, edit, deploy, roll back, stop, start, restart and delete apps (`/v1/apps`), read their
-  releases, build logs (`deploymentLogs`, by cursor), runtime logs and metrics, cancel a release, and manage custom
-  domains (`apps.domains`) and saved git credentials (`apps.connections`). `waitForLive` on create, update, deploy and
-  rollback answers once the queued release has ended (`?wait_for_state=live`); one that does not go live (failed,
-  cancelled, superseded, or still under way when the API stopped waiting) throws `AppDeploymentNotLiveError`.
+- `client.apps`: create, list, edit, deploy, roll back, stop, start, restart and delete apps (`/v1/apps`), run a command
+  in one (`exec`), read their releases, build logs (`deploymentLogs`, by cursor), runtime logs and metrics, cancel a
+  release, list the organization's latest releases (`listDeployments`), and manage saved git credentials
+  (`apps.connections`, `githubInstall`). An app can sleep when idle (`sleep_after_minutes`) and ask for a password or
+  token (`access_mode`, `access_secret`).
+  `waitForLive` on create, update, deploy and rollback answers once the queued release has ended
+  (`?wait_for_state=live`); one that does not go live (failed, cancelled, superseded, or still under way when the API
+  stopped waiting) throws `AppDeploymentNotLiveError` (`release_not_live`).
   An environment value may be a bare string or `{ value, secret }`; an edit also takes `{ keep: true }` and `null`
-  (remove). Every id is checked before the request is sent, as are the env and volume maps (plain objects only:
-  a `Map` would arrive as `{}`, which removes every plain variable). An edit that names nothing is refused.
-  A change (create, edit, deploy, rollback, stop, start, restart, cancel, delete, domain and connection changes) is
-  sent once and never resent on its own, and no Apps request follows a redirect.
-- `apps.update({ env_mode: 'merge' })`: only the env keys named change, so concurrent edits keep each other's
-  variables. Without it the API's default applies (a plain value the edit leaves out is removed).
-- `apps.listDeployments()` (the organization's latest releases across its apps) and `apps.githubInstall()`.
-  A waited edit that queued a release throws `AppDeploymentNotLiveError` unless the answer names it live.
+  (remove), and with `env_mode: 'merge'` changes only the keys it names. Every id is checked before the request is sent,
+  as are the env maps (plain objects only: a `Map` would arrive as `{}`, which removes every plain variable). An edit
+  that names nothing is refused. A change is sent once and never resent on its own, and no Apps request follows a
+  redirect.
 - `RequestOptions.redirect`: Fetch's redirect mode for one request.
 
 ## 0.13.7

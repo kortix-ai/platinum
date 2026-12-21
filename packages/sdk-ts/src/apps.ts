@@ -48,8 +48,9 @@ export type AppEnvEdit = AppEnvValue | { keep: true } | null;
 /** One environment value as the API shows it: a secret's value never comes back. */
 export interface AppEnvView { secret: boolean; value?: string }
 
-/** A volume mounted into the app at the key's guest path: a volume name or id, or one with options. */
-export type AppVolumeMount = string | { volume: string; read_only?: boolean; subdir?: string };
+/** Who may open the app's URL: anyone, or whoever sends the app's password or token (`access_secret`). */
+export const APP_ACCESS_MODES = ['public', 'password', 'token'] as const;
+export type AppAccessMode = typeof APP_ACCESS_MODES[number];
 
 /** What a mutation that queued a release says about it. `error` is set when a waited release did not go live. */
 export interface AppDeploymentRef {
@@ -96,7 +97,8 @@ export interface AppDeployment {
   createdAt: string;
   createdBy: string | null;
   env_snapshot: Record<string, AppEnvView>;
-  trigger: string;
+  /** What queued it: a create, a deploy by hand, a push, an edit, or a rollback. */
+  trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback';
   commit: DeployCommit | null;
   rollback_of: string | null;
   steps: AppDeploymentStep[];
@@ -131,16 +133,20 @@ export interface AppInfo {
   url: string;
   runtime_env: Record<string, AppEnvView>;
   build_env: Record<string, AppEnvView>;
+  access_mode: AppAccessMode;
+  /** Whether a password or token is stored. It is never returned. */
+  has_access_secret: boolean;
+  /** Whether a push deploys now: on, and not paused. */
   auto_deploy: boolean;
-  /** `'rollback'` while a rollback holds deploy-on-push off; null otherwise. */
+  /** `'rollback'` while a rollback holds deploy-on-push off, until the next `deploy`; null otherwise. */
   auto_deploy_paused_by: string | null;
   stopped_at: string | null;
-  /** Minutes without traffic before the app sleeps; null never sleeps. */
-  sleep_after_minutes?: number | null;
-  volumes?: Record<string, AppVolumeMount> | null;
+  /** Minutes without traffic before the app sleeps; null: always on. */
+  sleep_after_minutes: number | null;
   createdAt: string;
   createdBy: string | null;
   updatedAt: string;
+  deletedAt: string | null;
   [k: string]: unknown;
 }
 
@@ -183,10 +189,12 @@ export interface AppCreateOptions {
   ram_mb?: number;
   disk_gb?: number;
   region?: string;
-  /** Minutes without traffic before the app sleeps; null never sleeps. */
+  /** Minutes without traffic (at most 1440) before the app sleeps; 0 or null: always on. */
   sleep_after_minutes?: number | null;
-  /** Guest path → volume. null or {} mounts none. */
-  volumes?: Record<string, AppVolumeMount> | null;
+  /** Who may open the app's URL. Default `public`; `password` and `token` need an `access_secret`. */
+  access_mode?: AppAccessMode;
+  /** The password or token, 8-512 characters. Write-only. */
+  access_secret?: string | null;
 }
 
 export interface AppUpdateOptions {
@@ -201,9 +209,13 @@ export interface AppUpdateOptions {
   cpu?: number | null;
   ram_mb?: number | null;
   disk_gb?: number | null;
+  /** Minutes without traffic (at most 1440) before the app sleeps; 0 or null: always on. */
   sleep_after_minutes?: number | null;
-  /** Guest path → volume; null removes every mount. */
-  volumes?: Record<string, AppVolumeMount> | null;
+  /** Who may open the app's URL. `password` and `token` need an
+   *  `access_secret`, sent now or stored. */
+  access_mode?: AppAccessMode;
+  /** The password or token, 8-512 characters. Write-only. */
+  access_secret?: string | null;
   /**
    * How `runtime_env` and `build_env` apply. `'replace'` (the API's default): a
    * plain value the edit does not name is removed, a secret it does not name is
@@ -244,9 +256,34 @@ export interface AppQueued {
 export interface AppOpResult {
   id: string;
   op: 'stop' | 'start' | 'restart';
-  state: AppState;
+  state: AppState | null;
   deployment?: AppDeploymentRef;
   [k: string]: unknown;
+}
+
+/** A command to run in an app. */
+export interface AppExecOptions {
+  /** The program and its arguments, at most 64 words. Not a shell line: for one, `['sh', '-c', line]`. */
+  cmd: string[];
+  cwd?: string;
+  /** Values set for this command: plain strings here, not `{ value }`. */
+  env?: Record<string, string>;
+  /** Stop the command after this long: 100-85000, default 30000. */
+  timeout_ms?: number;
+}
+
+/** How a command in an app ended. */
+export interface AppExecResult {
+  /** -1 when it has none. */
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+  /** True when stdout or stderr was cut, each at 1 MiB. */
+  truncated: boolean;
+  timed_out?: boolean;
+  /** Why it did not run, or did not end. */
+  error?: string;
 }
 
 /** The tail of the app's own output. */
@@ -258,31 +295,6 @@ export interface AppDeploymentLogPage { text: string; cursor: number; done: bool
 export interface AppMetrics {
   points: Array<{ t: number; cpu_pct: number | null; mem_mb: number | null }>;
   mem_limit_mb: number | null;
-}
-
-/** A custom domain's state: `pending` until its DNS records check out. */
-export type AppCustomDomainStatus = 'pending' | 'verified' | 'active';
-
-/** The DNS records that verify a custom domain and point it at the app. */
-export interface AppDomainDnsInstructions {
-  /** Proves the hostname is yours. */
-  txt: { type: 'TXT'; host: string; value: string };
-  /** Sends the hostname's traffic to the app. */
-  cname: { type: 'CNAME'; host: string; target: string };
-  /** An apex domain cannot hold a CNAME at most DNS providers: `apex_note` says what to use instead. */
-  is_apex: boolean;
-  apex_note: string | null;
-}
-
-/** A hostname of the user's that serves the app once verified. */
-export interface AppCustomDomain {
-  id: string;
-  app_id: string;
-  hostname: string;
-  status: AppCustomDomainStatus;
-  verified_at: string | null;
-  created_at: string;
-  dns_instructions: AppDomainDnsInstructions;
 }
 
 /** A repository a git connection can reach. */
@@ -298,7 +310,7 @@ export interface GitRepository {
 export interface GitConnection {
   id: string;
   provider: string;
-  kind: string;
+  kind: 'pat' | 'github_app_installation';
   name: string | null;
   account_login: string | null;
   installation_id: number | null;
@@ -307,9 +319,11 @@ export interface GitConnection {
 
 export interface GitConnectionList {
   connections: GitConnection[];
-  github_app: { configured: boolean; slug: string | null; install_path: string };
+  github_app: { configured: boolean; slug: string; install_path: string };
 }
 
+/** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
+const EXEC_DEFAULT_MS = 30_000, EXEC_ANSWER_MS = 30_000;
 /** Longest a waited release takes: the API waits up to 20 minutes, plus the request's own time. */
 const WAIT_FOR_LIVE_MS = 21 * 60_000;
 
@@ -325,7 +339,7 @@ export class AppDeploymentNotLiveError extends PlatinumError {
     const d = completeRef(deployment);
     super(502, body, d
       ? `release ${d.seq} (${d.id}) did not go live: ${d.status}${d.error ? `: ${d.error}` : ''}`
-      : 'the release the call queued did not go live: the answer names no live release', 'deployment_not_live');
+      : 'the release the call queued did not go live: the answer names no live release', 'release_not_live');
     this.deployment = d;
     this.name = 'AppDeploymentNotLiveError';
   }
@@ -358,19 +372,13 @@ export function appEnvBody(env: Record<string, AppEnvEdit>, field: string): Reco
   }));
 }
 
-/**
- * The create or edit body: environment maps normalized, `volumes` checked to be
- * a plain object or null (a Map would arrive as {} and remove every mount),
- * everything else as given.
- */
+/** The create or edit body: environment maps normalized, everything else as given. */
 export function appBody(opts: AppCreateOptions | AppUpdateOptions, what: string): Record<string, unknown> {
   if (!isPlainObject(opts)) throw refuse('options', `${what} needs a plain options object`);
   const body: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(opts)) {
     if (v === undefined) continue;
-    if (k === 'runtime_env' || k === 'build_env') body[k] = appEnvBody(v as Record<string, AppEnvEdit>, k);
-    else if (k === 'volumes' && v !== null && !isPlainObject(v)) throw refuse(k, 'volumes must be a plain object of guest path: volume, or null');
-    else body[k] = v;
+    body[k] = k === 'runtime_env' || k === 'build_env' ? appEnvBody(v as Record<string, AppEnvEdit>, k) : v;
   }
   return body;
 }
@@ -392,7 +400,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 /** The fields an edit can change; `env_mode` only says how the env maps apply. */
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
-  'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'volumes',
+  'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'access_mode', 'access_secret',
 ]);
 
 export class AppsClient {
@@ -438,7 +446,8 @@ export class AppsClient {
     return this.change('POST', '/v1/apps', appBody(opts, 'apps.create'), reqOpts);
   }
 
-  /** PATCH /v1/apps/:id — edit the app. An edit that changes what runs queues a release; with
+  /** PATCH /v1/apps/:id — edit the app. An edit that changes what runs queues a release (the name, sleep,
+   *  access and deploy-on-push settings do not); with
    *  `waitForLive`, one that does not go live throws `AppDeploymentNotLiveError`. An edit naming
    *  nothing is refused before any request. */
   async update(id: string, opts: AppUpdateOptions, reqOpts?: AppWaitOptions): Promise<AppMutation> {
@@ -512,23 +521,24 @@ export class AppsClient {
     return this.read(`${this.base(id)}/metrics`, { range: opts?.range });
   }
 
-  /** Hostnames of the user's own that serve the app. */
-  readonly domains = {
-    /** GET /v1/apps/:id/domains */
-    list: async (id: string): Promise<AppCustomDomain[]> => this.read(`${this.base(id)}/domains`),
-    /** POST /v1/apps/:id/domains — add a hostname; add the records in `dns_instructions`, then `verify`. */
-    add: async (id: string, hostname: string): Promise<AppCustomDomain> => {
-      const path = `${this.base(id)}/domains`;
-      if (typeof hostname !== 'string' || !hostname.trim()) throw refuse('hostname', 'domains.add needs a hostname');
-      return this.change('POST', path, { hostname: hostname.trim() });
-    },
-    /** POST /v1/apps/:id/domains/:did/verify — check the hostname's DNS now. */
-    verify: async (id: string, domainId: string): Promise<AppCustomDomain> =>
-      this.change('POST', `${this.base(id)}/domains/${resourceIdSegment(domainId, 'domain id')}/verify`, {}),
-    /** DELETE /v1/apps/:id/domains/:did */
-    remove: async (id: string, domainId: string): Promise<{ id: string; deleted: true }> =>
-      this.change('DELETE', `${this.base(id)}/domains/${resourceIdSegment(domainId, 'domain id')}`),
-  };
+  /**
+   * POST /v1/apps/:id/exec — run a command in the app's live VM and answer when it ends. Sent once: when the call
+   * fails without an answer, or with a 502 or a 413 `output_too_large`, the command may have run. An app that is
+   * asleep or stopped is a 409 `not_running` (its `state` in the error's body) and is not woken.
+   */
+  async exec(id: string, opts: AppExecOptions): Promise<AppExecResult> {
+    const path = `${this.base(id)}/exec`;
+    if (!isPlainObject(opts)) throw refuse('options', 'apps.exec needs a plain options object');
+    const { cmd, cwd, env, timeout_ms } = opts;
+    if (!Array.isArray(cmd) || !cmd.length || cmd.some((w) => typeof w !== 'string')) {
+      throw refuse('cmd', "cmd must be the program and its arguments as a list of strings; for a shell line, ['sh', '-c', line]");
+    }
+    if (env !== undefined && (!isPlainObject(env) || Object.values(env).some((v) => typeof v !== 'string'))) {
+      throw refuse('env', 'env must be a plain object of KEY: string');
+    }
+    const timeoutMs = Math.max((timeout_ms ?? EXEC_DEFAULT_MS) + EXEC_ANSWER_MS, this.client.timeoutMs);
+    return this.client.requestOnce('POST', path, { cmd, cwd, env, timeout_ms }, { redirect: 'error', timeoutMs });
+  }
 
   /** Saved git credentials a git source names by `connection_id`. */
   readonly connections = {
