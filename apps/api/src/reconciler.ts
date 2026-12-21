@@ -5710,23 +5710,26 @@ export async function reconcileDriftedTombstones(): Promise<void> {
 // refused every new restore, and once the failed command aged out of
 // host_commands (7 days) this pass no longer saw it at all. So the retries also
 // have RESTORE_RETRY_WINDOW_MS from the first failure (metadata.restoreFailedSince,
-// cleared with the host list by the next restore), a restore whose command is
-// gone counts as failed, and so does one whose host was lost before it finished
-// or even claimed it.
+// cleared with the host list by the next restore), and a restore whose command is
+// gone counts as failed. So does one its host has not picked up in
+// RESTORE_PICKUP_MS, lost or heartbeating without polling. Only a command still
+// 'pending': one a host has claimed may be running, whatever the host's
+// heartbeat says, and ends by its report or its visibility timeout.
 const RESTORE_RETRY_WINDOW_MS = 30 * 60 * 1000;
+const RESTORE_PICKUP_MS = 10 * 60 * 1000;
 /** `metadata` without the last restore's failures: what a new restore starts from. */
 const freshRestoreMetadata = () => sql`COALESCE(metadata, '{}'::jsonb) - 'restoreFailedHosts' - 'restoreFailedSince'`;
 
 export async function reconcileRestoringFailures(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_RESTORE_MAX_ATTEMPTS ?? '3');
   const rows = await db.execute(sql`
-    WITH latest AS (${latestCmdCte(sql`('restoring')`, sql`('sandbox.restore_from_backup')`, ['id', 'status', 'error_message'])})
+    WITH latest AS (${latestCmdCte(sql`('restoring')`, sql`('sandbox.restore_from_backup')`, ['id', 'status', 'error_message', 'created_at'])})
     SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
            s.template_id, s.backup_s3_key,
            s.metadata, l.id AS cmd_id, l.status AS cmd_status,
            CASE WHEN l.id IS NULL THEN 'its restore command is no longer recorded'
-                WHEN l.status IN ${TERMINAL_STATUS_SQL} THEN l.error_message
-                ELSE 'its host was lost before it finished the restore' END AS error_message
+                WHEN l.status = 'pending' THEN ${`its host did not pick the restore up in ${RESTORE_PICKUP_MS / 60_000} minutes`}
+                ELSE l.error_message END AS error_message
       FROM ${sandboxes} s
       LEFT JOIN latest l ON l.sandbox_id = s.id
      WHERE s.state = 'restoring'
@@ -5738,9 +5741,9 @@ export async function reconcileRestoringFailures(): Promise<void> {
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND (l.id IS NULL OR l.status IN ${TERMINAL_STATUS_SQL}
-            OR (${heardSilenceFor(HOST_LOST_GRACE_MS)} AND EXISTS (
-                  SELECT 1 FROM ${hosts} lh WHERE lh.id = s.host_id AND lh.state = 'lost'
-                     AND lh.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL)))
+            -- No verdict on a host's silence this process was not up to hear (heardSilenceFor).
+            OR (${heardSilenceFor(RESTORE_PICKUP_MS)} AND l.status = 'pending'
+                AND l.created_at < NOW() - (${RESTORE_PICKUP_MS / 1000} || ' seconds')::INTERVAL))
      LIMIT 50
   `);
   if (!(rows as any[]).length) return;
@@ -5750,10 +5753,15 @@ export async function reconcileRestoringFailures(): Promise<void> {
   const { templates: tpl } = await import('./db/schema');
 
   for (const row of (rows as any[])) {
-    // The command a lost host still holds: never to run once this restore is given up or goes elsewhere.
-    const cancelCommand = (tx: any) => row.cmd_id ? tx.execute(sql`
-      UPDATE ${hostCommands} SET status = 'failed', attempts = max_attempts, finished_at = NOW(), error_message = ${row.error_message}
-       WHERE id = ${row.cmd_id} AND status IN ('pending', 'in_progress')`) : null;
+    // A command read as 'pending' is taken from its host in the transaction that acts on it, and only while it still
+    // is: a host that polled since is running the restore, so nothing here may move the sandbox.
+    const takeUnclaimed = async (tx: any) => {
+      if (row.cmd_status !== 'pending') return;
+      const taken = await tx.execute(sql`
+        UPDATE ${hostCommands} SET status = 'failed', finished_at = NOW(), error_message = ${row.error_message}
+         WHERE id = ${row.cmd_id} AND status = 'pending' RETURNING id`) as any[];
+      if (!taken.length) throw new Error('its host has picked the restore up meanwhile');
+    };
     const md = (row.metadata ?? {}) as any;
     const failedSince = Number(md.restoreFailedSince) || Date.now();
     const expired = Date.now() - failedSince >= RESTORE_RETRY_WINDOW_MS;
@@ -5798,7 +5806,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
             row.host_id ? eq(sandboxes.hostId, row.host_id) : isNull(sandboxes.hostId),
           )).returning({ id: sandboxes.id });
           flipped = moved.length > 0;
-          if (flipped) await cancelCommand(tx);
+          if (flipped) await takeUnclaimed(tx);
           if (flipped && row.host_id) {
             await releaseCapacity(row.host_id, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0, tx);
           }
@@ -5854,7 +5862,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
         if (!locked || locked.state !== 'restoring' || locked.hostId !== prevHostId) {
           throw new Error('sandbox restore generation changed before retry admission');
         }
-        await cancelCommand(tx);
+        await takeUnclaimed(tx);
         if (prevHostId) {
           await releaseCapacity(prevHostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
         }
