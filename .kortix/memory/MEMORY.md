@@ -203,6 +203,20 @@ Postgres); transport: `scripts/alert-cron.evidence.test.ts`; lane:
 
 `watchCHExit` knows the child wait status; `watchCHByPid` can only say recovered/unknown. The synthetic `/commands/complete` used to discard both: `ch_died` had only `synthetic=true`. A seven-day Dev read found 45 grouped CP events and only 11 detailed host messages, all `exit status 0`; that does not prove a tracked guest's disappearance is expected. Do not mute the page or change lifecycle on that evidence. `flags.ch_exit_evidence` (default off) carries the bounded status, not guest-controlled ch.log, into the durable grouped event. Enforced by `TestCHDeathCompletionEvidence` and `hosts.ch-exit-evidence.int.test.ts`; live crash/root-cause and quiet-window proof remain unverified.
 
+### 2026-12-21 — refusal pages need aggregate causes, not suppression (KRTX-5495)
+
+Better Stack application 2597178 mixes Dev and Production events. Filter event
+`environment` when measuring recurrence: seven days held 7 Dev and 1 Production
+`user_denied` events; their extra had no refusal class. An org-scoped `/v1/audit`
+empty result cannot establish fleet health. Preserve critical detection.
+`flags.user_denied_evidence` (default off) records at most 5 aggregate categories
+with status, fixed resource/pool/fallback classes and count from the same SQL
+snapshot. No raw action, pool/region name, reason, identity or metadata blob is
+exported. Tests: `src/alert-cron-denials.int.test.ts` (real Postgres, red without
+change) and `scripts/alert-cron.evidence.test.ts`; lane replay:
+`ops.user_denied_evidence`. The original fleet refusal root cause and 24-hour quiet
+window remain unverified; this is the missing-evidence slice, not a capacity fix.
+
 - **A shared-volume 503 does not name its metadata cause** (KRTX-5758):
   `flags.sharedfs_metadata_evidence` (off) explicitly captures list/stat
   refusals with fixed outcome/phase/cause labels, elapsed/timeout, attempts,
