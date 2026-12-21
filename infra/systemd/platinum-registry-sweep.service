@@ -22,4 +22,6 @@ EnvironmentFile=-/etc/platinum/registry-mirror-cap.env
 # under it would bring the registry back as a concurrent writer.
 ExecCondition=/bin/sh -c '! systemctl is-active --quiet platinum-registry-gc.service'
 ExecStart=/bin/bash /opt/platinum/infra/registry-mirror/sweep-dangling-layers.sh
+# Uploads of pulls that were cut off a day ago or longer.
+ExecStart=-/bin/sh -c 'exec find "$REGISTRY_V2/repositories" -path "*/_uploads/*" -prune -type d -mmin +1440 -exec rm -rf {} +'
 ExecStart=/usr/bin/env MIRROR_TAG_MAX_AGE_HOURS=0 /bin/bash /opt/platinum/infra/registry-mirror/mirror-cap.sh

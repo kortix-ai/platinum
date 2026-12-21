@@ -102,6 +102,9 @@ export interface RequestOptions {
   /** Send no `authorization` header (routes that authenticate by their body,
    *  such as POST /v1/auth/oidc/exchange). */
   anonymous?: boolean;
+  /** Fetch's redirect mode. `'error'` fails the request on any redirect instead
+   *  of following it: a 307/308 to another origin would resend the body there. */
+  redirect?: 'follow' | 'error' | 'manual';
 }
 
 /** Inline declarative image spec — alternative to `template`. Mirror of
@@ -1864,6 +1867,7 @@ import { SandboxAgents } from './agent-runs.js';
 import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
 import { CREATE_REGION_READ_MS, RegionalRoutes, callerTag, createRegion, createRegionKind, createShape, isBareResource, landedTtlFor, learnedCreateFallback, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
+import { AppsClient } from './apps.js';
 import { httpTransport, type HttpTransport } from './transport.js';
 export {
   RUNNER_SIZES, RUNNER_IMAGES, RUNNER_DEFAULT_TTL_SECONDS, TTL_MIN_SECONDS, TTL_MAX_SECONDS,
@@ -1914,6 +1918,15 @@ export type {
   VolumeOwnLimits, VolumeMountedFolder, VolumeTransfer, VolumeFolderUsage,
   VolumeSource, VolumeSourceInput, VolumeSourceProvider, VolumeSourceRun,
 } from './volumes.js';
+export { AppsClient, AppDeploymentNotLiveError, APP_STATES, APP_HEALTHS, APP_ACCESS_MODES } from './apps.js';
+export type {
+  AppState, AppHealth, AppAccessMode, AppDeploymentStatus, AppSource, AppSourceView, AppEnvValue, AppEnvEdit, AppEnvView,
+  AppDeploymentRef, AppDeployment, AppInfo, AppDetail, AppMutation, AppCreateOptions, AppUpdateOptions, AppDeployOptions,
+  AppRollbackOptions, AppWaitOptions, AppQueued, AppOpResult, AppExecOptions, AppExecResult, AppLogs, AppDeploymentLogPage,
+  AppMetrics, AppDeploymentStep, AppDeploymentStepName, AppDeploymentError, AppDeploymentWithApp, DeployCommit,
+  GitConnection, GitConnectionList, GitRepository,
+  AppCustomDomain, AppCustomDomainStatus, AppDomainDnsInstructions,
+} from './apps.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export { SandboxAgents, AgentRun } from './agent-runs.js';
 export type {
@@ -2182,6 +2195,7 @@ export class Platinum {
       headers,
       body: payload,
       ...(opts?.rawBody instanceof ReadableStream ? { duplex: 'half' as const } : {}),
+      ...(opts?.redirect ? { redirect: opts.redirect } : {}),
       ...(signal ? { signal } : {}),
       ...(transport ? { dispatcher: transport.dispatcher } : {}),
     });
@@ -2473,6 +2487,12 @@ export class Platinum {
   /** Volumes: named, versioned filesystems you mount into sandboxes or reach
    *  directly with `vol.files.*`. See `Volume`. */
   readonly volumes = new Volumes(this);
+
+  /** Apps: long-running services built from an image, a build context or a
+   *  git repository, behind a stable URL. Each create, edit, deploy or rollback
+   *  queues a release the API builds, boots, health-checks and switches to;
+   *  `waitForLive` answers once that release has ended. See `AppsClient`. */
+  readonly apps: AppsClient = new AppsClient(this);
 
   /** Runners: sandboxes sized, imaged and placed for CI work by the API
    *  (`POST /v1/sandboxes { runner }`). Run commands on one with the sandbox

@@ -25,6 +25,10 @@ EnvironmentFile=-/etc/platinum/registry-mirror.listen.env
 # The host input chain admits the guest subnet to the port. Re-asserted on every
 # start, so an `nft flush` or a reboot heals with the next (re)start.
 ExecStartPre=+/bin/bash /opt/platinum/infra/scripts/install-registry-mirror.sh --firewall
+# The mirror serves pulls by name, and no list of images: the registry may enter
+# the folder that has them, not list it (0311). Its settings cannot turn the
+# list off. The upkeep jobs run as root and read it as before.
+ExecStartPre=/bin/sh -c 'd=/var/platinum/data/registry-mirror/docker/registry/v2/repositories; mkdir -p "$d" && chmod 0311 "$d"'
 ExecStart=/usr/local/bin/registry serve /opt/platinum/infra/registry-mirror/config.yml
 # The bridge may not exist yet right after boot, nor Docker Hub be reachable:
 # retry until they are.
