@@ -1063,7 +1063,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const start = Date.now();
     let r: Awaited<ReturnType<typeof execInvm>>;
     try {
-      r = await execInvm(app.currentSandboxId, execArgv(body.cmd, body.cwd, body.env), body.timeout_ms, MAX_RPC_REPLY_BYTES);
+      r = await execInvm(app.currentSandboxId, execArgv(body.cmd, body.cwd, body.env), body.timeout_ms);
     } catch (e: any) {
       // The command ran and its output is over the reply cap: a typed 413, as sandbox /exec answers.
       if (isRpcReplyTooLarge(e)) return c.json(execOutputTooLarge(e?.maxBytes), 413);
