@@ -45,12 +45,12 @@ const call = async (method: string, path: string, body?: unknown) => {
 // The guest: run the argv here, in `root`, with PATH as `bin` puts it, and
 // /bin/sh as that directory's sh, which is what it is in an image of that userland.
 const root = mkdtempSync(join(tmpdir(), 'pt-app-exec-'));
-let bin = '';
+let bin = '', ownFirst = false;
 function runHere(): Exec {
   return async (_id, cmd) => {
     sent.push(cmd);
     try {
-      const PATH = `${bin ? `${bin}:` : ''}${process.env.PATH}`;
+      const PATH = [...(ownFirst ? [own] : []), ...(bin ? [bin] : []), process.env.PATH].join(':');
       if (bin) cmd = cmd.map((w) => (w === '/bin/sh' ? join(bin, 'sh') : w));
       const file = cmd[0]!.startsWith('/') ? cmd[0]! : cmd[0]!.includes('/') ? join(root, cmd[0]!) : Bun.which(cmd[0]!, { PATH });
       if (!file) return { ok: false, exit_code: 127, error: `exec: "${cmd[0]}": executable file not found in $PATH` };
@@ -62,10 +62,15 @@ function runHere(): Exec {
     }
   };
 }
+// Programs that share a name with a shell builtin, or look like an option, first on PATH.
+const own = join(root, '.own');
+mkdirSync(own);
+const NAMES = ['test', 'printf', 'echo', '-c'];
+for (const name of NAMES) writeFileSync(join(own, name), `#!/bin/sh\nfor a in ${name} "$@"; do printf '<%s>' "$a"; done\nexit 7\n`, { mode: 0o755 });
 // busybox's sh and env ahead of the system's, when the machine has busybox.
 const busybox = Bun.which('busybox');
 const bbBin = join(root, '.bb');
-if (busybox) { mkdirSync(bbBin); for (const a of ['sh', 'env', 'printenv', 'pwd']) symlinkSync(busybox, join(bbBin, a)); }
+if (busybox) { mkdirSync(bbBin); for (const a of ['sh', 'env']) symlinkSync(busybox, join(bbBin, a)); }
 
 async function liveApp(): Promise<string> {
   as(org);
@@ -232,6 +237,14 @@ for (const userland of busybox ? ['system', 'busybox'] : ['system']) {
       const there = await run({ cmd: ['./FOO=bar', NASTY, ''], ...at });
       expect([at, there.exit_code, there.stdout]).toEqual([at, 0, `[${e?.V ?? ''}][${NASTY}][]`]);
     }
+    // Whatever its name, it is the program on PATH, the same one with a cwd, an env, both or neither.
+    ownFirst = true;
+    for (const cwd of [undefined, NASTY]) for (const e of [undefined, env]) for (const name of NAMES) {
+      const at = { ...(cwd ? { cwd } : {}), ...(e ? { env: e } : {}) };
+      const r = await run({ cmd: [name, '%q', 'two words', '-n'], ...at });
+      expect([name, at, r.exit_code, r.stdout]).toEqual([name, at, 7, `<${name}><%q><two words><-n>`]);
+    }
+    ownFirst = false;
     // The command's PATH is where the command is looked for, not what starts it: it may hold no sh.
     for (const cwd of [undefined, root]) {
       const at = cwd ? { cwd } : {};

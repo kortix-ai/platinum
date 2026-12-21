@@ -1131,7 +1131,7 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
   const forOffload = S3_OFFLOAD_OPS.has(op);
   try {
     const rows = await dbOrTx.execute(sql`
-      SELECT ram_mb AS "ramMb", burst_ram_mb AS "burstRamMb", disk_gb AS "diskGb", cpu, vsock_cid AS "vsockCid",
+      SELECT ram_mb AS "ramMb", burst_ram_mb AS "burstRamMb", disk_gb AS "diskGb", cpu, gpus, vsock_cid AS "vsockCid",
              backup_size_bytes AS "backupSizeBytes", archived_size_bytes AS "archivedSizeBytes",
              EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id
                        AND m.unmounted_at IS NULL AND NOT m.read_only) AS "volRw"
@@ -1165,7 +1165,7 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
 }
 
 /**
- * Splice the sandbox's shape (cpu, ramMb, vsockCid) into a sandbox.start payload.
+ * Splice the sandbox's shape (cpu, ramMb, gpus, vsockCid) into a sandbox.start payload.
  *
  * The host needs it when a jail has a kept rootfs but no stop-meta — a stop
  * whose hypervisor wedged, taken by an agent from before the disk-only fix. The
@@ -1182,6 +1182,7 @@ function withStartShape(payload: unknown, row: any): unknown {
   const shape: Record<string, number> = {};
   if (Number(row.cpu) > 0) shape.cpu = Number(row.cpu);
   if (Number(row.ramMb) > 0) shape.ramMb = Number(row.ramMb);
+  if (Number(row.gpus) > 0) shape.gpus = Number(row.gpus);
   if (Number(row.vsockCid) > 0) shape.vsockCid = Number(row.vsockCid);
   return { ...shape, ...(payload as Record<string, unknown>) };
 }
@@ -1251,8 +1252,11 @@ export async function enqueueDeleteWithTombstone(
   // Optional late handler admission sets a transaction-local ID fence. Both
   // the caller's revoke/tombstone and this INSERT must check it. On refusal
   // nothing is written; the handler receives the original admission response.
+  // capacityFreed: the tombstone found a sandbox whose room was already given back (its SET, api/sandboxes.ts),
+  // so this command's completion does not give it back again (api/hosts.ts).
   const payload = args.admission
-    ? sql`jsonb_build_object('sandboxId', s.id, 'vsockCid', s.vsock_cid)`
+    ? sql`jsonb_build_object('sandboxId', s.id, 'vsockCid', s.vsock_cid)
+        || CASE WHEN current_setting('pt.delete_capacity_freed', true) = s.id THEN jsonb_build_object('capacityFreed', true) ELSE '{}'::jsonb END`
     : sql`${JSON.stringify(command.payload)}::jsonb`;
   const fence = args.admission
     ? sql`AND current_setting('pt.delete_admitted', true) = ${args.sandboxId}` : sql``;
@@ -1616,6 +1620,8 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
     visibilityTimeoutS = sized.s;
     volRw = sized.row ? sized.row.volRw === true : undefined;
     if (args.op === 'sandbox.start') payload = withStartShape(payload, sized.row);
+    // The stops that do not go through sandboxStopAdmission.ts (a stop sent again, a duplicate address): the same rule.
+    if (args.op === 'sandbox.stop' && Number(sized.row?.gpus) > 0) payload = { ...(payload as object), discardMemory: true };
   }
   // Volume mounts. Boot ops carry the sandbox's VolMounts (re-pointed at the
   // head) and ops that run a final commit get time for it — here, for the same
