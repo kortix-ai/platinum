@@ -26,6 +26,7 @@ type MockApp = {
   id: string; slug: string; name: string | null; source: Source; port: number; healthPath: string;
   cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
+  sleepAfter?: number | null; asleep?: boolean;
 };
 
 const S = 1000, MIN = 60 * S, HOUR = 60 * MIN, DAY = 24 * HOUR;
@@ -117,9 +118,9 @@ function build(now: number): MockApp[] {
       slug: 'status-page', name: 'Status', source: image('louislam/uptime-kuma:1.23.16'), port: 3001, cpu: 1, ramMb: 512, age: 40 * DAY, stopped: true, health: 'unknown',
       env: { TZ: plain('UTC') },
     }, [{ at: 21 * DAY, end: 'live' }, { at: 40 * DAY, end: 'replaced', source: image('louislam/uptime-kuma:1.23.11') }]),
-    // Rolled back: the release is pinned, pushes do not deploy.
+    // Rolled back: the release is pinned, pushes do not deploy. Asleep after 15 idle minutes.
     add({
-      slug: 'pricing', name: 'Pricing calculator', source: git('pricing', 'main'), age: 12 * DAY, autoDeploy: false, cpu: 1, ramMb: 1024, env: { CURRENCY: plain('EUR') },
+      slug: 'pricing', name: 'Pricing calculator', source: git('pricing', 'main'), age: 12 * DAY, autoDeploy: false, cpu: 1, ramMb: 1024, env: { CURRENCY: plain('EUR') }, sleepAfter: 15, asleep: true,
     }, [
       { at: 35 * MIN, end: 'live', trigger: 'rollback', reused: 2, commit: commitFor('main', 6 * 7 + 2), took: { build: 0, boot: 3 * S, health: 2 * S, switch: S } },
       { at: 50 * MIN, end: 'replaced' }, { at: 4 * DAY, end: 'replaced' }, { at: 12 * DAY, end: 'replaced' },
@@ -221,11 +222,11 @@ function view(a: MockApp, d: Dpl, now: number) {
 function appView(a: MockApp, now: number) {
   advance(a, now);
   const live = liveOf(a, now), busy = active(a, now);
-  const state = busy ? 'deploying' : a.stopped ? 'stopped' : live ? (a.health === 'unhealthy' ? 'degraded' : 'running') : a.dpls.length ? 'failed' : 'created';
+  const state = busy ? 'deploying' : a.stopped ? 'stopped' : live ? (a.asleep && a.sleepAfter ? 'sleeping' : a.health === 'unhealthy' ? 'degraded' : 'running') : a.dpls.length ? 'failed' : 'created';
   return {
     id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: Object.fromEntries(Object.entries(a.buildEnv).flatMap(([k, v]) => (v.secret ? [] : [[k, v.value]]))), port: a.port, healthPath: a.healthPath,
     cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
-    build_env: a.buildEnv, health: live && !a.stopped ? a.health : 'unknown',
+    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null,
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? `sbx_${a.id.slice(4)}_${live.seq}` : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
     url: `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
@@ -349,7 +350,10 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
     return { ...base, deployments: rows, git_webhook: hook };
   }
   if (m[2] === 'metrics') return metrics(a, url.searchParams.get('range') || '1h', now);
-  if (m[2] === 'logs') return base.currentSandboxId ? { logs: runtimeLog(a, now), exit_code: 0 } : refuse(409, 'no_live_vm', 'app has no live VM');
+  if (m[2] === 'logs') {
+    if (base.state === 'sleeping') return new MockReply(409, { error: 'the app is sleeping', code: 'not_running', state: 'sleeping' });
+    return base.currentSandboxId ? { logs: runtimeLog(a, now), exit_code: 0 } : refuse(409, 'no_live_vm', 'app has no live VM');
+  }
   if (!m[3]) return rows;
   const d = a.dpls.find((x) => dplId(a, x.seq) === m[3]);
   if (!d) return refuse(404, 'not_found', 'deployment not found');
@@ -379,7 +383,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (store().some((a) => a.slug === body?.slug)) return refuse(409, 'slug_taken', `slug '${body.slug}' already in use in this org`);
     const a = seed(store().length, now, {
       slug: body.slug, name: body.name ?? null, source: toSource(body.source), port: body.port, healthPath: body.health_path || '/', age: 0,
-      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}),
+      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), sleepAfter: body.sleep_after_minutes || null,
     }, []);
     a.buildEnv = toEnv(body.build_env, {});
     store().unshift(a);
@@ -406,6 +410,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (body.name !== undefined) a.name = body.name;
     if (body.auto_deploy !== undefined) a.autoDeploy = body.auto_deploy;
     if (body.health_allow_auth !== undefined) a.allowAuth = body.health_allow_auth;
+    if (body.sleep_after_minutes !== undefined) { a.sleepAfter = body.sleep_after_minutes || null; if (!a.sleepAfter) a.asleep = false; }   // applied live, no release
     if (body.source) a.source = toSource(body.source);
     for (const [k, f] of [['port', 'port'], ['health_path', 'healthPath'], ['cpu', 'cpu'], ['ram_mb', 'ramMb'], ['disk_gb', 'diskGb']] as const) if (body[k] != null) (a as any)[f] = body[k];
     if (body.build_env) a.buildEnv = toEnv(body.build_env, a.buildEnv);
@@ -421,7 +426,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     a.autoDeploy = false; a.source = to.source; a.env = to.env;
     return answer(enqueue(a, { trigger: 'rollback', reused: to.reused ?? to.seq, source: to.source, commit: to.commit, env: to.env, outcome: 'live', took: { ...FAST, build: 0 } }), { rolling_back_to: to.seq });
   }
-  a.stopped = m[2] === 'stop';
+  a.stopped = m[2] === 'stop'; a.asleep = false;
   if (m[2] !== 'stop') { a.booted = now; a.health = 'healthy'; }
   return { id: a.id, op: m[2] };
 }

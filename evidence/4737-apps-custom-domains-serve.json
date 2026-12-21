@@ -1,0 +1,80 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-custom-domains-serve",
+  "pr": 4737,
+  "commit": "7d1f23c95f22d67d1ea2acd95fb07bcb01ee69f1",
+  "claim": "A verified custom domain serves its app: 20 of 20 requests on it were answered by the app, 0 of 20 before it was verified.",
+  "metrics": [
+    {
+      "name": "requests on the custom hostname answered by the app",
+      "unit": "requests",
+      "before": 0,
+      "after": 20,
+      "n": 20,
+      "where": "local",
+      "source": "GET with the custom Host and the front proxy's mark, before and after POST /domains/:did/verify succeeded on this commit; the app reported X-Forwarded-Host as the custom name"
+    },
+    {
+      "name": "visits on the custom hostname until a new release answers, counted from the moment it is live",
+      "unit": "visits",
+      "after": 1,
+      "n": 2,
+      "where": "local",
+      "source": "one deploy and one rollback of the app, visited every 20 ms; 0 visits were lost"
+    },
+    {
+      "name": "requests answered by the app that were sent after the domain's delete was answered",
+      "unit": "requests",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "4 clients asking without a pause through DELETE /domains/:did; the last one served was sent 24 ms before the delete's answer"
+    },
+    {
+      "name": "requests without the mark answered otherwise than on main",
+      "unit": "requests",
+      "after": 0,
+      "n": 720,
+      "where": "local",
+      "source": "36 Host values by 10 kinds of request, Apps on and off, on main b95200395 and on this commit: status, headers and body compared, with times and versions masked"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.custom_domain",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.custom_domain",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on d2aef6c3e, the change this one is stacked on: the customers' site got HTTP 200 for an unverified domain, want 404"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "7d1f23c95f22d67d1ea2acd95fb07bcb01ee69f1",
+      "result": "pass",
+      "detail": "apps.custom_domain passed on a local stack of this commit with a real host agent in a KVM VM. By script: HTTP, WebSocket, token, password page, waking from sleep with memory kept, and a certificate yes for the verified name alone, only from the machine itself. DNS was a test server. The later merge of main 6c80bfe41 (ee422a8ae) leaves the control plane, edge and host code as measured here; it brings main's dashboard and CLI changes and tests.",
+      "source": "the command in tests[], and scripted requests to one app on the same stack"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "HTTPS through the front proxy's site, and a real certificate",
+      "why": "the installer for that site is a separate change; the mark was sent by the test client"
+    },
+    {
+      "what": "a second control-plane process",
+      "why": "the local stack runs one; an integration test with two processes covers it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. Nothing serves a custom domain until the front proxy has its site for them."
+}

@@ -222,3 +222,35 @@ export const gitConnections = pgTable('git_connections', {
 }, (t) => ({
   orgIdx: index('git_connections_org_idx').on(t.orgId),
 }));
+
+// A hostname of the customer's own that serves an app (apps/domains.ts). Added
+// as pending with a token; verified once DNS carries the token and points at
+// the app. At most one verified or active row per hostname across every org,
+// held by the partial unique index, so a pending claim can never squat a name
+// someone else proved. Its DNS is looked at again for as long as it serves, and
+// it is suspended once that has been wrong for days (apps/domainChecks.ts):
+// checked_at and failures are of confirmed answers only. Bounded: MAX_CUSTOM_DOMAINS_PER_APP rows per app, and
+// deleted with the app (cascade, and by hand on the app's soft delete).
+export type CustomDomainStatus = 'pending' | 'verified' | 'active' | 'suspended';
+export const appCustomDomains = pgTable('app_custom_domains', {
+  id: text('id').primaryKey(),                        // dom_<ulid>
+  appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  hostname: text('hostname').notNull(),               // lowercase FQDN, no trailing dot
+  verificationToken: text('verification_token').notNull(),
+  status: text('status').$type<CustomDomainStatus>().notNull().default('pending'),
+  verifiedAt: timestamp('verified_at', { withTimezone: true }),
+  checkedAt: timestamp('checked_at', { withTimezone: true }),
+  nextCheckAt: timestamp('next_check_at', { withTimezone: true }), // null unless it serves
+  failingSince: timestamp('failing_since', { withTimezone: true }),
+  failures: integer('failures').notNull().default(0),
+  checkCode: text('check_code'),                      // why it is failing, or was suspended
+  checkError: text('check_error'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  // Hostname first: it is also how a hostname's rows are found, whatever their status.
+  hostnameAppUniq: uniqueIndex('app_custom_domains_hostname_app_uniq').on(t.hostname, t.appId),
+  verifiedHostnameUniq: uniqueIndex('app_custom_domains_verified_hostname_uniq').on(t.hostname).where(sql`${t.status} in ('verified', 'active')`),
+  appIdx: index('app_custom_domains_app_idx').on(t.appId),
+  dueIdx: index('app_custom_domains_due_idx').on(t.nextCheckAt).where(sql`${t.nextCheckAt} is not null`),
+}));

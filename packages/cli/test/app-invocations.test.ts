@@ -79,7 +79,7 @@ test('no refusal repeats a value: only the name of its flag', async () => {
   const lines = [
     [...create, '--env', `--secret=FOO=${S}`], ['app', `--secret=FOO=${S}`, ...create.slice(1)], ['app', '--secret', `FOO=${S}`, ...create.slice(1)], [`--secret=FOO=${S}`, ...create], ['--secret', `FOO=${S}`, ...create],
     [...create, '--secret', S], [...create, '--secret', `A=1,${S}`], [...create, '--secret', `1A=${S}`], [...create, '--secret', `A=1,x ${S}=2`], [...create, '--secret', 'A=1', `B=${S}`], [...create, `--sercet=A=${S}`], [...create, '--sercet', `A=${S}`],
-    [...create, `-s${S}`], [...create, `-sA=${S}`], [...create, `--quiet=${S}`], [...create, `-q=${S}`], [...create, '--cpu', S], [...create, '--region', S.repeat(9)],
+    [...create, `-s${S}`], [...create, `-sA=${S}`], [...create, `--quiet=${S}`], [...create, `-q=${S}`], [...create, '--cpu', S], [...create, '--access', S], [...create, '--access-secret', S], [...create, '--access', 'public', '--access-secret', S], [...create, '--access', 'token', '--access-secret', `${S} `], [...create, '--region', S.repeat(9)],
     ['-ojson', 'app', '--secret', `FOO=${S}`, ...create.slice(1)], ['--o', 'app', '--secret', `FOO=${S}`, ...create.slice(1)], ['-ojson', '--secret', `FOO=${S}`, ...create], ['--output', S, 'app', 'list'], ['app', 'list', `-o=${S}`],
     [...c(), '--port', S], ['app', 'deploy', '.', '--app', `${S}_`], ['app', 'deploy', '.', '--dockerfile', S], ['app', 'env', 'app_1', '--set', S], ['app', 'list', `--quiet=${S}`, S],
   ];
