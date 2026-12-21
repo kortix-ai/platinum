@@ -23,11 +23,13 @@
 #      preview site (conf.d/sbx.caddy) is left as every deploy writes it: the API
 #      does not look at the header on a preview's hostname.
 #
-# STEPS, on every control-plane node
+# STEPS, on every node that customers' names lead to (see ONE NODE below)
 #   1. Deploy a release that has /internal/edge/tls-ask (this checks).
-#   2. PT_CP_NODES=<n> install-custom-domains.sh --check
+#   2. PT_DOMAIN_NODES=<n> install-custom-domains.sh --check
 #      Changes nothing: prints the diff, and whether Caddy accepts the result.
-#   3. The same without --check. Keep the backup it names.
+#   3. The same without --check. Keep the backup it names. The reload closes every
+#      WebSocket open through this Caddy at once (terminals, browser views,
+#      previews, apps); plain requests finish. So does the reload of a rollback.
 #   4. Add a domain to an app, verify it, open it. Then open an existing name (the
 #      API, a preview): they must be as before.
 #
@@ -43,19 +45,25 @@
 # and every named site are not affected. Certificates Caddy already holds are
 # served until they expire. So roll this back first, or right after.
 #
-# ONE CONTROL PLANE, OR SHARED CERTIFICATE STORAGE. Caddy keeps certificates and
-# ACME challenges in files of its own. Two nodes that both answer for a name each
-# order it (against the CA's limits), and a challenge the CA sends to the node
-# that did not order fails. So with more than one node this refuses, unless the
-# main file's global block has a `storage` that all of them share and that locks.
-# `storage file_system` is refused too: from here a shared mount and a local
-# directory look the same.
+# ONE NODE, OR SHARED CERTIFICATE STORAGE. Customers point their names at an app's
+# own hostname, so what counts is how many nodes answer at that address, not how
+# many the installation has: one node per region, each with an address of its own,
+# is one. Caddy keeps certificates and ACME challenges in files of its own. Two
+# nodes that both answer for a name each order it (against the CA's limits), and a
+# challenge the CA sends to the node that did not order fails. So with more than
+# one this refuses, unless the main file's global block has a `storage` that all of
+# them share and that locks. `storage file_system` is refused too: from here a
+# shared mount and a local directory look the same.
+#
+# PORT 80. The CA can prove a name on 443 alone. Where 80 is closed Caddy may try it
+# first, fail, and go on with 443, so some names take a little longer the first time.
+# A visitor who types http:// gets no answer there: this redirects nobody.
 #
 # Idempotent. `caddy validate` runs with the caddy service's environment before
 # any reload, and a failure of either puts both files back byte for byte.
 #
-# usage: PT_CP_NODES=<n> install-custom-domains.sh [--check] [main-caddyfile] [conf-dir]
-#   PT_CP_NODES      how many control-plane nodes this installation has (required)
+# usage: PT_DOMAIN_NODES=<n> install-custom-domains.sh [--check] [main-caddyfile] [conf-dir]
+#   PT_DOMAIN_NODES  how many nodes answer at the address customers point at (required)
 #   PT_CP_API        where Caddy reaches the API (default http://127.0.0.1:3000)
 #   CADDY=<command>  the caddy binary (tests pass a docker wrapper)
 #   NO_RELOAD=1      validate and install, do not reload the service
@@ -89,16 +97,16 @@ globals() {
 }
 GLOBALS=$(globals)
 
-case "${PT_CP_NODES:-}" in
-  ''|*[!0-9]*|0) refuse "PT_CP_NODES is not set: how many control-plane nodes does this installation have?" \
-    "One node keeps its certificates on its own disk; more need shared certificate storage. Re-run with PT_CP_NODES=1 on a single-node installation." ;;
+case "${PT_DOMAIN_NODES:-}" in
+  ''|*[!0-9]*|0) refuse "PT_DOMAIN_NODES is not set: how many nodes answer at the address customers point their names at (an app's own hostname)?" \
+    "One node keeps its certificates on its own disk; more need shared certificate storage. One node per region, each with its own address, is PT_DOMAIN_NODES=1." ;;
 esac
 STORAGE=$(printf '%s\n' "$GLOBALS" | awk '$1 == "storage" { print $2; exit }')
-if [ "$PT_CP_NODES" -gt 1 ]; then
+if [ "$PT_DOMAIN_NODES" -gt 1 ]; then
   case "$STORAGE" in
     ''|file_system|'{')
-      [ ! -f "$SITE" ] || echo "$me: WARNING — $SITE is already serving here, from when this installation had one node"
-      refuse "this installation has $PT_CP_NODES control-plane nodes and ${STORAGE:+only }${STORAGE:-no} certificate storage they share." \
+      [ ! -f "$SITE" ] || echo "$me: WARNING — $SITE is already serving here, from when one node answered for it"
+      refuse "$PT_DOMAIN_NODES nodes answer for customers' names and there is ${STORAGE:+only }${STORAGE:-no} certificate storage they share." \
         "Each node would order its own certificate for every customer domain, and ACME challenges would reach the wrong one." \
         "Give the global block of every node's Caddyfile the same \`storage\` module, one with locking (not file_system), then run this again." \
         "Custom domains can be added and verified meanwhile, but have no working HTTPS." ;;
