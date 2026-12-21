@@ -54,7 +54,7 @@ export type AppAccessMode = typeof APP_ACCESS_MODES[number];
 
 /** A volume to mount in the app at the key's path: its name or id, or one with options. */
 export type AppVolumeMount = string | { volume: string; read_only?: boolean; subdir?: string };
-/** A volume mounted in the app, as the API shows it: `volume` is its id. */
+/** A volume mounted in the app, as the API shows it: `volume` is its id, `subdir` an absolute path in it. */
 export interface AppVolumeView { volume: string; read_only?: true; subdir?: string }
 
 /** What a mutation that queued a release says about it. `error` is set when a waited release did not go live. */
@@ -63,12 +63,10 @@ export interface AppDeploymentRef {
   seq: number;
   status: AppDeploymentStatus;
   error?: string | null;
-  /** The release ended without going live after its release command was sent: the command may have run. */
-  release_cmd_may_have_run?: true;
 }
 
 /** The stages a release goes through, in order. */
-export type AppDeploymentStepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
+export type AppDeploymentStepName = 'build' | 'boot' | 'health' | 'switch';
 
 /** One stage of a release and how far it got. */
 export interface AppDeploymentStep {
@@ -80,7 +78,7 @@ export interface AppDeploymentStep {
 
 /** Why a release failed: the stage it failed in and, when there is one, what to do about it. */
 export interface AppDeploymentError {
-  code: 'build_failed' | 'release_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
+  code: 'build_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
   step: AppDeploymentStepName | null;
   message: string;
   hint: string | null;
@@ -115,8 +113,6 @@ export interface AppDeployment {
   duration_ms: number | null;
   /** True while this superseded release can be restored by `rollback`. */
   can_rollback: boolean;
-  /** The release ended without going live after its release command was sent: the command may have run. */
-  release_cmd_may_have_run?: true;
   [k: string]: unknown;
 }
 
@@ -130,8 +126,6 @@ export interface AppInfo {
   port: number;
   healthPath: string;
   health_allow_auth: boolean;
-  /** The command run once for each release before it serves; null: none. */
-  release_cmd: string[] | null;
   /** By their path in the app. */
   volumes: Record<string, AppVolumeView>;
   cpu: number | null;
@@ -171,7 +165,8 @@ export interface AppDeploymentWithApp extends AppDeployment {
 /** `apps.get()`'s answer: the app, its latest releases and, for a git app, its push webhook. */
 export interface AppDetail extends AppInfo {
   deployments?: AppDeployment[];
-  /** The webhook a git host signs pushes with. `secret` is null for a key without `apps:write`. */
+  /** The webhook a git host signs pushes with. `secret` is null for a key that may
+   *  not change apps, or not mount this app's volumes. */
   git_webhook?: { path: string; secret: string | null; content_type: string; events: string[] };
 }
 
@@ -208,11 +203,8 @@ export interface AppCreateOptions {
   access_mode?: AppAccessMode;
   /** The password or token, 8-512 characters. Write-only. */
   access_secret?: string | null;
-  /** Path in the app → shared volume. null or {}: none. */
+  /** Path in the app → volume. One mounted writable must be a shared volume (a Drive). null or {}: none. */
   volumes?: Record<string, AppVolumeMount> | null;
-  /** A command run once for each release, in its new VM, before it serves (a database migration, say): the program
-   *  and its arguments, not a shell line. If it fails the release does not go live. null: none. */
-  release_cmd?: string[] | null;
 }
 
 export interface AppUpdateOptions {
@@ -234,11 +226,8 @@ export interface AppUpdateOptions {
   access_mode?: AppAccessMode;
   /** The password or token, 8-512 characters. Write-only. */
   access_secret?: string | null;
-  /** Path in the app → shared volume. null or {}: none, removing every mount. */
+  /** Path in the app → volume. One mounted writable must be a shared volume (a Drive). null or {}: none, removing every mount. */
   volumes?: Record<string, AppVolumeMount> | null;
-  /** A command run once for each release, in its new VM, before it serves (a database migration, say): the program
-   *  and its arguments, not a shell line. If it fails the release does not go live. null: none. */
-  release_cmd?: string[] | null;
   /**
    * How `runtime_env` and `build_env` apply. `'replace'` (the API's default): a
    * plain value the edit does not name is removed, a secret it does not name is
@@ -272,8 +261,6 @@ export interface AppQueued {
   deployment: AppDeploymentRef;
   rolling_back_to?: number;
   rolled_back_to?: number;
-  /** The release this ended had sent its release command, which may have run. */
-  release_cmd_may_have_run?: true;
   [k: string]: unknown;
 }
 
@@ -283,8 +270,6 @@ export interface AppOpResult {
   op: 'stop' | 'start' | 'restart';
   state: AppState | null;
   deployment?: AppDeploymentRef;
-  /** The release this ended had sent its release command, which may have run. */
-  release_cmd_may_have_run?: true;
   [k: string]: unknown;
 }
 
@@ -463,7 +448,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
   'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd',
+  'volumes',
 ]);
 
 export class AppsClient {
@@ -525,7 +510,7 @@ export class AppsClient {
   }
 
   /** DELETE /v1/apps/:id — the app, its releases and its VM. */
-  async delete(id: string): Promise<{ id: string; state: 'deleted'; release_cmd_may_have_run?: true }> { return this.change('DELETE', this.base(id)); }
+  async delete(id: string): Promise<{ id: string; state: 'deleted' }> { return this.change('DELETE', this.base(id)); }
 
   /** POST /v1/apps/:id/deploy — queue a release from the app's source, or from `opts.source`. */
   async deploy(id: string, opts?: AppDeployOptions, reqOpts?: AppWaitOptions): Promise<AppQueued> {
@@ -548,7 +533,7 @@ export class AppsClient {
   }
 
   /** POST /v1/apps/:id/deployments/:d/cancel — stop a release before it switches the URL (409 once it has). */
-  async cancelDeployment(id: string, deploymentId: string): Promise<{ deployment: AppDeploymentRef; release_cmd_may_have_run?: true }> {
+  async cancelDeployment(id: string, deploymentId: string): Promise<{ deployment: AppDeploymentRef }> {
     return this.change('POST', `${this.base(id)}/deployments/${resourceIdSegment(deploymentId, 'deployment id')}/cancel`, {});
   }
 
