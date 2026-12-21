@@ -18,7 +18,7 @@
 // control plane cannot reach says nothing about the app, so it changes nothing.
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { appAuthority } from '../appDomain';
-import { cfgBool, K } from '../config';
+import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
@@ -212,7 +212,8 @@ export async function monitorPass(now = new Date()): Promise<void> {
   if (passing) return;
   passing = true;
   try {
-    const rows = await due();
+    // An organization whose grant was taken back can no longer see its apps: nothing brings their VMs back.
+    const rows = (await due()).filter((a) => appsEnabled(a.orgId));
     await Promise.all(Array.from({ length: Math.min(HEALTH.width, rows.length) }, async () => {
       for (let a = rows.shift(); a; a = rows.shift()) {
         try { await checkApp(a, now); await refreshAppState(a.id); }
