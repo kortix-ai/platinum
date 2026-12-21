@@ -1,5 +1,5 @@
 {
-  "id": "2cbf507b-6273-40e2-8673-e77e1cf86e98",
+  "id": "5b691da3-d536-428b-9fc9-a78ca0e41554",
   "prevId": "9aecaaba-d6af-41c6-b43a-42a7b7ad5bff",
   "version": "7",
   "dialect": "postgresql",
@@ -1880,19 +1880,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "access_mode": {
-          "name": "access_mode",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'public'"
-        },
-        "access_secret_enc": {
-          "name": "access_secret_enc",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
         "state": {
           "name": "state",
           "type": "text",
@@ -2348,6 +2335,12 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
+        },
+        "gpu_secs": {
+          "name": "gpu_secs",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -5105,6 +5098,13 @@
         "billed_secs": {
           "name": "billed_secs",
           "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "gpus": {
+          "name": "gpus",
+          "type": "integer",
           "primaryKey": false,
           "notNull": true,
           "default": 0
