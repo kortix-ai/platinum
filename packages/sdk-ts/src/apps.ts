@@ -54,7 +54,7 @@ export type AppAccessMode = typeof APP_ACCESS_MODES[number];
 
 /** A volume to mount in the app at the key's path: its name or id, or one with options. */
 export type AppVolumeMount = string | { volume: string; read_only?: boolean; subdir?: string };
-/** A volume mounted in the app, as the API shows it: `volume` is its id. */
+/** A volume mounted in the app, as the API shows it: `volume` is its id, `subdir` an absolute path in it. */
 export interface AppVolumeView { volume: string; read_only?: true; subdir?: string }
 
 /** What a mutation that queued a release says about it. `error` is set when a waited release did not go live. */
@@ -171,7 +171,8 @@ export interface AppDeploymentWithApp extends AppDeployment {
 /** `apps.get()`'s answer: the app, its latest releases and, for a git app, its push webhook. */
 export interface AppDetail extends AppInfo {
   deployments?: AppDeployment[];
-  /** The webhook a git host signs pushes with. `secret` is null for a key without `apps:write`. */
+  /** The webhook a git host signs pushes with. `secret` is null for a key that may
+   *  not change apps, or not mount this app's volumes. */
   git_webhook?: { path: string; secret: string | null; content_type: string; events: string[] };
 }
 
@@ -208,7 +209,7 @@ export interface AppCreateOptions {
   access_mode?: AppAccessMode;
   /** The password or token, 8-512 characters. Write-only. */
   access_secret?: string | null;
-  /** Path in the app → shared volume. null or {}: none. */
+  /** Path in the app → volume. One mounted writable must be a shared volume (a Drive). null or {}: none. */
   volumes?: Record<string, AppVolumeMount> | null;
   /** A command run once for each release, in its new VM, before it serves (a database migration, say): the program
    *  and its arguments, not a shell line. If it fails the release does not go live. null: none. */
@@ -234,7 +235,7 @@ export interface AppUpdateOptions {
   access_mode?: AppAccessMode;
   /** The password or token, 8-512 characters. Write-only. */
   access_secret?: string | null;
-  /** Path in the app → shared volume. null or {}: none, removing every mount. */
+  /** Path in the app → volume. One mounted writable must be a shared volume (a Drive). null or {}: none, removing every mount. */
   volumes?: Record<string, AppVolumeMount> | null;
   /** A command run once for each release, in its new VM, before it serves (a database migration, say): the program
    *  and its arguments, not a shell line. If it fails the release does not go live. null: none. */
