@@ -431,9 +431,7 @@ async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefi
   return { app, auth, id };
 }
 
-// The bodies the routes take. The API reference is made from these (openapi/apps.ts), so a field added here needs its
-// line in FIELDS there.
-export const CreateBody = z.object({
+const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
     .regex(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/, 'lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
   name: z.string().max(128).optional(),
@@ -452,7 +450,7 @@ export const CreateBody = z.object({
   access_secret: z.string().min(8).max(512).nullable().optional(),
 });
 
-export const PatchBody = z.object({
+const PatchBody = z.object({
   name: z.string().max(128).nullable().optional(),
   source: SourceZ.optional(),
   port: z.number().int().min(1).max(65535).optional(),
@@ -469,13 +467,6 @@ export const PatchBody = z.object({
   disk_gb: z.number().int().min(1).max(100).nullable().optional(),
   access_mode: z.enum(APP_ACCESS_MODES).optional(),
   access_secret: z.string().min(8).max(512).nullable().optional(),
-});
-
-export const DeployBody = z.object({ source: SourceZ.optional() });
-export const RollbackBody = z.object({ to_release: z.number().int().optional(), to_deployment_id: z.string().optional() });
-export const ConnectionBody = z.object({
-  name: z.string().max(128).optional(),
-  token: z.string().min(1).max(512),          // PAT (fine-grained github_pat_ or classic ghp_)
 });
 
 /** Why an access edit cannot be saved. */
@@ -1069,3 +1060,14 @@ async function restartApp(c: any): Promise<Response> {
   })().catch((e) => console.warn(`[apps] restart ${app.id}: ${e?.message ?? e}`));
   return c.json({ id: app.id, op: 'restart', state: await refreshAppState(app.id) }, 202);
 }
+
+// ── the other bodies the routes take ──────────────────────────────────────
+// The API reference is made from these and the two above (openapi/apps.ts):
+// a field added to any of them needs its line in FIELDS there.
+const DeployBody = z.object({ source: SourceZ.optional() });
+const RollbackBody = z.object({ to_release: z.number().int().optional(), to_deployment_id: z.string().optional() });
+const ConnectionBody = z.object({
+  name: z.string().max(128).optional(),
+  token: z.string().min(1).max(512),          // PAT (fine-grained github_pat_ or classic ghp_)
+});
+export { ConnectionBody, CreateBody, DeployBody, PatchBody, RollbackBody };
