@@ -54,6 +54,7 @@ from . import (
     _maybe_made,
     _next_hop,
     _origin_of,
+    _request_key,
     _compact,
     _run_code_body,
     _run_code_result,
@@ -266,12 +267,13 @@ class AsyncPlatinum:
         503 the server did not mark retryable."""
         r = await self._call(self._retries, method, path, json=json, query=query, timeout=timeout,
                              strict=True, raw_response=True)
-        seen = {(method.upper(), str(r.request.url))}
-        hop_method, followed = method.upper(), 0
+        seen = {_request_key(method, r.request.url)}
+        hop_method, followed, body = method.upper(), 0, json
         while r.status_code in _REDIRECT_STATUSES:
             followed += 1
             nxt = _next_hop(method, path, r, seen, followed)
-            body = json if nxt.method == hop_method else None
+            # Dropped once a redirect turned the request into a GET; never restored.
+            body = body if nxt.method == hop_method else None
             hop_method = nxt.method
             r = await self._call(self._retries, nxt.method, nxt.url.raw_path.decode("ascii"), json=body,
                                  timeout=timeout, strict=True, raw_response=True, pin_origin=_origin_of(nxt.url))

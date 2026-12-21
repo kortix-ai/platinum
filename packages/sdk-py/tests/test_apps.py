@@ -326,3 +326,32 @@ def test_twenty_redirects_are_followed_and_the_next_refused(redirects: int, ok: 
         else:
             assert isinstance(r, PlatinumError) and r.code == "too_many_redirects"
     assert len(seen) == 2 * 21
+
+
+@pytest.mark.parametrize("changing", [False, True])
+def test_a_redirect_to_a_fragment_is_the_same_request_and_refused(changing: bool) -> None:
+    seen: List[str] = []
+
+    def h(r: httpx.Request) -> httpx.Response:
+        seen.append(r.method)
+        return httpx.Response(307, headers={"location": f"#{len(seen)}" if changing else "#one"})
+    for r in _both(lambda a: a.stop("app_1"), h):
+        assert isinstance(r, PlatinumError) and r.code == "redirect_loop"
+    assert seen == ["POST", "POST"]
+
+
+def test_a_body_a_redirect_dropped_stays_dropped_on_later_hops() -> None:
+    seen: List[Tuple[str, str, bytes]] = []
+
+    def h(r: httpx.Request) -> httpx.Response:
+        seen.append((r.method, r.url.path, r.content))
+        if r.url.path == "/v1/apps/app_1/deploy":
+            return httpx.Response(303, headers={"location": "/v1/apps/app_1/deployments/dep_1"})
+        if r.url.path == "/v1/apps/app_1/deployments/dep_1":
+            return httpx.Response(307, headers={"location": "/v1/apps/app_1/deployments/dep_1/view"})
+        return httpx.Response(200, json={"id": "dep_1"})
+    source = {"kind": "git", "repo": "r", "token": "dummy_credential"}
+    assert _both(lambda a: a.deploy("app_1", source=source), h) == [{"id": "dep_1"}] * 2
+    assert [(m, p) for m, p, _ in seen] == [("POST", "/v1/apps/app_1/deploy"), ("GET", "/v1/apps/app_1/deployments/dep_1"),
+                                           ("GET", "/v1/apps/app_1/deployments/dep_1/view")] * 2
+    assert [c for m, _, c in seen if m == "GET"] == [b""] * 4

@@ -123,12 +123,18 @@ def _next_hop(method: str, path: str, r: httpx.Response, seen: Set[Tuple[str, st
         raise _cross_origin_redirect(method, path, status, nxt.url)
     if followed > _MAX_REDIRECTS:
         raise PlatinumError(status, None, f"{where}: more than {_MAX_REDIRECTS} redirects", "too_many_redirects")
-    key = (nxt.method, str(nxt.url))
+    key = _request_key(nxt.method, nxt.url)
     if key in seen:
         raise PlatinumError(status, None, f"{where}: a redirect back to {nxt.method} {nxt.url.raw_path.decode()}",
                             "redirect_loop")
     seen.add(key)
     return nxt
+
+
+def _request_key(method: str, url: httpx.URL) -> Tuple[str, str]:
+    """What a request sends: its method and URL without the fragment, which
+    never leaves the client, so ``Location: #x`` is the same request again."""
+    return (method.upper(), str(url).split("#", 1)[0])
 
 
 def _answer(r: httpx.Response) -> Any:
@@ -672,12 +678,13 @@ class Platinum:
         mark retryable (it may have been made). Reads keep the usual retries."""
         r = self._call(self._retries, method, path, json=json, query=query, timeout=timeout,
                        strict=True, raw_response=True)
-        seen = {(method.upper(), str(r.request.url))}
-        hop_method, followed = method.upper(), 0
+        seen = {_request_key(method, r.request.url)}
+        hop_method, followed, body = method.upper(), 0, json
         while r.status_code in _REDIRECT_STATUSES:
             followed += 1
             nxt = _next_hop(method, path, r, seen, followed)
-            body = json if nxt.method == hop_method else None
+            # Dropped once a redirect turned the request into a GET; never restored.
+            body = body if nxt.method == hop_method else None
             hop_method = nxt.method
             r = self._call(self._retries, nxt.method, nxt.url.raw_path.decode("ascii"), json=body, timeout=timeout,
                            strict=True, raw_response=True, pin_origin=_origin_of(nxt.url))
