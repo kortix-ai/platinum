@@ -532,6 +532,12 @@ curl -X PATCH "$API/internal/admin/org-overrides/$ORG_ID" \
 
 A host pins all of a GPU sandbox's RAM before it boots, so a big one starts later.
 
+Add `"gpu_type"` to ask for a model: a name (`h100`, `l40s`, `rtx-4090`; the list is
+`apps/api/src/gpuModels.ts`) or, for any other card, its PCI `vendor:device` id
+(`10de:2330`). The sandbox keeps the type for every later start. Only hosts whose GPUs
+are all that model take a typed request, so put one model in each host: a host that
+mixes models serves requests without a type only.
+
 `GET /internal/admin/orgs.json` shows each organization's access and its GPUs in
 use. The dashboard and `GET /v1/auth/me` (`features.gpuEnabled`) follow it.
 
