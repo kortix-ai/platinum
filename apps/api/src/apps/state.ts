@@ -15,6 +15,7 @@ import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
+import { forgetAppRoute } from '../previewRouteCache';
 import { apps, appDeployments, appRuntime } from './schema';
 import type { AppHealth, DeployStep, DeployStepName, ReleaseConfig } from './schema';
 
@@ -69,8 +70,8 @@ export async function switchApp(appId: string, d: { id: string; seq: number; san
       sleepAfterMinutes: sql`CASE WHEN ${apps.sleepAfterMinutes} IS NOT DISTINCT FROM ${c.sleep_replaces}::int THEN ${c.sleep_after_minutes ?? null}::int ELSE ${apps.sleepAfterMinutes} END`,
     } : {}),
   }).where(and(eq(apps.id, appId), isNull(apps.deletedAt), sql`COALESCE(${apps.currentSeq}, 0) <= ${d.seq}`,
-    sql`(${apps.stoppedAt} IS NULL OR ${apps.currentDeploymentId} = ${d.id})`)).returning({ id: apps.id });
-  if (moved.length) return { ok: true };
+    sql`(${apps.stoppedAt} IS NULL OR ${apps.currentDeploymentId} = ${d.id})`)).returning({ id: apps.id, slug: apps.slug });
+  if (moved[0]) { forgetAppRoute(moved[0]); return { ok: true }; }
   const [a] = await dbGlobal.select({ deletedAt: apps.deletedAt, stoppedAt: apps.stoppedAt }).from(apps).where(eq(apps.id, appId)).limit(1);
   return { ok: false, reason: !a || a.deletedAt ? 'deleted' : a.stoppedAt ? 'stopped' : 'newer_live' };
 }

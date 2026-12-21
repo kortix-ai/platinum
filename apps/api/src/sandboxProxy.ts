@@ -59,7 +59,7 @@ import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platfo
 import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
 import { APP_ACCESS_CHANGED, APP_DELETED, APP_TOKEN_HEADER, accessRule, appAccessOf, checkAppAccess, stripAccessCookies, type AppAccess } from './apps/access';
-import { appRouteKey, cacheRoute, forgetAppRoute, forgetPreviewRoute, forgottenSince, routeCache, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
+import { appRouteKey, cacheRoute, forgetAppRoute, forgetPreviewRoute, forgottenSince, routeCache, routeQueries, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
 import { edgeLeg, noteEdgeTlsFailure, parseEdgeTlsPin, type EdgeTlsPin } from './edgeTls';
 import { EDGE_TLS_HANDSHAKE_TIMEOUT_MS, EdgeTlsUnverified, handshakeFailure, pinnedTlsOptions, type EdgeLegTls } from '../../edge/src/guestWebSocket';
@@ -430,9 +430,6 @@ const edgeFailureWatch = makeEdgeFailureWatch({
  */
 export function forgetRoute(sbxId: string): void {
   forgetPreviewRoute(sbxId);
-  // A lookup already running answers its own waiters only: a request arriving now
-  // starts a new one instead of joining a read that may predate the write.
-  routeQueries.delete(routeShortId(sbxId));
   // And the sockets this process already upgraded are judged again against what
   // the write left: the grant above was checked only at their upgrade.
   rejudgeProxySockets(sbxId);
@@ -447,15 +444,10 @@ export function forgetRoute(sbxId: string): void {
  * This process only. A write goes through apps/accessChange.ts, which tells the others.
  */
 export function evictAppRoute(app: { id: string; slug: string }, reason: string): number {
-  forgetApp(app);
+  forgetAppRoute(app);
   const sockets = [...liveAppSockets.get(app.id) ?? []];
   for (const ws of sockets) closeForGrant(ws, reason);
   return sockets.length;
-}
-
-function forgetApp(app: { id: string; slug: string }): void {
-  forgetAppRoute(app);
-  routeQueries.delete(appRouteKey(app.slug));
 }
 
 /**
@@ -463,7 +455,7 @@ function forgetApp(app: { id: string; slug: string }): void {
  * the sockets here that its rule no longer lets in. How many were closed.
  */
 export function refreshAppAccess(app: { id: string; slug: string }): Promise<number> {
-  forgetApp(app);
+  forgetAppRoute(app);
   return rejudgeAppSockets([app.id]);
 }
 
@@ -580,8 +572,6 @@ export function previewMissKey(clientKey: string): string {
 class PreviewLookupBusy extends RouteUnavailableError {}
 
 type RouteQueryResult = { row: RouteRow | null; miss: boolean };
-/** The route query running for a cache key: concurrent requests for one id share it. */
-const routeQueries = new Map<string, Promise<RouteRow | null>>();
 /** Budget tokens held by queries still running, per budget key. */
 const missTokensHeld = new Map<string, number>();
 
