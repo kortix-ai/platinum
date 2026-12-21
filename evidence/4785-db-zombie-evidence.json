@@ -1,7 +1,7 @@
 {
   "schema": "platinum.feature-evidence/v1",
   "feature": "db-zombie-evidence",
-  "pr": 4784,
+  "pr": 4785,
   "commit": "f916313e3db66c2acb643c6238422a43daa3acfb",
   "claim": "With flags.db_zombie_evidence on, existing reaper events retain up to 20 query-free backend samples instead of 0; recovery and paging stay unchanged.",
   "metrics": [
