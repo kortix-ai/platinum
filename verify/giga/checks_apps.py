@@ -265,6 +265,45 @@ def own_address(ctx):
             raise Fail(f"the app at {want} was told it is {body[:200]!r} (HTTP {code})")
 
 
+@check("apps.custom_domain", "lifecycle", kind="correctness", cost="light", serial=True)
+def custom_domain(ctx):
+    """A hostname its owner has not proved serves nothing and earns no certificate, whoever asks and however."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(a["id"], a["deployment"]["id"])
+        name = f"giga-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}.example.com"  # as in apps.domain_added: it can never verify
+        apps.call("POST", f"/{a['id']}/domains", {"hostname": name}, ok=(201,))
+        # Unproven: its Host reaches no app. By its Host alone it is the API's, like any name; by the front
+        # proxy's site for customers' names, which marks what it sends, it is nobody's. Where the target has a
+        # front proxy, that one decides what an unknown Host gets, so only the first half can be asked there.
+        ask_host = lambda hdrs: ctx.req("GET", "/", raw=True, retry_503=False, timeout=15, base_url=ctx.t.api.rstrip("/"), headers=hdrs)[:2]
+        theirs = apps.visit(a)[1].encode()
+        plain, marked = ask_host({"Host": name}), ask_host({"Host": name, "X-Pt-Custom-Site": "1"})
+        if theirs in (plain[1], marked[1]):
+            raise Fail(f"an unverified custom domain served the app (HTTP {plain[0]}, {marked[0]})")
+        if urlsplit(ctx.t.api).scheme == "http":
+            api = ask_host({})
+            if plain != api or api[0] != 200:
+                raise Fail(f"a Host nobody marked answered HTTP {plain[0]}, the API answers {api[0]}: {plain[1][:120]!r}")
+            if marked[0] != 404:
+                raise Fail(f"the customers' site got HTTP {marked[0]} for an unverified domain, want 404: {marked[1][:120]!r}")
+        # The certificate ask answers only the TLS edge itself, whatever a public caller claims. Asked about a
+        # name it says yes to on the machine: a preview of ours, which the previews' own public ask confirms.
+        vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{vm}/expose", {"port": 80, "public": True}, retry_503=False)
+        preview = urlsplit((b or {}).get("url") or "").hostname if isinstance(b, dict) else None
+        if code not in (200, 201) or not preview:
+            raise Fail(f"POST /v1/sandboxes/{vm}/expose -> HTTP {code}: {str(b)[:160]}")
+        if not preview.endswith(".nip.io"):  # a target with no preview domain has no certificate to ask for
+            ask = lambda kind, hdrs: ctx.req("GET", f"/internal/{kind}tls-ask?domain={preview}", raw=True, retry_503=False, headers=hdrs)[0]
+            if ask("", {}) != 200:
+                raise Fail(f"/internal/tls-ask refuses {preview}, a port just exposed: nothing here would show the edge's ask is closed")
+            for hdrs in ({}, {"X-Forwarded-For": "127.0.0.1", "X-Real-IP": "127.0.0.1"}, {"X-Pt-Peer-Ip": "127.0.0.1"}):
+                code = ask("edge/", hdrs)
+                if code != 403:
+                    raise Fail(f"GET /internal/edge/tls-ask from the internet {hdrs or ''} -> HTTP {code}, want 403")
+
+
 @check("apps.domain_added", "lifecycle", kind="correctness", cost="light", serial=True)
 def domain_added(ctx):
     """A hostname of one's own is added pending, with the records to create; unproven it stays so, and it is listed until it is removed."""
