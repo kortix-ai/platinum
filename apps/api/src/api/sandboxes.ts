@@ -117,7 +117,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { agentProfilesEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -212,6 +212,7 @@ import {
 } from './sandboxSecrets';
 import { sandboxAgentRoute } from './sandboxAgent';
 import { SecretInputError } from './secrets';
+import { expandForCreate as expandProfileForCreate } from '../agentProfiles/service';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostCarriesSecretsAt, requiredSecretsWireV } from '../orgSecrets/lease';
 import { livePlaceholderBindings, placeholderEnvConflictMessage, withoutPlaceholderEnv } from '../orgSecrets/placeholderEnv';
@@ -876,6 +877,7 @@ export const liveBrowserTemplateRefusal = (t: { name?: string | null; orgId?: st
 const AUTO_STOP_MAX_MINUTES = 43200;
 const AUTO_DAYS_MAX = 365;
 
+const ProfileRef = z.object({ profile: z.string().min(1).max(64).optional() });
 const CreateBody = z.object({
   template: z.string().optional(),
   // A cell's Worker: one plain path segment, its folder under the org prefix.
@@ -1024,6 +1026,9 @@ const CreateBody = z.object({
   // may not be written into Y — it permits Z"), and running them through zod
   // would collapse every one of them into a generic path error.
   secrets: z.unknown().optional(),
+  // An agent profile (agentProfiles/), by name or id: its keys join `secrets` and its model settings join the env.
+  // Unchecked here: with profiles off for the org it is dropped like any unknown field (ProfileRef checks it).
+  profile: z.unknown().optional(),
 }).transform((b) => {
   // Default lifecycle when a field is omitted: never auto-stop, auto-ARCHIVE 7d
   // after stop (offload to S3, local disk freed, resumable on start — never a
@@ -5525,6 +5530,28 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const imageHome = raw.image ? await imageCreateRegionFor(c, createJson) : null;
     const regional = await regionalCreate(c, raw.region ?? imageHome ?? undefined, !!raw.image);
     if (regional) return regional;
+    // An agent profile becomes ordinary `secrets:` entries and env here, before anything reads either, so the
+    // secrets path below decides everything about them (who may attach, which hosts carry them). The caller's own
+    // env wins over the profile's; a secret listed both ways is refused there as a duplicate alias.
+    const { profile } = agentProfilesEnabled(auth.orgId) ? ProfileRef.parse({ profile: raw.profile }) : {};
+    // What an Idempotency-Key is checked against: the create as it was sent, so editing the profile between
+    // a create and its retry changes nothing.
+    const asSent = profile ? { ...raw } : null;
+    if (!profile) delete raw.profile;
+    if (profile) {
+      let expanded: Awaited<ReturnType<typeof expandProfileForCreate>>;
+      try { expanded = await expandProfileForCreate(auth.orgId, profile); }
+      catch (e: any) {
+        if (e instanceof SecretInputError) return c.json({ error: e.message, code: e.code }, e.status);
+        throw e;
+      }
+      const own = raw.secrets;
+      if (own === undefined || own === null || Array.isArray(own)) {
+        raw.secrets = [...(Array.isArray(own) ? own : []), ...expanded.secrets];
+      }
+      raw.envVars = { ...expanded.env, ...raw.envVars };
+      raw.metadata = { ...raw.metadata, agent_profile: expanded.profile.name };
+    }
 
     timing.mark('p_request');
     // The credit gate depends on nothing but the org, so its one database round
@@ -5632,7 +5659,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // wait_timeout_ms change create semantics but live outside the body.
     const requestHash = idemKey
       ? sha256hex(canonicalJson({
-          b: c.get('runnerCreate')?.hashBody ?? raw,
+          b: c.get('runnerCreate')?.hashBody ?? asSent ?? raw,
           q: { s: c.req.query('wait_for_state') ?? null, t: c.req.query('wait_timeout_ms') ?? null },
         }))
       : '';
@@ -5857,7 +5884,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // boot env and the restore path's /etc/pt-env all carry them. A key the
         // caller also set is refused rather than silently overwritten.
         const placeholderEnv: Record<string, string> = {};
-        attachSet.forEach((r, i) => { if (r.secret.mode === 'placeholder') placeholderEnv[r.alias] = attachPlaceholders[i]; });
+        attachSet.forEach((r, i) => { if (r.secret.mode === 'placeholder' && !r.fallbackFor) placeholderEnv[r.alias] = attachPlaceholders[i]; });
         for (const k of Object.keys(placeholderEnv)) {
           if (Object.hasOwn(raw.envVars, k)) throw new SecretInputError(placeholderEnvConflictMessage(k), 'env_name_conflict', 409);
         }
@@ -7826,7 +7853,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           const r = locked[i];
           const binding = {
             id: `sb_${ulid()}`, sandboxId: sbxId, orgId: auth.orgId, secretId: r.secret.id,
-            envName: r.alias, headerName: r.header,
+            envName: r.alias, headerName: r.header, fallbackFor: r.fallbackFor, fallbackRank: r.fallbackRank,
             // The placeholders minted during validation, so the set that was
             // checked is byte-identical to the set that is stored.
             placeholder: attachPlaceholders[i],

@@ -110,7 +110,7 @@ import {
 } from '../orgSecrets/crypto';
 import {
   PLACEHOLDER_MODE_DEFAULT_HEADERS, placeholderEnvConflictMessage, placeholderEnvNameRefusal, placeholderValueRefusal,
-  syncPlaceholderEnv,
+  promoteFallbacks, syncPlaceholderEnv,
 } from '../orgSecrets/placeholderEnv';
 import { mint } from '../orgSecrets/placeholder';
 import {
@@ -1060,7 +1060,7 @@ function denyRoutingEditWithoutUse(c: any, auth: AuthCtx): Response | null {
  * plaintext there (review 2026-11-16). Reads, and bind/unbind on its own
  * sandboxes, are unchanged; unconfined sessions and keys are untouched.
  */
-function denyIfSandboxConfined(c: any, auth: AuthCtx): Response | null {
+export function denyIfSandboxConfined(c: any, auth: AuthCtx): Response | null {
   if (scopedSandboxIds(auth.scopes).length === 0) return null;
   return c.json({ error: 'a key confined to a sandbox cannot change org secrets', code: 'sandbox_out_of_scope' }, 403);
 }
@@ -1728,6 +1728,11 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await tx.update(orgSecretVersions).set({ retiredAt: new Date() })
         .where(and(eq(orgSecretVersions.secretId, sec.id), eq(orgSecretVersions.gen, oldGen)));
       await tx.update(orgSecrets).set({ currentGen: newGen }).where(eq(orgSecrets.id, sec.id));
+      // "Out of credit" was said of the old value (orgSecrets/keyFailover.ts).
+      const flagged: Array<{ id: string; until: Date | null }> = await tx.select({ id: sandboxSecretBindings.id, until: sandboxSecretBindings.exhaustedUntil })
+        .from(sandboxSecretBindings).where(and(eq(sandboxSecretBindings.secretId, sec.id), isNull(sandboxSecretBindings.revokedAt)));
+      const clear = flagged.filter((b) => b.until).map((b) => b.id);
+      if (clear.length) await tx.update(sandboxSecretBindings).set({ exhaustedUntil: null }).where(inArray(sandboxSecretBindings.id, clear));
       await bumpSecretsEpoch(tx, await liveBindingSandboxIds(tx, sec.id));
 
       return { kind: 'ok' as const, row: { ...sec, currentGen: newGen } as SecretRow };
@@ -1793,6 +1798,7 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .where(and(eq(sandboxSecretBindings.secretId, sec.id), isNull(sandboxSecretBindings.revokedAt)));
       // Each bound sandbox's env var goes with its binding, as on unbind.
       if (sec.mode === 'placeholder') {
+        await promoteFallbacks(tx, sec.id, affected);
         for (const sandboxId of affected) await syncPlaceholderEnv(tx, sandboxId);
       }
       if (!GLOBAL_DB_IS_SEPARATE) {
