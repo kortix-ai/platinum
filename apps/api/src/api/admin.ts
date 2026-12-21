@@ -3858,7 +3858,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgId: res.orgId, apiKeyId: auth?.apiKeyId ?? null,
       action: 'admin.orphan_backup_adopted', resourceType: 'sandbox', resourceId: sandboxId,
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-      metadata: { s3_key: res.s3Key, template_id: body.templateId, cpu: res.cpu, ram_mb: res.ramMb, disk_gb: res.diskGb },
+      metadata: { s3_key: res.s3Key, template_id: body.templateId, cpu: res.cpu, ram_mb: res.ramMb, disk_gb: res.diskGb, gpus: res.gpus },
     }, { sync: true });
     return c.json({ ...res, next: `POST /v1/sandboxes/${sandboxId}/restore-from-backup` });
   });

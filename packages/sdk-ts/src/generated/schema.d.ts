@@ -8538,8 +8538,9 @@ export interface operations {
                      * @enum {string}
                      */
                     pool_fallback?: "any" | "none";
+                    /** @description At most 16, or up to 64 (within your plan) with gpus. */
                     cpu?: number;
-                    /** @description At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume). */
+                    /** @description At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume), or up to 262144 with gpus. */
                     ram_mb?: number;
                     /** @description At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume). */
                     disk_gb?: number;
@@ -11988,7 +11989,9 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
+                    /** @description At most 16, or up to 64 (within your plan) for a sandbox with GPUs. */
                     cpu?: number;
+                    /** @description At most 32768, or up to 65536 (within your plan) when the root disk is a volume, or up to 262144 for a sandbox with GPUs. */
                     ram_mb?: number;
                     disk_gb?: number;
                     disk_autogrow_max_gb?: number;

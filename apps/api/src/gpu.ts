@@ -8,6 +8,10 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 
+/** The most vCPUs, and the most RAM on a disk that is a host file, a sandbox without GPUs can have. */
+export const CPU_MAX_WITHOUT_GPU = 16;
+export const RAM_MAX_MB_WITHOUT_GPU = 32768;
+
 type Sbx = { orgId: string; gpus?: number | null };
 
 /** Does the org have GPU access? The one switch: POST /internal/admin/orgs/:id/gpu-enabled. */
