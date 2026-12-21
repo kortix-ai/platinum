@@ -48,6 +48,7 @@ def candidate_egress(ctx):
         sid, _ = ctx.create(name=f"pdev-krtx-5534-{ctx.run_id[-12:]}", shape=(1, 512, 4))
         g.put_file(ctx, sid, "/tmp/pdev-stateful-egress.tar.gz", archive.getvalue())
     command = r"""set -eu
+exec 2>&1
 ROOT=$(mktemp -d /tmp/pdev-stateful-egress.XXXXXX)
 trap 'rm -rf "$ROOT" /tmp/pdev-stateful-egress.tar.gz' EXIT
 tar -xzf /tmp/pdev-stateful-egress.tar.gz -C "$ROOT"
@@ -56,7 +57,7 @@ apt-get update -qq
 apt-get install -y -qq postgresql curl unzip >/dev/null
 curl -fsSL https://bun.sh/install | BUN_INSTALL="$ROOT/bun" bash -s 'bun-v1.4.2' >/dev/null
 export PATH="$ROOT/bun/bin:$PATH"
-pg_ctlcluster "$(ls /etc/postgresql | sort -V | tail -1)" main start
+pg_ctlcluster "$(ls /etc/postgresql | sort -V | tail -1)" main start || pg_isready
 su postgres -c 'createuser --superuser root'
 su postgres -c 'createdb -O root platinum_test'
 # Local Unix socket only; this cannot address the shared control-plane database.
