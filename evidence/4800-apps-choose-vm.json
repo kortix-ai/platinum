@@ -12,7 +12,7 @@
       "after": 2,
       "n": 2,
       "where": "local",
-      "source": "apps.choose_vm on a local stack with real VMs, 2026-12-21; before is the server of apps/vm-retry at 7396d8c32, whose answer lists no VMs and which has no address for one"
+      "source": "apps.choose_vm on a local stack with real VMs, 2026-12-21; before is the server of apps/vm-retry at 40360db5f, whose answer lists no VMs and which has no address for one"
     },
     {
       "name": "added to a stored metrics point",
@@ -30,7 +30,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.choose_vm",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on the server of the branch below (7396d8c32): ends with KeyError: 'vms', as GET /v1/apps/:id lists no VMs"
+      "without_change": "on the server of the branch below (40360db5f): the check ends as an error, KeyError: 'vms', as GET /v1/apps/:id lists no VMs"
     },
     {
       "id": "apps/api/src/apps/vmChoice.int.test.ts",
