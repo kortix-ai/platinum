@@ -308,7 +308,7 @@ describe('apps: redirects are refused', () => {
   }
 });
 
-describe('apps: review 2', () => {
+describe('apps: waited edits, org-wide reads and edit checks', () => {
   test('a waited edit that queued a release must name it live: missing, null, {} or a missing status throw', async () => {
     const answers: unknown[] = [
       { redeploy_queued: true },
