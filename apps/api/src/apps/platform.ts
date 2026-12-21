@@ -138,7 +138,8 @@ export const platform = {
     }
     // One that was queued on another host just as the template was failed: no
     // cancel reaches it any more. Ended here, whether or not a host ever answers.
-    const [t] = await db.select().from(templates).where(eq(templates.id, templateId)).limit(1);
+    const [t] = await db.select({ id: templates.id, hostId: templates.hostId, orgId: templates.orgId, createdBy: templates.createdBy })
+      .from(templates).where(eq(templates.id, templateId)).limit(1);
     if (t) await endBuildCommands(t);
   },
 
