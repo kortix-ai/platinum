@@ -32,7 +32,7 @@ export const TOOLSET_GROUPS: Record<Toolset, readonly string[]> = {
   browser: ['read', 'exec', 'write', 'manage', 'solve'],
   runners: ['read', 'exec', 'manage'],
   secrets: ['read', 'manage'],
-  apps: ['read', 'write', 'manage'],
+  apps: ['read', 'exec', 'write', 'manage'],
 };
 
 /** server.ts DEFAULT_PERMISSIONS, repeated here so this module stays import-free (toolsets.test.ts pins them equal). */

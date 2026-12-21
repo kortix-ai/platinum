@@ -9,7 +9,7 @@ import { Platinum } from '@platinum-dev/sdk';
 import { callTool, connectServer, routeMock, type Route } from './helpers.js';
 import { ALL_PERMISSIONS, ALL_TOOLSETS, type Permission } from '../src/server.js';
 import { MAX_TEXT_BYTES } from '../src/output.js';
-import { appError, fitStructured, logPart, normalizeHostname, repoUrlProblem, scrubLogText, scrubRepoUrl } from '../src/appTools.js';
+import { appError, fitStructured, logPart, repoUrlProblem, scrubLogText, scrubRepoUrl } from '../src/appTools.js';
 
 const pt = (f: typeof fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: f, retries: 0 });
 const AID = 'app_1';
@@ -26,27 +26,23 @@ const app = (over: Record<string, unknown> = {}) => ({
   port: 3000, healthPath: '/', health_allow_auth: false, cpu: null, ramMb: null, diskGb: null, region: null,
   currentDeploymentId: 'dpl_1', currentSandboxId: 'sbx_1', state: 'running', health: 'healthy', url: 'https://web.apps.test/',
   runtime_env: { OLD_PLAIN: { secret: false, value: STORED_PLAIN }, OLD_SECRET: { secret: true } },
-  build_env: {}, auto_deploy: true, auto_deploy_paused_by: null, stopped_at: null,
+  build_env: {}, buildEnv: {}, access_mode: 'public', has_access_secret: false, sleep_after_minutes: null,
+  auto_deploy: true, auto_deploy_paused_by: null, stopped_at: null, deletedAt: null,
   createdAt: '2026-12-21T00:00:00Z', createdBy: null, updatedAt: '2026-12-21T00:00:00Z',
   ...over,
 });
 const detail = (over: Record<string, unknown> = {}) => app({
   deployments: [{
-    id: 'dpl_2', seq: 2, status: 'failed', trigger: 'push', createdAt: '2026-12-21T01:00:00Z',
+    id: 'dpl_2', appId: AID, orgId: 'org_1', seq: 2, status: 'failed', trigger: 'push', source: { kind: 'image', image: 'nginx:1.27' },
+    templateId: null, sandboxId: null, createdAt: '2026-12-21T01:00:00Z', createdBy: null, env_snapshot: {}, commit: null, rollback_of: null,
+    steps: [{ name: 'build', status: 'failed', started_at: '2026-12-21T01:00:00Z', finished_at: null }], started_at: null, finished_at: null,
+    duration_ms: null, can_rollback: false,
     errorMessage: `npm ci failed: TOKEN=${SECRET}`, error: { code: 'build_failed', step: 'build', message: `npm ci failed: TOKEN=${SECRET}`, hint: null },
   }],
   git_webhook: { path: `/v1/apps/${AID}/git-push`, secret: HOOK_SECRET, content_type: 'application/json', events: ['push'] },
   ...over,
 });
 const ref = { id: 'dpl_3', seq: 3, status: 'queued' };
-const domain = (status: string) => ({
-  id: 'dom_1', app_id: AID, hostname: 'a.example.com', status, verified_at: status === 'pending' ? null : '2026-12-21T02:00:00Z', created_at: '2026-12-21T01:00:00Z',
-  dns_instructions: {
-    txt: { type: 'TXT', host: '_platinum-verify.a.example.com', value: 'platinum-verify=tok' },
-    cname: { type: 'CNAME', host: 'a.example.com', target: 'web.apps.test' }, is_apex: false, apex_note: null,
-  },
-});
-
 async function connect(routes: Route[], permissions: Permission[] = [...ALL_PERMISSIONS]) {
   const m = routeMock(routes);
   const c = await connectServer(pt(m.fetch), { permissions, toolsets: ['apps'] });
@@ -87,9 +83,10 @@ describe('app tools: registration', () => {
       return tools;
     };
     const names = async (p: Permission[], extra = {}) => (await list(p, extra)).map((t) => t.name).sort();
-    expect(await names(['read'])).toEqual(['app_domains_list', 'app_get', 'app_list', 'app_logs', 'app_status']);
+    expect(await names(['read'])).toEqual(['app_get', 'app_list', 'app_logs', 'app_status']);
     expect(await names(['write'])).toEqual(['app_env', 'app_lifecycle', 'app_rollback']);
-    expect(await names(['manage'])).toEqual(['app_delete', 'app_deploy', 'app_domain_add', 'app_domain_remove', 'app_domain_verify']);
+    expect(await names(['exec'])).toEqual(['app_exec']);
+    expect(await names(['manage'])).toEqual(['app_delete', 'app_deploy']);
     expect(await names([...ALL_PERMISSIONS], { confinedSandboxId: 'sbx_c' })).toEqual([]);
     const all = await list([...ALL_PERMISSIONS]);
     const ann = (n: string) => all.find((t) => t.name === n)!.annotations!;
@@ -173,6 +170,7 @@ describe('app tools: environment', () => {
     expect(r.text).toContain(`/v1/apps/${AID}/git-push`);
     expect(r.text).toContain('build_failed at build: the build failed');
     expect((r.structuredContent as any).runtime_env).toEqual({ OLD_PLAIN: 'plain', OLD_SECRET: 'secret' });
+    expect(r.structuredContent).toMatchObject({ access_mode: 'public', has_access_secret: false, sleep_after_minutes: null, auto_deploy: true, auto_deploy_paused_by: null });
     expect((r.structuredContent as any).deployments[0]).toEqual({
       id: 'dpl_2', seq: 2, status: 'failed', trigger: 'push', created_at: '2026-12-21T01:00:00Z', error_code: 'build_failed', error_step: 'build',
     });
@@ -268,7 +266,7 @@ describe('app tools: stored credentials and the rollback pause', () => {
       const r = await callTool(client, 'app_deploy', { app_id: AID, env: { MODE: PLAIN } });
       expect(r.isError).toBeFalsy();
       expect(m.calls.map((c) => c.method)).toEqual(['PATCH']);
-      expect(r.text.includes('still paused since a rollback')).toBe(!!paused);
+      expect(r.text.includes('still paused since a rollback; app_deploy with auto_deploy: true resumes it')).toBe(!!paused);
       expect('note' in (r.structuredContent as any)).toBe(!!paused);
       await close();
     }
@@ -314,6 +312,16 @@ describe('app tools: errors by code, never the API text', () => {
     expect(r.text).toContain(`app_logs { app_id: "${AID}", deployment_id: "dpl_3" }`);
     expect(leaks(r)).toEqual([]);
     await close();
+  });
+
+  it('an app that is asleep or stopped says so, and what wakes it', async () => {
+    for (const [state, says] of [['sleeping', 'asleep, and this does not wake it: a request to its URL does'], ['stopped', 'start it with app_lifecycle'], ['provisioning', "the app's VM is not running"]]) {
+      const { client, close } = await connect([{ method: 'GET', path: `/v1/apps/${AID}/logs`, respond: () => ({ status: 409, json: { error: 'x', code: 'not_running', state } }) }]);
+      const r = await callTool(client, 'app_logs', { app_id: AID });
+      expect(r.text).toContain(says);
+      expect(r.structuredContent).toEqual({ error: { app_id: AID, status: 409, code: 'not_running', state } });
+      await close();
+    }
   });
 
   it('a missing app is worded for apps, not sandboxes', async () => {
@@ -367,15 +375,15 @@ describe('app tools: deploy', () => {
     ]);
     const r = await callTool(client, 'app_deploy', {
       slug: 'web', port: 3000, source: { kind: 'image', image: 'nginx:1.27' },
-      env: { TOKEN: { value: SECRET, secret: true } }, sleep_after_minutes: 1440,
-      volumes: { '/data': 'my-vol', '/ref': { volume: 'vol_2', read_only: true } }, wait: true,
+      env: { TOKEN: { value: SECRET, secret: true } }, sleep_after_minutes: 1440, health_allow_auth: true, auto_deploy: false,
+      access_mode: 'token', access_secret: SECRET, wait: true,
     });
     expect(r.isError).toBeFalsy();
     expect(m.calls[0].query.wait_for_state).toBe('live');
     expect(m.calls[0].body).toEqual({
       slug: 'web', port: 3000, source: { kind: 'image', image: 'nginx:1.27' },
-      runtime_env: { TOKEN: { value: SECRET, secret: true } }, sleep_after_minutes: 1440,
-      volumes: { '/data': 'my-vol', '/ref': { volume: 'vol_2', read_only: true } },
+      runtime_env: { TOKEN: { value: SECRET, secret: true } }, sleep_after_minutes: 1440, health_allow_auth: true, auto_deploy: false,
+      access_mode: 'token', access_secret: SECRET,
     });
     expect(r.structuredContent).toMatchObject({ app_id: AID, created: true, deployment: { id: 'dpl_1', status: 'live' }, env_keys: ['TOKEN'] });
     expect(leaks(r)).toEqual([]);
@@ -404,6 +412,25 @@ describe('app tools: deploy', () => {
     expect((r.structuredContent as any).deployment).toEqual(ref);
     expect(leaks(r)).toEqual([]);
     await close();
+  });
+
+  it('a name, sleep, access or deploy-on-push setting alone is an edit: nothing is deployed, waited or not', async () => {
+    const edits: Array<Record<string, unknown>> = [
+      { name: 'New' }, { sleep_after_minutes: 5 }, { access_mode: 'password', access_secret: SECRET }, { auto_deploy: true },
+      { name: 'New', sleep_after_minutes: null, access_mode: 'public', wait: true },
+    ];
+    for (const edit of edits) {
+      const { m, client, close } = await connect([{ method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ state: 'stopped', redeploy_queued: false }) }) }]);
+      const r = await callTool(client, 'app_deploy', { app_id: AID, ...edit });
+      expect(r.isError).toBeFalsy();
+      const { wait, ...body } = edit;
+      expect(m.calls.map((c) => [c.method, c.body])).toEqual([['PATCH', body]]);
+      expect(r.text).toContain(`saved ${Object.keys(body).join(', ')} of ${AID}`);
+      expect(r.text).toContain('nothing was deployed');
+      expect(r.structuredContent).toMatchObject({ deployment: null, state: 'stopped' });
+      expect(leaks(r)).toEqual([]);
+      await close();
+    }
   });
 
   it('a deploy that was accepted is reported even when reading the app after it fails', async () => {
@@ -603,6 +630,61 @@ describe('app tools: logs', () => {
   });
 });
 
+describe('app tools: exec', () => {
+  const answer = (over: Record<string, unknown> = {}) => ({ exit_code: 0, stdout: '', stderr: '', duration_ms: 12, truncated: false, ...over });
+  const run = async (reply: Record<string, unknown>, args: Record<string, unknown> = { cmd: ['ls'] }, status = 200) => {
+    const { m, client, close } = await connect([{ method: 'POST', path: `/v1/apps/${AID}/exec`, respond: () => ({ status, json: reply }) }], ['exec']);
+    const r = await callTool(client, 'app_exec', { app_id: AID, ...args });
+    await close();
+    return { r, m };
+  };
+
+  it('sends the command as given and answers its exit code and output, without URL credentials', async () => {
+    const { r, m } = await run(answer({ exit_code: 3, stdout: `at postgres://u:${URL_PASS}@db/x\n`, stderr: 'warn\n' }),
+      { cmd: ['sh', '-c', 'env'], cwd: '/srv', env: { A: PLAIN }, timeout_ms: 500 });
+    expect(m.calls[0].body).toEqual({ cmd: ['sh', '-c', 'env'], cwd: '/srv', env: { A: PLAIN }, timeout_ms: 500 });
+    expect(r.isError).toBeFalsy();
+    expect(r.text).toBe('exit_code: 3\n--- stdout ---\nat postgres://[redacted]@db/x\n\n--- stderr ---\nwarn\n');
+    expect(r.structuredContent).toEqual({ app_id: AID, exit_code: 3, timed_out: false, error: null, duration_ms: 12, stdout: 'at postgres://[redacted]@db/x\n', stderr: 'warn\n', truncated: false });
+    expect(leaks(r)).toEqual([]);
+  });
+
+  it('says when it ran out of time or did not start', async () => {
+    const late = (await run(answer({ exit_code: -1, timed_out: true, error: 'timeout' }))).r;
+    expect(late.text).toContain('exit_code: none\n[stopped at timeout_ms=30000]');
+    expect(late.structuredContent).toMatchObject({ exit_code: null, timed_out: true });
+    const none = (await run(answer({ exit_code: -1, timed_out: false, error: 'no such file' }))).r;
+    expect(none.text).toContain('it did not run, or did not end: no such file');
+  });
+
+  it('long output keeps the end of each stream, within the budget as sent', async () => {
+    for (const [stdout, stderr] of [['"'.repeat(200_000) + 'OUT', 'E'.repeat(200_000) + 'ERR'], ['x'.repeat(200_000) + 'OUT', 'ERR'], ['OUT', '界'.repeat(100_000) + 'ERR'], [`${'a '.repeat(100_000)}https://h/?token=${URL_PASS} OUT`, 'ERR']]) {
+      const { r } = await run(answer({ stdout, stderr }));
+      expectCut(r);
+      const s = r.structuredContent as any;
+      expect(s.stdout.endsWith('OUT')).toBe(true);
+      expect(s.stderr.endsWith('ERR')).toBe(true);
+      expect(bytes(r.content)).toBeGreaterThan(MAX_TEXT_BYTES - 200);
+      expect(leaks(r)).toEqual([]);
+    }
+    expect((await run(answer({ stdout: 'x', truncated: true }))).r.text).toContain('cut at 1 MiB');
+  });
+
+  it('a failure says whether the command may have run', async () => {
+    const may = 'The command may have run';
+    for (const [status, code] of [[502, 'guest_unreachable'], [503, 'unavailable'], [500, 'internal']] as const) {
+      const { r } = await run({ error: SECRET, code }, undefined, status);
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain(may);
+      expect(leaks(r)).toEqual([]);
+    }
+    expect((await run({ error: 'x', code: 'output_too_large' }, undefined, 413)).r.text).toContain('the command ran, but printed more');
+    const asleep = (await run({ error: 'x', code: 'not_running', state: 'sleeping' }, undefined, 409)).r;
+    expect(asleep.text).toContain('the app is asleep');
+    expect(asleep.text).not.toContain(may);
+  });
+});
+
 describe('app tools: every answer within the budget as sent', () => {
   it('a refusal of many conflicting or invalid names fits', async () => {
     const { m, client, close } = await connect([]);
@@ -616,7 +698,7 @@ describe('app tools: every answer within the budget as sent', () => {
     const bad = Array.from({ length: 5_000 }, (_, i) => `bad key ${i} ${'界'.repeat(200)}`);
     const badMap = Object.fromEntries(bad.map((k) => [k, 5]));
     for (const args of [{ app_id: AID, unset: bad }, { app_id: AID, set: badMap }]) expect(bytes(await refused(client, 'app_env', args))).toBeLessThan(2_000);
-    expect(bytes(await refused(client, 'app_deploy', { app_id: AID, env: badMap, volumes: badMap }))).toBeLessThan(2_000);
+    expect(bytes(await refused(client, 'app_deploy', { app_id: AID, env: badMap, build_env: badMap }))).toBeLessThan(2_000);
     expect(m.calls).toHaveLength(0);
     await close();
   });
@@ -627,12 +709,10 @@ describe('app tools: every answer within the budget as sent', () => {
     const { client, close } = await connect([
       { method: 'GET', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ runtime_env: env }) }) },
       { method: 'GET', path: '/v1/apps', respond: () => ({ json: Array.from({ length: 200 }, (_, i) => app({ id: `app_${i}`, slug: `s${i}`, name })) }) },
-      { method: 'GET', path: `/v1/apps/${AID}/domains`, respond: () => ({ json: Array.from({ length: 100 }, () => ({ ...domain('pending'), hostname: `${'a'.repeat(600)}.com` })) }) },
       { method: 'POST', path: `/v1/apps/${AID}/stop`, respond: () => ({ json: { id: AID, op: 'stop', state: 's'.repeat(60_000) } }) },
     ]);
     expectCut(await callTool(client, 'app_get', { app_id: AID }));
     expectCut(await callTool(client, 'app_list', {}));
-    expectCut(await callTool(client, 'app_domains_list', { app_id: AID }));
     const stop = await callTool(client, 'app_lifecycle', { app_id: AID, action: 'stop' });
     expectFits(stop);
     expect(stop.structuredContent).toEqual({ error: { code: 'answer_too_large' } });
@@ -640,7 +720,7 @@ describe('app tools: every answer within the budget as sent', () => {
   });
 });
 
-describe('app tools: list, status, lifecycle and domains', () => {
+describe('app tools: list, status and lifecycle', () => {
   it('app_list stays within the byte budget with Unicode names, both channels, and says it was cut', async () => {
     const many = Array.from({ length: 200 }, (_, i) => app({ id: `app_${i}`, slug: `s${i}`, name: '界'.repeat(128), url: `https://${'u'.repeat(150)}.test/` }));
     const { client, close } = await connect([{ method: 'GET', path: '/v1/apps', respond: () => ({ json: many }) }]);
@@ -663,49 +743,19 @@ describe('app tools: list, status, lifecycle and domains', () => {
     await close();
   });
 
-  it('lifecycle, rollback, delete and domains hit their routes; domains come back as their own fields', async () => {
+  it('lifecycle, rollback and delete hit their routes', async () => {
     const { m, client, close } = await connect([
       { method: 'POST', path: `/v1/apps/${AID}/restart`, respond: () => ({ status: 202, json: { id: AID, op: 'restart', state: 'deploying' } }) },
       { method: 'POST', path: `/v1/apps/${AID}/rollback`, respond: () => ({ status: 202, json: { queued: true, rolling_back_to: 1, deployment: ref } }) },
       { method: 'DELETE', path: `/v1/apps/${AID}`, respond: () => ({ json: { id: AID, state: 'deleted' } }) },
-      { method: 'GET', path: `/v1/apps/${AID}/domains`, respond: () => ({ json: [domain('pending')] }) },
-      { method: 'POST', path: `/v1/apps/${AID}/domains`, respond: () => ({ status: 201, json: domain('pending') }) },
-      { method: 'POST', path: `/v1/apps/${AID}/domains/dom_1/verify`, respond: () => ({ json: domain('verified') }) },
-      { method: 'DELETE', path: `/v1/apps/${AID}/domains/dom_1`, respond: () => ({ json: { id: 'dom_1', deleted: true } }) },
     ]);
     expect((await callTool(client, 'app_lifecycle', { app_id: AID, action: 'restart' })).structuredContent).toEqual({ app_id: AID, action: 'restart', state: 'deploying', deployment: null });
     expect((await callTool(client, 'app_rollback', { app_id: AID, to_release: 1 })).structuredContent).toEqual({ app_id: AID, restoring: 1, deployment: ref });
     expect((await callTool(client, 'app_delete', { app_id: AID })).structuredContent).toEqual({ app_id: AID, deleted: true });
-    const listed = await callTool(client, 'app_domains_list', { app_id: AID });
-    expect(listed.text).toContain('a.example.com (dom_1): pending');
-    const added = await callTool(client, 'app_domain_add', { app_id: AID, hostname: 'A.Example.com.' });
-    expect(added.text).toContain('add TXT _platinum-verify.a.example.com = platinum-verify=tok');
-    expect(added.text).toContain('add CNAME a.example.com -> web.apps.test');
-    expect((added.structuredContent as any).domain).toEqual({
-      domain_id: 'dom_1', hostname: 'a.example.com', status: 'pending', verified_at: null,
-      dns: { txt: { host: '_platinum-verify.a.example.com', value: 'platinum-verify=tok' }, cname: { host: 'a.example.com', target: 'web.apps.test' }, is_apex: false, apex_note: null },
-    });
-    const verified = await callTool(client, 'app_domain_verify', { app_id: AID, domain_id: 'dom_1' });
-    expect(verified.text).toContain('a.example.com (dom_1): verified');
-    expect((verified.structuredContent as any).domain.dns).toBeNull();
-    expect((await callTool(client, 'app_domain_remove', { app_id: AID, domain_id: 'dom_1' })).structuredContent).toEqual({ app_id: AID, domain_id: 'dom_1', deleted: true });
     expect(m.calls.map((c) => `${c.method} ${c.path}`)).toEqual([
-      `POST /v1/apps/${AID}/restart`, `POST /v1/apps/${AID}/rollback`, `DELETE /v1/apps/${AID}`, `GET /v1/apps/${AID}/domains`,
-      `POST /v1/apps/${AID}/domains`, `POST /v1/apps/${AID}/domains/dom_1/verify`, `DELETE /v1/apps/${AID}/domains/dom_1`,
+      `POST /v1/apps/${AID}/restart`, `POST /v1/apps/${AID}/rollback`, `DELETE /v1/apps/${AID}`,
     ]);
     expect(m.calls[1].body).toEqual({ to_release: 1 });
-    expect(m.calls[4].body).toEqual({ hostname: 'a.example.com' });
-    await close();
-  });
-
-  it('a hostname is normalized as the API does (trailing dot, IDN) and refused before any request when it cannot be one', async () => {
-    expect(normalizeHostname('Bücher.Shop.')).toEqual({ hostname: 'xn--bcher-kva.shop' });
-    const { m, client, close } = await connect([]);
-    for (const h of ['https://a.example.com', 'localhost', '10.0.0.1', 'a_b.example.com', `${'a'.repeat(250)}.com`, 'app.test']) {
-      const r = await callTool(client, 'app_domain_add', { app_id: AID, hostname: h });
-      expect(r.isError).toBe(true);
-    }
-    expect(m.calls).toHaveLength(0);
     await close();
   });
 });

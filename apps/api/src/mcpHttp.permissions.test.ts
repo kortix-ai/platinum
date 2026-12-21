@@ -122,5 +122,6 @@ test('the 401 challenge asks for the apps scopes only when the URL names the app
   expect(scope('?toolsets=apps')).toEqual([...base, 'apps:read', 'apps:write']);
   expect(scope('?toolsets=all&permissions=read,exec,write,manage')).toEqual([...base, 'apps:read', 'apps:write']);
   expect(scope('?toolsets=sandbox,apps&permissions=read')).toEqual([...base, 'apps:read']);
+  expect(scope('?toolsets=apps&permissions=read,exec')).toEqual([...base, 'apps:read', 'apps:write']);
   expect(scope('?toolsets=apps&permissions=manage')).toEqual([...base, 'apps:read', 'apps:write']);
 });

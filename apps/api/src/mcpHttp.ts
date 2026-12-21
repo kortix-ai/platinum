@@ -99,7 +99,7 @@ const resourceMetadata = () => `${discoveryApiUrl()}/.well-known/oauth-protected
 /**
  * The scopes the app tools need when the request's URL names the opt-in apps
  * toolset (`?toolsets=apps` or `all`): `apps:read`, and `apps:write` when a
- * group with app changes (write, manage) is granted. None otherwise, or when
+ * group with app changes (write, manage) or app_exec (exec) is granted. None otherwise, or when
  * either parameter is not valid (that request is a 400 once signed in).
  */
 export function appScopesFor(url: URL): string[] {
@@ -107,7 +107,7 @@ export function appScopesFor(url: URL): string[] {
   const groups = hostedPermissions(url);
   if (areas.error || groups.error || !areas.toolsets?.includes('apps')) return [];
   const granted = groups.permissions ?? ['read', 'exec', 'write'];
-  return ['apps:read', ...(granted.some((g) => g === 'write' || g === 'manage') ? ['apps:write'] : [])];
+  return ['apps:read', ...(granted.some((g) => g === 'exec' || g === 'write' || g === 'manage') ? ['apps:write'] : [])];
 }
 
 /**

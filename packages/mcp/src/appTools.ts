@@ -2,21 +2,23 @@
 // create, edit, deploy or rollback queues a release the API builds, boots,
 // health-checks and switches the URL to.
 //
-// Groups: read = app_list, app_get, app_status, app_logs, app_domains_list;
+// Groups: read = app_list, app_get, app_status, app_logs; exec = app_exec;
 // write = app_env, app_rollback, app_lifecycle; manage = app_deploy (creates
-// and bills), app_delete and the domain changes. The `apps` toolset is opt-in
+// and bills) and app_delete. The `apps` toolset is opt-in
 // (toolsets.ts DEFAULT_TOOLSETS). None register under --confine-sandbox: an
 // app is outside the confined sandbox.
 //
 // WHAT NEVER COMES BACK
-// - Environment values: a tool names the keys it set or holds, never a value.
+// - Environment values and the access secret: a tool names the keys it set or
+//   holds, never a value.
 // - The push webhook's secret.
 // - Credentials in a git URL: refused on input (a private repository goes
 //   through a saved connection), and taken out of any stored URL shown.
 // - Free text from the API: a release's error message or an error answer can
 //   quote what the app or a build printed. Tools describe an error by its code
 //   (APP_ERROR_TEXT) and pass on only its code, status, step and ids.
-// Logs are the exception: they are the build's and the app's own output. URL
+// Logs and command output are the exception: they are the build's, the app's and
+// the command's own output. URL
 // credentials (user:password@, ?token=, #access_token=) are taken out here as a
 // best effort, word by word and before the text is cut; taking out the secrets
 // an app stores is the API's part.
@@ -25,12 +27,11 @@
 // at once cannot remove each other's new variables.
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { domainToASCII } from 'node:url';
-import { isIP } from 'node:net';
 import { z } from 'zod';
 import {
+  APP_ACCESS_MODES,
   type Platinum, type AppInfo, type AppDetail, type AppDeploymentRef, type AppEnvEdit, type AppUpdateOptions,
-  type AppCreateOptions, type AppEnvView, type AppCustomDomain, AppDeploymentNotLiveError, PlatinumError,
+  type AppCreateOptions, type AppEnvView, AppDeploymentNotLiveError, PlatinumError,
   PlatinumConnectionError, PlatinumTimeoutError, ValidationError,
 } from '@platinum-dev/sdk';
 import { MAX_TEXT_BYTES } from './output.js';
@@ -63,6 +64,11 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   already_live: 'that release is the one running',
   no_rollback_target: 'there is no earlier release that can be restored',
   not_cancellable: 'the release can no longer be cancelled',
+  source_changed: 'the app was given another source while this waited: look at it with app_get, then try again',
+  restore_refused: "that release's VM image can no longer be booted: deploy the app instead",
+  access_secret_required: "access_mode 'password' or 'token' needs an access_secret",
+  access_secret_unused: "an access_secret goes with access_mode 'password' or 'token'",
+  access_secret_invalid: 'a token must be printable ASCII with no space at either end',
   slug_taken: 'that slug is in use: pick another',
   org_app_quota_exceeded: "the organization's app quota is reached: delete an app first",
   region_unsupported: 'apps cannot run in that region yet: leave region out',
@@ -70,25 +76,24 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   insufficient_scope: 'the key or sign-in lacks the apps scope this needs',
   forbidden: 'the key or sign-in may not do this',
   unauthorized: 'the API key is missing, invalid or revoked',
-  invalid_volume_mount: 'a volume mount is not valid: an app mount takes volume, read_only and subdir',
-  volume_not_found: 'a volume named in volumes does not exist',
-  volume_not_shared: 'apps mount shared volumes only',
-  volume_out_of_scope: 'a volume named in volumes is outside what this key may use',
-  domain_taken: 'that hostname is verified for another app',
-  domain_exists: 'that hostname is already added to this app',
-  domain_limit_exceeded: 'the app has the most custom domains it may have',
-  domain_limit: 'the app has the most custom domains it may have',
   repo_not_found: 'the repository does not exist or cannot be read: for a private one pass a connection_id',
   ref_not_found: 'that branch or tag is not in the repository',
   git_unreachable: 'the git server could not be reached',
   bad_token: 'GitHub refused the token',
   github_error: 'GitHub could not be asked',
+  github_app_unconfigured: 'this platform has no GitHub App to install',
+  user_required: 'this needs a signed-in person, not an API key',
   guest_unreachable: "the app's VM did not answer",
+  output_too_large: 'the command ran, but printed more than one answer can carry: send its output to a file and read part of it',
   insufficient_credits: 'the organization has no credits left: add credits',
   usage_limit_exceeded: "the organization's usage limit is reached",
   user_usage_limit_exceeded: 'your personal spend cap for this period is reached',
   organization_suspended: 'the organization is suspended',
   organization_deleted: 'the organization has been deleted',
+  quota_exceeded: 'a quota is reached',
+  unavailable: 'the platform is briefly unavailable: check app_status before trying again',
+  overloaded: 'the platform is busy: wait, and check app_status before trying again',
+  auth_unavailable: 'the sign-in could not be checked just now: try again shortly',
   payload_too_large: 'the request is too large',
   rate_limited: 'rate limited: wait before the next call',
   invalid_resource_id: 'an id is not valid',
@@ -105,9 +110,15 @@ const STATUS_TEXT: Readonly<Record<number, string>> = {
   429: 'rate limited or a quota was reached: wait, or free capacity',
 };
 
+/** Why an app is not running, where its state says more than the code does. */
+const NOT_RUNNING: Readonly<Record<string, string>> = {
+  sleeping: 'the app is asleep, and this does not wake it: a request to its URL does, then try again',
+  stopped: 'the app is stopped: start it with app_lifecycle',
+};
+
 /** A refusal this module wrote itself: its message is static, safe to show. */
-class AppToolError extends Error {}
-const refuse = (message: string) => new AppToolError(message);
+export class AppToolError extends Error {}
+export const refuse = (message: string) => new AppToolError(message);
 
 const CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
 
@@ -157,15 +168,17 @@ export function appError(e: unknown, appId?: string): { text: string; meta: Reco
   }
   if (e instanceof PlatinumError) {
     const code = e.code && CODE_RE.test(e.code) ? e.code : undefined;
-    const said = (code && APP_ERROR_TEXT[code]) || STATUS_TEXT[e.status]
+    const vm = code === 'not_running' ? (e.body as { state?: unknown } | null)?.state : undefined;
+    const state = typeof vm === 'string' && CODE_RE.test(vm) ? vm : undefined;
+    const said = (state && NOT_RUNNING[state]) || (code && APP_ERROR_TEXT[code]) || STATUS_TEXT[e.status]
       || (e.status >= 500 ? 'the platform failed: the change may or may not have happened, check app_status before repeating it' : 'the call was refused');
-    return { text: `Error (${e.status}${code ? ` ${code}` : ''}): ${said}.`, meta: { ...meta, status: e.status, ...(code ? { code } : {}) } };
+    return { text: `Error (${e.status}${code ? ` ${code}` : ''}): ${said}.`, meta: { ...meta, status: e.status, ...(code ? { code } : {}), ...(state ? { state } : {}) } };
   }
   return { text: 'The call failed unexpectedly.', meta: { ...meta, code: 'internal' } };
 }
-const errResult = (e: unknown, appId?: string): ToolResult => {
+export const errResult = (e: unknown, appId?: string, more = ''): ToolResult => {
   const { text: t, meta } = appError(e, appId);
-  return { ...answer([`Error: ${t}`], { error: meta }), isError: true };
+  return { ...answer([`Error: ${t}${more}`], { error: meta }), isError: true };
 };
 
 // ── credentials in URLs ─────────────────────────────────────────────────────
@@ -289,33 +302,6 @@ export function logPart(raw: string, open: boolean, room: number): { text: strin
   return { text: page, used, truncated: used < end };
 }
 
-// ── custom domain hostnames (the API's normalizeCustomDomain, minus its own-domain check) ──
-
-const LABEL = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
-const SPECIAL = ['localhost', 'local', 'internal', 'invalid', 'test', 'example', 'home.arpa'];
-
-/** The hostname as the API stores it (lowercase, no trailing dot, IDN as punycode), or why it cannot be one. */
-export function normalizeHostname(raw: string): { hostname: string } | { error: string } {
-  let h = raw.trim().toLowerCase();
-  if (!h) return { error: 'hostname is required' };
-  if (/\s/.test(h)) return { error: 'hostname cannot contain spaces' };
-  if (h.includes('://')) return { error: 'give the hostname only, without http:// or https://' };
-  if (/[/?#@\\]/.test(h)) return { error: 'give the hostname only, without a path, query or credentials' };
-  if (h.includes('*')) return { error: 'wildcard domains are not supported; add each hostname' };
-  if (h.startsWith('[') || isIP(h)) return { error: 'an IP address cannot be a custom domain; use a hostname' };
-  if (h.includes(':')) return { error: 'give the hostname without a port' };
-  if (h.endsWith('.')) h = h.slice(0, -1);
-  if (/[^\x00-\x7f]/.test(h)) h = domainToASCII(h) || h;
-  if (h.includes('_')) return { error: 'a hostname cannot contain underscores' };
-  if (h.length > 253) return { error: 'hostname is longer than 253 characters' };
-  const labels = h.split('.');
-  if (labels.length < 2) return { error: 'use a fully qualified domain such as app.example.com' };
-  if (labels.some((l) => l.length < 1 || l.length > 63 || !LABEL.test(l))) return { error: 'hostname has a label that is not valid in DNS' };
-  if (/^\d+$/.test(labels[labels.length - 1]!)) return { error: 'the top-level domain cannot be numeric' };
-  if (SPECIAL.some((d) => h === d || h.endsWith(`.${d}`))) return { error: `${h} is not a public domain` };
-  return { hostname: h };
-}
-
 // ── output budget ───────────────────────────────────────────────────────────
 //
 // Each channel of an answer (the content list and the structured content) is
@@ -387,7 +373,7 @@ export function fitStructured<T extends Record<string, unknown>>(value: T, trim:
   return out as T & { truncated: boolean };
 }
 /** A tool's answer: lines of text and structured output. With `trim`, those fields may be cut, and `truncated` is added. */
-function answer<T extends Record<string, unknown>>(lines: string[] | ((shown: T & { truncated: boolean }) => string[]), value: T, trim: Array<keyof T & string> = []): ToolResult {
+export function answer<T extends Record<string, unknown>>(lines: string[] | ((shown: T & { truncated: boolean }) => string[]), value: T, trim: Array<keyof T & string> = []): ToolResult {
   return budgeted((room) => {
     const fit = fitStructured(value, trim, room);
     return { content: [text(fitText(typeof lines === 'function' ? lines(fit) : lines, room))], structuredContent: trim.length ? fit : value };
@@ -396,10 +382,9 @@ function answer<T extends Record<string, unknown>>(lines: string[] | ((shown: T 
 
 // ── shapes ──────────────────────────────────────────────────────────────────
 
-const ID_RE = /^[A-Za-z0-9_-]+$/;
-const appIdSchema = z.string().min(1).max(128).regex(ID_RE, 'invalid app id').describe('App id (app_…), from app_list.');
+export const ID_RE = /^[A-Za-z0-9_-]+$/;
+export const appIdSchema = z.string().min(1).max(128).regex(ID_RE, 'invalid app id').describe('App id (app_…), from app_list.');
 const deploymentIdSchema = z.string().min(1).max(128).regex(ID_RE, 'invalid deployment id').describe('Release id (dpl_…).');
-const domainIdSchema = z.string().min(1).max(128).regex(ID_RE, 'invalid domain id').describe('Custom domain id, from app_domains_list.');
 /** Names that reach an object's prototype instead of naming a variable. */
 const RESERVED_KEYS = ['__proto__', 'constructor', 'prototype'];
 const envKey = z.string().min(1).max(256).regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'letters, digits and _ only, not starting with a digit')
@@ -439,25 +424,21 @@ const sourceSchema = z.discriminatedUnion('kind', [
   }),
   z.object({ kind: z.literal('source'), context_s3_key: z.string().min(1).max(1024), dockerfile: z.string().min(1).max(256).optional() }),
 ]);
-const volumesSchema = firstIssue(z.record(
-  z.string().min(2).max(255).regex(/^\//, 'an absolute guest path'),
-  z.union([z.string().min(1).max(128), z.object({ volume: z.string().min(1).max(128), read_only: z.boolean().optional(), subdir: z.string().max(1024).optional() })]),
-).refine((o) => Object.keys(o).length <= 16, 'at most 16 mounts')).describe('Guest path → volume name or id, or { volume, read_only?, subdir? }.');
 const sleepSchema = z.number().int().min(0).max(1440).nullable().optional()
   .describe('Minutes without traffic before the app sleeps (1-1440); 0 or null: it never sleeps.');
+
+/** app_deploy's settings that go to the API as they are, on a create and on an edit. */
+const SETTINGS = [
+  'name', 'source', 'health_path', 'health_allow_auth', 'auto_deploy', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes',
+  'access_mode', 'access_secret',
+] as const;
+/** Those no release is made from: changing them deploys nothing (NOT_IN_RELEASE in the API's api/apps.ts). */
+const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'sleep_after_minutes', 'access_mode', 'access_secret']);
 
 const refOut = z.object({ id: z.string(), seq: z.number(), status: z.string() }).nullable();
 const appOut = {
   app_id: z.string(), slug: z.string(), name: z.string().nullable(), state: z.string(), health: z.string(), url: z.string(),
 };
-const domainOut = z.object({
-  domain_id: z.string(), hostname: z.string(), status: z.string(), verified_at: z.string().nullable(),
-  dns: z.object({
-    txt: z.object({ host: z.string(), value: z.string() }), cname: z.object({ host: z.string(), target: z.string() }),
-    is_apex: z.boolean(), apex_note: z.string().nullable(),
-  }).nullable(),
-});
-
 type EnvKeys = Record<string, 'secret' | 'plain'>;
 
 /** Key → 'secret' | 'plain': what an app holds, never a value. */
@@ -488,24 +469,6 @@ function sourceLine(s: AppInfo['source'] | undefined): string {
   return 'uploaded build context';
 }
 
-/** A custom domain's own fields and, until it is verified, the DNS records to add. */
-function domainView(d: AppCustomDomain) {
-  const dns = d.status === 'pending' && d.dns_instructions ? {
-    txt: { host: d.dns_instructions.txt.host, value: d.dns_instructions.txt.value },
-    cname: { host: d.dns_instructions.cname.host, target: d.dns_instructions.cname.target },
-    is_apex: d.dns_instructions.is_apex === true, apex_note: d.dns_instructions.apex_note ?? null,
-  } : null;
-  return { domain_id: d.id, hostname: d.hostname, status: String(d.status), verified_at: d.verified_at ?? null, dns };
-}
-function domainLines(v: ReturnType<typeof domainView>): string[] {
-  const lines = [`${v.hostname} (${v.domain_id}): ${v.status}${v.verified_at ? `, verified ${v.verified_at}` : ''}`];
-  if (v.dns) {
-    lines.push(`add TXT ${v.dns.txt.host} = ${v.dns.txt.value}`, `add CNAME ${v.dns.cname.host} -> ${v.dns.cname.target}`);
-    if (v.dns.apex_note) lines.push(v.dns.apex_note);
-  }
-  return lines;
-}
-
 const appSummary = (a: AppInfo) => ({
   app_id: a.id, slug: a.slug, name: a.name ?? null, state: String(a.state ?? 'unknown'), health: String(a.health ?? 'unknown'), url: a.url ?? '',
 });
@@ -527,8 +490,8 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
     `source: ${sourceLine(a.source)}  port=${a.port} health_path=${a.healthPath}`,
     `size: cpu=${a.cpu ?? 'default'} ram_mb=${a.ramMb ?? 'default'} disk_gb=${a.diskGb ?? 'default'}${a.region ? ` region=${a.region}` : ''}`,
   ];
-  if (a.sleep_after_minutes !== undefined) lines.push(`sleep_after_minutes: ${a.sleep_after_minutes || 'never'}`);
-  if (a.volumes) lines.push(`volumes: ${Object.entries(a.volumes).map(([p, v]) => `${p}=${typeof v === 'string' ? v : v.volume}${typeof v !== 'string' && v.read_only ? ' (ro)' : ''}`).join(', ') || 'none'}`);
+  lines.push(`sleep_after_minutes: ${a.sleep_after_minutes || 'never'}`);
+  lines.push(`access: ${a.access_mode}${a.has_access_secret ? ' (its secret is stored)' : ''}`);
   lines.push(`runtime_env: ${keysLine(rt)}`);
   if (Object.keys(bt).length) lines.push(`build_env: ${keysLine(bt)}`);
   lines.push(`auto_deploy: ${a.auto_deploy}${a.auto_deploy_paused_by ? ` (paused by ${a.auto_deploy_paused_by})` : ''}`);
@@ -568,7 +531,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
 
   if (can('read')) server.registerTool('app_get', {
     title: 'Get app',
-    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), volumes and its latest releases.",
+    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, and its latest releases.",
     inputSchema: { app_id: appIdSchema },
     annotations: { readOnlyHint: true },
   }, async ({ app_id }) => {
@@ -579,7 +542,9 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       const rt = envKeys(a.runtime_env), bt = envKeys(a.build_env);
       const lines = [...appLines(a, rt, bt), '--- releases ---', ...(deployments.length ? deployments.map(deploymentLine) : ['(none)'])];
       return answer(lines, {
-        ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath, runtime_env: rt, build_env: bt, deployments,
+        ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath,
+        sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
+        auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by, runtime_env: rt, build_env: bt, deployments,
       }, ['runtime_env', 'build_env', 'deployments']);
     } catch (e) { return errResult(e, app_id); }
   });
@@ -655,20 +620,56 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     } catch (e) { return errResult(e, app_id); }
   });
 
-  if (can('read')) server.registerTool('app_domains_list', {
-    title: 'List app domains',
-    description: 'The custom hostnames of an app, whether each is verified, and the DNS records a pending one needs.',
-    inputSchema: { app_id: appIdSchema },
-    outputSchema: { app_id: z.string(), domains: z.array(domainOut), truncated: z.boolean() },
-    annotations: { readOnlyHint: true },
-  }, async ({ app_id }) => {
+  // ═══ exec ═══
+  if (can('exec')) server.registerTool('app_exec', {
+    title: 'Run command in app',
+    description:
+      "Run a command in the app's live VM and wait for it to end (at most 85 seconds): a look at a file, a one-off task. "
+      + "It is the app's own machine, serving its visitors. An app that is asleep or stopped is not woken. When the call "
+      + 'fails without a result, the command may have run. Returns the exit code and the END of stdout and stderr, '
+      + `~${Math.round(MAX_TEXT_BYTES / 1000)} KB together. The output may be sensitive: taking credentials out of URLs in it is best effort.`,
+    inputSchema: {
+      app_id: appIdSchema,
+      cmd: firstIssue(z.array(z.string().max(4096)).min(1).max(64).refine((a) => a[0] !== '', 'the first word is the program to run'))
+        .describe('The program and its arguments, not a shell line: ["sh", "-c", "ls | wc -l"] for one.'),
+      cwd: z.string().min(1).max(1024).optional(),
+      env: firstIssue(z.record(envKey, z.string().max(8192)).refine((o) => Object.keys(o).length <= 64, 'at most 64 variables')).optional()
+        .describe("Variables for this command only, over the app's own."),
+      timeout_ms: z.number().int().min(100).max(85_000).default(30_000).describe('Stop the command after this long.'),
+    },
+    outputSchema: {
+      app_id: z.string(), exit_code: z.number().int().nullable(), timed_out: z.boolean(), error: z.string().nullable(), duration_ms: z.number(),
+      stdout: z.string(), stderr: z.string(), truncated: z.boolean(),
+    },
+    annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  }, async ({ app_id, cmd, cwd, env, timeout_ms }) => {
     try {
-      const rows = (await client.apps.domains.list(app_id)).slice(0, 100).map(domainView);
-      return answer((shown) => [
-        ...(rows.length ? shown.domains.flatMap(domainLines) : ['(no custom domains)']),
-        ...(shown.truncated ? [`[… only the first ${shown.domains.length} domains shown]`] : []),
-      ], { app_id, domains: rows }, ['domains']);
-    } catch (e) { return errResult(e, app_id); }
+      const r = await client.apps.exec(app_id, { cmd, cwd, env, timeout_ms });
+      const out = scrubLogText(r.stdout), err = scrubLogText(r.stderr);
+      const error = r.error === undefined ? null : fitStart(scrubLogText(r.error), 1_000);
+      const exit_code = r.exit_code < 0 ? null : r.exit_code, timed_out = r.timed_out === true;
+      return budgeted((room) => {
+        // stderr has half, and what stdout leaves of the rest.
+        const stderr = fitEnd(err, Math.max(Math.floor(room / 2), room - jsonBytes(out)));
+        const stdout = fitEnd(out, room - jsonBytes(stderr));
+        const stream = (name: string, shown: string, all: string) => (all ? [`--- ${name} ---`,
+          ...(shown.length < all.length ? [`[… first ${utf8(all) - utf8(shown)} of ${utf8(all)} bytes cut; the end follows]`] : []), shown] : []);
+        const lines = [
+          `exit_code: ${exit_code ?? 'none'}`,
+          ...(timed_out ? [`[stopped at timeout_ms=${timeout_ms}]`] : error !== null ? [`[it did not run, or did not end: ${error}]`] : []),
+          ...(r.truncated ? ['[each stream was cut at 1 MiB before it got here: its end is missing]'] : []),
+          ...stream('stdout', stdout, out), ...stream('stderr', stderr, err), ...(out || err ? [] : ['(no output)']),
+        ];
+        return {
+          content: [text(lines.join('\n'))],
+          structuredContent: { app_id, exit_code, timed_out, error, duration_ms: r.duration_ms, stdout, stderr, truncated: r.truncated || stdout.length < out.length || stderr.length < err.length },
+        };
+      });
+    } catch (e) {
+      // Below 500 the API says what happened. Anything else leaves it open.
+      const known = e instanceof PlatinumError && e.status < 500 && !(e instanceof PlatinumTimeoutError || e instanceof PlatinumConnectionError);
+      return errResult(e, app_id, known ? '' : ' The command may have run: look before running it again.');
+    }
   });
 
   // ═══ write ═══
@@ -718,7 +719,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     title: 'Roll back app',
     description:
       'Restore an earlier release: the one before the live one by default, or to_release / to_deployment_id. '
-      + 'Deploy-on-push is then paused until an app_deploy with only app_id, or with a changed source.',
+      + 'Deploy-on-push is then paused until an app_deploy with only app_id, a changed source or auto_deploy.',
     inputSchema: {
       app_id: appIdSchema,
       to_release: z.number().int().min(1).optional().describe('The release number to restore.'),
@@ -758,9 +759,10 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     title: 'Create or deploy app',
     description:
       'Without app_id: CREATE an app (slug and port required) and deploy its source; it bills while it runs. '
-      + "With app_id: apply the given settings and deploy; with none, deploy the app's source again. A deploy "
-      + 'starts a stopped app. The deploy-on-push pause a rollback sets ends with a changed source, or a deploy with '
-      + 'only app_id; it stays when changed variables or settings are what is deployed, and the answer says so. env and build_env set only the '
+      + "With app_id: apply the given settings and deploy; with none, deploy the app's source again. With only name, "
+      + 'sleep_after_minutes, access_mode, access_secret or auto_deploy it is an EDIT: nothing is deployed or started. A '
+      + 'deploy starts a stopped app. The deploy-on-push pause a rollback sets ends with auto_deploy, a changed source, '
+      + 'or a deploy with only app_id; otherwise it stays, and the answer says so. env and build_env set only the '
       + 'variables named; values are never shown back. A git repo URL must not carry credentials: use connection_id. '
       + 'wait=true answers once the release is live (one that did not go live is an error; up to 20 minutes); '
       + 'otherwise follow it with app_status / app_logs.',
@@ -772,6 +774,8 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       source: sourceSchema.optional(),
       port: z.number().int().min(1).max(65535).optional().describe('The port the app serves HTTP on (required for a new app).'),
       health_path: z.string().min(1).max(512).optional(),
+      health_allow_auth: z.boolean().optional().describe('Let the health path answer 401 or 403 too.'),
+      auto_deploy: z.boolean().optional().describe("Deploy on a push to the source's branch (default true)."),
       env: envSet.optional().describe('Runtime variables to set.'),
       build_env: envSet.optional().describe('Build variables to set.'),
       cpu: z.number().int().min(1).max(16).optional(),
@@ -779,7 +783,9 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       disk_gb: z.number().int().min(1).max(100).optional(),
       region: z.string().min(1).max(64).optional().describe('New app only.'),
       sleep_after_minutes: sleepSchema,
-      volumes: volumesSchema.optional(),
+      access_mode: z.enum(APP_ACCESS_MODES).optional()
+        .describe('Who may open the URL. public: anyone (the default). password: a visitor who enters access_secret. token: a request that sends it.'),
+      access_secret: z.string().min(8).max(512).optional().describe('The password or token. Never shown again.'),
       wait: z.boolean().default(false),
     },
     outputSchema: { ...appOut, created: z.boolean(), deployment: refOut, env_keys: z.array(z.string()), truncated: z.boolean(), note: z.string().optional() },
@@ -790,7 +796,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       if (!a.app_id) {
         if (!a.slug || a.port === undefined) throw refuse('a new app needs slug and port (or pass app_id to deploy an existing one)');
         const spec: AppCreateOptions = { slug: a.slug, port: a.port };
-        for (const k of ['name', 'source', 'health_path', 'build_env', 'cpu', 'ram_mb', 'disk_gb', 'region', 'sleep_after_minutes', 'volumes'] as const) {
+        for (const k of ['region', 'build_env', ...SETTINGS] as const) {
           if (a[k] !== undefined) (spec as unknown as Record<string, unknown>)[k] = a[k];
         }
         if (a.env) spec.runtime_env = a.env;
@@ -804,7 +810,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       const app_id = a.app_id;
       if (a.slug !== undefined || a.region !== undefined) throw refuse('slug and region are set when an app is created; leave them out with app_id');
       const patch: AppUpdateOptions = {};
-      for (const k of ['name', 'source', 'port', 'health_path', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'volumes'] as const) {
+      for (const k of ['port', ...SETTINGS] as const) {
         if (a[k] !== undefined) (patch as Record<string, unknown>)[k] = a[k];
       }
       if (a.env || a.build_env) {
@@ -812,6 +818,8 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         if (a.env) patch.runtime_env = envDelta(a.env);
         if (a.build_env) patch.build_env = envDelta(a.build_env);
       }
+      const given = Object.keys(patch).filter((k) => k !== 'env_mode');
+      const editOnly = given.length > 0 && given.every((k) => NOT_IN_RELEASE.has(k));
       let deployment: ReturnType<typeof refOf> = null;
       let app: AppInfo | null = null;
       if (Object.keys(patch).length) {
@@ -821,7 +829,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         app = r;
         deployment = refOf(r.deployment);
       }
-      if (!deployment) {
+      if (!deployment && !editOnly) {
         // Nothing changed what runs (or nothing was given): deploy the app's source again.
         const q = await client.apps.deploy(app_id, undefined, wait);
         const notLive = waitedNotLive(q.deployment, a.wait);
@@ -836,8 +844,9 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
           { app_id, slug: '', name: null, state: 'unknown', health: 'unknown', url: '', created: false, deployment, env_keys: [] as string[], note }, ['env_keys']);
       }
       const note = app.auto_deploy_paused_by
-        ? 'deploy-on-push is still paused since a rollback; app_deploy with only app_id ends the pause and deploys again' : undefined;
-      return answer([`deploying ${app_id} (${app.slug}) at ${app.url || '(no apps domain)'}: ${refLine(deployment)}`, ...(note ? [`[${note}]`] : [])],
+        ? 'deploy-on-push is still paused since a rollback; app_deploy with auto_deploy: true resumes it' : undefined;
+      const at = `${app_id} (${app.slug}) at ${app.url || '(no apps domain)'}`;
+      return answer([deployment ? `deploying ${at}: ${refLine(deployment)}` : `saved ${given.join(', ')} of ${at}; nothing was deployed`, ...(note ? [`[${note}]`] : [])],
         { ...appSummary(app), created: false, deployment, env_keys: Object.keys(app.runtime_env ?? {}), ...(note ? { note } : {}) }, ['env_keys']);
     } catch (e) { return errResult(e, a.app_id); }
   });
@@ -852,50 +861,6 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     try {
       const r = await client.apps.delete(app_id);
       return answer([`deleted app ${app_id}`], { app_id, deleted: r.state === 'deleted' });
-    } catch (e) { return errResult(e, app_id); }
-  });
-
-  if (can('manage')) server.registerTool('app_domain_add', {
-    title: 'Add app domain',
-    description: 'Add a hostname you own to an app. Add the DNS records the answer names, then call app_domain_verify.',
-    inputSchema: {
-      app_id: appIdSchema,
-      hostname: z.string().min(1).max(300).describe('A hostname such as app.example.com (an IDN or a trailing dot is fine).'),
-    },
-    outputSchema: { app_id: z.string(), domain: domainOut },
-    annotations: { destructiveHint: false, idempotentHint: false },
-  }, async ({ app_id, hostname }) => {
-    try {
-      const n = normalizeHostname(hostname);
-      if ('error' in n) throw refuse(n.error);
-      const v = domainView(await client.apps.domains.add(app_id, n.hostname));
-      return answer([`added to ${app_id}:`, ...domainLines(v), 'then call app_domain_verify'], { app_id, domain: v });
-    } catch (e) { return errResult(e, app_id); }
-  });
-
-  if (can('manage')) server.registerTool('app_domain_verify', {
-    title: 'Verify app domain',
-    description: "Check a custom hostname's DNS now; once verified it serves the app.",
-    inputSchema: { app_id: appIdSchema, domain_id: domainIdSchema },
-    outputSchema: { app_id: z.string(), domain: domainOut },
-    annotations: { destructiveHint: false, idempotentHint: true },
-  }, async ({ app_id, domain_id }) => {
-    try {
-      const v = domainView(await client.apps.domains.verify(app_id, domain_id));
-      return answer(domainLines(v), { app_id, domain: v });
-    } catch (e) { return errResult(e, app_id); }
-  });
-
-  if (can('manage')) server.registerTool('app_domain_remove', {
-    title: 'Remove app domain',
-    description: 'Remove a custom hostname from an app; it stops serving the app.',
-    inputSchema: { app_id: appIdSchema, domain_id: domainIdSchema },
-    outputSchema: { app_id: z.string(), domain_id: z.string(), deleted: z.boolean() },
-    annotations: { destructiveHint: true, idempotentHint: true },
-  }, async ({ app_id, domain_id }) => {
-    try {
-      const r = await client.apps.domains.remove(app_id, domain_id);
-      return answer([`removed domain ${domain_id} from ${app_id}`], { app_id, domain_id, deleted: r.deleted === true });
     } catch (e) { return errResult(e, app_id); }
   });
 }
