@@ -243,6 +243,7 @@ const isStatic = (d: Pick<DeploymentRow, 'source'>): boolean => d.source.kind ==
  */
 async function buildSite(c: Claim, app: AppRow): Promise<Next> {
   const { id, orgId } = c.d;
+  await pause('site:starting', c.d);
   await dropSiteFiles(orgId, id, c.hold);
   const donor = await siteDonor(c.d);
   const copied = donor ? await copySiteFiles(orgId, id, donor, c.hold) : 0;

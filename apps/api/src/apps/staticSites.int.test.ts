@@ -294,13 +294,14 @@ describe('a static site', () => {
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 
-  dbTest('a worker that lost its release changes none of the files of the one that has it', async () => {
+  // Stalled before it clears an earlier try's rows it would delete the live files; before it names its own, add to them.
+  for (const point of ['site:starting', 'site:claiming']) dbTest(`a worker that lost its release at ${point} changes none of the files of the one that has it`, async () => {
     const { __setAppsPauseForTests, kickApps } = await import('./worker');
     let reached!: () => void, resume!: () => void;
     const atClaim = new Promise<void>((r) => { reached = r; }), go = new Promise<void>((r) => { resume = r; });
     let first = true;
-    __setAppsPauseForTests(async (point) => { if (point === 'site:claiming' && first) { first = false; reached(); await go; } });
-    const a = await createSite(files({ 'index.html': 'from the stalled worker', 'old.txt': 'only in the stalled one' }));
+    __setAppsPauseForTests(async (p) => { if (p === point && first) { first = false; reached(); await go; } });
+    const a = await createSite(files({ 'old.txt': `only in the one stalled at ${point}` }));
     await atClaim;
     // Its lease lapses while it stalls, and the bundle is uploaded again before another worker takes the release.
     const [{ source }] = await pg`SELECT source FROM app_deployments WHERE id = ${a.d}` as any[];
@@ -504,7 +505,7 @@ describe('a static bundle', () => {
     expect(await read([{ name: 'x', type: 'x', data: pax('path', long) + pax('mtime', '1.5') }, { name: 'short', data: 'x' }])).toEqual([long]);
     expect(await read([{ name: 'x', type: 'L', data: `${long}\0` }, { name: 'short', data: 'x' }])).toEqual([long]);
     expect(await read([{ name: 'g', type: 'g', data: pax('comment', 'abc') }, ...files({ 'a.txt': 'a' })])).toEqual(['a.txt']);
-    for (const data of ['garbage', '8 path=a\n', '10 path=a\n', '09 path=a\n', '7 =abc\n', '10 pathabc\n', '11 path=abc ', pax('size', '-1')]) {
+    for (const data of ['garbage', '8 path=a\n', '12 path=a\n', '09 path=a\n', '7 =abc\n', '11 pathabc\n', '12 path=abc ', pax('size', '-1')]) {
       expect(await refused([{ name: 'x', type: 'x', data }, { name: 'a', data: 'x' }]), data).toContain('malformed pax header');
     }
     expect(await refused([{ name: 'g', type: 'g', data: pax('path', 'every.txt') }, { name: 'a', data: 'x' }])).toContain('malformed pax header');

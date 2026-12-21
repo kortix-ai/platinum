@@ -313,7 +313,7 @@ export async function readSiteBundle(gz: ReadableStream<Uint8Array>, onFile: (f:
       if (type === 'L') {
         const name = cstr(await body(MAX_META_BYTES, 'the bundle has an oversized long name'), 0, MAX_META_BYTES);
         if (!name.length) throw new StaticBundleError('the bundle has a malformed long name');
-        next = { ...next, path: nameOf(name) };
+        (next ??= {}).path = nameOf(name);
         continue;
       }
       const magic = h.subarray(257, 262).toString('ascii') === 'ustar';
