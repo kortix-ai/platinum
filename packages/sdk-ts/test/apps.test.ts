@@ -18,14 +18,13 @@ function client(respond: (c: Call) => unknown = () => ({}), status = 200, retrie
 const path = (c: Call) => c.url.pathname;
 
 describe('apps: create and update bodies', () => {
-  test('create sends every field, bare env strings become { value }, secrets and volumes pass through', async () => {
+  test('create sends every field, bare env strings become { value }, secrets and access settings pass through', async () => {
     const { pt, calls } = client(() => ({ id: 'app_1', deployment: { id: 'dpl_1', seq: 1, status: 'queued' } }));
     const r = await pt.apps.create({
       slug: 'web', port: 3000, source: { kind: 'git', repo: 'https://github.com/o/r', ref: 'main' },
       runtime_env: { PLAIN: 'a', KEY: { value: 's3cret', secret: true } },
       build_env: { NODE_ENV: 'production' },
-      sleep_after_minutes: null,
-      volumes: { '/data': 'my-vol', '/ref': { volume: 'vol_2', read_only: true, subdir: '/x' } },
+      sleep_after_minutes: null, access_mode: 'password', access_secret: 'open sesame',
     });
     expect(calls[0].method).toBe('POST');
     expect(path(calls[0])).toBe('/v1/apps');
@@ -34,8 +33,7 @@ describe('apps: create and update bodies', () => {
       slug: 'web', port: 3000, source: { kind: 'git', repo: 'https://github.com/o/r', ref: 'main' },
       runtime_env: { PLAIN: { value: 'a' }, KEY: { value: 's3cret', secret: true } },
       build_env: { NODE_ENV: { value: 'production' } },
-      sleep_after_minutes: null,
-      volumes: { '/data': 'my-vol', '/ref': { volume: 'vol_2', read_only: true, subdir: '/x' } },
+      sleep_after_minutes: null, access_mode: 'password', access_secret: 'open sesame',
     });
     expect(r.deployment?.id).toBe('dpl_1');
   });
@@ -51,17 +49,17 @@ describe('apps: create and update bodies', () => {
     expect(calls[4].url.searchParams.has('wait_for_state')).toBe(false);
   });
 
-  test('update: env edits keep, unset (null) and set; volumes null and sleep_after_minutes pass through', async () => {
+  test('update: env edits keep, unset (null) and set; sleep_after_minutes pass through', async () => {
     const { pt, calls } = client();
     await pt.apps.update('app_1', {
       runtime_env: { KEEP_ME: { keep: true }, GONE: null, NEW: 'v', TOKEN: { value: 't', secret: true } },
-      volumes: null, sleep_after_minutes: 15, cpu: null,
+      sleep_after_minutes: 15, cpu: null,
     });
     expect(calls[0].method).toBe('PATCH');
     expect(path(calls[0])).toBe('/v1/apps/app_1');
     expect(calls[0].body).toEqual({
       runtime_env: { KEEP_ME: { keep: true }, GONE: null, NEW: { value: 'v' }, TOKEN: { value: 't', secret: true } },
-      volumes: null, sleep_after_minutes: 15, cpu: null,
+      sleep_after_minutes: 15, cpu: null,
     });
   });
 
@@ -129,21 +127,33 @@ describe('apps: routes', () => {
     expect(calls[8].body).toEqual({ to_deployment_id: 'dpl_1' });
   });
 
-  test('domains: list, add, verify, remove', async () => {
-    const { pt, calls } = client(() => ({ id: 'dom_1', hostname: 'app.example.com' }));
-    await pt.apps.domains.list('app_1');
-    const d = await pt.apps.domains.add('app_1', ' app.example.com ');
-    await pt.apps.domains.verify('app_1', 'dom_1');
-    await pt.apps.domains.remove('app_1', 'dom_1');
-    expect(calls.map((c) => `${c.method} ${path(c)}`)).toEqual([
-      'GET /v1/apps/app_1/domains',
-      'POST /v1/apps/app_1/domains',
-      'POST /v1/apps/app_1/domains/dom_1/verify',
-      'DELETE /v1/apps/app_1/domains/dom_1',
-    ]);
-    expect(calls[1].body).toEqual({ hostname: 'app.example.com' });
-    expect(d.hostname).toBe('app.example.com');
-    await expect(pt.apps.domains.add('app_1', '  ')).rejects.toThrow(/hostname/);
+  test('exec: the command once, with room for its own time; a shell line or a bad map never leaves', async () => {
+    const answer = { exit_code: 3, stdout: 'out', stderr: '', duration_ms: 12, truncated: false };
+    const { pt, calls } = client(() => answer);
+    expect(await pt.apps.exec('app_1', { cmd: ['sh', '-c', 'exit 3'], cwd: '/srv', env: { A: 'x' }, timeout_ms: 500 })).toEqual(answer);
+    await pt.apps.exec('app_1', { cmd: ['ls'] });
+    expect(calls.map((c) => `${c.method} ${path(c)}`)).toEqual(['POST /v1/apps/app_1/exec', 'POST /v1/apps/app_1/exec']);
+    expect(calls.map((c) => c.body)).toEqual([{ cmd: ['sh', '-c', 'exit 3'], cwd: '/srv', env: { A: 'x' }, timeout_ms: 500 }, { cmd: ['ls'] }]);
+    for (const bad of ['ls -l', [], ['ls', 1]]) await expect(pt.apps.exec('app_1', { cmd: bad as any })).rejects.toThrow(/cmd must be/);
+    for (const env of [{ A: { value: 'x' } }, new Map([['A', 'x']])]) await expect(pt.apps.exec('app_1', { cmd: ['ls'], env: env as any })).rejects.toThrow(/env must be/);
+    expect(calls).toHaveLength(2);
+    // The request outlives the command: the client's own timeout is shorter than either.
+    const waits: number[] = [];
+    const real = globalThis.setTimeout;
+    globalThis.setTimeout = ((f: any, ms: number) => { waits.push(ms); return real(f, ms); }) as any;
+    try {
+      const short = new Platinum({ token: 't', apiUrl: 'http://t', timeoutMs: 1_000, retries: 0, fetch: (async () => Response.json(answer)) as any });
+      await short.apps.exec('app_1', { cmd: ['ls'], timeout_ms: 85_000 });
+      await short.apps.exec('app_1', { cmd: ['ls'] });
+    } finally { globalThis.setTimeout = real; }
+    expect(waits.filter((ms) => ms > 1_000)).toEqual([115_000, 60_000]);
+  });
+
+  test('an edit of only the access settings is sent', async () => {
+    const { pt, calls } = client();
+    await pt.apps.update('app_1', { access_mode: 'public' });
+    await pt.apps.update('app_1', { access_secret: 'a new token' });
+    expect(calls.map((c) => c.body)).toEqual([{ access_mode: 'public' }, { access_secret: 'a new token' }]);
   });
 
   test('connections: list, create, delete, repos', async () => {
@@ -171,39 +181,26 @@ describe('apps: ids', () => {
       pt.apps.getDeployment('app_1', bad), pt.apps.cancelDeployment('app_1', 'd?x'),
       pt.apps.deploymentLogs('app_1', ''), pt.apps.rollback('app_1', { to_deployment_id: bad }),
       pt.apps.stop(bad), pt.apps.logs(bad), pt.apps.metrics(bad),
-      pt.apps.domains.list(bad), pt.apps.domains.verify('app_1', bad), pt.apps.domains.remove('app_1', 'd%2F'),
+      pt.apps.exec(bad, { cmd: ['ls'] }),
       pt.apps.connections.delete(bad), pt.apps.connections.repos('gc 1'),
     ];
     for (const p of refusals) await expect(p).rejects.toBeInstanceOf(ValidationError);
     await expect(pt.apps.getDeployment('app_1', bad)).rejects.toThrow(/deployment id must be/);
-    await expect(pt.apps.domains.verify('app_1', bad)).rejects.toThrow(/domain id must be/);
     await expect(pt.apps.connections.repos(bad)).rejects.toThrow(/connection id must be/);
     expect(calls).toHaveLength(0);
   });
 });
 
 describe('apps: maps and empty edits', () => {
-  test('a Map, Date, array or class instance as an env or volume map is refused before any request', async () => {
+  test('a Map, Date, array or class instance as an env map is refused before any request', async () => {
     const { pt, calls } = client();
     class Env { A = 'x'; }
     for (const env of [new Map([['A', 'x']]), new Date(), ['A'], new Env()]) {
       await expect(pt.apps.update('app_1', { runtime_env: env as any })).rejects.toThrow(/runtime_env must be a plain object/);
     }
-    await expect(pt.apps.update('app_1', { volumes: new Map([['/d', 'v']]) as any })).rejects.toThrow(/volumes must be a plain object/);
-    await expect(pt.apps.create({ slug: 'x', port: 1, volumes: [] as any })).rejects.toThrow(/volumes must be a plain object/);
     expect(calls).toHaveLength(0);
     await pt.apps.update('app_1', { runtime_env: Object.assign(Object.create(null), { A: 'x' }) });
     expect(calls[0].body).toEqual({ runtime_env: { A: { value: 'x' } } });
-  });
-
-  test('create sends volumes omitted, null and {} each as given', async () => {
-    const { pt, calls } = client();
-    await pt.apps.create({ slug: 'a', port: 1 });
-    await pt.apps.create({ slug: 'a', port: 1, volumes: null });
-    await pt.apps.create({ slug: 'a', port: 1, volumes: {} });
-    expect(calls.map((c) => c.body)).toEqual([
-      { slug: 'a', port: 1 }, { slug: 'a', port: 1, volumes: null }, { slug: 'a', port: 1, volumes: {} },
-    ]);
   });
 
   test('an edit naming nothing is refused; explicit empty maps and nulls are edits', async () => {
@@ -211,10 +208,10 @@ describe('apps: maps and empty edits', () => {
     await expect(pt.apps.update('app_1', {})).rejects.toThrow(/at least one field/);
     await expect(pt.apps.update('app_1', { name: undefined, port: undefined })).rejects.toThrow(/at least one field/);
     expect(calls).toHaveLength(0);
-    for (const edit of [{ runtime_env: {} }, { volumes: {} }, { volumes: null }, { sleep_after_minutes: null }, { name: null }]) {
+    for (const edit of [{ runtime_env: {} }, { sleep_after_minutes: null }, { name: null }]) {
       await pt.apps.update('app_1', edit);
     }
-    expect(calls.map((c) => c.body)).toEqual([{ runtime_env: {} }, { volumes: {} }, { volumes: null }, { sleep_after_minutes: null }, { name: null }]);
+    expect(calls.map((c) => c.body)).toEqual([{ runtime_env: {} }, { sleep_after_minutes: null }, { name: null }]);
   });
 });
 
@@ -227,7 +224,7 @@ describe('apps: waited releases', () => {
       expect(err).toBeInstanceOf(AppDeploymentNotLiveError);
       expect(err.deployment).toEqual(answer.deployment);
       expect(err.body).toEqual(answer);
-      expect(err.code).toBe('deployment_not_live');
+      expect(err.code).toBe('release_not_live');
     }
     const live = client(() => ({ id: 'app_1', deployment: { id: 'dpl_2', seq: 2, status: 'live' } }));
     expect((await live.pt.apps.update('app_1', { port: 81 }, { waitForLive: true })).deployment?.status).toBe('live');
@@ -266,9 +263,7 @@ describe('apps: a change is sent once', () => {
       ['POST /v1/apps/app_1/start', () => pt.apps.start('app_1')],
       ['POST /v1/apps/app_1/restart', () => pt.apps.restart('app_1')],
       ['POST /v1/apps/app_1/deployments/dpl_1/cancel', () => pt.apps.cancelDeployment('app_1', 'dpl_1')],
-      ['POST /v1/apps/app_1/domains', () => pt.apps.domains.add('app_1', 'a.example.com')],
-      ['POST /v1/apps/app_1/domains/dom_1/verify', () => pt.apps.domains.verify('app_1', 'dom_1')],
-      ['DELETE /v1/apps/app_1/domains/dom_1', () => pt.apps.domains.remove('app_1', 'dom_1')],
+      ['POST /v1/apps/app_1/exec', () => pt.apps.exec('app_1', { cmd: ['ls'] })],
       ['POST /v1/apps/connections', () => pt.apps.connections.create({ token: 'github_pat_x' })],
       ['DELETE /v1/apps/connections/gc_1', () => pt.apps.connections.delete('gc_1')],
     ];

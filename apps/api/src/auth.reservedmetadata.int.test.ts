@@ -21,6 +21,7 @@
 //
 // Run: `bun test src/auth.reservedmetadata.int.test.ts`
 import { afterAll, beforeAll, describe, expect } from 'bun:test';
+import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { lateServer } from './test/lateServer';
 import { cleanupOrg } from './test/factories';
@@ -162,6 +163,70 @@ describe('beforeUpdateOrganization refuses setting an authoritative key', () => 
     const id = await sqlTaggedOrg({ team: 'a' });
     const res = await request('/organization/update', { organizationId: id, data: { metadata: { team: 'b' } } });
     expect(res.status).toBe(200);
+  });
+});
+
+describe("the platform's answers outlive the owner's metadata edits", () => {
+  const ROUTE = { gpuEnabled: 'gpu-enabled', internal: 'internal', postpaid: 'postpaid' } as const;
+  /** An admin's answer, stored through the route. */
+  const answer = async (id: string, key: keyof typeof ROUTE, enabled: boolean) => {
+    const { adminRoute } = await import('./api/admin');
+    const app = new Hono<{ Variables: { auth: any } }>();
+    app.use('*', async (c, next) => { c.set('auth', { role: 'admin', orgId: 'org_admin' }); await next(); });
+    app.route('/a', adminRoute);
+    const res = await app.request(`/a/orgs/${id}/${ROUTE[key]}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled }) });
+    expect([res.status, await res.json()]).toEqual([200, { ok: true, org: { id, name: 'tagged', [key]: enabled } }]);
+  };
+  const stored = async (id: string) => {
+    const [r] = await pg`SELECT jsonb_typeof(metadata) AS kind, metadata::text AS raw FROM bauth_organization WHERE id = ${id}`;
+    return r.kind === 'object' ? JSON.parse(r.raw) : r.kind;
+  };
+  /** Every edit an owner can make to it, one after the other. */
+  const ownerEdits = async (id: string, kept: Record<string, unknown>) => {
+    for (const metadata of [{ team: 'b' }, {}]) {
+      const res = await request('/organization/update', { organizationId: id, data: { metadata } });
+      expect(res.status).toBe(200);
+      expect(await stored(id)).toEqual({ ...metadata, ...kept });
+    }
+  };
+
+  for (const key of ['gpuEnabled', 'internal', 'postpaid'] as const) {
+    for (const enabled of [true, false]) {
+      dbTest(`${key}: ${enabled} set on an object`, async () => {
+        const id = await sqlTaggedOrg({ team: 'a' });
+        await answer(id, key, enabled);
+        await ownerEdits(id, { [key]: enabled });
+      });
+    }
+    dbTest(`${key} set over what an owner wrote (a jsonb string): their own keys stay, one posing as the platform's does not`, async () => {
+      const id = await sqlTaggedOrg(JSON.stringify({ team: 'a', gpuEnabled: true, internal: 'true', postpaid: true, system: 'admin' }));
+      await answer(id, key, false);
+      expect(await stored(id)).toEqual({ team: 'a', [key]: false });
+      await ownerEdits(id, { [key]: false });
+    });
+  }
+
+  dbTest('system, which only SQL sets, and all four at once', async () => {
+    const all = { system: 'not-the-admin-org', internal: true, gpuEnabled: false, postpaid: true };
+    for (const kept of [{ system: 'not-the-admin-org' }, all]) await ownerEdits(await sqlTaggedOrg({ team: 'a', ...kept }), kept);
+  });
+
+  dbTest("an owner's gpuEnabled shows as access nowhere, an admin's does", async () => {
+    const id = await sqlTaggedOrg(JSON.stringify({ gpuEnabled: true }));
+    const { authRoute } = await import('./api/auth');
+    const app = new Hono<{ Variables: { auth: any } }>();
+    app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: id, apiKeyId: null }); await next(); });
+    app.route('/v1/auth', authRoute);
+    const shown = async () => ((await (await app.request('/v1/auth/me')).json()) as any).features.gpuEnabled;
+    expect(await shown()).toBe(false);
+    await answer(id, 'gpuEnabled', true);
+    expect(await shown()).toBe(true);
+  });
+
+  dbTest('an org with none is stored as before: a jsonb string, in which no key counts', async () => {
+    const id = await sqlTaggedOrg({ team: 'a' });
+    expect((await request('/organization/update', { organizationId: id, data: { metadata: { team: 'b' } } })).status).toBe(200);
+    expect(await stored(id)).toBe('string');
   });
 });
 

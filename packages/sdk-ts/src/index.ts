@@ -159,7 +159,15 @@ export interface SandboxSpec {
   cpu?:               number;      // default = template default
   ram_mb?:            number;
   disk_gb?:           number;
-  gpus?:              number;      // default 0 — requires hosts with vfio-bound GPUs
+  /** Whole GPUs to attach, default 0. Only for organizations with GPU access
+   *  (403 `gpu_not_enabled` otherwise); not generally available. Such a sandbox
+   *  stops without its memory, and what needs a memory image (snapshot, restore,
+   *  fork, clone) answers 409 `gpu_unsupported`. One with a `root_volume` can be
+   *  forked and cloned: the copy gets its own GPUs. */
+  gpus?:              number;
+  /** Which model the GPUs are: a name such as `'h100'`, or a PCI id such as
+   *  `'10de:2330'`. Kept for every later start. Omitted = any. Only with `gpus`. */
+  gpu_type?:          string;
   /** Env vars — written to /etc/environment on boot AND set on the running guest. */
   env?:               Record<string, string>;
   /** Alias of `env` for E2B compatibility. Both are merged. */
@@ -1855,6 +1863,7 @@ export type { VolumeHolder } from './errors.js';
 // The value import is one-way: process.ts imports Platinum as a TYPE only, so
 // there is no runtime cycle to unwind here.
 import { SandboxProcesses } from './process.js';
+import { SandboxAgents } from './agent-runs.js';
 import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
 import { CREATE_REGION_READ_MS, RegionalRoutes, callerTag, createRegion, createRegionKind, createShape, isBareResource, landedTtlFor, learnedCreateFallback, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
@@ -1909,15 +1918,19 @@ export type {
   VolumeOwnLimits, VolumeMountedFolder, VolumeTransfer, VolumeFolderUsage,
   VolumeSource, VolumeSourceInput, VolumeSourceProvider, VolumeSourceRun,
 } from './volumes.js';
-export { AppsClient, AppDeploymentNotLiveError, APP_STATES, APP_HEALTHS } from './apps.js';
+export { AppsClient, AppDeploymentNotLiveError, APP_STATES, APP_HEALTHS, APP_ACCESS_MODES } from './apps.js';
 export type {
-  AppState, AppHealth, AppDeploymentStatus, AppSource, AppSourceView, AppEnvValue, AppEnvEdit, AppEnvView, AppVolumeMount,
+  AppState, AppHealth, AppAccessMode, AppDeploymentStatus, AppSource, AppSourceView, AppEnvValue, AppEnvEdit, AppEnvView,
   AppDeploymentRef, AppDeployment, AppInfo, AppDetail, AppMutation, AppCreateOptions, AppUpdateOptions, AppDeployOptions,
-  AppRollbackOptions, AppWaitOptions, AppQueued, AppOpResult, AppLogs, AppDeploymentLogPage, AppMetrics, AppCustomDomain,
-  AppCustomDomainStatus, AppDomainDnsInstructions, AppDeploymentStep, AppDeploymentStepName, AppDeploymentError,
-  GitConnection, GitConnectionList, GitRepository, DeployCommit, AppDeploymentWithApp,
+  AppRollbackOptions, AppWaitOptions, AppQueued, AppOpResult, AppExecOptions, AppExecResult, AppLogs, AppDeploymentLogPage,
+  AppMetrics, AppDeploymentStep, AppDeploymentStepName, AppDeploymentError, AppDeploymentWithApp, DeployCommit,
+  GitConnection, GitConnectionList, GitRepository,
 } from './apps.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
+export { SandboxAgents, AgentRun } from './agent-runs.js';
+export type {
+  AgentName, AgentRunEvent, AgentRunEventsOptions, AgentRunInfo, AgentRunStartOptions, AgentRunStatus, AgentRunUsage,
+} from './agent-runs.js';
 export type {
   ManagedProcess, ProcessLogs, ProcessStreamEvent, ProcessSignal, ProcessSignalName,
   ProcessStartSpec, ProcessStartOptions, ProcessCallOptions, ProcessLogsOptions,
@@ -3203,6 +3216,8 @@ export class Sandbox {
    *  (`client`, `id`) are not assigned until the body runs, so an initializer
    *  would capture undefined for both. */
   readonly process: SandboxProcesses;
+  /** EXPERIMENTAL: coding agents working in this sandbox. */
+  readonly agents: SandboxAgents;
 
   /** Volumes mounted on this sandbox:
    *
@@ -3219,6 +3234,7 @@ export class Sandbox {
     this.placedPool = init.placedPool ?? null;
     this._exposed = init.exposed ? [...init.exposed] : [];
     this.process = new SandboxProcesses(client, this.id);
+    this.agents = new SandboxAgents(client, this.id);
     this.volumes = new SandboxVolumes(client, this.id);
   }
 

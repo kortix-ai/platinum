@@ -56,6 +56,7 @@ import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
+import { gpuAccessRefusal, gpuBootAllowedSql } from './gpu';
 import { persistBrowserSandboxSql } from './browsers/persistSql';
 import { reapSandboxBudgets } from './sandboxBudget';
 import { metadataEnteringLost } from './hostState';
@@ -1568,7 +1569,10 @@ export async function cordonUnhealthyHosts(): Promise<void> {
                       FROM ${hostCommands} hc
                      WHERE hc.sandbox_id = s.id
                        AND hc.status IN ('pending','in_progress')),
-                   s.created_at) < NOW() - INTERVAL '90 seconds')::int`;
+                   s.created_at) < NOW() - INTERVAL '90 seconds'
+                     -- Once the host is at a boot with GPUs, it pins all of the RAM first (hostCommandPolicy.ts gpuPinS).
+                     - make_interval(secs => CASE WHEN s.gpus > 0 AND EXISTS (SELECT 1 FROM ${hostCommands} p
+                         WHERE p.sandbox_id = s.id AND p.status = 'in_progress') THEN s.ram_mb / 1024 ELSE 0 END))::int`;
   const stuckBootsExpr = stuckBootsFor(sql`h.id`);
 
   // GUARD 1 — the symptom has to be that work is not FINISHING here.
@@ -4464,7 +4468,7 @@ const PHANTOM_RESTORE_WINDOW_MS = 60 * 60_000;
 export async function restorePhantomReaped(): Promise<void> {
   const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.region, s.runtime,
            s.backup_s3_key,
            s.last_backup_at, s.backup_interval_min, s.stopped_at
       FROM ${sandboxes} s
@@ -4490,6 +4494,8 @@ export async function restorePhantomReaped(): Promise<void> {
             OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
        AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
        AND NOT ${LIVE_EXCLUSIVE_MOUNT_SQL}
+       -- An org whose GPU access ended starts nothing: its sandboxes stay as they are, restorable once access is back.
+       AND ${gpuBootAllowedSql()}
      LIMIT 20
   `);
 
@@ -4518,7 +4524,7 @@ export async function restorePhantomReaped(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(sbxId, db)),
-      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
@@ -4542,13 +4548,11 @@ export async function restorePhantomReaped(): Promise<void> {
         const current = locked[0];
         if (!current || current.state !== 'failed-start'
           || new Date(current.stopped_at).getTime() !== new Date(row.stopped_at).getTime()) return;
-        if (current.host_id) {
-          await releaseCapacity(current.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
-        }
+        // Nothing to release: what made it 'failed-start' gave its room back.
         await tx.update(sandboxes).set({
           state: 'restoring', prevHostId: current.host_id, hostId: sched.hostId,
           vsockCid: sched.vsockCid, internalIp: null, errorMessage: null,
-          metadata: sql`COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())`,
+          metadata: sql`(${freshRestoreMetadata()}) || jsonb_build_object('autoRestoredAt', NOW())`,
         }).where(eq(sandboxes.id, sbxId));
         await enqueueHostCommand({
           hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
@@ -4626,7 +4630,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
       : sql``;
   const rows = await db.execute(sql`
     SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
-           s.gpus, s.region, s.runtime, s.worker, s.stopped_at
+           s.gpus, s.gpu_type, s.region, s.runtime, s.worker, s.stopped_at
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -4680,7 +4684,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
     }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const shape = {
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       runtime: row.runtime,
       minSecretPolicyV,
       guestKernel: boot.guestKernel,
@@ -5742,15 +5746,34 @@ export async function reconcileDriftedTombstones(): Promise<void> {
 // PT_RESTORE_MAX_ATTEMPTS (default 3), pick a different host and re-enqueue;
 // once exhausted, flip to terminal failed-start so the row stops occupying
 // scheduler capacity and surfaces clearly to the user.
+//
+// EVERY RESTORE ENDS. A retry needs a host that has not failed it, and a region
+// with one eligible host has none: the row kept its capacity, its 'restoring'
+// refused every new restore, and once the failed command aged out of
+// host_commands (7 days) this pass no longer saw it at all. So the retries also
+// have RESTORE_RETRY_WINDOW_MS from the first failure (metadata.restoreFailedSince,
+// cleared with the host list by the next restore), and a restore whose command is
+// gone counts as failed. So does one its host has not picked up in
+// RESTORE_PICKUP_MS, lost or heartbeating without polling. Only a command still
+// 'pending': one a host has claimed may be running, whatever the host's
+// heartbeat says, and ends by its report or its visibility timeout.
+const RESTORE_RETRY_WINDOW_MS = 30 * 60 * 1000;
+const RESTORE_PICKUP_MS = 10 * 60 * 1000;
+/** `metadata` without the last restore's failures: what a new restore starts from. */
+const freshRestoreMetadata = () => sql`COALESCE(metadata, '{}'::jsonb) - 'restoreFailedHosts' - 'restoreFailedSince'`;
+
 export async function reconcileRestoringFailures(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_RESTORE_MAX_ATTEMPTS ?? '3');
   const rows = await db.execute(sql`
-    WITH latest AS (${latestCmdCte(sql`('restoring')`, sql`('sandbox.restore_from_backup')`, ['status', 'error_message'])})
-    SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
+    WITH latest AS (${latestCmdCte(sql`('restoring')`, sql`('sandbox.restore_from_backup')`, ['id', 'status', 'error_message', 'created_at'])})
+    SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.region, s.runtime,
            s.template_id, s.backup_s3_key,
-           s.metadata, l.error_message
+           s.metadata, l.id AS cmd_id, l.status AS cmd_status,
+           CASE WHEN l.id IS NULL THEN 'its restore command is no longer recorded'
+                WHEN l.status = 'pending' THEN ${`its host did not pick the restore up in ${RESTORE_PICKUP_MS / 60_000} minutes`}
+                ELSE l.error_message END AS error_message
       FROM ${sandboxes} s
-      JOIN latest l ON l.sandbox_id = s.id
+      LEFT JOIN latest l ON l.sandbox_id = s.id
      WHERE s.state = 'restoring'
        AND s.deleted_at IS NULL
        -- Region scope: the retarget UPDATE below is NOT state-guarded, so two
@@ -5759,7 +5782,10 @@ export async function reconcileRestoringFailures(): Promise<void> {
        -- the failover placed it in-region. Single-region → regionScope=true.
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
-       AND l.status IN ${TERMINAL_STATUS_SQL}
+       AND (l.id IS NULL OR l.status IN ${TERMINAL_STATUS_SQL}
+            -- No verdict on a host's silence this process was not up to hear (heardSilenceFor).
+            OR (${heardSilenceFor(RESTORE_PICKUP_MS)} AND l.status = 'pending'
+                AND l.created_at < NOW() - (${RESTORE_PICKUP_MS / 1000} || ' seconds')::INTERVAL))
      LIMIT 50
   `);
   if (!(rows as any[]).length) return;
@@ -5769,7 +5795,18 @@ export async function reconcileRestoringFailures(): Promise<void> {
   const { templates: tpl } = await import('./db/schema');
 
   for (const row of (rows as any[])) {
+    // A command read as 'pending' is taken from its host in the transaction that acts on it, and only while it still
+    // is: a host that polled since is running the restore, so nothing here may move the sandbox.
+    const takeUnclaimed = async (tx: any) => {
+      if (row.cmd_status !== 'pending') return;
+      const taken = await tx.execute(sql`
+        UPDATE ${hostCommands} SET status = 'failed', finished_at = NOW(), error_message = ${row.error_message}
+         WHERE id = ${row.cmd_id} AND status = 'pending' RETURNING id`) as any[];
+      if (!taken.length) throw new Error('its host has picked the restore up meanwhile');
+    };
     const md = (row.metadata ?? {}) as any;
+    const failedSince = Number(md.restoreFailedSince) || Date.now();
+    const expired = Date.now() - failedSince >= RESTORE_RETRY_WINDOW_MS;
     const failedHosts: string[] = Array.isArray(md.restoreFailedHosts) ? md.restoreFailedHosts : [];
     if (row.host_id && !failedHosts.includes(row.host_id)) failedHosts.push(row.host_id);
     const lastError = row.error_message ?? '(no error_message)';
@@ -5777,9 +5814,14 @@ export async function reconcileRestoringFailures(): Promise<void> {
     // other fields a concurrent writer set on this row (tags, last_activity,
     // pool flags, etc.) while we overwrite only restoreFailedHosts. Read-
     // mutate-write would clobber those concurrent writes silently.
-    const mdPatch = JSON.stringify({ restoreFailedHosts: failedHosts });
+    const mdPatch = JSON.stringify({ restoreFailedHosts: failedHosts, restoreFailedSince: failedSince });
+    // An org whose GPU access ended starts nothing: the restore ends here, its GPU free for others.
+    const noGpuAccess = !!await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus });
+    const why = noGpuAccess ? 'stopped, GPU access is off for this organization'
+      : failedHosts.length >= maxAttempts ? `exhausted ${failedHosts.length} hosts`
+      : `found no other host in ${RESTORE_RETRY_WINDOW_MS / 60_000} minutes`;
 
-    if (failedHosts.length >= maxAttempts) {
+    if (failedHosts.length >= maxAttempts || expired || noGpuAccess) {
       let flipped = false;
       try {
         await db.transaction(async (tx) => {
@@ -5796,7 +5838,8 @@ export async function reconcileRestoringFailures(): Promise<void> {
           // went on elsewhere owns the row (and its capacity) from then on.
           const moved = await tx.update(sandboxes).set({
             state: 'failed-start',
-            errorMessage: `restore_from_backup exhausted ${failedHosts.length} hosts; last error: ${lastError}`
+            errorMessage: (failedHosts.length >= maxAttempts && !noGpuAccess
+              ? `restore_from_backup exhausted ${failedHosts.length} hosts` : `restore_from_backup ${why}`) + `; last error: ${lastError}`
               + ' (backup KEPT in S3 — retry with POST /v1/sandboxes/:id/restore-from-backup)',
             stoppedAt: new Date(),
             metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
@@ -5805,8 +5848,9 @@ export async function reconcileRestoringFailures(): Promise<void> {
             row.host_id ? eq(sandboxes.hostId, row.host_id) : isNull(sandboxes.hostId),
           )).returning({ id: sandboxes.id });
           flipped = moved.length > 0;
+          if (flipped) await takeUnclaimed(tx);
           if (flipped && row.host_id) {
-            await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+            await releaseCapacity(row.host_id, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0, tx);
           }
         });
       } catch (e: any) {
@@ -5819,13 +5863,17 @@ export async function reconcileRestoringFailures(): Promise<void> {
         sandboxId: row.id,
         kind: 'restore_failed_terminal',
         severity: 'error',
-        message: `restore exhausted ${failedHosts.length} hosts`,
+        message: `restore ${why}`,
         context: { failedHosts, lastError },
       });
       continue;
     }
 
-    // Pick a fresh host. Skip if none available; we'll try next cycle.
+    // The window opens at the first failure, not at the first retry that finds a host.
+    if (!md.restoreFailedSince) await db.execute(sql`
+      UPDATE ${sandboxes} SET metadata = COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb
+       WHERE id = ${row.id} AND state = 'restoring' AND deleted_at IS NULL AND host_id IS NOT DISTINCT FROM ${row.host_id}`);
+    // Pick a fresh host. Skip if none available; we'll try next cycle, until the window closes.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) continue;
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
@@ -5834,7 +5882,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(row.id, db)),
-      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       excludeHostIds: failedHosts,
@@ -5856,6 +5904,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
         if (!locked || locked.state !== 'restoring' || locked.hostId !== prevHostId) {
           throw new Error('sandbox restore generation changed before retry admission');
         }
+        await takeUnclaimed(tx);
         if (prevHostId) {
           await releaseCapacity(prevHostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
         }
@@ -5928,7 +5977,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
 // template clones in ~2 s on a host that is not saturated. Retrying is the whole
 // point of failing fast, and the pass below excludes the host that refused, so
 // the retry cannot land back on the saturated one.
-const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted/i;
+const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted|gpu_host_unsupported|gpu_type_mismatch/i;
 export async function reconcileFailedColdBoots(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_BOOT_MAX_ATTEMPTS ?? '3');
   if (maxAttempts <= 0) return;
@@ -5938,7 +5987,7 @@ export async function reconcileFailedColdBoots(): Promise<void> {
   // and we scan a bounded recent window so we never resurrect an old row).
   const rows = await db.execute(sql`
     WITH latest AS (${latestCmdCte(sql`('failed-start')`, sql`('sandbox.create','sandbox.restore_clone')`, ['op', 'status', 'error_message'])})
-    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.region, s.vsock_cid, s.runtime,
+    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.region, s.vsock_cid, s.runtime,
            s.org_id, s.template_id, s.env_vars, s.metadata, s.error_message,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
            l.op AS cmd_op, l.error_message AS cmd_error
@@ -5959,6 +6008,11 @@ export async function reconcileFailedColdBoots(): Promise<void> {
        AND s.started_at IS NULL
        AND s.archive_s3_key IS NULL
        AND s.snap_refs_rootfs_key IS NULL
+       -- An org whose GPU access ended starts nothing: its sandboxes stay as they are, restorable once access is back.
+       AND ${gpuBootAllowedSql()}
+       -- A create with a gpu_type was admitted for the host its template is pinned to, and goes to no other.
+       AND (s.gpu_type IS NULL OR NOT EXISTS (
+             SELECT 1 FROM templates t WHERE t.id = s.template_id AND t.host_id IS NOT NULL))
      LIMIT 50
   `);
   if (!(rows as any[]).length) return;
@@ -6013,7 +6067,7 @@ export async function reconcileFailedColdBoots(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(row.id, db)),
-      cpu: row.cpu, ramMb: guestRam, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRam, diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       excludeHostIds: failedHosts,
@@ -6780,7 +6834,7 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
 export async function restoreLostStopSnap(): Promise<void> {
   const STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.runtime,
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.runtime,
            s.region, s.backup_s3_key,
            s.last_backup_at, s.backup_interval_min, s.snap_refs_generation
       FROM ${sandboxes} s
@@ -6805,6 +6859,8 @@ export async function restoreLostStopSnap(): Promise<void> {
             OR s.error_message LIKE '%A backup exists but is%')
        AND ${regionScope(sql`s.region`)}
        AND NOT ${LIVE_EXCLUSIVE_MOUNT_SQL}
+       -- An org whose GPU access ended starts nothing: its sandboxes stay as they are, restorable once access is back.
+       AND ${gpuBootAllowedSql()}
      LIMIT 20
   `);
   if (!(rows as any[]).length) return;
@@ -6849,7 +6905,7 @@ export async function restoreLostStopSnap(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(sbxId, db)),
-      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
@@ -6866,11 +6922,9 @@ export async function restoreLostStopSnap(): Promise<void> {
         const [locked] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId })
           .from(sandboxes).where(and(eq(sandboxes.id, sbxId), sql`${sandboxes.deletedAt} IS NULL`)).for('update');
         if (!locked || locked.state !== 'failed-start') return;
-        if (locked.hostId) {
-          await releaseCapacity(locked.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
-        }
+        // Nothing to release: what made it 'failed-start' gave its room back.
         await tx.update(sandboxes).set({
-          state: 'restoring', errorMessage: null, prevHostId: locked.hostId,
+          state: 'restoring', errorMessage: null, prevHostId: locked.hostId, metadata: freshRestoreMetadata(),
           hostId: sched.hostId, vsockCid: sched.vsockCid, internalIp: null,
         }).where(eq(sandboxes.id, sbxId));
         await enqueueHostCommand({
@@ -6952,7 +7006,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
            -- A sandbox with a volume mounted exclusively is never restored from
            -- a backup: the image holds the volume as it was then, and the one
            -- writer may not go back in time. It takes the no-backup branch.
-           s.gpus, s.region, s.org_id, s.created_by, CASE WHEN ${LIVE_EXCLUSIVE_MOUNT_SQL} THEN NULL ELSE s.backup_s3_key END AS backup_s3_key, s.vsock_cid,
+           s.gpus, s.gpu_type, s.region, s.org_id, s.created_by, CASE WHEN ${LIVE_EXCLUSIVE_MOUNT_SQL} THEN NULL ELSE s.backup_s3_key END AS backup_s3_key, s.vsock_cid,
            s.last_backup_at, s.backup_interval_min,
            -- Which backend to re-place onto. schedule() gates the host on it.
            s.runtime
@@ -7050,7 +7104,10 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         continue;
       }
     }
-    if (hasBackup) {
+    // An org whose GPU access ended starts nothing. The branch below marks the box and settles what it ran, all the
+    // same; restorePhantomReaped brings it back from its backup if access does.
+    const noGpuAccess = !!await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus });
+    if (hasBackup && !noGpuAccess) {
       // Try to schedule onto a fresh host (NOT the lost one). Skip if no
       // capacity — we'll try again next cycle.
       const { schedule } = await import('./scheduler');
@@ -7067,7 +7124,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         // within its pool (spilling only if its fallback allows), an unpooled one
         // never lands on a dedicated host.
         ...(await poolPlacementForSandbox(sbxId, db)),
-        cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+        cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
         // Re-place onto a host that can RUN this backend, not merely fit it.
         runtime: row.runtime,
         // Keep the box IN its region — failover never crosses regions (S3 CAS is
@@ -7099,6 +7156,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
             internalIp: null,
             state: 'restoring',
             errorMessage: null,
+            metadata: freshRestoreMetadata(),
           }).where(eq(sandboxes.id, sbxId));
           // Settle in THIS transaction, so the retarget and the bill for what
           // ran before it commit together. `locked.state` was read FOR UPDATE
@@ -7170,7 +7228,8 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         UPDATE ${sandboxes}
            SET state = 'failed-start',
                stopped_at = NOW(),
-               error_message = ${'host hardware unreachable > 10 min; no backup configured to restore '
+               error_message = ${(noGpuAccess ? 'host hardware unreachable > 10 min; its backup was not restored: GPU access is off for this organization '
+                 : 'host hardware unreachable > 10 min; no backup configured to restore ')
                  + '(disk left INTACT on that host — recoverable if it returns)'}
          WHERE id = ${sbxId}
            -- The selection above is stale by now: a DELETE, a stop or a move
@@ -7187,11 +7246,11 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
           cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
           endAt: new Date(lost.stopped_at),
           computeUntil: isComputeState(lost.prev_state),
-          label: 'host-loss (no backup)',
+          label: noGpuAccess ? 'host-loss (no GPU access)' : 'host-loss (no backup)',
         });
       }
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-      console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
+      console.log(`[reconciler] auto-failover ${sbxId}: ${noGpuAccess ? 'NO GPU ACCESS' : 'NO BACKUP'} — flipped to failed-start`);
     }
   }
 }

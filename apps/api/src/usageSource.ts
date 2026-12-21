@@ -167,7 +167,7 @@ function rawSide(from: SQL, to: SQL | null, org?: string): SQL {
   if (org !== undefined) {
     return sql`
     SELECT org_id, sandbox_id, user_id, event_type, size_class,
-           quantity::numeric AS quantity, unit_price_micros, ts, storage_tier
+           quantity::numeric AS quantity, unit_price_micros, ts, storage_tier, gpu_secs::numeric AS gpu_secs
       FROM billing_events
      WHERE (org_id, ts) >= (${org}::text, ${from})
        AND (org_id, ts) < (${org}::text, ${to ?? sql`'infinity'::timestamptz`})${cut}`;
@@ -175,7 +175,7 @@ function rawSide(from: SQL, to: SQL | null, org?: string): SQL {
   const upper = to ? sql` AND ts < ${to}` : sql``;
   return sql`
     SELECT org_id, sandbox_id, user_id, event_type, size_class,
-           quantity::numeric AS quantity, unit_price_micros, ts, storage_tier
+           quantity::numeric AS quantity, unit_price_micros, ts, storage_tier, gpu_secs::numeric AS gpu_secs
       FROM billing_events
      WHERE ts >= ${from}${upper}${cut}`;
 }
@@ -186,7 +186,7 @@ function requestSide(from: SQL, to: SQL | null): SQL {
   return sql`
     SELECT org_id, sandbox_id, user_id, 'sandbox.requests' AS event_type,
            'requests' AS size_class, quantity::numeric AS quantity, unit_price_micros, ts,
-           NULL::text AS storage_tier
+           NULL::text AS storage_tier, NULL::numeric AS gpu_secs
       FROM billing_request_watermarks
      WHERE NOT rows_enabled AND ts >= ${from}${upper}`;
 }
@@ -197,6 +197,9 @@ function requestSide(from: SQL, to: SQL | null): SQL {
  * `share` is supplied by the caller because it is the only part that depends on
  * the window shape. It must be 0 for a segment that does not belong in this
  * bucket at all, and the WHERE below drops those rather than summing zeros.
+ *
+ * `gpu_secs`, in every reader's rows: a cpu row's GPU-seconds, null on all others. Beside `quantity` and never a class
+ * of its own, so no sum of cost can meet them (billingMeter.ts meterGpuSecs).
  */
 function segmentSide(where: SQL, share: SQL, tsExpr: SQL): SQL {
   return sql`
@@ -205,13 +208,14 @@ function segmentSide(where: SQL, share: SQL, tsExpr: SQL): SQL {
            q.size_class,
            (q.qty::numeric * (${share})) AS quantity,
            q.price AS unit_price_micros,
-           ${tsExpr} AS ts, NULL::text AS storage_tier
+           ${tsExpr} AS ts, NULL::text AS storage_tier,
+           (q.gpu_secs::numeric * (${share})) AS gpu_secs
       FROM billing_usage_segments g
       CROSS JOIN LATERAL (VALUES
-              ('cpu',     g.cpu_secs,         g.cpu_price_micros),
-              ('ram_gib', g.ram_gib_secs,     g.ram_price_micros),
-              ('storage', g.storage_gib_secs, g.storage_price_micros)
-            ) AS q(size_class, qty, price)
+              ('cpu',     g.cpu_secs,         g.cpu_price_micros, NULLIF(g.billed_secs * g.gpus, 0)),
+              ('ram_gib', g.ram_gib_secs,     g.ram_price_micros, NULL),
+              ('storage', g.storage_gib_secs, g.storage_price_micros, NULL)
+            ) AS q(size_class, qty, price, gpu_secs)
      WHERE ${where} AND q.qty > 0 AND q.price IS NOT NULL AND (${share}) > 0`;
 }
 
@@ -355,10 +359,11 @@ export function usageSeries(fromMs: Date | number, toMs: Date | number, step: 'h
            'sandbox.uptime' AS event_type, q.size_class,
            (q.qty::numeric * s.share) AS quantity,
            q.price AS unit_price_micros,
-           s.bucket_start AS ts, NULL::text AS storage_tier
+           s.bucket_start AS ts, NULL::text AS storage_tier,
+           (q.gpu_secs::numeric * s.share) AS gpu_secs
       FROM (
         SELECT g.org_id, g.sandbox_id, g.user_id,
-               g.cpu_secs, g.ram_gib_secs, g.storage_gib_secs,
+               g.cpu_secs, g.ram_gib_secs, g.storage_gib_secs, NULLIF(g.billed_secs * g.gpus, 0) AS gpu_secs,
                g.cpu_price_micros, g.ram_price_micros, g.storage_price_micros,
                ${bstart} AS bucket_start,
                (${share}) AS share
@@ -376,10 +381,10 @@ export function usageSeries(fromMs: Date | number, toMs: Date | number, step: 'h
            AND ${bstart} < ${to}
       ) s
       CROSS JOIN LATERAL (VALUES
-              ('cpu',     s.cpu_secs,         s.cpu_price_micros),
-              ('ram_gib', s.ram_gib_secs,     s.ram_price_micros),
-              ('storage', s.storage_gib_secs, s.storage_price_micros)
-            ) AS q(size_class, qty, price)
+              ('cpu',     s.cpu_secs,         s.cpu_price_micros, s.gpu_secs),
+              ('ram_gib', s.ram_gib_secs,     s.ram_price_micros, NULL),
+              ('storage', s.storage_gib_secs, s.storage_price_micros, NULL)
+            ) AS q(size_class, qty, price, gpu_secs)
      WHERE s.share > 0 AND q.qty > 0 AND q.price IS NOT NULL`;
   return sql`(${raw} UNION ALL ${exploded})`;
 }

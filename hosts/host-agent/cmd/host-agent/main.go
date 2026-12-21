@@ -340,6 +340,11 @@ type vmEntry struct {
 	// set by startVMAt from its plan, read from `ch-remote info` once for a
 	// restored or adopted VM. nil until known. Guarded by vmsMu.
 	liveRange *liveResizeRange
+	// gpus is how many GPUs this boot was given, and gpuClaim its claim on them
+	// (gpu.go). The count outlives the claim: a stop whose hypervisor exits
+	// under it still records what the next start has to claim.
+	gpus     int
+	gpuClaim uint64
 }
 
 // bootEpochCounter hands each startVM a unique, monotonic boot id. See vmEntry.epoch.
@@ -801,6 +806,9 @@ func main() {
 	if err := secretsBootHardening(); err != nil {
 		log.Printf("[secrets] process hardening incomplete: %v — org secrets will not be armed on this host", err)
 	}
+	// Before register() reports a GPU count, and after the arena: this can wait for
+	// an earlier agent's scrub, and a deploy looks for the arena within seconds.
+	initGPUs() // gpu.go
 	if publicIP == "" {
 		// Tried three times, then the last known address — see publicip.go.
 		publicIP = resolvePublicIP(detectPublicIP, filepath.Join(dataRoot, "public-ip"), 3, 2*time.Second)
@@ -831,6 +839,7 @@ func main() {
 	tuneKSM()
 	tuneGuestRAMHugePages()
 	initLaunchMode()
+	checkGPULaunch() // gpu.go: before register() reports a GPU count
 	go chScopeIndexLoop()
 	var err error
 	// Unconditional: this used to be nil unless PT_REGIONAL_CACHE_ENABLED=1,
@@ -1012,6 +1021,7 @@ func main() {
 	hostID = id
 	saveHostID(hostID)
 	log.Printf("[host-agent] registered as %s", hostID)
+	startGPUResets() // gpu.go: they report under this host's id
 	markHostRegistered()
 	if hostKeyAdoptedThisProcess {
 		kickEdgeEnvSync()
@@ -1171,6 +1181,7 @@ func main() {
 		t := time.NewTicker(60 * time.Second)
 		for range t.C {
 			sweepOrphanCH()
+			reapLeakedGPUs()
 		}
 	}()
 	// 1.61. A restore's CPU headroom a previous agent left on, or one whose put-back
@@ -1453,7 +1464,6 @@ func main() {
 			}
 		}
 	}()
-	initGPUPool()
 
 	// 2. Vsock-RPC HTTPS proxy. Lets a control plane on a different machine
 	//    reach the per-sandbox vsock socket (which is a unix path on THIS
@@ -1632,7 +1642,6 @@ func runSelfTestAndMarkReady() error {
 
 func register() (string, error) {
 	cpu, ram, disk := hostCapacity()
-	gpuPCIs := detectGPUs()
 	body := map[string]any{
 		"id":              hostID,
 		"region":          region,
@@ -1642,7 +1651,7 @@ func register() (string, error) {
 		"cpuTotal":        cpu,
 		"ramTotalMb":      ram,
 		"diskTotalGb":     disk,
-		"gpuTotal":        len(gpuPCIs),
+		"gpuTotal":        gpuCapacity(),
 		"agentVersion":    agentVersion,
 		"agentInstanceId": agentInstanceID,
 		"family":          hostFamily,
@@ -1675,7 +1684,7 @@ func register() (string, error) {
 		// tarball reaper reading a stale capability deletes the only copy.
 		"unarchiveRefsV": UnarchiveRefsWireVersion,
 		"metadata": map[string]any{
-			"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel,
+			"dataRoot": dataRoot, "gpus": gpuReport(), "cpuModel": hostCpuModel,
 			// Network-policy wire version this agent enforces. The control plane
 			// refuses to place a sandbox carrying a v2 policy (domain rules or a
 			// request transform) on a host that does not advertise it.
@@ -1852,6 +1861,11 @@ func heartbeatLoop(ctx context.Context) {
 		// soon as its VMM is gone; /start relocates or refuses a listed box
 		// instead of sending it a start this host can never complete.
 		body["wedgedSandboxes"] = wedgedSandboxIDs()
+		// A host with GPUs: what can be scheduled now, so a device that could
+		// not be reset leaves the capacity within a beat (gpu.go).
+		if gpus := gpuReport(); gpus != nil {
+			body["gpuTotal"], body["gpus"] = gpuCapacity(), gpus
+		}
 		// Every CH that has not finished exiting a minute after it was killed
 		// (ch_stuck_exit.go), with what it waits on. Only when there is one.
 		if stuck := chStuckExitsReport(); len(stuck) > 0 && !chStuckExitsRefused.Load() {
@@ -2490,7 +2504,7 @@ func reapStaleVM(sandboxID string) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	if ok {
-		delete(vms, sandboxID)
+		untrackVM(sandboxID)
 	}
 	vmsMu.Unlock()
 	if !ok {
@@ -2548,21 +2562,6 @@ func reapStaleVM(sandboxID string) {
 	// A cell's storage identity is bound to that address: it dies with it, as in
 	// teardownVM (2026-11-18 review).
 	releaseCellS3Identity(sandboxID)
-	// Release any GPUs the reaped VM was holding back to the pool. Without this,
-	// VFIO group stayed busy in /dev/vfio/<n> (open fd on the dead CH process)
-	// AND gpuInUse still pointed at the sandbox — so the next spawn requesting
-	// gpus>=1 hit "Resource busy" on the VFIO open AND "no free GPU" on the
-	// pool check. releaseGPUs also triggers the rebind sweep to clear any
-	// dangling CUDA context on the silicon.
-	vmGpuAssignmentsMu.Lock()
-	bdfs, hadGpus := vmGpuAssignments[sandboxID]
-	if hadGpus {
-		delete(vmGpuAssignments, sandboxID)
-	}
-	vmGpuAssignmentsMu.Unlock()
-	if hadGpus {
-		releaseGPUs(bdfs)
-	}
 	// THE JAIL DIR IS NOT OURS TO DELETE. `stale` is owned − live, and the CP
 	// computes `live` as state NOT IN ('deleted','failed-start') — so every row
 	// the control plane MARKS failed-start without deleting arrives here, and
@@ -2881,6 +2880,24 @@ func runTemplateMaterializeCommand(
 	return map[string]any{"templateId": p.TemplateID, "ms": ms}, nil
 }
 
+// reportedError is a failed command's error as the journal and the alert get it.
+// A build's can end in a line of its output (build_failure_detail.go); of a build
+// that was given variables that is only for the control plane, which has the whole
+// error under the same command id. A full disk is this host's, so it is still named.
+func reportedError(c hostCommand, errMsg string) string {
+	var p struct {
+		BuildEnv map[string]string `json:"buildEnv"`
+	}
+	if _ = json.Unmarshal(c.Payload, &p); len(p.BuildEnv) == 0 {
+		return errMsg
+	}
+	step, line, _ := strings.Cut(errMsg, " — ")
+	if strings.Contains(strings.ToLower(line), "no space left on device") {
+		step += " (disk full)"
+	}
+	return step
+}
+
 func handle(ctx context.Context, c hostCommand) {
 	t0 := time.Now()
 	ctx = withVolCmdDeadline(ctx, c)
@@ -3155,6 +3172,10 @@ func handle(ctx context.Context, c hostCommand) {
 		// rootfs / kernel panic) fails every attempt and we surface failed-start
 		// honestly. Deadlines cap at ~48s total — comfortably under comp's 60s wait.
 		attemptDeadlines := []time.Duration{8 * time.Second, 8 * time.Second, 12 * time.Second, guestReadyTimeout()}
+		if p.Gpus > 0 {
+			d := gpuReadyTimeout(p.Gpus, p.RamMb)
+			attemptDeadlines = []time.Duration{d, d}
+		}
 		guestBootAttempts := len(attemptDeadlines)
 		var ip string
 		var err error
@@ -4595,7 +4616,7 @@ func handle(ctx context.Context, c hostCommand) {
 			_ = os.RemoveAll(stageDir)
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-		} else if !waitForGuestReady(p.SandboxID, 30*time.Second) {
+		} else if !waitForGuestReady(p.SandboxID, 30*time.Second+gpuReadyTimeout(p.Gpus, p.RamMb)-guestReadyTimeout()) {
 			_ = os.RemoveAll(stageDir)
 			errMsg = "restore_from_backup: in-VM agent didn't respond within 30s"
 			volAbortBoot(p.SandboxID)
@@ -4984,9 +5005,11 @@ func handle(ctx context.Context, c hostCommand) {
 			EnvVars map[string]string `json:"envVars,omitempty"`
 			// The sandbox's shape, so a jail with a kept rootfs and no
 			// stop-meta can still cold-boot (recoverMissingStopMeta). Absent on
-			// an older CP, which keeps the old hard failure.
+			// an older CP, which keeps the old hard failure. gpus is absent for
+			// a sandbox without any, too.
 			Cpu      int    `json:"cpu,omitempty"`
 			RamMb    int    `json:"ramMb,omitempty"`
+			Gpus     int    `json:"gpus,omitempty"`
 			VsockCid uint32 `json:"vsockCid,omitempty"`
 			// Volume mounts at head, for a start that cold-boots. A memory
 			// resume reopens the mounts its vol-meta.json names instead.
@@ -5100,9 +5123,12 @@ func handle(ctx context.Context, c hostCommand) {
 			// over booting whatever disk was left behind.
 			// Join on every return before the lifecycle wrapper unlocks on error.
 			defer fetchedWarm.join()
-			recovered, rerr := recoverMissingStopMeta(p.SandboxID, jailDir, p.Cpu, p.RamMb, p.VsockCid)
+			recovered, rerr := recoverMissingStopMeta(p.SandboxID, jailDir, p.Cpu, p.RamMb, p.Gpus, p.VsockCid)
 			if rerr != nil {
 				return "", fmt.Errorf("recover missing stop-meta: %w", rerr)
+			}
+			if gerr := reconcileStopMetaGPUs(p.SandboxID, jailDir, p.Gpus); gerr != nil {
+				return "", gerr
 			}
 			recoveredStopMeta = recovered
 			return loadAndResumeLocked(p.SandboxID, p.Egress, fetchedWarm)
@@ -5229,7 +5255,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// follow once its agent answers.
 			go func(id string, mounts bool) {
 				defer guard("volResizeMounts")
-				if waitForGuestReady(id, guestReadyTimeout()) {
+				if waitForGuestReady(id, gpuReadyTimeout(p.Gpus, p.RamMb)) {
 					go startGuestNetKeepalive(id)
 					if mounts {
 						volAfterBoot(context.Background(), id, volBootGoesOn)
@@ -5827,7 +5853,13 @@ func handle(ctx context.Context, c hostCommand) {
 					// it, or the gap reads as "it stopped" instead of "it never did".
 					kv["suppressedRepeats"] = strconv.Itoa(suppressed)
 				}
-				captureErr(fmt.Errorf("host-command %s failed: %s", c.Op, errMsg), "host-command", kv)
+				told := reportedError(c, errMsg)
+				if told != errMsg && obsIsNoise(errMsg) {
+					// The words obsFilterNoise goes by are no longer in it.
+					logWarn(fmt.Errorf("host-command %s failed: %s", c.Op, told), "host-command", kv)
+				} else {
+					captureErr(fmt.Errorf("host-command %s failed: %s", c.Op, told), "host-command", kv)
+				}
 			}
 		}
 	}
@@ -5987,8 +6019,8 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	}
 	// CH's launcher starts now, behind a gate (chprelaunch.go), so systemd builds
 	// its scope while the rootfs is cloned and the TAP is set up: ~25 ms of every
-	// create. A launch with GPUs keeps the classic path, because its capabilities
-	// depend on the devices it is handed.
+	// create. A launch with GPUs keeps the classic path, because the limit it pins
+	// guest RAM under goes in front of the privilege drop (withPinLimit).
 	chLog := openLogShared(jailDir, "ch.log")
 	var pre *chPrelaunch
 	if gpus == 0 {
@@ -6094,52 +6126,59 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// FOREGROUND: a user is waiting on this clone. That classification is
 		// what stops the stop-snapshot staging clone (background, same gate)
 		// from ever holding all four slots — see cloneGate in buildio.go.
-		cloneGate.acquire(false)
-		defer cloneGate.release(false)
-		// UNDER cloneGate, not instead of it. cloneGate bounds the CLASS and
-		// carries the fg/bg priority a spawn needs; reflinkGate bounds the one
-		// XFS every clone on this host mutates. See buildio.go for why width
-		// buys no throughput at all here.
-		// A copy of this template already grown to this disk size, if the host
-		// has one (template_pregrow.go); the grow below then has nothing to do.
-		// A jail a stopped sandbox left keeps its old overlay, owned by the
-		// per-VM CH user: clone into a new file, or the capability-less grow
-		// below cannot open it (overlay_replace.go).
-		if err := clearStaleOverlay(overlayPath); err != nil {
-			return "", fmt.Errorf("clone rootfs: %w", err)
-		}
-		cloneSrc, releaseSrc := pregrownSource(rootfsPath, diskGb)
-		if cloneSrc != rootfsPath {
-			reflinkMode = "pregrown"
-		}
-		out, qMs, wMs, err := runReflink("spawn "+sandboxID, false, "cp", "--reflink=always", cloneSrc, overlayPath)
-		releaseSrc()
-		msCpQueue, msCpWork = qMs, wMs
-		if errors.Is(err, errReflinkBusy) {
-			// FAIL FAST rather than degrade to the byte copy. The reflink was
-			// refused because the disk is SATURATED, and a full 20 GiB read+write
-			// is the worst thing that could be added to a saturated disk. This is
-			// the one caller that must tell the two failures apart: everywhere
-			// else `--reflink=always` failing means the filesystem cannot reflink.
+		// The clone and nothing after it: a boot can go on to wait minutes for a
+		// GPU, and four of those would hold every clone on this host.
+		if err := func() error {
+			cloneGate.acquire(false)
+			defer cloneGate.release(false)
+			// UNDER cloneGate, not instead of it. cloneGate bounds the CLASS and
+			// carries the fg/bg priority a spawn needs; reflinkGate bounds the one
+			// XFS every clone on this host mutates. See buildio.go for why width
+			// buys no throughput at all here.
+			// A copy of this template already grown to this disk size, if the host
+			// has one (template_pregrow.go); the grow below then has nothing to do.
+			// A jail a stopped sandbox left keeps its old overlay, owned by the
+			// per-VM CH user: clone into a new file, or the capability-less grow
+			// below cannot open it (overlay_replace.go).
+			if err := clearStaleOverlay(overlayPath); err != nil {
+				return fmt.Errorf("clone rootfs: %w", err)
+			}
+			cloneSrc, releaseSrc := pregrownSource(rootfsPath, diskGb)
+			if cloneSrc != rootfsPath {
+				reflinkMode = "pregrown"
+			}
+			out, qMs, wMs, err := runReflink("spawn "+sandboxID, false, "cp", "--reflink=always", cloneSrc, overlayPath)
+			releaseSrc()
+			msCpQueue, msCpWork = qMs, wMs
+			if errors.Is(err, errReflinkBusy) {
+				// FAIL FAST rather than degrade to the byte copy. The reflink was
+				// refused because the disk is SATURATED, and a full 20 GiB read+write
+				// is the worst thing that could be added to a saturated disk. This is
+				// the one caller that must tell the two failures apart: everywhere
+				// else `--reflink=always` failing means the filesystem cannot reflink.
+				return err
+			}
+			if err != nil {
+				_ = os.Remove(overlayPath) // a partial dst would break the retry
+				reflinkMode = "FULL-COPY"
+				out2, q2, w2, err2 := runReflink("spawn-fallback "+sandboxID, false, "cp", "--reflink=auto", rootfsPath, overlayPath)
+				msCpQueue, msCpWork = msCpQueue+q2, msCpWork+w2
+				if err2 != nil {
+					return fmt.Errorf("clone rootfs (reflink then copy): %w: %s", err2, out2)
+				}
+				srcSz := int64(0)
+				if fi, e := os.Stat(rootfsPath); e == nil {
+					srcSz = fi.Size()
+				}
+				log.Printf("[host-agent] WARN %s rootfs reflink REFUSED (%s) — fell back to a full %d MiB byte copy in %dms. "+
+					"This is the slow path: spawn latency here scales with template SIZE, not metadata. "+
+					"Check that %s is on a reflink-capable filesystem (XFS reflink=1).",
+					sandboxID, strings.TrimSpace(string(out)), srcSz/(1024*1024),
+					time.Since(tCp).Milliseconds(), dataRoot)
+			}
+			return nil
+		}(); err != nil {
 			return "", err
-		}
-		if err != nil {
-			_ = os.Remove(overlayPath) // a partial dst would break the retry
-			reflinkMode = "FULL-COPY"
-			out2, q2, w2, err2 := runReflink("spawn-fallback "+sandboxID, false, "cp", "--reflink=auto", rootfsPath, overlayPath)
-			msCpQueue, msCpWork = msCpQueue+q2, msCpWork+w2
-			if err2 != nil {
-				return "", fmt.Errorf("clone rootfs (reflink then copy): %w: %s", err2, out2)
-			}
-			srcSz := int64(0)
-			if fi, e := os.Stat(rootfsPath); e == nil {
-				srcSz = fi.Size()
-			}
-			log.Printf("[host-agent] WARN %s rootfs reflink REFUSED (%s) — fell back to a full %d MiB byte copy in %dms. "+
-				"This is the slow path: spawn latency here scales with template SIZE, not metadata. "+
-				"Check that %s is on a reflink-capable filesystem (XFS reflink=1).",
-				sandboxID, strings.TrimSpace(string(out)), srcSz/(1024*1024),
-				time.Since(tCp).Milliseconds(), dataRoot)
 		}
 		msCp = time.Since(tCp).Milliseconds()
 	}
@@ -6434,11 +6473,12 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// This is the address-space half of "EVC" (the TSC half is the CH
 		// set_tsc_khz patch + kvm-clock). Pin BELOW a host's native width is
 		// always safe; new hosts must have >=39 phys bits (every modern x86 does).
+		// A VM with GPUs has no snapshot and is not pinned (gpuCPUsArg).
 		//
 		// chCPUsArg/chMemoryArg add max= and a virtio-mem region when this boot
 		// gets live-resize headroom (live_resize.go, PT_LIVE_RESIZE); otherwise
 		// they are byte-for-byte the historical flags.
-		"--cpus", chCPUsArg(bootCPU, liveBoot),
+		"--cpus", gpuCPUsArg(chCPUsArg(bootCPU, liveBoot), gpus),
 		// shared=on required for snapshot/restore. mergeable=on (KSM) was
 		// silently accepted in v51 but v52 rejects with InvalidSharedMemoryWithMergeable.
 		"--memory", chMemoryArg(ramMb, liveBoot),
@@ -6460,23 +6500,16 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	vsockSock := filepath.Join(jailDir, "vsock.sock")
 	args = append(args, "--vsock", fmt.Sprintf("cid=%d,socket=%s", vsockCid, vsockSock))
 
-	// VFIO GPU passthrough: pass `gpus` PCI devices from the host's vfio-pci
-	// bound pool (detectGPUs() at register time). CH gets `--device path=/sys/bus/...`.
+	var gpuClaim uint64
 	if gpus > 0 {
-		assigned := claimGPUs(gpus)
-		if len(assigned) < gpus {
-			releaseGPUs(assigned)
+		claim, assigned, err := claimGPUs(sandboxID, gpus) // gpu.go
+		if err != nil {
 			teardownTAP(tapName)
 			freeIP()
-			return "", fmt.Errorf("requested %d GPUs but only %d free", gpus, len(assigned))
+			return "", err
 		}
-		for _, bdf := range assigned {
-			args = append(args, "--device", fmt.Sprintf("path=/sys/bus/pci/devices/%s,iommu=on", bdf))
-		}
-		// Track per-VM so we can release on stopVM (best-effort).
-		vmGpuAssignmentsMu.Lock()
-		vmGpuAssignments[sandboxID] = assigned
-		vmGpuAssignmentsMu.Unlock()
+		gpuClaim = claim
+		args = append(args, gpuDeviceArgs(assigned)...)
 	}
 	var cmd *exec.Cmd
 	var err error
@@ -6488,17 +6521,14 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	}
 	if err != nil {
 		// The vmEntry isn't tracked until below, so watchCHExit() won't run to
-		// reap these — release everything startVM acquired above, or a failed CH
-		// start leaks the GPU BDF forever.
-		vmGpuAssignmentsMu.Lock()
-		if bdfs, ok := vmGpuAssignments[sandboxID]; ok {
-			releaseGPUs(bdfs)
-			delete(vmGpuAssignments, sandboxID)
-		}
-		vmGpuAssignmentsMu.Unlock()
+		// reap these — release everything startVM acquired above.
+		releaseGPUs(gpuClaim)
 		teardownTAP(tapName)
 		freeIP()
 		return "", fmt.Errorf("ch start: %w", err)
+	}
+	if gpuClaim != 0 {
+		gpusLaunched(gpuClaim)
 	}
 	log.Printf("[perf] %s chStart=%dms", sandboxID, time.Since(tTap).Milliseconds())
 
@@ -6524,6 +6554,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
 		liveRange: liveResizeRangeOfBoot(bootCPU, ramMb, liveBoot),
+		gpus:      gpus, gpuClaim: gpuClaim,
 	}
 	vmsMu.Unlock()
 	wakePeerReconcileIfMember(sandboxID)
@@ -6545,7 +6576,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// belt-and-braces for the resize/start/resume paths that bypass that gate,
 	// and it attaches here at startVM where every boot path converges. Carries
 	// `epoch` so a stale watchdog can't reap a later VM that reused the slot.
-	go bootWatchdog(sandboxID, epoch)
+	go bootWatchdog(sandboxID, epoch, bootGrace(gpus, ramMb))
 
 	log.Printf("[host-agent] sandbox %s started (pid=%d cid=%d ip=%s tap=%s)",
 		sandboxID, cmd.Process.Pid, vsockCid, ip, tapName)
@@ -6750,7 +6781,7 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 		return
 	}
 	if stillTracked {
-		delete(vms, sandboxID)
+		untrackVM(sandboxID)
 	}
 	vmsMu.Unlock()
 	if !stillTracked {
@@ -6788,12 +6819,6 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 				releaseIP((hi << 8) | lo)
 			}
 		}
-		vmGpuAssignmentsMu.Lock()
-		if bdfs, ok := vmGpuAssignments[sandboxID]; ok {
-			releaseGPUs(bdfs)
-			delete(vmGpuAssignments, sandboxID)
-		}
-		vmGpuAssignmentsMu.Unlock()
 	}
 	// The address just went back to the pool, so a cell's storage identity
 	// (bound to it) goes too, as teardownVM's does: the next guest given the
@@ -6939,6 +6964,8 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 			Vsock *struct {
 				Cid uint32 `json:"cid"`
 			} `json:"vsock"`
+			// Passed-through devices: GPUs only (gpuDeviceArgs).
+			Devices []struct{} `json:"devices"`
 		} `json:"config"`
 	}
 	if err := json.Unmarshal(out, &info); err != nil {
@@ -6990,6 +7017,7 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 		// not at its vCPUs: its next stop and resume are weighted by it.
 		cpu:   adoptedCPU(sandboxID, info.Config.Cpus.BootVcpus),
 		ramMb: int(ramBytes / (1024 * 1024)),
+		gpus:  len(info.Config.Devices),
 	}, nil
 }
 
@@ -7003,6 +7031,9 @@ func trackVM(sandboxID string, v *vmEntry) {
 	// re-adopted VM on the host.
 	if v.epoch == 0 {
 		v.epoch = bootEpochCounter.Add(1)
+	}
+	if v.gpus > 0 && v.gpuClaim == 0 {
+		v.gpuClaim = gpuClaimOf(sandboxID) // adopted by initGPUs
 	}
 	vmsMu.Lock()
 	vms[sandboxID] = v
@@ -7705,6 +7736,17 @@ func recoverRunningVMs() {
 			held += handleRecoveryFailure(r.name, r.err, sockIdx, procScanOK)
 			continue
 		}
+		// A GPU VM that answered and has no process may have exited in between.
+		// Tracked, it would have no death-watcher: ask it again.
+		if r.v.gpus > 0 && sockIdx[r.v.apiSock] == 0 {
+			v, err := entryFromDisk(r.name)
+			if err != nil {
+				idx, ok := scanCHProcs()
+				held += handleRecoveryFailure(r.name, err, idx, ok)
+				continue
+			}
+			r.v = v
+		}
 		// The probe answered, so there is evidence to judge a ghost on.
 		if ghost, _ := killIfGhost(r.name, r.v); ghost {
 			continue
@@ -7715,7 +7757,7 @@ func recoverRunningVMs() {
 		// FMEA G8: attach a death-watcher so a recovered CH that later dies
 		// releases its TAP/IP/GPU promptly (it's not our child → PID-poll).
 		pid := sockIdx[r.v.apiSock]
-		if pid == 0 && !procScanOK {
+		if pid == 0 && (!procScanOK || r.v.gpus > 0) {
 			pid = findCHPidForSock(r.v.apiSock)
 		}
 		if pid > 0 {
@@ -7750,6 +7792,16 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 
 // pauseAndSave + loadAndResume + stopSnapMeta moved to pause.go
 
+// untrackVM drops a VM's entry and ends its claim on its GPUs. The VM may still
+// be alive here: its devices are not reset before it has let go of them (gpu.go).
+// Requires vmsMu.
+func untrackVM(sandboxID string) {
+	if v := vms[sandboxID]; v != nil {
+		releaseGPUs(v.gpuClaim)
+	}
+	delete(vms, sandboxID)
+}
+
 // teardownVM is the shared kill path for both stop variants — kills CH,
 // tears down the TAP, releases the IP slot. The keepDisk
 // flag controls whether the per-VM jail dir on disk and any GPU passthrough
@@ -7769,7 +7821,9 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	dropGuestChores(sandboxID)  // guest_chores.go: a guest going away needs no upkeep
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
-	delete(vms, sandboxID)
+	if ok {
+		untrackVM(sandboxID)
+	}
 	vmsMu.Unlock()
 	if !ok {
 		return
@@ -7789,6 +7843,11 @@ func teardownVM(sandboxID string, keepDisk bool) {
 			defer close(tapGone)
 			teardownTAPBehindStarts(v.tapName)
 		}()
+	}
+	// PT_TEARDOWN_IDLE_WEIGHT=1 (teardown_idle.go): an exec-priority boost ends
+	// before killCHAndWait lowers the scope, so its put-back cannot undo that.
+	if teardownIdleWeightOn() {
+		endExecPriority(sandboxID, "teardown")
 	}
 	survivors := killCHAndWait(v.cmd, v.jailDir)
 	if len(survivors) == 0 {
@@ -7826,14 +7885,6 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		log.Printf("[host-agent] sandbox %s paused (kept disk, ip=%s held for its resume, tap=%s)", sandboxID, v.ip, v.tapName)
 		return
 	}
-	// Release GPUs back to the pool (only on real stop — pause keeps the
-	// VFIO binding so resume gets the same device back).
-	vmGpuAssignmentsMu.Lock()
-	if bdfs, ok := vmGpuAssignments[sandboxID]; ok {
-		releaseGPUs(bdfs)
-		delete(vmGpuAssignments, sandboxID)
-	}
-	vmGpuAssignmentsMu.Unlock()
 	_ = os.RemoveAll(v.jailDir)
 	releaseStoppedIPHold(sandboxID) // an earlier stop's claim lived in this jail
 	log.Printf("[host-agent] sandbox %s stopped (released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
@@ -8311,8 +8362,11 @@ func diagnoseGuestBootFailure(jailDir string) string {
 	return ""
 }
 
-func bootGrace() time.Duration {
-	return bootwatch.Grace(os.Getenv("PT_BOOT_GRACE_S"), guestReadyTimeout())
+// bootGrace is how long a boot may stay silent before the watchdog reaps it. A
+// boot with GPUs gets, on top, what it may spend pinning RAM (gpuReadyTimeout),
+// also over PT_BOOT_GRACE_S: a valid 256 GiB one can take longer than the rest.
+func bootGrace(gpus, ramMb int) time.Duration {
+	return bootwatch.Grace(os.Getenv("PT_BOOT_GRACE_S"), guestReadyTimeout()) + gpuReadyTimeout(gpus, ramMb) - guestReadyTimeout()
 }
 
 // --- Boot-readiness watchdog (crashed-sandbox detection) --------------------
@@ -8338,12 +8392,11 @@ func bootGrace() time.Duration {
 // watchdog belongs to — it acts only while vms[id].epoch still matches, so a
 // stop→start / resize that reused the slot retires this watchdog (tracked=false)
 // instead of letting it reap the healthy replacement.
-func bootWatchdog(sandboxID string, epoch uint64) {
+func bootWatchdog(sandboxID string, epoch uint64, grace time.Duration) {
 	mode := bootwatch.ParseMode(os.Getenv("PT_BOOT_WATCHDOG"))
 	if mode == bootwatch.ModeOff {
 		return
 	}
-	grace := bootGrace()
 	interval := bootwatch.Interval(os.Getenv("PT_BOOT_PROBE_S"))
 	deadline := time.Now().Add(grace)
 	for {
@@ -8949,14 +9002,6 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 	fmt.Sscanf(string(bytes.TrimSpace(out)), "%d", &diskGb)
 	return
 }
-
-// ─────────────── GPU pool ───────────────
-//
-// At register() we enumerate VFIO-bound GPUs (or read the GPU_PCIS env override).
-// startVM with gpus > 0 claims that many free BDFs from the pool; stopVM returns them.
-
-// GPU pool moved to gpu.go (initGPUPool, claimGPUs, releaseGPUs,
-// detectGPUs, gpuPoolMu/gpuPool/gpuInUse/vmGpuAssignments*).
 
 func detectPublicIP() string {
 	// Plain-text IP endpoint

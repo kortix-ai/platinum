@@ -110,7 +110,7 @@ import {
 } from '../orgSecrets/crypto';
 import {
   PLACEHOLDER_MODE_DEFAULT_HEADERS, placeholderEnvConflictMessage, placeholderEnvNameRefusal, placeholderValueRefusal,
-  syncPlaceholderEnv,
+  promoteFallbacks, syncPlaceholderEnv,
 } from '../orgSecrets/placeholderEnv';
 import { mint } from '../orgSecrets/placeholder';
 import {
@@ -1035,6 +1035,57 @@ export function denyUnlessManager(c: any, auth: AuthCtx): Response | null {
   );
 }
 
+/** Store a new org secret at gen 1, inside the caller's (global) transaction. Inputs are already validated. */
+export async function insertOrgSecret(tx: any, s: {
+  orgId: string; userId: string | null; name: string; description: string | null; value: string;
+  allow: string[]; headers: string[]; onEcho: SecretOnEcho; mode: SecretMode;
+}): Promise<SecretRow> {
+  const id = `sec_${ulid()}`;
+  const gen = 1;
+  const envelope = sealSecret(s.value, ctxFor({ ...s, id }, gen));
+  // The count and the insert under one per-org lock: two concurrent
+  // creates at limit - 1 must not both see room.
+  await tx.execute(sqlExpr`SELECT pg_advisory_xact_lock(hashtext(${`secret-create:${s.orgId}`}))`);
+  const max = secretsPerOrgMax();
+  const [live] = await tx.select({ n: sqlExpr<number>`count(*)::int` })
+    .from(orgSecrets)
+    .where(and(eq(orgSecrets.orgId, s.orgId), isNull(orgSecrets.deletedAt)));
+  const used = Number(live?.n ?? 0);
+  if (used >= max) {
+    throw new SecretInputError(
+      `this organization has ${used} secrets, the most it may hold (${max}); delete one first`,
+      'secret_limit', 409, { limit: max, used },
+    );
+  }
+  const [created] = await tx.insert(orgSecrets).values({
+    id, orgId: s.orgId, name: s.name, description: s.description,
+    currentGen: gen, allow: s.allow, headers: s.headers, onEcho: s.onEcho, mode: s.mode,
+    createdBy: s.userId,
+  }).returning();
+  await tx.insert(orgSecretVersions).values({ secretId: id, gen, valueEnc: envelope, createdBy: s.userId });
+  return created;
+}
+
+/** Store a new value at gen+1 for a secret the caller holds FOR UPDATE, and
+ *  bump the epoch of every sandbox bound to it, so their hosts re-lease. */
+export async function rotateOrgSecret(tx: any, sec: SecretRow, value: string, userId: string | null): Promise<number> {
+  assertValueFitsMode(value, sec.mode ?? 'header');
+  const oldGen = sec.currentGen;
+  const newGen = oldGen + 1;
+  const envelope = sealSecret(value, ctxFor(sec, newGen));
+  await tx.insert(orgSecretVersions).values({ secretId: sec.id, gen: newGen, valueEnc: envelope, createdBy: userId });
+  await tx.update(orgSecretVersions).set({ retiredAt: new Date() })
+    .where(and(eq(orgSecretVersions.secretId, sec.id), eq(orgSecretVersions.gen, oldGen)));
+  await tx.update(orgSecrets).set({ currentGen: newGen }).where(eq(orgSecrets.id, sec.id));
+  // "Out of credit" was said of the old value (orgSecrets/keyFailover.ts).
+  const flagged: Array<{ id: string; until: Date | null }> = await tx.select({ id: sandboxSecretBindings.id, until: sandboxSecretBindings.exhaustedUntil })
+    .from(sandboxSecretBindings).where(and(eq(sandboxSecretBindings.secretId, sec.id), isNull(sandboxSecretBindings.revokedAt)));
+  const clear = flagged.filter((b) => b.until).map((b) => b.id);
+  if (clear.length) await tx.update(sandboxSecretBindings).set({ exhaustedUntil: null }).where(inArray(sandboxSecretBindings.id, clear));
+  await bumpSecretsEpoch(tx, await liveBindingSandboxIds(tx, sec.id));
+  return newGen;
+}
+
 /** The second scope check rule 2 exists for. */
 function denyRoutingEditWithoutUse(c: any, auth: AuthCtx): Response | null {
   if (hasSecretsUse(auth)) return null;
@@ -1060,7 +1111,7 @@ function denyRoutingEditWithoutUse(c: any, auth: AuthCtx): Response | null {
  * plaintext there (review 2026-11-16). Reads, and bind/unbind on its own
  * sandboxes, are unchanged; unconfined sessions and keys are untouched.
  */
-function denyIfSandboxConfined(c: any, auth: AuthCtx): Response | null {
+export function denyIfSandboxConfined(c: any, auth: AuthCtx): Response | null {
   if (scopedSandboxIds(auth.scopes).length === 0) return null;
   return c.json({ error: 'a key confined to a sandbox cannot change org secrets', code: 'sandbox_out_of_scope' }, 403);
 }
@@ -1464,37 +1515,11 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ? ('block' as SecretOnEcho)
       : parseOnEcho(body.on_echo ?? body.onEcho);
 
-    const id = `sec_${ulid()}`;
     const gen = 1;
-    // Sealed OUTSIDE the transaction on purpose: it needs no row, and a failed
-    // seal (bad keyring) should not have opened one.
-    const envelope = sealSecret(value, ctxFor({ orgId: auth.orgId, id, allow, headers, onEcho, mode }, gen));
-
-    const row: SecretRow = await dbGlobal.transaction(async (tx) => {
-      // The count and the insert under one per-org lock: two concurrent
-      // creates at limit - 1 must not both see room.
-      await tx.execute(sqlExpr`SELECT pg_advisory_xact_lock(hashtext(${`secret-create:${auth.orgId}`}))`);
-      const max = secretsPerOrgMax();
-      const [live] = await tx.select({ n: sqlExpr<number>`count(*)::int` })
-        .from(orgSecrets)
-        .where(and(eq(orgSecrets.orgId, auth.orgId), isNull(orgSecrets.deletedAt)));
-      const used = Number(live?.n ?? 0);
-      if (used >= max) {
-        throw new SecretInputError(
-          `this organization has ${used} secrets, the most it may hold (${max}); delete one first`,
-          'secret_limit', 409, { limit: max, used },
-        );
-      }
-      const [created] = await tx.insert(orgSecrets).values({
-        id, orgId: auth.orgId, name, description,
-        currentGen: gen, allow, headers, onEcho, mode,
-        createdBy: auth.userId ?? null,
-      }).returning();
-      await tx.insert(orgSecretVersions).values({
-        secretId: id, gen, valueEnc: envelope, createdBy: auth.userId ?? null,
-      });
-      return created;
-    });
+    const row: SecretRow = await dbGlobal.transaction((tx) => insertOrgSecret(tx, {
+      orgId: auth.orgId, userId: auth.userId ?? null, name, description, value, allow, headers, onEcho, mode,
+    }));
+    const id = row.id;
 
     await audit(c, 'secret.create', {
       resourceType: 'secret', resourceId: id, sync: true,
@@ -1717,18 +1742,7 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .limit(1).for('update');
       if (!sec) return { kind: 'not_found' as const };
 
-      assertValueFitsMode(value, sec.mode ?? 'header');
-      const oldGen = sec.currentGen;
-      const newGen = oldGen + 1;
-      const envelope = sealSecret(value, ctxFor(sec, newGen));
-
-      await tx.insert(orgSecretVersions).values({
-        secretId: sec.id, gen: newGen, valueEnc: envelope, createdBy: auth.userId ?? null,
-      });
-      await tx.update(orgSecretVersions).set({ retiredAt: new Date() })
-        .where(and(eq(orgSecretVersions.secretId, sec.id), eq(orgSecretVersions.gen, oldGen)));
-      await tx.update(orgSecrets).set({ currentGen: newGen }).where(eq(orgSecrets.id, sec.id));
-      await bumpSecretsEpoch(tx, await liveBindingSandboxIds(tx, sec.id));
+      const newGen = await rotateOrgSecret(tx, sec, value, auth.userId ?? null);
 
       return { kind: 'ok' as const, row: { ...sec, currentGen: newGen } as SecretRow };
     });
@@ -1793,6 +1807,7 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .where(and(eq(sandboxSecretBindings.secretId, sec.id), isNull(sandboxSecretBindings.revokedAt)));
       // Each bound sandbox's env var goes with its binding, as on unbind.
       if (sec.mode === 'placeholder') {
+        await promoteFallbacks(tx, sec.id, affected);
         for (const sandboxId of affected) await syncPlaceholderEnv(tx, sandboxId);
       }
       if (!GLOBAL_DB_IS_SEPARATE) {

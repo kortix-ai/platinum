@@ -240,7 +240,7 @@ func launchCHAs(sandboxID string, cpu, ramMb int, chArgs []string, id *chVMIdent
 		prepJailForCH(sandboxID, chArgs)
 	}
 	// chBinary, or chBinary behind the PT_CH_PRIVDROP setpriv drop (ch_privdrop.go).
-	exe := chExecArgvAs(chArgs, id)
+	exe := withPinLimit(chExecArgvAs(id), chArgs, ramMb)
 	if !useSystemdRun() {
 		// This VM is launched with no cgroup caps and will NEVER be re-parented,
 		// so count it: the heartbeat reports how many uncapped VMs this host bears.
@@ -394,7 +394,7 @@ func verifyLaunchScopeAccepted() error {
 		}
 		probe = chPerVMIdentityFor(chPerVMProbeUID)
 	}
-	drop := chPrivDropPrefixAs(nil, probe)
+	drop := chPrivDropPrefixAs(probe)
 	target := []string{"/bin/true"}
 	if drop != nil {
 		bin, err := capFreeCH()

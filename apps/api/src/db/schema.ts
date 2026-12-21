@@ -1023,6 +1023,8 @@ export const sandboxes = pgTable('sandboxes', {
   ramMb: integer('ram_mb').notNull(),
   diskGb: integer('disk_gb').notNull(),
   gpus: integer('gpus').notNull().default(0),
+  // The create's gpu_type (gpuModels.ts), kept so every later start and re-placement gets the same model; NULL = any.
+  gpuType: text('gpu_type'),
   // Burst RAM (limits.org_overrides[org].sandboxBurstRamMb, config.ts sandboxBurstRamMbFor): the MiB of RAM the
   // guest was created with above ram_mb, NULL for every other sandbox. ram_mb stays what the create asked for and
   // is what billing reads; the host it runs on and the org's pool count GREATEST(ram_mb, burst_ram_mb) (scheduler.ts GUEST_RAM_SQL,
@@ -2905,6 +2907,9 @@ export const billingEvents = pgTable('billing_events', {
   quantity: bigint('quantity', { mode: 'number' }).notNull(),
   unitPriceMicros: bigint('unit_price_micros', { mode: 'number' }).notNull(),
   ts: timestamp('ts', { withTimezone: true }).notNull(),
+  // On a GPU sandbox's cpu row: the GPU-seconds of the same interval. Recorded, not priced
+  // (billingMeter.ts meterGpuSecs). Null everywhere else.
+  gpuSecs: bigint('gpu_secs', { mode: 'number' }),
 }, (t) => ({
   orgTsIdx: index('bill_org_ts_idx').on(t.orgId, t.ts),
   // Per-user usage roll-up (userSpendLimits.ts): SUM over (org_id, user_id, ts).
@@ -4793,6 +4798,9 @@ export const billingUsageSegments = pgTable('billing_usage_segments', {
   // above: this is what makes the apportionment contract checkable at read time
   // instead of assumed.
   billedSecs:     bigint('billed_secs', { mode: 'number' }).notNull().default(0),
+  // The sandbox's GPUs (0 on a storage segment). billed_secs * gpus are its
+  // GPU-seconds: recorded, not priced (billingMeter.ts meterGpuSecs).
+  gpus:           integer('gpus').notNull().default(0),
 
   // The watermark value after the last settlement folded into this row, and how
   // many settlements that was.
@@ -5363,6 +5371,8 @@ export { agents, agentVersions, agentSessions, agentSessionEvents, agentSessionB
 // EMPTY migration and reports no error at all, so the feature ships with no
 // tables and the first INSERT is the thing that tells you.
 export { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
+export { agentProfiles } from '../agentProfiles/schema';
+export { chatgptLogins } from '../agentProfiles/chatgpt/schema';
 
 // Platinum Browsers (flags.browsers_enabled). Same self-contained shape; the
 // re-export is what makes drizzle-kit and the migrator see the table.

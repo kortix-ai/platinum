@@ -15,8 +15,9 @@ import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
+import { forgetAppRoute } from '../previewRouteCache';
 import { apps, appDeployments, appRuntime } from './schema';
-import type { DeployStep, DeployStepName } from './schema';
+import type { AppHealth, DeployStep, DeployStepName, ReleaseConfig } from './schema';
 
 export type AppRow = typeof apps.$inferSelect;
 export type DeploymentRow = typeof appDeployments.$inferSelect;
@@ -51,24 +52,31 @@ export function endedSteps(steps: DeployStep[], as: 'failed' | 'skipped'): Deplo
 
 export const runningStep = (steps: DeployStep[]): DeployStepName | null => steps.find((s) => s.status === 'running')?.name ?? null;
 
-export type SwitchResult = { ok: true } | { ok: false; reason: 'deleted' | 'newer_live' };
+export type SwitchResult = { ok: true } | { ok: false; reason: 'deleted' | 'stopped' | 'newer_live' };
 
 /**
  * THE SWITCH: one statement points the app's URL at this release. Refused when
- * the app was deleted, and when a release with a higher number is already live:
+ * the app was deleted or stopped, and when a release with a higher number is already live:
  * whatever order deploys finish in, older code never replaces newer code.
  * Idempotent, so a control plane that died right after it can run it again.
  */
-export async function switchApp(appId: string, d: { id: string; seq: number; sandboxId: string }): Promise<SwitchResult> {
+export async function switchApp(appId: string, d: { id: string; seq: number; sandboxId: string; config?: ReleaseConfig | null }): Promise<SwitchResult> {
+  const c = d.config;
   const moved = await dbGlobal.update(apps).set({
     currentDeploymentId: d.id, currentSandboxId: d.sandboxId, currentSeq: d.seq, state: 'running', updatedAt: new Date(),
-  }).where(and(eq(apps.id, appId), isNull(apps.deletedAt), sql`COALESCE(${apps.currentSeq}, 0) <= ${d.seq}`)).returning({ id: apps.id });
-  if (moved.length) return { ok: true };
-  const [a] = await dbGlobal.select({ deletedAt: apps.deletedAt }).from(apps).where(eq(apps.id, appId)).limit(1);
-  return { ok: false, reason: !a || a.deletedAt ? 'deleted' : 'newer_live' };
+    // A rollback brings its sleep policy with it: until here the release before it
+    // slept and woke by its own. One the owner chose in the meantime stays.
+    ...(c?.sleep_replaces !== undefined ? {
+      sleepAfterMinutes: sql`CASE WHEN ${apps.sleepAfterMinutes} IS NOT DISTINCT FROM ${c.sleep_replaces}::int THEN ${c.sleep_after_minutes ?? null}::int ELSE ${apps.sleepAfterMinutes} END`,
+    } : {}),
+  }).where(and(eq(apps.id, appId), isNull(apps.deletedAt), sql`COALESCE(${apps.currentSeq}, 0) <= ${d.seq}`,
+    sql`(${apps.stoppedAt} IS NULL OR ${apps.currentDeploymentId} = ${d.id})`)).returning({ id: apps.id, slug: apps.slug });
+  if (moved[0]) { forgetAppRoute(moved[0]); return { ok: true }; }
+  const [a] = await dbGlobal.select({ deletedAt: apps.deletedAt, stoppedAt: apps.stoppedAt }).from(apps).where(eq(apps.id, appId)).limit(1);
+  return { ok: false, reason: !a || a.deletedAt ? 'deleted' : a.stoppedAt ? 'stopped' : 'newer_live' };
 }
 
-export type AppState = 'created' | 'deploying' | 'running' | 'degraded' | 'stopped' | 'failed';
+export type AppState = 'created' | 'deploying' | 'running' | 'sleeping' | 'degraded' | 'stopped' | 'failed';
 
 /** What an app's state is, from the facts. The only place that decides it. */
 export function appStateOf(f: {
@@ -78,13 +86,27 @@ export function appStateOf(f: {
   pending: boolean;
   /** The live VM's state; null = there is no live release, 'gone' = it had a VM that no longer exists. */
   vm: string | null;
-  health: 'healthy' | 'unhealthy' | 'unknown';
+  health: AppHealth;
+  /** It sleeps when idle (apps.sleep_after_minutes): a stopped VM is then asleep, not down. */
+  sleepEnabled?: boolean;
 }): AppState {
   if (f.pending) return 'deploying';
   if (f.stopped) return 'stopped';
   if (f.vm === null) return f.latest?.status === 'failed' ? 'failed' : 'created';
+  if (f.sleepEnabled && f.vm === 'stopped' && f.health !== 'unhealthy') return 'sleeping';
   return f.vm === 'running' && f.health !== 'unhealthy' ? 'running' : 'degraded';
 }
+
+/**
+ * app_runtime.detail while the owner's restart, start or switch to always on is
+ * carried out (apps/monitor.ts carryOut): written before the VM is touched, so
+ * whatever process looks next goes on with it.
+ *   RESTARTING    start it, from its memory if a stop kept one
+ *   COLD_RESTART  its memory is to go first: a stop without it, then a start
+ */
+export const RESTARTING = 'restarting';
+export const COLD_RESTART = 'restarting without its memory';
+export const isRestarting = (detail: string | null | undefined): boolean => detail === RESTARTING || detail === COLD_RESTART;
 
 /** The live VM's state as appStateOf reads it. */
 export async function liveVmState(sandboxId: string | null): Promise<string | null> {
@@ -106,10 +128,13 @@ export async function refreshAppState(appId: string): Promise<AppState | null> {
       .where(and(eq(appDeployments.appId, appId), inArray(appDeployments.status, PENDING as string[]))).limit(1),
     db.select({ status: appDeployments.status }).from(appDeployments)
       .where(and(eq(appDeployments.appId, appId), sql`${appDeployments.status} <> 'cancelled'`)).orderBy(desc(appDeployments.seq)).limit(1),
-    db.select({ health: appRuntime.health }).from(appRuntime).where(eq(appRuntime.appId, appId)).limit(1),
+    db.select({ health: appRuntime.health, detail: appRuntime.detail }).from(appRuntime).where(eq(appRuntime.appId, appId)).limit(1),
     liveVmState(a.currentSandboxId),
   ]);
-  const state = appStateOf({ stopped: !!a.stoppedAt, pending: !!pending, latest: latest ?? null, vm, health: rt?.health ?? 'unknown' });
+  const state = appStateOf({
+    stopped: !!a.stoppedAt, pending: !!pending, latest: latest ?? null, vm, health: rt?.health ?? 'unknown',
+    sleepEnabled: (a.sleepAfterMinutes ?? 0) > 0 && !isRestarting(rt?.detail),
+  });
   if (state !== a.state) {
     await dbGlobal.update(apps).set({ state }).where(and(eq(apps.id, appId), isNull(apps.deletedAt)));
   }

@@ -22,7 +22,11 @@ function omit<T extends Record<string, unknown>>(row: T, keys: readonly string[]
 // `global` is derived, not stored: a global template is one with no owning org.
 // Derived only from a row that carries orgId, so a partial row never claims it.
 export function publicTemplate<T extends Record<string, unknown>>(auth: Pick<AuthCtx, 'role'>, row: T): T & { global?: boolean } {
-  const shaped = auth.role === 'admin' ? row : omit(row, TEMPLATE_INTERNAL_FIELDS);
+  const shaped: T = auth.role === 'admin' ? { ...row } : omit(row, TEMPLATE_INTERNAL_FIELDS);
+  // An app's build can print the app's secrets, which no response carries, an
+  // operator's included. Its log is read through the app (/v1/apps/:id/deployments/:d/logs),
+  // which needs access to apps and knows what to take out.
+  if (row.appId && 'buildLogs' in row) (shaped as Record<string, unknown>).buildLogs = null;
   return 'orgId' in row ? { ...shaped, global: row.orgId == null } : shaped;
 }
 

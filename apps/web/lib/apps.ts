@@ -34,14 +34,19 @@ export type App = {
   currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
   auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];
   git_webhook?: { path: string; secret: string | null } | null;
+  /** Minutes with no requests before the app sleeps; null: always on. An older API leaves it out. */
+  sleep_after_minutes?: number | null;
 };
 
-/* ── URLs: #apps, #apps/new, #apps/<id>/<tab>, #apps/<id>/deployments/<deployment> ───────────────────────────── */
+/** A release in the list of every app's: the API says which app it is of. */
+export type AppDeployment = Deployment & { app: Pick<App, 'id' | 'slug' | 'name' | 'state'> };
+
+/* ── URLs: #apps, #apps/new, #apps/deployments, #apps/github, #apps/<id>/<tab>, #apps/<id>/deployments/<deployment> ───────────────────────────── */
 
 export const APP_TABS = ['overview', 'deployments', 'logs', 'variables', 'settings'] as const;
 export type AppTab = (typeof APP_TABS)[number];
 export type AppsRoute =
-  | { page: 'list' } | { page: 'new' }
+  | { page: 'list' } | { page: 'new' } | { page: 'deployments' } | { page: 'github' }
   | { page: 'app'; id: string; tab: AppTab }
   | { page: 'deployment'; id: string; deployment: string };
 
@@ -51,14 +56,14 @@ export const hashTab = (hash: string): string => hash.replace(/^#/, '').split('/
 export function parseAppsHash(hash: string): AppsRoute {
   const [, id, tab, sub] = hash.replace(/^#/, '').split('/').map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
   if (!id) return { page: 'list' };
-  if (id === 'new') return { page: 'new' };
+  if (id === 'new' || id === 'deployments' || id === 'github') return { page: id };
   if (tab === 'deployments' && sub) return { page: 'deployment', id, deployment: sub };
   return { page: 'app', id, tab: (APP_TABS as readonly string[]).includes(tab) ? (tab as AppTab) : 'overview' };
 }
 
 export function appsHref(r: AppsRoute): string {
   if (r.page === 'list') return '#apps';
-  if (r.page === 'new') return '#apps/new';
+  if (r.page === 'new' || r.page === 'deployments' || r.page === 'github') return `#apps/${r.page}`;
   const base = `#apps/${encodeURIComponent(r.id)}`;
   if (r.page === 'deployment') return `${base}/deployments/${encodeURIComponent(r.deployment)}`;
   return r.tab === 'overview' ? base : `${base}/${r.tab}`;
@@ -71,14 +76,45 @@ export function afterDeployHref(appId: string, r: any): string {
   return d?.id ? appsHref({ page: 'deployment', id: appId, deployment: d.id }) : appsHref({ page: 'app', id: appId, tab: 'deployments' });
 }
 
+/* ── the first app ────────────────────────────────────────────────────────── */
+
+/** From nothing to a deployed folder. `login` is the CLI's sign-in for this organization (lib/agent-guide.ts). */
+export const CLI_STEPS = (login: string) => ['npm install -g @platinum-dev/cli', login, 'pt app deploy . --wait'];
+
+export const appsAgentPrompt = (login: string): string => [
+  'Deploy the project in this folder to Platinum Apps and give me its URL.',
+  '',
+  '1. Install the CLI: npm install -g @platinum-dev/cli',
+  `2. Sign in: ${login} (it opens my browser; wait for me to approve it). Never ask me to paste a key.`,
+  '3. If there is no Dockerfile, write one. The server must listen on 0.0.0.0, and the Dockerfile must EXPOSE its port.',
+  '4. Find the variables the project needs (.env.example, the code). Ask me for the secret ones. .env files are never uploaded.',
+  '5. Deploy: pt app deploy . --wait --secret "NAME=value,OTHER=value"',
+  '   The first deploy creates the app, named after the folder (--app my-name to choose). After that, `pt app deploy .` updates it.',
+  '6. If it fails, read the error and the log it printed, fix the project and deploy again.',
+  '',
+  'GET / must answer 2xx or 3xx. If it does not, pass --health-path with a path that does.',
+].join('\n');
+
 /* ── states ───────────────────────────────────────────────────────────────── */
 
 export type Tone = 'ok' | 'warn' | 'danger' | 'info' | 'neutral';
 
 export const isActive = (status?: string) => ['queued', 'building', 'booting', 'checking'].includes(status || '');
 
+/** Asleep after its idle time: the next request wakes it. Either field may say so, whatever the other one says. */
+export const isAsleep = (a: Pick<App, 'state' | 'health'>) => a.state === 'sleeping' || a.health === 'sleeping';
+
+/** The app with what a change to it answered: the app as it is now, less its deployments, or only its new state. What
+ *  the answer says of the request itself is not part of the app. An answer that is not about the app changes nothing. */
+export function withAnswer(app: App | undefined, answer: any): App | undefined {
+  if (!app || answer?.id !== app.id) return app;
+  const { op: _op, sandbox: _sandbox, deployment: _deployment, redeploy_queued: _queued, redeployed: _redeployed, ...now } = answer;
+  return { ...app, ...now };
+}
+
 /** An app's one state word. Unhealthy wins over running: the API may report either first. */
 export function appState(a: Pick<App, 'state' | 'health'>): { label: string; tone: Tone } {
+  if (isAsleep(a)) return { label: 'Sleeping', tone: 'neutral' };
   if (a.state === 'degraded' || (a.state === 'running' && a.health === 'unhealthy')) return { label: 'Unhealthy', tone: 'warn' };
   const known: Record<string, { label: string; tone: Tone }> = {
     running: { label: 'Running', tone: 'ok' }, deploying: { label: 'Deploying', tone: 'info' },
@@ -192,6 +228,20 @@ export function fmtDuration(v: number | null | undefined): string {
   const m = Math.floor(s / 60);
   return m < 60 ? `${m}m ${String(s % 60).padStart(2, '0')}s` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
 }
+
+/* ── sleep when idle ───────────────────────────────────────────────────────── */
+
+/** The minutes the API takes. The form holds them as typed, and null for always on; only decimal digits pass. */
+export const SLEEP_MAX = 1440;
+export const SLEEP_PRESETS = [5, 15, 60] as const;
+export const sleepForm = (min?: number | null): string | null => (min ? String(min) : null);
+export function sleepProblem(v: string | null): string | null {
+  if (v === null) return null;
+  return /^\d+$/.test(v) && +v >= 1 && +v <= SLEEP_MAX ? null : `Enter whole minutes from 1 to ${SLEEP_MAX}.`;
+}
+/** What the API is sent: null turns sleeping off. */
+export const sleepValue = (v: string | null): number | null => (v === null ? null : Number(v));
+export const fmtSleep = (min?: number | null): string => (!min ? 'Always on' : min % 60 === 0 ? `After ${min / 60} h idle` : `After ${min} min idle`);
 
 /* ── sources and names ────────────────────────────────────────────────────── */
 

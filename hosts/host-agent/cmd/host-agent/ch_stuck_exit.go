@@ -349,17 +349,22 @@ var chStuckExitsRefused atomic.Bool
 var heartbeatPost = postJSON
 
 // postHeartbeat is heartbeatPost with the one-time fallback above. One resend
-// at most: never a loop.
+// at most: never a loop. A GPU host's capacity report (gpu.go) is dropped from
+// the resend the same way: an older control plane keeps the registered count.
 func postHeartbeat(path string, body map[string]any, out any) error {
 	err := heartbeatPost(path, body, out)
 	if err == nil || !isHTTPStatus(err, http.StatusBadRequest) {
 		return err
 	}
-	if _, carried := body["chStuckExits"]; !carried {
+	_, stuck := body["chStuckExits"]
+	_, gpus := body["gpus"]
+	if !stuck && !gpus {
 		return err
 	}
 	delete(body, "chStuckExits")
-	if !chStuckExitsRefused.Swap(true) {
+	delete(body, "gpuTotal")
+	delete(body, "gpus")
+	if stuck && !chStuckExitsRefused.Swap(true) {
 		log.Printf("[ch-stuck] the control plane refused a heartbeat carrying chStuckExits (%v): resending without it, and not sending it again until this agent restarts; wedgedSandboxes still lists the boxes", err)
 	}
 	return heartbeatPost(path, body, out)

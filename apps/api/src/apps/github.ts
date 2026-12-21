@@ -62,7 +62,8 @@ export async function exchangeOAuthCode(code: string): Promise<string | null> {
 export const userHasInstallation = (userToken: string, installationId: number): Promise<boolean> =>
   userHasInstallationAs(userToken, installationId, UA);
 
-// Resolve a connection → a usable git clone token (never persisted for App kind).
+// Resolve a connection → a usable git clone token. An App's is not stored with the connection; the build it is given to
+// carries it in its host command until it ends (worker.ts closeBuild).
 export async function connectionToken(conn: Conn): Promise<string> {
   if (conn.kind === 'pat') {
     if (!conn.tokenEnc) throw new Error('PAT connection has no stored token');

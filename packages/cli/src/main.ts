@@ -23,7 +23,7 @@ import { volumeCommand, STDIO_OPERAND } from './commands/volume';
 import { templateCommand } from './commands/template';
 import { workerCommand } from './commands/worker';
 import { regionsCommand } from './commands/regions';
-import { appCommand } from './commands/app';
+import { appListing, readApp } from './commands/app';
 import { keyCommand } from './commands/key';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
@@ -58,7 +58,7 @@ const main = defineCommand({
     template: templateCommand,
     worker: workerCommand,
     regions: regionsCommand,
-    app: appCommand,
+    app: appListing,   // for the list of commands; `pt app …` is runApp's, below
     key: keyCommand,
     secret: secretCommand,
     webhook: webhookCommand,
@@ -131,6 +131,7 @@ const EXAMPLES: Record<string, [string, string][]> = {
   ],
   'pt app': [
     ['pt app create my-app --image ghcr.io/me/app:latest --port 8080', 'create an on-demand app'],
+    ['pt app deploy . --access password', 'put this folder online behind the password in PT_APP_ACCESS_SECRET'],
     ['pt app logs my-app', 'tail recent logs'],
     ['pt app rollback my-app', 'roll back to the previous release'],
   ],
@@ -274,8 +275,21 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   throw e;
 });
 
+/** `pt app …` is read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
+async function runApp(): Promise<boolean> {
+  try {
+    const t = readApp(argv, Object.keys(main.subCommands as object));
+    if (!t) return false;
+    if (t.badToken) unknownCommand(t);
+    if (t.args) await t.cmd.run!({ args: t.args as any, rawArgs: argv, cmd: t.cmd });
+    else { await printUsage({ ...t, parent: t.parent ?? main }); process.exit(0); }
+  } catch (e) { fail(e); }
+  return true;
+}
+
 (async () => {
   if (rawArgs[0] === '--version' || rawArgs[0] === '-V') { process.stdout.write(VERSION + '\n'); return; }
+  if (await runApp()) return;
   const wantsHelp = rawArgs.includes('--help') || rawArgs.includes('-h');
   // A bare `ptxp` typed by a person is onboarding (internal.ts); scripts and
   // pipes still get the usage text.

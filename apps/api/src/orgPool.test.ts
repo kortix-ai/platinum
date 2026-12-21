@@ -82,3 +82,16 @@ test('a failed background supply read keeps the cached supply', async () => {
   expect((await regionSupply(failing as any, t0 + 25_000))?.hosts).toBe(1);
   resetRegionSupplyCache();
 });
+
+// scheduler.ts NO RAM OVERCOMMIT ON A GPU HOST: placement sells a GPU host's raw
+// RAM only, so its supply (and the share ceiling built on it) is that, not ×1.3.
+test('a GPU host supplies its raw RAM only, whatever the ratio', async () => {
+  cfgRows = [{ key: 'overcommit.ram_alloc_ratio', value: 1.3 }];
+  await loadConfig();
+  hostRows = [host(), { ...host(), ram_total_mb: 1_031_000, gpu_total: 8 }];
+  resetRegionSupplyCache();
+  const supply = await regionSupply();
+  expect(supply!.ramMb).toBe(Math.floor(386303 * 1.3) + 1_031_000);
+  expect(supply!.maxHost.ramMb).toBe(1_031_000);
+  resetRegionSupplyCache();
+});

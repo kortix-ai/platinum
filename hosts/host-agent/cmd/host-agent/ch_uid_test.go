@@ -37,11 +37,11 @@ func TestCHUIDUnsetIsUnchanged(t *testing.T) {
 
 	t.Setenv(chUIDEnv, "")
 	t.Setenv(chPrivDropEnv, "")
-	if got := chPrivDropPrefix(nil); got != nil {
+	if got := chPrivDropPrefix(); got != nil {
 		t.Fatalf("drop off and no uid: prefix must be nil, got %q", got)
 	}
 	t.Setenv(chPrivDropEnv, "1")
-	if got := chPrivDropPrefix(nil); !reflect.DeepEqual(got, wantPrivDrop) {
+	if got := chPrivDropPrefix(); !reflect.DeepEqual(got, wantPrivDrop) {
 		t.Fatalf("privdrop only:\n got %q\nwant %q", got, wantPrivDrop)
 	}
 }
@@ -53,7 +53,7 @@ func TestCHUIDSetReuidsCH(t *testing.T) {
 	pinCHUID(t)
 	for _, pd := range []string{"", "1"} {
 		t.Setenv(chPrivDropEnv, pd)
-		if got := chPrivDropPrefix(nil); !reflect.DeepEqual(got, wantUIDDrop) {
+		if got := chPrivDropPrefix(); !reflect.DeepEqual(got, wantUIDDrop) {
 			t.Fatalf("PT_CH_PRIVDROP=%q with PT_CH_UID:\n got %q\nwant %q", pd, got, wantUIDDrop)
 		}
 	}
@@ -64,14 +64,21 @@ func TestCHUIDSetReuidsCH(t *testing.T) {
 	}
 }
 
-// A VFIO launch cannot run as a non-root uid (CAP_IPC_LOCK), so it stays on the
-// uid-0 path: ipc_lock kept, no --reuid, the platinum group when the host has one.
-func TestCHUIDVFIOStaysRoot(t *testing.T) {
-	pinCHUID(t) // pins uid AND clears the platinum group
-	t.Setenv(chPrivDropEnv, "1")
-	vfio := []string{"--api-socket", "/tmp/x.sock", "--device", "path=/sys/bus/pci/devices/0000:01:00.0,iommu=on"}
-	if got := chPrivDropPrefix(vfio); !reflect.DeepEqual(got, wantPrivDropVFIO) {
-		t.Fatalf("VFIO under PT_CH_UID:\n got %q\nwant %q (uid-0 path, ipc_lock, no --reuid)", got, wantPrivDropVFIO)
+// A launch with GPUs gets a limit that lets it pin guest RAM; an ordinary one
+// does not.
+func TestOnlyALaunchWithGPUsGetsAPinLimit(t *testing.T) {
+	snapshotLaunchState(t)
+	_, capFree := fakeCH(t)
+	pinCHUID(t)
+	setLaunchMode(launchMode{SystemdRun: true, Reason: "pt-vms.slice not loaded"})
+	gpu := append([]string{"--api-socket", "/tmp/x.sock"}, gpuDeviceArgs([]string{gpuA})...)
+	for _, tc := range []struct{ args, want []string }{
+		{gpu, cat(wantPinLimit, wantUIDDrop, []string{capFree}, gpu)},
+		{gpu[:2], cat(wantUIDDrop, []string{capFree}, gpu[:2])},
+	} {
+		if got := launchCH("sbx1", 2, 2048, tc.args).Args; !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("launch:\n got %q\nwant %q", got, tc.want)
+		}
 	}
 }
 
@@ -84,7 +91,7 @@ func TestCHUIDUnresolvedDoesNotReuid(t *testing.T) {
 	t.Cleanup(func() { chUIDLookup = prev })
 	noPlatinumGroup(t)
 	t.Setenv(chPrivDropEnv, "1")
-	if got := chPrivDropPrefix(nil); !reflect.DeepEqual(got, wantPrivDrop) {
+	if got := chPrivDropPrefix(); !reflect.DeepEqual(got, wantPrivDrop) {
 		t.Fatalf("unresolved uid must fall back to the capability drop, got %q", got)
 	}
 	if _, _, ok := chUIDForDrop(); ok {
