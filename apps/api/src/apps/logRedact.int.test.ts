@@ -249,21 +249,25 @@ describe('a build that is stopped', () => {
     await done(a.id);
   });
 
-  dbTest('is closed by the build that is there, also when the release was cancelled as if it had none', async () => {
-    const { db } = await import('../db/client');
-    const { appDeployments } = await import('./schema');
-    const { newSteps } = await import('./state');
+  dbTest('is closed by the build that is there, also when the release was cancelled without its id', async () => {
     const { cancelDeploy } = await import('./deploys');
-    const { eq } = await import('drizzle-orm');
     const source = await connection('pat-of-a-raced-build');
     rig.builds.set(source.repo, { log: 'phase one\nlast pat-of-a-raced-build', ms: 60_000 });
     const a = await rig.create('unused', 'one', { source });
     await rig.until('the first look', () => kept(a.d));
-    const [d] = await db.select().from(appDeployments).where(eq(appDeployments.id, a.d));
-    // As a caller that read the release just before its build began.
-    expect(await cancelDeploy({ ...d!, status: 'queued', steps: newSteps(), templateId: null })).toBe(true);
+    const { template_id } = await rig.release(a.d);
+    // As a worker cut off between starting the build and writing its id down. The
+    // cancel waits for this row, so no other worker finds the build in between.
+    let cancelled!: Promise<boolean>;
+    await pg.begin(async (tx) => {
+      await tx`UPDATE app_deployments SET template_id = NULL WHERE id = ${a.d}`;
+      cancelled = cancelDeploy({ id: a.d, appId: a.id });
+      await rig.until('the cancel to wait', async () => (await pg`
+        SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%"app_deployments"%for update%'`).length > 0);
+    });
+    expect(await cancelled).toBe(true);
     expect((await closed(a.id, a.d)).text).toStartWith('phase one\nlast [REDACTED]\n[cancel] ');
-    await scrubbed(d!.templateId!);
+    await scrubbed(template_id);
     await done(a.id);
   });
 
