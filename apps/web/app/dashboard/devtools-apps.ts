@@ -13,12 +13,12 @@ type Source =
   | { kind: 'source'; context_s3_key: string; dockerfile?: string };
 type Env = Record<string, { secret: true } | { secret: false; value: string }>;
 type Commit = { sha: string; branch: string; message: string; author: string };
-type Outcome = 'live' | 'build' | 'boot' | 'health';
-type StepName = 'build' | 'boot' | 'health' | 'switch';
+type Outcome = 'live' | 'build' | 'release' | 'boot' | 'health';
+type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 
 /** One release. The simulation runs from `start`; everything the API reports is computed from it and the clock. */
 type Dpl = {
-  seq: number; trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback'; source: Source; commit: Commit | null; env: Env;
+  seq: number; trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback'; source: Source; commit: Commit | null; env: Env; cmd?: string[] | null;
   created: number; start: number | null; outcome: Outcome; took: Record<StepName, number>;   // step lengths, ms
   cancelled?: number; replaced?: number; skipped?: number; quota?: boolean; reused?: number;
 };
@@ -27,14 +27,14 @@ type MockApp = {
   cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
   sleepAfter?: number | null; asleep?: boolean; volumes?: Record<string, { volume: string; read_only?: boolean; subdir?: string }>;
-  access?: 'public' | 'password' | 'token'; accessSecret?: string | null;
+  access?: 'public' | 'password' | 'token'; accessSecret?: string | null; releaseCmd?: string[] | null;
   domains?: Array<{ id: string; hostname: string; created: number; verified: number | null; tries: number; active?: boolean; suspended?: boolean }>;
 };
 
 const S = 1000, MIN = 60 * S, HOUR = 60 * MIN, DAY = 24 * HOUR;
 const DOMAIN = 'apps.platinum.dev';
-const ORDER: StepName[] = ['build', 'boot', 'health', 'switch'];
-const FAST: Record<StepName, number> = { build: 26 * S, boot: 6 * S, health: 5 * S, switch: 3 * S };
+const ORDER: StepName[] = ['build', 'release', 'boot', 'health', 'switch'];
+const FAST: Record<StepName, number> = { build: 26 * S, release: 9 * S, boot: 6 * S, health: 5 * S, switch: 3 * S };
 const iso = (t: number | null) => (t == null ? null : new Date(t).toISOString());
 const pick = <T,>(xs: T[], i: number) => xs[i % xs.length];
 
@@ -67,10 +67,10 @@ function seed(i: number, now: number, { build: buildVars, ...a }: Partial<Omit<M
   app.dpls = past.map((p, k): Dpl => {
     const seq = past.length - k, created = now - p.at;
     const { at, end, ...rest } = p;
-    const took = { build: (38 + ((seq * 17 + i * 11) % 60)) * S, boot: (4 + (seq % 4)) * S, health: p.outcome === 'health' ? 120 * S : (2 + (seq % 5)) * S, switch: S };
+    const took = { build: (38 + ((seq * 17 + i * 11) % 60)) * S, release: (6 + (seq % 5)) * S, boot: (4 + (seq % 4)) * S, health: p.outcome === 'health' ? 120 * S : (2 + (seq % 5)) * S, switch: S };
     const next = past.slice(0, k).reverse().find((x) => x.end === 'replaced' || x.end === 'live');
     return {
-      seq, created, start: end === 'skipped' ? null : created + 2 * S, outcome: 'live', took, env: app.env,
+      seq, created, start: end === 'skipped' ? null : created + 2 * S, outcome: 'live', took, env: app.env, cmd: app.releaseCmd,
       trigger: seq === 1 ? 'create' : app.source.kind === 'git' ? 'push' : 'manual',
       source: app.source, commit: app.source.kind === 'git' ? commitFor(branch, i * 7 + seq) : null,
       ...(end === 'replaced' ? { replaced: next ? now - next.at + 60 * S : created + HOUR } : {}),
@@ -127,12 +127,15 @@ function build(now: number): MockApp[] {
     add({
       slug: 'pricing', name: 'Pricing calculator', source: git('pricing', 'main'), age: 12 * DAY, autoDeploy: false, cpu: 1, ramMb: 1024, env: { CURRENCY: plain('EUR') }, sleepAfter: 15, asleep: true, access: 'password', accessSecret: 'mock-password',
     }, [
-      { at: 35 * MIN, end: 'live', trigger: 'rollback', reused: 2, commit: commitFor('main', 6 * 7 + 2), took: { build: 0, boot: 3 * S, health: 2 * S, switch: S } },
+      { at: 35 * MIN, end: 'live', trigger: 'rollback', reused: 2, commit: commitFor('main', 6 * 7 + 2), took: { build: 0, release: 0, boot: 3 * S, health: 2 * S, switch: S } },
       { at: 50 * MIN, end: 'replaced' }, { at: 4 * DAY, end: 'replaced' }, { at: 12 * DAY, end: 'replaced' },
     ]),
     // Created by the API with no source to deploy yet.
     add({ slug: 'scratch', source: image(''), port: 8080, age: 12 * MIN, health: 'unknown' }, []),
     add({ slug: 'trial', source: git('trial', 'main'), age: 2 * DAY, health: 'unknown' }, [{ at: 2 * DAY, end: 'failed', outcome: 'boot', quota: true }]),
+    // A release command: it failed on the newest deploy, so the one before it still serves.
+    add({ slug: 'orders-api', name: 'Orders', source: git('orders', 'main'), age: 9 * DAY, env: { DATABASE_URL: sealed }, releaseCmd: ['sh', '-c', 'npm run migrate && npm run seed'] },
+      [{ at: 25 * MIN, end: 'failed', outcome: 'release' }, { at: DAY, end: 'live' }, { at: 9 * DAY, end: 'replaced' }]),
     add({ slug: 'worker-ui', source: git('worker-ui'), age: 5 * DAY, health: 'unknown' }, [{ at: 5 * DAY, end: 'failed', outcome: 'boot' }]),
   ];
 }
@@ -142,11 +145,13 @@ const store = () => (STORE ??= build(Date.now()));
 
 /* ── the simulation ───────────────────────────────────────────────────────── */
 
+/** It has a release command to run: it has one, and is not a rollback, whose code was released before. */
+const releases = (d: Dpl) => !!d.cmd?.length && !d.reused;
 /** When a started release ends on its own, and how. */
 function plan(d: Dpl) {
   let t = d.start!;
   const at: Record<string, { from: number; to: number }> = {};
-  const steps = d.outcome === 'live' ? ORDER : ORDER.slice(0, ORDER.indexOf(d.outcome) + 1);
+  const steps = (d.outcome === 'live' ? ORDER : ORDER.slice(0, ORDER.indexOf(d.outcome) + 1)).filter((s) => s !== 'release' || releases(d));
   for (const s of steps) { at[s] = { from: t, to: t + d.took[s] }; t += d.took[s]; }
   return { at, end: t };
 }
@@ -171,10 +176,10 @@ function advance(a: MockApp, now: number) {
 
 function enqueue(a: MockApp, over: Partial<Dpl> & Pick<Dpl, 'trigger'>): Dpl {
   const seq = (a.dpls[a.dpls.length - 1]?.seq ?? 0) + 1, now = Date.now();
-  const text = JSON.stringify(over.source ?? a.source);
-  const outcome: Outcome = /fail-build/.test(text) ? 'build' : /fail-boot/.test(text) ? 'boot' : /fail-health/.test(text) ? 'health' : 'live';
+  const text = JSON.stringify([over.source ?? a.source, a.releaseCmd]);
+  const outcome: Outcome = /fail-build/.test(text) ? 'build' : a.releaseCmd && /fail-release|exit 1/.test(text) ? 'release' : /fail-boot/.test(text) ? 'boot' : /fail-health/.test(text) ? 'health' : 'live';
   const d: Dpl = {
-    seq, source: a.source, env: a.env, created: now, start: null, outcome, took: { ...FAST },
+    seq, source: a.source, env: a.env, cmd: a.releaseCmd, created: now, start: null, outcome, took: { ...FAST },
     commit: a.source.kind === 'git' ? commitFor(a.source.ref || 'main', seq + a.slug.length) : null, ...over,
   };
   a.dpls.push(d);
@@ -190,9 +195,13 @@ function errorFor(a: MockApp, d: Dpl) {
   if (d.outcome === 'build') return a.buildEnv.PYTHON_VERSION
     ? { code: 'build_failed', step: 'build', message: 'pip install exited with code 1: no matching distribution for uvloop==0.21.9.', hint: 'The last lines of the build log show the command that failed.' }
     : { code: 'build_failed', step: 'build', message: 'next build exited with code 1: type error in app/guides/page.tsx.', hint: 'Run the same build locally, fix the error and push again.' };
+  if (d.outcome === 'release') return { code: 'release_failed', step: 'release', message: 'the release command exited 1', hint: 'Its output is at the end of the log. The live release was not touched.' };
   if (d.outcome === 'boot') return { code: 'boot_failed', step: 'boot', message: 'The app exited with code 127 right after it started.', hint: 'Check the start command in the Dockerfile. Code 127 means the command was not found.' };
   return { code: 'health_failed', step: 'health', message: `GET ${a.healthPath} on port ${a.port} answered 401 for 120 seconds.`, hint: 'The health path must answer 2xx or 3xx without signing in. Point it at a public path in Settings.' };
 }
+
+/** It was cancelled after its release command had been sent. */
+const sent = (d: Dpl) => d.cancelled != null && d.start != null && (plan(d).at.release?.from ?? Infinity) <= d.cancelled;
 
 function view(a: MockApp, d: Dpl, now: number) {
   const p = d.start != null ? plan(d) : null;
@@ -202,6 +211,7 @@ function view(a: MockApp, d: Dpl, now: number) {
   const steps = ORDER.map((name) => {
     const r = p?.at[name];
     if (d.reused && name === 'build') return { name, status: 'skipped', started_at: null, finished_at: null };
+    if (name === 'release' && !releases(d)) return { name, status: done || (p?.at.boot && p.at.boot.from <= stop) ? 'skipped' : 'pending', started_at: null, finished_at: null };
     if (!r || r.from > stop) return { name, status: done ? 'skipped' : 'pending', started_at: null, finished_at: null };
     if (r.to <= stop) return { name, status: failed && name === d.outcome ? 'failed' : 'done', started_at: iso(r.from), finished_at: iso(r.to) };
     return { name, status: d.cancelled != null ? 'skipped' : 'running', started_at: iso(r.from), finished_at: iso(d.cancelled ?? null) };
@@ -209,16 +219,16 @@ function view(a: MockApp, d: Dpl, now: number) {
   const running = steps.find((s) => s.status === 'running')?.name;
   const status = d.cancelled != null ? 'cancelled' : d.skipped != null ? 'superseded' : d.start == null || d.start > now ? 'queued'
     : done ? (failed ? 'failed' : d.replaced != null ? 'superseded' : 'live')
-      : running === 'build' ? 'building' : running === 'boot' ? 'booting' : 'checking';
+      : running === 'build' ? 'building' : running === 'boot' || running === 'release' ? 'booting' : 'checking';
   const begun = d.start != null && d.start <= now;
   const finish = d.cancelled ?? d.skipped ?? (done ? p!.end : null);
   const built = steps[0].status === 'done' || !!d.reused;
-  const error = failed ? errorFor(a, d) : null;
+  const error = failed ? errorFor(a, d) : d.cancelled != null ? { code: 'cancelled', step: null, message: `cancelled${sent(d) ? '; its release command had been sent, and may have run' : ''}`, hint: null } : null;
   const old = a.dpls.filter((x) => x.seq > d.seq && succeeded(x, now)).length >= 10;   // retention: ten builds are kept
   return {
     id: dplId(a, d.seq), appId: a.id, orgId: 'org_dev', seq: d.seq, status, trigger: d.trigger, commit: d.commit, source: d.source,
     steps, error, errorMessage: error?.message ?? null, env_snapshot: d.env,
-    templateId: built && !old ? `tpl_${a.id.slice(4)}_${d.reused ?? d.seq}` : null, sandboxId: steps[1].status === 'done' ? `sbx_${a.id.slice(4)}_${d.seq}` : null,
+    templateId: built && !old ? `tpl_${a.id.slice(4)}_${d.reused ?? d.seq}` : null, sandboxId: steps.find((s) => s.name === 'boot')!.status === 'done' ? `sbx_${a.id.slice(4)}_${d.seq}` : null,
     createdAt: iso(d.created), createdBy: 'usr_dev', started_at: begun ? iso(d.start) : null, finished_at: iso(finish),
     duration_ms: begun && finish ? finish - d.start! : null,
   };
@@ -231,7 +241,7 @@ function appView(a: MockApp, now: number) {
   return {
     id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: Object.fromEntries(Object.entries(a.buildEnv).flatMap(([k, v]) => (v.secret ? [] : [[k, v.value]]))), port: a.port, healthPath: a.healthPath,
     cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
-    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret,
+    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null,
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? `sbx_${a.id.slice(4)}_${live.seq}` : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
     url: `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
@@ -277,6 +287,10 @@ function dplLog(a: MockApp, d: Dpl, now: number): string {
   }
   const say = (t: number | undefined, ...l: string[]) => { if (t != null && t <= stop) out.push(...l); };
   if (d.outcome === 'build') say(p.end, '==> Build failed');
+  if (p.at.release) {
+    const line = d.cmd![0] === 'sh' ? `sh -c '${d.cmd![2]}'` : d.cmd!.join(' ');
+    say(p.at.release.to, '', `[release] $ ${line}`, 'Applying 0042_orders_index.sql', ...(d.outcome === 'release' ? ['ERROR:  relation "orders_status_idx" already exists', '[release] exited 1'] : ['Applied 1 migration in 2.1s', '[release] exited 0']));
+  }
   say(p.at.boot?.from, '==> Starting the app');
   if (d.outcome === 'boot') say(p.end, d.quota ? '==> Start failed: vCPU limit reached' : '/bin/sh: pnpm: not found', ...(d.quota ? [] : ['==> The app exited with code 127']));
   say(p.at.health?.from, `==> Checking GET ${a.healthPath} on port ${a.port}`);
@@ -452,11 +466,13 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (!d) return refuse(404, 'not_found', 'deployment not found');
     if (ended(d, now) || (d.start != null && d.outcome === 'live' && plan(d).at.switch.from <= now)) return refuse(409, 'not_cancellable', 'This deployment is already switching traffic.');
     d.cancelled = now; advance(a, now);
-    return new MockReply(202, { ok: true });
+    return new MockReply(202, { deployment: { id: dplId(a, d.seq), seq: d.seq, status: 'cancelled' }, ...mayHaveRun([d]) });
   }
-  if (method === 'DELETE' && !m[2]) { STORE = store().filter((x) => x !== a); return { id: a.id, state: 'deleted' }; }
+  // Deleting, stopping and rolling back end whatever is queued or running.
+  const endPending = () => { const on = a.dpls.filter((d) => !ended(d, now)); for (const d of on) d.cancelled = now; return mayHaveRun(on); };
+  if (method === 'DELETE' && !m[2]) { STORE = store().filter((x) => x !== a); return { id: a.id, state: 'deleted', ...endPending() }; }
   if (method === 'PATCH' && !m[2]) {
-    const before = JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}]);
+    const shape = () => JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}, a.releaseCmd ?? null]), before = shape();
     if (body.access_mode !== undefined || body.access_secret !== undefined) {   // applied live, by the API's rules
       const mode = body.access_mode ?? a.access ?? 'public', secret = mode === 'public' ? null : body.access_secret ?? a.accessSecret ?? null;
       if (mode === 'public' && body.access_secret) return refuse(400, 'access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
@@ -472,20 +488,23 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (body.build_env) a.buildEnv = toEnv(body.build_env, a.buildEnv);
     if (body.runtime_env) a.env = toEnv(body.runtime_env, a.env);
     if (body.volumes !== undefined) a.volumes = body.volumes || {};
-    const changed = before !== JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}]);
-    const d = changed && liveOf(a, now) ? enqueue(a, { trigger: body.runtime_env || body.build_env ? 'env' : 'manual' }) : null;
+    if (body.release_cmd !== undefined) a.releaseCmd = body.release_cmd;
+    const d = before !== shape() && liveOf(a, now) ? enqueue(a, { trigger: body.runtime_env || body.build_env ? 'env' : 'manual' }) : null;
     return { ...appView(a, now), redeploy_queued: !!d, ...(d ? { deployment: brief(a, d, now) } : {}) };
   }
   if (m[2] === 'deploy') { a.autoDeploy = a.source.kind === 'git'; return answer(enqueue(a, { trigger: 'manual' })); }
   if (m[2] === 'rollback') {
     const to = a.dpls.find((d) => dplId(a, d.seq) === body?.to_deployment_id || d.seq === body?.to_release);
     if (!to) return refuse(409, 'no_rollback_target', 'no rollback target with a built template');
-    a.autoDeploy = false; a.source = to.source; a.env = to.env;
-    return answer(enqueue(a, { trigger: 'rollback', reused: to.reused ?? to.seq, source: to.source, commit: to.commit, env: to.env, outcome: 'live', took: { ...FAST, build: 0 } }), { rolling_back_to: to.seq });
+    const ran = endPending();
+    a.autoDeploy = false; a.source = to.source; a.env = to.env; a.releaseCmd = to.cmd;
+    return answer(enqueue(a, { trigger: 'rollback', reused: to.reused ?? to.seq, source: to.source, commit: to.commit, env: to.env, outcome: 'live', took: { ...FAST, build: 0 } }), { rolling_back_to: to.seq, ...ran });
   }
+  const ran = m[2] === 'stop' ? endPending() : {};
   a.stopped = m[2] === 'stop'; a.asleep = false;
   if (m[2] !== 'stop') { a.booted = now; a.health = 'healthy'; }
-  return { id: a.id, op: m[2] };
+  return { id: a.id, op: m[2], state: appView(a, now).state, ...ran };
 }
 
+const mayHaveRun = (ds: Dpl[]) => (ds.some(sent) ? { release_cmd_may_have_run: true } : {});
 function brief(a: MockApp, d: Dpl, now: number) { const v = view(a, d, now); return { id: v.id, seq: v.seq, status: v.status }; }

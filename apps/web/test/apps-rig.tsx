@@ -45,7 +45,7 @@ export async function mount(api: any, element: ReactNode, run: (page: Page) => P
   const node = window.document.createElement('div');
   window.document.body.append(node);
   const root = createRoot(node);
-  const ui = { confirm: async (o: any) => { await o.action?.(); return true; }, toast: { success: (m: string) => toasts.push(m), error: (m: string) => toasts.push(`error: ${m}`) }, fmtDate: String, SearchInput: null };
+  const ui = { confirm: async (o: any) => { await o.action?.(); return true; }, toast: { success: (m: string) => toasts.push(m), info: (m: string) => toasts.push(m), error: (m: string) => toasts.push(`error: ${m}`) }, fmtDate: String, SearchInput: null };
   const button = (label: RegExp) => {
     const b = [...node.querySelectorAll('button')].find((x: any) => label.test(x.getAttribute('aria-label') || x.textContent));
     assert.ok(b, `no button ${label}`);
@@ -53,7 +53,7 @@ export async function mount(api: any, element: ReactNode, run: (page: Page) => P
   };
   const field = (label: string) => {
     const by = [...node.querySelectorAll('label')].find((l: any) => l.textContent.startsWith(label))?.getAttribute('for');
-    const f = node.querySelector(`input[aria-label="${label}"]`) ?? (by && [...node.querySelectorAll('input')].find((x: any) => x.id === by));
+    const f = node.querySelector(`:is(input, textarea)[aria-label="${label}"]`) ?? (by && [...node.querySelectorAll('input')].find((x: any) => x.id === by));
     assert.ok(f, `no field ${label}`);
     return f as any;
   };

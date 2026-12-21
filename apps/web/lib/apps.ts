@@ -10,9 +10,11 @@
 export type AppSource =
   | { kind: 'image'; image: string }
   | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; connection_id?: string; has_token?: boolean }
-  | { kind: 'source'; context_s3_key: string; dockerfile?: string };
+  | { kind: 'source'; context_s3_key: string; dockerfile?: string }
+  /** An uploaded folder served as it is, with no VM: there is nowhere to run a release command. */
+  | { kind: 'static'; bundle_s3_key: string; spa?: boolean };
 
-export type StepName = 'build' | 'boot' | 'health' | 'switch';
+export type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 export type StepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
 export type Step = { name: StepName; status: StepStatus; started_at?: string | null; finished_at?: string | null };
 export type Commit = { sha: string; branch?: string | null; message?: string | null; author?: string | null };
@@ -41,6 +43,8 @@ export type App = {
   volumes?: Record<string, AppVolumeMount> | null;
   /** Who can open its URL. The secret itself is never sent back, only whether there is one. */
   access_mode?: AccessMode; has_access_secret?: boolean;
+  /** Run once per deploy in the new image, before it goes live. The words as they are run: no shell unless they name one. */
+  release_cmd?: string[] | null;
 };
 
 /** A release in the list of every app's: the API says which app it is of. */
@@ -113,7 +117,7 @@ export const isAsleep = (a: Pick<App, 'state' | 'health'>) => a.state === 'sleep
  *  the answer says of the request itself is not part of the app. An answer that is not about the app changes nothing. */
 export function withAnswer(app: App | undefined, answer: any): App | undefined {
   if (!app || answer?.id !== app.id) return app;
-  const { op: _op, sandbox: _sandbox, deployment: _deployment, redeploy_queued: _queued, redeployed: _redeployed, ...now } = answer;
+  const { op: _op, sandbox: _sandbox, deployment: _deployment, redeploy_queued: _queued, redeployed: _redeployed, release_cmd_may_have_run: _ran, ...now } = answer;
   return { ...app, ...now };
 }
 
@@ -141,7 +145,8 @@ export function deploymentState(d: Deployment, serving = true): { label: string;
   switch (d.status) {
     case 'queued': return { label: 'Queued', tone: 'neutral' };
     case 'building': return { label: 'Building', tone: 'info' };
-    case 'booting': return { label: 'Starting', tone: 'info' };
+    // The release command runs while a deploy is booting; its step says so.
+    case 'booting': return { label: d.steps?.some((s) => s.name === 'release' && s.status === 'running') ? 'Releasing' : 'Starting', tone: 'info' };
     case 'checking': return { label: 'Checking', tone: 'info' };
     case 'live': case 'healthy': return serving ? { label: 'Live', tone: 'ok' } : { label: 'Stopped', tone: 'neutral' };
     // Superseded covers two different stories: it served and was replaced, or a newer deploy overtook it in the queue.
@@ -168,8 +173,8 @@ export const TRIGGER_LABEL: Record<string, string> = {
 
 /* ── steps ────────────────────────────────────────────────────────────────── */
 
-const ORDER: StepName[] = ['build', 'boot', 'health', 'switch'];
-export const STEP_LABEL: Record<StepName, string> = { build: 'Build', boot: 'Start', health: 'Health check', switch: 'Go live' };
+const ORDER: StepName[] = ['build', 'boot', 'health', 'switch'], WITH_RELEASE: StepName[] = ['build', 'release', 'boot', 'health', 'switch'];
+export const STEP_LABEL: Record<StepName, string> = { build: 'Build', release: 'Release', boot: 'Start', health: 'Health check', switch: 'Go live' };
 
 /** Which step an older API's failure belongs to, from its message, else from how far the release got. */
 function failedStep(d: Deployment): StepName {
@@ -182,9 +187,12 @@ function failedStep(d: Deployment): StepName {
   return !d.templateId ? 'build' : !d.sandboxId ? 'boot' : 'health';
 }
 
-/** The four steps in order, always all four. Without `steps` they are read off the status, with no timings. */
-export function stepsOf(d: Deployment): Step[] {
-  if (d.steps?.length) return ORDER.map((name) => d.steps!.find((s) => s.name === name) ?? { name, status: 'pending' as const });
+/** The steps in order, always all of them. Without `steps` they are read off the status, with no timings. The release
+ *  command's is there when it ran, and when the app has one (`releases`). */
+export function stepsOf(d: Deployment, releases = false): Step[] {
+  const ran = d.steps?.find((s) => s.name === 'release')?.status;
+  const order = ran && ((releases && d.source?.kind !== 'static') || (ran !== 'pending' && ran !== 'skipped')) ? WITH_RELEASE : ORDER;
+  if (d.steps?.length) return order.map((name) => d.steps!.find((s) => s.name === name) ?? { name, status: 'pending' as const });
   const upTo = (at: number, here: StepStatus, after: StepStatus): Step[] =>
     ORDER.map((name, i) => ({ name, status: i < at ? 'done' : i === at ? here : after }));
   switch (d.status) {
@@ -204,7 +212,7 @@ export function errorOf(d: Deployment): DeployError | null {
   return d.errorMessage ? { message: d.errorMessage } : null;
 }
 export const ERROR_TITLE: Record<string, string> = {
-  build_failed: 'The build failed', boot_failed: 'The app did not start', health_failed: 'The health check failed',
+  build_failed: 'The build failed', boot_failed: 'The app did not start', health_failed: 'The health check failed', release_failed: 'The release command failed',
   quota: 'A limit was reached', cancelled: 'Cancelled', internal: 'Something went wrong on our side',
 };
 
@@ -322,6 +330,24 @@ export function hostnameProblem(v: string): string | null {
   const ours = OURS.find((d) => atOrUnder(h, d));
   return ours ? `${h} is under ${ours}, a domain of this platform.` : null;
 }
+/* ── release command ───────────────────────────────────────────────────────── */
+
+const PLAIN_WORD = /^[\w@%+=:,./-]+$/;
+/** The command as one line. Words a shell would read otherwise are quoted, so the line means the same to one. */
+export function releaseLine(cmd?: string[] | null): string {
+  if (!cmd?.length) return '';
+  if (cmd.length === 3 && cmd[0] === 'sh' && cmd[1] === '-c') return cmd[2];
+  return cmd.map((w) => (PLAIN_WORD.test(w) ? w : `'${w.replaceAll("'", `'\\''`)}'`)).join(' ');
+}
+/** What the API is sent: plain words as they are, which needs no shell in the image; anything more goes through `sh`. */
+export function releaseCmd(line: string): string[] | null {
+  const text = line.trim(), words = text.split(/[ \t]+/);
+  if (!text) return null;
+  return words.length <= 64 && !words[0].includes('=') && words.every((w) => PLAIN_WORD.test(w)) ? words : ['sh', '-c', text];
+}
+export const releaseProblem = (line: string): string | null => (line.trim().length > 4096 ? 'Keep the release command under 4,096 characters.' : null);
+/** Said when a deploy was ended after its release command had been sent (`release_cmd_may_have_run`). */
+export const RELEASE_MAY_HAVE_RUN = 'The cancelled deployment’s release command may already have run.';
 
 /* ── volumes ──────────────────────────────────────────────────────────────── */
 
@@ -504,6 +530,7 @@ export function logLines(text: string): string[] {
 }
 export type LineTone = 'error' | 'warn' | 'step' | undefined;
 export function lineTone(line: string): LineTone {
+  if (line.startsWith('[release] ')) return /^\[release\] (\$ |exited 0$)/.test(line) ? 'step' : 'error';
   if (/^\s*(==>|---)/.test(line)) return /fail|error/i.test(line) ? 'error' : 'step';
   if (/\b(error|fatal|panic|exception|traceback|failed)\b/i.test(line) && !/\b(0|no) (errors?|failed)\b/i.test(line)) return 'error';
   return /\b(warn|warning|deprecated)\b/i.test(line) ? 'warn' : undefined;

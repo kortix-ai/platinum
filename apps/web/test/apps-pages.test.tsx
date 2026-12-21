@@ -107,6 +107,28 @@ const dom = (status: AppCustomDomain['status'], more: Partial<AppCustomDomain> =
 const link = (node: any) => !!node.querySelector('a[href="https://www.shop.dev"]');
 const domains = (listed: () => any) => reads(() => APP, (p) => (p.endsWith('/domains') ? listed() : undefined));
 
+test('a release command shows its step, and a cancel, a stop and a rollback say when it may already have run', async () => {
+  const steps = (release: 'running' | 'done', last: 'pending' | 'done') => [{ name: 'build' as const, status: 'done' as const }, { name: 'release' as const, status: release }, ...(['boot', 'health', 'switch'] as const).map((name) => ({ name, status: last }))];
+  const app: App = { ...APP, currentDeploymentId: 'dpl_2', release_cmd: ['npm', 'run', 'migrate'], deployments: [
+    { id: 'dpl_3', seq: 3, status: 'booting', steps: steps('running', 'pending') }, { id: 'dpl_2', seq: 2, status: 'live', steps: steps('done', 'done') },
+    { id: 'dpl_1', seq: 1, status: 'superseded', templateId: 't', steps: steps('done', 'done') },
+    { id: 'dpl_0', seq: 0, status: 'cancelled', error: { message: 'cancelled; its release command had been sent, and may have run' }, steps: steps('running', 'pending').map((s) => (s.name === 'build' ? s : { ...s, status: 'skipped' as const, started_at: s.name === 'release' ? '2026-01-01T00:00:00Z' : null })) }] };
+  const of = (id: string) => <AppPage key="app_1" route={{ page: 'deployment', id: 'app_1', deployment: id }} />;
+  const posts: string[] = [], post = async (p: string) => { posts.push(p.replace('/v1/apps/app_1/', '')); return { release_cmd_may_have_run: posts.length !== 4 }; };
+  await mount({ get: reads(() => app, (p) => (p.includes('/logs') ? { text: '', cursor: 0, done: true } : app.deployments!.find((d) => p.endsWith(d.id)))), post }, of('dpl_3'), async ({ node, press, show, toasts, text }) => {
+    assert.deepEqual([...node.querySelectorAll('.ap-step-name')].map((x: any) => x.textContent), ['Build', 'Release', 'Start', 'Health check', 'Go live']);
+    assert.match(text(), /Releasing/);
+    await press(/^Cancel$/);
+    await show(of('dpl_0')); assert.deepEqual([...node.querySelectorAll('.ap-step-time')].map((x: any) => x.textContent), ['Done', 'Stopped', 'Skipped', 'Skipped', 'Skipped']);
+    assert.match(text(), /Cancelled; its release command had been sent, and may have run\./);
+    await show(of('dpl_1')); await press(/^Roll back to this$/);
+    assert.equal(toasts.length, 2); for (const t of toasts) assert.match(t, /release command may already have run/);
+    await press(/^Roll back to this$/); await press(/^Roll back to this$/);
+    assert.equal(toasts.length, 3, 'said only when it may have');
+  });
+  assert.deepEqual(posts, ['deployments/dpl_3/cancel', 'rollback', 'rollback', 'rollback']);
+});
+
 test('an added domain shows its records at once, and is asked about until it is verified', async () => {
   let listed: AppCustomDomain[] = [];
   await mount({ get: domains(() => listed), post: async () => (listed = [dom('pending')])[0] }, page('overview'), async ({ node, text, polls, type, press }) => {
@@ -327,4 +349,16 @@ test('with one VM throughout, and with an API that gives no limit with a sample,
   for (const c of [one, older]) { assert.equal(c.axis, '1 GiB'); assert.deepEqual(c.captions, ['768 MiB of 1 GiB', '512 MiB of 1 GiB']); assert.deepEqual(c.heights, [50, 25.5]); }
   // Kept from before the API gave limits, next to newer ones: against today's limit.
   assert.deepEqual((await memoryChart([[512], [2048, 3072, 3]], 3072)).captions, ['2 GiB of 3 GiB', '512 MiB of 3 GiB']);
+});
+
+test('the release command is saved from Settings, and a static site has no such field', async () => {
+  let app: App = { ...APP, release_cmd: null }; const sent: any[] = [];
+  const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press }) => {
+    const box = node.querySelector('textarea[aria-label="Release command"]');
+    await act(async () => { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(box), 'value')!.set!.call(box, 'npm run migrate'); box.dispatchEvent(new (globalThis as any).window.Event('input', { bubbles: true })); });
+    await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ release_cmd: ['npm', 'run', 'migrate'] }]);
+  await mount({ get: reads(() => ({ ...app, source: { kind: 'static', bundle_s3_key: 'k' } })) }, page('settings'), async ({ text }) => assert.doesNotMatch(text(), /Release command/));
 });

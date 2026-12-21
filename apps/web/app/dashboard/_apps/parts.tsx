@@ -11,7 +11,7 @@ import { Badge } from '@/components/ui/feedback';
 import { Button, type ButtonVariant } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import {
-  afterDeployHref, appState, appsHref, canRollBack, commitUrl, deploymentState, durationOf, errText, fmtDuration, isActive, parseAppsHash, releaseTitle,
+  afterDeployHref, appState, appsHref, canRollBack, commitUrl, deploymentState, durationOf, errText, fmtDuration, isActive, parseAppsHash, releaseTitle, RELEASE_MAY_HAVE_RUN,
   shortSha, TRIGGER_LABEL, withAnswer, type App, type AppSource, type AppsRoute, type Deployment, type StepStatus, type Tone,
 } from '@/lib/apps';
 
@@ -142,7 +142,11 @@ export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_de
   const base = `/v1/apps/${app?.id}`;
   const run = async (name: string, fn: () => Promise<any>) => {
     setBusy(name);
-    try { return await change(fn, withAnswer); } catch (e) { ui.toast.error(errText(e)); } finally { setBusy(''); }
+    try {
+      const r = await change(fn, withAnswer);
+      if (r?.release_cmd_may_have_run) ui.toast.info(RELEASE_MAY_HAVE_RUN);
+      return r;
+    } catch (e) { ui.toast.error(errText(e)); } finally { setBusy(''); }
   };
   return {
     busy,
@@ -157,7 +161,7 @@ export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_de
       await run('rollback', async () => { const r = await api.post(`${base}/rollback`, { to_deployment_id: d.id }, { quiet: true }); go(afterDeployHref(app!.id, r)); return r; });
     },
     cancel: (d: Deployment) => run('cancel', async () => {
-      try { await api.post(`${base}/deployments/${d.id}/cancel`, {}, { quiet: true }); } catch (e: any) {
+      try { return await api.post(`${base}/deployments/${d.id}/cancel`, {}, { quiet: true }); } catch (e: any) {
         if (e?.body?.code !== 'not_cancellable') throw e;
         ui.toast.info('Too late to cancel: this deployment is already going live.');
       }

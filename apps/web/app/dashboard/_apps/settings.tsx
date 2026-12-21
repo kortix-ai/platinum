@@ -1,27 +1,27 @@
 'use client';
 
-// An app's settings: source, runtime, volumes, sleep when idle, who can open it, auto-deploy, the push webhook, delete.
-// Edits wait for Save, and the bar says whether saving redeploys.
+// An app's settings: source, runtime, release command, volumes, sleep when idle, who can open it, auto-deploy, the push webhook,
+// delete. Edits wait for Save, and the bar says whether saving redeploys.
 
 import { useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
 import { CopySimple, Eye, EyeSlash, GlobeSimple, Key, Password, Rocket } from '@phosphor-icons/react';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Checkbox, Switch } from '@/components/ui/choice';
-import { Field, Input } from '@/components/ui/field';
+import { Field, Input, Textarea } from '@/components/ui/field';
 import { NumberField } from '@/components/ui/number-input';
 import {
-  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
+  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, releaseCmd, releaseLine, releaseProblem, RELEASE_MAY_HAVE_RUN, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
 } from '@/lib/apps';
 import { Copy, go, SourceMark, useApps, type Change, type Draft } from './parts';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
 import { useOrgVolumes, VolumesEditor } from './volumes-editor';
 
 export type RuntimeForm = { port: string; health: string; cpu: string; ram: string; disk: string };
-export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null; volumes: VolumeRow[]; access: AccessForm };
+export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null; volumes: VolumeRow[]; access: AccessForm; release: string };
 
 export const draftOf = (a: App): SettingsDraft => ({
-  from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth, sleep: sleepForm(a.sleep_after_minutes), volumes: volumeRows(a.volumes), access: accessForm(a),
+  from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth, sleep: sleepForm(a.sleep_after_minutes), volumes: volumeRows(a.volumes), access: accessForm(a), release: releaseLine(a.release_cmd),
   run: { port: String(a.port ?? ''), health: a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? '') },
 });
 
@@ -35,6 +35,7 @@ export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, 
   if (d.run.health.trim() !== was.run.health) body.health_path = healthPath(d.run.health);
   if (d.allowAuth !== was.allowAuth) body.health_allow_auth = d.allowAuth;
   if (a.volumes !== undefined && volumesChanged(d.volumes, was.volumes)) body.volumes = volumesValue(d.volumes);
+  if (a.release_cmd !== undefined && d.release.trim() !== was.release.trim()) body.release_cmd = releaseCmd(d.release);
   const deploys = Object.keys(body).length > 0;
   if (d.name.trim() !== was.name) body.name = d.name.trim() || null;
   if (a.sleep_after_minutes !== undefined && d.sleep !== was.sleep) body.sleep_after_minutes = sleepValue(d.sleep);
@@ -60,7 +61,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
   const org = useOrgVolumes(app.volumes !== undefined, d.volumes.map((r) => r.volume));
 
   const save = async () => {
-    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || sleepProblem(d.sleep) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
+    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || releaseProblem(d.release) || sleepProblem(d.sleep) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
     if (problem) { form.refuse(problem); return; }
     const r = await form.save(() => api.patch(`/v1/apps/${app.id}`, body, { quiet: true }), withAnswer) as any;
     if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r));
@@ -73,11 +74,13 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
     setAuto(null);
   };
   const del = async () => {
+    let gone: any;
     if (!await ui.confirm({
       title: `Delete ${app.slug}?`, body: 'The app stops, its URL goes away, and its deployments and variables are deleted. This cannot be undone.', confirmWord: app.slug, confirmLabel: 'Delete', danger: true,
-      action: () => api.del(`/v1/apps/${app.id}`, { quiet: true }),
+      action: async () => { gone = await api.del(`/v1/apps/${app.id}`, { quiet: true }); },
     })) return;
     ui.toast.success(`${app.slug} was deleted`);
+    if (gone?.release_cmd_may_have_run) ui.toast.info(RELEASE_MAY_HAVE_RUN);
     go('#apps');
   };
   return (
@@ -97,6 +100,8 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
       {isGit && app.auto_deploy === undefined && app.git_webhook && <section><h2 className="ap-h">Deploy on push</h2><Webhook hook={app.git_webhook} /></section>}
       <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} onChange={(p) => change({ run: { ...d.run, ...p } })} />
         {app.health_allow_auth !== undefined && <Checkbox label="Healthy on 401 and 403 too" checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>
+      {app.release_cmd !== undefined && app.source?.kind !== 'static' && <section><h2 className="ap-h">Release command</h2>
+        <Textarea aria-label="Release command" className="ap-cmd" rows={Math.min(8, d.release.split('\n').length)} value={d.release} placeholder="npm run migrate" spellCheck={false} autoComplete="off" autoCapitalize="off" onChange={(e) => change({ release: e.target.value })} /></section>}
       {app.volumes !== undefined && <section><h2 className="ap-h">Volumes</h2>
         <VolumesEditor rows={d.volumes} org={org} onChange={(volumes) => change({ volumes })} />
         {isGit && body.volumes !== undefined && <p className="ap-sub" role="status">The push webhook’s secret changes with the mounts. After saving, update the secret in the repository’s webhook settings.</p>}</section>}
