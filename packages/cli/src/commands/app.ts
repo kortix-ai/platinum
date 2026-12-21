@@ -1,10 +1,9 @@
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, forwardsArgs, handler, note, portSegment, resourceIdSegment } from '../util';
+import { GLOBAL_ARGS, handler, note, portSegment, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { dockerfileOf, exposedPort, isFolder, pack, slugOf } from './appFolder';
-import { execOutcome } from './sandbox';
 
 const st = (s: string) => s === 'running' || s === 'live' ? paint.green(s) : /fail/.test(s) ? paint.red(s) : paint.yellow(s);
 const COLS: Column[] = [
@@ -223,91 +222,6 @@ const logs = defineCommand({
     process.stdout.write((typeof r === 'string' ? r : (r?.logs ?? JSON.stringify(r, null, 2))) + '\n');
   }),
 });
-/** The argv `pt app exec` sends: one operand is a shell command line, run as
- *  written; several are a program and its arguments, sent as they are. */
-export function appExecCmd(args: { _?: unknown[]; command?: unknown }): string[] {
-  const words = (Array.isArray(args._) ? args._ : []).slice(1).map(String);
-  return words.length <= 1 ? ['sh', '-c', String(args.command)] : words;
-}
-
-/** A flag's values, [] when it was not given. Given bare it reads as '' (`--no-x` as
- *  false): refused, or the command would run without what was asked for. */
-function flagValues(args: Record<string, unknown>, name: string): string[] {
-  if (args[name] === undefined) return [];
-  const all = [args[name]].flat();
-  if (all.some((v) => typeof v !== 'string' || v === '')) throw new CliError(`--${name} needs a value`);
-  return all as string[];
-}
-function flagValue(args: Record<string, unknown>, name: string): string | undefined {
-  const all = flagValues(args, name);
-  if (all.length > 1) throw new CliError(`--${name} was given ${all.length} times; give it once`);
-  return all[0];
-}
-
-/** Refuses `--cwd=` and the like before the `--`: the parser gives an empty
- *  assignment the NEXT word, so `--cwd= echo whoami` ran whoami in echo/. */
-export function refuseEmptyAssignments(rawArgs: string[]): void {
-  const dd = rawArgs.indexOf('--');
-  const bare = (dd < 0 ? rawArgs : rawArgs.slice(0, dd)).find((a) => /^-[^=]+=$/.test(a));
-  if (bare) throw new CliError(`${bare.slice(0, -1)} needs a value`);
-}
-
-/** `--env "K=V,K2=V2"`, repeatable, as the plain map /exec takes. */
-export function execEnv(args: Record<string, unknown>): Record<string, string> | undefined {
-  const all = flagValues(args, 'env');
-  if (!all.length) return undefined;
-  const env = Object.entries(parseEnv(all.join(','), 'env')).map(([k, v]) => [k, v.value]);
-  if (!env.length) throw new CliError('--env needs KEY=value');
-  return Object.fromEntries(env);
-}
-
-/** `--timeout` seconds as the API's `timeout_ms` (undefined = its default, 30 s). */
-export function execTimeout(args: Record<string, unknown>): number | undefined {
-  const raw = flagValue(args, 'timeout');
-  if (raw === undefined) return undefined;
-  const secs = Number(raw);
-  if (!Number.isFinite(secs) || secs <= 0) throw new CliError('--timeout must be a positive number of seconds');
-  return Math.max(Math.round(secs * 1000), 100);
-}
-
-const exec = forwardsArgs(defineCommand({
-  meta: {
-    name: 'exec',
-    description: "Run a command in the app's live VM: `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…`. "
-      + 'Waits for it (default deadline 30s, --timeout to raise it, about 85s at most). Each of stdout and stderr returns at most 1 MiB.',
-  },
-  args: {
-    ...GLOBAL_ARGS,
-    id: { type: 'positional', required: true, description: 'App id' },
-    // Checked in run, so that a word an empty flag took is not reported as a missing command.
-    command: { type: 'positional', required: false, description: 'A shell command (one quoted string), or a program and its arguments (put -- first when they have flags)' },
-    cwd: { type: 'string', description: 'Directory to run it in' },
-    env: { type: 'string', description: 'Variables for this command only "K=V,K2=V2". Repeatable' },
-    timeout: { type: 'string', description: 'Command deadline in seconds (default 30; exits 124 when reached)' },
-    json: { type: 'boolean', description: 'Print the answer as JSON (same as -o json)' },
-  },
-  run: handler(async (ctx, args) => {
-    const id = resourceIdSegment(args.id);
-    if (args.command === undefined) throw new CliError('which command?', "e.g. `pt app exec ID 'ls /app'` or `pt app exec ID -- ls -la /app`");
-    const body: Record<string, unknown> = { cmd: appExecCmd(args) };
-    const cwd = flagValue(args, 'cwd'), env = execEnv(args), timeoutMs = execTimeout(args);
-    if (cwd !== undefined) body.cwd = cwd;
-    if (env) body.env = env;
-    if (timeoutMs !== undefined) body.timeout_ms = timeoutMs;
-    const raw = await ctx.client.post(`/v1/apps/${id}/exec`, body);
-    const r = execOutcome(raw);
-    // Not process.exit(): it drops what a pipe has not taken yet, and an answer can be megabytes.
-    process.exitCode = r.exit_code;
-    const format = args.json ? 'json' : ctx.output;
-    if (format !== 'table') return render(raw, format);
-    if (r.stdout) process.stdout.write(r.stdout);
-    if (r.stderr) process.stderr.write(r.stderr);
-    if (raw?.truncated) process.stderr.write(paint.yellow('•') + ' output cut at 1 MiB per stream; write it to a file to read it all\n');
-    if (r.timed_out) process.stderr.write(paint.red('✗ ') + `command timed out after ${Math.round((timeoutMs ?? 30_000) / 1000)}s\n`);
-    else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + r.error + '\n');
-  }, { resourceIds: false, checkRaw: refuseEmptyAssignments }),
-}));
-
 const open = defineCommand({
   meta: { name: 'open', description: 'Open the app\'s URL in the browser.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
@@ -338,7 +252,7 @@ function lifecycle(name: string, verb: string, done: string) {
 export const appCommand = defineCommand({
   meta: { name: 'app', description: 'Manage on-demand apps.' },
   subCommands: {
-    list, ls: list, get, create, deploy, env, deployments, cancel, rollback, logs, exec, open,
+    list, ls: list, get, create, deploy, env, deployments, cancel, rollback, logs, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
     rm, delete: rm,
   },

@@ -10,7 +10,7 @@
 import { runCommand, showUsage, defineCommand, type CommandDef } from 'citty';
 import { VERSION } from './version';
 import { updateCheck } from './update';
-import { doesForwardArgs, fail } from './util';
+import { fail } from './util';
 import { CliError } from './context';
 import { paint } from './output';
 import { initCommand } from './commands/init';
@@ -276,6 +276,7 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
 
 (async () => {
   if (rawArgs[0] === '--version' || rawArgs[0] === '-V') { process.stdout.write(VERSION + '\n'); return; }
+  const wantsHelp = rawArgs.includes('--help') || rawArgs.includes('-h');
   // A bare `ptxp` typed by a person is onboarding (internal.ts); scripts and
   // pipes still get the usage text.
   if (INTERNAL && rawArgs.length === 0 && INTERNAL.experience && process.stdin.isTTY && process.stderr.isTTY) {
@@ -284,10 +285,6 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   }
   if (rawArgs.length === 1 && INTERNAL?.bareDefaults[rawArgs[0]]) rawArgs.push(INTERNAL.bareDefaults[rawArgs[0]]);
   const w = walk(rawArgs.filter((a) => a !== '--help' && a !== '-h'));
-  // Of a command that runs another, what follows `--` is the other's: `pt app exec ID -- ls --help` asks ls.
-  const dd = doesForwardArgs(w.cmd) ? rawArgs.indexOf('--') : -1;
-  const own = dd < 0 ? rawArgs : rawArgs.slice(0, dd);
-  const wantsHelp = own.includes('--help') || own.includes('-h');
   if (w.badToken) unknownCommand(w);
   if (wantsHelp || (w.cmd as any).subCommands) { await printUsage(w); process.exit(0); }   // explicit help, or a bare namespace
   try {

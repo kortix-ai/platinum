@@ -490,13 +490,30 @@ function beginExec(sandboxId: string): () => void {
   };
 }
 
-export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 30000): Promise<ExecResult> {
+/**
+ * One command in the guest, its whole reply held to MAX_RPC_REPLY_BYTES by the
+ * host. `maxOutputBytes` also bounds what the guest itself keeps of it: without
+ * one the guest holds all a command prints until it ends, however much. Past it
+ * the guest drops the output, lets the command finish and says how much there
+ * was, thrown here as the RpcReplyTooLarge the host's refusal is. A guest from
+ * before max_output_bytes ignores the field, so there only the host's cap holds.
+ */
+export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 30000, maxOutputBytes?: number): Promise<ExecResult> {
   const end = beginExec(sandboxId);
   try {
-    return await rpcJSON<ExecResult>(sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs }, timeoutMs + 2000);
+    const r = await rpcJSON<ExecResult>(
+      sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs, ...(maxOutputBytes ? { max_output_bytes: maxOutputBytes } : {}) }, timeoutMs + 2000);
+    if (maxOutputBytes && r?.output_too_large === true) throw guestOutputTooLarge(r, maxOutputBytes);
+    return r;
   } finally {
     end();
   }
+}
+
+/** The guest's answer in place of output over the cap it was given. */
+function guestOutputTooLarge(r: ExecResult, cap: number): RpcReplyTooLarge {
+  const n = Number.isSafeInteger(r.output_bytes) ? r.output_bytes! : null;
+  return new RpcReplyTooLarge(`guest: output ${n ?? '?'} bytes over the ${cap} byte cap`, n, cap);
 }
 
 /**
@@ -523,10 +540,7 @@ export async function execInvmLargeReply(
   try {
     const r = await rpcJSON<ExecResult | StreamedExecReply>(
       sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs, max_output_bytes: cap }, timeoutMs + 2000, { maxBytes: cap, org });
-    if (!isStreamedExecReply(r) && r?.output_too_large === true) {
-      const n = Number.isSafeInteger(r.output_bytes) ? r.output_bytes! : null;
-      throw new RpcReplyTooLarge(`guest: output ${n ?? '?'} bytes over the ${cap} byte cap`, n, cap);
-    }
+    if (!isStreamedExecReply(r) && r?.output_too_large === true) throw guestOutputTooLarge(r, cap);
     return r;
   } finally {
     end();

@@ -19,7 +19,7 @@ import {
   CACHE_SIZE_GB_MAX, CACHE_TAG_PATTERN, RUNNER_IMAGES, RUNNER_SIZES,
   type RunnerCacheMount, type RunnerCreateOptions, type RunnerFinishResult, type RunnerImage, type RunnerSize,
 } from '@platinum-dev/sdk';
-import { GLOBAL_ARGS, forwardsArgs, handler, note, parseTtl, resourceIdSegment, sdk, spinner, viaSdk } from '../util';
+import { GLOBAL_ARGS, handler, note, parseTtl, resourceIdSegment, sdk, spinner, viaSdk } from '../util';
 import { paint, render, termSafe, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
 import { openTerminal, execCommand } from './sandbox';
@@ -169,7 +169,7 @@ const create = defineCommand({
   }),
 });
 
-const run = forwardsArgs(defineCommand({
+const run = defineCommand({
   meta: {
     name: 'run',
     description: "Run a command in a runner VM and stream its output: `pt runner run ID -- make test`. Exits with the command's status.",
@@ -215,7 +215,7 @@ const run = forwardsArgs(defineCommand({
     if (final.timed_out) process.stderr.write(paint.red('✗ ') + 'command hit its --timeout and was killed\n');
     process.exit(exitStatus(final));
   }, { resourceIds: false }),
-}));
+});
 
 async function runnerSsh(ctx: Ctx, ref: string) {
   const jobId = parseJobRef(ref);

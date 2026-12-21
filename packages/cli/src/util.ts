@@ -30,13 +30,6 @@ export function noFlag(args: Record<string, unknown>, name: string): boolean {
   return args[`no-${name}`] === true || args[name] === false;
 }
 
-const FORWARDING = new WeakSet<object>();
-/** Marks a command that hands what follows `--` to a program it runs. There
- *  `--help` is that program's; after any other command's `--` it is still ours
- *  (main.ts), so `pt app rm ID -- --help` prints usage and deletes nothing. */
-export function forwardsArgs<T extends object>(cmd: T): T { FORWARDING.add(cmd); return cmd; }
-export const doesForwardArgs = (cmd: object): boolean => FORWARDING.has(cmd);
-
 export function resourceIdSegment(value: unknown, label = 'resource id'): string {
   const id = String(value ?? '');
   if (id.length < 1 || id.length > 128 || !STABLE_RESOURCE_ID.test(id)) {
@@ -84,12 +77,10 @@ export function fail(e: unknown): never {
 // throw through fail() so errors are consistent + exit non-zero.
 export function handler(
   fn: (ctx: Ctx, args: any) => unknown | Promise<unknown>,
-  // checkRaw sees the words as typed, before any flag's value is used.
-  opts: { auth?: boolean; resourceIds?: boolean; checkRaw?: (rawArgs: string[]) => void } = {},
+  opts: { auth?: boolean; resourceIds?: boolean } = {},
 ) {
-  return async (c: { args: any; rawArgs?: string[] }) => {
+  return async (c: { args: any }) => {
     try {
-      opts.checkRaw?.(c.rawArgs ?? []);
       if (opts.resourceIds !== false) validatePorcelainResourceArgs(c.args);
       const ctx = resolveCtx(pickGlobalFrom(c.args), opts.auth !== false);
       await fn(ctx, c.args);

@@ -13,13 +13,13 @@ import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factorie
 
 process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
 
-type Exec = (id: string, cmd: string[], timeoutMs?: number) => Promise<any>;
+type Exec = (id: string, cmd: string[], timeoutMs?: number, maxOutputBytes?: number) => Promise<any>;
 const realInvm = { ...(await import('../invmAgent')) };
 let guest: Exec | null = null;
 const sent: string[][] = [];
 mock.module('../invmAgent', () => ({
   ...realInvm,
-  execInvm: (id: string, cmd: string[], t?: number) => (guest ? guest(id, cmd, t) : realInvm.execInvm(id, cmd, t)),
+  execInvm: (id: string, cmd: string[], t?: number, max?: number) => (guest ? guest(id, cmd, t, max) : realInvm.execInvm(id, cmd, t, max)),
 }));
 
 const { appsRoute } = await import('../api/apps');
@@ -113,6 +113,12 @@ dbTest('only an org that has apps, owns the app and may write apps reaches the V
   as(org, { scopes: ['apps:read'] });
   const ro = await call('POST', `/${id}/exec`, { cmd: ['true'] });
   expect([ro.status, ro.body.code, ro.body.required]).toEqual([403, 'insufficient_scope', 'apps:write']);
+  // Its own app, its own key, and Apps taken away again.
+  as(org);
+  await patchOrgOverride(org, { unset: ['apps'] }, ACTOR);
+  const revoked = await call('POST', `/${id}/exec`, { cmd: ['true'] });
+  await patchOrgOverride(org, { set: { apps: 20 } }, ACTOR);
+  expect([revoked.status, revoked.body.code]).toEqual([404, 'not_found']);
   expect(sent).toEqual([]);
   as(org, { scopes: ['apps:write'] });
   expect((await call('POST', `/${id}/exec`, { cmd: ['true'] })).body.exit_code).toBe(0);
@@ -138,6 +144,17 @@ dbTest('an app with no live VM answers 409 not_running and runs nothing', async 
   const none = await call('POST', `/${id}/exec`, { cmd: ['true'] });
   expect([none.status, none.body.code]).toEqual([409, 'not_running']);
   expect(sent).toEqual([]);
+});
+
+dbTest('the command goes to the live VM, for as long as asked, with a bound on what the guest keeps', async () => {
+  const id = await liveApp();
+  const [{ current_sandbox_id: sbx }] = await pg`SELECT current_sandbox_id FROM apps WHERE id = ${id}`;
+  as(org);
+  const got: unknown[][] = [];
+  guest = async (...a) => { got.push(a); return { ok: true, exit_code: 0, stdout: '', stderr: '' }; };
+  await call('POST', `/${id}/exec`, { cmd: ['true'], timeout_ms: 1_234 });
+  await call('POST', `/${id}/exec`, { cmd: ['true'] });
+  expect(got).toEqual([[sbx, ['true'], 1_234, 16 * 1024 * 1024], [sbx, ['true'], 30_000, 16 * 1024 * 1024]]);
 });
 
 dbTest('a bad body is a 400 and never reaches the VM', async () => {
@@ -251,6 +268,13 @@ dbTest('each stream is held to 1 MiB without cutting a character, and says so', 
   expect(Buffer.byteLength(r.body.stdout)).toBe(1024 * 1024 - 1);
   expect(r.body.stdout).toBe('€'.repeat(349_525));
   expect(typeof r.body.duration_ms).toBe('number');
+  // stderr on its own, and both at once.
+  guest = async () => ({ ok: true, exit_code: 0, stdout: 'small', stderr: big });
+  const e = await call('POST', `/${id}/exec`, { cmd: ['x'] });
+  expect([e.body.truncated, e.body.stdout, e.body.stderr === '€'.repeat(349_525)]).toEqual([true, 'small', true]);
+  guest = async () => ({ ok: true, exit_code: 0, stdout: big, stderr: big });
+  const both = await call('POST', `/${id}/exec`, { cmd: ['x'] });
+  expect([both.body.truncated, Buffer.byteLength(both.body.stdout), Buffer.byteLength(both.body.stderr)]).toEqual([true, 1024 * 1024 - 1, 1024 * 1024 - 1]);
 
   guest = async () => ({ ok: false, exit_code: -1, stdout: 'part', stderr: '', error: 'timeout', timed_out: true });
   const t = await call('POST', `/${id}/exec`, { cmd: ['sleep', '99'], timeout_ms: 100 });
@@ -265,7 +289,8 @@ dbTest('each stream is held to 1 MiB without cutting a character, and says so', 
 dbTest('output over the reply cap is a 413 that says the command ran, not an unreachable VM', async () => {
   const id = await liveApp();
   as(org);
-  for (const e of [new realInvm.RpcReplyTooLarge('oversized framed reply', 17_000_000), new Error('vsock rpc 502: oversized framed reply 17000000')]) {
+  for (const e of [new realInvm.RpcReplyTooLarge('oversized framed reply', 17_000_000), new Error('vsock rpc 502: oversized framed reply 17000000'),
+    new realInvm.RpcReplyTooLarge('guest: output 40000000 bytes over the 16777216 byte cap', 40_000_000, 16 * 1024 * 1024)]) {
     guest = async () => { throw e; };
     const r = await call('POST', `/${id}/exec`, { cmd: ['cat', '/dev/zero'] });
     expect([r.status, r.body.code, r.body.max_bytes]).toEqual([413, 'output_too_large', 16 * 1024 * 1024]);
