@@ -1569,7 +1569,10 @@ export async function cordonUnhealthyHosts(): Promise<void> {
                       FROM ${hostCommands} hc
                      WHERE hc.sandbox_id = s.id
                        AND hc.status IN ('pending','in_progress')),
-                   s.created_at) < NOW() - INTERVAL '90 seconds')::int`;
+                   s.created_at) < NOW() - INTERVAL '90 seconds'
+                     -- Once the host is at a boot with GPUs, it pins all of the RAM first (hostCommandPolicy.ts gpuPinS).
+                     - make_interval(secs => CASE WHEN s.gpus > 0 AND EXISTS (SELECT 1 FROM ${hostCommands} p
+                         WHERE p.sandbox_id = s.id AND p.status = 'in_progress') THEN s.ram_mb / 1024 ELSE 0 END))::int`;
   const stuckBootsExpr = stuckBootsFor(sql`h.id`);
 
   // GUARD 1 — the symptom has to be that work is not FINISHING here.

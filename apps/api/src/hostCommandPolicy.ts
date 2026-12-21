@@ -480,11 +480,20 @@ export function stopVisibilityTimeoutSql(ramMb: SQL): SQL {
   END)`;
 }
 
+/** What a boot with GPUs may take on top of any other: the host pins and zeroes
+ *  all of its RAM before the guest's first instruction, and waits a second per
+ *  GiB more for it (gpuReadyTimeout, host-agent gpu.go). 0 without GPUs. */
+export function gpuPinS(row: { gpus?: number | null; ramMb?: number | null } | null | undefined): number {
+  return Number(row?.gpus) > 0 ? Math.ceil(Number(row?.ramMb ?? 0) / 1024) : 0;
+}
+
 /** Visibility timeout for sandbox.start on a sandbox with a `diskGb` rootfs: the
  *  op table's value for the resume itself, plus the staging clone this start may
- *  have to wait out (awaitSnapStaging, pause.go) when it races its own stop. */
-export function startVisibilityTimeoutS(diskGb: number | null | undefined): number {
-  return POLICIES['sandbox.start'].visibilityTimeoutS + stageCloneBudgetS(diskGb);
+ *  have to wait out (awaitSnapStaging, pause.go) when it races its own stop.
+ *  With GPUs (`box`), plus the pinning of each of the host's two boot attempts
+ *  (bootWithoutVolumesIfNotReady, pause.go). */
+export function startVisibilityTimeoutS(diskGb: number | null | undefined, box?: Parameters<typeof gpuPinS>[0]): number {
+  return POLICIES['sandbox.start'].visibilityTimeoutS + stageCloneBudgetS(diskGb) + 2 * gpuPinS(box);
 }
 
 // ── Backup deadline (sandbox.backup) ────────────────────────────────────────
@@ -1151,7 +1160,7 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
       return { s: s3OffloadVisibilityTimeoutS(measured == null ? null : Number(measured), row?.diskGb,
         op === 'sandbox.archive' ? row?.ramMb : null) };
     }
-    return forStart ? { s: startVisibilityTimeoutS(row?.diskGb), row } : { s: stopVisibilityTimeoutS(row?.ramMb), row };
+    return forStart ? { s: startVisibilityTimeoutS(row?.diskGb, row), row } : { s: stopVisibilityTimeoutS(row?.ramMb), row };
   } catch (e: any) {
     // Say so. A degrade that is silent is a degrade nobody fixes: if this query
     // ever breaks outright (renamed column, permissions) every stop would quietly
@@ -1353,7 +1362,7 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
   if (snapshot && (args.op !== 'sandbox.start' || snapshot.hasLiveSecrets || (snapshot.hasVolMounts && !atomicHeld) || snapshot.hostId !== args.hostId)) throw new Error('invalid resident preparation');
   const buildArgs = snapshot ? { ...args,
     replayKnown: { ...snapshot, hasLiveSecrets: false, hasVolMounts: false },
-    visibilityTimeoutS: startVisibilityTimeoutS(snapshot.diskGb),
+    visibilityTimeoutS: startVisibilityTimeoutS(snapshot.diskGb, snapshot),
     payload: withStartShape(args.payload, snapshot),
   } : args;
   if (opts.readOnlyStart && args.op !== 'sandbox.start') throw new Error('read-only preparation requires sandbox.start');
@@ -1378,7 +1387,7 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
     noteBootCommand(args.sandboxId, args.op, id); // bootOrgHint.ts, as commandRow
     return { id, hostId: args.hostId, sandboxId: args.sandboxId!, op: args.op,
       payload: withGuestSrso(args, withDiskLimits(args, { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true }, replay.orgId), replay),
-      visibilityTimeoutS: startVisibilityTimeoutS(atomicHeld.diskGb) + (vol.hasRw ? VOL_FLUSH_EXTRA_S : 0),
+      visibilityTimeoutS: startVisibilityTimeoutS(atomicHeld.diskGb, atomicHeld) + (vol.hasRw ? VOL_FLUSH_EXTRA_S : 0),
       status: 'pending', maxAttempts: args.maxAttempts ?? policyFor(args.op).maxAttempts };
   })() : commandRow(buildArgs, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; },
     opts.speculativeHeldStart ? (ctx) => { heldSnapshot = ctx; } : undefined);

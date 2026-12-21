@@ -39,6 +39,7 @@ import { db } from './db/client';
 import { orphanBackups } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { s3Cfg, makeClient } from './s3';
+import { CPU_MAX_WITHOUT_GPU, RAM_MAX_MB_WITHOUT_GPU } from './gpu';
 
 type BackupObject = { key: string; sizeBytes: number; modifiedAt: Date | null };
 
@@ -344,8 +345,27 @@ export async function reapOrphanBackups(opts: { dryRun: boolean; limit?: number 
   return { deleted, bytes, skipped, failed, candidates: candidates.length };
 }
 
+/**
+ * How many GPUs the billing records prove a sandbox had, or null when it had
+ * some and they do not say how many. A compute segment holds the count. A
+ * minute row holds only GPU-seconds, and a size no sandbox without a GPU can
+ * have (gpu.ts) says no more than that there was one.
+ */
+async function provenGpus(sandboxId: string, sizeClasses: (string | null)[]): Promise<number | null> {
+  const [r] = await db.execute(sql`
+    SELECT (SELECT array_agg(DISTINCT gpus) FROM billing_usage_segments WHERE sandbox_id = ${sandboxId} AND gpus > 0) AS counts,
+           EXISTS (SELECT 1 FROM billing_events WHERE sandbox_id = ${sandboxId} AND gpu_secs > 0) AS used`) as any[];
+  const counts = (r?.counts ?? []) as number[];
+  if (counts.length === 1) return Number(counts[0]);
+  const big = sizeClasses.some((c) => {
+    const s = specFromSizeClasses([c]);
+    return !!s && (s.cpu > CPU_MAX_WITHOUT_GPU || s.ramMb > RAM_MAX_MB_WITHOUT_GPU);
+  });
+  return counts.length || r?.used || big ? null : 0;
+}
+
 type AdoptResult =
-  | { ok: true; sandboxId: string; orgId: string; cpu: number; ramMb: number; diskGb: number; s3Key: string }
+  | { ok: true; sandboxId: string; orgId: string; cpu: number; ramMb: number; diskGb: number; gpus: number; s3Key: string }
   | { ok: false; status: number; code: string; error: string };
 
 /**
@@ -396,10 +416,17 @@ export async function adoptOrphanBackup(args: {
 
   const classRows = await db.execute(sql`
     SELECT DISTINCT size_class FROM billing_events WHERE sandbox_id = ${sandboxId}`) as any[];
-  const spec = specFromSizeClasses(classRows.map(r => r.size_class as string | null));
+  const classes = classRows.map(r => r.size_class as string | null);
+  const spec = specFromSizeClasses(classes);
   if (!spec) {
     return { ok: false, status: 409, code: 'spec_unprovable',
       error: `no billing row proves cpu/ram/disk for ${sandboxId} — rebuild the row by hand` };
+  }
+  // Without its GPUs in the row, the restore would boot it on a host that has none.
+  const gpus = await provenGpus(sandboxId, classes);
+  if (gpus === null) {
+    return { ok: false, status: 409, code: 'gpus_unprovable',
+      error: `${sandboxId} (${spec.cpu} vCPU, ${spec.ramMb} MB) had a GPU, and no billing record proves how many — rebuild the row by hand` };
   }
 
   // The template gate is the cross-org guard on the one operator-supplied
@@ -431,10 +458,10 @@ export async function adoptOrphanBackup(args: {
   const adopted = await db.transaction(async (tx) => {
     if (!await claimForAdopt(tx, row.s3_key)) return false;
     await tx.execute(sql`
-      INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb,
+      INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb, gpus,
                              backup_state, backup_s3_bucket, backup_s3_key, backup_size_bytes,
                              deleted_at, error_message)
-      VALUES (${sandboxId}, ${orgId}, ${templateId}, 'stopped', ${spec.cpu}, ${spec.ramMb}, ${spec.diskGb},
+      VALUES (${sandboxId}, ${orgId}, ${templateId}, 'stopped', ${spec.cpu}, ${spec.ramMb}, ${spec.diskGb}, ${gpus},
               'completed', ${row.bucket ?? null}, ${row.s3_key}, ${Number(row.size_bytes)},
               NOW(), 'adopted orphan backup: row was hard-deleted by the failed-start purge')`);
     return true;
@@ -444,5 +471,5 @@ export async function adoptOrphanBackup(args: {
       error: `${row.s3_key} was reaped or adopted while this adopt ran — scan again before retrying` };
   }
   console.log(`[orphan-backups] adopted ${sandboxId} for ${orgId} from ${row.s3_key}`);
-  return { ok: true, sandboxId, orgId, cpu: spec.cpu, ramMb: spec.ramMb, diskGb: spec.diskGb, s3Key: row.s3_key };
+  return { ok: true, sandboxId, orgId, cpu: spec.cpu, ramMb: spec.ramMb, diskGb: spec.diskGb, gpus, s3Key: row.s3_key };
 }

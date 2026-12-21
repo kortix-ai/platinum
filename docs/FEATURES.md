@@ -106,7 +106,7 @@ Other loops: warm-pool maintenance 2 s, billing sampler 60 s, webhook retry 30 s
 - **Host events**: structured timeline (`failed_start`, `ch_died`, `phantom_reap`, `disk_pressure_archive`, `warm_pool_fail`, `host_lost/recovered`), 7-day retention.
 - **Snapshot-compatibility family**: `<vendor>-<microarch>-<region>` (family.go) — `/restore` requires a CPUID subset; CP refuses cross-family migration up front (migration.ts:42).
 - **Providers**: `cloud_providers` holds AES-256-GCM-encrypted creds; `provision-host` decrypts in-process, mints a bootstrap token, forks `infra/scripts/providers/{aws,scaleway,hetzner}.sh`. **No terminate API** (delete the cloud instance manually; host falls off as `lost`).
-- **GPU**: VFIO pool detected at host start; atomic all-or-nothing `claimGPUs`; device reset (vfio unbind/rebind) on release clears CUDA context (NVRM Xid 140). CP gates `gpus>0` on org `gpu_enabled` + cluster capacity; the hypervisor gets `--device path=…,iommu=on`.
+- **GPU**: whole-device VFIO passthrough (host-agent `gpu.go`; DEPLOY.md, GPU support). A released device is reset, with the result checked, before anyone else can claim it; one that cannot be reset is quarantined and leaves the capacity. CP gates `gpus>0` on org `gpuEnabled` + `gpu_total - gpu_allocated`; what needs a memory image answers `409 gpu_unsupported`.
 
 ---
 
@@ -219,7 +219,7 @@ State: `running → migrating → starting → running` (migration.ts).
 | `EDGE_HMAC_SECRET` / `EDGE_HINT_SECRET` / `AUTO_RESUME_MS` | — / — / 30000 | edge |
 | `PT_SIG_PRIVATE_KEY` / `PT_SIG_REQUIRED` / `PT_SIG_RETIRED_KEYS` | — / prod=1 | snapshot signing |
 | `PT_ADMIN_IP_ALLOWLIST` / `PT_SIGNUP_MODE` | — / open | auth |
-| `PT_S3_*`, `PT_VSOCK_RPC_*`, `GPU_PCIS`, `IP_OFFSET`, `IP_SLICE_SIZE` | — | host-agent |
+| `PT_S3_*`, `PT_VSOCK_RPC_*`, `GPU_PCIS`, `PT_GPU_SCRUB_CMD`, `IP_OFFSET`, `IP_SLICE_SIZE` | — | host-agent |
 
 ---
 

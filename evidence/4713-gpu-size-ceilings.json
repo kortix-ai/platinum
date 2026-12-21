@@ -1,0 +1,119 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-size-ceilings",
+  "pr": 4713,
+  "commit": "433a6f84c2e5e0913170ec3618a26c2968ca863a",
+  "claim": "A sandbox with a GPU may have 64 vCPU and 256 GB of RAM, up from 16 and 32; one without keeps 16 and 32, and an oversized request starts no image build.",
+  "metrics": [
+    {
+      "name": "largest cpu a create with 1 GPU accepts",
+      "unit": "vCPU",
+      "before": 16,
+      "after": 64,
+      "n": 6,
+      "where": "local",
+      "source": "POST /v1/sandboxes {cpu: N, ram_mb: 1024, disk_gb: 10, gpus: 1} for N in 1, 16, 17, 32, 64, 65; the largest N answered 201. On the real API server on local Postgres, one host row with a GPU and no agent behind it, org caps raised to 64 vCPU and 262144 MB; parent c077c3282 against this commit"
+    },
+    {
+      "name": "largest ram_mb a create with 1 GPU accepts",
+      "unit": "MB",
+      "before": 32768,
+      "after": 262144,
+      "n": 8,
+      "where": "local",
+      "source": "POST /v1/sandboxes {cpu: 1, ram_mb: N, disk_gb: 10, gpus: 1} for N in 1024, 32768, 32769, 65536, 65537, 131072, 262144, 262145; the largest N answered 201. On the real API server on local Postgres, one host row with a GPU and no agent behind it, org caps raised to 64 vCPU and 262144 MB; parent c077c3282 against this commit"
+    },
+    {
+      "name": "largest cpu a create without a GPU accepts",
+      "unit": "vCPU",
+      "before": 16,
+      "after": 16,
+      "n": 6,
+      "where": "local",
+      "source": "POST /v1/sandboxes {cpu: N, ram_mb: 1024, disk_gb: 10, gpus: 0} for N in 1, 16, 17, 32, 64, 65; the largest N answered 201. On the real API server on local Postgres, one host row with a GPU and no agent behind it, org caps raised to 64 vCPU and 262144 MB; parent c077c3282 against this commit"
+    },
+    {
+      "name": "largest ram_mb a create without a GPU accepts, disk not a volume",
+      "unit": "MB",
+      "before": 32768,
+      "after": 32768,
+      "n": 8,
+      "where": "local",
+      "source": "POST /v1/sandboxes {cpu: 1, ram_mb: N, disk_gb: 10, gpus: 0} for N in 1024, 32768, 32769, 65536, 65537, 131072, 262144, 262145; the largest N answered 201. On the real API server on local Postgres, one host row with a GPU and no agent behind it, org caps raised to 64 vCPU and 262144 MB; parent c077c3282 against this commit"
+    },
+    {
+      "name": "image builds started by 3 oversized creates without a GPU",
+      "unit": "builds",
+      "before": 2,
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "POST /v1/sandboxes with an inline image never built and cpu 17, then ram_mb 32769, then disk_gb 101; after each, SELECT count(*) FROM host_commands WHERE op LIKE 'template.build%'. Parent: 0, 1, 1. This commit: 0, 0, 0. On the real API server on local Postgres, one host row with a GPU and no agent behind it, org caps raised to 64 vCPU and 262144 MB; parent c077c3282 against this commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_gpu.py::gpu.size_ceilings",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 -I giga.py run --target rig --check gpu.size_ceilings (a local API server, no host agent; run 20261221T022037-f9b510)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Same check against the server at c077c3282: cpu=17 without a GPU -> HTTP 400 bad_request, want 400 spec_over_tier_cap at 16 (run 20261221T022038-202e8f)."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.gpu.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(a migrated Postgres 16) bun test src/api/sandboxes.gpu.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On c077c3282, 1 of 15 fails: 'bigger with a GPU than without': cpu 17 answers 'invalid body, Too big: expected number to be <=16'."
+    },
+    {
+      "id": "apps/api/src/reconciler.slowbootcordon.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(a migrated Postgres 16) bun test src/reconciler.slowbootcordon.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On c077c3282, 1 of 20 fails: a host pinning RAM for two 256 GB GPU boots for 300 s is cordoned, Received 'slow_boot', want null."
+    },
+    {
+      "id": "apps/api/src/orphanBackups.reapadopt.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(a migrated Postgres 16) bun test src/orphanBackups.reapadopt.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On c077c3282, 2 of 5 fail: a backup of 17 vCPU is adopted with no GPU instead of 409 gpus_unprovable, and one whose billing segment holds 2 GPUs comes back without them."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "433a6f84c2e5e0913170ec3618a26c2968ca863a",
+      "result": "pass",
+      "detail": "gpu.size_ceilings passed on a local API server of this commit and failed on its parent's. 64 vCPU and 256 GB with a GPU passed the size check and got 503 capacity there: no agent runs behind the host row.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 -I giga.py run --target rig --check gpu.size_ceilings"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a boot of 64 vCPU and 256 GB on a real GPU host",
+      "why": "no GPU host is available; the accepted sizes above are the API's booking, no VM was started"
+    },
+    {
+      "what": "the time a host takes to pin 256 GB of RAM before the boot",
+      "why": "needs that host; the start deadline allows 1 s per GiB for each of 2 attempts, the host agent's own allowance"
+    },
+    {
+      "what": "gpu.size_ceilings on Development or the load lane",
+      "why": "this commit is deployed on neither; the release gate runs the check on staging's head after the merge"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    }
+  ],
+  "rollback": "Revert the commit; no migration. Resize or delete GPU sandboxes above 16 vCPU or 32 GB first: after the revert their start deadline no longer counts the time their RAM takes to pin.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4713"
+  ]
+}
