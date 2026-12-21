@@ -22,7 +22,7 @@ import { apps, appDeployments, appRuntime, gitConnections } from '../apps/schema
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
-import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, sealEnv } from '../apps/env';
+import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv } from '../apps/env';
 import { refusalText } from '../apps/loopback';
 import {
   AppGone, SourceMoving, act, cancelDeploy, cancelPending, createApp, deploymentRef, deploymentView, editedSince, liveRelease,
@@ -30,6 +30,7 @@ import {
 } from '../apps/deploys';
 import { logPage, logText, readLog } from '../apps/log';
 import { GitSourceError, resolveCommit } from '../apps/git';
+import { plainRepoUrl } from '../repoUrl';
 import { markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { Refused, platform } from '../apps/platform';
 import { PENDING, liveVmState, refreshAppState, type AppRow, type DeploymentRow } from '../apps/state';
@@ -458,6 +459,9 @@ const PatchBody = z.object({
   port: z.number().int().min(1).max(65535).optional(),
   runtime_env: EnvEditZ.optional(),
   build_env: EnvEditZ.optional(),
+  // replace (the default): a plain variable the edit does not name is removed.
+  // merge: only the variables it names change (apps/env.ts patchEnv).
+  env_mode: z.enum(['replace', 'merge']).optional(),
   health_path: z.string().min(1).max(512).optional(),
   health_allow_auth: z.boolean().optional(),
   auto_deploy: z.boolean().optional(),
@@ -474,7 +478,7 @@ function notStoppedSince(asked: AppRow, now: AppRow): void {
 }
 
 /** Fields of a PATCH that no release has. */
-const NOT_IN_RELEASE = new Set(['name', 'auto_deploy']);
+const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode']);
 
 /** The refusal for a source a deploy could never build, or null. */
 function sourceRefusal(auth: AuthCtx, source: SourceIn | undefined) {
@@ -482,6 +486,17 @@ function sourceRefusal(auth: AuthCtx, source: SourceIn | undefined) {
   if (unpinned) return unpinned;
   return source?.kind === 'source' && isForeignBuildContextKey(auth, source.context_s3_key) ? FOREIGN_CONTEXT_KEY : null;
 }
+
+/**
+ * The refusal for a repository URL with more in it than an address, or null.
+ * The URL is in every response, so an access token has fields of its own. On an
+ * edit or a deploy it is asked of what the app would have afterwards.
+ */
+const repoRefusal = (source: SourceIn | AppSource | undefined) =>
+  source?.kind !== 'git' || plainRepoUrl(source.repo) === source.repo ? null : {
+    error: 'the repository URL must not carry a user, a password, a query or a fragment', code: 'bad_source',
+    hint: 'Set source.repo to the plain clone address. Send an access token as source.token, or use source.connection_id. Name a branch with source.ref.',
+  };
 
 /**
  * What a handler's work can refuse with, as a response: a source that does not
@@ -513,7 +528,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     const body = CreateBody.parse(await c.req.json());
-    const bad = sourceRefusal(auth, body.source);
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
     // Its template and its VM are made by this control plane, where the app's
     // releases live; another region's would be asked without this caller's credentials.
@@ -710,12 +725,15 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app: found, auth } = await loadApp(c);
     if (!found) return c.json({ error: 'app not found' }, 404);
     const body = PatchBody.parse(await c.req.json());
-    const bad = sourceRefusal(auth, body.source);
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
+    const merge = body.env_mode === 'merge';
     // Made to the app as it then is: two people each adding a variable both keep theirs.
     const d = await act(found.id, async (x) => {
       const { app } = x;
       const source = body.source && sealSource(body.source, app.source);
+      const bad = repoRefusal(source ?? app.source);
+      if (bad) return c.json(bad, 400);
       const moved = !!source && !sameAs(source, app.source);
       // A new source is checked before it is saved, as on create.
       if (moved) { notStoppedSince(found, app); await x.commitOf(source); }
@@ -728,13 +746,14 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.cpu !== undefined ? { cpu: body.cpu } : {}),
         ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}),
         ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}),
-        ...(body.build_env !== undefined ? { buildEnv: editEnv(app.buildEnv, body.build_env) } : {}),
-        ...(body.runtime_env !== undefined ? { runtimeEnv: editEnv(app.runtimeEnv, body.runtime_env) } : {}),
+        ...(body.build_env !== undefined ? { buildEnv: merge ? patchEnv(app.buildEnv, body.build_env) : editEnv(app.buildEnv, body.build_env) } : {}),
+        ...(body.runtime_env !== undefined ? { runtimeEnv: merge ? patchEnv(app.runtimeEnv, body.runtime_env) : editEnv(app.runtimeEnv, body.runtime_env) } : {}),
         // Choosing it yourself ends a rollback's pause, either way.
         ...(body.auto_deploy !== undefined ? { autoDeploy: body.auto_deploy, autoDeployHold: null } : moved ? { autoDeployHold: null } : {}),
       });
       return Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k)) ? shipEdit(x, auth.userId ?? null, moved) : null;
     });
+    if (d instanceof Response) return d;
     await audit(auth, 'app.update', found.id, c);
     if (!d) return c.json({ ...await currentView(found.id), redeploy_queued: false });
     if (c.req.query('wait_for_state') === 'live') {
@@ -765,17 +784,20 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
     const body = z.object({ source: SourceZ.optional() }).parse(await c.req.json().catch(() => ({})));
-    const bad = sourceRefusal(auth, body.source);
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
     const d = await act(app.id, async (x) => {
       notStoppedSince(app, x.app);
       const source = body.source ? sealSource(body.source, x.app.source) : x.app.source;
+      const bad = repoRefusal(source);
+      if (bad) return c.json(bad, 400);
       if (source.kind === 'image' && !source.image) return null;
       const commit = await x.commitOf(source);
       // Deploying by hand starts a stopped app and ends a rollback's pause.
       await x.save({ source, stoppedAt: null, autoDeployHold: null });
       return x.queue({ trigger: 'manual', createdBy: auth.userId ?? null, commit });
     });
+    if (d instanceof Response) return d;
     if (!d) return c.json({ error: 'the app has nothing to deploy; set its source first', code: 'no_source' }, 409);
     await audit(auth, 'app.deploy', app.id, c);
     return queued(c, d);

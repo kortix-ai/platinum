@@ -7,6 +7,7 @@ import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { canonicalJson, sha256hex } from '../idempotency';
+import { plainRepoUrl } from '../repoUrl';
 import { maskEnv } from './env';
 import { resolveCommit } from './git';
 import { apps, appDeployments, appRuntime } from './schema';
@@ -305,7 +306,8 @@ const baseRelease = async (a: AppRow, ex: Tx): Promise<DeploymentRow | null> =>
 export function maskSource(source: AppSource): unknown {
   if (source?.kind !== 'git') return source;
   const { token_enc, ...rest } = source;
-  return { ...rest, has_token: !!token_enc };
+  // Only a plain address is accepted (api/apps.ts repoRefusal); no response shows more of any other.
+  return { ...rest, repo: plainRepoUrl(rest.repo), has_token: !!token_enc };
 }
 
 const iso = (d: Date | null) => d?.toISOString() ?? null;
