@@ -1,8 +1,8 @@
 // A release's log only grows, so a cursor into it never jumps.
 // Run: bun test src/apps/log.test.ts
 import { describe, expect, test } from 'bun:test';
-import { buildLogsForCompletion } from '../buildRetry';
-import { endedLog, isCut, logPage, logText, newLogText, uncut } from './log';
+import { BUILD_LOG_CUT, BUILD_LOG_WINDOW, buildLogsForCompletion } from '../buildRetry';
+import { endedLog, isCut, logPage, logText, maskedLog, newLogText, uncut } from './log';
 import { redact } from './redact';
 
 /** A look at a window, as followBuildLog takes it. */
@@ -196,4 +196,16 @@ test('a page is the text after the cursor; a cursor past the end or not a number
   expect(logPage(text, 1e9)).toEqual({ text: '', cursor: text.length });
   expect(logPage(text, NaN).text).toBe(text);
   expect(text.startsWith(logText({ build: 'built', app: null }))).toBe(true);
+});
+
+test('a build\'s output that was masked where it is kept reads the same when its release is closed again', () => {
+  const s = ['alpha-diagnostics-777'];
+  const long = Array.from({ length: 3000 }, (_, i) => `line ${i} alpha-diagnostics-777`).join('\n');
+  for (const window of ['one alpha-diagnostics-777\n[cancel] x', long.slice(-BUILD_LOG_WINDOW), `${BUILD_LOG_CUT}${long.slice(-9000)}\n\n[build failed] exit 1`]) {
+    const log = endedLog(window, s), masked = maskedLog(window, s);
+    expect(masked).not.toContain('alpha');
+    expect(isCut(masked)).toBe(isCut(window));
+    expect(maskedLog(masked, s)).toBe(masked);
+    expect(newLogText(`before\n${log}`, endedLog(masked, s), true, true)).toBe('');
+  }
 });

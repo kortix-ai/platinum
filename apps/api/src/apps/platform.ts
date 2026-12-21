@@ -9,11 +9,13 @@
 import { createHmac } from 'node:crypto';
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_SECRET_PAYLOAD_FIELDS } from '../buildOps';
+import { buildLogsForCompletion } from '../buildRetry';
 import { canonicalJson } from '../idempotency';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import type { RecordOwner } from '../api/sandboxes';
 import type { AppBuild } from '../api/templates';
 import { db } from '../db/client';
+import { inGlobalHalf } from '../db/global';
 import { appDeployments, gitConnections } from './schema';
 import { sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
@@ -23,7 +25,8 @@ import { decrypt } from '../secrets';
 import { decryptEnv } from './env';
 import { connectionToken } from './github';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
-import type { Tx } from './log';
+import { NOT_SHOWN, maskedLog, type Tx } from './log';
+import { redactError } from './redact';
 import type { AppRow, DeploymentRow } from './state';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
 
@@ -134,13 +137,41 @@ export const platform = {
     if (r.status >= 400 && r.status !== 404) throw new Error(`template ${templateId}: ${refusalText(r)}`);
   },
 
-  /** An ended build's command keeps what it was sent; its secrets go. */
-  async forgetBuildSecrets(templateId: string, tx: Tx): Promise<void> {
-    const gone = BUILD_SECRET_PAYLOAD_FIELDS.map((f) => sql` - ${f}::text`);
-    await tx.execute(sql`
-      UPDATE host_commands SET payload = payload${sql.join(gone, sql``)}
-       WHERE op IN ${BUILD_GATED_OPS_LITERAL_SQL} AND payload->>'templateId' = ${templateId} AND finished_at IS NOT NULL
-         AND payload ?| ARRAY[${sql.join(BUILD_SECRET_PAYLOAD_FIELDS.map((f) => sql`${f}`), sql`, `)}]::text[]`);
+  /**
+   * An ended build's command keeps what it was sent, and it and the template
+   * what the build said; the secrets go from all of it (`secrets` as in
+   * followBuildLog: null leaves a line that says nothing is shown).
+   */
+  async forgetBuildSecrets(templateId: string, secrets: string[] | null, tx: Tx): Promise<void> {
+    const shown = (said: string | null, mask = redactError) => said && (secrets ? mask(said, secrets) : NOT_SHOWN.trim());
+    await inGlobalHalf(tx, async (g) => {
+      const [t] = await g.select({ logs: templates.buildLogs }).from(templates).where(eq(templates.id, templateId)).for('update');
+      if (t?.logs) await g.update(templates).set({ buildLogs: shown(t.logs, maskedLog) }).where(eq(templates.id, templateId));
+    });
+    // Also one that is being ended right now: this waits for it.
+    const said = await tx.execute(sql`
+      SELECT id, finished_at IS NOT NULL AS ended, error_message AS why, result->>'buildLogs' AS logs, payload#>>'{retryMovedFrom,err}' AS moved FROM host_commands
+       WHERE op IN ${BUILD_GATED_OPS_LITERAL_SQL} AND payload->>'templateId' = ${templateId} FOR UPDATE`) as any[];
+    const gone = sql.join(BUILD_SECRET_PAYLOAD_FIELDS.map((f) => sql` - ${f}::text`), sql``);
+    for (const c of said) {
+      if (!c.ended) continue; // its host still needs what it was sent
+      // Marked as cut first, where it was: a host does not always say so.
+      const logs = shown(buildLogsForCompletion(true, c.logs), maskedLog);
+      // jsonb_set leaves a row without the field as it is; its value cannot be null, which would empty the column.
+      await tx.execute(sql`
+        UPDATE host_commands SET error_message = ${shown(c.why)},
+               result = jsonb_set(result, '{buildLogs}', to_jsonb(${logs ?? ''}::text), false),
+               payload = jsonb_set(payload${gone}, '{retryMovedFrom,err}', to_jsonb(${shown(c.moved) ?? ''}::text), false) || '{"secretsForgotten": true}'
+         WHERE id = ${c.id}`);
+    }
+  },
+
+  /** Whether forgetBuildSecrets has been through this build. The reconciler takes the token of a lost host's command, and that alone. */
+  async secretsForgotten(templateId: string): Promise<boolean> {
+    const rows = await db.execute(sql`
+      SELECT payload ? 'secretsForgotten' AS done FROM host_commands
+       WHERE op IN ${BUILD_GATED_OPS_LITERAL_SQL} AND payload->>'templateId' = ${templateId}`) as any[];
+    return rows.length > 0 && rows.every((r) => r.done);
   },
 
   async buildState(templateId: string): Promise<BuildState> {

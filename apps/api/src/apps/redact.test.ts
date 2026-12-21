@@ -1,7 +1,7 @@
 // What is taken out of text a build or an app printed, and what it costs.
 // Run: bun test src/apps/redact.test.ts
 import { describe, expect, test } from 'bun:test';
-import { redact } from './redact';
+import { redact, redactError } from './redact';
 
 describe('the credentials of a URL', () => {
   test('any userinfo of an http URL, a password of any other, and nothing else', () => {
@@ -118,6 +118,15 @@ describe('the secrets it is given', () => {
     expect(redact('pin abc', ['abc'], true)).toBe('pin ');
     expect(redact('pin x y', ['x y'], true)).toBe('pin ');
   });
+});
+
+test('a build\'s error as its host words it: what a cut left of a secret goes too', () => {
+  const s = ['alpha-diagnostics-777'];
+  const by = 'rootfs build: exit status 1 — ';
+  expect(redactError(`${by}E: got alpha-diagnostics-777 from alpha-diag…`, s)).toBe(`${by}E: got [REDACTED] from [REDACTED]…`);
+  expect(redactError(`${by}nostics-777: no space left on device`, s)).toBe(`${by}[REDACTED]: no space left on device`);
+  expect(redactError(`${by}got alpha-diag… [reconcile: build host lost]`, s)).toBe(`${by}got [REDACTED]… [reconcile: build host lost]`);
+  for (const plain of ['podman build: exit status 1', `${by}E: no package a… b — c…`, '', '…', '— ']) expect(redactError(plain, s)).toBe(plain);
 });
 
 test('hostile text and secrets cost time in proportion to their size', () => {

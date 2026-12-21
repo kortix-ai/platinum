@@ -13,7 +13,7 @@ import { eq, sql } from 'drizzle-orm';
 import { BUILD_LOG_CUT, BUILD_LOG_NOTE, BUILD_LOG_WINDOW } from '../buildRetry';
 import { db } from '../db/client';
 import { releaseSecrets } from './env';
-import { overlap, redact } from './redact';
+import { overlap, redact, redactError } from './redact';
 import { appDeploymentLogs } from './schema';
 
 export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -59,7 +59,15 @@ export function uncut(window: string): string {
  * secret, and only at the end of a text is a part of one looked for.
  */
 export const endedLog = (window: string, secrets: string[]): string =>
-  uncut(window).split(BUILD_LOG_NOTE).map((part) => redact(part, secrets)).join('');
+  uncut(window).split(BUILD_LOG_NOTE).map((part, i) => (i ? redactError : redact)(part, secrets)).join('');
+
+/**
+ * The same, to put in place of `window`: one that was cut still says so, and
+ * after the mark comes the space that `uncut` looks for. So a release that is
+ * closed again finds what it found, and adds nothing to its log.
+ */
+export const maskedLog = (window: string, secrets: string[]): string =>
+  `${isCut(window) ? `${BUILD_LOG_CUT} ` : ''}${endedLog(window, secrets)}`;
 
 /**
  * The headings of the summary a host sends when a build ends, in the order it

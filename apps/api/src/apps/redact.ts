@@ -162,6 +162,17 @@ function markUrls(text: string, hit: Uint8Array): void {
 }
 
 /**
+ * A build's error as its host words it: `what failed — a line of the output…`,
+ * where that line can have been cut at either end (build_failure_detail.go).
+ * What a cut left of a secret is looked for there as well.
+ */
+export function redactError(said: string, secrets: string[]): string {
+  const text = redact(said, secrets);
+  const from = text.indexOf('— ') < 0 ? 0 : text.indexOf('— ') + 2, to = Math.max(from, text.lastIndexOf('…'));
+  return [text.slice(0, from), text.slice(from, to), text.slice(to)].map((part) => redact(part, secrets)).join('');
+}
+
+/**
  * `text` with every credential in it replaced by [REDACTED]. The text may have
  * been cut anywhere, so the end of a secret it opens with, the start of one it
  * closes with, or a part of one that is all there is, goes too.
