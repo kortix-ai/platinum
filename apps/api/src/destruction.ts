@@ -427,6 +427,11 @@ export const DESTROY_SITES = {
        + 'the single-database path, the other the global-database half that follows the '
        + 'regional revoke.',
   },
+  'agent-profile-delete': {
+    file: 'agentProfiles/service.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE /v1/secrets/profiles/:ref soft-deletes an agent_profiles row the org owner/admin named. '
+       + 'The secrets it points at stay, and so do the sandboxes created with it.',
+  },
   'oidc-trust-delete': {
     file: 'oidc/service.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'DELETE /v1/auth/oidc/trusts/:id soft-deletes an oidc_trusts row the org owner/admin named and '
