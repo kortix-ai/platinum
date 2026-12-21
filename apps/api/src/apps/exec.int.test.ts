@@ -36,6 +36,7 @@ let org = '', other = '', off = '', tpl = '', host = '';
 let auth: Record<string, unknown> = {};
 const api = new Hono<{ Variables: { auth: any } }>();
 api.use('*', async (c, next) => { c.set('auth', auth); await next(); });
+api.use('*', (await import('./documented')).documented);
 api.route('/', appsRoute);
 api.onError(apiOnError);
 const as = (orgId: string, extra: Record<string, unknown> = {}) => { auth = { orgId, role: 'org', userId: null, apiKeyId: null, ...extra }; };

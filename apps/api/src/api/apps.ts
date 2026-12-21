@@ -1224,4 +1224,4 @@ const ConnectionBody = z.object({
   name: z.string().max(128).optional(),
   token: z.string().min(1).max(512),          // PAT (fine-grained github_pat_ or classic ghp_)
 });
-export { ConnectionBody, CreateBody, DeployBody, PatchBody, RollbackBody };
+export { ConnectionBody, CreateBody, DeployBody, ExecBody, PatchBody, RollbackBody };

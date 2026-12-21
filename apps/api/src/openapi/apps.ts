@@ -12,7 +12,7 @@
 //
 // To add a field to the app: App. To a release: Deployment. To a request: FIELDS. A new route: OPERATIONS.
 import { z } from 'zod';
-import { ConnectionBody, CreateBody, DeployBody, PatchBody, RollbackBody } from '../api/apps';
+import { ConnectionBody, CreateBody, DeployBody, ExecBody, PatchBody, RollbackBody } from '../api/apps';
 
 type JSON = Record<string, any>;
 /** Schemas with a name of their own in the document. */
@@ -47,6 +47,10 @@ export const FIELDS: Record<string, string> = {
   access_secret: 'The password or the token. Write-only. A token is printable ASCII.',
   to_release: 'The release number to go back to. Default: the one that served before.',
   to_deployment_id: 'The release to go back to, by id.',
+  cmd: 'The program and its arguments, not a shell line: ["sh", "-c", "ls | wc -l"] for one.',
+  cwd: 'Directory to run it in.',
+  env: 'Variables for this command only, over the app\'s own.',
+  timeout_ms: 'It is killed after this long.',
   token: 'A GitHub personal access token, checked with GitHub before it is stored. Write-only.',
 };
 
@@ -264,6 +268,13 @@ export const OPERATIONS: Record<string, AppOperation> = {
   'GET /v1/apps/{id}/logs': {
     summary: 'Read an app\'s own output', query: { lines: { says: 'How many of the last lines.', schema: { type: 'integer', minimum: 1, maximum: 2000, default: 200 } } },
     answers: { ...signedIn, 200: ok('The last lines.', z.strictObject({ logs: z.string(), exit_code: z.number().int().optional() })), 404: NO_APP, 409: refusal('It is not running.', ['not_running'], { state: VM }), 502: refusal('Its VM did not answer.', ['guest_unreachable'], { detail: s() }) },
+  },
+  'POST /v1/apps/{id}/exec': {
+    summary: 'Run a command in an app', says: 'In its live VM, answered when it ends. Not repeated on a failure: the command may have run.', body: ExecBody,
+    answers: { ...spends, 200: ok('How it ended. Each of stdout and stderr is cut at 1 MiB.', z.strictObject({
+      exit_code: z.number().int().describe('-1 when it has none.'), stdout: z.string(), stderr: z.string(), duration_ms: z.number().int(), truncated: z.boolean(),
+      timed_out: z.boolean().optional(), error: s().describe('Why it did not run, or did not end.') })), 400: refusal('The request cannot be used.', ['bad_request'], BAD_BODY), 404: NO_APP,
+    409: refusal('The app is not running.', ['not_running'], { state: VM }), 413: also(spends[413]!, ['output_too_large'], {}, 'The body is too large, or the command ran and printed more than one answer can carry:'), 502: refusal('Its VM did not answer. The command may have run.', ['guest_unreachable'], { detail: s() }) },
   },
   'POST /v1/apps/{id}/git-push': {
     summary: 'Deploy on push', says: 'The webhook GitHub calls, signed with the secret in the app\'s git_webhook (X-Hub-Signature-256). Not called by clients.', unsigned: true,

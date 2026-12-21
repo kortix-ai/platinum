@@ -79,9 +79,16 @@ dbTest('every operation answers as the reference says', async () => {
   for (const path of ['/', `/${a.id}`, `/${a.id}/deployments`, `/${a.id}/deployments/${a.d}`, '/deployments', `/${a.id}/metrics?range=24h`]) await call(200, 'GET', path);
   await call(400, 'GET', `/${a.id}/metrics?range=1y`);
   await call(200, 'GET', `/${a.id}/logs?lines=5`);
+  await call(200, 'POST', `/${a.id}/exec`, { cmd: ['ls', '-la'], cwd: '/app', env: { A: '1' } });
+  await call(400, 'POST', `/${a.id}/exec`, { cmd: [] });
   const answers = guest;
+  guest = async () => ({ ok: false, exit_code: -1, stdout: '', stderr: '', error: 'timeout' });
+  await call(200, 'POST', `/${a.id}/exec`, { cmd: ['sleep', '99'], timeout_ms: 100 });
+  guest = async () => { throw new realInvm.RpcReplyTooLarge('oversized framed reply', 17_000_000); };
+  await call(413, 'POST', `/${a.id}/exec`, { cmd: ['yes'] });
   guest = async () => { throw new Error('vsock dial: connection refused'); };
   await call(502, 'GET', `/${a.id}/logs`);
+  await call(502, 'POST', `/${a.id}/exec`, { cmd: ['ls'] });
   guest = answers;
   await call(202, 'POST', `/${a.id}/restart`, {});
   // The app's own VM: one of a release before it can still be draining.
@@ -91,6 +98,7 @@ dbTest('every operation answers as the reference says', async () => {
   await rig.until('stopped', async () => (await rig.call('POST', `/${a.id}/stop`, {})).status === 200 && await vmIs('stopped'));
   await call(409, 'POST', `/${a.id}/restart`, {});
   await call(409, 'GET', `/${a.id}/logs`);
+  await call(409, 'POST', `/${a.id}/exec`, { cmd: ['ls'] });
   await call(200, 'POST', `/${a.id}/start`, {});
   rig.builds.set('*', { ms: 60_000 });
   const slow = await call(202, 'POST', `/${a.id}/deploy`, { source: image('1.29') });
@@ -102,7 +110,7 @@ dbTest('every operation answers as the reference says', async () => {
 
   // Requests that cannot be used, and an app that is not there.
   for (const body of [{ slug: 'A B', port: 80 }, { slug: rig.slug(), port: 80, source: image('latest') }, { slug: rig.slug(), port: 80, source: { kind: 'git', repo: 'https://u:p@example.com/x' } }, { slug: rig.slug(), port: 80, access_mode: 'token' }]) await call(400, 'POST', '/', body);
-  for (const [method, path] of [['GET', ''], ['PATCH', ''], ['DELETE', ''], ['POST', '/deploy'], ['GET', '/deployments'], ['GET', '/deployments/x'], ['GET', '/deployments/x/logs'], ['POST', '/deployments/x/cancel'], ['POST', '/rollback'], ['POST', '/stop'], ['POST', '/start'], ['POST', '/restart'], ['GET', '/metrics'], ['GET', '/logs']] as const) await call(404, method, `/app_none${path}`, method === 'GET' ? undefined : {});
+  for (const [method, path] of [['GET', ''], ['PATCH', ''], ['DELETE', ''], ['POST', '/deploy'], ['GET', '/deployments'], ['GET', '/deployments/x'], ['GET', '/deployments/x/logs'], ['POST', '/deployments/x/cancel'], ['POST', '/rollback'], ['POST', '/stop'], ['POST', '/start'], ['POST', '/restart'], ['GET', '/metrics'], ['GET', '/logs'], ['POST', '/exec']] as const) await call(404, method, `/app_none${path}`, method === 'GET' ? undefined : {});
   await call(200, 'DELETE', `/${a.id}`);
 
   // What GitHub calls.
