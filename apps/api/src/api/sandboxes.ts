@@ -227,6 +227,7 @@ import {
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { stopMemoryOption } from '../stopMemoryOption';
+import { gpuAccessRefusal, gpuUnsupported } from '../gpu';
 import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
@@ -3080,6 +3081,22 @@ async function restoreSnapshotAsNewSandbox(
 }
 
 /**
+ * A copy of a sandbox with GPUs, refused before anything else is asked (credit, spawn budget, pool) or done. A copy
+ * of its memory: never. A copy of its root volume is a create that cold-boots and takes GPUs of its own, so it needs
+ * the org's GPU access, and before the volumes are saved and forked for it. Null for every other sandbox, unread.
+ */
+async function gpuCopyRefusal(c: any, auth: AuthCtx, sbx: SandboxRow, what: 'A clone' | 'A fork'): Promise<Response | null> {
+  if (!((sbx.gpus ?? 0) > 0)) return null;
+  const memory = what === 'A fork' && ((await c.req.json().catch(() => null)) as { memory?: unknown } | null)?.memory === true;
+  if (memory || !await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
+    return c.json(gpuUnsupported(sbx, memory ? 'A fork of its memory' : what,
+      `Create a new sandbox with gpus instead${memory ? '' : '; one with a root_volume can be copied'}.`), 409);
+  }
+  const noAccess = await gpuAccessRefusal(sbx, auth.role === 'admin');
+  return noAccess && c.json(noAccess, 403);
+}
+
+/**
  * Clone or fork of a sandbox whose root disk is a volume: no memory image is
  * involved. A running source commits its root disk first, the head is forked
  * (metadata only, blocks shared) and a new sandbox boots the fork, which it
@@ -3127,6 +3144,7 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: SandboxRow, via
   const carried = opts.volumes === undefined ? await carriedMounts(sbx.id) : null;
   const body: Record<string, unknown> = {
     template: sbx.templateId, cpu: sbx.cpu, ram_mb: sbx.ramMb, disk_gb: sbx.diskGb,
+    ...(sbx.gpus ? { gpus: sbx.gpus } : {}),
     ...copiedLifecycleBody(sbx),
     root_volume: { volume: fork.id, delete_with_sandbox: true },
     metadata: { ...carriedMetadata(sbx.metadata), ...(opts.metadata ?? {}), [via === 'clone' ? 'clonedFrom' : 'forkedFrom']: sbx.id },
@@ -6371,20 +6389,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }, 400);
     }
 
-    // GPU feature flag. gpus>0 requires the org's `gpu_enabled` to be set.
-    // Toggled by an admin (POST /internal/admin/orgs/:id/gpu-enabled). Admin
-    // bypasses the check — the admin token can always provision anything.
-    // Cluster-wide capacity (gpu_total - gpu_allocated) is still enforced by
-    // the scheduler, so this flag is purely an access gate, not a quota.
-    if (body.gpus > 0 && auth.role !== 'admin') {
-      const r = await db.execute(sqlExpr`SELECT COALESCE((metadata->>'gpuEnabled')::boolean, false) AS gpu_enabled FROM bauth_organization WHERE id = ${auth.orgId} LIMIT 1`);
-      if (!((r as any[])[0]?.gpu_enabled)) {
-        return c.json({
-          error: 'GPU passthrough is not enabled for this org. Contact an admin (POST /internal/admin/orgs/:id/gpu-enabled).',
-          code: 'gpu_not_enabled',
-          requested_gpus: body.gpus,
-        }, 403);
-      }
+    // The org's GPU access (gpu.ts). Cluster-wide capacity (gpu_total - gpu_allocated)
+    // is the scheduler's, so this is an access gate, not a quota.
+    if (body.gpus > 0) {
+      const refused = await gpuAccessRefusal({ orgId: auth.orgId, gpus: body.gpus }, auth.role === 'admin');
+      if (refused) return c.json(refused, 403);
     }
 
     // The org's burst RAM grant for this create (BURST RAM, below the warm-snapshot locality): not for a
@@ -8027,7 +8036,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // cold at the RAM its row and its host booking record (M), consistent but not the ask: the flag read again
       // here turned off in between, and a restore the host fails falls back to a cold boot of the same payload
       // (restoreColdFallback.ts).
-      useRestore = restoreFlag && !!cfg && (hostHasSnapshot || !!landedRam) && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0;
+      // Nor with GPUs: the snapshot was taken of a VM that had none.
+      useRestore = restoreFlag && !!cfg && (hostHasSnapshot || !!landedRam) && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0 && !body.gpus;
       if (useRestore && burstWant && hostHasBurst) {
         burst = { snapshotName: burstWant, vcpus: landedRam ? landedRam.vcpus : burstN > body.cpu ? burstN : 0 };
       }
@@ -10957,6 +10967,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('restore-from-backup', 'a backup holds the volume as it was then; delete the sandbox and create a new one on the volume');
       return err(c, e.status, e.code, e.message, e.extra);
     }
+    if (sbx.gpus) {
+      const noAccess = await gpuAccessRefusal(sbx);
+      if (noAccess) return c.json(noAccess, 403);
+    }
     // Answered before a host is booked for it; the claim below decides a race.
     const [now] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
     if (now?.state === 'restoring') return err(c, 409, 'restore_in_progress', RESTORE_IN_PROGRESS);
@@ -11230,6 +11244,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!body?.target_host_id) return c.json({ error: 'target_host_id required' }, 400);
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const noGpu = gpuUnsupported(sbx, 'A migration', 'Stop and archive it: an archived sandbox starts on any host with a free GPU.');
+    if (noGpu) return c.json(noGpu, 409);
     if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
       return err(c, 409, 'root_volume', 'migrate is not available for a sandbox whose root disk is a volume: stop it and start it with ?host=<target>; a start boots its root disk on any host');
     }
@@ -11263,8 +11279,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // egress per stop, prod 2026-11-05).
     const { sbx } = await loadSbxLite(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-    const memory = await stopMemoryOption(c);
+    const memory = await stopMemoryOption(c, sbx.gpus ? 'discard' : 'keep');
     if (!memory) return err(c, 400, 'invalid_memory', 'memory must be "keep" or "discard"');
+    const noGpu = memory === 'keep' && gpuUnsupported(sbx, 'A stop that keeps memory', 'Stop it without "memory": its disk is kept and its next start boots from it.');
+    if (noGpu) return c.json(noGpu, 409);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot stop pool VM' }, 409);
 
@@ -11299,6 +11317,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot restart pool VM' }, 409);
     const body = await c.req.json().catch(() => ({})) as { move?: unknown };
     const move = body?.move === true || c.req.query('move') === '1';
+    // Before the stop: a box that could not start again must not be stopped.
+    const noAccess = await gpuAccessRefusal(sbx);
+    if (noAccess) return c.json(noAccess, 403);
     try {
       const restart = await requestRestart(
         { id: sbx.id, state: sbx.state, hostId: sbx.hostId, metadata: sbx.metadata, startedAt: (sbx as any).startedAt ?? null },
@@ -11376,6 +11397,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // storage identity in an org whose Workers were off.
     if (storageIsHostManaged(sbx.runtime ?? '') && !cellRuntimeEnabled(sbx.orgId)) {
       return c.json({ error: `runtime '${sbx.runtime}' is not enabled in this environment`, code: 'runtime_not_enabled' }, 501);
+    }
+    if (sbx.gpus) {
+      const noAccess = await gpuAccessRefusal(sbx);
+      if (noAccess) return c.json(noAccess, 403);
     }
     // Prepaid-credit gate — /start begins new compute exactly like create does;
     // an org at $0 could otherwise restart existing boxes forever. Gate on the
@@ -12132,7 +12157,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             if (capacityRefused) {
               const refusal = sourceReservation?.refusal;
               const ra = refusal?.retryAfterS ?? 10;
-              return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: ra,
+              return c.json({ error: sbx.gpus
+          ? `its host has no room right now for this sandbox and its ${sbx.gpus} GPU(s); it starts where its disk is`
+          : 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: ra,
                 ...(refusal ? { reason: refusal.reason, queued_ms: refusal.waitedMs } : {}) },
                 503, { 'Retry-After': String(ra) });
             }
@@ -12273,7 +12300,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // saying which host was full or why.
         console.warn(`[start] ${id}: host ${fresh!.hostId} has no room for ${fresh!.cpu}c/${fresh!.ramMb}MB`
           + `${res.refusal ? ` (${res.refusal.reason}, queued ${res.refusal.waitedMs} ms)` : ''} → 503 capacity, retry in ${ra} s`);
-        return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: ra,
+        return c.json({ error: sbx.gpus
+          ? `its host has no room right now for this sandbox and its ${sbx.gpus} GPU(s); it starts where its disk is`
+          : 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: ra,
           ...(res.refusal ? { reason: res.refusal.reason, queued_ms: res.refusal.waitedMs } : {}) },
           503, { 'Retry-After': String(ra) });
       }
@@ -12428,6 +12457,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // box always got, before any cap, billing or host work (liveResize.ts
     // hostLiveResizeEnabled).
     if (live && computeChange) {
+      const noGpu = gpuUnsupported(sbx, 'Changing cpu or ram_mb while it runs', 'Stop it, then resize.');
+      if (noGpu) return c.json(noGpu, 409);
       const { hostLiveResizeEnabled, hostMetadataOf } = await import('../liveResize');
       if (!sbx.hostId || !hostLiveResizeEnabled(await hostMetadataOf(sbx.hostId), rootVol)) {
         return err(c, 409, 'sandbox_not_resizable', 'a running sandbox can only grow disk_gb; stop it to change cpu or ram_mb', { state: sbx.state });
@@ -12451,6 +12482,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (gateReason === 'org_suspended') return suspendedResponse(c, sbx.orgId);
     if (gateReason === 'insufficient_credits') {
       return err(c, 402, 'insufficient_credits', 'insufficient credits — add credits to resize sandboxes');
+    }
+    if (sbx.gpus) {
+      const noAccess = await gpuAccessRefusal(sbx);
+      if (noAccess) return c.json(noAccess, 403);
     }
     const newCpu  = body.cpu     ?? sbx.cpu;
     const newRam  = body.ram_mb  ?? sbx.ramMb;
@@ -12722,6 +12757,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     };
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const noGpu = gpuUnsupported(sbx, 'A snapshot', 'Stop it, or back it up with POST /backup: both keep its disk.');
+    if (noGpu) return c.json(noGpu, 409);
     // Prepaid-credit gate, as fork and clone have. A user snapshot bills its
     // bytes by the hour until it is deleted (snapshotMetering.ts), and the
     // sandbox it is taken from is a RUNNING one: an org at $0 inside the
@@ -12892,6 +12929,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('restore from a memory snapshot', 'the snapshot holds the volume as it was then; delete the sandbox and create a new one on the volume');
       return err(c, e.status, e.code, e.message, e.extra);
     }
+    const noGpu = gpuUnsupported(sbx, 'Restoring a snapshot', 'Use POST /restore-from-backup for an earlier state of its disk.');
+    if (noGpu) return c.json(noGpu, 409);
     // Prepaid-credit gate — /restore boots the VM from a snapshot even when
     // stopped (seventh spawn path; audit found it ungated — a broke org could
     // restart what the reaper stopped). Same shape as /start/resume: gate on
@@ -13002,6 +13041,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const body = z.object({ snapshot_id: z.string().optional() }).parse(rawBody);
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const noGpu = await gpuCopyRefusal(c, auth, sbx, 'A clone');
+    if (noGpu) return noGpu;
     // spawnFewerRoundTrips: the reads below go out together (copyReadsAhead).
     // Same gate as create: an admin acting on another org's sandbox follows the base path.
     const ahead = auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId)
@@ -13031,7 +13072,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (opts instanceof Response) return opts;
       return forkRootVolumeSandbox(c, auth, sbx, 'clone', opts);
     }
-
     // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
     // Checked first, as fork does: the refusal holds whatever snapshot exists.
     const blocking = await (ahead ? ahead.blocking : mountsBlockingMemoryClone(id));
@@ -13171,6 +13211,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbxWithEnv(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const noGpu = await gpuCopyRefusal(c, auth, sbx, 'A fork');
+    if (noGpu) return noGpu;
     // spawnFewerRoundTrips: the reads before the snapshot go out together
     // (copyReadsAhead), unless the body asks for a memory fork, which reads
     // none of them; the template is read after the snapshot wait, as before.
@@ -13538,8 +13580,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-    const memory = await stopMemoryOption(c);
+    const memory = await stopMemoryOption(c, sbx.gpus ? 'discard' : 'keep');
     if (!memory) return err(c, 400, 'invalid_memory', 'memory must be "keep" or "discard"');
+    const noGpu = memory === 'keep' && gpuUnsupported(sbx, 'A stop that keeps memory', 'Stop it without "memory": its disk is kept and its next start boots from it.');
+    if (noGpu) return c.json(noGpu, 409);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot pause pool VM' }, 409);
     // Same claim+enqueue invariant as /stop above.  /pause is an alias that
@@ -13629,6 +13673,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({ error: `runtime '${sbx.runtime}' is not enabled in this environment`, code: 'runtime_not_enabled', state: sbx.state },
         auth?.role === 'host' ? 403 : 501);
     }
+    if (sbx.gpus) {
+      const noAccess = await gpuAccessRefusal(sbx);
+      if (noAccess) return c.json(noAccess, 403);
+    }
     // Prepaid-credit gate — /resume starts compute exactly like /start. Gated
     // on the SANDBOX's org with no caller-role exemption: the edge proxy's
     // auto-resume authenticates with ADMIN_TOKEN, and an admin bypass would
@@ -13676,6 +13724,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx.maxCostMicros != null || sbx.parentId != null) {
       const capped = await budgetRefusal(c, sbx);
       if (capped) return capped;
+    }
+    // A GPU has to be booked, and this route books nothing on the box's own host
+    // (a cpu or RAM overshoot is tolerated there; a second owner of a GPU is not).
+    // Every refusal above is settled, so it goes on as the /start it is.
+    if (sbx.gpus) {
+      const caller = auth?.role === 'host' ? { ...auth, role: 'org', orgId: sbx.orgId, hostId: undefined } as AuthCtx : auth;
+      const { search } = new URL(c.req.url);
+      return asCaller(caller).request(`/v1/sandboxes/${id}/start${search}`, { method: 'POST' });
     }
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
