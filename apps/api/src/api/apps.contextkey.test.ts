@@ -38,7 +38,7 @@ const actualDeploys = await import('../apps/deploys');
 const actingQueue = async (appId: string) => { deploys.push({ appId }); return { id: 'dpl_test', seq: 1, status: 'queued' }; };
 mock.module('../apps/deploys', () => ({
   ...actualDeploys,
-  enqueueDeploy: actingQueue,
+  createApp: async (row: any, first: unknown) => { inserted.push(row); return first ? actingQueue(row.id) : null; },
   act: async (appId: string, work: any) => work({
     app: appRow, commitOf: async () => null, save: async (v: any) => { updated.push(v); }, queue: () => actingQueue(appId),
   }),

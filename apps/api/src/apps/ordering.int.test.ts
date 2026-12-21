@@ -33,7 +33,51 @@ async function noReleases<T>(run: () => Promise<T>): Promise<T> {
   try { return await run(); } finally { await pg.unsafe('DROP TRIGGER refuse_release ON app_deployments; DROP FUNCTION refuse_release()'); }
 }
 
+/** The next call of `target[name]` waits before it is made; everything else goes on. */
+function hold<T extends object>(target: T, name: keyof T & string, answer?: unknown) {
+  const real = (target as any)[name];
+  let reached!: () => void, go!: () => void, held = false;
+  const there = new Promise<void>((r) => { reached = r; }), wait = new Promise<void>((r) => { go = r; });
+  const spy = spyOn(target as any, name).mockImplementation(async (...args: any[]) => {
+    if (held) return real.apply(target, args);
+    held = true; reached(); await wait;
+    return answer ?? real.apply(target, args);
+  });
+  return { there, go: () => { go(); spy.mockRestore(); } };
+}
+
 describe('all of an action, or none', () => {
+  for (const then of ['fails', 'goes on'] as const) {
+    dbTest(`a create held up before its release, which then ${then}, takes nothing from what was done to the app meanwhile`, async () => {
+      const { db } = await import('../db/client');
+      const h = hold(db as any, 'transaction');
+      const slug = rig.slug();
+      const creating = rig.call('POST', '/', { slug, port: 8080, source: { kind: 'image', image: 'web:first' } });
+      await h.there;
+      // Only where the app's row has to be there before its release can be is there anything to act on.
+      const [app] = await pg`SELECT id FROM apps WHERE slug = ${slug}`;
+      if (app) await goneLive(await rig.call('POST', `/${app.id}/deploy`, { source: { kind: 'image', image: 'web:second' } }));
+      const done = async () => { h.go(); return creating; };
+      const r = then === 'fails' ? await noReleases(done) : await done();
+      expect(r.status).toBe(then === 'fails' ? 500 : 201);
+      const [after] = await pg`SELECT id, current_deployment_id FROM apps WHERE slug = ${slug}`;
+      if (then === 'fails') expect(!!after?.current_deployment_id).toBe(!!app);
+      else { const d = await goneLive(r); expect([d.source, d.commit]).toEqual([(await rig.app(after!.id)).source, null]); }
+      if (after) await remove(after.id);
+    });
+  }
+
+  dbTest('what is done stays done when the app cannot be refreshed after it', async () => {
+    await pg.unsafe(`CREATE FUNCTION refuse_state() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+      CREATE TRIGGER refuse_state BEFORE UPDATE ON apps FOR EACH ROW WHEN (NEW.state IS DISTINCT FROM OLD.state) EXECUTE FUNCTION refuse_state()`);
+    let r;
+    try { r = await rig.call('POST', '/', { slug: rig.slug(), port: 8080, source: { kind: 'image', image: 'web:1' } }); }
+    finally { await pg.unsafe('DROP TRIGGER refuse_state ON apps; DROP FUNCTION refuse_state()'); }
+    expect(r.status).toBe(201);
+    await rig.until('it to go live', async () => (await rig.app(r.body.id)).current_deployment_id === r.body.deployment.id, 30_000);
+    await remove(r.body.id);
+  });
+
   dbTest('an edit whose release cannot be queued is not saved, and does not ship with the next one', async () => {
     const a = await live();
     expect((await noReleases(() => rig.call('PATCH', `/${a.id}`, { port: 9876 }))).status).toBe(500);
@@ -92,6 +136,55 @@ describe('what follows an answer looks again before it acts', () => {
       await remove(a.id);
     });
   }
+
+  dbTest('a start, held up, does not start an app stopped since', async () => {
+    const { platform } = await import('./platform');
+    const a = await live();
+    await rig.call('POST', `/${a.id}/stop`);
+    await stopped(a.vm);
+    const h = hold(platform, 'vmState');
+    const starting = rig.call('POST', `/${a.id}/start`);
+    await h.there;
+    await rig.call('POST', `/${a.id}/stop`);
+    h.go();
+    const r = await starting;
+    expect([r.status, r.body.code]).toEqual([409, 'app_stopped']);
+    expect([await starts(a.vm), (await rig.app(a.id)).state]).toEqual([0, 'stopped']);
+    await remove(a.id);
+  });
+
+  dbTest('a stop, held up, does not take down an app started again since', async () => {
+    const { platform } = await import('./platform');
+    const a = await live();
+    const h = hold(platform, 'neverWakeOnVisit');
+    const stopping = rig.call('POST', `/${a.id}/stop`);
+    await h.there;
+    expect((await rig.call('POST', `/${a.id}/start`)).status).toBe(200);
+    h.go();
+    expect((await stopping).body.sandbox).toBeNull();
+    await Bun.sleep(300);
+    expect([await vmState(a.vm), (await rig.app(a.id)).state]).toEqual(['running', 'running']);
+    await remove(a.id);
+  });
+
+  dbTest('a restart, held up, does not stop a VM that was replaced since', async () => {
+    const { platform } = await import('./platform');
+    const a = await live();
+    TUNING.drainMs = 20_000;
+    const h = hold(platform, 'vmState');
+    try {
+      const restarting = rig.call('POST', `/${a.id}/restart`);
+      await h.there;
+      const d = await rig.call('POST', `/${a.id}/deploy`);
+      await rig.until('the new release', async () => (await rig.app(a.id)).current_deployment_id === d.body.deployment.id);
+      h.go();
+      const r = await restarting;
+      expect([r.status, r.body.code]).toEqual([409, 'app_stopped']);
+      expect(await vmState(a.vm)).toBe('running'); // it still serves out its drain
+    } finally { h.go(); TUNING.drainMs = 0; }
+    await pg`UPDATE app_deployments SET run_at = now() WHERE app_id = ${a.id} AND run_at IS NOT NULL`;
+    await remove(a.id);
+  });
 
   dbTest('a deploy at the switch does not go live on an app stopped just before', async () => {
     const { __setAppsPauseForTests } = await import('./worker');
@@ -166,13 +259,51 @@ dbTest('a start that is refused leaves the app stopped as it was', async () => {
   await remove(a.id);
 });
 
+for (const since of ['started again', 'deployed'] as const) {
+  dbTest(`a start refused late does not stop an app that was ${since} since`, async () => {
+    const { platform } = await import('./platform');
+    const a = await live();
+    await rig.call('POST', `/${a.id}/stop`);
+    await stopped(a.vm);
+    const h = hold(platform, 'startVm', { status: 402, body: { error: 'no credits', code: 'insufficient_credits' }, retryAfterS: null });
+    const refused = rig.call('POST', `/${a.id}/start`);
+    await h.there;
+    const next = await rig.call('POST', `/${a.id}/${since === 'deployed' ? 'deploy' : 'start'}`);
+    h.go();
+    expect((await refused).status).toBe(402);
+    expect((await rig.app(a.id)).stopped_at).toBeNull();
+    if (since === 'deployed') await goneLive(next);
+    else await rig.until('its VM to run', async () => await vmState(a.vm) === 'running');
+    await remove(a.id);
+  });
+}
+
+dbTest('a cancel says how far the release was by then', async () => {
+  const { cancelDeploy } = await import('./deploys');
+  const a = await live();
+  rig.holdBoots = true;
+  try {
+    rig.builds.set('docker.io/library/web:cancel', { ms: 400 });
+    const id = (await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'web:cancel' } })).body.deployment.id;
+    await rig.until('it to build', async () => (await rig.release(id)).status === 'building');
+    const [{ db }, { appDeployments }, { eq }] = await Promise.all([import('../db/client'), import('./schema'), import('drizzle-orm')]);
+    const [seen] = await db.select().from(appDeployments).where(eq(appDeployments.id, id));
+    await rig.until('it to boot', async () => (await rig.release(id)).status === 'booting');
+    expect(await cancelDeploy(seen!)).toBe(true);
+    const d = await rig.release(id);
+    expect([d.status, d.error.step, d.steps.map((x: any) => x.status)]).toEqual(['cancelled', 'boot', ['done', 'skipped', 'skipped', 'skipped']]);
+  } finally { rig.holdBoots = false; }
+  await rig.settled(a.id);
+  await remove(a.id);
+});
+
 dbTest('more releases queued at once than the pool has connections: all are, each with its number, and others still get one', async () => {
-  const { enqueueDeploy } = await import('./deploys');
+  const { act } = await import('./deploys');
   const { db } = await import('../db/client');
   const { sql } = await import('drizzle-orm');
   const a = await live();
   let over = false, longest = 0;
-  const all = Promise.all(Array.from({ length: 40 }, () => enqueueDeploy(a.id, { trigger: 'manual', createdBy: null }))).finally(() => { over = true; });
+  const all = Promise.all(Array.from({ length: 40 }, () => act(a.id, (x) => x.queue({ trigger: 'manual', createdBy: null })))).finally(() => { over = true; });
   while (!over) { const t = performance.now(); await db.execute(sql`SELECT 1`); longest = Math.max(longest, performance.now() - t); await Bun.sleep(5); }
   const seqs = (await all).map((d) => d.seq).sort((x, y) => x - y);
   expect(seqs).toEqual(Array.from({ length: 40 }, (_, i) => i + 2));

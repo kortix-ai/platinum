@@ -25,8 +25,8 @@ import { appAuthority, appScheme, appsDomain } from '../appDomain';
 import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, sealEnv } from '../apps/env';
 import { refusalText } from '../apps/loopback';
 import {
-  AppGone, act, cancelDeploy, cancelPending, deploymentRef, deploymentView, editedSince, enqueueDeploy, liveRelease,
-  maskSource, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, waitForEnd, wanted, type Acting,
+  AppGone, SourceMoving, act, cancelDeploy, cancelPending, createApp, deploymentRef, deploymentView, editedSince, liveRelease,
+  maskSource, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { logPage, logText, readLog } from '../apps/log';
 import { GitSourceError, resolveCommit } from '../apps/git';
@@ -466,7 +466,8 @@ const PatchBody = z.object({
   disk_gb: z.number().int().min(1).max(100).nullable().optional(),
 });
 
-class AppStopped extends Error { constructor() { super('the app was stopped meanwhile'); } }
+class AppStopped extends Error { constructor(message = 'the app was stopped meanwhile') { super(message); } }
+const movedOn = () => new AppStopped('the app was stopped or given a new release meanwhile');
 /** A stop that came while the request waited (for a repository, or its own body) is not undone by it. */
 function notStoppedSince(asked: AppRow, now: AppRow): void {
   if (now.stoppedAt && now.stoppedAt.getTime() !== asked.stoppedAt?.getTime()) throw new AppStopped();
@@ -493,6 +494,7 @@ async function refusals(c: any, work: () => Promise<Response>): Promise<Response
     if (e instanceof Refused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
     if (e instanceof AppStopped) return c.json({ error: e.message, code: 'app_stopped' }, 409);
+    if (e instanceof SourceMoving) return c.json({ error: e.message, code: 'source_changed' }, 409);
     if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
     throw e;
   }
@@ -553,14 +555,14 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
     }
 
-    // Before the app exists: a repository or branch that is not there is the
-    // answer to this request, not a release that fails a moment later.
     const source = body.source && sealSource(body.source);
-    const commit = source ? await resolveCommit(auth.orgId, source) : null;
-
     const id = `app_${ulid()}`;
+    let d: DeploymentRow | null;
     try {
-      await dbGlobal.insert(apps).values({
+      // With deploy #1 when a source was given. A repository or branch that is
+      // not there is the answer to this request, not a release that fails a
+      // moment later; refused, there is no app, and its slug is free.
+      d = await createApp({
         id, orgId: auth.orgId, slug: body.slug, name: body.name ?? null,
         source: source ?? { kind: 'image', image: '' },
         buildEnv: sealEnv(body.build_env),
@@ -570,17 +572,14 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
         region: body.region ?? null,
         state: 'created', createdBy: auth.userId ?? null,
-      });
+      }, source ? { createdBy: auth.userId ?? null } : null);
     } catch (e) {
       // This org's own index or the global one: the answer does not say which org holds it.
       if (isUniqueViolation(e)) return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
       throw e;
     }
-    // Deploy #1 when a source was given. ?wait_for_state=live holds the answer until it ended.
-    // Refused, there is no app: its slug is free again.
-    const d = source && await enqueueDeploy(id, { trigger: 'create', createdBy: auth.userId ?? null, commit })
-      .catch(async (e) => { await dbGlobal.delete(apps).where(eq(apps.id, id)); throw e; });
     await audit(auth, 'app.create', id, c);
+    // ?wait_for_state=live holds the answer until it ended.
     if (!d) return c.json(await currentView(id), 201);
     if (c.req.query('wait_for_state') !== 'live') return c.json({ ...await currentView(id), deployment: deploymentRef(d) }, 201);
     const end = await waitForEnd(d.id);
@@ -953,10 +952,10 @@ async function stopApp(c: any): Promise<Response> {
   const { app, d } = t;
   await markUnknown(app.id);
   await platform.neverWakeOnVisit(d, app.currentSandboxId!);
-  const r = await platform.stopVm(d, app.currentSandboxId!);
+  const r = await wanted(app.id, d) === 'down' ? await platform.stopVm(d, app.currentSandboxId!) : null;
   const state = await refreshAppState(app.id);
   // Already down, or the monitor stops it: either way it is stopped.
-  return c.json({ id: app.id, op: 'stop', state, sandbox: r.status < 400 ? r.body : null });
+  return c.json({ id: app.id, op: 'stop', state, sandbox: r && r.status < 400 ? r.body : null });
 }
 
 async function startApp(c: any): Promise<Response> {
@@ -972,15 +971,16 @@ async function startApp(c: any): Promise<Response> {
   await markRestarting(app.id);
   if (next) return deploying(next);
   const vm = await platform.vmState(app.currentSandboxId!);
+  if (await wanted(app.id, d) !== 'up') throw movedOn();
   const r = vm.state === 'running' ? null : await platform.startVm(d, app.currentSandboxId!);
   if (vm.state === 'gone' || r?.body?.code === 'sandbox_not_found' || r?.body?.code === 'sandbox_not_startable') {
     // Its VM is gone: boot the same release again from its template.
     const again = await rebuild(app.id, d);
     if (again) return deploying(again);
   } else if (r && r.status >= 400 && r.body?.code !== 'in_progress') {
-    // As it was, unless its owner asked for something else meanwhile.
-    await act(app.id, async (x) => { if (!x.app.stoppedAt && x.app.currentDeploymentId === d.id) await x.save({ stoppedAt }); });
-    await markUnknown(app.id);
+    // As it was, unless anything else was done to the app since this start.
+    const undone = await act(app.id, async (x) => x.app.updatedAt.getTime() === app.updatedAt.getTime() && !await pendingRelease(app.id, x.tx) && !!await x.save({ stoppedAt }));
+    if (undone) await markUnknown(app.id);
     return c.json({ ...r.body, error: `the app could not be started: ${refusalText(r)}` }, r.status);
   }
   return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: r?.body ?? { id: app.currentSandboxId, state: 'running' } });
@@ -999,9 +999,10 @@ async function restartApp(c: any): Promise<Response> {
   const id = app.currentSandboxId!;
   if ((await platform.vmState(id)).state === 'gone') {
     const next = await rebuild(app.id, d);
-    return next ? c.json({ id: app.id, op: 'restart', state: 'deploying', deployment: deploymentRef(next) }, 202)
-      : c.json({ error: 'the app was stopped or deployed meanwhile', code: 'app_stopped' }, 409);
+    if (!next) throw movedOn();
+    return c.json({ id: app.id, op: 'restart', state: 'deploying', deployment: deploymentRef(next) }, 202);
   }
+  if (await wanted(app.id, d) !== 'up') throw movedOn();
   await markRestarting(app.id);
   const r = await platform.stopVm(d, id);
   if (r.status >= 400 && r.body?.code !== 'sandbox_not_running' && r.body?.code !== 'in_progress') {
