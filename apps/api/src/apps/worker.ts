@@ -181,16 +181,17 @@ class Claim {
     this.d = row;
   }
   /**
-   * Do this only if the release is still this claim's to switch, and hold it as
-   * such: until this is done nobody can claim it, end it or give back its VM.
-   * The app's lock comes first, as in every action on an app (deploys.ts act).
+   * Do this only if the release is still this claim's, in the status last read,
+   * and hold it as such: until this is done nobody can claim it, end it or give
+   * back its VM, and nothing else is decided about the app. Its lock comes
+   * first, as in every action on an app (deploys.ts act).
    */
   async whileOurs<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
     return db.transaction(async (tx) => {
       await lockApp(tx, this.d.appId);
       // Not now(): that is when the transaction began, before it waited for the lock.
       const [ours] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(and(
-        eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, 'checking'),
+        eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, this.d.status),
         sql`${appDeployments.leaseExpiresAt} > clock_timestamp()`,
       )).for('update').limit(1);
       if (!ours) throw new NotOurs();
@@ -239,8 +240,8 @@ async function claim(): Promise<Claim | null> {
   return d ? new Claim(token, d, rows[0].at) : null;
 }
 
-async function appOf(d: DeploymentRow): Promise<AppRow | null> {
-  const [a] = await dbGlobal.select().from(apps).where(eq(apps.id, d.appId)).limit(1);
+async function appOf(d: DeploymentRow, ex: Pick<typeof db, 'select'> = dbGlobal): Promise<AppRow | null> {
+  const [a] = await ex.select().from(apps).where(eq(apps.id, d.appId)).limit(1);
   return a ?? null;
 }
 
@@ -275,6 +276,12 @@ async function begin(c: Claim, app: AppRow): Promise<Next> {
     const [busy] = await tx.select({ id: appDeployments.id }).from(appDeployments)
       .where(and(eq(appDeployments.appId, app.id), inArray(appDeployments.status, ACTIVE as string[]))).limit(1);
     if (busy) return TUNING.pollMs;
+    if (ready && !c.d.templateId) {
+      // An earlier release's, found before the lock: giveTemplateUp may have taken it since. Look again.
+      const [there] = await tx.select({ id: appDeployments.id }).from(appDeployments)
+        .where(and(eq(appDeployments.appId, app.id), eq(appDeployments.templateId, ready), isNull(appDeployments.templateDeletedAt))).limit(1);
+      if (!there) return 0;
+    }
     const warm = c.d.sandboxId !== null;
     const status = warm ? 'checking' : ready ? 'booting' : 'building';
     const steps = withSteps(c.d.steps, warm ? { build: 'skipped', release: 'skipped', boot: 'skipped', health: 'running' }
@@ -601,21 +608,9 @@ async function giveBack(c: Claim, app: AppRow): Promise<Next> {
       { still: sql`${appDeployments.sandboxId} IS NOT DISTINCT FROM ${d.sandboxId} AND ${appDeployments.vmRetiredAt} IS NULL` });
   }
   await pause('release:vm-gone', d);
-  if (!d.templateDeletedAt) {
-    const id = d.templateId ?? await on.findBuild(app, d);
-    const keep = id && !app.deletedAt && (await keptTemplates(app)).has(id);
-    if (!keep) {
-      if (id) {
-        await on.deleteTemplate(d, id);
-        // Every release that ran on it has lost it, not only this one.
-        await db.update(appDeployments).set({ templateDeletedAt: new Date() }).where(and(
-          eq(appDeployments.appId, app.id), eq(appDeployments.templateId, id), isNull(appDeployments.templateDeletedAt),
-          ne(appDeployments.id, d.id), inArray(appDeployments.status, ['superseded', 'failed', 'cancelled'])));
-      }
-      await c.write({ templateDeletedAt: new Date(), ...(id && !d.templateId ? { templateId: id } : {}) },
-        { still: sql`${appDeployments.templateId} IS NOT DISTINCT FROM ${d.templateId} AND ${appDeployments.templateDeletedAt} IS NULL` });
-    }
-  }
+  if (!c.d.templateDeletedAt) await giveTemplateUp(c, d.templateId ?? await on.findBuild(app, d));
+  // Also what a worker that died in the delete left: the release is due until this has worked.
+  if (c.d.templateDeletedAt && c.d.templateId) await on.deleteTemplate(c.d, c.d.templateId);
   await pruneLogs(app.id);
   return null;
 }
@@ -640,11 +635,37 @@ async function closeAbandonedBuild(c: Claim, app: AppRow): Promise<void> {
 }
 
 /**
- * Templates the app still needs: the live release's, the last keepReleases'
- * that went live, and any a queued or running deploy is going to boot.
+ * Write that the release's template (`id`; null = it has none) is gone, before
+ * it is deleted, unless the app still needs it. Under the app's lock, as a
+ * rollback is: one that came first has queued a release that keeps it, one that
+ * comes after finds it gone.
  */
-async function keptTemplates(app: AppRow): Promise<Set<string>> {
-  const rows = await db.select({ id: appDeployments.id, templateId: appDeployments.templateId, status: appDeployments.status, finishedAt: appDeployments.finishedAt, switchingAt: appDeployments.switchingAt, steps: appDeployments.steps })
+async function giveTemplateUp(c: Claim, id: string | null): Promise<void> {
+  c.d = await c.whileOurs(async (tx) => {
+    if (id && (await keptTemplates(c.d, tx)).has(id)) return c.d;
+    const gone = { templateDeletedAt: new Date() };
+    // Every release that ran on it loses it, not only this one.
+    if (id) {
+      await tx.update(appDeployments).set(gone).where(and(
+        eq(appDeployments.appId, c.d.appId), eq(appDeployments.templateId, id), isNull(appDeployments.templateDeletedAt),
+        ne(appDeployments.id, c.d.id), inArray(appDeployments.status, ['superseded', 'failed', 'cancelled'])));
+    }
+    const [row] = await tx.update(appDeployments).set({ ...gone, templateId: id }).where(and(
+      eq(appDeployments.id, c.d.id), sql`${appDeployments.templateId} IS NOT DISTINCT FROM ${c.d.templateId}`)).returning();
+    if (!row) throw new NotOurs(); // made just now (Claim.made): it is due again
+    return row;
+  });
+}
+
+/**
+ * Templates the app still needs: the live release's, the last keepReleases'
+ * that went live, and any a queued or running deploy is going to boot. None
+ * once it is deleted.
+ */
+async function keptTemplates(d: DeploymentRow, tx: Tx): Promise<Set<string>> {
+  const app = await appOf(d, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx);
+  if (!app || app.deletedAt) return new Set();
+  const rows = await tx.select({ id: appDeployments.id, templateId: appDeployments.templateId, status: appDeployments.status, finishedAt: appDeployments.finishedAt, switchingAt: appDeployments.switchingAt, steps: appDeployments.steps })
     .from(appDeployments).where(and(eq(appDeployments.appId, app.id), isNull(appDeployments.templateDeletedAt), isNotNull(appDeployments.templateId)))
     .orderBy(desc(appDeployments.seq));
   const kept = new Set<string>();

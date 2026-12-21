@@ -138,18 +138,18 @@ dbTest('one whose host was lost, its token with it, keeps nothing that may hold 
 });
 
 dbTest('a release that is cleaned up again leaves the masked output as it is', async () => {
-  const { __setAppsPlatformForTests } = await import('./worker');
+  const { __setAppsPauseForTests } = await import('./worker');
   rig.builds.set('*', { log: 'phase one\nusing pat-of-a-kept-build\n', ms: 3_600_000 });
   const a = await rig.create('unused', 'one', { source: await repository('pat-of-a-kept-build') });
   const t = await building(a.d);
   await rig.until('its output', async () => (await template(t)).build_logs);
-  // Its template cannot be deleted twice: each try begins from the start.
+  // It cannot get to its template twice: each try begins from the start.
   let tries = 0;
-  const { platform, NotYet } = await import('./platform');
-  __setAppsPlatformForTests({ deleteTemplate: async (d: any, id: string) => { if (++tries < 3) throw new NotYet('in use', 50); await platform.deleteTemplate(d, id); } });
+  const { NotYet } = await import('./platform');
+  __setAppsPauseForTests((point) => { if (point === 'release:vm-gone' && ++tries < 3) throw new NotYet('in use', 50); });
   await rig.call('POST', `/${a.id}/deployments/${a.d}/cancel`);
   await rig.settled(a.id);
-  __setAppsPlatformForTests(null);
+  __setAppsPauseForTests(null);
   expect(tries).toBe(3);
   const said = (await template(t)).build_logs;
   expect(said).toStartWith('phase one\nusing [REDACTED]\n');

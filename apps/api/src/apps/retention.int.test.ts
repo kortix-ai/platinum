@@ -185,6 +185,78 @@ describe('old release rows', () => {
     } finally { for (const id of ids) await drop(id); }
   });
 
+  dbTest('a rollback never gets a template that is being deleted, and one that comes first keeps it', async () => {
+    const { __setAppsPlatformForTests, __setAppsPauseForTests } = await import('./worker');
+    const { platform } = await import('./platform');
+    Object.assign(TUNING, { drainMs: 0, keepReleases: 1 });
+    const looking = gate(), deleting = gate();
+    let deletes = 0;
+    try {
+      const a = await rig.create('web:1', 'v1');
+      const v1 = await rig.ended(a.d);
+      await rig.settled(a.id);
+      const deploy = async (n: number) => rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: `web:${n}` } })).body.deployment.id);
+      const back = () => rig.call('POST', `/${a.id}/rollback`, { to_release: 1 });
+      const templates = async () => (await rig.templates()).map((t) => t.id);
+
+      // The clean-up is about to look at what the app needs; the rollback is in first.
+      __setAppsPauseForTests(async (point, d) => { if (point === 'release:vm-gone' && d.id === a.d) await looking.pass(); });
+      await deploy(2);
+      await looking.reached;
+      const first = await back();
+      expect(first.status).toBe(202);
+      looking.open();
+      expect(await rig.ended(first.body.deployment.id)).toMatchObject({ status: 'live', template_id: v1.template_id });
+      __setAppsPauseForTests(null);
+      await rig.settled(a.id);
+      expect(await templates()).toEqual([v1.template_id]);
+
+      // It has decided, and is about to delete. The first try fails, as one whose worker died: it is still deleted.
+      __setAppsPlatformForTests({ deleteTemplate: async (d, id) => {
+        if (id === v1.template_id && !deletes++) { await deleting.pass(); throw new Error('cut off'); }
+        return platform.deleteTemplate(d, id);
+      } });
+      const v4 = await deploy(4);
+      await deleting.reached;
+      const late = await back();
+      expect([late.status, late.body.code]).toEqual([409, 'no_rollback_target']);
+      deleting.open();
+      await rig.settled(a.id);
+      expect(await templates()).toEqual([v4.template_id]);
+      expect(await rig.app(a.id)).toMatchObject({ current_deployment_id: v4.id });
+      __setAppsPlatformForTests(null);
+      await drop(a.id);
+    } finally { looking.open(); deleting.open(); __setAppsPauseForTests(null); __setAppsPlatformForTests(null); Object.assign(TUNING, { drainMs: 1500, keepReleases: 10 }); }
+  });
+
+  dbTest('an edited release does not take a template that went while it was looking for one', async () => {
+    const { __setAppsPlatformForTests, __setAppsPauseForTests } = await import('./worker');
+    const { platform } = await import('./platform');
+    TUNING.drainMs = 0;
+    const cleaning = gate(), found = gate();
+    try {
+      rig.answers.set('v1', { status: 500 });
+      __setAppsPauseForTests(async (point) => { if (point === 'release:vm-gone') await cleaning.pass(); });
+      const a = await rig.create('web:1', 'v1');
+      const bad = await rig.ended(a.d);
+      expect(bad.status).toBe('failed');
+      await cleaning.reached;
+      let looks = 0;
+      __setAppsPlatformForTests({ buildState: async (id) => { const s = await platform.buildState(id); if (id === bad.template_id && !looks++) await found.pass(); return s; } });
+      const d = (await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v2' } } })).body.deployment.id;
+      await found.reached; // it is there, and free to use
+      cleaning.open();
+      await rig.until('the template to go', async () => !(await rig.templates()).some((t) => t.id === bad.template_id));
+      found.open();
+      const v2 = await rig.ended(d);
+      expect(v2.status).toBe('live');
+      expect(v2.template_id).not.toBe(bad.template_id);
+      await rig.settled(a.id);
+      __setAppsPauseForTests(null); __setAppsPlatformForTests(null);
+      await drop(a.id);
+    } finally { cleaning.open(); found.open(); __setAppsPauseForTests(null); __setAppsPlatformForTests(null); TUNING.drainMs = 1500; }
+  });
+
   // A worker cut off inside a create: its release is cancelled, another worker finds nothing to delete, and only
   // then does the create happen. A stalled process does not renew its lease; this one's is taken from it.
   // The template is made and then deleted. The VM is not made: its create writes the release that owns it.
