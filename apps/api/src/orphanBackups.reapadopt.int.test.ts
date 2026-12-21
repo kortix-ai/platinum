@@ -120,14 +120,15 @@ describe('adopting the backup of a sandbox that had GPUs', () => {
     }
   });
 
-  dbTest('gives it back the count its compute segment holds; one without any gets none', async () => {
+  dbTest('is refused when the count is on record too: which gpu_type it had is not; one without a GPU is adopted', async () => {
     const big = await orphan('64vcpu_262144mb_100gb'), plain = await orphan('16vcpu_32768mb_100gb');
     for (const [o, gpus] of [[big, 2], [plain, 0]] as const) {
       await pg`INSERT INTO billing_usage_segments (id, sandbox_id, org_id, started_at, period_start, bill_state, settled_through, segment_version, gpus)
                SELECT ${`seg_${o.sandboxId}`}, ${o.sandboxId}, org_id, now() - interval '40 days', now() - interval '40 days', 'compute', now() - interval '39 days', 1, ${gpus}
                  FROM billing_events WHERE sandbox_id = ${o.sandboxId}`;
-      expect(await adopt(o)).toMatchObject({ ok: true, gpus });
-      expect((await pg`SELECT gpus FROM sandboxes WHERE id = ${o.sandboxId}`)[0]!.gpus).toBe(gpus);
+      expect(await adopt(o)).toMatchObject(gpus ? { ok: false, status: 409, code: 'gpu_type_unprovable' } : { ok: true, gpus: 0 });
+      expect(await hasRow(o.sandboxId)).toBe(!gpus);
+      expect((await manifest(o.key)).adopted_at === null).toBe(!!gpus);
     }
   });
 });

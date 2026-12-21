@@ -4468,7 +4468,7 @@ const PHANTOM_RESTORE_WINDOW_MS = 60 * 60_000;
 export async function restorePhantomReaped(): Promise<void> {
   const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.region, s.runtime,
            s.backup_s3_key,
            s.last_backup_at, s.backup_interval_min, s.stopped_at
       FROM ${sandboxes} s
@@ -4524,7 +4524,7 @@ export async function restorePhantomReaped(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(sbxId, db)),
-      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
@@ -4630,7 +4630,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
       : sql``;
   const rows = await db.execute(sql`
     SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
-           s.gpus, s.region, s.runtime, s.worker, s.stopped_at
+           s.gpus, s.gpu_type, s.region, s.runtime, s.worker, s.stopped_at
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -4684,7 +4684,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
     }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const shape = {
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       runtime: row.runtime,
       minSecretPolicyV,
       guestKernel: boot.guestKernel,
@@ -5766,7 +5766,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_RESTORE_MAX_ATTEMPTS ?? '3');
   const rows = await db.execute(sql`
     WITH latest AS (${latestCmdCte(sql`('restoring')`, sql`('sandbox.restore_from_backup')`, ['id', 'status', 'error_message', 'created_at'])})
-    SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
+    SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.region, s.runtime,
            s.template_id, s.backup_s3_key,
            s.metadata, l.id AS cmd_id, l.status AS cmd_status,
            CASE WHEN l.id IS NULL THEN 'its restore command is no longer recorded'
@@ -5882,7 +5882,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(row.id, db)),
-      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       excludeHostIds: failedHosts,
@@ -5977,7 +5977,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
 // template clones in ~2 s on a host that is not saturated. Retrying is the whole
 // point of failing fast, and the pass below excludes the host that refused, so
 // the retry cannot land back on the saturated one.
-const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted|gpu_host_unsupported/i;
+const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted|gpu_host_unsupported|gpu_type_mismatch/i;
 export async function reconcileFailedColdBoots(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_BOOT_MAX_ATTEMPTS ?? '3');
   if (maxAttempts <= 0) return;
@@ -5987,7 +5987,7 @@ export async function reconcileFailedColdBoots(): Promise<void> {
   // and we scan a bounded recent window so we never resurrect an old row).
   const rows = await db.execute(sql`
     WITH latest AS (${latestCmdCte(sql`('failed-start')`, sql`('sandbox.create','sandbox.restore_clone')`, ['op', 'status', 'error_message'])})
-    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.region, s.vsock_cid, s.runtime,
+    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.region, s.vsock_cid, s.runtime,
            s.org_id, s.template_id, s.env_vars, s.metadata, s.error_message,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
            l.op AS cmd_op, l.error_message AS cmd_error
@@ -6010,6 +6010,9 @@ export async function reconcileFailedColdBoots(): Promise<void> {
        AND s.snap_refs_rootfs_key IS NULL
        -- An org whose GPU access ended starts nothing: its sandboxes stay as they are, restorable once access is back.
        AND ${gpuBootAllowedSql()}
+       -- A create with a gpu_type was admitted for the host its template is pinned to, and goes to no other.
+       AND (s.gpu_type IS NULL OR NOT EXISTS (
+             SELECT 1 FROM templates t WHERE t.id = s.template_id AND t.host_id IS NOT NULL))
      LIMIT 50
   `);
   if (!(rows as any[]).length) return;
@@ -6064,7 +6067,7 @@ export async function reconcileFailedColdBoots(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(row.id, db)),
-      cpu: row.cpu, ramMb: guestRam, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRam, diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       excludeHostIds: failedHosts,
@@ -6831,7 +6834,7 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
 export async function restoreLostStopSnap(): Promise<void> {
   const STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.runtime,
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.runtime,
            s.region, s.backup_s3_key,
            s.last_backup_at, s.backup_interval_min, s.snap_refs_generation
       FROM ${sandboxes} s
@@ -6902,7 +6905,7 @@ export async function restoreLostStopSnap(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(sbxId, db)),
-      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
@@ -7003,7 +7006,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
            -- A sandbox with a volume mounted exclusively is never restored from
            -- a backup: the image holds the volume as it was then, and the one
            -- writer may not go back in time. It takes the no-backup branch.
-           s.gpus, s.region, s.org_id, s.created_by, CASE WHEN ${LIVE_EXCLUSIVE_MOUNT_SQL} THEN NULL ELSE s.backup_s3_key END AS backup_s3_key, s.vsock_cid,
+           s.gpus, s.gpu_type, s.region, s.org_id, s.created_by, CASE WHEN ${LIVE_EXCLUSIVE_MOUNT_SQL} THEN NULL ELSE s.backup_s3_key END AS backup_s3_key, s.vsock_cid,
            s.last_backup_at, s.backup_interval_min,
            -- Which backend to re-place onto. schedule() gates the host on it.
            s.runtime
@@ -7121,7 +7124,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         // within its pool (spilling only if its fallback allows), an unpooled one
         // never lands on a dedicated host.
         ...(await poolPlacementForSandbox(sbxId, db)),
-        cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+        cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
         // Re-place onto a host that can RUN this backend, not merely fit it.
         runtime: row.runtime,
         // Keep the box IN its region — failover never crosses regions (S3 CAS is
