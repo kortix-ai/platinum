@@ -38,11 +38,15 @@
       "kind": "giga",
       "commit": "aa1effff629c6f8dc99cf09b5bc66ba62b901165",
       "result": "pass",
-      "detail": "apps.cli_exec passed with this commit's CLI against real apps on a local stack at main 313c9cfb4, which this commit contains and changes only in the CLI and one live check. On an app that slept, pt app exec exited 1, said that it is asleep and that nothing was run, and its VM stayed stopped.",
+      "detail": "apps.cli_exec passed with this commit's CLI against real apps on a local stack at main 313c9cfb4, which this commit contains and changes only in the CLI and one live check. On an app that slept, pt app exec exited 1, said that it is asleep and that nothing was run, and its VM stayed stopped. After main 7f1d7cd0d was merged in (ae12952c4), pt app exec, the live check and the code that reads its variables are the same line for line. The CLI's main.ts changed under it (#4723: a flag before the command is refused), which the CLI suite covers there: 54 files, 419 pass.",
       "source": "the command in tests[], and two scripted pt app exec calls on one app before and after it fell asleep"
     }
   ],
   "not_measured": [
+    {
+      "what": "apps.cli_exec on the merged head",
+      "why": "it ran on aa1effff6; the merge changed nothing of the command or the check"
+    },
     {
       "what": "the published npm package",
       "why": "this is in the source; the next CLI release carries it"
