@@ -240,7 +240,7 @@ func launchCHAs(sandboxID string, cpu, ramMb int, chArgs []string, id *chVMIdent
 		prepJailForCH(sandboxID, chArgs)
 	}
 	// chBinary, or chBinary behind the PT_CH_PRIVDROP setpriv drop (ch_privdrop.go).
-	exe := chExecArgvAs(chArgs, id)
+	exe := withPinLimit(chExecArgvAs(id), chArgs, ramMb)
 	if !useSystemdRun() {
 		// This VM is launched with no cgroup caps and will NEVER be re-parented,
 		// so count it: the heartbeat reports how many uncapped VMs this host bears.
@@ -260,7 +260,7 @@ func launchCHAs(sandboxID string, cpu, ramMb int, chArgs []string, id *chVMIdent
 // launch, so a jail that came from another host or from S3 with foreign uid
 // numbers is corrected before CH touches it. A no-op when the flag is unset.
 func prepJailForCH(sandboxID string, chArgs []string) {
-	chownJailForCH(jailDirFor(sandboxID), chArgs)
+	chownJailForCH(jailDirFor(sandboxID))
 	// The scratch disk is outside the jail and kept across stops.
 	if err := chScratchForLaunch(sandboxID, chArgs); err != nil {
 		log.Printf("[scratch] %s: hand to the CH user: %v", sandboxID, err)
@@ -394,7 +394,7 @@ func verifyLaunchScopeAccepted() error {
 		}
 		probe = chPerVMIdentityFor(chPerVMProbeUID)
 	}
-	drop := chPrivDropPrefixAs(nil, probe)
+	drop := chPrivDropPrefixAs(probe)
 	target := []string{"/bin/true"}
 	if drop != nil {
 		bin, err := capFreeCH()

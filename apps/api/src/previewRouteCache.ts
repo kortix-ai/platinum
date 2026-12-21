@@ -20,7 +20,7 @@
 export const ROUTE_CACHE_TTL_MS = 1000;
 export const ROUTE_CACHE_MAX_ENTRIES = 50_000;
 
-export type CachedRoute = { sbxId: string };
+export type CachedRoute = { sbxId: string; appAccess?: { appId: string } };
 export type RouteCacheEntry<R extends CachedRoute = CachedRoute> = { row: R | null; until: number };
 
 /** Keyed by the preview's short id (the lowercase ULID of `sbx_<ULID>`) or `app:<slug>`. */
@@ -30,7 +30,7 @@ export const routeCache = new Map<string, RouteCacheEntry<any>>();
 const appKeysBySandbox = new Map<string, Set<string>>();
 /** Each forget's place in order. A counter, not a clock: two in one millisecond still order. */
 let forgets = 0;
-/** The last forget of each sandbox, by short id. */
+/** The last forget of each sandbox, by short id, and of each app, by its id. */
 const forgottenAt = new Map<string, { seq: number; at: number }>();
 /** A route read never takes this long; older forget marks are pruned. */
 const FORGET_FENCE_MS = 60_000;
@@ -41,23 +41,24 @@ export const routeShortId = (sbxId: string) => sbxId.replace(/^sbx_/i, '').toLow
 /** Take this before a route read begins and hand it to cacheRoute. */
 export function routeReadSeq(): number { return forgets; }
 
-/** Whether the sandbox was forgotten after `readSeq` (routeReadSeq() taken before a read began). */
-export function forgottenSince(shortId: string, readSeq: number): boolean {
-  const forgot = forgottenAt.get(shortId);
+/** Whether the sandbox (by short id) or the app (by id) was forgotten after `readSeq` (routeReadSeq() taken before a read began). */
+export function forgottenSince(id: string, readSeq: number): boolean {
+  const forgot = forgottenAt.get(id);
   return forgot !== undefined && forgot.seq > readSeq;
 }
 
 /**
  * Cache a route read. With `readSeq` (routeReadSeq() taken before the read
- * began), the read is dropped when the sandbox was forgotten after that: it may
- * hold the state from before the write that forgot it.
+ * began), the read is dropped when the sandbox or the app was forgotten after
+ * that: it may hold the state from before the write that forgot it.
  */
 export function cacheRoute(key: string, value: RouteCacheEntry<any>, readSeq?: number): void {
   const isApp = key.startsWith('app:');
   const shortId = value.row ? routeShortId(value.row.sbxId) : isApp ? null : key;
-  if (readSeq !== undefined && shortId !== null) {
-    const forgot = forgottenAt.get(shortId);
-    if (forgot !== undefined && forgot.seq > readSeq) return;
+  const appId = (value.row as CachedRoute | null)?.appAccess?.appId;
+  if (readSeq !== undefined) {
+    if (shortId !== null && forgottenSince(shortId, readSeq)) return;
+    if (appId !== undefined && forgottenSince(appId, readSeq)) return;
   }
   routeCache.delete(key);
   routeCache.set(key, value);
@@ -89,10 +90,27 @@ export function forgetPreviewRoute(sbxId: string, now = Date.now()): void {
     }
     appKeysBySandbox.delete(shortId);
   }
+  markForgotten(shortId, now);
+}
+
+function markForgotten(id: string, now: number): void {
   if (forgottenAt.size >= FORGET_MARKS_MAX) {
-    for (const [id, mark] of forgottenAt) if (now - mark.at > FORGET_FENCE_MS) forgottenAt.delete(id);
+    for (const [k, mark] of forgottenAt) if (now - mark.at > FORGET_FENCE_MS) forgottenAt.delete(k);
     if (forgottenAt.size >= FORGET_MARKS_MAX) forgottenAt.clear();
   }
-  forgottenAt.delete(shortId);
-  forgottenAt.set(shortId, { seq: ++forgets, at: now });
+  forgottenAt.delete(id);
+  forgottenAt.set(id, { seq: ++forgets, at: now });
+}
+
+/** The cache key of the app at `<slug>`. */
+export const appRouteKey = (slug: string) => 'app:' + slug.toLowerCase();
+
+/**
+ * Drop the app's cached route. As with a sandbox, a read that began before this
+ * is not cached over it. A write calls apps/accessChange.ts, which also covers
+ * lookups still running, sockets already open and other processes.
+ */
+export function forgetAppRoute(app: { id: string; slug: string }, now = Date.now()): void {
+  routeCache.delete(appRouteKey(app.slug));
+  markForgotten(app.id, now);
 }

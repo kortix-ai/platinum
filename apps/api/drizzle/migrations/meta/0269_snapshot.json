@@ -1,5 +1,5 @@
 {
-  "id": "ca549010-0261-4214-b1ce-3e20d6956bee",
+  "id": "2cbf507b-6273-40e2-8673-e77e1cf86e98",
   "prevId": "5b691da3-d536-428b-9fc9-a78ca0e41554",
   "version": "7",
   "dialect": "postgresql",
@@ -1910,6 +1910,19 @@
         "deleted_at": {
           "name": "deleted_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "access_mode": {
+          "name": "access_mode",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'public'"
+        },
+        "access_secret_enc": {
+          "name": "access_secret_enc",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         }
@@ -22598,12 +22611,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": 0
-        },
-        "gpu_type": {
-          "name": "gpu_type",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
         },
         "burst_ram_mb": {
           "name": "burst_ram_mb",

@@ -41,6 +41,7 @@ import { appsEnabled, cfgBool, K } from './config';
 // we open the TCP socket ourselves and speak HTTP/1.1 directly.
 
 import { sql } from './db/client';
+import * as dbClient from './db/client';
 import { db } from './db/client';
 import { sandboxes as sandboxesT } from './db/schema';
 import { sql as sqlExpr } from 'drizzle-orm';
@@ -57,7 +58,8 @@ import { hosts as hostsT } from './db/schema';
 import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
 import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
-import { cacheRoute, forgetPreviewRoute, forgottenSince, routeCache, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
+import { APP_ACCESS_CHANGED, APP_DELETED, APP_TOKEN_HEADER, accessRule, appAccessOf, checkAppAccess, stripAccessCookies, type AppAccess } from './apps/access';
+import { appRouteKey, cacheRoute, forgetAppRoute, forgetPreviewRoute, forgottenSince, routeCache, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
 import { edgeLeg, noteEdgeTlsFailure, parseEdgeTlsPin, type EdgeTlsPin } from './edgeTls';
 import { EDGE_TLS_HANDSHAKE_TIMEOUT_MS, EdgeTlsUnverified, handshakeFailure, pinnedTlsOptions, type EdgeLegTls } from '../../edge/src/guestWebSocket';
@@ -172,7 +174,7 @@ async function lookupAppRoute(slug: string, missKey?: string): Promise<RouteRow 
   // serving its slug after it was turned off (review 2026-11-16). Off, an app
   // host is a 404 without a database read.
   if (!cfgBool(K.APPS_ENABLED)) return null;
-  const key = 'app:' + slug;
+  const key = appRouteKey(slug);
   const c = routeCache.get(key);
   const row = c && c.until > Date.now() ? c.row : await budgetedRouteQuery(key, missKey, () => queryAppRoute(slug, key, c));
   return row && !appsEnabled(row.orgId) ? null : row;
@@ -213,6 +215,7 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
              -- The live release's own port: an edited app.port is the next release's.
              COALESCE((d.config->>'port')::int, a.port) AS app_port,
              (a.stopped_at IS NOT NULL) AS app_stopped,
+             a.id AS app_id, a.access_mode AS access_mode, a.access_secret_enc AS access_secret_enc,
              a.org_id AS app_org_id, h.metadata->'edgeTls' AS edge_tls
         FROM apps a
         JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
@@ -223,9 +226,22 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
        LIMIT 2
     `;
   } catch (e) {
-    // Same last-known-good fallback as sandbox routes: an app URL is the
-    // public face of a customer's deployment, and a DB stall must not 500 it.
-    return { row: serveStaleRoute(key, c, e), miss: false };
+    // An app last known to be public keeps serving, as a sandbox route does: it is
+    // the public face of a customer's deployment, and a DB stall must not take it
+    // down. A protected one answers 503 instead: a stale rule would let in whoever
+    // the owner has since shut out.
+    //
+    // A route forgotten before or during this read is never served stale, so a
+    // change made on this process, or announced to it (apps/accessChange.ts), wins
+    // over the fallback. What is left, and accepted: an app made private elsewhere
+    // just before the database stopped answering, on a process that missed the
+    // notification, stays open there until the database answers, and for at most
+    // ROUTE_STALE_MAX_MS after that process last read it as public.
+    const last = c?.row;
+    if (last?.appAccess?.mode === 'public' && !forgottenSince(last.appAccess.appId, readSeq) && !forgottenSince(routeShortId(last.sbxId), readSeq)) {
+      return { row: serveStaleRoute(key, c, e), miss: false };
+    }
+    throw new RouteUnavailableError(`${key}: ${(e as any)?.message ?? e}`);
   }
   // `s.deleted_at IS NULL` is part of the JOIN, not an afterthought: only a
   // claimant that can actually SERVE counts as a claimant. Without it, an org
@@ -241,7 +257,10 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
     return { row: null, miss: false };
   }
   const r = rows[0] as any;
-  const row: RouteRow | null = r ? { ...appRouteOf(r, Number(r.app_port)), stopped: r.app_stopped === true, publicHost: appAuthority(slug) } : null;
+  // Any other query that resolves a hostname to an app (a custom domain) sets
+  // appAccess the same way, or the app's gate does not run on that hostname.
+  // appRouteOf leaves it out: probeAppVm's health check is not a visitor.
+  const row: RouteRow | null = r ? { ...appRouteOf(r, Number(r.app_port)), stopped: r.app_stopped === true, publicHost: appAuthority(slug), appAccess: appAccessOf(r) } : null;
   cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
   return { row, miss: !r };
 }
@@ -360,6 +379,8 @@ type RouteRow = {
   stopped?: boolean;
   /** App routes: the hostname its visitors use, which the app is told is its own. */
   publicHost?: string;
+  /** App routes: who may open it (apps/access.ts), judged before anything is forwarded. */
+  appAccess?: AppAccess;
   // The host edge's published certificate for this CP's TLS leg (edgeTls.ts), if any.
   edgeTls?: EdgeTlsPin | null;
 };
@@ -417,7 +438,37 @@ export function forgetRoute(sbxId: string): void {
 }
 
 /**
- * How long a route stays usable AFTER its TTL when the database cannot answer.
+ * Apply a change to who may open an app, once it has committed: the next request
+ * reads the app again (never a cached route, nor the answer of a lookup that
+ * began before the change), and every open WebSocket to it is closed, since it
+ * was let in under the old rule. How many were open.
+ *
+ * This process only. A write goes through apps/accessChange.ts, which tells the others.
+ */
+export function evictAppRoute(app: { id: string; slug: string }, reason: string): number {
+  forgetApp(app);
+  const sockets = [...liveAppSockets.get(app.id) ?? []];
+  for (const ws of sockets) closeForGrant(ws, reason);
+  return sockets.length;
+}
+
+function forgetApp(app: { id: string; slug: string }): void {
+  forgetAppRoute(app);
+  routeQueries.delete(appRouteKey(app.slug));
+}
+
+/**
+ * Another control plane changed who may open this app: read it again, and close
+ * the sockets here that its rule no longer lets in. How many were closed.
+ */
+export function refreshAppAccess(app: { id: string; slug: string }): Promise<number> {
+  forgetApp(app);
+  return rejudgeAppSockets([app.id]);
+}
+
+/**
+ * How long a sandbox route stays usable AFTER its TTL when the database cannot
+ * answer. An app route only while its last known rule is public (queryAppRoute).
  *
  * 2026-08-08: the CP's DB pool starved, and this lookup — which stands in front
  * of every byte of proxied sandbox traffic — threw the raw driver error:
@@ -805,6 +856,9 @@ export type SandboxProxyWSData = {
   previewPort?: number;
   previewToken?: string | null;
   judgedSeq?: number;
+  /** App hosts: the app, and the rule (accessRule) that let this socket in. A change to the rule closes it (evictAppRoute, rejudgeAppSockets). */
+  appId?: string;
+  appRule?: string;
   /**
    * The upgrade said it is plumbing (isPlumbing: the ptxp link's /link, /ports
    * and /mux), so neither it nor any frame on it resets the idle clock
@@ -965,6 +1019,9 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
     return { kind: 'response', response: routeUnavailable(e) };
   }
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
+  // An app's own gate, before anything counts this as activity or reaches its host.
+  const access = await checkAppAccess(req, route.appAccess, url);
+  if (access.kind === 'respond') return { kind: 'response', response: access.response };
   if (route.stopped)   return { kind: 'response', response: notFound('app-stopped', 503, 'This app is stopped.') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
@@ -1014,10 +1071,12 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
     const lk = k.toLowerCase();
     if (HOP_BY_HOP.has(lk) || WS_HANDSHAKE.has(lk)) continue;
     if (lk.startsWith('x-pt-') && !WS_PREVIEW_CREDENTIALS.has(lk)) continue;
+    if (lk === 'authorization' && access.dropAuthorization) continue;
     if (lk === 'cookie') {
       // The platform's own session cookies never leave this hop (platformCookies.ts,
       // C1 2026-10-22): the browser sends them to every *.platinum.dev preview.
-      const kept = stripPlatformCookies(v);
+      // Nor does an app's access cookie (apps/access.ts).
+      const kept = route.appAccess ? stripAccessCookies(stripPlatformCookies(v)) : stripPlatformCookies(v);
       if (kept !== null) fwd[lk] = kept;
       continue;
     }
@@ -1072,8 +1131,9 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
 
   // What the socket was let in on, so a later unexpose, rotate or revoke can end
   // it (rejudgeProxySockets). A private port's token passed privatePortVerdict above.
-  let grant: Pick<SandboxProxyWSData, 'previewPort' | 'previewToken' | 'judgedSeq'> = {};
-  if (!appHost) {
+  let grant: Pick<SandboxProxyWSData, 'previewPort' | 'previewToken' | 'judgedSeq' | 'appId' | 'appRule'> = {};
+  if (route.appAccess) grant = { appId: route.appAccess.appId, appRule: accessRule(route.appAccess), judgedSeq };
+  else if (!appHost) {
     const isPublic = route.exposures[String(parsed!.port)]?.public === true;
     const token = isPublic ? null : extractPreviewToken(req.headers, url);
     grant = { previewPort: parsed!.port, previewToken: token, judgedSeq };
@@ -1122,6 +1182,51 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
 // (apps/edge/src/wsProxy.ts).
 type ProxySocket = import('bun').ServerWebSocket<SandboxProxyWSData>;
 const liveProxySockets = new Map<string, Set<ProxySocket>>();
+/** Every open socket to an app host, by app: closed when the app's access changes (evictAppRoute, rejudgeAppSockets). */
+const liveAppSockets = new Map<string, Set<ProxySocket>>();
+
+/**
+ * How often this process judges its open app sockets again, so a change made by
+ * another control plane closes them even when nothing told this one. One query
+ * by primary key for all of them, and none while no app socket is open.
+ */
+export const APP_ACCESS_SWEEP = { everyMs: 5_000 };
+let appSweep: ReturnType<typeof setTimeout> | null = null;
+let appSweepWarnedAt = 0;
+
+function scheduleAppSweep(): void {
+  if (appSweep || liveAppSockets.size === 0) return;
+  appSweep = setTimeout(async () => {
+    try { await rejudgeAppSockets([...liveAppSockets.keys()]); }
+    catch (e: any) {
+      // As for preview sockets: closing every open one on a database hiccup would be an outage. The next sweep asks again.
+      if (Date.now() - appSweepWarnedAt > 60_000) {
+        appSweepWarnedAt = Date.now();
+        console.warn(`[app-access] open sockets not re-judged, the apps could not be read: ${e?.message ?? e}`);
+      }
+    } finally { appSweep = null; scheduleAppSweep(); }
+  }, APP_ACCESS_SWEEP.everyMs);
+  appSweep.unref?.();
+}
+
+/** Close this process's open sockets to these apps whose rule is no longer the app's. How many were closed. */
+async function rejudgeAppSockets(appIds: string[]): Promise<number> {
+  // Those open now: one that opens while the apps are read may know a newer rule than the read.
+  const sockets = appIds.flatMap((id) => [...liveAppSockets.get(id) ?? []]);
+  if (sockets.length === 0) return 0;
+  // The control pool, which a request flood cannot starve. Some suites stub db/client without it.
+  const q = (dbClient as { sqlControl?: typeof sql }).sqlControl ?? sql;
+  const rows = await q`SELECT id AS app_id, access_mode, access_secret_enc FROM apps WHERE id = ANY(${appIds}::text[]) AND deleted_at IS NULL` as any[];
+  const rules = new Map(rows.map((r) => [r.app_id as string, accessRule(appAccessOf(r))]));
+  let n = 0;
+  for (const ws of sockets) {
+    const { appId, appRule } = ws.data;
+    if (!liveAppSockets.get(appId!)?.has(ws) || rules.get(appId!) === appRule) continue;
+    closeForGrant(ws, rules.has(appId!) ? APP_ACCESS_CHANGED : APP_DELETED);
+    n++;
+  }
+  return n;
+}
 
 /** How many open preview sockets this process holds to their grant (tests, diagnostics). */
 export function trackedProxySocketCount(sbxId?: string): number {
@@ -1133,12 +1238,24 @@ export function trackedProxySocketCount(sbxId?: string): number {
 
 function closeForGrant(ws: ProxySocket, reason: string, code = 1008): void {
   untrackProxySocket(ws);
-  console.log(`[sbx-proxy-ws] ${ws.data.sbxId}:${ws.data.previewPort}: closing an open preview socket ${code}: ${reason}`);
+  console.log(`[sbx-proxy-ws] ${ws.data.sbxId}:${ws.data.appId ?? ws.data.previewPort}: closing an open preview socket ${code}: ${reason}`);
   try { ws.close(code, reason); } catch {}
 }
 
 function trackProxySocket(ws: ProxySocket): void {
   const d = ws.data;
+  if (d.appId !== undefined) {
+    let open = liveAppSockets.get(d.appId);
+    if (!open) liveAppSockets.set(d.appId, open = new Set());
+    open.add(ws);
+    scheduleAppSweep();
+    // The access changed after this socket was judged and before it opened: close
+    // it as the open ones were, once this open has attached its edge leg.
+    if (d.judgedSeq !== undefined && forgottenSince(d.appId, d.judgedSeq)) {
+      queueMicrotask(() => { if (liveAppSockets.get(d.appId!)?.has(ws)) closeForGrant(ws, APP_ACCESS_CHANGED); });
+    }
+    return;
+  }
   if (d.previewPort === undefined) return;
   let set = liveProxySockets.get(d.sbxId);
   if (!set) liveProxySockets.set(d.sbxId, set = new Set());
@@ -1154,10 +1271,11 @@ function trackProxySocket(ws: ProxySocket): void {
 
 function untrackProxySocket(ws: ProxySocket): void {
   const d = ws.data;
-  const set = liveProxySockets.get(d.sbxId);
+  const [index, id] = d.appId !== undefined ? [liveAppSockets, d.appId] as const : [liveProxySockets, d.sbxId] as const;
+  const set = index.get(id);
   if (!set) return;
   set.delete(ws);
-  if (set.size === 0) liveProxySockets.delete(d.sbxId);
+  if (set.size === 0) index.delete(id);
 }
 
 /** Why an open socket's grant is gone under `route`, or null while it holds. The upgrade's rules (privatePortVerdict). */
@@ -1616,6 +1734,10 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   }
   marks.route = performance.now();
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
+  // An app's own gate (apps/access.ts), before the route is signed or the host
+  // dialled: a visitor turned away here never reaches, wakes or bills the app.
+  const access = await checkAppAccess(req, route.appAccess, url);
+  if (access.kind === 'respond') return access.response;
   if (route.stopped)      return notFound('app-stopped', 503, 'This app is stopped.');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
   const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
@@ -1664,13 +1786,16 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     // is allowed. (Today buildRouteHint always overwrites these, but stripping
     // here keeps it safe even if EDGE_HINT_SECRET were ever unset.)
     if (lk === 'x-pt-route' || lk === 'x-pt-route-sig') continue;
+    // An app's gate credentials are for this hop, not for the app.
+    if (lk === APP_TOKEN_HEADER || (lk === 'authorization' && access.dropAuthorization)) continue;
     // The dashboard session is Domain=.platinum.dev, so a signed-in browser sends
     // it to every preview, and the guest is whoever owns the sandbox: forwarding
     // it handed any tenant the session of anyone who opened their link (C1,
     // measured on Dev 2026-10-22). Ours are dropped here AND at the host edge
-    // (platformCookies.ts); the app's own cookies pass byte-for-byte.
+    // (platformCookies.ts); the app's own cookies pass byte-for-byte. An app's
+    // access cookie stops here too (apps/access.ts).
     if (lk === 'cookie') {
-      const kept = stripPlatformCookies(v);
+      const kept = route.appAccess ? stripAccessCookies(stripPlatformCookies(v)) : stripPlatformCookies(v);
       if (kept !== null) fwdHeaders.set(k, kept);
       continue;
     }

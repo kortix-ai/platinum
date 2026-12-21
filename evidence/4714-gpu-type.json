@@ -64,7 +64,7 @@
       "why": "the release gate runs on staging's head after the merge"
     }
   ],
-  "rollback": "Revert the commit. Migration 0269 only adds the nullable column sandboxes.gpu_type, which can stay; typed sandboxes then start on any GPU model.",
+  "rollback": "Revert the commit. Migration 0270 only adds the nullable column sandboxes.gpu_type, which can stay; typed sandboxes then start on any GPU model.",
   "links": [
     "https://github.com/kortix-ai/platinum/pull/4714"
   ]
