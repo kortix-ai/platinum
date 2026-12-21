@@ -268,8 +268,9 @@ class Run:
                       "disk_gb": int(env.get("PT_GPU_DISK_GB", 40))}
         self.strict = strict
         self.tag = "gpu-e2e-" + secrets.token_hex(6)
-        self.asked = set()   # the exact names this run asked for
-        self.made = []       # the ids that are its own, checked by adopt(): nothing else is ever stopped, killed or deleted
+        self.names = 0
+        self.lost = {}       # idempotency key → body, of each create whose id is not known (yet)
+        self.made = []       # the ids its own creates answered with: nothing else is ever stopped, killed or deleted
         self.ever = set()    # the same, deleted ones too
         self.a = self.nvidia = None
         self.devices, self.cards = set(), set()   # every GPU of the host: PCI addresses, UUIDs
@@ -298,13 +299,18 @@ class Run:
                     self.remove(sid)
                 except Bad as e:
                     self.say("FAIL", str(e))
+            for key in list(self.lost):
+                try:
+                    self.recover(key)
+                except Bad as e:
+                    self.say("FAIL", str(e))
 
     # ── the API
-    def api(self, method, path, body=None, timeout=120):
+    def api(self, method, path, body=None, timeout=120, headers={}):
         """(status, JSON object). Never raises: no answer at all is status 0."""
         req = urllib.request.Request(self.url + path, method=method, data=None if body is None else json.dumps(body).encode(),
                                      headers={"Authorization": f"Bearer {self.key}", "Content-Type": "application/json",
-                                              "User-Agent": "platinum-gpu-e2e"})
+                                              "User-Agent": "platinum-gpu-e2e", **headers})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 code, raw = r.status, r.read()
@@ -378,39 +384,51 @@ class Run:
 
     # ── sandboxes
     def ask(self, gpus, ttl):
-        name = f"{self.tag}-{len(self.asked) + 1}"
-        self.asked.add(name)
-        return self.api("POST", "/v1/sandboxes", {"template": self.tpl, "name": name, "gpus": gpus, "ttl_seconds": ttl, **self.shape})
+        """One create: (status, answer, its id or None)."""
+        self.names += 1
+        key = f"{self.tag}-{self.names}-{secrets.token_hex(8)}"
+        # Kept before it is sent, so that an interrupt cannot lose it.
+        self.lost[key] = {"template": self.tpl, "name": f"{self.tag}-{self.names}", "gpus": gpus, "ttl_seconds": ttl, **self.shape}
+        code, b, sid = self.send(key)
+        refused = isinstance(b.get("code"), str) and (400 <= code < 500 or (code, b["code"]) == (503, "capacity"))
+        if refused:   # the API itself said no: nothing was made
+            del self.lost[key]
+        return code, b, sid
 
-    def own(self, row):
-        """This run's: a name it asked for. Nothing else says so: a caller can write any metadata."""
-        return isinstance(row.get("name"), str) and row["name"] in self.asked
+    def send(self, key):
+        """The create of this key. Sent again, the API answers with the sandbox it made the first time."""
+        code, b = self.api("POST", "/v1/sandboxes", self.lost[key], headers={"Idempotency-Key": key})
+        sid = b.get("id")
+        if code not in (200, 201, 202) or not isinstance(sid, str) or not SANDBOX_ID.match(sid):
+            return code, b, None
+        at, row = self.api("GET", f"/v1/sandboxes/{sid}")
+        if at != 200 or row.get("id") != sid or row.get("name") != self.lost[key]["name"]:
+            return code, b, None
+        del self.lost[key]
+        self.ever.add(sid)
+        if sid not in self.made:
+            self.made.append(sid)
+        return code, b, sid
+
+    def recover(self, key):
+        """Delete what a create made whose answer was lost."""
+        sid = self.send(key)[2]
+        if sid:
+            print(f"    {sid} is what a lost create had made, or its repeat: deleting it")
+            self.remove(sid)
 
     def copy_of_ours(self, row):
         """Says it is a copy of a sandbox of this run. Only good enough to tell a person."""
         meta = row.get("metadata")
         return isinstance(meta, dict) and any(isinstance(meta.get(k), str) and meta[k] in self.ever for k in ("clonedFrom", "forkedFrom"))
 
-    def adopt(self, sid):
-        """Is sid this run's? Asked of the sandbox itself: an id in an answer may be anyone's."""
-        if not isinstance(sid, str) or not SANDBOX_ID.match(sid):
-            return False
-        code, row = self.api("GET", f"/v1/sandboxes/{sid}")
-        if code != 200 or row.get("id") != sid or not self.own(row):
-            return False
-        self.ever.add(sid)
-        if sid not in self.made:
-            self.made.append(sid)
-        return True
-
     def create(self, gpus):
         """A running sandbox whose driver is ready, on the host under test."""
         # No server-side wait: it is capped at 60 s, and a proxy may cut it before the id is known.
         t0 = time.time()
-        code, b = self.ask(gpus, 7200)
-        sid = b.get("id")
-        if code not in (200, 201, 202) or not self.adopt(sid):
-            raise Bad(f"create with {gpus} GPU(s) → HTTP {code}, id {sid!r}: {str(b)[:300]}")
+        code, b, sid = self.ask(gpus, 7200)
+        if not sid:
+            raise Bad(f"create with {gpus} GPU(s) → HTTP {code}, id {b.get('id')!r}: {str(b)[:300]}")
         self.wait_state(sid, "running")
         t1 = time.time()
         self.ready(sid)
@@ -542,8 +560,7 @@ class Run:
         return u
 
     def refused(self, gpus):
-        code, b = self.ask(gpus, 600)
-        extra = b.get("id") if code < 300 and self.adopt(b.get("id")) else None
+        code, b, extra = self.ask(gpus, 600)
         got = (code, b.get("code"), b.get("resource"))
         self.check("one more GPU than is free → 503, code capacity, resource gpu", got == (503, "capacity", "gpu") and not b.get("id"), got)
         if extra:
@@ -766,28 +783,34 @@ class Run:
         self.wait_free(self.total)
 
     def cleanup(self):
-        """Delete what this run made: the ids it knows, and the names it asked for when the answer was lost."""
-        for page in range(50):
+        """Delete the ids this run's own creates answered with, lost answers asked for again by their key.
+        A name or metadata never makes a sandbox deletable: anyone can use the same."""
+        for left in (2, 1, 0):
+            for what, fn in [(s, self.remove) for s in self.made] + [(k, self.recover) for k in self.lost]:
+                try:
+                    fn(what)
+                    if fn == self.remove:
+                        print(f"    deleted {what}")
+                except Bad as e:
+                    if not left:
+                        self.say("FAIL", f"{what}: {e}")
+            if not self.made and not self.lost:
+                break
+            time.sleep(POLL)
+        for sid in self.made:
+            self.say("FAIL", f"{sid} may still be running: delete it by hand")
+        for body in self.lost.values():
+            self.say("FAIL", f"a create's answer was lost and a sandbox named {body['name']} may be running: look at it and delete it by hand")
+        for page in range(50):   # only to tell a person
             code, b = self.api("GET", f"/v1/sandboxes?limit=200&offset={200 * page}")
             rows = b.get("list") or next((v for v in b.values() if isinstance(v, list)), [])
             if code != 200:
-                self.say("FAIL", f"could not list sandboxes (HTTP {code}); any named {self.tag}-<number> is this run's")
+                self.say("FAIL", f"could not look for copies of this run's sandboxes: HTTP {code}")
             for row in rows:
-                if isinstance(row, dict) and self.own(row):
-                    self.adopt(row.get("id"))
-                elif isinstance(row, dict) and self.copy_of_ours(row):
+                if isinstance(row, dict) and self.copy_of_ours(row):
                     self.say("INCONCLUSIVE", f"{row.get('id')} says it is a copy of a sandbox of this run: NOT deleted, look at it and delete it by hand")
             if code != 200 or len(rows) < 200:
                 break
-        for sid in list(self.made):
-            for left in (2, 1, 0):
-                try:
-                    self.remove(sid)
-                    print(f"    deleted {sid}")
-                    break
-                except Bad as e:
-                    if not left:
-                        self.say("FAIL", f"{sid} may still be running, delete it by hand: {e}")
 
     def main(self):
         stopped = None
@@ -822,7 +845,7 @@ class Run:
         try:
             self.cleanup()
         except Exception as e:
-            self.say("FAIL", f"cleanup: {type(e).__name__}: {e}; any sandbox named {self.tag}-* is this run's")
+            self.say("FAIL", f"cleanup: {type(e).__name__}: {e}; look for sandboxes named {self.tag}-* by hand")
         if stopped:
             print(f"\nSTOPPED EARLY: {stopped}")
         print("\n" + "   ".join(f"{k} {v}" for k, v in self.n.items()))

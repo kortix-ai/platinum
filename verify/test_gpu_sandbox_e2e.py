@@ -18,7 +18,7 @@ class Cloud:
     """Two GPUs, a control plane, a host and its guests. `broken` names what goes wrong."""
     def __init__(self, broken=""):
         self.broken, self.box, self.n, self.deleted, self.killed, self.agent = broken, {}, 0, [], [], 100
-        self.vms, self.leaked, self.theirs = {}, {}, [THEIRS]   # leaked: card → whose stop or death kept it
+        self.keys, self.vms, self.leaked, self.theirs = {}, {}, {}, [THEIRS]   # leaked: card → whose stop or death kept it
         self.box[THEIRS] = {"id": THEIRS, "name": "theirs", "state": "running", "cards": [], "pid": 7}
 
     def free(self):
@@ -38,7 +38,20 @@ class Cloud:
     def lost(self, b):   # what a VM that is gone leaves behind
         self.vms.pop(b["id"], None)
 
-    def api(self, method, path, body):
+    def api(self, method, path, body, key=None):
+        """The create of a key seen before answers with its sandbox."""
+        if (method, path) == ("POST", "/v1/sandboxes"):
+            assert key and self.keys.setdefault(key, [body, None])[0] == body
+            if self.keys[key][1] in self.box:
+                return 200, {"id": self.keys[key][1], "replayed": True}
+            before = set(self.box)
+            answer = self.answer(method, path, body)
+            made = [i for i in set(self.box) - before if i not in self.theirs]
+            self.keys[key][1] = made[0] if made else None
+            return answer
+        return self.answer(method, path, body)
+
+    def answer(self, method, path, body):
         path, br = path.split("?")[0], self.broken
         if path == "/v1/gpu/capacity":
             return 200, {"gpuTotal": 2, "gpuFree": self.idle()}
@@ -54,8 +67,11 @@ class Cloud:
                 return int(br[-3:]), {"id": THEIRS, "code": "conflict"}
             if br == "504 on create":
                 return 504, None
-            if br == "lost create" and self.n:
+            if br == "lost create" and self.n and NEAR not in self.box:
+                self.box[NEAR] = {"id": NEAR, "name": body["name"], "state": "running", "cards": [], "pid": 8}   # theirs, by the same name
+                self.theirs.append(NEAR)
                 self.box[f"sbx_{self.n:022d}"] = {"id": f"sbx_{self.n:022d}", "name": body["name"], "state": "running", "cards": [], "pid": 5}
+                self.n += 1
                 return 504, None
             if self.idle() < body["gpus"]:
                 return 503, ({"code": "shutting_down"} if br == "other 503" else {"code": "capacity", "resource": "gpu", "id": THEIRS} if br == "their id in a 503" else {"code": "capacity", "resource": "gpu"})
@@ -73,6 +89,9 @@ class Cloud:
             return 404, {"code": "sandbox_not_found"}
         if method == "DELETE":
             self.deleted.append(sid); del self.box[sid]
+            if br == "name reused" and NEAR not in self.box:   # someone takes the name as soon as it is free
+                self.box[NEAR] = {"id": NEAR, "name": b["name"], "state": "running", "cards": [], "pid": 8}
+                self.theirs.append(NEAR)
             if br != "delete leaves the vm":
                 self.lost(b)
             return 200, {}
@@ -174,7 +193,7 @@ def run(broken="", strict=True, host=True, interrupt=False):
     class H(BaseHTTPRequestHandler):
         def do(self):
             n = int(self.headers.get("Content-Length") or 0)
-            code, b = cloud.api(self.command, self.path, json.loads(self.rfile.read(n) or b"{}"))
+            code, b = cloud.api(self.command, self.path, json.loads(self.rfile.read(n) or b"{}"), self.headers.get("Idempotency-Key"))
             raw = b"<html>gateway timeout</html>" if b is None else json.dumps(b).encode()
             self.send_response(code); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
         do_GET = do_POST = do_DELETE = do
@@ -183,7 +202,17 @@ def run(broken="", strict=True, host=True, interrupt=False):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     r = e2e.Run({"PT_API_URL": f"http://127.0.0.1:{srv.server_port}", "PT_API_KEY": "k", "PT_GPU_TPL": "cuda", "PT_GPU_HOST": "x" if host else ""}, strict)
     r.on_host = cloud.host
-    if interrupt:
+    if interrupt == "create":   # the sandbox is made, and the script never sees the answer
+        api = r.api
+
+        def cut(method, path, *a, **k):
+            v = api(method, path, *a, **k)
+            if (method, path) == ("POST", "/v1/sandboxes"):
+                r.api = api
+                raise KeyboardInterrupt
+            return v
+        r.api = cut
+    elif interrupt:
         r.unsupported = e2e.interrupted
     wait, r.wait_free = r.wait_free, lambda free, seconds=1: wait(free, 1)
     poll, r.poll = r.poll, lambda what, seconds, fn: poll(what, min(seconds, 1), fn)
@@ -249,9 +278,20 @@ class Script(unittest.TestCase):
             self.assertEqual(f"{THEIRS} says it is a copy" in out, bool(want), out)
             self.assertNotIn(THEIRS, cloud.deleted)
             self.clean(cloud)
-        rc, _, out, cloud = run("near name")
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(list(cloud.box), [THEIRS, NEAR])
+        for broken in ("near name", "name reused"):
+            rc, _, out, cloud = run(broken)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(list(cloud.box), [THEIRS, NEAR])
+            self.assertNotIn(NEAR, cloud.deleted)
+
+    def test_a_lost_create_is_found_by_its_key_or_reported(self):
+        rc, _, out, cloud = run("lost create")   # and someone else has a sandbox of that name
+        self.assertEqual((rc, list(cloud.box)), (1, [THEIRS, NEAR]), out)
+        self.assertNotIn("by hand", out)
+        for broken in ("504 on create", "empty id", "their id in a 201"):
+            _, _, out, cloud = run(broken)
+            self.assertRegex(out, r"a sandbox named gpu-e2e-\w+-1 may be running")
+            self.assertEqual(cloud.deleted, [])
 
     def test_only_the_named_process_is_signalled(self):
         sid = "sbx_" + "A" * 26
@@ -292,9 +332,11 @@ class Script(unittest.TestCase):
                 self.assertEqual(sent, [(4243, e2e.signal.SIGKILL)] if case == "the same" else [], said)
 
     def test_an_interrupt_cleans_up_and_is_not_a_pass(self):
-        rc, _, out, cloud = run(interrupt=True)
-        self.assertEqual(rc, 2, out)
-        self.clean(cloud)
+        for when in (True, "create"):
+            rc, _, out, cloud = run(interrupt=when)
+            self.assertEqual(rc, 2, out)
+            self.assertGreater(len(cloud.deleted), 0)
+            self.clean(cloud)
 
     def test_no_id_reaches_the_host(self):
         r = e2e.Run({"PT_API_URL": "http://x", "PT_API_KEY": "k", "PT_GPU_TPL": "t", "PT_GPU_HOST": "false"}, True)
