@@ -1,5 +1,6 @@
 // Which of an app's VMs a visitor's request goes to. No I/O: the route says
-// what each VM was last known to be, and this process what it has open to each.
+// what each VM was last known to be, and this process what it has open to each
+// and which it could not reach just now.
 
 /** `well`: its last health check passed, and nothing was done to it since. */
 export type Spreadable = { sbxId: string; state: string | null; well: boolean };
@@ -24,4 +25,25 @@ export function pick<V extends { sbxId: string }>(vms: V[], openTo: (sbxId: stri
   const a = Math.floor(random() * vms.length);
   const b = (a + 1 + Math.floor(random() * (vms.length - 1))) % vms.length;
   return openTo(vms[b]!.sbxId) < openTo(vms[a]!.sbxId) ? vms[b]! : vms[a]!;
+}
+
+/** How long this process sends an app's visitors elsewhere after it could not reach one of its VMs. The monitor's next look says more. */
+export const SHUN_MS = 10_000;
+const SHUNNED_MAX = 10_000;
+const shunned = new Map<string, number>();
+export function shun(sbxId: string, now = Date.now()): void {
+  if (shunned.size >= SHUNNED_MAX) {
+    for (const [id, until] of shunned) if (until <= now) shunned.delete(id);
+    if (shunned.size >= SHUNNED_MAX) shunned.clear();
+  }
+  shunned.set(sbxId, now + SHUN_MS);
+}
+/** Test seam. */
+export const __forgetShunnedForTests = (): void => shunned.clear();
+export function isShunned(sbxId: string, now = Date.now()): boolean {
+  const until = shunned.get(sbxId);
+  if (until === undefined) return false;
+  if (until > now) return true;
+  shunned.delete(sbxId);
+  return false;
 }

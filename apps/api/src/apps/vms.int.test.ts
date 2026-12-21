@@ -416,7 +416,7 @@ describe('by a hostname of the customer\'s own', () => {
     return [...to].sort();
   };
 
-  dbTest('the same VMs answer as by the app\'s own name: each in turn, never one that fails its check', async () => {
+  dbTest('the same VMs answer as by the app\'s own name: each in turn, never one that fails its check, is gone or cannot be reached', async () => {
     const a = await live('x', 3);
     const host = await named(a.id);
     const vms = await serving(a.id);
@@ -425,7 +425,16 @@ describe('by a hostname of the customer\'s own', () => {
     await fresh();
     expect(await reached(host, 40)).toEqual([vms[1]!, vms[2]!].sort());
     await pg`UPDATE app_vms SET unhealthy_since = NULL WHERE sandbox_id = ${vms[0]!}`;
-    expect(new Set(rig.seen.slice(-40).map((v) => v.forwardedHost))).toEqual(new Set([host]));
+
+    // A host that refuses: the other VMs answer, and the request is told the customer's name wherever it goes.
+    const id = `${rig.host}_named`;
+    await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at) VALUES (${id}, 'fr-par', 'tz', '127.0.0.77', 'ready', 1, 1, 1, now(), now())`;
+    await pg`UPDATE sandboxes SET host_id = ${id} WHERE id = ${vms[1]!}`;
+    await fresh();
+    const n = rig.seen.length;
+    expect(await reached(host, 40)).toEqual([vms[0]!, vms[2]!].sort());
+    expect(new Set(rig.seen.slice(n).map((s) => s.forwardedHost))).toEqual(new Set([host]));
+    await pg`UPDATE sandboxes SET host_id = ${rig.host} WHERE id = ${vms[1]!}`; await pg`DELETE FROM hosts WHERE id = ${id}`;
     await remove(a.id);
   });
 
@@ -635,6 +644,217 @@ describe('a restart, one VM at a time', () => {
       expect(await stopped()).toContain(it);
       await rig.until('both to be well', async () => { await monitorPass(); return (await rows(a.id)).every((v) => v.health === 'healthy' && v.detail === null && v.vm === 'running'); });
     } finally { __setMonitorPlatformForTests(null); }
+    await remove(a.id);
+  });
+});
+
+describe('a VM whose host cannot be reached', () => {
+  /** Puts this VM on a host of its own at `ip`, where the edge's port is what `there` makes it. */
+  const moveTo = async (vm: string, ip: string) => {
+    const id = `${rig.host}_${ip}`;
+    await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at)
+             VALUES (${id}, 'fr-par', 'tz', ${ip}, 'ready', 1, 1, 1, now(), now()) ON CONFLICT DO NOTHING`;
+    await pg`UPDATE sandboxes SET host_id = ${id} WHERE id = ${vm}`;
+    await Bun.sleep(1050);
+    return async () => { await pg`UPDATE sandboxes SET host_id = ${rig.host} WHERE id = ${vm}`; await pg`DELETE FROM hosts WHERE id = ${id}`; };
+  };
+  const { isShunned } = require('./spread') as typeof import('./spread');
+
+  dbTest('refused: every visitor is answered by the other, bodies and all, and after the first none is tried there', async () => {
+    const a = await live('x', 2);
+    const [lost, there] = await serving(a.id);
+    const back = await moveTo(lost!, '127.0.0.77');
+    try {
+      const n = rig.seen.length;
+      for (let i = 0; i < 12; i++) {
+        const body = `order ${i} `.repeat(9000); // more than one read of it
+        const r = await rig.request(a.slug, '/orders', { method: 'POST', body: new Blob([body]).stream(), duplex: 'half' } as RequestInit);
+        expect([r.status, await r.text()]).toEqual([200, `sandbox ${there}`]);
+        expect(rig.seen.at(-1)!.body).toBe(body);
+      }
+      expect(rig.seen.length - n).toBe(12);
+      expect(isShunned(lost!)).toBe(true);
+    } finally { await back(); }
+    await remove(a.id);
+  });
+
+  /** Every dial of the proxy, by address; one to `hangs` never ends. The VM a visitor is sent to is `first` for as long as it may be chosen. */
+  const dialling = async <T>(slug: string, o: { hangs: string; first: string; at?: (nth: number) => Promise<void> }, work: (dials: string[]) => Promise<T>): Promise<T> => {
+    const { __setProxyDialForTests } = await import('../sandboxProxy');
+    const { routeCache } = await import('../previewRouteCache');
+    const dials: string[] = [], real = Math.random;
+    let half = 0;
+    // spread.ts pick takes two numbers: which one, and which other to weigh it against.
+    Math.random = () => {
+      const vms = (routeCache.get(`app:${slug}`)?.row?.vms ?? []) as { sbxId: string }[], i = vms.findIndex((v) => v.sbxId === o.first);
+      return i >= 0 && new Error().stack!.includes('spread.ts') ? (half++ % 2 ? 0 : (i + 0.5) / vms.length) : real();
+    };
+    __setProxyDialForTests(((c: any) => {
+      dials.push(c.hostname);
+      void o.at?.(dials.length);
+      return c.hostname === o.hangs ? new Promise(() => {}) : Bun.connect(c);
+    }) as any);
+    try { return await work(dials); } finally { Math.random = real; __setProxyDialForTests(null); }
+  };
+  const SILENT = '192.0.2.1', HERE = '127.0.0.1';
+
+  dbTest('silent: the first visitor waits two seconds for it and is sent on once; no one after is sent there', async () => {
+    const a = await live('x', 2);
+    const [lost, there] = await serving(a.id);
+    const back = await moveTo(lost!, SILENT);
+    try {
+      await dialling(a.slug, { hangs: SILENT, first: lost! }, async (dials) => {
+        const t = Date.now();
+        expect(await rig.visit(a.slug)).toEqual({ status: 200, body: `sandbox ${there}` });
+        expect(Date.now() - t).toBeGreaterThan(1900);
+        expect(Date.now() - t).toBeLessThan(3000);
+        expect(dials).toEqual([SILENT, HERE]);
+        for (let i = 0; i < 11; i++) expect((await rig.visit(a.slug)).body).toBe(`sandbox ${there}`);
+        expect(dials).toEqual([SILENT, ...Array(12).fill(HERE)]);
+      });
+    } finally { await back(); }
+    await remove(a.id);
+  });
+
+  dbTest('no other VM left, or the name another app\'s by then: the request goes to nobody', async () => {
+    for (const meanwhile of ['its other VM went', 'its name was given to another app'] as const) {
+      const a = await live('x', 2);
+      const b = meanwhile === 'its name was given to another app' ? await rig.create('web:1', 'y') : null;
+      if (b) await rig.ended(b.d);
+      const [lost, there] = await serving(a.id);
+      const back = await moveTo(lost!, SILENT);
+      try {
+        const n = rig.seen.length;
+        const change = async () => {
+          if (b) {
+            await pg`UPDATE apps SET slug = ${`${a.slug}-was`} WHERE id = ${a.id}`;
+            await pg`UPDATE apps SET slug = ${a.slug} WHERE id = ${b.id}`;
+          } else await pg`UPDATE app_vms SET state = 'draining', drain_until = now() + interval '1 minute' WHERE sandbox_id = ${there!}`;
+        };
+        if (!b) await pg`UPDATE apps SET current_sandbox_id = ${lost!} WHERE id = ${a.id}`;
+        await dialling(a.slug, { hangs: SILENT, first: lost!, at: async (nth) => { if (nth === 1) await change(); } }, async (dials) => {
+          const r = await rig.request(a.slug, '/pay', { method: 'POST', body: 'for the first app only', headers: { cookie: 'session=a' } });
+          expect([r.status, dials]).toEqual([504, [SILENT]]);
+          expect(await r.text()).toContain('upstream-connect-timeout');
+        });
+        expect(rig.seen.slice(n).filter((s) => s.path === '/pay')).toEqual([]);
+      } finally {
+        await back();
+        if (b) { await pg`UPDATE apps SET slug = ${b.slug} WHERE id = ${b.id}`; await pg`UPDATE apps SET slug = ${a.slug} WHERE id = ${a.id}`; }
+        else await pg`UPDATE app_vms SET state = 'serving', drain_until = NULL WHERE sandbox_id = ${there!}`;
+      }
+      if (b) { await rig.call('DELETE', `/${b.id}`); await rig.settled(b.id); }
+      await remove(a.id);
+    }
+  });
+
+  dbTest('the second try is judged by the app\'s rule as it is by then, and keeps back what the first did', async () => {
+    const a = await live('x', 2);
+    const [lost] = await serving(a.id);
+    const back = await moveTo(lost!, SILENT);
+    try {
+      const made = await rig.call('PATCH', `/${a.id}`, { access_mode: 'token', access_secret: 'let-me-in-please' });
+      expect(made.status).toBe(200);
+      const headers = { authorization: 'Bearer let-me-in-please', 'x-mine': 'kept' };
+      const n = rig.seen.length;
+      const ask = (then: () => Promise<unknown>) => dialling(a.slug, { hangs: SILENT, first: lost!, at: async (nth) => { if (nth === 1) await then(); } }, async (dials) => {
+        const r = await rig.request(a.slug, '/two', { headers });
+        expect(dials).toEqual(r.status === 200 ? [SILENT, HERE] : [SILENT]);
+        return r.status;
+      });
+      expect(await ask(() => rig.call('PATCH', `/${a.id}`, { access_mode: 'public' }))).toBe(200);
+      const [got] = rig.seen.slice(n).filter((s) => s.path === '/two');
+      expect([got!.received['x-mine'], got!.received.authorization ?? 'none']).toEqual(['kept', 'none']);
+      (await import('./spread')).__forgetShunnedForTests();
+      await rig.call('PATCH', `/${a.id}`, { access_mode: 'token', access_secret: 'let-me-in-please' });
+      expect(await ask(() => rig.call('PATCH', `/${a.id}`, { access_mode: 'token', access_secret: 'another-one-now' }))).toBe(401);
+    } finally { await back(); }
+    await remove(a.id);
+  });
+
+  dbTest('a visitor who leaves during the second try: it ends there, and nothing of it is left', async () => {
+    const a = await live('x', 2);
+    const [lost, there] = await serving(a.id);
+    const back = await moveTo(lost!, SILENT);
+    const { proxySandboxRequest, sandboxProxyMeteringDiagnostics } = await import('../sandboxProxy');
+    const { openTo } = await import('../proxyAdmission');
+    const { appHost } = await import('../appDomain');
+    rig.answers.set('*', { hang: true });
+    try {
+      await dialling(a.slug, { hangs: SILENT, first: lost! }, async (dials) => {
+        const leaves = new AbortController(), was = sandboxProxyMeteringDiagnostics().activeTcpForwards;
+        let sent = 0, cancelled = false;
+        const body = new ReadableStream<Uint8Array>({
+          async pull(c) { await Bun.sleep(1); sent += 65536; c.enqueue(new Uint8Array(65536)); }, cancel() { cancelled = true; },
+        });
+        const answer = proxySandboxRequest(new Request(`http://${appHost(a.slug)}/up`, { method: 'POST', body, duplex: 'half', headers: { host: appHost(a.slug) } } as any), leaves.signal);
+        await rig.until('the second try', async () => dials.length === 2 && sent > 500_000);
+        expect(openTo(there!)).toBe(1);
+        leaves.abort();
+        expect((await answer).status).toBe(499);
+        await Bun.sleep(100);
+        expect([openTo(lost!), openTo(there!), sandboxProxyMeteringDiagnostics().activeTcpForwards, cancelled]).toEqual([0, 0, was, true]);
+        expect([dials, isShunned(there!)]).toEqual([[SILENT, HERE], false]);
+      });
+    } finally { rig.answers.clear(); await back(); }
+    await remove(a.id);
+  });
+
+  dbTest('one that took the request and said nothing is not asked again, and neither is another', async () => {
+    const a = await live('x', 2);
+    const [odd] = await serving(a.id);
+    let taken = 0;
+    const deaf = Bun.listen({ hostname: '127.0.0.78', port: Number(process.env.PT_EDGE_PORT), socket: { data(s) { taken++; s.end(); } } });
+    const back = await moveTo(odd!, '127.0.0.78');
+    try {
+      const n = rig.seen.length, got: number[] = [];
+      for (let i = 0; i < 20; i++) got.push((await rig.request(a.slug, '/pay', { method: 'POST', body: 'once' })).status);
+      expect(taken).toBeGreaterThan(0);
+      expect(got.filter((s) => s === 502)).toHaveLength(taken);
+      expect(rig.seen.length - n).toBe(20 - taken); // each was sent to one VM, once
+    } finally { await back(); deaf.stop(true); }
+    await remove(a.id);
+  });
+
+  dbTest('the only VM of an app: as before, nothing is tried twice', async () => {
+    const a = await live('x', 1);
+    const [vm] = await serving(a.id);
+    const back = await moveTo(vm!, '127.0.0.77');
+    try {
+      expect((await rig.visit(a.slug)).status).toBe(502);
+      expect(isShunned(vm!)).toBe(false);
+    } finally { await back(); }
+    await remove(a.id);
+  });
+});
+
+describe('a VM that its host says is gone, before anyone here knows', () => {
+  dbTest('what can be asked twice is answered by the other; the rest is told to come back, and the next go elsewhere', async () => {
+    const { isShunned, SHUN_MS } = await import('./spread');
+    const a = await live('x', 2);
+    const [gone, there] = await serving(a.id);
+    for (const how of ['auto-resume-disabled', 'not-running', 'no-such-sandbox', 'upstream-unreachable']) {
+      const { __forgetShunnedForTests } = await import('./spread');
+      __forgetShunnedForTests();
+      rig.edgeSays.set(gone!, how);
+      const n = rig.seen.length, got: string[] = [];
+      for (let i = 0; i < 12; i++) { const r = await rig.visit(a.slug); got.push(r.status === 200 ? r.body : String(r.status)); }
+      expect([how, new Set(got)]).toEqual([how, new Set([`sandbox ${there}`])]);
+      expect([rig.seen.length - n, isShunned(gone!)]).toEqual([12, true]);
+      __forgetShunnedForTests();
+      // A GET may bring a body too.
+      const once: RequestInit[] = [{ method: 'POST', body: 'once' }, { headers: { 'content-length': '4' } }, { headers: { 'transfer-encoding': 'chunked' } }];
+      for (const [k, init] of once.entries()) {
+        __forgetShunnedForTests();
+        const got: Response[] = [];
+        for (let i = 0; i < 12; i++) got.push(await rig.request(a.slug, `/pay${k}`, init));
+        // Until one of them came by that VM; that one was not sent again, nor called missing.
+        expect([how, k, got.filter((r) => r.status !== 200).map((r) => [r.status, r.headers.get('retry-after')])]).toEqual([how, k, [[503, '5']]]);
+        expect(rig.seen.slice(n).filter((s) => s.path === `/pay${k}`).length).toBe(11);
+      }
+    }
+    expect(SHUN_MS).toBeGreaterThan(0);
+    rig.edgeSays.clear();
     await remove(a.id);
   });
 });
