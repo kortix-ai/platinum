@@ -35,12 +35,12 @@ afterAll(async () => {
 });
 
 const done = async (id: string) => { await rig.call('DELETE', `/${id}`); await rig.settled(id, 30_000); };
-/** Deploy an app whose build shows these windows, one a look, and then fails with the last of them. */
-async function followed(looks: string[], extra: Record<string, unknown> = {}): Promise<{ id: string; d: any; log: string }> {
+/** Deploy an app whose build shows these windows, one a look, and then fails with `end`. */
+async function followed(looks: string[], extra: Record<string, unknown> = {}, end = `${looks.at(-1)}\n[build failed] exit 1`): Promise<{ id: string; d: any; log: string }> {
   const { __setAppsPlatformForTests } = await import('./worker');
   let n = 0;
   const { id } = (await rig.call('POST', '/', { slug: rig.slug(), port: 80, ...extra })).body;
-  __setAppsPlatformForTests({ buildState: async () => n < looks.length ? { state: 'building', logs: looks[n++]! } : { state: 'failed', logs: `${looks.at(-1)}\n[build failed] exit 1` } });
+  __setAppsPlatformForTests({ buildState: async () => n < looks.length ? { state: 'building', logs: looks[n++]! } : { state: 'failed', logs: end } });
   const d = await rig.ended((await rig.call('POST', `/${id}/deploy`, { source: { kind: 'image', image: 'split:1' } })).body.deployment.id);
   __setAppsPlatformForTests(null);
   expect(n).toBe(looks.length);
@@ -263,6 +263,12 @@ describe('a stored log', () => {
 });
 
 describe('what a build printed is kept whole', () => {
+  dbTest('by the summary the host sends at the end, which has headings the stream has not', async () => {
+    const summary = '---- git clone (http://127.0.0.1:9/repo) ----\nCloning into repo\n\n---- podman build ----\nSTEP 1/2: FROM a\nSTEP 2/2: RUN make\nmissing header.h';
+    const { id, log } = await followed(['Cloning into repo\n', 'Cloning into repo\nSTEP 1/2: FROM a\n'], {}, `${summary}\n\n[build failed] exit 1`);
+    expect(log).toBe('Cloning into repo\nSTEP 1/2: FROM a\nSTEP 2/2: RUN make\nmissing header.h\n\n[build failed] exit 1');
+    await done(id);
+  });
   dbTest('a step that reads like the last one, and a long line below the limit', async () => {
     const steps = 'Step 1/3\nStep 2/3\nStep 3/3\n', line = `${'x'.repeat(31_000)}\n`;
     for (const looks of [['Step 1/3', steps], ['ok\n', 'ok\nok\nok\n'], [line]]) {
