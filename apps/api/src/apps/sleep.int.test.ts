@@ -414,6 +414,43 @@ describe('the monitor and the owner', () => {
   });
 });
 
+dbTest('a secret in what a VM or its host says of a failed wake, start, stop or check is kept nowhere', async () => {
+  const { HEALTH, __setMonitorPlatformForTests } = await import('./monitor');
+  const { platform } = await import('./platform');
+  const said = 'refused: rt-s3cret-42 is wrong';
+  const no = { status: 402, body: { error: said }, retryAfterS: null };
+  const a = await live({ sleep_after_minutes: 5, runtime_env: { RELEASE: { value: 'x' }, KEY: { value: 'rt-s3cret-42', secret: true } } });
+  await monitorPass();
+  const real = { ...platform };
+  /** A look (or an owner's action) with these answers, then everything the app's rows hold. */
+  const after = async (answers: Record<string, unknown>, act: () => Promise<unknown> = () => monitorPass()) => {
+    const on = Object.fromEntries(Object.entries(answers).map(([k, v]) => [k, async () => v]));
+    Object.assign(platform, on); __setMonitorPlatformForTests({});
+    try { await act(); } finally { Object.assign(platform, real); __setMonitorPlatformForTests(null); }
+    const rows = [await runtime(a.id), await rig.app(a.id), await pg`SELECT * FROM app_deployments WHERE app_id = ${a.id}`, await pg`SELECT * FROM app_deployment_logs WHERE deployment_id = ${a.d}`];
+    expect(JSON.stringify(rows)).not.toContain('rt-s3cret-42');
+    return rows[0].detail as string;
+  };
+  const kept = 'refused: [REDACTED] is wrong';
+  expect(await after({ probe: { kind: 'unreachable', detail: said } })).toBe(kept);
+  expect(await after({ probe: { kind: 'no_answer', detail: said } })).toBe(kept);
+  // Unhealthy for long: the recovery's stop is refused.
+  await pg`UPDATE app_runtime SET unhealthy_since = now() - interval '5 minutes' WHERE app_id = ${a.id}`;
+  expect(await after({ probe: { kind: 'no_answer', detail: 'hung' }, stopVm: no })).toBe(kept);
+  // The owner's restart is.
+  expect(await after({ stopVm: no }, async () => {
+    await pg`UPDATE app_runtime SET detail = 'restarting without its memory' WHERE app_id = ${a.id}`;
+    await monitorPass();
+  })).toBe(kept);
+  // The wake of an app made always on while it sleeps is, now and at the next look.
+  await monitorPass();
+  await idle(a.vm);
+  await after({ startVm: no }, () => rig.call('PATCH', `/${a.id}`, { sleep_after_minutes: null }));
+  expect(await after({ startVm: no })).toBe(kept);
+  expect((await runtime(a.id)).restarts).toBeLessThan(HEALTH.maxRecoveries);
+  await remove(a.id);
+});
+
 dbTest('an edit that fails leaves the sleep policy, the VM and what was asked for as they were', async () => {
   const a = await asleep();
   const before = await runtime(a.id);

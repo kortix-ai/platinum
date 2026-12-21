@@ -22,13 +22,14 @@ import { apps, appDeployments, appRuntime, gitConnections } from '../apps/schema
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
-import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv } from '../apps/env';
+import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
 import { refusalText } from '../apps/loopback';
 import {
   AppGone, SourceMoving, act, cancelDeploy, cancelPending, createApp, deploymentRef, deploymentView, editedSince, liveRelease,
   maskSource, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
-import { logPage, logText, readLog } from '../apps/log';
+import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
+import { redact } from '../apps/redact';
 import { GitSourceError, resolveCommit } from '../apps/git';
 import { carryOut, markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
@@ -930,7 +931,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!d) return c.json({ error: 'deployment not found' }, 404);
     // `d` was read before the log: a release that was over then has written all of it.
     const page = logPage(await buildLogOf(d), Number(c.req.query('cursor') ?? 0));
-    return c.json({ ...page, done: !(PENDING as string[]).includes(d.status) });
+    // A cancelled one gets the last of its build's output when that has stopped (worker.ts closeAbandonedBuild).
+    // One that had a VM had finished building.
+    const closing = d.status === 'cancelled' && !d.sandboxId && !d.vmRetiredAt;
+    return c.json({ ...page, done: !closing && !(PENDING as string[]).includes(d.status) });
   })
 
   // Stop a release that has not begun to switch.
@@ -1013,7 +1017,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { execInvm } = await import('../invmAgent');
     try {
       const r = await execInvm(app.currentSandboxId, ['sh', '-c', `tail -n ${lines} /var/log/pt-app.log 2>/dev/null || true`], 15000);
-      return c.json({ logs: String((r as any)?.stdout ?? ''), exit_code: (r as any)?.exit_code });
+      return c.json({ logs: withoutSecrets(String((r as any)?.stdout ?? ''), app, await liveRelease(app)), exit_code: (r as any)?.exit_code });
     } catch (e: any) {
       return c.json({ error: 'log fetch failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
     }
@@ -1026,11 +1030,15 @@ async function loadRelease(c: any): Promise<{ app?: AppRow; d?: DeploymentRow; a
   return { app, d, auth };
 }
 
-/** A release's whole log. One from before releases kept their own still reads its template's. */
-async function buildLogOf(d: DeploymentRow): Promise<string> {
-  const text = logText(await readLog(d.id));
-  if (text || !d.templateId || d.steps.length) return text;
-  return (await platform.buildState(d.templateId)).logs;
+/** A release's whole log, as the worker kept it. */
+const buildLogOf = async (d: DeploymentRow): Promise<string> => logText(await readLog(d.id));
+
+/** What the live VM printed. Nothing keeps that, so its secrets, the release's and the app's as they are now, are taken out here. */
+function withoutSecrets(text: string, app: AppRow, live: DeploymentRow | null): string {
+  let secrets: string[];
+  try { secrets = [...secretsOf(live?.envSnapshot, live?.buildEnv, app.runtimeEnv, app.buildEnv), ...sourceSecrets(live?.source), ...sourceSecrets(app.source)]; }
+  catch { return NOT_SHOWN; }
+  return redact(text, secrets);
 }
 
 /**

@@ -23,6 +23,7 @@ import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { asItIs, liveRelease, rebuild, releaseConfig, wanted, type Tx } from './deploys';
 import { refusalText, type LoopbackResult } from './loopback';
+import { storable } from './log';
 import { platform, sleepPolicy, type Platform, type VmState } from './platform';
 import { appDeployments, appRuntime, apps } from './schema';
 import type { AppMetricPoint } from './schema';
@@ -115,14 +116,14 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
     const ok = answer.kind === 'answered' && passes(answer.status, cfg.health_allow_auth);
     // It went down after it was read, to sleep or stopped: the answer says nothing about the app.
     if (!ok && (await on.vmState(app.currentSandboxId!)).state !== 'running') return;
-    if (answer.kind === 'unreachable') { await conclude(seen, { health: 'unknown', detail: answer.detail, checkedAt: now }); return sample(app, rt, now); }
+    if (answer.kind === 'unreachable') { await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), checkedAt: now }); return sample(app, rt, now); }
     if (ok) {
       const since = rt?.health === 'healthy' && rt.healthySince ? rt.healthySince : now;
       const settled = now.getTime() - since.getTime() >= HEALTH.settledMs;
       await conclude(seen, { health: 'healthy', detail: null, checkedAt: now, healthySince: since, unhealthySince: null, ...(settled ? { restarts: 0, nextRestartAt: null } : {}) });
       return sample(app, rt, now);
     }
-    const detail = answer.kind === 'answered' ? `${cfg.health_path} answered ${answer.status}` : answer.detail;
+    const detail = storable(answer.kind === 'answered' ? `${cfg.health_path} answered ${answer.status}` : answer.detail, d);
     const since = rt?.unhealthySince ?? now;
     const sick = now.getTime() - since.getTime() >= HEALTH.unhealthyMs;
     // One bad answer is not an outage: it reads unhealthy once it has lasted.
@@ -132,7 +133,7 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
       const r = await on.stopVm(d, app.currentSandboxId!);
       if (r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress') return NOT_OURS;
       // The next look finds it stopped and starts it: nothing to lose if this process goes away in between.
-      return r.status < 400 ? null : refusalText(r);
+      return r.status < 400 ? null : refusal(r, d);
     }, 'restarted');
     return sample(app, rt, now);
   }
@@ -154,12 +155,15 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
   const start = async () => {
     const r = await startLive(app, d);
     if (r === NOT_OURS) return r;
-    if (r && r.status >= 400) return refusalText(r);
+    if (r && r.status >= 400) return refusal(r, d);
     await conclude(seen, { health: 'unknown', unhealthySince: null });
     return null;
   };
   await recover(seen, now, gone ? bootAgain : start, gone ? 'booted again' : 'started');
 }
+
+/** What a VM's own route said no with, as it may be kept: it can hold one of the release's secrets. */
+const refusal = (r: LoopbackResult, d: DeploymentRow): string => storable(refusalText(r), d);
 
 /** Start the live release's VM. NOT_OURS = the app is not to run it now; null = it is on its way, or booted again. */
 async function startLive(app: AppRow, d: DeploymentRow): Promise<LoopbackResult | null | typeof NOT_OURS> {
@@ -185,7 +189,7 @@ async function step(app: AppRow, d: DeploymentRow, detail: string, vm: VmState):
     const r = await on.stopVm(d, app.currentSandboxId!);
     // Or it is going down by itself, with its memory: then it is woken to be stopped without.
     if (r.status < 400 || r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress') return { took: true };
-    await write(app.id, { detail: refusalText(r) });
+    await write(app.id, { detail: refusal(r, d) });
     return { took: true, refused: r };
   }
   if (!DOWN.includes(vm.state)) return { took: false };
@@ -243,7 +247,7 @@ const SLEEPING = 'sleeping until the next request';
  */
 async function setSleepPolicy(app: AppRow, d: DeploymentRow): Promise<void> {
   const r = await on.syncSleepPolicy(d, app.currentSandboxId!, sleepMinutesOf(app));
-  if (r.status >= 400) console.warn(`[apps] ${app.id}: sleep policy not set on ${app.currentSandboxId}: ${refusalText(r)}`);
+  if (r.status >= 400) console.warn(`[apps] ${app.id}: sleep policy not set on ${app.currentSandboxId}: ${refusal(r, d)}`);
 }
 
 /** The live VM has another sleep policy than `app` says. */
