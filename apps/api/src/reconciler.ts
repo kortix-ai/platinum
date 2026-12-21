@@ -56,7 +56,7 @@ import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
-import { gpuAccessRefusal } from './gpu';
+import { gpuAccessRefusal, gpuBootAllowedSql } from './gpu';
 import { persistBrowserSandboxSql } from './browsers/persistSql';
 import { reapSandboxBudgets } from './sandboxBudget';
 import { metadataEnteringLost } from './hostState';
@@ -4457,6 +4457,8 @@ export async function restorePhantomReaped(): Promise<void> {
             OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
        AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
        AND NOT ${LIVE_EXCLUSIVE_MOUNT_SQL}
+       -- An org whose GPU access ended starts nothing: its sandboxes stay as they are, restorable once access is back.
+       AND ${gpuBootAllowedSql()}
      LIMIT 20
   `);
 
@@ -4471,8 +4473,6 @@ export async function restorePhantomReaped(): Promise<void> {
         continue;
       }
     }
-    // An org whose GPU access ended starts nothing: the sandbox stays as it is, restorable once access is back.
-    if (await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus })) continue;
     const { schedule } = await import('./scheduler');
     // The template first: its guest kernel bounds the hosts this can go to.
     const { templates: tpl } = await import('./db/schema');
@@ -5938,7 +5938,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
 // template clones in ~2 s on a host that is not saturated. Retrying is the whole
 // point of failing fast, and the pass below excludes the host that refused, so
 // the retry cannot land back on the saturated one.
-const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted/i;
+const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted|gpu_host_unsupported/i;
 export async function reconcileFailedColdBoots(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_BOOT_MAX_ATTEMPTS ?? '3');
   if (maxAttempts <= 0) return;
@@ -5969,6 +5969,8 @@ export async function reconcileFailedColdBoots(): Promise<void> {
        AND s.started_at IS NULL
        AND s.archive_s3_key IS NULL
        AND s.snap_refs_rootfs_key IS NULL
+       -- An org whose GPU access ended starts nothing: its sandboxes stay as they are, restorable once access is back.
+       AND ${gpuBootAllowedSql()}
      LIMIT 50
   `);
   if (!(rows as any[]).length) return;
@@ -6012,7 +6014,6 @@ export async function reconcileFailedColdBoots(): Promise<void> {
       continue;
     }
 
-    if (await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus })) continue;
     // Pick a host that hasn't already failed this boot.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) continue;
@@ -6816,6 +6817,8 @@ export async function restoreLostStopSnap(): Promise<void> {
             OR s.error_message LIKE '%A backup exists but is%')
        AND ${regionScope(sql`s.region`)}
        AND NOT ${LIVE_EXCLUSIVE_MOUNT_SQL}
+       -- An org whose GPU access ended starts nothing: its sandboxes stay as they are, restorable once access is back.
+       AND ${gpuBootAllowedSql()}
      LIMIT 20
   `);
   if (!(rows as any[]).length) return;
@@ -6848,7 +6851,6 @@ export async function restoreLostStopSnap(): Promise<void> {
       continue;
     }
 
-    if (await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus })) continue; // as restorePhantomReaped
     // The template first: its guest kernel bounds the hosts this can go to.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) {
