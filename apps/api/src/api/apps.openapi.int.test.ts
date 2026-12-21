@@ -58,6 +58,7 @@ dbTest('every operation answers as the reference says', async () => {
   const empty = await call(201, 'POST', '/', { slug: rig.slug(), port: 80 });
   for (const [status, method, path] of [[409, 'POST', 'deploy'], [409, 'POST', 'rollback'], [409, 'POST', 'stop'], [409, 'POST', 'start'], [409, 'POST', 'restart'], [409, 'GET', 'logs'], [200, 'GET', 'metrics']] as const) await call(status, method, `/${empty.id}/${path}`, method === 'POST' ? {} : undefined);
   const a = await rig.create('nginx:1.27', 'one', { runtime_env: { RELEASE: { value: 'one' }, KEY: { value: 'k', secret: true } }, build_env: { B: { value: 'b' }, BS: { value: 'x', secret: true } }, cpu: 1, ram_mb: 512, name: 'Shop' });
+  expect((await call(200, 'PATCH', `/${empty.id}`, { sleep_after_minutes: 15 })).sleep_after_minutes).toBe(15);
   await call(409, 'POST', '/', { slug: a.slug, port: 80 });
   await call(200, 'GET', `/${a.id}/deployments/${a.d}/logs`);
   await rig.ended(a.d);

@@ -41,6 +41,7 @@ export const FIELDS: Record<string, string> = {
   runtime_env: 'Variables of the running app, by name. A secret one is write-only.',
   env_mode: 'What an edit of build_env or runtime_env does to variables it does not name. replace (the default) removes the plain ones and keeps the secret ones; merge keeps all. {"keep": true} leaves a variable as it is, null removes it.',
   cpu: 'vCPUs. Default: the platform\'s.', ram_mb: 'Memory in MB. Default: the platform\'s.', disk_gb: 'Disk in GB. Default: the platform\'s.',
+  sleep_after_minutes: 'Minutes without a request after which the app sleeps. The next request wakes it. 0 or null: always on, the default.',
   region: 'Where the app runs. Fixed once the app is created.',
   access_mode: 'Who may open the URL. public: anyone. password: a visitor who enters it. token: a request that sends it. Applies at once, without a deploy.',
   access_secret: 'The password or the token. Write-only. A token is printable ASCII.',
@@ -61,7 +62,7 @@ const Source = name('AppSource', z.discriminatedUnion('kind', [
   }),
 ]));
 const Status = z.enum(['queued', 'building', 'booting', 'checking', 'live', 'superseded', 'failed', 'cancelled']);
-const State = z.enum(['created', 'deploying', 'running', 'degraded', 'stopped', 'failed']);
+const State = z.enum(['created', 'deploying', 'running', 'sleeping', 'degraded', 'stopped', 'failed']);
 const DeploymentRef = name('AppDeploymentRef', z.strictObject({ id: z.string(), seq: z.number().int().describe('The release number.'), status: Status }));
 /** With ?wait_for_state=live: how it ended. */
 const EndedRef = DeploymentRef.extend({ error: z.string().nullable() });
@@ -87,7 +88,7 @@ const Deployment = name('AppDeployment', z.strictObject({
 
 const App = name('App', z.strictObject({
   id: z.string(), orgId: z.string(), slug: z.string(), name: z.string().nullable(), url: z.string().describe('Empty when the control plane has no apps domain.'),
-  state: State.describe('degraded: its VM is down or its health check fails.'), health: z.enum(['healthy', 'unhealthy', 'unknown']),
+  state: State.describe('degraded: its VM is down or its health check fails. sleeping: idle, and the next request to its URL wakes it.'), health: z.enum(['healthy', 'unhealthy', 'sleeping', 'unknown']),
   source: Source, port: z.number().int(), healthPath: z.string(), health_allow_auth: z.boolean(),
   cpu: z.number().int().nullable(), ramMb: z.number().int().nullable(), diskGb: z.number().int().nullable(), region: z.string().nullable(),
   runtime_env: EnvView, build_env: EnvView, buildEnv: z.record(z.string(), z.string()).describe('The plain build variables. build_env also names the secret ones.'),
@@ -95,6 +96,7 @@ const App = name('App', z.strictObject({
   auto_deploy: z.boolean().describe('Whether a push deploys now: on, and not paused.'), auto_deploy_paused_by: z.string().nullable().describe('rollback: until the next deploy by hand.'),
   currentDeploymentId: z.string().nullable().describe('The live release.'), currentSandboxId: z.string().nullable().describe('Its VM.'),
   stopped_at: at().nullable().describe('Since when its owner has it stopped.'),
+  sleep_after_minutes: z.number().int().nullable().describe('null: always on.'),
   createdAt: at(), createdBy: z.string().nullable(), updatedAt: at(), deletedAt: at().nullable(),
 }));
 const Connection = name('AppGitConnection', z.strictObject({
