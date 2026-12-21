@@ -36,6 +36,7 @@ import {
 } from './ownerGuard';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { routeGlobalWrites } from '../db/globalWrites';
+import { keepPlatformKeys } from '../orgMetadata';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
@@ -475,7 +476,7 @@ export const auth = betterAuth({
   // dashboard request was answered 401 on exactly that (us-east CP journal,
   // 2026-10-10 08:40:58, "permission denied for table bauth_session"). One
   // database: routeGlobalWrites returns `db` itself, so nothing changes.
-  database: surfaceInfrastructureFailures(drizzleAdapter(routeGlobalWrites(db, dbGlobal), {
+  database: surfaceInfrastructureFailures(drizzleAdapter(keepPlatformKeys(routeGlobalWrites(db, dbGlobal)), {
     provider: 'pg',
     schema: {
       user:         schema.bauthUser,
