@@ -5765,10 +5765,13 @@ export async function reconcileRestoringFailures(): Promise<void> {
     // pool flags, etc.) while we overwrite only restoreFailedHosts. Read-
     // mutate-write would clobber those concurrent writes silently.
     const mdPatch = JSON.stringify({ restoreFailedHosts: failedHosts, restoreFailedSince: failedSince });
-    const why = failedHosts.length >= maxAttempts ? `exhausted ${failedHosts.length} hosts`
+    // An org whose GPU access ended starts nothing: the restore ends here, its GPU free for others.
+    const noGpuAccess = !!await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus });
+    const why = noGpuAccess ? 'stopped, GPU access is off for this organization'
+      : failedHosts.length >= maxAttempts ? `exhausted ${failedHosts.length} hosts`
       : `found no other host in ${RESTORE_RETRY_WINDOW_MS / 60_000} minutes`;
 
-    if (failedHosts.length >= maxAttempts || expired) {
+    if (failedHosts.length >= maxAttempts || expired || noGpuAccess) {
       let flipped = false;
       try {
         await db.transaction(async (tx) => {
@@ -5785,7 +5788,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
           // went on elsewhere owns the row (and its capacity) from then on.
           const moved = await tx.update(sandboxes).set({
             state: 'failed-start',
-            errorMessage: (failedHosts.length >= maxAttempts
+            errorMessage: (failedHosts.length >= maxAttempts && !noGpuAccess
               ? `restore_from_backup exhausted ${failedHosts.length} hosts` : `restore_from_backup ${why}`) + `; last error: ${lastError}`
               + ' (backup KEPT in S3 — retry with POST /v1/sandboxes/:id/restore-from-backup)',
             stoppedAt: new Date(),
@@ -5998,6 +6001,7 @@ export async function reconcileFailedColdBoots(): Promise<void> {
       continue;
     }
 
+    if (await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus })) continue;
     // Pick a host that hasn't already failed this boot.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) continue;
@@ -7045,7 +7049,10 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         continue;
       }
     }
-    if (hasBackup) {
+    // An org whose GPU access ended starts nothing. The branch below marks the box and settles what it ran, all the
+    // same; restorePhantomReaped brings it back from its backup if access does.
+    const noGpuAccess = !!await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus });
+    if (hasBackup && !noGpuAccess) {
       // Try to schedule onto a fresh host (NOT the lost one). Skip if no
       // capacity — we'll try again next cycle.
       const { schedule } = await import('./scheduler');
@@ -7166,7 +7173,8 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         UPDATE ${sandboxes}
            SET state = 'failed-start',
                stopped_at = NOW(),
-               error_message = ${'host hardware unreachable > 10 min; no backup configured to restore '
+               error_message = ${(noGpuAccess ? 'host hardware unreachable > 10 min; its backup was not restored: GPU access is off for this organization '
+                 : 'host hardware unreachable > 10 min; no backup configured to restore ')
                  + '(disk left INTACT on that host — recoverable if it returns)'}
          WHERE id = ${sbxId}
            -- The selection above is stale by now: a DELETE, a stop or a move
@@ -7183,11 +7191,11 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
           cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
           endAt: new Date(lost.stopped_at),
           computeUntil: isComputeState(lost.prev_state),
-          label: 'host-loss (no backup)',
+          label: noGpuAccess ? 'host-loss (no GPU access)' : 'host-loss (no backup)',
         });
       }
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-      console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
+      console.log(`[reconciler] auto-failover ${sbxId}: ${noGpuAccess ? 'NO GPU ACCESS' : 'NO BACKUP'} — flipped to failed-start`);
     }
   }
 }

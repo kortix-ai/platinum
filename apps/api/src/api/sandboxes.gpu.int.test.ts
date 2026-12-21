@@ -11,7 +11,7 @@ import { sandboxesRoute, invalidateSbx } from './sandboxes';
 import { hostsRoute } from './hosts';
 import { migrateSandbox } from '../migration';
 import { K, loadConfig } from '../config';
-import { restoreLostStopSnap, restorePhantomReaped } from '../reconciler';
+import { reconcileFailedColdBoots, reconcileLostHostSandboxes, reconcileRestoringFailures, restoreLostStopSnap, restorePhantomReaped } from '../reconciler';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { db } from '../db/client';
@@ -305,5 +305,93 @@ dbTest('whoever stops a sandbox with a GPU, the stop takes no memory', async () 
     // The reconciler sends a stop again with nothing but the id.
     await enqueueHostCommand({ hostId: HOST, sandboxId: SBX, op: 'sandbox.stop', payload: { sandboxId: SBX } });
     expect((await lastCommand()).payload.discardMemory).toBe(discard);
+  }
+});
+
+dbTest('a restore or a boot tried again elsewhere asks for GPU access too', async () => {
+  const other = await makeHost(pg, { state: 'ready', region: 'fr-par' });
+  const heldOther = async () => Number((await pg`SELECT gpu_allocated FROM hosts WHERE id = ${other}`)[0].gpu_allocated);
+  const failed = (op: string, error: string) => pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, finished_at, error_message)
+    VALUES (${`cmd_${op}_${SBX}`}, ${HOST}, ${SBX}, ${op}, '{}', 'failed', now(), ${error})`;
+  const cases = [
+    ['a failed restore', 'restoring', { backup_s3_key: 'b/x' }, () => failed('sandbox.restore_from_backup', 'boom'), reconcileRestoringFailures, 'failed-start', 'restoring'],
+    ['a failed first boot', 'failed-start', { started_at: null, stopped_at: new Date(), error_message: "in-VM agent didn't respond within 30s" },
+      () => failed('sandbox.create', "in-VM agent didn't respond within 30s"), reconcileFailedColdBoots, 'failed-start', 'provisioning'],
+  ] as const;
+  try {
+    for (const [what, state, set, before, pass, off, on] of cases) {
+      for (const allowed of [false, true]) {
+        await emptyHost();
+        await pg`UPDATE hosts SET cpu_total = 40, ram_total_mb = 65536, disk_total_gb = 500, gpu_total = 1, gpu_allocated = 0, last_heartbeat = now(), proxy_reachable = true,
+                   metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true', gpus: DEVICES })} WHERE id = ${other}`;
+        await seedGpu(state, set);
+        if (state === 'restoring') await pg`UPDATE hosts SET gpu_allocated = 1 WHERE id = ${HOST}`;
+        await before();
+        await access(allowed);
+        await pass();
+        expect([what, allowed, await stateOf(), await gpusHeld(), await heldOther()]).toEqual([what, allowed, allowed ? on : off, 0, allowed ? 1 : 0]);
+      }
+    }
+    // Its host lost while it ran: nothing boots, and what it ran is billed to the end.
+    for (const allowed of [false, true]) {
+      await emptyHost();
+      await pg`UPDATE hosts SET gpu_allocated = 0 WHERE id = ${other}`;
+      const from = new Date(Date.now() - 600_000);
+      await seedGpu('running', { started_at: from, backup_s3_key: 'b/x', backup_state: 'completed', backup_interval_min: 60, last_backup_at: from });
+      await pg`UPDATE sandbox_billing_watermark SET billed_through = ${from}, storage_billed_through = ${from} WHERE sandbox_id = ${SBX}`;
+      await pg`UPDATE hosts SET state = 'lost', last_heartbeat = now() - interval '20 minutes', gpu_allocated = 1 WHERE id = ${HOST}`;
+      await access(allowed);
+      await reconcileLostHostSandboxes(SBX);
+      expect([allowed, await stateOf(), await gpusHeld(), await heldOther()]).toEqual([allowed, allowed ? 'restoring' : 'failed-start', 0, allowed ? 1 : 0]);
+      const [{ secs }] = await pg`SELECT extract(epoch FROM billed_through - ${from})::int AS secs FROM sandbox_billing_watermark WHERE sandbox_id = ${SBX}`;
+      expect(secs).toBeGreaterThanOrEqual(599);
+      if (allowed) continue;
+      // Access back, it is restored from the backup that was kept.
+      await access(true);
+      await restorePhantomReaped();
+      expect([await stateOf(), await heldOther()]).toEqual(['restoring', 1]);
+    }
+  } finally {
+    await access(true);
+    await pg`UPDATE hosts SET state = 'ready' WHERE id = ${HOST}`;
+    await emptyHost();
+    await pg`DELETE FROM host_commands WHERE host_id = ${other}`;
+    await pg`UPDATE sandboxes SET host_id = NULL, prev_host_id = NULL WHERE host_id = ${other}`;
+    await pg`DELETE FROM hosts WHERE id = ${other}`;
+  }
+});
+
+dbTest('only the devices an agent lists now make its host take GPU work', async () => {
+  await emptyHost();
+  const listed = async () => (await pg`SELECT metadata->'gpus' AS gpus FROM hosts WHERE id = ${HOST}`)[0].gpus;
+  const places = async () => {
+    await pg`UPDATE hosts SET last_heartbeat = now(), gpu_total = 1, metadata = metadata || ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true' })} WHERE id = ${HOST}`;
+    const r = await create(1);
+    if (r.status === 201) { await emptyHost(); return true; }
+    return false;
+  };
+  const list = () => pg`UPDATE hosts SET metadata = metadata || ${pg.json({ gpus: DEVICES })} WHERE id = ${HOST}`;
+  const beat = async (body: unknown) => expect((await post(host, `/h/${HOST}/heartbeat`, body)).status).toBe(200);
+  const register = async (metadata: unknown) => {
+    const r = await post(host, '/h/register', { id: HOST, region: 'fr-par', zone: 'z', publicIp: '203.0.113.97', cpuTotal: 40, ramTotalMb: 65536, diskTotalGb: 500, agentVersion: 'v', gpuTotal: 1, metadata });
+    expect(r.status, await r.clone().text()).toBeLessThan(300);
+  };
+  const bad = [{ ...DEVICES[0], bdf: '0000:01\u0000:00.0' }];
+  const says: Array<[string, () => Promise<unknown>, boolean]> = [
+    ['registers without a list', () => register({}), false],
+    ['registers with a malformed one', () => register({ gpus: bad }), false],
+    ['registers with none', () => register({ gpus: null }), false],
+    ['registers its devices', () => register({ gpus: DEVICES }), true],
+    ['beats with nothing at all', () => beat({}), false],
+    ['beats without a list', () => beat({ cpuUsedPct: 5 }), false],
+    ['beats with a malformed one', () => beat({ cpuUsedPct: 5, gpus: bad }), false],
+    ['beats with an empty one', () => beat({ cpuUsedPct: 5, gpus: [] }), false],
+    ['beats with its devices', () => beat({ cpuUsedPct: 5, gpus: DEVICES }), true],
+  ];
+  for (const [what, say, takes] of says) {
+    await list();
+    await say();
+    expect([what, await places()]).toEqual([what, takes]);
+    if (!takes) expect((await listed()) ?? []).toEqual([]);
   }
 });
