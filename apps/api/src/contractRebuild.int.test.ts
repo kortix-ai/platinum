@@ -60,7 +60,7 @@ async function billed(templateId: string): Promise<number> {
   const commandId = `cmd_rebuild_${Math.random().toString(36).slice(2, 12)}`;
   const finishedAt = new Date();
   await meterTemplateBuild({ commandId, op: 'template.build_from_spec', templateId, orgId: ORG, userId: null, pickedAt: new Date(finishedAt.getTime() - 90_000), finishedAt, outcome: 'ready' });
-  return Number((await pg`SELECT COALESCE(sum(quantity), 0)::int AS n FROM billing_events WHERE org_id = ${ORG} AND metadata->>'commandId' = ${commandId}`)[0]!.n);
+  return Number((await pg`SELECT COALESCE(sum(quantity), 0)::int AS n FROM billing_events WHERE org_id = ${ORG} AND id = ${'bill_template-build:' + commandId}`)[0]!.n);
 }
 
 beforeAll(async () => {
