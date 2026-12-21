@@ -27,6 +27,7 @@ type MockApp = {
   cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
   sleepAfter?: number | null; asleep?: boolean;
+  access?: 'public' | 'password' | 'token'; accessSecret?: string | null;
 };
 
 const S = 1000, MIN = 60 * S, HOUR = 60 * MIN, DAY = 24 * HOUR;
@@ -106,7 +107,7 @@ function build(now: number): MockApp[] {
       { at: 12 * DAY, end: 'replaced', source: image('ghcr.io/acme/api-gateway:2.13.2') }, { at: 31 * DAY, end: 'replaced', source: image('ghcr.io/acme/api-gateway:2.13.0') },
     ]),
     add({
-      slug: 'admin', name: 'Back office', source: git('admin', 'main'), port: 4000, healthPath: '/health', region: 'us-east', age: 18 * DAY, health: 'unhealthy',
+      slug: 'admin', name: 'Back office', access: 'token', accessSecret: 'mock-token', source: git('admin', 'main'), port: 4000, healthPath: '/health', region: 'us-east', age: 18 * DAY, health: 'unhealthy',
       env: { DATABASE_URL: sealed, ADMIN_EMAILS: plain('ops@acme.dev,ada@acme.dev'), SENTRY_DSN: sealed },
     }, [{ at: 2 * DAY, end: 'live' }, { at: 7 * DAY, end: 'replaced' }, { at: 18 * DAY, end: 'replaced' }]),
     // First deploy failed its health check: no live release at all.
@@ -120,7 +121,7 @@ function build(now: number): MockApp[] {
     }, [{ at: 21 * DAY, end: 'live' }, { at: 40 * DAY, end: 'replaced', source: image('louislam/uptime-kuma:1.23.11') }]),
     // Rolled back: the release is pinned, pushes do not deploy. Asleep after 15 idle minutes.
     add({
-      slug: 'pricing', name: 'Pricing calculator', source: git('pricing', 'main'), age: 12 * DAY, autoDeploy: false, cpu: 1, ramMb: 1024, env: { CURRENCY: plain('EUR') }, sleepAfter: 15, asleep: true,
+      slug: 'pricing', name: 'Pricing calculator', source: git('pricing', 'main'), age: 12 * DAY, autoDeploy: false, cpu: 1, ramMb: 1024, env: { CURRENCY: plain('EUR') }, sleepAfter: 15, asleep: true, access: 'password', accessSecret: 'mock-password',
     }, [
       { at: 35 * MIN, end: 'live', trigger: 'rollback', reused: 2, commit: commitFor('main', 6 * 7 + 2), took: { build: 0, boot: 3 * S, health: 2 * S, switch: S } },
       { at: 50 * MIN, end: 'replaced' }, { at: 4 * DAY, end: 'replaced' }, { at: 12 * DAY, end: 'replaced' },
@@ -226,7 +227,7 @@ function appView(a: MockApp, now: number) {
   return {
     id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: Object.fromEntries(Object.entries(a.buildEnv).flatMap(([k, v]) => (v.secret ? [] : [[k, v.value]]))), port: a.port, healthPath: a.healthPath,
     cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
-    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null,
+    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret,
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? `sbx_${a.id.slice(4)}_${live.seq}` : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
     url: `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
@@ -407,6 +408,12 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   if (method === 'DELETE' && !m[2]) { STORE = store().filter((x) => x !== a); return { id: a.id, state: 'deleted' }; }
   if (method === 'PATCH' && !m[2]) {
     const before = JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv]);
+    if (body.access_mode !== undefined || body.access_secret !== undefined) {   // applied live, by the API's rules
+      const mode = body.access_mode ?? a.access ?? 'public', secret = mode === 'public' ? null : body.access_secret ?? a.accessSecret ?? null;
+      if (mode === 'public' && body.access_secret) return refuse(400, 'access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
+      if (mode !== 'public' && !secret) return refuse(400, 'access_secret_required', `access_mode '${mode}' needs an access_secret`);
+      a.access = mode; a.accessSecret = secret;
+    }
     if (body.name !== undefined) a.name = body.name;
     if (body.auto_deploy !== undefined) a.autoDeploy = body.auto_deploy;
     if (body.health_allow_auth !== undefined) a.allowAuth = body.health_allow_auth;

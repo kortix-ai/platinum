@@ -153,8 +153,8 @@ html.pt-boot-light .ap-stale, html.pt-boot-light .ap-log-note { color: #a14e00; 
 .ap-way > svg { flex: none; }
 .ap-way-main { flex: 1; min-width: 0; }
 .ap-cmds { list-style: none; margin: 12px 0 0; padding: 0; }
-.ap-cmds li { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; }
-.ap-cmds code { min-width: 0; overflow-x: auto; white-space: nowrap; font-family: var(--font-mono, monospace); font-size: 13px; color: var(--dx-text); }
+:is(.ap-cmds li, .ap-header) { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; }
+:is(.ap-cmds, .ap-header) code { min-width: 0; overflow-x: auto; white-space: nowrap; font-family: var(--font-mono, monospace); font-size: 13px; color: var(--dx-text); }
 
 /* forms: New app, Variables, Settings */
 .ap-form { display: flex; flex-direction: column; gap: 32px; max-width: 680px; }
@@ -174,11 +174,14 @@ form.ap-form { gap: 24px; margin-inline: auto; }
 .ap-kind button[aria-checked='true'] { border-color: var(--dx-text); color: var(--dx-text); background: var(--dx-tint); }
 .ap-kind button:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
 .ap-presets { display: flex; flex-wrap: wrap; gap: 8px; }
-.ap-presets button { height: 36px; padding: 0 14px; border: 1px solid var(--dx-line-strong); font-size: 13px; white-space: nowrap; color: var(--dx-muted); transition: border-color 150ms ease, color 150ms ease; }
+.ap-presets button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 36px; padding: 0 14px; border: 1px solid var(--dx-line-strong); font-size: 13px; white-space: nowrap; color: var(--dx-muted); transition: border-color 150ms ease, color 150ms ease; }
 .ap-presets button:hover { color: var(--dx-text); }
 .ap-presets button[aria-pressed='true'] { border-color: var(--dx-text); color: var(--dx-text); background: var(--dx-tint); }
 .ap-presets button:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
 .ap-sleep-min { max-width: 160px; }
+.ap-secret { display: flex; align-items: center; gap: 4px; max-width: 420px; }
+.ap-header { max-width: 420px; }
+.ap-secret > :first-child { flex: 1; min-width: 0; }
 .ap-more { border-top: 1px solid var(--dx-line); padding-top: 4px; }
 .ap-more + .ap-more { margin-top: -20px; }
 .ap-more summary { display: flex; align-items: center; gap: 10px; min-height: 44px; list-style: none; font-size: 14px; color: var(--dx-text); cursor: pointer; }

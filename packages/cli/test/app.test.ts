@@ -38,6 +38,7 @@ beforeAll(() => {
     if (u.pathname.includes('/deployments/dpl_1') && req.method === 'GET') return Response.json({ ...d, ...end });
     if (u.pathname.endsWith('/cancel')) return Response.json({ deployment: d }, { status: 202 });
     if (u.pathname.endsWith('/rollback')) return Response.json({ queued: true, rolling_back_to: 2, deployment: d }, { status: 202 });
+    if (req.method === 'PATCH' && body?.access_mode) return Response.json({ id: 'app_1', redeploy_queued: false, ...(old ? {} : { access_mode: body.access_mode, has_access_secret: !!body.access_secret }) });
     if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
     if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } } });
     if (u.pathname === '/v1/apps' && !old && body?.access_mode) {
@@ -147,6 +148,33 @@ describe('pt app', () => {
     stopped = true;
     expect((await pt('set', 'app_1', '--sleep-after', '15')).err).toContain('once started: sleeps after 15 idle minutes');
   });
+
+  test('set --access changes who can open the app; the secret comes from its flag or the variable', async () => {
+    const secret = 'open-sesame', env = { PT_APP_ACCESS_SECRET: secret };
+    const r = await pt('set', 'app_1', '--access', 'password', '--access-secret', secret);
+    expect(last('PATCH').body).toEqual({ access_mode: 'password', access_secret: secret });
+    expect([r.code, r.err.includes('no redeploy needed'), r.err.includes(secret)]).toEqual([0, true, false]);
+    await ptWith(env, 'set', 'app_1', '--access', 'token');
+    expect(last('PATCH').body).toEqual({ access_mode: 'token', access_secret: secret });
+    // The variable is not for an app made public, nor for a change of something else.
+    await ptWith(env, 'set', 'app_1', '--access', 'public');
+    expect(last('PATCH').body).toEqual({ access_mode: 'public' });
+    await ptWith(env, 'set', 'app_1', '--name', 'Shop');
+    expect(last('PATCH').body).toEqual({ name: 'Shop' });
+    old = true;
+    const kept = await pt('set', 'app_1', '--access', 'password', '--access-secret', secret);
+    expect([kept.code, kept.err.includes('does not support --access')]).toEqual([1, true]);
+    calls = [];
+    for (const [flags, says] of [
+      [['--access-secret', secret], 'needs --access password or --access token'], [['--access', 'public', '--access-secret', secret], 'needs --access password or --access token'],
+      [['--access', 'password'], '--access password needs the password'], [['--access', 'pasword', '--access-secret', secret], '--access is public, password or token'],
+      [['--access', 'password', '--access-secret', 'open'], 'the password must be 8 to 512 characters'], [['--access', 'token', '--access-secret', `${secret} `], 'no space at either end'],
+    ] as const) {
+      const bad = await pt('set', 'app_1', ...flags);
+      expect([flags, bad.code, bad.err.includes(says), bad.err.includes(secret)]).toEqual([flags, 1, true, false]);
+    }
+    expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
+  }, 30_000);
 
   test('cancel finds the deployment that is running', async () => {
     await pt('cancel', 'app_1');
