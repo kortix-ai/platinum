@@ -40,7 +40,7 @@ test('a flag before the command is refused, whichever command or flag it is, and
     ['--profile p sandbox --output rm get sbx_1', '--output'],
     // These ran with the flag dropped: in the default profile, against the default API, without --yes.
     ['sandbox --profile=p rm sbx_1', '--profile'], ['sandbox -q rm sbx_1', '-q'], ['sandbox --api-url=http://127.0.0.1:1 rm sbx_1', '--api-url'], ['sandbox -o=json get sbx_1', '-o'], ['sandbox --debug get sbx_1', '--debug'],
-    ['runner --profile=p delete sbx_1', '--profile'], ['volume --profile=p rm vol_1', '--profile'], ['key --profile=p revoke key_1', '--profile'], ['secret -q list', '-q'], ['box --profile=p rm main', '--profile'],
+    ['runner --profile=p delete sbx_1', '--profile'], ['volume --profile=p rm vol_1', '--profile'], ['key --profile=p rm key_1', '--profile'], ['secret -q list', '-q'], ['box --profile=p rm main', '--profile'],
     ['browser --no-input list', '--no-input'], ['volume --yes rm vol_1', '--yes'], ['sandbox --nope rm sbx_1', '--nope'], ['app --profile=p rm app_1', '--profile'],
   ] as const, async ([line, flag]) => {
     const r = await pt(line);
