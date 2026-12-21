@@ -242,7 +242,7 @@ import { METADATA_TOO_LARGE, metadataFits } from '../callerMetadata';
 import { filesMark, filesOpDesc } from '../filesTiming';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
-  transitionSandboxState, POLICY_STORE_STATES, CAPACITY_FREE_STATES, type SandboxState,
+  transitionSandboxState, POLICY_STORE_STATES, type SandboxState,
 } from '../sandboxState';
 
 // The webhook emitter, imported on a create's first sandbox.created and once (importOnce.ts): an import() per
@@ -5555,6 +5555,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A sandbox warm-pool fill (sandboxPool.ts): platform inventory (metadata.pool, as a pooled browser's
     // sandbox) until a create claims it, keyed by its bucket.
     const poolMark = sandboxPoolMarkOf(c);
+    // Either kind of warm-pool fill is speculative: it never takes a GPU host
+    // (scheduler.ts excludeGpuHosts), where idle inventory would hold a GPU
+    // create's RAM and vCPUs. poolPlacementOf keeps it so for a re-placement.
+    const warmFill = serviceMeta?.pool === true || !!poolMark;
     if (poolMark) raw.metadata = { ...raw.metadata, pool: true, pool_key: poolMark };
     // The hard lifetime (sandboxTtl.ts): counted from the start of this create,
     // and written by the INSERT itself, so no committed sandbox ever lacks it.
@@ -7068,6 +7072,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       deferCapacityReconcile: defer,
       burstSpread,
       ramOvercommit,
+      ...(warmFill ? { excludeGpuHosts: true } : {}),
       // A Worker's first cell (a later one is pinned above) sets the host
       // every later one joins: it goes to the roomiest one, not where the
       // template already is nor where the queue is shortest (dev
@@ -7571,6 +7576,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // The pin names the host, not the pool: an unpooled create never
               // lands on a dedicated host, a strict pooled one never leaves its pool.
               pools: poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }),
+              excludeGpuHosts: warmFill,
               deferCapacityReconcile: deferral,
             }, tx)
           : await schedule(unpinnedPlacement(deferral, roomiest), tx);
@@ -14849,7 +14855,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
              -- set_config notes, for the command below, that this row holds no capacity any more. It reads
              -- the state in the SET, so it is the row this UPDATE locked and not an earlier snapshot of it.
              SET state = CASE WHEN host_id IS NULL THEN 'deleted'
-                              WHEN set_config('pt.delete_capacity_freed', CASE WHEN state IN (${sqlExpr.join(CAPACITY_FREE_STATES.map((s) => sqlExpr`${s}`), sqlExpr`, `)}) THEN id ELSE '' END, true) IS NOT NULL
+                              WHEN set_config('pt.delete_capacity_freed', CASE WHEN state IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted') THEN id ELSE '' END, true) IS NOT NULL
                               THEN 'stopping' END, deleted_at = now(),
                  secrets_epoch = secrets_epoch + CASE WHEN EXISTS (SELECT 1 FROM revoked) THEN 1 ELSE 0 END
            WHERE id = ${id} AND current_setting('pt.delete_admitted', true) = ${id}
