@@ -39,13 +39,18 @@ export const ABANDONED_MS = 24 * 3600_000;
 
 /** Bytes `start` up to, not including, `end`. */
 export type ByteRange = { start: number; end: number };
+/** With a `signal`, a call is not waited for, nor tried again, once that aborts. */
 export type SiteStorage = {
   /** These bytes of an object, together, or the first of them; null when there is no such object. Broken off when `signal` aborts. */
   read(key: string, range: ByteRange, signal?: AbortSignal): Promise<Uint8Array | null>;
+  /** The whole object, as it comes; null when there is no such object. */
+  get(key: string, signal?: AbortSignal): Promise<ReadableStream<Uint8Array> | null>;
   /** What is under `prefix`, one page: keys, and with `folders` the folders directly in it instead of their contents. */
-  list(prefix: string, o?: { folders?: boolean; after?: string }): Promise<{ keys: string[]; folders: string[]; next?: string }>;
+  list(prefix: string, o?: { folders?: boolean; after?: string }, signal?: AbortSignal): Promise<{ keys: string[]; folders: string[]; next?: string }>;
+  /** Broken off when `signal` aborts. */
+  put(key: string, bytes: Uint8Array, contentType: string, signal?: AbortSignal): Promise<void>;
   /** Deleting a key that is not there is success. */
-  delete(key: string): Promise<void>;
+  delete(key: string, signal?: AbortSignal): Promise<void>;
 };
 /** This control plane has no object storage (now): retried, never taken for "there is nothing to do". */
 export class NoSiteStorage extends Error { constructor() { super('object storage is not configured (PT_S3_*)'); } }
@@ -81,10 +86,26 @@ export const bucketKey = async (cfg: { prefix: string }, key: string): Promise<s
 const CALL_MS = 30_000;
 /** One try of a read of at most a few MiB. */
 const READ_MS = 15_000;
+/** The largest file at half a MiB a second. */
+const PUT_MS = 100_000;
 const inTime = <T>(work: Promise<T>): Promise<T> => {
   let t: ReturnType<typeof setTimeout>;
   return Promise.race([work, new Promise<never>((_, no) => { t = setTimeout(() => no(new Error('object storage timed out')), CALL_MS); })]).finally(() => clearTimeout(t));
 };
+
+/** The stream, broken off when a read of it brings nothing for CALL_MS. A reader that takes its time is not that. */
+function notSilent(s: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const reader = s.getReader();
+  return new ReadableStream<Uint8Array>({
+    async pull(c) {
+      try {
+        const { done, value } = await inTime(reader.read());
+        if (done) c.close(); else c.enqueue(value);
+      } catch (e) { void reader.cancel(e).catch(() => {}); throw e; }
+    },
+    cancel: (why) => reader.cancel(why),
+  }, { highWaterMark: 0 });
+}
 
 function s3Storage(): SiteStorage {
   const cfg = s3Cfg();
@@ -100,6 +121,17 @@ function s3Storage(): SiteStorage {
       const why = await res.text();
       if (res.status === 404) return null;
       throw new Error(`object storage answered ${res.status}: ${/<Code>(\w+)/.exec(why)?.[1] ?? ''}`);
+    },
+    async get(key) {
+      const f = s3.file(await at(key));
+      return (await inTime(f.exists())) ? notSilent(f.stream()) : null;
+    },
+    async put(key, bytes, contentType, signal) {
+      // Not the client's own write: that one cannot be broken off.
+      const url = await presignObjectUrl(cfg, await at(key), { method: 'PUT', expiresIn: PUT_MS / 1000 });
+      const res = await fetch(url, { method: 'PUT', body: bytes as Uint8Array<ArrayBuffer>, headers: { 'content-type': contentType }, signal: AbortSignal.any([AbortSignal.timeout(PUT_MS), ...(signal ? [signal] : [])]) });
+      const why = await res.text();
+      if (!res.ok) throw new Error(`object storage answered ${res.status}: ${/<Code>(\w+)/.exec(why)?.[1] ?? ''}`);
     },
     async list(prefix, o = {}) {
       const root = (await at('')).length, back = (key: unknown) => String(key).slice(root);
@@ -139,8 +171,15 @@ export function siteStorage(): SiteStorage {
       if (b && !b.length) throw new S3Transient(`${key} gave nothing at byte ${range.start}`);
       return b;
     }, signal, { throttled: 4 }), // a visitor waits for it: no more tries than for any other failure
-    list: (prefix, o) => withS3Retry(() => st.list(prefix, o)),
-    delete: (key) => withS3Retry(() => st.delete(key)),
+    get: (key, signal) => tried(async () => {
+      const s = await st.get(key);
+      if (signal?.aborted) { void s?.cancel().catch(() => {}); throw signal.reason; } // nobody waits for it any more
+      return s;
+    }, signal),
+    // Waited for until it is broken off: none may land after its site was removed.
+    put: (key, bytes, type, signal) => withS3Retry(async () => { signal?.throwIfAborted(); await st.put(key, bytes, type, signal); }),
+    list: (prefix, o, signal) => tried(() => st.list(prefix, o), signal),
+    delete: (key, signal) => tried(() => st.delete(key), signal),
   };
 }
 
@@ -148,14 +187,14 @@ export function siteStorage(): SiteStorage {
 
 const DELETES_AT_ONCE = 16;
 
-/** Delete everything under a prefix that nothing writes to any more. */
-async function deletePrefix(prefix: string): Promise<void> {
+/** Delete everything under a prefix that nothing writes to any more; no further, once `signal` aborts. */
+async function deletePrefix(prefix: string, signal?: AbortSignal): Promise<void> {
   const st = siteStorage();
   for (;;) {
     // From the start each time: the page before is gone.
-    const { keys, next } = await st.list(prefix);
+    const { keys, next } = await st.list(prefix, {}, signal);
     for (let i = 0; i < keys.length; i += DELETES_AT_ONCE) {
-      const done = await Promise.allSettled(keys.slice(i, i + DELETES_AT_ONCE).map((k) => st.delete(k)));
+      const done = await Promise.allSettled(keys.slice(i, i + DELETES_AT_ONCE).map((k) => st.delete(k, signal)));
       const bad = done.find((x) => x.status === 'rejected');
       if (bad) throw (bad as PromiseRejectedResult).reason;
     }
@@ -163,10 +202,10 @@ async function deletePrefix(prefix: string): Promise<void> {
   }
 }
 
-/** Remove a site no release needs: its objects, then its rows. Repeating it finishes one that failed. */
-export async function removeSite(s: { id: string; orgId: string }): Promise<void> {
-  await deletePrefix(sitePrefix(s.orgId, s.id));
-  await db.execute(sql`DELETE FROM app_sites WHERE id = ${s.id}`);
+/** Remove a site no release needs: its objects, then its rows. Repeating it finishes one that failed, or was stopped by `signal`. */
+export async function removeSite(s: { id: string; orgId: string }, signal?: AbortSignal): Promise<void> {
+  await deletePrefix(sitePrefix(s.orgId, s.id), signal);
+  await unlessAborted(db.execute(sql`DELETE FROM app_sites WHERE id = ${s.id}`), signal);
 }
 
 /**

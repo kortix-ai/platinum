@@ -1,13 +1,18 @@
 // `pt app deploy .`: what of a folder is sent, and what its Dockerfile says about it.
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { constants, existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
+import { mkdtemp, open, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createGzip } from 'node:zlib';
 import { CliError } from '../context';
+import { APP_FILE } from './appConfig';
 
 /** Past this the upload is almost always something that was not meant to be in it. */
 const MAX_BYTES = 1024 ** 3;
+/** What the API accepts of a static site (apps/api/src/apps/siteUpload.ts): files, bytes of one, bytes of all, packed or not. */
+const STATIC = { files: 10_000, fileBytes: 50 * 1024 ** 2, bytes: 250 * 1024 ** 2 } as const;
 
 /** Whether the argument of `pt app deploy` is a folder rather than an app id: a path, as `cd` would read one. */
 export const isFolder = (arg: string): boolean => /^\.{0,2}([\\/]|$)/.test(arg) || /^[A-Za-z]:[\\/]/.test(arg) || arg.includes('/');
@@ -19,9 +24,14 @@ export function slugOf(dir: string): string {
   return slug;
 }
 
+/** Whether there is a folder, or a link to one: `current -> releases/42` is deployed as what it points at. */
+export const isFolderHere = (dir: string): boolean => !!statSync(dir, { throwIfNoEntry: false })?.isDirectory();
+export function mustBeFolder(dir: string): void {
+  if (!isFolderHere(dir)) throw new CliError(`${dir} is not a folder`);
+}
+
 /** The Dockerfile's text. The build needs one: a folder is not looked at for a framework. `at`: where platinum.toml names it. */
 export function dockerfileOf(dir: string, file = 'Dockerfile', at = ''): string {
-  if (!existsSync(dir) || !lstatSync(resolve(dir)).isDirectory()) throw new CliError(`${dir} is not a folder`);
   const path = join(dir, file);
   if (!existsSync(path)) throw new CliError(file === 'Dockerfile' ? `there is no Dockerfile in ${resolve(dir)}` : `${at || '--'}dockerfile names a file that is not in the folder`, 'add one (a coding agent can write it), or name another with --dockerfile');
   return readFileSync(path, 'utf8');
@@ -63,7 +73,6 @@ export async function filesOf(dir: string): Promise<{ files: string[]; left: str
   if (git?.code === 0) {
     all = [...new Set(git.out.toString('utf8').split('\0').filter(Boolean))];
   } else {
-    const { readdir } = await import('node:fs/promises');
     const walk = async (at: string): Promise<string[]> => (await Promise.all((await readdir(join(dir, at), { withFileTypes: true }))
       .filter((e) => e.name !== 'node_modules' && e.name !== '.git')
       .map((e) => { const p = at ? `${at}/${e.name}` : e.name; return e.isDirectory() ? walk(p) : [p]; }))).flat();
@@ -89,4 +98,87 @@ export async function pack(dir: string): Promise<{ bytes: Buffer; files: number;
     if (size > MAX_BYTES) throw new CliError(`the folder packs to ${(size / 1024 ** 2).toFixed(0)} MB; the limit is ${MAX_BYTES / 1024 ** 2} MB`, 'leave large files out with .gitignore');
     return { bytes: await readFile(out), files: files.length, left };
   } finally { await rm(tmp, { recursive: true, force: true }); }
+}
+
+/** One regular file's tar header, and before it, when the name does not fit, a pax one that has it. */
+function tarHeader(name: string, size: number, type = '0'): Buffer {
+  const h = Buffer.alloc(512), long = Buffer.byteLength(name) > 100;
+  h.write(long ? 'long-name' : name, 0);
+  h.write('0000644\0' + '0000000\0'.repeat(2) + `${size.toString(8).padStart(11, '0')}\0` + `${'0'.repeat(11)}\0` + ' '.repeat(8) + type, 100, 'latin1');
+  h.write('ustar\x0000', 257, 'latin1');
+  h.write(`${h.reduce((a, b) => a + b, 0).toString(8).padStart(6, '0')}\0 `, 148, 'latin1');
+  if (!long) return h;
+  const rest = Buffer.byteLength(` path=${name}\n`);
+  let n = rest + 1;
+  while (String(n).length + rest !== n) n++;
+  const record = Buffer.from(`${n} path=${name}\n`);
+  return Buffer.concat([tarHeader('pax', record.length, 'x'), record, Buffer.alloc(-record.length & 511), h]);
+}
+
+const ONLY = 'deploy only the build output folder';
+const tooMuch = () => new CliError(`the folder's files are more than ${STATIC.bytes / 1024 ** 2} MB, which is the limit`, ONLY);
+
+/**
+ * The files of a static site: every one in the folder, as a build output folder is usually one .gitignore names. More
+ * than the API takes is refused on the way, before the rest is looked at or a byte is read. Left out, and named: env
+ * files, the platinum.toml this deploy reads, and what is no regular file (a symbolic link could point anywhere).
+ */
+async function siteFilesOf(dir: string): Promise<{ files: string[]; left: string[]; links: string[] }> {
+  const files: string[] = [], left: string[] = [], links: string[] = [];
+  let bytes = 0;
+  const walk = async (at: string): Promise<void> => {
+    for (const e of (await readdir(join(dir, at), { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (e.name === 'node_modules' || e.name === '.git') continue;
+      const path = at ? `${at}/${e.name}` : e.name;
+      if (e.isDirectory()) { await walk(path); continue; }
+      if (path === APP_FILE || isEnvFile(path)) { left.push(path); continue; }
+      if (!e.isFile()) { links.push(path); continue; }
+      const { size } = lstatSync(join(dir, path));
+      if (files.push(path) > STATIC.files) throw new CliError(`the folder has more than ${STATIC.files.toLocaleString('en')} files, which is the limit`, ONLY);
+      if (size > STATIC.fileBytes) throw new CliError(`${path} is ${Math.ceil(size / 1024 ** 2)} MB; the limit is ${STATIC.fileBytes / 1024 ** 2} MB a file`);
+      if ((bytes += size) > STATIC.bytes) throw tooMuch();
+    }
+  };
+  await walk('');
+  return { files, left, links };
+}
+
+/** A file as siteFilesOf found it: a build still running may have put a link, or something larger, in its place. */
+async function readAsChecked(path: string): Promise<Buffer> {
+  const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const now = await file.stat();
+    if (!now.isFile() || now.size > STATIC.fileBytes) throw new Error('it changed while the folder was read');
+    return await file.readFile();
+  } finally { await file.close(); }
+}
+
+/**
+ * The files of a static site, served as they are, as the .tar.gz the API
+ * unpacks. Written here and not by `tar`, whose archives differ: each file is
+ * in it with its own bytes, one hard-linked to another too, and nothing else is.
+ */
+export async function packStatic(dir: string): Promise<{ bytes: Buffer; files: number; left: string[]; links: string[] }> {
+  const { files, left, links } = await siteFilesOf(dir);
+  if (!files.length) throw new CliError(`there is nothing to deploy in ${resolve(dir)}`);
+  const out: Buffer[] = [];
+  let size = 0, read = 0;
+  await pipeline(async function* () {
+    for (const f of files) {
+      const bytes = await readAsChecked(join(dir, f)).catch((e) => { throw new CliError(`${f} cannot be read: ${e.code ?? e.message}`); });
+      if ((read += bytes.length) > STATIC.bytes) throw tooMuch(); // they grew since they were looked at
+      yield tarHeader(f, bytes.length);
+      if (bytes.length) yield bytes;
+      if (bytes.length & 511) yield Buffer.alloc(-bytes.length & 511);
+    }
+    yield Buffer.alloc(1024);
+  }, createGzip(), async (gz) => {
+    for await (const b of gz) {
+      out.push(b as Buffer);
+      size += (b as Buffer).length;
+      // Files that do not compress come out a little larger than they are.
+      if (size > STATIC.bytes) throw new CliError(`the folder packs to more than ${STATIC.bytes / 1024 ** 2} MB, which is the limit`, ONLY);
+    }
+  });
+  return { bytes: Buffer.concat(out), files: files.length, left, links };
 }

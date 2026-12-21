@@ -511,13 +511,14 @@ export function lineTone(line: string): LineTone {
 
 /* ── metrics ──────────────────────────────────────────────────────────────── */
 
-export type Point = { t: number; cpu: number | null; mem: number | null };
+/** `limit` is the memory (MiB) that `vms` VMs had together when the sample was taken; an older API gives neither. */
+export type Point = { t: number; cpu: number | null; mem: number | null; limit?: number; vms?: number };
 /** Samples in time order. `t` may be ISO text, seconds or milliseconds. */
 export function metricPoints(raw: any): Point[] {
   const at = (t: any) => typeof t === 'string' && !/^\d+$/.test(t) ? Date.parse(t) : Number(t) < 1e11 ? Number(t) * 1000 : Number(t);
   const n = (v: any) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
   return (Array.isArray(raw?.points) ? raw.points : [])
-    .map((p: any) => ({ t: at(p?.t), cpu: n(p?.cpu_pct), mem: n(p?.mem_mb) }))
+    .map((p: any) => ({ t: at(p?.t), cpu: n(p?.cpu_pct), mem: n(p?.mem_mb), ...(n(p?.mem_limit_mb) ? { limit: n(p.mem_limit_mb) } : {}), ...(n(p?.vms) ? { vms: n(p.vms) } : {}) }))
     .filter((p: Point) => Number.isFinite(p.t)).sort((a: Point, b: Point) => a.t - b.t);
 }
 export const fmtMem = (mb?: number | null) => mb == null ? '' : mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GiB` : `${Math.round(mb)} MiB`;

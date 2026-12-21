@@ -75,3 +75,39 @@ dbTest('a custom domain shows its app\'s first release, the next one and a rollb
     expect(await visit()).toEqual({ status: 200, body: `sandbox ${back.sandbox_id}` });
   } finally { asking = false; await Promise.all(visitors); }
 });
+
+dbTest('an app whose VM is gone says that it will be back, by both its addresses and to a WebSocket; a sandbox\'s own URL answers as before', async () => {
+  const { proxySandboxRequest } = await import('../sandboxProxy'), { appHost } = await import('../appDomain');
+  const { serveAppSockets } = await import('./testRig');
+  const a = await rig.create('web:1', 'v1');
+  const { sandbox_id: vm } = await rig.ended(a.d);
+  const own = `www-${rig.slug()}.example.com`;
+  await pg`INSERT INTO app_custom_domains (id, app_id, org_id, hostname, verification_token, status, verified_at)
+           VALUES (${`dom_${own}`}, ${a.id}, ${rig.org}, ${own}, 'token', 'verified', now())`;
+  // Its own preview URL, opened as for any sandbox.
+  await pg`UPDATE sandboxes SET exposed_ports = ${pg.json([8080])}, metadata = metadata || ${pg.json({ exposures: { '8080': { public: true, has_token: false } } })} WHERE id = ${vm}`;
+  expect(await rig.preview(vm)).toEqual({ status: 200, body: `sandbox ${vm}` });
+  const get = (host: string, init: RequestInit = {}) => proxySandboxRequest(new Request(`http://${host}/`, { ...init, headers: { host } }));
+  const cp = await serveAppSockets();
+  const upgrade = () => fetch(`http://127.0.0.1:${cp.port}/?slug=${a.slug}`, { headers: { connection: 'upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==' } });
+  try {
+    for (const says of ['auto-resume-disabled', 'not-running', 'no-such-sandbox', 'upstream-unreachable']) {
+      rig.edgeSays.set(vm, says);
+      const down = says === 'upstream-unreachable';
+      for (const ask of [() => get(appHost(a.slug)), () => get(own), () => get(appHost(a.slug), { method: 'POST', body: 'x' }), ...(down ? [] : [upgrade])]) {
+        const r = await ask(), text = await r.text();
+        expect([says, r.status, r.headers.get('retry-after')]).toEqual([says, 503, '5']);
+        expect(text).toContain('This app is not available right now');
+      }
+      expect((await rig.preview(vm)).status).toBe(down ? 502 : 404);
+    }
+    // One that took the visit and broke off may have acted on it: that is the app's failure, and is told as one.
+    rig.edgeSays.set(vm, 'upstream-closed-before-headers');
+    expect((await get(appHost(a.slug))).status).toBe(502);
+    // What the app itself says is the app's.
+    rig.edgeSays.clear();
+    rig.answers.set('*', { status: 404 });
+    const its = await get(appHost(a.slug));
+    expect([its.status, its.headers.get('retry-after'), await its.text()]).toEqual([404, null, `sandbox ${vm}`]);
+  } finally { rig.edgeSays.clear(); rig.answers.clear(); await cp.stop(true); }
+});

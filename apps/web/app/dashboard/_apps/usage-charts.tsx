@@ -19,6 +19,9 @@ export function UsageCharts({ app }: { app: App }) {
   if (error?.status === 404 && !data) return null;   // an older API has no metrics: say nothing rather than show a dead panel
   const points = data?.points ?? [];
   const top = Math.max(100, ...points.map((p) => p.cpu ?? 0));
+  // An app can have had more memory then than now: each sample is read against its own limit, on an axis that fits them all.
+  const limitOf = (p: Point) => p.limit ?? data?.limit ?? 0;
+  const sampled = points.filter((p) => p.mem != null);
   return (
     <section>
       <div className="ap-hrow"><h2 className="ap-h">Usage</h2>
@@ -28,14 +31,14 @@ export function UsageCharts({ app }: { app: App }) {
         : points.length < 2 ? <p className="ap-nodata">{error ? 'Usage could not be loaded.' : 'No samples yet. They start a minute or two after the app does.'}</p>
           : <div className="ap-charts">
             <LineChart label="CPU" points={points} range={range} value={(p) => p.cpu} max={Math.ceil(top / 50) * 50} fmt={(v) => `${v.toFixed(v < 10 ? 1 : 0)}%`} />
-            <LineChart label="Memory" points={points} range={range} value={(p) => p.mem} max={data?.limit || Math.max(1, ...points.map((p) => p.mem ?? 0))} fmt={(v) => fmtMem(v)} of={data?.limit ? fmtMem(data.limit) : undefined} />
+            <LineChart label="Memory" points={points} range={range} value={(p) => p.mem} max={Math.max(0, ...sampled.map(limitOf)) || data?.limit || Math.max(1, ...sampled.map((p) => p.mem ?? 0))} fmt={(v) => fmtMem(v)} limit={limitOf} />
           </div>}
     </section>
   );
 }
 
 const W = 600, H = 100;
-function LineChart({ label, points, range, value, max, fmt, of }: { label: string; points: Point[]; range: Range; value: (p: Point) => number | null; max: number; fmt: (v: number) => string; of?: string }) {
+function LineChart({ label, points, range, value, max, fmt, limit }: { label: string; points: Point[]; range: Range; value: (p: Point) => number | null; max: number; fmt: (v: number) => string; limit?: (p: Point) => number }) {
   const [at, setAt] = useState<number | null>(null);
   const end = points[points.length - 1].t, start = end - (range === '1h' ? 3_600_000 : 86_400_000);
   const x = (p: Point) => Math.max(0, ((p.t - start) / (end - start)) * W);
@@ -51,7 +54,7 @@ function LineChart({ label, points, range, value, max, fmt, of }: { label: strin
     prev = p;
   }
   const i = at != null && at < seen.length ? at : seen.length - 1;
-  const cur = seen[i], v = value(cur);
+  const cur = seen[i], v = value(cur), most = limit?.(cur), of = most ? ` of ${fmt(most)}` : '';
   const move = (e: PointerEvent<HTMLDivElement>) => {
     const r = e.currentTarget.getBoundingClientRect(), t = start + ((e.clientX - r.left) / r.width) * (end - start);
     setAt(seen.reduce((best, p, k) => (Math.abs(p.t - t) < Math.abs(seen[best].t - t) ? k : best), 0));
@@ -64,8 +67,8 @@ function LineChart({ label, points, range, value, max, fmt, of }: { label: strin
   const peak = Math.max(0, ...seen.map((p) => value(p) ?? 0));
   return (
     <figure className="ap-chart">
-      <figcaption><span>{label}</span><span className="ap-chart-v tabular-nums">{v == null ? 'No sample' : fmt(v)}{of && <small> of {of}</small>}</span><span className="ap-chart-t tabular-nums">{at != null ? clock(cur.t) : 'Now'}</span></figcaption>
-      <div className="ap-plot" tabIndex={0} role="img" aria-label={`${label}, last ${range === '1h' ? 'hour' : '24 hours'}: ${v == null ? 'no sample' : fmt(v)} at ${clock(cur.t)}, peak ${fmt(peak)}${of ? `, limit ${of}` : ''}`}
+      <figcaption><span>{label}</span><span className="ap-chart-v tabular-nums">{v == null ? 'No sample' : fmt(v)}{of && <small>{of}</small>}</span><span className="ap-chart-t tabular-nums">{at != null ? clock(cur.t) : 'Now'}</span></figcaption>
+      <div className="ap-plot" tabIndex={0} role="img" aria-label={`${label}, last ${range === '1h' ? 'hour' : '24 hours'}: ${v == null ? 'no sample' : fmt(v) + of} at ${clock(cur.t)}, peak ${fmt(peak)}`}
         onPointerMove={move} onPointerDown={move} onPointerLeave={() => setAt(null)} onBlur={() => setAt(null)} onKeyDown={key}>
         <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden><path d={d} fill="none" stroke="currentColor" strokeWidth={1.5} vectorEffect="non-scaling-stroke" /></svg>
         {at != null && v != null && <><span className="ap-cross" style={{ left: `${(x(cur) / W) * 100}%` }} /><span className="ap-dot" style={{ left: `${(x(cur) / W) * 100}%`, top: `${(y(v) / H) * 100}%` }} /></>}

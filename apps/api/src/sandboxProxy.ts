@@ -970,6 +970,20 @@ function notFound(reason: string, status = 404, message = 'This sandbox URL is n
   });
 }
 
+/**
+ * A host's edge says that the VM of an app is not there: it stopped or went and this visit did not wake it, or nothing
+ * in it answers on the app's port. The monitor looks for that every few seconds and brings it back (apps/monitor.ts),
+ * or its owner has to act, for one who is out of credit. Either way the address is right and the app is down: no 404,
+ * which clients and search engines would take for the last word.
+ */
+const APP_VM_GONE: ReadonlySet<string> = new Set(['auto-resume-disabled', 'not-running', 'no-such-sandbox', 'upstream-unreachable']);
+function appVmGone(verdict: string): Response {
+  const r = notFound(verdict, 503, 'This app is not available right now. Try again in a moment.');
+  r.headers.set('retry-after', '5');
+  r.headers.set(EDGE_VERDICT_HEADER, verdict);
+  return r;
+}
+
 // Headers we strip before forwarding to the sandbox host's edge-proxy.
 // `host` we set explicitly (preserving the original so the edge-proxy can
 // parse `<port>-<shortid>.*`); `content-length` is recomputed by Bun's
@@ -1681,6 +1695,8 @@ export async function prepareSandboxProxyUpstream(data: SandboxProxyWSData, sign
     console.log(`[sbx-proxy-ws] ${data.sbxId}: edge refused the upgrade before the 101: ${e?.message ?? e}`);
     // A refusal the edge decided is relayed as itself; anything else is the edge being unreachable.
     const relay = status === 403 || status === 404 || status === 410 || status === 429 || status === 503;
+    // (A 502 here is also how the edge tells of an app that refused the socket, so it stays one.)
+    if (data.appId !== undefined && status === 404) return { ok: false, response: appVmGone('edge-refused-upgrade') };
     return { ok: false, response: notFound(relay ? 'edge-refused-upgrade' : 'upstream-websocket-unavailable', relay ? status : 502) };
   }
 }
@@ -2120,6 +2136,8 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     marks.connected = timing.connectedAt;
     if (marks.headers - marks.start > PROXY_SLOW_LOG_MS) console.warn(proxySlowLine(route.sbxId, route.publicIp!, marks, `status=${res.status}`));
     edgeFailureWatch.note(route.publicIp!, route.sbxId, classifyEdgeResponse(res.status, res.headers, marks.headers - marks.dial));
+    const verdict = res.headers.get(EDGE_VERDICT_HEADER) ?? '';
+    if (route.appAccess && APP_VM_GONE.has(verdict)) { void res.body?.cancel().catch(() => {}); return appVmGone(verdict); }
     return res;
   } catch (e) {
     marks.connected = timing.connectedAt;
