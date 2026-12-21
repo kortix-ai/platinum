@@ -380,7 +380,7 @@ export function sourceLabel(s?: AppSource | null): string {
   if (!s) return '';
   if (s.kind === 'image') return s.image;
   if (s.kind === 'git') return repoName(s.repo);
-  return 'Uploaded build context';
+  return 'Uploaded folder';
 }
 
 /** `https://github.com/o/r/commit/<sha>` for a GitHub repo, else null (another host's layout is unknown). */

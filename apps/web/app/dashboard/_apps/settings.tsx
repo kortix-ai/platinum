@@ -13,7 +13,7 @@ import { NumberField } from '@/components/ui/number-input';
 import {
   accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
 } from '@/lib/apps';
-import { Copy, go, useApps, type Change, type Draft } from './parts';
+import { Copy, go, SourceMark, useApps, type Change, type Draft } from './parts';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
 import { useOrgVolumes, VolumesEditor } from './volumes-editor';
 
@@ -83,18 +83,20 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
   return (
     <div className="ap-form">
       <Fields busy={saving}>
-      {app.source?.kind !== 'source' && <section><h2 className="ap-h">Source</h2>
+      {app.source?.kind === 'source' ? <section><h2 className="ap-h">Source</h2>
+        <p className="ap-meta-item"><SourceMark source={app.source} /><span>Deployed from a folder with <code>pt app deploy</code></span></p>
+      </section> : <section><h2 className="ap-h">Source</h2>
         <SourceKind value={d.source.kind} onChange={(kind) => change({ source: { ...d.source, kind } })} />
         <SourceFields form={d.source} onChange={(p) => change({ source: { ...d.source, ...p } })} />
         {d.source.kind === 'git' && <BuildFields form={d.source} onChange={(p) => change({ source: { ...d.source, ...p } })} />}
       </section>}
       {isGit && app.auto_deploy !== undefined && <section>
-        <Switch label={<span className="font-medium">Auto-deploy</span>} help={`Deploy every push to ${app.source?.kind === 'git' && app.source.ref ? app.source.ref : 'the default branch'}.`} checked={auto ?? app.auto_deploy} disabled={auto !== null} onChange={(e) => toggle(e.target.checked)} />
+        <Switch label={<span className="font-medium">Deploy every push to {app.source?.kind === 'git' && app.source.ref ? app.source.ref : 'the default branch'}</span>} checked={auto ?? app.auto_deploy} disabled={auto !== null} onChange={(e) => toggle(e.target.checked)} />
         {app.git_webhook && <Webhook hook={app.git_webhook} />}
       </section>}
       {isGit && app.auto_deploy === undefined && app.git_webhook && <section><h2 className="ap-h">Deploy on push</h2><Webhook hook={app.git_webhook} /></section>}
       <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} onChange={(p) => change({ run: { ...d.run, ...p } })} />
-        {app.health_allow_auth !== undefined && <Checkbox label="Allow 401 and 403" help="For an app that asks for a login on every path." checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>
+        {app.health_allow_auth !== undefined && <Checkbox label="Healthy on 401 and 403 too" checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>
       {app.volumes !== undefined && <section><h2 className="ap-h">Volumes</h2>
         <VolumesEditor rows={d.volumes} org={org} onChange={(volumes) => change({ volumes })} />
         {isGit && body.volumes !== undefined && <p className="ap-sub" role="status">The push webhook’s secret changes with the mounts. After saving, update the secret in the repository’s webhook settings.</p>}</section>}
@@ -105,7 +107,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
       <section><h2 className="ap-h">Display name</h2><Input aria-label="Display name" value={d.name} maxLength={128} placeholder={app.slug} onChange={(e) => change({ name: e.target.value })} /></section>
       </Fields>
       <SaveBar show={Object.keys(body).length > 0} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={['sleep_after_minutes', 'access_mode', 'access_secret'].some((k) => k in body)} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
-      <section className="ap-delete"><div><h2 className="ap-h">Delete app</h2><p className="ap-sub">Removes the app, its URL and its history.</p></div><Button variant="danger-outline" onClick={del}>Delete</Button></section>
+      <section className="ap-delete"><h2 className="ap-h">Delete app</h2><Button variant="danger-outline" onClick={del}>Delete</Button></section>
     </div>
   );
 }
@@ -189,8 +191,8 @@ export function RuntimeFields({ form, onChange }: { form: RuntimeForm; onChange:
   return (
     <>
       <div className="ap-two ap-two-even">
-        <Field label="Port" error={portProblem(form.port) ?? undefined} help="The app must listen on it. Also set as PORT."><Input value={form.port} inputMode="numeric" onChange={(e) => onChange({ port: e.target.value.replace(/\D/g, '') })} /></Field>
-        <Field label="Health path" help="Must answer 2xx or 3xx without signing in."><Input value={form.health} placeholder="/" spellCheck={false} autoCapitalize="none" onChange={(e) => onChange({ health: e.target.value })} /></Field>
+        <Field label="Port" error={portProblem(form.port) ?? undefined}><Input value={form.port} inputMode="numeric" onChange={(e) => onChange({ port: e.target.value.replace(/\D/g, '') })} /></Field>
+        <Field label="Health path"><Input value={form.health} placeholder="/" spellCheck={false} autoCapitalize="none" onChange={(e) => onChange({ health: e.target.value })} /></Field>
       </div>
       <div className="ap-three">
         <Field label="CPU"><PlatinumSelect className="input w-full" value={form.cpu} onChange={(e) => onChange({ cpu: e.target.value })}>
