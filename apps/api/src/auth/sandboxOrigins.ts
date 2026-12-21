@@ -25,29 +25,31 @@
 //    redirectTo, errorCallbackURL, newUserCallbackURL): those arrive in the
 //    body, which the trustedOrigins function cannot see.
 //
-// Which hosts: this deployment's own PT_SBX_DOMAIN and PT_E2B_DOMAIN, and every
-// hosted lane's sandbox domain. The session cookie domain (.platinum.dev) is
-// shared by all lanes, so a Dev sandbox is same-site with Production's API too,
-// and each control plane only knows its own PT_SBX_DOMAIN; the lanes are
-// sbx / sbx-dev / sbx-staging (infra/env.sh), matched as a label shape so a
-// new lane cannot be forgotten here.
+// Which hosts: this deployment's own PT_SBX_DOMAIN and PT_E2B_DOMAIN, the domain
+// of its apps (appDomain.ts), and every hosted lane's. The session cookie domain
+// (.platinum.dev) is shared by all lanes, so a Dev sandbox is same-site with
+// Production's API too, and each control plane only knows its own domains; the
+// lanes are sbx / sbx-dev / sbx-staging (infra/env.sh) and apps likewise,
+// matched as a label shape so a new lane cannot be forgotten here.
 //
 // The lasting fix is serving previews from a separate registrable domain (or a
 // Public Suffix List entry), which makes them cross-site; until then this keeps
 // a preview from acting as the dashboard.
 
-const HOSTED_SANDBOX_HOST = /(?:^|\.)(?:sbx|e2b)(?:-[a-z0-9-]+)?\.platinum\.dev$/;
+import { appsDomain } from '../appDomain';
+
+const HOSTED_SANDBOX_HOST = /(?:^|\.)(?:sbx|e2b|apps)(?:-[a-z0-9-]+)?\.platinum\.dev$/;
 
 function normalizeDomain(d: string | undefined): string {
   return (d ?? '').trim().toLowerCase().replace(/^\.+|\.+$/g, '');
 }
 
-/** Is `hostname` (or a subdomain of it) a sandbox preview domain? */
+/** Is `hostname` (or a subdomain of it) one that serves tenant code: a sandbox preview or an app? */
 export function isSandboxPreviewHost(hostname: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const host = normalizeDomain(hostname);
   if (!host) return false;
   if (HOSTED_SANDBOX_HOST.test(host)) return true;
-  for (const raw of [env.PT_SBX_DOMAIN, env.PT_E2B_DOMAIN]) {
+  for (const raw of [env.PT_SBX_DOMAIN, env.PT_E2B_DOMAIN, appsDomain(env)]) {
     const d = normalizeDomain(raw);
     if (d && (host === d || host.endsWith('.' + d))) return true;
   }
