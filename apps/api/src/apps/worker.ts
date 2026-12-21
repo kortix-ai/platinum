@@ -32,7 +32,8 @@ import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
 import { cfgBool, K } from '../config';
 import { db } from '../db/client';
-import { dbGlobal } from '../db/global';
+import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
+import { forgetAppRoute } from '../previewRouteCache';
 import { recheckDomains } from './domainChecks';
 import { DRAIN_MS, RestoreRefused, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
 import { releaseSecrets } from './env';
@@ -178,6 +179,23 @@ class Claim {
     }));
     if (!row) throw new NotOurs();
     this.d = row;
+  }
+  /**
+   * Do this only if the release is still this claim's to switch, and hold it as
+   * such: until this is done nobody can claim it, end it or give back its VM.
+   * The app's lock comes first, as in every action on an app (deploys.ts act).
+   */
+  async whileOurs<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
+    return db.transaction(async (tx) => {
+      await lockApp(tx, this.d.appId);
+      // Not now(): that is when the transaction began, before it waited for the lock.
+      const [ours] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(and(
+        eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, 'checking'),
+        sql`${appDeployments.leaseExpiresAt} > clock_timestamp()`,
+      )).for('update').limit(1);
+      if (!ours) throw new NotOurs();
+      return work(tx);
+    });
   }
   async renew(): Promise<void> {
     await db.update(appDeployments).set({ leaseExpiresAt: later(TUNING.leaseMs) })
@@ -519,11 +537,13 @@ async function check(c: Claim, app: AppRow): Promise<Next> {
 
 async function switchOver(c: Claim, app: AppRow): Promise<Next> {
   await pause('switch:begun', c.d);
-  const r = await switchApp(app.id, { id: c.d.id, seq: c.d.seq, sandboxId: c.d.sandboxId!, config: c.d.config });
+  // Where apps is another database's, the move commits there while the release is still held here.
+  const r = await c.whileOurs((tx) => switchApp(app.id, { id: c.d.id, seq: c.d.seq, sandboxId: c.d.sandboxId!, config: c.d.config }, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx));
   if (!r.ok) {
     return r.reason === 'newer_live' ? end(c, 'superseded', null)
       : end(c, 'cancelled', { code: 'cancelled', message: `the app was ${r.reason}` });
   }
+  forgetAppRoute(r.app);
   await pause('switch:moved', c.d);
   // The URL has moved. Nothing below may call this release failed: an error is
   // retried, and every part can run twice.
