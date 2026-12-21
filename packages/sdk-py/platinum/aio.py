@@ -262,12 +262,13 @@ class AsyncPlatinum:
 
     async def _request_strict(self, method: str, path: str, *, json: Optional[dict[str, Any]] = None,
                               query: Optional[Dict[str, Any]] = None,
-                              timeout: Union[float, httpx.Timeout, None] = None) -> Any:
+                              timeout: Union[float, httpx.Timeout, None] = None, once: bool = False) -> Any:
         """As the sync client's: redirects only within the origin and only while
         sound, each hop retried on its own, and a change not sent again after a
-        503 the server did not mark retryable."""
-        r = await self._call(self._retries, method, path, json=json, query=query, timeout=timeout,
-                             strict=True, raw_response=True)
+        503 the server did not mark retryable. ``once``: nothing sent again."""
+        tries = 0 if once else self._retries
+        r = await self._call(tries, method, path, json=json, query=query, timeout=timeout,
+                             strict=True, raw_response=True, single=once)
         seen = {_request_key(method, r.request.url)}
         hop_method, followed, body = method.upper(), 0, json
         while r.status_code in _REDIRECT_STATUSES:
@@ -276,8 +277,8 @@ class AsyncPlatinum:
             # Dropped once a redirect turned the request into a GET; never restored.
             body = body if nxt.method == hop_method else None
             hop_method = nxt.method
-            r = await self._call(self._retries, nxt.method, nxt.url.raw_path.decode("ascii"), json=body,
-                                 timeout=timeout, strict=True, raw_response=True, pin_origin=_origin_of(nxt.url))
+            r = await self._call(tries, nxt.method, nxt.url.raw_path.decode("ascii"), json=body, timeout=timeout,
+                                 strict=True, raw_response=True, single=once, pin_origin=_origin_of(nxt.url))
         return _answer(r)
 
     async def _call(self, tries: int, method: str, path: str, *,

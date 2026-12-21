@@ -672,15 +672,17 @@ class Platinum:
 
     def _request_strict(self, method: str, path: str, *, json: Optional[dict[str, Any]] = None,
                         query: Optional[Dict[str, Any]] = None,
-                        timeout: Union[float, httpx.Timeout, None] = None) -> Any:
+                        timeout: Union[float, httpx.Timeout, None] = None, once: bool = False) -> Any:
         """For calls that carry credentials or change things. A redirect is
         followed only within the origin it was sent to, and only while it is
         sound (see _next_hop). Each hop is its own request with its own
         retries, so a retry resends that hop, never a change an earlier hop
         already made. A change is not sent again after a 503 the server did not
-        mark retryable (it may have been made). Reads keep the usual retries."""
-        r = self._call(self._retries, method, path, json=json, query=query, timeout=timeout,
-                       strict=True, raw_response=True)
+        mark retryable (it may have been made). Reads keep the usual retries.
+        ``once``: no request is sent again, whatever the answer."""
+        tries = 0 if once else self._retries
+        r = self._call(tries, method, path, json=json, query=query, timeout=timeout,
+                       strict=True, raw_response=True, single=once)
         seen = {_request_key(method, r.request.url)}
         hop_method, followed, body = method.upper(), 0, json
         while r.status_code in _REDIRECT_STATUSES:
@@ -689,8 +691,8 @@ class Platinum:
             # Dropped once a redirect turned the request into a GET; never restored.
             body = body if nxt.method == hop_method else None
             hop_method = nxt.method
-            r = self._call(self._retries, nxt.method, nxt.url.raw_path.decode("ascii"), json=body, timeout=timeout,
-                           strict=True, raw_response=True, pin_origin=_origin_of(nxt.url))
+            r = self._call(tries, nxt.method, nxt.url.raw_path.decode("ascii"), json=body, timeout=timeout,
+                           strict=True, raw_response=True, single=once, pin_origin=_origin_of(nxt.url))
         return _answer(r)
 
     def _call(self, tries: int, method: str, path: str, *,
@@ -4517,9 +4519,9 @@ from ._volumes import (  # noqa: E402
 )
 
 # ── apps ────────────────────────────────────────────────────────────────────
-from ._apps import AppConnectionsAPI, AppDomainsAPI, AppsAPI, AppVolumes, EnvMode, MetricsRange  # noqa: E402
+from ._apps import AppConnectionsAPI, AppDomainsAPI, AppsAPI, AppVolumes, AccessMode, EnvMode, MetricsRange  # noqa: E402
 
-__all__ += ["AppsAPI", "AppDomainsAPI", "AppConnectionsAPI", "AppVolumes", "EnvMode", "MetricsRange"]
+__all__ += ["AppsAPI", "AppDomainsAPI", "AppConnectionsAPI", "AppVolumes", "AccessMode", "EnvMode", "MetricsRange"]
 
 from ._agent_runs import AgentRun, AsyncAgentRun, _SandboxAgents  # noqa: E402
 
