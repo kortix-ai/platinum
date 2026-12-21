@@ -51,6 +51,7 @@ export const FIELDS: Record<string, string> = {
   cwd: 'Directory to run it in.',
   env: 'Variables for this command only, over the app\'s own.',
   timeout_ms: 'It is killed after this long.',
+  hostname: 'The name, such as www.example.com: no scheme, port or path.',
   token: 'A GitHub personal access token, checked with GitHub before it is stored. Write-only.',
 };
 
@@ -106,6 +107,18 @@ const App = name('App', z.strictObject({
 const Connection = name('AppGitConnection', z.strictObject({
   id: z.string(), provider: z.string(), kind: z.enum(['pat', 'github_app_installation']), name: z.string().nullable(), account_login: z.string().nullable(), installation_id: z.number().int().nullable(), created_at: at(),
 }));
+const Domain = name('AppDomain', z.strictObject({
+  id: z.string(), app_id: z.string(), hostname: z.string(), status: z.enum(['pending', 'verified', 'active', 'suspended']).describe('pending: add the DNS records, then verify it. suspended: its DNS was wrong for days, or another app proved the name.'),
+  verified_at: at().nullable(), created_at: at(), checked_at: at().nullable(), failing_since: at().nullable(),
+  reason: z.strictObject({ code: z.enum(['txt_missing', 'dns_not_pointed', 'dns_timeout', 'claimed']), message: z.string().nullable() }).nullable().describe('Why its last check failed.'),
+  dns_instructions: z.strictObject({
+    txt: z.strictObject({ type: z.literal('TXT'), host: z.string(), value: z.string() }).describe('Proves the name is yours.'),
+    cname: z.strictObject({ type: z.literal('CNAME'), host: z.string(), target: z.string() }).describe('Points it at the app.'),
+    is_apex: z.boolean(), apex_note: z.string().nullable(),
+  }).describe('The records to add.'),
+}));
+/** The route reads it by hand. */
+const DomainBody = z.object({ hostname: z.string() });
 /** What the sandbox API said of the VM: its own answer, passed on. */
 const SandboxAnswer = z.looseObject({});
 
@@ -148,6 +161,10 @@ const spends: Record<string, Answer> = {
   410: refusal('The organization was deleted.', ['organization_deleted']),
   413: refusal('The body is too large.', ['payload_too_large'], { max_bytes: z.number().optional() }),
 };
+
+/** What a failed look at a domain's DNS found, and the domain as it is. */
+const DNS_SEEN = { details: z.strictObject({ txt_found: z.array(z.string()), cname_found: z.array(z.string()), addresses_found: z.array(z.string()) }), ...Domain.pick({ status: true, failing_since: true, dns_instructions: true }).shape };
+const optional = (shape: z.ZodRawShape): z.ZodRawShape => Object.fromEntries(Object.entries(shape).map(([k, v]) => [k, (v as z.ZodType).optional()]));
 
 // ── the operations ──
 type Param = { says: string; schema: JSON };
@@ -247,6 +264,19 @@ export const OPERATIONS: Record<string, AppOperation> = {
     summary: 'Roll an app back', says: 'The earlier release\'s code, variables and settings become the app\'s. Deploys on push pause until the next deploy by hand.', query: HOLD, body: RollbackBody, bodyOptional: true,
     answers: { ...spends, ...queued({ rolling_back_to: z.number().int() }, { rolled_back_to: z.number().int() }), 400: refusal('The request cannot be used.', ['bad_request'], BAD_BODY), 404: NO_APP, 409: refusal('There is nothing to go back to, it is already running, or the app was changed while this waited:', ['no_rollback_target', 'already_live', ...MOVED]) },
   },
+  'POST /v1/apps/{id}/domains': {
+    summary: 'Add a domain to an app', says: 'It serves the app once its DNS records are there and it was verified.', body: DomainBody,
+    answers: { ...spends, 201: ok('The domain, with the DNS records to add.', Domain), 400: refusal('It is not a name an app can have, or the request cannot be used:', ['invalid_hostname', 'bad_request'], BAD_BODY), 404: NO_APP,
+      409: refusal('The app has it already, or another app proved it:', ['domain_exists', 'domain_taken'], { id: s() }),
+      429: refusal('The app has as many domains as it may, or too many writes:', ['domain_limit_exceeded', 'rate_limited'], { ...RATE, max: z.number().int().optional() }), 503: also(signedIn[503]!, ['dns_timeout']) },
+  },
+  'GET /v1/apps/{id}/domains': { summary: 'List an app\'s domains', answers: { ...signedIn, 200: ok('The domains, oldest first.', z.array(Domain)), 404: NO_APP } },
+  'POST /v1/apps/{id}/domains/{did}/verify': {
+    summary: 'Verify a domain', says: 'Looks its DNS up now. Safe to repeat: a domain that is verified is answered as it is.',
+    answers: { ...spends, 200: ok('It is verified and serves the app.', Domain), 400: refusal('The name is not one an app can have any more.', ['invalid_hostname']), 404: refusal('No such app or domain, or the organization does not have Apps.', ['not_found'], {}, true), 409: refusal('Another app proved it.', ['domain_taken']),
+      422: refusal('Its DNS records are not there yet:', ['txt_missing', 'dns_not_pointed'], DNS_SEEN), 503: also(signedIn[503]!, ['dns_timeout'], optional(DNS_SEEN)) },
+  },
+  'DELETE /v1/apps/{id}/domains/{did}': { summary: 'Remove a domain', answers: { ...writes, 200: ok('Removed.', z.strictObject({ id: z.string(), deleted: z.literal(true) })), 404: refusal('No such app or domain, or the organization does not have Apps.', ['not_found'], {}, true) } },
   'POST /v1/apps/{id}/stop': {
     summary: 'Stop an app', says: 'Nothing but start or a deploy by hand wakes it.',
     answers: { ...writes, 200: ok('Stopped.', z.strictObject({ id: z.string(), op: z.literal('stop'), state: State.nullable(), sandbox: SandboxAnswer.nullable() })), 404: NO_APP, 409: NO_RELEASE },

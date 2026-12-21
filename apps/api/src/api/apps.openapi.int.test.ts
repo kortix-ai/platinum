@@ -108,6 +108,23 @@ dbTest('every operation answers as the reference says', async () => {
   await call(502, 'POST', '/?wait_for_state=live', { slug: rig.slug(), port: 80, source: image('1.30') });
   await call(200, 'GET', `/${a.id}`);
 
+  // Domains.
+  const { __setDomainsDnsResolverForTests } = await import('../apps/domains');
+  let txt: string[][] = [], cname: string[] = [];
+  __setDomainsDnsResolverForTests({ resolveTxt: async () => txt, resolveCname: async () => cname, resolve4: async () => [], resolve6: async () => [] });
+  try {
+    await call(400, 'POST', `/${a.id}/domains`, { hostname: 'not a name' });
+    const dom = await call(201, 'POST', `/${a.id}/domains`, { hostname: `www.${rig.slug()}.com` });
+    await call(409, 'POST', `/${a.id}/domains`, { hostname: dom.hostname });
+    await call(422, 'POST', `/${a.id}/domains/${dom.id}/verify`, {});
+    txt = [[dom.dns_instructions.txt.value]]; cname = [dom.dns_instructions.cname.target];
+    expect((await call(200, 'POST', `/${a.id}/domains/${dom.id}/verify`, {})).status).toBe('verified');
+    await call(200, 'GET', `/${a.id}/domains`);
+    await call(200, 'DELETE', `/${a.id}/domains/${dom.id}`);
+    await call(404, 'DELETE', `/${a.id}/domains/${dom.id}`);
+    await call(404, 'POST', `/${a.id}/domains/${dom.id}/verify`, {});
+  } finally { __setDomainsDnsResolverForTests(null); }
+
   // Requests that cannot be used, and an app that is not there.
   for (const body of [{ slug: 'A B', port: 80 }, { slug: rig.slug(), port: 80, source: image('latest') }, { slug: rig.slug(), port: 80, source: { kind: 'git', repo: 'https://u:p@example.com/x' } }, { slug: rig.slug(), port: 80, access_mode: 'token' }]) await call(400, 'POST', '/', body);
   for (const [method, path] of [['GET', ''], ['PATCH', ''], ['DELETE', ''], ['POST', '/deploy'], ['GET', '/deployments'], ['GET', '/deployments/x'], ['GET', '/deployments/x/logs'], ['POST', '/deployments/x/cancel'], ['POST', '/rollback'], ['POST', '/stop'], ['POST', '/start'], ['POST', '/restart'], ['GET', '/metrics'], ['GET', '/logs'], ['POST', '/exec']] as const) await call(404, method, `/app_none${path}`, method === 'GET' ? undefined : {});

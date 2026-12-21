@@ -25,7 +25,7 @@ test('every route is in the reference, and nothing else is', () => {
 
 test('every error code and query parameter of the routes is in the reference, and none that is gone', () => {
   const documented = uniq(Object.values(OPERATIONS).flatMap((op) => Object.values(op.answers).flatMap((a) => a.codes ?? [])));
-  const said = uniq([...routes.matchAll(/code: '([a-z_]+)'/g), ...routes.matchAll(/AccessRefused\('([a-z_]+)'/g), ...src('apps/git.ts').matchAll(/GitSourceError\(\d+, '([a-z_]+)'/g)].map((m) => m[1]!));
+  const said = uniq([...routes.matchAll(/code: '([a-z_]+)'/g), ...routes.matchAll(/AccessRefused\('([a-z_]+)'/g), ...src('apps/domains.ts').matchAll(/\bno\('([a-z_]+)'/g), ...src('apps/git.ts').matchAll(/GitSourceError\(\d+, '([a-z_]+)'/g)].map((m) => m[1]!));
   expect(said.length).toBeGreaterThan(20);
   expect(said.filter((c) => !documented.includes(c))).toEqual([]);
   const shared = ['server.ts', 'apiOnError.ts', 'jsonBodyCap.ts', 'imageTag.ts', 'buildContextKey.ts'].map(src).join('\n');
@@ -58,7 +58,7 @@ test('the document is whole: limits come from the routes, every reference leads 
   expect(text).not.toContain('$defs');
   for (const [key, op] of Object.entries(OPERATIONS)) {
     expect([key, Object.keys(op.answers).some((s) => s[0] === '2'), Object.keys(op.answers).filter((s) => s[0] === '4').length > 0]).toEqual([key, true, true]);
-    if (!op.unsigned) expect([key, ['401', '403', '404'].every((s) => s in op.answers), !!op.body === '400' in op.answers || key.includes('GET')]).toEqual([key, true, true]);
+    if (!op.unsigned) expect([key, ['401', '403', '404'].every((s) => s in op.answers), !op.body || '400' in op.answers]).toEqual([key, true, true]);
   }
   expect(doc.paths['/v1/apps/{id}/git-push'].post.security).toEqual([]);
   // Start and restart pass on a refusal of the VM's API, whose codes are not in the list; no other operation does.
