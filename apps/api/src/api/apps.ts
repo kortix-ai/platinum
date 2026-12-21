@@ -18,7 +18,7 @@ import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { isUniqueViolation } from '../db/pgErrors';
 import { createHmac, timingSafeEqual } from 'crypto';
-import { apps, appCustomDomains, appDeployments, appRuntime, gitConnections } from '../apps/schema';
+import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, appRuntime, gitConnections } from '../apps/schema';
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
@@ -38,14 +38,15 @@ import { GitSourceError, resolveCommit } from '../apps/git';
 import { carryOut, markLive, markRestarting, markUnknown, metricPoints, replace, serving, type Vm } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
-import { tooSmall } from '../apps/size';
+import { tooSmall, vmSize } from '../apps/size';
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
 import { PENDING, healthOf, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
 import { servesApp, servingVms, vmStates, type ServingVm } from '../apps/serving';
 import { chooseVm } from '../apps/vmChoice';
-import { vmsOf } from '../apps/vms';
+import { olderRuns, vmsOf } from '../apps/vms';
+import { orgPoolViolation, poolExceededBody } from '../orgPool';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED, accessRule, fitsHeader, openSecret } from '../apps/access';
 import { accessChanged } from '../apps/accessChange';
@@ -219,7 +220,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, replicas: _replicas, releaseCmd, ...rest } = a;
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, ...rest } = a;
   return {
     ...rest,
     ...(x.state ? { state: x.state } : {}),
@@ -540,6 +541,9 @@ const STATIC_PRESIGN_S = 900;
 const FOREIGN_UPLOAD = { error: 'static bundle key does not belong to this organization', code: 'bad_request' } as const;
 const UPLOAD_GONE = { error: 'this upload has expired; upload the folder again', code: 'upload_expired' } as const;
 
+/** How many VMs the app runs on, each of its whole size. No part of a release: a change of it deploys nothing. */
+const ReplicasZ = z.number().int().min(1).max(MAX_REPLICAS).optional();
+
 const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
     .regex(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/, 'lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
@@ -559,6 +563,7 @@ const CreateBody = z.object({
   disk_gb: z.number().int().max(100).optional(),
   region: z.string().min(1).max(64).optional(),
   sleep_after_minutes: SleepZ,
+  replicas: ReplicasZ,
   access_mode: z.enum(APP_ACCESS_MODES).optional(),
   access_secret: z.string().min(8).max(512).nullable().optional(),
   // {"/data": {"volume", "read_only", "subdir"}}: checked by apps/volumes.ts.
@@ -584,6 +589,7 @@ const PatchBody = z.object({
   ram_mb: z.number().int().max(32768).nullable().optional(),
   disk_gb: z.number().int().max(100).nullable().optional(),
   sleep_after_minutes: SleepZ,
+  replicas: ReplicasZ,
   access_mode: z.enum(APP_ACCESS_MODES).optional(),
   access_secret: z.string().min(8).max(512).nullable().optional(),
   // Replaces the app's mounts; {} or null removes them all.
@@ -598,7 +604,18 @@ function notStoppedSince(asked: AppRow, now: AppRow): void {
 }
 
 /** Fields of a PATCH that no release has. */
-const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'access_mode', 'access_secret']);
+const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'replicas', 'access_mode', 'access_secret']);
+
+/** Why an app cannot be given more VMs now, or null: `more` of them, each of the size of `a`. */
+async function moreVmsRefusal(more: number, a: Pick<AppRow, 'orgId' | 'cpu' | 'ramMb' | 'diskGb'>): Promise<{ body: Record<string, unknown>; status: 409 | 429 } | null> {
+  if (more <= 0) return null;
+  const older = await olderRuns();
+  if (older) return { status: 409, body: { error: 'the platform is being updated, and part of it cannot run an app on several VMs yet; try again in a few minutes', code: 'update_in_progress' } };
+  if (older === null) return { status: 409, body: { error: 'this installation cannot run an app on several VMs: its control plane needs a direct connection to its database, not one through a pooler', code: 'several_vms_unsupported' } };
+  const size = vmSize({ cpu: a.cpu, ram_mb: a.ramMb, disk_gb: a.diskGb });
+  const full = await orgPoolViolation(db, a.orgId, more * size.cpu, more * size.ram_mb, more * size.disk_gb);
+  return full && { status: 429, body: poolExceededBody(full) };
+}
 
 /** Why an access edit cannot be saved. */
 class AccessRefused extends Error {
@@ -694,6 +711,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: `apps cannot run in region '${body.region}' from here yet; leave region out`, code: 'region_unsupported' }, 400);
     }
     const volumes = await appVolumes(auth, parseAppVolumes(body.volumes));
+    const no = await moreVmsRefusal((body.replicas ?? 1) - 1, { orgId: auth.orgId, cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null });
+    if (no) return c.json(no.body, no.status);
 
     // Per-org live-app quota.
     if (auth.role !== 'admin') {
@@ -746,7 +765,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         releaseCmd: body.release_cmd ?? null,
         autoDeploy: body.auto_deploy ?? true,
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
-        region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes),
+        region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes), replicas: body.replicas ?? 1,
         ...access,
         state: 'created', createdBy: auth.userId ?? null,
       }, source ? { by: auth, createdBy: auth.userId ?? null } : null);
@@ -920,7 +939,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const merge = body.env_mode === 'merge';
     const volumes = body.volumes !== undefined ? await appVolumes(auth, parseAppVolumes(body.volumes)) : undefined;
     // Made to the app as it then is: two people each adding a variable both keep theirs.
-    let slept = false;
+    let slept = false, resized: string | null = null;
     const done = await act(found.id, async (x) => {
       const { app } = x;
       const source = body.source && sealSource(body.source, app.source);
@@ -931,6 +950,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const access = accessEdit(app, body);
       // Only the access was sent, and it is what the app has.
       if (!access && Object.keys(body).every((k) => k === 'access_mode' || k === 'access_secret')) return { d: null, access };
+      const no = await moreVmsRefusal((body.replicas ?? app.replicas) - app.replicas, {
+        orgId: app.orgId, cpu: body.cpu === undefined ? app.cpu : body.cpu, ramMb: body.ram_mb === undefined ? app.ramMb : body.ram_mb, diskGb: body.disk_gb === undefined ? app.diskGb : body.disk_gb,
+      });
+      if (no) return c.json(no.body, no.status);
       // A new source is checked before it is saved, as on create.
       if (moved) { notStoppedSince(found, app); await x.commitOf(source); }
       await x.save({
@@ -945,6 +968,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}),
         ...(volumes !== undefined ? { volumes } : {}),
         ...(body.sleep_after_minutes !== undefined ? { sleepAfterMinutes: sleepIn(body.sleep_after_minutes) } : {}),
+        ...(body.replicas !== undefined ? { replicas: body.replicas } : {}),
         ...(body.build_env !== undefined ? { buildEnv: merge ? patchEnv(app.buildEnv, body.build_env) : editEnv(app.buildEnv, body.build_env) } : {}),
         ...(body.runtime_env !== undefined ? { runtimeEnv: merge ? patchEnv(app.runtimeEnv, body.runtime_env) : editEnv(app.runtimeEnv, body.runtime_env) } : {}),
         // Choosing it yourself ends a rollback's pause, either way.
@@ -954,6 +978,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Deploys on push back on: a push mounts the app's volumes.
       const refused = autoDeploys(x.app) && !autoDeploys(app) && volumeScopeRefusal(auth, x.app.volumes);
       if (refused) throw refused;
+      if (x.app.replicas !== app.replicas && !x.app.stoppedAt && x.app.currentSandboxId) resized = x.app.currentDeploymentId;
       // The live VM is given the policy after this, in place. Always on from now, it must also be up: no
       // visit will wake it. The owner asked for that, so it is not one of the monitor's recoveries, which run out.
       slept = sleepMinutesOf(app) !== sleepMinutesOf(x.app) && !x.app.stoppedAt && !!x.app.currentSandboxId;
@@ -972,6 +997,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (access) accessChanged(found, APP_ACCESS_CHANGED);
     await audit(auth, 'app.update', found.id, c);
     if (slept) { await carryOut(found.id); await refreshAppState(found.id); }
+    // The deploy worker adds them, or lets those too many finish what they have.
+    if (resized) await makeDue(resized);
     if (!d) return c.json({ ...await currentView(found.id), redeploy_queued: false });
     if (c.req.query('wait_for_state') === 'live') {
       const end = await waitForEnd(d.id);

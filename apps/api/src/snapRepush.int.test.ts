@@ -135,7 +135,7 @@ dbTest('the re-push select waits on the control pool, not on a request connectio
                            AND application_name LIKE ${`%-${process.pid}`}` as any[];
     }
     expect(hit, 'the re-push select never reached the lock').toBeDefined();
-    expect(hit!.application_name).toBe(`platinum-cp-ctl-${process.pid}`);
+    expect(hit!.application_name).toBe(`platinum-cp-ctl-vms-${process.pid}`);
   });
   await run;
 }, 30_000);

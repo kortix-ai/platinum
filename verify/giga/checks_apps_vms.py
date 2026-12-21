@@ -1,7 +1,7 @@
 """An app on several VMs. Beside checks_apps.py, whose rules hold here too.
 
-No route sets how many VMs an app has yet, so each check writes it to its own app's row in the control plane's
-database, and is skipped where there is no shell to it. An app has two VMs of 512 MB here, and four for as long as a
+Each check sets how many VMs its own app runs on through the API, and reads which VMs there are from the control
+plane's database: it is skipped where there is no shell to it. An app has two VMs of 512 MB here, and four for as long as a
 deploy takes: 2 GB at most.
 """
 import re
@@ -22,12 +22,11 @@ def _sql(ctx, q):
     return [line.split("|") for line in out.splitlines() if line.strip()]
 
 
-def _wants(ctx, app, n):
-    """Have this check's own app want `n` VMs."""
-    if not re.fullmatch(r"app_[a-zA-Z0-9]+", app):
-        raise Fail("unexpected app id")
-    if _sql(ctx, f"UPDATE apps SET replicas = {int(n)} WHERE id = '{app}' AND slug LIKE 'giga-%' AND deleted_at IS NULL RETURNING id") != [[app]]:
-        raise Fail("could not say how many VMs the test app wants")
+def _wants(apps, app, n):
+    """Have this check's own app run on `n` VMs: an edit, which deploys nothing."""
+    b = apps.call("PATCH", f"/{app}", {"replicas": n})
+    if (b.get("replicas"), b.get("redeploy_queued")) != (n, False):
+        raise Fail(f"PATCH replicas={n} answered replicas={b.get('replicas')}, redeploy_queued={b.get('redeploy_queued')}")
 
 
 def _rows(ctx, app):
@@ -49,7 +48,7 @@ def _two(ctx, apps):
     """An app on two VMs, live."""
     a = apps.create({"kind": "image", "image": IMAGE}, ram_mb=512)
     apps.live(a["id"], a["deployment"]["id"])
-    _wants(ctx, a["id"], 2)
+    _wants(apps, a["id"], 2)
     return a, _serving(ctx, a["id"], 2)
 
 
@@ -104,7 +103,7 @@ def several_vms(ctx):
         apps.live(a["id"], d)
         new = _until("the deploy's two VMs to be all there are", lambda: (lambda now: now if not set(now) & set(again) else None)(_serving(ctx, a["id"], 2)), VMS_S, 2)
         visitor.done("a VM was lost, and a deploy replaced both")
-        _wants(ctx, a["id"], 1)
+        _wants(apps, a["id"], 1)
         left = _serving(ctx, a["id"], 1)
         if left[0] not in new:
             raise Fail(f"wanting one VM again left {left}, none of {new}")

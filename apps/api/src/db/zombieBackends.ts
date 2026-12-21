@@ -115,7 +115,7 @@ export async function reapZombieBackends(
         backends: rows.slice(0, 20).map((r) => ({
           pid: r.pid,
           pool: /^platinum-cp-\d+$/.test(r.app) ? 'req'
-            : r.app.match(/^platinum-cp-(ctl|bg|admin|billing|blockers|catalog|global|live|prewarm|requests|retention|spendguard|status|sweep|usage|vol-loops)-\d+$/)?.[1] ?? 'other',
+            : r.app.match(/^platinum-cp-(ctl|ctl-vms|bg|admin|billing|blockers|catalog|global|live|prewarm|requests|retention|spendguard|status|sweep|usage|vol-loops)-\d+$/)?.[1] ?? 'other',
           state: r.state, wait_event: r.wait_event, age_s: r.age_s, connection_s: r.connection_s,
           wrote: r.wrote, terminated: r.terminated,
         })),

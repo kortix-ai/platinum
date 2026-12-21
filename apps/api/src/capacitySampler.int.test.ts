@@ -88,7 +88,7 @@ dbTest('the planner tick waits on the control pool, not on a request connection'
                              AND application_name LIKE ${`%-${process.pid}`}` as any[];
       }
       expect(hit, 'the planner tick never reached the lock').toBeDefined();
-      expect(hit!.application_name).toBe(`platinum-cp-ctl-${process.pid}`);
+      expect(hit!.application_name).toBe(`platinum-cp-ctl-vms-${process.pid}`);
     });
   } finally {
     // The tick finishes once the lock is gone; never let it run on into the next test.
