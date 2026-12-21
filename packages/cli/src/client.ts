@@ -17,6 +17,8 @@ export interface RequestOpts {
   /** Deliberately narrow: porcelain commands may pass the lifecycle replay
    * key, but users cannot override auth/routing/framing headers. */
   headers?: Record<string, string | undefined>;
+  /** false: answer a 429 at once. For a request whose 429 is a cap that a retry cannot lift (an app's domain limit). */
+  retry429?: boolean;
 }
 
 export interface Client {
@@ -151,7 +153,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
       } catch (e: any) {
         throw new ApiError(0, `network error reaching ${base}: ${e?.message ?? e}`, 'network');
       }
-      if (res.status !== 429 || attempt >= RATE_LIMIT_RETRIES) break;
+      if (res.status !== 429 || o.retry429 === false || attempt >= RATE_LIMIT_RETRIES) break;
       const wait = rateLimitWaitMs(attempt + 1, res.headers.get('retry-after'));
       await res.body?.cancel().catch(() => {});
       if (debug) process.stderr.write(`\x1b[2m[debug] ← 429, retry ${attempt + 1}/${RATE_LIMIT_RETRIES} in ${wait}ms\x1b[0m\n`);

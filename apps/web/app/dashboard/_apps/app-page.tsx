@@ -16,6 +16,7 @@ import {
   Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useDraft, useLive, type AppActions, type Change,
 } from './parts';
 import { DeploymentPage } from './deployment-page';
+import { Domains, useDomains } from './domains-card';
 import { LogView } from './log-view';
 import { Settings, type SettingsDraft } from './settings';
 import { UsageCharts } from './usage-charts';
@@ -30,6 +31,7 @@ export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }
   const actions = useAppActions(app, change);
   // Unsaved edits live here, so looking at the logs half way through does not lose them.
   const env = useDraft<EnvDraft>(change), settings = useDraft<SettingsDraft>(change);
+  const domains = useDomains(route.id);
 
   if (!app) {
     if (!error) return <PageSkeleton />;
@@ -52,7 +54,7 @@ export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }
           </a>
         ))}
       </nav>
-      {tab === 'overview' ? <Overview app={app} actions={actions} change={change} />
+      {tab === 'overview' ? <Overview app={app} actions={actions} change={change} domains={domains} />
         : tab === 'deployments' ? <Deployments app={app} actions={actions} />
           : tab === 'logs' ? <RuntimeLogs app={app} actions={actions} />
             : tab === 'variables' ? <Variables app={app} form={env} />
@@ -102,7 +104,7 @@ function Header({ app, actions }: { app: App; actions: AppActions }) {
 
 /* ── overview ─────────────────────────────────────────────────────────────── */
 
-function Overview({ app, actions, change }: { app: App; actions: AppActions; change: Change<App> }) {
+function Overview({ app, actions, change, domains }: { app: App; actions: AppActions; change: Change<App>; domains: ReturnType<typeof useDomains> }) {
   const all = app.deployments ?? [];
   const live = all.find((d) => d.id === app.currentDeploymentId);
   const last = all[0];
@@ -124,6 +126,7 @@ function Overview({ app, actions, change }: { app: App; actions: AppActions; cha
         </Blank>
       )}
       {(live || last) && <Facts app={app} />}
+      <Domains app={app} domains={domains} />
       {running && <UsageCharts key={app.id} app={app} />}
       {last && (
         <section>
