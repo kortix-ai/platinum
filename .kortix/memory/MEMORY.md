@@ -37,6 +37,21 @@ any more (see "Access and keys" below). Read the prod DB on a CP with
 
 ## Non-obvious things that have burned us
 
+- **Auth cache headers need their own evidence, not a DYNAMIC assumption** (KRTX-3971,
+  2026-12-21): the opt-in Giga `meta.private_response_cache` check records the served
+  git build, anonymous/invalid/valid `/v1/me` status and cache-policy booleans, plus
+  the public `/openapi.json` contrast. It never writes flags/resources or records
+  bodies/credentials. Set `meta.private_response_cache: true` in a private Giga
+  target config using `key_env: PLATINUM_DEV_API_KEY`, then run
+  `GIGA_TARGETS=/workspace/out/cache-targets.json python3 verify/giga/giga.py run --target dev --check meta.private_response_cache --parallel 1 --out /workspace/out/cache-dev.jsonl`.
+  Dev run `20261221T223831-4373c7` on `git:c0f253888be9` observed 401/401/200,
+  `missing_cache_directives=3`, and public OpenAPI 200 with public caching. All
+  three private variants were DYNAMIC. This is a missing-policy baseline, not a
+  leak or a remediation claim. Ordinary targets skip the check until opted in;
+  `verify/giga/test_private_response_cache.py` tests the real runner/HTTP boundary.
+  Runtime cache-header remediation remains separate; no enabled candidate-Dev
+  proof is claimed and no release-evidence requirement is bypassed.
+
 - **A webhook retry must read the global writer, not a regional replica** (KRTX-4610,
   2026-12-21): `flags.webhook_create_idempotency` (off) commits its webhook and
   org/key receipt in one global transaction. The 24-hour receipt stores the

@@ -121,6 +121,52 @@ def _source_version(ctx):
 
 # ---------------------------------------------------------------- manifest + probes
 
+@check("meta.private_response_cache", "meta", kind="correctness", cost="light")
+def private_response_cache(ctx):
+    """Record build, status and cache-policy evidence without bodies or credentials. Read-only:
+    no flag changes, resources or shared-cache replay. Opt in with target meta.private_response_cache
+    while investigating KRTX-3971; default release runs skip this known, unremediated baseline.
+    Failure is missing policy, not proof of a leak; DYNAMIC does not satisfy private, no-store."""
+    if ctx.t.meta.get("private_response_cache") is not True:
+        raise Skip("cache-policy evidence is opt-in: target meta.private_response_cache=true")
+    version = _source_version(ctx)
+    bad = []
+    if isinstance(version, str) and re.fullmatch(r"git:[0-9a-f]{7,40}", version):
+        ctx.metric("source_version", version)
+    else:
+        bad.append("GET / did not identify a git build")
+    missing = 0
+    for name, key, expected in (("anonymous", False, 401),
+                                ("invalid", "giga-invalid-cache-key", 401),
+                                ("valid", None, 200)):
+        code, h, _ = _http(ctx, "GET", "/v1/me", key=key, timeout=20)
+        directives = {part.strip().lower() for part in h.get("cache-control", "").split(",")}
+        vary = {part.strip().lower() for part in h.get("vary", "").split(",")}
+        private = "private" in directives
+        no_store = "no-store" in directives
+        vary_auth = "authorization" in vary
+        policy_ok = private and no_store and vary_auth and "public" not in directives
+        missing += int(not policy_ok)
+        ctx.metric(name + "_status", code)
+        ctx.metric(name + "_private", int(private))
+        ctx.metric(name + "_no_store", int(no_store))
+        ctx.metric(name + "_vary_authorization", int(vary_auth))
+        ctx.metric(name + "_edge_dynamic", int(h.get("cf-cache-status", "").upper() == "DYNAMIC"))
+        if code != expected:
+            bad.append(f"{name} /v1/me -> {code}, wanted {expected}")
+        if not policy_ok:
+            bad.append(f"{name} /v1/me lacks private, no-store and Vary: Authorization policy")
+    code, h, _ = _http(ctx, "GET", "/openapi.json", key=False, timeout=20)
+    public = "public" in {part.strip().lower() for part in h.get("cache-control", "").split(",")}
+    ctx.metric("public_status", code)
+    ctx.metric("public_cache", int(public))
+    ctx.metric("missing_cache_directives", missing)
+    if code != 200 or not public:
+        bad.append(f"public /openapi.json -> {code}, public cache policy present={public}")
+    if bad:
+        raise Fail("; ".join(bad))
+
+
 @check("meta.root_manifest", "meta")
 def root_manifest(ctx):
     """GET / with no key: 200 JSON manifest naming Platinum, a sourceVersion the deploy gates can
