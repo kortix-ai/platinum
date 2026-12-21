@@ -43,6 +43,21 @@ def find_tool(name: str) -> str | None:
                                        if os.path.isfile(p) and os.access(p, os.X_OK)), None)
 
 
+def pinned_bun(version: str) -> str:
+    """A bun of exactly `version`. The lane's control plane runs a pinned one beside the PATH's, which moves on its own
+    (/opt/bun-<version>/bun, infra: bun-pin.conf)."""
+    for path in (f"/opt/bun-{version}/bun", find_tool("bun")):
+        if path and os.path.isfile(path):
+            r = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and r.stdout.strip() == version:
+                return path
+    raise Fail(f"no Bun {version}: neither /opt/bun-{version}/bun nor the one on PATH")
+
+
+# A lane's guest image can carry package sources of tools it ships, whose keys expire: apt-get update then fails for all.
+APT_UPDATE = "rm -f /etc/apt/sources.list.d/yarn*; apt-get update -qq"
+
+
 def find_in_repo(rel, extra=()) -> pathlib.Path | None:
     """A checkout file. The lane runs a copy of verify/giga that may sit outside a full checkout, so look beside
     it, under GIGA_REPO / PT_REPO, in `extra`, and above the working directory; None when none of them has it."""
