@@ -42,6 +42,13 @@
   ],
   "eval": [
     {
+      "kind": "live-dev",
+      "commit": "9db2ca24b1c710b718c23230f2dd0b5e9991623c",
+      "result": "pass",
+      "detail": "Candidate bundle in one owned 1CPU/512MB Dev guest with owned Postgres:9pass/0fail/54assertions; regional source-child test excluded from bundle and full10pass locally. Deleted; GET404. Not shared CP rollout proof.",
+      "source": "python3 /workspace/out/run-dev-candidate.py; dev-candidate-sanitized.json: setup_exit0,test_exit0,resultpass,cleanup_get_status404; candidate9db2ca24b1c7."
+    },
+    {
       "kind": "ci",
       "commit": "9db2ca24b1c710b718c23230f2dd0b5e9991623c",
       "result": "pass",
@@ -52,7 +59,7 @@
   "not_measured": [
     {
       "what": "Shared control-plane and Production fix enablement",
-      "why": "No deployment dispatched or shared flag changed. Dev baseline still creates 3 hooks; candidate uses an owned local database. No Production or Staging mutation."
+      "why": "No deployment dispatched or shared flag changed. Dev baseline still creates3hooks. Candidate passed9tests in an owned Dev guest; full10tests pass locally. No Production or Staging mutation."
     },
     {
       "what": "Pre-prod gate and load latency",

@@ -2,7 +2,7 @@
 import uuid
 
 import gutil as g
-from core import Fail, Skip, check
+from core import Fail, Skip, check, request_pause
 from checks_deep_account import call, expect, hide, mutating
 
 
@@ -26,6 +26,9 @@ def create_idempotency(ctx):
     restore = {"set": {"webhookCreateIdempotency": old}} if isinstance(old, bool) else {"unset": ["webhookCreateIdempotency"]}
     made = set()
     try:
+        # The admin write refreshes its own process only. Other control planes
+        # refresh config every 20 s; requests after the grant may hit any one.
+        request_pause(ctx, 25)
         key = f"giga-webhook-{uuid.uuid4().hex}"
         h = {"Idempotency-Key": key}
         body = {"url": f"https://example.com/giga-tmp-{ctx.run_id}", "events": ["sandbox.created"]}
