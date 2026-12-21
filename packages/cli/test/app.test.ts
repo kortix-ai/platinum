@@ -13,6 +13,7 @@ let calls: { method: string; path: string; body: any }[] = [];
 let end: Record<string, unknown> = {};
 let mine: Record<string, unknown>[] = [];
 let uploaded: Buffer | null = null;
+let stopped = false;
 
 beforeAll(() => {
   server = Bun.serve({ port: 0, async fetch(req) {
@@ -31,12 +32,15 @@ beforeAll(() => {
     if (u.pathname.includes('/deployments/dpl_1') && req.method === 'GET') return Response.json({ ...d, ...end });
     if (u.pathname.endsWith('/cancel')) return Response.json({ deployment: d }, { status: 202 });
     if (u.pathname.endsWith('/rollback')) return Response.json({ queued: true, rolling_back_to: 2, deployment: d }, { status: 202 });
+    if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
     if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } } });
     return Response.json({ id: 'app_1', slug: 'shop', deployment: d }, { status: 202 });
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; });
+beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; });
+/** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
+const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
 async function pt(...args: string[]): Promise<{ code: number; out: string; err: string }> {
   const p = Bun.spawn([process.execPath, MAIN, 'app', ...args, '--api-url', `http://127.0.0.1:${server.port}`], {
@@ -82,6 +86,29 @@ describe('pt app', () => {
     expect(r.err).toContain('auto-deploy is paused');
   });
 
+  test('set sends only the flags given; sleeping needs no redeploy and 0 turns it off', async () => {
+    const r = await pt('set', 'app_1', '--sleep-after', '0');
+    expect(r.code).toBe(0);
+    expect(last('PATCH')).toEqual({ method: 'PATCH', path: '/v1/apps/app_1', body: { sleep_after_minutes: null } });
+    expect(r.err).toContain('no redeploy needed');
+    await pt('update', 'app_1', '--sleep-after', '15', '--name', 'Shop');
+    expect(last('PATCH').body).toEqual({ name: 'Shop', sleep_after_minutes: 15 });
+    await pt('set', 'app_1', '--name', '');
+    expect(last('PATCH').body).toEqual({ name: null });
+    calls = [];
+    // What set cannot change is refused with the rest of the line, not skipped.
+    for (const [flags, says] of [[[], 'nothing to change'], [['--name'], '--name needs a value'], [['--port', '1e2'], 'the port must be'], [['--cpu', '4', '--sleep-after', '15'], 'unknown flag --cpu']] as const) {
+      const bad = await pt('set', 'app_1', ...flags);
+      expect([flags, bad.code, bad.err.includes(says)]).toEqual([flags, 1, true]);
+    }
+    expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
+  }, 30_000);
+
+  test('a stopped app is not told its sleep setting is at work', async () => {
+    stopped = true;
+    expect((await pt('set', 'app_1', '--sleep-after', '15')).err).toContain('once started: sleeps after 15 idle minutes');
+  });
+
   test('cancel finds the deployment that is running', async () => {
     await pt('cancel', 'app_1');
     expect(calls.at(-1)!.path).toBe('/v1/apps/app_1/deployments/dpl_1/cancel');
@@ -98,6 +125,8 @@ test('flags that contradict or say nothing are refused', () => {
 
 test('settings are read as typed and checked as they will be sent', () => {
   const read = (args: Record<string, unknown>) => checkSettings(settingsOf(args));
+  expect(read({ name: ' Shop ', 'sleep-after': '015' })).toEqual({ name: 'Shop', sleep_after_minutes: 15 });
+  expect(read({ name: '', 'sleep-after': '0' })).toEqual({ name: null, sleep_after_minutes: null });
   expect(read({ port: '8080', 'health-path': 'up', cpu: '2', ram: '512', region: 'eu', env: ['A=1'], secret: ['T=x=y'], 'build-env': ['B=2'] })).toEqual({
     port: 8080, health_path: '/up', cpu: 2, ram_mb: 512, region: 'eu', runtime_env: { A: { value: '1' }, T: { value: 'x=y', secret: true } }, build_env: { B: { value: '2' } } });
   const x = (n: number) => 'x'.repeat(n);
@@ -105,6 +134,7 @@ test('settings are read as typed and checked as they will be sent', () => {
   for (const [args, says] of [
     [{ port: '0' }, 'the port must be'], [{ port: '65536' }, 'the port must be'], [{ port: '1e2' }, 'the port must be'], [{ port: '0x10' }, 'the port must be'], [{ port: ' 80' }, 'the port must be'],
     [{ cpu: '17' }, 'from 1 to 16'], [{ cpu: 'two' }, 'from 1 to 16'], [{ cpu: '1.5' }, 'from 1 to 16'], [{ cpu: '-1' }, 'from 1 to 16'], [{ ram: '10' }, 'from 128 to 32768'], [{ ram: '1e3' }, 'from 128 to 32768'],
+    [{ 'sleep-after': '1441' }, 'from 0 to 1440'], [{ 'sleep-after': '-1' }, 'from 0 to 1440'], [{ 'sleep-after': '2.5' }, 'from 0 to 1440'], [{ name: x(129) }, 'the name is 129'],
     [{ 'health-path': x(512) }, 'the health path is 513 characters'], [{ region: x(65) }, 'the region is 65'],
     [{ env: [`${x(257)}=1`] }, 'name is 257 characters'], [{ secret: ['1A=x'] }, 'does not start with a digit'], [{ 'build-env': [`A=${x(65537)}`] }, 'value is 65537'],
   ] as const) expect(() => read(args)).toThrow(says);
