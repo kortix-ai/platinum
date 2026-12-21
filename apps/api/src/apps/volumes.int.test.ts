@@ -396,7 +396,7 @@ describe("an app's VM mounts what its release says", () => {
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 
-  dbTest('nor while the VM is being made, before the release has written it down', async () => {
+  dbTest('nor while its deploy is still booting it', async () => {
     const { __setAppsPauseForTests } = await import('./worker');
     const { appOfVm } = await import('./platform');
     let reached!: () => void, go!: () => void;
@@ -405,8 +405,8 @@ describe("an app's VM mounts what its release says", () => {
     const a = await rig.create('web:vol-making', 'making');
     try {
       await there;
-      expect((await rig.release(a.d)).sandbox_id).toBeNull();
       const [vm] = await pg`SELECT id, org_id, template_id FROM sandboxes WHERE org_id = ${rig.org} AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1`;
+      expect((await rig.release(a.d))).toMatchObject({ status: 'booting', sandbox_id: vm!.id });
       expect(await appOfVm({ id: vm!.id, orgId: vm!.org_id, templateId: vm!.template_id })).toBe(a.id);
       expect((await onSandbox('DELETE', vm!.id, '/data')).body.code).toBe('managed_by_app');
     } finally { go(); __setAppsPauseForTests(null); }

@@ -5152,7 +5152,12 @@ export async function revokeTokenVerdict(
   return 'invalid';
 }
 
-type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; sharedWrites?: boolean; runnerCreate?: RunnerCreateCtx; createsInFlight?: number };
+type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; sharedWrites?: boolean; runnerCreate?: RunnerCreateCtx; createsInFlight?: number; recordOwner?: RecordOwner };
+/**
+ * Writes the sandbox's id to the row that owns it, in the transaction that makes the sandbox (apps/platform.ts;
+ * no request can set it): both exist, or neither. False = that row wants it no more, and nothing is made.
+ */
+export type RecordOwner = (tx: Pick<typeof db, 'update'>, sandboxId: string) => Promise<boolean>;
 // How long POST /v1/sandboxes reuses the credit-gate answer it asked for at the
 // start of the request (prod 2026-10-30: the gate is one ~17 ms database round
 // trip, asked twice on every inline-image create).
@@ -6895,6 +6900,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       | { kind: 'insufficient_credits' }
       | { kind: 'no_capacity'; pinnedHostId: string | null; workerHost?: boolean }
       | { kind: 'policy_unsupported'; hostId: string }
+      | { kind: 'owner_gone' }
       | { kind: 'secrets_unsupported'; hostId: string }
       | { kind: 'name_taken';        name: string }
       // Idempotency-Key hit resolved INSIDE the tx (concurrent duplicate). The
@@ -7644,6 +7650,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         return;
       }
       const sbxId = presetSbxId ?? `sbx_${ulid()}`;
+      const recordOwner = c.get('recordOwner');
+      if (recordOwner && !await recordOwner(tx, sbxId)) {
+        if (early === undefined) await releaseCapacity(placement.hostId, body.cpu, placeRamMb, placeDiskGb, body.gpus, tx);
+        outcome = { kind: 'owner_gone' };
+        return;
+      }
       // For the host's completion of this boot (bootOrgHint.ts, hosts.complete_pipelined): noted before its
       // command is built, which notes its own id on it. Only for an org with the setting, never a mounted create.
       if (notePipelined) noteBoot(sbxId, auth.orgId);
@@ -8611,6 +8623,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (outcome.kind === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
     }
+    if (outcome.kind === 'owner_gone') return c.json({ error: 'what this sandbox was for needs it no more', code: 'owner_gone' }, 409);
     if (outcome.kind === 'policy_unsupported') {
       // 503, not 400: the request is valid and will succeed once the fleet is
       // rolled. Explicit about WHY, because "no capacity" would send an operator

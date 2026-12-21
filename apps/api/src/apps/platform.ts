@@ -11,6 +11,7 @@ import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_SECRET_PAYLOAD_FIELDS } from '../buildOps';
 import { canonicalJson } from '../idempotency';
 import { resolveAppsRootSecret } from '../bootSecrets';
+import type { RecordOwner } from '../api/sandboxes';
 import type { AppBuild } from '../api/templates';
 import { db } from '../db/client';
 import { appDeployments, gitConnections } from './schema';
@@ -42,6 +43,8 @@ export const releaseAuth = (d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'conf
 export class Refused extends Error {
   constructor(public code: DeployErrorCode, message: string, public hint: string | null = null) { super(message); }
 }
+/** The release ended while its VM was being made, or another worker made it: this one made none. */
+export class VmNotWanted extends Error { constructor() { super('the release wants no VM any more'); } }
 /** Not now: ask again after this long. */
 export class NotYet extends Error {
   constructor(message: string, public retryMs: number) { super(message); }
@@ -108,15 +111,14 @@ export function vmCreateBody(app: Pick<AppRow, 'id'>, d: Pick<DeploymentRow, 'te
 
 /**
  * The app whose release made this sandbox, or null. Asked of its deployments,
- * which only a deploy writes: they name the VM, or, while it is being made, the
- * key it is made under. A sandbox of no app's template costs the one lookup.
+ * which only a deploy writes, and which name a VM from the moment it exists
+ * (createVm). A sandbox of no app's template costs the one lookup.
  */
 export async function appOfVm(s: { id: string; orgId: string; templateId: string | null }): Promise<string | null> {
   if (!s.templateId) return null;
   const [d] = await db.select({ appId: appDeployments.appId }).from(templates)
     .innerJoin(appDeployments, and(eq(appDeployments.appId, templates.appId), eq(appDeployments.orgId, s.orgId)))
-    .where(and(eq(templates.id, s.templateId), sql`(${appDeployments.sandboxId} = ${s.id} OR (${appDeployments.sandboxId} IS NULL AND ${appDeployments.status} = 'booting'
-      AND EXISTS (SELECT 1 FROM ${sandboxIdempotencyKeys} k WHERE k.org_id = ${s.orgId} AND k.sandbox_id = ${s.id} AND k.key = ${createKey({ id: '' })} || ${appDeployments.id})))`)).limit(1);
+    .where(and(eq(templates.id, s.templateId), eq(appDeployments.sandboxId, s.id))).limit(1);
   return d?.appId ?? null;
 }
 
@@ -206,15 +208,26 @@ export const platform = {
     if (r.status >= 400 && r.status !== 404) throw new Error(`template ${templateId}: ${refusalText(r)}`);
   },
 
-  /** Boot this release's VM, or find the one already booted. Returns its sandbox. */
+  /**
+   * Boot this release's VM, or find the one already booted. Returns its sandbox.
+   * The release names its VM from the moment the VM exists: a control plane that
+   * dies right after leaves nothing only it knew of, and one that comes late, to
+   * a release that has ended or has its VM, makes nothing.
+   */
   async createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
     const { sandboxesRoute } = await import('../api/sandboxes');
     const r = await loopback(sandboxesRoute, releaseAuth(d, cfg), 'POST', '/', {
       headers: { 'idempotency-key': createKey(d) },
       body: vmCreateBody(app, d, cfg),
-      // Its writable mounts are only of shared volumes, for as long as the VM exists.
-      vars: { sharedWrites: true },
+      vars: {
+        // Its writable mounts are only of shared volumes, for as long as the VM exists.
+        sharedWrites: true,
+        recordOwner: ((tx, sandboxId) => tx.update(appDeployments).set({ sandboxId })
+          .where(and(eq(appDeployments.id, d.id), eq(appDeployments.status, 'booting'), isNull(appDeployments.sandboxId))).returning({ id: appDeployments.id })
+          .then((held) => held.length > 0)) satisfies RecordOwner,
+      },
     });
+    if (r.body?.code === 'owner_gone') throw new VmNotWanted();
     if (r.status >= 400) refuse(r, 'boot_failed');
     return r.body.id as string;
   },
