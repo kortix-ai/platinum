@@ -97,8 +97,11 @@ import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { and, asc, desc, eq, isNull, inArray, lt, sql as sqlExpr } from 'drizzle-orm';
 import { db } from '../db/client';
-import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from '../db/global';
-import { hosts, sandboxes } from '../db/schema';
+import { dbGlobal, GLOBAL_DB_IS_SEPARATE, type DbTx } from '../db/global';
+import { hosts, sandboxes, webhookCreateReceipts } from '../db/schema';
+import { globalCreateIdempotencyEnabled } from '../config';
+import { idemKeyInvalid } from '../idempotency';
+import { createKeyReused, globalCreateReceipt, lockGlobalCreate, matchesSecretCreate, secretCreateFingerprint } from '../globalCreateReceipt';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import {
   orgSecrets, orgSecretVersions, sandboxSecretBindings, SECRET_NAME_RE,
@@ -1498,6 +1501,26 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (confined) return confined;
 
     const body = await jsonBody(c);
+    const key = globalCreateIdempotencyEnabled(auth.orgId) ? c.req.header('idempotency-key') : undefined;
+    if (key !== undefined && idemKeyInvalid(key)) {
+      return c.json({ error: 'Idempotency-Key must have 8-255 characters', code: 'idempotency_key_invalid' }, 400);
+    }
+    const replay = async (tx: DbTx | typeof dbGlobal) => {
+      if (key === undefined) return;
+      const prior = await globalCreateReceipt(tx, auth.orgId, key);
+      if (!prior) return;
+      if (prior.operation !== 'secret' || !matchesSecretCreate(body, prior.requestHash)) return createKeyReused;
+      const [original] = await tx.select({ id: orgSecrets.id }).from(orgSecrets).where(and(
+        eq(orgSecrets.orgId, auth.orgId), eq(orgSecrets.id, prior.webhookId), isNull(orgSecrets.deletedAt),
+      ));
+      if (!original) return { status: 409 as const,
+        response: { error: 'original secret was deleted', code: 'idempotency_replay_gone' } };
+      return { status: 201 as const, response: prior.response };
+    };
+    if (key !== undefined) {
+      const prior = await replay(dbGlobal);
+      if (prior) return c.json(prior.response, prior.status);
+    }
     const name = parseSecretName(body.name);
     const description = parseDescription(body.description);
     const mode = parseSecretMode(body.mode);
@@ -1516,16 +1539,30 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       : parseOnEcho(body.on_echo ?? body.onEcho);
 
     const gen = 1;
-    const row: SecretRow = await dbGlobal.transaction((tx) => insertOrgSecret(tx, {
-      orgId: auth.orgId, userId: auth.userId ?? null, name, description, value, allow, headers, onEcho, mode,
-    }));
-    const id = row.id;
-
-    await audit(c, 'secret.create', {
-      resourceType: 'secret', resourceId: id, sync: true,
+    const result = await dbGlobal.transaction(async (tx) => {
+      if (key !== undefined) {
+        await lockGlobalCreate(tx, auth.orgId);
+        const prior = await replay(tx);
+        if (prior) return prior;
+      }
+      const row = await insertOrgSecret(tx, {
+        orgId: auth.orgId, userId: auth.userId ?? null, name, description, value, allow, headers, onEcho, mode,
+      });
+      const response = publicSecret(row);
+      if (key !== undefined) {
+        const requestHash = secretCreateFingerprint(body);
+        await tx.insert(webhookCreateReceipts).values({ orgId: auth.orgId, key, operation: 'secret',
+          requestHash, webhookId: row.id, response, createdAt: sqlExpr`clock_timestamp()`,
+        }).onConflictDoUpdate({ target: [webhookCreateReceipts.orgId, webhookCreateReceipts.key],
+          set: { operation: 'secret', requestHash, webhookId: row.id, response, createdAt: sqlExpr`clock_timestamp()` } });
+      }
+      return { status: 201 as const, createdId: row.id, response };
+    });
+    if ('createdId' in result) await audit(c, 'secret.create', {
+      resourceType: 'secret', resourceId: result.createdId, sync: true,
       metadata: { name, gen, allow, headers, on_echo: onEcho, mode },
     });
-    return c.json(publicSecret(row), 201);
+    return c.json(result.response, result.status);
   }))
 
   // ── list (cursor-paginated) ──────────────────────────────────────────────

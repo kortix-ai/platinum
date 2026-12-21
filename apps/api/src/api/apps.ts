@@ -38,6 +38,7 @@ import { GitSourceError, resolveCommit } from '../apps/git';
 import { carryOut, markLive, markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
+import { tooSmall } from '../apps/size';
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
@@ -169,6 +170,7 @@ export async function handleGithubCallback(c: any): Promise<Response> {
   const caller = await authenticateRequest(undefined, undefined, c.req.raw).catch(() => null);
   const refusal = checkConnectCaller(st, caller);
   if (refusal) return c.html(`<p>${refusal}</p>`, 403);
+  if (!appsEnabled(st.orgId)) return c.text('not found', 404);
   const orgId = st.orgId;
   // installation_id is a query parameter anyone can type: the signed state only
   // proves WHICH org receives the binding, not that the caller may bind THIS
@@ -214,7 +216,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd: _cmd, ...rest } = a;
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, ...rest } = a;
   return {
     ...rest,
     ...(x.state ? { state: x.state } : {}),
@@ -229,6 +231,7 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     access_mode: accessMode,
     has_access_secret: !!accessSecretEnc,
     volumes: a.volumes ?? {},
+    release_cmd: releaseCmd ?? null,
     auto_deploy: autoDeploys(a),
     // 'rollback': paused by a rollback, until the next manual deploy or turned back on.
     auto_deploy_paused_by: autoDeployHold,
@@ -520,10 +523,15 @@ const SleepZ = z.number().int().min(0).max(1440).nullable().optional();
 const sleepIn = (v: number | null | undefined): number | null => (v ? v : null);
 
 /**
- * Not taken yet, and said so: left out of the schema it would be dropped, and
- * the deploy would go live without the command its caller asked for.
+ * A command run once per release before it serves, as an argv: no shell unless
+ * it names one (["sh", "-c", "npm run migrate"]). NUL cannot be stored in jsonb.
+ * Every release keeps its own copy, hence a cap on the whole of it.
  */
-const ReleaseCmdZ = z.never({ message: 'this API does not take a release command yet' }).optional();
+const RELEASE_CMD_MAX_BYTES = 16 * 1024;
+const ReleaseCmdZ = z.array(z.string().min(1).max(4096).regex(/^[^\0]*$/, 'no NUL characters')).min(1).max(64)
+  .refine((cmd) => Buffer.byteLength(cmd.join('')) <= RELEASE_CMD_MAX_BYTES, `at most ${RELEASE_CMD_MAX_BYTES} bytes in all; put a longer one in a script in the image`);
+/** A deploy runs the command the app has. One given here was ignored, and the old one ran. */
+const NotOnDeployZ = z.never({ message: 'a deploy runs the release command the app has; change that with PATCH /v1/apps/:id' }).optional();
 
 /** A static site needs no port; the field keeps a value for the release config. */
 const STATIC_PORT = 80;
@@ -542,13 +550,14 @@ const CreateBody = z.object({
   port: z.number().int().min(1).max(65535).optional(),
   health_path: z.string().min(1).max(512).default('/'),
   health_allow_auth: z.boolean().optional(),
-  release_cmd: ReleaseCmdZ,
+  release_cmd: ReleaseCmdZ.nullable().optional(),
   auto_deploy: z.boolean().optional(),
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
-  cpu: z.number().int().min(1).max(16).optional(),
-  ram_mb: z.number().int().min(128).max(32768).optional(),
-  disk_gb: z.number().int().min(1).max(100).optional(),
+  // The least of each is tooSmall's to say (apps/size.ts).
+  cpu: z.number().int().max(16).optional(),
+  ram_mb: z.number().int().max(32768).optional(),
+  disk_gb: z.number().int().max(100).optional(),
   region: z.string().min(1).max(64).optional(),
   sleep_after_minutes: SleepZ,
   access_mode: z.enum(APP_ACCESS_MODES).optional(),
@@ -570,11 +579,11 @@ const PatchBody = z.object({
   env_mode: z.enum(['replace', 'merge']).optional(),
   health_path: z.string().min(1).max(512).optional(),
   health_allow_auth: z.boolean().optional(),
-  release_cmd: ReleaseCmdZ,
+  release_cmd: ReleaseCmdZ.nullable().optional(),
   auto_deploy: z.boolean().optional(),
-  cpu: z.number().int().min(1).max(16).nullable().optional(),
-  ram_mb: z.number().int().min(128).max(32768).nullable().optional(),
-  disk_gb: z.number().int().min(1).max(100).nullable().optional(),
+  cpu: z.number().int().max(16).nullable().optional(),
+  ram_mb: z.number().int().max(32768).nullable().optional(),
+  disk_gb: z.number().int().max(100).nullable().optional(),
   sleep_after_minutes: SleepZ,
   access_mode: z.enum(APP_ACCESS_MODES).optional(),
   access_secret: z.string().min(8).max(512).nullable().optional(),
@@ -677,7 +686,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     const body = CreateBody.parse(await c.req.json());
-    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source) ?? tooSmall(body);
     if (bad) return c.json(bad, 400);
     const access = accessEdit(PUBLIC, body) ?? PUBLIC;
     // Its template and its VM are made by this control plane, where the app's
@@ -735,6 +744,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         buildEnv: sealEnv(body.build_env),
         runtimeEnv: sealEnv(body.runtime_env),
         port: body.port ?? STATIC_PORT, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
+        releaseCmd: body.release_cmd ?? null,
         autoDeploy: body.auto_deploy ?? true,
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
         region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes),
@@ -905,7 +915,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app: found, auth } = await loadApp(c);
     if (!found) return c.json({ error: 'app not found' }, 404);
     const body = PatchBody.parse(await c.req.json());
-    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source) ?? tooSmall(body);
     if (bad) return c.json(bad, 400);
     const merge = body.env_mode === 'merge';
     const volumes = body.volumes !== undefined ? await appVolumes(auth, parseAppVolumes(body.volumes)) : undefined;
@@ -929,6 +939,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.port !== undefined ? { port: body.port } : {}),
         ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}),
         ...(body.health_allow_auth !== undefined ? { healthAllowAuth: body.health_allow_auth } : {}),
+        ...(body.release_cmd !== undefined ? { releaseCmd: body.release_cmd } : {}),
         ...(body.cpu !== undefined ? { cpu: body.cpu } : {}),
         ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}),
         ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}),
@@ -997,7 +1008,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const body = z.object({ source: SourceZ.optional(), release_cmd: ReleaseCmdZ }).parse(await c.req.json().catch(() => ({})));
+    const body = z.object({ source: SourceZ.optional(), release_cmd: NotOnDeployZ }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
     const d = await act(app.id, async (x) => {

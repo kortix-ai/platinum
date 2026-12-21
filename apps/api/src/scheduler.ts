@@ -1046,6 +1046,30 @@ function snapshotRank(names: readonly string[]): SQL {
 }
 
 /**
+ * Template locality's rank of host `u` (allocationStatement's ORDER BY, spreadRankStatement's k_template, one text
+ * for both): 1 for a host whose heartbeat lists the template's rootfs dir (u.tpl_local), or that materialized the
+ * template recently, or that holds the create's warm snapshot; else 0.
+ *
+ * The snapshot term. A create that restores a stateful capture reads the capture's own rootfs, never the
+ * template's, so a host's [template-evict] removes the template rootfs as untouched for 72 h while the capture it
+ * restores from stays. Without the term, among hosts that all hold the capture, the ones that still had the unused
+ * file took every create: prod us-east, 2026-12-21 13:56Z on, node22-us placed 491 to 3 for four hours, a burst of
+ * 100 all on the slower host. The snapshot key above still ranks capture holders first; this one only stops a
+ * missing rootfs from splitting them.
+ */
+function templateLocalityRank(dir: boolean, tplId: string | null | undefined, snap: readonly string[] | null | undefined): SQL {
+  return sql`(
+              CASE WHEN
+                ${dir ? sql`u.tpl_local` : sql`false`}
+                OR ${tplId
+                  ? recentTemplateMaterialization(tplId, sql`u.md`)
+                  : sql`false`}
+                OR ${snap && snap.length ? sql`${snapshotRank(snap)} > 0` : sql`false`}
+              THEN 1 ELSE 0 END
+            )`;
+}
+
+/**
  * A GPU HOST TAKES A CPU SANDBOX LAST (allocationStatement's first ORDER BY key,
  * spreadRankStatement's k_no_gpu, the same text). A GPU host costs many times a
  * CPU host, and every CPU sandbox on it is RAM and vCPUs a GPU create can then
@@ -1062,7 +1086,7 @@ function noGpuRank(gpus: number): SQL | null {
 }
 
 function allocationStatement(
-  req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null; returnHostFacts?: boolean; excludeGpuHosts?: boolean },
+  req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null; returnHostFacts?: boolean; excludeGpuHosts?: boolean; preferSnapshotRestores?: boolean },
   gpus: number,
   datacenters: string[] | null,   // resolved DC codes to place on (region → DCs); null = anywhere
   preferTemplateDir: string | null,
@@ -1138,20 +1162,14 @@ function allocationStatement(
         -- snapshot — anywhere else degrades to a multi-second cold boot. As
         -- snapshots propagate host-by-host after a (re)bake, this turns the
         -- propagation window from a cold-boot lottery into warm-whenever-
-        -- possible. Outranks rootfs locality: a host with the snapshot
-        -- necessarily has the rootfs, but not vice versa.
+        -- possible. Outranks rootfs locality. A host with the snapshot need not
+        -- hold the template rootfs (evicted as untouched: restores read the
+        -- capture's own), so the rootfs key counts the snapshot as local too.
         ${preferSnapshotName
           ? sql`${snapshotRank(preferSnapshotName)} DESC,`
           : sql``}
         ${preferTemplateDir || preferTemplateId
-          ? sql`(
-              CASE WHEN
-                ${preferTemplateDir ? sql`u.tpl_local` : sql`false`}
-                OR ${preferTemplateId
-                  ? recentTemplateMaterialization(preferTemplateId, sql`u.md`)
-                  : sql`false`}
-              THEN 1 ELSE 0 END
-            ) DESC,`
+          ? sql`${templateLocalityRank(!!preferTemplateDir, preferTemplateId, req.preferSnapshotRestores ? preferSnapshotName : null)} DESC,`
           : sql``}
         -- Volume locality: the hosts holding a live node replica of the
         -- sandbox's volumes (below its per-host cap), else the host that last
@@ -1494,7 +1512,7 @@ function candidateHostsWhere(
  * with no uncommitted placement of this process anywhere the pick is the one
  * allocationStatement would make.
  */
-function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null; excludeGpuHosts?: boolean }, a: PlacementArgs, pool: string): SQL {
+function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null; excludeGpuHosts?: boolean; preferSnapshotRestores?: boolean }, a: PlacementArgs, pool: string): SQL {
   const prefer = a.preferHosts.length ? a.preferHosts : null;
   const polling = a.pollingHostIds && a.pollingHostIds.length ? a.pollingHostIds : null;
   return sql`
@@ -1504,14 +1522,7 @@ function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; 
         ? snapshotRank(a.preferSnap)
         : sql`0`} AS k_snapshot,
       ${a.preferTpl || a.preferTplId
-        ? sql`(
-              CASE WHEN
-                ${a.preferTpl ? sql`u.tpl_local` : sql`false`}
-                OR ${a.preferTplId
-                  ? recentTemplateMaterialization(a.preferTplId, sql`u.md`)
-                  : sql`false`}
-              THEN 1 ELSE 0 END
-            )`
+        ? templateLocalityRank(!!a.preferTpl, a.preferTplId, req.preferSnapshotRestores ? a.preferSnap : null)
         : sql`0`} AS k_template,
       ${prefer ? sql`(id = ANY(${textArrayParam(prefer)})${a.preferRamLine == null ? sql`` : sql` AND ram_allocated_mb + ${req.ramMb} <= ram_total_mb * ${a.preferRamLine}::float8`})::int` : sql`0`} AS k_prefer,
       ${polling ? sql`(id = ANY(${textArrayParam(polling)}))::int` : sql`0`} AS k_polling,
@@ -1615,6 +1626,9 @@ type ScheduleRequest = GpuAsk & {
     // at its RAM first, then the plain capture its create restores when it
     // lands where the burst capture is not (api/sandboxes.ts BURST RAM).
     preferSnapshotName?: string | readonly string[] | null;
+    // The create boots from that snapshot where a host holds it (api/sandboxes.ts preferSnapshotRestores): only
+    // then does a host holding it count as template-local (templateLocalityRank). Absent = false, the rootfs alone.
+    preferSnapshotRestores?: boolean;
     // Require a host whose latest heartbeat says it can resolve S3 CAS refs.
     // Used by relocation paths that cannot fall back to source-host rsync.
     requireS3Configured?: boolean;

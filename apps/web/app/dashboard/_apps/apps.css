@@ -98,7 +98,7 @@
 .ap-row .ap-meta { flex-wrap: nowrap; max-width: 100%; white-space: nowrap; overflow: hidden; }
 
 /* a deployment's steps */
-.ap-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0; padding: 0; list-style: none; border: 1px solid var(--dx-line); }
+.ap-steps { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; border: 1px solid var(--dx-line); }
 .ap-step { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 0 16px; font-size: 13px; }
 .ap-step + .ap-step { border-left: 1px solid var(--dx-line); }
 .ap-step svg { flex: none; }
@@ -179,6 +179,7 @@ form.ap-form { gap: 24px; margin-inline: auto; }
 .ap-presets button[aria-pressed='true'] { border-color: var(--dx-text); color: var(--dx-text); background: var(--dx-tint); }
 .ap-presets button:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
 .ap-sleep-min { max-width: 160px; }
+.ap-cmd { min-height: 0; padding-block: 7px; font-family: var(--font-mono); font-size: 13px; line-height: 20px; resize: none; }
 .ap-secret { display: flex; align-items: center; gap: 4px; max-width: 420px; }
 .ap-header { max-width: 420px; }
 .ap-secret > :first-child { flex: 1; min-width: 0; }
@@ -237,6 +238,16 @@ html.pt-boot-light .ap-vol-warn { color: #a14e00; }
 .ap-hook { display: grid; grid-template-columns: 90px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 36px; font-size: 13px; color: var(--dx-muted); }
 .ap-hook code { overflow-wrap: anywhere; font-size: 12px; color: var(--dx-text); }
 
+/* five steps beside the sidebar: the time goes under the name, then each step gets a row */
+@media (min-width: 960px) and (max-width: 1279px) {
+  .ap-step { flex-wrap: wrap; align-content: center; gap: 0 8px; min-height: 60px; padding: 0 10px; white-space: nowrap; }
+  .ap-step-time { flex-basis: 100%; margin-left: 26px; }
+}
+@media (max-width: 959px) {
+  .ap-steps { grid-auto-flow: row; }
+  .ap-step { min-height: 44px; }
+  .ap-step + .ap-step { border-left: 0; border-top: 1px solid var(--dx-line); }
+}
 @media (max-width: 1023px) {
   .ap-row-dpl { grid-template-columns: 18px minmax(0, 1fr) 76px 64px 64px 32px; }
   .ap-row-trigger { display: none !important; }
@@ -264,9 +275,6 @@ html.pt-boot-light .ap-vol-warn { color: #a14e00; }
   .ap-row-dpl .ap-row-main { grid-column: 2; grid-row: 1 / span 2; }
   .ap-row-dpl .ap-row-act { grid-column: 4; grid-row: 1 / span 2; align-self: center; }
   .ap-row-dpl .ap-author { display: none; }
-  .ap-steps { grid-template-columns: minmax(0, 1fr); }
-  .ap-step { min-height: 44px; }
-  .ap-step + .ap-step { border-left: 0; border-top: 1px solid var(--dx-line); }
   .ap-log-box { height: 60dvh; }
   .ap-line-n { width: 40px; padding-right: 10px; }
   .ap-log-more { margin-left: 40px; }

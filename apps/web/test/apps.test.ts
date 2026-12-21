@@ -5,8 +5,8 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
   addPairs, appsAgentPrompt, CLI_STEPS, afterDeployHref, appsHref, appState, canCancel, canRollBack, commitUrl, deploymentState, durationOf, elapsed, envProblem, errText, fmtDuration, hashTab, imageProblem,
-  lineTone, logLines, looksSecret, metricPoints, normalizeRepo, parseAppsHash, repoLooksValid, runtimePatch, runtimeRows, slugFrom, slugProblem, SLUG_MAX, stepsOf, type AppsRoute, type Deployment,
-  accessProblem, fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type AccessForm, type App,
+  lineTone, logLines, looksSecret, metricPoints, normalizeRepo, parseAppsHash, repoLooksValid, runtimePatch, runtimeRows, slugFrom, slugProblem, SLUG_MAX, stepsOf, type AppsRoute, type Deployment, type Step,
+  accessProblem, releaseCmd, releaseLine, releaseProblem, fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type AccessForm, type App,
   needsReadOnly, volumeOf, volumeRows, volumesProblem, volumesValue, type OrgVolume, type VolumeRow,
   dnsRecords, domainLive, domainNeedsDns, domainState, type AppCustomDomain, hostnameProblem, normalizeHostname,
 } from '../lib/apps';
@@ -157,6 +157,34 @@ describe('custom domains', () => {
   });
 });
 
+describe('release command', () => {
+  test('plain words are sent as they are, anything a shell must read goes through sh, and both read back as typed', () => {
+    for (const [line, cmd] of [['npm run migrate', ['npm', 'run', 'migrate']], ['./bin/release --to=v2', ['./bin/release', '--to=v2']], ['a && b', ['sh', '-c', 'a && b']], ['echo $HOME', ['sh', '-c', 'echo $HOME']],
+      ['ENV=prod migrate', ['sh', '-c', 'ENV=prod migrate']], ['a\nb', ['sh', '-c', 'a\nb']], ["echo 'a  b'", ['sh', '-c', "echo 'a  b'"]]] as const) {
+      assert.deepEqual(releaseCmd(` ${line}\n`), cmd); assert.equal(releaseLine([...cmd]), line);
+    }
+    assert.equal(releaseCmd('  '), null); assert.equal(releaseLine(null), '');
+    assert.equal(releaseLine(['bash', '-c', "it's $1", '']), `bash -c 'it'\\''s $1' ''`);
+    assert.match(releaseProblem('x'.repeat(4097))!, /4,096/); assert.equal(releaseProblem('npm run migrate'), null);
+  });
+  test('changing it redeploys, clearing it sends null, and leaving it alone sends nothing', () => {
+    const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, release_cmd: ['bash', '-c', 'a b'] };
+    const patch = (a: App, release: string) => settingsPatch(a, { ...draftOf(a), release });
+    assert.deepEqual(settingsPatch(app, draftOf(app)).body, {});
+    assert.deepEqual(patch(app, 'npm run migrate'), { body: { release_cmd: ['npm', 'run', 'migrate'] }, deploys: true });
+    assert.deepEqual(patch(app, '').body, { release_cmd: null });
+    assert.deepEqual(patch({ ...app, release_cmd: undefined }, 'x').body, {}, 'an API that does not know it');
+  });
+  test('its step is there when it ran or the app has one, and not otherwise', () => {
+    const of = (release: Step['status'], status = 'live') => d({ status, steps: [{ name: 'build', status: 'done' }, { name: 'release', status: release }] });
+    const names = (x: Deployment, has?: boolean) => stepsOf(x, has).map((s) => s.name);
+    assert.ok(names(of('failed', 'failed')).includes('release')); assert.ok(names(of('skipped'), true).includes('release'));
+    assert.ok(!names({ ...of('skipped'), source: { kind: 'static', bundle_s3_key: 'k' } }, true).includes('release'), 'a static site has nowhere to run one');
+    assert.ok(!names(of('skipped')).includes('release')); assert.ok(!names(of('pending', 'queued')).includes('release')); assert.ok(!names(d({ status: 'live' }), true).includes('release'), 'an older API');
+    assert.deepEqual(['[release] $ npm run fail', '[release] exited 0', '[release] exited 1'].map(lineTone), ['step', 'step', 'error']);
+  });
+});
+
 describe('volumes', () => {
   const id = (n: number) => `vol_01TEST0000000000000000000${n}`, [DATA, MODELS, OLD, GONE] = [1, 2, 3, 4].map(id);
   const vols: OrgVolume[] = [{ id: DATA, name: 'data', type: 'sharedfs' }, { id: MODELS, name: 'Models', type: 'block' }, { id: OLD, name: 'old' }];
@@ -253,6 +281,21 @@ describe('the dev tools mock', () => {
     assert.deepEqual([open.access_mode, open.has_access_secret, open.redeploy_queued], ['public', false, false]);
     assert.equal(patch({ access_mode: 'token' }).body.code, 'access_secret_required');
     assert.equal(patch({ access_mode: 'token', access_secret: 'long-enough' }).has_access_secret, true);
+  });
+  test('a release command runs before the start, stops a deploy that it fails, and a cancel says it may have run', () => {
+    const real = Date.now; let now = real(); Date.now = () => now;
+    try {
+      const a = get('/v1/apps').find((x: any) => x.slug === 'orders-api'), path = `/v1/apps/${a.id}`;
+      const failed = get(path).deployments[0];
+      assert.deepEqual([failed.status, failed.error.code, failed.steps.map((s: any) => s.status).join()], ['failed', 'release_failed', 'done,failed,skipped,skipped,skipped']);
+      assert.match(get(`${path}/deployments/${failed.id}`).build_logs, /\[release\] exited 1/);
+      const d = mockAppsWrite('POST', `${path}/deploy`, {}).body.deployment, seen = () => get(`${path}/deployments/${d.id}`);
+      while (seen().steps[1].status !== 'running') now += 1000;
+      assert.equal(seen().status, 'booting');
+      assert.equal(mockAppsWrite('POST', `${path}/deployments/${d.id}/cancel`, null).body.release_cmd_may_have_run, true);
+      assert.match(seen().error.message, /may have run/);
+      assert.equal(mockAppsWrite('POST', `${path}/stop`, null).release_cmd_may_have_run, undefined, 'nothing was running');
+    } finally { Date.now = real; }
   });
   test('it refuses to answer in a production build, and the bundle has no other way in', () => {
     const src = readFileSync(resolve(import.meta.dirname, '../app/dashboard/devtools-apps.ts'), 'utf8');

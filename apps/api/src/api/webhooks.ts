@@ -14,14 +14,16 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { dbGlobal } from '../db/global';
-import { webhooks } from '../db/schema';
+import { dbGlobal, type DbTx } from '../db/global';
+import { webhooks, webhookCreateReceipts } from '../db/schema';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { audit } from '../audit';
 import { orgScope, refuseOAuth } from './_helpers';
 import { assertDeliverableUrl, deliverToHook, invalidateWebhookSubs, MANUAL_RETRY_TAG, WEBHOOK_EVENTS } from '../webhookEmitter';
-import { sealWebhookSecret } from '../webhookSecret';
-import { cfgBool, K } from '../config';
+import { openWebhookSecret, sealWebhookSecret } from '../webhookSecret';
+import { canonicalJson, idemKeyInvalid, sha256hex } from '../idempotency';
+import { cfgBool, K, globalCreateIdempotencyEnabled, webhookCreateIdempotencyEnabled } from '../config';
+import { createKeyReused, globalCreateReceipt, lockGlobalCreate } from '../globalCreateReceipt';
 import type { AuthCtx } from '../auth';
 import { rateCheck } from '../rateLimit';
 import { finiteInt } from './queryInt';
@@ -98,37 +100,82 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/', async (c) => {
     { const no = refuseOAuth(c as any, 'creating a webhook'); if (no) return no; }
     const auth = c.get('auth');
+    c.header('Cache-Control', 'no-store');
     // A webhook carries the org's signed event stream to a URL: an owner or admin
     // decides where it goes (a member repointing one hands the stream to anyone).
     if (auth.orgRole === 'member') return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
+    const raw: unknown = await c.req.json();
+    const enabled = globalCreateIdempotencyEnabled(auth.orgId) || webhookCreateIdempotencyEnabled(auth.orgId);
+    const key = enabled ? c.req.header('idempotency-key') : undefined;
+    if (key !== undefined && idemKeyInvalid(key)) {
+      return c.json({ error: 'Idempotency-Key must have 8-255 characters', code: 'idempotency_key_invalid' }, 400);
+    }
+    // Fingerprint BEFORE minting the optional secret. Reordered JSON is the
+    // same request; a changed field (including an ignored field) is not.
+    const requestHash = sha256hex(canonicalJson(raw));
+    const replay = async (tx: DbTx | typeof dbGlobal) => {
+      if (key !== undefined) {
+        const prior = await globalCreateReceipt(tx, auth.orgId, key);
+        if (prior) {
+          if (prior.operation !== 'webhook' || prior.requestHash !== requestHash) return createKeyReused;
+          const [hook] = await tx.select().from(webhooks).where(and(
+            eq(webhooks.orgId, auth.orgId), eq(webhooks.id, prior.webhookId),
+          ));
+          // A deleted hook cannot disclose a secret. Keep its receipt until
+          // expiry, so the retry never silently creates another subscription.
+          if (!hook) return { status: 409 as const,
+            response: { error: 'original webhook was deleted', code: 'idempotency_replay_gone' } };
+          const secret = hook.secretEnc ? openWebhookSecret(hook.secretEnc, { orgId: auth.orgId, webhookId: hook.id }) : hook.secret;
+          if (!secret) throw new Error('original webhook has no signing secret');
+          await audit(c, 'webhook.created', { resourceType: 'webhook', resourceId: hook.id, metadata: { replayed: true } });
+          return { status: 201 as const, response: { ...prior.response, secret_returned_once: secret } };
+        }
+      }
+    };
+    if (key !== undefined) {
+      const prior = await replay(dbGlobal);
+      if (prior) return c.json(prior.response, prior.status);
+    }
     const body = z.object({
       url:    hookUrl,
-      secret: z.string().min(16, 'use a strong secret (>=16 chars)').default(() => crypto.randomUUID()),
+      secret: z.string().min(16, 'use a strong secret (>=16 chars)').optional(),
       events: eventsSchema,
-    }).parse(await c.req.json());
-    // SSRF guard at create for fast feedback (delivery re-checks every attempt).
+    }).parse(raw);
     try { await assertDeliverableUrl(body.url); }
-    catch (e: any) { return c.json({ error: String(e?.message ?? e) }, 400); }
-    // Cap webhooks/org: every event fans out to ALL of an org's hooks, so an
-    // unbounded count is an outbound-amplification + DB-load foot-gun.
-    const [{ n }] = await db.execute(sqlExpr`SELECT count(*)::int AS n FROM webhooks WHERE org_id = ${auth.orgId}`) as any;
-    if (n >= 20) return c.json({ error: 'webhook limit reached (20 per org); delete one first', limit: 20 }, 409);
-    const id = `wh_${ulid()}`;
-    // Store the HMAC secret ENCRYPTED at rest (AES-256-GCM, key outside the DB)
-    // — a DB compromise alone no longer discloses webhook signing secrets. The
-    // plaintext `secret` column is left null on new rows. With
-    // flags.webhook_secret_aad on, the ciphertext is bound to this row's id and
-    // org, so a DB writer cannot move it to another webhook; off (the default)
-    // writes the legacy shape an older control plane can still read
-    // (webhookSecret.ts has the rollout order).
-    await dbGlobal.insert(webhooks).values({
-      id, orgId: auth.orgId, url: body.url, events: body.events,
-      secretEnc: sealWebhookSecret(body.secret, { webhookId: id, orgId: auth.orgId }, { bound: cfgBool(K.WEBHOOK_SECRET_AAD) }),
-    });
-    invalidateWebhookSubs(auth.orgId);
-    await audit(c, 'webhook.created', { resourceType: 'webhook', resourceId: id,
-      metadata: { url: body.url, events: body.events } });
-    return c.json({ id, url: body.url, events: body.events, secret_returned_once: body.secret }, 201);
+    catch (e) { return c.json({ error: e instanceof Error ? e.message : 'webhook URL is not deliverable' }, 400); }
+    const create = async (tx: DbTx | typeof dbGlobal) => {
+      // All opted-in creates share one GLOBAL org lock, including unkeyed
+      // creates, so admission and the key check observe the same quota.
+      if (enabled) await lockGlobalCreate(tx, auth.orgId);
+      const prior = key === undefined ? undefined : await replay(tx);
+      if (prior) return prior;
+      const [{ n }] = await tx.execute(sqlExpr`SELECT count(*)::int AS n FROM webhooks WHERE org_id = ${auth.orgId}`);
+      if (Number(n) >= 20) return { status: 409 as const,
+        response: { error: 'webhook limit reached (20 per org); delete one first', limit: 20 } };
+      const id = `wh_${ulid()}`;
+      const secret = body.secret ?? crypto.randomUUID();
+      await tx.insert(webhooks).values({
+        id, orgId: auth.orgId, url: body.url, events: body.events,
+        secretEnc: sealWebhookSecret(secret, { webhookId: id, orgId: auth.orgId }, { bound: cfgBool(K.WEBHOOK_SECRET_AAD) }),
+      });
+      const response = { id, url: body.url, events: body.events };
+      if (key !== undefined) {
+        // Conflict can only be an expired receipt: the org lock serialized the
+        // lookup and creation. No pending state or distributed-commit window.
+        await tx.insert(webhookCreateReceipts).values({ orgId: auth.orgId, key, operation: 'webhook',
+          requestHash, webhookId: id, response, createdAt: sqlExpr`clock_timestamp()`,
+        }).onConflictDoUpdate({ target: [webhookCreateReceipts.orgId, webhookCreateReceipts.key],
+          set: { operation: 'webhook', requestHash, webhookId: id, response, createdAt: sqlExpr`clock_timestamp()` } });
+      }
+      return { status: 201 as const, createdId: id, response: { ...response, secret_returned_once: secret } };
+    };
+    const result = enabled ? await dbGlobal.transaction(create) : await create(dbGlobal);
+    if ('createdId' in result) {
+      invalidateWebhookSubs(auth.orgId);
+      await audit(c, 'webhook.created', { resourceType: 'webhook', resourceId: result.createdId,
+        metadata: { url: body.url, events: body.events } });
+    }
+    return c.json(result.response, result.status);
   })
 
   .get('/', async (c) => {

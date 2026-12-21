@@ -28,6 +28,7 @@ import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { redactError } from './redact';
 import { releaseArgv } from './releaseCmd';
+import { sizeHint, smallest, tooSmall, vmSize } from './size';
 import type { AppRow, DeploymentRow } from './state';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
 import { sandboxVolumes, volumeScopeNeeded } from './volumes';
@@ -87,7 +88,7 @@ function refuse(r: LoopbackResult, code: 'build_failed' | 'release_failed' | 'bo
   if (body?.includes('quota') || body?.includes('limit_exceeded') || body === 'pool_exceeded') throw new Refused('quota', why, 'Free some of the organization\'s quota or raise its limit, then deploy again.');
   // Paced, no capacity right now, the database or a host away: nothing is wrong with the app.
   if (r.status === 429 || r.status >= 500) throw new NotYet(why, Math.min((r.retryAfterS ?? 5) * 1000, 60_000));
-  throw new Refused(code, why);
+  throw new Refused(code, why, sizeHint(r.body));
 }
 
 /** The token a private repository is read with, or undefined for a public one. */
@@ -115,7 +116,7 @@ export function vmCreateBody(app: Pick<AppRow, 'id'>, d: Pick<DeploymentRow, 'te
     // and an exposed one would open the VM's preview URL past the app's access rule.
     envVars: { PORT: String(cfg.port), ...decryptEnv(d.envSnapshot) },
     skipWarmPool: true,
-    ...(cfg.cpu ? { cpu: cfg.cpu } : {}), ...(cfg.ram_mb ? { ram_mb: cfg.ram_mb } : {}), ...(cfg.disk_gb ? { disk_gb: cfg.disk_gb } : {}),
+    ...vmSize(cfg),
     ...(cfg.region ? { region: cfg.region } : {}),
     ...(cfg.volumes && Object.keys(cfg.volumes).length ? { volumes: sandboxVolumes(cfg.volumes) } : {}),
   };
@@ -187,14 +188,21 @@ export const sleepPolicy = (minutes: number) => ({ auto_stop_minutes: minutes, a
 export const platform = {
   /** Start this release's build, or find the one already started. Returns its template. */
   async startBuild(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
+    // Said before the build, not after it: the VM would be refused.
+    const small = tooSmall(vmSize(cfg));
+    if (small) throw new Refused('build_failed', small.error, sizeHint(small));
     const { templatesRoute } = await import('../api/templates');
     const name = releaseTemplateName(app, d.seq);
     const region = cfg.region ?? undefined;
     const src = d.source;
     const env = decryptEnv(d.buildEnv);
     const appBuild: AppBuild = { appId: app.id, commit: d.commit?.sha ?? null, env, envKey: buildEnvKey(env) };
+    // A template's default size is also the least a VM of it may have. Its own is 512 MB, which
+    // a smaller app was refused for; the app's size is the VM's to say (vmCreateBody).
+    const min = smallest();
+    const size = { default_cpu: min.cpu, default_ram_mb: min.ram_mb, default_disk_gb: min.disk_gb };
     const send = (path: string, body: Record<string, unknown>) =>
-      loopback(templatesRoute, releaseAuth(d), 'POST', path, { body: { name, region, ...body }, vars: { appBuild } });
+      loopback(templatesRoute, releaseAuth(d), 'POST', path, { body: { name, region, ...size, ...body }, vars: { appBuild } });
     let r: LoopbackResult;
     if (src.kind === 'image') {
       if (!src.image) throw new Refused('build_failed', 'the app has nothing to deploy', 'Choose an image or a repository under Settings.');

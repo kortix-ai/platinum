@@ -167,6 +167,23 @@ describe('a static site', () => {
     await remove(a.id);
   });
 
+  dbTest('keeps a release command set through the API without running it; the app\'s next VM release runs it, once', async () => {
+    const cmd = ['npm', 'run', 'migrate'], ran = () => rig.ran.filter((r) => r.cmd.join(' ') === cmd.join(' ')).length;
+    const how = (d: any) => [d.status, d.steps.find((s: any) => s.name === 'release').status, d.config.release_cmd, d.release_sent_at !== null];
+    const made = await rig.call('POST', '/', { slug: rig.slug(), ...source(upload(files({ 'index.html': 'one' }))), release_cmd: cmd });
+    expect([made.status, made.body.release_cmd]).toEqual([201, cmd]);
+    const id = made.body.id;
+    expect([how(await rig.ended(made.body.deployment.id)), ran()]).toEqual([['live', 'skipped', cmd, false], 0]);
+    expect([how(await rig.ended(await rig.deploy(id, 'web:static-cmd'))), ran()]).toEqual([['live', 'done', cmd, true], 1]);
+    expect([how(await deploy(id, files({ 'index.html': 'two' }))), ran()]).toEqual([['live', 'skipped', cmd, false], 1]);
+    // Changed while it is a static site: kept the same way.
+    const edit = await rig.call('PATCH', `/${id}`, { release_cmd: null });
+    expect([edit.status, edit.body.release_cmd]).toEqual([200, null]);
+    if (edit.body.deployment) await rig.ended(edit.body.deployment.id);
+    expect(ran()).toBe(1);
+    await remove(id);
+  });
+
   dbTest('has no VM to run a command in or to read a log from, and says so', async () => {
     const a = await create(files({ 'index.html': 'x' }));
     await rig.ended(a.d);

@@ -38,6 +38,7 @@ import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNV
 import { getOrgSuspension } from '../orgSuspension';
 import { runnerAppConfigured } from '../runners/github';
 import { agentProfilesEnabled, orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, browserProxySaver, browserProxySaverAds, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
+import { COUNTS_IN_TEMPLATE_LIMIT } from '../contractRebuild';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { residentialTargetingEnabled } from '../residentialGrants';
 import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
@@ -587,7 +588,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return { cpu: Number(r.cpu), ramMb: Number(r.ram_mb), diskGb: Number(r.disk_gb) };
     })();
     // Independent counts — run concurrently (mirrors the enforcement queries in
-    // sandboxes.ts cap/inflight gates and templates.ts:67 non-derived ready/building).
+    // sandboxes.ts cap/inflight gates and contractRebuild.ts, the templates of the limit).
     const [sandboxesUsed, inflightUsed, templatesUsed] = await Promise.all([
       count(sql`
         SELECT count(*)::int AS used FROM sandboxes
@@ -598,9 +599,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
          WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
            AND state IN ('provisioning','starting')`),
       count(sql`
-        SELECT count(*)::int AS used FROM templates
-         WHERE org_id = ${auth.orgId} AND state IN ('ready','building')
-           AND build_spec->>'derived_from' IS NULL AND app_id IS NULL`),
+        SELECT count(*)::int AS used FROM templates WHERE org_id = ${auth.orgId} AND ${COUNTS_IN_TEMPLATE_LIMIT}`),
     ]);
 
     // Per-sandbox SIZE ceiling + the AGGREGATE resource pool — display-only. Pool cap

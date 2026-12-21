@@ -1849,6 +1849,20 @@
       "when": 1797846289000,
       "tag": "0275_app_site_files",
       "breakpoints": true
+    },
+    {
+      "idx": 276,
+      "version": "7",
+      "when": 1797864162793,
+      "tag": "0276_webhook_create_receipts",
+      "breakpoints": true
+    },
+    {
+      "idx": 277,
+      "version": "7",
+      "when": 1797879605981,
+      "tag": "0277_global_create_operation",
+      "breakpoints": true
     }
   ]
 }
