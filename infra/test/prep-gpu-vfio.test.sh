@@ -268,6 +268,18 @@ run "$S" "$R"
 [ "$(ids_in "$R")" = "10de:22ba,10de:2684" ] && pass "binds the slot's functions without groups" || fail "ids without groups"
 grep -q 'IOMMU not on yet' "$R.out" && pass "says the IOMMU turns on at the reboot" || fail "no IOMMU-off note"
 
+echo "== IOMMU off in the firmware: no ACPI table for it"
+mkdir -p "$S/firmware/acpi/tables"; R="$W/fw-root"; mkdir -p "$R"
+if run "$S" "$R"; then fail "exited 0 with the IOMMU off in the firmware"; else pass "exits non-zero"; fi
+grep -q "FATAL the IOMMU is off in this host's firmware" "$R.out" && pass "says why" || fail "message: $(cat "$R.out")"
+[ ! -e "$R/etc" ] && pass "wrote nothing" || fail "wrote config on a host that cannot pass a GPU"
+for t in DMAR IVRS; do
+  : > "$S/firmware/acpi/tables/$t"; R="$W/fw-$t"; mkdir -p "$R"
+  run "$S" "$R" && pass "$t present: goes on" || fail "$t present: $(cat "$R.out")"
+  rm "$S/firmware/acpi/tables/$t"
+done
+rm -r "$S/firmware"
+
 echo "== dry run writes nothing"
 R="$W/dry-root"; mkdir -p "$R"
 PT_DRY_RUN=1 PT_GPU_SYSFS="$S" PT_GPU_ROOT="$R" bash scripts/prep-gpu-vfio.sh > "$R.out" 2>&1

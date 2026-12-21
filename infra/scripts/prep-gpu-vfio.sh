@@ -30,10 +30,11 @@
 # vfio-pci ids= matches by vendor:device across the whole host, so any device
 # left out that shares an id with a bound one stops the run.
 #
-# Exits non-zero, writing nothing, when it finds no GPU, when (IOMMU already on)
-# no GPU would pass host-agent's checks, when another /etc/modprobe.d file sets
-# vfio-pci options, or when the initramfs could not be built and checked, so
-# `--gpu` cannot quietly enroll a host with no usable GPU.
+# Exits non-zero, writing nothing, when it finds no GPU, when the firmware has the
+# IOMMU off, when (IOMMU already on) no GPU would pass host-agent's checks, when
+# another /etc/modprobe.d file sets vfio-pci options, or when the initramfs could
+# not be built and checked, so `--gpu` cannot quietly enroll a host with no
+# usable GPU.
 #
 # Test knobs: PT_GPU_SYSFS (sysfs root, default /sys), PT_GPU_ROOT (where /etc,
 # /boot and /lib/modules are, default /; any other root skips the initramfs
@@ -170,6 +171,13 @@ if [ "$iommu_on" = 1 ]; then
   [ "$usable" -gt 0 ] || die "none of the ${#gpus[@]} GPU(s) would be offered by host-agent (see the WARN lines above): try other slots, or ACS / a BIOS IOMMU setting that splits the groups"
   log "$usable of ${#gpus[@]} GPU(s) pass host-agent's IOMMU group and reset checks"
 else
+  # The kernel finds an IOMMU through its ACPI table, DMAR (Intel) or IVRS (AMD).
+  # Firmware that has it switched off leaves the table out, and no kernel option
+  # brings it back: say so now, not after a reboot that ends with no GPU offered.
+  acpi="$SYSFS/firmware/acpi/tables"
+  if [ -d "$acpi" ] && [ ! -e "$acpi/DMAR" ] && [ ! -e "$acpi/IVRS" ]; then
+    die "the IOMMU is off in this host's firmware (no ACPI DMAR or IVRS table), so no GPU can be passed to a sandbox: turn on VT-d or AMD IOMMU in the BIOS, or ask the hosting provider to, then run the install again"
+  fi
   log "IOMMU not on yet (it turns on at the reboot): host-agent checks the groups after it"
 fi
 
