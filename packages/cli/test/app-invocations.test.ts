@@ -1,5 +1,6 @@
 // `pt app` lines, against what the same lines did when citty read them (recorded on main at fe4bdff29). A line that
 // was understood does the same thing; one that was misread, or that dropped a flag, is refused before any request.
+// With PT_MAIN=<a checkout of that main>/packages/cli/src/main.ts the recording itself is what is checked.
 import { expect, test } from 'bun:test';
 import { outcomes } from './app-lines';
 
@@ -11,7 +12,7 @@ const FOLDER = '0 | GET /v1/apps | POST /v1/templates/from-build/presign | PUT /
 const d = (...more: string[]) => ['app', 'deploy', 'app_1', ...more];
 const c = (...more: string[]) => ['app', 'create', 'shop', '--image', 'nginx:1.27', ...more];
 
-/** The line, what it did, and what it is refused with now (none: it does the same). */
+/** The line, exactly what it did, and what it is refused with now (none: it does the same). */
 const LINES: [string[], string, string?][] = [
   [d(), DEPLOYS],
   [d('--unknown'), DEPLOYS, 'unknown flag --unknown'],
@@ -53,16 +54,24 @@ const LINES: [string[], string, string?][] = [
   [['app', 'logs', 'app_1', '--deploymnt', 'dpl_1'], '0 | GET /v1/apps/app_1/logs', 'unknown flag --deploymnt'],
   [['--version', 'app', 'list'], LISTS, '--version is in the wrong place'], [['app', 'list', '--version'], LISTS, 'unknown flag --version'], [['app', 'list', '--json'], LISTS, 'unknown flag --json'],
   // The flags every command has, in each place: before app, after the command, at the end.
+  // Written another way, a flag every command has is not one: what followed it was read by guesswork.
+  [['-ojson', ...d('--bogus')], DEPLOYS, '-o is in the wrong place'], [['--o', ...d('--bogus')], DEPLOYS, '--o is in the wrong place'], [['-ojson', 'app', '--profile', 'deploy', 'list'], '0 | POST /v1/apps/list/deploy', '--profile is in the wrong place'],
+  // A word after app is never the value of a flag before it.
+  [['-q', 'app', 'rm', 'false'], '0 | DELETE /v1/apps/false'], [['-q', 'app', 'rm', 'false', 'shop'], '0 | DELETE /v1/apps/false', 'too many words: only ID is expected'],
+  [['--debug', 'app', 'delete', 'true', 'shop'], '0 | DELETE /v1/apps/true', 'too many words: only ID is expected'], [['--no-input', 'app', 'deploy', 'false', 'shop'], '0 | POST /v1/apps/false/deploy', 'too many words: only ID is expected'],
+  [['--output=xml', 'app', 'rm', 'app_1'], '0 | DELETE /v1/apps/app_1', '--output is not table, json or yaml'], [d('--output', 'csv'), DEPLOYS, '--output is not table, json or yaml'],
+  [c('--port', '80', '--env', '__proto__=x'), `0 | POST /v1/apps {"port":80,"runtime_env":{},"slug":"shop",${IMAGE}}`, '--env: entry 1 has a name no variable can have'], [c('--port', '80', '--secret', ','), `0 | POST /v1/apps {"port":80,"runtime_env":{},"slug":"shop",${IMAGE}}`, '--secret names nothing'],
+  [['app', '--profile', 'p', 'deploy', '--help'], '0 | help app deploy'],
   ...[['--profile', 'p'], ['--profile=p'], ['--api-url', 'URL'], ['--api-url=URL'], ['-o', 'json'], ['-o=json'], ['--output', 'json'], ['-q'], ['--debug']].flatMap((f): [string[], string, string?][] => [
     [[...f, 'app', 'list'], LISTS], [['app', 'list', ...f], LISTS], [['app', 'deploy', ...f, 'app_1'], DEPLOYS], [d(...f), DEPLOYS],
     // Between app and the command, a value written apart was read as the command, and one written on it was dropped.
-    [['app', ...f, 'list'], f.length === 2 ? '1 | Unknown command' : LISTS, `${f[0]!.split('=')[0]} is in the wrong place`],
+    [['app', ...f, 'list'], f.length === 2 ? `1 | Unknown command \`${f[1]}\`` : LISTS, `${f[0]!.split('=')[0]} is in the wrong place`],
   ]),
 ];
 
 test('every line does what it did before, or is refused before any request', async () => {
   const now = await outcomes(LINES.map(([line]) => line));
-  expect(LINES.map(([line], i) => [line.join(' '), now[i]!.did])).toEqual(LINES.map(([line, did, refused]) => [line.join(' '), refused ? `1 | ${refused}` : did]));
+  expect(LINES.map(([line], i) => [line.join(' '), now[i]!.did])).toEqual(LINES.map(([line, did, refused]) => [line.join(' '), refused && !process.env.PT_MAIN ? `1 | ${refused}` : did]));
 }, 120_000);
 
 test('no refusal repeats a value: only the name of its flag', async () => {
@@ -71,6 +80,7 @@ test('no refusal repeats a value: only the name of its flag', async () => {
     [...create, '--env', `--secret=FOO=${S}`], ['app', `--secret=FOO=${S}`, ...create.slice(1)], ['app', '--secret', `FOO=${S}`, ...create.slice(1)], [`--secret=FOO=${S}`, ...create], ['--secret', `FOO=${S}`, ...create],
     [...create, '--secret', S], [...create, '--secret', `A=1,${S}`], [...create, '--secret', `1A=${S}`], [...create, '--secret', `A=1,x ${S}=2`], [...create, '--secret', 'A=1', `B=${S}`], [...create, `--sercet=A=${S}`], [...create, '--sercet', `A=${S}`],
     [...create, `-s${S}`], [...create, `-sA=${S}`], [...create, `--quiet=${S}`], [...create, `-q=${S}`], [...create, '--cpu', S], [...create, '--region', S.repeat(9)],
+    ['-ojson', 'app', '--secret', `FOO=${S}`, ...create.slice(1)], ['--o', 'app', '--secret', `FOO=${S}`, ...create.slice(1)], ['-ojson', '--secret', `FOO=${S}`, ...create], ['--output', S, 'app', 'list'], ['app', 'list', `-o=${S}`],
     [...c(), '--port', S], ['app', 'deploy', '.', '--app', `${S}_`], ['app', 'deploy', '.', '--dockerfile', S], ['app', 'env', 'app_1', '--set', S], ['app', 'list', `--quiet=${S}`, S],
   ];
   const now = await outcomes(lines);

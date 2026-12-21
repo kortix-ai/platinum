@@ -90,42 +90,70 @@ type Command = CommandDef<any>;
 /** The command a line names. `badToken`: a word that names none. `args`: its flags, unless usage is what to show. */
 export type Typed = { cmd: Command; parent?: Command; path: string[]; badToken?: string; args?: Flags };
 
+const helps = (word: string) => word === '--help' || word === '-h';
+/** A flag that takes the next word, spelled as it is declared. Written any other way it takes nothing. */
+const takesNext = (defs: FlagDefs, word: string) => isFlag(word) && [...names(defs)].some(([n, key]) => word === (n.length === 1 ? `-${n}` : `--${n}`) && defs[key]!.type === 'string');
+
+/** Where `name` is, when it is the command `words` name; -1 when they name another, or none. */
+function placeOf(name: string, words: string[], others: string[], globals: FlagDefs): number {
+  for (let at = 0; at < words.length && words[at] !== '--'; at++) {
+    const w = words[at]!;
+    if (w === name) return at;
+    if (isFlag(w)) { if (takesNext(globals, w) && words[at + 1] !== undefined && !isFlag(words[at + 1]!)) at++; continue; }
+    // Any other word is the command, unless it can be the value of an unknown flag before it.
+    if (at === 0 || !isFlag(words[at - 1]!) || others.includes(w)) return -1;
+  }
+  return -1;
+}
+
+/** The flags in front of the name: those every command has, spelled as declared, and nothing else. */
+function readLead(lead: string[], globals: FlagDefs, path: string): Flags {
+  const known = names(globals);
+  for (let i = 0; i < lead.length; i++) {
+    const w = lead[i]!;
+    if (takesNext(globals, w)) { i++; continue; }
+    if (!isFlag(w)) throw new CliError('a word is in the wrong place', `only the flags every command has go in front: ${path} …`);
+    const long = w.startsWith('--'), n = w.split('=')[0]!.slice(long ? 2 : 1);
+    if (!known.has(n) || long !== n.length > 1) {
+      throw new CliError(`${nameOf(w)} is in the wrong place`, `flags of a command go after it: ${path} …`);
+    }
+  }
+  return readFlags(globals, lead);
+}
+
 /**
  * The command under `pt <name>` that `words` (all of the line after `pt`) name, with its flags; null when the line is
  * for another command. The flags every command has (`globals`) go before `<name>` or after the command; a flag
- * between the two is refused, because its value could be read as the command.
+ * between the two is refused, because its value could be read as the command. The words in front and the words after
+ * are read apart: joined, a flag at the end of one could take the first word of the other.
  */
 export function readCommand(words: string[], name: string, top: Command, others: string[], globals: FlagDefs): Typed | null {
-  const known = names(globals);
-  const takesNext = (w: string) => isFlag(w) && !w.includes('=') && defOf(w)?.type === 'string';
-  const defOf = (w: string) => globals[known.get(kebab(nameOf(w).replace(/^--?/, ''))) ?? ''];
-  let at = 0;
-  for (; words[at] !== name; at++) {
-    const w = words[at], before = words[at - 1];
-    if (w === undefined || w === '--') return null;
-    if (isFlag(w)) { if (takesNext(w) && words[at + 1] !== undefined && !isFlag(words[at + 1]!)) at++; continue; }
-    // A word here is another command, unless the flag before it is one we do not know: then it can be its value.
-    if (before === undefined || !isFlag(before) || others.includes(w)) return null;
-  }
-  const lead = words.slice(0, at), line = words.slice(at + 1);
-  const helpIn = (ws: string[]) => ws.includes('--help') || ws.includes('-h');
-  const dd = line.indexOf('--');
-  let help = helpIn(lead) || helpIn(dd < 0 ? line : line.slice(0, dd));
+  const at = placeOf(name, words, others, globals);
+  if (at < 0) return null;
+  const lead = words.slice(0, at), line = words.slice(at + 1), dd = line.indexOf('--');
+  const own = dd < 0 ? line : line.slice(0, dd);
+  let help = lead.some(helps) || own.some(helps);
 
   let cmd = top, parent: Command | undefined, i = 0;
   const path = ['pt', name];
   for (let subs; (subs = cmd.subCommands as Record<string, Command> | undefined); i++) {
-    while (help && (line[i] === '--help' || line[i] === '-h')) i++;
+    // Usage is asked for: flags are passed over to find of what.
+    let over = false;
+    while (help && i < own.length && isFlag(own[i]!)) { over ||= !helps(own[i]!); i += takesNext(globals, own[i]!) ? 2 : 1; }
     const w = line[i];
-    if (w === undefined || (help && isFlag(w))) return { cmd, parent, path };
+    if (w === undefined || (help && i >= own.length)) return { cmd, parent, path };
     if (isFlag(w)) throw new CliError(`${w === '--' ? w : nameOf(w)} is in the wrong place`, `flags go after the command: ${path.join(' ')} COMMAND …`);
-    if (!Object.hasOwn(subs, w)) return { cmd, parent, path, badToken: w };
+    if (!Object.hasOwn(subs, w)) return over ? { cmd, parent, path } : { cmd, parent, path, badToken: w };
     parent = cmd; cmd = subs[w]!; path.push(w);
   }
   const defs = (cmd.args ?? {}) as FlagDefs;
-  if (!Object.values(defs).some((d) => d.rest)) help ||= helpIn(line);
+  if (!Object.values(defs).some((d) => d.rest)) help ||= line.some(helps);
   if (help) return { cmd, parent, path };
-  const early = lead.find((w) => isFlag(w) && !defOf(w));
-  if (early) throw new CliError(`${nameOf(early)} is in the wrong place`, `flags of a command go after it: ${path.join(' ')} …`);
-  return { cmd, parent, path, args: readFlags(defs, [...lead, ...line.slice(i)]) };
+  const front = readLead(lead, globals, path.join(' ')), args = readFlags(defs, line.slice(i));
+  for (const key of Object.keys(front)) {
+    if (key === '_') continue;
+    if (Object.hasOwn(args, key)) throw new CliError(`--${key} was given more than once`);
+    args[key] = front[key];
+  }
+  return { cmd, parent, path, args };
 }

@@ -94,7 +94,7 @@ test('a flag it cannot use, or one typed before exec, is refused and nothing run
     [['--cwd', '/x', 'exec', 'app_1', '--', 'pwd'], '--cwd is in the wrong place'],
     [['--profile', 'exec', 'rm', 'app_1'], '--profile is in the wrong place'], [['--profile', 'rm', 'exec', 'app_1', '--', 'ls', '-h'], '--profile is in the wrong place'],
     [['exec', 'app_1', '--timeout', '0', '--', 'x'], '--timeout must be'], [['exec', 'app_1', '--timeout=-1', '--', 'x'], '--timeout must be'], [['exec', 'app_1', '--timeout', 'abc', '--', 'x'], '--timeout must be'],
-    [['exec', 'app_1', '--env', ',', '--', 'x'], '--env needs KEY=value'], [['exec', 'app_1', '--env', 'A', '--', 'x'], 'is not KEY=value'],
+    [['exec', 'app_1', '--env', ',', '--', 'x'], '--env names nothing'], [['exec', 'app_1', '--env', 'A', '--', 'x'], 'is not KEY=value'],
     [['exec', 'app_1', '--cwd', '/a', '--cwd', '/b', '--', 'x'], '--cwd was given more than once'], [['exec', 'app_1', 'ls', '-la'], 'unknown flag -l'],
     [['exec', 'app_1'], 'COMMAND is missing'], [['exec', 'app_1', '--'], 'COMMAND is missing'], [['exec', 'app_1', '--', ''], 'COMMAND is missing'],
   ], async ([args, says]) => {

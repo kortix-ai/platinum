@@ -10,8 +10,7 @@
 import { runCommand, showUsage, defineCommand, type CommandDef } from 'citty';
 import { VERSION } from './version';
 import { updateCheck } from './update';
-import { GLOBAL_ARGS, fail } from './util';
-import { readCommand } from './flags';
+import { fail } from './util';
 import { CliError } from './context';
 import { paint } from './output';
 import { initCommand } from './commands/init';
@@ -24,7 +23,7 @@ import { volumeCommand, STDIO_OPERAND } from './commands/volume';
 import { templateCommand } from './commands/template';
 import { workerCommand } from './commands/worker';
 import { regionsCommand } from './commands/regions';
-import { appCommand } from './commands/app';
+import { appListing, readApp } from './commands/app';
 import { keyCommand } from './commands/key';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
@@ -59,7 +58,7 @@ const main = defineCommand({
     template: templateCommand,
     worker: workerCommand,
     regions: regionsCommand,
-    app: appCommand,
+    app: appListing,   // for the list of commands; `pt app …` is runApp's, below
     key: keyCommand,
     secret: secretCommand,
     webhook: webhookCommand,
@@ -278,7 +277,7 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
 /** `pt app …` is read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
 async function runApp(): Promise<boolean> {
   try {
-    const t = readCommand(argv, 'app', appCommand, Object.keys(main.subCommands as object), GLOBAL_ARGS);
+    const t = readApp(argv, Object.keys(main.subCommands as object));
     if (!t) return false;
     if (t.badToken) unknownCommand(t);
     if (t.args) await t.cmd.run!({ args: t.args as any, rawArgs: argv, cmd: t.cmd });

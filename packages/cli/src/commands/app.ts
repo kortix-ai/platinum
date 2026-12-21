@@ -3,8 +3,11 @@ import { GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
+import { getToken } from '../auth';
+import { resolveSettings } from '../config';
+import { readCommand, type Typed } from '../flags';
 import { dockerfileOf, exposedPort, isFolder, pack, slugOf } from './appFolder';
-import { checkSettings, parseEnv, settingsOf } from './appSettings';
+import { checkSettings, entriesOf, parseEnv, settingsOf } from './appSettings';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
 
@@ -109,7 +112,7 @@ async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): P
     // An app that deploys from elsewhere and only shares the folder's name is not replaced by accident.
     if (!args.app && app.source?.kind !== 'source') throw new CliError(`the app ${slug} deploys from ${app.source?.kind === 'git' ? 'a repository' : 'an image'}`, `to replace that with this folder: --app ${slug}; for another app: --app other-name`);
     const given = FIRST_ONLY.filter((k) => args[k] !== undefined);
-    if (given.length) throw new CliError(`${given.map((k) => `--${k}`).join(', ')}: only for an app's first deploy, and ${slug} exists`, 'change variables with `pt app env`, the rest in the app\'s settings');
+    if (given.length) throw new CliError(`${given.map((k) => `--${k}`).join(', ')}: only for an app's first deploy, and this one exists`, 'change variables with `pt app env`, the rest in the app\'s settings');
   }
   const port = exposedPort(dockerfile);
   if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', 'give --port 3000, or add EXPOSE to the Dockerfile');
@@ -151,7 +154,7 @@ const deploy = defineCommand({
 });
 const ENV_ARGS = {
   set: { type: 'string', repeatable: true, description: '"K=V,K2=V2". Repeatable' },
-  secret: { type: 'string', repeatable: true, description: 'Secrets "K=V,K2=V2" (never shown again)' },
+  secret: { type: 'string', repeatable: true, description: 'Secrets "K=V,K2=V2" (never shown again). Repeatable' },
   unset: { type: 'string', repeatable: true, description: '"K,K2". Repeatable' },
 } as const;
 const env = defineCommand({
@@ -164,10 +167,10 @@ const env = defineCommand({
   run: handler(async (ctx, args) => {
     // Read before the API is asked: what is mistyped changes nothing.
     const set = parseEnv(args.set, 'set'), secret = parseEnv(args.secret, 'secret', true);
+    const gone = Object.fromEntries(entriesOf(args.unset, 'unset').map((k) => [k, null]));
     const app = await ctx.client.get(`/v1/apps/${args.id}`);
     if (!args.set && !args.secret && !args.unset) return render(app.runtime_env, ctx.output);
     const kept = Object.fromEntries(Object.keys(app.runtime_env ?? {}).map((k) => [k, { keep: true }]));
-    const gone = Object.fromEntries(String(args.unset ?? '').split(',').filter(Boolean).map((k) => [k, null]));
     const r = await ctx.client.patch(`/v1/apps/${args.id}`, { runtime_env: { ...kept, ...set, ...secret, ...gone } });
     await queued(ctx, args, args.id, r.deployment, 'saved, deploying');
   }),
@@ -236,10 +239,7 @@ const exec = defineCommand({
     // One word is a shell's command line only when no -- says it is a program.
     const body: Record<string, unknown> = { cmd: words.length === 1 && !c.rawArgs.includes('--') ? ['sh', '-c', words[0]] : words };
     if (args.cwd !== undefined) body.cwd = args.cwd;
-    if (args.env !== undefined) {
-      body.env = Object.fromEntries(Object.entries(parseEnv(args.env, 'env')).map(([k, v]) => [k, v.value]));
-      if (!Object.keys(body.env as object).length) throw new CliError('--env needs KEY=value');
-    }
+    if (args.env !== undefined) body.env = Object.fromEntries(Object.entries(parseEnv(args.env, 'env')).map(([k, v]) => [k, v.value]));
     if (args.timeout !== undefined) {
       const s = Number(args.timeout);
       if (!Number.isFinite(s) || s <= 0) throw new CliError('--timeout must be a positive number of seconds');
@@ -294,3 +294,21 @@ export const appCommand = defineCommand({
     rm, delete: rm,
   },
 });
+
+/** `app` in the list of `pt`'s commands, and no more than that. citty reads the other commands' lines, and must never
+ *  run one of these: a line that readApp did not take to be ours is refused here, whatever it says. */
+export const appListing = defineCommand({
+  meta: appCommand.meta,
+  run() { throw new CliError('this pt app line could not be read', 'write it as pt app COMMAND …; see pt app --help'); },
+});
+
+const FORMATS = ['table', 'json', 'yaml'];
+/** The `pt app` command a line names, ready to run; null when the line is for another command (../flags.ts). */
+export function readApp(words: string[], others: string[]): Typed | null {
+  const t = readCommand(words, 'app', appCommand, others, GLOBAL_ARGS);
+  if (!t?.args) return t;
+  const { profile, output } = resolveSettings({ profile: t.args.profile, output: t.args.output });
+  if (!FORMATS.includes(output)) throw new CliError(`${t.args.output ? '--output' : 'the default output'} is not table, json or yaml`, t.args.output ? undefined : 'it comes from PLATINUM_OUTPUT or the profile');
+  if (!getToken(profile)) throw new CliError(`not authenticated${t.args.profile ? ' for the profile given with --profile' : ''}`, 'run `pt login` to sign in, or set PLATINUM_API_KEY');
+  return t;
+}

@@ -72,7 +72,7 @@ test('a line names one command: flags of every command go before app or after th
   expect(line('app', 'domain', 'rm')).toEqual({ path: 'domain rm', args: { _: [] } });
   for (const [words, says] of [
     [['app', '--profile', 'deploy', 'list'], '--profile is in the wrong place'], [['app', 'domain', '-q', 'rm'], '-q is in the wrong place'], [['app', '--', 'list'], '-- is in the wrong place'],
-    [['--wait', 'app', 'deploy', 'a'], '--wait is in the wrong place'], [['--wait', 'x', 'app', 'deploy', 'a'], '--wait is in the wrong place'], [['--profile', 'a', 'app', 'list', '--profile', 'b'], '--profile was given more than once'],
+    [['--wait', 'app', 'deploy', 'a'], '--wait is in the wrong place'], [['--wait', 'x', 'app', 'deploy', 'a'], '--wait is in the wrong place'], [['-q', 'true', 'app', 'list'], 'a word is in the wrong place'], [['-q', 'app', 'deploy', 'true', 'a'], 'only ID is expected'], [['--Profile=p', 'app', 'list'], '--Profile is in the wrong place'], [['--profile', 'a', 'app', 'list', '--profile', 'b'], '--profile was given more than once'],
   ] as const) expect(() => line(...words)).toThrow(says);
 });
 
@@ -81,7 +81,7 @@ test('a line for another command is left alone', () => {
 });
 
 test('usage is shown for --help and for no command; after -- it is the words of a command that passes them on', () => {
-  for (const words of [['app'], ['app', '--help'], ['app', '--help', 'deploy'], ['--help', 'app', 'deploy'], ['app', 'deploy', 'a', '--', '-h'], ['app', 'deploy', '--bogus', '-h']]) expect([words, line(...words)?.usage]).toEqual([words, true]);
+  for (const words of [['app'], ['app', '--help'], ['app', '--help', 'deploy'], ['--help', 'app', 'deploy'], ['app', 'deploy', 'a', '--', '-h'], ['app', 'deploy', '--bogus', '-h'], ['app', '--profile', 'p', 'deploy', '--help'], ['app', '--bogus', 'x', '--help']]) expect([words, line(...words)?.usage]).toEqual([words, true]);
   expect(line('app', 'exec', 'a', '--', 'ls', '--help')).toEqual({ path: 'exec', args: { _: ['a', 'ls', '--help'], id: 'a', command: 'ls' } });
   expect(line('app', 'deplpy')).toEqual({ path: '', bad: 'deplpy' }); expect(line('app', 'constructor')).toEqual({ path: '', bad: 'constructor' });
 });

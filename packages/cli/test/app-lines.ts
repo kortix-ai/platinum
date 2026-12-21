@@ -4,13 +4,14 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+/** The CLI to run: PT_MAIN is another checkout's src/main.ts, to compare with. */
 const MAIN = process.env.PT_MAIN ?? join(import.meta.dir, '..', 'src', 'main.ts');
 
 /** A body with its keys in order: which one was set first says nothing. */
 const sorted = (v: any): any => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
 
 /**
- * What each line did: its exit code, then `help` and what the usage is of, or the requests it made and why it failed. Eight at a time. The API
+ * What each line did, its URL written as `URL`: its exit code, then `help` and what the usage is of, or the requests it made and why it failed. Eight at a time. The API
  * tells the lines apart by the path its URL starts with; `URL` in a line stands for that URL.
  */
 export async function outcomes(lines: readonly (readonly string[])[]): Promise<{ did: string; err: string }[]> {
@@ -39,7 +40,7 @@ export async function outcomes(lines: readonly (readonly string[])[]): Promise<{
       });
       const [text, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
       const why = /✗ (.*)/.exec(err)?.[1];
-      out[c.n] = { err, did: [code, ...(text.includes('USAGE') && code === 0 ? [`help ${/\(([a-z ]+?)( v[\d.]+)?\)/.exec(text)?.[1]}`] : seen[c.n]!), ...(why ? [why] : [])].join(' | ') };
+      out[c.n] = { err, did: [code, ...(text.includes('USAGE') && code === 0 ? [`help ${/\(([a-z ]+?)( v[\d.]+)?\)/.exec(text)?.[1]}`] : seen[c.n]!), ...(why ? [why] : [])].join(' | ').replaceAll(url, 'URL') };
     }
   }));
   server.stop(true);

@@ -5,12 +5,22 @@ import { CliError } from '../context';
 
 type EnvIn = Record<string, { value: string; secret?: boolean }>;
 
+/** The entries of "A,B", or of a list of those. One that has none is refused: something was meant by it. */
+export function entriesOf(raw: unknown, flag: string): string[] {
+  return (raw === undefined ? [] : [raw].flat()).flatMap((one) => {
+    const entries = String(one).split(',').filter(Boolean);
+    if (!entries.length) throw new CliError(`--${flag} names nothing`);
+    return entries;
+  });
+}
+
 /** "K=V,K2=V2", or a list of them, as the API's env map. */
 export function parseEnv(raw: unknown, flag: string, secret = false): EnvIn {
   const env: EnvIn = {};
-  for (const [n, kv] of String(raw ?? '').split(',').filter(Boolean).entries()) {
+  for (const [n, kv] of entriesOf(raw, flag).entries()) {
     const i = kv.indexOf('=');
     if (i < 1) throw new CliError(`--${flag}: entry ${n + 1} is not KEY=value`, 'a comma starts the next entry');
+    if (kv.startsWith('__proto__=')) throw new CliError(`--${flag}: entry ${n + 1} has a name no variable can have`);   // it would vanish from the map
     env[kv.slice(0, i)] = { value: kv.slice(i + 1), ...(secret ? { secret: true } : {}) };
   }
   return env;
