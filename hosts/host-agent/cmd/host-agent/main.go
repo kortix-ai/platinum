@@ -839,6 +839,7 @@ func main() {
 	tuneKSM()
 	tuneGuestRAMHugePages()
 	initLaunchMode()
+	checkGPULaunch() // gpu.go: before register() reports a GPU count
 	go chScopeIndexLoop()
 	var err error
 	// Unconditional: this used to be nil unless PT_REGIONAL_CACHE_ENABLED=1,
@@ -5994,8 +5995,8 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	}
 	// CH's launcher starts now, behind a gate (chprelaunch.go), so systemd builds
 	// its scope while the rootfs is cloned and the TAP is set up: ~25 ms of every
-	// create. A launch with GPUs keeps the classic path, because its capabilities
-	// depend on the devices it is handed.
+	// create. A launch with GPUs keeps the classic path, because the limit it pins
+	// guest RAM under goes in front of the privilege drop (withPinLimit).
 	chLog := openLogShared(jailDir, "ch.log")
 	var pre *chPrelaunch
 	if gpus == 0 {

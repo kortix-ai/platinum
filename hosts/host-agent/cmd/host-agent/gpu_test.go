@@ -31,6 +31,16 @@ func newGPUTree(t *testing.T) *gpuTree {
 	prevRoot := dataRoot
 	dataRoot = g.root // the devices' locks
 	prev := []any{gpuSysfs, gpuVFIODir, gpuProcRoot, gpuGroupBusy, gpuPoll, gpuRetryPause, gpuDevices}
+	gpuLaunchErr = nil
+	prevRead, prevWrite := chACLRead, chACLWrite
+	acls := &sync.Map{}
+	chACLRead = func(p string) (posixACL, error) {
+		if a, ok := acls.Load(p); ok {
+			return a.(posixACL), nil
+		}
+		return aclFromMode(0o600), nil
+	}
+	chACLWrite = func(p string, a posixACL) error { acls.Store(p, a.normalize()); return nil }
 	gpuSysfs, gpuVFIODir, gpuProcRoot = g.root+"/sys", g.root+"/vfio", g.root+"/proc"
 	gpuPoll, gpuRetryPause = time.Millisecond, time.Millisecond
 	gpuGroupBusy = func(group string) bool { g.mu.Lock(); defer g.mu.Unlock(); return g.busy[group] }
@@ -46,6 +56,7 @@ func newGPUTree(t *testing.T) *gpuTree {
 		gpuSysfs, gpuVFIODir, gpuProcRoot = prev[0].(string), prev[1].(string), prev[2].(string)
 		gpuGroupBusy, gpuPoll, gpuRetryPause = prev[3].(func(string) bool), prev[4].(time.Duration), prev[5].(time.Duration)
 		gpuDevices, dataRoot = prev[6].([]*gpuDevice), prevRoot
+		chACLRead, chACLWrite, gpuLaunchErr = prevRead, prevWrite, nil
 	})
 	for _, d := range []string{"/sys/bus/pci/drivers/vfio-pci", "/sys/bus/pci/drivers/nvidia", "/vfio", "/proc"} {
 		g.must(os.MkdirAll(g.root+d, 0o755))
@@ -76,6 +87,12 @@ func (g *gpuTree) device(bdf, class, group, driver, resetMethods string) {
 	g.must(os.Symlink(grp, dev+"/iommu_group"))
 	g.must(os.Symlink(dev, grp+"/devices/"+bdf))
 	g.must(os.Symlink(dev, g.root+"/sys/bus/pci/drivers/"+driver+"/"+bdf))
+}
+
+// canOpen reports whether uid, not root, gets read and write on a VFIO node.
+func (g *gpuTree) canOpen(name string, uid int) bool {
+	a, _ := chACLRead(gpuNode(name))
+	return a.effectiveUserPerm(uint32(uid)) == aclPermR|aclPermW || a.base(aclOther) != 0
 }
 
 // hypervisor is a process that runs the sandbox with the devices.
@@ -318,6 +335,46 @@ func TestGPURestartAdoptsLiveVM(t *testing.T) {
 	if gpusOf("sbx_new") != 1 {
 		t.Fatal("the sweep took a booting sandbox's GPU")
 	}
+}
+
+// The hypervisor's user opens the node of its own device only while its sandbox
+// holds it: the access goes before the wait for the last holder, so nothing it
+// left behind can take the device once that holder is gone.
+func TestGPUNodeIsOpenOnlyWhileAssigned(t *testing.T) {
+	const uid = 421
+	g := newGPUTree(t)
+	g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
+	g.device(gpuB, "0x030200", "2", "vfio-pci", "flr")
+	g.must(chACLWrite(gpuNode("1"), aclFromMode(0o666))) // a udev rule's doing
+	startGPUs()
+	waitGPU(t, "both free", func() bool { return gpuStateOf(gpuA) == "free" && gpuStateOf(gpuB) == "free" })
+	grant := func(sbx string, bdfs ...string) error {
+		chUIDs.mu.Lock()
+		defer chUIDs.mu.Unlock()
+		return grantGPUs(sbx, gpuDeviceArgs(bdfs), uid, func(string) error { return nil })
+	}
+	claim, got, err := claimGPUs("sbx_a", 1)
+	g.must(err)
+	if g.canOpen("1", uid) {
+		t.Fatal("open before the launch")
+	}
+	g.must(grant("sbx_a", got...))
+	if !g.canOpen("1", uid) || g.canOpen("1", uid+1) || g.canOpen("2", uid) {
+		t.Fatal("want group 1 open to its user alone")
+	}
+	if err := grant("sbx_b", gpuA); err == nil {
+		t.Fatal("another sandbox's launch was let into the device")
+	}
+	g.hold("1", true) // the hypervisor is still dying
+	releaseGPUs(claim)
+	waitGPU(t, "node closed", func() bool { return !g.canOpen("1", uid) })
+	if gpuStateOf(gpuA) != "resetting" {
+		t.Fatalf("closed only once the device was %s", gpuStateOf(gpuA))
+	}
+	if err := grant("sbx_a", gpuA); err == nil {
+		t.Fatal("a launch that lost its device was let into it")
+	}
+	g.hold("1", false)
 }
 
 // The sweep looks at /proc without the lock. A VM that exits in that window and
@@ -702,9 +759,6 @@ func TestGPUVMArguments(t *testing.T) {
 	if gpuDeviceArgs(nil) != nil || gpuReadyTimeout(0, 65536) != guestReadyTimeout() {
 		t.Fatal("a VM without GPUs changed")
 	}
-	if got := strings.Join(chKeepCaps(gpuDeviceArgs([]string{gpuA, gpuB})), ","); got != "ipc_lock" {
-		t.Fatalf("a launch with GPUs keeps %q, want ipc_lock to pin guest RAM", got)
-	}
 }
 
 // The watchdog in kill mode destroys a boot it gives up on, disk included: it
@@ -719,4 +773,124 @@ func TestBootGraceOutlastsAGPUBoot(t *testing.T) {
 	if got := bootGrace(0, 32768); got != 30*time.Second {
 		t.Errorf("a boot without GPUs: grace %s, want PT_BOOT_GRACE_S as it was", got)
 	}
+}
+
+// A launch refused its device never reaches the hypervisor; one that holds it
+// opens its node as a uid no other VM has.
+func TestGPULaunchRefusedItsDeviceNeverRuns(t *testing.T) {
+	h := newPerVMHarness(t)
+	g := newGPUTree(t)
+	g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
+	snapshotLaunchState(t)
+	src, _ := fakeCH(t)
+	setLaunchMode(launchMode{SystemdRun: true, Reason: "pt-vms.slice not loaded"})
+	ran := filepath.Join(t.TempDir(), "ran")
+	g.must(os.WriteFile(src, []byte("#!/bin/sh\necho x >> "+ran+"\n"), 0o755))
+	fakeSetpriv(t, false)
+	fakePrlimit(t, 0)
+	startGPUs()
+	_, got, err := claimGPUs("sbx_gpu", 1)
+	g.must(err)
+	jail := h.jail("sbx_gpu")
+	args := append(bootArgs("sbx_gpu"), gpuDeviceArgs(got)...)
+	if _, err := startCH("sbx_other", 1, 512, args, nil); err == nil {
+		t.Fatal("launched with a device it does not hold")
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Fatal("the hypervisor ran after its grant was refused")
+	}
+	cmd, err := startCH("sbx_gpu", 1, 512, args, nil)
+	g.must(err)
+	g.must(cmd.Wait())
+	if _, err := os.Stat(ran); err != nil {
+		t.Fatal("the hypervisor did not run")
+	}
+	if uid := h.owner(jail)[0]; !chPerVMInRange(uid) || !g.canOpen("1", uid) || g.canOpen("1", uid+1) {
+		t.Fatalf("jail owner %d: want a uid of its own that alone opens the node", uid)
+	}
+}
+
+// A recording that fails leaves no entry behind that nothing would revoke.
+func TestGPUGrantIsRecordedFirst(t *testing.T) {
+	g := newGPUTree(t)
+	g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
+	startGPUs()
+	_, got, err := claimGPUs("sbx_a", 1)
+	g.must(err)
+	full := errors.New("no space")
+	if err := grantGPUs("sbx_a", gpuDeviceArgs(got), 421, func(string) error { return full }); !errors.Is(err, full) {
+		t.Fatalf("got %v", err)
+	}
+	if g.canOpen("vfio", 421) || g.canOpen("1", 421) {
+		t.Fatal("granted without a record")
+	}
+}
+
+// A host offers GPUs only with a uid per VM and a launch that works. Otherwise
+// they are quarantined with the reason and their nodes closed; a live VM keeps its
+// own until it gives it back.
+func TestGPUsAreNotOfferedWhereTheyCannotLaunch(t *testing.T) {
+	const uid = 421 // a dead VM's in group 2, sbx_live's in group 1
+	for _, tc := range []struct {
+		name, perVM, shared, drop string
+		prlimit                   int
+		why                       string // "" = offered
+	}{
+		{"uid per VM", "1", "", "1", 0, ""},
+		{"uid per VM and a broken prlimit", "1", "", "1", 1, "exit status 1"},
+		{"shared user", "", "platinum-vmm", "1", 0, "GPUs need PT_CH_UID_PER_VM=1 in host.env"},
+		{"uid 0 without capabilities", "", "", "1", 0, "GPUs need PT_CH_UID_PER_VM=1 in host.env"},
+		{"no drop", "", "", "", 0, "GPUs need PT_CH_UID_PER_VM=1 in host.env"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newGPUTree(t)
+			fakeCH(t)
+			fakeSetpriv(t, false)
+			fakePrlimit(t, tc.prlimit)
+			t.Setenv(chUIDPerVMEnv, tc.perVM)
+			t.Setenv(chUIDEnv, tc.shared)
+			t.Setenv(chPrivDropEnv, tc.drop)
+			g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
+			g.device(gpuB, "0x030200", "2", "vfio-pci", "flr")
+			g.hypervisor("4242", "sbx_live", gpuA)
+			for _, group := range []string{"1", "2"} {
+				g.must(chACLWrite(gpuNode(group), aclFromMode(0o600).withUser(uid, aclPermR|aclPermW)))
+			}
+			initGPUs()
+			checkGPULaunch()
+			if tc.why == "" {
+				if gpuCapacity() != 2 {
+					t.Fatalf("not offered: %v", gpuReport())
+				}
+				startGPUResets()
+				waitGPU(t, "B free", func() bool { return gpuStateOf(gpuB) == "free" })
+				return
+			}
+			if gpuCapacity() != 1 || !strings.Contains(gpuReport()[1]["why"], tc.why) {
+				t.Fatalf("want B quarantined for %q: %v", tc.why, gpuReport())
+			}
+			if g.canOpen("2", uid) || !g.canOpen("1", uid) {
+				t.Fatal("want the node no live VM holds closed, and the live VM's left alone")
+			}
+			g.must(os.RemoveAll(g.root + "/proc/4242"))
+			releaseGPUs(gpuClaimOf("sbx_live"))
+			waitGPU(t, "A quarantined", func() bool { return gpuStateOf(gpuA) == "quarantined" && !g.canOpen("1", uid) })
+		})
+	}
+}
+
+// fakePrlimit stands in for prlimit: it exits with code, or execs what follows.
+func fakePrlimit(t *testing.T, code int) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "prlimit")
+	body := "#!/bin/sh\nshift\nexec \"$@\"\n"
+	if code != 0 {
+		body = fmt.Sprintf("#!/bin/sh\nexit %d\n", code)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prev := prlimitBinary
+	prlimitBinary = p
+	t.Cleanup(func() { prlimitBinary = prev })
 }
