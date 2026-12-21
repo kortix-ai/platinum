@@ -160,10 +160,10 @@ export const platform = {
         // deploy. apps/monitor.ts gives the live VM its policy (syncSleepPolicy).
         type: 'persistent', auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 0, auto_resume: false,
         metadata: { persistent: true, app_id: app.id },
-        // PORT is the exposed port, so a framework that binds $PORT listens where
-        // it is checked and served. The user's own PORT wins.
+        // A framework that binds $PORT listens where it is checked and served. The user's own PORT wins.
+        // The port is not exposed: the app's route names it (sandboxProxy.ts appRouteOf),
+        // and an exposed one would open the VM's preview URL past the app's access rule.
         envVars: { PORT: String(cfg.port), ...decryptEnv(d.envSnapshot) },
-        expose: [{ port: cfg.port, public: true }],
         skipWarmPool: true,
         ...(cfg.cpu ? { cpu: cfg.cpu } : {}), ...(cfg.ram_mb ? { ram_mb: cfg.ram_mb } : {}), ...(cfg.disk_gb ? { disk_gb: cfg.disk_gb } : {}),
         ...(cfg.region ? { region: cfg.region } : {}),
