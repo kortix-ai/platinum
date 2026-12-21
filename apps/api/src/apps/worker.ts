@@ -239,7 +239,8 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
     return TUNING.pollMs;
   }
   lastLook.delete(c.d.id);
-  if (late) { await on.stopBuild(c.d, templateId); b = await on.buildState(templateId); }
+  await on.stopBuild(c.d, templateId); // also one that failed while a retry of it was being queued
+  if (late) b = await on.buildState(templateId);
   const secrets = await buildSecrets(c.d, templateId);
   const close = closeBuild(c.d, templateId, b.logs, secrets);
   if (b.state === 'ready') {
@@ -264,10 +265,10 @@ async function buildSecrets(d: DeploymentRow, templateId: string): Promise<strin
   const tokens = await on.buildTokens(templateId);
   return tokens ? [...own, ...tokens] : d.source.connection_id && !d.source.token_enc ? null : own;
 }
-/** The last of an ended build's output, and its command's secrets with it: they are what it is redacted by. */
+/** The last of an ended build's output, and the secrets out of all else that is kept of it: they are what it is redacted by. */
 const closeBuild = (d: DeploymentRow, templateId: string, logs: string, secrets: string[] | null) => async (tx: Tx) => {
   await followBuildLog(tx, d.id, logs, true, secrets);
-  await on.forgetBuildSecrets(templateId, tx);
+  await on.forgetBuildSecrets(templateId, secrets, tx);
 };
 
 /** The line of a failed build's output that says why. */
@@ -420,8 +421,8 @@ async function closeAbandonedBuild(c: Claim, app: AppRow): Promise<void> {
   const id = await on.findBuild(app, d);
   if (!id) return;
   await on.stopBuild(d, id);
-  // Done before, and the process ended right after: the tokens go in the same transaction as the output.
-  if (d.source.kind === 'git' && !await on.buildTokens(id)) return;
+  // Done before, and what comes after it is tried again: the secrets go last, once the output is kept.
+  if (await on.secretsForgotten(id)) return;
   const secrets = await buildSecrets(d, id);
   await c.write({ leaseExpiresAt: later(TUNING.leaseMs) }, { also: closeBuild(d, id, (await on.buildState(id)).logs, secrets) });
 }

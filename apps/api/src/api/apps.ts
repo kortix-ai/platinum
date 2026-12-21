@@ -22,8 +22,10 @@ import { apps, appDeployments, appRuntime, gitConnections } from '../apps/schema
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
-import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
+import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
 import { refusalText } from '../apps/loopback';
+import { capUtf8, execArgv } from '../apps/exec';
+import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
   AppGone, SourceMoving, act, cancelDeploy, cancelPending, createApp, deploymentRef, deploymentView, editedSince, liveRelease,
   maskSource, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, waitForEnd, wanted, type Acting,
@@ -44,7 +46,8 @@ import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit } from '../audit';
 import { orgScope } from './_helpers';
-import { liveUtil } from './sandboxes';
+import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
+import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
 import { creditGateBlockReason } from '../billingGate';
 import { isOverLimit } from '../spendLimits';
@@ -478,6 +481,16 @@ async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefi
   )).limit(1);
   return { app, auth, id };
 }
+
+/** One word of a command: a NUL cannot be carried in an argv. */
+const execWord = (max: number) => z.string().max(max).refine((s) => !s.includes('\0'), 'must not contain NUL');
+const ExecBody = z.object({
+  cmd: z.array(execWord(4096)).min(1).max(64).refine((a) => a[0] !== '', 'the first word is the program to run; it must not be empty'),
+  cwd: execWord(1024).min(1).optional(),
+  env: z.record(EnvKeyZ, execWord(8192))
+    .refine((o) => Object.keys(o).length <= 64, 'at most 64 env vars').optional(),
+  timeout_ms: z.number().int().min(100).max(MAX_EXEC_TIMEOUT_MS).default(30_000),
+});
 
 /** Scale to zero: idle minutes before the VM sleeps (at most a day); 0 or null = always on. */
 const SleepZ = z.number().int().min(0).max(1440).nullable().optional();
@@ -1018,7 +1031,61 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } catch (e: any) {
       return c.json({ error: 'log fetch failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
     }
+  })
+
+  // One command in the live VM, answered when it ends. Not retried: the command
+  // may have run. The audit row names the app only, never the command or env.
+  .post('/:id/exec', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app, auth } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    if (Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'apps', 'write')) {
+      return c.json({ error: 'insufficient scope', code: 'insufficient_scope', required: 'apps:write' }, 403);
+    }
+    const body = ExecBody.parse(await c.req.json());
+    // What the owner asked for, not what the VM has got to: a stop is written before its VM is down.
+    if (app.stoppedAt) return c.json({ error: 'the app is stopped', code: 'not_running', state: 'stopped' }, 409);
+    if (!app.currentSandboxId) return c.json({ error: 'the app has no live release yet', code: 'not_running' }, 409);
+    // Its VM is found running and its idle time starts again in one write, so it cannot fall asleep before the
+    // command starts. While the command runs, execInvm writes it again every 30 s; the shortest sleep is a minute.
+    const [awake] = await db.update(sandboxes).set({ lastActivityAt: sqlExpr`now()` })
+      .where(and(eq(sandboxes.id, app.currentSandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
+    if (!awake) {
+      const state = await liveVmState(app.currentSandboxId);
+      if (state === 'stopped' && sleepMinutesOf(app) > 0) return c.json({ error: 'the app is sleeping', code: 'not_running', state: 'sleeping' }, 409);
+      return c.json({ error: `the app's VM is ${state}`, code: 'not_running', state }, 409);
+    }
+    await audit(auth, 'app.exec', app.id, c);
+    const { execInvm } = await import('../invmAgent');
+    const start = Date.now();
+    let r: Awaited<ReturnType<typeof execInvm>>;
+    try {
+      r = await execInvm(app.currentSandboxId, execArgv(body.cmd, body.cwd, body.env), body.timeout_ms, MAX_RPC_REPLY_BYTES);
+    } catch (e: any) {
+      // The command ran and its output is over the reply cap: a typed 413, as sandbox /exec answers.
+      if (isRpcReplyTooLarge(e)) return c.json(execOutputTooLarge(e?.maxBytes), 413);
+      return c.json({ error: 'exec failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
+    }
+    const out = capUtf8(String(r.stdout ?? '')), err = capUtf8(String(r.stderr ?? ''));
+    return c.json({
+      exit_code: typeof r.exit_code === 'number' ? r.exit_code : -1,
+      stdout: out.text, stderr: err.text,
+      duration_ms: Date.now() - start,
+      truncated: out.cut || err.cut,
+      // The guest's own word when the command did not run or did not end: "timeout", or why it could not start.
+      ...(r.ok === false ? { timed_out: r.error === 'timeout', error: r.error ?? 'the command failed' } : {}),
+    });
   });
+
+function execOutputTooLarge(maxBytes: number = MAX_RPC_REPLY_BYTES) {
+  return {
+    error: `the command ran, but its output (stdout and stderr together) is larger than the ${maxBytes / (1024 * 1024)} MiB one call can carry, `
+      + 'so it was not returned. Sending the call again runs the command again. Redirect the output to a file '
+      + '(`cmd > /tmp/out.log 2>&1`) and read it in parts.',
+    code: 'output_too_large',
+    max_bytes: maxBytes,
+  };
+}
 
 async function loadRelease(c: any): Promise<{ app?: AppRow; d?: DeploymentRow; auth: AuthCtx }> {
   const { app, auth } = await loadApp(c);

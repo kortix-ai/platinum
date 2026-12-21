@@ -16,7 +16,7 @@ type EnvMap = Record<string, AppEnvValue>;
 type StoredEnv = Record<string, AppEnvValue | string> | null | undefined;
 
 /** POSIX names only: the guest sources /etc/pt-env and a build exports them in a shell. */
-const EnvKeyZ = z.string().max(256).regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'letters, digits and _ only, not starting with a digit');
+export const EnvKeyZ = z.string().max(256).regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'letters, digits and _ only, not starting with a digit');
 const EnvValueZ = z.object({ value: z.string().max(64 * 1024).refine((v) => !v.includes('\0'), 'must not contain NUL'), secret: z.boolean().optional() });
 
 /** A record parser drops a key named __proto__ without a word, so it is refused before one runs. */
