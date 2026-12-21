@@ -18,7 +18,7 @@ class Cloud:
     """Two GPUs, a control plane, a host and its guests. `broken` names what goes wrong."""
     def __init__(self, broken=""):
         self.broken, self.box, self.n, self.deleted, self.killed, self.agent = broken, {}, 0, [], [], 100
-        self.vms, self.leaked, self.theirs = {}, set(), [THEIRS]
+        self.vms, self.leaked, self.theirs = {}, {}, [THEIRS]   # leaked: card → whose stop or death kept it
         self.box[THEIRS] = {"id": THEIRS, "name": "theirs", "state": "running", "cards": [], "pid": 7}
 
     def free(self):
@@ -29,6 +29,7 @@ class Cloud:
         return 2 - sum(len(b["cards"]) for b in self.box.values() if b["state"] == "running")
 
     def boot(self, b, gpus):
+        self.leaked = {c: o for c, o in self.leaked.items() if o != b["id"]}   # as the host agent: a claim first releases its owner's
         cards = CARDS[:gpus] if self.broken == "same card" or (self.broken == "same card after restart" and self.agent > 100 and not self.killed) else self.free()[:gpus]
         b.update(cards=cards, state="running" if len(cards) == gpus else "failed-start", pid=1000 + self.n)
         self.n += 1
@@ -45,8 +46,10 @@ class Cloud:
             return 200, list(self.box.values())
         if path == "/v1/sandboxes":
             if br == "near name" and NEAR not in self.box:   # someone else's, whose name starts like ours
-                self.box[NEAR] = {"id": NEAR, "name": body["name"] + "0", "state": "running", "cards": [], "pid": 8}
+                self.box[NEAR] = {"id": NEAR, "name": body["name"] + "x", "state": "running", "cards": [], "pid": 8}
                 self.theirs.append(NEAR)
+            if br in ("their metadata", "their odd metadata"):   # anyone can write these
+                self.box[THEIRS]["metadata"] = {"clonedFrom": f"sbx_{0:022d}" if br == "their metadata" else {"a": [1]}, "forkedFrom": [2]}
             if br in ("their id in a 409", "their id in a 201"):
                 return int(br[-3:]), {"id": THEIRS, "code": "conflict"}
             if br == "504 on create":
@@ -80,6 +83,8 @@ class Cloud:
             return 200, {"gpu_seconds": 5 if br == "no usage" else 5 + self.tick()}
         if op == "stop" and not body:
             b["state"] = "stopped"
+            if br == "stop leaks a gpu":
+                self.leaked = {c: sid for c in b["cards"]}
             if br != "stop leaves the vm":
                 self.lost(b)
             return 202, {}
@@ -91,7 +96,7 @@ class Cloud:
             return self.exec(b, body["cmd"])
         if op == "clone" and br in ("clone works", "clone's answer is lost"):
             c = {"id": f"sbx_{self.n:022d}", "name": "copy", "gpus": 1, "metadata": {"clonedFrom": sid}}
-            self.boot(c, 1); self.box[c["id"]] = c
+            self.boot(c, 1); self.box[c["id"]] = c; self.theirs.append(c["id"])   # not provably ours: left, and reported
             return (201, {"id": c["id"], "cloned_from": sid}) if br == "clone works" else (504, None)
         return 409, {"code": "gpu_unsupported"}
 
@@ -157,7 +162,7 @@ class Cloud:
         if op == "kill":
             self.killed.append(sid); self.lost(b); b.update(state="failed-start")
             if self.broken == "kill leaks a gpu":
-                self.leaked = set(b["cards"])
+                self.leaked = {c: sid for c in b["cards"]}
         elif self.broken == "other host":
             raise e2e.Bad(f"on the host, exit 1: 0 hypervisors for {sid}, want exactly 1")
         return json.dumps({"pid": b["pid"], "start": "1", "gpus": [f"0000:0{CARDS.index(c) + 1}:00.0" for c in b["cards"]]})
@@ -211,7 +216,7 @@ class Script(unittest.TestCase):
             "no usage": "GPU-seconds", "residue": "PT_GPU_SCRUB_CMD", "lost create": "HTTP 504",
             "their id in a 409": "HTTP 409", "their id in a 201": "HTTP 201", "their id in a 503": "resource gpu",
             "stop leaves the vm": "is left after its stop", "delete leaves the vm": "is left after its delete",
-            "kill leaks a gpu": "is failed-start", "same card after restart": "another card (UUID), which works",
+            "kill leaks a gpu": "is failed-start", "stop leaks a gpu": "is failed-start", "same card after restart": "another card (UUID), which works",
             "clone works": "clone {} → 409", "clone's answer is lost": "clone {} → 409",
         }.items():
             with self.subTest(broken):
@@ -221,6 +226,8 @@ class Script(unittest.TestCase):
                 self.assertRegex(out, r"✗.*" + re.escape(word))
                 self.assertNotIn("RESULT: PASSED", out)
                 self.clean(cloud)
+                if broken.startswith("clone"):
+                    self.assertIn("by hand", out)
                 if broken in ("504 on create", "empty id"):
                     self.assertEqual((cloud.killed, r.n["PASS"]), ([], 1), out)
 
@@ -236,36 +243,53 @@ class Script(unittest.TestCase):
         self.assertEqual(run(host=False)[0], 2)
 
     def test_a_name_that_starts_like_ours_is_not_ours(self):
+        for broken, want in (("their odd metadata", 0), ("their metadata", 1)):
+            rc, r, out, cloud = run(broken)
+            self.assertEqual((rc, r.n["FAIL"], r.n["INCONCLUSIVE"]), (want, 0, want), out)
+            self.assertEqual(f"{THEIRS} says it is a copy" in out, bool(want), out)
+            self.assertNotIn(THEIRS, cloud.deleted)
+            self.clean(cloud)
         rc, _, out, cloud = run("near name")
         self.assertEqual(rc, 0, out)
         self.assertEqual(list(cloud.box), [THEIRS, NEAR])
 
-    def test_a_reused_pid_is_not_signalled(self):
+    def test_only_the_named_process_is_signalled(self):
         sid = "sbx_" + "A" * 26
-        for reused in (False, True):
-            with tempfile.TemporaryDirectory() as d:
+        for case in ("the same", "reused", "no socket", "other binary"):
+            with self.subTest(case), tempfile.TemporaryDirectory() as d:
                 sock, p = f"{d}/{sid}/api.sock", f"{d}/proc/4242"
-                os.makedirs(p); os.makedirs(os.path.dirname(sock)); open(sock, "w").close()
-                write = lambda name, text: open(f"{p}/{name}", "w").write(text) and None
-                write("cmdline", f"cloud-hypervisor\0--api-socket\0{sock}\0"); os.symlink("/x/cloud-hypervisor", p + "/exe")
-                write("status", f"Uid:\t{os.getuid()}\t{os.getuid()}\n")
-                stat = lambda start: write("stat", "4242 (x) " + " ".join(["0"] * 19 + [start]))
+                os.makedirs(p); os.makedirs(os.path.dirname(sock))
+
+                def write(path, text):
+                    with open(path, "w") as f:
+                        f.write(text)
+                if case != "no socket":
+                    write(sock, "")
+                write(p + "/cmdline", f"cloud-hypervisor\0--api-socket\0{sock}\0")
+                os.symlink("/x/python3" if case == "other binary" else "/x/cloud-hypervisor", p + "/exe")
+                write(p + "/status", f"Uid:\t{os.getuid()}\t{os.getuid()}\n")
+                stat = lambda start: write(p + "/stat", "4242 (x) " + " ".join(["0"] * 19 + [start]))
                 stat("77")
                 sent = []
 
                 def opened(pid):   # the process ends and its pid goes to another VM of the name, just now
-                    if reused:
+                    if case == "reused":
                         stat("99")
                     return pid + 1
-                with mock.patch.dict(os.environ, PT_PROC=d + "/proc"), mock.patch.object(sys, "argv", ["-c", sid, "kill", "4242", "77"]), \
-                        mock.patch.object(os, "pidfd_open", opened, create=True), mock.patch.object(os, "kill", lambda *a: self.fail("os.kill")), \
-                        mock.patch.object(e2e.signal, "pidfd_send_signal", lambda *a: sent.append(a), create=True), contextlib.redirect_stdout(io.StringIO()):
-                    if reused:
-                        with self.assertRaises(SystemExit):
+
+                def script(*args):
+                    out = io.StringIO()
+                    with mock.patch.dict(os.environ, PT_PROC=d + "/proc"), mock.patch.object(sys, "argv", ["-c", sid, *args]), \
+                            mock.patch.object(os, "pidfd_open", opened, create=True), mock.patch.object(os, "kill", lambda *a: self.fail("os.kill")), \
+                            mock.patch.object(e2e.signal, "pidfd_send_signal", lambda *a: sent.append(a), create=True), contextlib.redirect_stdout(out):
+                        try:
                             exec(e2e.VMM, {})
-                    else:
-                        exec(e2e.VMM, {})
-                self.assertEqual(sent, [] if reused else [(4243, e2e.signal.SIGKILL)])
+                        except SystemExit as e:
+                            return out.getvalue() if e.code == 0 else e.code
+                    return out.getvalue()
+                self.assertEqual([v["pid"] for v in json.loads(script("gone", "0"))], [4242], "it is there, with or without its socket")
+                said = script("kill", "4242", "77")
+                self.assertEqual(sent, [(4243, e2e.signal.SIGKILL)] if case == "the same" else [], said)
 
     def test_an_interrupt_cleans_up_and_is_not_a_pass(self):
         rc, _, out, cloud = run(interrupt=True)
@@ -313,7 +337,7 @@ class Script(unittest.TestCase):
                 self.assertEqual([p.poll() for p in ps], [None] * 4)
                 r.vmm(ids[0], "kill", v["pid"], v["start"])
                 self.assertEqual((ps[0].wait(5), [p.poll() for p in ps[1:]]), (-9, [None] * 3))
-                self.assertEqual(r.vmm(ids[0], "gone"), [])
+                self.assertEqual(r.vmm(ids[0], "gone", 5), [])
             finally:
                 [(p.kill(), p.wait(), p.stdout.close()) for p in ps]
 

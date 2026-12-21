@@ -201,8 +201,9 @@ else: raise SystemExit("no answer in 75 s: " + out)
 
 # ── what runs on the host, as root ──────────────────────────────────────────
 
-# The hypervisor of ONE sandbox: the binary, the exact socket path and the
-# socket's owner must all fit, and exactly one process may. With "kill" it
+# The hypervisor of ONE sandbox, found by its command line: the exact socket path
+# names the sandbox, whether or not the socket is still there. Exactly one may
+# fit. With "kill" the binary and the socket's owner must fit as well, and it
 # signals that process alone, and only the one it was told about: the pidfd is
 # taken before the last look, so a reused pid cannot be hit.
 VMM = r'''
@@ -218,16 +219,19 @@ def find():
             if os.path.basename(args[0]) != "cloud-hypervisor" or "--api-socket" not in args: continue
             sock = args[args.index("--api-socket") + 1]
             if os.path.basename(sock) != "api.sock" or os.path.basename(os.path.dirname(sock)) != sid: continue
-            if os.path.basename(os.readlink(f"{proc}/{n}/exe").replace(" (deleted)", "")) != "cloud-hypervisor": continue
-            uid = re.search(r"^Uid:\s+\d+\s+(\d+)", open(f"{proc}/{n}/status").read(), re.M)[1]
-            if os.stat(sock).st_uid != int(uid): raise SystemExit(f"{sock} is not pid {n}'s")
             start = open(f"{proc}/{n}/stat").read().rsplit(")", 1)[1].split()[19]
         except (FileNotFoundError, ProcessLookupError): continue
-        out.append({"pid": int(n), "start": start, "gpus": sorted(re.findall(r"/bus/pci/devices/([0-9a-f:.]+)", " ".join(args)))})
+        out.append({"pid": int(n), "start": start, "sock": sock, "gpus": sorted(re.findall(r"/bus/pci/devices/([0-9a-f:.]+)", " ".join(args)))})
     return out
+def ours(v):   # before a signal: the real binary, and its socket is there and its own
+    try:
+        exe = os.path.basename(os.readlink(f"{proc}/{v['pid']}/exe").replace(" (deleted)", ""))
+        uid = re.search(r"^Uid:\s+\d+\s+(\d+)", open(f"{proc}/{v['pid']}/status").read(), re.M)[1]
+        return exe == "cloud-hypervisor" and os.stat(v["sock"]).st_uid == int(uid)
+    except OSError: return False
 v = find()
 if sys.argv[2] == "gone":
-    end = time.time() + 60
+    end = time.time() + float(sys.argv[3])
     while v and time.time() < end: time.sleep(.5); v = find()
     print(json.dumps(v)); raise SystemExit(0)
 if len(v) != 1: raise SystemExit(f"{len(v)} hypervisors for {sid}, want exactly 1")
@@ -236,7 +240,7 @@ if sys.argv[2] == "kill":
     if pid <= 1: raise SystemExit("not a hypervisor's pid")
     fd = os.pidfd_open(pid)
     v = find()
-    if len(v) != 1 or [str(pid), v[0]["start"]] != sys.argv[3:5] or v[0]["pid"] != pid: raise SystemExit("not the process that was named")
+    if len(v) != 1 or [str(pid), v[0]["start"]] != sys.argv[3:5] or v[0]["pid"] != pid or not ours(v[0]): raise SystemExit("not the process that was named")
     signal.pidfd_send_signal(fd, signal.SIGKILL)
 print(json.dumps(v[0]))
 '''
@@ -266,7 +270,7 @@ class Run:
         self.tag = "gpu-e2e-" + secrets.token_hex(6)
         self.asked = set()   # the exact names this run asked for
         self.made = []       # the ids that are its own, checked by adopt(): nothing else is ever stopped, killed or deleted
-        self.ever = set()    # the same, deleted ones too: whose copies are its own
+        self.ever = set()    # the same, deleted ones too
         self.a = self.nvidia = None
         self.devices, self.cards = set(), set()   # every GPU of the host: PCI addresses, UUIDs
         self.card, self.pid = set(), None
@@ -379,9 +383,13 @@ class Run:
         return self.api("POST", "/v1/sandboxes", {"template": self.tpl, "name": name, "gpus": gpus, "ttl_seconds": ttl, **self.shape})
 
     def own(self, row):
-        """This run's: a name it asked for, or a copy of a sandbox it made (the platform records the source)."""
-        meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-        return row.get("name") in self.asked or bool({meta.get("clonedFrom"), meta.get("forkedFrom")} & self.ever)
+        """This run's: a name it asked for. Nothing else says so: a caller can write any metadata."""
+        return isinstance(row.get("name"), str) and row["name"] in self.asked
+
+    def copy_of_ours(self, row):
+        """Says it is a copy of a sandbox of this run. Only good enough to tell a person."""
+        meta = row.get("metadata")
+        return isinstance(meta, dict) and any(isinstance(meta.get(k), str) and meta[k] in self.ever for k in ("clonedFrom", "forkedFrom"))
 
     def adopt(self, sid):
         """Is sid this run's? Asked of the sandbox itself: an id in an answer may be anyone's."""
@@ -423,7 +431,7 @@ class Run:
     def gone(self, sid, after):
         """The API can say stopped or deleted while the hypervisor lives on with the GPU."""
         if self.host:
-            left = self.vmm(sid, "gone")
+            left = self.vmm(sid, "gone", 60)
             self.check(f"no hypervisor of {sid} is left after {after}", left == [], left)
 
     def exec(self, sid, cmd, timeout=80):
@@ -601,10 +609,8 @@ class Run:
                          ("stop", {"memory": "keep"}), ("resize", {"cpu": self.shape["cpu"] + 1})):
             code, b = self.api("POST", f"/v1/sandboxes/{self.a}/{op}", body)
             self.check(f"{op} {json.dumps(body)} → 409 gpu_unsupported", (code, b.get("code")) == (409, "gpu_unsupported"), (code, b.get("code")))
-            forks = b.get("forks") if isinstance(b.get("forks"), list) else []
-            for sid in {b.get("id"), *(f.get("id") for f in forks if isinstance(f, dict))} - {None, self.a} if code < 300 else ():
-                if self.adopt(sid):   # a copy that should not exist, with a GPU of the steps that follow
-                    self.remove(sid)
+            if code < 300:
+                raise Abort(f"{op} was not refused, and a copy may hold a GPU: {str(b)[:300]}. Look at it and delete it by hand")
         self.check("it is still running", self.state(self.a) == "running")
 
     def restart(self):
@@ -614,8 +620,29 @@ class Run:
         self.good("POST", f"/v1/sandboxes/{self.a}/stop", {})
         self.wait_state(self.a, "stopped", 300)
         self.gone(self.a, "its stop")
-        self.wait_free(self.total)
+        self.all_gpus("after the stop")
         self.boot("started again", mark)
+
+    def all_gpus(self, when):
+        """Another sandbox gets every GPU. Asked before the one that let go starts again: its own start
+        would release what it still held."""
+        self.wait_free(self.total)
+        t = self.create(self.total)
+        self.every(t, when)
+        self.remove(t)
+        self.wait_free(self.total)
+
+    def every(self, sid, when):
+        if self.host:
+            got = set(self.placed(sid, self.total)["gpus"])
+            self.devices = self.devices or got
+            self.check(f"{when} another sandbox gets every GPU of the host (PCI address)",
+                       len(got) == self.total and got == self.devices and got >= set(self.pid["gpus"]), (got, self.devices, self.pid))
+        u = self.works(sid, self.total)
+        if self.nvidia:
+            self.cards = self.cards or u
+            self.check(f"{when} it has every card (UUID)", len(u) == self.total and u == self.cards and u >= self.card, (u, self.cards, self.card))
+        return u
 
     def boot(self, what, mark):
         self.good("POST", f"/v1/sandboxes/{self.a}/start", {})
@@ -634,9 +661,7 @@ class Run:
         self.wait_free(self.total)
         # Every GPU at once, so that the second tenant surely has the first one's.
         t1 = self.create(self.total)
-        if self.host:
-            self.devices = set(self.placed(t1, self.total)["gpus"])
-        cards = self.cards = self.works(t1, self.total)
+        cards = self.every(t1, "after the delete")
         self.refused(1)
         if not self.nvidia:
             self.say("SKIPPED", "GPU memory between tenants: not an NVIDIA GPU")
@@ -733,24 +758,15 @@ class Run:
         self.py(self.a, "import os,sys; f=open('/root/kept','w'); f.write(sys.argv[1]); f.flush(); os.fsync(f.fileno()); os.sync()", mark)
         v = self.placed(self.a, 1)
         self.vmm(self.a, "kill", v["pid"], v["start"])
-        self.check("its hypervisor, and only that, was killed", self.vmm(self.a, "gone") == [])
+        self.check("its hypervisor, and only that, was killed", self.vmm(self.a, "gone", 60) == [])
         self.poll("the sandbox reported failed-start", 300, lambda: self.state(self.a) == "failed-start")
-        self.wait_free(self.total)
+        self.all_gpus("after the kill -9")
         self.boot("it starts again from its disk after the kill -9", mark)
-        # One GPU working does not show that the killed one's came back: take them all.
         self.remove(self.a)
-        self.wait_free(self.total)
-        t = self.create(self.total)
-        got = set(self.placed(t, self.total)["gpus"])
-        self.check("after the kill -9 one sandbox gets every GPU of the host (PCI address)", len(got) == self.total and got == self.devices, (got, self.devices))
-        u = self.works(t, self.total)
-        if self.nvidia:
-            self.check("and they are the same cards (UUID)", len(u) == self.total and u == self.cards, (u, self.cards))
-        self.remove(t)
         self.wait_free(self.total)
 
     def cleanup(self):
-        """Delete what this run made: the ids it knows, and what a create or clone whose answer was lost left."""
+        """Delete what this run made: the ids it knows, and the names it asked for when the answer was lost."""
         for page in range(50):
             code, b = self.api("GET", f"/v1/sandboxes?limit=200&offset={200 * page}")
             rows = b.get("list") or next((v for v in b.values() if isinstance(v, list)), [])
@@ -759,6 +775,8 @@ class Run:
             for row in rows:
                 if isinstance(row, dict) and self.own(row):
                     self.adopt(row.get("id"))
+                elif isinstance(row, dict) and self.copy_of_ours(row):
+                    self.say("INCONCLUSIVE", f"{row.get('id')} says it is a copy of a sandbox of this run: NOT deleted, look at it and delete it by hand")
             if code != 200 or len(rows) < 200:
                 break
         for sid in list(self.made):

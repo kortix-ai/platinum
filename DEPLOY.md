@@ -547,7 +547,7 @@ enough and a skip is printed.
   it until that process is gone. Restarting the host agent tries it again; a running sandbox
   is not affected by that restart.
 - `gpu_seconds` is in `GET /v1/sandboxes/:id/usage` and in the organization's
-  usage, at price 0.
+  usage. It is not priced.
 
 ## Add a regional cache node
 
