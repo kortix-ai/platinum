@@ -218,15 +218,18 @@ describe('a stored log', () => {
     const { TUNING, __setAppsPlatformForTests, kickApps } = await import('./worker');
     const leaseMs = TUNING.leaseMs;
     TUNING.leaseMs = 60_000; // nothing renews it during the test
-    let looks = 0, resume = () => {};
+    // The first look at each build waits, so another release's cannot take this one's place.
+    const looked = new Set<string>();
+    let resume = () => {};
     const paused = new Promise<void>((r) => { resume = r; });
-    __setAppsPlatformForTests({ buildState: async () => {
-      if (looks++ > 0) return { state: 'failed', logs: 'step 1\nstep 2\n\n[build failed] exit 1' };
+    __setAppsPlatformForTests({ buildState: async (id) => {
+      if (looked.has(id)) return { state: 'failed', logs: 'step 1\nstep 2\n\n[build failed] exit 1' };
+      looked.add(id);
       await paused;
       return { state: 'building', logs: 'an old look\n' };
     } });
     const a = await rig.create('fenced:1', 'one');
-    await rig.until('a worker to look', async () => looks > 0);
+    await rig.until('a worker to look', async () => looked.has((await rig.release(a.d)).template_id));
     await pg`UPDATE app_deployments SET lease_expires_at = now() - interval '1 second' WHERE id = ${a.d}`;
     kickApps();
     const d = await rig.ended(a.d);
