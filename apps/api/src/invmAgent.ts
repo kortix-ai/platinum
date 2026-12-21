@@ -501,8 +501,8 @@ function beginExec(sandboxId: string): () => void {
 export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 30000, maxOutputBytes?: number): Promise<ExecResult> {
   const end = beginExec(sandboxId);
   try {
-    const r = await rpcJSON<ExecResult>(
-      sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs, ...(maxOutputBytes ? { max_output_bytes: maxOutputBytes } : {}) }, timeoutMs + 2000);
+    const req = { op: "exec", cmd, timeout_ms: timeoutMs, ...(maxOutputBytes ? { max_output_bytes: maxOutputBytes } : {}) };
+    const r = await rpcJSON<ExecResult>(sandboxId, req, timeoutMs + 2000);
     if (maxOutputBytes && r?.output_too_large === true) throw guestOutputTooLarge(r, maxOutputBytes);
     return r;
   } finally {
