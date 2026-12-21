@@ -183,3 +183,14 @@ Postgres); transport: `scripts/alert-cron.evidence.test.ts`; lane:
 ## CH death investigations: preserve the grouped event's wait status (KRTX-3466, 2026-12-14)
 
 `watchCHExit` knows the child wait status; `watchCHByPid` can only say recovered/unknown. The synthetic `/commands/complete` used to discard both: `ch_died` had only `synthetic=true`. A seven-day Dev read found 45 grouped CP events and only 11 detailed host messages, all `exit status 0`; that does not prove a tracked guest's disappearance is expected. Do not mute the page or change lifecycle on that evidence. `flags.ch_exit_evidence` (default off) carries the bounded status, not guest-controlled ch.log, into the durable grouped event. Enforced by `TestCHDeathCompletionEvidence` and `hosts.ch-exit-evidence.int.test.ts`; live crash/root-cause and quiet-window proof remain unverified.
+
+- **A shared-volume 503 does not name its metadata cause** (KRTX-5758):
+  `flags.sharedfs_metadata_evidence` (off) explicitly captures list/stat
+  refusals with fixed outcome/phase/cause labels, elapsed/timeout, attempts,
+  endpoint index and safe status/code. No volume/path/endpoint or inherited
+  request context is sent. Bounded to one event per operation/outcome/phase
+  per minute, with suppression count. `vol/sharedfsEvidence.test.ts` proves
+  the real loopback transport with tracing on/off and the volume HTTP error
+  adapter; `sharedfsEvidenceCold.test.ts` proves no cold DB import. This is
+  refusal evidence, not metad/FDB root-cause or recovery proof. Successful
+  HTTP responses whose JSON later fails are outside this diagnostic's scope.
