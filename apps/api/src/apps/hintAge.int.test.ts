@@ -13,16 +13,18 @@ import { Rig } from './testRig';
 setDefaultTimeout(60_000);
 const pg = intPg(4);
 const rig = new Rig(pg);
-const { __setTcpConnectForTests } = await import('../sandboxProxy');
+// Imported once the rig is up: the proxy reads the edge's port when it loads.
+let setConnect: (c: typeof connect | null) => void = () => {};
 
 beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();
+  setConnect = (await import('../sandboxProxy')).__setTcpConnectForTests;
   const { TUNING } = await import('./worker');
   Object.assign(TUNING, { pollMs: 60, drainMs: 0, healthMaxMs: 1500, leaseMs: 3000 });
 });
 afterAll(async () => {
-  __setTcpConnectForTests(null);
+  setConnect(null);
   setSystemTime();
   if (DB_READY) await rig.down();
   await pg.end();
@@ -34,12 +36,12 @@ dbTest('a visit whose connection to the edge takes over 30 s is served, not refu
   expect((await rig.visit(a.slug)).status).toBe(200);
   // The connection opens 31 s after it was asked for: the clock moves on while it is made.
   let held = 0;
-  __setTcpConnectForTests(((opts: any) => { held++; setSystemTime(new Date(Date.now() + 31_000)); return connect(opts); }) as typeof connect);
+  setConnect(((opts: any) => { held++; setSystemTime(new Date(Date.now() + 31_000)); return connect(opts); }) as typeof connect);
   try {
     const r = await rig.visit(a.slug);
     expect([held, r.status, r.body]).toEqual([1, 200, expect.stringContaining('sandbox ')]);
   } finally {
-    __setTcpConnectForTests(null);
+    setConnect(null);
     setSystemTime();
   }
   await rig.call('DELETE', `/${a.id}`);
