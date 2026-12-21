@@ -3,6 +3,7 @@ import { GLOBAL_ARGS, handler, note, portSegment, resourceIdSegment } from '../u
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
+import { strictFlags } from '../flags';
 import { dockerfileOf, exposedPort, isFolder, pack, slugOf } from './appFolder';
 
 const st = (s: string) => s === 'running' || s === 'live' ? paint.green(s) : /fail/.test(s) ? paint.red(s) : paint.yellow(s);
@@ -23,7 +24,7 @@ const get = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/apps/${args.id}`), ctx.output)),
 });
-/** "K=V,K2=V2" as the API's env map. */
+/** "K=V,K2=V2", or a list of them, as the API's env map. */
 export function parseEnv(raw: unknown, flag: string, secret = false): Record<string, { value: string; secret?: boolean }> {
   const env: Record<string, { value: string; secret?: boolean }> = {};
   for (const kv of String(raw ?? '').split(',').filter(Boolean)) {
@@ -80,9 +81,9 @@ const WAIT_ARG = { wait: { type: 'boolean', description: 'Follow the build and w
 
 const RUNTIME_ARGS = {
   'health-path': { type: 'string', description: 'Health check path (default /); it must answer 2xx or 3xx' },
-  env: { type: 'string', description: 'Runtime env "K=V,K2=V2"' },
-  secret: { type: 'string', description: 'Runtime secrets "K=V,K2=V2" (never shown again)' },
-  'build-env': { type: 'string', description: 'Build variables "K=V,K2=V2" (in the build\'s RUN steps, not in the image)' },
+  env: { type: 'string', repeatable: true, description: 'Runtime env "K=V,K2=V2". Repeatable' },
+  secret: { type: 'string', repeatable: true, description: 'Runtime secrets "K=V,K2=V2" (never shown again). Repeatable' },
+  'build-env': { type: 'string', repeatable: true, description: 'Build variables "K=V,K2=V2" (in the build\'s RUN steps, not in the image). Repeatable' },
   cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' },
 } as const;
 /** How a new app runs, from the flags `create` and a folder's first deploy share. */
@@ -96,7 +97,7 @@ function firstBody(args: Record<string, any>): Record<string, unknown> {
   return body;
 }
 
-const create = defineCommand({
+const create = strictFlags(defineCommand({
   meta: { name: 'create', description: 'Create an app from a container image or a git repository, and deploy it.' },
   args: {
     ...GLOBAL_ARGS,
@@ -116,7 +117,7 @@ const create = defineCommand({
     await queued(ctx, args, r.id, r.deployment, 'deploying');
     render(r, ctx.output);
   }),
-});
+}));
 const FIRST_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram'] as const;
 
 /** Pack the folder, upload it and deploy it: to the app it names, which the first deploy creates. */
@@ -148,7 +149,7 @@ async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): P
   render(r, ctx.output);
 }
 
-const deploy = defineCommand({
+const deploy = strictFlags(defineCommand({
   meta: { name: 'deploy', description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one.' },
   args: {
     ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'A folder with a Dockerfile, or an app id' }, ...SOURCE_ARGS,
@@ -165,7 +166,7 @@ const deploy = defineCommand({
     const r = await ctx.client.post(`/v1/apps/${id}/deploy`, source ? { source } : {});
     await queued(ctx, args, id, r.deployment, 'queued');
   }, { resourceIds: false }),
-});
+}));
 const env = defineCommand({
   meta: { name: 'env', description: 'Set or remove runtime variables. Deploys again; what you do not name stays.' },
   args: {
