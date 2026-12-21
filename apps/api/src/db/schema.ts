@@ -906,14 +906,31 @@ export const webhooks = pgTable('webhooks', {
 export const webhookCreateReceipts = pgTable('webhook_create_receipts', {
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   key: text('key').notNull(),
-  operation: text('operation').$type<'webhook' | 'secret'>().notNull().default('webhook'),
+  operation: text('operation').$type<'webhook' | 'secret' | 'sandbox' | 'daytona' | 'e2b'>().notNull().default('webhook'),
   requestHash: text('request_hash').notNull(),
   webhookId: text('webhook_id').notNull(),
   response: jsonb('response').$type<Record<string, unknown>>().notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  // Unused regional coordinator foundation. Retain its identity after response
+  // expiry until an acknowledged regional closure, never a time-based takeover.
+  operationId: text('operation_id'),
+  generation: bigint('generation', { mode: 'bigint' }),
+  ownerRegion: text('owner_region'),
+  phase: text('phase').$type<'active' | 'complete' | 'closing' | 'closed'>(),
+  responseStatus: integer('response_status'),
 }, (t) => ({
   pk: primaryKey({ columns: [t.orgId, t.key] }),
   expiry: index('webhook_create_receipts_created_idx').on(t.createdAt),
+  coordinatorCk: check('webhook_create_receipts_coordinator_ck', sql`(
+    ${t.operationId} IS NULL AND ${t.generation} IS NULL AND ${t.ownerRegion} IS NULL AND ${t.phase} IS NULL AND ${t.responseStatus} IS NULL
+  ) OR (
+    ${t.operationId} IS NOT NULL AND ${t.operationId} <> '' AND ${t.generation} IS NOT NULL AND ${t.generation} > 0
+    AND ${t.operation} IN ('sandbox', 'daytona', 'e2b')
+    AND ${t.ownerRegion} IS NOT NULL AND ${t.ownerRegion} <> '' AND ${t.phase} IS NOT NULL
+    AND ${t.phase} IN ('active', 'complete', 'closing', 'closed')
+    AND (${t.responseStatus} IS NULL OR ${t.responseStatus} BETWEEN 200 AND 599)
+    AND (${t.phase} <> 'complete' OR (${t.responseStatus} IS NOT NULL AND ${t.webhookId} <> ''))
+  )`),
 }));
 
 // One row per delivery attempt cycle. The emitter writes a 'pending' row

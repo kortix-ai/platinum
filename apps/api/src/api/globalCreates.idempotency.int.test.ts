@@ -258,6 +258,27 @@ dbTest('a regional control plane uses the global writer even with no local repli
   expect(JSON.parse(line.slice(7))).toEqual({ separate: true, ...first });
 }, 15_000);
 
+dbTest('expired regional coordinator reservations block both global writers without new resources', async () => {
+  const { admitGlobalRegionalCreate } = await import('../globalRegionalCreate');
+  const key = 'regional-reservation-0001';
+  const admitted = await admitGlobalRegionalCreate(dbGlobal, { orgId: org, key, operation: 'sandbox',
+    requestHash: 'synthetic-raw-native-body', ownerRegion: 'another-region' });
+  expect(admitted.kind).toBe('admitted');
+  await pg`UPDATE webhook_create_receipts SET created_at=clock_timestamp()-interval '25 hours' WHERE org_id=${org} AND key=${key}`;
+  const results = await Promise.all([
+    create('secrets', key, secret('regional_reservation_loser')),
+    create('webhooks', key, hook),
+  ]);
+  for (const result of results) {
+    expect(result.status).toBe(422); expect(result.body.code).toBe('idempotency_key_reused');
+  }
+  expect(await pg`SELECT id FROM org_secrets WHERE org_id=${org} AND name='regional_reservation_loser'`).toHaveLength(0);
+  const [retained] = await pg`SELECT operation_id, operation FROM webhook_create_receipts WHERE org_id=${org} AND key=${key}`;
+  if (admitted.kind !== 'admitted') throw new Error('coordinator not admitted');
+  expect(retained?.operation_id).toBe(admitted.identity.operationId);
+  expect(retained?.operation).toBe('sandbox');
+});
+
 dbTest('legacy webhook receipts retain their namespace under the shared flag', async () => {
   const { canonicalJson, sha256hex } = await import('../idempotency');
   const id = `wh_legacy_global_${process.pid}`;

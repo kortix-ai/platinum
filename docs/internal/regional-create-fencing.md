@@ -59,12 +59,66 @@ rollback, duplicate recovery, pointer-overwrite refusal, closure timeout, and
 application-return acknowledgement loss after actual database commits. The latter
 is not a simulated wire-level dropped reply. No production host is involved.
 
+## Global coordinator foundation (KRTX-5895 first slice)
+
+`globalRegionalCreate.ts` is also an **internal, unused** protocol. No HTTP,
+runner or compat create route calls it. This is not the public regional-create
+integration and does not complete KRTX-5895, KRTX-5890 or KRTX-5887 all-create
+acceptance. There is still no public enable switch.
+
+It reserves the existing GLOBAL `webhook_create_receipts` org/key namespace
+under the deployed webhook org lock. Each admission retains the supplied
+operation and raw-adapter fingerprint, an opaque operation identity, a positive
+generation and immutable owner region. Callers must resolve placement and hash
+the original adapter input before calling; neither is implemented here. Empty
+legacy resource/response columns denote unfinished work, never an outward answer.
+Existing secret/webhook lookups refuse these reservations even after 24 hours;
+legacy global-only receipts retain their original atomic create and expiry rules.
+
+Admission commits before regional work. Finalization accepts only the expected
+identity in active state and retains the original safe public response and status.
+It is not a preparation lease: multiple pending callers must recover the same
+regional generation, not repeat runner/cache/build/root-volume effects. Do not
+store bearer tokens or plaintext credentials in its response.
+
+Closure first commits closing globally, then resolves the stored owner's
+authoritative database and awaits `closeRegionalCreate`, then conditionally
+publishes closed. The global org lock/transaction is not held during regional
+work. Failed/lost acknowledgements leave the generation unavailable for reuse;
+retry exactly that identity and owner. A closed-empty generation may advance
+only after the original 24 hours **and** an explicit preparation-retirement
+callback acknowledges the same identity. The fixture has no preparation effects;
+public callers must implement that durable barrier, not copy its no-op. Any
+resource pointer, including one previously
+finalized globally but missing regionally, refuses automatic reuse and requires
+explicit reconciliation. A delayed closer/finalizer cannot overwrite a newer
+identity. This deliberately fails closed: route-specific preparation cleanup,
+committed-result reconciliation and permission to retire that evidence are not
+implemented here.
+
+The existing hourly home-region sweep now expires coordinator response payloads
+without deleting their identities. It still deletes ordinary global receipts.
+An expired coordinator is never replayed; reconciliation is required. Org erasure
+still deletes global receipts as before; public integration must add its in-flight
+barrier before any route uses these primitives. Regional tombstones are permanent.
+
+`globalRegionalCreate.int.test.ts` uses a migrated global PostgreSQL database and
+two independent regional databases, one per prepared-statement mode. Its caller
+uses the actual `pipelinedTransaction` adapter with generation 1 and 2, different
+owners/orgs/raw fingerprints, terminal resource commit, closure contention,
+failed global closure commit and application-return acknowledgement loss.
+`globalCreates.idempotency.int.test.ts` also drives the real secret/webhook routes
+against expired reservations; reverting the lookup guard returns 500 instead of
+422 under the coordinator constraint (and 201 before that additional constraint). These are local protocol proofs, not native/runner/compat HTTP or wire-level
+fault-injection proofs. No Staging/Production activity or acceptance is claimed.
+
 ## Remaining integration (not implemented)
 
-- Short global org/key admission sharing the namespace with secret/webhook writers;
-  operation/raw-adapter-body identity, immutable owner region, conditional generation
-  transitions and cross-database recovery. Preserve the KRTX-4610 authorized webhook
-  signing-secret replay decision; never make another plaintext credential copy.
+- Wire the unused global admission into all writers, including expiry closure and
+  committed/preparation reconciliation before reuse; capture raw-adapter identity
+  and resolve immutable owner placement at the real route. Preserve the KRTX-4610
+  authorized webhook signing-secret replay decision; never make another plaintext
+  credential copy.
 - Resolve explicit/template/volume-inferred routing without pinning to ingress;
   forward winning context across native and both compat entry points, including
   E2B's direct-host dispatch.
@@ -85,4 +139,5 @@ Alternate callers inspected: native collection create and API runner wrapper,
 compat shared `sandboxService`/dispatch, Daytona/E2B, apps deployment's keyed loopback,
 agent provisioning, browser service and GitHub runner controller. None imports
 these primitives in this build. The existing actor-scoped sandbox receipt contract
-and the global secret/webhook namespace remain unchanged.
+and the global secret/webhook namespace remain unchanged. All compatible global receipt writers and janitors must be
+rolled out and old writers drained fleet-wide before a public route is enabled.

@@ -34,6 +34,7 @@ import { runSandboxSchedules } from './sandboxScheduleRunner';
 import { billingReadDb } from './billingReadDb';
 import { dbControl as db } from './db/client';
 import { dbGlobal } from './db/global';
+import { purgeGlobalCreateResponses } from './globalCreateReceipt';
 import { isHomeRegion } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
 import { reapExpiredHostCommands } from './hostCommandReaper';
@@ -2488,12 +2489,7 @@ async function cycle(): Promise<void> {
         }
         // Webhook receipts are global and contain no second copy of the
         // signing secret. Expiry is enforced by lookup even before this sweep.
-        if (isHomeRegion()) await dbGlobal.execute(sql`
-          DELETE FROM webhook_create_receipts WHERE ctid IN (
-            SELECT ctid FROM webhook_create_receipts
-             WHERE created_at <= now() - interval '24 hours' LIMIT 5000
-          )
-        `);
+        if (isHomeRegion()) await purgeGlobalCreateResponses(dbGlobal);
         // The process start keys (procIdempotency.ts): the same 24 h.
         const reapedProc = await db.execute(sql`
           DELETE FROM sandbox_process_idempotency_keys
