@@ -86,7 +86,7 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   unauthorized: 'the API key is missing, invalid or revoked',
   invalid_volume_mount: 'a volume mount is not valid: an app mount takes volume, read_only and subdir',
   volume_not_found: 'a volume named in volumes does not exist',
-  volume_not_shared: 'apps mount shared volumes only',
+  volume_not_shared: 'an app can write only to a shared volume (a Drive): name one, or mount this one with read_only',
   volume_out_of_scope: 'a volume named in volumes is outside what this key may use',
   volumes_changed: "the app's volumes were changed while this waited: look at it with app_get, then try again",
   invalid_hostname: 'that is not a hostname an app can have',
@@ -532,7 +532,7 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   ];
   lines.push(`sleep_after_minutes: ${a.sleep_after_minutes || 'never'}`);
   lines.push(`access: ${a.access_mode}${a.has_access_secret ? ' (its secret is stored)' : ''}`);
-  lines.push(`volumes: ${namesLine(Object.entries(a.volumes ?? {}).map(([p, v]) => `${p}=${v.volume}${v.subdir ? `/${v.subdir}` : ''}${v.read_only ? ' (read-only)' : ''}`))}`);
+  lines.push(`volumes: ${namesLine(Object.entries(a.volumes ?? {}).map(([p, v]) => `${p}=${v.volume}${v.subdir ?? ''}${v.read_only ? ' (read-only)' : ''}`))}`);
   lines.push(`release_cmd: ${a.release_cmd ? JSON.stringify(a.release_cmd) : 'none'}`);
   lines.push(`runtime_env: ${keysLine(rt)}`);
   if (Object.keys(bt).length) lines.push(`build_env: ${keysLine(bt)}`);
@@ -830,7 +830,8 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         .describe('Who may open the URL. public: anyone (the default). password: a visitor who enters access_secret. token: a request that sends it.'),
       access_secret: z.string().min(8).max(512).optional().describe('The password or token. Never shown again.'),
       volumes: volumesSchema.nullable().optional()
-        .describe('Path in the app → shared volume, by name or id, or { volume, read_only?, subdir? }. Replaces every mount; null removes them.'),
+        .describe('Path in the app → volume, by name or id, or { volume, read_only?, subdir? }. Without read_only it must be a shared volume (a Drive). '
+          + 'Replaces every mount; null removes them.'),
       release_cmd: releaseCmdSchema.optional().describe('A command run once for each release before it serves (a database migration, say): '
         + 'the program and its arguments, not a shell line. If it fails the release does not go live. null: none.'),
       wait: z.boolean().default(false),
