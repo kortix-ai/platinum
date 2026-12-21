@@ -7,11 +7,11 @@ import { getToken } from '../auth';
 import { resolveSettings } from '../config';
 import { readCommand, type Typed } from '../flags';
 import { dockerfileOf, exposedPort, isFolder, pack, slugOf } from './appFolder';
-import { checkSettings, entriesOf, parseEnv, settingsOf } from './appSettings';
+import { checkSettings, entriesOf, parseEnv, settingsOf, settingsOfExisting } from './appSettings';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
 
-const st = (s: string) => s === 'running' || s === 'live' ? paint.green(s) : /fail/.test(s) ? paint.red(s) : paint.yellow(s);
+const st = (s: string) => s === 'running' || s === 'live' ? paint.green(s) : s === 'sleeping' ? paint.cyan(s) : /fail/.test(s) ? paint.red(s) : paint.yellow(s);
 const COLS: Column[] = [
   { key: 'slug' },
   { key: 'state', get: (r) => st(String(r.state ?? '-')) },
@@ -74,12 +74,14 @@ async function queued(ctx: Ctx, args: Record<string, unknown>, app: string, d: D
 }
 const WAIT_ARG = { wait: { type: 'boolean', description: 'Follow the build and wait until it is live' } } as const;
 
+const SLEEP_ARG = { 'sleep-after': { type: 'string', description: 'Sleep after this many idle minutes (1-1440; 0: always on); the next request wakes it' } } as const;
 const RUNTIME_ARGS = {
   'health-path': { type: 'string', description: 'Health check path (default /); it must answer 2xx or 3xx' },
   env: { type: 'string', repeatable: true, description: 'Runtime env "K=V,K2=V2". Repeatable' },
   secret: { type: 'string', repeatable: true, description: 'Runtime secrets "K=V,K2=V2" (never shown again). Repeatable' },
   'build-env': { type: 'string', repeatable: true, description: 'Build variables "K=V,K2=V2" (in the build\'s RUN steps, not in the image). Repeatable' },
   cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' },
+  ...SLEEP_ARG,
   access: { type: 'string', description: 'Who may open the URL: public (default), password or token' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
@@ -129,7 +131,7 @@ const create = defineCommand({
     render(r, ctx.output);
   }),
 });
-const FIRST_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram', 'access', 'access-secret'] as const;
+const FIRST_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram', 'sleep-after', 'access', 'access-secret'] as const;
 
 /** Pack the folder, upload it and deploy it: to the app it names, which the first deploy creates. */
 async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): Promise<void> {
@@ -143,7 +145,7 @@ async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): P
     // An app that deploys from elsewhere and only shares the folder's name is not replaced by accident.
     if (!args.app && !empty && app.source?.kind !== 'source') throw new CliError(`the app ${slug} deploys from ${app.source?.kind === 'git' ? 'a repository' : 'an image'}`, `to replace that with this folder: --app ${slug}; for another app: --app other-name`);
     const given = FIRST_ONLY.filter((k) => args[k] !== undefined);
-    if (given.length) throw new CliError(`${given.map((k) => `--${k}`).join(', ')}: only for an app's first deploy, and this one exists`, empty ? `it was never deployed; to start over: pt app rm ${app.id}` : 'change variables with `pt app env`, the rest in the app\'s settings');
+    if (given.length) throw new CliError(`${given.map((k) => `--${k}`).join(', ')}: only for an app's first deploy, and this one exists`, empty ? `it was never deployed; to start over: pt app rm ${app.id}` : 'port, health path and sleeping change with `pt app set`, runtime variables with `pt app env`, CPU, memory and build variables in the dashboard');
   }
   const port = exposedPort(dockerfile);
   if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', 'give --port 3000, or add EXPOSE to the Dockerfile');
@@ -206,6 +208,26 @@ const env = defineCommand({
     const kept = Object.fromEntries(Object.keys(app.runtime_env ?? {}).map((k) => [k, { keep: true }]));
     const r = await ctx.client.patch(`/v1/apps/${args.id}`, { runtime_env: { ...kept, ...set, ...secret, ...gone } });
     await queued(ctx, args, args.id, r.deployment, 'saved, deploying');
+  }),
+});
+const SET_ARGS = {
+  name: { type: 'string', empty: true, description: 'Display name ("" clears it)' },
+  port: { type: 'string', description: 'Port the app listens on' },
+  'health-path': { type: 'string', description: 'Health check path; it must answer 2xx or 3xx' },
+  ...SLEEP_ARG,
+} as const;
+const set = defineCommand({
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port or health path deploys again; a name or --sleep-after needs no redeploy.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
+  run: handler(async (ctx, args) => {
+    const body = checkSettings(settingsOfExisting(args));
+    if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
+    const r = await ctx.client.patch(`/v1/apps/${args.id}`, body);
+    if (r?.redeploy_queued) return queued(ctx, args, args.id, r.deployment, 'saved, deploying');
+    const now = Object.keys(body).every((k) => k === 'name' || k === 'sleep_after_minutes');
+    note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));
+    // A stopped app neither sleeps nor wakes on a request until it is started.
+    if ('sleep_after_minutes' in body) note(ctx, paint.dim((r?.state === 'stopped' ? '  once started: ' : '  ') + (body.sleep_after_minutes ? `sleeps after ${body.sleep_after_minutes} idle minutes; the next request wakes it` : 'always on')));
   }),
 });
 const cancel = defineCommand({
@@ -276,7 +298,7 @@ function lifecycle(name: string, verb: string, done: string) {
 export const appCommand = defineCommand({
   meta: { name: 'app', description: 'Manage on-demand apps.' },
   subCommands: {
-    list, ls: list, get, create, deploy, env, deployments, cancel, rollback, logs, open,
+    list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
     rm, delete: rm,
   },

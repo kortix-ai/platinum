@@ -1,29 +1,29 @@
 'use client';
 
-// An app's settings: source, runtime, auto-deploy, the push webhook, delete. Edits wait for Save, and the bar says
-// whether saving redeploys.
+// An app's settings: source, runtime, sleep when idle, auto-deploy, the push webhook, delete. Edits wait for Save, and
+// the bar says whether saving redeploys.
 
-import { useState, type ReactNode } from 'react';
+import { useState, type ReactNode, type SyntheticEvent } from 'react';
 import { CopySimple, Eye, EyeSlash, Rocket } from '@phosphor-icons/react';
-import { InlineError } from '@/components/inline-error';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Checkbox, Switch } from '@/components/ui/choice';
 import { Field, Input } from '@/components/ui/field';
 import { NumberField } from '@/components/ui/number-input';
-import { afterDeployHref, errText, fmtMem, type App } from '@/lib/apps';
-import { go, useApps } from './parts';
+import { afterDeployHref, errText, fmtMem, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, withAnswer, type App } from '@/lib/apps';
+import { go, useApps, type Change, type Draft } from './parts';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
 
 export type RuntimeForm = { port: string; health: string; cpu: string; ram: string; disk: string };
-export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean };
+export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null };
 
 const draftOf = (a: App): SettingsDraft => ({
-  from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth,
+  from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth, sleep: sleepForm(a.sleep_after_minutes),
   run: { port: String(a.port ?? ''), health: a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? '') },
 });
 
-/** The PATCH for what changed, and nothing else. `deploys`: the change only takes effect through a new release. */
+/** The PATCH for what changed, and nothing else. `deploys`: the change only takes effect through a new release.
+ *  The name and sleeping do not: the API applies sleeping to the running app as it is. */
 export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, unknown>; deploys: boolean } {
   const was = draftOf(a), body: Record<string, unknown> = {};
   if (a.source?.kind !== 'source' && JSON.stringify(sourceOf(d.source)) !== JSON.stringify(sourceOf(was.source))) body.source = sourceOf(d.source);
@@ -33,36 +33,33 @@ export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, 
   if (d.allowAuth !== was.allowAuth) body.health_allow_auth = d.allowAuth;
   const deploys = Object.keys(body).length > 0;
   if (d.name.trim() !== was.name) body.name = d.name.trim() || null;
+  if (a.sleep_after_minutes !== undefined && d.sleep !== was.sleep) body.sleep_after_minutes = sleepValue(d.sleep);
   return { body, deploys };
 }
 export const healthPath = (v: string) => `/${v.trim().replace(/^\/+/, '')}`;
 export const portProblem = (v: string) => (/^\d+$/.test(v) && +v >= 1 && +v <= 65535 ? null : 'Enter a port from 1 to 65535.');
 
-export function Settings({ app, draft, setDraft, reload }: { app: App; draft: SettingsDraft | null; setDraft: (d: SettingsDraft | null) => void; reload: () => void }) {
+export function Settings({ app, form, change: send }: { app: App; form: Draft<SettingsDraft>; change: Change<App> }) {
   const { api, ui } = useApps();
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState('');
+  const { draft, saving, err } = form;
+  const [resets, setResets] = useState(0);   // Discard remounts the fields that keep a choice of their own
   const d = draft ?? draftOf(app);
-  const change = (p: Partial<SettingsDraft>) => { const next = { ...d, ...p }; setErr(''); setDraft(Object.keys(settingsPatch(next.from, next).body).length || next.source.kind !== formOf(next.from.source).kind ? next : null); };
+  const change = (p: Partial<SettingsDraft>) => { const next = { ...d, ...p }; form.edit(Object.keys(settingsPatch(next.from, next).body).length ? next : null); };
   const { body, deploys } = settingsPatch(d.from, d);
   const isGit = app.source?.kind === 'git';
 
   const save = async () => {
-    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port);
-    if (problem) { setErr(problem); return; }
-    setBusy(true); setErr('');
-    try {
-      const r = await api.patch(`/v1/apps/${app.id}`, body, { quiet: true });
-      setDraft(null);
-      if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r)); else ui.toast.success('Saved');
-      reload();
-    } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || sleepProblem(d.sleep);
+    if (problem) { form.refuse(problem); return; }
+    const r = await form.save(() => api.patch(`/v1/apps/${app.id}`, body, { quiet: true }), withAnswer) as any;
+    if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r));
+    else if (r) ui.toast.success('sleep_after_minutes' in body ? 'Saved. The sleep setting needs no rebuild.' : 'Saved');
   };
   const [auto, setAuto] = useState<boolean | null>(null);   // the switch while its save is on the way
   const toggle = async (on: boolean) => {
     setAuto(on);
-    try { await api.patch(`/v1/apps/${app.id}`, { auto_deploy: on }, { quiet: true }); ui.toast.success(on ? 'Auto-deploy is on' : 'Auto-deploy is off'); } catch (e) { ui.toast.error(errText(e)); }
-    reload(); setTimeout(() => setAuto(null), 1500);
+    try { await send(() => api.patch(`/v1/apps/${app.id}`, { auto_deploy: on }, { quiet: true }), withAnswer); ui.toast.success(on ? 'Auto-deploy is on' : 'Auto-deploy is off'); } catch (e) { ui.toast.error(errText(e)); }
+    setAuto(null);
   };
   const del = async () => {
     if (!await ui.confirm({
@@ -74,32 +71,60 @@ export function Settings({ app, draft, setDraft, reload }: { app: App; draft: Se
   };
   return (
     <div className="ap-form">
+      <Fields busy={saving}>
       {app.source?.kind !== 'source' && <section><h2 className="ap-h">Source</h2>
         <SourceKind value={d.source.kind} onChange={(kind) => change({ source: { ...d.source, kind } })} />
         <SourceFields form={d.source} onChange={(p) => change({ source: { ...d.source, ...p } })} />
         {d.source.kind === 'git' && <BuildFields form={d.source} onChange={(p) => change({ source: { ...d.source, ...p } })} />}
       </section>}
       {isGit && app.auto_deploy !== undefined && <section>
-        <Switch label={<span className="font-medium">Auto-deploy</span>} help={`Deploy every push to ${app.source?.kind === 'git' && app.source.ref ? app.source.ref : 'the default branch'}.`} checked={auto ?? app.auto_deploy} onChange={(e) => toggle(e.target.checked)} />
+        <Switch label={<span className="font-medium">Auto-deploy</span>} help={`Deploy every push to ${app.source?.kind === 'git' && app.source.ref ? app.source.ref : 'the default branch'}.`} checked={auto ?? app.auto_deploy} disabled={auto !== null} onChange={(e) => toggle(e.target.checked)} />
         {app.git_webhook && <Webhook hook={app.git_webhook} />}
       </section>}
       {isGit && app.auto_deploy === undefined && app.git_webhook && <section><h2 className="ap-h">Deploy on push</h2><Webhook hook={app.git_webhook} /></section>}
       <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} onChange={(p) => change({ run: { ...d.run, ...p } })} />
         {app.health_allow_auth !== undefined && <Checkbox label="Allow 401 and 403" help="For an app that asks for a login on every path." checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>
+      {app.sleep_after_minutes !== undefined && <section><h2 className="ap-h">Sleep when idle</h2>
+        <SleepFields key={resets} value={d.sleep} onChange={(sleep) => change({ sleep })} /></section>}
       <section><h2 className="ap-h">Display name</h2><Input aria-label="Display name" value={d.name} maxLength={128} placeholder={app.slug} onChange={(e) => change({ name: e.target.value })} /></section>
-      <InlineError msg={err} busy={busy} alert className="" />
-      <SaveBar show={!!draft} busy={busy} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} onSave={save} onReset={() => { setDraft(null); setErr(''); }} />
+      </Fields>
+      <SaveBar show={!!draft} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={'sleep_after_minutes' in body} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
       <section className="ap-delete"><div><h2 className="ap-h">Delete app</h2><p className="ap-sub">Removes the app, its URL and its history.</p></div><Button variant="danger-outline" onClick={del}>Delete</Button></section>
     </div>
   );
 }
 
-/** Stays in view while there is something to save, and says what saving does. */
-export function SaveBar({ show, busy, deploys, onSave, onReset }: { show: boolean; busy: boolean; deploys: boolean; onSave: () => void; onReset: () => void }) {
+/** A form's fields, locked while what they say is being sent: an edit then would be shown, not sent, and lost. `inert`
+ *  is the browser's lock; what gets past it (an older browser, a click already on its way) stops here. */
+export function Fields({ busy, children }: { busy: boolean; children: ReactNode }) {
+  const stop = busy ? (e: SyntheticEvent) => { e.preventDefault(); e.stopPropagation(); } : undefined;
+  return <div className="ap-fields" inert={busy} onClickCapture={stop} onChangeCapture={stop} onKeyDownCapture={stop}>{children}</div>;
+}
+
+const SLEEP_CHOICES: Array<[string, string | null]> = [['Always on', null], ...SLEEP_PRESETS.map((n): [string, string] => [n % 60 ? `${n} min` : `${n / 60} h`, String(n)])];
+/** Always on, a usual wait, or any other number of minutes. */
+export function SleepFields({ value, onChange }: { value: string | null; onChange: (v: string | null) => void }) {
+  const [own, setOwn] = useState(false);   // "Other" was picked: its field stays open while the minutes are typed
+  const other = own || (value !== null && !SLEEP_CHOICES.some(([, v]) => v === value));
+  const pick = (v: string | null, o = false) => { setOwn(o); onChange(v); };
+  return (
+    <>
+      <div className="ap-presets" role="group" aria-label="Sleep after">
+        {SLEEP_CHOICES.map(([label, v]) => <button key={label} type="button" aria-pressed={!other && value === v} onClick={() => pick(v)}>{label}</button>)}
+        <button type="button" aria-pressed={other} onClick={() => pick(value ?? '30', true)}>Other</button>
+      </div>
+      {other && <Field label="Minutes idle" error={sleepProblem(value) ?? undefined}>
+        <Input className="ap-sleep-min" value={value ?? ''} placeholder={`1 to ${SLEEP_MAX}`} inputMode="numeric" onChange={(e) => onChange(e.target.value)} /></Field>}
+    </>
+  );
+}
+
+/** Stays in view while there is something to save, and says what saving does, or why it was refused. */
+export function SaveBar({ show, busy, deploys, live, err, onSave, onReset }: { show: boolean; busy: boolean; deploys: boolean; live?: boolean; err?: string; onSave: () => void; onReset: () => void }) {
   if (!show) return null;
   return (
     <div className="ap-save">
-      <p>{deploys ? 'Saving redeploys the app. The live release serves until the new one is healthy.' : 'You have unsaved changes.'}</p>
+      {err ? <p key="err" role="alert" className="ap-danger">{err}</p> : <p>{deploys ? 'Saving redeploys the app. The live release serves until the new one is healthy.' : live ? 'Saving changes the sleep setting without a rebuild.' : 'You have unsaved changes.'}</p>}
       <div className="flex gap-2"><Button variant="ghost" disabled={busy} onClick={onReset}>Discard</Button>
         <Button variant="accent" loading={busy} onClick={onSave}>{deploys && <Rocket aria-hidden />}{deploys ? 'Save and redeploy' : 'Save'}</Button></div>
     </div>
