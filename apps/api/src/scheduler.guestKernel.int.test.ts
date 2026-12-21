@@ -74,7 +74,7 @@ async function host(name: string, guestKernel: string | null, policy: number): P
 }
 
 const place = (policy: number, guestKernel: string | null) => schedule({
-  cpu: 900_000, ramMb: 4096, diskGb: 20, gpus: 0, minSecretPolicyV: policy, guestKernel,
+  cpu: 900_000, ramMb: 4096, diskGb: 20, gpus: 0, gpuType: null, minSecretPolicyV: policy, guestKernel,
 });
 const release = async () => {
   await pg!`UPDATE hosts SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, last_heartbeat = NOW()

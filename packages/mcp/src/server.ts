@@ -1040,6 +1040,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       ram_mb: z.number().int().min(128).max(262_144).default(512).describe("RAM MB: at most 32768, or up to 65536 (within the plan) for a sandbox whose root disk is a volume, or up to 262144 with gpus"),
       disk_gb: z.number().int().min(1).max(1000).default(2).describe("Disk GB: at most 100, or up to 1000 (within the plan) for a sandbox whose root disk is a volume"),
       gpus: z.number().int().min(0).max(8).optional().describe('Whole GPUs to attach; only for organizations with GPU access.'),
+      gpu_type: z.string().min(1).max(32).optional()
+        .describe("With gpus: the GPU model, e.g. 'h100', 'l40s', 'rtx-4090', or a PCI id like '10de:2330'. Omit for any. An unavailable one errors and lists the valid types."),
       env: z.record(z.string().max(128), z.string().max(4096))
         .refine((o) => Object.keys(o).length <= 64, 'at most 64 env vars')
         .optional().describe('Env vars set in the guest (≤64 vars; key ≤128, value ≤4096 chars).'),
@@ -1107,6 +1109,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         env: a.env, language: a.language, auto_stop_minutes: a.auto_stop_minutes,
         ...LIFECYCLE[a.type],
         ...(a.gpus ? { gpus: a.gpus } : {}),
+        ...(a.gpu_type ? { gpu_type: a.gpu_type } : {}),
         ...(a.pool ? { pool: a.pool } : {}),
         ...(a.ssh_keys ? { ssh_keys: a.ssh_keys } : {}),
         ...(a.ttl_seconds !== undefined ? { ttl_seconds: a.ttl_seconds } : {}),

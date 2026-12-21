@@ -62,6 +62,7 @@ import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
+import { hostServesGpuType } from '../gpuModels';
 import { claimHostCommands, claimHostCommandsWithin, releaseLateClaim, pollClaimLimit, HOST_COMMAND_ACK_MAX } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { TcpBindingsBody, bindingsFromRows, directTcpRows } from '../directTcp';
@@ -1881,27 +1882,33 @@ async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
 const GPU_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore_from_backup', 'sandbox.resize_boot']);
 
 /**
- * The claimed commands this host may still run. Its agent can have changed since a boot was queued here, and one that
- * lists no GPUs boots the sandbox without any (scheduler.ts gpuRoom), so a boot with GPUs is checked against the
- * host's list again at every delivery. One that no longer fits is completed as failed, as if the host had refused it:
- * a first boot and a restore are then placed on another host by the reconciler. A claim without one asks nothing.
+ * The claimed commands this host may still run. Its agent and its cards can have changed since a boot was queued here:
+ * an agent that lists no GPUs boots the sandbox without any (scheduler.ts gpuRoom), and one with other cards hands out
+ * whichever it has. So a boot with GPUs is checked against the host's list again at every delivery, for being listed and
+ * for its gpu_type. One that no longer fits is completed as failed, as if the host had refused it: a first boot and a
+ * restore are then placed on another host by the reconciler. A claim without one asks nothing.
  */
 async function withholdWrongGpuBoots(hostId: string, claimed: any[]): Promise<any[]> {
-  const gpuBoots = new Set<string>();
+  const boots = new Map<string, string | null>();   // command id -> the gpu_type its sandbox asked for
   for (const r of claimed) {
-    if (r.sandbox_gpus > 0 && GPU_BOOT_OPS.has(r.op)) gpuBoots.add(r.id);
-    delete r.sandbox_gpus;   // the claim's, not the host's
+    if (r.sandbox_gpus > 0 && GPU_BOOT_OPS.has(r.op)) boots.set(r.id, r.sandbox_gpu_type ?? null);
+    delete r.sandbox_gpus; delete r.sandbox_gpu_type;   // the claim's, not the host's
   }
-  if (!gpuBoots.size) return claimed;
+  if (!boots.size) return claimed;
   const [h] = await db.select({ gpus: sql`${hosts.metadata}->'gpus'` }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
   const listed = HostGpusZ.safeParse(h?.gpus);
-  const wrong = claimed.filter((r) => gpuBoots.has(r.id) && !(listed.success && listed.data.length > 0));
+  const wrong = claimed.filter((r) => {
+    const type = boots.get(r.id);
+    return boots.has(r.id) && !(listed.success && listed.data.length > 0 && (!type || hostServesGpuType(h, type)));
+  });
   if (!wrong.length) return claimed;
   const asHost = new Hono<{ Variables: { auth: AuthCtx } }>();
   asHost.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId } as AuthCtx); await next(); });
   asHost.route('/', hostsRoute);
   for (const r of wrong) {
-    const errorMessage = 'gpu_host_unsupported: this host no longer lists any GPU';
+    const errorMessage = listed.success && listed.data.length > 0
+      ? `gpu_type_mismatch: this host's GPUs are no longer known to be ${boots.get(r.id)}`
+      : 'gpu_host_unsupported: this host no longer lists any GPU';
     const res = await asHost.request(`/${hostId}/commands/complete`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
