@@ -15,7 +15,7 @@ import { hosts, hosts as hostsTable, hostCommands, sandboxes, snapshots, auditEv
 import { eq, and, or, sql, ne, isNull, inArray, notInArray, gt, lt, getTableColumns } from 'drizzle-orm';
 import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
-import { GUEST_RAM_SQL, releaseCapacity } from '../scheduler';
+import { GUEST_RAM_SQL, releaseCapacity, releaseSandboxCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
@@ -55,6 +55,7 @@ import {
   type BindingRow as LeaseBindingRow, type SandboxRow as LeaseSandboxRow,
   type SecretRow as LeaseSecretRow,
 } from '../orgSecrets/lease';
+import { KeyEvents, recordKeyEvents } from '../orgSecrets/keyFailover';
 import { egressPayload } from './network';
 import { armWork, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
@@ -265,6 +266,8 @@ const LeaseBody = z.object({
     // memory and free JSON parsing for an authenticated machine credential.
     .refine((h) => Object.keys(h).length <= LEASE_MAX_IDS, { message: `have may name at most ${LEASE_MAX_IDS} sandboxes` })
     .optional(),
+  /** What happened to keys with fallbacks since the last request (orgSecrets/keyFailover.ts). */
+  keyEvents: KeyEvents,
 });
 
 /**
@@ -795,9 +798,10 @@ const HeartbeatBody = z.object({
   wedgedSandboxes: z.array(z.string().max(64)).max(500).optional().catch(undefined),
   // A GPU host's schedulable GPUs now, and every device with its state
   // (host-agent gpu.go). Absent on a host without GPUs: the registered count stays.
-  gpuTotal: z.number().int().min(0).max(64).optional(),
+  // Each device as PCI writes it (0000:01:00.0, 10de:2330); a list with anything else is dropped, never the beat.
+  gpuTotal: z.number().int().min(0).max(64).optional().catch(undefined),
   gpus: z.array(z.object({
-    bdf: z.string().max(16), model: z.string().max(16),
+    bdf: z.string().regex(/^[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/i), model: z.string().regex(/^[0-9a-f]{4}:[0-9a-f]{4}$/i),
     state: z.enum(['free', 'assigned', 'resetting', 'quarantined']),
     why: z.string().transform((v) => sanitizeGuestText(v, 500)).optional(),
   })).max(64).optional().catch(undefined),
@@ -2618,7 +2622,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // wedged, i.e. unstartable here, forever.
       if (body.wedgedSandboxes?.length) md.wedgedSandboxes = [...new Set(body.wedgedSandboxes)].sort();
       else delete md.wedgedSandboxes;
+      // Deleted when absent: an agent that stops listing its devices is one that cannot hand them out (scheduler.ts gpuRoom).
       if (body.gpus !== undefined) md.gpus = body.gpus;
+      else delete md.gpus;
       // Same delete: a CH that finally exited leaves the list.
       {
         const prev = new Set(((md.chStuckExits as any[]) ?? []).map((e: any) => e?.pid));
@@ -4799,7 +4805,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // immutable generation pointer created by the current one.
           upd.snapCaptureToken = u.snapCaptureToken;
         }
-        // Any terminal state must release capacity. Missing 'failed-start' here was the
+        // Any terminal state must release the capacity the row still holds. Missing 'failed-start' here was the
         // root cause of the 503 "no capacity" errors under burst load — failed creates
         // kept their cpu/ram allocation forever.
         if (u.state === 'stopped' || u.state === 'deleted' || u.state === 'failed-start') {
@@ -4934,7 +4940,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               console.error(`[billing] stop flush FAILED for ${sbx.id} — residual unbilled: ${e?.message ?? e}`);
             }
           }
-          if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
+          // Once: a sandbox that was already stopped when it was deleted gave its room back at the stop.
+          if (sbx) await releaseSandboxCapacity(sbx, tx, (origCmd?.payload as any)?.capacityFreed === true);
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
         // state='deleted' becomes a tombstone here, with no RESTORABLE check. It
@@ -6578,6 +6585,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgId: sandboxSecretBindings.orgId, secretId: sandboxSecretBindings.secretId,
       envName: sandboxSecretBindings.envName, placeholder: sandboxSecretBindings.placeholder,
       revokedAt: sandboxSecretBindings.revokedAt,
+      fallbackFor: sandboxSecretBindings.fallbackFor, fallbackRank: sandboxSecretBindings.fallbackRank,
     }).from(sandboxSecretBindings)
       .where(and(inArray(sandboxSecretBindings.sandboxId, liveIds), isNull(sandboxSecretBindings.revokedAt))) : [];
     const bindingMap = new Map<string, LeaseBindingRow[]>();
@@ -6775,6 +6783,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           .catch((e: any) => console.warn(`[secrets] leased-epoch stamp failed: ${e?.message ?? e}`));
       }
     }
+
+    if (body.keyEvents?.length) await recordKeyEvents(body.keyEvents, bindingRows, now);
 
     // Binding ids and gens ONLY — never a value, a placeholder or a secret
     // name. See leaseAuditMetadata. Skipped when nothing was sealed so a

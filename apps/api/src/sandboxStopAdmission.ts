@@ -51,7 +51,7 @@ export async function claimAndEnqueueSandboxStop(
   const otherKeeps = mayKeep && args.hints?.keepForkMemory !== false ? orgKeepsForkMemorySql(sql`c.org_id`) : null;
   const keep = sql`jsonb_build_object('keepForkMemory', true)`, none = sql`'{}'::jsonb`;
   const keepForkMemory = !browserKeeps && !otherKeeps ? none
-    : sql`CASE WHEN c.browser THEN ${browserKeeps ? keep : none}${otherKeeps ? sql` WHEN ${otherKeeps} THEN ${keep}` : sql``} ELSE '{}'::jsonb END`;
+    : sql`CASE WHEN c.gpus > 0 THEN ${none} WHEN c.browser THEN ${browserKeeps ? keep : none}${otherKeeps ? sql` WHEN ${otherKeeps} THEN ${keep}` : sql``} ELSE '{}'::jsonb END`;
   // ONE STATEMENT. This used to be a transaction of five round trips — BEGIN,
   // the guarded UPDATE, a SELECT of ram_mb for the deadline, the command
   // INSERT, COMMIT — on the critical path of every stop. A data-modifying CTE
@@ -80,14 +80,15 @@ export async function claimAndEnqueueSandboxStop(
        WHERE ${and(...conditions)!}
       -- ram_mb: the guest's (a burst RAM sandbox's burst_ram_mb above it), what its stop image and the host's prefault wait hold.
       RETURNING ${sandboxes.id} AS id, ${sandboxes.orgId} AS org_id, ${sandboxes.runtime} AS runtime,
-                GREATEST(${sandboxes.ramMb}, COALESCE(${sandboxes.burstRamMb}, 0)) AS ram_mb, ${browserSandboxSql()} AS browser
+                GREATEST(${sandboxes.ramMb}, COALESCE(${sandboxes.burstRamMb}, 0)) AS ram_mb, ${sandboxes.gpus} AS gpus, ${browserSandboxSql()} AS browser
     ), command AS (
       INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
       SELECT ${commandId}, ${args.hostId}, c.id, 'sandbox.stop',
              jsonb_build_object('sandboxId', c.id)
                || CASE WHEN c.runtime IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('runtime', c.runtime) END
                || ${args.hints?.guestHung ? sql`jsonb_build_object('guestHung', true)` : sql`'{}'::jsonb`}
-               || ${args.hints?.discardMemory ? sql`jsonb_build_object('discardMemory', true)` : sql`'{}'::jsonb`}
+               -- A GPU's state cannot be saved: whoever stops such a sandbox, it stops without memory (gpu.ts).
+               || ${args.hints?.discardMemory ? sql`jsonb_build_object('discardMemory', true)` : sql`CASE WHEN c.gpus > 0 THEN jsonb_build_object('discardMemory', true) ELSE '{}'::jsonb END`}
                || ${keepForkMemory},
              'pending',
              ${stopVisibilityTimeoutSql(sql`c.ram_mb`)},

@@ -55,6 +55,12 @@ export const TERMINAL_API_SANDBOX_STATES = ['failed-provision', 'failed-start', 
 
 
 
+/**
+ * A row in one of these holds no capacity on its host: whatever moved it here gave its booking back
+ * (scheduler.ts releaseSandboxCapacity), and the capacity recomputes leave it out of a host's sum.
+ */
+export const CAPACITY_FREE_STATES = ['failed-start', 'archived', 'archiving', 'stopped', 'deleted'] as const satisfies readonly SandboxState[];
+
 /** A start is in flight: a second /start joins it. */
 export const START_JOINABLE_STATES = ['starting', 'unarchiving', 'resuming'] as const satisfies readonly SandboxState[];
 

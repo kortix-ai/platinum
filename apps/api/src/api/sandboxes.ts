@@ -95,7 +95,7 @@ function fileClientGone(message: string) {
   return new Response(JSON.stringify({ error: message }), { status: 499, headers: { 'content-type': 'application/json' } });
 }
 import {
-  schedule, scheduleOnHost, reserveCapacity, releaseCapacity, releaseRamAboveLive, residentStartFits,
+  schedule, scheduleOnHost, reserveCapacity, releaseCapacity, releaseSandboxCapacity, releaseRamAboveLive, residentStartFits,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct, placementExclusions, capacityShortfall, noCapacityMessage,
   reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, reserveHostStatements, placeReserved,
@@ -117,7 +117,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { agentProfilesEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -212,6 +212,7 @@ import {
 } from './sandboxSecrets';
 import { sandboxAgentRoute } from './sandboxAgent';
 import { SecretInputError } from './secrets';
+import { expandForCreate as expandProfileForCreate } from '../agentProfiles/service';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostCarriesSecretsAt, requiredSecretsWireV } from '../orgSecrets/lease';
 import { livePlaceholderBindings, placeholderEnvConflictMessage, withoutPlaceholderEnv } from '../orgSecrets/placeholderEnv';
@@ -237,7 +238,7 @@ import { METADATA_TOO_LARGE, metadataFits } from '../callerMetadata';
 import { filesMark, filesOpDesc } from '../filesTiming';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
-  transitionSandboxState, POLICY_STORE_STATES, type SandboxState,
+  transitionSandboxState, POLICY_STORE_STATES, CAPACITY_FREE_STATES, type SandboxState,
 } from '../sandboxState';
 
 // The webhook emitter, imported on a create's first sandbox.created and once (importOnce.ts): an import() per
@@ -876,6 +877,7 @@ export const liveBrowserTemplateRefusal = (t: { name?: string | null; orgId?: st
 const AUTO_STOP_MAX_MINUTES = 43200;
 const AUTO_DAYS_MAX = 365;
 
+const ProfileRef = z.object({ profile: z.string().min(1).max(64).optional() });
 const CreateBody = z.object({
   template: z.string().optional(),
   // A cell's Worker: one plain path segment, its folder under the org prefix.
@@ -1024,6 +1026,9 @@ const CreateBody = z.object({
   // may not be written into Y — it permits Z"), and running them through zod
   // would collapse every one of them into a generic path error.
   secrets: z.unknown().optional(),
+  // An agent profile (agentProfiles/), by name or id: its keys join `secrets` and its model settings join the env.
+  // Unchecked here: with profiles off for the org it is dropped like any unknown field (ProfileRef checks it).
+  profile: z.unknown().optional(),
 }).transform((b) => {
   // Default lifecycle when a field is omitted: never auto-stop, auto-ARCHIVE 7d
   // after stop (offload to S3, local disk freed, resumable on start — never a
@@ -3063,6 +3068,22 @@ async function restoreSnapshotAsNewSandbox(
   // production paths.
   fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
   return { ok: true, id: newId };
+}
+
+/**
+ * A copy of a sandbox with GPUs, refused before anything else is asked (credit, spawn budget, pool) or done. A copy
+ * of its memory: never. A copy of its root volume is a create that cold-boots and takes GPUs of its own, so it needs
+ * the org's GPU access, and before the volumes are saved and forked for it. Null for every other sandbox, unread.
+ */
+async function gpuCopyRefusal(c: any, auth: AuthCtx, sbx: SandboxRow, what: 'A clone' | 'A fork'): Promise<Response | null> {
+  if (!((sbx.gpus ?? 0) > 0)) return null;
+  const memory = what === 'A fork' && ((await c.req.json().catch(() => null)) as { memory?: unknown } | null)?.memory === true;
+  if (memory || !await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
+    return c.json(gpuUnsupported(sbx, memory ? 'A fork of its memory' : what,
+      `Create a new sandbox with gpus instead${memory ? '' : '; one with a root_volume can be copied'}.`), 409);
+  }
+  const noAccess = await gpuAccessRefusal(sbx, auth.role === 'admin');
+  return noAccess && c.json(noAccess, 403);
 }
 
 /**
@@ -5313,6 +5334,8 @@ async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
   return c.json({ forked_from: id, memory: true, requested: count, forks }, 201);
 }
 
+const RESTORE_IN_PROGRESS = 'this sandbox is already being restored from its backup';
+
 export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
   // A caller is blocked on these: their statements stay warm whatever else is busy.
@@ -5507,6 +5530,28 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const imageHome = raw.image ? await imageCreateRegionFor(c, createJson) : null;
     const regional = await regionalCreate(c, raw.region ?? imageHome ?? undefined, !!raw.image);
     if (regional) return regional;
+    // An agent profile becomes ordinary `secrets:` entries and env here, before anything reads either, so the
+    // secrets path below decides everything about them (who may attach, which hosts carry them). The caller's own
+    // env wins over the profile's; a secret listed both ways is refused there as a duplicate alias.
+    const { profile } = agentProfilesEnabled(auth.orgId) ? ProfileRef.parse({ profile: raw.profile }) : {};
+    // What an Idempotency-Key is checked against: the create as it was sent, so editing the profile between
+    // a create and its retry changes nothing.
+    const asSent = profile ? { ...raw } : null;
+    if (!profile) delete raw.profile;
+    if (profile) {
+      let expanded: Awaited<ReturnType<typeof expandProfileForCreate>>;
+      try { expanded = await expandProfileForCreate(auth.orgId, profile); }
+      catch (e: any) {
+        if (e instanceof SecretInputError) return c.json({ error: e.message, code: e.code }, e.status);
+        throw e;
+      }
+      const own = raw.secrets;
+      if (own === undefined || own === null || Array.isArray(own)) {
+        raw.secrets = [...(Array.isArray(own) ? own : []), ...expanded.secrets];
+      }
+      raw.envVars = { ...expanded.env, ...raw.envVars };
+      raw.metadata = { ...raw.metadata, agent_profile: expanded.profile.name };
+    }
 
     timing.mark('p_request');
     // The credit gate depends on nothing but the org, so its one database round
@@ -5614,7 +5659,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // wait_timeout_ms change create semantics but live outside the body.
     const requestHash = idemKey
       ? sha256hex(canonicalJson({
-          b: c.get('runnerCreate')?.hashBody ?? raw,
+          b: c.get('runnerCreate')?.hashBody ?? asSent ?? raw,
           q: { s: c.req.query('wait_for_state') ?? null, t: c.req.query('wait_timeout_ms') ?? null },
         }))
       : '';
@@ -5839,7 +5884,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // boot env and the restore path's /etc/pt-env all carry them. A key the
         // caller also set is refused rather than silently overwritten.
         const placeholderEnv: Record<string, string> = {};
-        attachSet.forEach((r, i) => { if (r.secret.mode === 'placeholder') placeholderEnv[r.alias] = attachPlaceholders[i]; });
+        attachSet.forEach((r, i) => { if (r.secret.mode === 'placeholder' && !r.fallbackFor) placeholderEnv[r.alias] = attachPlaceholders[i]; });
         for (const k of Object.keys(placeholderEnv)) {
           if (Object.hasOwn(raw.envVars, k)) throw new SecretInputError(placeholderEnvConflictMessage(k), 'env_name_conflict', 409);
         }
@@ -7808,7 +7853,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           const r = locked[i];
           const binding = {
             id: `sb_${ulid()}`, sandboxId: sbxId, orgId: auth.orgId, secretId: r.secret.id,
-            envName: r.alias, headerName: r.header,
+            envName: r.alias, headerName: r.header, fallbackFor: r.fallbackFor, fallbackRank: r.fallbackRank,
             // The placeholders minted during validation, so the set that was
             // checked is byte-identical to the set that is stored.
             placeholder: attachPlaceholders[i],
@@ -10886,6 +10931,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const noAccess = await gpuAccessRefusal(sbx);
       if (noAccess) return c.json(noAccess, 403);
     }
+    // Answered before a host is booked for it; the claim below decides a race.
+    const [now] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+    if (now?.state === 'restoring') return err(c, 409, 'restore_in_progress', RESTORE_IN_PROGRESS);
     // Prepaid-credit gate — restoring from backup boots new billable compute
     // (sixth spawn path; audit found it ungated). Same shape as /start/resume:
     // gate on the SANDBOX's org, no caller-role exemption.
@@ -10996,6 +11044,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (!locked || locked.orgId !== sbx.orgId || (locked.deletedAt && !lockedUndelete) || lockedUndelete !== undelete) {
           throw new AdmissionConflictError('restore_state_changed', 'sandbox restore eligibility changed while the request was being admitted; retry');
         }
+        // The row is the claim: the first restore holds it as 'restoring', placed on its host, and any other that
+        // was admitted beside it would queue a second command and book a second host.
+        if (locked.state === 'restoring') throw new AdmissionConflictError('restore_in_progress', RESTORE_IN_PROGRESS);
+        if (locked.hostId !== sbx.hostId) {
+          throw new AdmissionConflictError('restore_state_changed', 'the sandbox moved to another host while restore was being admitted; retry');
+        }
         if ((locked as any).backupS3Key !== bkKey) {
           throw new AdmissionConflictError('restore_state_changed', 'the sandbox backup changed while restore was being admitted; retry');
         }
@@ -11009,6 +11063,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           errorMessage: null,
           ...(undelete ? { deletedAt: null } : {}),
         }).where(eq(sandboxes.id, id));
+        // A sandbox restored while it still ran leaves its old host here.
+        if (!undelete) await releaseSandboxCapacity(locked, tx);
 
         // Re-open billing in the same transaction as resurrection. There is
         // never a committed live sandbox without a live billing watermark.
@@ -12945,6 +13001,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const body = z.object({ snapshot_id: z.string().optional() }).parse(rawBody);
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const noGpu = await gpuCopyRefusal(c, auth, sbx, 'A clone');
+    if (noGpu) return noGpu;
     // spawnFewerRoundTrips: the reads below go out together (copyReadsAhead).
     // Same gate as create: an admin acting on another org's sandbox follows the base path.
     const ahead = auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId)
@@ -12974,9 +13032,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (opts instanceof Response) return opts;
       return forkRootVolumeSandbox(c, auth, sbx, 'clone', opts);
     }
-    const noGpu = gpuUnsupported(sbx, 'A clone', 'Create a new sandbox with gpus instead.');
-    if (noGpu) return c.json(noGpu, 409);
-
     // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
     // Checked first, as fork does: the refusal holds whatever snapshot exists.
     const blocking = await (ahead ? ahead.blocking : mountsBlockingMemoryClone(id));
@@ -13116,6 +13171,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbxWithEnv(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const noGpu = await gpuCopyRefusal(c, auth, sbx, 'A fork');
+    if (noGpu) return noGpu;
     // spawnFewerRoundTrips: the reads before the snapshot go out together
     // (copyReadsAhead), unless the body asks for a memory fork, which reads
     // none of them; the template is read after the snapshot wait, as before.
@@ -13132,8 +13189,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // {"memory": true}: new sandboxes from the memory a stop saved (forkFromStoppedMemory).
     const forkBody = await c.req.json().catch(() => ({})) as Record<string, unknown>;
     if (forkBody && typeof forkBody === 'object' && forkBody.memory === true) {
-      const noMemory = gpuUnsupported(sbx, 'A fork of its memory', 'Create a new sandbox with gpus instead.');
-      if (noMemory) return c.json(noMemory, 409);
       return sbx.state === 'running' ? forkFromRunningMemory(c, auth, sbx, forkBody) : forkFromStoppedMemory(c, auth, sbx, forkBody);
     }
     if (await (ahead ? ahead.root : (await import('../vol/rootVolume')).isRootSandbox(id))) {
@@ -13145,8 +13200,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (opts instanceof Response) return opts;
       return forkRootVolumeSandbox(c, auth, sbx, 'fork', opts);
     }
-    const noGpu = gpuUnsupported(sbx, 'A fork', 'Create a new sandbox with gpus instead; one with a root_volume can be forked.');
-    if (noGpu) return c.json(noGpu, 409);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     // Prepaid-credit gate — a fork spawns a second billed VM from the snapshot.
     // A deleted organization must not be told it is short of credits: that
@@ -14722,7 +14775,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           UPDATE ${sandboxes}
              -- DESTROY(user-delete-sandbox): the owner asked for this one.
              -- A row with no host goes straight to 'deleted': see below.
-             SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now(),
+             -- set_config notes, for the command below, that this row holds no capacity any more. It reads
+             -- the state in the SET, so it is the row this UPDATE locked and not an earlier snapshot of it.
+             SET state = CASE WHEN host_id IS NULL THEN 'deleted'
+                              WHEN set_config('pt.delete_capacity_freed', CASE WHEN state IN (${sqlExpr.join(CAPACITY_FREE_STATES.map((s) => sqlExpr`${s}`), sqlExpr`, `)}) THEN id ELSE '' END, true) IS NOT NULL
+                              THEN 'stopping' END, deleted_at = now(),
                  secrets_epoch = secrets_epoch + CASE WHEN EXISTS (SELECT 1 FROM revoked) THEN 1 ELSE 0 END
            WHERE id = ${id} AND current_setting('pt.delete_admitted', true) = ${id}
           RETURNING (SELECT state      FROM prev) AS prev_state,

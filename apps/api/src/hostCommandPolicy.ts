@@ -1252,8 +1252,11 @@ export async function enqueueDeleteWithTombstone(
   // Optional late handler admission sets a transaction-local ID fence. Both
   // the caller's revoke/tombstone and this INSERT must check it. On refusal
   // nothing is written; the handler receives the original admission response.
+  // capacityFreed: the tombstone found the sandbox in a state that holds no capacity (its SET below),
+  // so the completion of this command must not give any back (scheduler.ts releaseSandboxCapacity).
   const payload = args.admission
-    ? sql`jsonb_build_object('sandboxId', s.id, 'vsockCid', s.vsock_cid)`
+    ? sql`jsonb_build_object('sandboxId', s.id, 'vsockCid', s.vsock_cid)
+        || CASE WHEN current_setting('pt.delete_capacity_freed', true) = s.id THEN jsonb_build_object('capacityFreed', true) ELSE '{}'::jsonb END`
     : sql`${JSON.stringify(command.payload)}::jsonb`;
   const fence = args.admission
     ? sql`AND current_setting('pt.delete_admitted', true) = ${args.sandboxId}` : sql``;
@@ -1263,7 +1266,7 @@ export async function enqueueDeleteWithTombstone(
            ${command.status}, ${visibility}, ${command.maxAttempts}
       FROM ${sandboxes} s WHERE s.id = ${args.sandboxId} AND s.host_id IS NOT NULL ${fence}
   `, ...(args.billingFacts ? [sql`
-    SELECT 1 AS ok, billable_since,
+    SELECT 1 AS ok, billable_since, gpus,
       EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.mount_path = '/') AS root_volume
       FROM sandboxes s WHERE s.id = ${args.sandboxId}
         AND current_setting('pt.delete_admitted', true) = ${args.sandboxId}
@@ -1617,6 +1620,8 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
     visibilityTimeoutS = sized.s;
     volRw = sized.row ? sized.row.volRw === true : undefined;
     if (args.op === 'sandbox.start') payload = withStartShape(payload, sized.row);
+    // The stops that do not go through sandboxStopAdmission.ts (a stop sent again, a duplicate address): the same rule.
+    if (args.op === 'sandbox.stop' && Number(sized.row?.gpus) > 0) payload = { ...(payload as object), discardMemory: true };
   }
   // Volume mounts. Boot ops carry the sandbox's VolMounts (re-pointed at the
   // head) and ops that run a final commit get time for it — here, for the same

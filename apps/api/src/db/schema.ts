@@ -2905,6 +2905,9 @@ export const billingEvents = pgTable('billing_events', {
   quantity: bigint('quantity', { mode: 'number' }).notNull(),
   unitPriceMicros: bigint('unit_price_micros', { mode: 'number' }).notNull(),
   ts: timestamp('ts', { withTimezone: true }).notNull(),
+  // On a GPU sandbox's cpu row: the GPU-seconds of the same interval. Recorded, not priced
+  // (billingMeter.ts meterGpuSecs). Null everywhere else.
+  gpuSecs: bigint('gpu_secs', { mode: 'number' }),
 }, (t) => ({
   orgTsIdx: index('bill_org_ts_idx').on(t.orgId, t.ts),
   // Per-user usage roll-up (userSpendLimits.ts): SUM over (org_id, user_id, ts).
@@ -4794,7 +4797,7 @@ export const billingUsageSegments = pgTable('billing_usage_segments', {
   // instead of assumed.
   billedSecs:     bigint('billed_secs', { mode: 'number' }).notNull().default(0),
   // The sandbox's GPUs (0 on a storage segment). billed_secs * gpus are its
-  // GPU-seconds: recorded, not priced (billingMeter.ts GPU_PRICE_MICROS).
+  // GPU-seconds: recorded, not priced (billingMeter.ts meterGpuSecs).
   gpus:           integer('gpus').notNull().default(0),
 
   // The watermark value after the last settlement folded into this row, and how
@@ -5366,6 +5369,7 @@ export { agents, agentVersions, agentSessions, agentSessionEvents, agentSessionB
 // EMPTY migration and reports no error at all, so the feature ships with no
 // tables and the first INSERT is the thing that tells you.
 export { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
+export { agentProfiles } from '../agentProfiles/schema';
 
 // Platinum Browsers (flags.browsers_enabled). Same self-contained shape; the
 // re-export is what makes drizzle-kit and the migrator see the table.

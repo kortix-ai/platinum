@@ -53,7 +53,7 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
 import { boundedSecs, catchUpCapSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
          settlementTruncated,
-         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpuSecs, GPU_PRICE_MICROS,
+         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpuSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor } from './billingMeter';
 import { noteForgiven } from './billingSamplerCounters';
 
@@ -209,7 +209,7 @@ export function quotedPrices(): SamplePrices {
   return cfgBool(K.BILL_STORAGE) ? p : { ...p, storage: 0 };
 }
 
-type SizeClass = 'cpu' | 'ram_gib' | 'storage' | 'gpu';
+type SizeClass = 'cpu' | 'ram_gib' | 'storage';
 
 type BillRow = {
   orgId: string;
@@ -221,6 +221,8 @@ type BillRow = {
   unitPriceMicros: number;
   /** µ$ this row is worth, using the SAME scaling every reader applies. */
   micros: number;
+  /** On a GPU sandbox's cpu row (billingMeter.ts meterGpuSecs). */
+  gpuSecs?: number;
   /**
    * The instant this row is settled THROUGH, and therefore its `ts`.
    *
@@ -290,7 +292,7 @@ export function buildRows(
     const cpuQty = meterCpuSecs(computeSecs, spec);
     if (cpuQty > 0) {
       rows.push({ ...common, ...computeTs, sizeClass: 'cpu', storageTier: null, quantity: cpuQty,
-                  unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices) });
+                  unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices), ...meterGpuSecs(computeSecs, spec) });
     }
     // Rounds to 0 only below 512/ramMb seconds (1s at the 256MB floor), which the
     // watermark makes self-correcting: an unbilled sub-second remainder stays in
@@ -299,11 +301,6 @@ export function buildRows(
     if (ramQty > 0) {
       rows.push({ ...common, ...computeTs, sizeClass: 'ram_gib', storageTier: null, quantity: ramQty,
                   unitPriceMicros: prices.ram, micros: meterRamMicros(ramQty, prices) });
-    }
-    const gpuQty = meterGpuSecs(computeSecs, spec);
-    if (gpuQty > 0) {
-      rows.push({ ...common, ...computeTs, sizeClass: 'gpu', storageTier: null, quantity: gpuQty,
-                  unitPriceMicros: GPU_PRICE_MICROS, micros: 0 });
     }
   }
 
@@ -340,6 +337,7 @@ async function insertRows(tx: any, rows: BillRow[], ts: Date, rowWrite: boolean)
     storageTier: r.storageTier,
     quantity: r.quantity,
     unitPriceMicros: r.unitPriceMicros,
+    gpuSecs: r.gpuSecs,
     ts: Number.isFinite(r.tsMs as number) ? new Date(r.tsMs as number) : ts,
   })));
 }
@@ -500,7 +498,7 @@ async function intervalReads(tx: any, sandboxId: string, orgId: string | null = 
       tx.execute(sql`
         SELECT id, bill_state, cpu, ram_mb, disk_gb,
                cpu_price_micros, ram_price_micros, storage_price_micros,
-               period_start::text AS period_start, settled_through::text AS settled_through
+               period_start::text AS period_start, settled_through::text AS settled_through, gpus
           FROM billing_usage_segments
          WHERE sandbox_id = ${sandboxId} AND ended_at IS NULL`) as Promise<any[]>,
     ]);
@@ -827,6 +825,7 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
           storagePriceMicros: g.storage_price_micros == null ? null : Number(g.storage_price_micros),
           periodStartMs: new Date(g.period_start).getTime(),
           settledThroughMs: new Date(g.settled_through).getTime(),
+          gpus: Number(g.gpus),
         });
       }
     }
@@ -1022,7 +1021,7 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
           // segment it continues.
           computeTruncated: settlementTruncated(computeBaseMs, endMs, computeSecs),
           storageTruncated: settlementTruncated(storageBaseMs, endMs, storageSecs),
-          shape: { cpu: shape.cpu, ramMb: shape.ramMb, diskGb: shape.diskGb },
+          shape: { cpu: shape.cpu, ramMb: shape.ramMb, diskGb: shape.diskGb, gpus: num(shape.gpus) },
           prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
         }),
         billable,
