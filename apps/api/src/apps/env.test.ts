@@ -47,8 +47,21 @@ describe('merging into an environment', () => {
     expect(patchEnv(stored, { DB_URL: { keep: true }, GONE: null })).toEqual(stored);
     expect(patchEnv(stored, {})).toEqual(stored);
   });
-  test('keeping a key with nothing stored is refused by name', () => {
-    expect(() => patchEnv(stored, { NOPE: { keep: true } })).toThrow(UnknownEnvKey);
+  test('keeping a key with nothing stored is refused by name, also one every object inherits', () => {
+    for (const k of ['NOPE', 'constructor', 'toString']) {
+      expect(() => patchEnv(stored, { [k]: { keep: true } })).toThrow(UnknownEnvKey);
+      expect(() => editEnv(stored, { [k]: { keep: true } })).toThrow(UnknownEnvKey);
+    }
+    const odd = sealEnv({ constructor: { value: 'odd-secret', secret: true } });
+    expect(decryptEnv(editEnv(odd, {}))).toEqual({ constructor: 'odd-secret' } as any);
+  });
+  test('a plain string of an old build_env stays as it is stored until its value changes', () => {
+    const old = { OLD: 'plain', B: 'b' };
+    expect(patchEnv(old, {})).toEqual(old);
+    expect(patchEnv(old, { OLD: { keep: true }, B: { value: 'b' } })).toEqual(old);
+    expect(patchEnv(old, { B: { value: 'c' } })).toEqual({ OLD: 'plain', B: { value: 'c' } });
+    expect(decryptEnv(patchEnv(old, { B: { value: 'b', secret: true } }))).toEqual(old);
+    expect(maskEnv(patchEnv(old, { B: { value: 'b', secret: true } })).B).toEqual({ secret: true });
   });
 });
 
@@ -57,9 +70,9 @@ describe('redacting a log', () => {
     TOKEN: { value: 'tok-123456', secret: true }, LONG: { value: 'tok-123456-and-more', secret: true },
     SHORT: { value: 'abc', secret: true }, PLAIN: { value: 'visible-plain' },
   });
-  test('secret values go, longest first; short secrets and plain values stay', () => {
+  test('every secret value goes, a short one too; plain values stay', () => {
     const out = redactSecrets('a tok-123456-and-more b tok-123456 c abc d visible-plain', env);
-    expect(out).toBe('a [REDACTED] b [REDACTED] c abc d visible-plain');
+    expect(out).toBe('a [REDACTED] b [REDACTED] c [REDACTED] d visible-plain');
   });
   test('the user:password of a URL goes, with or without a known secret in it', () => {
     expect(redactSecrets('cloning https://x-access-token:ghs_zzz@github.com/a/b.git', null))

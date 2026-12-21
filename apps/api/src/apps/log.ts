@@ -3,9 +3,12 @@
 // The build host streams into templates.build_logs, which is a window: the last
 // 32 KiB while the build runs, then rewritten as a trimmed summary when it ends.
 // A cursor into that jumps. So the worker copies what is new into the release's
-// own log, which only ever grows, up to a bound.
+// own log, which only ever grows, up to a bound. What is copied has its
+// credentials taken out first, and stops short of one the window ends inside of:
+// the next look has it whole, and continues from exactly what was kept.
 import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { redact } from './redact';
 import { appDeploymentLogs } from './schema';
 
 /** Most of a build's output kept per release. */
@@ -41,12 +44,26 @@ export async function readLog(deploymentId: string): Promise<{ build: string; ap
   return { build: l?.buildLog ?? '', app: l?.appLog ?? null };
 }
 
-/** Append to a release's build log, up to BUILD_LOG_MAX. */
-export async function followBuildLog(deploymentId: string, window: string, ended = false): Promise<void> {
+/** Below what either end keeps of a longer log (32 KiB), less the space trimmed off its end. */
+const WINDOW_CUT = 30 * 1024;
+
+/**
+ * A window without its first line when that may be the rest of a cut one: what
+ * is left of a URL there no longer says that it holds a credential.
+ */
+export function wholeLines(window: string): string {
+  if (Buffer.byteLength(window) < WINDOW_CUT) return window;
+  const text = window.replace(/^…\(truncated\)…\n/, '');
+  const at = text.search(/[\r\n]/);
+  return at < 0 ? '' : text.slice(at + 1);
+}
+
+/** Append to a release's build log, up to BUILD_LOG_MAX, without `secrets` (redact.ts). */
+export async function followBuildLog(deploymentId: string, window: string, ended = false, secrets: Iterable<string> = []): Promise<void> {
   const { build } = await readLog(deploymentId);
   if (build.endsWith(CUT)) return;
   // NUL is the one character Postgres text cannot hold.
-  let more = newLogText(build, window.replaceAll('\0', ''), ended);
+  let more = newLogText(build, redact(wholeLines(window.replaceAll('\0', '')), secrets, !ended), ended);
   if (!more) return;
   if (build.length + more.length > BUILD_LOG_MAX) more = more.slice(0, Math.max(0, BUILD_LOG_MAX - build.length)) + CUT;
   await db.insert(appDeploymentLogs).values({ deploymentId, buildLog: more })

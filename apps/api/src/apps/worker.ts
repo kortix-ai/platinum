@@ -23,9 +23,10 @@ import { cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { DRAIN_MS, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
-import { redactSecrets, sourceSecret } from './env';
-import { followBuildLog, saveAppLog } from './log';
+import { secretsOf, sourceSecret } from './env';
+import { followBuildLog, saveAppLog, wholeLines } from './log';
 import { NotYet, Refused, platform, type Platform } from './platform';
+import { redact } from './redact';
 import { appDeploymentLogs, appDeployments, apps } from './schema';
 import type { DeployErrorCode, DeployStepName } from './schema';
 import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
@@ -192,8 +193,8 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
     return TUNING.pollMs;
   }
   const b = await on.buildState(c.d.templateId);
-  const logs = scrub(c.d, app, b.logs);
-  await followBuildLog(c.d.id, logs, b.state !== 'building');
+  const secrets = secretsIn(c.d, app);
+  await followBuildLog(c.d.id, b.logs, b.state !== 'building', secrets);
   if (b.state !== 'building') await on.forgetBuildSecrets(c.d.templateId);
   if (b.state === 'ready') {
     await c.write({ status: 'booting', steps: withSteps(c.d.steps, { build: 'done', boot: 'running' }) });
@@ -205,14 +206,14 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   }
   return end(c, 'failed', {
     code: 'build_failed',
-    message: b.state === 'gone' ? 'the build was deleted before it finished' : buildFailure(logs),
+    message: b.state === 'gone' ? 'the build was deleted before it finished' : buildFailure(redact(wholeLines(b.logs), secrets)),
     hint: 'The build log shows the command that failed.',
   });
 }
 
-/** What a release printed, without its secrets or the app's (apps/env.ts redactSecrets), before it is kept. */
-const scrub = (d: DeploymentRow, app: AppRow, text: string): string =>
-  redactSecrets(text, d.buildEnv, app.buildEnv, d.envSnapshot, app.runtimeEnv, sourceSecret(d.source));
+/** What a release's output must not carry into what is kept of it (redact.ts): its secrets, and the app's as they are now. */
+const secretsIn = (d: DeploymentRow, app: AppRow) =>
+  secretsOf(d.buildEnv, app.buildEnv, d.envSnapshot, app.runtimeEnv, sourceSecret(d.source));
 
 /** The line of a failed build's output that says why. */
 export function buildFailure(logs: string): string {
@@ -268,7 +269,7 @@ async function check(c: Claim, app: AppRow): Promise<Next> {
   const vm = await on.vmState(c.d.sandboxId!);
   if (vm.state !== 'running') return end(c, 'failed', { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` });
   if (since(c.d, 'health') < TUNING.healthMaxMs) return TUNING.pollMs;
-  await saveAppLog(c.d.id, scrub(c.d, app, await on.appLog(c.d.sandboxId!)));
+  await saveAppLog(c.d.id, redact(await on.appLog(c.d.sandboxId!), secretsIn(c.d, app)));
   const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be reached (${seen.detail})`;
   return end(c, 'failed', { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: healthHint(seen, cfg) });
 }
@@ -304,9 +305,11 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
 /** End the release without it going live. It stays due until it holds nothing. */
 async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: { code: DeployErrorCode; message: string; hint?: string | null } | null): Promise<Next> {
   const running = c.d.steps.find((s) => s.status === 'running')?.name ?? null;
+  // Whatever said it: a build, a VM, or a refusal that quotes the request.
+  const message = e && redact(e.message, secretsOf(c.d.buildEnv, c.d.envSnapshot, sourceSecret(c.d.source)));
   await c.write({
     status, steps: endedSteps(c.d.steps, status === 'failed' ? 'failed' : 'skipped'), finishedAt: new Date(),
-    error: e && { code: e.code, step: running, message: e.message, hint: e.hint ?? null }, errorMessage: e?.message ?? null,
+    error: e && { code: e.code, step: running, message: message!, hint: e.hint ?? null }, errorMessage: message,
   });
   await refreshAppState(c.d.appId);
   return 0;

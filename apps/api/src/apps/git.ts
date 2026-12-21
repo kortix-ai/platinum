@@ -9,6 +9,7 @@
 // and pinned by the same guard webhooks use (webhookEmitter.ts), on every hop.
 import { callGitHub } from '../github/client';
 import { assertDeliverableUrl } from '../webhookEmitter';
+import { redactSecrets } from './env';
 import { sourceToken } from './platform';
 import type { AppSource, DeployCommit } from './schema';
 
@@ -84,7 +85,7 @@ export async function readRef(repo: string, ref: string | undefined, token?: str
   try { res = await advertisement(repo, token, signal); }
   catch (e: any) {
     if (e instanceof GitSourceError) throw e;
-    throw new GitSourceError(502, 'git_unreachable', `the repository could not be reached: ${e?.name === 'TimeoutError' ? 'no answer in time' : String(e?.message ?? e).slice(0, 200)}`);
+    throw new GitSourceError(502, 'git_unreachable', `the repository could not be reached: ${e?.name === 'TimeoutError' ? 'no answer in time' : redactSecrets(String(e?.message ?? e)).slice(0, 200)}`);
   }
   if (!res.ok || !res.body) {
     void res.body?.cancel().catch(() => {});

@@ -7,7 +7,8 @@ import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { canonicalJson, sha256hex } from '../idempotency';
-import { maskEnv } from './env';
+import { maskEnv, redactSecrets, sourceSecret } from './env';
+import { plainRepoUrl } from './redact';
 import { apps, appDeployments, appRuntime } from './schema';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
 import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, runningStep, type AppRow, type DeploymentRow } from './state';
@@ -179,52 +180,41 @@ export async function baseRelease(a: AppRow): Promise<DeploymentRow | null> {
 
 // ── the public shape ──────────────────────────────────────────────────────
 
-/** Query parameters that carry a credential in a repository URL. */
-const CREDENTIAL_PARAMS = new Set(['token', 'access_token', 'password', 'auth', 'key', 'secret', 'api_key', 'apikey', 'client_secret']);
-
-/**
- * A repository URL without the credentials it may carry: its user:password and
- * any credential query parameter. Unchanged when it carries none. One that does
- * not parse loses everything between `://` and an `@`, and its query.
- */
-export function stripRepoCredentials(repo: string): string {
-  if (typeof repo !== 'string') return repo;
-  let u: URL;
-  try { u = new URL(repo); } catch {
-    return repo.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/]*@/i, '$1').replace(/\?.*$/s, '');
-  }
-  let cut = false;
-  if (u.username || u.password) { u.username = ''; u.password = ''; cut = true; }
-  for (const k of [...u.searchParams.keys()]) {
-    if (CREDENTIAL_PARAMS.has(k.toLowerCase())) { u.searchParams.delete(k); cut = true; }
-  }
-  return cut ? u.toString() : repo;
-}
-
 /** Strip a source's stored token, and any credential in its URL, before returning it (has_token says there is a token). */
 export function maskSource(source: AppSource): unknown {
   if (source?.kind !== 'git') return source;
   const { token_enc, ...rest } = source;
-  return { ...rest, repo: stripRepoCredentials(rest.repo), has_token: !!token_enc };
+  return { ...rest, repo: plainRepoUrl(rest.repo), has_token: !!token_enc };
 }
 
 const iso = (d: Date | null) => d?.toISOString() ?? null;
 
-/** A failed release from before errors were structured still says what went wrong. */
-const errorOf = (d: DeploymentRow): DeployError | null => d.error
-  ?? (d.status === 'failed' ? { code: 'internal', step: null, message: d.errorMessage ?? 'the deploy failed', hint: null } : null);
+/** What a release or its app printed, as it may be shown: without the secrets of either, whenever it was kept. */
+export const withoutSecrets = (text: string, d: DeploymentRow | null, a?: AppRow): string =>
+  redactSecrets(text, d?.buildEnv, d?.envSnapshot, sourceSecret(d?.source), a?.buildEnv, a?.runtimeEnv, sourceSecret(a?.source));
 
-export function deploymentView(d: DeploymentRow) {
+/** Why a release ended, for a response. An app just created has only what its release has, so it can be left out. */
+export const errorText = (d: DeploymentRow, a?: AppRow): string | null => d.errorMessage && withoutSecrets(d.errorMessage, d, a);
+
+/** A failed release from before errors were structured still says what went wrong. */
+function errorOf(d: DeploymentRow, a: AppRow): DeployError | null {
+  if (d.error) return { ...d.error, message: withoutSecrets(d.error.message, d, a) };
+  return d.status === 'failed' ? { code: 'internal', step: null, message: errorText(d, a) ?? 'the deploy failed', hint: null } : null;
+}
+
+/** A superseded release can be restored while its template is kept. */
+export const canRollBack = (d: DeploymentRow): boolean => d.status === 'superseded' && !!d.templateId && !d.templateDeletedAt;
+
+export function deploymentView(d: DeploymentRow, a: AppRow) {
   return {
     id: d.id, appId: d.appId, orgId: d.orgId, seq: d.seq, status: d.status, source: maskSource(d.source),
-    templateId: d.templateId, sandboxId: d.sandboxId, errorMessage: d.errorMessage,
+    templateId: d.templateId, sandboxId: d.sandboxId, errorMessage: errorText(d, a),
     createdAt: d.createdAt, createdBy: d.createdBy, env_snapshot: maskEnv(d.envSnapshot),
     trigger: d.trigger, commit: d.commit, rollback_of: d.rollbackOf,
-    steps: d.steps, error: errorOf(d),
+    steps: d.steps, error: errorOf(d, a),
     started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),
     duration_ms: d.startedAt ? (d.finishedAt ?? new Date()).getTime() - d.startedAt.getTime() : null,
-    // A superseded release can be restored while its template is kept.
-    can_rollback: d.status === 'superseded' && !!d.templateId && !d.templateDeletedAt,
+    can_rollback: canRollBack(d),
   };
 }
 

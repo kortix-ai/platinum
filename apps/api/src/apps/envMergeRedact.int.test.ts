@@ -19,7 +19,6 @@ mock.module('../invmAgent', () => ({
 const pg = intPg(4);
 const rig = new Rig(pg);
 const { decryptEnv } = await import('./env');
-const { stripRepoCredentials } = await import('./deploys');
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -45,7 +44,8 @@ describe("env_mode 'merge'", () => {
     expect(rs.map((r) => r.status)).toEqual(Array(6).fill(200));
     const all = { RELEASE: 'one', TOKEN: 's3cr3t-value', MODE: 'a', K0: 'v0', K1: 'v1', K2: 'v2', K3: 'v3', K4: 'v4', K5: 'v5' };
     expect(decryptEnv((await rig.app(a.id)).runtime_env)).toEqual(all);
-    expect(rs.at(-1)!.body.runtime_env.K1).toEqual({ secret: true });
+    const shown = (await rig.call('GET', `/${a.id}`)).body.runtime_env;
+    expect([shown.K0, shown.K1, shown.TOKEN]).toEqual([{ secret: false, value: 'v0' }, { secret: true }, { secret: true }]);
 
     // null removes either kind; nothing else moves.
     const gone = await rig.call('PATCH', `/${a.id}`, { env_mode: 'merge', runtime_env: { K0: null, K1: null } });
@@ -54,8 +54,10 @@ describe("env_mode 'merge'", () => {
     expect(decryptEnv((await rig.app(a.id)).runtime_env)).toEqual(left);
 
     // Keeping what is not stored is refused, and changes nothing.
-    const nope = await rig.call('PATCH', `/${a.id}`, { env_mode: 'merge', runtime_env: { NOPE: { keep: true }, K2: null } });
-    expect([nope.status, nope.body.code, nope.body.key]).toEqual([400, 'env_key_not_stored', 'NOPE']);
+    for (const key of ['NOPE', 'constructor', 'toString']) {
+      const nope = await rig.call('PATCH', `/${a.id}`, { env_mode: 'merge', runtime_env: { [key]: { keep: true }, K2: null } });
+      expect([nope.status, nope.body.code, nope.body.key]).toEqual([400, 'env_key_not_stored', key]);
+    }
     expect(decryptEnv((await rig.app(a.id)).runtime_env)).toEqual(left);
     await done(a.id);
   });
@@ -71,6 +73,14 @@ describe("env_mode 'merge'", () => {
     }
     expect(await releases()).toBe(before);
     expect(decryptEnv((await rig.app(a.id)).build_env)).toEqual({ B: 'b' });
+
+    // A build_env from before values could be secret holds plain strings: naming one to keep changes nothing either.
+    await pg`UPDATE apps SET build_env = ${pg.json({ OLD: 'plain', B: 'b' })} WHERE id = ${a.id}`;
+    for (const build_env of [{}, { OLD: { keep: true } }, { B: { value: 'b' } }]) {
+      const r = await rig.call('PATCH', `/${a.id}`, { env_mode: 'merge', build_env });
+      expect([r.status, r.body.redeploy_queued]).toEqual([200, false]);
+    }
+    expect(await releases()).toBe(before);
 
     // No env_mode: the plain variables it does not name go, secrets stay, and a release is queued.
     const r = await rig.call('PATCH', `/${a.id}`, { runtime_env: { MODE: { value: 'x' } } });
@@ -97,7 +107,7 @@ describe('secrets in what a release printed', () => {
     const check = (text: string) => {
       expect(text).not.toContain('npm-s3cret-token-1');
       expect(text).not.toContain('hunter22');
-      expect(text).toContain('using [REDACTED]\nclone https://[REDACTED]@git.test/x.git\nshort abc plain plain-visible-1');
+      expect(text).toContain('using [REDACTED]\nclone https://[REDACTED]@git.test/x.git\nshort [REDACTED] plain plain-visible-1');
     };
     const [kept] = await pg`SELECT build_log FROM app_deployment_logs WHERE deployment_id = ${a.d}`;
     check(kept!.build_log);
@@ -107,6 +117,61 @@ describe('secrets in what a release printed', () => {
     // A log kept before the worker redacted is redacted where it is shown.
     await pg`UPDATE app_deployment_logs SET build_log = build_log || 'old npm-s3cret-token-1' WHERE deployment_id = ${a.d}`;
     expect((await rig.call('GET', `/${a.id}/deployments/${a.d}/logs`)).body.text).toEndWith('old [REDACTED]');
+    await done(a.id);
+  });
+
+  dbTest('one a build prints across two looks at it is never kept, and neither is a part of it', async () => {
+    const { __setAppsPlatformForTests } = await import('./worker');
+    const looks = [
+      'STEP 1\nusing npm-s3cr', 'STEP 1\nusing npm-s3cret-token-1 now\nclone https://bob:hunt',
+      'STEP 1\nusing npm-s3cret-token-1 now\nclone https://bob:hunter22@git.test/x.git\nSTEP 2\n',
+    ];
+    let n = 0;
+    const a = await rig.app((await rig.call('POST', '/', { slug: rig.slug(), port: 80, build_env: { NPM_TOKEN: { value: 'npm-s3cret-token-1', secret: true } } })).body.id);
+    __setAppsPlatformForTests({ buildState: async () => n < looks.length ? { state: 'building', logs: looks[n++]! } : { state: 'failed', logs: `${looks.at(-1)}\n[build failed] exit 1` } });
+    const d = await rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'split:1' } })).body.deployment.id);
+    expect(n).toBe(looks.length);
+    const [kept] = await pg`SELECT build_log FROM app_deployment_logs WHERE deployment_id = ${d.id}`;
+    expect(kept!.build_log).toBe('STEP 1\nusing [REDACTED] now\nclone https://[REDACTED]@git.test/x.git\nSTEP 2\n\n[build failed] exit 1');
+    __setAppsPlatformForTests(null);
+    await done(a.id);
+  });
+
+  dbTest('an error kept before errors were redacted, on every route that shows it', async () => {
+    const a = await rig.create('web:3', 'one', { runtime_env: { RELEASE: { value: 'one' }, API_KEY: { value: 'rt-s3cret-42', secret: true } } });
+    expect((await rig.ended(a.d)).status).toBe('live');
+    const said = 'exit 1: rt-s3cret-42 at https://ghp_abc@git.test/x';
+    const shown = 'exit 1: [REDACTED] at https://[REDACTED]@git.test/x';
+    const check = (d: any) => expect([d.errorMessage, d.error.message]).toEqual([shown, shown]);
+    const read = async () => [
+      (await rig.call('GET', `/${a.id}`)).body.deployments[0], (await rig.call('GET', `/${a.id}/deployments`)).body[0],
+      (await rig.call('GET', `/${a.id}/deployments/${a.d}`)).body, (await rig.call('GET', '/deployments')).body.find((d: any) => d.id === a.d),
+    ];
+    await pg`UPDATE app_deployments SET error_message = ${said}, error = ${pg.json({ code: 'build_failed', step: 'build', message: said, hint: null })} WHERE id = ${a.d}`;
+    (await read()).forEach(check);
+    // One from before errors were structured, and a secret the app was given since.
+    await pg`UPDATE app_deployments SET status = 'failed', error = NULL, env_snapshot = '{}' WHERE id = ${a.d}`;
+    (await read()).forEach(check);
+    await pg`UPDATE app_deployments SET status = 'live' WHERE id = ${a.d}`;
+    await done(a.id);
+  });
+
+  dbTest('a wait that ends in a failure answers with the redacted reason', async () => {
+    rig.builds.set('docker.io/library/bad:2', { fail: 'denied for npm-s3cret-token-1' });
+    const r = await rig.call('POST', '/?wait_for_state=live', { slug: rig.slug(), port: 80, source: { kind: 'image', image: 'bad:2' }, build_env: { T: { value: 'npm-s3cret-token-1', secret: true } } });
+    expect([r.status, r.body.deployment.error]).toEqual([502, 'denied for [REDACTED]']);
+    await done(r.body.id);
+  });
+
+  dbTest('the token the live release was made with, after the app was given another', async () => {
+    const { encrypt } = await import('../secrets');
+    const a = await rig.create('web:4', 'one');
+    expect((await rig.ended(a.d)).status).toBe('live');
+    const git = (token: string) => pg.json({ kind: 'git', repo: 'https://github.com/a/b', token_enc: encrypt(token) } as any);
+    await pg`UPDATE app_deployments SET source = ${git('ghp-old-token')} WHERE id = ${a.d}`;
+    await pg`UPDATE apps SET source = ${git('ghp-new-token')} WHERE id = ${a.id}`;
+    guestLog = 'old ghp-old-token new ghp-new-token\n';
+    expect((await rig.call('GET', `/${a.id}/logs`)).body.logs).toBe('old [REDACTED] new [REDACTED]\n');
     await done(a.id);
   });
 
@@ -131,7 +196,11 @@ describe('secrets in what a release printed', () => {
 });
 
 describe('credentials in a repository URL', () => {
-  const carrying = ['https://bob:pw@github.com/a/b', 'https://ghp_abc@github.com/a/b', 'https://github.com/a/b?access_token=x', 'https://github.com/a/b?ref=1&Token=x'];
+  const carrying = [
+    'https://bob:pw@github.com/a/b', 'https://ghp_abc@github.com/a/b', 'https://:pw@github.com/a/b', 'https:///bob:pw@github.com/a/b',
+    'https://github.com/a/b?access_token=x', 'https://github.com/a/b?private_token=x', 'https://github.com/a/b?ref=1&Token=x',
+    'https://github.com/a/b?x=glpat-x', 'https://github.com/a/b#access_token=x', 'https://github.com/a/b#ghp_abc',
+  ];
 
   dbTest('are refused on create, edit and deploy, and point at token and connection_id', async () => {
     const apps = async () => (await pg`SELECT count(*)::int AS n FROM apps WHERE org_id = ${rig.org}`)[0]!.n;
@@ -155,16 +224,8 @@ describe('credentials in a repository URL', () => {
 
   dbTest('one stored before that was refused is shown without them', async () => {
     const a = (await rig.call('POST', '/', { slug: rig.slug(), port: 80 })).body;
-    await pg`UPDATE apps SET source = ${pg.json({ kind: 'git', repo: 'https://bob:pw@github.com/a/b?token=t&ref=main' })} WHERE id = ${a.id}`;
-    expect((await rig.call('GET', `/${a.id}`)).body.source).toEqual({ kind: 'git', repo: 'https://github.com/a/b?ref=main', has_token: false });
+    await pg`UPDATE apps SET source = ${pg.json({ kind: 'git', repo: 'https://bob:pw@github.com/a/b?private_token=t&ref=main#access_token=u' })} WHERE id = ${a.id}`;
+    expect((await rig.call('GET', `/${a.id}`)).body.source).toEqual({ kind: 'git', repo: 'https://github.com/a/b', has_token: false });
     await rig.call('DELETE', `/${a.id}`);
-  });
-
-  dbTest('stripping changes nothing else, and is conservative with what does not parse', () => {
-    for (const plain of ['https://github.com/a/b', 'https://github.com/a/b.git?ref=main', 'http://127.0.0.1:9/repo', 'not a url']) {
-      expect(stripRepoCredentials(plain)).toBe(plain);
-    }
-    expect(stripRepoCredentials('https://a:b@github.com/x?API_KEY=1&client_secret=2&password=3&auth=4&key=5&secret=6&apikey=7')).toBe('https://github.com/x');
-    expect(stripRepoCredentials('https://a:b@[bad/x?token=1')).toBe('https://[bad/x');
   });
 });
