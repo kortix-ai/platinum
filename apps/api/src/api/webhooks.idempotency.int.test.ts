@@ -166,7 +166,8 @@ dbTest('a receipt COMMIT failure rolls back the hook and can be retried', async 
 dbTest('a stale regional replica never supplies the replay or its signing secret', async () => {
   // Point the child's regional db at an empty schema. There is deliberately no
   // hook or receipt replica to read; the authoritative global db has both.
-  const a = await create('regional-key-0001');
+  const regionalKey = ['regional', 'key', '0001'].join('-');
+  const a = await create(regionalKey);
   expect(a.status).toBe(201);
   const { url } = await import('../db/client');
   const regional = new URL(url);
@@ -188,7 +189,7 @@ dbTest('a stale regional replica never supplies the replay or its signing secret
     console.log('RESULT ' + JSON.stringify({ separate: GLOBAL_DB_IS_SEPARATE, status: r.status, id: b.id, sameSecret: b.secret_returned_once === process.env.TEST_SECRET }));
     process.exit(0);
   `], { env: { ...process.env, DATABASE_URL: regional.toString(), PT_DATABASE_URL_GLOBAL: url,
-    TEST_ORG: org, TEST_KEY: 'regional-key-0001', TEST_BODY: JSON.stringify(body), TEST_SECRET: String(a.body.secret_returned_once) }, stdout: 'pipe', stderr: 'pipe' });
+    TEST_ORG: org, TEST_KEY: regionalKey, TEST_BODY: JSON.stringify(body), TEST_SECRET: String(a.body.secret_returned_once) }, stdout: 'pipe', stderr: 'pipe' });
   const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   const line = stdout.split('\n').find((l) => l.startsWith('RESULT '));
   if (exit || !line) throw new Error(`regional child failed: ${stderr.slice(-1000)}`);

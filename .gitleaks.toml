@@ -100,8 +100,8 @@ regexes = [
 ]
 
 [[allowlists]]
-description = "KRTX-4610 synthetic Idempotency-Key, not a credential: regional-key-0001 selected only a disposable test receipt. The source now passes it via TEST_KEY. Pin the historical false positive to its immutable introducing commit, test path and exact public value; neighboring or future credentials still fail."
+description = "KRTX-4610 synthetic Idempotency-Key, not a credential: regional-key-0001 selected only a disposable test receipt. The source now passes it via TEST_KEY. Pin the historical false positive to the two immutable commits that contained it, test path and exact public value; neighboring or future credentials still fail."
 condition = "AND"
-commits = ["d9d371cae5bcd7d0cbb29ec0da83aa079bb585c1"]
+commits = ["d9d371cae5bcd7d0cbb29ec0da83aa079bb585c1", "3957aedd74a305c1b95a49425ece4c3efdaf34ff"]
 paths = ['''^apps/api/src/api/webhooks\.idempotency\.int\.test\.ts$''']
 regexes = ['''^regional-key-0001$''']
