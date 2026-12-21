@@ -23,6 +23,7 @@ import { decrypt } from '../secrets';
 import { decryptEnv } from './env';
 import { connectionToken } from './github';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
+import type { Tx } from './log';
 import type { AppRow, DeploymentRow } from './state';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
 
@@ -112,10 +113,31 @@ export const platform = {
     return r.body.id as string;
   },
 
+  /**
+   * The repository tokens a build was given, from the command that carries them
+   * to its host: a connection's may have changed since. null when one no longer
+   * says (forgetBuildSecrets, or the reconciler for a host that was lost), also
+   * if no host seems to have taken it: a requeue clears that.
+   */
+  async buildTokens(templateId: string): Promise<string[] | null> {
+    const rows = await db.execute(sql`
+      SELECT payload->>'token' AS token, payload ? 'token' AS known FROM host_commands
+       WHERE op IN ${BUILD_GATED_OPS_LITERAL_SQL} AND payload->>'templateId' = ${templateId}`) as any[];
+    return rows.length && rows.every((r) => r.known) ? rows.flatMap((r) => r.token ? [r.token as string] : []) : null;
+  },
+
+  /** Stop a build that still runs. After this its output no longer grows. */
+  async stopBuild(d: DeploymentRow, templateId: string): Promise<void> {
+    if ((await platform.buildState(templateId)).state !== 'building') return;
+    const { templatesRoute } = await import('../api/templates');
+    const r = await loopback(templatesRoute, releaseAuth(d), 'POST', `/${templateId}/cancel`);
+    if (r.status >= 400 && r.status !== 404) throw new Error(`template ${templateId}: ${refusalText(r)}`);
+  },
+
   /** An ended build's command keeps what it was sent; its secrets go. */
-  async forgetBuildSecrets(templateId: string): Promise<void> {
+  async forgetBuildSecrets(templateId: string, tx: Tx): Promise<void> {
     const gone = BUILD_SECRET_PAYLOAD_FIELDS.map((f) => sql` - ${f}::text`);
-    await db.execute(sql`
+    await tx.execute(sql`
       UPDATE host_commands SET payload = payload${sql.join(gone, sql``)}
        WHERE op IN ${BUILD_GATED_OPS_LITERAL_SQL} AND payload->>'templateId' = ${templateId} AND finished_at IS NOT NULL
          AND payload ?| ARRAY[${sql.join(BUILD_SECRET_PAYLOAD_FIELDS.map((f) => sql`${f}`), sql`, `)}]::text[]`);
@@ -138,9 +160,8 @@ export const platform = {
   async deleteTemplate(d: DeploymentRow, templateId: string): Promise<void> {
     const { templatesRoute } = await import('../api/templates');
     const auth = releaseAuth(d);
-    const { state } = await platform.buildState(templateId);
-    if (state === 'gone') return;
-    if (state === 'building') await loopback(templatesRoute, auth, 'POST', `/${templateId}/cancel`);
+    if ((await platform.buildState(templateId)).state === 'gone') return;
+    await platform.stopBuild(d, templateId);
     const r = await loopback(templatesRoute, auth, 'DELETE', `/${templateId}`);
     // Another release of the app still runs on it, and is being retired too.
     if (r.body?.code === 'template_in_use') throw new NotYet(refusalText(r), 3000);

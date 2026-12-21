@@ -20,6 +20,7 @@ import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
 import { enqueueDeploy, liveRelease, releaseConfig } from './deploys';
 import { refusalText } from './loopback';
+import { storable } from './log';
 import { platform, type Platform } from './platform';
 import { appDeployments, appRuntime, apps } from './schema';
 import type { AppMetricPoint } from './schema';
@@ -73,13 +74,13 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
     const cfg = releaseConfig(d, app);
     const seen = await on.probe(app.currentSandboxId, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) });
     await sample(app, rt, now);
-    if (seen.kind === 'unreachable') return write(app.id, { health: 'unknown', detail: seen.detail, checkedAt: now });
+    if (seen.kind === 'unreachable') return write(app.id, { health: 'unknown', detail: storable(seen.detail, d), checkedAt: now });
     if (seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth)) {
       const since = rt?.health === 'healthy' && rt.healthySince ? rt.healthySince : now;
       const settled = now.getTime() - since.getTime() >= HEALTH.settledMs;
       return write(app.id, { health: 'healthy', detail: null, checkedAt: now, healthySince: since, unhealthySince: null, ...(settled ? { restarts: 0, nextRestartAt: null } : {}) });
     }
-    const detail = seen.kind === 'answered' ? `${cfg.health_path} answered ${seen.status}` : seen.detail;
+    const detail = storable(seen.kind === 'answered' ? `${cfg.health_path} answered ${seen.status}` : seen.detail, d);
     const since = rt?.unhealthySince ?? now;
     const sick = now.getTime() - since.getTime() >= HEALTH.unhealthyMs;
     // One bad answer is not an outage: it reads unhealthy once it has lasted.
@@ -87,7 +88,7 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
     if (sick) await recover(app, rt, now, async () => {
       const r = await on.stopVm(d, app.currentSandboxId!);
       // The next look finds it stopped and starts it: nothing to lose if this process goes away in between.
-      return r.status < 400 || r.body?.code === 'sandbox_not_running' ? null : refusalText(r);
+      return r.status < 400 || r.body?.code === 'sandbox_not_running' ? null : storable(refusalText(r), d);
     }, 'restarted');
     return;
   }
@@ -109,7 +110,7 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
     const r = await on.startVm(d, app.currentSandboxId!);
     // It never ran, so there is no disk to start again from.
     if (r.body?.code === 'sandbox_not_startable') return rebuild();
-    if (r.status >= 400) return refusalText(r);
+    if (r.status >= 400) return storable(refusalText(r), d);
     await write(app.id, { health: 'unknown', unhealthySince: null });
     return null;
   };

@@ -162,6 +162,9 @@ export interface SandboxSpec {
    *  fork, clone) answers 409 `gpu_unsupported`. One with a `root_volume` can be
    *  forked and cloned: the copy gets its own GPUs. */
   gpus?:              number;
+  /** Which model the GPUs are: a name such as `'h100'`, or a PCI id such as
+   *  `'10de:2330'`. Kept for every later start. Omitted = any. Only with `gpus`. */
+  gpu_type?:          string;
   /** Env vars — written to /etc/environment on boot AND set on the running guest. */
   env?:               Record<string, string>;
   /** Alias of `env` for E2B compatibility. Both are merged. */

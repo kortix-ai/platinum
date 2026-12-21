@@ -28,7 +28,7 @@ describe('a create without a GPU ranks GPU hosts last', () => {
   });
 
   test('a GPU create keeps its statement: every candidate already has a free GPU', () => {
-    expect(orderBy({ cpu: 1, ramMb: 512, diskGb: 5, gpus: 1 })).not.toContain('gpu_total = 0');
+    expect(orderBy({ cpu: 1, ramMb: 512, diskGb: 5, gpus: 1, gpuType: null })).not.toContain('gpu_total = 0');
   });
 });
 
@@ -84,7 +84,7 @@ describe('a warm-pool fill (excludeGpuHosts) is filtered off GPU hosts', () => {
     expect(fill.map((q) => q.replaceAll(' AND gpu_total = 0', ''))).toEqual(plain);
     // Nor does it ask for a free GPU: a host with more booked than it has left still takes CPU work (gpuRoom).
     expect(fill.join('')).not.toContain('gpu_total - gpu_allocated');
-    expect(statements({ ...base, gpus: 1 }).every((q) => q.split('(gpu_total - gpu_allocated) >= $').length === 3)).toBe(true);
+    expect(statements({ ...base, gpus: 1, gpuType: null }).every((q) => q.split('(gpu_total - gpu_allocated) >= $').length === 3)).toBe(true);
     expect(fill.join('').split(' AND gpu_total = 0').length - 1).toBeGreaterThan(0);
     expect(plain.join('')).not.toContain(' AND gpu_total = 0');
   });
