@@ -215,7 +215,61 @@ describe('password access', () => {
   });
 });
 
+describe('the VM\'s own preview URL', () => {
+  dbTest('is no way around the rule', async () => {
+    const { proxySandboxRequest, resolveSandboxWebSocketUpgrade, forgetRoute } = await import('../sandboxProxy');
+    const a = await liveApp({ access_mode: 'token', access_secret: TOKEN });
+    const host = `8080-${a.sbx.slice(4).toLowerCase()}.sbx.test`;
+    const http = (headers: Record<string, string> = {}) => proxySandboxRequest(new Request(`http://${host}/`, { headers: { host, ...headers } }));
+    const ws = async () => {
+      const r = await resolveSandboxWebSocketUpgrade(new Request(`http://${host}/ws`, { headers: { host, upgrade: 'websocket' } }));
+      if (r.kind === 'upgrade') { r.data.release?.(); return 'upgrade'; }
+      return `${r.response.status} ${/port-not-exposed/.exec(await r.response.text())?.[0]}`;
+    };
+    // With the app's token too: it opens the app's URL, never this one.
+    for (const headers of [{}, { 'x-pt-app-token': TOKEN }, { authorization: `Bearer ${TOKEN}` }] as Record<string, string>[]) {
+      const r = await http(headers);
+      expect(r.status).toBe(404);
+      expect(await r.text()).toContain('port-not-exposed');
+    }
+    expect(await ws()).toBe('404 port-not-exposed');
+    expect(visits(a.sbx)).toBe(0);
+
+    // The same requests on a VM that exposed the port do reach the app, so the ones above could have.
+    await pg`UPDATE sandboxes SET exposed_ports = ${pg.json([8080])}, metadata = metadata || ${pg.json({ exposures: { '8080': { public: true, has_token: false, generation: 0 } } })} WHERE id = ${a.sbx}`;
+    forgetRoute(a.sbx);
+    expect((await http()).status).toBe(200);
+    expect(await ws()).toBe('upgrade');
+    expect(visits(a.sbx)).toBe(1);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+});
+
 describe('the access setting', () => {
+  dbTest('refuses a token no request header can carry, new or already stored as a password', async () => {
+    const a = await liveApp({});
+    const refused = { status: 400, body: { code: 'access_secret_invalid' } };
+    for (const bad of [`${TOKEN} `, ` ${TOKEN}`, `${TOKEN}\t`, `${TOKEN}\n`, `made\tup-token`, `made\r\nup-token`, 'made\u0000up-token', 'made-\u00fcp-token', 'made-up-\u{1f511}-token', ' '.repeat(12)]) {
+      expect(await rig.call('PATCH', `/${a.id}`, { access_mode: 'token', access_secret: bad })).toMatchObject(refused);
+      expect(await rig.call('POST', '/', { slug: rig.slug(), port: 80, access_mode: 'token', access_secret: bad })).toMatchObject(refused);
+      // Good as a password, typed into a page. Not as the token it would become.
+      expect((await rig.call('PATCH', `/${a.id}`, { access_mode: 'password', access_secret: bad })).status).toBe(200);
+      expect(await rig.call('PATCH', `/${a.id}`, { access_mode: 'token' })).toMatchObject(refused);
+      expect((await rig.app(a.id)).access_mode).toBe('password');
+    }
+    // Every character that is taken works, both ways, on a request as it is sent over the wire.
+    const every = `!${String.fromCharCode(...Array.from({ length: 95 }, (_, i) => 32 + i))}!`;
+    expect((await rig.call('PATCH', `/${a.id}`, { access_mode: 'token', access_secret: every })).status).toBe(200);
+    const front = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req) => { const h = Object.fromEntries(req.headers); return rig.request(a.slug, '/', { headers: { ...(h['x-pt-app-token'] ? { 'x-pt-app-token': h['x-pt-app-token'] } : {}), ...(h.authorization ? { authorization: h.authorization } : {}) } }); } });
+    try {
+      for (const headers of [{ 'x-pt-app-token': every }, { authorization: `Bearer ${every}` }] as Record<string, string>[]) {
+        expect((await fetch(`http://127.0.0.1:${front.port}/`, { headers })).status).toBe(200);
+      }
+      expect((await fetch(`http://127.0.0.1:${front.port}/`)).status).toBe(401);
+    } finally { await front.stop(true); }
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
   dbTest('is write-only, needs a secret to protect, and applies at once without a redeploy', async () => {
     const a = await liveApp({});
     expect((await rig.request(a.slug)).status).toBe(200);
@@ -247,10 +301,6 @@ describe('the access setting', () => {
     expect(open.body).toMatchObject({ access_mode: 'public', has_access_secret: false });
     expect((await rig.app(a.id)).access_secret_enc).toBeNull();
     expect((await rig.request(a.slug)).status).toBe(200);
-    // Its VM's own preview URL is no way around the rule: the VM exposes no port.
-    const [vm] = await pg`SELECT exposed_ports, metadata->'exposures' AS exposures FROM sandboxes WHERE id = ${a.sbx}`;
-    expect(vm!.exposed_ports ?? []).toEqual([]);
-    expect(vm!.exposures ?? {}).toEqual({});
     // None of it was a release.
     expect((await pg`SELECT count(*)::int AS n FROM app_deployments WHERE app_id = ${a.id}`)[0]!.n).toBe(1);
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
@@ -261,6 +311,8 @@ describe('an open WebSocket', () => {
   dbTest('is closed when the access it was let in under changes, and by nothing else', async () => {
     const cp = await serveAppSockets();
     const connect = (slug: string, headers?: Record<string, string>) => openAppSocket(cp.port!, slug, headers);
+    const told: string[] = [];
+    (await import('./accessChange')).installAccessChangeWake({ onDbWake: () => () => {}, publishDbWake: (_channel, m) => { told.push((m as { id: string }).id); } });
     const a = await liveApp({});
     const other = await liveApp({});
     try {
@@ -276,8 +328,25 @@ describe('an open WebSocket', () => {
 
       await rig.call('PATCH', `/${a.id}`, { access_mode: 'token', access_secret: TOKEN });
       await shut(open);
+      expect(told).toEqual([a.id]);
+      told.length = 0;
       const byToken = await connect(a.slug, { 'x-pt-app-token': TOKEN });
       await byToken.echo('three');
+      // Saving the rule it already has is not a change: nothing is written, nobody is disconnected or told.
+      const before = await rig.app(a.id);
+      for (const same of [{ access_mode: 'token', access_secret: TOKEN }, { access_secret: TOKEN }, { access_mode: 'token' }]) {
+        const r = await rig.call('PATCH', `/${a.id}`, same);
+        expect(r.status).toBe(200);
+        expect(r.body).toMatchObject({ access_mode: 'token', has_access_secret: true });
+      }
+      expect(await rig.app(a.id)).toEqual(before);
+      expect(told).toEqual([]);
+      await byToken.echo('still in');
+      // Beside a real edit, only that edit is written.
+      await rig.call('PATCH', `/${a.id}`, { name: 'again', access_secret: TOKEN });
+      expect(await rig.app(a.id)).toMatchObject({ name: 'again', access_secret_enc: before.access_secret_enc });
+      await byToken.echo('and still');
+      expect(told).toEqual([]);
       const next = [...TOKEN].reverse().join('');
       await rig.call('PATCH', `/${a.id}`, { access_secret: next });
       await shut(byToken);
