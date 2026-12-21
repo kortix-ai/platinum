@@ -3,10 +3,10 @@ package main
 // The agent's control path under a write storm (prod 2026-11-04 19:06, main2:
 // a burst stalled the guest's disk and the agent's exec stalled with it).
 //
-//   - Its own pages stay in memory: mlockall(MCL_CURRENT) at start, so the
-//     code that answers the host never has to be read back from a disk that
-//     is stalled. Only the mappings present at start (the binary, the runtime);
-//     later heap stays unlocked so the runtime can still give memory back.
+//   - Its own pages stay in memory (lockAgentMemory), so the code that
+//     answers the host never has to be read back from a disk that is stalled.
+//     Only the mappings present at start (the binary, the runtime); later heap
+//     stays unlocked so the runtime can still give memory back.
 //   - What it starts for the user is not control: an exec's, a process's and
 //     a terminal's child starts in the pt-work cgroup the host's guard sets up
 //     (host-agent pt-guard.sh), so its I/O and memory, page cache included,
@@ -16,10 +16,15 @@ package main
 //     starts for the user is not protected with it. See agentOOMScoreAdj.
 
 import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -46,10 +51,74 @@ func startAgentMemoryLock(lock func()) func() {
 
 // lockAgentMemory locks the agent's current mappings. Best-effort.
 func lockAgentMemory() {
-	prefaultAnonymousControlMemory()
-	if err := unix.Mlockall(unix.MCL_CURRENT); err != nil {
+	if err := lockMemory(unix.Mlockall, lockOwnFile); err != nil {
 		log.Printf("[invm-agent] mlockall: %v (the agent's pages stay evictable)", err)
 	}
+}
+
+// lockMemory reads the program's own file in and locks it, and locks each other
+// page mapped now once it is used. Only the file's pages could have to be read
+// back from the disk; and of the rest, the Go runtime maps 64 MB it leaves
+// almost empty (its heap index, crypto's scratch space), which a plain
+// mlockall fills with zeros and holds. That was half the agent's memory.
+//
+// MCL_ONFAULT is Linux 4.4's. Refused, or with the file not locked, everything
+// is locked the plain way: more memory, never less protection.
+//
+// hosts/pt-ka/mlock_linux.go is this for the keepalive.
+func lockMemory(mlockall func(int) error, file func() error) error {
+	if mlockall(unix.MCL_CURRENT|unix.MCL_ONFAULT) == nil && file() == nil {
+		return nil
+	}
+	return mlockall(unix.MCL_CURRENT)
+}
+
+func lockOwnFile() error {
+	f, err := os.Open("/proc/self/maps")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	exe, err := os.Readlink("/proc/self/exe")
+	if err != nil {
+		return err
+	}
+	ranges, err := fileRanges(f, exe)
+	if err != nil {
+		return err
+	}
+	for _, r := range ranges {
+		if _, _, e := unix.Syscall(unix.SYS_MLOCK, r[0], r[1]-r[0], 0); e != 0 {
+			return e
+		}
+	}
+	return nil
+}
+
+// fileRanges is the [start, end) of each readable mapping of path in a
+// /proc/<pid>/maps. Only of path: the agent maps the kernel's module indexes
+// while this runs (modprobe.go), and does not need them to answer.
+func fileRanges(maps io.Reader, path string) ([][2]uintptr, error) {
+	var out [][2]uintptr
+	s := bufio.NewScanner(maps)
+	for s.Scan() {
+		// start-end perms offset dev inode path
+		f := strings.Fields(s.Text())
+		if len(f) < 6 || f[1][0] != 'r' || strings.Join(f[5:], " ") != path {
+			continue
+		}
+		from, to, _ := strings.Cut(f[0], "-")
+		start, e1 := strconv.ParseUint(from, 16, 64)
+		end, e2 := strconv.ParseUint(to, 16, 64)
+		if e1 != nil || e2 != nil || end <= start {
+			return nil, fmt.Errorf("maps line %q", s.Text())
+		}
+		out = append(out, [2]uintptr{uintptr(start), uintptr(end)})
+	}
+	if s.Err() == nil && len(out) == 0 {
+		return nil, errors.New("no mapping of " + path)
+	}
+	return out, s.Err()
 }
 
 // toWorkCgroup moves pid into pt-work when the guard made it. Best-effort.

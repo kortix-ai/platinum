@@ -1,0 +1,157 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "guest-lock-used-pages",
+  "pr": 4786,
+  "commit": "5fb4cd5ed1aeb08eec7df5d07abd80f57cf79017",
+  "claim": "The guest agent and keepalive hold 12 MB instead of 127 MB of an idle 512 MB guest, still locked: an app at 256 MB has 149 MB free instead of 42.",
+  "metrics": [
+    {
+      "name": "invm-agent resident memory, idle guest, 1 vCPU 512 MB",
+      "unit": "kB",
+      "before": 84992,
+      "after": 9984,
+      "n": 1,
+      "where": "lane",
+      "source": "VmRSS in /proc/PID/status of invm-agent; templates built on the rig's host from main c056114fa (invm 5644255f7b) and from 5fb4cd5ed (invm b9f1d29531), 2026-12-21 19:38-19:45 UTC; log /work/apps-rig/e2e/ctl-5fb4cd5ed1aeb08eec7df5d07abd80f57cf79017.log"
+    },
+    {
+      "name": "pt-ka resident memory, idle guest, 1 vCPU 512 MB",
+      "unit": "kB",
+      "before": 41728,
+      "after": 2048,
+      "n": 1,
+      "where": "lane",
+      "source": "VmRSS in /proc/PID/status of pt-ka; same two templates (pt-ka a947f981ff and ab1115579d), same run and log"
+    },
+    {
+      "name": "memory used in an idle guest, 1 vCPU 512 MB",
+      "unit": "MB",
+      "before": 145,
+      "after": 33,
+      "n": 1,
+      "where": "lane",
+      "source": "free -m used, same two templates, same run and log; of 459 MB the guest sees"
+    },
+    {
+      "name": "memory used in an idle guest, 2 vCPU 2 GB",
+      "unit": "MB",
+      "before": 152,
+      "after": 48,
+      "n": 1,
+      "where": "lane",
+      "source": "free -m used, same two templates at 2 vCPU 2048 MB, same run and log; invm-agent VmRSS 82944 to 10880 kB, pt-ka 41856 to 2048 kB"
+    },
+    {
+      "name": "create to running, median",
+      "unit": "ms",
+      "before": 1590,
+      "after": 1290,
+      "n": 10,
+      "where": "lane",
+      "source": "10 creates per template on the rig, same run and log; before 1530 to 1730 ms, after 1220 to 1490 ms; first exec median 32 ms on both"
+    },
+    {
+      "name": "invm-agent memory resident besides its own file, unit test",
+      "unit": "kB",
+      "before": 72760,
+      "after": 1184,
+      "n": 1,
+      "where": "local",
+      "source": "go test ./cmd/invm-agent -run TestLockAgentMemoryHoldsTheFileAndLittleElse -v, the test built static as shipped and run as root on PTXP; before = this change with the prefault step left in (b424ca77c)"
+    },
+    {
+      "name": "memory used in an idle app guest at 256 MB, python app",
+      "unit": "MB",
+      "after": 42,
+      "n": 1,
+      "where": "lane",
+      "source": "free -m used in a 1 vCPU 256 MB app guest (208 MB visible), stack commit bb0ed0541 (b28e229e5 plus this change, app minimum lowered to 256 on the rig only); log /work/apps-rig/e2e/smallctl-bb0ed054126eb980cfb3df462d71c9312bd724c9.log; with this change 149 MB available; without it, the same apps at 256 MB had 42 to 45 MB available (313f268a6, 2026-12-21 13:16-13:26 UTC)"
+    },
+    {
+      "name": "agent pings answered within 2 s, whole root disk stalled at the host",
+      "unit": "answers",
+      "before": 54,
+      "after": 54,
+      "n_before": 8,
+      "n_after": 7,
+      "where": "lane",
+      "source": "per stalled round of 55 pings every 0.5 s, io.max riops=2 wiops=2 rbps=wbps=8192 on the VM for 30 s, fresh 1 vCPU 512 MB guest, page cache dropped; 20 rounds mixed, 8 and 7 had the stall in force; the same for a cached file read (54 of 55) and a cached sh exec (52 of 53), python3 not cached timed out on both; stack bb0ed0541, 2026-12-21 19:56-20:15 UTC, log /work/apps-rig/e2e/ctl4-bb0ed054126eb980cfb3df462d71c9312bd724c9.log"
+    },
+    {
+      "name": "failed visits in bursts of 200, two apps at 256 MB",
+      "unit": "visits",
+      "before": 58,
+      "after": 22,
+      "n": 2000,
+      "where": "lane",
+      "source": "5 rounds per side mixed, node and python apps made from source on stack bb0ed0541 with main's guest programs (invm 5644255f7b35) or this change's (b9f1d29531d8); every failure an edge 404 port-not-exposed or no answer in 60 s while the VM ran healthy, oom_kill 0 throughout, available memory down to 35 MB before and 145 MB after; 2026-12-21 20:16-20:27 UTC, logs /work/apps-rig/e2e/burstab1-bb0ed054126eb980cfb3df462d71c9312bd724c9.log, burstab2"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_guest_control_memory.py::guest.control_answers_on_a_stalled_disk",
+      "kind": "giga",
+      "command": "the check's stalled() phases (idle, memory nearly full, after a stop and start) in throwaway Development sandboxes, invm-agent and pt-ka swapped in by hand",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With no lock at all (lockAgentMemory returns at once) the first phase failed: the exec that stalls the disk never answered (HTTP 504). Main's lock passed all three phases, as did this change, at 512 MB and 2 GB."
+    },
+    {
+      "id": "verify/giga/checks_guest_control_memory.py::guest.control_memory_locked_across_resume",
+      "kind": "giga",
+      "command": "giga run of the check on the rig against templates built from main and from this commit; the rig's copy used 2 vCPU 2 GB 10 GB (its plan refuses a 20 GB disk) and wrote the witness with dd (its image's head refuses 16M)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "TestLockAgentMemoryHoldsTheFileAndLittleElse",
+      "kind": "unit",
+      "command": "cd hosts/invm-agent && go test ./cmd/invm-agent -run 'TestLock|TestFileRanges' -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the prefault step left in (b424ca77c) it failed: 72760 kB of other memory resident, the runtime's empty tables filled."
+    },
+    {
+      "id": "TestLockMemoryNeverLeavesLessThanAPlainLock",
+      "kind": "unit",
+      "command": "cd hosts/invm-agent && go test -race ./... (all pass, PTXP 2026-12-21)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "5fb4cd5ed1aeb08eec7df5d07abd80f57cf79017",
+      "detail": "Development, 1 vCPU 512 MB and 2 vCPU 2 GB guests: idle, memory nearly full (32 to 36 MB left) and after a stop and start, the agent answered with its disk reads stopped, slowest exec 313 ms, same agent process, no OOM kill.",
+      "source": "the check's own functions driven from PTXP against https://api-dev.platinum.dev, sandboxes deleted after; 2026-12-21 14:40 UTC",
+      "result": "pass"
+    },
+    {
+      "kind": "giga",
+      "commit": "5fb4cd5ed1aeb08eec7df5d07abd80f57cf79017",
+      "detail": "guest.control_answers_on_a_stalled_disk on the rig, a template built from main and one from this commit: PASS with both, 123.7 s and 120.2 s, control plane at this commit.",
+      "source": "rig run 2026-12-21 19:45:15 and 19:47:20 UTC; log /work/apps-rig/e2e/ctl-5fb4cd5ed1aeb08eec7df5d07abd80f57cf79017.log",
+      "result": "pass"
+    },
+    {
+      "kind": "giga",
+      "commit": "5fb4cd5ed1aeb08eec7df5d07abd80f57cf79017",
+      "detail": "guest.control_memory_locked_across_resume on the rig: PASS with main's template (11.4 s, locked 1263448 kB before and after, resident 82816 kB) and with this commit's (9.1 s, locked 1265828 then 1261092 kB, resident 9600 kB). Shape 2 vCPU 2 GB 10 GB, witness written with dd.",
+      "source": "runs 20261221T201539-7c854d and 20261221T201551-69d63c; log /work/apps-rig/ctlgiga2.log",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Pre-prod gate run on this commit",
+      "why": "The lane ran the five points on the rig instead; the gate runs at the release."
+    }
+  ],
+  "rollback": "Revert, release the hosts, and rebuild the templates built in between. Guests need nothing meanwhile: both locks work with every host.",
+  "links": [
+    "hosts/invm-agent/cmd/invm-agent/control.go",
+    "hosts/pt-ka/mlock_linux.go",
+    "verify/giga/checks_guest_control_memory.py"
+  ]
+}

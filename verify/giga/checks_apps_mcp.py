@@ -75,3 +75,24 @@ def mcp_volumes(ctx):
                     raise Fail(f"a write to the read-only mount: {text[:200]}; app_get shows {now.get('volumes')}")
         finally:
             vols.cleanup()
+
+
+@check("apps.mcp_release_cmd", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_release_cmd(ctx):
+    """Over MCP an app gets a command that runs before it is live, and shows it; one that fails is an error that says it may have run, and what was live stays."""
+    cmd = ["sh", "-c", "echo giga-mcp-ran"]
+    with apps_on(ctx) as apps:
+        made = {"slug": f"giga-mcpr-{int(time.time())}", "port": 80, "source": {"kind": "image", "image": IMAGE}}
+        err, text, a = _mcp(ctx, "app_deploy", **made, release_cmd=cmd, wait=True)
+        _named(apps, made["slug"])
+        if err or (a.get("deployment") or {}).get("status") != "live":
+            raise Fail(f"app_deploy with a release command, waited, answered {text[:300]}")
+        me, first = a["app_id"], a["deployment"]["id"]
+        _, _, now = _mcp(ctx, "app_get", app_id=me)
+        log = apps.call("GET", f"/{me}/deployments/{first}/logs?cursor=0")["text"]
+        if now.get("release_cmd") != cmd or "giga-mcp-ran" not in log:
+            raise Fail(f"app_get shows {now.get('release_cmd')}, want {cmd}; the release's log ends {log[-200:]!r}")
+        err, text, _ = _mcp(ctx, "app_deploy", app_id=me, release_cmd=["sh", "-c", "exit 7"], wait=True)
+        serves = apps.call("GET", f"/{me}")["currentDeploymentId"]
+        if not err or "Its release command may have run" not in text or serves != first or apps.visit(a)[0] != 200:
+            raise Fail(f"a release command that exits 7 answered {text[:300]}; the app serves {serves}, want {first}")
