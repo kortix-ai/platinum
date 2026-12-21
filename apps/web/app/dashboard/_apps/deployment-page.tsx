@@ -69,7 +69,7 @@ export function DeploymentPage({ app, id, actions }: { app: App; id: string; act
   );
 }
 
-const sentence = (s: string) => s[0].toUpperCase() + s.slice(1);
+const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const STEP_WORD = { pending: 'Waiting', running: 'Running', done: 'Done', failed: 'Failed', skipped: 'Skipped' } as const;
 function StepCell({ s, now }: { s: Step; now: number }) {
   const t = s.status === 'running' ? elapsed(s.started_at, null, now) : s.finished_at ? elapsed(s.started_at, s.finished_at, now) : null;
