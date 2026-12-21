@@ -221,6 +221,8 @@ test('log text: colours go, a redrawn progress line keeps its last frame, tones 
 });
 test('samples read ISO, seconds and milliseconds, in order', () => {
   assert.deepEqual(metricPoints({ points: [{ t: 1_800_000_060, cpu_pct: 2, mem_mb: null }, { t: 1_800_000_000_000, cpu_pct: '1' }] }), [{ t: 1_800_000_000_000, cpu: 1, mem: null }, { t: 1_800_000_060_000, cpu: 2, mem: null }]);
+  assert.deepEqual(metricPoints({ points: [{ t: 1_800_000_000, cpu_pct: 1, mem_mb: 900, mem_limit_mb: 3072, vms: 3 }, { t: 1_800_000_060, cpu_pct: 1, mem_mb: null, mem_limit_mb: null, vms: 1 }] }),
+    [{ t: 1_800_000_000_000, cpu: 1, mem: 900, limit: 3072, vms: 3 }, { t: 1_800_000_060_000, cpu: 1, mem: null, vms: 1 }]);
   assert.deepEqual(metricPoints(null), []);
 });
 test('a refusal reads as a sentence', () => {

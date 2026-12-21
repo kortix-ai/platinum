@@ -298,3 +298,33 @@ test('an app deployed from a folder says so, and its Settings ask for no reposit
   });
   await mount({ get }, page('overview'), async ({ text }) => { assert.match(text(), /Uploaded folder/); assert.doesNotMatch(text(), /build context/i); });
 });
+
+/** The memory chart over `samples` of [used, limit, VMs], a minute apart: its axis, its line, and its caption at each sample, the latest first. */
+async function memoryChart(samples: number[][], now: number) {
+  const live = { id: 'dpl_1', seq: 1, status: 'live' }, t0 = Math.floor(Date.now() / 1000) - 60 * samples.length;
+  const points = samples.map(([mem_mb, mem_limit_mb, vms], i) => ({ t: t0 + 60 * i, cpu_pct: 5, mem_mb, ...(vms ? { mem_limit_mb, vms } : {}) }));
+  const seen = { axis: '', line: '', captions: [] as string[] };
+  await mount({ get: reads(() => ({ ...APP, ramMb: 1024, health: 'healthy', currentDeploymentId: 'dpl_1', deployments: [live] }), (p) => (p.includes('/metrics') ? { points, mem_limit_mb: now } : undefined)) }, page('overview'), async ({ node }) => {
+    const chart = node.querySelectorAll('.ap-chart')[1], plot = chart.querySelector('.ap-plot');
+    seen.axis = chart.querySelector('.ap-max').textContent; seen.line = chart.querySelector('path').getAttribute('d');
+    for (const _ of samples) {
+      seen.captions.push(chart.querySelector('.ap-chart-v').textContent);
+      await act(async () => plot.dispatchEvent(new (globalThis as any).window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })));
+    }
+  });
+  return { ...seen, heights: [...seen.line.matchAll(/ ([\d.]+)/g)].map((m) => Number(m[1])) };
+}
+
+test('memory is read against what the app had then: one VM, three, and one again', async () => {
+  const c = await memoryChart([[512, 1024, 1], [2048, 3072, 3], [512, 1024, 1]], 1024);
+  assert.equal(c.axis, '3 GiB');
+  assert.deepEqual(c.captions, ['512 MiB of 1 GiB', '2 GiB of 3 GiB', '512 MiB of 1 GiB']);
+  assert.deepEqual(c.heights, [82.7, 33.7, 82.7]);
+});
+
+test('with one VM throughout, and with an API that gives no limit with a sample, memory reads as it did', async () => {
+  const one = await memoryChart([[512, 1024, 1], [768, 1024, 1]], 1024), older = await memoryChart([[512], [768]], 1024);
+  for (const c of [one, older]) { assert.equal(c.axis, '1 GiB'); assert.deepEqual(c.captions, ['768 MiB of 1 GiB', '512 MiB of 1 GiB']); assert.deepEqual(c.heights, [50, 25.5]); }
+  // Kept from before the API gave limits, next to newer ones: against today's limit.
+  assert.deepEqual((await memoryChart([[512], [2048, 3072, 3]], 3072)).captions, ['2 GiB of 3 GiB', '512 MiB of 3 GiB']);
+});
