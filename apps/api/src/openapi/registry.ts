@@ -62,7 +62,7 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), '
       + 'pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, '
       + 'the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, '
-      + 'disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or '
+      + 'disk_gb, gpus, gpu_type, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or '
       + 'scratch_gb (400 runner_field_conflict). The organization\'s caps still apply, counted across every region it may use '
       + '(live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, '
       + 'retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room '
@@ -1302,6 +1302,8 @@ export const COMPONENTS: Record<string, JSON> = {
       cpu: { type: 'integer' },
       ramMb: { type: 'integer' },
       diskGb: { type: 'integer' },
+      gpus: { type: 'integer', description: 'GPUs held while it runs.' },
+      gpuType: { type: ['string', 'null'], description: 'The gpu_type it was created with, kept for every later start; null = any model, or no GPU.' },
       runtime: { type: 'string', description: 'Execution backend; one of GET /v1/runtimes. Default microvm.' },
       worker: { type: ['string', 'null'], description: "A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root." },
       pool: { type: ['string', 'null'], description: 'Host pool the create was placed by: the one it asked for (`pool`), or its organization\'s default pool when it named none and one is set; null = none, the general fleet only.' },
@@ -1392,6 +1394,7 @@ export const COMPONENTS: Record<string, JSON> = {
       pool: { type: ['string', 'null'], description: 'Host pool requested; null = none.' },
       pool_fallback: { type: ['string', 'null'], description: "'any' | 'none'; null without a pool." },
       placed_pool: { type: ['string', 'null'], description: "Host pool it landed in ('general' or the requested pool)." },
+      gpu_type: { type: 'string', description: 'Present when the create set gpu_type.' },
       expires_at: { type: 'string', format: 'date-time', description: 'Present when the create set ttl_seconds (or runner): the sandbox is deleted at this time.' },
       runner: ref('RunnerInfo'),
       exposed: { type: 'array', items: ref('ExposedPort') },
@@ -2195,12 +2198,13 @@ const CreateRequest: JSON = {
     region: { type: 'string' },
     pool: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,31}$', description: "Host pool to place on, e.g. 'fast'. 'general' = the general fleet only. Omitted = the general fleet, or the organization's default pool when one is set for it (an operator setting, with the pool's grant; a full default pool falls back to the general fleet). A dedicated pool must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool." },
     pool_fallback: { type: 'string', enum: ['any', 'none'], default: 'any', description: "When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`." },
-    cpu: { type: 'integer', minimum: 1, maximum: 16 },
-    ram_mb: { type: 'integer', minimum: 128, maximum: 65536, description: 'At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume).' },
+    cpu: { type: 'integer', minimum: 1, maximum: 64, description: 'At most 16, or up to 64 (within your plan) with gpus.' },
+    ram_mb: { type: 'integer', minimum: 128, maximum: 262144, description: 'At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume), or up to 262144 with gpus.' },
     disk_gb: { type: 'integer', minimum: 1, maximum: 1000, description: 'At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume).' },
     scratch_gb: { type: 'integer', minimum: 0, maximum: 400, description: 'A scratch disk of this many GiB at /scratch: never saved or replicated, for caches, package stores, node_modules, build output, Docker and dev databases. Only with root_volume, and only where scratch disks are enabled for the organization. Billed by the bytes it holds. 0 or omitted: none.' },
     scratch_from: { type: 'string', description: 'A sandbox of this organization whose scratch disk this one starts as a copy of, when it is placed on the same host (preferred); empty otherwise. Needs scratch_gb.' },
-    gpus: { type: 'integer', minimum: 0, maximum: 8 },
+    gpus: { type: 'integer', minimum: 0, maximum: 8, description: 'Whole GPUs attached to the sandbox. Only for organizations with GPU access (403 gpu_not_enabled otherwise); not generally available. Such a sandbox stops without its memory, and what needs a memory image (snapshot, restore, fork, clone) answers 409 gpu_unsupported. One with a root_volume can be forked and cloned: the copy gets its own GPUs.' },
+    gpu_type: { type: 'string', maxLength: 32, description: 'Which model the GPUs are: a name such as h100, l40s, rtx-4090 or rtx-pro-4500, or a PCI vendor:device id such as 10de:2330 for one without a name or for one exact board. Only with gpus. Placed only where every GPU of the host is that model, at create and at every later start. 400 gpu_type_unavailable, naming the valid types, when no host has it; 503 capacity when they are all taken. Omitted: any model.' },
     env: { type: 'object', additionalProperties: { type: 'string' } },
     ssh_keys: { type: 'array', items: { type: 'string' } },
     language: { type: 'string', enum: ['python', 'bash', 'node', 'sh'] },
@@ -3147,8 +3151,8 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'object',
     description: 'Provide at least one of cpu, ram_mb, disk_gb, or disk_autogrow_max_gb.',
     properties: {
-      cpu: { type: 'integer', minimum: 1, maximum: 16 },
-      ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      cpu: { type: 'integer', minimum: 1, maximum: 64, description: 'At most 16, or up to 64 (within your plan) for a sandbox with GPUs.' },
+      ram_mb: { type: 'integer', minimum: 128, maximum: 262144, description: 'At most 32768, or up to 65536 (within your plan) when the root disk is a volume, or up to 262144 for a sandbox with GPUs.' },
       disk_gb: { type: 'integer', minimum: 1 },
       disk_autogrow_max_gb: { type: 'integer', minimum: 0 },
     },

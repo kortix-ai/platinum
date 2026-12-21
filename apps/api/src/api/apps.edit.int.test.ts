@@ -77,3 +77,23 @@ dbTest('a blank branch deploys the default branch only, and a deleted branch or 
   expect(pushTarget(push('refs/heads/trunk', { deleted: true }), undefined).ignored).toContain('deleted');
   expect(pushTarget(push('refs/tags/v1'), undefined).ignored).toBe('ref refs/tags/v1');
 });
+
+dbTest('GET /deployments lists every app\'s releases newest first, and no other organization\'s', async () => {
+  const other = await makeOrg(pg);
+  const release = (appId: string, orgId: string, seq: number, ago: number) => pg`
+    INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, created_at)
+    VALUES (${`dpl_${appId}_${seq}`}, ${appId}, ${orgId}, ${seq}, ${pg.json({ kind: 'image', image: 'x:1' })}, 'live', now() - make_interval(secs => ${ago}))`;
+  try {
+    const a = (await call('POST', '/', { slug: uniq(), port: 80 })).body, b = (await call('POST', '/', { slug: uniq(), port: 80 })).body;
+    const theirs = `app_other_${process.pid}`;
+    await pg`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${theirs}, ${other}, ${uniq()}, ${pg.json({ kind: 'image', image: 'x:1' })}, 80)`;
+    await release(a.id, org, 1, 30); await release(b.id, org, 1, 20); await release(a.id, org, 2, 10); await release(theirs, other, 1, 5);
+    const r = await call('GET', '/deployments');
+    expect(r.status).toBe(200);
+    expect(r.body.map((d: any) => [d.app.slug, d.seq])).toEqual([[a.slug, 2], [b.slug, 1], [a.slug, 1]]);
+  } finally {
+    await pg`DELETE FROM app_deployments WHERE org_id IN (${org}, ${other})`;
+    await pg`DELETE FROM apps WHERE org_id = ${other}`;
+    await cleanupOrg(pg, other);
+  }
+});

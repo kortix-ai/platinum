@@ -8,7 +8,9 @@
 #   2. the script appends its line once, keeps every other line byte for byte,
 #      survives a file without a trailing newline, and refuses (exit 1, file
 #      untouched) a host where another line overlaps the range;
-#   3. the flag survives a reinstall (host-install.sh HOST_CARRY).
+#   3. the flag survives a reinstall (host-install.sh HOST_CARRY);
+#   4. --exclusive (/install.sh --gpu) refuses a range anybody else uses, by account,
+#      group, subordinate ids or a running process, and one it cannot check.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 ENSURE=scripts/ensure-ch-uid-range.sh
@@ -80,6 +82,50 @@ PT_SUBID_DIR="$D" sh "$ENSURE" >/dev/null 2>&1 && grep -qxF "$line" "$D/subuid" 
 # --- 3. carried across a reinstall --------------------------------------------
 grep -qE '^HOST_CARRY=\$\(carry_keys /etc/platinum/host.env .*\bPT_CH_UID_PER_VM\b' scripts/host-install.sh \
   && pass "host-install.sh carries PT_CH_UID_PER_VM" || bad "PT_CH_UID_PER_VM missing from HOST_CARRY"
+
+# --- 4. --exclusive ------------------------------------------------------------
+if grep -q "^var chPrivDropBinary = \"/var/lib/platinum/ch-privdrop/cloud-hypervisor\"$" ../hosts/host-agent/cmd/host-agent/ch_privdrop.go \
+  && [ "$(grep -c '/var/lib/platinum/ch-privdrop/cloud-hypervisor' "$ENSURE")" = 1 ]; then pass "our own hypervisor is the path the agent execs"
+else bad "the script and chPrivDropBinary name different binaries"; fi
+in=$((first + 64))
+fresh() {  # a host nobody else uses the range on, with one VM of ours running
+  D=$(mktemp -d "$T/x.XXXXXX"); P="$D/proc"; mkdir -p "$P"
+  printf 'root:x:0:0:root:/root:/bin/bash\nplatinum-vmm:x:997:987::/nonexistent:/usr/sbin/nologin\n' > "$D/passwd"
+  printf 'root:x:0:\nkvm:x:993:\n' > "$D/group"
+  printf 'ubuntu:100000:65536\n' > "$D/subuid"; cp "$D/subuid" "$D/subgid"
+  process 1 0 /usr/lib/systemd/systemd; process 70 $((first + 1)) /var/lib/platinum/ch-privdrop/cloud-hypervisor
+  process 71 $((first + 2)) "/var/lib/platinum/ch-privdrop/cloud-hypervisor (deleted)"
+}
+process() {  # $1=pid $2=uid $3=program $4=state
+  mkdir -p "$P/$1"; ln -s "$3" "$P/$1/exe"
+  printf 'Name:\tx\nState:\t%s\nPid:\t%s\nUid:\t%s\t%s\t%s\t%s\n' "${4:-S (sleeping)}" "$1" "$2" "$2" "$2" "$2" > "$P/$1/status"
+}
+excl() { PT_SUBID_DIR="$D" PT_PROC_DIR="$P" sh "$ENSURE" --exclusive > "$T/out" 2>&1; }
+refused() {  # $1=what $2=what it says; a refusal writes nothing
+  cp -R "$D" "$T/was"; excl; r=$?; diff -r -x proc "$D" "$T/was" >/dev/null 2>&1 || bad "$1: the files changed"; rm -rf "$T/was"
+  if [ "$r" = 0 ]; then bad "$1: accepted"; elif grep -q "$2" "$T/out"; then pass "$1: refused, by name"; else bad "$1: said $(cat "$T/out")"; fi
+}
+fresh; process 80 "$in" /usr/bin/x "Z (zombie)"
+if excl && grep -qxF "$line" "$D/subuid"; then pass "a range used by our VMs alone is accepted, and reserved"; else bad "refused: $(cat "$T/out")"; fi
+fresh; printf 'other:x:%s:100::/:/bin/sh\n' "$in" >> "$D/passwd"; refused "an account's uid in the range" "'other' in .*passwd"
+fresh; printf 'other:x:1001:%s::/:/bin/sh\n' "$in" >> "$D/passwd"; refused "an account's gid in the range" "'other' in .*passwd"
+fresh; printf 'team:x:%s:\n' "$in" >> "$D/group"; refused "a group in the range" "'team' in .*group"
+fresh; printf 'other:%s:10\n' "$in" >> "$D/subuid"; refused "subordinate uids in the range" "'other:$in:10' in .*subuid"
+fresh; printf 'other:%s:10\n' "$in" >> "$D/subgid"; refused "subordinate gids in the range" "'other:$in:10' in .*subgid"
+fresh; process 81 "$in" /usr/bin/postgres; refused "another program in the range" "pid 81 (/usr/bin/postgres)"
+for f in passwd group subuid subgid; do
+  fresh; rm "$D/$f"; mkdir "$D/$f"; refused "an unreadable $f" "$f"
+done
+fresh; process 82 0 /usr/bin/x; rm "$P/82/status"; mkdir "$P/82/status"; refused "a process whose status cannot be read" "pid 82 (cannot read"
+fresh; process 83 0 /usr/bin/x; printf 'Name:\tx\nState:\tS\n' > "$P/83/status"; refused "a status cut short" "pid 83 (cannot read"
+fresh; process 84 0 /usr/bin/x; rm "$P/84/status"; (sleep 1; rm -r "$P/84") & excl && pass "a process that exits meanwhile is no clash" || bad "said $(cat "$T/out")"; wait
+fresh; mkdir "$T/sick"; printf '#!/bin/sh\nexit 2\n' > "$T/sick/awk"; chmod +x "$T/sick/awk"
+if PATH="$T/sick:$PATH" excl; then bad "a failing awk counted as no clash"; else pass "a failing awk is not an all-clear"; fi
+fresh; rm -r "$P"; refused "no process list" "cannot read"
+fresh; printf 'other:x:%s:100::/:/bin/sh\nedge:x:%s:100::/:/bin/sh\n' $((first - 1)) $((first + scount)) >> "$D/passwd"
+excl && pass "ids next to the range are not in it" || bad "edge ids refused: $(cat "$T/out")"
+fresh; printf 'other:x:%s:100::/:/bin/sh\n' "$in" >> "$D/passwd"
+PT_SUBID_DIR="$D" PT_PROC_DIR="$P" sh "$ENSURE" >/dev/null 2>&1 && pass "without --exclusive the same host passes, as before" || bad "the plain run changed"
 
 echo; [ "$fail" = 0 ] && echo "  ch uid range: all passed" || echo "  ch uid range: FAILURES"
 exit "$fail"

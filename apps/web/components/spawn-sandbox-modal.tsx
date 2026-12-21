@@ -593,14 +593,14 @@ export function SpawnSandboxModal({
         h('label', { className: 'flex flex-col gap-1' },
           h('span', { className: labelCls }, 'CPU · cores'),
           h(NumberField, {
-            min: 1, max: 64, value: cpu,
+            min: 1, max: Number(gpus) > 0 ? 64 : 16, value: cpu,
             onChange: (e: any) => setCpu(e.target.value),
           }),
         ),
         h('label', { className: 'flex flex-col gap-1' },
           h('span', { className: labelCls }, 'RAM · MiB'),
           h(NumberField, {
-            min: 64, max: 32768, step: 256, value: ram,
+            min: 64, max: Number(gpus) > 0 ? 262144 : 32768, step: 256, value: ram,
             onChange: (e: any) => setRam(e.target.value),
           }),
         ),

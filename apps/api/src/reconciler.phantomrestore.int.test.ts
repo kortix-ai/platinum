@@ -21,6 +21,8 @@ import { expect, beforeAll, afterAll, describe } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type postgres from 'postgres';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { gpuBootAllowedSql } from './gpu';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 
@@ -82,6 +84,7 @@ function eligibilitySql(): string {
   return q
     .replace(/\$\{RECOVERABLE_MARKS_SQL\}/g, marksSql)
     .replace(/\$\{LIVE_EXCLUSIVE_MOUNT_SQL\}/g, exclusiveSql)
+    .replace(/\$\{gpuBootAllowedSql\(\)\}/g, new PgDialect().sqlToQuery(gpuBootAllowedSql()).sql)
     .replace(/\$\{sandboxes\}/g, 'sandboxes')
     .replace(/AND EXISTS \(SELECT 1 FROM \$\{hosts\}[\s\S]*?\)\n/, '')
     .replace(/\$\{PHANTOM_RESTORE_WINDOW_MS \/ 1000\}/, '3600');

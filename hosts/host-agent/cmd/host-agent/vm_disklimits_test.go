@@ -443,7 +443,7 @@ func TestOrgDiskLimitsStoreIsTheAgentsAndOutsideTheJail(t *testing.T) {
 	}
 	_ = os.Remove(p)
 	// The jail chown walks vms/<id> only.
-	if !strings.Contains(funcBody(t, srcOf(t, "ch_uid.go"), "func chownJailForCH("), "filepath.WalkDir(jailDir") {
+	if !strings.Contains(funcBody(t, srcOf(t, "ch_uid.go"), "func chownJailForCH("), "chownTreeForCH(jailDir)") {
 		t.Error("chownJailForCH no longer walks only the jail dir: recheck the store's place")
 	}
 }

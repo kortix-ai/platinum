@@ -43,6 +43,7 @@ const GATED: Array<[string, string]> = [
   ['workers', 'cellRuntimeEnabled'],
   ['apps', 'appsEnabled'],
   ['runners', 'runnersEnabled'],
+  ['agents', 'agentProfilesEnabled'],
 ];
 
 describe('a flag-gated tab is conditional in the sidebar', () => {

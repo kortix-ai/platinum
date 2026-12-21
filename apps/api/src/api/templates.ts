@@ -1,6 +1,7 @@
 import { isLiveBrowserTemplate } from '../browsers/liveTemplate';
 import { Hono } from 'hono';
 import { publicTemplate } from './publicShape';
+import { plainRepoUrl } from '../repoUrl';
 import type { Context } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
@@ -144,7 +145,13 @@ export const BUILD_HOST_TOLERANCE_S = 300;
 export async function pickHealthyBuildHost(
   region?: string | null,
   excludeHostId?: string | null,
-  opts: { avoidHostIds?: readonly string[] } = {},
+  // `forMove`: a queued build looking for a host that can run it now
+  // (buildMoveTarget). GPU hosts then rank last among the hosts that can, below
+  // the free-slot key too: above it, a full host without a GPU hid a GPU host
+  // with a free slot. The cordon stays first and nothing is filtered, so a move
+  // never leaves a live host's queue for a cordoned or stale host because the
+  // healthy ones are full.
+  opts: { avoidHostIds?: readonly string[]; forMove?: boolean } = {},
 ): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; stale: boolean } | null> {
   const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
@@ -190,12 +197,17 @@ export async function pickHealthyBuildHost(
   // minutes of joining. Each one was ratified with guest_kernel 6.8.0-100 and
   // then failed to boot on every general host ("cold-boot exhausted 3
   // host(s)"), and the builds ate capacity the pool exists to keep free.
-  // Then, in order (PROD 2026-10-24, one eu-west host took 8 builds in a row
+  // In order, below the cordon (PROD 2026-10-24, one eu-west host took 8 builds in a row
   // while others sat idle; one waited 73 min for a slot):
   //   1. not a host this build's lineage keeps failing on (buildScheduler.ts);
-  //   2. a free build slot (slots minus pending + in_progress builds);
-  //   3. the fewest open builds;
-  //   4. the freshest heartbeat.
+  //   2. not a GPU host (gpu_total > 0): a build needs no GPU, and the vCPUs and
+  //      RAM it holds for minutes there are a GPU create's (scheduler.ts
+  //      noGpuRank). A preference, so a fleet of GPU hosts only still builds,
+  //      and below 1, so a build does not go back to a host it fails on while a
+  //      GPU host is healthy. For a move, below 3 (`forMove` above);
+  //   3. a free build slot (slots minus pending + in_progress builds);
+  //   4. the fewest open builds;
+  //   5. the freshest heartbeat.
   // A host with no free slot is still a valid answer: the build waits there as
   // `pending` and reconcileQueuedBuilds moves it the moment another host frees.
   // Concurrent picks read the same loads, so a parallel burst can land on one
@@ -219,7 +231,9 @@ export async function pickHealthyBuildHost(
          AND ${dcs ? sqlExpr`hosts.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
        ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
                 ${avoid.length ? sqlExpr`(hosts.id = ANY(ARRAY[${sqlExpr.join(avoid.map((h) => sqlExpr`${h}`), sqlExpr`, `)}]::text[])) ASC,` : sqlExpr``}
+                ${opts.forMove ? sqlExpr`` : sqlExpr`(hosts.gpu_total > 0) ASC,`}
                 (${HOST_BUILD_SLOTS_SQL} - load.open > 0) DESC,
+                ${opts.forMove ? sqlExpr`(hosts.gpu_total > 0) ASC,` : sqlExpr``}
                 load.open ASC,
                 hosts.last_heartbeat DESC
        LIMIT 1`);
@@ -1015,7 +1029,48 @@ export function templateDirName(orgId: string | null, name: string): string {
  * build_env.go).
  */
 export type AppBuild = { appId: string; commit: string | null; env: Record<string, string>; envKey: string };
-const appBuildPayload = (b: AppBuild | undefined) => (b && Object.keys(b.env).length ? { buildEnv: b.env, buildEnvKey: b.envKey } : {});
+const appBuildPayload = (b: AppBuild | undefined) => (b
+  ? { appId: b.appId, ...(Object.keys(b.env).length ? { buildEnv: b.env, buildEnvKey: b.envKey } : {}) } : {});
+
+/**
+ * End every build of a template that is queued or runs, and have its host kill
+ * it. Returns how many. Found by the template, in the statement that ends it: a
+ * retry gives the command a new id (hosts.ts /commands/complete), and a pending
+ * one can be claimed, between a look and a write. finished_at makes a late
+ * /commands/complete a duplicate, so the reaper and the host change nothing more.
+ */
+export async function endBuildCommands(tpl: Pick<typeof templates.$inferSelect, 'id' | 'hostId' | 'orgId' | 'createdBy'>): Promise<number> {
+  const ended = await db.execute(sqlExpr`
+    UPDATE host_commands
+       SET status = 'failed', finished_at = NOW(),
+           error_message = 'cancelled by user'
+     WHERE op IN ${BUILD_PRODUCING_OPS_SQL}
+       AND payload->>'templateId' = ${tpl.id}
+       AND status IN ('pending', 'in_progress') AND finished_at IS NULL
+     RETURNING id, op, host_id, picked_at`) as any[];
+  for (const cmd of ended) {
+    const hostId = cmd.host_id ?? tpl.hostId;
+    if (hostId) await enqueueHostCommand({ hostId, sandboxId: null, op: 'template.build_cancel', payload: { templateId: tpl.id } });
+    // Bill the CPU the build already burned before the SIGKILL. Without this,
+    // a start→cancel loop is unmetered free compute on the shared build fleet:
+    // the /commands/complete ratify path (hosts.ts) only meters ready /
+    // tenant-fault builds, and the finished_at we just set makes a late
+    // completion a no-op there. Only a build that was picked up (a never-claimed
+    // 'pending' one burned nothing). Wall-clock picked_at→now; no host-reported
+    // active window survives the kill, so wall-clock stands, exactly as it does
+    // for an agent too old to report one. Idempotent on the command id, so a
+    // concurrent ratify/stall meter never double-bills. Fired off the response
+    // path (like ratify): a metering slip must not fail a cancel the user asked for.
+    if (cmd.picked_at) {
+      void import('../buildMetering').then(({ meterTemplateBuild }) => meterTemplateBuild({
+        commandId: cmd.id, op: cmd.op, templateId: tpl.id,
+        orgId: tpl.orgId ?? null, userId: tpl.createdBy ?? null,
+        pickedAt: new Date(cmd.picked_at), finishedAt: new Date(), outcome: 'cancelled',
+      })).catch((e: any) => console.error(`[build-billing] cancel ${cmd.id} not metered: ${e?.message ?? e}`));
+    }
+  }
+  return ended.length;
+}
 
 export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: AppBuild } }>()
   .get('/', async (c) => {
@@ -1677,6 +1732,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
+    // The build clones the address it was given, a credential in it included. What
+    // is kept of it, on the template and in the audit log, is the address alone.
+    const shownRepo = plainRepoUrl(body.repo);
+
     const tplId = `tpl_${ulid()}`;
     const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
@@ -1691,7 +1750,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       rootfsPath: expectedRootfs,
       defaultCpu: body.default_cpu, defaultRamMb: body.default_ram_mb, defaultDiskGb: body.default_disk_gb,
       state: 'building',
-      image: `git:${body.repo}`.slice(0, 256),
+      image: `git:${shownRepo}`.slice(0, 256),
       entrypoint: null,
       capture: 'none',
       captureCondition: null,
@@ -1718,7 +1777,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
-      metadata: { name: body.name, source: 'git', repo: body.repo, ref: body.ref ?? null } });
+      metadata: { name: body.name, source: 'git', repo: shownRepo, ref: body.ref ?? null } });
     return c.json({
       id: tplId, name: body.name, state: 'building',
       message: 'build queued — poll GET /v1/templates for state=ready (or failed with build_logs)',
@@ -2064,63 +2123,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
     if (tpl.state !== 'building') {
       return c.json({ id, state: tpl.state, cancelled: false, message: 'template is not building — nothing to cancel' });
     }
-    // Find the live build command (if any) so we can (a) terminalize it and (b)
-    // learn which host to send the kill to. A stuck row whose command already went
-    // terminal (host lost / visibility timeout) has no live command — we still flip
-    // the template to failed so it's deletable (parity with DELETE's escape hatch).
-    const live = await db.execute(sqlExpr`
-      SELECT id, host_id, op, picked_at FROM host_commands
-       WHERE op IN ${BUILD_PRODUCING_OPS_SQL}
-         AND payload->>'templateId' = ${id}
-         AND status IN ('pending', 'in_progress')
-       ORDER BY created_at DESC
-       LIMIT 1`) as any[];
-    const cmd = live[0];
-    if (cmd) {
-      // Terminalize the command so the reconciler's reaper won't re-fire and a late
-      // /commands/complete lands as a finished-row duplicate. finished_at set so the
-      // idempotency guard in commands/complete short-circuits. RETURNING host_id
-      // re-reads the CURRENT owner: a 'pending' command can be claimed by a host (and
-      // its host_id set) in the window between the SELECT above and this UPDATE — the
-      // build then starts there. Reading host_id from the UPDATE (not the stale SELECT
-      // row) guarantees we send the SIGKILL to whoever actually holds the build, so a
-      // just-claimed build can't run on uncancelled.
-      const term = await db.execute(sqlExpr`
-        UPDATE host_commands
-           SET status = 'failed', finished_at = NOW(),
-               error_message = 'cancelled by user'
-         WHERE id = ${cmd.id} AND finished_at IS NULL
-         RETURNING host_id, picked_at`) as any[];
-      // Signal the host to SIGKILL the running build pgroup for this template.
-      const hostId = term[0]?.host_id ?? cmd.host_id ?? tpl.hostId;
-      if (hostId) {
-        await enqueueHostCommand({
-          hostId, sandboxId: null,
-          op: 'template.build_cancel',
-          payload: { templateId: id },
-        });
-      }
-      // Bill the CPU the build already burned before the SIGKILL. Without this,
-      // a start→cancel loop is unmetered free compute on the shared build fleet:
-      // the /commands/complete ratify path (hosts.ts) only meters ready /
-      // tenant-fault builds, and the finished_at we just set makes a late
-      // completion a no-op there. Only when WE won the terminalize race (term has
-      // a row) and the build had actually been picked up (picked_at set — a
-      // never-claimed 'pending' build burned nothing). Wall-clock picked_at→now;
-      // no host-reported active window survives the kill, so wall-clock stands,
-      // exactly as it does for an agent too old to report one. Idempotent on the
-      // command id, so a concurrent ratify/stall meter never double-bills. Fired
-      // off the response path (like ratify) — a metering slip must not fail a
-      // cancel the user asked for.
-      const pickedAt = term[0]?.picked_at ? new Date(term[0].picked_at) : null;
-      if (term.length && pickedAt) {
-        void import('../buildMetering').then(({ meterTemplateBuild }) => meterTemplateBuild({
-          commandId: cmd.id, op: cmd.op, templateId: id,
-          orgId: tpl.orgId ?? null, userId: tpl.createdBy ?? null,
-          pickedAt, finishedAt: new Date(), outcome: 'cancelled',
-        })).catch((e: any) => console.error(`[build-billing] cancel ${cmd.id} not metered: ${e?.message ?? e}`));
-      }
-    }
+    const ended = await endBuildCommands(tpl);
     // Flip the template to failed with a cancel note so it's now deletable. Guard
     // on state='building' so we never clobber a build that raced to ready/failed in
     // the meantime, and never resurrect a deprecated row.
@@ -2131,8 +2134,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
     }).where(and(eq(templates.id, id), eq(templates.state, 'building')))
       .returning({ id: templates.id });
     await audit(c, 'template.build_cancelled', { resourceType: 'template', resourceId: id,
-      metadata: { cancelled: flipped.length > 0, killed_command: !!cmd } });
-    return c.json({ id, state: 'failed', cancelled: flipped.length > 0, killedCommand: !!cmd });
+      metadata: { cancelled: flipped.length > 0, killed_command: ended > 0 } });
+    return c.json({ id, state: 'failed', cancelled: flipped.length > 0, killedCommand: ended > 0 });
   })
 
   // DELETE /v1/templates/:id  — org users can delete their own templates to free

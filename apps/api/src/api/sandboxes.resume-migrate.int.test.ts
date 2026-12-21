@@ -277,6 +277,47 @@ describe('cross-host resume: the migrate actually runs', () => {
   });
 });
 
+describe('cross-host resume of an app\'s VM, woken by a visit (apps/sleep.ts)', () => {
+  dbTest('its start is queued on the target only while the app may still be woken', async () => {
+    await setConfig(K.APPS_ENABLED, true, 'resume-migrate-test');
+    await setConfig(K.ORG_OVERRIDES, { [ORG]: { apps: 5 } }, 'resume-migrate-test');
+    try {
+      for (const stopped of [false, true]) {
+        const fam = uniqFamily();
+        const src = await readyHost(fam, { alive: false });
+        const tgt = await readyHost(fam, { alive: true });
+        const id = await stoppedSbx(src);
+        const a = `app_${id.slice(4)}`;
+        await pg!`UPDATE sandboxes SET auto_resume = false, metadata = ${pg!.json({ app_id: a })} WHERE id = ${id}`;
+        await pg!`INSERT INTO apps (id, org_id, slug, source, port, sleep_after_minutes, current_sandbox_id, current_deployment_id)
+                  VALUES (${a}, ${ORG}, ${`m-${id.slice(-10).toLowerCase()}`}, ${pg!.json({ kind: 'image', image: 'web:1' })}, 80, 5, ${id}, ${`dpl_${a}`})`;
+        await pg!`INSERT INTO app_deployments (id, app_id, org_id, seq, source, sandbox_id, status)
+                  VALUES (${`dpl_${a}`}, ${a}, ${ORG}, 1, ${pg!.json({ kind: 'image', image: 'web:1' })}, ${id}, 'live')`;
+        const edge = new Hono<{ Variables: { auth: any } }>();
+        edge.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId: src, orgId: 'org_admin', apiKeyId: 'k' }); await next(); });
+        edge.route('/v1/sandboxes', sandboxesRoute);
+        await arm(tgt);
+        const res = await edge.request(`/v1/sandboxes/${id}/resume`, { method: 'POST' });
+        expect(await res.json()).toMatchObject({ state: 'migrating', host_id: tgt });
+        // The move waits for its hosts, which answer only from here.
+        if (stopped) await pg!`UPDATE apps SET stopped_at = now() WHERE id = ${a}`;
+        const booked = (await hostAlloc(tgt)).cpu;
+        const agent = fakeAgent([src, tgt], 'done');
+        try {
+          await waitUntil('the move to end', async () => { const r = await sbxRow(id); return r.host_id === tgt && r.state === (stopped ? 'stopped' : 'starting'); });
+          if (stopped) await waitUntil('its booking to be given back', async () => (await hostAlloc(tgt)).cpu < booked);
+          else await waitUntil('its start', async () => (await cmdOps(tgt)).includes('sandbox.start'));
+          expect((await cmdOps(tgt)).includes('sandbox.start')).toBe(!stopped);
+        } finally { await agent(); }
+      }
+    } finally {
+      await pg!`DELETE FROM apps WHERE org_id = ${ORG}`;
+      await resetConfig(K.APPS_ENABLED, 'resume-migrate-test');
+      await resetConfig(K.ORG_OVERRIDES, 'resume-migrate-test');
+    }
+  });
+});
+
 describe('cross-host resume: a LIVE host that cannot resume this box', () => {
   // PRODUCTION 2026-08-07 16:09. A stopped box's guest address had been handed
   // to a new sandbox while it was stopped (the host-agent rebuilt its IP pool
