@@ -86,7 +86,7 @@ See [Sandboxes](sandboxes.md).
 
 | Command | What it does |
 | --- | --- |
-| `pt sandbox create [-t template] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--env K=V,K2=V2] [--secret name] [-v NAME:/mount] [--parent id] [--ttl 1h] [--no-wait] [--timeout s]` | Creates a sandbox and waits until it is `running` (default 120 s). Without `-t`, it picks a ready template in your organization. `--ttl` is a hard lifetime, 60 s to 24 h: the sandbox is deleted, not stopped, at its end |
+| `pt sandbox create [-t template] [--name n] [--cpu N] [--ram MB] [--disk GB] [--gpus N] [--region r] [--env K=V,K2=V2] [--secret name] [-v NAME:/mount] [--parent id] [--ttl 1h] [--no-wait] [--timeout s]` | Creates a sandbox and waits until it is `running` (default 120 s). Without `-t`, it picks a ready template in your organization. `--ttl` is a hard lifetime, 60 s to 24 h: the sandbox is deleted, not stopped, at its end |
 | `pt sandbox list [--state s] [--parent id] [--roots] [--limit n]` | Lists sandboxes (default 50) |
 | `pt sandbox get <id\|name>` | Shows one sandbox |
 | `pt sandbox children <id>` | Lists the sandboxes created with this one as their parent |

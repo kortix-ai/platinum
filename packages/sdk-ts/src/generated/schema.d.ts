@@ -8538,8 +8538,9 @@ export interface operations {
                      * @enum {string}
                      */
                     pool_fallback?: "any" | "none";
+                    /** @description At most 16, or up to 64 (within your plan) with gpus. */
                     cpu?: number;
-                    /** @description At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume). */
+                    /** @description At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume), or up to 262144 with gpus. */
                     ram_mb?: number;
                     /** @description At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume). */
                     disk_gb?: number;
@@ -8547,6 +8548,7 @@ export interface operations {
                     scratch_gb?: number;
                     /** @description A sandbox of this organization whose scratch disk this one starts as a copy of, when it is placed on the same host (preferred); empty otherwise. Needs scratch_gb. */
                     scratch_from?: string;
+                    /** @description Whole GPUs attached to the sandbox. Only for organizations with GPU access (403 gpu_not_enabled otherwise); not generally available. Such a sandbox stops without its memory, and what needs a memory image (snapshot, restore, fork, clone) answers 409 gpu_unsupported. One with a root_volume can be forked and cloned: the copy gets its own GPUs. */
                     gpus?: number;
                     env?: {
                         [key: string]: string;
@@ -11987,7 +11989,9 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
+                    /** @description At most 16, or up to 64 (within your plan) for a sandbox with GPUs. */
                     cpu?: number;
+                    /** @description At most 32768, or up to 65536 (within your plan) when the root disk is a volume, or up to 262144 for a sandbox with GPUs. */
                     ram_mb?: number;
                     disk_gb?: number;
                     disk_autogrow_max_gb?: number;
