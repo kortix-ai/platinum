@@ -209,3 +209,22 @@ test('a build\'s output that was masked where it is kept reads the same when its
     expect(newLogText(`before\n${log}`, endedLog(masked, s), true, true)).toBe('');
   }
 });
+
+test('the line a host added is one also when the build printed nothing before it', () => {
+  const s = ['alpha-diagnostics-777'];
+  expect(endedLog('[build failed] podman build: exit status 1 — got alpha-diag…', s)).toBe('[build failed] podman build: exit status 1 — got [REDACTED]…');
+  expect(endedLog('\n\n[build failed] exit 1 — got alpha-diag…', s)).toBe('\n\n[build failed] exit 1 — got [REDACTED]…');
+});
+
+test('a build that prints lines like the host\'s own costs no more than another', () => {
+  const secrets = Array.from({ length: 100 }, (_, i) => `variable-${i}-${'x'.repeat(i)}`);
+  const line = `[build failed] ${'.'.repeat(36)}\n`;
+  const text = line.repeat(5000).padEnd(256 * 1024, '.\n');
+  const plain = text.replaceAll('[build failed]', '(build failed)');
+  const ms = (t: string) => { const at = performance.now(); endedLog(t, secrets); return performance.now() - at; };
+  ms(plain);
+  const [usual, noted] = [ms(plain), ms(text)];
+  console.log(`endedLog, 256 KiB, 100 variables: ${Math.round(usual)} ms; with 5,000 such lines: ${Math.round(noted)} ms`);
+  expect(noted).toBeLessThan(usual * 4 + 100);
+  expect(ms('\n'.repeat(256 * 1024))).toBeLessThan(usual * 4 + 100);
+});

@@ -54,12 +54,18 @@ export function uncut(window: string): string {
 }
 
 /**
- * An ended build's log without `secrets`. What the build printed and each line
+ * An ended build's log without `secrets`. What the build printed and the line
  * added after it are taken one by one: a build that was stopped can end inside a
- * secret, and only at the end of a text is a part of one looked for.
+ * secret, and only at the end of a text is a part of one looked for. Only the last
+ * such line was added; a build can print any number of the same kind.
  */
-export const endedLog = (window: string, secrets: string[]): string =>
-  uncut(window).split(BUILD_LOG_NOTE).map((part, i) => (i ? redactError : redact)(part, secrets)).join('');
+export function endedLog(window: string, secrets: string[]): string {
+  const text = uncut(window);
+  let note = text.length;
+  for (const m of text.matchAll(BUILD_LOG_NOTE)) note = m.index;
+  while (note > 0 && note < text.length && text[note - 1] === '\n') note--;
+  return redact(text.slice(0, note), secrets) + redactError(text.slice(note), secrets);
+}
 
 /**
  * The same, to put in place of `window`: one that was cut still says so, and

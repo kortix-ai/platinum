@@ -129,6 +129,15 @@ test('a build\'s error as its host words it: what a cut left of a secret goes to
   for (const plain of ['podman build: exit status 1', `${by}E: no package a… b — c…`, '', '…', '— ']) expect(redactError(plain, s)).toBe(plain);
 });
 
+test('what is marked stays as it is when it is read again, also for a value that is the mark\'s own word', () => {
+  for (const s of [['REDACTED'], ['alpha-777', 'RED'], ['[REDACTED]']]) {
+    const once = redact(`a ${s[0]} https://${s[0]}@x.test/?token=${s[0]} b`, s);
+    expect(redact(once, s)).toBe(once);
+    expect(redactError(once, s)).toBe(once);
+  }
+  expect(redact('a REDACTED b', ['REDACTED'])).toBe('a [REDACTED] b');
+});
+
 test('hostile text and secrets cost time in proportion to their size', () => {
   const n = 256 * 1024;
   const lengths = Array.from({ length: 256 }, (_, i) => 'a'.repeat(i + 1));

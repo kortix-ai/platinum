@@ -157,6 +157,110 @@ dbTest('a release that is cleaned up again leaves the masked output as it is', a
   await done(a.id);
 });
 
+/** What `work` meets when it comes to a row `held` has: it runs up to there, `then` happens, and only then does it go on. */
+async function meanwhile(held: (tx: any) => Promise<unknown>, waits: string, work: () => Promise<unknown>, then: (tx: any) => Promise<unknown>): Promise<void> {
+  const tx = await pg.reserve();
+  try {
+    await tx`BEGIN`;
+    await held(tx);
+    const working = work();
+    await rig.until(`"${waits}" to wait`, async () =>
+      (await pg`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND position(${waits} in lower(query)) > 0`).length > 0);
+    await then(tx);
+    await tx`COMMIT`;
+    await working;
+  } finally { tx.release(); }
+}
+
+dbTest('a build whose release has no variables keeps its token out of what is told on, too', async () => {
+  rig.builds.set('*', { log: 'phase one\n', ms: 3_600_000 });
+  const a = await rig.create('unused', 'one', { source: await repository('pat-of-a-plain-build') });
+  const t = await building(a.d);
+  const [first] = await commands(t);
+  await complete(first!.id, { status: 'failed', errorMessage: 'connection reset by peer pat-of-a-plain-build', result: { templateId: t, buildLogs: '' } });
+  expect((await events(first!.id))[0]!.context.reason).toBe('connection reset by peer [REDACTED]');
+  const [last] = await commands(t);
+  await pg`UPDATE host_commands SET attempts = 9 WHERE id = ${last!.id}`;
+  await complete(last!.id, { status: 'failed', errorMessage: 'git: pat-of-a-plain-build was refused', result: { templateId: t, buildLogs: '' } });
+  expect((await events(last!.id)).find((e) => e.kind.startsWith('cmd_failed'))!.message).toBe('template.build_from_git: git: [REDACTED] was refused');
+  // No output at all: the reason is the whole log.
+  expect((await rig.ended(a.d)).error.message).toBe('git: [REDACTED] was refused');
+  expect((await template(t)).build_logs).toBe('[build failed] git: [REDACTED] was refused');
+  await done(a.id);
+});
+
+dbTest('a build that ended as it was cancelled does not put its output back', async () => {
+  const race = async (t: string, id: string) => {
+    await pg`UPDATE host_commands SET attempts = 9 WHERE id = ${id}`;
+    await meanwhile((tx) => tx`SELECT 1 FROM templates WHERE id = ${t} FOR UPDATE`, 'update "templates" set',
+      () => complete(id, { status: 'failed', errorMessage: 'exit 1', result: { templateId: t, buildLogs: LOGS } }),
+      (tx) => tx`UPDATE templates SET state = 'failed', build_logs = 'cancelled' WHERE id = ${t}`);
+    return (await template(t)).build_logs;
+  };
+  rig.builds.set('*', { log: '', ms: 3_600_000 });
+  const a = await rig.create('late:1', 'one', { build_env });
+  const t = await building(a.d);
+  expect(await race(t, (await commands(t))[0]!.id)).toBe('cancelled');
+  await rig.ended(a.d);
+  expect((await template(t)).build_logs).toBe('cancelled');
+  await done(a.id);
+  // One of no app is written as it always was.
+  const own = await makeTemplate(pg as any, { state: 'building' });
+  await pg`UPDATE templates SET org_id = ${rig.org} WHERE id = ${own}`;
+  expect(await race(own, await makeHostCommand(pg as any, { hostId: rig.host, templateId: own }, { op: 'template.build_from_context', status: 'done' }))).toBe(`${LOGS.trimEnd()}\n\n[build failed] exit 1`);
+});
+
+const unfinished = async (t: string) => (await pg`SELECT id FROM host_commands WHERE op LIKE 'template.build_from%' AND payload->>'templateId' = ${t} AND finished_at IS NULL`).length;
+
+dbTest('a cancel that meets a retry ends the retry, and leaves nothing of it', async () => {
+  rig.builds.set('*', HELD);
+  const a = await rig.create('unused', 'one', { source: await repository('pat-of-a-retried-build'), build_env });
+  const t = await building(a.d);
+  const [first] = await commands(t);
+  // As /commands/complete queues a retry: the same command, under a new id.
+  await meanwhile((tx) => tx`UPDATE host_commands SET id = ${`${first!.id}_again`}, status = 'pending', error_message = ${`reset ${SECRET}`} WHERE id = ${first!.id}`,
+    'update host_commands', () => rig.call('POST', `/${a.id}/deployments/${a.d}/cancel`), async () => {});
+  await rig.settled(a.id);
+  expect(await unfinished(t)).toBe(0);
+  const [again] = await commands(t);
+  expect(again).toMatchObject({ id: `${first!.id}_again`, status: 'failed', payload: { secretsForgotten: true } });
+  expect(JSON.stringify([again, await template(t)])).not.toMatch(/alpha-diag|pat-of-a/);
+  await done(a.id);
+});
+
+dbTest('one queued on another host after the cancel is ended before the release is closed, though no host answers', async () => {
+  const { __setAppsPlatformForTests } = await import('./worker');
+  const { platform } = await import('./platform');
+  rig.builds.set('*', HELD);
+  const a = await rig.create('moved:1', 'one', { build_env });
+  const t = await building(a.d);
+  let stops = 0;
+  __setAppsPlatformForTests({ stopBuild: async (d: any, id: string) => {
+    await platform.stopBuild(d, id);
+    if (++stops === 1) await makeHostCommand(pg as any, { hostId: rig.host, templateId: id }, { status: 'in_progress', errorMessage: `reset ${SECRET}` });
+  } });
+  await rig.call('POST', `/${a.id}/deployments/${a.d}/cancel`);
+  await rig.settled(a.id);
+  __setAppsPlatformForTests(null);
+  expect(await unfinished(t)).toBe(0);
+  const rows = await commands(t);
+  expect(rows).toHaveLength(2);
+  for (const r of rows) expect(r.payload.secretsForgotten).toBe(true);
+  expect(JSON.stringify([rows, await template(t)])).not.toContain('alpha-diag');
+  await done(a.id);
+});
+
+dbTest('only a template of the app is taken for a release\'s build', async () => {
+  const { platform, releaseTemplateName } = await import('./platform');
+  const app = { id: `app_${rig.org}`, slug: 'same-name' }, d = { seq: 1, orgId: rig.org } as any;
+  const t = await makeTemplate(pg as any, { state: 'ready' });
+  await pg`UPDATE templates SET org_id = ${rig.org}, name = ${releaseTemplateName(app, 1)} WHERE id = ${t}`;
+  expect(await platform.findBuild(app, d)).toBeNull();
+  await pg`UPDATE templates SET app_id = ${app.id} WHERE id = ${t}`;
+  expect(await platform.findBuild(app, d)).toBe(t);
+  await pg`DELETE FROM templates WHERE id = ${t}`;
+});
+
 dbTest('a template that is no app\'s keeps every byte', async () => {
   const t = await makeTemplate(pg as any, { state: 'building' });
   await pg`UPDATE templates SET org_id = ${rig.org} WHERE id = ${t}`;

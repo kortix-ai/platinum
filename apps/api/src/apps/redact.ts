@@ -214,6 +214,8 @@ export function redact(text: string, secrets: Iterable<string>, growing = false)
     else if (tail >= PART_MIN) hit.fill(1, text.length - tail);
   }
   if (growing) for (const p of [...pieces, ...padded.keys()]) stop = Math.min(stop, text.length - overlap(text, p));
+  // A mark that is there already stays one, whatever is looked for in it.
+  for (let i = text.indexOf(MARK); i >= 0; i = text.indexOf(MARK, i + MARK.length)) hit.fill(0, i, i + MARK.length);
   // What is marked before `stop` is certain, and is one mark however far it goes on.
   let out = '';
   for (let i = 0; i < stop;) {
