@@ -164,7 +164,8 @@ export async function buildMoveTarget(
   const avoid = await lineageAvoidHosts(build.orgId, build.name);
   const { pickHealthyBuildHost } = await import('./api/templates');
   // The pick counts pending builds as load, so each move is seen by the next.
-  const target = await pickHealthyBuildHost(build.region ?? undefined, srcHostId, { avoidHostIds: avoid });
+  // forMove: a full or avoided host without a GPU never hides a GPU host with a free slot.
+  const target = await pickHealthyBuildHost(build.region ?? undefined, srcHostId, { avoidHostIds: avoid, forMove: true });
   if (!target || target.freeSlots <= 0 || avoid.includes(target.id)) return null;
   if (opts.sourceCanRun && (target.cordoned || target.stale)) return null;
   return target.id;

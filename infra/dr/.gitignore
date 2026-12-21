@@ -1,0 +1,3 @@
+# Local run state (age ledger, action lists, failures) and test transcripts/credentials.
+/state/
+/test/run/

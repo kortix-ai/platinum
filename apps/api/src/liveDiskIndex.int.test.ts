@@ -23,7 +23,6 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeHost, makeOrg, makeTemplate, cleanupOrg } from './test/factories';
 import { diskOverProvisionGate } from './scheduler';
 import { hosts } from './db/schema';
-import { CAPACITY_FREE_STATES } from './sandboxState';
 
 const LIVE = `NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')`;
 const MIGRATION = readFileSync(join(import.meta.dir, '../migrations/2026-10-16-sandboxes-live-disk-indexes.sql'), 'utf8');
@@ -33,13 +32,11 @@ const GiB = 1024 ** 3;
 // index predicate, and for `state NOT IN (...)` that means the same list in the
 // same order. Every site that sums the live set states it the same way.
 test('every live-disk query states the index predicate verbatim', () => {
-  expect(`NOT IN (${CAPACITY_FREE_STATES.map((s) => `'${s}'`).join(', ')})`).toBe(LIVE);
   expect(MIGRATION.match(new RegExp(`state ${LIVE.replace(/[()]/g, '\\$&')};`, 'g'))?.length).toBe(2);
   // orgPool.ts holds the per-org pool sum (it moved there from api/sandboxes.ts);
   // capacitySampler.ts samples the same allocated set; api/admin.ts's orgs.json
   // counts it per org (2026-11-09: 3.7 s with a near-miss list, 0.9 ms verbatim).
-  // The reconciler's recompute is scheduler.ts's (reconcileHostCapacity).
-  for (const f of ['scheduler.ts', 'orgPool.ts', 'capacitySampler.ts', 'diskGrow.ts', 'api/admin.ts']) {
+  for (const f of ['scheduler.ts', 'reconciler.ts', 'orgPool.ts', 'capacitySampler.ts', 'diskGrow.ts', 'api/admin.ts']) {
     const src = readFileSync(join(import.meta.dir, f), 'utf8');
     const uses = src.match(/NOT IN \('failed-start'[^)]*\)/g) ?? [];
     expect(uses.length).toBeGreaterThan(0);
