@@ -2352,7 +2352,7 @@ class OidcTrust(BaseModel):
 
 class RunnerSpec(BaseModel):
     """
-    Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at a cap while its first try committed.
+    Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, gpu_type, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at a cap while its first try committed.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -2480,6 +2480,7 @@ class SandboxCreated(BaseModel):
     pool: str | None = Field(None, description='Host pool requested; null = none.')
     pool_fallback: str | None = Field(None, description="'any' | 'none'; null without a pool.")
     placed_pool: str | None = Field(None, description="Host pool it landed in ('general' or the requested pool).")
+    gpu_type: str | None = Field(None, description='Present when the create set gpu_type.')
     expires_at: AwareDatetime | None = Field(None, description='Present when the create set ttl_seconds (or runner): the sandbox is deleted at this time.')
     runner: RunnerInfo | None = None
     exposed: list[ExposedPort] | None = None
@@ -2567,6 +2568,8 @@ class SandboxState(BaseModel):
     cpu: int
     ramMb: int
     diskGb: int
+    gpus: int | None = Field(None, description='GPUs held while it runs.')
+    gpuType: str | None = Field(None, description='The gpu_type it was created with, kept for every later start; null = any model, or no GPU.')
     runtime: str | None = Field(None, description='Execution backend; one of GET /v1/runtimes. Default microvm.')
     worker: str | None = Field(None, description="A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root.")
     pool: str | None = Field(None, description="Host pool the create was placed by: the one it asked for (`pool`), or its organization's default pool when it named none and one is set; null = none, the general fleet only.")

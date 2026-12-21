@@ -296,9 +296,8 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
   await pause('switch:begun', c.d);
   const r = await switchApp(app.id, { id: c.d.id, seq: c.d.seq, sandboxId: c.d.sandboxId!, config: c.d.config });
   if (!r.ok) {
-    return r.reason === 'deleted'
-      ? end(c, 'cancelled', { code: 'cancelled', message: 'the app was deleted' })
-      : end(c, 'superseded', null);
+    return r.reason === 'newer_live' ? end(c, 'superseded', null)
+      : end(c, 'cancelled', { code: 'cancelled', message: `the app was ${r.reason}` });
   }
   await pause('switch:moved', c.d);
   // The URL has moved. Nothing below may call this release failed: an error is
@@ -312,9 +311,9 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
     const [row] = await tx.update(appDeployments).set({ status: 'live', steps: withSteps(c.d.steps, { switch: 'done' }), finishedAt: new Date(), errorMessage: null })
       .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'checking'))).returning();
     if (!row) throw new NotOurs();
+    await markLive(tx, app.id);
     c.d = row;
   });
-  await markLive(app.id);
   await expireOldReleases(app.id);
   await refreshAppState(app.id);
   return null;
