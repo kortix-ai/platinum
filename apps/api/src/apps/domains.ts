@@ -14,7 +14,7 @@
 // Bounded growth: MAX_CUSTOM_DOMAINS_PER_APP rows per app, deleted with the app.
 
 import { randomBytes } from 'node:crypto';
-import { promises as dns } from 'node:dns';
+import { Resolver } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { domainToASCII, domainToUnicode } from 'node:url';
 import { getDomain } from 'tldts';
@@ -129,15 +129,26 @@ export type DomainsDnsResolver = {
   resolveCname(name: string): Promise<string[]>;
   resolve4(name: string): Promise<string[]>;
   resolve6(name: string): Promise<string[]>;
+  /** Drops the lookups still waiting. */
+  cancel?(): void;
 };
-const systemResolver: DomainsDnsResolver = {
-  resolveTxt: (n) => dns.resolveTxt(n),
-  resolveCname: (n) => dns.resolveCname(n),
-  resolve4: (n) => dns.resolve4(n),
-  resolve6: (n) => dns.resolve6(n),
-};
-let resolver: DomainsDnsResolver = systemResolver;
-export function __setDomainsDnsResolverForTests(r: DomainsDnsResolver | null): void { resolver = r ?? systemResolver; }
+let testResolver: DomainsDnsResolver | null = null;
+export function __setDomainsDnsResolverForTests(r: DomainsDnsResolver | null): void { testResolver = r; }
+let testServers: string[] | null = null;
+/** The real resolver, asking these servers (`ip:port`) in place of the system's. */
+export function __setDomainsDnsServersForTests(servers: string[] | null): void { testServers = servers; }
+
+/**
+ * A resolver for one check. A resolver caches what it was told, "no such
+ * record" included, for up to the zone's TTL, and node:dns's own functions
+ * share one for the life of the process: a customer who corrected a record
+ * would be told for that long that it is still wrong.
+ */
+function newResolver(): DomainsDnsResolver {
+  const r = new Resolver({ timeout: 1500, tries: 2 });
+  if (testServers) r.setServers(testServers);
+  return r;
+}
 
 /** How long one lookup may take before the check says DNS did not answer. */
 const DNS_TIMEOUT_MS = 5000;
@@ -168,6 +179,12 @@ export type DnsVerdict =
  * all `target`'s own. Anything else would verify a name that never reaches us.
  */
 export async function verifyDomainDns(hostname: string, token: string, expectedTarget: string): Promise<DnsVerdict> {
+  const resolver = testResolver ?? newResolver();
+  try { return await judgeDns(resolver, hostname, token, expectedTarget); }
+  finally { resolver.cancel?.(); }
+}
+
+async function judgeDns(resolver: DomainsDnsResolver, hostname: string, token: string, expectedTarget: string): Promise<DnsVerdict> {
   const want = `${VERIFY_PREFIX}${token}`, target = dnsName(expectedTarget);
   const [txt, cnames, a, aaaa] = await Promise.all([
     records(resolver.resolveTxt(`${VERIFY_LABEL}.${hostname}`)),
