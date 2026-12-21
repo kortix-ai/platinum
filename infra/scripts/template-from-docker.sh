@@ -1347,6 +1347,11 @@ pt_gpu_mod() {
   done
   _e=$(insmod "$_f" 2>&1) || { pt_gpu_err="$1 did not load: $_e"; return 1; }
 }
+pt_gpu_node() {  # name major minor
+  _n=${PT_GPU_DEV:-/dev}/$1 _e=''
+  [ -c "$_n" ] || _e=$(mknod -m 666 "$_n" c "$2" "$3" 2>&1)
+  [ -c "$_n" ] || pt_gpu_err=${pt_gpu_err:-"no device node $_n: $_e"}
+}
 pt_gpus=$(awk '$2 ~ /^10de/' "${PT_GPU_PROC:-/proc}/bus/pci/devices" 2>/dev/null | wc -l)
 if [ "$pt_gpus" -gt 0 ]; then
   pt_gpu_err='' pt_gpu_waits=0
@@ -1355,14 +1360,14 @@ if [ "$pt_gpus" -gt 0 ]; then
     # nvidia is major 195, one minor per GPU; nvidia-uvm's major is dynamic.
     _i=0
     while [ "$_i" -lt "$pt_gpus" ] && grep -q '^Device Minor:[[:space:]]*'"$_i"'$' "${PT_GPU_PROC:-/proc}"/driver/nvidia/gpus/*/information 2>/dev/null; do
-      [ -e "/dev/nvidia$_i" ] || mknod -m 666 "/dev/nvidia$_i" c 195 "$_i"
+      pt_gpu_node "nvidia$_i" 195 "$_i"
       _i=$((_i + 1))
     done
-    [ -e /dev/nvidiactl ] || mknod -m 666 /dev/nvidiactl c 195 255
+    pt_gpu_node nvidiactl 195 255
     _m=$(awk '$2 == "nvidia-uvm" {print $1}' "${PT_GPU_PROC:-/proc}/devices")
     if [ -n "$_m" ]; then
-      [ -e /dev/nvidia-uvm ] || mknod -m 666 /dev/nvidia-uvm c "$_m" 0
-      [ -e /dev/nvidia-uvm-tools ] || mknod -m 666 /dev/nvidia-uvm-tools c "$_m" 1
+      pt_gpu_node nvidia-uvm "$_m" 0
+      pt_gpu_node nvidia-uvm-tools "$_m" 1
     fi
     [ -n "$pt_gpu_err" ] || [ -n "$_m" ] || pt_gpu_err="nvidia-uvm registered no device"
     [ -n "$pt_gpu_err" ] || [ "$_i" -eq "$pt_gpus" ] || pt_gpu_err="the driver took $_i of $((pt_gpus)) GPUs"

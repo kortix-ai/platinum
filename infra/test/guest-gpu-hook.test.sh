@@ -18,6 +18,9 @@ case "${0##*/} $*" in
   "modinfo "*) echo nvidia; exit 0 ;;
   "find "*nvidia-uvm*) [ -z "$NO_DRIVER" ] && echo /m/nvidia-uvm.ko; exit 0 ;;
   "find "*nvidia*) [ -z "$NO_DRIVER" ] && echo /m/nvidia.ko; exit 0 ;;
+  "mknod "*) echo "$0 $*" | sed "s|.*/mknod|mknod|;s|$PT_GPU_DEV|/dev|" >> "$LOG"
+    [ "$NO_NODE" != all ] && [ "$NO_NODE" != "${3##*/}" ] || { echo "Operation not permitted" >&2; exit 1; }
+    ln -s /dev/null "$3"; exit 0 ;;   # a character device
   "sleep "*) echo x >> "$LOG.sleeps"; exit 0 ;;
   "insmod /m/nvidia-uvm.ko") [ -z "$NO_UVM" ] || { echo "Unknown symbol" >&2; exit 1; } ;;
 esac
@@ -26,8 +29,9 @@ echo "${0##*/} $*" >> "$LOG"
 S
 chmod +x "$T/bin/stub"; for c in modprobe modinfo insmod find mknod sleep; do ln -s stub "$T/bin/$c"; done
 run() {
-  : > "$log"; : > "$log.sleeps"; : > "$T/proc/modules"; rm -f "$T/ready"
-  env LOG="$log" PT_GPU_PROC="$T/proc" PT_GPU_READY="$T/ready" PATH="$T/bin:$PATH" "$@" sh "$T/hook" 2>/dev/null
+  : > "$log"; : > "$log.sleeps"; : > "$T/proc/modules"; rm -rf "$T/ready" "$T/dev"; mkdir "$T/dev"
+  [ -z "${STALE:-}" ] || echo > "$T/dev/nvidia0"
+  env LOG="$log" PT_GPU_PROC="$T/proc" PT_GPU_READY="$T/ready" PT_GPU_DEV="$T/dev" PATH="$T/bin:$PATH" "$@" sh "$T/hook" 2>/dev/null
   tr '\n' ';' < "$log"; printf '|'; [ ! -e "$T/ready" ] || cat "$T/ready"
 }
 want() { [ "$2" = "$3" ] || { printf 'FAIL: %s\n got  %s\n want %s\n' "$1" "$2" "$3"; exit 1; }; echo "ok: $1"; }
@@ -44,6 +48,12 @@ nv="mknod -m 666 /dev/nvidia0 c 195 0;mknod -m 666 /dev/nvidia1 c 195 1;mknod -m
 nodes="${nv}mknod -m 666 /dev/nvidia-uvm c 511 0;mknod -m 666 /dev/nvidia-uvm-tools c 511 1;"
 want "two GPUs, driver unknown to modules.dep: dependencies first, a node each, ok" "$(run env)" \
   "modprobe ecc;insmod /m/nvidia.ko;insmod /m/nvidia-uvm.ko;$nodes|ok"
+
+out=$(run env NO_NODE=all); want "no node can be made" "${out#*|}" "no device node $T/dev/nvidia0: Operation not permitted"
+for n in nvidia0 nvidia1 nvidiactl nvidia-uvm nvidia-uvm-tools; do
+  out=$(run env NO_NODE=$n); want "no $n" "${out#*|}" "no device node $T/dev/$n: Operation not permitted"
+done
+out=$(STALE=1 run env NO_NODE=nvidia0); want "a file of that name is not the node" "${out#*|}" "no device node $T/dev/nvidia0: Operation not permitted"
 
 out=$(run env NO_ECC=1)
 want "no module disk: waited for, then named" "${out#*|}" "nvidia needs ecc, which did not load: ecc not found"
