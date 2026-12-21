@@ -45,7 +45,7 @@ import * as dbClient from './db/client';
 import { db } from './db/client';
 import { sandboxes as sandboxesT } from './db/schema';
 import { sql as sqlExpr } from 'drizzle-orm';
-import { connect as bunConnect } from 'bun';
+import { connect as bunTcpConnect } from 'bun';
 import { previewRevocationDenial, type EarlyRevocation } from './previewRevocation';
 import { extractPreviewToken, previewTokenSignedFor, verifyPreviewToken } from '../../edge/src/previewToken';
 import { parseSandboxHost } from '../../edge/src/sandboxHost';
@@ -2034,14 +2034,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   // value (reverse_proxy sets X-Forwarded-Proto by default); prefer it.
   fwdHeaders.set('x-forwarded-proto', req.headers.get('x-forwarded-proto') ?? url.protocol.replace(':', ''));
 
-  // Pre-resolved route hint so the host edge can skip its own Postgres lookup
-  // (the CP's Postgres is bound to localhost, not reachable from sandbox hosts).
-  const hint = await buildRouteHint(route);
   marks.hint = performance.now();
-  if (hint) {
-    fwdHeaders.set('x-pt-route', hint.payload);
-    fwdHeaders.set('x-pt-route-sig', hint.sig);
-  }
 
   // Build the HTTP/1.1 request line + header block. We force `Connection:
   // close` so the upstream signals end-of-body by closing the socket — that
@@ -2073,10 +2066,22 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     fwdHeaders.delete('transfer-encoding');
   }
 
-  let reqText = `${req.method} ${url.pathname}${url.search} HTTP/1.1\r\n`;
-  for (const [k, v] of fwdHeaders) reqText += `${k}: ${v}\r\n`;
-  reqText += '\r\n';
-  const reqBytes = new TextEncoder().encode(reqText);
+  // The request head carries a route hint, so the host edge can skip its own Postgres lookup
+  // (the CP's Postgres is bound to localhost, not reachable from sandbox hosts). Signed once the
+  // connection to the edge is open: the edge trusts a hint for 30 s from its signature
+  // (apps/edge/src/routeHint.ts), and a hint signed before a slow connect reached it too old. The
+  // edge then read the route from its own database, where an app's port is never exposed, and
+  // answered a live app 404 port-not-exposed.
+  const reqHead = async () => {
+    const hint = await buildRouteHint(route);
+    if (hint) {
+      fwdHeaders.set('x-pt-route', hint.payload);
+      fwdHeaders.set('x-pt-route-sig', hint.sig);
+    }
+    let reqText = `${req.method} ${url.pathname}${url.search} HTTP/1.1\r\n`;
+    for (const [k, v] of fwdHeaders) reqText += `${k}: ${v}\r\n`;
+    return new TextEncoder().encode(reqText + '\r\n');
+  };
 
   // Reserve before any upstream contact. Capacity failures are visible to the
   // caller and do not create a served-but-untracked request. The reservation
@@ -2123,7 +2128,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
       // sandboxes table; fire-and-forget, never blocks the proxy hot path.
       onActivity: () => touchActivity(sbxId),
       requestMethod: req.method,
-      reqBytes,
+      reqBytes: reqHead,
       reqBodyBytes: null,
       reqBodyStream,
       requestBodyLength,
@@ -2203,6 +2208,10 @@ type ProxyIdleControl = {
  * See 7396f54: a 5s dial timer on this path produced false-negative 5xx under
  * host CPU load: the timer itself was the slop. Do not re-add one.
  */
+let bunConnect: typeof bunTcpConnect = bunTcpConnect;
+/** Test seam: what forwardOverTcp connects with. null puts Bun's back. */
+export function __setTcpConnectForTests(connect: typeof bunTcpConnect | null): void { bunConnect = connect ?? bunTcpConnect; }
+
 export function forwardOverTcp(opts: {
   /** Called once guest response headers arrive. Edge verdicts are never served. */
   onServed?: () => void;
@@ -2223,7 +2232,8 @@ export function forwardOverTcp(opts: {
   requestMethod?: string;
   hostname: string;
   port: number;
-  reqBytes: Uint8Array;
+  /** The request head, or what makes it once the connection is open (it may carry a route hint, which ages). */
+  reqBytes: Uint8Array | (() => Promise<Uint8Array>);
   reqBodyBytes: Uint8Array | null;
   reqBodyStream?: ReadableStream<Uint8Array> | null;
   requestBodyLength?: number | null;
@@ -2266,7 +2276,8 @@ export function forwardOverTcp(opts: {
   const requestIsChunked = !!requestReader && opts.requestBodyLength == null;
   let requestBodySeen = 0;
   let uploadWriter: ReturnType<typeof createBackpressuredWriter> | undefined =
-    createBackpressuredWriter([reqBytes, reqBodyBytes]);
+    typeof reqBytes === 'function' ? undefined : createBackpressuredWriter([reqBytes, reqBodyBytes]);
+  let headToMake = typeof reqBytes === 'function' ? reqBytes : null;
   let uploadPumpRunning = false;
   let requestEndRead = !requestReader;
   let uploadFinished = false;
@@ -2352,6 +2363,15 @@ export function forwardOverTcp(opts: {
       uploadPumpRunning = true;
       try {
         while (!dead && !uploadFinished) {
+          if (headToMake) {
+            const make = headToMake;
+            headToMake = null;
+            let head: Uint8Array;
+            try { head = await make(); }
+            catch (e) { return fail('request-head-failed', 502, e as Error); }
+            if (dead) return;
+            uploadWriter = createBackpressuredWriter([head, reqBodyBytes]);
+          }
           if (uploadWriter) {
             if (!uploadWriter.pump((b) => s.write(b))) return;
             uploadWriter = undefined;
