@@ -39,7 +39,7 @@ dbTest('too small a size is refused on create and on edit, before anything is qu
   const before = [await releases(a.id), (await rig.templates()).length];
   for (const [field, n, least, says] of [
     ['ram_mb', 128, 256, 'ram_mb is 128, but an app needs at least 256 MB of memory'],
-    ['cpu', 0, 1, 'cpu is 0, but an app needs at least 1 vCPU of CPU'],
+    ['cpu', 0, 1, 'cpu is 0, but an app needs at least 1 vCPU'],
     ['disk_gb', 0, 1, 'disk_gb is 0, but an app needs at least 1 GB of disk'],
   ] as const) {
     const refusal = { error: says, code: 'spec_below_minimum', field, requested: n, minimum: least };

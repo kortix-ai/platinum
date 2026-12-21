@@ -4,8 +4,8 @@ import { sandboxSpecMin } from '../config';
 
 type Size = { cpu: number; ram_mb: number; disk_gb: number };
 type Field = keyof Size;
-const FIELDS: Record<Field, { name: string; unit: string }> = {
-  cpu: { name: 'CPU', unit: 'vCPU' }, ram_mb: { name: 'memory', unit: 'MB' }, disk_gb: { name: 'disk', unit: 'GB' },
+const FIELDS: Record<Field, { name: string; unit: string; of?: string }> = {
+  cpu: { name: 'CPU', unit: 'vCPU' }, ram_mb: { name: 'memory', unit: 'MB', of: ' of memory' }, disk_gb: { name: 'disk', unit: 'GB', of: ' of disk' },
 };
 /** An app that names no size gets this one. */
 const USUAL: Size = { cpu: 1, ram_mb: 512, disk_gb: 2 };
@@ -24,7 +24,7 @@ export function tooSmall(s: { [f in Field]?: number | null }) {
   for (const f of Object.keys(FIELDS) as Field[]) {
     const n = s[f];
     if (n != null && n < min[f]) {
-      return { error: `${f} is ${n}, but an app needs at least ${min[f]} ${FIELDS[f].unit} of ${FIELDS[f].name}`, code: 'spec_below_minimum', field: f, requested: n, minimum: min[f] };
+      return { error: `${f} is ${n}, but an app needs at least ${min[f]} ${FIELDS[f].unit}${FIELDS[f].of ?? ''}`, code: 'spec_below_minimum', field: f, requested: n, minimum: min[f] };
     }
   }
   return null;
