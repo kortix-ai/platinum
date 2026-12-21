@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readAppFile } from '../src/commands/appConfig';
+import { changesTo } from '../src/commands/appSettings';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
 let root = '', dir = '', n = 0;
@@ -102,9 +103,10 @@ beforeAll(() => {
 });
 afterAll(() => server?.stop(true));
 afterEach(() => { calls = []; app = null; });
-async function deploy(...flags: string[]) {
+const deploy = (...flags: string[]) => deployWith({}, ...flags);
+async function deployWith(env: Record<string, string>, ...flags: string[]) {
   const p = Bun.spawn([process.execPath, MAIN, 'app', 'deploy', dir, ...flags], {
-    stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, PLATINUM_OUTPUT: 'json', NO_COLOR: '1', HOME: root },
+    stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, PT_APP_ACCESS_SECRET: '', PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, PLATINUM_OUTPUT: 'json', NO_COLOR: '1', HOME: root, ...env },
   });
   const [, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { code, err };
@@ -146,6 +148,39 @@ test('a later deploy changes what differs in the same release, says what, and le
   expect(writes()).toEqual([{ method: 'PATCH', path: '/v1/apps/app_9', body: { source: NEW, port: 90, env_mode: 'merge',
     runtime_env: { LOG_LEVEL: { keep: true }, MINE: { keep: true }, TOKEN: { value: 't2', secret: true } } } }]);
 }, 30_000);
+
+test('a setting the API answers in snake case, or as a list or a map, is a change only when it differs', () => {
+  const is = { ramMb: 1024, sleep_after_minutes: 15, release_cmd: ['sh', '-c', 'npm run migrate'], volumes: { '/data': { volume: 'vol_1', read_only: true }, '/b': { volume: 'vol_2' } }, access_mode: 'token' };
+  const same = { ram_mb: 1024, sleep_after_minutes: 15, release_cmd: ['sh', '-c', 'npm run migrate'], volumes: { '/b': { volume: 'vol_2' }, '/data': { read_only: true, volume: 'vol_1' } }, access_mode: 'token' };
+  expect(changesTo(is, same)).toEqual({ edit: {}, names: [] });
+  const other = { ram_mb: 2048, sleep_after_minutes: null, release_cmd: ['sh', '-c', 'x'], volumes: { '/data': { volume: 'vol_1' } }, access_mode: 'public' };
+  expect(changesTo(is, other)).toEqual({ edit: other, names: ['ram', 'sleep_after_minutes', 'release_cmd', 'volumes', 'access'] });
+  // Not set on the app, whether the API says null or nothing.
+  expect(changesTo({ sleep_after_minutes: null }, { sleep_after_minutes: null, region: null }).names).toEqual([]);
+});
+
+test('a flag changes an app that exists, as on its first deploy: who can open it too, but not a secret only the environment has', async () => {
+  const env = { PT_APP_ACCESS_SECRET: 'open-sesame' }, guarded = { ...LIVE, access_mode: 'token', has_access_secret: true };
+  const PATCH = (edit: object) => [{ method: 'PATCH', path: '/v1/apps/app_9', body: { source: NEW, ...edit } }];
+  for (const [on, vars, flags, wrote, says] of [
+    [guarded, env, [], [{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } }], null],
+    [guarded, env, ['--port', '90'], PATCH({ port: 90 }), 'changes port\n'],
+    [guarded, env, ['--access', 'password'], PATCH({ access_mode: 'password', access_secret: 'open-sesame' }), 'changes access\n'],
+    [guarded, env, ['--access', 'token'], PATCH({ access_secret: 'open-sesame' }), 'changes access secret\n'],
+    [guarded, env, ['--access', 'public'], PATCH({ access_mode: 'public' }), 'changes access\n'],
+    [{ ...LIVE, access_mode: 'public', has_access_secret: false }, {}, ['--access', 'public'], [{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } }], null],
+  ] as const) {
+    app = on; calls = [];
+    const r = await deployWith(vars, '--app', 'shop', ...flags);
+    expect([flags, r.code, writes(), says ? r.err.includes(says) || r.err : r.err.includes('changes'), r.err.includes('open-sesame')]).toEqual([flags, 0, wrote as any, !!says, false]);
+  }
+  // Nothing is uploaded for what cannot be: no secret for the rule, or an API from before rules.
+  for (const [on, vars, says] of [[guarded, {}, '--access password needs the password'], [LIVE, env, 'does not support --access']] as const) {
+    app = on; calls = [];
+    expect((await deployWith(vars, '--app', 'shop', '--access', 'password')).err).toContain(says);
+    expect(calls.map((c) => c.method)).toEqual(['GET']);
+  }
+}, 60_000);
 
 test('a stopped app takes the change and then the deploy that starts it: still one release', async () => {
   app = { ...LIVE, stopped_at: '2026-12-21T00:00:00Z' };
