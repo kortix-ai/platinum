@@ -1,6 +1,6 @@
 // POST /:id/restore-from-backup restores once: a second call while the first is under way is refused and changes
 // nothing, whether it comes after the first or beside it. Real Postgres, at the route.
-import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
@@ -8,6 +8,7 @@ import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../tes
 import { sandboxesRoute } from './sandboxes';
 import { flushAudit } from '../audit';
 import { reconcileRestoringFailures } from '../reconciler';
+import { dbControl } from '../db/client';  // the reconciler's pool
 
 let pg: ReturnType<typeof postgres>;
 let ORG = '', HOST = '', TPL = '', SBX = '';
@@ -78,12 +79,14 @@ const look = async () => {
 };
 /** The first failure was `min` minutes ago. */
 const failedAgo = (min: number) => pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ restoreFailedSince: Date.now() - min * 60_000 })} WHERE id = ${SBX}`;
+/** Its command has been waiting for its host for `min` minutes. */
+const waited = (min: number) => pg`UPDATE host_commands SET created_at = now() - make_interval(mins => ${min}) WHERE sandbox_id = ${SBX}`;
 const command = async () => (await pg`SELECT id, status FROM host_commands WHERE sandbox_id = ${SBX} AND op = 'sandbox.restore_from_backup' ORDER BY created_at DESC LIMIT 1`)[0];
 
 for (const [what, fail] of [
   ['its host failed it', async () => { await pg`UPDATE host_commands SET status = 'failed', attempts = 1, error_message = 'boom', finished_at = now() WHERE id = ${(await command()).id}`; }],
   ['its failed command was purged', async () => { await pg`DELETE FROM host_commands WHERE id = ${(await command()).id}`; }],
-  ['its host was lost before it claimed the command', async () => { await pg`UPDATE hosts SET state = 'lost', last_heartbeat = now() - interval '20 minutes' WHERE id = ${HOST}`; }],
+  ['its host heartbeats and does not pick the command up', async () => { await waited(11); }],
 ] as const) {
   dbTest(`a restore ends when ${what}`, async () => {
     expect((await restore()).status).toBe(200);
@@ -111,5 +114,58 @@ for (const [what, fail] of [
     expect((await restore()).status).toBe(200);
     const [{ md }] = await pg`SELECT metadata AS md FROM sandboxes WHERE id = ${SBX}`;
     expect([md.restoreFailedSince, md.restoreFailedHosts]).toEqual([undefined, undefined]);
+  });
+}
+
+dbTest('a command still waiting inside the pickup deadline is left alone', async () => {
+  expect((await restore()).status).toBe(200);
+  await waited(9);
+  await reconcileRestoringFailures();
+  expect((await pg`SELECT metadata->'restoreFailedSince' AS since FROM sandboxes WHERE id = ${SBX}`)[0].since).toBeNull();
+  expect((await command()).status).toBe('pending');
+});
+
+dbTest('a claimed restore is never taken, however old it is and whatever its host is called', async () => {
+  expect((await restore()).status).toBe(200);
+  await waited(25);
+  await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now() WHERE sandbox_id = ${SBX}`;
+  await pg`UPDATE hosts SET state = 'lost', last_heartbeat = now() - interval '20 minutes' WHERE id = ${HOST}`;
+  await failedAgo(31);
+  await reconcileRestoringFailures();
+  expect((await command()).status).toBe('in_progress');
+  expect(await look()).toMatchObject({ state: 'restoring', cpu: 1 });
+});
+
+// The host polls after the pass has judged its command and before the pass acts on it.
+for (const [what, min] of [['moved to another host', 0], ['given up', 31]] as const) {
+  dbTest(`a restore its host picks up while it is being ${what} goes on there`, async () => {
+    expect((await restore()).status).toBe(200);
+    const other = await makeHost(pg, { state: 'ready', region: 'fr-par' });
+    await pg`UPDATE hosts SET (cpu_total, ram_total_mb, disk_total_gb, metadata, proxy_reachable) =
+               (SELECT cpu_total, ram_total_mb, disk_total_gb, metadata, true FROM hosts WHERE id = ${HOST}) WHERE id = ${other}`;
+    await waited(11);
+    if (min) await failedAgo(min);
+    const transaction = dbControl.transaction.bind(dbControl);
+    let polls = 0;
+    const spy = spyOn(dbControl, 'transaction').mockImplementation((async (...args: any[]) => {
+      const got = await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now() WHERE sandbox_id = ${SBX} AND status = 'pending' RETURNING id`;
+      polls += got.length;
+      return (transaction as any)(...args);
+    }) as any);
+    try {
+      await reconcileRestoringFailures();
+      expect(polls).toBe(1);
+      const [s] = await pg`SELECT state, host_id FROM sandboxes WHERE id = ${SBX}`;
+      expect([s.state, s.host_id]).toEqual(['restoring', HOST]);
+      const cmds = await pg`SELECT status FROM host_commands WHERE sandbox_id = ${SBX}`;
+      expect(cmds.map((c) => c.status)).toEqual(['in_progress']);
+      const cpus = await pg`SELECT cpu_allocated::int AS cpu FROM hosts WHERE id IN ${pg([HOST, other])} ORDER BY id = ${other}`;
+      expect(cpus.map((c) => c.cpu)).toEqual([1, 0]);
+    } finally {
+      spy.mockRestore();
+      await pg`DELETE FROM host_commands WHERE host_id = ${other}`;
+      await pg`UPDATE sandboxes SET host_id = ${HOST} WHERE host_id = ${other}`;
+      await pg`DELETE FROM hosts WHERE id = ${other}`;
+    }
   });
 }

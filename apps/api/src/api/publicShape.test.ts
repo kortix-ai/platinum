@@ -20,6 +20,13 @@ describe('customer view of fleet rows', () => {
   test('an operator keeps the full row', () => {
     expect(publicTemplate({ role: 'admin' } as any, tpl)).toEqual(tpl);
   });
+  test('the build log of an app\'s template is shown to nobody; any other template keeps its own', () => {
+    for (const role of ['org', 'admin']) {
+      expect(publicTemplate({ role } as any, { ...tpl, appId: 'app_1', buildLogs: 'TOKEN=s3cret' }).buildLogs as unknown).toBeNull();
+      expect(publicTemplate({ role } as any, { ...tpl, appId: null, buildLogs: 'step 1' }).buildLogs).toBe('step 1');
+      expect(publicTemplate({ role } as any, { ...tpl, appId: 'app_1' })).not.toHaveProperty('buildLogs');
+    }
+  });
   test('a template says whether it is global (no owning org)', () => {
     for (const role of ['org', 'admin']) {
       expect(publicTemplate({ role } as any, { ...tpl, orgId: null }).global).toBe(true);

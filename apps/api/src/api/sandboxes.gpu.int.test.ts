@@ -48,6 +48,8 @@ const lastCommand = async () => (await pg`SELECT id, op, payload FROM host_comma
 async function hostReports(state: string) {
   const cmd = await lastCommand();
   await pg`UPDATE host_commands SET status = 'in_progress' WHERE id = ${cmd.id}`;
+  // A minute on: a reservation counts as in flight for 15 s, and a release holds its room back until then.
+  await pg`DELETE FROM host_recent_reservations WHERE host_id = ${HOST}`;
   const r = await post(host, `/h/${HOST}/commands/complete`, { commandId: cmd.id, status: 'done', sandboxStateUpdate: { sandboxId: SBX, state } });
   expect(r.status, await r.clone().text()).toBe(200);
   invalidateSbx(SBX);
