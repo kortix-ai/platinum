@@ -496,6 +496,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdMetrics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/vms/{vm}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdVmsVmLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/oidc/trusts": {
         parameters: {
             query?: never;
@@ -1550,6 +1598,38 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["patchV1TemplatesId"];
+        trace?: never;
+    };
+    "/v1/apps/{id}/exec": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsIdExec"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/vms/{vm}/exec": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsIdVmsVmExec"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/auth/oidc/exchange": {
@@ -7159,6 +7239,131 @@ export interface operations {
             };
         };
     };
+    getV1AppsIdLogs: {
+        parameters: {
+            query?: {
+                lines?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        logs: string;
+                        exit_code?: number;
+                        /** @description The VM this is of. */
+                        vm: string;
+                        /** @description How many more VMs serve the app. */
+                        other_vms: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1AppsIdMetrics: {
+        parameters: {
+            query?: {
+                range?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        points: {
+                            /** @description Epoch seconds. */
+                            t: number;
+                            /** @description Percent of a VM's CPU, averaged over the VMs that ran. */
+                            cpu_pct: number | null;
+                            /** @description Memory in use, added up over the VMs that ran. */
+                            mem_mb: number | null;
+                            /** @description How many VMs the memory is of; absent on points from before this was kept. */
+                            vms?: number;
+                            /** @description What those VMs could hold together. Read this point's mem_mb against it; absent on points from before this was kept. */
+                            mem_limit_mb?: number | null;
+                        }[];
+                        /** @description What the VMs that run now can hold together. */
+                        mem_limit_mb: number | null;
+                        /** @description How many VMs run now. */
+                        vms: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1AppsIdVmsVmLogs: {
+        parameters: {
+            query?: {
+                lines?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        logs: string;
+                        exit_code?: number;
+                        /** @description The VM this is of. */
+                        vm: string;
+                        /** @description How many more VMs serve the app. */
+                        other_vms: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1AuthOidcTrusts: {
         parameters: {
             query?: never;
@@ -10803,6 +11008,117 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1AppsIdExec: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The program and its arguments. Not a shell line: for one, ["sh", "-c", line]. */
+                    cmd: string[];
+                    cwd?: string;
+                    env?: {
+                        [key: string]: string;
+                    };
+                    /** @default 30000 */
+                    timeout_ms?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description -1 when it has none. */
+                        exit_code: number;
+                        stdout: string;
+                        stderr: string;
+                        duration_ms: number;
+                        truncated: boolean;
+                        timed_out?: boolean;
+                        error?: string;
+                        /** @description The VM this is of. */
+                        vm: string;
+                        /** @description How many more VMs serve the app. */
+                        other_vms: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1AppsIdVmsVmExec: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The program and its arguments. Not a shell line: for one, ["sh", "-c", line]. */
+                    cmd: string[];
+                    cwd?: string;
+                    env?: {
+                        [key: string]: string;
+                    };
+                    /** @default 30000 */
+                    timeout_ms?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description -1 when it has none. */
+                        exit_code: number;
+                        stdout: string;
+                        stderr: string;
+                        duration_ms: number;
+                        truncated: boolean;
+                        timed_out?: boolean;
+                        error?: string;
+                        /** @description The VM this is of. */
+                        vm: string;
+                        /** @description How many more VMs serve the app. */
+                        other_vms: number;
+                    };
+                };
             };
             /** @description Unauthorized */
             401: {
