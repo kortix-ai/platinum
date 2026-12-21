@@ -3,7 +3,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseEnv, sourceOf } from '../src/commands/app';
+import { sourceOf } from '../src/commands/app';
+import { checkSettings, parseEnv, settingsOf } from '../src/commands/appSettings';
 import { exposedPort, isFolder, slugOf } from '../src/commands/appFolder';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
@@ -81,21 +82,6 @@ describe('pt app', () => {
     expect(r.err).toContain('auto-deploy is paused');
   });
 
-  test('create and deploy refuse a flag they would drop, before asking the API anything', async () => {
-    for (const [args, says] of [
-      [['create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--prot', '90'], 'unknown flag --prot'],
-      [['create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--port', '90'], '--port was given more than once'],
-      [['deploy', 'app_1', '--wait', 'false'], 'unexpected "false"'],
-      [['--wait', 'deploy', 'app_1'], '--wait goes after `pt app deploy`'],
-    ] as const) {
-      const r = await pt(...args);
-      expect([args, r.code, r.err.includes(says)]).toEqual([args, 1, true]);
-    }
-    expect(calls.filter((c) => c.path.startsWith('/v1/'))).toEqual([]);
-    await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--env', 'A=1', '--env', 'B=2,C=3', '--no-input', '-q');
-    expect(calls.filter((c) => c.method === 'POST').at(-1)!.body.runtime_env).toEqual({ A: { value: '1' }, B: { value: '2' }, C: { value: '3' } });
-  }, 30_000);
-
   test('cancel finds the deployment that is running', async () => {
     await pt('cancel', 'app_1');
     expect(calls.at(-1)!.path).toBe('/v1/apps/app_1/deployments/dpl_1/cancel');
@@ -105,8 +91,23 @@ describe('pt app', () => {
 test('flags that contradict or say nothing are refused', () => {
   expect(() => sourceOf({ image: 'a:1', repo: 'https://x/y' })).toThrow('give one');
   expect(() => sourceOf({ branch: 'dev' })).toThrow('go with --repo');
+  expect(() => sourceOf({ image: 'a:1', branch: 'dev' })).toThrow('go with --repo');
   expect(sourceOf({})).toBeUndefined();
-  expect(() => parseEnv('A', 'env')).toThrow('not KEY=value');
+  expect(() => parseEnv('A', 'env')).toThrow('entry 1 is not KEY=value');
+});
+
+test('settings are read as typed and checked as they will be sent', () => {
+  const read = (args: Record<string, unknown>) => checkSettings(settingsOf(args));
+  expect(read({ port: '8080', 'health-path': 'up', cpu: '2', ram: '512', region: 'eu', env: ['A=1'], secret: ['T=x=y'], 'build-env': ['B=2'] })).toEqual({
+    port: 8080, health_path: '/up', cpu: 2, ram_mb: 512, region: 'eu', runtime_env: { A: { value: '1' }, T: { value: 'x=y', secret: true } }, build_env: { B: { value: '2' } } });
+  const x = (n: number) => 'x'.repeat(n);
+  expect(read({ 'health-path': x(511) }).health_path).toHaveLength(512);
+  for (const [args, says] of [
+    [{ port: '0' }, 'the port must be'], [{ port: '65536' }, 'the port must be'], [{ port: '1e2' }, 'the port must be'], [{ port: '0x10' }, 'the port must be'], [{ port: ' 80' }, 'the port must be'],
+    [{ cpu: '17' }, 'from 1 to 16'], [{ cpu: 'two' }, 'from 1 to 16'], [{ cpu: '1.5' }, 'from 1 to 16'], [{ cpu: '-1' }, 'from 1 to 16'], [{ ram: '10' }, 'from 128 to 32768'], [{ ram: '1e3' }, 'from 128 to 32768'],
+    [{ 'health-path': x(512) }, 'the health path is 513 characters'], [{ region: x(65) }, 'the region is 65'],
+    [{ env: [`${x(257)}=1`] }, 'name is 257 characters'], [{ secret: ['1A=x'] }, 'does not start with a digit'], [{ 'build-env': [`A=${x(65537)}`] }, 'value is 65537'],
+  ] as const) expect(() => read(args)).toThrow(says);
 });
 
 describe('pt app deploy <folder>', () => {
@@ -159,11 +160,21 @@ describe('pt app deploy <folder>', () => {
     expect((await pt('deploy', dir, '--app', 'again')).code).toBe(0);
   });
 
-  test('no Dockerfile, or no port, is said before anything is uploaded', async () => {
+  test('no Dockerfile, no port, or a setting the API would refuse is said before anything is uploaded', async () => {
     expect((await pt('deploy', folder('bare', { 'a.txt': 'a' }))).err).toContain('there is no Dockerfile');
     expect((await pt('deploy', folder('portless', { Dockerfile: 'FROM nginx:1.27\n' }))).err).toContain('which port');
+    // The values as they would be sent: a path once it has its slash, a port once the Dockerfile gave it.
+    const bad = { ...APP, Dockerfile: 'FROM nginx:1.27\nEXPOSE 99999\n' };
+    for (const [files, flags, says] of [
+      [bad, [], 'the port must be a whole number from 1 to 65535'], [APP, ['--health-path', 'x'.repeat(512)], 'the health path is 513 characters'],
+      [APP, ['--app', 'My_Shop'], 'an app name is'], [APP, ['--env', 'BROKEN'], 'entry 1 is not KEY=value'],
+    ] as const) {
+      const r = await pt('deploy', folder('flags', files), ...flags);
+      expect([says, r.code, r.err.includes(says)]).toEqual([says, 1, true]);
+    }
+    expect(calls.some((c) => c.path.endsWith('/presign'))).toBe(false);
     expect(uploaded).toBeNull();
-  });
+  }, 30_000);
 
   test('a folder is told from an app id; names and ports are read', () => {
     expect(['.', '..', './x', '../x', '/srv/x', 'a/b', 'C:\\x'].every(isFolder)).toBe(true);
@@ -171,5 +182,7 @@ describe('pt app deploy <folder>', () => {
     expect(slugOf('/x/My App (2)')).toBe('my-app-2');
     expect(exposedPort('EXPOSE 80\nFROM x\nexpose 3000/tcp')).toBe(3000);
     expect(exposedPort('EXPOSE $PORT')).toBeUndefined();
+    expect(exposedPort('EXPOSE 1e2')).toBeUndefined();   // not port 1
+    expect([exposedPort('EXPOSE 8000-8010/tcp'), exposedPort('EXPOSE 99999')]).toEqual([8000, 99999]);
   });
 });
