@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-access-control",
+  "pr": 4720,
+  "commit": "a2185bfc6e680301bf4fb0872105a4a2e8235f96",
+  "claim": "An app's owner can require a password or token: 0 of 25 requests without it reach the app, where 20 of 25 did before.",
+  "metrics": [
+    {
+      "name": "requests without the token that reached an app its owner set to need one",
+      "unit": "requests",
+      "before": 20,
+      "after": 0,
+      "n": 25,
+      "where": "local",
+      "source": "apps_unauthorized_reached of apps.access on main at fe4bdff29 and on this commit, counted by the app itself: 16 HTTP and 4 WebSocket to its URL, 4 HTTP and 1 WebSocket to its VM's preview URL, which main refused too"
+    },
+    {
+      "name": "an open WebSocket closed after the token it was let in by changed",
+      "unit": "ms",
+      "after": 11,
+      "n": 1,
+      "where": "local",
+      "source": "apps_socket_closed_ms of apps.access on this commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.access",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.access",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main at fe4bdff29: 20 of 25 requests without the token reached the app: its URL answered 101 and 200"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "a2185bfc6e680301bf4fb0872105a4a2e8235f96",
+      "result": "pass",
+      "detail": "apps.access passed on a local stack of this commit with a real host agent in a KVM VM. An app made on main stayed public and answered 200 after the upgrade to 4b16c615d, before this branch last took main.",
+      "source": "the command in tests[], and one app asked by curl before and after the upgrade"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "closing sockets across two control-plane processes",
+      "why": "the local stack runs one process; an integration test covers it"
+    },
+    {
+      "what": "the password page over HTTPS",
+      "why": "the local stack is plain HTTP; the integration tests cover the Secure cookie"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Set access_mode back to public for one app, or revert the commit. Apps that were protected are open to anyone once it is reverted. The two columns can stay: older code never reads them."
+}
