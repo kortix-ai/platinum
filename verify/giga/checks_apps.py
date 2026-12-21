@@ -376,7 +376,7 @@ class _Ws:
 
 @check("apps.access", "lifecycle", kind="correctness", cost="light", serial=True)
 def access(ctx):
-    """An app its owner protected: nobody without the token or password reaches it, by any address, and a new rule ends open sockets."""
+    """An app its owner protected: nobody without the token or password reaches it, by any address or while the CLI deploys it, and a new rule ends open sockets."""
     token = {"x-pt-app-token": "giga-token-one"}
     with apps_on(ctx) as apps, ExitStack() as opened:
         a = apps.create(_folder(ctx, {"Dockerfile": "FROM python:3.12-alpine\nCOPY app.py /\nCMD python3 /app.py\n", "app.py": ASKED_PY}))
@@ -439,6 +439,45 @@ def access(ctx):
         rule(access_mode="public")
         if ask()[0] != 200:
             raise Fail("the app made public again does not answer")
+
+        try:
+            _cli_protects(ctx, apps, host.split(".", 1)[1])
+        except Skip:  # no CLI to run on this machine: what is above still counts
+            ctx.metric("apps_cli_unauthorized_asked", 0)
+
+
+def _cli_protects(ctx, apps, domain):
+    """pt app deploy <folder> --access: from the moment it starts, the new app's URL serves nobody without the token."""
+    slug, secret = f"giga-guard-{int(time.time())}", "giga-cli-token"
+    visitor, got = {"url": f"http://{slug}.{domain}/"}, []
+    with _cli() as cli, tempfile.TemporaryDirectory(prefix="giga-app-") as tmp, ThreadPoolExecutor(1) as pool:
+        (Path(tmp) / "Dockerfile").write_text(f"FROM {IMAGE}\nEXPOSE 80\nRUN printf giga-guarded > /usr/share/nginx/html/index.html\n")
+        deploy = pool.submit(_pt, ctx, cli, "deploy", tmp, "--app", slug, "--access", "token", "--access-secret", secret, "--wait")
+        try:
+            while not deploy.done():
+                got.append(apps.visit(visitor)[0])
+                time.sleep(0.2)
+            code, said = deploy.result()
+        finally:
+            a = _named(apps, slug)
+        # The API answers a visitor for up to a second from its last look, when there was no app yet.
+        end = time.monotonic() + 5
+        while got[-1:] != [401] and time.monotonic() < end:
+            got.append(apps.visit(visitor)[0])
+            time.sleep(0.2)
+        got += [apps.visit(visitor)[0] for _ in range(5)]
+    ctx.metric("apps_cli_unauthorized_asked", len(got))
+    ctx.metric("apps_cli_unauthorized_served", got.count(200))
+    if code or not a or a["access_mode"] != "token":
+        raise Fail(f"pt app deploy <folder> --access token exited {code} and the app is {a and a['access_mode']}: {said[-300:]}")
+    if 200 in got or set(got[-5:]) != {401}:
+        raise Fail(f"without the token, {got.count(200)} of {len(got)} requests were served while pt deployed the app; it now answers {got[-1]}")
+    if secret in said:
+        raise Fail("pt app deploy printed the token")
+    code, body, _ = ctx.req("GET", "/", raw=True, retry_503=False, timeout=15, base_url=ctx.t.api.rstrip("/"),
+                            headers={"Host": f"{slug}.{domain}", "x-pt-app-token": secret})
+    if (code, body) != (200, b"giga-guarded"):
+        raise Fail(f"with the token the app pt deployed answers HTTP {code}: {body[:160]}")
 
 
 def _login(api, host, password):

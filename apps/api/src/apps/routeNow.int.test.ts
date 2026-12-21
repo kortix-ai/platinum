@@ -1,0 +1,77 @@
+// That a release is what the very next visit gets, the moment it goes live.
+// A file of its own: builds are paced per org, and deploy.int.test.ts uses up
+// its org's. Run: bun test src/apps/routeNow.int.test.ts
+import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
+import { DB_READY, dbTest, intPg } from '../test/integration';
+import { Rig } from './testRig';
+
+setDefaultTimeout(60_000);
+const pg = intPg(4);
+const rig = new Rig(pg);
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  await rig.up();
+  Object.assign((await import('./worker')).TUNING, { pollMs: 60, drainMs: 1500, healthMaxMs: 1500, leaseMs: 3000 });
+});
+afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); });
+
+/** The release, the moment it went live. Not ?wait_for_state: that looks once a second, which is as long as a route is kept. */
+async function live(id: string): Promise<any> {
+  for (;;) {
+    const d = await rig.release(id);
+    if (d.status === 'live') return d;
+    expect(d.status).not.toBe('failed');
+    await Bun.sleep(2);
+  }
+}
+/** `work`, while a visitor never stops asking. */
+async function visited<T>(slug: string, work: () => Promise<T>): Promise<T> {
+  let asking = true;
+  const visitor = (async () => { while (asking) { await rig.visit(slug); await Bun.sleep(5); } })();
+  try { return await work(); } finally { asking = false; await visitor; }
+}
+
+dbTest('the first release is what the next visit gets, also by who found no app there a moment ago', async () => {
+  const slug = rig.slug();
+  await visited(slug, async () => {
+    expect((await rig.visit(slug)).body).toContain('no-such-app');
+    const made = await rig.call('POST', '/', { slug, port: 8080, source: { kind: 'image', image: 'web:1' } });
+    const d = await live(made.body.deployment.id);
+    expect((await rig.visit(slug)).body).toBe(`sandbox ${d.sandbox_id}`);
+  });
+});
+
+dbTest('a rollback is what the next visit gets, the moment it is live', async () => {
+  const a = await rig.create('web:1', 'v1');
+  await rig.ended(a.d);
+  const v2 = await rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'web:2' } })).body.deployment.id);
+  await visited(a.slug, async () => {
+    expect((await rig.visit(a.slug)).body).toBe(`sandbox ${v2.sandbox_id}`);
+    const back = await live((await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body.deployment.id);
+    expect((await rig.visit(a.slug)).body).toBe(`sandbox ${back.sandbox_id}`);
+  });
+});
+
+dbTest('a custom domain shows its app\'s first release, the next one and a rollback, each the moment it is live', async () => {
+  const { proxySandboxRequest } = await import('../sandboxProxy');
+  const host = `www-${rig.slug()}.example.com`;
+  const visit = async () => { const r = await proxySandboxRequest(new Request(`http://${host}/`, { headers: { host } })); return { status: r.status, body: await r.text() }; };
+  const slug = rig.slug();
+  const made = await rig.call('POST', '/', { slug, port: 8080, source: { kind: 'image', image: 'web:1' } });
+  const id = made.body.id as string;
+  await pg`INSERT INTO app_custom_domains (id, app_id, org_id, hostname, verification_token, status, verified_at)
+           VALUES (${`dom_${slug}`}, ${id}, ${rig.org}, ${host}, 'token', 'verified', now())`;
+  // Several visitors, so that a lookup is running at every moment a release may go live.
+  let asking = true;
+  const visitors = [0, 1, 2].map(async () => { while (asking) { await visit(); await Bun.sleep(3); } });
+  try {
+    expect((await visit()).status).toBe(404); // verified, and nothing is live yet
+    const v1 = await live(made.body.deployment.id);
+    expect(await visit()).toEqual({ status: 200, body: `sandbox ${v1.sandbox_id}` });
+    const v2 = await live((await rig.call('POST', `/${id}/deploy`, { source: { kind: 'image', image: 'web:2' } })).body.deployment.id);
+    expect(await visit()).toEqual({ status: 200, body: `sandbox ${v2.sandbox_id}` });
+    const back = await live((await rig.call('POST', `/${id}/rollback`, { to_release: 1 })).body.deployment.id);
+    expect(await visit()).toEqual({ status: 200, body: `sandbox ${back.sandbox_id}` });
+  } finally { asking = false; await Promise.all(visitors); }
+});

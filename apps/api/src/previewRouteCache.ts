@@ -23,14 +23,26 @@ export const ROUTE_CACHE_MAX_ENTRIES = 50_000;
 export type CachedRoute = { sbxId: string; appAccess?: { appId: string } };
 export type RouteCacheEntry<R extends CachedRoute = CachedRoute> = { row: R | null; until: number };
 
+/** What a custom domain's key begins with. */
+const CUSTOM = 'custom:';
 /** Keyed by the preview's short id (the lowercase ULID of `sbx_<ULID>`), `app:<slug>` or `custom:<hostname>`. */
 export const routeCache = new Map<string, RouteCacheEntry<any>>();
+
+/**
+ * The route query running for a cache key: concurrent requests for one id share
+ * it. Forgetting the route drops it too: a request that arrives after the write
+ * starts a new one instead of joining a read that may predate it.
+ */
+export const routeQueries = new Map<string, Promise<any>>();
 
 /** The `app:` and `custom:` keys that resolved to each sandbox, so a forget reaches them without a scan. */
 const appKeysBySandbox = new Map<string, Set<string>>();
 /** Each forget's place in order. A counter, not a clock: two in one millisecond still order. */
 let forgets = 0;
-/** The last forget of each sandbox, by short id, of each app, by its id, and of each key forgotten on its own (forgetRouteKey). */
+/**
+ * The last forget of each sandbox, by short id, of each app, by its id and by its cache key (a read that found no app
+ * knows no id), of each key forgotten on its own (forgetRouteKey), and, as CUSTOM, of every custom domain's miss.
+ */
 const forgottenAt = new Map<string, { seq: number; at: number }>();
 /** A route read never takes this long; older forget marks are pruned. */
 const FORGET_FENCE_MS = 60_000;
@@ -53,13 +65,14 @@ export function forgottenSince(id: string, readSeq: number): boolean {
  * that: it may hold the state from before the write that forgot it.
  */
 export function cacheRoute(key: string, value: RouteCacheEntry<any>, readSeq?: number): void {
-  const isApp = key.startsWith('app:') || key.startsWith('custom:');
+  const isApp = key.startsWith('app:') || key.startsWith(CUSTOM);
   const shortId = value.row ? routeShortId(value.row.sbxId) : isApp ? null : key;
   const appId = (value.row as CachedRoute | null)?.appAccess?.appId;
   if (readSeq !== undefined) {
     if (shortId !== null && forgottenSince(shortId, readSeq)) return;
+    if (isApp && forgottenSince(key, readSeq)) return;
     if (appId !== undefined && forgottenSince(appId, readSeq)) return;
-    if (key !== shortId && forgottenSince(key, readSeq)) return;
+    if (!value.row && key.startsWith(CUSTOM) && forgottenSince(CUSTOM, readSeq)) return;
   }
   dropKey(key);
   routeCache.set(key, value);
@@ -95,6 +108,7 @@ export const __appKeysOf = (sbxId: string): string[] => [...appKeysBySandbox.get
 export function forgetPreviewRoute(sbxId: string, now = Date.now()): void {
   const shortId = routeShortId(sbxId);
   routeCache.delete(shortId);
+  routeQueries.delete(shortId);
   const apps = appKeysBySandbox.get(shortId);
   if (apps) {
     for (const key of apps) {
@@ -113,6 +127,7 @@ export function forgetPreviewRoute(sbxId: string, now = Date.now()): void {
  */
 export function forgetRouteKey(key: string, now = Date.now()): void {
   dropKey(key);
+  routeQueries.delete(key);
   markForgotten(key, now);
 }
 
@@ -129,12 +144,22 @@ function markForgotten(id: string, now: number): void {
 export const appRouteKey = (slug: string) => 'app:' + slug.toLowerCase();
 
 /**
- * Drop the app's cached route, by its slug and by every custom domain. As with a sandbox, a read that began before this
- * is not cached over it. A write calls apps/accessChange.ts, which also covers
- * lookups still running, sockets already open and other processes.
+ * Drop the app's cached route, by its slug and by each custom domain, and the
+ * lookups of it still running. As with a sandbox, a read that began before this
+ * is not cached over it. Called after a write that changed what the app's
+ * addresses answer: a release went live, it was stopped or started. A change to
+ * who may open it calls apps/accessChange.ts, which also covers sockets already
+ * open and other processes.
+ *
+ * A custom domain that answered nothing, and one still being looked up, do not
+ * say whose they are: each may be this app's, so all of them are asked again.
  */
 export function forgetAppRoute(app: { id: string; slug: string }, now = Date.now()): void {
-  dropKey(appRouteKey(app.slug));
-  for (const [key, e] of routeCache) if (key.startsWith('custom:') && (e.row as CachedRoute | null)?.appAccess?.appId === app.id) dropKey(key);
+  forgetRouteKey(appRouteKey(app.slug), now);
+  for (const [key, e] of routeCache) {
+    if (key.startsWith(CUSTOM) && (!e.row || (e.row as CachedRoute).appAccess?.appId === app.id)) dropKey(key);
+  }
+  for (const key of routeQueries.keys()) if (key.startsWith(CUSTOM)) routeQueries.delete(key);
   markForgotten(app.id, now);
+  markForgotten(CUSTOM, now);
 }
