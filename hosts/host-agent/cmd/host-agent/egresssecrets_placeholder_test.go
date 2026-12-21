@@ -138,6 +138,32 @@ func TestPlaceholderModeSecondHeaderShape(t *testing.T) {
 	}
 }
 
+// TestPlaceholderModeOneSecretUnderTwoNames: the control plane may bind one key
+// under two env names (GEMINI_API_KEY and GOOGLE_GENERATIVE_AI_API_KEY), so two
+// placeholders carry the same value. Either one resolves, in a header that is
+// neither of the default two.
+func TestPlaceholderModeOneSecretUnderTwoNames(t *testing.T) {
+	headers := []string{"x-goog-api-key", "authorization"}
+	a, b := secPlaceholder("pm-two-a"), secPlaceholder("pm-two-b")
+	ent := secPlaceholderSandbox(t, "sbx_pm_two", "10.42.9.40",
+		[]SecretBindingView{
+			secPlaceholderView(a, []string{secHostA}, headers),
+			secPlaceholderView(b, []string{secHostA}, headers),
+		},
+		[]string{secCred, secCred})
+
+	origin := echoOrigin(t, nil, "ok")
+	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByDomain)
+	for _, ph := range []string{a, b} {
+		req := rig.send(t, http.MethodPost, "/v1beta/models/m:generateContent", secHostA, http.Header{"X-Goog-Api-Key": []string{ph}})
+		resp := rig.read(t, req)
+		_ = readBody(t, resp)
+		if got := origin.lastHeader("X-Goog-Api-Key"); got != secCred {
+			t.Fatalf("origin saw X-Goog-Api-Key = %q, want %q", got, secCred)
+		}
+	}
+}
+
 // TestPlaceholderModeBasicAuth is git: `git clone https://x-access-token:$TOKEN@host/…`
 // sends the token inside base64. The origin must see the credential, encoded
 // the same way.

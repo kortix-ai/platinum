@@ -36,11 +36,11 @@
 // in a fork still holds the parent's placeholder, which resolves nowhere in the
 // child (the host keys the table by (sandbox, placeholder)).
 
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { sandboxes } from '../db/schema';
 import { orgSecrets, sandboxSecretBindings } from './schema';
 import { nextEnvUnset } from '../sandboxEnvExec';
-import { isPlaceholder } from './placeholder';
+import { isPlaceholder, mint } from './placeholder';
 
 /** An env var name: what a POSIX shell can export. Stricter than ALIAS_RE,
  *  which also admits '-'. */
@@ -137,6 +137,7 @@ export function withoutPlaceholderEnv(env: Record<string, string> | null | undef
  * same row lock) and with concurrent binds.
  */
 export async function syncPlaceholderEnv(tx: any, sandboxId: string): Promise<{ conflict: string | null }> {
+  await revokeOrphanFallbacks(tx, sandboxId);
   const live = await livePlaceholderBindings(tx, sandboxId);
   const want = new Map(live.map((b) => [b.envName, b.placeholder]));
   const [row] = await tx.select({ envVars: sandboxes.envVars, metadata: sandboxes.metadata })
@@ -167,19 +168,68 @@ export async function syncPlaceholderEnv(tx: any, sandboxId: string): Promise<{ 
 }
 
 /**
+ * A first key's secret was deleted: in each sandbox that has fallbacks for it,
+ * the next one takes its place, under the same alias AND the same placeholder,
+ * so a process already holding that placeholder keeps working. Call after the
+ * revoke and before syncPlaceholderEnv, which would revoke the fallbacks.
+ */
+export async function promoteFallbacks(tx: any, secretId: string, sandboxIds: readonly string[]): Promise<void> {
+  if (!sandboxIds.length) return;
+  const rows: Array<typeof sandboxSecretBindings.$inferSelect> = await tx.select().from(sandboxSecretBindings)
+    .where(and(inArray(sandboxSecretBindings.sandboxId, [...sandboxIds]), isNull(sandboxSecretBindings.revokedAt)));
+  const firsts = new Set(rows.filter((r) => !r.fallbackFor).map((r) => `${r.sandboxId} ${r.envName}`));
+  const next = new Map<string, typeof rows[number]>();
+  for (const r of rows) {
+    const key = `${r.sandboxId} ${r.fallbackFor}`;
+    if (!r.fallbackFor || firsts.has(key)) continue;
+    const best = next.get(key);
+    if (!best || (r.fallbackRank ?? 0) < (best.fallbackRank ?? 0)) next.set(key, r);
+  }
+  for (const r of next.values()) {
+    const [gone] = await tx.select({ id: sandboxSecretBindings.id, placeholder: sandboxSecretBindings.placeholder })
+      .from(sandboxSecretBindings).where(and(
+        eq(sandboxSecretBindings.sandboxId, r.sandboxId), eq(sandboxSecretBindings.secretId, secretId),
+        eq(sandboxSecretBindings.envName, r.fallbackFor!),
+      )).orderBy(desc(sandboxSecretBindings.revokedAt)).limit(1);
+    if (!gone) continue;
+    // Placeholders are unique across revoked rows too, so the old row gives its up first.
+    await tx.update(sandboxSecretBindings).set({ placeholder: mint() }).where(eq(sandboxSecretBindings.id, gone.id));
+    await tx.update(sandboxSecretBindings)
+      .set({ placeholder: gone.placeholder, envName: r.fallbackFor!, fallbackFor: null, fallbackRank: null })
+      .where(eq(sandboxSecretBindings.id, r.id));
+  }
+}
+
+/** A fallback key goes with the binding it stands in for: without that one's
+ *  placeholder nothing in the sandbox can use it. */
+async function revokeOrphanFallbacks(tx: any, sandboxId: string): Promise<void> {
+  const rows: Array<{ id: string; envName: string; fallbackFor: string | null }> = await tx.select({
+    id: sandboxSecretBindings.id, envName: sandboxSecretBindings.envName, fallbackFor: sandboxSecretBindings.fallbackFor,
+  }).from(sandboxSecretBindings)
+    .where(and(eq(sandboxSecretBindings.sandboxId, sandboxId), isNull(sandboxSecretBindings.revokedAt)));
+  const first = new Set(rows.filter((r) => !r.fallbackFor).map((r) => r.envName));
+  const orphans = rows.filter((r) => r.fallbackFor && !first.has(r.fallbackFor)).map((r) => r.id);
+  if (orphans.length) {
+    await tx.update(sandboxSecretBindings).set({ revokedAt: new Date() }).where(inArray(sandboxSecretBindings.id, orphans));
+  }
+}
+
+/**
  * One sandbox's live placeholder-mode bindings: the env name each owns and the
  * placeholder it holds. Two plain selects rather than a join, the same shape
  * network.ts reads binding rows with: the secrets read is keyed on a small id
- * set, and a sandbox with no binding pays one query.
+ * set, and a sandbox with no binding pays one query. A fallback key is left out:
+ * it has no env var (keyFailover.ts).
  */
 export async function livePlaceholderBindings(
   dbOrTx: any, sandboxId: string,
 ): Promise<Array<{ envName: string; placeholder: string }>> {
-  const bindings: Array<{ envName: string; placeholder: string; secretId: string }> = await dbOrTx.select({
+  const rows: Array<{ envName: string; placeholder: string; secretId: string; fallbackFor: string | null }> = await dbOrTx.select({
     envName: sandboxSecretBindings.envName, placeholder: sandboxSecretBindings.placeholder,
-    secretId: sandboxSecretBindings.secretId,
+    secretId: sandboxSecretBindings.secretId, fallbackFor: sandboxSecretBindings.fallbackFor,
   }).from(sandboxSecretBindings)
     .where(and(eq(sandboxSecretBindings.sandboxId, sandboxId), isNull(sandboxSecretBindings.revokedAt)));
+  const bindings = rows.filter((b) => !b.fallbackFor);
   if (bindings.length === 0) return [];
   const ids = [...new Set(bindings.map((b) => b.secretId))];
   const modes: Array<{ id: string; mode: string | null }> = await dbOrTx.select({ id: orgSecrets.id, mode: orgSecrets.mode })
