@@ -1045,8 +1045,15 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // What the owner asked for, not what the VM has got to: a stop is written before its VM is down.
     if (app.stoppedAt) return c.json({ error: 'the app is stopped', code: 'not_running', state: 'stopped' }, 409);
     if (!app.currentSandboxId) return c.json({ error: 'the app has no live release yet', code: 'not_running' }, 409);
-    const state = await liveVmState(app.currentSandboxId);
-    if (state !== 'running') return c.json({ error: `the app's VM is ${state}`, code: 'not_running', state }, 409);
+    // Its VM is found running and its idle time starts again in one write, so it cannot fall asleep before the
+    // command starts. While the command runs, execInvm writes it again every 30 s; the shortest sleep is a minute.
+    const [awake] = await db.update(sandboxes).set({ lastActivityAt: sqlExpr`now()` })
+      .where(and(eq(sandboxes.id, app.currentSandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
+    if (!awake) {
+      const state = await liveVmState(app.currentSandboxId);
+      if (state === 'stopped' && sleepMinutesOf(app) > 0) return c.json({ error: 'the app is sleeping', code: 'not_running', state: 'sleeping' }, 409);
+      return c.json({ error: `the app's VM is ${state}`, code: 'not_running', state }, 409);
+    }
     await audit(auth, 'app.exec', app.id, c);
     const { execInvm } = await import('../invmAgent');
     const start = Date.now();

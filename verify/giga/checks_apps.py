@@ -156,7 +156,7 @@ def newest_deploy_wins(ctx):
 
 @check("apps.scale_to_zero", "lifecycle", kind="correctness", cost="light", serial=True)
 def scale_to_zero(ctx):
-    """An app set to sleep after a minute idle sleeps, reads as sleeping, and the next visit wakes it and is answered."""
+    """An app set to sleep after a minute idle stays awake for a longer command, then sleeps, reads as sleeping, and the next visit wakes it and is answered."""
     with apps_on(ctx) as apps:
         a = apps.create({"kind": "image", "image": IMAGE}, sleep_after_minutes=1)
         apps.live(a["id"], a["deployment"]["id"])
@@ -168,8 +168,15 @@ def scale_to_zero(ctx):
                 return None
             return s.get("autoStopMinutes", s.get("auto_stop_minutes"))
         _until("the live VM to take the app's sleep policy", lambda: policy() == 1, 60, 2)
+        # A command that outlasts the idle minute ends as it would in an app that never sleeps.
+        code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/exec", {"cmd": ["sh", "-c", "sleep 80; echo awake"], "timeout_ms": 85_000}, timeout=100, retry_503=False)
+        if code != 200 or (b.get("exit_code"), b.get("stdout")) != (0, "awake\n") or b["duration_ms"] > 84_000:
+            raise Fail(f"a command longer than the idle time -> HTTP {code}: {str(b)[:300]}")
         # Idle a minute, then the reconciler's next pass; nothing here may visit it.
         _until("the app to fall asleep", lambda: apps.call("GET", f"/{a['id']}")["state"] == "sleeping", 300, 5)
+        code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/exec", {"cmd": ["true"]}, retry_503=False)
+        if (code, b.get("state")) != (409, "sleeping"):
+            raise Fail(f"exec on a sleeping app -> HTTP {code}: {str(b)[:160]}")
         t0 = time.monotonic()
         code, _ = apps.visit(a)
         ctx.metric("apps_wake_ms", round((time.monotonic() - t0) * 1000))

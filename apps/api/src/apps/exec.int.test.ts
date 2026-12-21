@@ -4,12 +4,13 @@
 // machine has one, the userland of small images.
 // Run: bun test src/apps/exec.int.test.ts
 import { afterAll, beforeAll, expect, mock } from 'bun:test';
+import { createServer } from 'net';
 import { mkdtempSync, mkdirSync, existsSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from '../test/integration';
-import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 
 process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
 
@@ -27,10 +28,11 @@ const { apiOnError } = await import('../apiOnError');
 const { K, patchOrgOverride, resetConfig, setConfig } = await import('../config');
 const { flushAudit } = await import('../audit');
 const { MAX_EXEC_TIMEOUT_MS } = await import('../api/sandboxes');
+const { enforceIdleStop } = await import('../reconciler');
 
 const ACTOR = 'apps-exec-int-test';
 const pg = intPg(2);
-let org = '', other = '', off = '', tpl = '';
+let org = '', other = '', off = '', tpl = '', host = '';
 let auth: Record<string, unknown> = {};
 const api = new Hono<{ Variables: { auth: any } }>();
 api.use('*', async (c, next) => { c.set('auth', auth); await next(); });
@@ -105,6 +107,7 @@ afterAll(async () => {
       await cleanupOrg(pg, o);
     }
     await pg`DELETE FROM templates WHERE id = ${tpl}`;
+    if (host) { await pg`DELETE FROM host_commands WHERE host_id = ${host}`; await pg`DELETE FROM hosts WHERE id = ${host}`; }
   }
   await pg.end();
 });
@@ -310,5 +313,87 @@ dbTest('output over the reply cap is a 413 that says the command ran, not an unr
     const r = await call('POST', `/${id}/exec`, { cmd: ['cat', '/dev/zero'] });
     expect([r.status, r.body.code, r.body.max_bytes]).toEqual([413, 'output_too_large', 16 * 1024 * 1024]);
     expect(r.body.error).toContain('the command ran');
+  }
+});
+
+/** This app sleeps after a minute; its VM, on a host, was last used `ago` minutes ago. */
+async function sleeper(): Promise<{ id: string; vm: string; used: (ago: number) => Promise<unknown>; state: () => Promise<string> }> {
+  const id = await liveApp();
+  await pg`UPDATE apps SET sleep_after_minutes = 1 WHERE id = ${id}`;
+  const vm = (await pg`SELECT current_sandbox_id AS vm FROM apps WHERE id = ${id}`)[0]!.vm as string;
+  host ||= await makeHost(pg);
+  await pg`UPDATE sandboxes SET host_id = ${host}, auto_stop_minutes = 1 WHERE id = ${vm}`;
+  const used = (ago: number) => pg`UPDATE sandboxes SET created_at = now() - interval '1 day', started_at = now() - interval '1 day',
+    last_activity_at = now() - ${ago} * interval '1 minute' WHERE id = ${vm}`;
+  const state = async () => (await pg`SELECT state FROM sandboxes WHERE id = ${vm}`)[0]!.state as string;
+  return { id, vm, used, state };
+}
+
+dbTest('a sleeping app says so, runs nothing and is not woken', async () => {
+  const a = await sleeper();
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${a.vm}`;
+  guest = runHere();
+  sent.length = 0;
+  as(org);
+  const r = await call('POST', `/${a.id}/exec`, { cmd: ['true'] });
+  expect([r.status, r.body]).toEqual([409, { error: 'the app is sleeping', code: 'not_running', state: 'sleeping' }]);
+  expect([sent.length, await a.state()]).toEqual([0, 'stopped']);
+  // An app that never sleeps has a VM that is down, not one that is asleep.
+  await pg`UPDATE apps SET sleep_after_minutes = NULL WHERE id = ${a.id}`;
+  expect((await call('POST', `/${a.id}/exec`, { cmd: ['true'] })).body.state).toBe('stopped');
+});
+
+dbTest('a command keeps its app awake from before it starts until it ends, however long it runs', async () => {
+  const a = await sleeper();
+  // The real execInvm, to a guest on the VM's own socket that answers when it is told to.
+  const data = mkdtempSync(join(tmpdir(), 'pt-exec-awake-'));
+  mkdirSync(join(data, a.vm));
+  let asked = () => {}, finish = () => {};
+  const started = new Promise<void>((r) => { asked = r; });
+  const server = createServer((sock) => sock.once('data', () => {
+    sock.write('OK 18047\n');
+    sock.once('data', () => {
+      finish = () => {
+        const reply = Buffer.from(JSON.stringify({ ok: true, exit_code: 0, stdout: 'done', stderr: '' }));
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(reply.length);
+        sock.write(Buffer.concat([len, reply]));
+      };
+      asked();
+    });
+  }));
+  await new Promise<void>((r) => server.listen(join(data, a.vm, 'vsock.sock'), r));
+  const root0 = process.env.PT_VM_DATA_ROOT, every = globalThis.setInterval;
+  process.env.PT_VM_DATA_ROOT = data;
+  // Time 300 times as fast for what the call repeats: the 30 s write every 100 ms, a minute in 200 ms.
+  globalThis.setInterval = ((f: () => void, ms: number) => every(f, ms / 300)) as typeof setInterval;
+  guest = null;
+  try {
+    await a.used(60);
+    as(org);
+    const answer = call('POST', `/${a.id}/exec`, { cmd: ['sleep', '80'], timeout_ms: 80_000 });
+    await started;
+    // An hour idle until this command, whose first repeat is 30 s away.
+    await enforceIdleStop();
+    expect(await a.state()).toBe('running');
+    // It runs longer than the idle time, twice: each time the VM reads as used again within the minute.
+    for (let i = 0; i < 2; i++) {
+      await a.used(60);
+      await Bun.sleep(200);
+      await enforceIdleStop();
+      expect(await a.state()).toBe('running');
+    }
+    finish();
+    expect((await answer).body).toMatchObject({ exit_code: 0, stdout: 'done' });
+    // Over: nothing holds it awake any more.
+    await a.used(60);
+    await Bun.sleep(200);
+    await enforceIdleStop();
+    expect(await a.state()).toBe('stopping');
+  } finally {
+    globalThis.setInterval = every;
+    if (root0 === undefined) delete process.env.PT_VM_DATA_ROOT; else process.env.PT_VM_DATA_ROOT = root0;
+    server.close();
+    rmSync(data, { recursive: true, force: true });
   }
 });
