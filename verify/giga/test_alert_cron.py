@@ -164,5 +164,31 @@ class GuestEvidenceCheck(unittest.TestCase):
                 c.guest_unreachable_evidence(ctx)
 
 
+class DenialEvidence(unittest.TestCase):
+    def test_denial_probe_is_registered_and_passes_only_on_marker(self):
+        ctx = Ctx()
+        ctx.t.meta['lane'] = True
+        ctx.req = lambda *a: (200, {}, 1)
+        seen = []
+        def shell(ctx, script, timeout=300):
+            seen.append(script)
+            return 0, 'DENIAL_EVIDENCE_PASS\n', ''
+        with patch.object(c, '_cp_shell', shell):
+            c.user_denied_evidence(ctx)
+        self.assertEqual(ctx.metrics, {'denial_evidence_probe_pass': 1})
+        self.assertEqual(REGISTRY['ops.user_denied_evidence'].kind, 'correctness')
+        self.assertIn('throw rollback', seen[0])
+        self.assertIn('-u PT_SENTRY_DSN', seen[0])
+        ts = seen[0][seen[0].index(' -e ') + 4:]
+        self.assertNotRegex(ts.replace('$$', ''), r'\$\{')
+        with patch.object(c, '_cp_shell', return_value=(0, '', '')):
+            with self.assertRaises(Fail):
+                c.user_denied_evidence(ctx)
+        for api in ('https://api-dev.platinum.dev', 'https://api.platinum.dev'):
+            ctx.t.api = api
+            with self.assertRaises(Skip):
+                c.user_denied_evidence(ctx)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -135,9 +135,15 @@ dbTest('bigger with a GPU than without: created, started and resized at the ceil
 });
 
 dbTest('create: refused without access, then takes the host\'s only GPU; a second finds none', async () => {
-  const no = await create(1);
-  expect(no.status).toBe(403);
-  expect((await no.json() as any).code).toBe('gpu_not_enabled');
+  for (const grant of [undefined, false]) {
+    await pg`UPDATE bauth_organization SET metadata = ${grant === undefined ? null : pg.json({ gpuEnabled: grant })} WHERE id = ${ORG}`;
+    const before = Number((await pg`SELECT count(*) AS n FROM sandboxes WHERE org_id = ${ORG}`)[0].n);
+    const no = await create(1);
+    expect(no.status).toBe(403);
+    expect((await no.json() as { code: string }).code).toBe('gpu_not_enabled');
+    expect(await gpusHeld()).toBe(0);
+    expect(Number((await pg`SELECT count(*) AS n FROM sandboxes WHERE org_id = ${ORG}`)[0].n)).toBe(before);
+  }
   await access(true);
   const ok = await create(1);
   expect(ok.status, await ok.clone().text()).toBe(201);

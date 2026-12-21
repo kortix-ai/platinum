@@ -25,6 +25,7 @@ import { createConnection } from 'node:net';
 import { VolConflict } from './volConflict';
 import { activeSharedfsSecret, mintSharedfsCred, SHAREDFS_CALL_CRED_TTL_S, SHAREDFS_CP_HOST } from './sharedfsAccess';
 import { recordSfsCall } from './volApiStats';
+import { recordMetadataFailure } from './sharedfsEvidence';
 import { sfsUpgradeUrl, sharedfsTlsFor } from './sharedfsTls';
 
 /** One file, folder or link of a shared volume. `mtime` is unix ms. */
@@ -250,6 +251,20 @@ export async function call(method: string, vol: string, op: string, q: Record<st
   const c = conf();
   // Not configured is a deployment fact (no shared volumes here), not a failing service: not counted.
   if (!c) throw new VolConflict(503, 'sharedfs_files_unavailable', 'this control plane is not connected to the Drive service; Drive files cannot be reached from here');
+  const started = Date.now();
+  let attempts = 0;
+  let endpointIndex: number | null = null;
+  let phase: 'tls_config' | 'headers' | 'response' = 'tls_config';
+  let deadlineExpired = false;
+  // Only the two metadata reads under diagnosis capture failures, never writes.
+  const evidence = (outcome: 'unreachable' | 'busy' | 'failed', cause: 'connect' | 'deadline' | 'other', status: number | null = null, code = '') => {
+    if (method !== 'GET' || (op !== 'list' && op !== 'stat')) return;
+    try {
+      recordMetadataFailure({ operation: op, outcome, phase, cause, elapsedMs: Date.now() - started,
+        timeoutMs: init.timeoutMs ?? 60_000, attempts, endpointIndex, upstreamStatus: status,
+        upstreamCode: code === 'volume_busy' || code === 'unavailable' ? code : code ? 'other' : 'empty' });
+    } catch { /* diagnostics never replace the caller's error */ }
+  };
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== false && v !== '') qs.set(k, v === true ? '1' : String(v));
   // A credential for this volume alone (read-only for a read); the bearer
@@ -262,10 +277,16 @@ export async function call(method: string, vol: string, op: string, q: Record<st
   let res: Response;
   try {
     res = await withFailover(c, method === 'GET', () => !stream?.started(), (base) => {
+      attempts++;
+      endpointIndex = c.urls.indexOf(base);
+      phase = 'tls_config';
+      deadlineExpired = false;
       const tlsOpt = sharedfsTlsFor(base); // throws for an https:// address without pins, before anything starts
+      phase = 'headers';
       const ctl = new AbortController();
       const attempt = progressDeadline(ctl, init.timeoutMs ?? 60_000);
       cur.d = attempt;
+      ctl.signal.addEventListener('abort', () => { deadlineExpired = !init.signal?.aborted; }, { once: true });
       const stop = () => ctl.abort();
       if (init.signal?.aborted) stop();
       init.signal?.addEventListener('abort', stop, { once: true });
@@ -286,7 +307,7 @@ export async function call(method: string, vol: string, op: string, q: Record<st
       } as RequestInit).catch((e) => { attempt.stop(); throw e; })
         .finally(() => init.signal?.removeEventListener('abort', stop));
     }, () => init.signal?.aborted === true);
-  } catch {
+  } catch (e) {
     cur.d?.stop();
     stream?.release();
     if (init.signal?.aborted) {
@@ -294,8 +315,10 @@ export async function call(method: string, vol: string, op: string, q: Record<st
       throw new VolConflict(503, 'unavailable', 'the call was stopped by its caller');
     }
     recordSfsCall('unreachable');
+    evidence('unreachable', deadlineExpired ? 'deadline' : connectFailed(e) ? 'connect' : 'other');
     throw new VolConflict(503, 'unavailable', 'the Drive service could not be reached; try again');
   }
+  phase = 'response';
   // A JSON answer is read under the same timer, started again at its headers.
   if (res.ok && init.streamAnswer) cur.d?.stop(); else cur.d?.touch();
   if (res.ok) { recordSfsCall('ok'); return res; }
@@ -310,6 +333,7 @@ export async function call(method: string, vol: string, op: string, q: Record<st
   // The volume's metadata service is backed up on it: a fast refusal, retryable.
   if (code === 'volume_busy') {
     recordSfsCall('busy');
+    evidence('busy', 'other', res.status, code);
     const retryAfter = typeof b?.retry_after === 'number' && b.retry_after > 0 ? b.retry_after : 2;
     throw new VolConflict(503, 'unavailable', 'the volume is busy; try again shortly', { retryable: true, retry_after: retryAfter });
   }
@@ -320,6 +344,7 @@ export async function call(method: string, vol: string, op: string, q: Record<st
   }
   if (res.status === 401) console.warn('[sharedfs-files] the file API refused the token (PT_SHAREDFS_FILES_TOKEN)');
   recordSfsCall('failed');
+  evidence('failed', deadlineExpired ? 'deadline' : 'other', res.status, code);
   throw new VolConflict(503, 'unavailable', 'the Drive service could not complete the request; try again');
 }
 

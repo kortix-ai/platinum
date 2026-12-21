@@ -1,4 +1,6 @@
-// What a sandbox with GPUs may do (docs: DEPLOY.md, GPU support).
+// EXPERIMENTAL GPU sandbox prototype (docs: DEPLOY.md, GPU support).
+// Off by default via the existing admin-only organization gpuEnabled grant;
+// not a hosted GPU offering. Do not add a second flag beside that grant.
 //
 // A GPU is a whole PCI device handed to one VM by its host (host-agent gpu.go).
 // Its state lives in the device, so nothing that saves, copies or moves a
@@ -18,7 +20,9 @@ export const RAM_MAX_MB_WITHOUT_GPU = 32768;
 
 type Sbx = { orgId: string; gpus?: number | null };
 
-/** Does the org have GPU access? The one switch: POST /internal/admin/orgs/:id/gpu-enabled. */
+/** EXPERIMENTAL feature metadata: gpuEnabled defaults off (absent/false).
+ * The one opt-in: POST /internal/admin/orgs/:id/gpu-enabled {"enabled":true}.
+ * Read by boot admission and mirrored in /v1/auth/me features.gpuEnabled. */
 async function gpuEnabled(orgId: string): Promise<boolean> {
   const [row] = (await db.execute(sql`
     SELECT COALESCE(metadata->>'gpuEnabled' = 'true', false) AS on FROM bauth_organization WHERE id = ${orgId} LIMIT 1`)) as any[];

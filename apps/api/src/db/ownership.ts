@@ -82,7 +82,7 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   'templates',
   // webhooks: subscriptions are edited in the dashboard; deliveries are written
   // by whichever region fires them, through dbGlobal, so one list shows them all
-  'webhooks', 'webhook_deliveries',
+  'webhooks', 'webhook_deliveries', 'webhook_create_receipts',
   // audit: buffered inserts, through dbGlobal
   'audit_events',
   // Raw User-Agent observations from every ingress, through dbGlobal.
