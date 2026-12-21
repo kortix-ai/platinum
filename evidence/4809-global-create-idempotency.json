@@ -1,0 +1,95 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "global-create-idempotency",
+  "pr": 4809,
+  "commit": "874de471257d56c4e2f77ac99e6357a3352b39b1",
+  "claim": "The opted-in GLOBAL secret/webhook namespace returns 1 original create per org/key for 24 hours; changed raw bodies or operations return 422.",
+  "metrics": [
+    {
+      "name": "second global operation accepted under an already used org key",
+      "unit": "creates",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "Bun1.4.2 test src/api/globalCreates.idempotency.int.test.ts -t 'one key cannot': baseline2a60d7782 accepts secret after webhook with201; candidate refuses422. global-baseline-final.log and global-final2.log."
+    },
+    {
+      "name": "original secret retry response status",
+      "unit": "HTTP status",
+      "before": 409,
+      "after": 201,
+      "n": 1,
+      "where": "local",
+      "source": "Bun1.4.2 test src/api/globalCreates.idempotency.int.test.ts -t 'same org/key': baseline2a60d7782 hits name conflict409; candidate returns exact original201 metadata across actors."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/globalCreates.idempotency.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=owned-postgres15 bun1.4.2 test src/api/globalCreates.idempotency.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Same final behavioral tests copied to unchanged main2a60d7782:2selected fail/0pass, secret retry409 instead of201 and cross-operation201 instead of422. Candidate13pass/0fail/74assertions."
+    },
+    {
+      "id": "verify/giga/checks_global_create_idempotency.py::account.global_create_idempotency",
+      "kind": "giga",
+      "command": "PYTHONPATH=verify/giga GIGA_ADMIN_TOKEN=synthetic-local python3: Ctx(Target(local,http://localhost:3187,...)); global_create_idempotency(ctx)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/webhooks.idempotency.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=owned-postgres15 bun1.4.2 test src/api/webhooks.idempotency.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "7cd4e39990ff131615d3daf60de71a20054170a6",
+      "result": "pass",
+      "detail": "Candidate Bun bundle ran in owned1CPU/512MB Dev guest with disposable PostgreSQL17 and schema exported from the migrated local candidate:11pass/0fail/70assertions. Regional source-child check excluded from bundle and passes locally. Deleted guest; GET404. Not shared control-plane rollout proof.",
+      "source": "python3 /workspace/dev-candidate.py; /workspace/dev-test-final.json result.exit_code=0; dev-delete-readback.json HTTP404. Candidate runtime subsequently unchanged; final legacy compatibility case added locally."
+    },
+    {
+      "kind": "ci",
+      "commit": "874de471257d56c4e2f77ac99e6357a3352b39b1",
+      "result": "pass",
+      "detail": "Local real Hono/drizzle/Postgres:13global-create tests/74assertions and10legacy-webhook tests/56assertions pass. Full HTTP dynamic check returned1secret and1webhook per key and422cross-operation collisions. Schema upgrade and fresh266-migration application pass; generated schema drift is empty.",
+      "source": "/workspace/global-final2.log; /workspace/webhook-merged-main.log; /workspace/global-http.log; /workspace/fresh-migration.log; /workspace/final-drift.log."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Regional sandbox, runner, Daytona and E2B shared-key fencing",
+      "why": "Only the2GLOBAL create routes are implemented here. Remaining original acceptance is explicitly KRTX-5890, including regional closure/acknowledgement loss, inferred-template routing and adapter response recovery."
+    },
+    {
+      "what": "Shared control-plane flag enablement and Production acceptance",
+      "why": "New flag defaults false. No shared grant, Staging/Production state or release workflow changed. Only disposable local state and an owned Dev guest were mutated. All serving writers must understand operation before enablement."
+    },
+    {
+      "what": "Pre-prod gate and load latency",
+      "why": "No release workflow/load lane dispatched. No latency gain claimed."
+    },
+    {
+      "what": "Complete API unit suite green",
+      "why": "1052files ran:8Chromium-dependent failures, each reproduced clean main2a60d7782;11353pass/21fail/291skip tests. Baseline failed7files/19tests and restricted separately15pass/2fail. Changed route units and integration suites pass."
+    },
+    {
+      "what": "Fresh ordered migration execution inside owned Dev guest",
+      "why": "Direct psql execution did not reproduce the versioned migrator transaction semantics and stopped at0066. Guest was reset and used a schema-only export from the real local migrator. Fresh266migrations and baseline-to-head upgrade passed through db:migrate locally."
+    }
+  ],
+  "rollback": "Disable globalCreateIdempotency for canary orgs and flags.global_create_idempotency, keep operation-aware code and old fingerprint keys for24hours after last use, then revert through main. Leave additive operation column. Do not revert to webhook-only code while live secret receipts exist.",
+  "links": [
+    "docs/internal/global-create-idempotency.md",
+    "https://linear.app/kortix/issue/KRTX-5887",
+    "https://linear.app/kortix/issue/KRTX-5890"
+  ]
+}

@@ -11,8 +11,9 @@
   deploy until it is live and fails when it is not, `pt app env` changes single variables, `pt app cancel` stops a deployment
   and `pt app logs --deployment ID` prints a build's log.
 - `pt app create` and `pt app deploy .` take `--release-cmd "npm run migrate"`: a command run with `sh -c` once before each
-  release goes live. If it fails, the release does not go live. `pt app cancel`, `rm`, `stop` and `rollback` say when the
-  command of the deploy they ended may have run.
+  release goes live. If it fails, the release does not go live. `pt app set` changes it, or takes it away with
+  `--clear-release-cmd`. `pt app cancel`, `rm`, `stop` and `rollback` say when the command of the deploy they ended may
+  have run.
 - `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…` runs a command in the app's live VM, with `--cwd`, `--env` and
   `--timeout`, and exits with the command's status (124 at the deadline).
 - Of an app on several VMs, `pt app exec` and `pt app logs` are of one, a healthy one unless `--vm ID` names another, and say which.

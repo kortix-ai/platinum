@@ -1,0 +1,1 @@
+ALTER TABLE "webhook_create_receipts" ADD COLUMN "operation" text DEFAULT 'webhook' NOT NULL;
