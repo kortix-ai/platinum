@@ -71,6 +71,8 @@ for (const name of NAMES) writeFileSync(join(own, name), `#!/bin/sh\nfor a in ${
 const busybox = Bun.which('busybox');
 const bbBin = join(root, '.bb');
 if (busybox) { mkdirSync(bbBin); for (const a of ['sh', 'env']) symlinkSync(busybox, join(bbBin, a)); }
+// Some builds (Ubuntu's) run their own applet for a plain name before they look at PATH, from env(1) too: no argv reaches ours.
+const appletsFirst = !!busybox && Bun.spawnSync([join(bbBin, 'env'), '--', 'test'], { env: { PATH: `${own}:${process.env.PATH}` } }).exitCode !== 7;
 
 async function liveApp(): Promise<string> {
   as(org);
@@ -239,7 +241,7 @@ for (const userland of busybox ? ['system', 'busybox'] : ['system']) {
     }
     // Whatever its name, it is the program on PATH, the same one with a cwd, an env, both or neither.
     ownFirst = true;
-    for (const cwd of [undefined, NASTY]) for (const e of [undefined, env]) for (const name of NAMES) {
+    for (const cwd of [undefined, NASTY]) for (const e of [undefined, env]) for (const name of userland === 'busybox' && appletsFirst ? ['-c'] : NAMES) {
       const at = { ...(cwd ? { cwd } : {}), ...(e ? { env: e } : {}) };
       const r = await run({ cmd: [name, '%q', 'two words', '-n'], ...at });
       expect([name, at, r.exit_code, r.stdout]).toEqual([name, at, 7, `<${name}><%q><two words><-n>`]);
