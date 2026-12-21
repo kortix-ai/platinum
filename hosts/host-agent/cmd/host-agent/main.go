@@ -797,8 +797,6 @@ func main() {
 		log.Fatalf("[host-agent] REGION and ZONE must be set in /etc/platinum/host.env (got REGION=%q ZONE=%q). They set hosts.region/zone and the snapshot-compat family; a guessed value silently mis-places workloads.", region, zone)
 	}
 	acquireSingletonLock()
-	// Before register() reports a GPU count.
-	initGPUs() // gpu.go
 	// Process-wide memory hygiene, BEFORE anything else runs: PR_SET_DUMPABLE=0
 	// (a dumpable process can be core-dumped into whatever core_pattern names,
 	// and its /proc/PID/mem is readable by the real uid — either is a complete
@@ -808,6 +806,9 @@ func main() {
 	if err := secretsBootHardening(); err != nil {
 		log.Printf("[secrets] process hardening incomplete: %v — org secrets will not be armed on this host", err)
 	}
+	// Before register() reports a GPU count, and after the arena: this can wait for
+	// an earlier agent's scrub, and a deploy looks for the arena within seconds.
+	initGPUs() // gpu.go
 	if publicIP == "" {
 		// Tried three times, then the last known address — see publicip.go.
 		publicIP = resolvePublicIP(detectPublicIP, filepath.Join(dataRoot, "public-ip"), 3, 2*time.Second)
