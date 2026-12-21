@@ -106,7 +106,7 @@ Other loops: warm-pool maintenance 2 s, billing sampler 60 s, webhook retry 30 s
 - **Host events**: structured timeline (`failed_start`, `ch_died`, `phantom_reap`, `disk_pressure_archive`, `warm_pool_fail`, `host_lost/recovered`), 7-day retention.
 - **Snapshot-compatibility family**: `<vendor>-<microarch>-<region>` (family.go) — `/restore` requires a CPUID subset; CP refuses cross-family migration up front (migration.ts:42).
 - **Providers**: `cloud_providers` holds AES-256-GCM-encrypted creds; `provision-host` decrypts in-process, mints a bootstrap token, forks `infra/scripts/providers/{aws,scaleway,hetzner}.sh`. **No terminate API** (delete the cloud instance manually; host falls off as `lost`).
-- **GPU**: whole-device VFIO passthrough (host-agent `gpu.go`; DEPLOY.md, GPU support). A released device is reset, with the result checked, before anyone else can claim it; one that cannot be reset is quarantined and leaves the capacity. CP gates `gpus>0` on org `gpuEnabled` + `gpu_total - gpu_allocated`; what needs a memory image answers `409 gpu_unsupported`.
+- **GPU (EXPERIMENTAL)**: off by default via the admin-managed org `gpuEnabled` grant (no global GPU switch or hosted offering). Whole-device VFIO passthrough (host-agent `gpu.go`; DEPLOY.md, GPU support). A released device is reset, with the result checked, before anyone else can claim it; one that cannot be reset is quarantined and leaves the capacity. CP gates `gpus>0` on org `gpuEnabled` + `gpu_total - gpu_allocated`; what needs a memory image answers `409 gpu_unsupported`.
 
 ---
 
