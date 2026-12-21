@@ -80,13 +80,14 @@ async function queued(ctx: Ctx, args: Record<string, unknown>, app: string, d: D
 const WAIT_ARG = { wait: { type: 'boolean', description: 'Follow the build and wait until it is live' } } as const;
 
 const SLEEP_ARG = { 'sleep-after': { type: 'string', description: 'Sleep after this many idle minutes (1-1440; 0: always on); the next request wakes it' } } as const;
+const VOLUME_ARG = { volume: { type: 'string', alias: 'v', repeatable: true, description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable. Writing needs a shared volume' } } as const;
 const RUNTIME_ARGS = {
   'health-path': { type: 'string', description: 'Health check path (default /); it must answer 2xx or 3xx' },
   env: { type: 'string', repeatable: true, description: 'Runtime env "K=V,K2=V2". Repeatable' },
   secret: { type: 'string', repeatable: true, description: 'Runtime secrets "K=V,K2=V2" (never shown again). Repeatable' },
   'build-env': { type: 'string', repeatable: true, description: 'Build variables "K=V,K2=V2" (in the build\'s RUN steps, not in the image). Repeatable' },
   cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' },
-  ...SLEEP_ARG,
+  ...SLEEP_ARG, ...VOLUME_ARG,
   access: { type: 'string', description: 'Who may open the URL: public (default), password or token' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
@@ -136,7 +137,7 @@ const create = defineCommand({
     render(r, ctx.output);
   }),
 });
-const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram', 'sleep-after', 'access', 'access-secret'] as const;
+const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
 
 /** The mounts as the API keeps them: a volume by its id, so that the same one given by name is no change. One that is not
  *  there is told before anything is uploaded. */
@@ -175,7 +176,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     const secret = Object.keys(file.env).find((k) => app.runtime_env?.[k]?.secret && !(settings.runtime_env as any)[k].secret);
     if (secret) throw new CliError(`${file.at('env', secret)}${secret} is a secret on the app, and would become a plain variable`, `take it out of [env]; if it is meant, remove the secret first: pt app env ${app.id} --unset ${secret}`);
     // An API from before access rules would put the new code online for anyone, and none says that it left a setting out.
-    for (const [k, what] of Object.entries({ access_mode: '--access', volumes: 'volumes in an app', sleep_after_minutes: 'apps that sleep' })) {
+    for (const [k, what] of Object.entries({ access_mode: '--access', sleep_after_minutes: 'apps that sleep', volumes: 'volumes in an app' })) {
       if (settings[k] !== undefined && app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was deployed`, 'update the server');
     }
     // Who can open it is as asked already: there is no secret to ask for, and the variable's is for a rule that a flag names.
@@ -191,7 +192,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   }
   // All that will be sent but the upload's key; of an app that exists, what differs is.
   const from = { kind: 'source', ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
-  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', volumes: 'volume', sleep_after_minutes: 'sleep-after', access_mode: 'access', source: 'dockerfile' };
+  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', source: 'dockerfile' };
   const body = checkSettings(app ? { ...settings, source: from } : { slug, port, ...settings, source: from }, (k) => written(FLAG[k] ?? k));
   if (settings.volumes) settings.volumes = (body as Record<string, unknown>).volumes = await keptMounts(ctx, settings.volumes as Mounts, written('volume'));
   const { edit, names } = app ? changesTo(app, settings) : { edit: {}, names: [] };
@@ -276,18 +277,24 @@ const SET_ARGS = {
   port: { type: 'string', description: 'Port the app listens on' },
   'health-path': { type: 'string', description: 'Health check path; it must answer 2xx or 3xx' },
   ...SLEEP_ARG,
+  volume: { ...VOLUME_ARG.volume, description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable; replaces every mount the app has' },
+  'clear-volumes': { type: 'boolean', description: 'Remove every volume mount' },
   access: { type: 'string', description: 'Who may open the URL: public, password or token' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 const set = defineCommand({
-  meta: { name: 'set', description: 'Change an app\'s settings. A new port or health path deploys again; a name, --sleep-after or --access needs no redeploy.' },
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path or volumes deploy again; a name, --sleep-after or --access needs no redeploy.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
   run: handler(async (ctx, args) => {
-    const body = checkSettings(settingsOfExisting(args));
+    if (args.volume && args['clear-volumes']) throw new CliError('--volume and --clear-volumes: give one');
+    const body: Record<string, unknown> = checkSettings({ ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}) });
     if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
     const r = await ctx.client.patch(`/v1/apps/${args.id}`, body);
     // An API from before access rules ignores them, and the app would stay as open as it was.
     if (body.access_mode && r?.access_mode !== body.access_mode) throw new CliError('this server does not support --access: who can open the app did not change', 'update the server');
+    // The push webhook's secret is bound to the mounts (apps.ts gitWebhookSecret). The answer does not say whether
+    // these are new ones: the same mounts again keep the secret.
+    if (body.volumes && r?.source?.kind === 'git') note(ctx, paint.yellow('•') + ` if this changed the mounts, the push webhook has a new secret: \`pt app get ${args.id}\` shows it, and the repository's webhook needs it`);
     if (r?.redeploy_queued) return queued(ctx, args, args.id, r.deployment, 'saved, deploying');
     const now = Object.keys(body).every((k) => ['name', 'sleep_after_minutes', 'access_mode', 'access_secret'].includes(k));
     note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));

@@ -26,7 +26,7 @@ type MockApp = {
   id: string; slug: string; name: string | null; source: Source; port: number; healthPath: string;
   cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
-  sleepAfter?: number | null; asleep?: boolean;
+  sleepAfter?: number | null; asleep?: boolean; volumes?: Record<string, { volume: string; read_only?: boolean; subdir?: string }>;
   access?: 'public' | 'password' | 'token'; accessSecret?: string | null;
   domains?: Array<{ id: string; hostname: string; created: number; verified: number | null; tries: number; active?: boolean; suspended?: boolean }>;
 };
@@ -90,6 +90,7 @@ function build(now: number): MockApp[] {
       slug: 'docs-site', name: 'Docs', source: git('docs', 'main', 'apps/docs'), age: 24 * DAY, ramMb: 1024, cpu: 1,
       build: { NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' },
       env: { NEXT_PUBLIC_SITE_URL: plain('https://docs.acme.dev'), ALGOLIA_APP_ID: plain('KX3D9QZ1'), ALGOLIA_ADMIN_KEY: sealed },
+      volumes: { '/data': { volume: 'vol_01DEV000000000000000000001' }, '/models': { volume: 'vol_01DEV000000000000000000004', read_only: true, subdir: '/v2' } },   // by id, as the API stores them
       domains: [{ id: 'dom_dev1', hostname: 'docs.acme.dev', created: now - 20 * DAY, verified: now - 20 * DAY, tries: 1, active: true }, { id: 'dom_dev2', hostname: 'acme-docs.com', created: now - HOUR, verified: null, tries: 0 },
         { id: 'dom_dev3', hostname: 'help.acme.dev', created: now - 40 * DAY, verified: now - 40 * DAY, tries: 0, suspended: true }],
     }, [
@@ -230,7 +231,7 @@ function appView(a: MockApp, now: number) {
   return {
     id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: Object.fromEntries(Object.entries(a.buildEnv).flatMap(([k, v]) => (v.secret ? [] : [[k, v.value]]))), port: a.port, healthPath: a.healthPath,
     cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
-    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret,
+    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret,
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? `sbx_${a.id.slice(4)}_${live.seq}` : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
     url: `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
@@ -430,7 +431,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (store().some((a) => a.slug === body?.slug)) return refuse(409, 'slug_taken', `slug '${body.slug}' already in use in this org`);
     const a = seed(store().length, now, {
       slug: body.slug, name: body.name ?? null, source: toSource(body.source), port: body.port, healthPath: body.health_path || '/', age: 0,
-      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), sleepAfter: body.sleep_after_minutes || null,
+      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), sleepAfter: body.sleep_after_minutes || null, volumes: body.volumes ?? {},
     }, []);
     a.buildEnv = toEnv(body.build_env, {});
     store().unshift(a);
@@ -455,7 +456,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   }
   if (method === 'DELETE' && !m[2]) { STORE = store().filter((x) => x !== a); return { id: a.id, state: 'deleted' }; }
   if (method === 'PATCH' && !m[2]) {
-    const before = JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv]);
+    const before = JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}]);
     if (body.access_mode !== undefined || body.access_secret !== undefined) {   // applied live, by the API's rules
       const mode = body.access_mode ?? a.access ?? 'public', secret = mode === 'public' ? null : body.access_secret ?? a.accessSecret ?? null;
       if (mode === 'public' && body.access_secret) return refuse(400, 'access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
@@ -470,7 +471,8 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     for (const [k, f] of [['port', 'port'], ['health_path', 'healthPath'], ['cpu', 'cpu'], ['ram_mb', 'ramMb'], ['disk_gb', 'diskGb']] as const) if (body[k] != null) (a as any)[f] = body[k];
     if (body.build_env) a.buildEnv = toEnv(body.build_env, a.buildEnv);
     if (body.runtime_env) a.env = toEnv(body.runtime_env, a.env);
-    const changed = before !== JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv]);
+    if (body.volumes !== undefined) a.volumes = body.volumes || {};
+    const changed = before !== JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}]);
     const d = changed && liveOf(a, now) ? enqueue(a, { trigger: body.runtime_env || body.build_env ? 'env' : 'manual' }) : null;
     return { ...appView(a, now), redeploy_queued: !!d, ...(d ? { deployment: brief(a, d, now) } : {}) };
   }

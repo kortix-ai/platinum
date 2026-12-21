@@ -7,6 +7,7 @@ import {
   addPairs, appsAgentPrompt, CLI_STEPS, afterDeployHref, appsHref, appState, canCancel, canRollBack, commitUrl, deploymentState, durationOf, elapsed, envProblem, errText, fmtDuration, hashTab, imageProblem,
   lineTone, logLines, looksSecret, metricPoints, normalizeRepo, parseAppsHash, repoLooksValid, runtimePatch, runtimeRows, slugFrom, slugProblem, SLUG_MAX, stepsOf, type AppsRoute, type Deployment,
   accessProblem, fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type AccessForm, type App,
+  needsReadOnly, volumeOf, volumeRows, volumesProblem, volumesValue, type OrgVolume, type VolumeRow,
   dnsRecords, domainLive, domainNeedsDns, domainState, type AppCustomDomain, hostnameProblem, normalizeHostname,
 } from '../lib/apps';
 import { draftOf, settingsPatch } from '../app/dashboard/_apps/settings';
@@ -153,6 +154,46 @@ describe('custom domains', () => {
     const dns = { txt: { type: 'TXT' as const, host: '_platinum-verify.www.example.com', value: 'pt-verify=1' }, cname: { type: 'CNAME' as const, host: 'www.example.com', target: 'shop.apps.dev' }, is_apex: false, apex_note: null };
     assert.deepEqual(dnsRecords(dns), [{ type: 'CNAME', host: 'www.example.com', value: 'shop.apps.dev' }, { type: 'TXT', host: '_platinum-verify.www.example.com', value: 'pt-verify=1' }]);
     assert.deepEqual(dnsRecords(null), []);
+  });
+});
+
+describe('volumes', () => {
+  const id = (n: number) => `vol_01TEST0000000000000000000${n}`, [DATA, MODELS, OLD, GONE] = [1, 2, 3, 4].map(id);
+  const vols: OrgVolume[] = [{ id: DATA, name: 'data', type: 'sharedfs' }, { id: MODELS, name: 'Models', type: 'block' }, { id: OLD, name: 'old' }];
+  const row = (p: Partial<VolumeRow>): VolumeRow => ({ path: '/data', volume: DATA, subdir: '', readOnly: false, ...p });
+  test('rows read back as the same map; read-only and a folder are sent only when set, a blank row not at all', () => {
+    const map = { '/data': { volume: DATA }, '/models': { volume: MODELS, read_only: true, subdir: '/v2' } };
+    assert.deepEqual(volumesValue(volumeRows(map)), map);
+    assert.deepEqual(volumesValue([row({ path: '', volume: '' })]), {});
+  });
+  test('a folder is kept as typed, and one stored without its leading slash reads with it', () => {
+    assert.deepEqual(volumesValue([row({ subdir: '/ ' })])['/data'], { volume: DATA, subdir: '/ ' });
+    assert.equal(volumeRows({ '/w': { volume: DATA, subdir: 'public' } })[0].subdir, '/public');
+    assert.equal(volumesProblem(volumeRows({ '/w': { volume: DATA, subdir: 'public' } }), vols), null);
+  });
+  test('a mount names its volume by id as the API stores it, or by name; the list is read either way', () => {
+    assert.equal(volumeOf(vols, MODELS)?.name, 'Models'); assert.equal(volumeOf(vols, 'models')?.id, MODELS, 'a name in any case, as the API reads it'); assert.equal(volumeOf(vols, DATA.toLowerCase()), undefined, 'an id exactly'); assert.equal(volumeOf(vols, GONE), undefined);
+    assert.ok(needsReadOnly(row({ volume: MODELS }), vols)); assert.ok(needsReadOnly(row({ volume: 'mODELS' }), vols));
+  });
+  test('writing needs a shared volume; a block one must be read-only, an unknown type is left to the API', () => {
+    assert.ok(!needsReadOnly(row({ volume: MODELS, readOnly: true }), vols));
+    assert.ok(!needsReadOnly(row({ volume: OLD }), vols)); assert.ok(!needsReadOnly(row({ volume: GONE }), vols));
+    assert.match(volumesProblem([row({ volume: MODELS })], vols)!, /^Models is a block volume/);
+    assert.match(errText({ body: { code: 'volume_not_shared', error: 'x' } }), /shared volume/);
+  });
+  test('a mount needs a volume and its own absolute folder', () => {
+    assert.equal(volumesProblem([row({}), row({ path: '/cache', volume: MODELS, readOnly: true, subdir: '/v2' })], vols), null);
+    assert.match(volumesProblem([row({ volume: '' })], vols)!, /Choose a volume/);
+    for (const path of ['data', '/', '/a/../b']) assert.match(volumesProblem([row({ path })], vols)!, /folder like/, path);
+    assert.match(volumesProblem([row({}), row({})], vols)!, /Two volumes/);
+    assert.match(volumesProblem([row({ subdir: 'x' })], vols)!, /starts with \//);
+  });
+  test('saving a change of mounts sends the whole map', () => {
+    const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, volumes: { '/data': { volume: DATA } } };
+    assert.deepEqual(settingsPatch(app, { ...draftOf(app), volumes: [] }).body, { volumes: {} });
+    assert.deepEqual(settingsPatch(app, draftOf(app)).body, {});
+    const two = { ...app, volumes: { '/data': { volume: DATA }, '/cache': { volume: OLD } } };
+    assert.deepEqual(settingsPatch(two, { ...draftOf(two), volumes: volumeRows(two.volumes).reverse() }).body, {}, 'the same mounts in another order: no deploy, no new webhook secret');
   });
 });
 

@@ -236,6 +236,16 @@ test('a volume named in the file is the one the app has by id: only a mount that
     const r = await deploy();
     expect([volumes, r.code, writes(), r.err.includes('changes volumes\n')]).toEqual([volumes, 0, [wrote], wrote !== SAME]);
   }
+  // The flag is the same setting, and wins over the file.
+  toml('name = "shop"\nvolumes = []\n');
+  for (const [flags, wrote] of [[['--volume', 'uploads:/data', '-v', 'assets:/img:ro:subdir=/a/b'], SAME], [['--volume', 'assets:/data'], PATCH({ '/data': { volume: VOLUMES.assets } })]] as const) {
+    app = { ...LIVE, volumes: has }; calls = [];
+    const r = await deploy('--app', 'shop', ...flags);
+    expect([flags, r.code, writes()]).toEqual([flags, 0, [wrote]]);
+  }
+  calls = [];
+  expect((await deploy('--app', 'shop', '--volume', 'nowhere:/data')).err).toContain('--volume: there is no such volume');
+  expect(writes()).toEqual([]);
 }, 60_000);
 
 test('what volumes, sleep and access ask for and cannot have is said with its line, before anything is uploaded', async () => {
