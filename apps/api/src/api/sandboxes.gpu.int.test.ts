@@ -48,8 +48,6 @@ const lastCommand = async () => (await pg`SELECT id, op, payload FROM host_comma
 async function hostReports(state: string) {
   const cmd = await lastCommand();
   await pg`UPDATE host_commands SET status = 'in_progress' WHERE id = ${cmd.id}`;
-  // A minute on: a reservation counts as in flight for 15 s, and a release holds its room back until then.
-  await pg`DELETE FROM host_recent_reservations WHERE host_id = ${HOST}`;
   const r = await post(host, `/h/${HOST}/commands/complete`, { commandId: cmd.id, status: 'done', sandboxStateUpdate: { sandboxId: SBX, state } });
   expect(r.status, await r.clone().text()).toBe(200);
   invalidateSbx(SBX);
@@ -225,7 +223,6 @@ async function seedGpu(state: string, set: Record<string, unknown> = {}) {
 }
 /** Nothing else on the host, its one GPU free. */
 async function emptyHost() {
-  await pg`DELETE FROM host_recent_reservations WHERE host_id = ${HOST}`;
   await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`;
   await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${ORG}`;
   await pg`UPDATE hosts SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0 WHERE id = ${HOST}`;
@@ -492,7 +489,6 @@ dbTest('a queued GPU boot is not delivered to an agent that has come back withou
   await seedGpu('stopped', { stopped_at: new Date() });
   expect((await call('start')).status).toBe(200);
   await list(false);   // an older agent registered: api/hosts.ts drops the list
-  await pg`DELETE FROM host_recent_reservations WHERE host_id = ${HOST}`;   // and the start's booking is no longer in flight
   expect(await poll()).toEqual([]);
   const [cmd] = await pg`SELECT status, error_message FROM host_commands WHERE sandbox_id = ${SBX} AND op = 'sandbox.start'`;
   expect(cmd.status).toBe('failed');

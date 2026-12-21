@@ -1,6 +1,5 @@
-// A sandbox's booking on its host is given back once. Driven at the routes and the reconciler's own passes against
-// real Postgres, on one host whose counters must always equal what its live sandboxes hold (scheduler.ts
-// releaseSandboxCapacity).
+// A sandbox's room on its host is given back once: not again by the delete of a stopped sandbox, nor by the passes that
+// restore a failed one. Driven at the routes and the reconciler's own passes against real Postgres.
 import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
@@ -9,8 +8,6 @@ import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test
 import { invalidateSbx, sandboxesRoute } from './api/sandboxes';
 import { hostsRoute } from './api/hosts';
 import { flushAudit } from './audit';
-import { expiredRecentReservations, reconcileHostCapacity, reserveCapacity, reserveHost, scheduleOnHost } from './scheduler';
-import { db } from './db/client';
 import { restoreLostStopSnap, restorePhantomReaped } from './reconciler';
 
 let pg: ReturnType<typeof postgres>;
@@ -45,9 +42,6 @@ const booked = async () => {
   const [r] = await pg`SELECT cpu_allocated AS cpu, ram_allocated_mb AS ram, disk_allocated_gb AS disk, gpu_allocated AS gpu FROM hosts WHERE id = ${HOST}`;
   return [r.cpu, r.ram, r.disk, r.gpu].map(Number);
 };
-/** A minute later: past the grace in which a reservation counts as in flight. */
-const settled = () => pg`DELETE FROM host_recent_reservations WHERE host_id = ${HOST}`;
-const reserve = (tx?: any) => reserveHost({ cpu: 1, ramMb: 512, diskGb: 2 }, tx);
 const ONE = [1, 512, 2, 0], NONE = [0, 0, 0, 0];
 
 beforeAll(async () => {
@@ -89,23 +83,6 @@ dbTest('stop A, start B, delete A: B stays booked', async () => {
   expect(await booked()).toEqual(ONE);
 });
 
-dbTest('a running sandbox deleted: its room comes back when the host confirms, and once', async () => {
-  const a = await boot(), b = await boot();
-  await settled();
-  await send(org, 'DELETE', `/v1/sandboxes/${a}`);
-  expect(await booked()).toEqual([2, 1024, 4, 0]);
-  await hostReports(a, 'sandbox.delete', 'deleted');
-  expect(await booked()).toEqual(ONE);
-  // A capacity recompute between the DELETE and the host's word has given the room back already.
-  await boot();
-  await send(org, 'DELETE', `/v1/sandboxes/${b}`);
-  await settled();
-  await reconcileHostCapacity();
-  expect(await booked()).toEqual(ONE);
-  await hostReports(b, 'sandbox.delete', 'deleted');
-  expect(await booked()).toEqual(ONE);
-});
-
 for (const [who, error, restore] of [
   ['a lost stop snapshot', 'read stop-meta: open /x/stop-meta.json: no such file or directory', restoreLostStopSnap],
   ['a reaped sandbox', 'reaped: VM not in host ownedSandboxes for >60s (host=h1)', restorePhantomReaped],
@@ -120,176 +97,44 @@ for (const [who, error, restore] of [
   });
 }
 
-dbTest('a late DELETE completion leaves a reservation that has no sandbox yet', async () => {
-  const a = await boot();
-  await send(org, 'DELETE', `/v1/sandboxes/${a}`);
-  await settled();
-  await reconcileHostCapacity();
-  expect(await booked()).toEqual(NONE);
-  expect((await reserve())?.id).toBe(HOST);
-  await hostReports(a, 'sandbox.delete', 'deleted');
-  expect(await booked()).toEqual(ONE);
+dbTest('steady traffic leaves nothing booked: what was created and deleted moments ago is given back at once', async () => {
+  for (let i = 0; i < 5; i++) {
+    const id = await boot();
+    await send(org, 'DELETE', `/v1/sandboxes/${id}`);
+    await hostReports(id, 'sandbox.delete', 'deleted');
+    expect(await booked()).toEqual(NONE);
+  }
 });
 
-dbTest('...and one whose transaction is still open when the host reports', async () => {
-  const a = await boot();
-  await send(org, 'DELETE', `/v1/sandboxes/${a}`);
-  await settled();
-  await reconcileHostCapacity();
-  let done: Promise<void> | undefined;
-  await db.transaction(async (tx) => {
-    expect((await reserve(tx))?.id).toBe(HOST);
-    done = hostReports(a, 'sandbox.delete', 'deleted');
-    // Until the report waits for this transaction's lock on the host.
-    for (let i = 0; i < 100; i++) {
-      const [w] = await pg`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`;
-      if (w.n > 0) break;
-      await Bun.sleep(20);
-    }
-  });
-  await done;
-  expect(await booked()).toEqual(ONE);
+// Every other completion releases as it always did: the sandbox's own cpu, ram_mb, disk and GPUs, whatever else the
+// host holds. Only a delete that says the room was given back already releases nothing.
+dbTest('a release is skipped only for a delete that says so, and is otherwise the sandbox\'s size', async () => {
+  const HELD = [10, 10_000, 100, 5], SIZE = [2, 1024, 7, 1];
+  const left = HELD.map((n, i) => n - SIZE[i]!);
+  const cases: Array<[op: string, from: string, to: string, payload: object, released: boolean]> = [
+    ['sandbox.stop', 'stopping', 'stopped', {}, true],
+    ['sandbox.start', 'starting', 'failed-start', {}, true],
+    ['sandbox.create', 'provisioning', 'failed-start', {}, true],
+    ['sandbox.delete', 'stopping', 'deleted', {}, true],          // also one queued before the record existed
+    ['sandbox.delete', 'stopping', 'deleted', { capacityFreed: false }, true],
+    ['sandbox.delete', 'stopping', 'deleted', { capacityFreed: true }, false],
+  ];
+  for (const [op, from, to, payload, released] of cases) {
+    const id = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: from });
+    // burst_ram_mb: more than the release ever gave back, and still gives.
+    await pg`UPDATE sandboxes SET cpu = 2, ram_mb = 1024, burst_ram_mb = 4096, disk_gb = 7, gpus = 1, deleted_at = ${to === 'deleted' ? new Date() : null} WHERE id = ${id}`;
+    await pg`UPDATE hosts SET cpu_allocated = 10, ram_allocated_mb = 10000, disk_allocated_gb = 100, gpu_allocated = 5 WHERE id = ${HOST}`;
+    await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status) VALUES (${`cmd_${id}`}, ${HOST}, ${id}, ${op}, ${pg.json({ sandboxId: id, ...payload })}, 'pending')`;
+    await hostReports(id, op, to);
+    expect([op, payload, await booked()]).toEqual([op, payload, released ? left : HELD]);
+  }
 });
 
-dbTest('a delete keeps the scratch disks of the sandboxes that stay', async () => {
-  const a = await boot(), b = await boot();
-  await pg`INSERT INTO sandbox_scratch_disks (id, org_id, size_gb, host_id, state) VALUES (${b}, ${ORG}, 40, ${HOST}, 'present')`;
-  try {
-    await send(org, 'DELETE', `/v1/sandboxes/${a}`);
-    await settled();
-    await reconcileHostCapacity();
-    expect(await booked()).toEqual([1, 512, 42, 0]);
-    await hostReports(a, 'sandbox.delete', 'deleted');
-    expect(await booked()).toEqual([1, 512, 42, 0]);
-  } finally { await pg`DELETE FROM sandbox_scratch_disks WHERE id = ${b}`; }
-});
-
-// A /resume in place books nothing until the next recompute: what ends that sandbox first gives back nothing either.
-for (const [what, end, left] of [
-  ['stopped', async (id: string) => stop(id), ONE],
-  ['deleted', async (id: string) => { await send(org, 'DELETE', `/v1/sandboxes/${id}`); await hostReports(id, 'sandbox.delete', 'deleted'); }, ONE],
-  ['restored from its backup', async (id: string) => {
-    await pg`UPDATE sandboxes SET region = 'fr-par', backup_state = 'completed', backup_s3_key = 'b/x', last_backup_at = now() WHERE id = ${id}`;
-    invalidateSbx(id);
-    await send(org, 'POST', `/v1/sandboxes/${id}/restore-from-backup`);
-  }, [2, 1024, 4, 0]],
-] as const) {
-  dbTest(`a sandbox ${what} right after its resume leaves its neighbour booked`, async () => {
-    const a = await boot();
-    await stop(a);
-    await boot();
-    await settled();
-    expect(await booked()).toEqual(ONE);
-    await send(org, 'POST', `/v1/sandboxes/${a}/resume`);
-    await hostReports(a, 'sandbox.start', 'running');
-    await end(a);
-    expect(await booked()).toEqual([...left]);
-  });
-}
-
-dbTest('a sandbox stopped right after its resume leaves a reservation that has no sandbox yet', async () => {
-  const a = await boot();
-  await stop(a);
-  await settled();
-  await reconcileHostCapacity();
-  expect(await booked()).toEqual(NONE);
-  await send(org, 'POST', `/v1/sandboxes/${a}/resume`);
-  await hostReports(a, 'sandbox.start', 'running');
-  expect((await reserve())?.id).toBe(HOST);
-  await stop(a);
-  expect(await booked()).toEqual(ONE);
-});
-
-dbTest('a delete leaves an older, larger reservation of a sandbox still being created', async () => {
-  expect((await reserveHost({ cpu: 1, ramMb: 512, diskGb: 20 }))?.id).toBe(HOST);
-  const a = await boot();
-  await send(org, 'DELETE', `/v1/sandboxes/${a}`);
-  await hostReports(a, 'sandbox.delete', 'deleted');
-  await reconcileHostCapacity();
-  const [cpu, ram, disk] = await booked();
-  expect([cpu! >= 1, ram! >= 512, disk! >= 20]).toEqual([true, true, true]);
-});
-
-dbTest('what a release holds back within the grace, the next recompute after it frees', async () => {
-  const a = await boot();
-  await send(org, 'DELETE', `/v1/sandboxes/${a}`);
-  await hostReports(a, 'sandbox.delete', 'deleted');
-  expect(await booked()).toEqual(ONE);
-  await settled();
-  await reconcileHostCapacity();
-  expect(await booked()).toEqual(NONE);
-});
-
-dbTest('a restore leaves its old host to the recompute: a clone that has booked and has no row yet keeps its room', async () => {
-  // 4 GB, all of it promised: A 2 GB, resumed in place and so not booked, and the clone's 2 GB.
-  const { id: a } = await send(org, 'POST', '/v1/sandboxes', { template: TPL, cpu: 1, ram_mb: 2048, disk_gb: 2 });
-  await hostReports(a, 'sandbox.create', 'running');
-  await stop(a);
-  await settled();
-  await reconcileHostCapacity();
-  await pg`UPDATE sandboxes SET region = 'fr-par', backup_state = 'completed', backup_s3_key = 'b/x', last_backup_at = now() WHERE id = ${a}`;
-  await pg`UPDATE hosts SET ram_total_mb = 5120 WHERE id = ${HOST}`; // 4096 for new placements, at 0.8
-  invalidateSbx(a);
-  await send(org, 'POST', `/v1/sandboxes/${a}/resume`);
-  await hostReports(a, 'sandbox.start', 'running');
-  // POST /:id/clone books a named host and writes its row in a later transaction.
-  expect(await reserveCapacity(HOST, { cpu: 1, ramMb: 2048, diskGb: 2, newPlacement: true })).toBe(true);
-  await send(org, 'POST', `/v1/sandboxes/${a}/restore-from-backup`);
-  expect(await booked()).toEqual([2, 4096, 4, 0]);
-  const third = await org.request('/v1/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 2048, disk_gb: 2 }) });
-  expect(third.status).toBe(503);
-});
-
-dbTest('a recount keeps a clone that has booked its named host and has no row yet', async () => {
-  await pg`UPDATE hosts SET ram_total_mb = 6400 WHERE id = ${HOST}`; // 5120 for new placements, at 0.8
-  const make = (ram_mb: number) => org.request('/v1/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ template: TPL, cpu: 1, ram_mb, disk_gb: 2 }) });
-  const started = async (ram_mb: number) => {
-    const r = await make(ram_mb);
-    expect(r.status).toBe(201);
-    const { id } = await r.json() as any;
-    await hostReports(id, 'sandbox.create', 'running');
-    return id as string;
-  };
-  await started(2048);
-  await settled();
-  const small = await started(512);
-  await send(org, 'DELETE', `/v1/sandboxes/${small}`);
-  await hostReports(small, 'sandbox.delete', 'deleted');
-  // POST /:id/clone, between its booking and its row.
-  expect(await reserveCapacity(HOST, { cpu: 1, ramMb: 2048, diskGb: 2, newPlacement: true })).toBe(true);
-  // Refused, and so a recount: the deleted sandbox's own reservation is still in flight.
-  expect((await make(1024)).status).toBe(503);
-  expect((await booked())[1]).toBeGreaterThanOrEqual(4096);
-  await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'resuming' })
-    .then((id) => pg`UPDATE sandboxes SET ram_mb = 2048 WHERE id = ${id}`);
-  expect((await make(1536)).status).toBe(503);
-  // Past the grace only the two that run are booked, and what fits beside them is taken.
-  await settled();
-  await reconcileHostCapacity();
-  expect((await booked())[1]).toBe(4096);
-  expect((await make(1024)).status).toBe(201);
-});
-
-dbTest('a named host reservation is on record exactly when it is booked', async () => {
-  const rows = async () => (await pg`SELECT cpu, ram_mb, disk_gb FROM host_recent_reservations WHERE host_id = ${HOST}`).map((r) => [r.cpu, r.ram_mb, r.disk_gb]);
-  const ask = { cpu: 1, ramMb: 512, diskGb: 2 };
-  expect(await reserveCapacity(HOST, { ...ask, ramMb: 1 << 30 })).toBe(false);
-  expect(await rows()).toEqual([]);
-  await db.transaction(async (tx) => { await reserveCapacity(HOST, ask, tx); throw new Error('undo'); }).catch(() => {});
-  expect([await rows(), await booked()]).toEqual([[], NONE]);
-  expect(await reserveCapacity(HOST, ask)).toBe(true);
-  expect(await rows()).toEqual([[1, 512, 2]]);
-  expect((await scheduleOnHost(HOST, ask))?.hostId).toBe(HOST);
-  expect(await rows()).toEqual([[1, 512, 2], [1, 512, 2]]);
-  expect(await booked()).toEqual([2, 1024, 4, 0]);
-  // A create the scheduler places writes the one it always did.
-  await settled();
-  await send(org, 'POST', '/v1/sandboxes', { template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2 });
-  expect(await rows()).toEqual([[1, 512, 2]]);
-  // The reconciler's cleanup leaves none past the grace.
-  await pg`UPDATE host_recent_reservations SET at = at - interval '16 seconds' WHERE host_id = ${HOST}`;
-  await db.execute(expiredRecentReservations());
-  expect(await rows()).toEqual([]);
+dbTest('a delete says whether the sandbox still held its room', async () => {
+  for (const [state, freed] of [['running', undefined], ['stopping', undefined], ['starting', undefined], ['stopped', true], ['failed-start', true]] as const) {
+    const id = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state });
+    await send(org, 'DELETE', `/v1/sandboxes/${id}`);
+    const [cmd] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.delete'`;
+    expect([state, cmd.payload.capacityFreed]).toEqual([state, freed]);
+  }
 });
