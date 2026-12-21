@@ -906,11 +906,13 @@ export async function sampleUptime(
     ? sql`,
                       (SELECT value #>> '{}' FROM app_config WHERE key = ${K.COMPACT_READ_FROM}) AS boundary_txt`
     : sql``;
-  // The GPUs of every sandbox on a GPU host, { id: gpus }, or null. In the candidate read and so in its snapshot: read
+  // The GPUs of the candidates that have any, { id: gpus }, or null. In the candidate read and so in its snapshot: read
   // after it, a DELETE in between took a sandbox's last GPU interval with it. On the statement's one row and not a
-  // column of each candidate, whose walk stays an index-only scan; a fleet without GPUs pays one look at `hosts`.
-  const gpuCounts = sql`(SELECT json_object_agg(g.id, g.gpus) FROM ${sandboxes} g WHERE g.gpus > 0 AND g.deleted_at IS NULL
-                            AND g.host_id IN (SELECT id FROM hosts WHERE gpu_total > 0 OR gpu_allocated > 0 OR jsonb_typeof(metadata->'gpus') = 'array'))`;
+  // column of each candidate, whose walk stays an index-only scan. The EXISTS does not depend on the row, so a fleet
+  // without GPUs looks at `hosts` once and at no sandbox.
+  const gpuCounts = sql`(SELECT json_object_agg(gpu_s.id, gpu_s.gpus) FROM c JOIN ${sandboxes} gpu_s ON gpu_s.id = c.id
+                          WHERE c.state IN ('running', 'stopping') AND gpu_s.gpus > 0
+                            AND EXISTS (SELECT 1 FROM hosts WHERE gpu_total > 0 OR gpu_allocated > 0 OR jsonb_typeof(metadata->'gpus') = 'array'))`;
   // NO METERING AT ALL. Not "meter but do not persist" — nothing runs: no
   // watermark moves, no credit is debited, no row is written. While billing is
   // not live, a per-minute accounting loop over usage nobody is charged for is
