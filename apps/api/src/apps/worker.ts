@@ -303,7 +303,10 @@ async function step(c: Claim): Promise<Next> {
   if (app.deletedAt && pending) return end(c, 'cancelled', { code: 'cancelled', message: 'the app was deleted' });
   // EXPERIMENTAL Apps needs both switches at each step, including work queued
   // before an org lost its grant. Finish claimed operations; never block cleanup.
-  if (pending && !appsEnabled(app.orgId)) return 5000;
+  if (pending && !appsEnabled(app.orgId)) {
+    if (c.d.releaseSandboxId && await endReleaseVm(c)) await c.write({ releaseSandboxId: null });
+    return 5000;
+  }
   switch (c.d.status) {
     case 'queued': return begin(c, app);
     case 'building': return c.d.source.kind === 'static' ? unpack(c, app, c.d.source) : build(c, app);
