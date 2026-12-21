@@ -210,13 +210,13 @@ import {
   matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream, drainSandboxProxy,
   prepareSandboxProxyUpstream, abandonSandboxProxyUpstream,
-  touchActivity,
+  touchActivity, customSiteRefusal,
 } from './sandboxProxy';
 import { edgeLegMetricLines } from './edgeTls';
 import { sharedfsTlsMetricLines } from './vol/sharedfsTls';
 import { PREVIEW_WS_SERVE_LIMITS } from '../../edge/src/guestWebSocket';
 import { edgeListenPort, edgeAuthority } from './edgePort';
-import { tlsAsk } from './tlsAsk';
+import { appsTlsAsk, edgeTlsAsk, tlsAsk } from './tlsAsk';
 import { cachedProbe } from './probeCache';
 import { buildInfo, healthHandler } from './health';
 import { workersRoute } from './api/workers';
@@ -1534,6 +1534,10 @@ const healthProbe = cachedProbe(HEALTH_TTL_MS, async (): Promise<{ ok: boolean; 
 // answer is a 200/403 with nothing in it, and a caller from anywhere else is
 // held to a per-IP rate (429). See src/tlsAsk.ts.
 app.get('/internal/tls-ask', tlsAsk);
+// The same for an app's custom domain, and for either kind (Caddy has one global
+// ask: infra/caddy/install-custom-domains.sh). Answered only to a TLS edge on this machine.
+app.get('/internal/apps/tls-ask', appsTlsAsk);
+app.get('/internal/edge/tls-ask', edgeTlsAsk);
 
 app.get('/health', healthHandler(healthProbe, buildInfo(SOURCE_VERSION)));
 
@@ -4113,6 +4117,14 @@ const server = Bun.serve(scopeServe({
     const headers = new Headers(req.headers);
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
+    // Set by the front proxy's site for customers' hostnames, the only way one of
+    // them reaches us (infra/caddy/install-custom-domains.sh). With it the request
+    // is a custom domain's or nobody's, never the API's; without it nothing here
+    // looks at the Host any differently than before custom domains existed. So a
+    // client that sends it itself, past a front proxy that does not strip it, only
+    // turns its own request into a 404: it can take nothing from anyone else.
+    const customSite = headers.has('x-pt-custom-site');
+    headers.delete('x-pt-custom-site');
     headers.delete(PLANTED_SESSION_HEADER);
     if (planted) headers.set(PLANTED_SESSION_HEADER, planted.names.join(','));
     // The request-body cap for every route but a volume file PUT (Bun's own cap is the larger one).
@@ -4144,7 +4156,8 @@ const server = Bun.serve(scopeServe({
       // with the same matchers the routing below uses, so the gate and the
       // router can never disagree about what a preview host is.
       isPreviewHost = Boolean(
-        matchProxyHost(incomingHost) ||
+        // A visitor's request to a customer's site: it never reaches the API (below), so the API's rates are not its.
+        matchProxyHost(incomingHost) || customSite ||
         (e2bDomainConfigured() && cfgBool(K.COMPAT_E2B_ENABLED) &&
           (!!matchEnvdHost(incomingHost) || matchE2bApiHost(incomingHost) || !!matchE2bServiceHost(incomingHost))));
       const limited = preAuthGate(reqWithPeer, req.method, url, isPreviewHost);
@@ -4172,6 +4185,17 @@ const server = Bun.serve(scopeServe({
       if (denied) return denied;
     } catch (e: any) {
       console.warn(`[verifygate] gate error (fail-open): ${e?.message ?? e}`);
+    }
+
+    // Custom domains for apps (apps/domains.ts), by the customers' site alone: a
+    // verified hostname goes on to the preview gateway below, over HTTP and
+    // WebSocket; any other name that is no guest's is answered here.
+    const host = req.headers.get('host') ?? '';
+    const guest = matchProxyHost(host) || (e2bDomainConfigured() && cfgBool(K.COMPAT_E2B_ENABLED) && (matchEnvdHost(host) || matchE2bServiceHost(host)));
+    const custom = customSite && !guest;
+    if (custom) {
+      const refusal = await customSiteRefusal(host, reqWithPeer.headers);
+      if (refusal) return refusal;
     }
 
     // e2b-compatibility host routing (flags.compat_e2b_enabled + PT_E2B_DOMAIN).
@@ -4244,7 +4268,7 @@ const server = Bun.serve(scopeServe({
     // domain of their own (appDomain.ts), so either setting alone turns this on.
     {
       const incomingHost = req.headers.get('host') ?? '';
-      if (matchProxyHost(incomingHost)) {
+      if (custom || matchProxyHost(incomingHost)) {
         // WebSocket upgrade — must be done from the Bun.serve fetch handler
         // (only `srv.upgrade()` has the raw connection). HTTP path
         // (proxySandboxRequest) opens a fresh TCP socket to the host edge
