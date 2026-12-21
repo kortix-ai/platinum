@@ -2,7 +2,8 @@
 checks_apps.py, whose rules hold here too: Apps is turned on for this org alone, and put back after."""
 import time
 
-from checks_apps import DEPLOY_S, IMAGE, apps_on
+from checks_apps import DEPLOY_S, IMAGE, _named, apps_on
+from checks_deep_volumes import _VOL, Vols
 from core import Fail, check
 
 
@@ -49,3 +50,28 @@ def mcp_tools(ctx):
         err, text, _ = _mcp(ctx, "app_delete", app_id=me)
         if err or ctx.req("GET", f"/v1/apps/{me}", retry_503=False)[0] != 404:
             raise Fail(f"app_delete: {text[:300]}")
+
+
+@check("apps.mcp_volumes", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_volumes(ctx):
+    """Over MCP an app gets a volume read-only and shows it; a writable mount of one that is not shared is refused, and says what to do."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            with apps_on(ctx) as apps:
+                name, _ = vols.make("app-mcp")
+                made = {"slug": f"giga-mcpv-{int(time.time())}", "port": 80, "source": {"kind": "image", "image": IMAGE}}
+                err, text, _ = _mcp(ctx, "app_deploy", **made, volumes={"/data": name})
+                _named(apps, made["slug"])  # accepted after all: deleted with the others
+                if not err or "mount this one with read_only" not in text:
+                    raise Fail(f"a writable mount of a volume that is not shared: {text[:300]}")
+                err, text, a = _mcp(ctx, "app_deploy", **made, volumes={"/data": {"volume": name, "read_only": True}}, wait=True)
+                _named(apps, made["slug"])
+                if err or (a.get("deployment") or {}).get("status") != "live":
+                    raise Fail(f"app_deploy with a volume, waited, answered {text[:300]}")
+                _, text, r = _mcp(ctx, "app_exec", app_id=a["app_id"], cmd=["sh", "-c", "touch /data/x"])
+                _, shown, now = _mcp(ctx, "app_get", app_id=a["app_id"])
+                if "read-only file system" not in text.lower() or (now.get("volumes") or {}).get("/data", {}).get("read_only") is not True:
+                    raise Fail(f"a write to the read-only mount: {text[:200]}; app_get shows {now.get('volumes')}")
+        finally:
+            vols.cleanup()

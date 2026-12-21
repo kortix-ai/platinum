@@ -94,13 +94,14 @@ export class Rig {
     await this.pg.begin(async (t: any) => {
       await t`SET LOCAL session_replication_role = replica`;
       await t`DELETE FROM app_deployment_logs WHERE deployment_id IN (SELECT id FROM app_deployments WHERE org_id = ${this.org})`;
+      await t`DELETE FROM app_site_files WHERE site_id IN (SELECT id FROM app_sites WHERE org_id = ${this.org})`;
       await t`DELETE FROM app_runtime WHERE app_id IN (SELECT id FROM apps WHERE org_id = ${this.org})`;
       await t`DELETE FROM app_custom_domains WHERE org_id = ${this.org}`;
       for (const tbl of ['sandbox_billing_watermark', 'sandbox_idempotency_keys', 'billing_events']) {
         await t`DELETE FROM ${t(tbl)} WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${this.org})`;
       }
       await t`DELETE FROM host_commands WHERE host_id = ${this.host}`;
-      for (const tbl of ['app_deployments', 'apps', 'sandbox_spawn_admissions', 'sandboxes', 'templates']) await t`DELETE FROM ${t(tbl)} WHERE org_id = ${this.org}`;
+      for (const tbl of ['app_deployments', 'app_sites', 'apps', 'sandbox_spawn_admissions', 'sandboxes', 'templates']) await t`DELETE FROM ${t(tbl)} WHERE org_id = ${this.org}`;
       await t`DELETE FROM host_recent_reservations WHERE host_id = ${this.host}`;
       await t`DELETE FROM hosts WHERE id = ${this.host}`;
       await t`DELETE FROM credit_accounts WHERE org_id = ${this.org}`;

@@ -83,6 +83,11 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   insufficient_scope: 'the key or sign-in lacks a scope this needs',
   forbidden: 'the key or sign-in may not do this',
   unauthorized: 'the API key is missing, invalid or revoked',
+  invalid_volume_mount: 'a volume mount is not valid: an app mount takes volume, read_only and subdir',
+  volume_not_found: 'a volume named in volumes does not exist',
+  volume_not_shared: 'an app can write only to a shared volume (a Drive): name one, or mount this one with read_only',
+  volume_out_of_scope: 'a volume named in volumes is outside what this key may use',
+  volumes_changed: "the app's volumes were changed while this waited: look at it with app_get, then try again",
   invalid_hostname: 'that is not a hostname an app can have',
   domain_taken: 'that hostname is verified for another app',
   domain_exists: 'that hostname is already added to this app',
@@ -446,13 +451,18 @@ const sourceSchema = z.discriminatedUnion('kind', [
   }),
   z.object({ kind: z.literal('source'), context_s3_key: z.string().min(1).max(1024), dockerfile: z.string().min(1).max(256).optional() }),
 ]);
+// The API's own limits (vol/mounts.ts, vol/paths.ts): an edit sends every mount, so a tighter one here would lock out an app that has more.
+const volumesSchema = firstIssue(z.record(
+  z.string().min(2).max(1024).regex(/^\//, 'an absolute path in the app'),
+  z.union([z.string().min(1).max(128), z.object({ volume: z.string().min(1).max(128), read_only: z.boolean().optional(), subdir: z.string().max(4096).optional() })]),
+).refine((o) => Object.keys(o).length <= 64, 'at most 64 mounts'));
 const sleepSchema = z.number().int().min(0).max(1440).nullable().optional()
   .describe('Minutes without traffic before the app sleeps (1-1440); 0 or null: it never sleeps.');
 
 /** app_deploy's settings that go to the API as they are, on a create and on an edit. */
 const SETTINGS = [
   'name', 'source', 'health_path', 'health_allow_auth', 'auto_deploy', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes',
-  'access_mode', 'access_secret',
+  'access_mode', 'access_secret', 'volumes',
 ] as const;
 /** Those no release is made from: changing them deploys nothing (NOT_IN_RELEASE in the API's api/apps.ts). */
 const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'sleep_after_minutes', 'access_mode', 'access_secret']);
@@ -504,6 +514,8 @@ function waitedNotLive(d: AppDeploymentRef | undefined | null, waited: boolean):
   return waited && d && d.status !== 'live' ? new AppDeploymentNotLiveError(d, null) : null;
 }
 
+const mountNames = (a: AppInfo) => Object.entries(a.volumes ?? {}).map(([p, v]) => `${p}=${v.volume}${v.subdir ?? ''}${v.read_only ? ' (read-only)' : ''}`);
+
 /** The app's settings as tool text: env as key names only, no webhook secret, no URL credential. */
 function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   const lines = [
@@ -514,6 +526,7 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   ];
   lines.push(`sleep_after_minutes: ${a.sleep_after_minutes || 'never'}`);
   lines.push(`access: ${a.access_mode}${a.has_access_secret ? ' (its secret is stored)' : ''}`);
+  lines.push(`volumes: ${namesLine(mountNames(a))}`);
   lines.push(`runtime_env: ${keysLine(rt)}`);
   if (Object.keys(bt).length) lines.push(`build_env: ${keysLine(bt)}`);
   lines.push(`auto_deploy: ${a.auto_deploy}${a.auto_deploy_paused_by ? ` (paused by ${a.auto_deploy_paused_by})` : ''}`);
@@ -553,7 +566,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
 
   if (can('read')) server.registerTool('app_get', {
     title: 'Get app',
-    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, and its latest releases.",
+    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, volumes and its latest releases.",
     inputSchema: { app_id: appIdSchema },
     annotations: { readOnlyHint: true },
   }, async ({ app_id }) => {
@@ -563,12 +576,19 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       const deployments = recentDeployments(a, 10);
       const rt = envKeys(a.runtime_env), bt = envKeys(a.build_env);
       const lines = [...appLines(a, rt, bt), '--- releases ---', ...(deployments.length ? deployments.map(deploymentLine) : ['(none)'])];
-      return answer(lines, {
+      const mounts = mountNames(a);
+      const r = answer((shown) => {
+        // Sent back with one mount added, a cut list would remove the mounts it does not show.
+        const n = Object.keys(shown.volumes).length, cut = n < mounts.length || namesLine(mounts) !== (mounts.join(', ') || 'none');
+        return cut ? [`[NOT all volumes are shown: the app has ${mounts.length} mounts. app_deploy replaces every mount, so do not send this list back]`, ...lines] : lines;
+      }, {
         ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath,
         sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
         auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by,
-        runtime_env: rt, build_env: bt, deployments,
-      }, ['runtime_env', 'build_env', 'deployments']);
+        volumes: a.volumes ?? {}, volumes_cut: false, runtime_env: rt, build_env: bt, deployments,
+      }, ['runtime_env', 'build_env', 'deployments', 'volumes']);
+      const data = r.structuredContent as { volumes?: object } | undefined;
+      return data?.volumes && Object.keys(data.volumes).length < mounts.length ? { ...r, structuredContent: { ...data, volumes_cut: true } } : r;
     } catch (e) { return errResult(e, app_id); }
   });
 
@@ -809,6 +829,9 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       access_mode: z.enum(APP_ACCESS_MODES).optional()
         .describe('Who may open the URL. public: anyone (the default). password: a visitor who enters access_secret. token: a request that sends it.'),
       access_secret: z.string().min(8).max(512).optional().describe('The password or token. Never shown again.'),
+      volumes: volumesSchema.nullable().optional()
+        .describe('Path in the app → volume, by name or id, or { volume, read_only?, subdir? }. Without read_only it must be a shared volume (a Drive). '
+          + 'Replaces every mount: send all of them (app_get has the current ones). null removes them.'),
       wait: z.boolean().default(false),
     },
     outputSchema: { ...appOut, created: z.boolean(), deployment: refOut, env_keys: z.array(z.string()), truncated: z.boolean(), note: z.string().optional() },

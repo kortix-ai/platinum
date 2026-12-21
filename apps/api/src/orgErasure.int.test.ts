@@ -15,6 +15,7 @@ import { DB_READY, dbTest, intPg } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { loadConfig, K, __setConfigValueForTest } from './config';
 import { flushAudit } from './audit';
+import { siteHome } from './apps/siteStore';
 import {
   orgErasurePass, orgErasureInventory, orgErasurePlan, rowlessSandboxSweep, orphanTemplateCopySweep,
   __setOrgErasureStoreForTest, type ErasureStore,
@@ -70,6 +71,8 @@ async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = 
     `${PREFIX}/vol/${orgId}/vol_x/commits/c1/commit.json`,
     `${PREFIX}/templates/${templateId}/rootfs.manifest`,
     `${PREFIX}/backups/sbx_gone_${orgId.slice(-6)}.tar.zst`,
+    `${PREFIX}/${await siteHome()}apps/sites/${orgId}/site_x/${'c'.repeat(64)}`,
+    `${PREFIX}/${await siteHome()}static-bundles/${orgId}/01JTESTKEY0000000000000000.tar.gz`,
   ];
   for (const k of keys) objects.add(k);
   s.keys = keys;
@@ -102,6 +105,10 @@ async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = 
   await pg`INSERT INTO oidc_trusts (id, org_id, issuer, audience, subject_pattern, scopes, ttl_seconds)
            VALUES (${'oidc_' + orgId}, ${orgId}, 'https://token.actions.githubusercontent.com', 'platinum', 'repo:acme/*', '["*"]'::jsonb, 600)`;
   await pg`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${'app_' + orgId}, ${orgId}, ${'a' + orgId.slice(-8).toLowerCase()}, '{}'::jsonb, 3000)`;
+  await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, site_id)
+           VALUES (${'dpl_' + orgId}, ${'app_' + orgId}, ${orgId}, 1, '{}'::jsonb, 'live', ${'site_' + orgId})`;
+  await pg`INSERT INTO app_sites (id, app_id, org_id) VALUES (${'site_' + orgId}, ${'app_' + orgId}, ${orgId})`;
+  await pg`INSERT INTO app_site_files (site_id, path, sha256, size_bytes, content_type) VALUES (${'site_' + orgId}, 'index.html', ${'c'.repeat(64)}, 1, 'text/html')`;
   await pg`INSERT INTO browser_profiles (id, org_id, name) VALUES (${'bp_' + orgId}, ${orgId}, 'shop login')`;
   const userId = s.userId;
   await pg`INSERT INTO bauth_user (id, email) VALUES (${userId}, ${userId + '@example.test'})`;
@@ -196,7 +203,7 @@ afterAll(async () => {
       await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ANY(${s.sandboxes})`;
       for (const t of ['sandbox_secret_bindings', 'sandbox_schedules', 'browser_recordings', 'browsers', 'orphan_backups',
                        'runner_installations', 'api_keys', 'webhook_deliveries', 'webhooks', 'oidc_trusts', 'apps',
-                       'browser_profiles', 'org_erasures', 'billing_events', 'volume_directory']) {
+                       'app_sites', 'browser_profiles', 'org_erasures', 'billing_events', 'volume_directory']) {
         await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [s.orgId]);
       }
       await pg`DELETE FROM snapshots WHERE sandbox_id = ANY(${s.sandboxes})`;
@@ -223,7 +230,7 @@ describe('org erasure (DPA Section 6)', () => {
       const inv = before[s.orgId];
       for (const k of ['sandboxes', 'durable_snapshots', 'volumes', 'template_regions', 'browsers', 'browser_recordings',
                        'api_keys', 'webhooks', 'webhook_deliveries', 'org_secrets', 'sandbox_secret_bindings', 'oidc_trusts',
-                       'apps', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
+                       'apps', 'app_deployments', 'app_sites', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
                        'templates', 'sandbox_schedules', 'runner_installations', 'orphan_backups']) {
         expect(inv[k], `${s.orgId} ${k}`).toBeGreaterThan(0);
       }
@@ -248,6 +255,7 @@ describe('org erasure (DPA Section 6)', () => {
       expect(r.remaining.sandboxes).toBe(3);
       expect(r.remaining.api_keys).toBe(1);
       expect(r.remaining.volume_objects).toBe(2);
+      expect(r.remaining.static_site_objects).toBe(2);
     }
     for (const s of [A, B, C, I]) {
       expect(nonZero(await orgErasureInventory(s.orgId, { home: true }))).toEqual(nonZero(before[s.orgId]));
@@ -268,6 +276,7 @@ describe('org erasure (DPA Section 6)', () => {
     // Nothing of A is left: every row kind and every object.
     expect(nonZero(await orgErasureInventory(A.orgId, { home: true }))).toEqual({});
     expect(objectsOf(A)).toEqual([]);
+    expect((await pg`SELECT 1 FROM app_site_files WHERE site_id = ${'site_' + A.orgId}`).length).toBe(0);
     const [env] = await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${A.orgId}`;
     expect(env.n).toBe(0);
     const [tpl] = await pg`SELECT count(*)::int AS n FROM templates WHERE org_id = ${A.orgId}`;
