@@ -11,8 +11,15 @@ setDefaultTimeout(60_000);
 const realInvm = { ...(await import('../invmAgent')) };
 let guest: () => Promise<any> = async () => ({ ok: true, exit_code: 0, stdout: 'hello\n', stderr: '' });
 mock.module('../invmAgent', () => ({ ...realInvm, execInvm: () => guest() }));
-const github = await import('../apps/github');
-mock.module('../apps/github', () => ({ ...github, patAccount: async (t: string) => { if (t === 'bad') throw new Error('401'); return { login: 'me' }; } }));
+// GitHub's API: whose token it is, and one repository.
+const realFetch = globalThis.fetch;
+let githubDown = false;
+globalThis.fetch = (async (input: any, init?: any) => {
+  const url = new URL(typeof input === 'string' ? input : input.url ?? input);
+  if (url.host !== 'api.github.com') return realFetch(input, init);
+  if (githubDown || new Headers(init?.headers).get('authorization')?.endsWith('bad')) return Response.json({ message: 'Bad credentials' }, { status: 401 });
+  return Response.json(url.pathname === '/user' ? { login: 'me' } : [{ id: 1, full_name: 'me/shop', name: 'shop', private: true, default_branch: 'main', clone_url: 'https://github.com/me/shop.git', html_url: 'https://github.com/me/shop' }]);
+}) as typeof fetch;
 
 const pg = intPg(4), rig = new Rig(pg);
 beforeAll(async () => {
@@ -21,7 +28,7 @@ beforeAll(async () => {
   const { TUNING } = await import('../apps/worker');
   Object.assign(TUNING, { pollMs: 60, drainMs: 600, healthMaxMs: 1500, leaseMs: 3000 });
 });
-afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); });
+afterAll(async () => { if (DB_READY) { await pg`DELETE FROM git_connections WHERE org_id = ${rig.org}`; await rig.down(); } globalThis.fetch = realFetch; await pg.end(); });
 
 dbTest('every operation answers as the reference says', async () => {
   const { answered } = await import('../apps/documented');
@@ -37,8 +44,12 @@ dbTest('every operation answers as the reference says', async () => {
   await call(400, 'POST', '/connections', { token: 'bad' });
   await call(400, 'POST', '/connections', {});
   await call(200, 'GET', '/connections');
+  expect((await call(200, 'GET', `/connections/${conn.id}/repos`)).repos).toHaveLength(1);
+  githubDown = true;
+  await call(502, 'GET', `/connections/${conn.id}/repos`);
   await call(200, 'DELETE', `/connections/${conn.id}`);
   await call(404, 'DELETE', '/connections/gc_none');
+  await call(404, 'GET', '/connections/gc_none/repos');
   await call(400, 'GET', '/github/install');
 
   // An app's life.
@@ -78,10 +89,10 @@ dbTest('every operation answers as the reference says', async () => {
   await rig.until('its VM down', async () => (await rig.vms()).every((v) => v.state === 'stopped'));
   await call(409, 'GET', `/${a.id}/logs`);
   await call(200, 'POST', `/${a.id}/start`, {});
-  rig.builds.set('nginx:1.29', { ms: 60_000 });
+  rig.builds.set('*', { ms: 60_000 });
   const slow = await call(202, 'POST', `/${a.id}/deploy`, { source: image('1.29') });
   await call(202, 'POST', `/${a.id}/deployments/${slow.deployment.id}/cancel`, {});
-  rig.builds.set('nginx:1.30', { fail: 'no such image' });
+  rig.builds.set('*', { fail: 'no such image' });
   await call(502, 'POST', `/${a.id}/deploy?wait_for_state=live`, { source: image('1.30') });
   await call(502, 'POST', '/?wait_for_state=live', { slug: rig.slug(), port: 80, source: image('1.30') });
   await call(200, 'GET', `/${a.id}`);

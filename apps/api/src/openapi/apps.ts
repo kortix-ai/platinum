@@ -189,6 +189,11 @@ export const OPERATIONS: Record<string, AppOperation> = {
   'DELETE /v1/apps/connections/{cid}': {
     summary: 'Delete a Git connection', answers: { ...writes, 200: ok('Deleted.', z.strictObject({ id: z.string(), deleted: z.literal(true) })), 404: refusal('No such connection, or the organization does not have Apps.', ['not_found'], {}, true) },
   },
+  'GET /v1/apps/connections/{cid}/repos': {
+    summary: 'List the repositories a Git connection can read', says: 'The first 100.',
+    answers: { ...signedIn, 200: ok('The repositories.', z.strictObject({ repos: z.array(z.strictObject({ full_name: z.string(), private: z.boolean(), default_branch: z.string(), clone_url: z.string().describe('For source.repo.') })) })),
+      404: refusal('No such connection, or the organization does not have Apps.', ['not_found'], {}, true), 502: refusal('GitHub did not answer, or no longer takes the credential.', ['github_error']) },
+  },
   'GET /v1/apps/github/install': {
     summary: 'Start connecting GitHub', says: 'For a signed-in person: an API key without a user cannot finish it.',
     answers: { ...signedIn, 200: ok('Where to send the browser.', z.strictObject({ url: z.string() })), 400: refusal('It cannot be started:', ['github_app_unconfigured', 'user_required']), 404: refusal('The organization does not have Apps.', ['not_found']) },
