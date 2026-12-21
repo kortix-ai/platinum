@@ -1350,6 +1350,21 @@ export const sandboxProcessIdempotencyKeys = pgTable('sandbox_process_idempotenc
   createdAtIdx:    index('sbx_proc_idem_created_at_idx').on(t.createdAt),
 }));
 
+// Internal regional fencing foundation; no public create writer uses it yet.
+// A closed generation is permanent. No FK/TTL/cascade: deleting an object or
+// erasing an org must not let a paused old initializer reopen its generation.
+// Only opaque operation/resource identities are retained; never request bodies.
+export const regionalCreateGenerations = pgTable('regional_create_generations', {
+  orgId: text('org_id').notNull(),
+  operationId: text('operation_id').notNull(),
+  generation: bigint('generation', { mode: 'bigint' }).notNull(),
+  closedAt: timestamp('closed_at', { withTimezone: true }),
+  resourceId: text('resource_id'),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.operationId, t.generation] }),
+  generationCk: check('regional_create_generations_positive_ck', sql`${t.generation} > 0`),
+}));
+
 // In-flight admissions for POST /v1/sandboxes when the create skips the
 // per-org spawn lock (limits.spawn_skip_lock_unlimited_orgs). One row per
 // create that the in-flight cap admitted and whose sandbox row is not

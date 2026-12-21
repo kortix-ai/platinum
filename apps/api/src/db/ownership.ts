@@ -136,6 +136,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'cell_states',
   // in-flight create admissions: counted with this region's sandboxes rows
   'sandbox_spawn_admissions',
+  // Permanent opaque generation fences, locked with the owning region's create transaction.
+  'regional_create_generations',
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments', 'app_deployment_logs', 'app_runtime', 'app_vms', 'app_sites', 'app_site_files',
   // a browser is its sandbox plus a name: written where the sandbox is
   'browsers',
