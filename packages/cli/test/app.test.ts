@@ -81,6 +81,21 @@ describe('pt app', () => {
     expect(r.err).toContain('auto-deploy is paused');
   });
 
+  test('create and deploy refuse a flag they would drop, before asking the API anything', async () => {
+    for (const [args, says] of [
+      [['create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--prot', '90'], 'unknown flag --prot'],
+      [['create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--port', '90'], '--port was given more than once'],
+      [['deploy', 'app_1', '--wait', 'false'], 'unexpected "false"'],
+      [['--wait', 'deploy', 'app_1'], '--wait goes after `pt app deploy`'],
+    ] as const) {
+      const r = await pt(...args);
+      expect([args, r.code, r.err.includes(says)]).toEqual([args, 1, true]);
+    }
+    expect(calls.filter((c) => c.path.startsWith('/v1/'))).toEqual([]);
+    await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--env', 'A=1', '--env', 'B=2,C=3', '--no-input', '-q');
+    expect(calls.filter((c) => c.method === 'POST').at(-1)!.body.runtime_env).toEqual({ A: { value: '1' }, B: { value: '2' }, C: { value: '3' } });
+  });
+
   test('cancel finds the deployment that is running', async () => {
     await pt('cancel', 'app_1');
     expect(calls.at(-1)!.path).toBe('/v1/apps/app_1/deployments/dpl_1/cancel');
