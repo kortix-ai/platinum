@@ -5854,12 +5854,11 @@ func handle(ctx context.Context, c hostCommand) {
 					kv["suppressedRepeats"] = strconv.Itoa(suppressed)
 				}
 				told := reportedError(c, errMsg)
-				err := fmt.Errorf("host-command %s failed: %s", c.Op, told)
 				if told != errMsg && obsIsNoise(errMsg) {
 					// The words obsFilterNoise goes by are no longer in it.
-					logWarn(err, "host-command", kv)
+					logWarn(fmt.Errorf("host-command %s failed: %s", c.Op, told), "host-command", kv)
 				} else {
-					captureErr(err, "host-command", kv)
+					captureErr(fmt.Errorf("host-command %s failed: %s", c.Op, told), "host-command", kv)
 				}
 			}
 		}
