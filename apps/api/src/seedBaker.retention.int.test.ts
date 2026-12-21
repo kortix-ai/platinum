@@ -154,6 +154,7 @@ dbTest('refresh transfers warm-config fields, not a template build specification
     templateId: id, ownerOrgId: orgId, cpu: 2, ramMb: 768, diskGb: 3,
     readyCmd: condition.cmd, readyCmdTimeoutSec: 17, envVars: env,
   });
+  console.log(JSON.stringify({ statefulRefreshReceivedBytes: received }));
   expect(received).toBeLessThan(100_000);
 });
 
