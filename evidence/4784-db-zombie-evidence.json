@@ -54,7 +54,7 @@
       "commit": "f916313e3db66c2acb643c6238422a43daa3acfb",
       "result": "pass",
       "detail": "Candidate bundle in one owned 1 CPU/512 MB guest: 4 tests pass, 20 retained samples; deleted and GET returned 404. Synthetic DB rows and loopback Sentry; not shared CP rollout proof.",
-      "source": "run pdev-zombie-e29769c8ae4c, db.zombie_evidence_candidate, wall 14415 ms; live-dev-847cdcc.json"
+      "source": "Standalone giga copy with GIGA_REPO=candidate checkout, run pdev-zombie-1ed49145912a, db.zombie_evidence_candidate, wall 16692 ms; live-dev-staged.json"
     },
     {
       "kind": "ci",
