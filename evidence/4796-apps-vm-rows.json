@@ -1,0 +1,102 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-vm-rows",
+  "pr": 4796,
+  "commit": "8be198eff5b38a3fe34f25a900c9db3e3a0afe3f",
+  "claim": "Each VM of an app has a row, so an app can have several: one lost of two was replaced in 10.3 s with no new release. After an update from main, a deploy of an app with one VM lost 0 of 3,060 visits.",
+  "metrics": [
+    {
+      "name": "database statements of one health check of an app with one VM, a minute's sample included",
+      "unit": "statements",
+      "before": 13,
+      "after": 15,
+      "n": 20,
+      "where": "local",
+      "source": "Postgres' own statement log over 20 checks of one healthy app in the test rig; before is 5a37941b9, after is d6197b6b3, an earlier head of this stack; 14 in a check without the sample"
+    },
+    {
+      "name": "until the place of a deleted VM of two was filled and both served",
+      "unit": "s",
+      "after": 10.3,
+      "n": 1,
+      "where": "local",
+      "source": "apps_vm_replaced_s of apps.several_vms on a local stack of 81a500fcd, the last commit of this stack, with real VMs, 2026-12-21, 15:23 to 15:27 UTC"
+    },
+    {
+      "name": "visits lost while an app made on main was deployed after the update to this version",
+      "unit": "visits",
+      "after": 0,
+      "n": 3060,
+      "where": "local",
+      "source": "a script on a local stack with real VMs, updated from main baa10523b to b9bc9012d, an earlier head of this stack, 2026-12-21 14:13 to 14:18 UTC; 7 apps kept their VM and its process"
+    },
+    {
+      "name": "older deploy worker beside this one, each killed inside a deploy the other had to finish: cases that passed",
+      "unit": "cases",
+      "after": 15,
+      "n": 15,
+      "where": "local",
+      "source": "a script that runs both workers on one Postgres 17, the older one from main 904040ce9"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_vms.py::apps.several_vms",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.several_vms",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/apps/vms.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/vms.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main 904040ce9: 0 pass; column \"replicas\" of relation \"apps\" does not exist, relation \"app_vms\" does not exist"
+    },
+    {
+      "id": "apps/api/src/apps/vmTakeover.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/vmTakeover.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on 8bdd37f5d, an earlier head of this stack: 0 of the 6 cases written after it passed; a rollback asked for during a switch made a new VM instead of keeping the one it goes back to"
+    },
+    {
+      "id": "apps/api/src/apps/deploy.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/deploy.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "81a500fcd81f9a2c594562678e716f4ada417f4f",
+      "result": "pass",
+      "detail": "apps.several_vms passed in 226.6 s on a local stack of 81a500fcd, the last commit of this stack, with real VMs, 2026-12-21, 15:23:15 to 15:27:02 UTC: one of two VMs lost and replaced, a deploy of both under a visitor, and back to one VM.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.several_vms"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "how many VMs an owner can choose",
+      "why": "no route sets the number in this change; the live check writes it to the database"
+    },
+    {
+      "what": "two whole control planes of different versions side by side",
+      "why": "the older deploy worker ran beside this one; the update on real VMs replaced one control plane by the other"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Set every app back to one VM, then revert after the three PRs that build on it. Keep migration 0277's file: the table and the two columns can stay, and the version before does not read them."
+}
