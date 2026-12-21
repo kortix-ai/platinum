@@ -2619,7 +2619,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // wedged, i.e. unstartable here, forever.
       if (body.wedgedSandboxes?.length) md.wedgedSandboxes = [...new Set(body.wedgedSandboxes)].sort();
       else delete md.wedgedSandboxes;
+      // Deleted when absent: an agent that stops listing its devices is one that cannot hand them out (scheduler.ts gpuRoom).
       if (body.gpus !== undefined) md.gpus = body.gpus;
+      else delete md.gpus;
       // Same delete: a CH that finally exited leaves the list.
       {
         const prev = new Set(((md.chStuckExits as any[]) ?? []).map((e: any) => e?.pid));
