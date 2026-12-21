@@ -1,6 +1,7 @@
 import { isLiveBrowserTemplate } from '../browsers/liveTemplate';
 import { Hono } from 'hono';
-import { publicTemplate } from './publicShape';
+import { TEMPLATE_IMAGE_MAX, publicTemplate } from './publicShape';
+import { plainRepoUrl } from '../apps/redact';
 import type { Context } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
@@ -1691,7 +1692,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       rootfsPath: expectedRootfs,
       defaultCpu: body.default_cpu, defaultRamMb: body.default_ram_mb, defaultDiskGb: body.default_disk_gb,
       state: 'building',
-      image: `git:${body.repo}`.slice(0, 256),
+      image: `git:${body.repo}`.slice(0, TEMPLATE_IMAGE_MAX),
       entrypoint: null,
       capture: 'none',
       captureCondition: null,
@@ -1718,7 +1719,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
-      metadata: { name: body.name, source: 'git', repo: body.repo, ref: body.ref ?? null } });
+      metadata: { name: body.name, source: 'git', repo: plainRepoUrl(body.repo), ref: body.ref ?? null } });
     return c.json({
       id: tplId, name: body.name, state: 'building',
       message: 'build queued — poll GET /v1/templates for state=ready (or failed with build_logs)',

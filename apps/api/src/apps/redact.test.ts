@@ -1,7 +1,7 @@
 // What is taken out of text a build or an app printed, and what it costs.
 // Run: bun test src/apps/redact.test.ts
 import { describe, expect, test } from 'bun:test';
-import { redact } from './redact';
+import { plainRepoUrl, redact, repoUrlSecrets } from './redact';
 
 describe('the credentials of a URL', () => {
   test('any userinfo of an http URL, a password of any other, and nothing else', () => {
@@ -103,4 +103,25 @@ test('hostile text and secrets cost time in proportion to their size', () => {
     // The expression this replaced took 386 ms for 32,000 characters, and four times that for twice as many.
     expect(ms).toBeLessThan(3000);
   }
+});
+
+describe('a repository URL', () => {
+  test('is shown without its credentials, query and fragment, and otherwise as it is', () => {
+    for (const plain of ['https://github.com/a/b', 'https://github.com/a/b.git', 'http://127.0.0.1:9/repo', 'https://h/a@b', 'https://h', 'not a url']) {
+      expect(plainRepoUrl(plain)).toBe(plain);
+      expect(repoUrlSecrets(plain)).toEqual([]);
+    }
+    for (const [repo, out] of [
+      ['https://bob:pw@h/a?token=1#t=2', 'https://h/a'], ['https://ghp_x@h/a', 'https://h/a'], ['https://h/a#ghp_x', 'https://h/a'], ['https://h/a?x=glpat-x', 'https://h/a'],
+      // What a URL parser reads as userinfo although it does not look it, and what it cannot parse.
+      ['https:///bob:pw@h/a', 'https://h/a'], ['https:/\\bob:pw@h/a', 'https://h/a'], ['https://\t/bob:pw\n@h/a', 'https://h/a'], ['https://bob:pw@[bad/a?token=1', 'https://[bad/a'],
+      ['https://proxy.test/https://bob:pw@h/a', 'https://proxy.test/https://[REDACTED]@h/a'],
+    ]) expect(plainRepoUrl(repo!)).toBe(out!);
+  });
+  test('says what it carries, as written and decoded, but not the names every client sends', () => {
+    expect(repoUrlSecrets('https:///bob:p%40ss@h/a?x=legacy-pat&y#frag').sort()).toEqual(['bob', 'frag', 'legacy-pat', 'p%40ss', 'p@ss', 'x=legacy-pat&y'].sort());
+    expect(repoUrlSecrets('https://git:ghp_x@h/a')).toEqual(['ghp_x']);
+    expect(repoUrlSecrets('https://ghp_x:x-oauth-basic@h/a')).toEqual(['ghp_x']);
+    expect(repoUrlSecrets('https://h/a#access_token=t1')).toEqual(['access_token=t1', 't1']);
+  });
 });

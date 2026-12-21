@@ -10,7 +10,7 @@
 import { callGitHub } from '../github/client';
 import { assertDeliverableUrl } from '../webhookEmitter';
 import { sourceToken } from './platform';
-import { redact } from './redact';
+import { redact, repoUrlSecrets } from './redact';
 import type { AppSource, DeployCommit } from './schema';
 
 /** The source cannot be resolved: the caller's to fix (4xx) or the git host's (502). */
@@ -85,7 +85,7 @@ export async function readRef(repo: string, ref: string | undefined, token?: str
   try { res = await advertisement(repo, token, signal); }
   catch (e: any) {
     if (e instanceof GitSourceError) throw e;
-    throw new GitSourceError(502, 'git_unreachable', `the repository could not be reached: ${e?.name === 'TimeoutError' ? 'no answer in time' : redact(String(e?.message ?? e), []).slice(0, 200)}`);
+    throw new GitSourceError(502, 'git_unreachable', `the repository could not be reached: ${e?.name === 'TimeoutError' ? 'no answer in time' : redact(String(e?.message ?? e), repoUrlSecrets(repo)).slice(0, 200)}`);
   }
   if (!res.ok || !res.body) {
     void res.body?.cancel().catch(() => {});

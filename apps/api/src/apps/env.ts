@@ -9,6 +9,7 @@
 
 import { z } from 'zod';
 import { decrypt, encrypt } from '../secrets';
+import { repoUrlSecrets } from './redact';
 import type { AppEnvValue, AppSource } from './schema';
 
 type EnvMap = Record<string, AppEnvValue>;
@@ -81,6 +82,10 @@ const opened = (secret: { n: string; c: string }): string[] => { try { return [d
 export const secretsOf = (...envs: StoredEnv[]): Set<string> =>
   new Set(envs.flatMap((env) => Object.values(normalized(env))).flatMap((v) => 'secret' in v ? opened(v.secret) : []));
 
-/** The tokens of a git source, for redact.ts: its own, and those a release recorded that its image was built with (schema.ts given_enc). */
+/**
+ * The credentials of a git source, for redact.ts: its token, those a release
+ * recorded that its image was built with (schema.ts given_enc), and what a
+ * repository URL stored before that was refused carries.
+ */
 export const sourceSecrets = (source: AppSource | null | undefined): string[] =>
-  source?.kind === 'git' ? [...(source.token_enc ? [source.token_enc] : []), ...(source.given_enc ?? [])].flatMap(opened) : [];
+  source?.kind === 'git' ? [...(source.token_enc ? [source.token_enc] : []), ...(source.given_enc ?? [])].flatMap(opened).concat(repoUrlSecrets(source.repo)) : [];

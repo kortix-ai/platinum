@@ -30,6 +30,7 @@ import {
 } from '../apps/deploys';
 import { logPage, logText, readLog, wholeWords } from '../apps/log';
 import { GitSourceError, resolveCommit } from '../apps/git';
+import { plainRepoUrl } from '../apps/redact';
 import { markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { Refused, platform } from '../apps/platform';
 import { PENDING, liveVmState, refreshAppState, type AppRow, type DeploymentRow } from '../apps/state';
@@ -460,6 +461,10 @@ const PatchBody = z.object({
 function sourceRefusal(auth: AuthCtx, source: SourceIn | undefined) {
   const unpinned = unpinnedImage(source);
   if (unpinned) return unpinned;
+  // The URL is shown in every response: a credential in it would be too.
+  if (source?.kind === 'git' && plainRepoUrl(source.repo) !== source.repo) {
+    return { error: 'the repository URL must not carry a user, a password, a query or a fragment', code: 'bad_source', hint: 'Send an access token as source.token, or use source.connection_id. Name a branch with source.ref.' };
+  }
   return source?.kind === 'source' && isForeignBuildContextKey(auth, source.context_s3_key) ? FOREIGN_CONTEXT_KEY : null;
 }
 

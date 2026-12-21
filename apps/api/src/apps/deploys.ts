@@ -8,7 +8,7 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { canonicalJson, sha256hex } from '../idempotency';
 import { maskEnv, secretsOf, sourceSecrets } from './env';
-import { redact } from './redact';
+import { plainRepoUrl, redact } from './redact';
 import { apps, appDeployments, appRuntime } from './schema';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
 import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, runningStep, type AppRow, type DeploymentRow } from './state';
@@ -203,11 +203,11 @@ export async function baseRelease(a: AppRow): Promise<DeploymentRow | null> {
 
 // ── the public shape ──────────────────────────────────────────────────────
 
-/** Strip a source's stored tokens before returning it (has_token says it has one of its own). */
+/** Strip a source's stored tokens, and any credential in its URL, before returning it (has_token says it has a token of its own). */
 export function maskSource(source: AppSource): unknown {
   if (source?.kind !== 'git') return source;
   const { token_enc, given_enc: _, ...rest } = source;
-  return { ...rest, has_token: !!token_enc };
+  return { ...rest, repo: plainRepoUrl(rest.repo), has_token: !!token_enc };
 }
 
 const iso = (d: Date | null) => d?.toISOString() ?? null;

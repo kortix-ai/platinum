@@ -163,3 +163,34 @@ export function redact(text: string, secrets: Iterable<string>, growing = false)
   }
   return out;
 }
+
+/**
+ * A repository URL as it may be shown: no credentials, query or fragment. A
+ * clone address has no use for the last two (the ref lookup and the clone append
+ * to it), and a parameter's name does not have to say that it is a credential.
+ * Not parsed: one that does not parse is cut the same way.
+ */
+export function plainRepoUrl(repo: string): string {
+  const bare = tidy(repo).replace(/[?#].*$/s, '').replace(/^([a-z][a-z0-9+.-]*:)[/\\]*[^/\\]*@/i, '$1//');
+  return redact(bare, []);
+}
+/** As a URL parser reads it: without tabs and line breaks. */
+const tidy = (repo: string): string => repo.replace(/[\t\r\n]/g, '');
+
+/** Names a git host has clients put beside the token: no secret, and words a log is full of. */
+const NO_SECRET = new Set(['git', 'oauth2', 'x-access-token', 'x-oauth-basic', 'x-token-auth']);
+
+/**
+ * What plainRepoUrl takes out of a URL, to be looked for wherever else it was
+ * printed: the user, the password, each parameter's value, and the query and
+ * the fragment as a whole; as written, and decoded as a client sends them.
+ */
+export function repoUrlSecrets(repo: string): string[] {
+  const url = tidy(repo);
+  const [, query = ''] = /\?([^#]*)/.exec(url) ?? [], [, fragment = ''] = /#(.*)$/s.exec(url) ?? [];
+  const user = /^[a-z][a-z0-9+.-]*:[/\\]*([^/\\?#]*)@/i.exec(url)?.[1] ?? '';
+  const colon = user.indexOf(':');
+  const parts = [query, fragment, ...(colon < 0 ? [user] : [user.slice(0, colon), user.slice(colon + 1)]),
+    ...[query, fragment].flatMap((q) => q.split(/[&;]/)).flatMap((p) => p.includes('=') ? [p.slice(p.indexOf('=') + 1)] : [])];
+  return [...new Set(parts.flatMap((p) => [p, decoded(p)]))].filter((p) => p && !NO_SECRET.has(p));
+}
