@@ -1,7 +1,7 @@
 // A static site as its visitors get it: through the control plane's proxy, on a
 // real Postgres, with object storage held in memory.
 // Run: bun test src/apps/siteServe.int.test.ts
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, describe, expect, test, setDefaultTimeout } from 'bun:test';
 import { createHash, randomBytes } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { DB_READY, dbTest, intPg } from '../test/integration';
@@ -10,6 +10,7 @@ import { memoryStorage } from './siteStorage.fixture';
 import { __siteCacheForTests, byteRange, cacheControlOf, isFingerprinted, representations, requestSitePath, STALL } from './siteServe';
 import { __setSiteStorageForTests, sitePrefix } from './siteStore';
 
+setDefaultTimeout(60_000); // a read that keeps failing is tried again for 1.75 s, and one test has three of them
 process.env.PT_SBX_DOMAIN = 'siteserve.test';
 process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
 const { proxySandboxRequest, resolveSandboxWebSocketUpgrade, __resetSbxDomainForTests } = await import('../sandboxProxy');
