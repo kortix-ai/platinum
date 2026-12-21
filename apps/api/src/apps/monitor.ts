@@ -22,12 +22,13 @@ import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
-import { enqueueDeploy, liveRelease, releaseConfig, sleepMinutesOf } from './deploys';
+import { enqueueDeploy, liveRelease, releaseConfig } from './deploys';
 import { refusalText } from './loopback';
 import { platform, sleepPolicy, type Platform, type VmState } from './platform';
 import { appDeployments, appRuntime, apps } from './schema';
 import type { AppMetricPoint } from './schema';
-import { PENDING, passes, refreshAppState, type AppRow } from './state';
+import { applySleepPolicy, sleepMinutesOf } from './sleep';
+import { PENDING, passes, refreshAppState, type AppRow, type DeploymentRow } from './state';
 
 export const HEALTH = {
   everyMs: 10_000,
@@ -134,15 +135,15 @@ const SLEEPING = 'sleeping until the next request';
 /**
  * Give the live VM the app's sleep policy when it has another: a deploy boots
  * it always on, and an edit or a start that could not reach it is put right
- * here. A stopped app is left alone: its VM must not wake on a visit.
+ * here. `app` and `vm` were read a moment ago and only say that it may differ:
+ * what is set is the app's policy now, and nothing on a VM it no longer serves
+ * from (a Stop during this pass).
  */
-async function keepSleepPolicy(app: AppRow, d: Parameters<Platform['syncSleepPolicy']>[0], vm: VmState): Promise<void> {
+async function keepSleepPolicy(app: AppRow, d: DeploymentRow, vm: VmState): Promise<void> {
   if (vm.autoStopMinutes === undefined || (vm.state !== 'running' && vm.state !== 'stopped')) return;
-  const minutes = sleepMinutesOf(app);
-  const want = sleepPolicy(minutes);
+  const want = sleepPolicy(sleepMinutesOf(app));
   if ((vm.autoStopMinutes ?? 0) === want.auto_stop_minutes && vm.autoResume === want.auto_resume) return;
-  const r = await on.syncSleepPolicy(d, app.currentSandboxId!, minutes);
-  if (r.status >= 400) console.warn(`[apps] ${app.id}: sleep policy not set on ${app.currentSandboxId}: ${refusalText(r)}`);
+  await applySleepPolicy(on, d, app.currentSandboxId!);
 }
 
 /** Run one bounded recovery, if one is allowed now. */

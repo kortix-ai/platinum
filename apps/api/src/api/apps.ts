@@ -26,12 +26,13 @@ import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, sealEnv } from '../a
 import { refusalText } from '../apps/loopback';
 import {
   AppGone, baseRelease, cancelDeploy, cancelPending, configOf, deploymentRef, deploymentView, enqueueDeploy,
-  liveRelease, maskSource, releaseConfig, releaseDeletedApp, runShape, sameAs, sleepMinutesOf, waitForEnd,
+  liveRelease, maskSource, releaseConfig, releaseDeletedApp, runShape, sameAs, waitForEnd,
 } from '../apps/deploys';
 import { logPage, logText, readLog } from '../apps/log';
 import { GitSourceError, resolveCommit } from '../apps/git';
 import { markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { Refused, platform } from '../apps/platform';
+import { applySleepPolicy, sleepMinutesOf } from '../apps/sleep';
 import { PENDING, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow } from '../apps/state';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { servedHere } from '../crossRegionProxy';
@@ -236,7 +237,11 @@ async function sleepStates(rows: AppRow[], health: Map<string, Health>): Promise
   for (const a of may) {
     const s = vm.get(a.currentSandboxId!);
     if (s === 'stopped') out.set(a.id, { state: 'sleeping', health: 'sleeping' });
-    else if (s === 'running' && a.state === 'sleeping') out.set(a.id, { state: 'running', health: health.get(a.id)?.health ?? 'unknown' });
+    else if (s === 'running' && (a.state === 'sleeping' || health.get(a.id)?.health === 'sleeping')) {
+      // Just woken: nothing has asked it for its health yet.
+      const h = health.get(a.id)?.health ?? 'unknown';
+      out.set(a.id, { state: 'running', health: h === 'sleeping' ? 'unknown' : h });
+    }
   }
   return out;
 }
@@ -763,7 +768,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // set here is set by the next health pass (apps/monitor.ts).
     if (sleepMinutesOf(was) !== sleepMinutesOf(now) && !now.stoppedAt && now.currentSandboxId) {
       const live = await liveRelease(now);
-      if (live) await syncSleep(now, live, now.currentSandboxId);
+      const set = live && await applySleepPolicy(platform, live, now.currentSandboxId);
+      if (set && sleepMinutesOf(now) === 0) await wakeForGood(now, live);
     }
 
     const changed = !sameAs(recipe(was), recipe(now));
@@ -874,7 +880,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       source: target.source, runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
       port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb,
       // Its VM takes the policy once it is live (apps/monitor.ts).
-      sleepAfterMinutes: cfg.sleep_after_minutes ?? null,
+      // A release from before the policy, with or without a recorded shape, was always on.
+      sleepAfterMinutes: target.config?.sleep_after_minutes ?? null,
       autoDeployHold: 'rollback', stoppedAt: null, updatedAt: new Date(),
     }).where(eq(apps.id, app.id));
     await audit(auth, 'app.rollback', app.id, c);
@@ -930,10 +937,19 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
  */
 const recipe = (a: AppRow) => [a.source, a.buildEnv, a.runtimeEnv, runShape(configOf(a))];
 
-/** Set the app's sleep policy on its VM. Not set now, the next health pass sets it. */
-async function syncSleep(a: AppRow, d: DeploymentRow, sandboxId: string): Promise<void> {
-  const r = await platform.syncSleepPolicy(d, sandboxId, sleepMinutesOf(a)).catch((e: any) => ({ status: 500, body: { error: String(e?.message ?? e) }, retryAfterS: null }));
-  if (r.status >= 400) console.warn(`[apps] ${a.id}: sleep policy not set on ${sandboxId}: ${refusalText(r)}`);
+/**
+ * An app made always on while it sleeps: no visit wakes it any more, so it is
+ * started now. The owner asked for this, so it is not one of the monitor's
+ * recoveries, which run out. Marked first: a VM still falling asleep, or a
+ * process that goes away here, is started by the monitor's next look.
+ */
+async function wakeForGood(a: AppRow, d: DeploymentRow): Promise<void> {
+  const vm = await platform.vmState(a.currentSandboxId!);
+  if (vm.state !== 'stopped' && vm.state !== 'stopping') return;
+  await markRestarting(a.id);
+  const r = vm.state === 'stopped' ? await platform.startVm(d, a.currentSandboxId!) : null;
+  if (r && r.status >= 400 && r.body?.code !== 'in_progress') console.warn(`[apps] ${a.id}: made always on, but could not be started: ${refusalText(r)}`);
+  await refreshAppState(a.id);
 }
 
 async function loadRelease(c: any): Promise<{ app?: AppRow; d?: DeploymentRow; auth: AuthCtx }> {
@@ -1021,7 +1037,7 @@ async function startApp(c: any): Promise<Response> {
     return c.json({ ...r.body, error: `the app could not be started: ${refusalText(r)}` }, r.status);
   }
   // Its stop turned waking on a visit off: a scale-to-zero app sleeps and wakes again.
-  await syncSleep(now!, d, app.currentSandboxId!);
+  await applySleepPolicy(platform, d, app.currentSandboxId!);
   return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: r?.body ?? { id: app.currentSandboxId, state: 'running' } });
 }
 

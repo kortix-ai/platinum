@@ -6,6 +6,7 @@ import { prepareGuestWebSocket, PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES, type Prepa
 import { createWsBudget, rateLimitedBudgetLog, WS_BUDGET_CEILING_BYTES, type WsBudget } from '../../edge/src/wsBudget';
 import { appAuthority, appsDomain } from './appDomain';
 import { appsEnabled, cfgBool, K } from './config';
+import { visitMayWake } from './apps/sleep';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
 // forwarded HTTP call to whichever sandbox host currently owns the sandbox.
 // The point of running this on the CP is so that:
@@ -594,18 +595,19 @@ async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Prom
   // add noise. Pull everything the host edge needs so we can hint-forward
   // and skip the host-side Postgres roundtrip.
   //
-  // Of metadata, only `exposures` is read (below): the rest of the object (the
+  // Of metadata, only `exposures` and `app_id` are read (below): the rest of the object (the
   // heartbeat's samples, agent readiness, the box's records; ~0.9 KB on prod
   // 2026-11-05 against ~0.1 KB of exposures) stays in the database. Still
   // shaped `{ exposures }`, so `r.metadata?.exposures ?? {}` reads it as it
   // read the whole object: an absent key or metadata is null here and {} below.
   const full = 'sbx_' + shortId;
-  let rows: any;
+  let rows: any, wakes: boolean;
   try {
     rows = await sql`
       SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
              s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
              s.exposed_ports AS exposed_ports, jsonb_build_object('exposures', s.metadata->'exposures') AS metadata,
+             s.metadata->>'app_id' AS app_id,
              (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
              s.deleted_at AS deleted_at, s.auto_resume AS auto_resume,
              h.metadata->'edgeTls' AS edge_tls
@@ -615,6 +617,9 @@ async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Prom
        WHERE lower(s.id) = lower(${full})
        LIMIT 1
     `;
+    // An app's VM has a preview URL too: it wakes only while its app would.
+    const s = rows[0];
+    wakes = s?.auto_resume !== false && (!s?.app_id || await visitMayWake({ id: s.sbx_id, orgId: s.org_id, appId: s.app_id }));
   } catch (e) {
     // A row cached before a forget is not served stale: it may grant a revoked token.
     // A forget before this read began already removed `c` from the cache; one during it shows in the sequence.
@@ -631,7 +636,7 @@ async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Prom
     exposedPorts: r.exposed_ports ?? [],
     exposures: r.metadata?.exposures ?? {},
     deleted: !!r.deleted_at,
-    autoResume: r.auto_resume !== false,
+    autoResume: wakes,
     edgeTls: parseEdgeTlsPin(r.edge_tls),
   } : null;
   // A stop, expose or unexpose that committed while this read ran has already

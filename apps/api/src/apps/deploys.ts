@@ -6,6 +6,7 @@ import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
+import { sandboxes } from '../db/schema';
 import { canonicalJson, sha256hex } from '../idempotency';
 import { maskEnv } from './env';
 import { apps, appDeployments, appRuntime } from './schema';
@@ -50,15 +51,14 @@ export const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_min
   return shape;
 };
 
-/** Minutes the app's VM may idle before it sleeps; 0 = always on. */
-export const sleepMinutesOf = (a: Pick<AppRow, 'sleepAfterMinutes'>): number =>
-  a.sleepAfterMinutes && a.sleepAfterMinutes > 0 ? a.sleepAfterMinutes : 0;
-
 /** Equal values as one string: jsonb gives an object back with its keys in another order. */
 export const sameAs = (a: unknown, b: unknown): boolean => canonicalJson(a) === canonicalJson(b);
 
-/** A release's own shape; one from before it was recorded ran as the app is now. */
-export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? configOf(a);
+/**
+ * A release's own shape; one from before it was recorded ran as the app is now,
+ * except that it never slept: it is older than the sleep policy.
+ */
+export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf(a));
 
 export class AppGone extends Error { constructor() { super('the app was deleted'); } }
 
@@ -115,15 +115,23 @@ async function supersedeQueued(tx: Tx, appId: string): Promise<void> {
 
 /**
  * Take over a replaced release's VM while it still drains, so going back to it
- * boots nothing. The VM changes hands in one statement, guarded on the retire
- * not having started; null = too late, boot one from its template.
+ * boots nothing. The VM changes hands under the release's row lock, guarded on
+ * the retire not having started; null = too late, or the VM is not running (it
+ * fell asleep): boot one from its template.
  */
 async function adoptVm(tx: Tx, deploymentId: string): Promise<string | null> {
-  const [d] = await tx.update(appDeployments).set({ vmRetiredAt: new Date() }).where(and(
+  const [d] = await tx.select({ sandboxId: appDeployments.sandboxId }).from(appDeployments).where(and(
     eq(appDeployments.id, deploymentId), eq(appDeployments.status, 'superseded'), isNull(appDeployments.vmRetiredAt),
     sql`${appDeployments.runAt} > now() + interval '2 seconds'`, isNull(appDeployments.leaseOwner),
-  )).returning({ sandboxId: appDeployments.sandboxId });
-  return d?.sandboxId ?? null;
+  )).for('update').limit(1);
+  if (!d?.sandboxId) return null;
+  // Always on until it is live again, as a VM a deploy boots is (platform.ts
+  // createVm): asleep before its health check, it would fail the rollback.
+  const [vm] = await tx.update(sandboxes).set({ autoStopMinutes: 0, autoResume: false })
+    .where(and(eq(sandboxes.id, d.sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
+  if (!vm) return null;
+  await tx.update(appDeployments).set({ vmRetiredAt: new Date() }).where(eq(appDeployments.id, deploymentId));
+  return vm.id;
 }
 
 const cancelledBy = (d: DeploymentRow, message: string): DeployError =>

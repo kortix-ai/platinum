@@ -13509,6 +13509,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (auth?.role === 'host' && sbx.autoResume === false) {
       return c.json({ error: 'auto-resume is disabled for this sandbox; start it with POST /start', code: 'auto_resume_disabled', state: sbx.state }, 403);
     }
+    // An app's VM: auto_resume alone does not say its app is still up on it
+    // (stopped, deleted, replaced, or its org lost Apps). See apps/sleep.ts.
+    const appId = (sbx.metadata as { app_id?: unknown } | null)?.app_id;
+    if (auth?.role === 'host' && typeof appId === 'string' && !(await (await import('../apps/sleep')).visitMayWake({ id, orgId: sbx.orgId, appId }))) {
+      return c.json({ error: 'the app this sandbox ran is not to be woken by a visit', code: 'auto_resume_disabled', state: sbx.state }, 403);
+    }
     if (sbx.state !== 'running') { const refused = await restrictedStartRefusal(c, sbx); if (refused) return refused; }
     // A competing resume can observe the winner's claim during loadSbx, before
     // reaching our own UPDATE. Report the same typed conflict in both windows.

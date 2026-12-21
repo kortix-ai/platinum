@@ -162,7 +162,7 @@ export class Rig {
   }
 
   /** The edge's POST /v1/sandboxes/:id/resume, with its host's key. */
-  private async resume(id: string): Promise<{ status: number; body: any }> {
+  async resume(id: string): Promise<{ status: number; body: any }> {
     const { sandboxesRoute } = await import('../api/sandboxes');
     const { loopback } = await import('./loopback');
     const r = await loopback(sandboxesRoute, { role: 'host', hostId: this.host, orgId: 'org_admin', apiKeyId: 'key_rig' } as any, 'POST', `/${id}/resume`);
@@ -190,9 +190,14 @@ export class Rig {
   async templates(): Promise<any[]> { return this.pg`SELECT id, state FROM templates WHERE org_id = ${this.org} AND state <> 'deprecated' ORDER BY created_at`; }
   /** A visitor's request to the app's URL, through the control plane's proxy. */
   async visit(slug: string): Promise<{ status: number; body: string }> {
-    const { proxySandboxRequest } = await import('../sandboxProxy');
     const { appHost } = await import('../appDomain');
-    const r = await proxySandboxRequest(new Request(`http://${appHost(slug)}/`, { headers: { host: appHost(slug) } }));
+    return this.get(appHost(slug));
+  }
+  /** A request to a VM's own preview URL. */
+  preview = (vm: string) => this.get(`8080-${vm.replace(/^sbx_/, '').toLowerCase()}.${process.env.PT_SBX_DOMAIN}`);
+  private async get(host: string): Promise<{ status: number; body: string }> {
+    const { proxySandboxRequest } = await import('../sandboxProxy');
+    const r = await proxySandboxRequest(new Request(`http://${host}/`, { headers: { host } }));
     return { status: r.status, body: await r.text() };
   }
   async until<T>(what: string, look: () => Promise<T | false | null | undefined>, ms = 15_000): Promise<T> {
