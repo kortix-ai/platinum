@@ -36,12 +36,15 @@ export type App = {
   git_webhook?: { path: string; secret: string | null } | null;
 };
 
-/* ── URLs: #apps, #apps/new, #apps/<id>/<tab>, #apps/<id>/deployments/<deployment> ───────────────────────────── */
+/** A release in the list of every app's: the API says which app it is of. */
+export type AppDeployment = Deployment & { app: Pick<App, 'id' | 'slug' | 'name' | 'state'> };
+
+/* ── URLs: #apps, #apps/new, #apps/deployments, #apps/github, #apps/<id>/<tab>, #apps/<id>/deployments/<deployment> ───────────────────────────── */
 
 export const APP_TABS = ['overview', 'deployments', 'logs', 'variables', 'settings'] as const;
 export type AppTab = (typeof APP_TABS)[number];
 export type AppsRoute =
-  | { page: 'list' } | { page: 'new' }
+  | { page: 'list' } | { page: 'new' } | { page: 'deployments' } | { page: 'github' }
   | { page: 'app'; id: string; tab: AppTab }
   | { page: 'deployment'; id: string; deployment: string };
 
@@ -51,14 +54,14 @@ export const hashTab = (hash: string): string => hash.replace(/^#/, '').split('/
 export function parseAppsHash(hash: string): AppsRoute {
   const [, id, tab, sub] = hash.replace(/^#/, '').split('/').map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
   if (!id) return { page: 'list' };
-  if (id === 'new') return { page: 'new' };
+  if (id === 'new' || id === 'deployments' || id === 'github') return { page: id };
   if (tab === 'deployments' && sub) return { page: 'deployment', id, deployment: sub };
   return { page: 'app', id, tab: (APP_TABS as readonly string[]).includes(tab) ? (tab as AppTab) : 'overview' };
 }
 
 export function appsHref(r: AppsRoute): string {
   if (r.page === 'list') return '#apps';
-  if (r.page === 'new') return '#apps/new';
+  if (r.page === 'new' || r.page === 'deployments' || r.page === 'github') return `#apps/${r.page}`;
   const base = `#apps/${encodeURIComponent(r.id)}`;
   if (r.page === 'deployment') return `${base}/deployments/${encodeURIComponent(r.deployment)}`;
   return r.tab === 'overview' ? base : `${base}/${r.tab}`;
@@ -70,6 +73,25 @@ export function afterDeployHref(appId: string, r: any): string {
   const d = r?.deployment;
   return d?.id ? appsHref({ page: 'deployment', id: appId, deployment: d.id }) : appsHref({ page: 'app', id: appId, tab: 'deployments' });
 }
+
+/* ── the first app ────────────────────────────────────────────────────────── */
+
+/** From nothing to a deployed folder. `login` is the CLI's sign-in for this organization (lib/agent-guide.ts). */
+export const CLI_STEPS = (login: string) => ['npm install -g @platinum-dev/cli', login, 'pt app deploy . --wait'];
+
+export const appsAgentPrompt = (login: string): string => [
+  'Deploy the project in this folder to Platinum Apps and give me its URL.',
+  '',
+  '1. Install the CLI: npm install -g @platinum-dev/cli',
+  `2. Sign in: ${login} (it opens my browser; wait for me to approve it). Never ask me to paste a key.`,
+  '3. If there is no Dockerfile, write one. The server must listen on 0.0.0.0, and the Dockerfile must EXPOSE its port.',
+  '4. Find the variables the project needs (.env.example, the code). Ask me for the secret ones. .env files are never uploaded.',
+  '5. Deploy: pt app deploy . --wait --secret "NAME=value,OTHER=value"',
+  '   The first deploy creates the app, named after the folder (--app my-name to choose). After that, `pt app deploy .` updates it.',
+  '6. If it fails, read the error and the log it printed, fix the project and deploy again.',
+  '',
+  'GET / must answer 2xx or 3xx. If it does not, pass --health-path with a path that does.',
+].join('\n');
 
 /* ── states ───────────────────────────────────────────────────────────────── */
 

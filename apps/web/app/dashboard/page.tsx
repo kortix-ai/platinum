@@ -28,6 +28,7 @@ import { stateBadgeClass, stateDotColour } from '@/lib/sandbox-state';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './_apps/AppsTab';
+import { AppsSubnav } from './_apps/across';
 import { hashTab } from '@/lib/apps';
 import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
 import { RunnersTab, RunnersSubnav } from './RunnersTab';     // gated on me.features.runnersEnabled (runners.enabled + a runner GitHub App)
@@ -54,6 +55,7 @@ import './shell.css';
 import { Rail, TopBar, CommandMenu, useCommandShortcut, useRailExpanded } from './shell';
 import { AccountTab } from './AccountTab';
 import { AgentGuide } from './agent-guide';
+import { apiUrlForHost, loginCommand } from '@/lib/agent-guide';
 import { DataTable } from '@/components/data-table';
 import { AddIcon } from '@/components/add-icon';
 import { Alert as UiAlert } from '@/components/ui/feedback';
@@ -2037,6 +2039,7 @@ function Sidebar({ tab, onTab, api, me, onSwitchOrg, onCreateOrg, mobileOpen, on
   // Runners carries its own pages, nested under its row (shell.tsx folds and unfolds them).
   const items = navGroups(me).flatMap(([, items]) => items).map(([key, label, icon]) => ({
     key, label, icon: Ico[icon]?.(),
+    ...(key === 'apps' ? { sub: h(AppsSubnav, { active: tab === 'apps' }) } : {}),
     ...(key === 'runners' ? { sub: h(RunnersSubnav, { api, active: tab === 'runners', onOpen: () => onTab('runners') }) } : {}),
   }));
   // Docs is the top bar's button and PTXP has its own pages (/ptxp/app), so neither repeats here (owner call 12-07).
@@ -9732,7 +9735,8 @@ function App() {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Apps are not enabled for this organization.');
     } else {
-      body = h(AppsTab, { api, ui: { confirm, toast, fmtDate, SearchInput } });
+      body = h(AppsTab, { api, ui: { confirm, toast, fmtDate, SearchInput }, login: loginCommand({
+        orgSlug: me.orgs?.find((o) => o.id === me.activeOrgId)?.slug, orgCount: me.orgs?.length, apiUrl: apiUrlForHost(window.location.hostname) }) });
     }
   }
   else if (tab === 'workers') {
