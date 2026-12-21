@@ -27,7 +27,7 @@ const app = (over: Record<string, unknown> = {}) => ({
   currentDeploymentId: 'dpl_1', currentSandboxId: 'sbx_1', state: 'running', health: 'healthy', url: 'https://web.apps.test/',
   runtime_env: { OLD_PLAIN: { secret: false, value: STORED_PLAIN }, OLD_SECRET: { secret: true } },
   build_env: {}, buildEnv: {}, access_mode: 'public', has_access_secret: false, sleep_after_minutes: null,
-  auto_deploy: true, auto_deploy_paused_by: null, stopped_at: null, deletedAt: null,
+  auto_deploy: true, auto_deploy_paused_by: null, stopped_at: null, deletedAt: null, volumes: {}, release_cmd: null,
   createdAt: '2026-12-21T00:00:00Z', createdBy: null, updatedAt: '2026-12-21T00:00:00Z',
   ...over,
 });
@@ -83,10 +83,10 @@ describe('app tools: registration', () => {
       return tools;
     };
     const names = async (p: Permission[], extra = {}) => (await list(p, extra)).map((t) => t.name).sort();
-    expect(await names(['read'])).toEqual(['app_get', 'app_list', 'app_logs', 'app_status']);
+    expect(await names(['read'])).toEqual(['app_domains_list', 'app_get', 'app_list', 'app_logs', 'app_status']);
     expect(await names(['write'])).toEqual(['app_env', 'app_lifecycle', 'app_rollback']);
     expect(await names(['exec'])).toEqual(['app_exec']);
-    expect(await names(['manage'])).toEqual(['app_delete', 'app_deploy']);
+    expect(await names(['manage'])).toEqual(['app_delete', 'app_deploy', 'app_domain_add', 'app_domain_remove', 'app_domain_verify']);
     expect(await names([...ALL_PERMISSIONS], { confinedSandboxId: 'sbx_c' })).toEqual([]);
     const all = await list([...ALL_PERMISSIONS]);
     const ann = (n: string) => all.find((t) => t.name === n)!.annotations!;

@@ -36,7 +36,7 @@ import {
 } from '@platinum-dev/sdk';
 import { MAX_TEXT_BYTES } from './output.js';
 
-type Permission = 'read' | 'exec' | 'write' | 'manage' | 'solve';
+export type Permission = 'read' | 'exec' | 'write' | 'manage' | 'solve';
 type TextContent = { type: 'text'; text: string };
 type ToolResult = { content: TextContent[]; structuredContent?: Record<string, unknown>; isError?: boolean };
 
@@ -47,6 +47,7 @@ const text = (t: string): TextContent => ({ type: 'text', text: t });
 /** What each error code the Apps API, its release steps and the SDK answer with means. */
 export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   build_failed: 'the build failed: read its build log with app_logs and the deployment_id',
+  release_failed: 'its release command failed: read the build log with app_logs and the deployment_id',
   boot_failed: 'the release was built but its VM did not boot',
   health_failed: 'the app did not answer its health path in time: check port and health_path, then its build log',
   quota: 'a quota was reached',
@@ -76,6 +77,19 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   insufficient_scope: 'the key or sign-in lacks the apps scope this needs',
   forbidden: 'the key or sign-in may not do this',
   unauthorized: 'the API key is missing, invalid or revoked',
+  invalid_volume_mount: 'a volume mount is not valid: an app mount takes volume, read_only and subdir',
+  volume_not_found: 'a volume named in volumes does not exist',
+  volume_not_shared: 'apps mount shared volumes only',
+  volume_out_of_scope: 'a volume named in volumes is outside what this key may use',
+  volumes_changed: "the app's volumes were changed while this waited: look at it with app_get, then try again",
+  invalid_hostname: 'that is not a hostname an app can have',
+  domain_taken: 'that hostname is verified for another app',
+  domain_exists: 'that hostname is already added to this app',
+  domain_limit_exceeded: 'the app has the most custom domains it may have',
+  txt_missing: 'its TXT record is not there yet: set the records app_domains_list shows, give DNS time, then verify again',
+  dns_not_pointed: 'the hostname does not point at the app yet: set the records app_domains_list shows, give DNS time, then verify again',
+  dns_timeout: 'its DNS did not answer in time: try again shortly',
+  claimed: 'another app proved it owns the hostname',
   repo_not_found: 'the repository does not exist or cannot be read: for a private one pass a connection_id',
   ref_not_found: 'that branch or tag is not in the repository',
   git_unreachable: 'the git server could not be reached',
@@ -107,8 +121,19 @@ const STATUS_TEXT: Readonly<Record<number, string>> = {
   404: 'not found: the app, release or item was deleted, or the id is wrong (app_list)',
   409: 'the app is in the wrong state for this: check it with app_status',
   413: 'the request is too large',
+  422: 'what this needs is not there yet',
   429: 'rate limited or a quota was reached: wait, or free capacity',
 };
+
+/** What a code means, or undefined. */
+export const appErrorText = (code: string): string | undefined => (Object.hasOwn(APP_ERROR_TEXT, code) ? APP_ERROR_TEXT[code] : undefined);
+
+/** Said where a call ended a release, or one failed, after its release command was sent: a migration must not run twice unseen. */
+const RAN = 'Its release command may have run: check what it did before a deploy runs it again.';
+/** The same as data, on an answer that has it. */
+const ranOf = (r: { release_cmd_may_have_run?: true } | null | undefined) => (r?.release_cmd_may_have_run ? { release_cmd_may_have_run: true } : {});
+const ranLines = (r: { release_cmd_may_have_run?: true }) => (r.release_cmd_may_have_run ? [`[This ended a release. ${RAN}]`] : []);
+const ranOut = z.boolean().optional();
 
 /** Why an app is not running, where its state says more than the code does. */
 const NOT_RUNNING: Readonly<Record<string, string>> = {
@@ -151,8 +176,8 @@ export function appError(e: unknown, appId?: string): { text: string; meta: Reco
     if (!d) return { text: 'The change was accepted, but the answer named no release that went live. Check app_status.', meta: { ...m, code: 'release_not_live' } };
     const hint = id ? `Read its build log with app_logs { app_id: "${id}", deployment_id: "${d.id}" }.` : 'Find the app with app_list, then read its build log with app_logs.';
     return {
-      text: `Release ${d.seq} (${d.id}) did not go live: ${notLiveText(String(d.status))}. ${hint}`,
-      meta: { ...m, code: 'release_not_live', status: d.status, seq: d.seq, deployment_id: d.id },
+      text: `Release ${d.seq} (${d.id}) did not go live: ${notLiveText(String(d.status))}. ${hint}${d.release_cmd_may_have_run ? ` ${RAN}` : ''}`,
+      meta: { ...m, code: 'release_not_live', status: d.status, seq: d.seq, deployment_id: d.id, ...ranOf(d) },
     };
   }
   // The SDK's own refusals before any request (a bad id, map or field): by code, not by message.
@@ -397,7 +422,7 @@ const envValue = z.union([
  * `schema`, reporting only the first thing wrong. The refusal of a list or map
  * otherwise repeats itself for every entry, before any budget here applies.
  */
-const firstIssue = <T extends z.ZodType>(schema: T) => z.preprocess((v, ctx) => {
+export const firstIssue = <T extends z.ZodType>(schema: T) => z.preprocess((v, ctx) => {
   // z.record drops a `__proto__` key without a word, and the rest would be applied.
   if (v && typeof v === 'object' && Object.hasOwn(v, '__proto__')) ctx.addIssue({ code: 'custom', message: '__proto__: this name is reserved' });
   const issue = schema.safeParse(v).error?.issues[0];
@@ -424,13 +449,18 @@ const sourceSchema = z.discriminatedUnion('kind', [
   }),
   z.object({ kind: z.literal('source'), context_s3_key: z.string().min(1).max(1024), dockerfile: z.string().min(1).max(256).optional() }),
 ]);
+const volumesSchema = firstIssue(z.record(
+  z.string().min(2).max(255).regex(/^\//, 'an absolute path in the app'),
+  z.union([z.string().min(1).max(128), z.object({ volume: z.string().min(1).max(128), read_only: z.boolean().optional(), subdir: z.string().max(1024).optional() })]),
+).refine((o) => Object.keys(o).length <= 16, 'at most 16 mounts'));
+const releaseCmdSchema = firstIssue(z.array(z.string().min(1).max(4096)).min(1).max(64).nullable());
 const sleepSchema = z.number().int().min(0).max(1440).nullable().optional()
   .describe('Minutes without traffic before the app sleeps (1-1440); 0 or null: it never sleeps.');
 
 /** app_deploy's settings that go to the API as they are, on a create and on an edit. */
 const SETTINGS = [
   'name', 'source', 'health_path', 'health_allow_auth', 'auto_deploy', 'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes',
-  'access_mode', 'access_secret',
+  'access_mode', 'access_secret', 'volumes', 'release_cmd',
 ] as const;
 /** Those no release is made from: changing them deploys nothing (NOT_IN_RELEASE in the API's api/apps.ts). */
 const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'auto_deploy', 'sleep_after_minutes', 'access_mode', 'access_secret']);
@@ -492,6 +522,8 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   ];
   lines.push(`sleep_after_minutes: ${a.sleep_after_minutes || 'never'}`);
   lines.push(`access: ${a.access_mode}${a.has_access_secret ? ' (its secret is stored)' : ''}`);
+  lines.push(`volumes: ${namesLine(Object.entries(a.volumes ?? {}).map(([p, v]) => `${p}=${v.volume}${v.subdir ? `/${v.subdir}` : ''}${v.read_only ? ' (read-only)' : ''}`))}`);
+  lines.push(`release_cmd: ${a.release_cmd ? JSON.stringify(a.release_cmd) : 'none'}`);
   lines.push(`runtime_env: ${keysLine(rt)}`);
   if (Object.keys(bt).length) lines.push(`build_env: ${keysLine(bt)}`);
   lines.push(`auto_deploy: ${a.auto_deploy}${a.auto_deploy_paused_by ? ` (paused by ${a.auto_deploy_paused_by})` : ''}`);
@@ -504,11 +536,11 @@ const recentDeployments = (a: AppDetail, n: number) => (a.deployments ?? []).sli
   const code = d.error?.code && CODE_RE.test(d.error.code) ? d.error.code : d.status === 'failed' ? 'internal' : null;
   return {
     id: d.id, seq: d.seq, status: String(d.status), trigger: d.trigger ?? null, created_at: d.createdAt ?? null,
-    error_code: code, error_step: d.error?.step ?? null,
+    error_code: code, error_step: d.error?.step ?? null, ...ranOf(d),
   };
 });
 const deploymentLine = (d: ReturnType<typeof recentDeployments>[number]) =>
-  `${d.seq}  ${d.id}  ${d.status}${d.trigger ? `  ${d.trigger}` : ''}${d.error_code ? `  ${d.error_code}${d.error_step ? ` at ${d.error_step}` : ''}: ${APP_ERROR_TEXT[d.error_code] ?? 'failed'}` : ''}`;
+  `${d.seq}  ${d.id}  ${d.status}${d.trigger ? `  ${d.trigger}` : ''}${d.error_code ? `  ${d.error_code}${d.error_step ? ` at ${d.error_step}` : ''}: ${APP_ERROR_TEXT[d.error_code] ?? 'failed'}` : ''}${'release_cmd_may_have_run' in d ? `. ${RAN}` : ''}`;
 
 export function registerAppTools(server: McpServer, client: Platinum, opts: { can: (p: Permission) => boolean }): void {
   const { can } = opts;
@@ -531,21 +563,22 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
 
   if (can('read')) server.registerTool('app_get', {
     title: 'Get app',
-    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, and its latest releases.",
+    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, volumes, release command and its latest releases.",
     inputSchema: { app_id: appIdSchema },
     annotations: { readOnlyHint: true },
   }, async ({ app_id }) => {
     try {
       const got = await client.apps.get(app_id);
-      const a = { ...got, healthPath: scrubLogText(got.healthPath ?? '') };
+      const a = { ...got, healthPath: scrubLogText(got.healthPath ?? ''), release_cmd: got.release_cmd?.map(scrubLogText) ?? null };
       const deployments = recentDeployments(a, 10);
       const rt = envKeys(a.runtime_env), bt = envKeys(a.build_env);
       const lines = [...appLines(a, rt, bt), '--- releases ---', ...(deployments.length ? deployments.map(deploymentLine) : ['(none)'])];
       return answer(lines, {
         ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath,
         sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
-        auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by, runtime_env: rt, build_env: bt, deployments,
-      }, ['runtime_env', 'build_env', 'deployments']);
+        auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by,
+        volumes: a.volumes ?? {}, release_cmd: a.release_cmd, runtime_env: rt, build_env: bt, deployments,
+      }, ['runtime_env', 'build_env', 'deployments', 'release_cmd', 'volumes']);
     } catch (e) { return errResult(e, app_id); }
   });
 
@@ -726,7 +759,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       to_deployment_id: deploymentIdSchema.optional(),
       wait: z.boolean().default(false).describe('Answer once the release has gone live; one that did not is an error.'),
     },
-    outputSchema: { app_id: z.string(), restoring: z.number().nullable(), deployment: refOut },
+    outputSchema: { app_id: z.string(), restoring: z.number().nullable(), deployment: refOut, release_cmd_may_have_run: ranOut },
     annotations: { destructiveHint: true, idempotentHint: false },
   }, async ({ app_id, to_release, to_deployment_id, wait }) => {
     try {
@@ -735,7 +768,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       if (notLive) throw notLive;
       const deployment = refOf(r.deployment);
       const restoring = typeof (r.rolled_back_to ?? r.rolling_back_to) === 'number' ? (r.rolled_back_to ?? r.rolling_back_to)! : null;
-      return answer([`rolling ${app_id} back to release ${restoring ?? '?'}: ${refLine(deployment)}`], { app_id, restoring, deployment });
+      return answer([`rolling ${app_id} back to release ${restoring ?? '?'}: ${refLine(deployment)}`, ...ranLines(r)], { app_id, restoring, deployment, ...ranOf(r) });
     } catch (e) { return errResult(e, app_id); }
   });
 
@@ -743,14 +776,14 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     title: 'Stop, start or restart app',
     description: 'stop: the app stops serving until a start or a deploy. start: boots the live release again. restart: a cold restart of the live release.',
     inputSchema: { app_id: appIdSchema, action: z.enum(['stop', 'start', 'restart']) },
-    outputSchema: { app_id: z.string(), action: z.string(), state: z.string(), deployment: refOut },
+    outputSchema: { app_id: z.string(), action: z.string(), state: z.string(), deployment: refOut, release_cmd_may_have_run: ranOut },
     annotations: { destructiveHint: true, idempotentHint: false },
   }, async ({ app_id, action }) => {
     try {
       const r = await client.apps[action](app_id);
       const deployment = refOf(r.deployment);
-      return answer([`${action} ${app_id}: state ${r.state}${deployment ? `; ${refLine(deployment)}` : ''}`],
-        { app_id, action, state: String(r.state ?? 'unknown'), deployment });
+      return answer([`${action} ${app_id}: state ${r.state}${deployment ? `; ${refLine(deployment)}` : ''}`, ...ranLines(r)],
+        { app_id, action, state: String(r.state ?? 'unknown'), deployment, ...ranOf(r) });
     } catch (e) { return errResult(e, app_id); }
   });
 
@@ -786,6 +819,10 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       access_mode: z.enum(APP_ACCESS_MODES).optional()
         .describe('Who may open the URL. public: anyone (the default). password: a visitor who enters access_secret. token: a request that sends it.'),
       access_secret: z.string().min(8).max(512).optional().describe('The password or token. Never shown again.'),
+      volumes: volumesSchema.nullable().optional()
+        .describe('Path in the app → shared volume, by name or id, or { volume, read_only?, subdir? }. Replaces every mount; null removes them.'),
+      release_cmd: releaseCmdSchema.optional().describe('A command run once for each release before it serves (a database migration, say): '
+        + 'the program and its arguments, not a shell line. If it fails the release does not go live. null: none.'),
       wait: z.boolean().default(false),
     },
     outputSchema: { ...appOut, created: z.boolean(), deployment: refOut, env_keys: z.array(z.string()), truncated: z.boolean(), note: z.string().optional() },
@@ -855,12 +892,12 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     title: 'Delete app',
     description: 'DELETE an app: its URL stops serving and its releases and VM are removed. Its slug stays reserved to this organization for a while.',
     inputSchema: { app_id: appIdSchema },
-    outputSchema: { app_id: z.string(), deleted: z.boolean() },
+    outputSchema: { app_id: z.string(), deleted: z.boolean(), release_cmd_may_have_run: ranOut },
     annotations: { destructiveHint: true, idempotentHint: true },
   }, async ({ app_id }) => {
     try {
       const r = await client.apps.delete(app_id);
-      return answer([`deleted app ${app_id}`], { app_id, deleted: r.state === 'deleted' });
+      return answer([`deleted app ${app_id}`, ...ranLines(r)], { app_id, deleted: r.state === 'deleted', ...ranOf(r) });
     } catch (e) { return errResult(e, app_id); }
   });
 }

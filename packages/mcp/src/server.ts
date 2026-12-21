@@ -34,6 +34,7 @@ import {
 import { registerBrowserTools } from './browserTools.js';
 import { registerRunnerTools } from './runnerTools.js';
 import { registerAppTools } from './appTools.js';
+import { registerAppDomainTools } from './appDomainTools.js';
 import { BrowserPool, defaultBrowserPool } from './browserPool.js';
 export { BrowserPool };
 import { ALL_TOOLSETS, DEFAULT_TOOLSETS, toolsetOf, type Toolset } from './toolsets.js';
@@ -2357,7 +2358,10 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   // ═══ Apps ════════════════════════════════════════════════════════════════
   // See appTools.ts. An app is outside the confined sandbox too.
-  if (!confined) registerAppTools(server, client, { can: enabled });
+  if (!confined) {
+    registerAppTools(server, client, { can: enabled });
+    registerAppDomainTools(server, client, { can: enabled });
+  }
 
   return server;
 }
