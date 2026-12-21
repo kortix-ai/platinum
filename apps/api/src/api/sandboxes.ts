@@ -202,7 +202,7 @@ import { settleBootImages, hostMeetsVol, mayWriteVolumes, mountScopeAllowed, mou
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
 import { proveBackupObject } from '../s3';
-import { eq, and, sql as sqlExpr } from 'drizzle-orm';
+import { eq, and, sql as sqlExpr, type SQL } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS, refuseOAuth } from './_helpers';
 import { mintSandboxKey, listSandboxKeys, revokeSandboxKey } from '../sandboxKeys';
 import {
@@ -2387,6 +2387,11 @@ function startClaimHeld(claim: StartClaim) {
   return claim.state === 'unarchiving' ? sqlExpr`state IN ('unarchiving', 'stopped')` : sqlExpr`state = ${claim.state}`;
 }
 
+const hasAppId = (sbx: { metadata: unknown }) => typeof (sbx.metadata as { app_id?: unknown } | null)?.app_id === 'string';
+/** What its app says about a visit waking this sandbox; null when it is no app's VM. No query, and nothing loaded, without a metadata.app_id. */
+const appWakeOf = async (sbx: { id: string; orgId: string; metadata: unknown }) =>
+  (hasAppId(sbx) ? (await import('../apps/sleep')).appWake(sbx) : null);
+
 /** Give the claim back (default: to 'stopped'). false = the row is no longer ours; nothing was written. */
 async function dropStartClaim(id: string, claim: StartClaim, to: SandboxState = 'stopped'): Promise<boolean> {
   const dropped = await transitionSandboxState(db, id, { from: claim.state, to, claimToken: claim.token });
@@ -2410,11 +2415,12 @@ async function dropStartClaim(id: string, claim: StartClaim, to: SandboxState = 
  * startClaimGuard releases it, back to the state the claim came from (an
  * archived box's claim is 'unarchiving'), and only while its token stands.
  */
-const openStartClaims = new WeakMap<object, { id: string; claim: StartClaim }>();
-const holdStartClaim = (c: object, id: string, claim: StartClaim) => { openStartClaims.set(c, { id, claim }); };
+/** `refusal`: answer with it instead of throwing on (a visit's wake: the edge asks again soon, and does not poll). */
+const openStartClaims = new WeakMap<object, { id: string; claim: StartClaim; refusal?: () => Response }>();
+const holdStartClaim = (c: object, id: string, claim: StartClaim, refusal?: () => Response) => { openStartClaims.set(c, { id, claim, refusal }); };
 const handOffStartClaim = (c: object) => { openStartClaims.delete(c); };
 
-type StartRouteContext = Context<{ Variables: SandboxRouteVars }, '/:id/start'>;
+type StartRouteContext = Context<{ Variables: SandboxRouteVars }, '/:id/start' | '/:id/resume'>;
 function startClaimGuard(handler: (c: StartRouteContext) => Promise<Response>): (c: StartRouteContext) => Promise<Response> {
   return async (c: StartRouteContext) => {
     try {
@@ -2427,6 +2433,7 @@ function startClaimGuard(handler: (c: StartRouteContext) => Promise<Response>): 
         const released = await dropStartClaim(open.id, open.claim, to).catch(() => false);
         console.warn(`[start] ${open.id}: the request failed before its start was queued (${String(e?.code ?? e?.message ?? e).slice(0, 60)}); `
           + (released ? `claim released -> ${to}` : 'claim already moved on'));
+        if (open.refusal) return open.refusal();
       }
       throw e;
     }
@@ -5152,7 +5159,12 @@ export async function revokeTokenVerdict(
   return 'invalid';
 }
 
-type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; runnerCreate?: RunnerCreateCtx; createsInFlight?: number };
+type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; runnerCreate?: RunnerCreateCtx; createsInFlight?: number; recordOwner?: RecordOwner };
+/**
+ * Writes the sandbox's id to the row that owns it, in the transaction that makes the sandbox (apps/platform.ts;
+ * no request can set it): both exist, or neither. False = that row wants it no more, and nothing is made.
+ */
+export type RecordOwner = (tx: Pick<typeof db, 'update'>, sandboxId: string) => Promise<boolean>;
 // How long POST /v1/sandboxes reuses the credit-gate answer it asked for at the
 // start of the request (prod 2026-10-30: the gate is one ~17 ms database round
 // trip, asked twice on every inline-image create).
@@ -6893,6 +6905,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       | { kind: 'insufficient_credits' }
       | { kind: 'no_capacity'; pinnedHostId: string | null; workerHost?: boolean }
       | { kind: 'policy_unsupported'; hostId: string }
+      | { kind: 'owner_gone' }
       | { kind: 'secrets_unsupported'; hostId: string }
       | { kind: 'name_taken';        name: string }
       // Idempotency-Key hit resolved INSIDE the tx (concurrent duplicate). The
@@ -7642,6 +7655,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         return;
       }
       const sbxId = presetSbxId ?? `sbx_${ulid()}`;
+      const recordOwner = c.get('recordOwner');
+      if (recordOwner && !await recordOwner(tx, sbxId)) {
+        if (early === undefined) await releaseCapacity(placement.hostId, body.cpu, placeRamMb, placeDiskGb, body.gpus, tx);
+        outcome = { kind: 'owner_gone' };
+        return;
+      }
       // For the host's completion of this boot (bootOrgHint.ts, hosts.complete_pipelined): noted before its
       // command is built, which notes its own id on it. Only for an org with the setting, never a mounted create.
       if (notePipelined) noteBoot(sbxId, auth.orgId);
@@ -8609,6 +8628,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (outcome.kind === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
     }
+    if (outcome.kind === 'owner_gone') return c.json({ error: 'what this sandbox was for needs it no more', code: 'owner_gone' }, 409);
     if (outcome.kind === 'policy_unsupported') {
       // 503, not 400: the request is valid and will succeed once the fleet is
       // rolled. Explicit about WHY, because "no capacity" would send an operator
@@ -9154,6 +9174,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(sbx.id), work_disk: await safeWorkDisk(sbx.id), recoverable: true });
     }
     if (!sbx) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // The edge asks whether a request may wake a VM that is down: for an app's, its app says.
+    if (hostAuth?.role === 'host' && sbx.state !== 'running') {
+      const byApp = await appWakeOf(sbx);
+      if (byApp) sbx.autoResume = byApp !== 'refused';
+    }
     // Surface templateName (same field the list endpoint adds) so SDK
     // callers don't need a second fetch to render the template column.
     // Independent lookups, ONE round-trip latency instead of several. This
@@ -9467,6 +9492,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     const nameChanges = renames && newName !== (sbx.name ?? null);
     const autoResumeChanges = autoResume !== undefined && autoResume !== sbx.autoResume;
+    // Whether a visit wakes an app's VM is its app's to say (apps/sleep.ts); a no-op PATCH is not refused.
+    if (autoResumeChanges && autoResume && hasAppId(sbx) && await (await import('../apps/sleep')).appOfVm(sbx)) {
+      return c.json({ error: "this sandbox runs an app: set the app's sleep_after_minutes instead (PATCH /v1/apps/{id})", code: 'managed_by_app' }, 409);
+    }
     const maxCostChanges = maxCostMicros !== undefined && maxCostMicros !== (sbx.maxCostMicros ?? null);
     const autoStopChanges = autoStopMinutes !== undefined && autoStopMinutes !== sbx.autoStopMinutes;
     // A new lifetime always writes: it is counted from now, so it differs every time.
@@ -13638,7 +13667,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   })
 
   // POST /:id/resume — alias for /start. E2B SDK calls this.
-  .post('/:id/resume', async (c) => {
+  .post('/:id/resume', startClaimGuard(async (c) => {
     const auth = c.get('auth');
     const waitSince = Date.now(); // maybeWait: our own write starts here
     const id = c.req.param('id');
@@ -13667,9 +13696,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // treats as a definitive refusal (apps/edge/src/autoResume.ts REFUSED), so
     // it answers the request at once instead of polling for a start that will
     // never come. The owner's own /start and /resume are unaffected.
-    if (auth?.role === 'host' && sbx.autoResume === false) {
-      return c.json({ error: 'auto-resume is disabled for this sandbox; start it with POST /start', code: 'auto_resume_disabled', state: sbx.state }, 403);
-    }
+    // For an app's VM its app says so, whatever auto_resume is (apps/sleep.ts): here,
+    // in the claim below and where the start is published.
+    // Not answered (its home region is away), the edge is told to ask again: 429 it does not poll on.
+    const askAgain = (e?: any) => {
+      if (e) console.warn(`[resume] ${id}: its app could not be asked: ${e?.message ?? e}`);
+      c.header('retry-after', '10');
+      return c.json({ error: 'the sandbox could not be woken just now; try again shortly', code: 'wake_failed' }, 429);
+    };
+    let wake: Awaited<ReturnType<typeof appWakeOf>> = null;
+    if (auth?.role === 'host') try { wake = await appWakeOf(sbx); } catch (e) { return askAgain(e); }
+    const byApp = wake === 'refused' ? null : wake;
+    const notWoken = () => c.json({ error: 'auto-resume is disabled for this sandbox; start it with POST /start', code: 'auto_resume_disabled', state: sbx!.state }, 403);
+    if (auth?.role === 'host' && (wake === 'refused' || (sbx.autoResume === false && !byApp))) return notWoken();
     if (sbx.state !== 'running') { const refused = await restrictedStartRefusal(c, sbx); if (refused) return refused; }
     // A competing resume can observe the winner's claim during loadSbx, before
     // reaching our own UPDATE. Report the same typed conflict in both windows.
@@ -13712,7 +13751,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // route). The 402 leaves the box stopped; the edge logs and gives up.
     // A deleted organization must not be told it is short of credits: that
     // implies paying would fix it. One query, two distinct answers.
-    const gateReason = await creditGateBlockReason(sbx.orgId);
+    // The gate lets a start through when it cannot read the credit. Not for an
+    // app: anyone on the internet can ask for that one, again and again. 429 is
+    // a refusal the edge holds for 10 s and then asks about again. And read where
+    // credit is written: a region's copy may still show what was spent.
+    const gate = byApp ? await (await import('../billingGate')).creditGateAnswer(sbx.orgId, dbGlobal) : { reason: await creditGateBlockReason(sbx.orgId), looked: true };
+    if (!gate.looked) {
+      c.header('retry-after', '10');
+      return c.json({ error: "the organization's credit could not be checked; try again shortly", code: 'credit_check_unavailable' }, 429);
+    }
+    const gateReason = gate.reason;
     if (gateReason === 'org_deleted') {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
     }
@@ -13755,22 +13803,35 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
     // Every refusal below gives back exactly this claim (dropStartClaim, by its
     // token): a DELETE or a reaper that moved the row in between keeps it.
+    // A visit's leave to wake it is a condition of the claim: the owner may have
+    // taken it back since it was read, above, and been told so.
+    const leave = byApp ? byApp.claim() : auth?.role === 'host' ? sqlExpr`${sandboxes.autoResume}` : sqlExpr`true`;
     const resumeClaim = await db.execute(sqlExpr`
       WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
-             lifecycle_claimed_at = NOW(), ${clockRestartSql()}
-       WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL AND ${notDeletingSql()}
+             lifecycle_claimed_at = NOW(), ${clockRestartSql()}${byApp ? sqlExpr` || ${(await import('../apps/sleep')).VISIT_CLAIM}` : sqlExpr``}
+       WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL AND ${notDeletingSql()} AND ${leave}
        RETURNING id, state, lifecycle_claimed_at, extract(epoch from lifecycle_claimed_at)::text AS claim_token,
                  (SELECT billable_since FROM prev) AS prev_billable_since`);
     if (!(resumeClaim as any[]).length) {
       // The browsers expiry sweep holds its delete (browsers/lifetimeKey.ts): not a resume in flight.
       if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);
+      // Still down and nobody starting it: a visit's leave was taken back. Or, with
+      // auto_resume on, another start won the claim and was then refused: ask again.
+      const takenBack = async () => {
+        if (auth?.role !== 'host') return false;
+        const now = await loadResumeTarget();
+        return !!now && ['stopped', 'archived'].includes(now.state) && (!!byApp || now.autoResume === false);
+      };
       return (await joinOrRefuseStart(c, id, waitSince))
+        ?? (await takenBack() ? notWoken() : null)
         ?? c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
     }
     const claim: StartClaim = { state: (resumeClaim as any[])[0].state, token: (resumeClaim as any[])[0].claim_token };
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
+    // Whatever fails from here on, a visit's claim is given back and the edge told to ask again.
+    if (byApp) holdStartClaim(c, id, claim, askAgain);
     await settleArchivedTail(sbx, (resumeClaim as any[])[0]);
     // The org pool, as on /start, for every caller including the edge's
     // auto-resume (orgPool.ts). Checked AFTER the claim, as /start does: the
@@ -13881,6 +13942,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         stoppedAt: sandboxes.stoppedAt, snapRefsCaptureToken: sandboxes.snapRefsCaptureToken,
         snapCaptureToken: sandboxes.snapCaptureToken,
       }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+      handOffStartClaim(c); // the restore's from here
       const unCmd = await enqueueHostCommand({
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
         // snapRefs when they are complete (or a disk-only generation) and
@@ -14180,12 +14242,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // The start below follows: the source keeps its copy until the
               // target runs the box (relocationOrigin.ts).
               await migrateSandbox(id, { targetHostId: target, keepStopped: true, keepSourceUntilRunning: true });
+              // The move gave the claim up. A visit takes a new one, under the same
+              // leave and as open to a Stop as the first, before it publishes the start.
+              let visit: SQL | null = null;
+              if (byApp) {
+                const [again] = await db.execute(sqlExpr`
+                  UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW(), metadata = metadata || ${(await import('../apps/sleep')).VISIT_CLAIM}
+                   WHERE id = ${id} AND state = 'stopped' AND deleted_at IS NULL AND ${byApp.claim()}
+                  RETURNING extract(epoch from lifecycle_claimed_at)::text AS token`) as unknown as Array<{ token: string }>;
+                const stands = !!again && await byApp.stands();
+                if (again && !stands) await dropStartClaim(id, { state: 'starting', token: again.token });
+                visit = stands ? sqlExpr`state = 'starting' AND extract(epoch from lifecycle_claimed_at)::text = ${again!.token} AND ${byApp.claim()}` : sqlExpr`false`;
+              }
               // 'starting' and the start commit together, and only onto a live
               // row: a DELETE after the migrate returned must not be answered by
               // booting the box on the target (migration.ts, the same race).
               const queued = await db.transaction(async (tx) => {
                 const r = await tx.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sqlExpr`NOW()` })
-                  .where(and(eq(sandboxes.id, id), sqlExpr`deleted_at IS NULL`)).returning({ id: sandboxes.id });
+                  .where(and(eq(sandboxes.id, id), sqlExpr`deleted_at IS NULL`, ...(visit ? [visit] : []))).returning({ id: sandboxes.id });
                 if (!r.length) return false;
                 // No egress payload spread here: `sandbox.start` is classified
                 // fresh-TAP, so enqueueHostCommand replays the policy itself. The
@@ -14210,7 +14284,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               });
               invalidateSbx(id);
               if (!queued) {
-                console.warn(`[resume] ${id}: deleted after the migrate, start not queued; releasing capacity on ${target}`);
+                console.warn(`[resume] ${id}: deleted${byApp ? ', or its app no longer to be woken,' : ''} after the migrate, start not queued; releasing capacity on ${target}`);
                 await unbookTarget();
                 return;
               }
@@ -14269,13 +14343,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     //
     // 'unarchiving' is accepted for the same reason as in /start: the claim above
     // lands an archived box there and the unarchive completion never moves it.
-    const stillOurs = await db.execute(sqlExpr`
+    //
+    // A visit's start is published only while its app still lets it, and in one
+    // transaction with its command: a Stop finds the claim, or the start.
+    if (byApp && !(await byApp.stands())) {
+      await dropStartClaim(id, claim);
+      return notWoken();
+    }
+    const publish = (ex: typeof db) => ex.execute(sqlExpr`
       UPDATE ${sandboxes}
          SET state = 'starting', lifecycle_claimed_at = NOW()
        WHERE id = ${id} AND ${startClaimHeld(claim)} AND deleted_at IS NULL
-         AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}
+         AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token} AND ${byApp ? byApp.claim() : sqlExpr`true`}
        RETURNING id`);
-    if (!(stillOurs as any[]).length) {
+    const stillOurs = byApp ? null : await publish(db);
+    if (stillOurs && !(stillOurs as any[]).length) {
       invalidateSbx(id);
       console.warn(`[resume] ${id}: claim lost during unarchive wait (deleted or re-claimed) — not enqueueing start`);
       return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -14304,8 +14386,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       captureToken:      fresh!.snapCaptureToken ?? '',
     } : null;
     // Egress policy replay: spliced in by enqueueHostCommand (fresh-TAP op).
-    await enqueueHostCommand({
-      hostId: fresh!.hostId!, sandboxId: id, op: 'sandbox.start',
+    const start = {
+      hostId: fresh!.hostId!, sandboxId: id, op: 'sandbox.start' as const,
       // The same identity and env as every other start: this resume may land
       // on a host that has never held the sandbox, a cell's credential is
       // derived per host, and without its worker a woken cell roots celld at
@@ -14313,12 +14395,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       payload: { sandboxId: id, runtime: fresh!.runtime, orgId: fresh!.orgId, worker: fresh!.worker ?? undefined,
                  envVars: fresh!.envVars ?? {},
                  ...(snapRefs ? { snapRefs } : {}) },
-    });
+    };
+    if (!byApp) await enqueueHostCommand(start);
+    else {
+      const published = await db.transaction(async (tx) => {
+        if (!(await publish(tx as unknown as typeof db) as any[]).length) return false;
+        await enqueueHostCommand(start, tx);
+        return true;
+      });
+      invalidateSbx(id);
+      if (!published) { await dropStartClaim(id, claim); return notWoken(); }
+      handOffStartClaim(c);
+      wakeHost(fresh!.hostId!);
+    }
     await audit(auth, 'sandbox.resume', id, c);
     const seen: WaitSeen = {};
     const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince, seen });
     return waitedLifecycleResponse(c, { id, state: finalState, host_id: fresh!.hostId, ...(await startRestoreFields(id, finalState, waitSince, seen)) }, START_JOINABLE_STATES);
-  })
+  }))
 
   // POST /:id/egress-policy — per-sandbox outbound network policy. Translates to
   // nftables rules matched on the sandbox's source IP (host-agent egress.go).

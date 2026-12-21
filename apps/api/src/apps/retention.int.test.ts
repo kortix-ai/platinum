@@ -120,6 +120,20 @@ describe('old release rows', () => {
     } finally { Object.assign(TUNING, { drainMs: 1500, keepReleases: 10, keepDeployments: 200 }); }
   });
 
+  dbTest('a release whose log is not closed yet is kept, however old', async () => {
+    const id = await bare();
+    try {
+      for (const seq of [1, 2, 3]) await insert(id, seq, { status: 'cancelled', daysOld: 100, vmRetired: seq !== 2 });
+      await pg`INSERT INTO app_deployment_logs (deployment_id, build_log) VALUES (${`dpl_old_${id}_2`}, 'phase one')`;
+      await sweep();
+      expect(await seqs(id)).toEqual([2, 3]);
+      expect(await pg`SELECT 1 FROM app_deployment_logs WHERE deployment_id = ${`dpl_old_${id}_2`}`).toHaveLength(1);
+      await pg`UPDATE app_deployments SET vm_retired_at = now() WHERE id = ${`dpl_old_${id}_2`}`;
+      await sweep();
+      expect(await seqs(id)).toEqual([3]);
+    } finally { await drop(id); }
+  });
+
   dbTest('three hundred old releases on one template come down to what a rollback can go to', async () => {
     const id = await bare();
     try {
@@ -173,17 +187,19 @@ describe('old release rows', () => {
 
   // A worker cut off inside a create: its release is cancelled, another worker finds nothing to delete, and only
   // then does the create happen. A stalled process does not renew its lease; this one's is taken from it.
+  // The template is made and then deleted. The VM is not made: its create writes the release that owns it.
   for (const [what, call] of [['VM', 'createVm'], ['template', 'startBuild']] as const) {
-    dbTest(`a ${what} made after its release was cancelled, cleaned up and deleted is deleted too`, async () => {
+    dbTest(`a ${what} whose create comes after its release was cancelled, cleaned up and deleted is not left`, async () => {
       const { __setAppsPlatformForTests, kickApps } = await import('./worker');
       const { platform } = await import('./platform');
       Object.assign(TUNING, { drainMs: 0, keepDeployments: 1 });
       const create = gate();
+      let answered = false;
       try {
         const a = await rig.create('web:1', 'v1');
         const v1 = await rig.ended(a.d);
         await rig.settled(a.id);
-        __setAppsPlatformForTests({ [call]: async (...args: any[]) => { await create.pass(); return (platform[call] as any)(...args); } });
+        __setAppsPlatformForTests({ [call]: async (...args: any[]) => { await create.pass(); return (platform[call] as any)(...args).finally(() => { answered = true; }); } });
         const d = (what === 'VM' ? await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v2' } } })
           : await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'web:2' } })).body.deployment.id;
         await create.reached;
@@ -199,11 +215,13 @@ describe('old release rows', () => {
         expect(await seqs(a.id)).toEqual([1, 9]);
 
         create.open();
-        await rig.until('the row to come back with what was made', async () => { const r = await rig.release(d); return r && (what === 'VM' ? r.sandbox_id : r.template_id); });
+        if (what === 'VM') await rig.until('the create to be answered', async () => answered);
+        else await rig.until('the row to come back with the template', async () => (await rig.release(d))?.template_id);
         await rig.settled(a.id);
         expect((await rig.vms()).map((v) => v.id)).toEqual([v1.sandbox_id]);
         expect((await rig.templates()).map((t) => t.id)).toEqual([v1.template_id]);
-        expect(await rig.release(d)).toMatchObject({ status: 'cancelled', seq: 2, lease_owner: null });
+        if (what === 'VM') expect(await rig.release(d)).toBeUndefined();
+        else expect(await rig.release(d)).toMatchObject({ status: 'cancelled', seq: 2, lease_owner: null });
         expect((await rig.app(a.id)).current_deployment_id).toBe(a.d);
         __setAppsPlatformForTests(null);
         await drop(a.id);
@@ -212,38 +230,35 @@ describe('old release rows', () => {
   }
 
   // The same create, finishing while the other worker's cleanup is between looking for the resource and writing that it is gone.
-  for (const [what, call, find, column] of [['VM', 'createVm', 'findVm', 'sandbox_id'], ['template', 'startBuild', 'findBuild', 'template_id']] as const) {
-    dbTest(`a ${what} made while its release is being cleaned up is not written off as gone`, async () => {
-      const { __setAppsPlatformForTests, kickApps } = await import('./worker');
-      const { platform } = await import('./platform');
-      TUNING.drainMs = 0;
-      const create = gate(), look = gate();
-      try {
-        const a = await rig.create('web:1', 'v1');
-        const v1 = await rig.ended(a.d);
-        await rig.settled(a.id);
-        __setAppsPlatformForTests({
-          [call]: async (...args: any[]) => { await create.pass(); return (platform[call] as any)(...args); },
-          [find]: async (...args: any[]) => { const id = await (platform[find] as any)(...args); await look.pass(); return id; },
-        });
-        const d = (what === 'VM' ? await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v2' } } })
-          : await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'web:2' } })).body.deployment.id;
-        await create.reached;
-        expect((await rig.call('POST', `/${a.id}/deployments/${d}/cancel`)).status).toBe(202);
-        await pg`UPDATE app_deployments SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ${d}`;
-        kickApps();
-        await look.reached; // it found nothing
-        create.open();
-        await rig.until('what was made to be written down', async () => (await rig.release(d))[column]);
-        look.open();
-        await rig.settled(a.id);
-        expect((await rig.vms()).map((v) => v.id)).toEqual([v1.sandbox_id]);
-        expect((await rig.templates()).map((t) => t.id)).toEqual([v1.template_id]);
-        __setAppsPlatformForTests(null);
-        await drop(a.id);
-      } finally { create.open(); look.open(); __setAppsPlatformForTests(null); TUNING.drainMs = 1500; }
-    });
-  }
+  dbTest('a template made while its release is being cleaned up is not written off as gone', async () => {
+    const { __setAppsPlatformForTests, kickApps } = await import('./worker');
+    const { platform } = await import('./platform');
+    TUNING.drainMs = 0;
+    const create = gate(), look = gate();
+    try {
+      const a = await rig.create('web:1', 'v1');
+      const v1 = await rig.ended(a.d);
+      await rig.settled(a.id);
+      __setAppsPlatformForTests({
+        startBuild: async (...args) => { await create.pass(); return platform.startBuild(...args); },
+        findBuild: async (...args) => { const id = await platform.findBuild(...args); await look.pass(); return id; },
+      });
+      const d = (await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'web:2' } })).body.deployment.id;
+      await create.reached;
+      expect((await rig.call('POST', `/${a.id}/deployments/${d}/cancel`)).status).toBe(202);
+      await pg`UPDATE app_deployments SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ${d}`;
+      kickApps();
+      await look.reached; // it found nothing
+      create.open();
+      await rig.until('what was made to be written down', async () => (await rig.release(d)).template_id);
+      look.open();
+      await rig.settled(a.id);
+      expect((await rig.vms()).map((v) => v.id)).toEqual([v1.sandbox_id]);
+      expect((await rig.templates()).map((t) => t.id)).toEqual([v1.template_id]);
+      __setAppsPlatformForTests(null);
+      await drop(a.id);
+    } finally { create.open(); look.open(); __setAppsPlatformForTests(null); TUNING.drainMs = 1500; }
+  });
 
   dbTest('two workers cut off in one create put the deleted release back once, and both let go of it', async () => {
     const { __setAppsPlatformForTests, kickApps } = await import('./worker');
@@ -256,8 +271,8 @@ describe('old release rows', () => {
       const v1 = await rig.ended(a.d);
       await rig.settled(a.id);
       let inside = 0;
-      __setAppsPlatformForTests({ createVm: async (...args) => { inside++; await create.pass(); return platform.createVm(...args); } });
-      const d = (await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v2' } } })).body.deployment.id;
+      __setAppsPlatformForTests({ startBuild: async (...args) => { inside++; await create.pass(); return platform.startBuild(...args); } });
+      const d = (await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'web:2' } })).body.deployment.id;
       const cutOff = () => pg`UPDATE app_deployments SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ${d}`;
       for (const n of [1, 2]) {
         kickApps();
@@ -281,14 +296,107 @@ describe('old release rows', () => {
           SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE 'insert into "app_deployments"%'`).length === 2);
         throw new Error('undo');
       }).catch((e: any) => { if (e.message !== 'undo') throw e; });
-      await rig.until('the row to come back', async () => (await rig.release(d))?.sandbox_id);
+      await rig.until('the row to come back', async () => (await rig.release(d))?.template_id);
       await rig.settled(a.id);
       expect(warned.filter((w) => w.includes(d))).toEqual([]);
-      expect((await rig.vms()).map((v) => v.id)).toEqual([v1.sandbox_id]);
+      expect((await rig.templates()).map((t) => t.id)).toEqual([v1.template_id]);
       expect(await seqs(a.id)).toEqual([1, 2, 9]);
       __setAppsPlatformForTests(null);
       await drop(a.id);
     } finally { create.open(); console.warn = warn; __setAppsPlatformForTests(null); Object.assign(TUNING, { drainMs: 1500, keepDeployments: 200 }); }
+  });
+
+  // Nothing the dead worker knew is needed to find its VM: not even the create's key, which is kept for a day.
+  dbTest('a VM whose worker died before it wrote it down is found and deleted', async () => {
+    const { __setAppsPlatformForTests, kickApps } = await import('./worker');
+    const { platform } = await import('./platform');
+    TUNING.drainMs = 0;
+    const made = gate();
+    try {
+      const a = await rig.create('web:1', 'v1');
+      const v1 = await rig.ended(a.d);
+      await rig.settled(a.id);
+      __setAppsPlatformForTests({ createVm: async (...args) => { await platform.createVm(...args); await made.pass(); return new Promise<string>(() => {}); } });
+      const d = (await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v2' } } })).body.deployment.id;
+      await made.reached;
+      expect(await rig.vms()).toHaveLength(2);
+      made.open();
+      __setAppsPlatformForTests(null);
+      await pg`DELETE FROM sandbox_idempotency_keys WHERE org_id = ${rig.org}`;
+      expect((await rig.call('POST', `/${a.id}/deployments/${d}/cancel`)).status).toBe(202);
+      await pg`UPDATE app_deployments SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ${d}`;
+      kickApps();
+      await rig.settled(a.id);
+      expect((await rig.vms()).map((v) => v.id)).toEqual([v1.sandbox_id]);
+      await drop(a.id);
+    } finally { made.open(); __setAppsPlatformForTests(null); TUNING.drainMs = 1500; }
+  });
+
+  dbTest('a worker that dies in a create its release did not wait for leaves no VM', async () => {
+    const { __setAppsPlatformForTests, kickApps } = await import('./worker');
+    const { platform } = await import('./platform');
+    TUNING.drainMs = 0;
+    const create = gate();
+    let ended: Promise<unknown> | undefined;
+    try {
+      const a = await rig.create('web:1', 'v1');
+      const v1 = await rig.ended(a.d);
+      await rig.settled(a.id);
+      __setAppsPlatformForTests({ createVm: async (...args) => { await create.pass(); ended = platform.createVm(...args).catch((e) => e); await ended; return new Promise<string>(() => {}); } });
+      const d = (await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v2' } } })).body.deployment.id;
+      await create.reached;
+      expect((await rig.call('POST', `/${a.id}/deployments/${d}/cancel`)).status).toBe(202);
+      await pg`UPDATE app_deployments SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ${d}`;
+      __setAppsPlatformForTests(null);
+      kickApps();
+      await rig.settled(a.id);
+      const booked = async () => (await pg`SELECT cpu_allocated, ram_allocated_mb FROM hosts WHERE id = ${rig.host}`)[0];
+      const before = await booked();
+      create.open();
+      await rig.until('the create to be answered', async () => ended !== undefined);
+      await ended;
+      await rig.settled(a.id);
+      expect((await rig.vms()).map((v) => v.id)).toEqual([v1.sandbox_id]);
+      expect((await pg`SELECT count(*)::int AS n FROM sandbox_idempotency_keys WHERE key = ${`app-release-${d}`}`)[0]!.n).toBe(0);
+      expect(await booked()).toEqual(before);
+      expect((await rig.app(a.id)).current_deployment_id).toBe(a.d);
+      await drop(a.id);
+    } finally { create.open(); __setAppsPlatformForTests(null); TUNING.drainMs = 1500; }
+  });
+
+  dbTest('a worker that comes late to a release that has its VM makes no second one', async () => {
+    const { __setAppsPlatformForTests, kickApps } = await import('./worker');
+    const { platform } = await import('./platform');
+    TUNING.drainMs = 0;
+    const create = gate();
+    let calls = 0, late: Promise<unknown> | undefined;
+    try {
+      const a = await rig.create('web:1', 'v1');
+      await rig.ended(a.d);
+      await rig.settled(a.id);
+      rig.holdBoots = true;
+      __setAppsPlatformForTests({ createVm: async (...args) => {
+        if (calls++) return platform.createVm(...args);
+        await create.pass();
+        return late = platform.createVm(...args);
+      } });
+      const d = (await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v2' } } })).body.deployment.id;
+      await create.reached;
+      await pg`UPDATE app_deployments SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ${d}`;
+      kickApps();
+      await rig.until('another worker to make it', async () => (await rig.release(d)).sandbox_id);
+      const { sandbox_id: vm } = await rig.release(d);
+      await pg`DELETE FROM sandbox_idempotency_keys WHERE org_id = ${rig.org}`; // a day later
+      create.open();
+      await rig.until('the late create to be answered', async () => late !== undefined);
+      await late!.catch(() => {});
+      expect(await rig.vms()).toHaveLength(2);
+      rig.holdBoots = false;
+      expect(await rig.ended(d)).toMatchObject({ status: 'live', sandbox_id: vm });
+      await rig.settled(a.id);
+      expect((await rig.vms()).map((v) => v.id)).toEqual([vm]);
+      await drop(a.id);
+    } finally { rig.holdBoots = false; create.open(); __setAppsPlatformForTests(null); TUNING.drainMs = 1500; }
   });
 
   dbTest('a deploy that found its app before the delete still counts from the last release', async () => {
@@ -298,7 +406,7 @@ describe('old release rows', () => {
     const deploy = gate();
     try {
       for (const seq of [1, 2, 3, 4, 5]) await insert(id, seq, { daysOld: 100 });
-      // enqueueDeploy between reading the app and reading its last number.
+      // A deploy between reading the app and reading its last number.
       const counted = db.transaction(async (tx) => {
         await lockApp(tx, id);
         await deploy.pass();

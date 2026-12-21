@@ -211,10 +211,10 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
              s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
              s.exposed_ports AS exposed_ports,
              (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
-             s.deleted_at AS deleted_at, s.auto_resume AS auto_resume,
+             s.deleted_at AS deleted_at,
              -- The live release's own port: an edited app.port is the next release's.
              COALESCE((d.config->>'port')::int, a.port) AS app_port,
-             (a.stopped_at IS NOT NULL) AS app_stopped,
+             (a.stopped_at IS NOT NULL) AS app_stopped, a.sleep_after_minutes AS app_sleep,
              a.id AS app_id, a.access_mode AS access_mode, a.access_secret_enc AS access_secret_enc,
              a.org_id AS app_org_id, h.metadata->'edgeTls' AS edge_tls
         FROM apps a
@@ -266,9 +266,8 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
 }
 
 // A VM as an app serves from it: one fixed port, public (apps are public by
-// default), and never woken by a visitor. An app's VM stops only because its
-// owner stopped it, its org ran out of credit, or it failed; a page view must
-// not undo the first two, and apps/monitor.ts repairs the third.
+// default). A visitor wakes it only while the app sleeps when idle and its owner
+// has not stopped it; /resume asks the app again (apps/sleep.ts), and its credit.
 function appRouteOf(r: any, port: number): RouteRow {
   return {
     sbxId: r.sbx_id,
@@ -279,7 +278,7 @@ function appRouteOf(r: any, port: number): RouteRow {
     exposedPorts: [port],
     exposures: { [String(port)]: { public: true, has_token: false } },
     deleted: !!r.deleted_at,
-    autoResume: false,
+    autoResume: r.app_sleep > 0 && r.app_stopped !== true,
     edgeTls: parseEdgeTlsPin(r.edge_tls),
   };
 }
@@ -297,7 +296,8 @@ export type AppProbe =
  * this control plane to the host edge with a signed hint, then into the guest
  * on its own address. An app that listens on loopback only answers a check run
  * inside its guest and no visitor at all. The VM need not be the live one, and
- * the request is neither metered nor counted as activity.
+ * the request is neither metered nor counted as activity: it never wakes a
+ * sleeping app, nor keeps one awake.
  */
 export async function probeAppVm(sbxId: string, o: { port: number; path: string; host: string; timeoutMs?: number }): Promise<AppProbe> {
   const rows = await sql`
@@ -326,8 +326,9 @@ async function askEdge(route: RouteRow, publicHost: string, path: string, timeou
     host: edgeHostForApp(route),
     'user-agent': 'platinum-health-check', accept: '*/*',
     'x-forwarded-host': publicHost, 'x-forwarded-proto': 'https', connection: 'close',
+    [NOT_ACTIVITY_HEADER]: 'none',
   };
-  const hint = await buildRouteHint(route);
+  const hint = await buildRouteHint({ ...route, autoResume: false });
   if (hint) { headers['x-pt-route'] = hint.payload; headers['x-pt-route-sig'] = hint.sig; }
   const timing: { connectedAt?: number } = {};
   const signal = AbortSignal.timeout(timeoutMs);

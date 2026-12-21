@@ -14,6 +14,7 @@ import { clusterRoute } from './cluster';
 import { K, __setConfigValueForTest } from '../config';
 import { reconcileFailedColdBoots, reconcileLostHostSandboxes, reconcileRestoringFailures, restoreLostStopSnap, restorePhantomReaped } from '../reconciler';
 import { flushAudit } from '../audit';
+import { __resetBucketsForTest } from '../rateLimit';
 
 const H100 = '10de:2330', RTX4090 = '10de:2684', UNKNOWN = '10de:fff1';
 const POOL = `gputype${process.pid}`;
@@ -51,6 +52,7 @@ beforeAll(async () => {
   __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { pools: [POOL] } });
 });
 beforeEach(async () => {
+  __resetBucketsForTest(); // every create here comes from one IP: a fast run would spend its spawn burst
   if (!DB_READY) return;
   await clear();
   for (const [k, models] of FLEET) {
