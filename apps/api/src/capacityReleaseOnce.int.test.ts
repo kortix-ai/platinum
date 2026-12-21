@@ -9,7 +9,7 @@ import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test
 import { invalidateSbx, sandboxesRoute } from './api/sandboxes';
 import { hostsRoute } from './api/hosts';
 import { flushAudit } from './audit';
-import { reconcileHostCapacity, reserveCapacity, reserveHost } from './scheduler';
+import { expiredRecentReservations, reconcileHostCapacity, reserveCapacity, reserveHost, scheduleOnHost } from './scheduler';
 import { db } from './db/client';
 import { restoreLostStopSnap, restorePhantomReaped } from './reconciler';
 
@@ -239,4 +239,57 @@ dbTest('a restore leaves its old host to the recompute: a clone that has booked 
   const third = await org.request('/v1/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 2048, disk_gb: 2 }) });
   expect(third.status).toBe(503);
+});
+
+dbTest('a recount keeps a clone that has booked its named host and has no row yet', async () => {
+  await pg`UPDATE hosts SET ram_total_mb = 6400 WHERE id = ${HOST}`; // 5120 for new placements, at 0.8
+  const make = (ram_mb: number) => org.request('/v1/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ template: TPL, cpu: 1, ram_mb, disk_gb: 2 }) });
+  const started = async (ram_mb: number) => {
+    const r = await make(ram_mb);
+    expect(r.status).toBe(201);
+    const { id } = await r.json() as any;
+    await hostReports(id, 'sandbox.create', 'running');
+    return id as string;
+  };
+  await started(2048);
+  await settled();
+  const small = await started(512);
+  await send(org, 'DELETE', `/v1/sandboxes/${small}`);
+  await hostReports(small, 'sandbox.delete', 'deleted');
+  // POST /:id/clone, between its booking and its row.
+  expect(await reserveCapacity(HOST, { cpu: 1, ramMb: 2048, diskGb: 2, newPlacement: true })).toBe(true);
+  // Refused, and so a recount: the deleted sandbox's own reservation is still in flight.
+  expect((await make(1024)).status).toBe(503);
+  expect((await booked())[1]).toBeGreaterThanOrEqual(4096);
+  await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'resuming' })
+    .then((id) => pg`UPDATE sandboxes SET ram_mb = 2048 WHERE id = ${id}`);
+  expect((await make(1536)).status).toBe(503);
+  // Past the grace only the two that run are booked, and what fits beside them is taken.
+  await settled();
+  await reconcileHostCapacity();
+  expect((await booked())[1]).toBe(4096);
+  expect((await make(1024)).status).toBe(201);
+});
+
+dbTest('a named host reservation is on record exactly when it is booked', async () => {
+  const rows = async () => (await pg`SELECT cpu, ram_mb, disk_gb FROM host_recent_reservations WHERE host_id = ${HOST}`).map((r) => [r.cpu, r.ram_mb, r.disk_gb]);
+  const ask = { cpu: 1, ramMb: 512, diskGb: 2 };
+  expect(await reserveCapacity(HOST, { ...ask, ramMb: 1 << 30 })).toBe(false);
+  expect(await rows()).toEqual([]);
+  await db.transaction(async (tx) => { await reserveCapacity(HOST, ask, tx); throw new Error('undo'); }).catch(() => {});
+  expect([await rows(), await booked()]).toEqual([[], NONE]);
+  expect(await reserveCapacity(HOST, ask)).toBe(true);
+  expect(await rows()).toEqual([[1, 512, 2]]);
+  expect((await scheduleOnHost(HOST, ask))?.hostId).toBe(HOST);
+  expect(await rows()).toEqual([[1, 512, 2], [1, 512, 2]]);
+  expect(await booked()).toEqual([2, 1024, 4, 0]);
+  // A create the scheduler places writes the one it always did.
+  await settled();
+  await send(org, 'POST', '/v1/sandboxes', { template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2 });
+  expect(await rows()).toEqual([[1, 512, 2]]);
+  // The reconciler's cleanup leaves none past the grace.
+  await pg`UPDATE host_recent_reservations SET at = at - interval '16 seconds' WHERE host_id = ${HOST}`;
+  await db.execute(expiredRecentReservations());
+  expect(await rows()).toEqual([]);
 });

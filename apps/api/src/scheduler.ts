@@ -141,8 +141,12 @@ export const newCapacityReconcileDeferral = (): CapacityReconcileDeferral => ({ 
  * is above that is a leak, reclaimed at once, as before. With nothing reserved
  * within the grace this is the live sum, exactly today's recompute. 15 s covers a
  * create from reservation to commit (single-digit seconds,
- * spawnInflightGate.ts ADMISSION_TTL_S). Named-host reservations (scheduleOnHost,
- * capacityReservationSQL) write no row, as before this change.
+ * spawnInflightGate.ts ADMISSION_TTL_S). A reservation on a named host writes one
+ * too (recorded): a clone's row comes a transaction after its booking. Only a
+ * /start's atomic hand-off does not (capacityReservationSQL in
+ * hostCommandPolicy.ts): its sandbox is claimed, so the live sum has it already.
+ * The reconciler deletes what has aged out on every cycle, so the table holds the
+ * reservations of the last RESERVATION_GRACE_S plus one cycle (about 25 s).
  */
 export const RESERVATION_GRACE_S = 15;
 
@@ -173,6 +177,15 @@ function recentReserved(column: AllocColumn): SQL {
 export function recomputedAllocation(column: AllocColumn, live: SQL): SQL {
   return sql`GREATEST(${live}, LEAST(h.${sql.raw(column)}, ${live} + ${recentReserved(column)}))`;
 }
+
+/** `booking`, an UPDATE that adds `req` to one host and returns its id, with its host_recent_reservations row: one
+ *  statement, so neither is ever there without the other. */
+const recorded = (booking: SQL, req: { cpu: number; ramMb: number; diskGb: number; gpus?: number }): SQL => sql`
+  WITH upd AS (${booking}), rec AS (
+    INSERT INTO ${hostRecentReservations} (host_id, cpu, ram_mb, disk_gb, gpus)
+    SELECT id, ${req.cpu}, ${req.ramMb}, ${req.diskGb}, ${req.gpus ?? 0} FROM upd
+  )
+  SELECT id FROM upd`;
 
 /** The recent reservations older than the grace: nothing reads them any more. */
 export function expiredRecentReservations(): SQL {
@@ -2089,7 +2102,7 @@ export async function scheduleOnHost(
   const dbOrTx = tx ?? db;
   const gpus = req.gpus ?? 0;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
-  const attempt = () => dbOrTx.execute(sql`
+  const attempt = () => dbOrTx.execute(recorded(sql`
     UPDATE ${hosts}
        SET cpu_allocated      = cpu_allocated + ${req.cpu},
            ram_allocated_mb   = ram_allocated_mb + ${req.ramMb},
@@ -2137,7 +2150,7 @@ export async function scheduleOnHost(
             AND cid_owner.deleted_at IS NULL
        )` : sql`true`}
      RETURNING id
-  `);
+  `, req));
   let upd = await attempt();
   if (!(upd as any[])[0]) {
     // The same zero-recovery-window rule schedule() applies: a refusal may be a
@@ -2286,7 +2299,7 @@ export async function reserveCapacity(
   tx?: DBOrTx,
 ): Promise<boolean> {
   const dbOrTx = tx ?? db;
-  const upd = await dbOrTx.execute(capacityReservationSQL(hostId, req));
+  const upd = await dbOrTx.execute(recorded(capacityReservationSQL(hostId, req), req));
   const reserved = !!(upd as any[])[0];
   // A refusal here surfaces to the user as "host saturated", which is a lie
   // when the host was simply cordoned — and the cordon is a decision the
