@@ -181,14 +181,8 @@ const EXAMPLES: Record<string, [string, string][]> = {
 // Resolve the subcommand chain ourselves (citty's resolver is private). Skips
 // global value-flags so `pt sandbox --profile prod` doesn't read "prod" as a
 // subcommand. Returns where we landed + the first unknown token, if any.
-// `misread`: a flag whose value citty would run as the command.
-type Walked = { cmd: CommandDef<any>; parent?: CommandDef<any>; path: string[]; badToken?: string; misread?: string };
-/** Whether a command below declares this flag with a value: `--profile`, or `--name` of `pt sandbox create`. */
-function takesValue(flag: string, subs: Record<string, any>): boolean {
-  const name = flag.replace(/^--?/, '');
-  return Object.values(subs).some((c) => (c.subCommands && takesValue(flag, c.subCommands))
-    || Object.entries<any>(c.args ?? {}).some(([k, d]) => d.type === 'string' && [k, d.alias].flat().includes(name)));
-}
+// `early`: a flag typed between a group and its command. citty drops it, or runs its value as the command.
+type Walked = { cmd: CommandDef<any>; parent?: CommandDef<any>; path: string[]; badToken?: string; early?: string };
 function nextWord(tokens: string[]): number {
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
@@ -204,17 +198,15 @@ function nextWord(tokens: string[]): number {
 function walk(rawArgs: string[]): Walked {
   let cmd: any = main, parent: any;
   const path = ['pt'];
-  let rest = rawArgs, misread: string | undefined;
+  let rest = rawArgs, early: string | undefined;
   for (;;) {
     const subs = cmd.subCommands as Record<string, any> | undefined;
-    if (!subs) return { cmd, parent, path, misread };
+    if (!subs) return { cmd, parent, path, early };
     const i = nextWord(rest);
     if (i === -1) return { cmd, parent, path };
     const name = rest[i];
     if (!subs[name]) return { cmd, parent, path, badToken: name };
-    // citty runs the first word without a dash, whatever stands before it.
-    const before = rest[rest.findIndex((t) => !t.startsWith('-')) - 1];
-    if (before && takesValue(before, subs)) misread ??= before;
+    early ??= rest.slice(0, i).find((t) => t.startsWith('-'));
     parent = cmd; cmd = subs[name]; path.push(name); rest = rest.slice(i + 1);
   }
 }
@@ -310,7 +302,7 @@ async function runApp(): Promise<boolean> {
   const w = walk(rawArgs.filter((a) => a !== '--help' && a !== '-h'));
   if (w.badToken) unknownCommand(w);
   if (wantsHelp || (w.cmd as any).subCommands) { await printUsage(w); process.exit(0); }   // explicit help, or a bare namespace
-  if (w.misread) fail(new CliError(`${w.misread} is in the wrong place`, `flags go after the command: ${w.path.join(' ')} …`));
+  if (w.early) fail(new CliError(`${w.early.split('=')[0]} is in the wrong place`, `flags go after the command: ${w.path.join(' ')} …`));
   try {
     await runCommand(main, { rawArgs });
   } catch (e) {
