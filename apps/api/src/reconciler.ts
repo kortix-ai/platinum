@@ -4548,7 +4548,7 @@ export async function restorePhantomReaped(): Promise<void> {
         await tx.update(sandboxes).set({
           state: 'restoring', prevHostId: current.host_id, hostId: sched.hostId,
           vsockCid: sched.vsockCid, internalIp: null, errorMessage: null,
-          metadata: sql`COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())`,
+          metadata: sql`(${freshRestoreMetadata()}) || jsonb_build_object('autoRestoredAt', NOW())`,
         }).where(eq(sandboxes.id, sbxId));
         await enqueueHostCommand({
           hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
@@ -5742,15 +5742,31 @@ export async function reconcileDriftedTombstones(): Promise<void> {
 // PT_RESTORE_MAX_ATTEMPTS (default 3), pick a different host and re-enqueue;
 // once exhausted, flip to terminal failed-start so the row stops occupying
 // scheduler capacity and surfaces clearly to the user.
+//
+// EVERY RESTORE ENDS. A retry needs a host that has not failed it, and a region
+// with one eligible host has none: the row kept its capacity, its 'restoring'
+// refused every new restore, and once the failed command aged out of
+// host_commands (7 days) this pass no longer saw it at all. So the retries also
+// have RESTORE_RETRY_WINDOW_MS from the first failure (metadata.restoreFailedSince,
+// cleared with the host list by the next restore), a restore whose command is
+// gone counts as failed, and so does one whose host was lost before it finished
+// or even claimed it.
+const RESTORE_RETRY_WINDOW_MS = 30 * 60 * 1000;
+/** `metadata` without the last restore's failures: what a new restore starts from. */
+const freshRestoreMetadata = () => sql`COALESCE(metadata, '{}'::jsonb) - 'restoreFailedHosts' - 'restoreFailedSince'`;
+
 export async function reconcileRestoringFailures(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_RESTORE_MAX_ATTEMPTS ?? '3');
   const rows = await db.execute(sql`
-    WITH latest AS (${latestCmdCte(sql`('restoring')`, sql`('sandbox.restore_from_backup')`, ['status', 'error_message'])})
+    WITH latest AS (${latestCmdCte(sql`('restoring')`, sql`('sandbox.restore_from_backup')`, ['id', 'status', 'error_message'])})
     SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
            s.template_id, s.backup_s3_key,
-           s.metadata, l.error_message
+           s.metadata, l.id AS cmd_id, l.status AS cmd_status,
+           CASE WHEN l.id IS NULL THEN 'its restore command is no longer recorded'
+                WHEN l.status IN ${TERMINAL_STATUS_SQL} THEN l.error_message
+                ELSE 'its host was lost before it finished the restore' END AS error_message
       FROM ${sandboxes} s
-      JOIN latest l ON l.sandbox_id = s.id
+      LEFT JOIN latest l ON l.sandbox_id = s.id
      WHERE s.state = 'restoring'
        AND s.deleted_at IS NULL
        -- Region scope: the retarget UPDATE below is NOT state-guarded, so two
@@ -5759,7 +5775,10 @@ export async function reconcileRestoringFailures(): Promise<void> {
        -- the failover placed it in-region. Single-region → regionScope=true.
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
-       AND l.status IN ${TERMINAL_STATUS_SQL}
+       AND (l.id IS NULL OR l.status IN ${TERMINAL_STATUS_SQL}
+            OR (${heardSilenceFor(HOST_LOST_GRACE_MS)} AND EXISTS (
+                  SELECT 1 FROM ${hosts} lh WHERE lh.id = s.host_id AND lh.state = 'lost'
+                     AND lh.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL)))
      LIMIT 50
   `);
   if (!(rows as any[]).length) return;
@@ -5769,7 +5788,13 @@ export async function reconcileRestoringFailures(): Promise<void> {
   const { templates: tpl } = await import('./db/schema');
 
   for (const row of (rows as any[])) {
+    // The command a lost host still holds: never to run once this restore is given up or goes elsewhere.
+    const cancelCommand = (tx: any) => row.cmd_id ? tx.execute(sql`
+      UPDATE ${hostCommands} SET status = 'failed', attempts = max_attempts, finished_at = NOW(), error_message = ${row.error_message}
+       WHERE id = ${row.cmd_id} AND status IN ('pending', 'in_progress')`) : null;
     const md = (row.metadata ?? {}) as any;
+    const failedSince = Number(md.restoreFailedSince) || Date.now();
+    const expired = Date.now() - failedSince >= RESTORE_RETRY_WINDOW_MS;
     const failedHosts: string[] = Array.isArray(md.restoreFailedHosts) ? md.restoreFailedHosts : [];
     if (row.host_id && !failedHosts.includes(row.host_id)) failedHosts.push(row.host_id);
     const lastError = row.error_message ?? '(no error_message)';
@@ -5777,9 +5802,11 @@ export async function reconcileRestoringFailures(): Promise<void> {
     // other fields a concurrent writer set on this row (tags, last_activity,
     // pool flags, etc.) while we overwrite only restoreFailedHosts. Read-
     // mutate-write would clobber those concurrent writes silently.
-    const mdPatch = JSON.stringify({ restoreFailedHosts: failedHosts });
+    const mdPatch = JSON.stringify({ restoreFailedHosts: failedHosts, restoreFailedSince: failedSince });
+    const why = failedHosts.length >= maxAttempts ? `exhausted ${failedHosts.length} hosts`
+      : `found no other host in ${RESTORE_RETRY_WINDOW_MS / 60_000} minutes`;
 
-    if (failedHosts.length >= maxAttempts) {
+    if (failedHosts.length >= maxAttempts || expired) {
       let flipped = false;
       try {
         await db.transaction(async (tx) => {
@@ -5796,7 +5823,8 @@ export async function reconcileRestoringFailures(): Promise<void> {
           // went on elsewhere owns the row (and its capacity) from then on.
           const moved = await tx.update(sandboxes).set({
             state: 'failed-start',
-            errorMessage: `restore_from_backup exhausted ${failedHosts.length} hosts; last error: ${lastError}`
+            errorMessage: (failedHosts.length >= maxAttempts
+              ? `restore_from_backup exhausted ${failedHosts.length} hosts` : `restore_from_backup ${why}`) + `; last error: ${lastError}`
               + ' (backup KEPT in S3 — retry with POST /v1/sandboxes/:id/restore-from-backup)',
             stoppedAt: new Date(),
             metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
@@ -5805,8 +5833,9 @@ export async function reconcileRestoringFailures(): Promise<void> {
             row.host_id ? eq(sandboxes.hostId, row.host_id) : isNull(sandboxes.hostId),
           )).returning({ id: sandboxes.id });
           flipped = moved.length > 0;
+          if (flipped) await cancelCommand(tx);
           if (flipped && row.host_id) {
-            await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+            await releaseCapacity(row.host_id, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0, tx);
           }
         });
       } catch (e: any) {
@@ -5819,13 +5848,17 @@ export async function reconcileRestoringFailures(): Promise<void> {
         sandboxId: row.id,
         kind: 'restore_failed_terminal',
         severity: 'error',
-        message: `restore exhausted ${failedHosts.length} hosts`,
+        message: `restore ${why}`,
         context: { failedHosts, lastError },
       });
       continue;
     }
 
-    // Pick a fresh host. Skip if none available; we'll try next cycle.
+    // The window opens at the first failure, not at the first retry that finds a host.
+    if (!md.restoreFailedSince) await db.execute(sql`
+      UPDATE ${sandboxes} SET metadata = COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb
+       WHERE id = ${row.id} AND state = 'restoring' AND deleted_at IS NULL AND host_id IS NOT DISTINCT FROM ${row.host_id}`);
+    // Pick a fresh host. Skip if none available; we'll try next cycle, until the window closes.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) continue;
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
@@ -5856,6 +5889,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
         if (!locked || locked.state !== 'restoring' || locked.hostId !== prevHostId) {
           throw new Error('sandbox restore generation changed before retry admission');
         }
+        await cancelCommand(tx);
         if (prevHostId) {
           await releaseCapacity(prevHostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
         }
@@ -6870,7 +6904,7 @@ export async function restoreLostStopSnap(): Promise<void> {
           await releaseCapacity(locked.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
         }
         await tx.update(sandboxes).set({
-          state: 'restoring', errorMessage: null, prevHostId: locked.hostId,
+          state: 'restoring', errorMessage: null, prevHostId: locked.hostId, metadata: freshRestoreMetadata(),
           hostId: sched.hostId, vsockCid: sched.vsockCid, internalIp: null,
         }).where(eq(sandboxes.id, sbxId));
         await enqueueHostCommand({
@@ -7099,6 +7133,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
             internalIp: null,
             state: 'restoring',
             errorMessage: null,
+            metadata: freshRestoreMetadata(),
           }).where(eq(sandboxes.id, sbxId));
           // Settle in THIS transaction, so the retarget and the bill for what
           // ran before it commit together. `locked.state` was read FOR UPDATE
