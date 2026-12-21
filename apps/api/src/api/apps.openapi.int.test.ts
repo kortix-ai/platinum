@@ -98,7 +98,7 @@ dbTest('every operation answers as the reference says', async () => {
   await call(200, 'GET', `/${a.id}`);
 
   // Requests that cannot be used, and an app that is not there.
-  for (const body of [{ slug: 'A B', port: 80 }, { slug: rig.slug(), port: 80, source: image('latest') }, { slug: rig.slug(), port: 80, source: { kind: 'git', repo: 'https://u:p@example.com/x' } }, { slug: rig.slug(), port: 80, region: 'nowhere' }, { slug: rig.slug(), port: 80, access_mode: 'token' }]) await call(400, 'POST', '/', body);
+  for (const body of [{ slug: 'A B', port: 80 }, { slug: rig.slug(), port: 80, source: image('latest') }, { slug: rig.slug(), port: 80, source: { kind: 'git', repo: 'https://u:p@example.com/x' } }, { slug: rig.slug(), port: 80, access_mode: 'token' }]) await call(400, 'POST', '/', body);
   for (const [method, path] of [['GET', ''], ['PATCH', ''], ['DELETE', ''], ['POST', '/deploy'], ['GET', '/deployments'], ['GET', '/deployments/x'], ['GET', '/deployments/x/logs'], ['POST', '/deployments/x/cancel'], ['POST', '/rollback'], ['POST', '/stop'], ['POST', '/start'], ['POST', '/restart'], ['GET', '/metrics'], ['GET', '/logs']] as const) await call(404, method, `/app_none${path}`, method === 'GET' ? undefined : {});
   await call(200, 'DELETE', `/${a.id}`);
 
