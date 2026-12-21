@@ -5,7 +5,7 @@
 // its port is not exposed in the database the edge then reads. Real routes,
 // proxy and Postgres; the rig's edge checks hints as the real one does.
 // Run: bun test src/apps/hintAge.int.test.ts
-import { afterAll, beforeAll, setDefaultTimeout, setSystemTime } from 'bun:test';
+import { afterAll, beforeAll, expect, setDefaultTimeout, setSystemTime } from 'bun:test';
 import { connect } from 'bun';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
@@ -29,7 +29,6 @@ afterAll(async () => {
 });
 
 dbTest('a visit whose connection to the edge takes over 30 s is served, not refused', async () => {
-  const { expect } = await import('bun:test');
   const a = await rig.create('web:1', 'one');
   expect((await rig.ended(a.d)).status).toBe('live');
   expect((await rig.visit(a.slug)).status).toBe(200);
