@@ -83,10 +83,12 @@ dbTest('every operation answers as the reference says', async () => {
   await call(502, 'GET', `/${a.id}/logs`);
   guest = answers;
   await call(202, 'POST', `/${a.id}/restart`, {});
-  await rig.until('restarted', async () => (await rig.vms()).some((v) => v.state === 'running'));
-  await rig.until('stopped', async () => (await rig.call('POST', `/${a.id}/stop`, {})).body.sandbox?.state !== undefined);
+  // The app's own VM: one of a release before it can still be draining.
+  const own = (await rig.app(a.id)).current_sandbox_id;
+  const vmIs = async (state: string) => (await rig.vms()).some((v) => v.id === own && v.state === state);
+  await rig.until('restarted', () => vmIs('running'));
+  await rig.until('stopped', async () => (await rig.call('POST', `/${a.id}/stop`, {})).status === 200 && await vmIs('stopped'));
   await call(409, 'POST', `/${a.id}/restart`, {});
-  await rig.until('its VM down', async () => (await rig.vms()).every((v) => v.state === 'stopped'));
   await call(409, 'GET', `/${a.id}/logs`);
   await call(200, 'POST', `/${a.id}/start`, {});
   rig.builds.set('*', { ms: 60_000 });
