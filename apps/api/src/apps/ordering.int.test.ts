@@ -291,7 +291,7 @@ dbTest('a cancel says how far the release was by then', async () => {
     await rig.until('it to boot', async () => (await rig.release(id)).status === 'booting');
     expect(await cancelDeploy(seen!)).toBe(true);
     const d = await rig.release(id);
-    expect([d.status, d.error.step, d.steps.map((x: any) => x.status)]).toEqual(['cancelled', 'boot', ['done', 'skipped', 'skipped', 'skipped']]);
+    expect([d.status, d.error.step, d.steps.map((x: any) => x.status)]).toEqual(['cancelled', 'boot', ['done', 'skipped', 'skipped', 'skipped', 'skipped']]);
   } finally { rig.holdBoots = false; }
   await rig.settled(a.id);
   await remove(a.id);

@@ -32,14 +32,14 @@ export type AppSource =
 export type AppEnvValue = { value: string } | { secret: { n: string; c: string } };
 
 export type DeployTrigger = 'create' | 'manual' | 'push' | 'env' | 'rollback';
-export type DeployStepName = 'build' | 'boot' | 'health' | 'switch';
+export type DeployStepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 export type DeployStep = {
   name: DeployStepName;
   status: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
   started_at: string | null;
   finished_at: string | null;
 };
-export type DeployErrorCode = 'build_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
+export type DeployErrorCode = 'build_failed' | 'release_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
 export type DeployError = { code: DeployErrorCode; step: DeployStepName | null; message: string; hint: string | null };
 export type DeployCommit = { sha: string; branch: string | null; message: string | null; author: string | null };
 /**
@@ -63,6 +63,8 @@ export type ReleaseConfig = {
    * Absent: none.
    */
   volumes?: AppVolumesMap;
+  /** Run once per release, in a VM of its own, before the release's VM boots (apps/worker.ts). Not part of the build. */
+  release_cmd?: string[] | null;
 };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
@@ -94,6 +96,9 @@ export const apps = pgTable('apps', {
   region: text('region'),
   // What the next release mounts (apps/volumes.ts).
   volumes: jsonb('volumes').$type<AppVolumesMap>().notNull().default({}),
+  // A command each release runs before it serves, in a VM of its own that is
+  // deleted after (database migrations). Null = none. Changing it never rebuilds.
+  releaseCmd: jsonb('release_cmd').$type<string[] | null>(),
   // The live release + its VM. current_sandbox_id is denormalized so the CP
   // proxy resolves the slug → VM in one JOIN. Both null until the first deploy
   // reaches healthy.
@@ -141,6 +146,11 @@ export const appDeployments = pgTable('app_deployments', {
   source: jsonb('source').$type<AppSource>().notNull(),
   templateId: text('template_id'),                // built rootfs (null while building)
   sandboxId: text('sandbox_id'),                  // booted VM (null until boot)
+  // The VM the release command runs in, while it exists; null once deleted.
+  releaseSandboxId: text('release_sandbox_id'),
+  // Set in the statement that takes the one run of the release command, before
+  // it is sent: from here it may have run, whatever becomes of the release.
+  releaseSentAt: timestamp('release_sent_at', { withTimezone: true }),
   envSnapshot: jsonb('env_snapshot').$type<Record<string, AppEnvValue>>(),
   buildEnv: jsonb('build_env').$type<Record<string, AppEnvValue | string>>(),
   config: jsonb('config').$type<ReleaseConfig>(), // null on releases from before the column
@@ -152,6 +162,9 @@ export const appDeployments = pgTable('app_deployments', {
   trigger: text('trigger').$type<DeployTrigger>().notNull().default('manual'),
   commit: jsonb('commit').$type<DeployCommit>(),
   rollbackOf: text('rollback_of'),                // the release this one restores
+  // The release this one is again: a rollback's, or the live one's when its VM
+  // was lost (which is no rollback). Its release command is not run again.
+  restoreOf: text('restore_of'),
   steps: jsonb('steps').$type<DeployStep[]>().notNull().default([]),
   error: jsonb('error').$type<DeployError>(),
   errorMessage: text('error_message'),

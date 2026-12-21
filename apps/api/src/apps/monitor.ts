@@ -21,7 +21,7 @@ import { appAuthority } from '../appDomain';
 import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
-import { asItIs, liveRelease, rebuild, releaseConfig, wanted, type Tx } from './deploys';
+import { RestoreRefused, asItIs, liveRelease, mustNotRestore, rebuild, releaseConfig, wanted, type Tx } from './deploys';
 import { refusalText, type LoopbackResult } from './loopback';
 import { storable } from './log';
 import { platform, sleepPolicy, type Platform, type VmState } from './platform';
@@ -151,7 +151,10 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
   }
   // Down.
   const gone = !DOWN.includes(vm.state);
-  if (!await conclude(seen, { health: 'unhealthy', detail: gone ? 'the VM no longer exists' : `the VM is ${vm.state}`, checkedAt: now, unhealthySince: rt?.unhealthySince ?? now, healthySince: null })) return;
+  // Nothing left to bring back: only a new deploy helps, so none of its recoveries is spent, and it says so.
+  const lost = gone && await mustNotRestore(d, app);
+  if (!await conclude(seen, { health: 'unhealthy', detail: lost ? new RestoreRefused().message : gone ? 'the VM no longer exists' : `the VM is ${vm.state}`, checkedAt: now, unhealthySince: rt?.unhealthySince ?? now, healthySince: null })) return;
+  if (lost) return;
   const start = async () => {
     const r = await (gone ? bootAgain : startLive)(app, d);
     if (r === NOT_OURS) return r;
@@ -165,9 +168,13 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
 /** What a VM's own route said no with, as it may be kept: it can hold one of the release's secrets. */
 const refusal = (r: LoopbackResult, d: DeploymentRow): string => storable(refusalText(r), d);
 
-/** Boot the live release again, its VM lost. As startLive; a volume it can no longer mount is a refusal like any other. */
+/** Boot the live release again, its VM lost. As startLive; a volume it can no longer mount, or an image that went, is a refusal like any other. */
 const bootAgain = (app: AppRow, d: DeploymentRow): Promise<LoopbackResult | null | typeof NOT_OURS> =>
-  rebuild(app.id, d, null).then((n) => (n ? null : NOT_OURS), (e) => { if (e instanceof AppVolumeRefusal) return { status: e.status, body: e.body, retryAfterS: null }; throw e; });
+  rebuild(app.id, d, null).then((n) => (n ? null : NOT_OURS), (e) => {
+    if (e instanceof AppVolumeRefusal) return { status: e.status, body: e.body, retryAfterS: null };
+    if (e instanceof RestoreRefused) return { status: 409, body: { error: e.message }, retryAfterS: null };
+    throw e;
+  });
 
 /** Start the live release's VM. NOT_OURS = the app is not to run it now; null = it is on its way, or booted again. */
 async function startLive(app: AppRow, d: DeploymentRow): Promise<LoopbackResult | null | typeof NOT_OURS> {

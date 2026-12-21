@@ -27,8 +27,8 @@ import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
-  AppGone, SourceMoving, act, cancelDeploy, cancelPending, createApp, deploymentRef, deploymentView, editedSince, liveRelease,
-  maskSource, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, waitForEnd, wanted, type Acting,
+  AppGone, RestoreRefused, SourceMoving, act, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease,
+  maskSource, mustNotRestore, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
 import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVerificationToken, normalizeCustomDomain, type DnsVerdict } from '../apps/domains';
@@ -201,11 +201,14 @@ const unpinnedImage = (source: { kind: string; image?: string } | undefined) =>
 const appUrl = (slug: string): string =>
   appsDomain() ? `${appScheme()}://${appAuthority(slug)}/` : '';
 
+/** For an answer that ended these deploys: the release command of one had been sent, so what it changes may have changed. */
+const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { release_cmd_may_have_run: true } : {});
+
 /** Deploys on push: on, and not paused by a rollback. */
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, ...rest } = a;
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd: _cmd, ...rest } = a;
   return {
     ...rest,
     ...(x.state ? { state: x.state } : {}),
@@ -507,6 +510,12 @@ const ExecBody = z.object({
 const SleepZ = z.number().int().min(0).max(1440).nullable().optional();
 const sleepIn = (v: number | null | undefined): number | null => (v ? v : null);
 
+/**
+ * Not taken yet, and said so: left out of the schema it would be dropped, and
+ * the deploy would go live without the command its caller asked for.
+ */
+const ReleaseCmdZ = z.never({ message: 'this API does not take a release command yet' }).optional();
+
 const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
     .regex(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/, 'lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
@@ -515,6 +524,7 @@ const CreateBody = z.object({
   port: z.number().int().min(1).max(65535),
   health_path: z.string().min(1).max(512).default('/'),
   health_allow_auth: z.boolean().optional(),
+  release_cmd: ReleaseCmdZ,
   auto_deploy: z.boolean().optional(),
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
@@ -540,6 +550,7 @@ const PatchBody = z.object({
   env_mode: z.enum(['replace', 'merge']).optional(),
   health_path: z.string().min(1).max(512).optional(),
   health_allow_auth: z.boolean().optional(),
+  release_cmd: ReleaseCmdZ,
   auto_deploy: z.boolean().optional(),
   cpu: z.number().int().min(1).max(16).nullable().optional(),
   ram_mb: z.number().int().min(128).max(32768).nullable().optional(),
@@ -624,6 +635,7 @@ async function refusals(c: any, work: () => Promise<Response>): Promise<Response
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
     if (e instanceof AppStopped) return c.json({ error: e.message, code: 'app_stopped' }, 409);
     if (e instanceof SourceMoving) return c.json({ error: e.message, code: 'source_changed' }, 409);
+    if (e instanceof RestoreRefused) return c.json({ error: e.message, code: 'restore_refused' }, 409);
     if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
     if (e instanceof AccessRefused) return c.json({ error: e.message, code: e.code }, 400);
     if (e instanceof AppVolumeRefusal) return c.json(e.body, e.status);
@@ -911,6 +923,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
     // DESTROY(app-delete): the apps row; its VMs and templates are deleted by the deploy worker (app-retire-vm).
+    const pending = await pendingIds(app.id);
     // In one transaction with its custom domains: a soft delete fires no ON
     // DELETE CASCADE, and a hostname left behind would be held by an app that
     // no longer exists. The proxy is told once it is committed.
@@ -926,7 +939,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // the rest to the worker's sweep.
     await releaseDeletedApp(app.id);
     await audit(auth, 'app.delete', app.id, c);
-    return c.json({ id: app.id, state: 'deleted' });
+    return c.json({ id: app.id, state: 'deleted', ...await mayHaveRun(pending) });
   })
 
   // Deploy. Optional {source} replaces the app's. Git: the branch's commit now.
@@ -934,7 +947,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const body = z.object({ source: SourceZ.optional() }).parse(await c.req.json().catch(() => ({})));
+    const body = z.object({ source: SourceZ.optional(), release_cmd: ReleaseCmdZ }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
     const d = await act(app.id, async (x) => {
@@ -995,7 +1008,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: switching ? 'the deploy is already switching to the new release' : `the deploy is already ${now?.status ?? 'over'}`, code: 'not_cancellable', status: now?.status }, 409);
     }
     await audit(auth, 'app.deploy.cancel', app.id, c);
-    return c.json({ deployment: { id: d.id, seq: d.seq, status: 'cancelled' } }, 202);
+    return c.json({ deployment: { id: d.id, seq: d.seq, status: 'cancelled' }, ...await mayHaveRun([d.id]) }, 202);
   })
 
   // Go back to an earlier release: its code, environment and shape become the
@@ -1013,20 +1026,23 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!target) return c.json({ error: 'no earlier release to roll back to', code: 'no_rollback_target' }, 409);
       if (target.id === app.currentDeploymentId) return c.json({ error: `release ${target.seq} is the one running`, code: 'already_live' }, 409);
       if (!deploymentView(target).can_rollback) return c.json({ error: `release ${target.seq} cannot be restored: ${target.templateDeletedAt ? 'its image is no longer kept' : 'it never went live'}`, code: 'no_rollback_target' }, 409);
+      if (await mustNotRestore(target, app, x.tx)) throw new RestoreRefused();
       // What is building now would be replaced the moment it went live.
+      const pending = await pendingIds(app.id, x.tx);
       await cancelPending(x, `replaced by a rollback to release ${target.seq}`);
       const cfg = releaseConfig(target, app);
       await x.save({
         source: target.source, runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
-        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {},
+        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null,
         autoDeployHold: 'rollback', stoppedAt: null,
       });
-      return { target, d: await x.queue({ by: auth, trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };
+      return { target, pending, d: await x.queue({ by: auth, trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };
     });
     if (back instanceof Response) return back;
-    const { target, d } = back;
+    const { target, pending, d } = back;
     await audit(auth, 'app.rollback', found.id, c);
-    return queued(c, d, c.req.query('wait_for_state') === 'live' ? { rolled_back_to: target.seq } : { rolling_back_to: target.seq });
+    const sent = await mayHaveRun(pending);
+    return queued(c, d, c.req.query('wait_for_state') === 'live' ? { rolled_back_to: target.seq, ...sent } : { rolling_back_to: target.seq, ...sent });
   }))
 
   // ── custom domains (apps/domains.ts) ──────────────────────────────────
@@ -1349,9 +1365,15 @@ async function appOp<T>(c: any, op: string, decide: (x: Acting, d: DeploymentRow
 }
 
 async function stopApp(c: any): Promise<Response> {
-  const t = await appOp(c, 'stop', async (x) => { await x.save({ stoppedAt: new Date() }); await cancelPending(x, 'the app was stopped'); await markUnknown(x.app.id, x.tx); });
+  const t = await appOp(c, 'stop', async (x) => {
+    await x.save({ stoppedAt: new Date() });
+    const pending = await pendingIds(x.app.id, x.tx);
+    await cancelPending(x, 'the app was stopped');
+    await markUnknown(x.app.id, x.tx);
+    return pending;
+  });
   if (t instanceof Response) return t;
-  const { app, d } = t;
+  const { app, d, out } = t;
   await platform.neverWakeOnVisit(d, app.currentSandboxId!);
   // From here a visit that was waking it cannot: its claim is taken back, or finds the app stopped.
   const down = await wanted(app.id, d) === 'down';
@@ -1360,7 +1382,7 @@ async function stopApp(c: any): Promise<Response> {
   const state = await refreshAppState(app.id);
   // Already down; or on its way up, woken just before: stopped as soon as it is.
   if (r && r.status >= 400) await carryOut(app.id);
-  return c.json({ id: app.id, op: 'stop', state, sandbox: r && r.status < 400 ? r.body : null });
+  return c.json({ id: app.id, op: 'stop', state, sandbox: r && r.status < 400 ? r.body : null, ...await mayHaveRun(out) });
 }
 
 async function startApp(c: any): Promise<Response> {
@@ -1377,20 +1399,21 @@ async function startApp(c: any): Promise<Response> {
   const { app, d, auth, out: { stoppedAt, next } } = t;
   const deploying = (n: DeploymentRow) => c.json({ id: app.id, op: 'start', state: 'deploying', deployment: deploymentRef(n) }, 202);
   if (next) return deploying(next);
+  /** Not started after all: stopped as it was, unless anything else was done to the app since this start. */
+  const undo = () => act(app.id, async (x) => {
+    if (x.app.updatedAt.getTime() !== app.updatedAt.getTime() || await pendingRelease(app.id, x.tx)) return;
+    await x.save({ stoppedAt });
+    await markUnknown(app.id, x.tx);
+  });
   const vm = await platform.vmState(app.currentSandboxId!);
   if (await wanted(app.id, d) !== 'up') throw movedOn();
   const r = vm.state === 'running' ? null : await platform.startVm(d, app.currentSandboxId!);
   if (vm.state === 'gone' || r?.body?.code === 'sandbox_not_found' || r?.body?.code === 'sandbox_not_startable') {
     // Its VM is gone: boot the same release again from its template.
-    const again = await rebuild(app.id, d, auth);
+    const again = await rebuild(app.id, d, auth).catch(async (e) => { await undo(); throw e; });
     if (again) return deploying(again);
   } else if (r && r.status >= 400 && r.body?.code !== 'in_progress') {
-    // As it was, unless anything else was done to the app since this start.
-    await act(app.id, async (x) => {
-      if (x.app.updatedAt.getTime() !== app.updatedAt.getTime() || await pendingRelease(app.id, x.tx)) return;
-      await x.save({ stoppedAt });
-      await markUnknown(app.id, x.tx);
-    });
+    await undo();
     return c.json({ ...r.body, error: `the app could not be started: ${refusalText(r)}` }, r.status);
   }
   return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: r?.body ?? { id: app.currentSandboxId, state: 'running' } });

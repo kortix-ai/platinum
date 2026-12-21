@@ -20,6 +20,10 @@ export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 /** Most of a build's output kept per release. */
 export const BUILD_LOG_MAX = 256 * 1024;
+/** Most of the release command's part kept, in bytes: the end of its output, which says why it failed. */
+export const RELEASE_LOG_MAX = 64 * 1024;
+/** Most of a command, and of how it ended, shown in the log. */
+const CMD_SHOWN_MAX = 500;
 /** Most of the app's own log kept when its health check failed. */
 export const APP_LOG_MAX = 32 * 1024;
 const CUT = '\n… the rest of this log is not kept …\n';
@@ -185,6 +189,44 @@ export async function readLog(deploymentId: string): Promise<{ build: string; ap
 export async function appendLog(tx: Tx, deploymentId: string, text: string): Promise<void> {
   await tx.insert(appDeploymentLogs).values({ deploymentId, buildLog: text })
     .onConflictDoUpdate({ target: appDeploymentLogs.deploymentId, set: { buildLog: sql`${appDeploymentLogs.buildLog} || excluded.build_log` } });
+}
+
+const isTail = (b: number) => (b & 0xc0) === 0x80; // inside a character
+/** The first `max` bytes of a text as UTF-8, at a whole character. */
+export function headBytes(text: string, max: number): string {
+  const b = Buffer.from(text);
+  let end = Math.min(max, b.length);
+  while (end > 0 && end < b.length && isTail(b[end]!)) end--;
+  return b.toString('utf8', 0, end);
+}
+/** The last `max` bytes of a text as UTF-8, at a whole character. */
+export function tailBytes(text: string, max: number): string {
+  const b = Buffer.from(text);
+  let from = Math.max(0, b.length - max);
+  while (from > 0 && from < b.length && isTail(b[from]!)) from++;
+  return b.toString('utf8', from);
+}
+
+/** How a release command ended, as it is told: raw, with whatever secrets it printed. */
+export type Ran = { cmd: string[]; stdout: string; stderr: string; how: string };
+/**
+ * The release command's part of the log: what ran, the end of what it printed,
+ * how it ended. At most RELEASE_LOG_MAX bytes in all, on top of BUILD_LOG_MAX: the
+ * build is over by then. `secrets` (null as below) are taken out first, of each
+ * argument and each stream on its own: only the end of a whole one can be a cut
+ * secret, and nothing said here may look like more of one.
+ */
+export function releaseLogText(ran: Ran, secrets: string[] | null): string {
+  const clean = (text: string) => redact(text.replaceAll('\0', ''), secrets ?? []);
+  const shown = secrets ? ran.cmd.map(clean).map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replaceAll("'", `'\\''`)}'`)).join(' ') : NOT_SHOWN.trim();
+  const how = secrets ? clean(ran.how) : NOT_SHOWN.trim();
+  const head = `\n[release] $ ${headBytes(shown, CMD_SHOWN_MAX)}${Buffer.byteLength(shown) > CMD_SHOWN_MAX ? ' …' : ''}\n`;
+  const foot = `[release] ${headBytes(how, CMD_SHOWN_MAX)}\n`;
+  const lines = (text: string) => (text && !text.endsWith('\n') ? `${text}\n` : text);
+  let body = secrets ? lines(clean(ran.stdout)) + lines(clean(ran.stderr)) : ran.stdout || ran.stderr ? NOT_SHOWN : '';
+  const room = RELEASE_LOG_MAX - Buffer.byteLength(head + foot);
+  if (Buffer.byteLength(body) > room) body = `…\n${tailBytes(body, room - Buffer.byteLength('…\n'))}`;
+  return head + body + foot;
 }
 
 /**

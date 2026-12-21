@@ -23,8 +23,8 @@ describe('a deploy', () => {
     const a = await rig.create('nginx:1.27', 'one');
     const d = await rig.ended(a.d);
     expect(d.status).toBe('live');
-    expect(d.steps.map((s: any) => [s.name, s.status])).toEqual([['build', 'done'], ['boot', 'done'], ['health', 'done'], ['switch', 'done']]);
-    expect(d.steps.every((s: any) => Date.parse(s.finished_at) >= Date.parse(s.started_at))).toBe(true);
+    expect(d.steps.map((s: any) => [s.name, s.status])).toEqual([['build', 'done'], ['release', 'skipped'], ['boot', 'done'], ['health', 'done'], ['switch', 'done']]);
+    expect(d.steps.filter((s: any) => s.status === 'done').every((s: any) => Date.parse(s.finished_at) >= Date.parse(s.started_at))).toBe(true);
     const r = await rig.call('GET', `/${a.id}`);
     expect(r.body).toMatchObject({ state: 'running', health: 'healthy', auto_deploy: true });
     expect(r.body.deployments[0]).toMatchObject({ status: 'live', trigger: 'create', commit: null, error: null });
@@ -118,7 +118,7 @@ describe('a control plane killed at a step', () => {
         second = spawn();
         const d = await rig.ended(a.d, 20_000);
         expect(d.status).toBe('live');
-        expect(d.steps.map((s: any) => s.status)).toEqual(['done', 'done', 'done', 'done']);
+        expect(d.steps.map((s: any) => s.status)).toEqual(['done', 'skipped', 'done', 'done', 'done']);
         const mine = (await rig.vms()).filter((v) => v.template_id === d.template_id);
         expect(mine.map((v) => v.id)).toEqual([d.sandbox_id]);
         expect(await pg`SELECT id FROM templates WHERE app_id = ${a.id}`).toHaveLength(1);
@@ -278,7 +278,7 @@ describe('drain, rollback and retention', () => {
       expect(back.body).toMatchObject({ queued: true, rolling_back_to: 1, deployment: { seq: 3 } });
       const r = await rig.ended(back.body.deployment.id);
       expect([r.status, r.sandbox_id, r.template_id]).toEqual(['live', v1.sandbox_id, v1.template_id]);
-      expect(r.steps.map((s: any) => s.status)).toEqual(['skipped', 'skipped', 'done', 'done']);
+      expect(r.steps.map((s: any) => s.status)).toEqual(['skipped', 'skipped', 'skipped', 'done', 'done']);
       expect((await rig.visit(a.slug)).body).toBe(`sandbox ${v1.sandbox_id}`);
       expect(await rig.vms()).toHaveLength(2); // v1 and the draining v2: none was booted
 
@@ -307,7 +307,7 @@ describe('drain, rollback and retention', () => {
       for (const v of [2, 3]) await rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: `web:${v}` } })).body.deployment.id);
       await rig.settled(a.id);
       const once = await rig.ended((await rig.call('POST', `/${a.id}/rollback`)).body.deployment.id);
-      expect([once.source.image, once.steps[0].status, once.steps[1].status]).toEqual(['web:2', 'skipped', 'done']);
+      expect([once.source.image, once.steps[0].status, once.steps[2].status]).toEqual(['web:2', 'skipped', 'done']);
       const twice = await rig.ended((await rig.call('POST', `/${a.id}/rollback`)).body.deployment.id);
       expect(twice.source.image).toBe('web:1');
       expect((await rig.call('POST', `/${a.id}/rollback`)).body.code).toBe('no_rollback_target');
@@ -350,7 +350,7 @@ describe('failures', () => {
     const a = await rig.create('bad:1', 'x');
     const d = await rig.ended(a.d);
     expect(d.error).toMatchObject({ code: 'build_failed', step: 'build', message: 'podman build: exit status 1' });
-    expect(d.steps.map((s: any) => s.status)).toEqual(['failed', 'skipped', 'skipped', 'skipped']);
+    expect(d.steps.map((s: any) => s.status)).toEqual(['failed', 'skipped', 'skipped', 'skipped', 'skipped']);
     // Written a moment after the release ends.
     await rig.until('the app to say so', async () => (await rig.app(a.id)).state === 'failed');
     const log = (cursor: number) => rig.call('GET', `/${a.id}/deployments/${a.d}/logs?cursor=${cursor}`).then((r) => r.body);

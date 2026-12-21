@@ -22,6 +22,9 @@ let TUNING: typeof import('./worker').TUNING;
 let other = '';
 /** What each release's VM was sent, and the scopes it was sent with. */
 const sent = new Map<string, { body: any; scopes: string[] }>();
+/** The same of the VM each release's command ran in, and what is done while it runs. */
+const sentFirst = new Map<string, { body: any; scopes: string[] }>();
+let whileItRuns: (vm: string) => Promise<unknown> = async () => null;
 /** Runs between the app's own checks and the VM's create. */
 let beforeCreate: () => Promise<unknown> = async () => null;
 
@@ -32,13 +35,18 @@ beforeAll(async () => {
   ({ TUNING } = await import('./worker'));
   Object.assign(TUNING, { pollMs: 60, drainMs: 1500, healthMaxMs: 1500, leaseMs: 3000 });
   const { __setAppsPlatformForTests } = await import('./worker');
-  const { platform, releaseAuth, vmCreateBody } = await import('./platform');
+  const { platform, releaseAuth, releaseVmCreateBody, vmCreateBody } = await import('./platform');
   __setAppsPlatformForTests({
     createVm: async (app, d, cfg) => {
       sent.set(d.id, { body: vmCreateBody(app, d, cfg), scopes: releaseAuth(d, cfg).scopes as string[] });
       await beforeCreate();
       return platform.createVm(app, d, cfg);
     },
+    createReleaseVm: async (app, d, cfg) => {
+      sentFirst.set(d.id, { body: releaseVmCreateBody(app, d, cfg), scopes: releaseAuth(d, cfg).scopes as string[] });
+      return platform.createReleaseVm(app, d, cfg);
+    },
+    runReleaseCmd: async (id, cmd) => { await whileItRuns(id); return rig.runReleaseCmd(id, cmd); },
   });
   await pg`UPDATE hosts SET vol_v = 9, metadata = metadata || ${pg.json({ sharedfsV: 1 })} WHERE id = ${rig.host}`;
 });
@@ -497,6 +505,35 @@ describe("an app's VM mounts what its release says", () => {
     } finally { go(); __setAppsPauseForTests(null); }
     expect((await rig.ended(a.d)).status).toBe('live');
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
+  // A migration of a file on a volume finds it, not an empty folder that it can succeed on.
+  dbTest('a release command runs with the very mounts its release serves with, and nobody takes them off it meanwhile', async () => {
+    const rw = await volume(rig.org, 'sharedfs'), ro = await volume(rig.org, 'sharedfs');
+    const volumes = { '/data': { volume: rw.id }, '/site': { volume: ro.id, read_only: true, subdir: '/public' } };
+    const app = await rig.create('web:vol-cmd', 'cmd', { volumes });
+    const v1 = await rig.ended(app.d);
+    await pg`UPDATE apps SET release_cmd = '["migrate", "/data/app.db"]' WHERE id = ${app.id}`;
+    const seen: any = {};
+    whileItRuns = async (vm) => {
+      seen.vm = vm; seen.mounts = await mountsOf(vm); seen.live = await mountsOf(v1.sandbox_id);
+      seen.byHand = (await onSandbox('DELETE', vm, '/data')).body.code;
+    };
+    try {
+      const d = await rig.ended(await rig.deploy(app.id, 'web:vol-cmd2'));
+      expect([d.status, d.steps.map((x: any) => x.status)]).toEqual(['live', Array(5).fill('done')]);
+      expect(seen.mounts).toEqual([
+        { volume_id: rw.id, mount_path: '/data', sub_path: '', read_only: false, needs_shared: true },
+        { volume_id: ro.id, mount_path: '/site', sub_path: 'public', read_only: true, needs_shared: false },
+      ]);
+      // The live release held them too, and the new one serves with the same.
+      expect([seen.live, await mountsOf(d.sandbox_id)]).toEqual([seen.mounts, seen.mounts]);
+      expect(seen.byHand).toBe('managed_by_app');
+      expect(sentFirst.get(d.id)!.body.volumes).toEqual(volumes);
+      expect(sentFirst.get(d.id)!.scopes).toEqual(sent.get(d.id)!.scopes);
+      expect((await pg`SELECT deleted_at FROM sandboxes WHERE id = ${seen.vm}`)[0]!.deleted_at).not.toBeNull();
+    } finally { whileItRuns = async () => null; }
+    await rig.call('DELETE', `/${app.id}`); await rig.settled(app.id);
   });
 });
 

@@ -1551,6 +1551,7 @@ fi
 #     `-e` vars) override on key collision — exactly Docker precedence.
 #   • /etc/pt-app-user  — the image's Config.User. pt-app drops privilege to it
 #     before exec'ing the entrypoint (empty ⇒ stay root, current behaviour).
+#   • /etc/pt-app-workdir — the image's Config.WorkingDir, where pt-app starts it.
 #
 # We inspect once here (independent of --entrypoint mode, since the image ENV/
 # PATH matters even when a user just execs a shell in). Everything is best-
@@ -1617,6 +1618,11 @@ print(((d.get("Config",{}) or {}).get("WorkingDir","") or "").strip())' 2>/dev/n
   # Bake the runtime user for pt-app to drop to. Absent file ⇒ run as root.
   if [ -n "$IMG_USER" ]; then
     printf '%s\n' "$IMG_USER" > "$(rfs_w /etc/pt-app-user)"
+  fi
+  # And its WORKDIR, for a command run as the app but not by pt-app: an app's
+  # release command (apps/api/src/apps/releaseCmd.ts). Absent file ⇒ pt-app's own.
+  if [ -n "$IMG_WORKDIR" ]; then
+    printf '%s\n' "$IMG_WORKDIR" > "$(rfs_w /etc/pt-app-workdir)"
   fi
 fi
 

@@ -7,7 +7,7 @@
 // and writing down its id, so each is made under a name the release already has
 // (the template's name, the create's Idempotency-Key) and found again by it.
 import { createHmac } from 'node:crypto';
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_SECRET_PAYLOAD_FIELDS } from '../buildOps';
 import { buildLogsForCompletion } from '../buildRetry';
 import { canonicalJson } from '../idempotency';
@@ -27,6 +27,7 @@ import { connectionToken } from './github';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { redactError } from './redact';
+import { releaseArgv } from './releaseCmd';
 import type { AppRow, DeploymentRow } from './state';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
 import { sandboxVolumes, volumeScopeNeeded } from './volumes';
@@ -70,9 +71,16 @@ export const buildEnvKey = (env: Record<string, string>): string =>
   createHmac('sha256', resolveAppsRootSecret()).update('app-build-env:' + canonicalJson(env)).digest('hex').slice(0, 32);
 
 const createKey = (d: Pick<DeploymentRow, 'id'>) => `app-release-${d.id}`;
+const releaseVmKey = (d: Pick<DeploymentRow, 'id'>) => `app-release-cmd-${d.id}`;
+/**
+ * The release VM's hard lifetime: past a boot (TUNING.bootMaxMs, 10 minutes)
+ * and the command (TUNING.releaseCmdMaxMs, 5), so it never cuts either short.
+ * The worker deletes the VM itself; this only bounds one a bug left behind.
+ */
+export const RELEASE_VM_TTL_S = 20 * 60;
 
 /** Throw what a refused call means: wait and repeat, or fail the deploy as `code`. */
-function refuse(r: LoopbackResult, code: 'build_failed' | 'boot_failed'): never {
+function refuse(r: LoopbackResult, code: 'build_failed' | 'release_failed' | 'boot_failed'): never {
   const why = refusalText(r);
   const body = r.body?.code as string | undefined;
   if (body === 'insufficient_credits') throw new Refused('quota', why, 'Add credits under Billing, then deploy again.');
@@ -112,18 +120,61 @@ export function vmCreateBody(app: Pick<AppRow, 'id'>, d: Pick<DeploymentRow, 'te
     ...(cfg.volumes && Object.keys(cfg.volumes).length ? { volumes: sandboxVolumes(cfg.volumes) } : {}),
   };
 }
+/**
+ * The VM a release's command runs in: the release's own, mounts and all, or the
+ * command would find an empty folder where the app has its files, and could
+ * succeed on it. Except that it does not start the app, and does not last.
+ */
+export function releaseVmCreateBody(...[app, d, cfg]: Parameters<typeof vmCreateBody>): Record<string, unknown> {
+  const own = vmCreateBody(app, d, cfg);
+  return {
+    ...own,
+    ttl_seconds: RELEASE_VM_TTL_S,
+    metadata: { app_id: app.id, app_release_cmd: true },
+    // PT_APP_CMD is what /sbin/pt-app starts in place of the image's own command: the app
+    // must not run beside its migration. Last, so the app's environment cannot set it.
+    envVars: { ...own.envVars as Record<string, string>, PT_APP_CMD: 'true' },
+  };
+}
 
 /**
  * The app whose release made this sandbox, or null. Asked of its deployments,
- * which only a deploy writes, and which name a VM from the moment it exists
- * (createVm). A sandbox of no app's template costs the one lookup.
+ * which only a deploy writes, and which name a VM, a release command's too, from
+ * the moment it exists (makeVm). A sandbox of no app's template costs the one lookup.
  */
 export async function appOfVm(s: { id: string; orgId: string; templateId: string | null }): Promise<string | null> {
   if (!s.templateId) return null;
   const [d] = await db.select({ appId: appDeployments.appId }).from(templates)
     .innerJoin(appDeployments, and(eq(appDeployments.appId, templates.appId), eq(appDeployments.orgId, s.orgId)))
-    .where(and(eq(templates.id, s.templateId), eq(appDeployments.sandboxId, s.id))).limit(1);
+    .where(and(eq(templates.id, s.templateId), or(eq(appDeployments.sandboxId, s.id), eq(appDeployments.releaseSandboxId, s.id)))).limit(1);
   return d?.appId ?? null;
+}
+
+/**
+ * Make a VM of this release, or find the one made under `key`. Returns its sandbox.
+ * The release names it (in `as`) from the moment the VM exists: a control plane
+ * that dies right after leaves nothing only it knew of, and one that comes late,
+ * to a release that has ended or has that VM, makes nothing.
+ */
+async function makeVm(d: DeploymentRow, cfg: ReleaseConfig, vm: {
+  key: string; body: Record<string, unknown>; as: 'sandboxId' | 'releaseSandboxId'; refusedAs: 'boot_failed' | 'release_failed'; still?: SQL;
+}): Promise<string> {
+  const { sandboxesRoute } = await import('../api/sandboxes');
+  const r = await loopback(sandboxesRoute, releaseAuth(d, cfg), 'POST', '/', {
+    headers: { 'idempotency-key': vm.key },
+    body: vm.body,
+    vars: {
+      // Its writable mounts are only of shared volumes, for as long as the VM exists:
+      // the live release's VM can hold them too.
+      sharedWrites: true,
+      recordOwner: ((tx, sandboxId) => tx.update(appDeployments).set({ [vm.as]: sandboxId })
+        .where(and(eq(appDeployments.id, d.id), eq(appDeployments.status, 'booting'), isNull(appDeployments[vm.as]), vm.still)).returning({ id: appDeployments.id })
+        .then((held) => held.length > 0)) satisfies RecordOwner,
+    },
+  });
+  if (r.body?.code === 'owner_gone') throw new VmNotWanted();
+  if (r.status >= 400) refuse(r, vm.refusedAs);
+  return r.body.id as string;
 }
 
 export type BuildState = { state: 'building' | 'ready' | 'failed' | 'gone'; logs: string };
@@ -253,28 +304,28 @@ export const platform = {
     if (r.status >= 400 && r.status !== 404) throw new Error(`template ${templateId}: ${refusalText(r)}`);
   },
 
+  /** Boot this release's VM, or find the one already booted. Returns its sandbox. */
+  createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
+    return makeVm(d, cfg, { key: createKey(d), body: vmCreateBody(app, d, cfg), as: 'sandboxId', refusedAs: 'boot_failed' });
+  },
+
   /**
-   * Boot this release's VM, or find the one already booted. Returns its sandbox.
-   * The release names its VM from the moment the VM exists: a control plane that
-   * dies right after leaves nothing only it knew of, and one that comes late, to
-   * a release that has ended or has its VM, makes nothing.
+   * Boot the VM this release's command runs in, or find the one already booted.
+   * No URL leads to it: nothing reaches it but the command. Once the command was
+   * sent it is never made again: its id is cleared when it is deleted.
    */
-  async createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
-    const { sandboxesRoute } = await import('../api/sandboxes');
-    const r = await loopback(sandboxesRoute, releaseAuth(d, cfg), 'POST', '/', {
-      headers: { 'idempotency-key': createKey(d) },
-      body: vmCreateBody(app, d, cfg),
-      vars: {
-        // Its writable mounts are only of shared volumes, for as long as the VM exists.
-        sharedWrites: true,
-        recordOwner: ((tx, sandboxId) => tx.update(appDeployments).set({ sandboxId })
-          .where(and(eq(appDeployments.id, d.id), eq(appDeployments.status, 'booting'), isNull(appDeployments.sandboxId))).returning({ id: appDeployments.id })
-          .then((held) => held.length > 0)) satisfies RecordOwner,
-      },
+  createReleaseVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
+    return makeVm(d, cfg, {
+      key: releaseVmKey(d), body: releaseVmCreateBody(app, d, cfg), as: 'releaseSandboxId', refusedAs: 'release_failed', still: isNull(appDeployments.releaseSentAt),
     });
-    if (r.body?.code === 'owner_gone') throw new VmNotWanted();
-    if (r.status >= 400) refuse(r, 'boot_failed');
-    return r.body.id as string;
+  },
+
+  /** Run the release command as the app would be run; what it printed and how it ended. */
+  async runReleaseCmd(sandboxId: string, cmd: string[], timeoutMs: number): Promise<{ exitCode: number | null; stdout: string; stderr: string; error: string | null }> {
+    const r = await execInvm(sandboxId, releaseArgv(cmd), timeoutMs);
+    const exitCode = typeof r.exit_code === 'number' ? r.exit_code : null;
+    const error = r.error === 'timeout' ? `it was still running after ${Math.round(timeoutMs / 1000)} s` : r.error || 'it reported no exit code';
+    return { exitCode, stdout: r.stdout ?? '', stderr: r.stderr ?? '', error: r.ok === false || exitCode === null ? error : null };
   },
 
   async vmState(sandboxId: string): Promise<VmState> {

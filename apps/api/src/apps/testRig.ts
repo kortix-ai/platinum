@@ -6,7 +6,8 @@
 //                    real one reports (a built template, a running VM, a stop);
 //   the host edge    a TCP server on the host's address that checks the signed
 //                    route hint, wakes a stopped VM through /resume when the
-//                    hint allows it, and answers as the app in that VM would.
+//                    hint allows it, and answers as the app in that VM would;
+//   the guest agent  for the release command only: it "runs" as releaseCmds says.
 //
 // So nothing here proves a build or a boot. It proves what the control plane
 // asks for, in what order, and what it does with every answer.
@@ -24,6 +25,8 @@ type Pg = ReturnType<typeof intPg>;
 export type BuildPlan = { ms?: number; fail?: string; log?: string };
 /** What the app in a VM answers, by the RELEASE variable of its environment ('*' = any). */
 export type AppPlan = { status?: number; down?: boolean; hang?: boolean };
+/** What a release command does, by the command joined with spaces ('*' = any). */
+export type ReleaseCmdPlan = { exit?: number; out?: string; err?: string; throws?: string; until?: Promise<unknown> };
 
 export class Rig {
   org = '';
@@ -34,6 +37,9 @@ export class Rig {
   holdBoots = false;
   /** What each build was sent, by template. */
   built = new Map<string, any>();
+  releaseCmds = new Map<string, ReleaseCmdPlan>();
+  /** Release commands run, oldest first. */
+  ran: { sandboxId: string; cmd: string[] }[] = [];
   /** Requests the edge served to a guest, newest last. */
   seen: { sandboxId: string; path: string; host: string | null; forwardedHost: string | null; received: Record<string, string> }[] = [];
   /** Every signed hint the edge was handed, newest last: may it wake the VM, and is the request activity. */
@@ -66,6 +72,8 @@ export class Rig {
     this.api.use('*', async (c, next) => { c.set('auth', { orgId: this.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
     this.api.route('/', appsRoute);
     this.api.onError(apiOnError);
+    const { __setAppsPlatformForTests } = await import('./worker');
+    __setAppsPlatformForTests({ runReleaseCmd: (id, cmd) => this.runReleaseCmd(id, cmd) });
     this.agent = setInterval(() => {
       this.working ??= this.work().catch((e) => console.error('[rig]', e)).finally(() => { this.working = null; });
     }, 40);
@@ -74,6 +82,7 @@ export class Rig {
   async down(): Promise<void> {
     if (this.agent) clearInterval(this.agent);
     await this.working;
+    (await import('./worker')).__setAppsPlatformForTests(null);
     await this.edge?.stop(true);
     const { K, resetConfig } = await import('../config');
     const { flushAudit } = await import('../audit');
@@ -134,6 +143,15 @@ export class Rig {
         await done();
       } else await done();
     }
+  }
+
+  // ── the guest agent, for the release command ────────────────────────────
+  async runReleaseCmd(sandboxId: string, cmd: string[]) {
+    this.ran.push({ sandboxId, cmd });
+    const plan = this.releaseCmds.get(cmd.join(' ')) ?? this.releaseCmds.get('*') ?? {};
+    await plan.until;
+    if (plan.throws) throw new Error(plan.throws);
+    return { exitCode: plan.exit ?? 0, stdout: plan.out ?? `ran ${cmd.join(' ')}\n`, stderr: plan.err ?? '', error: null };
   }
 
   // ── the host edge, and the app behind it ────────────────────────────────
@@ -213,6 +231,19 @@ export class Rig {
     const r = await this.call('POST', '/', { slug, port: 8080, source: { kind: 'image', image }, runtime_env: { RELEASE: { value: release } }, ...extra });
     if (r.status !== 201) throw new Error(`create: ${r.status} ${JSON.stringify(r.body)}`);
     return { id: r.body.id, slug, d: r.body.deployment.id };
+  }
+  /** An app with a release command, set in the database, deployed for the first time. */
+  async createWithCmd(image: string, release: string, cmd: string[], extra: Record<string, unknown> = {}): Promise<{ id: string; slug: string; d: string }> {
+    const slug = this.slug();
+    const r = await this.call('POST', '/', { slug, port: 8080, runtime_env: { RELEASE: { value: release } }, ...extra });
+    if (r.status !== 201) throw new Error(`create: ${r.status} ${JSON.stringify(r.body)}`);
+    await this.pg`UPDATE apps SET release_cmd = ${this.pg.json(cmd)} WHERE id = ${r.body.id}`;
+    return { id: r.body.id, slug, d: await this.deploy(r.body.id, image) };
+  }
+  async deploy(appId: string, image: string): Promise<string> {
+    const r = await this.call('POST', `/${appId}/deploy`, { source: { kind: 'image', image } });
+    if (!r.body?.deployment) throw new Error(`deploy: ${r.status} ${JSON.stringify(r.body)}`);
+    return r.body.deployment.id;
   }
   async release(id: string): Promise<any> { return (await this.pg`SELECT * FROM app_deployments WHERE id = ${id}`)[0]; }
   async app(id: string): Promise<any> { return (await this.pg`SELECT * FROM apps WHERE id = ${id}`)[0]; }

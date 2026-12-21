@@ -9,6 +9,10 @@
 // still running). Every move is a compare-and-set on the status it leaves, so
 // a cancel and the worker can race and exactly one wins.
 //
+// The release command runs while the status is booting, before the release's
+// own VM is made; its step says which part of booting it is in. So it is one of
+// the active statuses, and app_deployments_one_active holds through it.
+//
 // apps is GLOBAL and app_deployments and app_runtime REGIONAL (db/ownership.ts):
 // app writes go through dbGlobal, the others through db.
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
@@ -28,13 +32,17 @@ export const ACTIVE: readonly DeploymentStatus[] = ['building', 'booting', 'chec
 /** Not finished: active, or waiting its turn. */
 export const PENDING: readonly DeploymentStatus[] = ['queued', ...ACTIVE];
 
-const STEP_NAMES: readonly DeployStepName[] = ['build', 'boot', 'health', 'switch'];
-export const newSteps = (): DeployStep[] => STEP_NAMES.map((name) => ({ name, status: 'pending', started_at: null, finished_at: null }));
+const STEP_NAMES: readonly DeployStepName[] = ['build', 'release', 'boot', 'health', 'switch'];
+const pendingStep = (name: DeployStepName): DeployStep => ({ name, status: 'pending', started_at: null, finished_at: null });
+export const newSteps = (): DeployStep[] => STEP_NAMES.map(pendingStep);
+/** Every step, in order: a release queued before a step existed has none of it yet. */
+const allSteps = (steps: DeployStep[]): DeployStep[] =>
+  steps.length === STEP_NAMES.length ? steps : STEP_NAMES.map((name) => steps.find((s) => s.name === name) ?? pendingStep(name));
 
 /** `steps` with the named ones moved to a status, stamped as they start and end. */
 export function withSteps(steps: DeployStep[], to: Partial<Record<DeployStepName, DeployStep['status']>>, now = new Date()): DeployStep[] {
   const at = now.toISOString();
-  return (steps.length ? steps : newSteps()).map((s) => {
+  return allSteps(steps).map((s) => {
     const status = to[s.name];
     if (!status || status === s.status) return s;
     if (status === 'running') return { ...s, status, started_at: at, finished_at: null };
@@ -45,7 +53,7 @@ export function withSteps(steps: DeployStep[], to: Partial<Record<DeployStepName
 
 /** How a release's steps read once it ended early: the running one took `as`, the rest never ran. */
 export function endedSteps(steps: DeployStep[], as: 'failed' | 'skipped'): DeployStep[] {
-  return withSteps(steps, Object.fromEntries((steps.length ? steps : newSteps())
+  return withSteps(steps, Object.fromEntries(allSteps(steps)
     .filter((s) => s.status === 'running' || s.status === 'pending')
     .map((s) => [s.name, s.status === 'running' ? as : 'skipped'])));
 }

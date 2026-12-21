@@ -1835,6 +1835,13 @@
       "when": 1797837804996,
       "tag": "0273_apps_volumes",
       "breakpoints": true
+    },
+    {
+      "idx": 274,
+      "version": "7",
+      "when": 1797837864996,
+      "tag": "0274_apps_release_cmd",
+      "breakpoints": true
     }
   ]
 }

@@ -2,7 +2,7 @@
 // Run: bun test src/apps/log.test.ts
 import { describe, expect, test } from 'bun:test';
 import { BUILD_LOG_CUT, BUILD_LOG_WINDOW, buildLogsForCompletion } from '../buildRetry';
-import { endedLog, isCut, logPage, logText, maskedLog, newLogText, uncut } from './log';
+import { NOT_SHOWN, RELEASE_LOG_MAX, endedLog, headBytes, isCut, logPage, logText, maskedLog, newLogText, releaseLogText, tailBytes, uncut } from './log';
 import { redact } from './redact';
 
 /** A look at a window, as followBuildLog takes it. */
@@ -196,6 +196,39 @@ test('a page is the text after the cursor; a cursor past the end or not a number
   expect(logPage(text, 1e9)).toEqual({ text: '', cursor: text.length });
   expect(logPage(text, NaN).text).toBe(text);
   expect(text.startsWith(logText({ build: 'built', app: null }))).toBe(true);
+});
+
+describe('the release command\'s part', () => {
+  const ran = (stdout: string, more: Partial<Parameters<typeof releaseLogText>[0]> = {}) => ({ cmd: ['x'], stdout, stderr: '', how: 'exited 0', ...more });
+  test('is at most RELEASE_LOG_MAX bytes, keeps the end, and cuts no character in half', () => {
+    for (const pad of ['', 'a', 'ab', 'abc']) {
+      const text = releaseLogText(ran(`${pad}${'日本🚀é'.repeat(40_000)}`, { cmd: ['sh', '-c', '🚀'.repeat(2000)], stderr: 'the reason', how: `exited 1 ${'é'.repeat(3000)}` }), []);
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(RELEASE_LOG_MAX);
+      expect(Buffer.byteLength(text)).toBeGreaterThan(RELEASE_LOG_MAX - 8);
+      expect(text).not.toContain('\ufffd');
+      expect(text).toContain('the reason\n[release] exited 1');
+    }
+  });
+  test('short output is whole, stdout then stderr; NUL, which Postgres cannot hold, goes', () => {
+    expect(releaseLogText(ran('a\0b', { cmd: ['npm', 'run', 'it\'s'], stderr: 'why' }), [])).toBe(`\n[release] $ npm run 'it'\\''s'\nab\nwhy\n[release] exited 0\n`);
+  });
+  test('a secret is taken out before anything is cut, so no half of one is left', () => {
+    const secret = 's'.repeat(100);
+    expect(releaseLogText(ran(secret + 'y'.repeat(RELEASE_LOG_MAX - 60)), [secret])).not.toContain('ss');
+  });
+  test('either stream can end inside a secret, whatever is added after it', () => {
+    const text = releaseLogText(ran('key=tok-1234', { stderr: 'again tok-1234', cmd: ['login', 'tok-12345678'], how: 'did not finish: tok-1234' }), ['tok-12345678']);
+    expect(text).toBe('\n[release] $ login \'[REDACTED]\'\nkey=[REDACTED]\nagain [REDACTED]\n[release] did not finish: [REDACTED]\n');
+  });
+  test('with secrets that cannot be told, nothing of it is shown', () => {
+    const text = releaseLogText(ran('out', { cmd: ['login', 'tok'], stderr: 'err', how: 'did not finish: tok' }), null);
+    expect(text.split(NOT_SHOWN.trim())).toHaveLength(4);
+    expect(text).not.toMatch(/tok|out\n|err\n/);
+  });
+  test('head and tail count bytes', () => {
+    expect([headBytes('aé🚀', 2), headBytes('aé🚀', 3), headBytes('aé🚀', 6), headBytes('aé', 99)]).toEqual(['a', 'aé', 'aé', 'aé']);
+    expect([tailBytes('🚀éa', 2), tailBytes('🚀éa', 3), tailBytes('🚀éa', 6), tailBytes('éa', 99)]).toEqual(['a', 'éa', 'éa', 'éa']);
+  });
 });
 
 test('a build\'s output that was masked where it is kept reads the same when its release is closed again', () => {
