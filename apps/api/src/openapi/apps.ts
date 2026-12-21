@@ -160,6 +160,8 @@ const queued = (more: z.ZodRawShape = {}, ended: z.ZodRawShape = more): Record<s
   200: ok('With wait_for_state=live: it went live.', EndedRef.extend({ ...ended, deployment: DeploymentRef })),
   502: { ...ok('With wait_for_state=live: it did not go live. Or the repository could not be asked: `git_unreachable`', z.union([EndedRef.extend({ ...ended, deployment: DeploymentRef }), GIT_DOWN.body])), codes: GIT_DOWN.codes },
 });
+/** A request that waited (for the app's turn, or its repository) while the app was changed under it. */
+const MOVED = ['app_stopped', 'source_changed'];
 const NO_RELEASE = refusal('There is nothing live yet.', ['no_release']);
 const Started = z.strictObject({ id: z.string(), op: z.literal('start'), state: State.nullable(), sandbox: SandboxAnswer });
 const Booting = z.strictObject({ id: z.string(), op: z.literal('start'), state: z.literal('deploying'), deployment: DeploymentRef });
@@ -215,12 +217,12 @@ export const OPERATIONS: Record<string, AppOperation> = {
     summary: 'Change an app', says: 'What a release is made from is changed by a new release, queued here; the running one is never touched. A stopped app, or one that never deployed, keeps the change for its next deploy.', query: HOLD, body: PatchBody,
     answers: { ...spends,
       200: ok('The app as it is now.', App.extend({ redeploy_queued: z.boolean(), redeployed: z.literal(true).optional().describe('With wait_for_state=live.'), deployment: z.union([EndedRef, DeploymentRef]).optional() })),
-      400: badSource(['env_key_not_stored', 'access_secret_required', 'access_secret_unused', 'access_secret_invalid'], { key: s().describe('The variable that has no stored value to keep.') }), 404: NO_APP, 502: GIT_DOWN },
+      400: badSource(['env_key_not_stored', 'access_secret_required', 'access_secret_unused', 'access_secret_invalid'], { key: s().describe('The variable that has no stored value to keep.') }), 404: NO_APP, 409: refusal('The app was stopped, or given another source, while this waited:', MOVED), 502: GIT_DOWN },
   },
   'DELETE /v1/apps/{id}': { summary: 'Delete an app', says: 'Its VM, its releases and their images go with it. Other organizations cannot take its slug for 30 days.', answers: { ...writes, 200: ok('Deleted.', z.strictObject({ id: z.string(), state: z.literal('deleted') })), 404: NO_APP } },
   'POST /v1/apps/{id}/deploy': {
     summary: 'Deploy an app', says: 'Its source as it is now, or a new one. Starts a stopped app, and ends the pause of a rollback.', query: HOLD, body: DeployBody, bodyOptional: true,
-    answers: { ...spends, ...queued(), 400: badSource(), 404: NO_APP, 409: refusal('The app has no source.', ['no_source']) },
+    answers: { ...spends, ...queued(), 400: badSource(), 404: NO_APP, 409: refusal('The app has no source, or was changed while this waited:', ['no_source', ...MOVED]) },
   },
   'GET /v1/apps/{id}/deployments': { summary: 'List an app\'s releases', says: 'The newest 200.', answers: { ...signedIn, 200: ok('The releases, newest first.', z.array(Deployment)), 404: NO_APP } },
   'GET /v1/apps/{id}/deployments/{d}': {
@@ -237,7 +239,7 @@ export const OPERATIONS: Record<string, AppOperation> = {
   },
   'POST /v1/apps/{id}/rollback': {
     summary: 'Roll an app back', says: 'The earlier release\'s code, variables and settings become the app\'s. Deploys on push pause until the next deploy by hand.', query: HOLD, body: RollbackBody, bodyOptional: true,
-    answers: { ...spends, ...queued({ rolling_back_to: z.number().int() }, { rolled_back_to: z.number().int() }), 400: refusal('The request cannot be used.', ['bad_request'], BAD_BODY), 404: NO_APP, 409: refusal('There is nothing to go back to, or it is already running:', ['no_rollback_target', 'already_live']) },
+    answers: { ...spends, ...queued({ rolling_back_to: z.number().int() }, { rolled_back_to: z.number().int() }), 400: refusal('The request cannot be used.', ['bad_request'], BAD_BODY), 404: NO_APP, 409: refusal('There is nothing to go back to, it is already running, or the app was changed while this waited:', ['no_rollback_target', 'already_live', ...MOVED]) },
   },
   'POST /v1/apps/{id}/stop': {
     summary: 'Stop an app', says: 'Nothing but start or a deploy by hand wakes it.',
@@ -245,11 +247,11 @@ export const OPERATIONS: Record<string, AppOperation> = {
   },
   'POST /v1/apps/{id}/start': {
     summary: 'Start a stopped app', passesOn: true,
-    answers: { ...spends, 200: ok('Its VM is starting.', Started), 202: ok('It was changed while it was stopped, or its VM is gone: a release is queued.', Booting), 404: NO_APP, 409: NO_RELEASE },
+    answers: { ...spends, 200: ok('Its VM is starting.', Started), 202: ok('It was changed while it was stopped, or its VM is gone: a release is queued.', Booting), 404: NO_APP, 409: also(NO_RELEASE, MOVED, {}, 'There is nothing live yet, or the app was changed while this waited:') },
   },
   'POST /v1/apps/{id}/restart': {
     summary: 'Restart an app', says: 'A cold boot from its disk.', passesOn: true,
-    answers: { ...spends, 200: ok('Its VM is starting.', Started), 202: ok('It is restarting, or its VM is gone and a release is queued.', z.union([Booting, z.strictObject({ id: z.string(), op: z.literal('restart'), state: State.nullable() })])), 404: NO_APP, 409: refusal('There is nothing live yet, or its owner stopped it:', ['no_release', 'app_stopped']) },
+    answers: { ...spends, 200: ok('Its VM is starting.', Started), 202: ok('It is restarting, or its VM is gone and a release is queued.', z.union([Booting, z.strictObject({ id: z.string(), op: z.literal('restart'), state: State.nullable(), deployment: DeploymentRef.optional() })])), 404: NO_APP, 409: refusal('There is nothing live yet, or its owner stopped it:', ['no_release', ...MOVED]) },
   },
   'GET /v1/apps/{id}/metrics': {
     summary: 'Get an app\'s CPU and memory', query: { range: { says: '1h: a point a minute. 24h: a point a quarter of an hour.', schema: { type: 'string', enum: ['1h', '24h'], default: '1h' } } },
@@ -266,7 +268,7 @@ export const OPERATIONS: Record<string, AppOperation> = {
     answers: {
       200: ok('Deployed, or why not.', z.union([z.strictObject({ ok: z.literal(true), deploying: z.literal(true), branch: z.string(), deployment: DeploymentRef }), z.strictObject({ ok: z.literal(true), ignored: z.string() }), z.strictObject({ ok: z.literal(true), pong: z.literal(true) })])),
       401: { says: 'The signature is wrong.', body: z.strictObject({ error: z.string() }) }, 404: refusal('No such git app.', ['not_found']),
-      402: refusal('The organization cannot deploy:', ['usage_limit_exceeded', 'user_usage_limit_exceeded', 'insufficient_credits']), 403: refusal('The organization is suspended.', ['organization_suspended']), 410: refusal('The organization was deleted.', ['organization_deleted']),
+      409: refusal('The app was changed while this waited:', MOVED), 402: refusal('The organization cannot deploy:', ['usage_limit_exceeded', 'user_usage_limit_exceeded', 'insufficient_credits']), 403: refusal('The organization is suspended.', ['organization_suspended']), 410: refusal('The organization was deleted.', ['organization_deleted']),
       413: refusal('The delivery is too large.', ['payload_too_large'], { max_bytes: z.number() }), 500: signedIn[500]!, 503: signedIn[503]!,
     },
   },
