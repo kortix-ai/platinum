@@ -137,6 +137,28 @@ def cli_release_cmd(ctx):
             raise Fail(f"pt app cancel while the command runs exited {code}, and the app serves {serves()}: {said[-300:]}")
 
 
+@check("apps.cli_set_release_cmd", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_set_release_cmd(ctx):
+    """pt app set --release-cmd gives an app that has none a command, which runs before the release it makes is live;
+    --clear-release-cmd takes it away, and the release after that runs none."""
+    slug = f"giga-relset-{int(time.time())}"
+    with _cli() as cli, apps_on(ctx) as apps:
+        code, said = _pt(ctx, cli, "create", slug, "--image", IMAGE, "--port", "80", "--wait")
+        a = _named(apps, slug)
+        if code or not a:
+            raise Fail(f"pt app create --wait exited {code}: {said[-300:]}")
+        done = 0
+        for flags, cmd, want in ((("--release-cmd", "echo giga-set-ran"), ["sh", "-c", "echo giga-set-ran"], "done"), (("--clear-release-cmd",), None, "skipped")):
+            code, said = _pt(ctx, cli, "set", a["id"], *flags, "--wait")
+            now, last = apps.call("GET", f"/{a['id']}"), apps.call("GET", f"/{a['id']}/deployments")[0]
+            step = next((s["status"] for s in last["steps"] if s["name"] == "release"), None)
+            log = apps.call("GET", f"/{a['id']}/deployments/{last['id']}/logs?cursor=0")["text"]
+            if code or now["release_cmd"] != cmd or (last["status"], step, "giga-set-ran" in log) != ("live", want, want == "done"):
+                raise Fail(f"pt app set {flags[0]} --wait exited {code}; the app has {now['release_cmd']}, release #{last['seq']} is {last['status']}, its command's step {step}: {said[-300:]}")
+            done += 1
+        ctx.metric("apps_cli_set_release_cmd_steps", done)
+
+
 def _sandboxes(ctx):
     code, b, _ = ctx.req("GET", "/v1/sandboxes?limit=500")
     if code != 200:
