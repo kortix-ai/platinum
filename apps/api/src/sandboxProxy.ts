@@ -1,7 +1,7 @@
 import { reserveRequest } from './requestMeter';
 import type { RequestReservation } from './requestBuffer';
 import { createBackpressuredWriter } from './socketWrite';
-import { acquireProxyResponse, acquireProxyWebSocket, ProxyAdmissionRefused } from './proxyAdmission';
+import { acquireProxyResponse, acquireProxyWebSocket, acquireStaticStream, ProxyAdmissionRefused } from './proxyAdmission';
 import { prepareGuestWebSocket, PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES, type PreparedGuestWebSocket } from '../../edge/src/guestWebSocket';
 import { createWsBudget, rateLimitedBudgetLog, WS_BUDGET_CEILING_BYTES, type WsBudget } from '../../edge/src/wsBudget';
 import { appAuthority, appsDomain } from './appDomain';
@@ -67,6 +67,7 @@ import { APP_ACCESS_CHANGED, APP_DELETED, APP_TOKEN_HEADER, accessRule, appAcces
 import { appRouteKey, cacheRoute, forgetAppRoute, forgetPreviewRoute, forgetRouteKey, forgottenSince, routeCache, routeQueries, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
 import { edgeLeg, noteEdgeTlsFailure, parseEdgeTlsPin, type EdgeTlsPin } from './edgeTls';
+import { serveStaticSite, type StaticSiteRoute } from './apps/siteServe';
 import { EDGE_TLS_HANDSHAKE_TIMEOUT_MS, EdgeTlsUnverified, handshakeFailure, pinnedTlsOptions, type EdgeLegTls } from '../../edge/src/guestWebSocket';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
@@ -173,6 +174,8 @@ function edgeHostForApp(route: RouteRow): string {
 // same 1 s cache as sandbox routes; the app's fixed port overrides exposedPorts
 // so the edge forwards to the right in-guest port regardless of what the VM
 // registered. Returns null when the app/slug is unknown or has no live VM yet.
+// A static release has no VM: its route carries `staticSite` and is served here
+// (apps/siteServe.ts), never sent to an edge.
 async function lookupAppRoute(slug: string, missKey?: string): Promise<RouteRow | null> {
   // flags.apps_enabled (and the org's grant) gate routing too, not
   // only the /v1/apps API: an app created while the feature was on kept
@@ -211,9 +214,12 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
   let rows: any;
   try {
     // No s.metadata: an app route's exposure is fixed below, so nothing reads it.
+    // The sandbox is a LEFT JOIN only so that a static release (no VM) is a row; the
+    // WHERE keeps the inner join's rule for every other app: a claimant counts only
+    // with a live sandbox.
     rows = await sql`
       SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
-             s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
+             s.internal_ip AS internal_ip, COALESCE(s.org_id, a.org_id) AS org_id, s.created_by AS user_id,
              s.exposed_ports AS exposed_ports,
              (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
              s.deleted_at AS deleted_at,
@@ -221,13 +227,18 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
              COALESCE((d.config->>'port')::int, a.port) AS app_port,
              (a.stopped_at IS NOT NULL) AS app_stopped, a.sleep_after_minutes AS app_sleep,
              a.id AS app_id, a.access_mode AS access_mode, a.access_secret_enc AS access_secret_enc,
-             a.org_id AS app_org_id, h.metadata->'edgeTls' AS edge_tls
+             a.org_id AS app_org_id, h.metadata->'edgeTls' AS edge_tls,
+             CASE WHEN s.id IS NULL THEN d.site_id END AS site_id,
+             COALESCE((d.source->>'spa')::boolean, false) AS spa
         FROM apps a
-        JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
+        LEFT JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
         LEFT JOIN app_deployments d ON d.id = a.current_deployment_id
         LEFT JOIN hosts h ON h.id = s.host_id
-        LEFT JOIN bauth_organization o ON o.id = s.org_id
+        LEFT JOIN bauth_organization o ON o.id = COALESCE(s.org_id, a.org_id)
        WHERE lower(a.slug) = lower(${slug}) AND a.deleted_at IS NULL
+         AND (s.id IS NOT NULL OR (a.current_sandbox_id IS NULL AND d.site_id IS NOT NULL
+              -- A VM stops when its org is archived; files have nothing to stop, so the route does.
+              AND NOT EXISTS (SELECT 1 FROM org_tombstones ot WHERE ot.org_id = a.org_id)))
        LIMIT 2
     `;
   } catch (e) {
@@ -262,12 +273,20 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
     return { row: null, miss: false };
   }
   const r = rows[0] as any;
-  // Any other query that resolves a hostname to an app (a custom domain) sets
-  // appAccess the same way, or the app's gate does not run on that hostname.
-  // appRouteOf leaves it out: probeAppVm's health check is not a visitor.
-  const row: RouteRow | null = r ? { ...appRouteOf(r, Number(r.app_port)), stopped: r.app_stopped === true, publicHost: appAuthority(slug), appAccess: appAccessOf(r) } : null;
+  const row = r ? visitorRouteOf(r, appAuthority(slug)) : null;
   cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
   return { row, miss: !r };
+}
+
+/**
+ * An app's route for a visitor at `host`. The app's own gate is in it (appAccess), or it would not run on that
+ * hostname; appRouteOf leaves it out, as probeAppVm's health check is not a visitor.
+ */
+function visitorRouteOf(r: any, host: string): RouteRow {
+  return {
+    ...appRouteOf(r, Number(r.app_port)), stopped: r.app_stopped === true, publicHost: host, appAccess: appAccessOf(r),
+    ...(r.site_id ? { sbxId: '', staticSite: { siteId: r.site_id, orgId: r.app_org_id, spa: r.spa === true } } : {}),
+  };
 }
 
 // A VM as an app serves from it: one fixed port, public (apps are public by
@@ -289,7 +308,7 @@ function appRouteOf(r: any, port: number): RouteRow {
 }
 
 // ── custom domains for apps (apps/domains.ts) ───────────────────────────
-// A verified hostname of the customer's own resolves to its app's live VM the
+// A verified hostname of the customer's own resolves to its app's live release the
 // way <slug>.<apps domain> does, through the same cache, hint and edge. Only a
 // Host that is none of ours is a candidate: the API's own names, previews, app
 // hosts, e2b hosts, IPs and names no one owns never reach this lookup.
@@ -361,23 +380,28 @@ async function readCustomDomainRoute(hostname: string): Promise<RouteRow | null>
   // At most one verified or active row per hostname (app_custom_domains_verified_hostname_uniq).
   const [r] = await readDomains((tx) => tx`
     SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
-           s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
+           s.internal_ip AS internal_ip, COALESCE(s.org_id, a.org_id) AS org_id, s.created_by AS user_id,
            (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
            s.deleted_at AS deleted_at,
            COALESCE((d.config->>'port')::int, a.port) AS app_port,
            (a.stopped_at IS NOT NULL) AS app_stopped, a.sleep_after_minutes AS app_sleep,
            a.id AS app_id, a.access_mode AS access_mode, a.access_secret_enc AS access_secret_enc,
-           h.metadata->'edgeTls' AS edge_tls
+           a.org_id AS app_org_id, h.metadata->'edgeTls' AS edge_tls,
+           CASE WHEN s.id IS NULL THEN d.site_id END AS site_id,
+           COALESCE((d.source->>'spa')::boolean, false) AS spa
       FROM app_custom_domains cd
       JOIN apps a ON a.id = cd.app_id AND a.org_id = cd.org_id AND a.deleted_at IS NULL
-      JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
+      LEFT JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
       LEFT JOIN app_deployments d ON d.id = a.current_deployment_id
       LEFT JOIN hosts h ON h.id = s.host_id
-      LEFT JOIN bauth_organization o ON o.id = s.org_id
+      LEFT JOIN bauth_organization o ON o.id = COALESCE(s.org_id, a.org_id)
      WHERE cd.hostname = ${hostname} AND cd.status IN ('verified', 'active')
+       -- A live VM or a static site, as in queryAppRoute.
+       AND (s.id IS NOT NULL OR (a.current_sandbox_id IS NULL AND d.site_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM org_tombstones ot WHERE ot.org_id = a.org_id)))
      LIMIT 1
   `);
-  return r ? { ...appRouteOf(r, Number(r.app_port)), stopped: r.app_stopped === true, publicHost: hostname, customHost: hostname, appAccess: appAccessOf(r) } : null;
+  return r ? { ...visitorRouteOf(r, hostname), customHost: hostname } : null;
 }
 
 /**
@@ -542,6 +566,8 @@ type RouteRow = {
   appAccess?: AppAccess;
   /** Custom-domain routes: the hostname. Its sockets are held to it as well as to the app's rule. */
   customHost?: string;
+  /** App routes: the live release is a static site, served by this process (no VM, no edge). */
+  staticSite?: StaticSiteRoute;
   // The host edge's published certificate for this CP's TLS leg (edgeTls.ts), if any.
   edgeTls?: EdgeTlsPin | null;
 };
@@ -676,6 +702,12 @@ export function serveStaleRoute(
  * that means "this sandbox does not exist". Conflating them is what told users
  * their working sandbox was gone.
  */
+function overloaded(e: ProxyAdmissionRefused): Response {
+  const r = notFound('proxy-overloaded', 503);
+  r.headers.set('retry-after', String(e.retryAfterS));
+  return r;
+}
+
 function routeUnavailable(err: unknown): Response {
   if (!(err instanceof PreviewLookupBusy)) console.error(`[proxy] route lookup unavailable: ${(err as any)?.message ?? err}`);
   return new Response(`<!doctype html><meta charset=utf-8><title>503</title>
@@ -1176,6 +1208,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
   const access = await checkAppAccess(req, route.appAccess, url);
   if (access.kind === 'respond') return { kind: 'response', response: access.response };
   if (route.stopped)   return { kind: 'response', response: notFound('app-stopped', 503, 'This app is stopped.') };
+  if (route.staticSite) return { kind: 'response', response: notFound('static-site-no-websocket', 400, 'This app serves static files only.') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
   const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId, early);
@@ -1903,6 +1936,11 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   const access = await checkAppAccess(req, route.appAccess, url);
   if (access.kind === 'respond') return access.response;
   if (route.stopped)      return notFound('app-stopped', 503, 'This app is stopped.');
+  if (route.staticSite) {
+    const { appId, mode } = route.appAccess!, { orgId } = route.staticSite;
+    return serveStaticSite(req, route.staticSite, mode === 'public', { signal, suspendIdle: suspendIdleTimeout, admit: () => acquireStaticStream(appId, orgId) })
+      .catch((e) => (e instanceof ProxyAdmissionRefused ? overloaded(e) : routeUnavailable(e)));
+  }
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
   const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
   marks.denial = performance.now();
@@ -2039,9 +2077,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   } catch (e) {
     if (!(e instanceof ProxyAdmissionRefused)) throw e;
     void reqBodyStream?.cancel(e).catch(() => {});
-    const r = notFound('proxy-overloaded', 503);
-    r.headers.set('retry-after', String(e.retryAfterS));
-    return r;
+    return overloaded(e);
   }
 
   let reservation: RequestReservation;

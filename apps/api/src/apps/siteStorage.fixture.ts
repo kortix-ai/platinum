@@ -2,14 +2,24 @@
 // bucket lists them, and a hook that runs inside each call.
 import type postgres from 'postgres';
 import { isDisposableTestDatabaseUrl } from '../test/integration';
-import type { SiteStorage } from './siteStore';
+import type { ByteRange, SiteStorage } from './siteStore';
 
 export function memoryStorage() {
   const objects = new Map<string, Buffer>();
   const s = {
     objects,
-    during: {} as { delete?: (key: string) => Promise<void> },
-    reset() { objects.clear(); s.during = {}; },
+    /** Keys read since the reset. */
+    gets: [] as string[],
+    /** `read` may answer with bytes of its own. */
+    during: {} as { read?: (key: string, range: ByteRange, signal?: AbortSignal) => Promise<Uint8Array | void>; delete?: (key: string) => Promise<void> },
+    reset() { objects.clear(); s.gets = []; s.during = {}; },
+    async read(key: string, range: ByteRange, signal?: AbortSignal) {
+      s.gets.push(key);
+      const own = await s.during.read?.(key, range, signal);
+      if (own) return own;
+      const b = objects.get(key);
+      return b ? new Uint8Array(b.subarray(range.start, range.end)) : null;
+    },
     async list(prefix: string, o: { folders?: boolean; after?: string } = {}) {
       const under = [...objects.keys()].filter((k) => k.startsWith(prefix)).sort();
       const slash = (k: string) => (o.folders ? k.indexOf('/', prefix.length) : -1);

@@ -24,8 +24,8 @@
 import { sql } from 'drizzle-orm';
 import { decodeTime, ulid } from 'ulid';
 import { db } from '../db/client';
-import { makeClient, s3Cfg } from '../s3';
-import { withS3Retry } from '../vol/s3';
+import { makeClient, presignObjectUrl, s3Cfg } from '../s3';
+import { S3Transient, withS3Retry } from '../vol/s3';
 
 const SITES = 'apps/sites/';
 export const orgSitesPrefix = (orgId: string): string => `${SITES}${orgId}/`;
@@ -37,7 +37,11 @@ export const ABANDONED_MS = 24 * 3600_000;
 
 // ── storage ───────────────────────────────────────────────────────────────
 
+/** Bytes `start` up to, not including, `end`. */
+export type ByteRange = { start: number; end: number };
 export type SiteStorage = {
+  /** These bytes of an object, together, or the first of them; null when there is no such object. Broken off when `signal` aborts. */
+  read(key: string, range: ByteRange, signal?: AbortSignal): Promise<Uint8Array | null>;
   /** What is under `prefix`, one page: keys, and with `folders` the folders directly in it instead of their contents. */
   list(prefix: string, o?: { folders?: boolean; after?: string }): Promise<{ keys: string[]; folders: string[]; next?: string }>;
   /** Deleting a key that is not there is success. */
@@ -75,6 +79,8 @@ export const bucketKey = async (cfg: { prefix: string }, key: string): Promise<s
 
 /** A call that has said nothing for this long is given up, and tried again if it may be. */
 const CALL_MS = 30_000;
+/** One try of a read of at most a few MiB. */
+const READ_MS = 15_000;
 const inTime = <T>(work: Promise<T>): Promise<T> => {
   let t: ReturnType<typeof setTimeout>;
   return Promise.race([work, new Promise<never>((_, no) => { t = setTimeout(() => no(new Error('object storage timed out')), CALL_MS); })]).finally(() => clearTimeout(t));
@@ -86,6 +92,15 @@ function s3Storage(): SiteStorage {
   const s3 = makeClient(cfg);
   const at = (key: string) => bucketKey(cfg, key);
   return {
+    async read(key, { start, end }, signal) {
+      // Not the client's own read: that one cannot be broken off.
+      const url = await presignObjectUrl(cfg, await at(key), { method: 'GET', expiresIn: 60 });
+      const res = await fetch(url, { headers: { range: `bytes=${start}-${end - 1}` }, signal: AbortSignal.any([AbortSignal.timeout(READ_MS), ...(signal ? [signal] : [])]) });
+      if (res.status === 206) return res.bytes();
+      const why = await res.text();
+      if (res.status === 404) return null;
+      throw new Error(`object storage answered ${res.status}: ${/<Code>(\w+)/.exec(why)?.[1] ?? ''}`);
+    },
     async list(prefix, o = {}) {
       const root = (await at('')).length, back = (key: unknown) => String(key).slice(root);
       const r: any = await inTime(s3.list({ prefix: await at(prefix), maxKeys: 1000, ...(o.folders ? { delimiter: '/' } : {}), ...(o.after ? { continuationToken: o.after } : {}) }));
@@ -98,6 +113,20 @@ function s3Storage(): SiteStorage {
     async delete(key) { await inTime(s3.delete(await at(key))); },
   };
 }
+/** `work`, not waited for any longer once `signal` aborts. A query runs each time it is waited for: here it is once. */
+export async function unlessAborted<T>(work: PromiseLike<T>, signal?: AbortSignal): Promise<T> {
+  const done = Promise.resolve(work);
+  if (!signal) return done;
+  let quit!: () => void;
+  const aborted = new Promise<never>((_, no) => { quit = () => no(signal.reason); });
+  done.catch(() => {}); // it may fail after nobody waits
+  if (signal.aborted) quit(); else signal.addEventListener('abort', quit, { once: true });
+  try { return await Promise.race([aborted, done]); } finally { signal.removeEventListener('abort', quit); }
+}
+/** A call, repeated a few times when it fails for a reason that passes; not again, nor waited for, once `signal` aborts. */
+const tried = <T>(work: () => Promise<T>, signal?: AbortSignal, o?: { throttled: number }): Promise<T> =>
+  unlessAborted(withS3Retry(async () => { signal?.throwIfAborted(); return work(); }, o), signal);
+
 let testStorage: SiteStorage | null = null;
 /** Test seam: stand in for object storage. */
 export function __setSiteStorageForTests(s: SiteStorage | null): void { testStorage = s; }
@@ -105,6 +134,11 @@ export function __setSiteStorageForTests(s: SiteStorage | null): void { testStor
 export function siteStorage(): SiteStorage {
   const st = testStorage ?? s3Storage();
   return {
+    read: (key, range, signal) => tried(async () => {
+      const b = await st.read(key, range, signal);
+      if (b && !b.length) throw new S3Transient(`${key} gave nothing at byte ${range.start}`);
+      return b;
+    }, signal, { throttled: 4 }), // a visitor waits for it: no more tries than for any other failure
     list: (prefix, o) => withS3Retry(() => st.list(prefix, o)),
     delete: (key) => withS3Retry(() => st.delete(key)),
   };

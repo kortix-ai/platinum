@@ -6,7 +6,7 @@ import { capabilityLost } from './capabilityLoss';
 import { ensureVsockCaFile } from './vsockCa';
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
-import { proxyAdmissionStats, proxyWebSocketStats } from './proxyAdmission';
+import { proxyAdmissionStats, proxyWebSocketStats, staticStreamStats } from './proxyAdmission';
 import { releaseSocketHold, sandboxHoldStats, SANDBOX_HOLD_KINDS, upgradeUnderHold } from './sandboxHolds';
 import { drainRequestsAndStreams } from './streamHolds';
 import { bindServerRequest, responseStreamDiagnostics, setServerRequestTimeout, suspendServerIdleTimeout } from './responseStream';
@@ -2882,6 +2882,7 @@ app.get('/metrics', async (c) => {
   const bodyTransfers = bodyBudgetStats();
   const proxyResponses = proxyAdmissionStats();
   const proxyWebSockets = proxyWebSocketStats();
+  const staticStreams = staticStreamStats();
   const holds = sandboxHoldStats();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
@@ -3419,6 +3420,10 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_proxy_responses_busiest_client Active proxied responses of the busiest client address (no address label, by design).`,
     `# TYPE platinum_cp_proxy_responses_busiest_client gauge`,
     `platinum_cp_proxy_responses_busiest_client ${proxyResponses.busiestClient}`,
+    `# HELP platinum_cp_static_streams Streamed files of static sites: open now, refused since boot (proxyAdmission.ts).`,
+    `# TYPE platinum_cp_static_streams gauge`,
+    `platinum_cp_static_streams{state="active"} ${staticStreams.active}`,
+    `platinum_cp_static_streams{state="refused"} ${staticStreams.refused}`,
     `# HELP platinum_cp_proxy_websockets Preview WebSockets: open now, refused since boot (proxyAdmission.ts).`,
     `# TYPE platinum_cp_proxy_websockets gauge`,
     `platinum_cp_proxy_websockets{state="active"} ${proxyWebSockets.active}`,

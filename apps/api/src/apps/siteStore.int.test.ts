@@ -4,7 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect } from 'bun:test';
 import { ulid } from 'ulid';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { memoryStorage, onlyWithoutSites } from './siteStorage.fixture';
-import { ABANDONED_MS, NoSiteStorage, __forgetSiteHomeForTests, __setSiteStorageForTests, bucketKey, removeSite, siteHome, sitePrefix, sweepSites } from './siteStore';
+import { ABANDONED_MS, NoSiteStorage, __forgetSiteHomeForTests, __setSiteStorageForTests, bucketKey, removeSite, siteHome, sitePrefix, siteStorage, sweepSites } from './siteStore';
 
 const pg = intPg(2);
 const org = `org_sites_${process.pid}`, app = `app_sites_${process.pid}`;
@@ -114,6 +114,13 @@ describe('removing a site', () => {
     await removeSite({ id, orgId: org });
     expect(await left(id)).toEqual([0, 0]);
   });
+});
+
+dbTest('a read that storage throttles is tried four times, and no more', async () => {
+  let tries = 0;
+  mem.during.read = async () => { tries++; throw Object.assign(new Error('Please reduce your request rate'), { code: 'SlowDown' }); };
+  await expect(siteStorage().read('k', { start: 0, end: 1 })).rejects.toThrow('reduce your request rate');
+  expect(tries).toBe(4);
 });
 
 dbTest('the sweep removes what was abandoned a day ago, and nothing a release needs', async () => {

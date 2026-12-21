@@ -66,7 +66,8 @@ export function forgottenSince(id: string, readSeq: number): boolean {
  */
 export function cacheRoute(key: string, value: RouteCacheEntry<any>, readSeq?: number): void {
   const isApp = key.startsWith('app:') || key.startsWith(CUSTOM);
-  const shortId = value.row ? routeShortId(value.row.sbxId) : isApp ? null : key;
+  // A static site's route has no sandbox (sbxId ''): only its app or its key can make it stale.
+  const shortId = value.row?.sbxId ? routeShortId(value.row.sbxId) : isApp ? null : key;
   const appId = (value.row as CachedRoute | null)?.appAccess?.appId;
   if (readSeq !== undefined) {
     if (shortId !== null && forgottenSince(shortId, readSeq)) return;
