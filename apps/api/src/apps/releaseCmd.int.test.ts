@@ -127,20 +127,6 @@ describe('a release command', () => {
     }
   });
 
-  dbTest('is refused by an API that cannot take one yet, not dropped', async () => {
-    const a = await rig.create('web:rc-api', 'rc-api');
-    await rig.ended(a.d);
-    for (const release_cmd of [['false'], null]) {
-      const made = await rig.call('POST', '/', { slug: rig.slug(), port: 8080, source: { kind: 'image', image: 'web:rc-api' }, release_cmd });
-      const edit = await rig.call('PATCH', `/${a.id}`, { port: 9090, release_cmd });
-      const again = await rig.call('POST', `/${a.id}/deploy`, { release_cmd });
-      expect([made.status, edit.status, again.status]).toEqual([400, 400, 400]);
-      for (const r of [made, edit, again]) expect(JSON.stringify(r.body)).toContain('does not take a release command yet');
-    }
-    expect((await rig.app(a.id)).port).toBe(8080);
-    await remove(a.id);
-  });
-
   dbTest('that is not answered fails the release, with a bounded error that says it may have run, and is not run again', async () => {
     rig.releaseCmds.set('*', { throws: `the guest did not answer ${'é'.repeat(2000)}` });
     const a = await rig.createWithCmd('web:rc-throw', 'rc-throw', MIGRATE);

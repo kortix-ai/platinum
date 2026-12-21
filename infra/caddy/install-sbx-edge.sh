@@ -27,6 +27,8 @@
 #                    one wildcard below the sandbox domain, whose DNS wildcard already points here, so
 #                    the E2B SDK's commands/files reach the CP with no new record. Any other value is
 #                    left alone (a dedicated domain needs its own DNS and certificate).
+#   PT_APPS_DOMAIN   where apps' addresses live (<slug>.<this>, apps/api/src/appDomain.ts); unset it
+#                    is apps.<sbx-domain>. Joins the block by the same rule.
 set -euo pipefail
 DOM=${1:?sbx domain, e.g. sbx-dev.platinum.dev}
 MAIN=${2:-/etc/caddy/Caddyfile}
@@ -45,23 +47,29 @@ ASK="http://127.0.0.1:3000/internal/tls-ask"
 # *.sbx-staging.platinum.dev while every *.<region>.sbx-staging.platinum.dev
 # answered "tlsv1 alert internal error" — measured 2026-09-22, both regions.
 # So: skip only the names the main file already serves, and install the rest.
-serves() { # is $1 already a site-block key in the main file?
+# A name in another file of $CONF is served too, and Caddy refuses a name given twice.
+OTHERS=(); for f in "$CONF"/*.caddy; do [ -f "$f" ] && [ "$f" != "$CONF/sbx.caddy" ] && OTHERS+=("$f"); done
+serves() { # is $1 already a site-block key in the main file, or in a file beside ours?
   local n; n=$(printf '%s' "$1" | sed 's/[.*]/\\&/g')
-  grep -qE "(^|,[[:space:]]*)$n([[:space:]]*,|[[:space:]]*\{|[[:space:]]*$)" "$MAIN"
+  grep -qE "(^|,[[:space:]]*)$n([[:space:]]*,|[[:space:]]*\{|[[:space:]]*$)" "$MAIN" ${OTHERS[@]+"${OTHERS[@]}"}
 }
-E2B=$(printf '%s' "${PT_E2B_DOMAIN:-}" | tr 'A-Z' 'a-z' | sed -E 's/^\.+|\.+$//g')
-case "$E2B" in
-  "") ;;
-  *.$DOM) LABEL=${E2B%".$DOM"}
-          if printf '%s' "$LABEL" | grep -qE '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'; then REGIONS+=("$LABEL")
-          else echo "install-sbx-edge: PT_E2B_DOMAIN=$E2B is more than one label under $DOM — not served here"; fi ;;
-  *) echo "install-sbx-edge: PT_E2B_DOMAIN=$E2B is not under $DOM — it needs its own DNS and certificate; not served here" ;;
-esac
+one_label() { # $1: the variable's name, $2: its domain. One label under $DOM: add its wildcard.
+  local d label; d=$(printf '%s' "$2" | tr 'A-Z' 'a-z' | sed -E 's/^\.+|\.+$//g')
+  case "$d" in
+    "") ;;
+    *.$DOM) label=${d%".$DOM"}
+            if printf '%s' "$label" | grep -qE '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'; then REGIONS+=("$label")
+            else echo "install-sbx-edge: $1=$d is more than one label under $DOM — not served here"; fi ;;
+    *) echo "install-sbx-edge: $1=$d is not under $DOM — it needs its own DNS and certificate; not served here" ;;
+  esac
+}
+one_label PT_E2B_DOMAIN "${PT_E2B_DOMAIN:-}"
+one_label PT_APPS_DOMAIN "${PT_APPS_DOMAIN:-apps.$DOM}"
 KEYS=()
 serves "*.$DOM" || KEYS+=("*.$DOM")
 for r in "${REGIONS[@]}"; do serves "*.$r.$DOM" || KEYS+=("*.$r.$DOM"); done
 if [ ${#KEYS[@]} -eq 0 ]; then
-  echo "install-sbx-edge: $MAIN already serves *.$DOM and every region wildcard — leaving it alone"; exit 0
+  echo "install-sbx-edge: $MAIN (with $CONF) already serves *.$DOM and every wildcard under it — leaving it alone"; exit 0
 fi
 
 # The caddy SERVICE's environment, not this shell's: its Environment= and

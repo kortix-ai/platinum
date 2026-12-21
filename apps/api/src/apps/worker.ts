@@ -32,12 +32,13 @@
 // (apps/siteUpload.ts), unless the app has one from that upload, and switches.
 // It gives the site back as another gives back its template: when no release
 // that can still be rolled back to needs it.
-import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
-import { cfgBool, K } from '../config';
+import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
+import { templates } from '../db/schema';
 import { forgetAppRoute } from '../previewRouteCache';
 import { recheckDomains } from './domainChecks';
 import { DRAIN_MS, RestoreRefused, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
@@ -46,6 +47,7 @@ import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, rele
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
 import { appDeploymentLogs, appDeployments, apps } from './schema';
 import type { AppSource, DeployErrorCode, DeployStepName } from './schema';
+import { vmSize } from './size';
 import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
 import { markLive } from './monitor';
 import { NoSiteStorage, removeSite, sweepSites } from './siteStore';
@@ -299,6 +301,12 @@ async function step(c: Claim): Promise<Next> {
   if (!app) return null; // its rows go with it
   const pending = c.d.status === 'queued' || (ACTIVE as string[]).includes(c.d.status);
   if (app.deletedAt && pending) return end(c, 'cancelled', { code: 'cancelled', message: 'the app was deleted' });
+  // EXPERIMENTAL Apps needs both switches at each step, including work queued
+  // before an org lost its grant. Finish claimed operations; never block cleanup.
+  if (pending && !appsEnabled(app.orgId)) {
+    if (c.d.releaseSandboxId && await endReleaseVm(c)) await c.write({ releaseSandboxId: null });
+    return 5000;
+  }
   switch (c.d.status) {
     case 'queued': return begin(c, app);
     case 'building': return c.d.source.kind === 'static' ? unpack(c, app, c.d.source) : build(c, app);
@@ -349,16 +357,17 @@ const afterBuild = (d: DeploymentRow, app: AppRow) =>
 /**
  * A template this release can run without building: the one it restores, or,
  * when only the environment changed, the one an earlier release built from the
- * same things. A manual deploy always builds: a pinned tag or a base image can
- * have moved.
+ * same things, unless its template takes only bigger VMs than this release's. A
+ * manual deploy always builds: a pinned tag or a base image can have moved.
  */
 async function reusableTemplate(d: DeploymentRow): Promise<string | null> {
   const usable = async (id: string | null) => (id && (await on.buildState(id)).state === 'ready' ? id : null);
   if (d.templateId) return usable(d.templateId);
   if (d.trigger !== 'env' || !d.buildKey) return null;
-  const rows = await db.select({ templateId: appDeployments.templateId }).from(appDeployments).where(and(
-    eq(appDeployments.appId, d.appId), eq(appDeployments.buildKey, d.buildKey), ne(appDeployments.id, d.id),
-    isNotNull(appDeployments.templateId), isNull(appDeployments.templateDeletedAt),
+  const size = vmSize(d.config ?? {});
+  const rows = await db.select({ templateId: appDeployments.templateId }).from(appDeployments).innerJoin(templates, eq(templates.id, appDeployments.templateId)).where(and(
+    eq(appDeployments.appId, d.appId), eq(appDeployments.buildKey, d.buildKey), ne(appDeployments.id, d.id), isNull(appDeployments.templateDeletedAt),
+    lte(templates.defaultCpu, size.cpu), lte(templates.defaultRamMb, size.ram_mb), lte(templates.defaultDiskGb, size.disk_gb),
   )).orderBy(desc(appDeployments.seq)).limit(5);
   for (const r of rows) { const id = await usable(r.templateId); if (id) return id; }
   return null;

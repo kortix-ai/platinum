@@ -371,6 +371,7 @@ const tenantMetadataSql = (col: SQL) => sql`(jsonb_typeof(${col}) = 'object' AND
 /** Rows the home region erases from the global database. */
 export const GLOBAL_KINDS: Kind[] = [
   { kind: 'api_keys', count: byOrg('api_keys') },
+  { kind: 'webhook_create_receipts', count: byOrg('webhook_create_receipts') },
   { kind: 'webhooks', count: byOrg('webhooks') },
   // Through the webhook (webhook_deliveries_hook_idx): webhook_deliveries has no
   // index on org_id, and a delivery outlives no webhook (ON DELETE CASCADE).
@@ -999,6 +1000,7 @@ async function eraseGlobal(ctx: Ctx): Promise<void> {
       SELECT id FROM webhook_deliveries WHERE webhook_id IN (SELECT id FROM webhooks WHERE org_id = ${ctx.orgId}) LIMIT ${ROW_BATCH})
     RETURNING 1`) as any[];
   bump(ctx.erased, 'webhook_deliveries', deliveries.length);
+  await deleteRows(g, ctx, 'webhook_create_receipts');
   if (deliveries.length < ROW_BATCH) await deleteRows(g, ctx, 'webhooks');
   for (const t of ['chatgpt_logins', 'oidc_trusts', 'browser_credentials', 'browser_signing_keys', 'browser_extensions', 'browser_site_routes']) {
     await deleteRows(g, ctx, t);

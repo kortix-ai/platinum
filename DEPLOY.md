@@ -401,7 +401,7 @@ sudo install -m 644 /opt/platinum/infra/caddy/Caddyfile /etc/caddy/Caddyfile
 # Caddy will auto-issue a Let's Encrypt cert once the domain resolves.
 sudo systemctl enable --now caddy
 
-The **sandbox preview edge** (`*.<PT_SBX_DOMAIN>`, `*.<region>.<PT_SBX_DOMAIN>`) is installed by every CP deploy: `infra/caddy/install-sbx-edge.sh` adds a site block with on-demand TLS (a certificate per preview hostname, issued on first handshake; Caddy asks `/internal/tls-ask` first so only hostnames of existing sandboxes get one), validates, and reloads — or restores the file untouched. A Caddyfile that already serves `*.<PT_SBX_DOMAIN>` (production's wildcard block) is left alone.
+The **sandbox preview edge** (`*.<PT_SBX_DOMAIN>`, `*.<region>.<PT_SBX_DOMAIN>`, and `*.apps.<PT_SBX_DOMAIN>` for apps) is installed by every CP deploy: `infra/caddy/install-sbx-edge.sh` adds a site block with on-demand TLS (a certificate per preview hostname, issued on first handshake; Caddy asks `/internal/tls-ask` first so only hostnames of existing sandboxes get one), validates, and reloads — or restores the file untouched. A Caddyfile that already serves `*.<PT_SBX_DOMAIN>` (production's wildcard block) is left alone.
 ```
 
 ### What runs WHERE in split-box mode — quick reference
@@ -421,11 +421,16 @@ The **sandbox preview edge** (`*.<PT_SBX_DOMAIN>`, `*.<region>.<PT_SBX_DOMAIN>`)
 
 (Previously listed gaps for `/files GET` and mTLS were closed in wave 8 — readFile now streams through `/v1/vsock-rpc-stream/<sbx>` and the proxy enforces client-cert auth.)
 
-## GPU support (whole-GPU passthrough)
+## GPU support (EXPERIMENTAL whole-GPU passthrough)
 
 A sandbox created with `gpus: N` gets N whole GPUs of its host, passed through
 with VFIO. There is no sharing (no MIG, no vGPU). GPU sandboxes are not
 generally available: an organization needs GPU access, and no price is set.
+This experimental sandbox prototype is not a hosted GPU offering. Entry points:
+`apps/api/src/api/sandboxes.ts` (create/start/restore) and `apps/api/src/gpu.ts`
+(shared admission). Its default-off feature flag is the existing per-org
+`gpuEnabled` grant, not a second global switch. Test opt-in on Development only;
+prototype review does not provision GPUs or enable Staging/Production.
 
 ### 1. Prepare the host
 

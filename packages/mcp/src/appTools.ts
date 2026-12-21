@@ -822,8 +822,8 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       env: envSet.optional().describe('Runtime variables to set.'),
       build_env: envSet.optional().describe('Build variables to set.'),
       cpu: z.number().int().min(1).max(16).optional(),
-      ram_mb: z.number().int().min(128).max(32768).optional(),
-      disk_gb: z.number().int().min(1).max(100).optional(),
+      ram_mb: z.number().int().min(384).max(32768).optional(),
+      disk_gb: z.number().int().min(2).max(100).optional(),
       region: z.string().min(1).max(64).optional().describe('New app only.'),
       sleep_after_minutes: sleepSchema,
       access_mode: z.enum(APP_ACCESS_MODES).optional()

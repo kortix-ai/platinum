@@ -37,6 +37,24 @@ any more (see "Access and keys" below). Read the prod DB on a CP with
 
 ## Non-obvious things that have burned us
 
+- **A webhook retry must read the global writer, not a regional replica** (KRTX-4610,
+  2026-12-21): `flags.webhook_create_idempotency` (off) commits its webhook and
+  org/key receipt in one global transaction. The 24-hour receipt stores the
+  original public fields, not another secret; replay opens the webhook row.
+  A deleted hook returns 409 until expiry. `webhooks.idempotency.int.test.ts`
+  proves concurrent replay, quota-boundary retries, expiry, commit rollback and
+  a regional database with no replica rows. Sandbox/compat shared-namespace
+  work remains KRTX-5887: do not wrap a regional commit in a global transaction
+  and call that atomic. Production verification is not performed here.
+
+- **Zombie reaper events need their own context** (KRTX-5496, 2026-12-21):
+  console breadcrumbs are disabled. The aggregate's `pids`/`reportOnly` cannot
+  distinguish idle, aborted-transaction and active/ClientRead backends.
+  `flags.db_zombie_evidence` (off) retains up to 20 query-free samples with
+  fixed pool labels, ages and outcomes. `db/zombieBackends.test.ts` proves the
+  actual Sentry envelope; `db/zombieBackends.int.test.ts` proves Postgres recovery.
+  This diagnostic does not establish or fix the stuck-connection root cause.
+
 - **`invm-agent` is baked into the rootfs at build time.** Fixing it reaches
   sandboxes only when a template is **rebuilt** — existing boxes keep the old
   agent. Roll hosts so new builds pick it up.
@@ -153,6 +171,15 @@ NIC. Raising any of them re-opens a storm that has already taken prod down.
   a cached rootfs after the freshness HEAD (inode, size, mtime, ETag) is always
   on. Tests: internal/cas `TestEvictDirDefersDuringMaterializePublication`,
   `TestEvictDuringFreshnessHEAD`; giga `template.delete_during_materialize`.
+
+### 2026-12-08 — stateful warm refresh must project only its config (KRTX-5534)
+The Dev egress alert attributed 98.4% (2.532 MB/s) to the baker's full-template
+refresh. Template build specifications are not warm configs: a synthetic 1 MB
+build_spec made one refresh receive 1,002,516 bytes. Select only the eight
+statefulCfgFor input columns. seedBaker.retention.int.test.ts checks measured
+driver bytes and preserved capture settings; dbEgress.guard.test.ts freezes the
+remaining full-template reads at three. Deployed 24-hour quietness is unverified.
+
 - **A Git clone's exit 128 is not a diagnosis** (KRTX-3840, 2026-12-14): two Dev
   events had no breadcrumbs/extra/build output. Do not suppress that wrapper.
   `flags.git_clone_failure_reason` (default off) adds only a fixed reason tag to
@@ -189,3 +216,14 @@ exported. Tests: `src/alert-cron-denials.int.test.ts` (real Postgres, red withou
 change) and `scripts/alert-cron.evidence.test.ts`; lane replay:
 `ops.user_denied_evidence`. The original fleet refusal root cause and 24-hour quiet
 window remain unverified; this is the missing-evidence slice, not a capacity fix.
+
+- **A shared-volume 503 does not name its metadata cause** (KRTX-5758):
+  `flags.sharedfs_metadata_evidence` (off) explicitly captures list/stat
+  refusals with fixed outcome/phase/cause labels, elapsed/timeout, attempts,
+  endpoint index and safe status/code. No volume/path/endpoint or inherited
+  request context is sent. Bounded to one event per operation/outcome/phase
+  per minute, with suppression count. `vol/sharedfsEvidence.test.ts` proves
+  the real loopback transport with tracing on/off and the volume HTTP error
+  adapter; `sharedfsEvidenceCold.test.ts` proves no cold DB import. This is
+  refusal evidence, not metad/FDB root-cause or recovery proof. Successful
+  HTTP responses whose JSON later fails are outside this diagnostic's scope.
