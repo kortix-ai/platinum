@@ -8,10 +8,11 @@
 // claim never waits for one. It looks, writes down what it saw, and yields.
 //
 // Any step can be interrupted anywhere and run again:
-//   - a template's and a VM's ids are written the moment they exist, and both
-//     are made under a name the release already has (apps/platform.ts);
-//   - an id is written even when the release was cancelled meanwhile, so what
-//     was made is always found and deleted;
+//   - a template and a VM are made under a name the release already has
+//     (apps/platform.ts), so a repeat finds the one there is;
+//   - a VM's id is written with the VM, and to a release that has ended none is
+//     made; a template's is written the moment it exists, even when the release
+//     was cancelled meanwhile. So what was made is always found and deleted;
 //   - the switch is one statement that can be repeated.
 //
 // A finished release stays due until what it holds is gone: its VM (a replaced
@@ -24,7 +25,7 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { DRAIN_MS, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
 import { followBuildLog, saveAppLog } from './log';
-import { NotYet, Refused, platform, type Platform } from './platform';
+import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
 import { appDeploymentLogs, appDeployments, apps } from './schema';
 import type { DeployErrorCode, DeployStepName } from './schema';
 import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
@@ -245,6 +246,7 @@ async function boot(c: Claim, app: AppRow): Promise<Next> {
     let sandboxId: string;
     try { sandboxId = await on.createVm(app, c.d, releaseConfig(c.d, app)); }
     catch (e) {
+      if (e instanceof VmNotWanted) throw new NotOurs();
       // No capacity for this long: say so, rather than wait without end.
       if (e instanceof NotYet && late) return end(c, 'failed', { code: 'boot_failed', message: e.message, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' });
       throw e;
