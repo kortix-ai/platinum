@@ -611,8 +611,8 @@ export function isRequeuedMergeConflict(op?: string | null, errorMessage?: strin
 export const BUILD_LOG_WINDOW = 32 * 1024;
 /** The first line of a log that has lost its beginning (host-agent templates.go). */
 export const BUILD_LOG_CUT = '…(truncated)…\n';
-/** Where a line begins that the control plane adds to an ended build's log: why it failed, or who ended it. */
-export const BUILD_LOG_NOTE = /(?=\n+\[(?:build failed|cancel|reconcile|ratify)[\]: ])/;
+/** How a line begins that the control plane adds at the end of an ended build's log: why it failed, or who ended it. */
+export const BUILD_LOG_NOTE = /(?<![^\n])\[(?:build failed|cancel|reconcile|ratify)[\]: ]/g;
 
 // What a template's build_logs column must contain after a build COMPLETES.
 //
