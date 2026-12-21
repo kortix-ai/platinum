@@ -279,7 +279,10 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
 
 (async () => {
   if (rawArgs[0] === '--version' || rawArgs[0] === '-V') { process.stdout.write(VERSION + '\n'); return; }
-  const wantsHelp = rawArgs.includes('--help') || rawArgs.includes('-h');
+  // `pt app exec ID -- ls --help` asks ls. Typed exactly so, and of no other command: anywhere else help is ours.
+  const dd = argv[0] === 'app' && argv[1] === 'exec' ? argv.indexOf('--') : -1;
+  const own = dd < 0 ? rawArgs : argv.slice(0, dd);
+  const wantsHelp = own.includes('--help') || own.includes('-h');
   // A bare `ptxp` typed by a person is onboarding (internal.ts); scripts and
   // pipes still get the usage text.
   if (INTERNAL && rawArgs.length === 0 && INTERNAL.experience && process.stdin.isTTY && process.stderr.isTTY) {
@@ -291,6 +294,10 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   if (w.badToken) unknownCommand(w);
   if (wantsHelp || (w.cmd as any).subCommands) { await printUsage(w); process.exit(0); }   // explicit help, or a bare namespace
   if (isStrict(w.cmd) && w.early.length) fail(new CliError(`${w.early[0]} goes after \`${w.path.join(' ')}\``));
+  // citty takes the first word without a dash for the command, so `pt app --profile exec rm ID` would run exec.
+  if (rawArgs[0] === 'app' && rawArgs[1] !== 'exec' && rawArgs.slice(1).find((a) => !a.startsWith('-')) === 'exec') {
+    fail(new CliError(`${rawArgs[1]} goes after \`pt app exec\``));
+  }
   try {
     await runCommand(main, { rawArgs });
   } catch (e) {

@@ -223,6 +223,53 @@ const logs = defineCommand({
     process.stdout.write((typeof r === 'string' ? r : (r?.logs ?? JSON.stringify(r, null, 2))) + '\n');
   }),
 });
+const EXEC_TIMEOUT_S = 30;
+const exec = strictFlags(defineCommand({
+  meta: {
+    name: 'exec',
+    description: "Run a command in the app's live VM: `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…`. "
+      + `Waits for it (default deadline ${EXEC_TIMEOUT_S}s, --timeout to raise it, about 85s at most). Each of stdout and stderr returns at most 1 MiB.`,
+  },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'App id' },
+    // Missing is said in run: citty, which reads first, would say it of a word that an empty `--cwd=` took.
+    command: { type: 'positional', required: false, rest: true, description: 'A shell command in quotes, or after -- a program and its arguments, run as they are' },
+    cwd: { type: 'string', description: 'Directory to run it in' },
+    env: { type: 'string', repeatable: true, description: 'Variables for this command only "K=V,K2=V2". Repeatable' },
+    timeout: { type: 'string', description: `Command deadline in seconds (default ${EXEC_TIMEOUT_S}; exits 124 when reached)` },
+    json: { type: 'boolean', description: 'Print the answer as JSON (same as -o json)' },
+  },
+  run: (c) => handler(async (ctx, args) => {
+    const id = resourceIdSegment(args.id);
+    const words: string[] = args._.slice(1);
+    if (!words[0]) throw new CliError('which command?', "e.g. `pt app exec ID 'ls /app | wc -l'` or `pt app exec ID -- ls -la /app`");
+    // One word is a shell's command line only when no -- says it is a program.
+    const body: Record<string, unknown> = { cmd: words.length === 1 && !c.rawArgs.includes('--') ? ['sh', '-c', words[0]] : words };
+    if (args.cwd !== undefined) body.cwd = args.cwd;
+    if (args.env !== undefined) {
+      body.env = Object.fromEntries(Object.entries(parseEnv(args.env, 'env')).map(([k, v]) => [k, v.value]));
+      if (!Object.keys(body.env as object).length) throw new CliError('--env needs KEY=value');
+    }
+    if (args.timeout !== undefined) {
+      const s = Number(args.timeout);
+      if (!Number.isFinite(s) || s <= 0) throw new CliError('--timeout must be a positive number of seconds');
+      body.timeout_ms = Math.max(Math.round(s * 1000), 100);
+    }
+    const r = await ctx.client.post(`/v1/apps/${id}/exec`, body);
+    // Not process.exit(): it drops what a pipe has not taken yet, and an answer can be megabytes.
+    // A command with no status of its own (-1) did not succeed.
+    process.exitCode = r.timed_out ? 124 : r.exit_code >= 0 && r.exit_code <= 255 ? r.exit_code : 1;
+    const format = args.json ? 'json' : ctx.output;
+    if (format !== 'table') return render(r, format);
+    if (r.stdout) process.stdout.write(r.stdout);
+    if (r.stderr) process.stderr.write(r.stderr);
+    if (r.truncated) process.stderr.write(paint.yellow('•') + ' output cut at 1 MiB per stream; write it to a file to read it all\n');
+    if (r.timed_out) process.stderr.write(paint.red('✗ ') + `command timed out after ${Number(args.timeout ?? EXEC_TIMEOUT_S)}s\n`);
+    else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + r.error + '\n');
+  }, { resourceIds: false })(c),
+}));
+
 const open = defineCommand({
   meta: { name: 'open', description: 'Open the app\'s URL in the browser.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
@@ -253,7 +300,7 @@ function lifecycle(name: string, verb: string, done: string) {
 export const appCommand = defineCommand({
   meta: { name: 'app', description: 'Manage on-demand apps.' },
   subCommands: {
-    list, ls: list, get, create, deploy, env, deployments, cancel, rollback, logs, open,
+    list, ls: list, get, create, deploy, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
     rm, delete: rm,
   },
