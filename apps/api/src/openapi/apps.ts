@@ -270,7 +270,7 @@ export const OPERATIONS: Record<string, AppOperation> = {
     answers: { ...signedIn, 200: ok('The last lines.', z.strictObject({ logs: z.string(), exit_code: z.number().int().optional() })), 404: NO_APP, 409: refusal('It is not running.', ['not_running'], { state: VM }), 502: refusal('Its VM did not answer.', ['guest_unreachable'], { detail: s() }) },
   },
   'POST /v1/apps/{id}/exec': {
-    summary: 'Run a command in an app', says: 'In its live VM, answered when it ends. Not repeated on a failure: the command may have run.', body: ExecBody,
+    summary: 'Run a command in an app', says: 'In its live VM, answered when it ends. The app does not fall asleep while it runs, and one that is asleep is not woken for it. Not repeated on a failure: the command may have run.', body: ExecBody,
     answers: { ...spends, 200: ok('How it ended. Each of stdout and stderr is cut at 1 MiB.', z.strictObject({
       exit_code: z.number().int().describe('-1 when it has none.'), stdout: z.string(), stderr: z.string(), duration_ms: z.number().int(), truncated: z.boolean(),
       timed_out: z.boolean().optional(), error: s().describe('Why it did not run, or did not end.') })), 400: refusal('The request cannot be used.', ['bad_request'], BAD_BODY), 404: NO_APP,
