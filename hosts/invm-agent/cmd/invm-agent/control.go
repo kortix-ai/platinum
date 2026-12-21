@@ -79,7 +79,11 @@ func lockOwnFile() error {
 		return err
 	}
 	defer f.Close()
-	ranges, err := fileRanges(f)
+	exe, err := os.Readlink("/proc/self/exe")
+	if err != nil {
+		return err
+	}
+	ranges, err := fileRanges(f, exe)
 	if err != nil {
 		return err
 	}
@@ -91,15 +95,16 @@ func lockOwnFile() error {
 	return nil
 }
 
-// fileRanges is the [start, end) of each readable mapping of a file in a
-// /proc/<pid>/maps. The agent is static: at its start they are all its binary's.
-func fileRanges(maps io.Reader) ([][2]uintptr, error) {
+// fileRanges is the [start, end) of each readable mapping of path in a
+// /proc/<pid>/maps. Only of path: the agent maps the kernel's module indexes
+// while this runs (modprobe.go), and does not need them to answer.
+func fileRanges(maps io.Reader, path string) ([][2]uintptr, error) {
 	var out [][2]uintptr
 	s := bufio.NewScanner(maps)
 	for s.Scan() {
-		// start-end perms offset dev inode path; the inode is 0 for anonymous memory.
+		// start-end perms offset dev inode path
 		f := strings.Fields(s.Text())
-		if len(f) < 5 || f[4] == "0" || f[1][0] != 'r' {
+		if len(f) < 6 || f[1][0] != 'r' || strings.Join(f[5:], " ") != path {
 			continue
 		}
 		from, to, _ := strings.Cut(f[0], "-")
@@ -111,7 +116,7 @@ func fileRanges(maps io.Reader) ([][2]uintptr, error) {
 		out = append(out, [2]uintptr{uintptr(start), uintptr(end)})
 	}
 	if s.Err() == nil && len(out) == 0 {
-		return nil, errors.New("no mapping of a file")
+		return nil, errors.New("no mapping of " + path)
 	}
 	return out, s.Err()
 }

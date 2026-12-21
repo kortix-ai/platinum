@@ -42,17 +42,20 @@ func TestLockMemoryNeverLeavesLessThanAPlainLock(t *testing.T) {
 }
 
 func TestFileRanges(t *testing.T) {
-	got, err := fileRanges(strings.NewReader(`00400000-00766000 r-xp 00000000 fd:00 75715 /usr/local/bin/invm-agent
-00766000-00aef000 r--p 00366000 fd:00 75715 /usr/local/bin/invm-agent (deleted)
-00aef000-00af0000 ---p 00366000 fd:00 75715 /usr/local/bin/invm-agent
+	// "(deleted)": the agent after an agent_upgrade replaced its file.
+	const exe = "/usr/local/bin/invm-agent (deleted)"
+	got, err := fileRanges(strings.NewReader(`00400000-00766000 r-xp 00000000 fd:00 75715    /usr/local/bin/invm-agent (deleted)
+00766000-00aef000 r--p 00366000 fd:00 75715    /usr/local/bin/invm-agent (deleted)
+00aef000-00af0000 ---p 00366000 fd:00 75715    /usr/local/bin/invm-agent (deleted)
 00b4a000-02b8d000 rw-p 00000000 00:00 0
+71c3045cd000-71c3046a0000 r--s 00000000 fd:00 4011    /usr/lib/modules/6.8.0-88-generic/modules.dep
 7ffd0000-7ffd2000 r-xp 00000000 00:00 0 [vdso]
-`))
+`), exe)
 	if want := [][2]uintptr{{0x400000, 0x766000}, {0x766000, 0xaef000}}; err != nil || fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("%x, %v; want %x", got, err, want)
 	}
-	for _, bad := range []string{"", "zz-10 r-xp 0 fd:00 7 /x\n"} {
-		if _, err := fileRanges(strings.NewReader(bad)); err == nil {
+	for _, bad := range []string{"", "10-20 r-xp 0 fd:00 7 /y\n", "zz-10 r-xp 0 fd:00 7 /x\n"} {
+		if _, err := fileRanges(strings.NewReader(bad), "/x"); err == nil {
 			t.Errorf("%q: no error, so nothing would lock the file", bad)
 		}
 	}
