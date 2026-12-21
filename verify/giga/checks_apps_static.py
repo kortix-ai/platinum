@@ -3,12 +3,15 @@ whose rules hold here too: Apps is turned on for this org alone, and put back af
 import hashlib
 import io
 import tarfile
+import tempfile
 import threading
 import time
 from http.client import HTTPConnection, HTTPSConnection
+from pathlib import Path
 from urllib.parse import urlsplit
 
-from checks_apps import _until, apps_on
+from checks_apps import _named, _pt, _until, apps_on
+from checks_cli_volume_labels import _cli
 from checks_deep_template import upload_presigned
 from core import Fail, Skip, check
 
@@ -170,3 +173,26 @@ def static_site(ctx):
         b = apps.create(_site(ctx, another), slug=a["slug"])
         apps.live(b["id"], b["deployment"]["id"])
         serves(b, another, "a new site under the deleted one's name")
+
+
+@check("apps.cli_static", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_static(ctx):
+    """pt app deploy <folder> --static puts a folder online with no Dockerfile and no port, leaves its env file out and
+    says so; with --spa a path with no file is the app's page. The same command again deploys the folder as it is now."""
+    slug = f"giga-static-{int(time.time())}"
+    with _cli() as cli, tempfile.TemporaryDirectory(prefix="giga-app-") as tmp, apps_on(ctx) as apps:
+        src = Path(tmp) / slug
+        (src / "assets").mkdir(parents=True)
+        (src / "assets/app.js").write_text("run()")
+        (src / ".env").write_text("TOKEN=giga-not-served")
+        for page in ("<h1>one</h1>", "<h1>two</h1>"):
+            (src / "index.html").write_text(page)
+            code, said = _pt(ctx, cli, "deploy", str(src), "--static", "--spa", "--wait")
+            a = _named(apps, slug)
+            if code or not a:
+                raise Fail(f"pt app deploy --static --wait exited {code}: {said[-300:]}")
+            want = {"/": (200, page), "/any/page": (200, page), "/assets/app.js": (200, "run()"), "/assets/no.js": (404, "Not Found\n"), "/.env": (404, "Not Found\n")}
+            if ".env" not in said:
+                raise Fail(f"the env file is left out, and nothing says so: {said[-300:]}")
+            _until(f"the folder with {page} to be served", lambda: {p: apps.visit(a, p) for p in want} == want, SOON_S, 0.5)
+        ctx.metric("apps_cli_static_deploys", len(apps.call("GET", f"/{a['id']}/deployments")))

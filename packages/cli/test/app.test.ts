@@ -38,6 +38,7 @@ beforeAll(() => {
     if (u.pathname.endsWith('/verify') && verify === 'timeout') return Response.json({ error: 'DNS for shop.dev did not answer. Nothing was decided; verify again in a moment.', code: 'dns_timeout', dns_instructions: DNS }, { status: 503, headers: { 'retry-after': '5' } });
     if (u.pathname.endsWith('/verify')) return verify === 'ok' ? Response.json({ id: 'dom_1', hostname: 'shop.dev', status: 'active' }) : Response.json({ error: 'no TXT record "pt-verify=abc" at _platinum-verify.shop.dev yet. Add it, wait for DNS to update, and verify again.', code: 'txt_missing', status: verify === 'failing' ? 'verified' : 'pending', dns_instructions: DNS }, { status: 422 });
     if (req.method === 'DELETE' && u.pathname.includes('/domains/')) return Response.json({ id: 'dom_1', deleted: true });
+    if (u.pathname === '/v1/apps/static/presign') return Response.json({ key: 'static-bundles/org_1/01JTESTKEY0000000000000000.tar.gz', upload_url: `http://127.0.0.1:${server.port}/upload`, expires_in_s: 900 });
     if (u.pathname.endsWith('/presign')) return Response.json({ context_s3_key: 'build-contexts/k.tar.gz', upload_url: `http://127.0.0.1:${server.port}/upload` });
     if (u.pathname.endsWith('/logs')) {
       const n = Number(u.searchParams.get('cursor'));
@@ -63,9 +64,11 @@ beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = n
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
 const pt = (...args: string[]) => ptWith({}, ...args);
-async function ptWith(env: Record<string, string>, ...args: string[]): Promise<{ code: number; out: string; err: string }> {
+const ptIn = (cwd: string, ...args: string[]) => ptRun({ cwd }, args);
+const ptWith = (env: Record<string, string>, ...args: string[]) => ptRun({ env }, args);
+async function ptRun({ env, cwd }: { env?: Record<string, string>; cwd?: string }, args: string[]): Promise<{ code: number; out: string; err: string }> {
   const p = Bun.spawn([process.execPath, MAIN, 'app', ...args, '--api-url', `http://127.0.0.1:${server.port}`], {
-    stdin: new TextEncoder().encode(''), stdout: 'pipe', stderr: 'pipe',
+    cwd, stdin: new TextEncoder().encode(''), stdout: 'pipe', stderr: 'pipe',
     env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'json', PT_APP_ACCESS_SECRET: '', ...env },
   });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
@@ -450,6 +453,143 @@ describe('pt app deploy <folder>', () => {
     expect(calls.some((c) => c.path.endsWith('/presign'))).toBe(false);
     expect(uploaded).toBeNull();
   }, 30_000);
+
+  test('--static sends every regular file of the folder, needs no Dockerfile or port, and creates a static app', async () => {
+    const dir = folder('site', { 'index.html': '<h1>hi</h1>', 'assets/app.js': 'x', '.env': 'KEY=secret', '.gitignore': 'assets\n' }, true);
+    require('node:fs').symlinkSync('/etc/passwd', join(dir, 'link.txt'));
+    const r = await pt('deploy', dir, '--static', '--spa');
+    expect(r.code).toBe(0);
+    // A build folder is usually ignored by git: --static does not ask git what to send.
+    expect(sent()).toEqual(['.gitignore', 'assets/app.js', 'index.html']);
+    expect(r.err).toContain('left out .env');
+    expect(r.err).toContain('left out link.txt');
+    expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps', body: {
+      slug: 'site', port: 80, source: { kind: 'static', bundle_s3_key: 'static-bundles/org_1/01JTESTKEY0000000000000000.tar.gz', spa: true } } });
+    mine = [{ id: 'app_7', slug: 'site', source: { kind: 'static' } }];
+    await pt('deploy', dir, '--static');
+    expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps/app_7/deploy', body: { source: { kind: 'static', bundle_s3_key: 'static-bundles/org_1/01JTESTKEY0000000000000000.tar.gz' } } });
+    mine = [{ id: 'app_7', slug: 'site', source: { kind: 'source' } }];
+    expect((await pt('deploy', dir, '--static')).err).toContain('deploys from a folder with a Dockerfile');
+    mine = [{ id: 'app_7', slug: 'site', source: { kind: 'static' } }];
+    writeFileSync(join(dir, 'Dockerfile'), 'FROM nginx:1.27\nEXPOSE 80\n');
+    expect((await pt('deploy', dir)).err).toContain('deploys from the files of a static site');
+    calls = []; uploaded = null;
+    expect((await pt('deploy', dir, '--static', '--app', 'Not A Name')).err).toContain('an app name is up to 63');
+    expect(uploaded).toBeNull();
+    for (const [flag, value] of [['--port', '80'], ['--sleep-after', '80'], ['--volume', 'data:/data']]) expect((await pt('deploy', dir, '--static', flag!, value!)).err).toContain(`${flag}: a static site runs no process`);
+    expect((await pt('deploy', 'app_7', '--static')).err).toContain('only when deploying a folder');
+  });
+
+  test('--static with --access uploads nothing before the app has its rule, and never drops the flag', async () => {
+    const dir = folder('closed', { 'index.html': 'for us' }), flags = ['--access', 'password', '--access-secret', 'open-sesame'];
+    const r = await pt('deploy', dir, '--static', ...flags);
+    expect(r.code).toBe(0);
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['GET /v1/apps', 'POST /v1/apps', 'POST /v1/apps/static/presign', 'PUT /upload', 'POST /v1/apps/app_1/deploy']);
+    expect(calls[1]!.body).toEqual({ slug: 'closed', port: 80, access_mode: 'password', access_secret: 'open-sesame' });
+    // An API that does not know the rule gets no file.
+    old = true; calls = []; uploaded = null;
+    expect((await pt('deploy', dir, '--static', ...flags)).err).toContain('does not support --access');
+    expect([uploaded, calls.at(-1)!.method]).toEqual([null, 'DELETE']);
+    // An app that exists gets the rule with the new files, in one request; not from an API that would ignore it.
+    old = false; mine = [{ id: 'app_7', slug: 'closed', source: { kind: 'static' }, access_mode: 'public' }];
+    expect((await pt('deploy', dir, '--static', ...flags)).code).toBe(0);
+    expect(last('PATCH')).toEqual({ method: 'PATCH', path: '/v1/apps/app_7', body: { access_mode: 'password', access_secret: 'open-sesame', source: { kind: 'static', bundle_s3_key: expect.any(String) } } });
+    calls = []; mine = [{ id: 'app_7', slug: 'closed', source: { kind: 'static' } }];
+    expect((await pt('deploy', dir, '--static', ...flags)).err).toContain('does not support --access');
+    mine = [];
+    expect((await pt('deploy', dir, '--static', '--access', 'password')).err).toContain('needs the password');
+    expect((await ptWith({ PT_APP_ACCESS_SECRET: 'open-sesame' }, 'deploy', dir, '--static')).err).toContain('needs --access');
+    expect(calls.every((c) => c.method === 'GET')).toBe(true);
+  }, 30_000);
+
+  test('--static takes its name from platinum.toml, refuses what it says of a process, and does not put the file online', async () => {
+    const dir = folder('built', { 'index.html': 'hi', 'platinum.toml': 'name = "docs"\n', 'sub/platinum.toml': 'a page of the site' });
+    const r = await pt('deploy', dir, '--static');
+    expect([r.code, last('POST').body.slug, sent()]).toEqual([0, 'docs', ['index.html', 'sub/platinum.toml']]);
+    expect(r.err).toContain('left out platinum.toml');
+    writeFileSync(join(dir, 'platinum.toml'), 'access = "password"\n');
+    calls = []; uploaded = null;
+    expect((await pt('deploy', dir, '--static')).err).toContain('needs the password');
+    expect([uploaded, calls.every((c) => c.method === 'GET')]).toEqual([null, true]);
+    expect((await ptWith({ PT_APP_ACCESS_SECRET: 'open-sesame' }, 'deploy', dir, '--static')).code).toBe(0);
+    expect(calls.find((c) => c.path === '/v1/apps' && c.method === 'POST')!.body).toMatchObject({ access_mode: 'password', access_secret: 'open-sesame' });
+    calls = [];
+    for (const [toml, line] of [['name = "docs"\nport = 3000\n', 'platinum.toml line 2: port'], ['[env]\nMODE = "x"\n', 'platinum.toml line 1: env'], ['volumes = ["data:/data"]\n', 'platinum.toml line 1: volume']] as const) {
+      writeFileSync(join(dir, 'platinum.toml'), toml);
+      expect((await pt('deploy', dir, '--static')).err).toContain(`${line}: a static site runs no process`);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test('--static packs every file with its own bytes: hard-linked, empty, long and accented names', async () => {
+    const long = `${'deep/'.repeat(30)}${'n'.repeat(60)}.txt`;
+    const dir = folder('odd', { 'a.txt': 'shared bytes', 'empty.txt': '', 'été.html': 'summer', [long]: 'far down', 'big.bin': 'x'.repeat(300_000) });
+    require('node:fs').linkSync(join(dir, 'a.txt'), join(dir, 'b.txt'));
+    expect((await pt('deploy', dir, '--static')).code).toBe(0);
+    expect(calls.find((c) => c.path === '/v1/apps/static/presign')!.body).toEqual({ size_bytes: uploaded!.length });
+    // What another tar reads from it.
+    const at = join(root, 'odd.tar.gz'), out = join(root, 'odd-out');
+    writeFileSync(at, uploaded!); mkdirSync(out);
+    expect(Bun.spawnSync(['tar', '-xzf', at, '-C', out]).exitCode).toBe(0);
+    const read = (f: string) => require('node:fs').readFileSync(join(out, f), 'utf8');
+    expect([read('a.txt'), read('b.txt'), read('empty.txt'), read('été.html'), read(long), read('big.bin').length]).toEqual(['shared bytes', 'shared bytes', '', 'summer', 'far down', 300_000]);
+    // `h` marks a hard link, which the API refuses.
+    expect(Bun.spawnSync(['tar', '-tvzf', at]).stdout.toString().split('\n').filter((l) => l && !l.startsWith('-'))).toEqual([]);
+  });
+
+  test('--static refuses what the API would, from the folder\'s listing alone, and says which file it could not read', async () => {
+    const { truncateSync, chmodSync } = require('node:fs');
+    const MB = 1024 ** 2, sized = (name: string, sizes: Record<string, number>) => {
+      const dir = folder(name, Object.fromEntries(Object.keys(sizes).map((f) => [f, ''])));
+      for (const [f, n] of Object.entries(sizes)) truncateSync(join(dir, f), n);   // holes: as large as a real one, and empty
+      return dir;
+    };
+    const many = folder('many', Object.fromEntries(Array.from({ length: 10_001 }, (_, i) => [`${i}`, ''])));
+    for (const [dir, why] of [
+      [sized('one', { 'index.html': 1, 'film.mp4': 50 * MB + 1 }), 'film.mp4 is 51 MB; the limit is 50 MB a file'],
+      [sized('all', Object.fromEntries([1, 2, 3, 4, 5, 6].map((i) => [`${i}.bin`, 45 * MB]))), "the folder's files are more than 250 MB"],
+      [many, 'more than 10,000 files'],
+    ] as const) {
+      const r = await pt('deploy', dir, '--static');
+      expect([r.code === 0, r.err.includes(why)]).toEqual([false, true]);
+    }
+    if (process.getuid?.() !== 0) {
+      const dir = folder('shut', { 'index.html': 'x', 'secret.txt': 'y' });
+      chmodSync(join(dir, 'secret.txt'), 0);
+      const r = await pt('deploy', dir, '--static');
+      expect([r.code === 0, r.err.includes('secret.txt cannot be read: EACCES')]).toEqual([false, true]);
+    }
+    expect([uploaded, calls.every((c) => c.method === 'GET')]).toEqual([null, true]);
+  }, 60_000);
+
+  test('--static takes a folder by its bare name; without one of that name it is an app id', async () => {
+    folder('dist', { 'index.html': 'hi' });
+    const r = await ptIn(root, 'deploy', 'dist', '--static');
+    expect([r.code, last('POST').body.slug, sent()]).toEqual([0, 'dist', ['index.html']]);
+    calls = [];
+    expect((await ptIn(root, 'deploy', 'app_7', '--static')).err).toContain('only when deploying a folder');
+    // Without --static a bare name still is an app's id, folder or not.
+    expect((await ptIn(root, 'deploy', 'dist')).code).toBe(0);
+    expect(calls).toEqual([{ method: 'POST', path: '/v1/apps/dist/deploy', body: {} }]);
+  });
+
+  test('a folder named through a link is what the link points at', async () => {
+    const link = join(root, 'current');
+    require('node:fs').symlinkSync(folder('release-42', { ...APP, 'index.html': 'hi' }), link);
+    for (const how of [[], ['--static']]) {
+      const r = await pt('deploy', link, ...how);
+      expect([how, r.code, calls.at(-1)!.body.slug]).toEqual([how, 0, 'current']);
+      expect(sent()).toContain('index.html');
+    }
+    expect((await pt('deploy', join(root, 'nowhere'), '--static')).err).toContain('is not a folder');
+  });
+
+  test('--spa without --static is refused before anything is sent', async () => {
+    const r = await pt('deploy', folder('spa-only', APP), '--spa');
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('--spa goes with --static');
+    expect([calls, uploaded]).toEqual([[], null]);
+  });
 
   test('a folder is told from an app id; names and ports are read', () => {
     expect(['.', '..', './x', '../x', '/srv/x', 'a/b', 'C:\\x'].every(isFolder)).toBe(true);

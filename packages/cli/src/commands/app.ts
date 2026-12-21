@@ -8,7 +8,7 @@ import { getToken } from '../auth';
 import { resolveSettings } from '../config';
 import { readCommand, type Typed } from '../flags';
 import { ApiError } from '../client';
-import { dockerfileOf, exposedPort, isFolder, pack, slugOf } from './appFolder';
+import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
 import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting, type Mounts } from './appSettings';
 
@@ -154,15 +154,32 @@ async function keptMounts(ctx: Ctx, mounts: Mounts, at: string): Promise<Mounts>
   })));
 }
 
+/** Options that configure a process: a static site runs none. */
+const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram', 'sleep-after', 'volume'] as const;
+/** The API asks an app for a port until it has a source that needs none. */
+const UNUSED_PORT = 80;
+/** What an app deploys from, for a refusal to replace it. */
+const deploysFrom = (app: any): string =>
+  ({ git: 'a repository', source: 'a folder with a Dockerfile', static: 'the files of a static site' } as Record<string, string>)[app.source?.kind] ?? 'an image';
+
 /** Pack the folder, upload it and deploy it: to the app it names, which the first deploy creates. The settings are what
- *  its platinum.toml says and the flags say over it; a later deploy changes what differs in the app, in the one release. */
+ *  its platinum.toml says and the flags say over it; a later deploy changes what differs in the app, in the one release.
+ *  With --static the folder's files are the site, served as they are with no VM: no Dockerfile, no port. */
 async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): Promise<void> {
   if (flags.image || flags.repo || flags.branch || flags.subdir || flags.connection) throw new CliError('a folder is the source; leave --image, --repo and their options out');
+  if (flags.spa && !flags.static) throw new CliError('--spa goes with --static', 'to serve this folder\'s files as a single-page app: --static --spa');
+  mustBeFolder(dir);
   const file = readAppFile(dir), args: Record<string, any> = { ...file.args, ...flags };
   /** Where the file sets this, when no flag does. */
   const written = (flag: string) => (flags[flag] === undefined && !(flag === 'env' && flags.secret) ? file.at(flag) : '');
   const slug = args.app ?? slugOf(dir);
-  const dockerfile = dockerfileOf(dir, args.dockerfile, written('dockerfile'));
+  if (args.static) {
+    const [given] = NOT_STATIC.filter((k) => args[k] !== undefined || (k === 'env' && Object.keys(file.env).length));
+    if (given) throw new CliError(`${written(given) || '--'}${given}: a static site runs no process`, 'leave it out, or deploy a folder with a Dockerfile');
+  }
+  const dockerfile = args.static ? '' : dockerfileOf(dir, args.dockerfile, written('dockerfile'));
+  // What it deploys from: all that will be sent of it but the upload's key.
+  const from = args.static ? { kind: 'static', ...(args.spa ? { spa: true } : {}) } : { kind: 'source', ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
   let settings = settingsOf(args, file.env);
   const app = (await ctx.client.get('/v1/apps')).find((a: any) => a.slug === slug || (flags.app && a.id === flags.app));
   if (app) {
@@ -171,7 +188,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     const empty = app.source?.kind === 'image' && !app.source.image;
     // An app that deploys from elsewhere and only shares the folder's name is not replaced by accident. The file does
     // not say it is meant: it is in the repository the app may deploy from.
-    if (!flags.app && !empty && app.source?.kind !== 'source') throw new CliError(`the app ${slug} deploys from ${app.source?.kind === 'git' ? 'a repository' : 'an image'}`, `to replace that with this folder: --app ${slug}; for another app: --app other-name`);
+    if (!flags.app && !empty && app.source?.kind !== from.kind) throw new CliError(`the app ${slug} deploys from ${deploysFrom(app)}`, `to replace that with this folder: --app ${slug}; for another app: --app other-name`);
     if (settings.region !== undefined && settings.region !== app.region) throw new CliError(`${written('region')}the region is fixed when an app is created, and this app was not created in that one`, 'leave the region out, or deploy to a new app with --app other-name');
     const secret = Object.keys(file.env).find((k) => app.runtime_env?.[k]?.secret && !(settings.runtime_env as any)[k].secret);
     if (secret) throw new CliError(`${file.at('env', secret)}${secret} is a secret on the app, and would become a plain variable`, `take it out of [env]; if it is meant, remove the secret first: pt app env ${app.id} --unset ${secret}`);
@@ -185,29 +202,29 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
       delete settings.access_secret;
     }
   }
-  const port = exposedPort(dockerfile);
+  const port = args.static ? UNUSED_PORT : exposedPort(dockerfile);
   if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', 'give --port 3000, or add EXPOSE to the Dockerfile');
   if (isProtected(settings.access_mode) && settings.access_secret === undefined && process.stdin.isTTY && !ctx.noInput) {
     settings.access_secret = await promptHidden(paint.dim(`the ${settings.access_mode} that opens ${slug} (not echoed): `));
   }
-  // All that will be sent but the upload's key; of an app that exists, what differs is.
-  const from = { kind: 'source', ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
+  // All that will be sent; of an app that exists, what differs is.
   const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', source: 'dockerfile' };
   const body = checkSettings(app ? { ...settings, source: from } : { slug, port, ...settings, source: from }, (k) => written(FLAG[k] ?? k));
   if (settings.volumes) settings.volumes = (body as Record<string, unknown>).volumes = await keptMounts(ctx, settings.volumes as Mounts, written('volume'));
   const { edit, names } = app ? changesTo(app, settings) : { edit: {}, names: [] };
-  const moved = app?.source?.kind === 'source' && (app.source.dockerfile ?? 'Dockerfile') !== (args.dockerfile ?? 'Dockerfile');
+  const moved = !args.static && app?.source?.kind === 'source' && (app.source.dockerfile ?? 'Dockerfile') !== (args.dockerfile ?? 'Dockerfile');
   const said = moved ? [...names, 'dockerfile'] : names;
   if (said.length) note(ctx, paint.yellow('•') + ` this deploy also changes ${said.join(', ')}`);
 
-  const packed = await pack(dir);
-  if (packed.left.length) note(ctx, paint.yellow('•') + ` left out ${packed.left.join(', ')}; set them with --secret or \`pt app env\``);
+  const site = args.static ? await packStatic(dir) : null, packed = site ?? await pack(dir);
+  if (packed.left.length) note(ctx, paint.yellow('•') + ` left out ${packed.left.join(', ')}; ${site ? `env files and ${APP_FILE} are never served` : 'set them with --secret or `pt app env`'}`);
+  if (site?.links.length) note(ctx, paint.yellow('•') + ` left out ${site.links.join(', ')}; links are not served, copy the file in instead`);
   const upload = async () => {
-    const up = await ctx.client.post('/v1/templates/from-build/presign', {});
+    const up = site ? await ctx.client.post('/v1/apps/static/presign', { size_bytes: site.bytes.length }) : await ctx.client.post('/v1/templates/from-build/presign', {});
     const put = await fetch(up.upload_url, { method: 'PUT', body: new Uint8Array(packed.bytes) });
     if (!put.ok) throw new CliError(`the upload failed (${put.status})`, 'try again');
     note(ctx, paint.green('✓') + ` uploaded ${packed.files} files (${(packed.bytes.length / 1024 ** 2).toFixed(1)} MB)`);
-    return { ...from, context_s3_key: up.context_s3_key };
+    return { ...from, ...(site ? { bundle_s3_key: up.key } : { context_s3_key: up.context_s3_key }) };
   };
   let r: any;
   if (!app) {
@@ -231,19 +248,23 @@ const deploy = defineCommand({
     name: 'deploy',
     description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one. '
       + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
+      + 'With --static its files are served as they are, with no VM. '
       + 'A flag wins over the file; what neither says stays as it is on the app. Only folder deploys read the file so far, not builds from a repository.',
   },
   args: {
-    ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'A folder with a Dockerfile, or an app id' }, ...SOURCE_ARGS,
+    ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'A folder (with a Dockerfile, or --static), or an app id' }, ...SOURCE_ARGS,
     app: { type: 'string', description: `Folder only: the app to deploy to (default: the name in ${APP_FILE}, else the folder's); created if there is none` },
     port: { type: 'string', description: 'Folder only: port the app listens on (default for a new app: the Dockerfile\'s EXPOSE)' },
+    static: { type: 'boolean', description: 'Folder only: serve its files as a static site, with no Dockerfile and no VM' },
+    spa: { type: 'boolean', description: 'With --static: a path with no file answers with index.html (single-page apps)' },
     ...RUNTIME_ARGS, ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
-    if (isFolder(args.id)) return deployFolder(ctx, args.id, args);
+    // `dist` could be an app's id: with --static it is the folder, when there is one.
+    if (isFolder(args.id) || (args.static && isFolderHere(args.id))) return deployFolder(ctx, args.id, args);
     const id = resourceIdSegment(args.id);
     const source = sourceOf(args);
-    const only = ['app', ...FOLDER_ONLY].filter((k) => args[k] !== undefined);
+    const only = ['app', 'static', 'spa', ...FOLDER_ONLY].filter((k) => args[k] !== undefined);
     if (only.length) throw new CliError(`${only.map((k) => `--${k}`).join(', ')}: only when deploying a folder`, 'for a folder give its path, e.g. `pt app deploy .`');
     const r = await ctx.client.post(`/v1/apps/${id}/deploy`, source ? { source } : {});
     await queued(ctx, args, id, r.deployment, 'queued');
