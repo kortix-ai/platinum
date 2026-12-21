@@ -24,10 +24,10 @@ const releases = async (app: string) => (await pg`SELECT count(*)::int AS n FROM
 
 dbTest('an app of the smallest size goes live in a VM of that size; one that names none gets the usual', async () => {
   const [small, usual] = await Promise.all([
-    rig.create('web:1', 'small', { cpu: 1, ram_mb: 256, disk_gb: 2 }), rig.create('web:1', 'usual')]);
+    rig.create('web:1', 'small', { cpu: 1, ram_mb: 384, disk_gb: 2 }), rig.create('web:1', 'usual')]);
   const [s, u] = [await rig.ended(small.d), await rig.ended(usual.d)];
   expect([s.status, s.error]).toEqual(['live', null]);
-  expect(await sizeOf(s)).toEqual({ cpu: 1, ram_mb: 256, disk_gb: 2 });
+  expect(await sizeOf(s)).toEqual({ cpu: 1, ram_mb: 384, disk_gb: 2 });
   expect(u.status).toBe('live');
   expect(await sizeOf(u)).toEqual({ cpu: 1, ram_mb: 512, disk_gb: 2 });
   await Promise.all([done(small.id), done(usual.id)]);
@@ -38,7 +38,7 @@ dbTest('too small a size is refused on create and on edit, before anything is qu
   expect((await rig.ended(a.d)).status).toBe('live');
   const before = [await releases(a.id), (await rig.templates()).length];
   for (const [field, n, least, says] of [
-    ['ram_mb', 128, 256, 'ram_mb is 128, but an app needs at least 256 MB of memory'],
+    ['ram_mb', 256, 384, 'ram_mb is 256, but an app needs at least 384 MB of memory'],
     ['cpu', 0, 1, 'cpu is 0, but an app needs at least 1 vCPU'],
     ['disk_gb', 1, 2, 'disk_gb is 1, but an app needs at least 2 GB of disk'],
   ] as const) {
@@ -66,17 +66,17 @@ dbTest('an app made smaller does not run on a template that takes only bigger VM
   };
   const same = await edit({ ram_mb: 1024 });
   expect([same.status, same.template_id]).toEqual(['live', first.template_id]);
-  const smaller = await edit({ ram_mb: 256 });
+  const smaller = await edit({ ram_mb: 384 });
   expect([smaller.status, smaller.error]).toEqual(['live', null]);
   expect(smaller.template_id).not.toBe(first.template_id);
-  expect((await sizeOf(smaller))!.ram_mb).toBe(256);
+  expect((await sizeOf(smaller))!.ram_mb).toBe(384);
   const again = await edit({ disk_gb: 3 });
   expect([again.status, again.template_id]).toEqual(['live', smaller.template_id]);
   await done(a.id);
 });
 
 dbTest('a release too small by the time it runs says which setting to change, and builds nothing', async () => {
-  const a = await rig.create('web:1', 'one', { ram_mb: 256 });
+  const a = await rig.create('web:1', 'one', { ram_mb: 384 });
   const live = await rig.ended(a.d);
   expect(live.status).toBe('live');
   const templates = (await rig.templates()).length;
@@ -87,7 +87,7 @@ dbTest('a release too small by the time it runs says which setting to change, an
   const boot = await rig.ended(env.body.deployment.id);
   expect([boot.status, boot.error.code, boot.error.hint]).toEqual(['failed', 'boot_failed', hint]);
   const built = await rig.ended(await rig.deploy(a.id, 'web:2'));
-  expect([built.status, built.error]).toEqual(['failed', { code: 'build_failed', step: 'build', message: 'ram_mb is 256, but an app needs at least 512 MB of memory', hint }]);
+  expect([built.status, built.error]).toEqual(['failed', { code: 'build_failed', step: 'build', message: 'ram_mb is 384, but an app needs at least 512 MB of memory', hint }]);
   expect(await rig.templates()).toHaveLength(templates);
   expect((await rig.app(a.id)).current_sandbox_id).toBe(live.sandbox_id);
   await resetConfig(K.MIN_RAM_MB, 'size-test');

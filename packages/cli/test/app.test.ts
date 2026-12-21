@@ -298,7 +298,7 @@ test('settings are read as typed and checked as they will be sent', () => {
   expect(read({ 'health-path': x(511) }).health_path).toHaveLength(512);
   for (const [args, says] of [
     [{ port: '0' }, 'the port must be'], [{ port: '65536' }, 'the port must be'], [{ port: '1e2' }, 'the port must be'], [{ port: '0x10' }, 'the port must be'], [{ port: ' 80' }, 'the port must be'],
-    [{ cpu: '17' }, 'from 1 to 16'], [{ cpu: 'two' }, 'from 1 to 16'], [{ cpu: '1.5' }, 'from 1 to 16'], [{ cpu: '-1' }, 'from 1 to 16'], [{ ram: '10' }, 'from 256 to 32768'], [{ ram: '1e3' }, 'from 256 to 32768'],
+    [{ cpu: '17' }, 'from 1 to 16'], [{ cpu: 'two' }, 'from 1 to 16'], [{ cpu: '1.5' }, 'from 1 to 16'], [{ cpu: '-1' }, 'from 1 to 16'], [{ ram: '10' }, 'from 384 to 32768'], [{ ram: '1e3' }, 'from 384 to 32768'],
     [{ 'sleep-after': '1441' }, 'from 0 to 1440'], [{ 'sleep-after': '-1' }, 'from 0 to 1440'], [{ 'sleep-after': '2.5' }, 'from 0 to 1440'], [{ name: x(129) }, 'the name is 129'],
     [{ volume: ['data:/'] }, 'is not a folder like /data'], [{ volume: ['data:/a/../b'] }, 'is not a folder like /data'], [{ volume: ['data:/a b'] }, 'is not a folder like /data'], [{ volume: ['data:/etc/app'] }, 'is in /etc, which belongs to the system'],
     [{ volume: [`data:/${'あ'.repeat(350)}`] }, 'is 1051 bytes long; the most is 1024'], [{ volume: ['a:/data', 'b:/data/in'] }, "inside another's"],

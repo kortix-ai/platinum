@@ -198,7 +198,7 @@ export const platform = {
     const env = decryptEnv(d.buildEnv);
     const appBuild: AppBuild = { appId: app.id, commit: d.commit?.sha ?? null, env, envKey: buildEnvKey(env) };
     // A template's default size is also the least a VM of it may have. Its own is 512 MB, which
-    // an app of 256 was refused for; the app's size is the VM's to say (vmCreateBody).
+    // a smaller app was refused for; the app's size is the VM's to say (vmCreateBody).
     const min = smallest();
     const size = { default_cpu: min.cpu, default_ram_mb: min.ram_mb, default_disk_gb: min.disk_gb };
     const send = (path: string, body: Record<string, unknown>) =>

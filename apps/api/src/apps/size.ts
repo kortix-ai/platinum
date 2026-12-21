@@ -1,6 +1,4 @@
-// How big an app's VM is, and how small it may be: the platform's own floor for
-// every sandbox (limits.min_cpu, min_ram_mb, min_disk_gb), and 2 GB of disk. A VM's
-// disk is never smaller than its image's, so less would only be counted, not given.
+// How big an app's VM is, and how small it may be.
 import { sandboxSpecMin } from '../config';
 
 type Size = { cpu: number; ram_mb: number; disk_gb: number };
@@ -11,7 +9,19 @@ const FIELDS: Record<Field, { name: string; unit: string; of?: string }> = {
 /** An app that names no size gets this one. */
 const USUAL: Size = { cpu: 1, ram_mb: 512, disk_gb: 2 };
 
-export const smallest = (): Size => { const m = sandboxSpecMin(); return { cpu: m.cpu, ram_mb: m.ramMb, disk_gb: Math.max(USUAL.disk_gb, m.diskGb) }; };
+/**
+ * The least an app can have, whatever smaller sandbox the platform allows. Memory: our
+ * own services take about 120 MB of the guest. At 256 one with a small idle Node or Python server ran
+ * out; 320 was the least that did not. Disk: a VM's is never smaller than its image's, so less would
+ * only be counted, not given.
+ */
+const LEAST: Size = { cpu: 1, ram_mb: 384, disk_gb: 2 };
+
+/** LEAST, or the platform's floor for every sandbox (limits.min_*) where that is higher. */
+export function smallest(): Size {
+  const m = sandboxSpecMin();
+  return { cpu: Math.max(LEAST.cpu, m.cpu), ram_mb: Math.max(LEAST.ram_mb, m.ramMb), disk_gb: Math.max(LEAST.disk_gb, m.diskGb) };
+}
 
 export function vmSize(s: { [f in Field]?: number | null }): Size {
   const min = smallest();
