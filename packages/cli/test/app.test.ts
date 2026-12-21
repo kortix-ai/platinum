@@ -51,8 +51,9 @@ beforeAll(() => {
     if (u.pathname.endsWith('/rollback')) return Response.json({ queued: true, rolling_back_to: 2, deployment: d, ...ran }, { status: 202 });
     if (req.method === 'PATCH' && body?.access_mode) return Response.json({ id: 'app_1', redeploy_queued: false, ...(old ? {} : { access_mode: body.access_mode, has_access_secret: !!body.access_secret }) });
     if (req.method === 'PATCH' && body?.volumes) return Response.json({ id: 'app_1', source: { kind: 'git', repo: 'https://github.com/me/shop' }, redeploy_queued: false });
+    if (req.method === 'PATCH' && body && 'release_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, release_cmd: body.release_cmd });
     if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
-    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } } });
+    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, ...(old ? {} : { release_cmd: null }) });
     if (u.pathname === '/v1/apps' && !old && (body?.access_mode || body?.release_cmd)) {
       return Response.json({ id: 'app_1', slug: 'shop', url: 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, ...(body.source ? { deployment: d } : {}) }, { status: 201 });
     }
@@ -243,6 +244,29 @@ describe('pt app', () => {
     expect(r.err).toContain('at most 10 custom domains');
     expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
   });
+
+  test('set --release-cmd is run by a shell, as one string, and deploys again; --clear-release-cmd takes it away', async () => {
+    const r = await pt('set', 'app_1', '--release-cmd', 'npm run migrate && echo done');
+    expect(last('PATCH').body).toEqual({ release_cmd: ['sh', '-c', 'npm run migrate && echo done'] });
+    expect([r.code, r.err.includes('saved, deploying as release 4')]).toEqual([0, true]);
+    expect((await pt('set', 'app_1', '--clear-release-cmd', '--port', '90')).code).toBe(0);
+    expect(last('PATCH').body).toEqual({ release_cmd: null, port: 90 });
+    calls = [];
+    for (const [flags, says] of [
+      [['--release-cmd', 'x', '--clear-release-cmd'], 'give one'], [['--release-cmd', ''], '--release-cmd needs a value'], [['--release-cmd', '  \n'], '--release-cmd needs a value'],
+      [['--release-cmd', 'a', '--release-cmd', 'b'], 'more than once'], [['--release-cmd', 'x'.repeat(4097)], 'the most is 4096'], [['--clear-release-cmd=false'], 'nothing to change'],
+    ] as const) {
+      const bad = await pt('set', 'app_1', ...flags);
+      expect([flags, bad.code, bad.err.includes(says)]).toEqual([flags, 1, true]);
+    }
+    // An API that would ignore it saves nothing else of the edit either: that would deploy, without the migration.
+    old = true;
+    for (const flags of [['--release-cmd', 'x', '--port', '90'], ['--clear-release-cmd']]) {
+      const no = await pt('set', 'app_1', ...flags);
+      expect([no.code, no.err.includes('does not support release commands, so nothing was changed')]).toEqual([1, true]);
+    }
+    expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
+  }, 30_000);
 
   test('volumes: create mounts each --volume; set replaces them all, or clears them', async () => {
     const both = { '/data': { volume: 'data' }, '/models': { volume: 'models', read_only: true, subdir: '/v2' } };

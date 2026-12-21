@@ -16,7 +16,8 @@
   as are the env maps (plain objects only: a `Map` would arrive as `{}`, which removes every plain variable). An edit
   that names nothing is refused. A change is sent once and never resent on its own, and no Apps request follows a
   redirect.
-- Apps can mount volumes (`volumes`) and serve hostnames of your own (`apps.domains`).
+- Apps can mount shared volumes (`volumes`), run a command before each release serves (`release_cmd`; an answer that ended
+  one says `release_cmd_may_have_run`) and serve hostnames of your own (`apps.domains`).
 - `RequestOptions.redirect`: Fetch's redirect mode for one request.
 
 ## 0.13.7
