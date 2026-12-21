@@ -899,14 +899,17 @@ export const webhooks = pgTable('webhooks', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
-// Webhook create receipts are GLOBAL beside the webhook. The secret stays only
-// on its webhook row; response stores the original public fields, never a secret.
+// Global object-create receipts reuse the original webhook namespace and TTL.
+// webhookId is the legacy column name: for operation=secret it names org_secrets.
+// response stores only the original public projection, never credential values.
+// Enable secret writers only after all serving control planes understand operation.
 export const webhookCreateReceipts = pgTable('webhook_create_receipts', {
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   key: text('key').notNull(),
+  operation: text('operation').$type<'webhook' | 'secret'>().notNull().default('webhook'),
   requestHash: text('request_hash').notNull(),
   webhookId: text('webhook_id').notNull(),
-  response: jsonb('response').$type<{ id: string; url: string; events: string[] }>().notNull(),
+  response: jsonb('response').$type<Record<string, unknown>>().notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.orgId, t.key] }),
