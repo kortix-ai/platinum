@@ -413,6 +413,7 @@ dbTest('sandboxes of an org without access do not keep others from being restore
     await access(false);
     for (const [op, set, pass] of passes) {
       await emptyHost();
+      await pg`DELETE FROM host_commands WHERE host_id = ${other}`;
       const backup = { backup_s3_key: 'b/x', backup_state: 'completed', backup_interval_min: 60, last_backup_at: new Date(Date.now() - 600_000) };
       for (let i = 0; i <= stuck; i++) {
         await seedGpu('failed-start', { ...(op === 'sandbox.create' ? {} : backup), ...set, gpus: i < stuck ? 1 : 0 });
@@ -439,11 +440,11 @@ dbTest('a queued GPU boot is not delivered to an agent that has come back withou
   await seedGpu('stopped', { stopped_at: new Date() });
   expect((await call('start')).status).toBe(200);
   await list(false);   // an older agent registered: api/hosts.ts drops the list
+  await pg`DELETE FROM host_recent_reservations WHERE host_id = ${HOST}`;   // and the start's booking is no longer in flight
   expect(await poll()).toEqual([]);
   const [cmd] = await pg`SELECT status, error_message FROM host_commands WHERE sandbox_id = ${SBX} AND op = 'sandbox.start'`;
   expect(cmd.status).toBe('failed');
   expect(cmd.error_message).toContain('gpu_host_unsupported');
-  await pg`DELETE FROM host_recent_reservations WHERE host_id = ${HOST}`;
   expect(await stateOf()).toBe('failed-start');
   expect(await gpusHeld()).toBe(0);
 
