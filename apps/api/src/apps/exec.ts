@@ -16,6 +16,8 @@ export const EXEC_OUTPUT_CAP_BYTES = 1024 * 1024;
 // not through `exec`: a first word starting with `-` would be an option of
 // `exec` in some shells, never of a plain command. An expanded word is never
 // re-read as shell text or as an assignment.
+// By its path: an env that sets PATH need not hold sh, and env(1) looks there.
+const SH = '/bin/sh';
 const CD_THEN_RUN = 'cd "$1" || exit; shift; "$@"';
 const RUN = '"$@"';
 
@@ -29,11 +31,11 @@ const RUN = '"$@"';
  * as one more variable and run the word after it, so sh starts that one.
  */
 export function execArgv(cmd: string[], cwd?: string, env?: Record<string, string>): string[] {
-  const named = cmd[0]!.includes('=') ? ['sh', '-c', RUN, 'pt-app-exec', ...cmd] : cmd;
+  const named = cmd[0]!.includes('=') ? [SH, '-c', RUN, 'pt-app-exec', ...cmd] : cmd;
   const run = env && Object.keys(env).length ? [...envArgv(env, []), ...named] : cmd;
   if (cwd === undefined) return run;
   const dir = cwd.startsWith('/') ? cwd : `./${cwd}`;
-  return ['sh', '-c', CD_THEN_RUN, 'pt-app-exec', dir, ...run];
+  return [SH, '-c', CD_THEN_RUN, 'pt-app-exec', dir, ...run];
 }
 
 /** `s` held to `max` UTF-8 bytes, never cutting a character in two. */

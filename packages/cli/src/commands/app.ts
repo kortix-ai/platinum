@@ -1,5 +1,5 @@
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler, note, portSegment, resourceIdSegment } from '../util';
+import { GLOBAL_ARGS, forwardsArgs, handler, note, portSegment, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
@@ -244,6 +244,14 @@ function flagValue(args: Record<string, unknown>, name: string): string | undefi
   return all[0];
 }
 
+/** Refuses `--cwd=` and the like before the `--`: the parser gives an empty
+ *  assignment the NEXT word, so `--cwd= echo whoami` ran whoami in echo/. */
+export function refuseEmptyAssignments(rawArgs: string[]): void {
+  const dd = rawArgs.indexOf('--');
+  const bare = (dd < 0 ? rawArgs : rawArgs.slice(0, dd)).find((a) => /^-[^=]+=$/.test(a));
+  if (bare) throw new CliError(`${bare.slice(0, -1)} needs a value`);
+}
+
 /** `--env "K=V,K2=V2"`, repeatable, as the plain map /exec takes. */
 export function execEnv(args: Record<string, unknown>): Record<string, string> | undefined {
   const all = flagValues(args, 'env');
@@ -262,7 +270,7 @@ export function execTimeout(args: Record<string, unknown>): number | undefined {
   return Math.max(Math.round(secs * 1000), 100);
 }
 
-const exec = defineCommand({
+const exec = forwardsArgs(defineCommand({
   meta: {
     name: 'exec',
     description: "Run a command in the app's live VM: `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…`. "
@@ -271,14 +279,17 @@ const exec = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     id: { type: 'positional', required: true, description: 'App id' },
-    command: { type: 'positional', required: true, description: 'A shell command (one quoted string), or a program and its arguments (put -- first when they have flags)' },
+    // Checked in run, so that a word an empty flag took is not reported as a missing command.
+    command: { type: 'positional', required: false, description: 'A shell command (one quoted string), or a program and its arguments (put -- first when they have flags)' },
     cwd: { type: 'string', description: 'Directory to run it in' },
     env: { type: 'string', description: 'Variables for this command only "K=V,K2=V2". Repeatable' },
     timeout: { type: 'string', description: 'Command deadline in seconds (default 30; exits 124 when reached)' },
     json: { type: 'boolean', description: 'Print the answer as JSON (same as -o json)' },
   },
-  run: handler(async (ctx, args) => {
+  run: handler(async (ctx, args, rawArgs) => {
+    refuseEmptyAssignments(rawArgs);
     const id = resourceIdSegment(args.id);
+    if (args.command === undefined) throw new CliError('which command?', "e.g. `pt app exec ID 'ls /app'` or `pt app exec ID -- ls -la /app`");
     const body: Record<string, unknown> = { cmd: appExecCmd(args) };
     const cwd = flagValue(args, 'cwd'), env = execEnv(args), timeoutMs = execTimeout(args);
     if (cwd !== undefined) body.cwd = cwd;
@@ -296,7 +307,7 @@ const exec = defineCommand({
     if (r.timed_out) process.stderr.write(paint.red('✗ ') + `command timed out after ${Math.round((timeoutMs ?? 30_000) / 1000)}s\n`);
     else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + r.error + '\n');
   }, { resourceIds: false }),
-});
+}));
 
 const open = defineCommand({
   meta: { name: 'open', description: 'Open the app\'s URL in the browser.' },

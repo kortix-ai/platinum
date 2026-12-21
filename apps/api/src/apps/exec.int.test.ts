@@ -42,7 +42,8 @@ const call = async (method: string, path: string, body?: unknown) => {
   return { status: r.status, body: await r.json() as any };
 };
 
-// The guest: run the argv here, in `root`, with PATH as `bin` puts it.
+// The guest: run the argv here, in `root`, with PATH as `bin` puts it, and
+// /bin/sh as that directory's sh, which is what it is in an image of that userland.
 const root = mkdtempSync(join(tmpdir(), 'pt-app-exec-'));
 let bin = '';
 function runHere(): Exec {
@@ -50,7 +51,8 @@ function runHere(): Exec {
     sent.push(cmd);
     try {
       const PATH = `${bin ? `${bin}:` : ''}${process.env.PATH}`;
-      const file = cmd[0]!.includes('/') ? join(root, cmd[0]!) : Bun.which(cmd[0]!, { PATH });
+      if (bin) cmd = cmd.map((w) => (w === '/bin/sh' ? join(bin, 'sh') : w));
+      const file = cmd[0]!.startsWith('/') ? cmd[0]! : cmd[0]!.includes('/') ? join(root, cmd[0]!) : Bun.which(cmd[0]!, { PATH });
       if (!file) return { ok: false, exit_code: 127, error: `exec: "${cmd[0]}": executable file not found in $PATH` };
       const p = Bun.spawn([file, ...cmd.slice(1)], { cwd: root, stdout: 'pipe', stderr: 'pipe', env: { PATH } });
       const [stdout, stderr, exit_code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
@@ -212,6 +214,14 @@ for (const userland of busybox ? ['system', 'busybox'] : ['system']) {
       }
       const there = await run({ cmd: ['./FOO=bar', NASTY, ''], ...at });
       expect([at, there.exit_code, there.stdout]).toEqual([at, 0, `[${e?.V ?? ''}][${NASTY}][]`]);
+    }
+    // The command's PATH is where the command is looked for, not what starts it: it may hold no sh.
+    for (const cwd of [undefined, root]) {
+      const at = cwd ? { cwd } : {};
+      const abs = await run({ cmd: [join(root, 'FOO=bar'), 'x'], env: { PATH: '/nowhere', V: 'v' }, ...at });
+      expect([at, abs.exit_code, abs.stdout, abs.stderr]).toEqual([at, 0, '[v][x]', '']);
+      const found = await run({ cmd: ['FOO=bar', 'x'], env: { PATH: root }, ...at });
+      expect([at, found.exit_code, found.stdout]).toEqual([at, 0, '[][x]']);
     }
     // A cwd that is not there ends the command with cd's failure, before it runs.
     const gone = await run({ cmd: ['touch', 'HIT7'], cwd: 'no such dir' });

@@ -30,6 +30,13 @@ export function noFlag(args: Record<string, unknown>, name: string): boolean {
   return args[`no-${name}`] === true || args[name] === false;
 }
 
+const FORWARDING = new WeakSet<object>();
+/** Marks a command that hands what follows `--` to a program it runs. There
+ *  `--help` is that program's; after any other command's `--` it is still ours
+ *  (main.ts), so `pt app rm ID -- --help` prints usage and deletes nothing. */
+export function forwardsArgs<T extends object>(cmd: T): T { FORWARDING.add(cmd); return cmd; }
+export const doesForwardArgs = (cmd: object): boolean => FORWARDING.has(cmd);
+
 export function resourceIdSegment(value: unknown, label = 'resource id'): string {
   const id = String(value ?? '');
   if (id.length < 1 || id.length > 128 || !STABLE_RESOURCE_ID.test(id)) {
@@ -76,14 +83,14 @@ export function fail(e: unknown): never {
 // Wrap a command body: resolve the run context (auth optional) + funnel every
 // throw through fail() so errors are consistent + exit non-zero.
 export function handler(
-  fn: (ctx: Ctx, args: any) => unknown | Promise<unknown>,
+  fn: (ctx: Ctx, args: any, rawArgs: string[]) => unknown | Promise<unknown>,
   opts: { auth?: boolean; resourceIds?: boolean } = {},
 ) {
-  return async (c: { args: any }) => {
+  return async (c: { args: any; rawArgs?: string[] }) => {
     try {
       if (opts.resourceIds !== false) validatePorcelainResourceArgs(c.args);
       const ctx = resolveCtx(pickGlobalFrom(c.args), opts.auth !== false);
-      await fn(ctx, c.args);
+      await fn(ctx, c.args, c.rawArgs ?? []);
     } catch (e) { fail(e); }
   };
 }

@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { CliError, type Ctx } from '../../context';
 import { paint, render } from '../../output';
-import { GLOBAL_ARGS, confirm, note, spinner } from '../../util';
+import { GLOBAL_ARGS, forwardsArgs, confirm, note, spinner } from '../../util';
 import { boxHandler as handler } from './gate';
 import { type Box, cachedBox, deleteBox, ensureTemplate, exec, findBox, forkBox, getBox, listBoxes, resizeBox, runLong, wake, createBox, bootstrap } from './api';
 import { attach, listTabs } from './attach';
@@ -279,7 +279,7 @@ const move = defineCommand({
   }),
 });
 
-const execCmd = defineCommand({
+const execCmd = forwardsArgs(defineCommand({
   meta: { name: 'exec', description: 'Run a command on a box as dev (long commands are fine).' },
   args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true }, command: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
@@ -289,7 +289,7 @@ const execCmd = defineCommand({
     const r = await runLong(ctx, box, `su - dev -c ${q(cmd)}`, (l) => process.stdout.write(l + '\n'));
     process.exit(r.code);
   }),
-});
+}));
 
 const hook = defineCommand({
   meta: { name: 'hook', description: 'The shell hook: new terminal windows open on your box.' },

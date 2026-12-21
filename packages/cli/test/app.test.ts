@@ -3,7 +3,12 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseEnv, sourceOf } from '../src/commands/app';
+import { appCommand, parseEnv, sourceOf } from '../src/commands/app';
+import { boxCommand } from '../src/commands/box';
+import { localCommand } from '../src/commands/box/link/local';
+import { runnerCommand } from '../src/commands/runner';
+import { sandboxCommand } from '../src/commands/sandbox';
+import { doesForwardArgs } from '../src/util';
 import { exposedPort, isFolder, slugOf } from '../src/commands/appFolder';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
@@ -173,7 +178,37 @@ describe('pt app', () => {
       calls = [];
       const ours = await ptAs('table', 'exec', h, '--', 'ls');
       expect([h, ours.code, ours.out.includes('USAGE'), calls]).toEqual([h, 0, true, []]);
+      // Only of a command that runs another. Anywhere else it is a request for help, never a go-ahead.
+      for (const args of [['rm', 'app_1'], ['delete', 'app_1'], ['stop', 'app_1'], ['deploy', 'app_1'], ['env', 'app_1', '--unset', 'MODE']]) {
+        const u = await ptAs('table', ...args, '--', h);
+        expect([args, h, u.code, u.out.includes('USAGE'), calls]).toEqual([args, h, 0, true, []]);
+      }
     }
+  });
+
+  test('every command that runs another is marked so, and no other', () => {
+    const marked: string[] = [];
+    const see = (cmd: any, path: string) => {
+      if (doesForwardArgs(cmd)) marked.push(path);
+      for (const [name, sub] of Object.entries(cmd.subCommands ?? {})) see(sub, `${path} ${name}`.trim());
+    };
+    see({ subCommands: { app: appCommand, sandbox: sandboxCommand, runner: runnerCommand, box: boxCommand, local: localCommand } }, '');
+    expect(marked.sort()).toEqual(['app exec', 'box exec', 'local exec', 'runner run', 'sandbox exec']);
+  });
+
+  test('exec refuses an empty --flag= rather than give it the next word', async () => {
+    for (const flag of ['--cwd', '--env', '--timeout', '--api-url', '-o']) {
+      for (const words of [['app_1', `${flag}=`, 'echo', 'whoami'], ['app_1', `${flag}=`, 'whoami'], [`${flag}=`, 'app_1', 'echo', 'whoami'], ['app_1', `${flag}=`, '--', 'whoami']]) {
+        const r = await ptAs('table', 'exec', ...words);
+        expect([words, r.code, r.err.includes(`${flag} needs a value`), calls]).toEqual([words, 1, true, []]);
+      }
+    }
+    expect((await ptAs('table', 'exec', 'app_1')).err).toContain('which command?');
+    expect(calls).toEqual([]);
+    // After the -- it is the command's own word.
+    execReply = { exit_code: 0, stdout: '', stderr: '', duration_ms: 5, truncated: false };
+    await ptAs('table', 'exec', 'app_1', '--', 'x', '--cwd=', 'y');
+    expect(calls.at(-1)!.body).toEqual({ cmd: ['x', '--cwd=', 'y'] });
   });
 });
 

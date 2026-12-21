@@ -7,7 +7,7 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { CliError } from '../../../context';
 import { paint, render } from '../../../output';
-import { GLOBAL_ARGS } from '../../../util';
+import { GLOBAL_ARGS, forwardsArgs } from '../../../util';
 import { boxHandler as handler } from '../gate';
 import { SOCKET_PATH, type LinkOp } from './protocol';
 
@@ -111,7 +111,7 @@ const notifyCmd = defineCommand({
   run: handler(async (_ctx, args) => { await call('notify', { title: args.title ?? `Platinum · ${process.env.PT_BOX ?? 'box'}`, body: String(args.message) }); }, noAuth),
 });
 
-const execCmd = defineCommand({
+const execCmd = forwardsArgs(defineCommand({
   meta: { name: 'exec', description: 'Run a command on your computer (only if you allowed it there).' },
   args: { ...GLOBAL_ARGS, command: { type: 'positional', required: true }, cwd: { type: 'string' } },
   run: handler(async (_ctx, args) => {
@@ -120,7 +120,7 @@ const execCmd = defineCommand({
     process.stderr.write(r.stderr ?? '');
     process.exit(r.code ?? 0);
   }, noAuth),
-});
+}));
 
 const status = defineCommand({
   meta: { name: 'status', description: 'Is your computer connected, and which ports does it forward.' },

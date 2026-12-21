@@ -2,7 +2,7 @@ import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
-import { GLOBAL_ARGS, handler, spinner, note, noFlag, parseTtl, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
+import { GLOBAL_ARGS, forwardsArgs, handler, spinner, note, noFlag, parseTtl, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, termSafe, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
@@ -374,7 +374,7 @@ export function execOutcome(raw: any): ExecOutcome {
   return out;
 }
 
-const exec = defineCommand({
+const exec = forwardsArgs(defineCommand({
   meta: {
     name: 'exec',
     description: "Run a command inside a sandbox: `pt sandbox exec ID 'cmd | pipe'` or `pt sandbox exec ID -- cmd arg…`. "
@@ -417,7 +417,7 @@ const exec = defineCommand({
     }
     process.exit(r.exit_code);
   }, { resourceIds: false }),
-});
+}));
 
 // One-call interpreter. Code comes from a positional arg, --file, or stdin.
 // Response is flat: { stdout, stderr, exit_code, duration_ms, lang }.
