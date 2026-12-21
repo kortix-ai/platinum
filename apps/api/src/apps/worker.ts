@@ -16,7 +16,7 @@
 //
 // A finished release stays due until what it holds is gone: its VM (a replaced
 // one after the drain) and, when nothing can roll back to it, its template.
-import { and, desc, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, ne, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
 import { cfgBool, K } from '../config';
@@ -48,6 +48,12 @@ export const TUNING = {
   keepReleases: 10,
   /** Releases whose log is kept, per app. */
   keepLogs: 50,
+  /** Releases whose row is kept, per app. Older ones that hold nothing are deleted. */
+  keepDeployments: 200,
+  /** A release that holds nothing is deleted this long after it was made, however few the app has. */
+  maxDeploymentAgeDays: 90,
+  /** One that ran is kept this long after it ended: a worker cut off inside a create may still finish it. */
+  endedKeepMs: 24 * 3_600_000,
 };
 
 /** Test seams: stand in for the platform, and stop at a named point of a step. */
@@ -67,27 +73,46 @@ class Claim {
 
   /**
    * Write to the release, as it still is ours and still in the status last read,
-   * and with it whatever `also` adds (its log): all of it, or nothing. The row is
-   * held meanwhile, so what `also` reads is what it adds to.
+   * and, when given, only if `still`. With it goes whatever `also` adds (its
+   * log): all of it, or nothing. The row is held meanwhile, so what `also` reads
+   * is what it adds to.
    */
-  async write(patch: Patch, also?: (tx: Tx) => Promise<void>): Promise<void> {
+  async write(patch: Patch, o: { still?: SQL; also?: (tx: Tx) => Promise<void> } = {}): Promise<void> {
     this.d = await db.transaction(async (tx) => {
       const [row] = await tx.update(appDeployments).set(patch).where(and(
         eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, this.d.status),
-        sql`${appDeployments.leaseExpiresAt} > now()`,
+        sql`${appDeployments.leaseExpiresAt} > now()`, o.still,
       )).returning();
       if (!row) throw new NotOurs();
-      await also?.(tx);
+      await o.also?.(tx);
       return row;
     });
   }
-  /** Write down something this release made, whatever happened to it meanwhile. */
+  /**
+   * Write down something this release made, whatever happened to it meanwhile.
+   * A create can finish long after its worker lost the claim, when the release
+   * has been cancelled, given back and even deleted. Deleted, it is put back as
+   * a cancelled one that is due: what was made is then found and deleted like
+   * any other release's, for as many tries as that takes.
+   */
   async made(what: { templateId?: string; sandboxId?: string }): Promise<void> {
     // Due again, and held again, even if it was already given back as empty.
-    const [row] = await db.update(appDeployments).set({
+    const held = {
       ...what, runAt: sql`now()`, ...(what.sandboxId ? { vmRetiredAt: null } : {}), ...(what.templateId ? { templateDeletedAt: null } : {}),
-    }).where(eq(appDeployments.id, this.d.id)).returning({ at: sql<string>`now()::text` });
-    if (row) this.at = row.at;
+    };
+    const record = () => db.update(appDeployments).set(held).where(eq(appDeployments.id, this.d.id)).returning({ at: sql<string>`now()::text` });
+    const [row] = await record();
+    if (!row) {
+      // Another worker cut off in the same create may be putting it back too. No
+      // conflict target: the row has two unique keys, and either can be the one hit.
+      const back = await db.insert(appDeployments).values({
+        ...this.d, ...held, status: 'cancelled', steps: endedSteps(this.d.steps, 'skipped'), finishedAt: new Date(),
+        leaseOwner: null, leaseExpiresAt: null, attempts: 0,
+      }).onConflictDoNothing().returning({ id: appDeployments.id });
+      if (!back.length) await record();
+      throw new NotOurs();
+    }
+    this.at = row.at;
     Object.assign(this.d, what);
   }
   async renew(): Promise<void> {
@@ -206,7 +231,7 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
     // Most looks see nothing new, and those end here.
     if (lastLook.get(c.d.id) !== b.logs) {
       const secrets = await buildSecrets(c.d, templateId);
-      await c.write({ leaseExpiresAt: later(TUNING.leaseMs) }, (tx) => followBuildLog(tx, c.d.id, b.logs, false, secrets));
+      await c.write({ leaseExpiresAt: later(TUNING.leaseMs) }, { also: (tx) => followBuildLog(tx, c.d.id, b.logs, false, secrets) });
       if (lastLook.size >= 100) lastLook.clear();
       lastLook.set(c.d.id, b.logs);
     }
@@ -217,7 +242,7 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   const secrets = await buildSecrets(c.d, templateId);
   const close = closeBuild(c.d, templateId, b.logs, secrets);
   if (b.state === 'ready') {
-    await c.write({ status: 'booting', steps: withSteps(c.d.steps, { build: 'done', boot: 'running' }) }, close);
+    await c.write({ status: 'booting', steps: withSteps(c.d.steps, { build: 'done', boot: 'running' }) }, { also: close });
     return 0;
   }
   if (late) return end(c, 'failed', { code: 'build_failed', message: `the build did not finish in ${Math.round(TUNING.buildMaxMs / 60_000)} minutes` }, close);
@@ -340,7 +365,7 @@ async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: {
   await c.write({
     status, steps: endedSteps(c.d.steps, status === 'failed' ? 'failed' : 'skipped'), finishedAt: new Date(),
     error: e && { code: e.code, step: running, ...said! }, errorMessage: said?.message ?? null,
-  }, also);
+  }, { also });
   await refreshAppState(c.d.appId);
   return 0;
 }
@@ -351,19 +376,30 @@ async function giveBack(c: Claim, app: AppRow): Promise<Next> {
   const d = c.d;
   if (d.status === 'live' && !app.deletedAt) return null;
   if (!d.templateDeletedAt) await closeAbandonedBuild(c, app);
+  // A create that was cut off can finish while this looks (Claim.made). What it
+  // wrote is then not what was looked at: nothing is written off, the release is
+  // still due, and the next try reads it again.
   if (!d.vmRetiredAt) {
     const id = d.sandboxId ?? await on.findVm(d);
     // Never the VM the URL points at, whatever this row says.
     if (id && (id !== app.currentSandboxId || app.deletedAt)) await on.deleteVm(d, id);
-    await c.write({ vmRetiredAt: new Date(), ...(id && !d.sandboxId ? { sandboxId: id } : {}) });
+    await c.write({ vmRetiredAt: new Date(), ...(id && !d.sandboxId ? { sandboxId: id } : {}) },
+      { still: sql`${appDeployments.sandboxId} IS NOT DISTINCT FROM ${d.sandboxId} AND ${appDeployments.vmRetiredAt} IS NULL` });
   }
   await pause('release:vm-gone', d);
   if (!d.templateDeletedAt) {
     const id = d.templateId ?? await on.findBuild(app, d);
     const keep = id && !app.deletedAt && (await keptTemplates(app)).has(id);
     if (!keep) {
-      if (id) await on.deleteTemplate(d, id);
-      await c.write({ templateDeletedAt: new Date(), ...(id && !d.templateId ? { templateId: id } : {}) });
+      if (id) {
+        await on.deleteTemplate(d, id);
+        // Every release that ran on it has lost it, not only this one.
+        await db.update(appDeployments).set({ templateDeletedAt: new Date() }).where(and(
+          eq(appDeployments.appId, app.id), eq(appDeployments.templateId, id), isNull(appDeployments.templateDeletedAt),
+          ne(appDeployments.id, d.id), inArray(appDeployments.status, ['superseded', 'failed', 'cancelled'])));
+      }
+      await c.write({ templateDeletedAt: new Date(), ...(id && !d.templateId ? { templateId: id } : {}) },
+        { still: sql`${appDeployments.templateId} IS NOT DISTINCT FROM ${d.templateId} AND ${appDeployments.templateDeletedAt} IS NULL` });
     }
   }
   await pruneLogs(app.id);
@@ -386,7 +422,7 @@ async function closeAbandonedBuild(c: Claim, app: AppRow): Promise<void> {
   // Done before, and the process ended right after: the tokens go in the same transaction as the output.
   if (d.source.kind === 'git' && !await on.buildTokens(id)) return;
   const secrets = await buildSecrets(d, id);
-  await c.write({ leaseExpiresAt: later(TUNING.leaseMs) }, closeBuild(d, id, (await on.buildState(id)).logs, secrets));
+  await c.write({ leaseExpiresAt: later(TUNING.leaseMs) }, { also: closeBuild(d, id, (await on.buildState(id)).logs, secrets) });
 }
 
 /**
@@ -416,17 +452,111 @@ async function pruneLogs(appId: string): Promise<void> {
     SELECT id FROM app_deployments WHERE app_id = ${appId} ORDER BY seq DESC OFFSET ${TUNING.keepLogs})`);
 }
 
-/** Make releases that fell out of the kept range due, so their templates go; and drop very old logs. */
+/**
+ * Whether another release answers for d's template. Releases share one when
+ * only the environment changed. The newest that went live (or was to) answers
+ * for it: it falls due when it leaves the kept range, and its give back is
+ * every release's. The others can go before the template does.
+ */
+const sharesTemplate = sql`EXISTS (
+  SELECT 1 FROM app_deployments o
+   WHERE o.app_id = d.app_id AND o.template_id = d.template_id AND o.template_deleted_at IS NULL
+     AND o.status IN ('live', 'superseded') AND (o.seq > d.seq OR d.status IN ('failed', 'cancelled')))`;
+
+/** Make releases that fell out of the kept range due, so their templates go; drop very old logs and rows. */
 async function expireOldReleases(appId: string): Promise<void> {
   await db.execute(sql`
-    UPDATE app_deployments SET run_at = now(), attempts = 0
-     WHERE id IN (
+    UPDATE app_deployments d SET run_at = now(), attempts = 0
+     WHERE d.id IN (
        SELECT id FROM (
          SELECT id, run_at, row_number() OVER (ORDER BY seq DESC) AS n FROM app_deployments
           WHERE app_id = ${appId} AND status IN ('live', 'superseded') AND template_id IS NOT NULL AND template_deleted_at IS NULL) r
         WHERE r.n > ${TUNING.keepReleases} AND r.run_at IS NULL)
-       AND status = 'superseded'`);
+       AND d.status = 'superseded' AND NOT ${sharesTemplate}`);
   await pruneLogs(appId);
+  await pruneDeployments(appId);
+}
+
+/**
+ * Ended, given back, nothing due, and no worker cut off inside a create that may
+ * still finish it. vm_retired_at is written after its log is closed (giveBack),
+ * so a release is never deleted with a log that is still to get its end.
+ */
+const settled = () => sql`
+  d.status IN ('superseded', 'failed', 'cancelled') AND d.run_at IS NULL AND d.lease_owner IS NULL AND d.vm_retired_at IS NOT NULL
+  AND (d.started_at IS NULL OR COALESCE(d.finished_at, d.created_at) < ${later(-TUNING.endedKeepMs)})`;
+
+/**
+ * Delete the rows of an app's releases that can never matter again: settled,
+ * past keepDeployments or maxDeploymentAgeDays, the VM gone, the template gone
+ * or answered for by another. Kept whatever their age:
+ *   - the newest, whose number the next one is counted from;
+ *   - the one the URL points at, and the keepReleases a rollback can go to
+ *     (counted as keptTemplates counts them).
+ * A log goes with its release (ON DELETE CASCADE).
+ */
+async function pruneDeployments(appId: string): Promise<number> {
+  // Settled is asked again of the row itself: one claimed or made due since it
+  // was ranked is checked as it is now, and kept.
+  const rows = await db.execute(sql`
+    DELETE FROM app_deployments d WHERE ${settled()} AND d.id IN (
+      SELECT d.id FROM (
+        SELECT r.*, row_number() OVER newest AS n, count(*) FILTER (WHERE r.restorable) OVER newest AS nth_restorable
+          FROM (SELECT id, app_id, seq, status, created_at, sandbox_id, vm_retired_at, template_id, template_deleted_at,
+                       template_id IS NOT NULL AND template_deleted_at IS NULL AND (status = 'live' OR status = 'superseded'
+                       AND (steps = '[]'::jsonb OR steps @> '[{"name": "switch", "status": "done"}]'::jsonb)) AS restorable
+                  FROM app_deployments WHERE app_id = ${appId}) r
+        WINDOW newest AS (ORDER BY r.seq DESC)) d
+        JOIN apps a ON a.id = d.app_id AND a.deleted_at IS NULL
+       WHERE d.n > 1 AND d.id IS DISTINCT FROM a.current_deployment_id
+         AND (d.n > ${TUNING.keepDeployments} OR d.created_at < now() - make_interval(days => ${TUNING.maxDeploymentAgeDays}))
+         AND NOT (d.restorable AND d.nth_restorable <= ${TUNING.keepReleases})
+         AND (d.template_id IS NULL OR d.template_deleted_at IS NOT NULL OR ${sharesTemplate}))
+    RETURNING d.id`) as any[];
+  return rows.length;
+}
+
+/**
+ * A deleted app keeps no release once all that one held is gone. Under the
+ * app's lock: a deploy that found the app just before it was deleted counts its
+ * number from the last release, so it goes first and this looks after it.
+ */
+async function pruneDeletedApp(appId: string): Promise<number> {
+  return db.transaction(async (tx) => {
+    await lockApp(tx, appId);
+    const rows = await tx.execute(sql`
+      DELETE FROM app_deployments d USING apps a
+       WHERE d.app_id = ${appId} AND a.id = d.app_id AND a.deleted_at IS NOT NULL
+         AND ${settled()} AND d.template_deleted_at IS NOT NULL
+      RETURNING d.id`) as any[];
+    return rows.length;
+  });
+}
+
+/** The app the last pass of the sweep below ended at; null until this process has made one. */
+let pruneAfter: string | null = null;
+/**
+ * The same for apps that stopped going live, or were deleted: no switch does it
+ * for them. The next `limitApps` apps that have releases, in turn, so a pass
+ * costs the same however many there are. The first starts anywhere, so that
+ * processes that live shorter than a whole round still reach every app.
+ * Returns the releases deleted.
+ */
+export async function pruneOldDeployments(limitApps = 50): Promise<number> {
+  if (pruneAfter === null) {
+    const [at] = await db.execute(sql`SELECT id FROM apps ORDER BY id OFFSET floor(random() * (SELECT count(*) FROM apps))::bigint LIMIT 1`) as any[];
+    pruneAfter = at?.id ?? '';
+  }
+  const next = await db.execute(sql`
+    SELECT n.app_id, a.deleted_at IS NOT NULL AS deleted
+      FROM (SELECT DISTINCT app_id FROM app_deployments WHERE app_id > ${pruneAfter} ORDER BY app_id LIMIT ${limitApps}) n
+      JOIN apps a ON a.id = n.app_id ORDER BY n.app_id`) as any[];
+  pruneAfter = next.length < limitApps ? '' : next.at(-1)!.app_id as string;
+  let deleted = 0;
+  for (const a of next) {
+    try { deleted += await (a.deleted ? pruneDeletedApp : pruneDeployments)(a.app_id); } catch (e: any) { console.warn(`[apps] prune ${a.app_id}: ${e?.message ?? e}`); }
+  }
+  return deleted;
 }
 
 // ── driving ───────────────────────────────────────────────────────────────
@@ -555,7 +685,7 @@ export function startAppsWorker(isLeader: () => boolean, everyMs = 5000): void {
   setInterval(() => {
     if (!isLeader() || !cfgBool(K.APPS_ENABLED)) return;
     kickApps();
-    if (n++ % 12 === 0) void sweepDeletedApps().then(() => closeAbandonedDeploys()).catch((e) => console.warn(`[apps] sweep: ${e?.message ?? e}`));
+    if (n++ % 12 === 0) void sweepDeletedApps().then(() => closeAbandonedDeploys()).then(() => pruneOldDeployments()).catch((e) => console.warn(`[apps] sweep: ${e?.message ?? e}`));
   }, everyMs).unref?.();
 }
 onEnqueued(kickApps);

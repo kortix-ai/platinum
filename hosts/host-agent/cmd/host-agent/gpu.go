@@ -24,6 +24,12 @@ package main
 // hypervisor, whose command line names it and its sandbox, or it is reset
 // before its first use. An agent restart therefore cannot re-hand a live
 // device, nor hand out one whose owner died while no agent was watching.
+//
+// The hypervisor runs as an unprivileged user (ch_uid.go) and opens its devices
+// through /dev/vfio/<group>, root's 0600. An ACL entry lets it into the groups it
+// was assigned and no other. That needs a user no other VM shares, so a host
+// offers GPUs only under PT_CH_UID_PER_VM (ch_pervm_uid.go). Every reset starts by removing the entries, so a
+// device that is not assigned is open to root alone.
 
 import (
 	"context"
@@ -70,6 +76,9 @@ var (
 	gpuChanged = sync.NewCond(&gpuMu)
 	gpuDevices []*gpuDevice
 	gpuClaims  uint64 // the last claim's number
+	// gpuLaunchErr: a launch with GPUs cannot work on this host (checkGPULaunch).
+	// No device becomes free while it is set.
+	gpuLaunchErr error
 )
 
 // Tests point these at a fake tree; everything else is the real path.
@@ -121,6 +130,51 @@ func initGPUs() {
 	if os.Getenv("PT_GPU_SCRUB_CMD") == "" {
 		log.Printf("[gpu] WARNING: PT_GPU_SCRUB_CMD is not set. A PCI reset does not promise to clear device memory: run verify/p1-wave11-gpu-sandbox-e2e.sh on this host before it serves more than one tenant (DEPLOY.md, GPU support)")
 	}
+}
+
+// checkGPULaunch proves this host can launch a VM with GPUs before it offers any.
+// One that cannot has its devices quarantined, those of a live VM once it gives
+// them back; its other VMs are not concerned.
+func checkGPULaunch() {
+	gpuMu.Lock()
+	none := len(gpuDevices) == 0
+	gpuMu.Unlock()
+	if none {
+		return
+	}
+	err := verifyGPULaunch()
+	if err == nil {
+		return
+	}
+	gpuMu.Lock()
+	gpuLaunchErr = err
+	for _, d := range gpuDevices {
+		if d.state == gpuResetting { // no live VM holds it
+			d.state, d.why = gpuQuarantined, errors.Join(err, closeGPUNode(d)).Error()
+		}
+	}
+	gpuMu.Unlock()
+	captureErr(fmt.Errorf("no GPU is offered: %w", err), "gpu.launch_check", map[string]string{"host": hostID})
+}
+
+// verifyGPULaunch runs `cloud-hypervisor --version` behind exactly what goes in
+// front of a launch with GPUs: the pin limit, the privilege drop, a uid of its own.
+func verifyGPULaunch() error {
+	if !chPerVMEnabled() {
+		return fmt.Errorf("GPUs need %s=1 in host.env", chUIDPerVMEnv)
+	}
+	bin, err := capFreeCH()
+	if err != nil {
+		return err
+	}
+	exe := append(chPrivDropPrefixAs(chPerVMIdentityFor(chPerVMProbeUID)), bin)
+	argv := append(withPinLimit(exe, gpuDeviceArgs([]string{"0000:00:00.0"}), 512), "--version")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, argv[0], argv[1:]...).CombinedOutput(); err != nil {
+		return fmt.Errorf("%s: %w: %s", strings.Join(argv, " "), err, tailString(strings.TrimSpace(string(out)), 300))
+	}
+	return nil
 }
 
 // startGPUResets starts the reset of every device initGPUs did not adopt. Its
@@ -313,6 +367,9 @@ func startGPUReset(d *gpuDevice) {
 		gpuMu.Lock()
 		d.held = false
 		if err == nil {
+			err = gpuLaunchErr
+		}
+		if err == nil {
 			d.state = gpuFree
 		} else {
 			d.state, d.why = gpuQuarantined, err.Error()
@@ -333,6 +390,11 @@ func startGPUReset(d *gpuDevice) {
 // Rebinding vfio-pci, which this replaced, resets nothing: a pattern written to
 // device memory was still there afterwards.
 func resetGPU(d *gpuDevice) error {
+	// First: once the last holder is gone, nothing its user left behind may open
+	// the device again.
+	if err := closeGPUNode(d); err != nil {
+		return err
+	}
 	lock := waitGPULetGo(d)
 	defer lock.Close()
 	dev := gpuPath(d.bdf)
@@ -419,6 +481,67 @@ func waitGPULetGo(d *gpuDevice) *os.File {
 	}
 }
 
+// grantGPUs lets uid open the VFIO nodes a launch with chArgs needs: the group of
+// each device, and the container (0666 unless the host changed it; it gives
+// nothing without a group). record is told of a node before its entry is written. A device the sandbox no longer holds is refused: its reset may have
+// closed the node already, and nothing would close it again.
+//
+// An ACL entry, not a chown: udev puts its own owner back on any "change" event.
+// The entry replaces whatever a udev rule opened the group to, such as kvm, which
+// every VM's user is in. Requires chUIDs.mu, as every ACL write that keeps other
+// users' entries does.
+func grantGPUs(sandboxID string, chArgs []string, uid int, record func(node string) error) error {
+	bdfs := gpuArgs(chArgs)
+	if len(bdfs) == 0 {
+		return nil
+	}
+	const rw = aclPermR | aclPermW
+	container := gpuNode("vfio")
+	acl, err := chACLRead(container)
+	if err != nil {
+		return err
+	}
+	if acl.base(aclOther)&rw != rw {
+		if err := record(container); err != nil {
+			return err
+		}
+		if err := chACLGrant(container, uid, rw, false); err != nil {
+			return fmt.Errorf("VFIO node %s: %w", container, err)
+		}
+	}
+	gpuMu.Lock()
+	defer gpuMu.Unlock()
+	for _, bdf := range bdfs {
+		group := ""
+		for _, d := range gpuDevices {
+			if d.bdf == bdf && d.state == gpuAssigned && d.owner == sandboxID {
+				group = d.group
+			}
+		}
+		if group == "" {
+			return fmt.Errorf("GPU %s is not assigned to %s", bdf, sandboxID)
+		}
+		node := gpuNode(group)
+		if err := record(node); err != nil {
+			return err
+		}
+		if err := chACLWrite(node, aclFromMode(0o600).withUser(uint32(uid), rw)); err != nil {
+			return fmt.Errorf("VFIO node %s: %w", node, err)
+		}
+	}
+	return nil
+}
+
+// closeGPUNode leaves the device's VFIO node open to root alone.
+func closeGPUNode(d *gpuDevice) error {
+	if err := chACLWrite(gpuNode(d.group), aclFromMode(0o600)); err != nil {
+		return fmt.Errorf("close its VFIO node: %w", err)
+	}
+	return nil
+}
+
+func gpuNode(name string) string { return filepath.Join(gpuVFIODir, name) }
+
 // lockGPU takes the device's lock, or returns nil while another process has it.
 // The kernel drops it with the last process that inherited it, so it is never
 // unlocked by hand: that would take it from a scrub still running.
@@ -465,7 +588,7 @@ func awaitEarlierScrubs() {
 // group from under a starting hypervisor. Any other error is not evidence that
 // the device is free.
 func vfioGroupBusy(group string) bool {
-	f, err := os.OpenFile(filepath.Join(gpuVFIODir, group), os.O_RDWR, 0)
+	f, err := os.OpenFile(gpuNode(group), os.O_RDWR, 0)
 	if err != nil {
 		if !errors.Is(err, syscall.EBUSY) {
 			log.Printf("[gpu] vfio group %s: %v", group, err)
@@ -514,14 +637,27 @@ func gpuHolders() (holders map[string]string, ok bool) {
 				owner = filepath.Base(filepath.Dir(args[i+1]))
 			}
 		}
-		for _, a := range args {
-			p, isPath := strings.CutPrefix(a, "path=")
-			if bdf := filepath.Base(strings.SplitN(p, ",", 2)[0]); isPath && owner != "" && bdfRe.MatchString(bdf) {
-				out[bdf] = owner
-			}
+		if owner == "" {
+			continue
+		}
+		for _, bdf := range gpuArgs(args) {
+			out[bdf] = owner
 		}
 	}
 	return out, ok
+}
+
+// gpuArgs is the PCI addresses a hypervisor command line passes through: the
+// reverse of gpuDeviceArgs.
+func gpuArgs(args []string) []string {
+	var out []string
+	for _, a := range args {
+		p, ok := strings.CutPrefix(a, "path=")
+		if bdf := filepath.Base(strings.SplitN(p, ",", 2)[0]); ok && bdfRe.MatchString(bdf) {
+			out = append(out, bdf)
+		}
+	}
+	return out
 }
 
 // gpuDeviceArgs is the launch flags for the devices, or nil for none.
@@ -665,7 +801,7 @@ func inspectGPU(bdf string) (*gpuDevice, error) {
 		return nil, fmt.Errorf("bound to %q, not vfio-pci", drv)
 	}
 	group := linkBase(filepath.Join(dev, "iommu_group"))
-	if _, err := os.Stat(filepath.Join(gpuVFIODir, group)); group == "" || err != nil {
+	if _, err := os.Stat(gpuNode(group)); group == "" || err != nil {
 		return nil, errors.New("no VFIO group: the IOMMU is off")
 	}
 	// The kernel hands a group over whole, so nothing in it may be the host's.
