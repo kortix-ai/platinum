@@ -257,3 +257,18 @@ dbTest('a regional control plane uses the global writer even with no local repli
   if (exit || !line) throw new Error(`regional child failed: ${stderr.slice(-1000)}`);
   expect(JSON.parse(line.slice(7))).toEqual({ separate: true, ...first });
 }, 15_000);
+
+dbTest('legacy webhook receipts retain their namespace under the shared flag', async () => {
+  const { canonicalJson, sha256hex } = await import('../idempotency');
+  const id = `wh_legacy_global_${process.pid}`;
+  const returnedSecret = 'synthetic-legacy-signing-secret';
+  const response = { id, url: hook.url, events: hook.events };
+  await pg`INSERT INTO webhooks (id, org_id, url, events, secret)
+    VALUES (${id}, ${org}, ${hook.url}, ${pg.json(hook.events)}, ${returnedSecret})`;
+  // Omitting operation is exactly the deployed pre-migration writer's INSERT.
+  await pg`INSERT INTO webhook_create_receipts (org_id, key, request_hash, webhook_id, response)
+    VALUES (${org}, 'legacy-shared-key-0001', ${sha256hex(canonicalJson(hook))}, ${id}, ${pg.json(response)})`;
+  expect(await create('webhooks', 'legacy-shared-key-0001', hook)).toEqual({ status: 201,
+    body: { ...response, secret_returned_once: returnedSecret } });
+  expect((await create('secrets', 'legacy-shared-key-0001', secret('legacy_key_loser'))).status).toBe(422);
+});
