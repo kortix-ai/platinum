@@ -13,9 +13,17 @@ type Sbx = { orgId: string; gpus?: number | null };
 /** Does the org have GPU access? The one switch: POST /internal/admin/orgs/:id/gpu-enabled. */
 async function gpuEnabled(orgId: string): Promise<boolean> {
   const [row] = (await db.execute(sql`
-    SELECT COALESCE((metadata->>'gpuEnabled')::boolean, false) AS on FROM bauth_organization WHERE id = ${orgId} LIMIT 1`)) as any[];
+    SELECT COALESCE(metadata->>'gpuEnabled' = 'true', false) AS on FROM bauth_organization WHERE id = ${orgId} LIMIT 1`)) as any[];
   return !!row?.on;
 }
+
+/**
+ * gpuAccessRefusal's question about the sandbox row `s` of a query: true for one without GPUs, or whose org has
+ * access. For a pass that reads a page of rows: asked after the LIMIT, the refused ones fill every page and those
+ * behind them never get a turn. A sandbox without GPUs answers from its own row and reads nothing else.
+ */
+export const gpuBootAllowedSql = () => sql`(s.gpus = 0 OR EXISTS (
+         SELECT 1 FROM bauth_organization o WHERE o.id = s.org_id AND o.metadata->>'gpuEnabled' = 'true'))`;
 
 /**
  * The answer to a boot with GPUs for an org without access, or null. Asked by
