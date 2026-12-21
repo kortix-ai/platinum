@@ -11,6 +11,7 @@ let policyV = 2_700_000;
 let currentPolicyV = policyV;
 const TEMPLATE_ID = 'tpl_materialize_locality_test';
 const TEMPLATE_DIR = 'org_test__kortix-exact';
+const SNAPSHOT = 'stateful-tpl_materialize_locality_test';
 
 beforeAll(() => {
   if (DB_READY) pg = intPg(4);
@@ -28,6 +29,7 @@ async function host(
   opts: {
     hasRootfs?: boolean;
     recentMaterializations?: Record<string, number | string>;
+    snapshots?: string[];
   } = {},
 ): Promise<string> {
   const id = await makeHost(pg!, { id: `host_materialize_${name}_${process.pid}`, state: 'ready' });
@@ -50,6 +52,7 @@ async function host(
                      ...(opts.recentMaterializations
                        ? { recentMaterializations: opts.recentMaterializations }
                        : {}),
+                     ...(opts.snapshots ? { snapshotTemplates: opts.snapshots.map((name) => ({ name })) } : {}),
                    })}::jsonb
              WHERE id = ${id}`;
   return id;
@@ -80,8 +83,9 @@ async function resetCapacity(): Promise<void> {
              WHERE id = ANY(${hostIds})`;
 }
 
-async function place(): Promise<string | undefined> {
+async function place(extra: { preferSnapshotName?: readonly string[] } = {}): Promise<string | undefined> {
   const result = await schedule({
+    ...extra,
     // A unique large shape prevents unrelated ready fixtures from entering the
     // candidate set even when they advertise a higher secret policy version.
     cpu: 900_000,
@@ -157,4 +161,22 @@ dbTest('only recent successful exact materialization grants locality', async () 
                )
              WHERE id = ${local}`;
   expect(await place()).toBe(local);
+});
+
+// PROD us-east 2026-12-21 13:56Z: a host evicted node22-us's template rootfs as untouched for 72 h ([template-evict]),
+// since every create restores the stateful capture and reads only the capture's own rootfs. The capture stayed on
+// both hosts, so the warm-snapshot key tied, and the rootfs key then sent every create to the host that still had
+// the unused file: 491 to 3 for four hours, a burst of 100 all on the slower host.
+dbTest('a host holding the warm snapshot is template-local without the template rootfs', async () => {
+  currentPolicyV = ++policyV;
+  const kept = await host('snap_kept', { hasRootfs: true, snapshots: [SNAPSHOT] });
+  const evicted = await host('snap_evicted', { snapshots: [SNAPSHOT] });
+  // `kept` is deeper, so once locality ties the queue-depth key picks `evicted`.
+  await command(kept, null, 'pending', null, 'sandbox.backup');
+
+  expect(await place({ preferSnapshotName: [SNAPSHOT] })).toBe(evicted);
+  await resetCapacity();
+
+  // A create that restores no capture still follows the rootfs, as before.
+  expect(await place()).toBe(kept);
 });
