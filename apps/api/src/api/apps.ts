@@ -466,6 +466,12 @@ const PatchBody = z.object({
   disk_gb: z.number().int().min(1).max(100).nullable().optional(),
 });
 
+class AppStopped extends Error { constructor() { super('the app was stopped meanwhile'); } }
+/** A stop that came while the request waited (for a repository, or its own body) is not undone by it. */
+function notStoppedSince(asked: AppRow, now: AppRow): void {
+  if (now.stoppedAt && now.stoppedAt.getTime() !== asked.stoppedAt?.getTime()) throw new AppStopped();
+}
+
 /** Fields of a PATCH that no release has. */
 const NOT_IN_RELEASE = new Set(['name', 'auto_deploy']);
 
@@ -486,6 +492,7 @@ async function refusals(c: any, work: () => Promise<Response>): Promise<Response
     if (e instanceof GitSourceError) return c.json({ error: e.message, code: e.code }, e.status);
     if (e instanceof Refused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
+    if (e instanceof AppStopped) return c.json({ error: e.message, code: 'app_stopped' }, 409);
     if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
     throw e;
   }
@@ -712,7 +719,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const source = body.source && sealSource(body.source, app.source);
       const moved = !!source && !sameAs(source, app.source);
       // A new source is checked before it is saved, as on create.
-      if (moved) await x.commitOf(source);
+      if (moved) { notStoppedSince(found, app); await x.commitOf(source); }
       await x.save({
         ...(body.name !== undefined ? { name: body.name } : {}),
         ...(source ? { source } : {}),
@@ -762,6 +769,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const bad = sourceRefusal(auth, body.source);
     if (bad) return c.json(bad, 400);
     const d = await act(app.id, async (x) => {
+      notStoppedSince(app, x.app);
       const source = body.source ? sealSource(body.source, x.app.source) : x.app.source;
       if (source.kind === 'image' && !source.image) return null;
       const commit = await x.commitOf(source);
@@ -825,6 +833,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({ to_release: z.number().int().optional(), to_deployment_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
     const back = await act(found.id, async (x) => {
       const { app } = x;
+      notStoppedSince(found, app);
       const target = await rollbackTarget(x, body);
       if (!target) return c.json({ error: 'no earlier release to roll back to', code: 'no_rollback_target' }, 409);
       if (target.id === app.currentDeploymentId) return c.json({ error: `release ${target.seq} is the one running`, code: 'already_live' }, 409);

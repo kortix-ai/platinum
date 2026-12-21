@@ -165,3 +165,38 @@ describe('the commit is of the source that is deployed', () => {
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 });
+
+describe('a stop while a request waits', () => {
+  for (const what of ['a deploy', 'a source edit', 'a rollback'] as const) {
+    dbTest(`${what} does not undo it, and writes nothing`, async () => {
+      const a = await rig.create('unused', 'wait', { source: { kind: 'git', repo: `${repo}/repo`, ref: 'trunk' } });
+      await rig.ended(a.d);
+      // The next release is of the slow repository, which answers at once for now.
+      await rig.ended((await rig.call('PATCH', `/${a.id}`, { source: { kind: 'git', repo: `${repo}/slow`, ref: 'trunk' } })).body.deployment.id);
+      await rig.settled(a.id);
+      let answer!: () => void, reached!: () => void;
+      const gate = new Promise<void>((r) => { answer = r; }), there = new Promise<void>((r) => { reached = r; });
+      let waiting: Promise<{ status: number; body: any }>;
+      if (what === 'a rollback') { // asks no repository: its body is what is slow
+        const body = new ReadableStream({ async pull(c) { reached(); await gate; c.enqueue(new TextEncoder().encode('{"to_release":1}')); c.close(); } }, { highWaterMark: 0 });
+        waiting = Promise.resolve(rig.api.request(`/${a.id}/rollback`, { method: 'POST', body, duplex: 'half' } as RequestInit)).then(async (r) => ({ status: r.status, body: await r.json() }));
+        await there;
+      } else {
+        slow = gate;
+        waiting = what === 'a deploy' ? rig.call('POST', `/${a.id}/deploy`) : rig.call('PATCH', `/${a.id}`, { source: { kind: 'git', repo: `${repo}/slow`, ref: 'feature/x' }, port: 9090 });
+        await Bun.sleep(300);
+      }
+      const before = await rig.app(a.id);
+      expect((await rig.call('POST', `/${a.id}/stop`)).status).toBe(200);
+      const stopped = await rig.app(a.id);
+      answer();
+      const r = await waiting;
+      expect([r.status, r.body.code, r.body.error]).toEqual([409, 'app_stopped', 'the app was stopped meanwhile']);
+      expect(await rig.app(a.id)).toMatchObject({ stopped_at: stopped.stopped_at, source: before.source, port: 8080, auto_deploy_hold: null });
+      expect(await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id}`).toHaveLength(2);
+      // Asked again of the app as it now is, it is done.
+      if (what === 'a deploy') expect((await rig.ended((await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id)).status).toBe('live');
+      await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+    });
+  }
+});
