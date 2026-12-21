@@ -113,6 +113,7 @@ from . import (
     _wait_timeout_message,
 )
 
+from ._agent_runs import _AsyncSandboxAgents
 from ._volumes import (
     AsyncSandboxVolume,
     AsyncVolume,
@@ -1440,6 +1441,7 @@ class AsyncSandbox:
         self.secrets = _AsyncSandboxSecrets(self)
         # Managed processes — async twin of Sandbox.process.
         self.process = _AsyncSandboxProcesses(self)
+        self.agents = _AsyncSandboxAgents(self)
         self.volumes = _AsyncSandboxVolumes(self)
 
     def exposed_url(self, port: int) -> Optional[str]:

@@ -1852,6 +1852,7 @@ export type { VolumeHolder } from './errors.js';
 // The value import is one-way: process.ts imports Platinum as a TYPE only, so
 // there is no runtime cycle to unwind here.
 import { SandboxProcesses } from './process.js';
+import { SandboxAgents } from './agent-runs.js';
 import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
 import { CREATE_REGION_READ_MS, RegionalRoutes, callerTag, createRegion, createRegionKind, createShape, isBareResource, landedTtlFor, learnedCreateFallback, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
@@ -1906,6 +1907,10 @@ export type {
   VolumeSource, VolumeSourceInput, VolumeSourceProvider, VolumeSourceRun,
 } from './volumes.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
+export { SandboxAgents, AgentRun } from './agent-runs.js';
+export type {
+  AgentName, AgentRunEvent, AgentRunEventsOptions, AgentRunInfo, AgentRunStartOptions, AgentRunStatus, AgentRunUsage,
+} from './agent-runs.js';
 export type {
   ManagedProcess, ProcessLogs, ProcessStreamEvent, ProcessSignal, ProcessSignalName,
   ProcessStartSpec, ProcessStartOptions, ProcessCallOptions, ProcessLogsOptions,
@@ -3184,6 +3189,8 @@ export class Sandbox {
    *  (`client`, `id`) are not assigned until the body runs, so an initializer
    *  would capture undefined for both. */
   readonly process: SandboxProcesses;
+  /** EXPERIMENTAL: coding agents working in this sandbox. */
+  readonly agents: SandboxAgents;
 
   /** Volumes mounted on this sandbox:
    *
@@ -3200,6 +3207,7 @@ export class Sandbox {
     this.placedPool = init.placedPool ?? null;
     this._exposed = init.exposed ? [...init.exposed] : [];
     this.process = new SandboxProcesses(client, this.id);
+    this.agents = new SandboxAgents(client, this.id);
     this.volumes = new SandboxVolumes(client, this.id);
   }
 
