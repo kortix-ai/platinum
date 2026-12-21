@@ -71,6 +71,16 @@ export const isDeadState = (state: string) => state.startsWith('failed') || stat
 export const isNotServingState = (state: string) =>
   ASLEEP.includes(state) || COMING_UP.includes(state) || FALLING_ASLEEP.includes(state) || isDeadState(state);
 
+/**
+ * How long a /resume is asked to hold its answer until the sandbox runs. The
+ * control plane answers when the host reports it, so the wake is noticed then
+ * and not at the next poll. It covers a resume from memory and most cold boots;
+ * a wake that takes longer is polled for the rest of its time, as every wake was.
+ */
+export const RESUME_HOLD_MS = 10_000;
+/** How many may be held at once: each is a request the control plane has open, and it has room for 1,000. Further wakes are polled. */
+export const RESUME_HOLDS_MAX = 16;
+
 /** currentRoute's bound: it is asked while a request waits. */
 export const CURRENT_ROUTE_TIMEOUT_MS = 5_000;
 
@@ -87,6 +97,7 @@ export function makeAutoResume(deps: AutoResumeDeps) {
   // plane, which reads the sandbox, the org's credit and pool each time, and
   // two log lines here. The refusal now holds for REFUSED_COOLDOWN_MS.
   const refusedUntil = new Map<string, number>();
+  let holds = 0;
 
   // Post-wake state poll. Sandbox hosts are firewalled away from Postgres (only
   // the CP can reach it), so polling MUST go through the CP API — a direct-DB
@@ -145,15 +156,22 @@ export function makeAutoResume(deps: AutoResumeDeps) {
     const p = (async () => {
       const t0 = now();
       let resumed = false;
-      /** POST /resume once; false when the control plane refused it for good. */
-      const resume = async (state: string): Promise<boolean> => {
+      let heldMs = 0; // of resumeMs, how much the /resume itself waited
+      /** POST /resume once, held while it can be; false when the control plane refused it for good. */
+      const resume = async (state: string, leftMs: number): Promise<boolean> => {
         resumed = true;
+        const hold = holds < RESUME_HOLDS_MAX ? Math.min(RESUME_HOLD_MS, leftMs) : 0;
+        const at = now();
+        if (hold > 0) holds++;
         try {
-          const r = await fetchImpl(`${deps.cpBase}/v1/sandboxes/${route.fullId}/resume`, {
+          const r = await fetchImpl(`${deps.cpBase}/v1/sandboxes/${route.fullId}/resume${hold > 0 ? `?wait_for_state=running&wait_timeout_ms=${hold}` : ''}`, {
             method: 'POST', headers: { 'Authorization': 'Bearer ' + deps.cpToken, 'Content-Type': 'application/json' },
           });
           log(`[auto-resume] ${route.fullId} state=${state} resume → ${r.status}`);
-          const code = r.status === 409 ? String(((await r.json().catch(() => null)) as { code?: unknown } | null)?.code ?? '') : '';
+          const said = (r.status === 409 || r.status === 202 ? await r.json().catch(() => null) : null) as { code?: unknown; command_id?: unknown } | null;
+          const code = r.status === 409 ? String(said?.code ?? '') : '';
+          // A 202 with a command is a restore from the archive that goes on: it has not begun to wait for the VM.
+          if (hold > 0 && !said?.command_id) heldMs = Math.min(hold, now() - at);
           // Definitive refusal — 402 = out of credits (the box will NOT come up
           // until they top up), 403/404 = not this edge's to wake, 429 = the
           // org's pool is full. Fail fast; a
@@ -166,11 +184,15 @@ export function makeAutoResume(deps: AutoResumeDeps) {
           }
         } catch (e: any) {
           log(`[auto-resume] ${route.fullId} resume POST failed: ${e?.message ?? e}`);
+          if (hold > 0) heldMs = Math.min(hold, now() - at);
+        } finally {
+          if (hold > 0) holds--;
         }
         return true;
       };
-      if (ASLEEP.includes(route.state) && !(await resume(route.state))) return null;
-      const deadline = now() + deps.resumeMs;
+      if (ASLEEP.includes(route.state) && !(await resume(route.state, deps.resumeMs))) return null;
+      // At least one look: the VM can have come up at the very end of the hold.
+      const deadline = now() + Math.max(deps.resumeMs - heldMs, pollMs);
       while (now() < deadline) {
         const r = await routeViaCP(route.fullId);
         if (r && r.state === 'running' && r.internalIp) {
@@ -185,7 +207,10 @@ export function makeAutoResume(deps: AutoResumeDeps) {
           return r;
         }
         // A stop or archive that settled: now it can be resumed.
-        if (r && !resumed && ASLEEP.includes(r.state) && r.autoResume !== false && !(await resume(r.state))) return null;
+        if (r && !resumed && ASLEEP.includes(r.state) && r.autoResume !== false) {
+          if (!(await resume(r.state, deadline - now()))) return null;
+          continue;
+        }
         await sleep(pollMs);
       }
       log(`[auto-resume] ${route.fullId} did not reach running within ${deps.resumeMs}ms`);
