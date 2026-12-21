@@ -104,14 +104,14 @@ func TestSnapshotLiveMissingStopMetaRecovered(t *testing.T) {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	_ = os.RemoveAll(filepath.Join(jailDir, "stop-snap"))
 
-	if ok, err := recoverMissingStopMeta(sandboxID, jailDir, 0, 0, 0); ok || err != nil {
+	if ok, err := recoverMissingStopMeta(sandboxID, jailDir, 0, 0, 0, 0); ok || err != nil {
 		t.Fatalf("without the shape nothing may be written: ok=%v err=%v", ok, err)
 	}
 	if _, err := loadAndResume(sandboxID, nil); err == nil || !strings.Contains(err.Error(), "read stop-meta") {
 		t.Fatalf("an older CP (no shape) keeps the old failure, got %v", err)
 	}
 
-	if ok, err := recoverMissingStopMeta(sandboxID, jailDir, 1, 512, 92356); !ok || err != nil {
+	if ok, err := recoverMissingStopMeta(sandboxID, jailDir, 1, 512, 0, 92356); !ok || err != nil {
 		t.Fatalf("recover: ok=%v err=%v", ok, err)
 	}
 	if _, err := loadAndResume(sandboxID, nil); err != nil {

@@ -60,7 +60,7 @@ async function readSupply(ex: Exec): Promise<Supply | null> {
   let value: Supply | null = null;
   try {
     const rows = await ex.execute(sql`
-      SELECT COALESCE(pool, 'general') AS pool, cpu_total, ram_total_mb, disk_total_gb FROM hosts
+      SELECT COALESCE(pool, 'general') AS pool, cpu_total, ram_total_mb, disk_total_gb, gpu_total FROM hosts
        WHERE state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'
          AND last_heartbeat > now() - interval '2 minutes'`) as any;
     const list: any[] = Array.isArray(rows) ? rows : (rows?.rows ?? []);
@@ -68,7 +68,8 @@ async function readSupply(ex: Exec): Promise<Supply | null> {
     value = { cpu: 0, ramMb: 0, diskGb: 0, maxHost: { cpu: 0, ramMb: 0, diskGb: 0 }, hosts: list.length };
     for (const h of list) {
       const cpu = Math.floor(Number(h.cpu_total) * cpuRatio);
-      const ramMb = Math.floor(Number(h.ram_total_mb) * ramAllocRatioFor(h.pool));
+      // At most 1 on a GPU host (scheduler.ts, NO RAM OVERCOMMIT ON A GPU HOST): its supply is what placement sells.
+      const ramMb = Math.floor(Number(h.ram_total_mb) * ramAllocRatioFor(h.pool, Number(h.gpu_total ?? 0)));
       const diskGb = Number(h.disk_total_gb);
       value.cpu += cpu; value.ramMb += ramMb; value.diskGb += diskGb;
       value.maxHost = { cpu: Math.max(value.maxHost.cpu, cpu), ramMb: Math.max(value.maxHost.ramMb, ramMb), diskGb: Math.max(value.maxHost.diskGb, diskGb) };

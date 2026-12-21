@@ -44,7 +44,7 @@ const RAW_ALLOWLIST = new Set<string>([
   // of these gets "permission denied for table …" at runtime, so the rule is
   // enforced twice — by this list, and by the grants on the regional role
   // (scripts/regional-grants.ts).
-  'api/admin.ts:bauth_organization', 'api/admin.ts:org_suspensions', 'api/admin.ts:templates',
+  'api/admin.ts:org_suspensions', 'api/admin.ts:templates',
   'api/billing.ts:audit_events', 'api/billing.ts:billing_customers',
   // auth/index.ts:org_tombstones is GONE on purpose: Better Auth's
   // /organization/delete is served by every control plane, a regional one
