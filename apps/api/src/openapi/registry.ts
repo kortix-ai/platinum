@@ -2200,7 +2200,7 @@ const CreateRequest: JSON = {
     disk_gb: { type: 'integer', minimum: 1, maximum: 1000, description: 'At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume).' },
     scratch_gb: { type: 'integer', minimum: 0, maximum: 400, description: 'A scratch disk of this many GiB at /scratch: never saved or replicated, for caches, package stores, node_modules, build output, Docker and dev databases. Only with root_volume, and only where scratch disks are enabled for the organization. Billed by the bytes it holds. 0 or omitted: none.' },
     scratch_from: { type: 'string', description: 'A sandbox of this organization whose scratch disk this one starts as a copy of, when it is placed on the same host (preferred); empty otherwise. Needs scratch_gb.' },
-    gpus: { type: 'integer', minimum: 0, maximum: 8 },
+    gpus: { type: 'integer', minimum: 0, maximum: 8, description: 'Whole GPUs attached to the sandbox. Only for organizations with GPU access (403 gpu_not_enabled otherwise); not generally available. Such a sandbox stops without its memory, and what needs a memory image (snapshot, restore, fork, clone) answers 409 gpu_unsupported. One with a root_volume can be forked and cloned: the copy gets its own GPUs.' },
     env: { type: 'object', additionalProperties: { type: 'string' } },
     ssh_keys: { type: 'array', items: { type: 'string' } },
     language: { type: 'string', enum: ['python', 'bash', 'node', 'sh'] },
