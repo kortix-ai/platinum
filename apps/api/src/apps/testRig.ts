@@ -5,7 +5,8 @@
 //   the host agent   picks host_commands off the queue and writes the outcome a
 //                    real one reports (a built template, a running VM, a stop);
 //   the host edge    a TCP server on the host's address that checks the signed
-//                    route hint and answers as the app in that VM would.
+//                    route hint, wakes a stopped VM through /resume when the
+//                    hint allows it, and answers as the app in that VM would.
 //
 // So nothing here proves a build or a boot. It proves what the control plane
 // asks for, in what order, and what it does with every answer.
@@ -35,6 +36,10 @@ export class Rig {
   built = new Map<string, any>();
   /** Requests the edge served to a guest, newest last. */
   seen: { sandboxId: string; path: string; host: string | null; forwardedHost: string | null; received: Record<string, string> }[] = [];
+  /** Every signed hint the edge was handed, newest last: may it wake the VM, and is the request activity. */
+  hints: { sandboxId: string; state: string; autoResume: boolean | undefined; activity: string | null }[] = [];
+  /** What each /resume the edge sent was answered, newest last. */
+  wakes: { sandboxId: string; status: number; code: string | null }[] = [];
   api!: Hono<{ Variables: { auth: any } }>;
   private edge!: ReturnType<typeof Bun.serve>;
   private agent: ReturnType<typeof setInterval> | null = null;
@@ -138,7 +143,15 @@ export class Rig {
     const hint = await decodeRouteHint(req.headers.get('x-pt-route'), req.headers.get('x-pt-route-sig'), parsed.shortId, { secret: process.env.EDGE_HINT_SECRET! });
     if (!hint) return refuse('no-such-sandbox');
     if (!hint.ports?.includes(parsed.port)) return refuse('port-not-exposed');
-    if (hint.state !== 'running') return refuse('sandbox-not-running', 503);
+    const state = hint.state ?? 'running';
+    this.hints.push({ sandboxId: hint.id, state, autoResume: hint.autoResume, activity: req.headers.get('x-pt-activity') });
+    if (state !== 'running') {
+      // As the host edge does (apps/edge/src/previewGate.ts, autoResume.ts): a
+      // stopped VM whose hint allows it is woken by the control plane's /resume.
+      if (hint.autoResume === false || !['stopped', 'archived'].includes(state)) return refuse('sandbox-not-running', 503);
+      if ((await this.resume(hint.id)).status >= 400) return refuse('not-running');
+      await this.until('the VM to wake', async () => (await this.pg`SELECT state FROM sandboxes WHERE id = ${hint.id}`)[0]?.state === 'running');
+    }
     const [s] = await this.pg`SELECT env_vars, state FROM sandboxes WHERE id = ${hint.id}`;
     const plan = this.answers.get(String((s?.env_vars as any)?.RELEASE ?? '')) ?? this.answers.get('*') ?? {};
     if (plan.down) return refuse('upstream-unreachable', 502);
@@ -149,6 +162,38 @@ export class Rig {
     // The app echoes what a WebSocket sends it.
     if (req.headers.get('upgrade') && srv.upgrade(req, { data: undefined })) return undefined as unknown as Response;
     return new Response(`sandbox ${hint.id}`, { status: plan.status ?? 200, headers: { 'x-pt-edge-served': '1' } });
+  }
+
+  /** A call to /v1/sandboxes as the organization's owner makes it. */
+  async sandbox(method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
+    const { sandboxesRoute } = await import('../api/sandboxes');
+    const { loopback } = await import('./loopback');
+    return loopback(sandboxesRoute, { orgId: this.org, role: 'org', apiKeyId: null, orgRole: 'owner', scopes: ['*'] } as any, method, path, { body });
+  }
+  /** A call to /v1/sandboxes as the edge makes it, with its host's key. */
+  async asEdge(method: string, path: string): Promise<{ status: number; body: any }> {
+    const { sandboxesRoute } = await import('../api/sandboxes');
+    const { loopback } = await import('./loopback');
+    return loopback(sandboxesRoute, { role: 'host', hostId: this.host, orgId: 'org_admin', apiKeyId: 'key_rig' } as any, method, path);
+  }
+  /** Run `during` while something this process does waits for `table`, then let it go on. Answers what `work` did. */
+  async whileWaitingFor<T>(table: string, work: () => Promise<T>, during: () => Promise<void>): Promise<T> {
+    const held = await this.pg.reserve();
+    try {
+      await held`BEGIN`;
+      await held.unsafe(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`);
+      const working = work();
+      await this.until(`something to wait for ${table}`, async () => (await this.pg`SELECT 1 FROM pg_locks WHERE relation = ${table}::regclass AND NOT granted`).length > 0);
+      await during();
+      await held`COMMIT`;
+      return await working;
+    } finally { await held`ROLLBACK`.catch(() => {}); held.release(); }
+  }
+  /** The edge's POST /v1/sandboxes/:id/resume. */
+  async resume(id: string): Promise<{ status: number; body: any }> {
+    const r = await this.asEdge('POST', `/${id}/resume`);
+    this.wakes.push({ sandboxId: id, status: r.status, code: r.body?.code ?? null });
+    return r;
   }
 
   // ── what a test does ────────────────────────────────────────────────────
@@ -171,9 +216,14 @@ export class Rig {
   async templates(): Promise<any[]> { return this.pg`SELECT id, state FROM templates WHERE org_id = ${this.org} AND state <> 'deprecated' ORDER BY created_at`; }
   /** A visitor's request to the app's URL, through the control plane's proxy. */
   async visit(slug: string): Promise<{ status: number; body: string }> {
-    const { proxySandboxRequest } = await import('../sandboxProxy');
     const { appHost } = await import('../appDomain');
-    const r = await proxySandboxRequest(new Request(`http://${appHost(slug)}/`, { headers: { host: appHost(slug) } }));
+    return this.get(appHost(slug));
+  }
+  /** A request to a VM's own preview URL. */
+  preview = (vm: string) => this.get(`8080-${vm.replace(/^sbx_/, '').toLowerCase()}.${process.env.PT_SBX_DOMAIN}`);
+  private async get(host: string): Promise<{ status: number; body: string }> {
+    const { proxySandboxRequest } = await import('../sandboxProxy');
+    const r = await proxySandboxRequest(new Request(`http://${host}/`, { headers: { host } }));
     return { status: r.status, body: await r.text() };
   }
   /** Any request to the app's URL, through the control plane's proxy. */
