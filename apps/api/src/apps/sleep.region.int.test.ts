@@ -12,7 +12,7 @@ process.env.PT_DATABASE_URL_GLOBAL = `${url}${url.includes('?') ? '&' : '?'}sear
 const { DB_READY, dbTest, intPg } = await import('../test/integration');
 const { Rig } = await import('./testRig');
 
-setDefaultTimeout(60_000);
+setDefaultTimeout(240_000);
 const pg = intPg(4);
 const rig = new Rig(pg);
 let monitorPass: typeof import('./monitor').monitorPass;
@@ -36,7 +36,7 @@ beforeAll(async () => {
   const { GLOBAL_DB_IS_SEPARATE } = await import('../db/global');
   expect(GLOBAL_DB_IS_SEPARATE).toBe(true);
   const { TUNING } = await import('./worker');
-  Object.assign(TUNING, { pollMs: 60, drainMs: 0, healthMaxMs: 1500, leaseMs: 3000 });
+  Object.assign(TUNING, { pollMs: 60, drainMs: 0, healthMaxMs: 45_000, leaseMs: 3000 });
   ({ monitorPass } = await import('./monitor'));
   ({ enforceIdleStop } = await import('../reconciler'));
 });

@@ -4,36 +4,158 @@
 // 32 KiB while the build runs, then rewritten as a trimmed summary when it ends.
 // A cursor into that jumps. So the worker copies what is new into the release's
 // own log, which only ever grows, up to a bound.
+//
+// Credentials are taken out here, before anything is stored (redact.ts), and only
+// here: a stored log is shown as it is, so a cursor is a place in text that never
+// changes. Every write is part of the transaction that holds the release
+// (worker.ts Claim.write).
 import { eq, sql } from 'drizzle-orm';
+import { BUILD_LOG_CUT, BUILD_LOG_NOTE, BUILD_LOG_WINDOW } from '../buildRetry';
 import { db } from '../db/client';
+import { releaseSecrets } from './env';
+import { overlap, redact } from './redact';
 import { appDeploymentLogs } from './schema';
+
+export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 /** Most of a build's output kept per release. */
 export const BUILD_LOG_MAX = 256 * 1024;
 /** Most of the app's own log kept when its health check failed. */
 export const APP_LOG_MAX = 32 * 1024;
 const CUT = '\n… the rest of this log is not kept …\n';
-/** Long enough to be unique in build output, short enough to survive a chunk edge. */
-const OVERLAP = 400;
+/** Stands in a log where output may be missing before what follows, or be repeated in it. */
+const GAP = '\n…\n';
+/** Stands in a log for output that may hold a credential nobody can name any more. */
+export const NOT_SHOWN = '[the output is not shown: a credential that may be in it could not be read]\n';
+
+/** A line about a release as it may be stored: an error, a hint, what a check saw. Its health path or a VM's own words can hold a secret. */
+export function storable(said: string, d: Parameters<typeof releaseSecrets>[0]): string {
+  const secrets = releaseSecrets(d);
+  return secrets ? redact(said, secrets) : NOT_SHOWN.trim();
+}
 
 /**
- * What to append to `have` so it also covers `window`, the newest tail of the
- * same output. `ended`: the window is the finished build's rewritten summary,
- * of which only the failure line is news once the build was followed.
+ * Whether a window has lost its beginning: whoever cut it says so, or it is as
+ * long as the longest kept while a build runs (in characters, as Postgres counts).
  */
-export function newLogText(have: string, window: string, ended = false): string {
-  if (!window) return '';
-  if (!have) return window;
-  const tail = have.slice(-OVERLAP);
-  const at = window.lastIndexOf(tail);
-  if (at >= 0) return window.slice(at + tail.length);
-  if (ended) {
-    const why = window.lastIndexOf('[build failed]');
-    // Once: the step that reads an ended build can run again.
-    return why >= 0 && !have.includes(window.slice(why)) ? `\n${window.slice(why)}\n` : '';
+export const isCut = (window: string): boolean => window.startsWith(BUILD_LOG_CUT)
+  || (window.length >= BUILD_LOG_WINDOW && [...window].length >= BUILD_LOG_WINDOW);
+/** No credential in a URL is taken to be longer than this. */
+const HEAD_MAX = 1024;
+/**
+ * A window without the word it was cut in: what is left of a URL there no
+ * longer says that it holds a credential. A whole one is returned as it is.
+ */
+export function uncut(window: string): string {
+  if (!isCut(window)) return window;
+  const text = window.startsWith(BUILD_LOG_CUT) ? window.slice(BUILD_LOG_CUT.length) : window;
+  const at = text.slice(0, HEAD_MAX).search(/\s/);
+  return text.slice(at < 0 ? HEAD_MAX : at + 1);
+}
+
+/**
+ * An ended build's log without `secrets`. What the build printed and each line
+ * added after it are taken one by one: a build that was stopped can end inside a
+ * secret, and only at the end of a text is a part of one looked for.
+ */
+export const endedLog = (window: string, secrets: string[]): string =>
+  uncut(window).split(BUILD_LOG_NOTE).map((part) => redact(part, secrets)).join('');
+
+/**
+ * The headings of the summary a host sends when a build ends, in the order it
+ * writes them, each once and before its phase, after an empty line when it is
+ * not the first (host-agent templates.go). The stream has none of them.
+ */
+const HEADINGS = [/^---- git clone \(.*\) ----$/, /^---- nixpacks \(framework detect\) ----$/, /^---- podman build ----$/, /^---- template-from-docker\.sh ----$/];
+/** What the host says in the stream alone, about its own work on the Dockerfile. */
+const STREAM_NOTES = /^\x1b\[36m▶\x1b\[0m (?:Expanded Dockerfile heredocs \(podman 4\.9 lacks native support\)|\d+ build variable\(s\) in the environment of \d+ RUN step\(s\))\n/gm;
+
+/**
+ * How much of a summary `have` covers from its beginning, or null. The two are
+ * read together, a line at a time, and a heading is passed over only where one
+ * can be and `have` goes on without it: what the stream had next to each other
+ * had no line in between. A line like one that the build itself printed is
+ * compared like any other, and one after the end of `have` is news like any other.
+ */
+function covered(have: string, summary: string): number | null {
+  const kept = have.replace(STREAM_NOTES, '');
+  let at = 0, next = 0;
+  for (let h = 0; h < kept.length;) {
+    const nl = kept.indexOf('\n', h), line = kept.slice(h, nl < 0 ? kept.length : nl + 1);
+    const lead = at > 0 ? 1 : 0; // the empty line
+    if (at === 0 || (summary[at - 1] === '\n' && summary[at] === '\n')) {
+      const end = summary.indexOf('\n', at + lead);
+      const found = end < 0 || !summary.startsWith('---- ', at + lead) ? -1 : HEADINGS.findIndex((r, i) => i >= next && r.test(summary.slice(at + lead, end)));
+      if (found >= 0 && !kept.startsWith(summary.slice(at, end + 1), h)) { next = found + 1; at = end + 1; continue; }
+    }
+    if (!summary.startsWith(line, at)) return null;
+    at += line.length;
+    h += line.length;
   }
-  // More than a window went by between two looks.
-  return `\n…\n${window}`;
+  return at;
+}
+
+/**
+ * How much of the end of the log a summary that lost its beginning has to begin
+ * with to be joined past a heading: 400 characters, some ten lines, more than one
+ * step repeats of another. Shorter, and lines like "done" would do.
+ */
+const JOIN = 400;
+/**
+ * How much of a summary that lost its beginning is the end of `have`, or null.
+ * All of it up to there is, but for the headings, and the last JOIN characters
+ * of that are nowhere else in it. Without the first, a tail printed again later
+ * would hide what came before it; without the second, one place is as good as
+ * another.
+ */
+function joined(have: string, summary: string): number | null {
+  const cuts: { from: number; to: number }[] = [];
+  let next = 0;
+  for (let p = summary.indexOf('\n---- '); p >= 0; p = summary.indexOf('\n---- ', p + 1)) {
+    const end = summary.indexOf('\n', p + 1);
+    if (end < 0) break;
+    if (p > 0 && summary[p - 1] !== '\n') continue;
+    const found = HEADINGS.findIndex((r, i) => i >= next && r.test(summary.slice(p + 1, end)));
+    if (found >= 0) { cuts.push({ from: p, to: end + 1 }); next = found + 1; }
+  }
+  let plain = '', from = 0;
+  for (const c of cuts) { plain += summary.slice(from, c.from); from = c.to; }
+  plain += summary.slice(from);
+  const kept = have.replace(STREAM_NOTES, '');
+  const met = kept.endsWith(plain) ? plain.length : overlap(kept, plain);
+  if (met < JOIN) return null;
+  const tail = plain.slice(met - JOIN, met);
+  if (plain.indexOf(tail) !== plain.lastIndexOf(tail)) return null;
+  // Back to a place in the summary: past each heading that `met` is past.
+  return cuts.reduce((at, c) => (c.from < at ? at + c.to - c.from : at), met);
+}
+
+/**
+ * What to append to `have` so it also covers `next`: the output so far, its
+ * newest tail when its beginning was `cut`, or the summary of an `ended` build.
+ * Never lose, sometimes repeat: where the two are not seen to meet, all of
+ * `next` follows, after a line that says so.
+ *
+ * The one thing it cannot tell is how often a text that repeats itself for
+ * longer than the whole window was printed: the window looks the same each time.
+ */
+export function newLogText(have: string, next: string, ended = false, cut = false): string {
+  if (!next || !have) return next;
+  // What was kept, and what was kept since a gap: of a build that began again.
+  const gap = have.lastIndexOf(GAP), kept = gap < 0 ? [have] : [have, have.slice(gap + GAP.length)];
+  if (cut) {
+    // The end of the output begins inside the log.
+    const met = have.endsWith(next) ? next.length : overlap(have, next), at = ended ? joined(have, next) : null;
+    if (at !== null && at > met) return next.slice(at);
+    return met ? next.slice(met) : GAP + next;
+  }
+  for (const k of kept) if (k && next.startsWith(k)) return next.slice(k.length);
+  // A failure's reason comes after the output less the space at its end.
+  if (ended) for (const k of [...kept, ...kept.map((t) => t.trimEnd())]) {
+    const at = k ? covered(k, next) : null;
+    if (at !== null && (kept.includes(k) || next.startsWith('\n\n[build failed]', at))) return next.slice(at);
+  }
+  return GAP + next;
 }
 
 export async function readLog(deploymentId: string): Promise<{ build: string; app: string | null }> {
@@ -41,22 +163,37 @@ export async function readLog(deploymentId: string): Promise<{ build: string; ap
   return { build: l?.buildLog ?? '', app: l?.appLog ?? null };
 }
 
-/** Append to a release's build log, up to BUILD_LOG_MAX. */
-export async function followBuildLog(deploymentId: string, window: string, ended = false): Promise<void> {
-  const { build } = await readLog(deploymentId);
-  if (build.endsWith(CUT)) return;
-  // NUL is the one character Postgres text cannot hold.
-  let more = newLogText(build, window.replaceAll('\0', ''), ended);
-  if (!more) return;
-  if (build.length + more.length > BUILD_LOG_MAX) more = more.slice(0, Math.max(0, BUILD_LOG_MAX - build.length)) + CUT;
-  await db.insert(appDeploymentLogs).values({ deploymentId, buildLog: more })
+/**
+ * Add to the end of a release's log, before the app's own part. For what a later
+ * step printed: its caller takes the secrets out of that, then adds what it says
+ * about it, and bounds the whole. Nothing kept so far changes, so cursors stay right.
+ */
+export async function appendLog(tx: Tx, deploymentId: string, text: string): Promise<void> {
+  await tx.insert(appDeploymentLogs).values({ deploymentId, buildLog: text })
     .onConflictDoUpdate({ target: appDeploymentLogs.deploymentId, set: { buildLog: sql`${appDeploymentLogs.buildLog} || excluded.build_log` } });
 }
 
-export async function saveAppLog(deploymentId: string, text: string): Promise<void> {
-  const appLog = text.replaceAll('\0', '').slice(-APP_LOG_MAX);
-  if (!appLog.trim()) return;
-  await db.insert(appDeploymentLogs).values({ deploymentId, appLog })
+/**
+ * Append what a look at a build's output adds to a release's log, up to
+ * BUILD_LOG_MAX, without `secrets`: all the build was given, the same at every
+ * look. null: they cannot be told, so one line says that nothing is shown.
+ */
+export async function followBuildLog(tx: Tx, deploymentId: string, window: string, ended: boolean, secrets: string[] | null): Promise<void> {
+  const [l] = await tx.select({ build: appDeploymentLogs.buildLog }).from(appDeploymentLogs).where(eq(appDeploymentLogs.deploymentId, deploymentId)).limit(1);
+  const build = l?.build ?? '';
+  if (build.endsWith(CUT) || build.endsWith(NOT_SHOWN)) return;
+  const output = window.replaceAll('\0', ''); // the one character Postgres text cannot hold
+  let more = secrets ? newLogText(build, ended ? endedLog(output, secrets) : redact(uncut(output), secrets, true), ended, isCut(output)) : NOT_SHOWN;
+  if (!more) return;
+  if (build.length + more.length > BUILD_LOG_MAX) more = more.slice(0, Math.max(0, BUILD_LOG_MAX - build.length)) + CUT;
+  await appendLog(tx, deploymentId, more);
+}
+
+/** Keep the end of what the app itself printed, without `secrets` (null as above). It is the last thing in the log, and set once. */
+export async function saveAppLog(tx: Tx, deploymentId: string, text: string, secrets: string[] | null): Promise<void> {
+  if (!text.trim()) return;
+  const appLog = secrets ? redact(text.replaceAll('\0', ''), secrets).slice(-APP_LOG_MAX) : NOT_SHOWN;
+  await tx.insert(appDeploymentLogs).values({ deploymentId, appLog })
     .onConflictDoUpdate({ target: appDeploymentLogs.deploymentId, set: { appLog } });
 }
 
