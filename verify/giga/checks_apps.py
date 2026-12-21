@@ -120,6 +120,19 @@ def apps_on(ctx):
         _set(ctx, key, FLAG, old_flag is True)
 
 
+@check("apps.experimental_visibility", "lifecycle", kind="correctness", cost="light")
+def experimental_visibility(ctx):
+    """The experimental namespace matches the caller's grant; a denied or invalid create makes no resource."""
+    code, me, _ = ctx.req("GET", "/v1/auth/me", retry_503=False)
+    if code != 200 or not isinstance(me, dict):
+        raise Fail(f"GET /v1/auth/me -> {code}")
+    enabled = (me.get("features") or {}).get("appsEnabled") is True
+    for method, body, expected in (("GET", None, 200 if enabled else 404), ("POST", {}, 400 if enabled else 404)):
+        code, _, _ = ctx.req(method, "/v1/apps", body, retry_503=False)
+        if code != expected:
+            raise Fail(f"{method} /v1/apps with appsEnabled={enabled} -> {code}, want {expected}")
+
+
 @check("apps.deploys", "lifecycle", kind="correctness", cost="light", serial=True)
 def deploys(ctx):
     """An app made from an image goes live in the smallest VM an app may have, and its URL answers."""

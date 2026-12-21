@@ -65,6 +65,7 @@ import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { cachesRoute } from './api/caches';
 import { startVolumeS3LifecycleLoop, volumeS3Front } from './api/volumeS3';
 import { startVolApiStatsFlush, volApiTotals } from './vol/volApiStats';
+import { configureMetadataEvidence } from './vol/sharedfsEvidence';
 import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { browserRegionRouter, prefetchSandboxRegion, sandboxRegionRouter, volumeRegionRouter } from './crossRegionProxy';
@@ -537,6 +538,7 @@ process.env.PT_SOURCE_VERSION ??= SOURCE_VERSION;
 // Error tracking. Uses SOURCE_VERSION as the release so an error spike ties
 // back to the deploy that caused it. No-op until PT_SENTRY_DSN is set.
 initObservability({ release: SOURCE_VERSION });
+configureMetadataEvidence(() => cfgBool(K.SHAREDFS_METADATA_EVIDENCE));
 
 // Write a stable VERSION file once at boot. The tarball endpoint includes
 // it as ./VERSION via tar's filename arg + --transform. Written to /tmp so

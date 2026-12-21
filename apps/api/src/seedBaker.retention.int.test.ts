@@ -138,6 +138,26 @@ dbTest('an org\'s own template named live-browser-... is an ordinary template: a
   await wanted(id, true);
 });
 
+dbTest('refresh transfers warm-config fields, not a template build specification', async () => {
+  const { egressMeter } = await import('./db/egressMeter');
+  const id = await template(0);
+  const condition = { cmd: 'test -f /ready', timeoutSec: 17 };
+  const env = { SYNTHETIC_CAPTURE: 'kept' };
+  await pg`UPDATE templates SET build_spec = ${pg.json({ dockerfile: 'x'.repeat(1_000_000) })},
+    capture_condition = ${pg.json(condition)}, capture_env = ${pg.json(env)},
+    default_cpu = 2, default_ram_mb = 768, default_disk_gb = 3 WHERE id = ${id}`;
+  const bytes = () => egressMeter.totals().reduce((n, p) => n + p.bytes, 0);
+  const before = bytes();
+  await refreshStatefulTemplates();
+  const received = bytes() - before;
+  expect(snapshotConfigForTemplate(id, id)).toMatchObject({
+    templateId: id, ownerOrgId: orgId, cpu: 2, ramMb: 768, diskGb: 3,
+    readyCmd: condition.cmd, readyCmdTimeoutSec: 17, envVars: env,
+  });
+  console.log(JSON.stringify({ statefulRefreshReceivedBytes: received }));
+  expect(received).toBeLessThan(100_000);
+});
+
 // Burst vCPUs (config.ts sandboxBurstVcpus): the burst capture of an org's stateful template is on the
 // keep-list while the org holds the grant, so a host's evictor never takes it; once the grant goes, it leaves
 // the list and is reclaimed. The plain capture is kept either way.

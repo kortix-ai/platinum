@@ -1,0 +1,83 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "refusal-evidence",
+  "pr": 4784,
+  "commit": "fde53193594cd6ad488fa089238463cec79309e3",
+  "claim": "Opted-in user_denied alerts carry up to 5 aggregate refusal classes without changing critical detection or exporting caller text.",
+  "metrics": [
+    {
+      "name": "aggregate refusal groups attached to one synthetic alert",
+      "unit": "groups",
+      "before": 0,
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "Bun 1.4.2: bun test src/alert-cron-denials.int.test.ts on migrated Postgres 16; red: denialEvidence undefined, green: length 5"
+    },
+    {
+      "name": "Dev pattern occurrences in seven days before instrumentation",
+      "unit": "events",
+      "before": 7,
+      "n": 1,
+      "where": "dev",
+      "source": "Better Stack query source_id=2597178 source_type=exceptions: SELECT JSONExtractString(raw, 'environment') AS environment, count() AS occurrences, max(dt) AS last_seen FROM {{source}} WHERE dt >= {{start_time}} AND dt < {{end_time}} AND _pattern = '8d673ea4aad50017658be032ac4722a6d6d04c691eaa4339ffda56301c2b3579' GROUP BY environment; start=2026-12-14T13:34:29Z end=2026-12-21T13:34:29Z"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/alert-cron-denials.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/alert-cron-denials.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Bun 1.4.2: 0 pass, 1 fail; denialEvidence undefined at expected length 5. With change: 1 pass, 0 fail, 16 assertions."
+    },
+    {
+      "id": "verify/giga/checks_alert_cron.py::ops.user_denied_evidence",
+      "kind": "giga",
+      "command": "Exact registered rollback transaction payload executed locally with Bun 1.4.2 and migrated Postgres 16; Python detector tests via PYTHONPATH=verify/giga python3 -m unittest verify/giga/test_alert_cron.py",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "fde53193594cd6ad488fa089238463cec79309e3",
+      "result": "pass",
+      "detail": "183 alert unit tests, 2 transport tests, 58 related real-Postgres integration tests, 144 CI guards, 16 Python detector tests passed. API tsc --noEmit exit 0. This eval is targeted, not a full-suite pass.",
+      "source": "bun test scripts/alert-cron.test.ts; bun test scripts/alert-cron.evidence.test.ts; each src/alert-cron-*.int.test.ts separately; bun 1.3.14 test infra/ci; Python unittest; NODE_OPTIONS=--max-old-space-size=4096 bunx tsc --noEmit"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "fde53193594cd6ad488fa089238463cec79309e3",
+      "result": "pass",
+      "detail": "Baseline only: owned 1 CPU/512 MB Dev sandbox created, read-back running and agent_ready=true; exec printed pdev-krtx-5495-ok, exit 0. DELETE accepted; GET then answered 404 sandbox_not_found. This branch is not deployed.",
+      "source": "pdev api POST /v1/sandboxes; GET, POST /exec, DELETE, GET on owned sandbox in api-dev.platinum.dev"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "deployed dedicated-lane dynamic test and pre-prod gate",
+      "why": "No authorized dedicated-lane SSH/systemd transport in this sandbox. Exact rollback transaction payload passed locally, not the deployed orchestration."
+    },
+    {
+      "what": "original refusal root cause and 24-hour zero recurrence",
+      "why": "This is the intake-authorized evidence-recording slice, not a suppression or capacity fix. Follow-up KRTX-5885 owns diagnosis and the mature quiet-window query."
+    },
+    {
+      "what": "changed evidence on deployed Development",
+      "why": "Not deployed before merge and flags.user_denied_evidence is off by default. Local SQL, run and both transport boundaries are verified."
+    },
+    {
+      "what": "whole API unit suite green",
+      "why": "1048 files ran, 9 failed in unchanged browser suites; baseline reproduces 8 affected suites, the certificate test passed isolated at baseline and head. Full log summaries: 11341 pass, 22 fail."
+    }
+  ],
+  "rollback": "Set flags.user_denied_evidence false or revert this PR; no migration or resource changes.",
+  "links": [
+    "apps/api/src/alert-cron-denials.int.test.ts",
+    "verify/giga/checks_alert_cron.py",
+    "https://linear.app/kortix/issue/KRTX-5885"
+  ]
+}

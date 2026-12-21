@@ -1,0 +1,83 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "webhook-create-idempotency",
+  "pr": 4795,
+  "commit": "9db2ca24b1c710b718c23230f2dd0b5e9991623c",
+  "claim": "With the canary on, 2 identical webhook creates return 1 object and the original signing secret; a changed body returns 422 for the same org/key.",
+  "metrics": [
+    {
+      "name": "objects created for two identical webhook requests",
+      "unit": "objects",
+      "before": 2,
+      "after": 1,
+      "n": 2,
+      "where": "local",
+      "source": "Bun 1.4.2 test src/api/webhooks.idempotency.int.test.ts -t \"same org and key\": baseline c2a78e3fd returns distinct IDs/secrets; candidate returns identical 201 JSON."
+    },
+    {
+      "name": "shared Dev baseline objects created for three requests under one key",
+      "unit": "objects",
+      "before": 3,
+      "n": 3,
+      "where": "dev",
+      "source": "python3 /workspace/out/dev-probe.py: current shared Dev returns 201/201/201; each original/replay/changed-body request creates a distinct hook; all three deleted with 200."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/webhooks.idempotency.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=owned-postgres16 bun 1.4.2 test src/api/webhooks.idempotency.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Final tests copied to unchanged c2a78e3fd: selected original response, concurrency and mismatch cases 0 pass/3 fail. Candidate: 10 pass/0 fail/56 assertions."
+    },
+    {
+      "id": "verify/giga/checks_webhook_idempotency.py::webhooks.create_idempotency",
+      "kind": "giga",
+      "command": "PYTHONPATH=verify/giga GIGA_ADMIN_TOKEN=synthetic-local: create_idempotency on HTTP3122 proxy; admin writes process3120, webhook creates process3121 with20s refresh; dynamic-two-process.log",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "9db2ca24b1c710b718c23230f2dd0b5e9991623c",
+      "result": "pass",
+      "detail": "Candidate bundle in one owned 1CPU/512MB Dev guest with owned Postgres:9pass/0fail/54assertions; regional source-child test excluded from bundle and full10pass locally. Deleted; GET404. Not shared CP rollout proof.",
+      "source": "python3 /workspace/out/run-dev-candidate.py; dev-candidate-sanitized.json: setup_exit0,test_exit0,resultpass,cleanup_get_status404; candidate9db2ca24b1c7."
+    },
+    {
+      "kind": "ci",
+      "commit": "9db2ca24b1c710b718c23230f2dd0b5e9991623c",
+      "result": "pass",
+      "detail": "Owned Postgres16 through real Hono/drizzle:10tests pass,56assertions; two-process HTTP dynamic check waits25s and records1webhook per key. No shared control-plane enablement.",
+      "source": "green-audit.log; dynamic-local.log; tsc-audit.exit=0; adjacent-final2.log:8 files/0 failures; guards.log:144 pass; evidence-tests.log:97 tests OK."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Shared control-plane and Production fix enablement",
+      "why": "No deployment dispatched or shared flag changed. Dev baseline still creates3hooks. Candidate passed9tests in an owned Dev guest; full10tests pass locally. No Production or Staging mutation."
+    },
+    {
+      "what": "Pre-prod gate and load latency",
+      "why": "No release workflow or load lane dispatched. No performance gain claimed."
+    },
+    {
+      "what": "Complete API unit suite green",
+      "why": "1049 files:8 Chromium-dependent files failed; every failing file reproduced on unchanged main. origins rerun13pass/1fail on both. Changed route and adjacent checks pass."
+    },
+    {
+      "what": "Full original cross-surface global namespace",
+      "why": "This is the bounded webhook slice, Refs KRTX-4610 only. Native/secret/Daytona/E2B org-key arbitration and 24-hour regional commit fencing are KRTX-5887."
+    }
+  ],
+  "rollback": "Disable flags.webhook_create_idempotency and unset per-org webhookCreateIdempotency, then revert this PR through main. Leave additive receipt table in place; no secret copied there.",
+  "links": [
+    "apps/api/src/api/webhooks.idempotency.int.test.ts",
+    "https://linear.app/kortix/issue/KRTX-4610",
+    "https://linear.app/kortix/issue/KRTX-5887"
+  ]
+}

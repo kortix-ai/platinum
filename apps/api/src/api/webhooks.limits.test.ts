@@ -40,7 +40,9 @@ test('the test route takes the pace before it delivers; admins are not held', as
   expect(route.indexOf('takeWebhookTest(')).toBeGreaterThan(0);
   expect(route.indexOf('takeWebhookTest(')).toBeLessThan(route.indexOf('deliverToHook('));
   expect(route.slice(0, route.indexOf('takeWebhookTest('))).toContain("auth.role !== 'admin'");
-  const create = src.slice(src.indexOf(".post('/'"), src.indexOf(".post('/'") + 600);
+  // Replay precedes new-body validation; bound this guard by the create
+  // handler, not a byte offset that depended on the old shorter preamble.
+  const create = src.slice(src.indexOf(".post('/'"), src.indexOf(".get('/'"));
   expect(create).toContain('url:    hookUrl');
 });
 

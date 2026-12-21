@@ -1,0 +1,101 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "experimental-prototypes",
+  "pr": 4806,
+  "commit": "1a9c7cd345708948e044c576c67f2e6fc68bff94",
+  "claim": "Apps denies 9 disabled callback combinations before OAuth and pauses revoked deployments while retiring release-command VMs; GPU grants stay default-off.",
+  "metrics": [
+    {
+      "name": "Ungrantable callback reached OAuth with Apps on and no organization grant",
+      "unit": "cases",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "bun 1.4.2 test src/api/apps.experimental.test.ts: red-before fix response 403 from OAuth instead of 404; after fix disabled callbacks all 404 and exchanges=0"
+    },
+    {
+      "name": "Revoked queued deployment cases producing a template or application VM",
+      "unit": "cases",
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55432/platinum_test bun 1.4.2 test src/apps/deploy.int.test.ts -t 'revok': force each absent/false/zero grant due and observe completed claim; status queued, template_id and sandbox_id null"
+    },
+    {
+      "name": "Default-off Dev prototype requests refused without creating resources",
+      "unit": "requests",
+      "after": 2,
+      "n": 2,
+      "where": "dev",
+      "source": "pdev api GET /v1/apps => 404 not_found; pdev api POST /v1/sandboxes '{\"name\":\"pdev-KRTX-5882-gpu-denied\",\"cpu\":1,\"ram_mb\":512,\"gpus\":1}' => 403 gpu_not_enabled, requested_gpus=1"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/apps.experimental.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun 1.4.2 test src/api/apps.experimental.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Callback with global Apps on and no org grant reached OAuth and returned 403 instead of 404; after fix 2 tests pass with 27 assertions."
+    },
+    {
+      "id": "apps/api/src/apps/deploy.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55432/platinum_test bun 1.4.2 test src/apps/deploy.int.test.ts -t 'revok'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Before grant check queued work became building with a template id. Without release VM retirement line, revocation during release timed out waiting for VM deletion. Final 2 tests pass with 8 assertions."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.gpu.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55432/platinum_test bun 1.4.2 test src/api/sandboxes.gpu.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_apps.py::apps.experimental_visibility",
+      "kind": "giga",
+      "command": "PYTHONPATH=verify/giga python3: Ctx(Target(name=dev, api=https://api-dev.platinum.dev, key from PLATINUM_DEV_API_KEY)); experimental_visibility(ctx)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "1a9c7cd345708948e044c576c67f2e6fc68bff94",
+      "result": "pass",
+      "detail": "Development compatibility observation from this checkout: existing Apps 404 and GPU 403 default-off contracts hold. Dev was not running this unmerged patch; positive opt-in and patched callback/worker are proven locally, not claimed deployed.",
+      "source": "pdev api GET /v1/apps and pdev api POST /v1/sandboxes with 1 CPU, 512 MB, gpus=1; recorded in PR terminal video and Dev denial screenshot"
+    },
+    {
+      "kind": "ci",
+      "commit": "1a9c7cd345708948e044c576c67f2e6fc68bff94",
+      "result": "pass",
+      "detail": "Local CI-equivalent affected suites: deploy 28 pass, release-command 47 pass, API typecheck exit 0. Complete initial API unit run had 8 unrelated failing browser files reproduced at base; not represented as a passing eval.",
+      "source": "Bun 1.4.2 scripts/test-files.sh /workspace/review-int-files 2 for deploy.int.test.ts and releaseCmd.int.test.ts; NODE_OPTIONS=--max-old-space-size=4096 bun x tsc --noEmit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "positive Dev opt-in and patched runtime behavior",
+      "why": "Dev operator key unavailable; registered visibility check passed against existing default-off Dev. Local real route and queue tests prove opt-in and changed behavior. No Dev deployment claimed."
+    },
+    {
+      "what": "pre-prod gate on this PR head",
+      "why": "Development agents do not dispatch or operate the staging/load release lane. The release gate runs the registered dynamic check later."
+    },
+    {
+      "what": "physical GPU provisioning and positive Dev GPU opt-in",
+      "why": "Issue explicitly excludes provisioning. GPU lifecycle uses a real Postgres host-command fixture, not physical hardware; the provided Dev key cannot change admin grants."
+    }
+  ],
+  "rollback": "Revert the PR. Existing Apps master flag/org grant and GPU org grant can be turned off by an authorized operator; no new flag, migration or provisioning exists. Managed PI flag remains unchanged.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4806",
+    "docs/internal/experimental-prototypes.md"
+  ]
+}

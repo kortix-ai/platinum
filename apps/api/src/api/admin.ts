@@ -2105,7 +2105,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
-  // GPU feature toggle. Stored in bauth_organization.metadata.gpuEnabled
+  // EXPERIMENTAL GPU sandbox feature toggle (absent/false = off).
+  // Stored in bauth_organization.metadata.gpuEnabled
   // beside the org's other keys (orgMetadata.ts).
   //   POST /internal/admin/orgs/:id/gpu-enabled  {"enabled": true|false}
   .post('/orgs/:id/gpu-enabled', async (c) => {

@@ -171,6 +171,7 @@ export async function handleGithubCallback(c: any): Promise<Response> {
   const caller = await authenticateRequest(undefined, undefined, c.req.raw).catch(() => null);
   const refusal = checkConnectCaller(st, caller);
   if (refusal) return c.html(`<p>${refusal}</p>`, 403);
+  if (!appsEnabled(st.orgId)) return c.text('not found', 404);
   const orgId = st.orgId;
   // installation_id is a query parameter anyone can type: the signed state only
   // proves WHICH org receives the binding, not that the caller may bind THIS
