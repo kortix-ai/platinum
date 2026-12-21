@@ -846,7 +846,7 @@ func writeDiskOnlyStopMeta(sandboxID string, v *vmEntry, snapDir string, cpu, ra
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return err
 	}
-	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, CpuMax: stopMetaCPUMax(sandboxID, cpu), Gpus: gpusOf(sandboxID), Cid: v.vsockCid, DiskOnly: true}
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, CpuMax: stopMetaCPUMax(sandboxID, cpu), Gpus: v.gpus, Cid: v.vsockCid, DiskOnly: true}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
 		return err
@@ -994,6 +994,46 @@ func recoverMissingStopMeta(sandboxID, jailDir string, cpu, ramMb, gpus int, cid
 	_ = os.Remove(ondemandMarkerPath(jailDir))
 	log.Printf("[host-agent] sandbox %s: no stop-meta but the rootfs was kept; recovered as a disk-only stop (cold boot, cpu=%d ram=%dMB)", sandboxID, cpu, ramMb)
 	return true, nil
+}
+
+// reconcileStopMetaGPUs settles how many GPUs the start claims, between the
+// stop's record and the count the control plane asks for (0: it named none).
+// Only the record's silence is filled in: a stop by an agent from before the
+// field, or a VM that died with no stop of its own. Any other difference fails
+// the start: a sandbox must not come back with devices missing and no word of it.
+// Requires the snapshot lifecycle lock.
+func reconcileStopMetaGPUs(sandboxID, jailDir string, gpus int) error {
+	if gpus <= 0 {
+		return nil
+	}
+	path := filepath.Join(jailDir, "stop-snap", "stop-meta.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read stop-meta: %w", err)
+	}
+	var meta stopSnapMeta
+	if err := json.Unmarshal(b, &meta); err != nil {
+		return fmt.Errorf("stop-meta: %w", err)
+	}
+	if meta.Gpus == gpus && meta.DiskOnly {
+		return nil
+	}
+	if !meta.DiskOnly {
+		return fmt.Errorf("gpu_mismatch: the start asks for %d GPU(s) and the stop saved a memory image, which cannot have any", gpus)
+	}
+	if meta.Gpus != 0 {
+		return fmt.Errorf("gpu_mismatch: the start asks for %d GPU(s) and the sandbox stopped with %d", gpus, meta.Gpus)
+	}
+	meta.Gpus = gpus
+	mb, _ := json.Marshal(meta)
+	if err := os.WriteFile(path+".tmp", mb, 0644); err != nil {
+		return err
+	}
+	if err := os.Rename(path+".tmp", path); err != nil {
+		return err
+	}
+	log.Printf("[host-agent] sandbox %s: its stop-meta names no GPU; starting with the %d the control plane asks for", sandboxID, gpus)
+	return nil
 }
 
 // guestWedged reports whether a guest is too wedged to memory-snapshot safely:
@@ -1218,7 +1258,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 
 	// A passed-through GPU's state is in the device, which no memory image can
 	// hold: the next start cold-boots the kept disk and claims a GPU again.
-	if gpusOf(sandboxID) > 0 {
+	if v.gpus > 0 {
 		timing.mode = "disk_only"
 		return stopDiskOnly(sandboxID, v, "the sandbox has a GPU; the next start cold-boots the kept disk", token)
 	}
@@ -1789,6 +1829,7 @@ func stampForceTerminatedStop(jailDir, captureToken string) error {
 func forceKillWedgedCHFromDisk(sandboxID string) error {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	apiSock := filepath.Join(jailDir, "api.sock")
+	gpuClaim := gpuClaimOf(sandboxID) // of the VM killed below, not of a later one
 
 	// Recover tap + ip from the wedged CH's own argv BEFORE we kill it. cmdline is
 	// NUL-separated argv; the tokens we baked at launch are:
@@ -1837,7 +1878,7 @@ func forceKillWedgedCHFromDisk(sandboxID string) error {
 			"(uninterruptible I/O wedge); guest IP %q and tap %q NOT released because the VM is still running",
 			sandboxID, survivors, chKillVerifyTimeout, ip, tap)
 	}
-	releaseGPUs(sandboxID)
+	releaseGPUs(gpuClaim)
 	// Reclaim the network resources the dead CH was holding.
 	if tap != "" {
 		teardownTAP(tap)

@@ -56,7 +56,7 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	if !ok {
 		return nil, fmt.Errorf("sandbox %s not running on this host", sandboxID)
 	}
-	if gpusOf(sandboxID) > 0 { // the control plane refuses this first
+	if v.gpus > 0 { // the control plane refuses this first
 		return nil, fmt.Errorf("gpu_unsupported: a sandbox with a GPU cannot be snapshotted")
 	}
 

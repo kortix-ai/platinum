@@ -241,7 +241,7 @@ func TestBurstIsDecidedBeforeEveryLaunch(t *testing.T) {
 		t.Fatal("a resize's restart must boot the burst it is sent")
 	}
 	pz := readSource(t, "pause.go")
-	if !strings.Contains(pz, "CpuMax: stopMetaCPUMax(sandboxID, cpu), Gpus: gpusOf(sandboxID), Cid: v.vsockCid, DiskOnly: true") ||
+	if !strings.Contains(pz, "CpuMax: stopMetaCPUMax(sandboxID, cpu), Gpus: v.gpus, Cid: v.vsockCid, DiskOnly: true") ||
 		!strings.Contains(pz, "noteBurstAsk(sandboxID, meta.CpuMax)") {
 		t.Fatal("a disk-only stop keeps the burst floor and its start boots it")
 	}
