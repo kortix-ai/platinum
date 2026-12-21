@@ -2,6 +2,8 @@
 
 Most targets have no GPU, or an organization without access; there the refusal is the contract.
 verify/p1-wave11-gpu-sandbox-e2e.sh is the full proof for a GPU host."""
+import secrets
+
 from core import Fail, check
 import gutil as g
 
@@ -35,3 +37,43 @@ def gpu_create_or_refuse(ctx):
     again = ctx.exec(sid, SEE)[0].strip()
     if again != seen:
         raise Fail(f"after stop and start the guest sees {again!r}, before it {seen!r}")
+
+
+@check("gpu.size_ceilings", "lifecycle")
+def gpu_size_ceilings(ctx):
+    """64 vCPU and 256 GB are sizes a sandbox may ask for with a GPU only. Without one, a size past 16 vCPU, 32 GB or
+    100 GB is refused by name, before the image it brings is built. Needs no GPU: access and room may refuse the rest."""
+    # A default no other image spec has, to find a template built for these requests.
+    mark = 2000 + secrets.randbelow(20000)
+    image = {"base_image": "python:3.12-slim", "default_ram_mb": mark}
+    for field, asked, cap in (("cpu", 17, 16), ("ram_mb", 32769, 32768), ("disk_gb", 101, 100)):
+        body = {k: v for k, v in ctx.create_body(wait=False).items() if k not in ("template", "cpu", "ram_mb", "disk_gb")}
+        code, b = _ask(ctx, {**body, "image": image, field: asked})
+        if code != 400 or (b.get("code"), b.get("field"), b.get("cap")) != ("spec_over_tier_cap", field, cap):
+            raise Fail(f"{field}={asked} without a GPU -> HTTP {code}: {str(b)[:200]}, want 400 spec_over_tier_cap at {cap}")
+    code, rows, _ = ctx.req("GET", "/v1/templates")
+    if code != 200 or not isinstance(rows, list):
+        raise Fail(f"template list -> HTTP {code}: {str(rows)[:200]}")
+    built = [t["id"] for t in rows if mark in (t.get("default_ram_mb"), t.get("defaultRamMb"))]
+    if built:
+        raise Fail(f"a refused size had its image built first: {built}")
+
+    code, b = _ask(ctx, ctx.create_body(shape=(65, 262144, 10), wait=False, gpus=1))
+    if code != 400:
+        raise Fail(f"cpu=65 with a GPU -> HTTP {code}: {str(b)[:200]}, want 400")
+    code, b = _ask(ctx, ctx.create_body(shape=(64, 262144, 10), wait=False, gpus=1))
+    # Past the size check: made, or refused for the plan, access, pool or room. A size nobody may have is 400 bad_request.
+    if code not in (200, 201, 202) and (code, b.get("code")) not in (
+            (400, "spec_over_tier_cap"), (403, "gpu_not_enabled"), (429, "pool_exceeded"), (503, "capacity")):
+        raise Fail(f"64 vCPU and 256 GB with a GPU -> HTTP {code}: {str(b)[:200]}")
+    ctx.note(f"64 vCPU and 256 GB with a GPU: HTTP {code} {b.get('code') or 'created'}")
+
+
+def _ask(ctx, body):
+    """One create; a sandbox it makes is cleaned up. A 503 is an answer, not a reason to ask again."""
+    ctx.reserve()
+    code, b, _ = ctx.req("POST", "/v1/sandboxes", body, timeout=300, retry_503=False)
+    b = b if isinstance(b, dict) else {}
+    if code in (200, 201, 202) and b.get("id"):
+        ctx.adopt(b["id"])
+    return code, b
