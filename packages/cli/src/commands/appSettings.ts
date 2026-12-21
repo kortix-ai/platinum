@@ -39,6 +39,10 @@ export function settingsOf(args: Record<string, any>): Record<string, unknown> {
   if (args.env || args.secret) body.runtime_env = { ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
   if (args['build-env']) body.build_env = parseEnv(args['build-env'], 'build-env');
   if (args.region !== undefined) body.region = args.region;
+  if (args.access !== undefined) body.access_mode = args.access;
+  // The variable is for a rule that needs it: `--access public` leaves it alone, no --access at all is refused below.
+  const secret = args['access-secret'] ?? (args.access === 'public' ? undefined : process.env.PT_APP_ACCESS_SECRET || undefined);
+  if (secret !== undefined) body.access_secret = secret;
   return body;
 }
 
@@ -52,8 +56,9 @@ const variables = (what: string) => (env: EnvIn): string | null => {
   }
   return null;
 };
-/** The API's limits (apps/api/src/api/apps.ts CreateBody, apps/env.ts). */
-const LIMITS: Record<string, (v: any) => string | null> = {
+const isProtected = (mode: unknown) => mode === 'password' || mode === 'token';
+/** The API's limits (apps/api/src/api/apps.ts CreateBody and accessEdit, apps/env.ts, apps/access.ts), each given its value and the whole body. */
+const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string | null> = {
   slug: (v) => (/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(v) ? null : 'an app name is up to 63 lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
   port: whole('the port', 1, 65535),
   health_path: upTo('the health path', 512),
@@ -61,12 +66,18 @@ const LIMITS: Record<string, (v: any) => string | null> = {
   ram_mb: whole('--ram', 128, 32768),
   region: upTo('the region', 64),
   runtime_env: variables('--env or --secret'), build_env: variables('--build-env'),
+  access_mode: (v, body) => (v !== 'public' && !isProtected(v) ? '--access is public, password or token'
+    : isProtected(v) && body.access_secret === undefined ? `--access ${v} needs the ${v}: give --access-secret, or set PT_APP_ACCESS_SECRET` : null),
+  // Refused, never dropped: without a rule that uses it, the app would be created open to anyone.
+  access_secret: (v, body) => (!isProtected(body.access_mode) ? '--access-secret, or PT_APP_ACCESS_SECRET, needs --access password or --access token; to leave the app open to anyone, give --access public alone'
+    : v.length < 8 || v.length > 512 ? `the ${body.access_mode} must be 8 to 512 characters`
+    : body.access_mode === 'token' && !/^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(v) ? 'a token is sent in a request header: use printable ASCII, with no space at either end' : null),
   source: (v) => upTo('the Dockerfile\'s path', 256)(v.dockerfile),
 };
 /** The body, once every setting in it is one the API takes. Call it with what will be sent, before anything is uploaded. */
 export function checkSettings<T extends Record<string, unknown>>(body: T): T {
   for (const [k, v] of Object.entries(body)) {
-    const bad = LIMITS[k]?.(v);
+    const bad = LIMITS[k]?.(v, body);
     if (bad) throw new CliError(bad);
   }
   return body;

@@ -8,6 +8,7 @@ import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
 import { canonicalJson, sha256hex } from '../idempotency';
+import { forgetAppRoute } from '../previewRouteCache';
 import { plainRepoUrl } from '../repoUrl';
 import { maskEnv } from './env';
 import { resolveCommit } from './git';
@@ -134,7 +135,7 @@ async function afterwards(appId: string): Promise<void> {
 export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, make?: (g: Tx) => Promise<unknown>): Promise<T> {
   let asked: { ref: unknown; commit: DeployCommit | null } | null = null;
   for (let asks = 0; ; asks++) {
-    let wrote = false;
+    const wrote: AppRow[] = [];
     try {
       const out = await db.transaction(async (tx) => {
         await lockApp(tx, appId);
@@ -146,7 +147,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, mak
           const x: Acting = {
             app, tx,
             save: async (patch) => {
-              wrote = true;
+              wrote.push(x.app);
               const [row] = await g.update(apps).set({ ...patch, updatedAt: new Date(Math.max(Date.now(), x.app.updatedAt.getTime() + 1)) }).where(eq(apps.id, appId)).returning();
               return x.app = row!;
             },
@@ -156,13 +157,17 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, mak
               if (!asked || !sameAs(asked.ref, refOf(source))) throw new AskRepository(app.orgId, source);
               return asked.commit;
             },
-            queue: (o) => { wrote = true; return queue(tx, x.app, o); },
+            queue: (o) => { wrote.push(x.app); return queue(tx, x.app, o); },
           };
           return work(x);
         };
         return GLOBAL_DB_IS_SEPARATE ? dbGlobal.transaction(onApp) : onApp(tx);
       });
-      if (wrote) await afterwards(appId);
+      if (wrote[0]) {
+        // Its address may answer something else now: the next request here asks.
+        forgetAppRoute(wrote[0]);
+        await afterwards(appId);
+      }
       return out;
     } catch (e) {
       if (!(e instanceof AskRepository)) throw e;
@@ -373,13 +378,20 @@ export function deploymentView(d: DeploymentRow) {
 /** What a mutation that queued a release says about it. */
 export const deploymentRef = (d: DeploymentRow) => ({ id: d.id, seq: d.seq, status: d.status });
 
-/** For ?wait_for_state=live: the release once it ended (or as it is when the wait ran out). */
+/**
+ * For ?wait_for_state=live: the release once it ended (or as it is when the wait ran out). Another process may have
+ * done the switch, so this one forgets the app's route: who is told it is live and asks again here gets that release.
+ */
 export async function waitForEnd(id: string, maxMs = 20 * 60_000): Promise<DeploymentRow> {
   const until = Date.now() + maxMs;
   for (;;) {
     const [d] = await db.select().from(appDeployments).where(eq(appDeployments.id, id)).limit(1);
     if (!d) throw new AppGone();
-    if (!(PENDING as string[]).includes(d.status) || Date.now() > until) return d;
+    if (!(PENDING as string[]).includes(d.status) || Date.now() > until) {
+      const [a] = await db.select({ id: apps.id, slug: apps.slug }).from(apps).where(eq(apps.id, d.appId)).limit(1);
+      if (a) forgetAppRoute(a);
+      return d;
+    }
     await Bun.sleep(1000);
   }
 }
