@@ -161,11 +161,30 @@ export class Rig {
     return new Response(`sandbox ${hint.id}`, { status: plan.status ?? 200, headers: { 'x-pt-edge-served': '1' } });
   }
 
+  /** A call to /v1/sandboxes as the organization's owner makes it. */
+  async sandbox(method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
+    const { sandboxesRoute } = await import('../api/sandboxes');
+    const { loopback } = await import('./loopback');
+    return loopback(sandboxesRoute, { orgId: this.org, role: 'org', apiKeyId: null, orgRole: 'owner', scopes: ['*'] } as any, method, path, { body });
+  }
   /** A call to /v1/sandboxes as the edge makes it, with its host's key. */
   async asEdge(method: string, path: string): Promise<{ status: number; body: any }> {
     const { sandboxesRoute } = await import('../api/sandboxes');
     const { loopback } = await import('./loopback');
     return loopback(sandboxesRoute, { role: 'host', hostId: this.host, orgId: 'org_admin', apiKeyId: 'key_rig' } as any, method, path);
+  }
+  /** Run `during` while something this process does waits for `table`, then let it go on. Answers what `work` did. */
+  async whileWaitingFor<T>(table: string, work: () => Promise<T>, during: () => Promise<void>): Promise<T> {
+    const held = await this.pg.reserve();
+    try {
+      await held`BEGIN`;
+      await held.unsafe(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`);
+      const working = work();
+      await this.until(`something to wait for ${table}`, async () => (await this.pg`SELECT 1 FROM pg_locks WHERE relation = ${table}::regclass AND NOT granted`).length > 0);
+      await during();
+      await held`COMMIT`;
+      return await working;
+    } finally { await held`ROLLBACK`.catch(() => {}); held.release(); }
   }
   /** The edge's POST /v1/sandboxes/:id/resume. */
   async resume(id: string): Promise<{ status: number; body: any }> {

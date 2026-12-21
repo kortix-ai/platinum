@@ -32,7 +32,7 @@ import { logPage, logText, readLog } from '../apps/log';
 import { GitSourceError, resolveCommit } from '../apps/git';
 import { carryOut, markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { Refused, platform } from '../apps/platform';
-import { sleepMinutesOf } from '../apps/sleep';
+import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
 import { PENDING, isRestarting, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow } from '../apps/state';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { servedHere } from '../crossRegionProxy';
@@ -875,10 +875,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       autoDeployHold: 'rollback', stoppedAt: null, updatedAt: new Date(),
     }).where(eq(apps.id, app.id));
     await audit(auth, 'app.rollback', app.id, c);
-    const d = await enqueueDeploy(app.id, { trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id,
-      // Takes effect as it goes live: what serves until then sleeps and wakes by its own. A
-      // release from before the policy, with or without a recorded shape, was always on.
-      sleepAfterMinutes: target.config?.sleep_after_minutes ?? null });
+    const d = await enqueueDeploy(app.id, { trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id });
     return queued(c, d, c.req.query('wait_for_state') === 'live' ? { rolled_back_to: target.seq } : { rolling_back_to: target.seq });
   }))
 
@@ -1004,6 +1001,7 @@ async function stopApp(c: any): Promise<Response> {
   await cancelPending(app.id, 'the app was stopped');
   await markUnknown(app.id);
   await platform.neverWakeOnVisit(d, app.currentSandboxId!);
+  await takeBackVisit(app.currentSandboxId!);
   const r = await platform.stopVm(d, app.currentSandboxId!);
   const state = await refreshAppState(app.id);
   // Already down; or on its way up, woken just before: stopped as soon as it is.

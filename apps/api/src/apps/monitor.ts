@@ -46,8 +46,30 @@ export function __setMonitorPlatformForTests(p: Partial<Platform> | null): void 
 
 type Runtime = typeof appRuntime.$inferSelect;
 
-async function write(appId: string, patch: Partial<typeof appRuntime.$inferInsert>): Promise<void> {
+type Patch = Partial<typeof appRuntime.$inferInsert>;
+async function write(appId: string, patch: Patch): Promise<void> {
   await db.insert(appRuntime).values({ appId, ...patch }).onConflictDoUpdate({ target: appRuntime.appId, set: patch });
+}
+
+/**
+ * The row as one look at the app found it. What the look concludes is written
+ * only if nobody wrote the row since: a probe can take seconds, and the owner's
+ * restart, start or stop in the meantime is the newer word. `rev` is the row's
+ * version in the database; null = there was no row.
+ */
+type Seen = { appId: string; rt: Runtime | undefined; rev: string | null };
+const REV = sql<string>`${appRuntime}.xmin::text`;
+async function look(appId: string): Promise<Seen> {
+  const [r] = await db.select({ rt: appRuntime, rev: REV }).from(appRuntime).where(eq(appRuntime.appId, appId)).limit(1);
+  return { appId, rt: r?.rt, rev: r?.rev ?? null };
+}
+/** False = overtaken, and nothing was written: the next look starts from what is there now. */
+async function conclude(seen: Seen, patch: Patch): Promise<boolean> {
+  const [r] = seen.rev === null
+    ? await db.insert(appRuntime).values({ appId: seen.appId, ...patch }).onConflictDoNothing().returning({ rev: REV })
+    : await db.update(appRuntime).set(patch).where(and(eq(appRuntime.appId, seen.appId), sql`${REV} = ${seen.rev}`)).returning({ rev: REV });
+  if (r) seen.rev = r.rev;
+  return !!r;
 }
 
 const FRESH = { unhealthySince: null, restarts: 0, nextRestartAt: null, detail: null };
@@ -61,6 +83,8 @@ export const markRestarting = (appId: string, cold = false) => write(appId, { ..
 /** How long until the next recovery may run, after `done` of them. */
 export const backoffMs = (done: number): number => Math.min(HEALTH.maxBackoffMs, HEALTH.firstBackoffMs * 2 ** done);
 
+/** Down, with a disk to start from. */
+const DOWN = ['stopped', 'archived', 'failed-start'];
 /** On its way to another state. */
 const MOVING = ['provisioning', 'starting', 'stopping', 'migrating', 'unarchiving', 'resuming', 'archiving'];
 
@@ -68,7 +92,8 @@ const MOVING = ['provisioning', 'starting', 'stopping', 'migrating', 'unarchivin
 export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
   const d = await liveRelease(app);
   if (!d || !app.currentSandboxId) return;
-  const [rt] = await db.select().from(appRuntime).where(eq(appRuntime.appId, app.id)).limit(1);
+  const seen = await look(app.id);
+  const { rt } = seen;
   const vm = await on.vmState(app.currentSandboxId);
 
   if (app.stoppedAt) {
@@ -76,55 +101,62 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
     if (vm.state === 'running') await on.stopVm(d, app.currentSandboxId);
     return;
   }
-  await keepSleepPolicy(app, d, vm);
+  // Setting its timer, or starting it, goes by the app as its owner last wrote it: a region's copy may be behind.
+  if (offPolicy(app, vm) || (DOWN.includes(vm.state) && sleepMinutesOf(app) === 0)) {
+    const written = await fresh(app.id);
+    if (!written || written.stoppedAt || written.currentSandboxId !== app.currentSandboxId) return;
+    app = written;
+    if (offPolicy(app, vm)) await setSleepPolicy(app, d);
+  }
   if (isRestarting(rt?.detail) && (await step(app, d, rt!.detail!, vm)).took) return;
   if (vm.state === 'running') {
     const cfg = releaseConfig(d, app);
-    const seen = await on.probe(app.currentSandboxId, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) });
-    await sample(app, rt, now);
-    const ok = seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth);
+    const answer = await on.probe(app.currentSandboxId!, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) });
+    const ok = answer.kind === 'answered' && passes(answer.status, cfg.health_allow_auth);
     // It went down after it was read, to sleep or stopped: the answer says nothing about the app.
-    if (!ok && (await on.vmState(app.currentSandboxId)).state !== 'running') return;
-    if (seen.kind === 'unreachable') return write(app.id, { health: 'unknown', detail: seen.detail, checkedAt: now });
+    if (!ok && (await on.vmState(app.currentSandboxId!)).state !== 'running') return;
+    if (answer.kind === 'unreachable') { await conclude(seen, { health: 'unknown', detail: answer.detail, checkedAt: now }); return sample(app, rt, now); }
     if (ok) {
       const since = rt?.health === 'healthy' && rt.healthySince ? rt.healthySince : now;
       const settled = now.getTime() - since.getTime() >= HEALTH.settledMs;
-      return write(app.id, { health: 'healthy', detail: null, checkedAt: now, healthySince: since, unhealthySince: null, ...(settled ? { restarts: 0, nextRestartAt: null } : {}) });
+      await conclude(seen, { health: 'healthy', detail: null, checkedAt: now, healthySince: since, unhealthySince: null, ...(settled ? { restarts: 0, nextRestartAt: null } : {}) });
+      return sample(app, rt, now);
     }
-    const detail = seen.kind === 'answered' ? `${cfg.health_path} answered ${seen.status}` : seen.detail;
+    const detail = answer.kind === 'answered' ? `${cfg.health_path} answered ${answer.status}` : answer.detail;
     const since = rt?.unhealthySince ?? now;
     const sick = now.getTime() - since.getTime() >= HEALTH.unhealthyMs;
     // One bad answer is not an outage: it reads unhealthy once it has lasted.
-    await write(app.id, { health: sick ? 'unhealthy' : rt?.health ?? 'unknown', detail, checkedAt: now, unhealthySince: since, healthySince: null });
-    if (sick) await recover(app, rt, now, async () => {
+    if (!await conclude(seen, { health: sick ? 'unhealthy' : rt?.health ?? 'unknown', detail, checkedAt: now, unhealthySince: since, healthySince: null })) return;
+    if (sick) await recover(seen, now, async () => {
       const r = await on.stopVm(d, app.currentSandboxId!);
       if (r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress') return NOT_OURS;
       // The next look finds it stopped and starts it: nothing to lose if this process goes away in between.
       return r.status < 400 ? null : refusalText(r);
     }, 'restarted');
-    return;
+    return sample(app, rt, now);
   }
   if (MOVING.includes(vm.state)) {
-    return write(app.id, { health: 'unknown', detail: isRestarting(rt?.detail) ? rt!.detail : `the VM is ${vm.state}`, checkedAt: now });
+    await conclude(seen, { health: 'unknown', detail: isRestarting(rt?.detail) ? rt!.detail : `the VM is ${vm.state}`, checkedAt: now });
+    return;
   }
   // Asleep: stopped for idleness, with its memory. The next request wakes it,
   // and the monitor must not. A cold restart's stop is not sleep.
   if (vm.state === 'stopped' && sleepMinutesOf(app) > 0 && !isRestarting(rt?.detail)) {
     // Written once as it falls asleep, not on every look at a sleeping app.
-    if (rt?.health !== 'sleeping') await write(app.id, { health: 'sleeping', detail: SLEEPING, checkedAt: now, unhealthySince: null, healthySince: null });
+    if (rt?.health !== 'sleeping') await conclude(seen, { health: 'sleeping', detail: SLEEPING, checkedAt: now, unhealthySince: null, healthySince: null });
     return;
   }
   // Down.
-  const gone = vm.state === 'gone' || (vm.state !== 'stopped' && vm.state !== 'archived' && vm.state !== 'failed-start');
-  await write(app.id, { health: 'unhealthy', detail: gone ? 'the VM no longer exists' : `the VM is ${vm.state}`, checkedAt: now, unhealthySince: rt?.unhealthySince ?? now, healthySince: null });
+  const gone = !DOWN.includes(vm.state);
+  if (!await conclude(seen, { health: 'unhealthy', detail: gone ? 'the VM no longer exists' : `the VM is ${vm.state}`, checkedAt: now, unhealthySince: rt?.unhealthySince ?? now, healthySince: null })) return;
   const rebuild = () => bootAgain(app, d);
   const start = async () => {
     const r = await startLive(app, d);
     if (r && r.status >= 400) return refusalText(r);
-    await write(app.id, { health: 'unknown', unhealthySince: null });
+    await conclude(seen, { health: 'unknown', unhealthySince: null });
     return null;
   };
-  await recover(app, rt, now, gone ? rebuild : start, gone ? 'booted again' : 'started');
+  await recover(seen, now, gone ? rebuild : start, gone ? 'booted again' : 'started');
 }
 
 /** Boot the live release again, from its template. */
@@ -161,7 +193,8 @@ async function step(app: AppRow, d: DeploymentRow, detail: string, vm: VmState):
   if (vm.state === 'running') {
     if (detail !== COLD_RESTART) return { took: false };
     const r = await on.stopVm(d, app.currentSandboxId!);
-    if (r.status < 400) { await write(app.id, { detail: RESTARTING }); return { took: true }; }
+    // Unless the owner stopped it since, or asked for something else.
+    if (r.status < 400) { await db.update(appRuntime).set({ detail: RESTARTING }).where(and(eq(appRuntime.appId, app.id), eq(appRuntime.detail, COLD_RESTART))); return { took: true }; }
     // It is going down by itself, with its memory: wait for that, then wake it to stop it without.
     if (r.body?.code === 'sandbox_not_running' || r.body?.code === 'in_progress') return { took: true };
     await write(app.id, { detail: refusalText(r) });
@@ -169,7 +202,7 @@ async function step(app: AppRow, d: DeploymentRow, detail: string, vm: VmState):
   }
   // Asleep with its memory, it is woken first: a stop is what lets go of the
   // memory and keeps the disk, and only a running VM can be stopped.
-  if (vm.state !== 'stopped' && vm.state !== 'archived' && vm.state !== 'failed-start') return { took: false };
+  if (!DOWN.includes(vm.state)) return { took: false };
   const r = await startLive(app, d);
   if (!r || r.status < 400) { await write(app.id, { health: 'unknown', unhealthySince: null }); return { took: true }; }
   // Nothing the app or its owner can change: asked again at the next look, however many it takes.
@@ -214,28 +247,33 @@ const SLEEPING = 'sleeping until the next request';
  * it always on, and an edit that could not reach it is put right here. Nothing
  * but when it falls asleep hangs on it: whether a visit wakes it does not.
  */
-async function keepSleepPolicy(app: AppRow, d: DeploymentRow, vm: VmState): Promise<void> {
-  if (vm.autoStopMinutes === undefined || (vm.state !== 'running' && vm.state !== 'stopped')) return;
-  const want = sleepPolicy(sleepMinutesOf(app));
-  if ((vm.autoStopMinutes ?? 0) === want.auto_stop_minutes && vm.autoResume === want.auto_resume) return;
+async function setSleepPolicy(app: AppRow, d: DeploymentRow): Promise<void> {
   const r = await on.syncSleepPolicy(d, app.currentSandboxId!, sleepMinutesOf(app));
   if (r.status >= 400) console.warn(`[apps] ${app.id}: sleep policy not set on ${app.currentSandboxId}: ${refusalText(r)}`);
+}
+
+/** The live VM has another sleep policy than `app` says. */
+function offPolicy(app: AppRow, vm: VmState): boolean {
+  if (vm.autoStopMinutes === undefined || (vm.state !== 'running' && vm.state !== 'stopped')) return false;
+  const want = sleepPolicy(sleepMinutesOf(app));
+  return (vm.autoStopMinutes ?? 0) !== want.auto_stop_minutes || vm.autoResume !== want.auto_resume;
 }
 
 /** The VM went down before a recovery reached it. */
 const NOT_OURS = Symbol('not ours');
 /** Run one bounded recovery, if one is allowed now. */
-async function recover(app: AppRow, rt: Runtime | undefined, now: Date, act: () => Promise<string | null | typeof NOT_OURS>, what: string): Promise<void> {
+async function recover(seen: Seen, now: Date, act: () => Promise<string | null | typeof NOT_OURS>, what: string): Promise<void> {
+  const { appId, rt } = seen;
   const done = rt?.restarts ?? 0;
   if (done >= HEALTH.maxRecoveries || (rt?.nextRestartAt && rt.nextRestartAt > now)) return;
   // Counted before it runs: a recovery that takes this process down with it still counts.
-  await write(app.id, { restarts: done + 1, nextRestartAt: new Date(now.getTime() + backoffMs(done)) });
+  if (!await conclude(seen, { restarts: done + 1, nextRestartAt: new Date(now.getTime() + backoffMs(done)) })) return;
   const why = await act();
   // Asleep, or stopped by someone else: not a recovery, and nothing for the next look to start.
-  if (why === NOT_OURS) return write(app.id, { restarts: done, nextRestartAt: rt?.nextRestartAt ?? null });
-  console.warn(`[apps] ${app.id}: unhealthy, ${why ? `could not be ${what}: ${why}` : `${what} (${done + 1}/${HEALTH.maxRecoveries})`}`);
-  if (why) await write(app.id, { detail: why });
-  else if (what === 'restarted') await write(app.id, { detail: RESTARTING, unhealthySince: null, health: 'unknown' });
+  if (why === NOT_OURS) { await conclude(seen, { restarts: done, nextRestartAt: rt?.nextRestartAt ?? null }); return; }
+  console.warn(`[apps] ${appId}: unhealthy, ${why ? `could not be ${what}: ${why}` : `${what} (${done + 1}/${HEALTH.maxRecoveries})`}`);
+  if (why) await conclude(seen, { detail: why });
+  else if (what === 'restarted') await conclude(seen, { detail: RESTARTING, unhealthySince: null, health: 'unknown' });
 }
 
 // ── metrics ───────────────────────────────────────────────────────────────
