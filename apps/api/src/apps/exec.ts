@@ -11,13 +11,14 @@ import { envArgv } from '../sandboxEnvExec';
 /** What each of stdout and stderr returns at most. */
 export const EXEC_OUTPUT_CAP_BYTES = 1024 * 1024;
 
+// By its path: env(1) looks a program up in the PATH it was given, which need not hold sh.
+const SH = '/bin/sh';
+
 // `cd` to $1, then run the rest as given. A failed cd ends the command with
 // cd's status and message, as a shell would. The rest runs as a plain command,
 // not through `exec`: a first word starting with `-` would be an option of
 // `exec` in some shells, never of a plain command. An expanded word is never
 // re-read as shell text or as an assignment.
-// By its path: an env that sets PATH need not hold sh, and env(1) looks there.
-const SH = '/bin/sh';
 const CD_THEN_RUN = 'cd "$1" || exit; shift; "$@"';
 const RUN = '"$@"';
 
