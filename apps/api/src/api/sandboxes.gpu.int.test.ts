@@ -16,6 +16,7 @@ import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { db } from '../db/client';
 import { flushAudit } from '../audit';
+import { __resetBucketsForTest } from '../rateLimit';
 
 let pg: ReturnType<typeof postgres>;
 /** What an agent that can hand out GPUs lists in its heartbeat. */
@@ -63,6 +64,7 @@ beforeAll(async () => {
   await pg`UPDATE templates SET org_id = ${ORG}, manifest_s3_key = ${`templates/${TPL}/manifest.json`} WHERE id = ${TPL}`;
 });
 beforeEach(async () => {
+  __resetBucketsForTest(); // every create here comes from one IP: a fast run would spend its spawn burst
   if (!DB_READY) return;
   await pg`UPDATE hosts SET cpu_total = 40, ram_total_mb = 65536, disk_total_gb = 500, gpu_total = 1, last_heartbeat = now(),
              metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true', gpus: DEVICES })} WHERE id = ${HOST}`;
@@ -420,6 +422,7 @@ dbTest('only the devices an agent lists now make its host take GPU work', async 
     await pg`UPDATE hosts SET last_heartbeat = now(), gpu_total = 1, metadata = metadata || ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true' })} WHERE id = ${HOST}`;
     const r = await create(1);
     if (r.status === 201) { await emptyHost(); return true; }
+    expect(r.status, await r.text()).toBe(503); // no room, and nothing else that would read as no
     return false;
   };
   const list = () => pg`UPDATE hosts SET metadata = metadata || ${pg.json({ gpus: DEVICES })} WHERE id = ${HOST}`;
