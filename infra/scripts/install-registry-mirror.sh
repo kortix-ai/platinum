@@ -3,8 +3,8 @@
 #
 # A pull-through cache of Docker Hub (Distribution registry 3.x, proxy mode)
 # for the runner VMs on this host, listening on the sandbox bridge
-# (10.42.0.1:5000). Opt-in: only hosts that run runner VMs need it, and
-# install-runner-cache.sh runs this with PT_REGISTRY_MIRROR=1.
+# (10.42.0.1:5000). Every host roll runs this (deploy-hosts.sh), as runner VMs
+# land on any host; so does install-runner-cache.sh with PT_REGISTRY_MIRROR=1.
 #
 #   install-registry-mirror.sh              install or update, then (re)start it
 #   install-registry-mirror.sh --refresh    binary + units + restart (a host roll)
@@ -25,7 +25,8 @@
 # bounded by a daily cap job (platinum-registry-cap.timer, mirror-cap.sh) that
 # garbage-collects (platinum-registry-gc.service, registry stopped for the
 # run) when tags have gone unpulled for 48 h or the mirror is over its cap,
-# and a 15-minute sweep of layer links whose blob is gone
+# and a 15-minute sweep of layer links whose blob is gone, which holds the cap
+# as well: any VM on the host can pull through the mirror
 # (platinum-registry-sweep.timer).
 #
 # Guests reach the port only through two input chains, and both are opened:
@@ -45,7 +46,9 @@ DATA_DIR="/var/platinum/data/registry-mirror"
 UNIT_DIR="${PT_SYSTEMD_DIR:-/etc/systemd/system}"
 SYSTEMCTL="${PT_SYSTEMCTL_BIN:-systemctl}"
 BIN="${PT_REGISTRY_BIN:-/usr/local/bin/registry}"
-PORT="${PT_REGISTRY_MIRROR_PORT:-5000}"
+# The port given now, else the one this host was installed with.
+PORT="${PT_REGISTRY_MIRROR_PORT:-$(sed -n 's/^REGISTRY_HTTP_ADDR=.*://p' "$LISTEN_ENV" 2>/dev/null | tail -1 || true)}"
+PORT="${PORT:-5000}"
 BRIDGE="pt-br0"
 BRIDGE_IP="10.42.0.1"
 SUBNET="10.42.0.0/16"
@@ -161,6 +164,8 @@ case "$MODE" in
   install)
     binary; env_files; guest_ports; units
     "$SYSTEMCTL" enable platinum-registry-mirror platinum-registry-cap.timer platinum-registry-sweep.timer
+    # One that gave up under an earlier unit starts again too.
+    "$SYSTEMCTL" reset-failed platinum-registry-mirror 2>/dev/null || true
     "$SYSTEMCTL" restart platinum-registry-mirror
     "$SYSTEMCTL" start platinum-registry-cap.timer platinum-registry-sweep.timer
     log "installed; health: curl -s http://$BRIDGE_IP:$PORT/v2/ ; templates: PT_DOCKER_MIRROR=http://$BRIDGE_IP:$PORT" ;;

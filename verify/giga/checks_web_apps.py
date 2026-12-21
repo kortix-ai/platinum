@@ -13,6 +13,8 @@ MARKERS = (
     "No GitHub account connected",
     "Sleep when idle",
     "Who can open it",
+    "The app stops answering on it.",
+    "Folder in the volume",
 )
 
 

@@ -72,14 +72,16 @@ export function leanToolsets(browsers: boolean): Toolset[] {
 }
 
 /**
- * The product areas `?toolsets=` asks for (comma-separated, or `all`): undefined for every toolset,
- * or why the value is refused. Without the parameter, `defaults` (undefined: every toolset).
+ * The product areas `?toolsets=` asks for (comma-separated, or `all` for every area, the opt-in
+ * ones included), or why the value is refused. Without the parameter, `defaults` (undefined: the
+ * server's DEFAULT_TOOLSETS, every area but the opt-in apps).
  */
 export function hostedToolsets(url: URL, defaults?: Toolset[]): { toolsets?: Toolset[]; error?: string } {
   const raw = url.searchParams.get('toolsets');
   if (raw === null) return defaults ? { toolsets: [...defaults] } : {};
   const parts = raw.split(',').map((p) => p.trim().toLowerCase()).filter(Boolean);
-  if (parts.length === 1 && parts[0] === 'all') return {};
+  // Every area by name: a server built without toolsets leaves out the opt-in ones (toolsets.ts DEFAULT_TOOLSETS).
+  if (parts.length === 1 && parts[0] === 'all') return { toolsets: [...ALL_TOOLSETS] };
   const bad = parts.filter((p) => !(ALL_TOOLSETS as readonly string[]).includes(p));
   if (!parts.length || bad.length) {
     return { error: `toolsets=${JSON.stringify(raw.slice(0, 100))} is not valid on this endpoint: `
@@ -95,21 +97,37 @@ export function hostedToolsets(url: URL, defaults?: Toolset[]): { toolsets?: Too
 const resourceMetadata = () => `${discoveryApiUrl()}/.well-known/oauth-protected-resource/mcp`;
 
 /**
- * The 401 challenge an MCP client starts OAuth from. `scope` names what the
- * default tool groups need plus `offline_access` (oauth.ts: MCP_OAUTH_SCOPES),
- * so a connector gets a refresh token and outlives its 15-minute access token.
+ * The scopes the app tools need when the request's URL names the opt-in apps
+ * toolset (`?toolsets=apps` or `all`): `apps:read`, and `apps:write` when a
+ * group with app changes (write, manage) or app_exec (exec) is granted. None otherwise, or when
+ * either parameter is not valid (that request is a 400 once signed in).
  */
-export function mcpChallenge(): string {
-  return `Bearer resource_metadata="${resourceMetadata()}", scope="${MCP_OAUTH_SCOPES.join(' ')}"`;
+export function appScopesFor(url: URL): string[] {
+  const areas = hostedToolsets(url);
+  const groups = hostedPermissions(url);
+  if (areas.error || groups.error || !areas.toolsets?.includes('apps')) return [];
+  const granted = groups.permissions ?? ['read', 'exec', 'write'];
+  return ['apps:read', ...(granted.some((g) => g === 'exec' || g === 'write' || g === 'manage') ? ['apps:write'] : [])];
 }
 
-function unauthorized(): Response {
+/**
+ * The 401 challenge an MCP client starts OAuth from. `scope` names what the
+ * default tool groups need plus `offline_access` (oauth.ts: MCP_OAUTH_SCOPES),
+ * so a connector gets a refresh token and outlives its 15-minute access token,
+ * plus the apps scopes when the URL asks for the apps toolset (appScopesFor).
+ */
+export function mcpChallenge(url?: URL): string {
+  const scopes = [...MCP_OAUTH_SCOPES, ...(url ? appScopesFor(url) : [])];
+  return `Bearer resource_metadata="${resourceMetadata()}", scope="${scopes.join(' ')}"`;
+}
+
+function unauthorized(url?: URL): Response {
   return Response.json(
     { error: 'unauthorized', code: 'unauthorized' },
     {
       status: 401,
       headers: {
-        'www-authenticate': mcpChallenge(),
+        'www-authenticate': mcpChallenge(url),
       },
     },
   );
@@ -128,10 +146,10 @@ export async function handleMcpHttp(request: Request): Promise<Response> {
 
   const authorization = request.headers.get('authorization') ?? undefined;
   const auth = await authenticateRequest(authorization, undefined, request);
-  if (!auth) return unauthorized();
+  if (!auth) return unauthorized(new URL(request.url));
 
   const token = authorization?.replace(/^Bearer\s+/i, '').trim();
-  if (!token) return unauthorized();
+  if (!token) return unauthorized(new URL(request.url));
 
   // Stateless: every message is a POST. A GET used to open the transport's
   // standalone SSE stream, which nothing here ever writes to or closes (a 15 s

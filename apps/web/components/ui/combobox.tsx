@@ -15,16 +15,19 @@ import { cx } from './cx';
 export type ComboOption = { value: string; label: string; hint?: ReactNode };
 
 export function Combobox({
-  options, value, onValueChange, placeholder, id: given, className, emptyText = 'No match.',
-  'aria-describedby': describedBy, 'aria-invalid': invalid,
+  options, value, onValueChange, onInputValueChange, placeholder, id: given, className, emptyText = 'No match.',
+  'aria-label': label, 'aria-describedby': describedBy, 'aria-invalid': invalid,
 }: {
   options: ComboOption[];
   value: string | null;
   onValueChange: (value: string | null) => void;
+  /** What is typed, for a list the server searches: put what it finds in `options`. */
+  onInputValueChange?: (typed: string) => void;
   placeholder?: string;
   id?: string;
   className?: string;
   emptyText?: ReactNode;
+  'aria-label'?: string;
   'aria-describedby'?: string;
   'aria-invalid'?: boolean;
 }) {
@@ -39,13 +42,14 @@ export function Combobox({
       items={options}
       value={selected}
       onValueChange={o => onValueChange(o ? o.value : null)}
+      onInputValueChange={v => onInputValueChange?.(v)}
       itemToStringLabel={o => o.label}
       itemToStringValue={o => o.value}
       isItemEqualToValue={(a, b) => a.value === b.value}
     >
       <ComboboxPrimitive.InputGroup ref={group} render={<InputGroup className={cx('ui-combobox ui-input-group', className)} data-invalid={invalid ? '' : undefined} />}>
         <InputGroupAddon aria-hidden><Search strokeWidth={1.5} /></InputGroupAddon>
-        <ComboboxPrimitive.Input id={id} placeholder={placeholder} aria-describedby={describedBy}
+        <ComboboxPrimitive.Input id={id} placeholder={placeholder} aria-label={label} aria-describedby={describedBy}
           aria-invalid={invalid || undefined} spellCheck={false}
           render={<InputGroupInput nativeInput className="ui-input" />} />
         <ComboboxPrimitive.Trigger aria-hidden tabIndex={-1}

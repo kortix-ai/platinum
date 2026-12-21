@@ -3,6 +3,11 @@
 // starts in the agent's own directory as root, so `npm run migrate` found no
 // package.json and left files the app could not write.
 //
+// The WORKDIR is in /etc/pt-app-workdir, or, in an image built by a host whose
+// template-from-docker.sh did not write that yet, in the line of /sbin/pt-app
+// that starts the app there ("/" for an image that names none). It is that
+// folder or nothing: elsewhere a command could find other files and succeed.
+//
 // The user is as an image names it, `user[:group]`, each a name or a number,
 // read as a container runtime reads it: a name must be in the image's
 // /etc/passwd or /etc/group, a number need not be, and a number with no entry
@@ -33,7 +38,8 @@ elif [ -f /sbin/pt-app ]; then
     esac
   done < /sbin/pt-app
 fi
-cd "${'$'}{_pt_rel_dir:-/}" 2>/dev/null || cd /
+[ -n "$_pt_rel_dir" ] || _pt_rel_refuse "this image does not say which folder it runs in: it names no command to start"
+cd "$_pt_rel_dir" 2>/dev/null || _pt_rel_refuse "the image's working folder $_pt_rel_dir is not there, and a deploy by hand builds the image again"
 
 # No file is an image that names no user: root, as its app. A file that does not say who is not that.
 [ -e /etc/pt-app-user ] || [ -L /etc/pt-app-user ] || exec "$@"

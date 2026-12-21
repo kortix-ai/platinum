@@ -117,7 +117,12 @@ export const GUEST_CONTRACT = 6;
 /* 2026-12-21 (digest only): pt-init's GPU hook says in /dev/pt-gpu whether the
  *  driver is ready. Only a guest with an NVIDIA GPU runs it, and no default
  *  template carries a driver. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = 'da4f1b08ca05d26e8ace9abed1e5d278f1d3543718f0aa3d3888240259ba8e31';
+/* 2026-12-21 (digest only, #4758): the build writes the image's WORKDIR to
+ *  /etc/pt-app-workdir, when it names one. Only an app's release command reads
+ *  it (apps/releaseCmd.ts), and an image without the file is read by its
+ *  /sbin/pt-app, which has always named the same folder. Nothing at boot
+ *  changes, and no default template runs a release command. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = '9936857341b2b4cd8767babe74ba32b1cfbb4f56f6d0515a44b4a74b91b0abfc';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

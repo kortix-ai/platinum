@@ -33,10 +33,12 @@ import {
 } from './defaultSandbox.js';
 import { registerBrowserTools } from './browserTools.js';
 import { registerRunnerTools } from './runnerTools.js';
+import { registerAppTools } from './appTools.js';
+import { registerAppDomainTools } from './appDomainTools.js';
 import { BrowserPool, defaultBrowserPool } from './browserPool.js';
 export { BrowserPool };
-import { ALL_TOOLSETS, toolsetOf, type Toolset } from './toolsets.js';
-export { ALL_TOOLSETS, toolsetOf, type Toolset };
+import { ALL_TOOLSETS, DEFAULT_TOOLSETS, toolsetOf, type Toolset } from './toolsets.js';
+export { ALL_TOOLSETS, DEFAULT_TOOLSETS, toolsetOf, type Toolset };
 export type { CdpRoute } from './browserPool.js';
 
 export const VERSION = '0.3.0';
@@ -94,8 +96,8 @@ export interface BuildServerOpts {
    *  process, shared by every server built in it; entries are keyed by the
    *  client's API URL + key, so callers never share a connection. */
   browserPool?: BrowserPool;
-  /** Which product areas' tools to register (toolsets.ts). Default: all of
-   *  them. Orthogonal to `permissions`: a tool needs its group granted AND its
+  /** Which product areas' tools to register (toolsets.ts). Default:
+   *  DEFAULT_TOOLSETS, every area but apps. Orthogonal to `permissions`: a tool needs its group granted AND its
    *  area chosen. */
   toolsets?: Toolset[];
 }
@@ -322,8 +324,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   // registerTool (browserTools.ts registers through it too), so no tool can be
   // added outside an area. A tool outside the chosen areas is never registered;
   // nothing reads registerTool's handle, so a skipped one returns an inert stub.
-  if (opts.toolsets) {
-    const areas = new Set<Toolset>(opts.toolsets);
+  {
+    const areas = new Set<Toolset>(opts.toolsets ?? DEFAULT_TOOLSETS);
     const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
     const skipped = { enabled: false, enable() {}, disable() {}, remove() {}, update() {} };
     server.registerTool = ((name: string, ...rest: unknown[]) =>
@@ -2353,6 +2355,13 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   // ═══ Runners ═════════════════════════════════════════════════════════════
   // See runnerTools.ts. A runner VM is outside the confined sandbox too.
   if (!confined) registerRunnerTools(server, client, { can: enabled });
+
+  // ═══ Apps ════════════════════════════════════════════════════════════════
+  // See appTools.ts. An app is outside the confined sandbox too.
+  if (!confined) {
+    registerAppTools(server, client, { can: enabled });
+    registerAppDomainTools(server, client, { can: enabled });
+  }
 
   return server;
 }
