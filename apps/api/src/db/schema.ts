@@ -4793,6 +4793,9 @@ export const billingUsageSegments = pgTable('billing_usage_segments', {
   // above: this is what makes the apportionment contract checkable at read time
   // instead of assumed.
   billedSecs:     bigint('billed_secs', { mode: 'number' }).notNull().default(0),
+  // The sandbox's GPUs (0 on a storage segment). billed_secs * gpus are its
+  // GPU-seconds: recorded, not priced (billingMeter.ts GPU_PRICE_MICROS).
+  gpus:           integer('gpus').notNull().default(0),
 
   // The watermark value after the last settlement folded into this row, and how
   // many settlements that was.

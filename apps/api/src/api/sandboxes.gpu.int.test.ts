@@ -1,6 +1,6 @@
 // A sandbox with a GPU, end to end at the routes against real Postgres: the
 // org gate, the count on the host, every lifecycle call (works, or is refused
-// with a typed error and nothing changed), and the host's GPU heartbeat.
+// with a typed error and nothing changed), and its GPU time in usage at no cost.
 import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
@@ -10,6 +10,14 @@ import { cleanupOrg, makeHost, makeOrg, makeTemplate } from '../test/factories';
 import { sandboxesRoute, invalidateSbx } from './sandboxes';
 import { hostsRoute } from './hosts';
 import { migrateSandbox } from '../migration';
+import { getOrgUsageBySandbox, getSandboxUsage, sampleUptime } from '../billing';
+import { K, loadConfig } from '../config';
+import { usageWindow } from '../usageSource';
+import { finalizeInterval } from '../billingFinalize';
+import { sql } from 'drizzle-orm';
+import { applySegmentPlans } from '../billingSegmentWriter';
+import { planSegments, settlementsFromRows } from '../billingSegments';
+import { db } from '../db/client';
 import { flushAudit } from '../audit';
 
 let pg: ReturnType<typeof postgres>;
@@ -155,4 +163,45 @@ dbTest('a GPU its host quarantined leaves the capacity within a heartbeat', asyn
   // A host without GPUs sends neither key, and its count stays.
   expect((await post(host, `/h/${HOST}/heartbeat`, {})).status).toBe(200);
   expect(Number((await pg`SELECT gpu_total FROM hosts WHERE id = ${HOST}`)[0].gpu_total)).toBe(0);
+});
+
+dbTest('GPU seconds are in usage, in rows and in segments, and cost nothing', async () => {
+  const to = new Date(), from = new Date(to.getTime() - 600_000);
+  await pg`UPDATE sandboxes SET started_at = ${from}, billable_since = NULL WHERE id = ${SBX}`;
+  await pg`UPDATE sandbox_billing_watermark SET billed_through = ${from}, storage_billed_through = ${from} WHERE sandbox_id = ${SBX}`;
+  const [row] = await pg`SELECT created_by, cpu, ram_mb, disk_gb FROM sandboxes WHERE id = ${SBX}`;
+  // The caller's spec does not name the GPUs: the settlement reads them from the row.
+  const spec = { sandboxId: SBX, orgId: ORG, userId: row.created_by, cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb };
+  const flush = await finalizeInterval({ spec, endAt: to, computeUntil: true, terminal: false });
+  expect(flush.computeSecs).toBe(600);
+  const u = await getSandboxUsage(ORG, SBX, from.getTime() - 60_000);
+  expect([u.gpu_seconds, u.cpu_seconds]).toEqual([600, 600]);
+  const c = u.cost_breakdown_usd;
+  expect(u.cost_usd).toBeCloseTo(c.cpu + c.ram + c.storage + c.requests + c.residential, 5);
+  expect((await getOrgUsageBySandbox(ORG, from.getTime() - 60_000)).by_sandbox[0].gpu_seconds).toBe(600);
+  const [gpu] = await pg`SELECT unit_price_micros AS price FROM billing_events WHERE sandbox_id = ${SBX} AND size_class = 'gpu'`;
+  expect(Number(gpu.price)).toBe(0);
+
+  // The minute sampler records them too.
+  await pg`UPDATE sandbox_billing_watermark SET billed_through = now() - interval '2 minutes' WHERE sandbox_id = ${SBX}`;
+  await sampleUptime(undefined, { sandboxId: SBX });
+  const { gpu_seconds, cpu_seconds } = await getSandboxUsage(ORG, SBX, from.getTime() - 60_000);
+  expect(gpu_seconds).toBeGreaterThanOrEqual(719);
+  expect(gpu_seconds).toBe(cpu_seconds);
+
+  // The compact record: its writer stamps the count, its reader yields the same seconds at price 0.
+  const span = { computeFromMs: from.getTime(), storageFromMs: from.getTime(), toMs: to.getTime() };
+  const settlements = settlementsFromRows({ rows: [{ sizeClass: 'cpu', quantity: 600, micros: 600 }], ...span, computeSecs: 600, storageSecs: 0,
+    computeTruncated: false, storageTruncated: false, shape: { cpu: 1, ramMb: 512, diskGb: 2 }, prices: { cpu: 1, ram: 1, storage: 1 } });
+  await applySegmentPlans(db, [planSegments({ sandboxId: SBX, orgId: ORG, userId: null, open: [], settlements, billable: { compute: true, storage: false }, newOpenVer: 1, boundaryMs: null })]);
+  await pg`INSERT INTO app_config (key, value, updated_by, updated_at) VALUES (${K.COMPACT_READ_FROM}, to_jsonb(${new Date(from.getTime() - 3_600_000).toISOString()}::text), 'cutover:gpu-test', now())
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by`;
+  try {
+    await loadConfig();
+    const seg = await db.execute(sql`SELECT quantity::float8 AS q, unit_price_micros::int AS price FROM ${usageWindow(from)} u WHERE sandbox_id = ${SBX} AND size_class = 'gpu'`) as any[];
+    expect(seg.map((r) => [Math.round(r.q), r.price])).toEqual([[600, 0]]);
+  } finally {
+    await pg`DELETE FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`;
+    await loadConfig();
+  }
 });

@@ -140,6 +140,8 @@ export type MeterShape = {
   cpu: number | null;
   ramMb: number | null;
   diskGb: number | null;
+  /** Whole GPUs held while it runs (sandboxes.gpus). */
+  gpus?: number | null;
 };
 
 /** Coerce anything to a finite number; a NaN in a price must never become NaN money. */
@@ -372,6 +374,16 @@ export function meterRamGibSecs(secs: number, shape: MeterShape): number {
 export function meterStorageGibSecs(secs: number, shape: MeterShape): number {
   return secs * num(shape.diskGb);
 }
+
+/**
+ * GPU-seconds: recorded, NOT PRICED. A row or segment of them always carries
+ * price 0, so no reader can turn them into money; setting a price is a product
+ * decision that adds a price here and a column beside the other three.
+ */
+export function meterGpuSecs(secs: number, shape: MeterShape): number {
+  return secs * num(shape.gpus);
+}
+export const GPU_PRICE_MICROS = 0;
 
 // ── money ──────────────────────────────────────────────────────────────────
 
