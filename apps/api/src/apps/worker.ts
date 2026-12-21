@@ -16,7 +16,7 @@
 //
 // A finished release stays due until what it holds is gone: its VM (a replaced
 // one after the drain) and, when nothing can roll back to it, its template.
-import { and, desc, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, ne, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
 import { cfgBool, K } from '../config';
@@ -70,10 +70,10 @@ class Claim {
   /** `at`: the database's time when the row was claimed. A later run_at is someone else's. */
   constructor(readonly token: string, public d: DeploymentRow, public at: string) {}
 
-  /** Write to the release, as it still is ours and still in the status last read. */
-  async write(patch: Patch): Promise<void> {
+  /** Write to the release, as it still is ours and still in the status last read; and, when given, only if `still`. */
+  async write(patch: Patch, still?: SQL): Promise<void> {
     const [row] = await db.update(appDeployments).set(patch).where(and(
-      eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, this.d.status),
+      eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, this.d.status), still,
     )).returning();
     if (!row) throw new NotOurs();
     this.d = row;
@@ -331,11 +331,15 @@ async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: {
 async function giveBack(c: Claim, app: AppRow): Promise<Next> {
   const d = c.d;
   if (d.status === 'live' && !app.deletedAt) return null;
+  // A create that was cut off can finish while this looks (Claim.made). What it
+  // wrote is then not what was looked at: nothing is written off, the release is
+  // still due, and the next try reads it again.
   if (!d.vmRetiredAt) {
     const id = d.sandboxId ?? await on.findVm(d);
     // Never the VM the URL points at, whatever this row says.
     if (id && (id !== app.currentSandboxId || app.deletedAt)) await on.deleteVm(d, id);
-    await c.write({ vmRetiredAt: new Date(), ...(id && !d.sandboxId ? { sandboxId: id } : {}) });
+    await c.write({ vmRetiredAt: new Date(), ...(id && !d.sandboxId ? { sandboxId: id } : {}) },
+      sql`${appDeployments.sandboxId} IS NOT DISTINCT FROM ${d.sandboxId} AND ${appDeployments.vmRetiredAt} IS NULL`);
   }
   await pause('release:vm-gone', d);
   if (!d.templateDeletedAt) {
@@ -349,7 +353,8 @@ async function giveBack(c: Claim, app: AppRow): Promise<Next> {
           eq(appDeployments.appId, app.id), eq(appDeployments.templateId, id), isNull(appDeployments.templateDeletedAt),
           ne(appDeployments.id, d.id), inArray(appDeployments.status, ['superseded', 'failed', 'cancelled'])));
       }
-      await c.write({ templateDeletedAt: new Date(), ...(id && !d.templateId ? { templateId: id } : {}) });
+      await c.write({ templateDeletedAt: new Date(), ...(id && !d.templateId ? { templateId: id } : {}) },
+        sql`${appDeployments.templateId} IS NOT DISTINCT FROM ${d.templateId} AND ${appDeployments.templateDeletedAt} IS NULL`);
     }
   }
   return null;
@@ -379,68 +384,80 @@ const servedOnce = (r: Pick<DeploymentRow, 'steps'>) => !r.steps.length || r.ste
 /**
  * Whether another release answers for d's template. Releases share one when
  * only the environment changed. The newest that went live (or was to) answers
- * for it, or with none of those the newest that failed: that one is made due
- * when nothing needs the template, and its give back is every release's. The
- * others can go before the template does.
+ * for it: it falls due when it leaves the kept range, and its give back is
+ * every release's. The others can go before the template does.
  */
 const sharesTemplate = sql`EXISTS (
   SELECT 1 FROM app_deployments o
    WHERE o.app_id = d.app_id AND o.template_id = d.template_id AND o.template_deleted_at IS NULL
-     AND o.status IN ('live', 'superseded', 'failed', 'cancelled')
-     AND (o.status IN ('live', 'superseded'), o.seq) > (d.status IN ('live', 'superseded'), d.seq))`;
+     AND o.status IN ('live', 'superseded') AND (o.seq > d.seq OR d.status IN ('failed', 'cancelled')))`;
 
-/**
- * Make releases due whose template nothing keeps any more: those that fell out
- * of the kept range, and failed ones whose template no release that went live
- * has. Drop very old logs and rows. Returns the rows deleted.
- */
-async function expireOldReleases(appId: string): Promise<number> {
+/** Make releases that fell out of the kept range due, so their templates go; drop very old logs and rows. */
+async function expireOldReleases(appId: string): Promise<void> {
   await db.execute(sql`
     UPDATE app_deployments d SET run_at = now(), attempts = 0
-     WHERE d.app_id = ${appId} AND d.run_at IS NULL AND d.lease_owner IS NULL AND d.template_id IS NOT NULL AND d.template_deleted_at IS NULL
-       AND (d.status IN ('failed', 'cancelled') OR d.status = 'superseded' AND d.id IN (
-         SELECT id FROM app_deployments
-          WHERE app_id = ${appId} AND status IN ('live', 'superseded') AND template_id IS NOT NULL AND template_deleted_at IS NULL
-          ORDER BY seq DESC OFFSET ${TUNING.keepReleases}))
-       AND NOT ${sharesTemplate}`);
+     WHERE d.id IN (
+       SELECT id FROM (
+         SELECT id, run_at, row_number() OVER (ORDER BY seq DESC) AS n FROM app_deployments
+          WHERE app_id = ${appId} AND status IN ('live', 'superseded') AND template_id IS NOT NULL AND template_deleted_at IS NULL) r
+        WHERE r.n > ${TUNING.keepReleases} AND r.run_at IS NULL)
+       AND d.status = 'superseded' AND NOT ${sharesTemplate}`);
   await db.delete(appDeploymentLogs).where(sql`${appDeploymentLogs.deploymentId} IN (
     SELECT id FROM app_deployments WHERE app_id = ${appId} ORDER BY seq DESC OFFSET ${TUNING.keepLogs})`);
-  return pruneDeployments(appId);
+  await pruneDeployments(appId);
 }
 
+/** Ended, nothing due, and no worker cut off inside a create that may still finish it. */
+const settled = () => sql`
+  d.status IN ('superseded', 'failed', 'cancelled') AND d.run_at IS NULL AND d.lease_owner IS NULL
+  AND (d.started_at IS NULL OR COALESCE(d.finished_at, d.created_at) < ${later(-TUNING.endedKeepMs)})`;
+
 /**
- * Delete the rows of releases that can never matter again: ended, nothing due,
- * no worker that may still be creating something for one, its VM gone, and its
- * template gone or answered for by another. A deleted app's all go. An app's
- * go past keepDeployments or maxDeploymentAgeDays, except:
- *   - its newest, whose number the next one is counted from;
+ * Delete the rows of an app's releases that can never matter again: settled,
+ * past keepDeployments or maxDeploymentAgeDays, the VM gone, the template gone
+ * or answered for by another. Kept whatever their age:
+ *   - the newest, whose number the next one is counted from;
  *   - the one the URL points at, and the keepReleases a rollback can go to
  *     (counted as keptTemplates counts them).
  * A log goes with its release (ON DELETE CASCADE).
  */
 async function pruneDeployments(appId: string): Promise<number> {
-  // The row's own state again at the end: one claimed or made due since it was
-  // ranked is checked as it is now, and kept.
+  // Settled is asked again of the row itself: one claimed or made due since it
+  // was ranked is checked as it is now, and kept.
   const rows = await db.execute(sql`
-    DELETE FROM app_deployments x WHERE x.id IN (
+    DELETE FROM app_deployments d WHERE ${settled()} AND d.id IN (
       SELECT d.id FROM (
         SELECT r.*, row_number() OVER newest AS n, count(*) FILTER (WHERE r.restorable) OVER newest AS nth_restorable
-          FROM (SELECT id, app_id, seq, status, created_at, started_at, finished_at, sandbox_id, vm_retired_at, template_id, template_deleted_at,
+          FROM (SELECT id, app_id, seq, status, created_at, sandbox_id, vm_retired_at, template_id, template_deleted_at,
                        template_id IS NOT NULL AND template_deleted_at IS NULL AND (status = 'live' OR status = 'superseded'
                        AND (steps = '[]'::jsonb OR steps @> '[{"name": "switch", "status": "done"}]'::jsonb)) AS restorable
                   FROM app_deployments WHERE app_id = ${appId}) r
         WINDOW newest AS (ORDER BY r.seq DESC)) d
-        JOIN apps a ON a.id = d.app_id
-       WHERE (d.started_at IS NULL OR COALESCE(d.finished_at, d.created_at) < ${later(-TUNING.endedKeepMs)})
-         AND CASE WHEN a.deleted_at IS NOT NULL THEN d.vm_retired_at IS NOT NULL AND d.template_deleted_at IS NOT NULL
-             ELSE d.n > 1 AND d.id IS DISTINCT FROM a.current_deployment_id
-              AND (d.n > ${TUNING.keepDeployments} OR d.created_at < now() - make_interval(days => ${TUNING.maxDeploymentAgeDays}))
-              AND NOT (d.restorable AND d.nth_restorable <= ${TUNING.keepReleases})
-              AND (d.sandbox_id IS NULL OR d.vm_retired_at IS NOT NULL)
-              AND (d.template_id IS NULL OR d.template_deleted_at IS NOT NULL OR ${sharesTemplate}) END)
-      AND x.run_at IS NULL AND x.lease_owner IS NULL AND x.status IN ('superseded', 'failed', 'cancelled')
-    RETURNING x.id`) as any[];
+        JOIN apps a ON a.id = d.app_id AND a.deleted_at IS NULL
+       WHERE d.n > 1 AND d.id IS DISTINCT FROM a.current_deployment_id
+         AND (d.n > ${TUNING.keepDeployments} OR d.created_at < now() - make_interval(days => ${TUNING.maxDeploymentAgeDays}))
+         AND NOT (d.restorable AND d.nth_restorable <= ${TUNING.keepReleases})
+         AND (d.sandbox_id IS NULL OR d.vm_retired_at IS NOT NULL)
+         AND (d.template_id IS NULL OR d.template_deleted_at IS NOT NULL OR ${sharesTemplate}))
+    RETURNING d.id`) as any[];
   return rows.length;
+}
+
+/**
+ * A deleted app keeps no release once all that one held is gone. Under the
+ * app's lock: a deploy that found the app just before it was deleted counts its
+ * number from the last release, so it goes first and this looks after it.
+ */
+async function pruneDeletedApp(appId: string): Promise<number> {
+  return db.transaction(async (tx) => {
+    await lockApp(tx, appId);
+    const rows = await tx.execute(sql`
+      DELETE FROM app_deployments d USING apps a
+       WHERE d.app_id = ${appId} AND a.id = d.app_id AND a.deleted_at IS NOT NULL
+         AND ${settled()} AND d.vm_retired_at IS NOT NULL AND d.template_deleted_at IS NOT NULL
+      RETURNING d.id`) as any[];
+    return rows.length;
+  });
 }
 
 /** The app the last pass of the sweep below ended at; null until this process has made one. */
@@ -457,11 +474,14 @@ export async function pruneOldDeployments(limitApps = 50): Promise<number> {
     const [at] = await db.execute(sql`SELECT id FROM apps ORDER BY id OFFSET floor(random() * (SELECT count(*) FROM apps))::bigint LIMIT 1`) as any[];
     pruneAfter = at?.id ?? '';
   }
-  const next = (await db.execute(sql`SELECT DISTINCT app_id FROM app_deployments WHERE app_id > ${pruneAfter} ORDER BY app_id LIMIT ${limitApps}`) as any[]).map((r) => r.app_id as string);
-  pruneAfter = next.length < limitApps ? '' : next.at(-1)!;
+  const next = await db.execute(sql`
+    SELECT n.app_id, a.deleted_at IS NOT NULL AS deleted
+      FROM (SELECT DISTINCT app_id FROM app_deployments WHERE app_id > ${pruneAfter} ORDER BY app_id LIMIT ${limitApps}) n
+      JOIN apps a ON a.id = n.app_id ORDER BY n.app_id`) as any[];
+  pruneAfter = next.length < limitApps ? '' : next.at(-1)!.app_id as string;
   let deleted = 0;
-  for (const id of next) {
-    try { deleted += await expireOldReleases(id); } catch (e: any) { console.warn(`[apps] prune ${id}: ${e?.message ?? e}`); }
+  for (const a of next) {
+    try { deleted += await (a.deleted ? pruneDeletedApp : pruneDeployments)(a.app_id); } catch (e: any) { console.warn(`[apps] prune ${a.app_id}: ${e?.message ?? e}`); }
   }
   return deleted;
 }
