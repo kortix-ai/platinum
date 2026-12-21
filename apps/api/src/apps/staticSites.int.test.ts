@@ -504,7 +504,7 @@ describe('a static bundle', () => {
     expect(await read([{ name: 'x', type: 'x', data: pax('path', long) + pax('mtime', '1.5') }, { name: 'short', data: 'x' }])).toEqual([long]);
     expect(await read([{ name: 'x', type: 'L', data: `${long}\0` }, { name: 'short', data: 'x' }])).toEqual([long]);
     expect(await read([{ name: 'g', type: 'g', data: pax('comment', 'abc') }, ...files({ 'a.txt': 'a' })])).toEqual(['a.txt']);
-    for (const data of ['garbage', '9 path=a\n', '5 path=a\n', '09 path=a\n', '7 =abc\n', '10 pathabc\n', '11 path=abc ', pax('size', '-1')]) {
+    for (const data of ['garbage', '8 path=a\n', '10 path=a\n', '09 path=a\n', '7 =abc\n', '10 pathabc\n', '11 path=abc ', pax('size', '-1')]) {
       expect(await refused([{ name: 'x', type: 'x', data }, { name: 'a', data: 'x' }]), data).toContain('malformed pax header');
     }
     expect(await refused([{ name: 'g', type: 'g', data: pax('path', 'every.txt') }, { name: 'a', data: 'x' }])).toContain('malformed pax header');
@@ -522,6 +522,7 @@ describe('a static bundle', () => {
       ['a bad entry after the first batch', [...many, { name: '../up', data: 'x' }], async () => { await Bun.sleep(40); }],
       ['a failed write', many, async (k: string) => { if (k.endsWith(sha('settle 3'))) throw new Error('refused by the store'); await Bun.sleep(40); }],
     ] as const) {
+      for (const k of objects.keys()) if (k.startsWith(`apps/sites/${org}/`)) objects.delete(k);
       const key = staticBundleKey(org);
       objects.set(key, tarball([...entries]));
       during.put = put;
