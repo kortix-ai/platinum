@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import checks_web_home as h
-from core import Fail, REGISTRY
+from core import Fail, REGISTRY, Skip
 
 # The home page markup as next start renders it (the About image, before and after this change).
 PROD_IMG = '<img src="/team.png" alt="The Kortix team" style="width:100%;height:auto"/>'
@@ -78,6 +78,13 @@ class PhoneHeader(unittest.TestCase):
         self.assertIn("no closed Menu button", h.phone_header_problems(no_menu, PRICING))
         other = PRICING.replace('href="/pricing"', 'href="/docs"')
         self.assertEqual(h.phone_header_problems(HOME, other), ["the phone header's star, buttons and Menu sheet differ from /pricing's"])
+
+    def test_a_build_with_the_switch_off_is_skipped(self):
+        pages = {"/": OLD_HOME, "/pricing": PRICING}
+        with patch.object(h.brand, "_follow", side_effect=lambda url: (url, 200, {}, pages[url.split("platinum.dev", 1)[1]], [200])):
+            with self.assertRaises(Skip) as e:
+                h._assert_phone_header(Mock(), "https://www.platinum.dev")
+        self.assertIn("NEXT_PUBLIC_SITE_PHONE_NAV", str(e.exception))
 
     def test_the_check_reads_both_pages(self):
         ctx = Mock()

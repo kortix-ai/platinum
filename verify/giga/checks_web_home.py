@@ -6,8 +6,10 @@ a 65 KB lazy WebP. This check reads the served home page: every <img> that is no
 before the reader scrolls, so none of them may be heavy, and the team photo, when the page shows it, must stay lazy.
 Since the 2026-11-30 redesign the About section (and its photo) is parked, so a page with no team photo passes.
 
-web.home_phone_header (KRTX-5867): below 1024 px the home page wears the site header's phone bar, the logo, Star on
-GitHub and the Menu sheet, with the same links as /pricing's (the star used to be a wide-bar tab, hidden on a phone).
+web.home_phone_header (KRTX-5867): with the phone navigation switch on (NEXT_PUBLIC_SITE_PHONE_NAV=1 in the web build,
+apps/web/lib/site-nav.ts phoneNav), below 1024 px the home page wears the site header's phone bar, the logo, Star on
+GitHub and the Menu sheet, with the same links as /pricing's. A build with the switch off serves no phone bar: skipped.
+The markup only; the layout on a phone is verify/web-e2e/home-phone-nav.mjs.
 
 Runs like the other web checks: against the target's public web origin, or (no public web on the target) a
 local next start of this checkout.
@@ -133,7 +135,8 @@ def phone_header_problems(home: str, pricing: str) -> list[str]:
 
 @check("web.home_phone_header", "web", kind="correctness", cost="light")
 def web_home_phone_header(ctx):
-    """The home page serves the site header's phone bar (logo, Star on GitHub, Menu sheet), the same as /pricing's."""
+    """With the phone navigation switch on, the home page serves the site header's phone bar (logo, Star on GitHub,
+    Menu sheet), the same as /pricing's."""
     origin = web.web_origin(ctx.t.api)
     if not origin:
         with web._local_origin(ctx.note) as local:
@@ -151,6 +154,8 @@ def _assert_phone_header(ctx, origin: str):
         if code != 200:
             raise Fail(f"GET {origin}{path} -> {code}, wanted 200")
         pages[path] = body
+    if not _HOME_BAR.search(pages["/"]):
+        raise Skip("the phone navigation switch is off on this build (NEXT_PUBLIC_SITE_PHONE_NAV is not 1): no phone bar")
     probs = phone_header_problems(pages["/"], pages["/pricing"])
     ctx.metric("home_phone_header_problems", len(probs))
     if probs:

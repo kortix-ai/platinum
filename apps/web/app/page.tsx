@@ -21,7 +21,7 @@ import { jetbrainsStack, jetbrainsVariables } from './_landing_classic/fonts/jet
 import Faq, { FAQ_ITEMS } from './_landing_classic/faq';
 import { SITE_ORIGIN } from '@/lib/site';
 import { hasPosts } from '@/lib/blog-source';
-import { headerLinks } from '@/lib/site-nav';
+import { headerLinks, phoneNav } from '@/lib/site-nav';
 import { SiteActions } from './_site/site-actions';
 import type { Metadata } from 'next';
 
@@ -150,14 +150,16 @@ export default function Home() {
 
       {/* ───────────────────────── RIGHT (scrollable) ─────────────────────── */}
       <RightPane blog={hasPosts}>
-        {/* below 1024 px: the site header's phone bar (logo, Star on GitHub, Menu), the same as /pricing; the tab bar
-            above is hidden there (landing.css) */}
-        <header className="pt-site-top pt-home-top">
-          <div className="pt-site-bar">
-            <BrandMenu style={{ color: 'var(--pt-100)' }} />
-            <SiteActions links={headerLinks(hasPosts)} />
-          </div>
-        </header>
+        {/* phoneNav() on, below 1024 px: the site header's phone bar (logo, Star on GitHub, Menu), the same as
+            /pricing; the tab bar above is hidden there (landing.css) */}
+        {phoneNav() && (
+          <header className="pt-site-top pt-home-top">
+            <div className="pt-site-bar">
+              <BrandMenu style={{ color: 'var(--pt-100)' }} />
+              <SiteActions links={headerLinks(hasPosts)} />
+            </div>
+          </header>
+        )}
         {/* ── HERO (Modal-style: headline, line, two buttons, then the products as rows) ── */}
         <section id="readme" className="px-6 sm:px-10 lg:px-14 pt-20 pb-16" style={{ scrollMarginTop: 60 }}>
           <div className="mx-eyebrow mb-6"><b>●</b>&nbsp; Infrastructure for AI agents</div>
