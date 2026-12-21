@@ -16,7 +16,9 @@ beforeAll(async () => {
   await rig.up();
   const { TUNING } = await import('./worker');
   Object.assign(TUNING, { pollMs: 60, drainMs: 1500, healthMaxMs: 1500, leaseMs: 3000 });
-  (await import('../dbWake')).startDbWake();
+  const dbWake = await import('../dbWake');
+  (await import('./accessChange')).installAccessChangeWake(dbWake);
+  dbWake.startDbWake();
 });
 afterAll(async () => {
   if (DB_READY) { await (await import('../dbWake')).stopDbWake(); await rig.down(); }

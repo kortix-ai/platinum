@@ -31,7 +31,8 @@ import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { scopedVolumeIds, volumeOutOfScope } from './volumeScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
-import { installHostDbWake, startDbWake, stopDbWake } from './dbWake';
+import { installHostDbWake, onDbWake, publishDbWake, startDbWake, stopDbWake } from './dbWake';
+import { installAccessChangeWake } from './apps/accessChange';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters } from './rateLimit';
@@ -3974,7 +3975,7 @@ installPeerWake();
 // Cross-process wakes within the region (dbWake.ts): a host's held poll on the
 // other process, and a webhook a follower recorded. Every process, leader or
 // not; a no-op behind a transaction pooler with no PT_DB_LISTEN_URL.
-if (import.meta.main) { installHostDbWake(); startDbWake(); }
+if (import.meta.main) { installHostDbWake(); installAccessChangeWake({ onDbWake, publishDbWake }); startDbWake(); }
 // The vsock trust bundle must exist before the first host publishes its cert
 // (vsockCa.ts) — a fresh control plane without it left every host unschedulable.
 ensureVsockCaFile();

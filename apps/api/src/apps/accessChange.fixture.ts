@@ -7,13 +7,13 @@ import { serveAppSockets } from './testRig';
 const how = process.argv[2];
 if (how === 'sweep') process.env.PT_DB_LISTEN_URL = 'off';
 const { loadConfig } = await import('../config');
-const { dbWakeHealthy, startDbWake } = await import('../dbWake');
+const dbWake = await import('../dbWake');
 const { APP_ACCESS_SWEEP } = await import('../sandboxProxy');
-await import('./accessChange');
+(await import('./accessChange')).installAccessChangeWake(dbWake);
 await loadConfig(); // flags.apps_enabled and the org's grant, which the rig set
-startDbWake();
+dbWake.startDbWake();
 if (how === 'wake') {
   APP_ACCESS_SWEEP.everyMs = 3600_000;
-  while (!dbWakeHealthy()) await Bun.sleep(50);
+  while (!dbWake.dbWakeHealthy()) await Bun.sleep(50);
 }
 console.log(`READY ${(await serveAppSockets()).port}`);
