@@ -6551,7 +6551,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// belt-and-braces for the resize/start/resume paths that bypass that gate,
 	// and it attaches here at startVM where every boot path converges. Carries
 	// `epoch` so a stale watchdog can't reap a later VM that reused the slot.
-	go bootWatchdog(sandboxID, epoch)
+	go bootWatchdog(sandboxID, epoch, bootGrace(gpus, ramMb))
 
 	log.Printf("[host-agent] sandbox %s started (pid=%d cid=%d ip=%s tap=%s)",
 		sandboxID, cmd.Process.Pid, vsockCid, ip, tapName)
@@ -8332,8 +8332,11 @@ func diagnoseGuestBootFailure(jailDir string) string {
 	return ""
 }
 
-func bootGrace() time.Duration {
-	return bootwatch.Grace(os.Getenv("PT_BOOT_GRACE_S"), guestReadyTimeout())
+// bootGrace is how long a boot may stay silent before the watchdog reaps it. A
+// boot with GPUs gets, on top, what it may spend pinning RAM (gpuReadyTimeout),
+// also over PT_BOOT_GRACE_S: a valid 256 GiB one can take longer than the rest.
+func bootGrace(gpus, ramMb int) time.Duration {
+	return bootwatch.Grace(os.Getenv("PT_BOOT_GRACE_S"), guestReadyTimeout()) + gpuReadyTimeout(gpus, ramMb) - guestReadyTimeout()
 }
 
 // --- Boot-readiness watchdog (crashed-sandbox detection) --------------------
@@ -8359,12 +8362,11 @@ func bootGrace() time.Duration {
 // watchdog belongs to — it acts only while vms[id].epoch still matches, so a
 // stop→start / resize that reused the slot retires this watchdog (tracked=false)
 // instead of letting it reap the healthy replacement.
-func bootWatchdog(sandboxID string, epoch uint64) {
+func bootWatchdog(sandboxID string, epoch uint64, grace time.Duration) {
 	mode := bootwatch.ParseMode(os.Getenv("PT_BOOT_WATCHDOG"))
 	if mode == bootwatch.ModeOff {
 		return
 	}
-	grace := bootGrace()
 	interval := bootwatch.Interval(os.Getenv("PT_BOOT_PROBE_S"))
 	deadline := time.Now().Add(grace)
 	for {

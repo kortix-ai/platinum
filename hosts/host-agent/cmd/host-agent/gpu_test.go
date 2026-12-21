@@ -706,3 +706,17 @@ func TestGPUVMArguments(t *testing.T) {
 		t.Fatalf("a launch with GPUs keeps %q, want ipc_lock to pin guest RAM", got)
 	}
 }
+
+// The watchdog in kill mode destroys a boot it gives up on, disk included: it
+// must outwait the readiness gate of a GPU boot, whatever PT_BOOT_GRACE_S says.
+func TestBootGraceOutlastsAGPUBoot(t *testing.T) {
+	for _, env := range []string{"", "30"} {
+		t.Setenv("PT_BOOT_GRACE_S", env)
+		if g, r := bootGrace(1, 262144), gpuReadyTimeout(1, 262144); g < r {
+			t.Errorf("PT_BOOT_GRACE_S=%q: grace %s is shorter than the %s a 256 GiB GPU boot may take", env, g, r)
+		}
+	}
+	if got := bootGrace(0, 32768); got != 30*time.Second {
+		t.Errorf("a boot without GPUs: grace %s, want PT_BOOT_GRACE_S as it was", got)
+	}
+}
