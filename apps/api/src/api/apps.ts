@@ -618,6 +618,23 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // A git app references one via source.connection_id; the actual clone token is
   // resolved FRESH at build time (PAT decrypt / App installation-token mint).
   // Static '/connections' outranks the '/:id' param route in Hono's router.
+  // The newest releases of every app of the org, each with the app it is of. Static, like
+  // '/connections': it outranks '/:id'.
+  .get('/deployments', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    // Through the org's apps: releases are indexed by app, not by org.
+    const mine = await db.select().from(apps).where(and(eq(apps.orgId, auth.orgId), isNull(apps.deletedAt))).limit(1000);
+    if (!mine.length) return c.json([]);
+    const rows = await db.select().from(appDeployments).where(inArray(appDeployments.appId, mine.map((a) => a.id)))
+      .orderBy(desc(appDeployments.createdAt)).limit(100);
+    const byId = new Map(mine.map((a) => [a.id, a]));
+    return c.json(rows.map((d) => {
+      const a = byId.get(d.appId)!;
+      return { ...deploymentView(d), app: { id: a.id, slug: a.slug, name: a.name, state: a.state } };
+    }));
+  })
+
   .post('/connections', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');

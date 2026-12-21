@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
-  addPairs, afterDeployHref, appsHref, appState, canCancel, canRollBack, commitUrl, deploymentState, durationOf, elapsed, envProblem, errText, fmtDuration, hashTab, imageProblem,
+  addPairs, appsAgentPrompt, CLI_STEPS, afterDeployHref, appsHref, appState, canCancel, canRollBack, commitUrl, deploymentState, durationOf, elapsed, envProblem, errText, fmtDuration, hashTab, imageProblem,
   lineTone, logLines, looksSecret, metricPoints, normalizeRepo, parseAppsHash, repoLooksValid, runtimePatch, runtimeRows, slugFrom, slugProblem, SLUG_MAX, stepsOf, type AppsRoute, type Deployment,
 } from '../lib/apps';
 import { MockReply, mockApps, mockAppsWrite } from '../app/dashboard/devtools-apps';
@@ -14,7 +14,7 @@ const states = (x: Deployment) => stepsOf(x).map((s) => s.status);
 
 describe('addresses', () => {
   test('every page reads back from its own address', () => {
-    const routes: AppsRoute[] = [{ page: 'list' }, { page: 'new' }, { page: 'app', id: 'app_1', tab: 'overview' }, { page: 'app', id: 'app_1', tab: 'logs' }, { page: 'deployment', id: 'app_1', deployment: 'dpl_2' }];
+    const routes: AppsRoute[] = [{ page: 'list' }, { page: 'new' }, { page: 'deployments' }, { page: 'github' }, { page: 'app', id: 'app_1', tab: 'overview' }, { page: 'app', id: 'app_1', tab: 'logs' }, { page: 'deployment', id: 'app_1', deployment: 'dpl_2' }];
     for (const r of routes) { assert.deepEqual(parseAppsHash(appsHref(r)), r); assert.equal(hashTab(appsHref(r)), 'apps'); }
     assert.deepEqual(parseAppsHash('#apps/app_1/nope'), { page: 'app', id: 'app_1', tab: 'overview' });
   });
@@ -27,6 +27,12 @@ describe('addresses', () => {
     assert.equal(afterDeployHref('a', { deployment: { id: 'dpl_9' } }), '#apps/a/deployments/dpl_9');
     assert.equal(afterDeployHref('a', { queued: true }), '#apps/a/deployments');
   });
+});
+
+test('the first app: the same three commands for a person and for an agent, signed in to this organization', () => {
+  const login = 'pt login --org acme';
+  assert.deepEqual(CLI_STEPS(login), ['npm install -g @platinum-dev/cli', login, 'pt app deploy . --wait']);
+  for (const s of CLI_STEPS(login)) assert.ok(appsAgentPrompt(login).includes(s), s);
 });
 
 describe('variables', () => {

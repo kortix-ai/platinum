@@ -295,6 +295,18 @@ def cli_folder(ctx):
             raise Fail("the folder's .env is in the app")
 
 
+@check("apps.all_deployments", "lifecycle", kind="correctness", cost="light", serial=True)
+def all_deployments(ctx):
+    """GET /v1/apps/deployments lists the releases of every app, newest first, each with its app."""
+    with apps_on(ctx) as apps:
+        made = [apps.create({"kind": "image", "image": IMAGE}) for _ in range(2)]
+        rows = [(d["app"]["id"], d["id"]) for d in apps.call("GET", "/deployments")]
+        want = [(a["id"], a["deployment"]["id"]) for a in reversed(made)]
+        ctx.metric("apps_listed_together", sum(w in rows for w in want))
+        if [r for r in rows if r in want] != want:
+            raise Fail(f"two apps just deployed are not both there, newest first: {rows[:4]}")
+
+
 @check("apps.scale_to_zero", "lifecycle", kind="correctness", cost="light", serial=True)
 def scale_to_zero(ctx):
     """An app set to sleep after a minute idle sleeps, reads as sleeping, and the next visit wakes it and is answered."""
