@@ -31,6 +31,22 @@
       "source": "a script on a local stack with real VMs, updated from main baa10523b to b9bc9012d, an earlier head of this stack, 2026-12-21 14:13 to 14:18 UTC; 7 apps kept their VM and its process"
     },
     {
+      "name": "visits failed at three apps on two VMs that main had deployed again, from the moment this version was back up",
+      "unit": "visits",
+      "after": 0,
+      "n": 1131,
+      "where": "local",
+      "source": "a script on a local stack of 81a500fcd with real VMs: this version, main 904040ce9, this version again, 2026-12-21 15:30 to 15:40 UTC; main's VM was kept with its process"
+    },
+    {
+      "name": "visits lost over 9 rollbacks, one of them accepted inside a switch",
+      "unit": "visits",
+      "after": 0,
+      "n": 30368,
+      "where": "local",
+      "source": "a script on the same stack, 15:51 to 15:58 UTC; the 7 accepted ones went live on the VM they go back to, and 2 were refused with 409 already_live"
+    },
+    {
       "name": "older deploy worker beside this one, each killed inside a deploy the other had to finish: cases that passed",
       "unit": "cases",
       "after": 15,
