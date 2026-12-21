@@ -847,8 +847,8 @@ export type RunnerCaches = {
   dockerMirror: string;
   /**
    * dockerMirror on every template, not only those built with one: a template without a
-   * daemon.json gets one written, and a plain http:// mirror is listed as insecure. Off: the
-   * mirror is only kept where the template already had a daemon.json.
+   * daemon.json or a BuildKit configuration for buildx's builders gets it written, and a plain
+   * http:// mirror is listed as such. Off: the mirror is only kept where the template has the file.
    */
   dockerMirrorAll: boolean;
   /**
