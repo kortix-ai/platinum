@@ -89,3 +89,33 @@ dbTest('a claim lost to a start that was itself refused is a 409 to ask again, a
   } finally { await owner`ROLLBACK`.catch(() => {}); owner.release(); }
   expect((await pg!`SELECT 1 FROM host_commands WHERE sandbox_id = ${id}`).length).toBe(0);
 });
+
+dbTest('a wake that asks to be held is answered when the host reports the VM running, not at the next look', async () => {
+  const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: HOST_A }, { state: 'stopped' });
+  const { hostsRoute } = await import('./hosts');
+  const agent = new Hono<{ Variables: { auth: any } }>();
+  agent.use('*', async (c, next) => { c.set('auth', { orgId: 'org_admin', apiKeyId: 'k', role: 'host', hostId: HOST_A, scopes: ['host:*'] }); await next(); });
+  agent.route('/', hostsRoute);
+  let answered = false;
+  // As the edge asks (apps/edge/src/autoResume.ts).
+  const waking = Promise.resolve(hostKey(HOST_A).request(`/v1/sandboxes/${id}/resume?wait_for_state=running&wait_timeout_ms=10000`, { method: 'POST' })).finally(() => { answered = true; });
+  let cmd: any;
+  for (let i = 0; !cmd; i++) {
+    if (i > 500) throw new Error('no start was queued');
+    [cmd] = await pg!`SELECT id FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.start'`;
+    await Bun.sleep(10);
+  }
+  await Bun.sleep(700);
+  expect(answered).toBe(false);
+  const at = performance.now();
+  const done = await agent.request(`/${HOST_A}/commands/complete`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ commandId: cmd.id, status: 'done', sandboxStateUpdate: { sandboxId: id, state: 'running', internalIp: '10.42.1.9' } }) });
+  expect(done.status).toBe(200);
+  const r = await waking;
+  console.log(`held /resume answered ${Math.round(performance.now() - at)} ms after the host began to report`);
+  expect(r.status).toBe(200);
+  expect(await r.json()).toMatchObject({ id, state: 'running' });
+  // And the read the edge makes next has all it needs.
+  expect(await (await hostKey(HOST_A).request(`/v1/sandboxes/${id}`)).json()).toMatchObject({ id, state: 'running' });
+  await pg!`DELETE FROM host_commands WHERE sandbox_id = ${id}`;
+});

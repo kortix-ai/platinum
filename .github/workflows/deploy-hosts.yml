@@ -83,6 +83,10 @@ on:
       - 'infra/scripts/apply-host-live-resize-env.sh'
       - 'infra/test/deploy-hosts-live-resize-env.test.sh'
       - 'infra/scripts/host-install.sh'
+      - 'infra/scripts/install-registry-mirror.sh'  # the roll installs the Docker Hub mirror
+      - 'infra/registry-mirror/**'
+      - 'infra/systemd/platinum-registry-*'
+      - 'infra/test/deploy-hosts-registry-mirror.test.sh'
       - 'infra/pt-migrate-rsync-guard.sh'          # the migration rsync forced-command guard
       - 'infra/scripts/apply-migrate-rsync-guard.sh'
       - 'infra/test/pt-migrate-rsync-guard.test.sh'

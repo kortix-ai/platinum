@@ -7,6 +7,8 @@ import {
   addPairs, appsAgentPrompt, CLI_STEPS, afterDeployHref, appsHref, appState, canCancel, canRollBack, commitUrl, deploymentState, durationOf, elapsed, envProblem, errText, fmtDuration, hashTab, imageProblem,
   lineTone, logLines, looksSecret, metricPoints, normalizeRepo, parseAppsHash, repoLooksValid, runtimePatch, runtimeRows, slugFrom, slugProblem, SLUG_MAX, stepsOf, type AppsRoute, type Deployment,
   accessProblem, fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type AccessForm, type App,
+  needsReadOnly, volumeOf, volumeRows, volumesProblem, volumesValue, type OrgVolume, type VolumeRow,
+  dnsRecords, domainLive, domainNeedsDns, domainState, type AppCustomDomain, hostnameProblem, normalizeHostname,
 } from '../lib/apps';
 import { draftOf, settingsPatch } from '../app/dashboard/_apps/settings';
 import { formOf } from '../app/dashboard/_apps/source-fields';
@@ -126,6 +128,72 @@ describe('who can open it', () => {
     assert.match(says('password', '1234567')!, /8 to 512/); assert.match(says('password', 'x'.repeat(513))!, /8 to 512/);
     assert.equal(says('password', ' pass wörd '), null); assert.equal(says('token', 'to ken~42'), null);
     for (const t of [' token-42', 'token-42 ', 'tökentöken', 'token\t4242']) assert.ok(says('token', t), t);
+  });
+});
+
+describe('custom domains', () => {
+  test('a pasted URL becomes its host name, and an international one its punycode, as the API stores it', () => {
+    assert.equal(normalizeHostname(' https://WWW.Example.com/path?q=1 '), 'www.example.com'); assert.equal(normalizeHostname('example.com.'), 'example.com');
+    assert.equal(normalizeHostname('Bücher.de.'), 'xn--bcher-kva.de'); assert.equal(hostnameProblem('Bücher.de.'), null);
+    assert.equal(hostnameProblem('www.example.com'), null); assert.equal(hostnameProblem('xn--bcher-kva.example.org'), null);
+  });
+  test('what is not a public domain is refused before it is sent', () => {
+    for (const v of ['', 'localhost', 'example.com..', '-a.example.com', 'a_b.example.com', '*.example.com', 'example.com:8080', '10.0.0.1', '127.0x1', '0177.1', 'Bücher.de:8080', 'xn--a.com', `${'a'.repeat(64)}.com`]) assert.match(hostnameProblem(v) ?? '', /domain/, v);
+    for (const v of ['app.localhost', 'nas.local', 'svc.internal', 'router.home.arpa', 'abc.onion', 'a.invalid', 'site.test', 'www.example']) assert.match(hostnameProblem(v) ?? '', /not a public domain/, v);
+    assert.match(hostnameProblem('shop.platinum.dev')!, /a domain of this platform/);
+    assert.equal(hostnameProblem('1.0.0.10.in-addr.arpa'), null, 'only home.arpa is reserved, as in the API');
+    const long = (n: number) => { const l = 'a'.repeat(63); return `${l}.${l}.${l}.${'a'.repeat(n - 3 * 64 - 3)}.de`; };   // n characters
+    assert.equal(long(236).length, 236); assert.equal(hostnameProblem(long(236)), null); assert.match(hostnameProblem(long(237))!, /236 characters/);
+  });
+  test('what serves, what needs its DNS put right, and the word for each', () => {
+    const say = (status: AppCustomDomain['status'], failing_since: string | null = null) => { const d = { status, failing_since }; return [domainState(d).label, domainLive(d), domainNeedsDns(d)]; };
+    assert.deepEqual([say('pending'), say('verified'), say('active'), say('suspended')], [['Pending', false, true], ['Verified', true, false], ['Active', true, false], ['Suspended', false, true]]);
+    assert.deepEqual(say('verified', '2026-12-20T00:00:00Z'), ['DNS failing', true, true], 'it still serves');
+  });
+  test('the CNAME comes before the TXT', () => {
+    const dns = { txt: { type: 'TXT' as const, host: '_platinum-verify.www.example.com', value: 'pt-verify=1' }, cname: { type: 'CNAME' as const, host: 'www.example.com', target: 'shop.apps.dev' }, is_apex: false, apex_note: null };
+    assert.deepEqual(dnsRecords(dns), [{ type: 'CNAME', host: 'www.example.com', value: 'shop.apps.dev' }, { type: 'TXT', host: '_platinum-verify.www.example.com', value: 'pt-verify=1' }]);
+    assert.deepEqual(dnsRecords(null), []);
+  });
+});
+
+describe('volumes', () => {
+  const id = (n: number) => `vol_01TEST0000000000000000000${n}`, [DATA, MODELS, OLD, GONE] = [1, 2, 3, 4].map(id);
+  const vols: OrgVolume[] = [{ id: DATA, name: 'data', type: 'sharedfs' }, { id: MODELS, name: 'Models', type: 'block' }, { id: OLD, name: 'old' }];
+  const row = (p: Partial<VolumeRow>): VolumeRow => ({ path: '/data', volume: DATA, subdir: '', readOnly: false, ...p });
+  test('rows read back as the same map; read-only and a folder are sent only when set, a blank row not at all', () => {
+    const map = { '/data': { volume: DATA }, '/models': { volume: MODELS, read_only: true, subdir: '/v2' } };
+    assert.deepEqual(volumesValue(volumeRows(map)), map);
+    assert.deepEqual(volumesValue([row({ path: '', volume: '' })]), {});
+  });
+  test('a folder is kept as typed, and one stored without its leading slash reads with it', () => {
+    assert.deepEqual(volumesValue([row({ subdir: '/ ' })])['/data'], { volume: DATA, subdir: '/ ' });
+    assert.equal(volumeRows({ '/w': { volume: DATA, subdir: 'public' } })[0].subdir, '/public');
+    assert.equal(volumesProblem(volumeRows({ '/w': { volume: DATA, subdir: 'public' } }), vols), null);
+  });
+  test('a mount names its volume by id as the API stores it, or by name; the list is read either way', () => {
+    assert.equal(volumeOf(vols, MODELS)?.name, 'Models'); assert.equal(volumeOf(vols, 'models')?.id, MODELS, 'a name in any case, as the API reads it'); assert.equal(volumeOf(vols, DATA.toLowerCase()), undefined, 'an id exactly'); assert.equal(volumeOf(vols, GONE), undefined);
+    assert.ok(needsReadOnly(row({ volume: MODELS }), vols)); assert.ok(needsReadOnly(row({ volume: 'mODELS' }), vols));
+  });
+  test('writing needs a shared volume; a block one must be read-only, an unknown type is left to the API', () => {
+    assert.ok(!needsReadOnly(row({ volume: MODELS, readOnly: true }), vols));
+    assert.ok(!needsReadOnly(row({ volume: OLD }), vols)); assert.ok(!needsReadOnly(row({ volume: GONE }), vols));
+    assert.match(volumesProblem([row({ volume: MODELS })], vols)!, /^Models is a block volume/);
+    assert.match(errText({ body: { code: 'volume_not_shared', error: 'x' } }), /shared volume/);
+  });
+  test('a mount needs a volume and its own absolute folder', () => {
+    assert.equal(volumesProblem([row({}), row({ path: '/cache', volume: MODELS, readOnly: true, subdir: '/v2' })], vols), null);
+    assert.match(volumesProblem([row({ volume: '' })], vols)!, /Choose a volume/);
+    for (const path of ['data', '/', '/a/../b']) assert.match(volumesProblem([row({ path })], vols)!, /folder like/, path);
+    assert.match(volumesProblem([row({}), row({})], vols)!, /Two volumes/);
+    assert.match(volumesProblem([row({ subdir: 'x' })], vols)!, /starts with \//);
+  });
+  test('saving a change of mounts sends the whole map', () => {
+    const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, volumes: { '/data': { volume: DATA } } };
+    assert.deepEqual(settingsPatch(app, { ...draftOf(app), volumes: [] }).body, { volumes: {} });
+    assert.deepEqual(settingsPatch(app, draftOf(app)).body, {});
+    const two = { ...app, volumes: { '/data': { volume: DATA }, '/cache': { volume: OLD } } };
+    assert.deepEqual(settingsPatch(two, { ...draftOf(two), volumes: volumeRows(two.volumes).reverse() }).body, {}, 'the same mounts in another order: no deploy, no new webhook secret');
   });
 });
 

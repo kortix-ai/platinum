@@ -40,6 +40,10 @@ before="$(cat "$PT_FAKE_CHAIN")"
 PT_REGISTRY_MIRROR_PORT=5001 "$SCRIPT" --firewall >/dev/null
 grep -Fq 'tcp dport 5001 ct state new accept comment "pt-registry-mirror"' "$PT_FAKE_CHAIN" || fail "new port not live"
 [ "$(grep -c pt-registry-mirror "$PT_FAKE_CHAIN")" = 1 ] || fail "duplicate rules"
+# A host installed with a port of its own keeps it when nothing names one.
+echo 'REGISTRY_HTTP_ADDR=10.42.0.1:5002' > "$TMP/listen.env"
+PT_REGISTRY_MIRROR_LISTEN_ENV="$TMP/listen.env" "$SCRIPT" --firewall >/dev/null
+grep -Fq 'tcp dport 5002 ct state new accept comment "pt-registry-mirror"' "$PT_FAKE_CHAIN" || fail "the host's own port was not kept"
 rm -f "$PT_FAKE_CHAIN"
 "$SCRIPT" --firewall | grep -q 'nothing to open' || fail "missing chain not tolerated"
 if PT_REGISTRY_MIRROR_PORT='5000; reboot' "$SCRIPT" --firewall 2>/dev/null; then fail "accepted a bad port"; fi
@@ -50,9 +54,21 @@ grep -q '^ExecStartPre=+/bin/bash /opt/platinum/infra/scripts/install-registry-m
 grep -q '^User=platinum$' "$u" || fail "mirror unit does not run as platinum"
 grep -q '^Environment=REGISTRY_HTTP_ADDR=10.42.0.1:5000$' "$u" || fail "mirror unit not on the bridge"
 grep -q '^ExecStart=/usr/local/bin/registry serve /opt/platinum/infra/registry-mirror/config.yml$' "$u" || fail "mirror unit config path"
+grep -q '^StartLimitIntervalSec=0$' "$u" || fail "mirror unit gives up after a number of tries"
+grep -q '^Restart=always$' "$u" && ! grep -q '^StartLimitBurst=' "$u" || fail "mirror unit does not keep trying"
+[ "$(grep -A1 'reset-failed platinum-registry-mirror' "$SCRIPT" | grep -c 'restart platinum-registry-mirror')" = 2 ] || fail "an install or a refresh does not clear a mirror that gave up"
+# The repositories folder can be entered but not listed by the registry, on the
+# path it stores under, and what it can no longer clean up the sweep does.
+pre="$(sed -n "s/^ExecStartPre=\/bin\/sh -c '\(.*\)'$/\1/p" "$u")"
+[ -n "$pre" ] || fail "mirror unit does not set the repositories folder's mode"
+sh -c "${pre//\/var\/platinum\/data/$TMP/data}" && sh -c "${pre//\/var\/platinum\/data/$TMP/data}" || fail "the folder's mode could not be set twice: $pre"
+[ "$(ls -ld "$TMP/data/registry-mirror/docker/registry/v2/repositories" | cut -c1-10)" = d-wx--x--x ] || fail "the registry can list its repositories"
+grep -A2 '^ *uploadpurging:' "$MIRROR/config.yml" | grep -q 'enabled: false' || fail "the registry still looks for old uploads itself"
 grep -q '^ExecStopPost=/bin/systemctl start platinum-registry-mirror$' "$UNITS/platinum-registry-gc.service" || fail "GC does not bring the mirror back"
 grep -q 'MIRROR_GC=/bin/systemctl start platinum-registry-gc.service' "$UNITS/platinum-registry-cap.service" || fail "cap does not start the GC unit"
 grep -q 'is-active --quiet platinum-registry-gc.service' "$UNITS/platinum-registry-sweep.service" || fail "sweep does not skip a running GC"
+grep -q '^ExecStart=/usr/bin/env MIRROR_TAG_MAX_AGE_HOURS=0 /bin/bash /opt/platinum/infra/registry-mirror/mirror-cap.sh$' "$UNITS/platinum-registry-sweep.service" || fail "the sweep does not hold the cap"
+[ "$(grep -o 'MIRROR_CAP_PCT=[0-9]*' "$UNITS/platinum-registry-sweep.service")" = "$(grep -o 'MIRROR_CAP_PCT=[0-9]*' "$UNITS/platinum-registry-cap.service")" ] || fail "the sweep and the daily job hold different caps"
 for f in "$UNITS"/platinum-registry-*.service "$MIRROR"/box/platinum-registry-gc.service; do
   while read -r p; do
     [ -e "$ROOT/${p#/opt/platinum/}" ] || fail "$(basename "$f") names $p, not in the repo"
@@ -82,6 +98,12 @@ grep -q 'restarted' <<<"$out" || fail "sweep did not restart after removing a li
 [ -e "$v2/repositories/library/dangling/_layers/sha256/$(hex 2)/link" ] && fail "dangling link kept"
 [ -e "$v2/repositories/library/ok/_layers/sha256/$(hex 1)/link" ] || fail "good link removed"
 bash "$MIRROR/sweep-dangling-layers.sh" --check >/dev/null || fail "sweep --check after a sweep"
+
+# Uploads left for a day go, with the sweep unit's own command; newer ones stay.
+mkdir -p "$v2/repositories/library/ok/_uploads/old" "$v2/repositories/library/ok/_uploads/new"
+touch -t 202001010000 "$v2/repositories/library/ok/_uploads/old"
+sh -c "$(sed -n "s/^ExecStart=-\/bin\/sh -c '\(.*\)'$/\1/p" "$UNITS/platinum-registry-sweep.service")"
+[ "$(ls "$v2/repositories/library/ok/_uploads")" = new ] || fail "old uploads: $(ls "$v2/repositories/library/ok/_uploads")"
 
 # Partial repositories go; whole ones stay.
 bash "$MIRROR/prune-partial-repos.sh" >/dev/null

@@ -15390,6 +15390,11 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, stre
   const done = await waitForCommand(cmdId, queuedWaitMs, 25);
   if (!done) return { status: 504, body: { error: 'exec timed out (host agent not responding)' } };
   await audit(auth, 'sandbox.exec', id, c);
+  // The command ran and printed more than one answer carries, as in the direct path above. The host's word for it
+  // (vsockclient.go guestExec), or the refusal of a host or guest from before it.
+  if ((done.result as any)?.output_too_large === true || /^response too large: \d+$/.test(done.errorMessage ?? '')) {
+    return { status: 413, body: { ...execOutputTooLarge(), ...clampEcho(queuedClamped, queuedTimeoutMs) } };
+  }
   return { status: 200, body: { result: done.result, error: done.errorMessage, ...clampEcho(queuedClamped, queuedTimeoutMs) } };
 }
 

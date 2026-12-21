@@ -74,6 +74,30 @@ func TestSandboxExecRunsOnlyInTheSandboxItsRowNames(t *testing.T) {
 	}
 }
 
+// A queued exec holds the guest to what one reply carries, and a command that
+// printed more is a finished command whose result says so, not a failed one.
+func TestSandboxExecCapsWhatTheGuestKeeps(t *testing.T) {
+	limits, answers := make(chan string, 1), make(chan bool, 1)
+	fakeGuest(t, "sbx_loud", func(req map[string]json.RawMessage, c net.Conn) {
+		limits <- string(req["max_output_bytes"])
+		tooLarge := <-answers
+		_ = writeJSON(c, guestResp{OK: !tooLarge, Stdout: "ran", OutputTooLarge: tooLarge})
+	})
+	completions := handlerTestCP(t)
+	id := "sbx_loud"
+	for _, tooLarge := range []bool{false, true} {
+		answers <- tooLarge
+		runHandlerWithin(t, 15*time.Second, hostCommand{ID: "cmd_loud", SandboxID: &id, Op: "sandbox.exec",
+			Payload: json.RawMessage(`{"sandboxId":"sbx_loud","cmd":["yes"],"timeoutMs":5000}`)})
+		limit, all := <-limits, completions()
+		got := all[len(all)-1]
+		result, _ := got["result"].(map[string]any)
+		if said, _ := result["output_too_large"].(bool); limit != "16777216" || got["status"] != "done" || said != tooLarge {
+			t.Fatalf("too large %v: the guest was given %q, and the completion is %#v", tooLarge, limit, got)
+		}
+	}
+}
+
 // deleteDirFixture lays out a host data root with one migrated-away sandbox
 // whose cleanup is due, a second sandbox, and a template.
 func deleteDirFixture(t *testing.T) (root, gone, kept, tpl string) {
