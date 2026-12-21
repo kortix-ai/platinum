@@ -19,11 +19,11 @@ export function slugOf(dir: string): string {
   return slug;
 }
 
-/** The Dockerfile's text. The build needs one: a folder is not looked at for a framework. */
-export function dockerfileOf(dir: string, file = 'Dockerfile'): string {
+/** The Dockerfile's text. The build needs one: a folder is not looked at for a framework. `at`: where platinum.toml names it. */
+export function dockerfileOf(dir: string, file = 'Dockerfile', at = ''): string {
   if (!existsSync(dir) || !lstatSync(resolve(dir)).isDirectory()) throw new CliError(`${dir} is not a folder`);
   const path = join(dir, file);
-  if (!existsSync(path)) throw new CliError(file === 'Dockerfile' ? `there is no Dockerfile in ${resolve(dir)}` : '--dockerfile names a file that is not in the folder', 'add one (a coding agent can write it), or name another with --dockerfile');
+  if (!existsSync(path)) throw new CliError(file === 'Dockerfile' ? `there is no Dockerfile in ${resolve(dir)}` : `${at || '--'}dockerfile names a file that is not in the folder`, 'add one (a coding agent can write it), or name another with --dockerfile');
   return readFileSync(path, 'utf8');
 }
 

@@ -81,7 +81,7 @@ test('no refusal repeats a value: only the name of its flag', async () => {
     [...create, '--secret', S], [...create, '--secret', `A=1,${S}`], [...create, '--secret', `1A=${S}`], [...create, '--secret', `A=1,x ${S}=2`], [...create, '--secret', 'A=1', `B=${S}`], [...create, `--sercet=A=${S}`], [...create, '--sercet', `A=${S}`],
     [...create, `-s${S}`], [...create, `-sA=${S}`], [...create, `--quiet=${S}`], [...create, `-q=${S}`], [...create, '--cpu', S], [...create, '--access', S], [...create, '--access-secret', S], [...create, '--access', 'public', '--access-secret', S], [...create, '--access', 'token', '--access-secret', `${S} `], [...create, '--region', S.repeat(9)],
     ['-ojson', 'app', '--secret', `FOO=${S}`, ...create.slice(1)], ['--o', 'app', '--secret', `FOO=${S}`, ...create.slice(1)], ['-ojson', '--secret', `FOO=${S}`, ...create], ['--output', S, 'app', 'list'], ['app', 'list', `-o=${S}`],
-    [...c(), '--port', S], ['app', 'deploy', '.', '--app', `${S}_`], ['app', 'deploy', '.', '--dockerfile', S], ['app', 'env', 'app_1', '--set', S], ['app', 'list', `--quiet=${S}`, S],
+    [...c(), '--port', S], ['app', 'deploy', '.', '--app', `${S}_`], ['app', 'deploy', '.', '--dockerfile', S], ['app', 'env', 'app_1', '--set', S], ['app', 'set', 'app_1', '--access', S], ['app', 'set', 'app_1', '--access-secret', S], ['app', 'set', 'app_1', '--access', 'token', '--access-secret', `${S} `], ['app', 'list', `--quiet=${S}`, S],
   ];
   const now = await outcomes(lines);
   expect(lines.map((_, i) => [i, now[i]!.did.startsWith('1 | '), now[i]!.err.includes(S)])).toEqual(lines.map((_, i) => [i, true, false]));
