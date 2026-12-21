@@ -252,16 +252,15 @@ systemd-run --quiet --wait --pipe --collect -p WorkingDirectory="$WD" $EP \
 
 _DENIAL_EVIDENCE_TS = r"""
 import postgres from 'postgres';
-import { run, readConfig } from './scripts/alert-cron';
+import { run, readConfig, type Alert } from './scripts/alert-cron';
 const pg = postgres(process.env.DATABASE_URL!, { max: 1 });
 const rollback = new Error('giga-denial-evidence-rollback');
 try {
-  await pg.begin(async (tx) => {
-    const sql = tx as any;
+  await pg.begin(async (sql) => {
     await sql`INSERT INTO audit_events (id, action, status, metadata)
       VALUES (${crypto.randomUUID()}, 'sandbox.create.no_capacity', 'error',
         '{"resource":"ram","pool":"private-do-not-export","pool_fallback":"any","reason":"private-do-not-export"}'::jsonb)`;
-    const delivered: any[] = [];
+    const delivered: Alert[] = [];
     const one = async (value: boolean) => {
       await sql`INSERT INTO app_config (key, value) VALUES ('flags.user_denied_evidence', ${sql.json(value)})
         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
