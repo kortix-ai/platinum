@@ -189,3 +189,13 @@ for (const [what, end, left] of [
     expect(await booked()).toEqual([...left]);
   });
 }
+
+dbTest('a sandbox stopped seconds after its create and start gives its room back at once', async () => {
+  const a = await boot();
+  await stop(a);
+  await send(org, 'POST', `/v1/sandboxes/${a}/start`);
+  await hostReports(a, 'sandbox.start', 'running');
+  expect(await booked()).toEqual(ONE);
+  await stop(a);
+  expect(await booked()).toEqual(NONE);
+});
