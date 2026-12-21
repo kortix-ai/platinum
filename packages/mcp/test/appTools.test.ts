@@ -27,7 +27,7 @@ const app = (over: Record<string, unknown> = {}) => ({
   currentDeploymentId: 'dpl_1', currentSandboxId: 'sbx_1', state: 'running', health: 'healthy', url: 'https://web.apps.test/',
   runtime_env: { OLD_PLAIN: { secret: false, value: STORED_PLAIN }, OLD_SECRET: { secret: true } },
   build_env: {}, buildEnv: {}, access_mode: 'public', has_access_secret: false, sleep_after_minutes: null,
-  auto_deploy: true, auto_deploy_paused_by: null, stopped_at: null, deletedAt: null, volumes: {}, release_cmd: null,
+  auto_deploy: true, auto_deploy_paused_by: null, stopped_at: null, deletedAt: null,
   createdAt: '2026-12-21T00:00:00Z', createdBy: null, updatedAt: '2026-12-21T00:00:00Z',
   ...over,
 });

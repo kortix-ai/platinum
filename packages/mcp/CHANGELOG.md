@@ -14,8 +14,7 @@
   endpoint's 401 challenge asks for `apps:read` (and `apps:write` with an exec, write or manage group) when the URL
   names the apps toolset.
 - Custom domains of an app: `app_domains_list` (read), `app_domain_add`, `app_domain_verify` and `app_domain_remove`
-  (manage). `app_deploy` takes `volumes` and `release_cmd`. An answer that ended a release, and a release that failed,
-  say when its release command may have run.
+  (manage). One that is pending, suspended or failing shows the DNS records it needs.
 - `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
   saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
   loads a profile into a running browser, replacing what it stores. Neither starts or loads a sealed profile:
