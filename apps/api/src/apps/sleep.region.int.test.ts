@@ -102,10 +102,14 @@ dbTest('when the home region cannot be asked, the claim is given back at once an
   await idle(a.vm);
   try {
     const r = await rig.whileWaitingFor('volume_mounts', () => rig.resume(a.vm), async () => {
+      await rig.until('the claim', async () => (await vm(a.vm)).state === 'starting');
       await pg.unsafe(`ALTER TABLE home.apps RENAME TO apps_away;
         CREATE VIEW home.apps AS SELECT * FROM home.apps_away WHERE 1 / (CASE WHEN id IS NULL THEN 1 ELSE 0 END) = 1`);
     });
     expect(r).toMatchObject({ status: 429, body: { code: 'wake_failed' } });
+    expect((await vm(a.vm)).state).toBe('stopped');
+    // Not even asked for the claim.
+    expect(await rig.resume(a.vm)).toMatchObject({ status: 429, body: { code: 'wake_failed' } });
   } finally { await pg.unsafe(`DROP VIEW home.apps; ALTER TABLE home.apps_away RENAME TO apps`); }
   expect([(await vm(a.vm)).state, await starts(a.vm)]).toEqual(['stopped', 0]);
   expect((await rig.resume(a.vm)).status).toBe(200);

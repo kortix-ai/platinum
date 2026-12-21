@@ -13569,7 +13569,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // never come. The owner's own /start and /resume are unaffected.
     // For an app's VM its app says so, whatever auto_resume is (apps/sleep.ts): here,
     // in the claim below and where the start is published.
-    const wake = auth?.role === 'host' ? await appWakeOf(sbx) : null;
+    // Not answered (its home region is away), the edge is told to ask again: 429 it does not poll on.
+    const askAgain = (e?: any) => {
+      if (e) console.warn(`[resume] ${id}: its app could not be asked: ${e?.message ?? e}`);
+      c.header('retry-after', '10');
+      return c.json({ error: 'the sandbox could not be woken just now; try again shortly', code: 'wake_failed' }, 429);
+    };
+    let wake: Awaited<ReturnType<typeof appWakeOf>> = null;
+    if (auth?.role === 'host') try { wake = await appWakeOf(sbx); } catch (e) { return askAgain(e); }
     const byApp = wake === 'refused' ? null : wake;
     const notWoken = () => c.json({ error: 'auto-resume is disabled for this sandbox; start it with POST /start', code: 'auto_resume_disabled', state: sbx!.state }, 403);
     if (auth?.role === 'host' && (wake === 'refused' || (sbx.autoResume === false && !byApp))) return notWoken();
@@ -13678,10 +13685,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const claim: StartClaim = { state: (resumeClaim as any[])[0].state, token: (resumeClaim as any[])[0].claim_token };
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     // Whatever fails from here on, a visit's claim is given back and the edge told to ask again.
-    if (byApp) holdStartClaim(c, id, claim, () => {
-      c.header('retry-after', '10');
-      return c.json({ error: 'the sandbox could not be woken just now; try again shortly', code: 'wake_failed' }, 429);
-    });
+    if (byApp) holdStartClaim(c, id, claim, askAgain);
     await settleArchivedTail(sbx, (resumeClaim as any[])[0]);
     // The org pool, as on /start, for every caller including the edge's
     // auto-resume (orgPool.ts). Checked AFTER the claim, as /start does: the
