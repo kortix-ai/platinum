@@ -82,13 +82,13 @@ dbTest('a release too small by the time it runs says which setting to change, an
   const templates = (await rig.templates()).length;
   await setConfig(K.MIN_RAM_MB, 512, 'size-test');
   const hint = "Set the app's memory (ram_mb) to at least 512 MB, then deploy again.";
-  const built = await rig.ended(await rig.deploy(a.id, 'web:2'));
-  expect([built.status, built.error]).toEqual(['failed', { code: 'build_failed', step: 'build', message: 'ram_mb is 256, but an app needs at least 512 MB of memory', hint }]);
-  expect(await rig.templates()).toHaveLength(templates);
-  // One with nothing to build is refused by the sandbox API, and says the same.
+  // One with nothing to build is refused by the sandbox API.
   const env = await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'two' } } });
   const boot = await rig.ended(env.body.deployment.id);
   expect([boot.status, boot.error.code, boot.error.hint]).toEqual(['failed', 'boot_failed', hint]);
+  const built = await rig.ended(await rig.deploy(a.id, 'web:2'));
+  expect([built.status, built.error]).toEqual(['failed', { code: 'build_failed', step: 'build', message: 'ram_mb is 256, but an app needs at least 512 MB of memory', hint }]);
+  expect(await rig.templates()).toHaveLength(templates);
   expect((await rig.app(a.id)).current_sandbox_id).toBe(live.sandbox_id);
   await resetConfig(K.MIN_RAM_MB, 'size-test');
   await done(a.id);
