@@ -6005,6 +6005,8 @@ export async function reconcileFailedColdBoots(): Promise<void> {
     // Pick a host that hasn't already failed this boot.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) continue;
+    // A template pinned to a host exists only there: no other host can boot it.
+    if (tplRow.hostId) continue;
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     // The guest's RAM: a burst RAM create's retry boots at its burst_ram_mb again (scheduler.ts guestRamMb).
     const guestRam = guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null });

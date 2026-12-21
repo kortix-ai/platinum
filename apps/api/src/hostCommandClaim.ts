@@ -61,7 +61,13 @@ export function pollClaimLimit(hostAsk: number, knob: number): number {
  *  them in_progress. The ONLY thing that gives a command to a host; the poll
  *  route decides only when it runs. */
 export async function claimHostCommands(hostId: string, max: number): Promise<any[]> {
-  return await db.execute(claimHostCommandsSql(hostId, max)) as any[];
+  const rows = await db.execute(claimHostCommandsSql(hostId, max)) as any[];
+  for (const r of rows) {
+    r.sandbox_env_version = r.sandbox_facts?.env_version ?? null;
+    if (r.sandbox_facts?.gpu_type) r.sandbox_gpu_type = r.sandbox_facts.gpu_type;
+    delete r.sandbox_facts;
+  }
+  return rows;
 }
 
 /**
@@ -225,11 +231,11 @@ export function claimHostCommandsSql(hostId: string, max: number) {
     UPDATE ${hostCommands}
        SET status = 'in_progress', picked_at = now()
      WHERE id IN (SELECT id FROM picked)
-     -- The sandbox's env version rides the claim (one primary-key read per returned row) so the poll
+     -- The sandbox's facts ride the claim, in one primary-key read per returned row. Its env version, so the poll
      -- can attach a by-reference env from the control plane's cache without another round trip
      -- (hostCommandEnv.ts). attachEnvByRef takes the column off before the host sees the row.
-     -- Its gpu_type too, for the poll to check against the host's cards (api/hosts.ts withholdWrongGpuBoots).
-     RETURNING *, (SELECT s.env_version FROM sandboxes s WHERE s.id = ${hostCommands}.sandbox_id) AS sandbox_env_version,
-               (SELECT s.gpu_type FROM sandboxes s WHERE s.id = ${hostCommands}.sandbox_id) AS sandbox_gpu_type
+     -- Its gpu_type, for the poll to check against the host's cards (api/hosts.ts withholdWrongGpuBoots).
+     RETURNING *, (SELECT json_build_object('env_version', s.env_version, 'gpu_type', s.gpu_type)
+                     FROM sandboxes s WHERE s.id = ${hostCommands}.sandbox_id) AS sandbox_facts
   `;
 }

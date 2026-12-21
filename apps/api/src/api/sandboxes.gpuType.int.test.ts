@@ -202,6 +202,17 @@ dbTest('a template pinned to a host offers only the model of that host', async (
     expect([other.status, other.body.code, other.body.valid_gpu_types]).toEqual([400, 'gpu_type_unavailable', ['rtx-4090']]);
     const own = await create({ template, gpus: 1, gpu_type: 'rtx-4090' });
     expect([own.status, await hostOf(own.body.id)]).toEqual([201, host.rtx]);
+
+    // Its host's cards change before it boots. Another host has the model, but not the template: it stays put.
+    const swap = (h: string, model: string) => pg`UPDATE hosts SET metadata = jsonb_set(metadata, '{gpus}', ${pg.json([{ bdf: '0000:00:00.0', model, state: 'free' }])}) WHERE id = ${h}`;
+    await swap(host.rtx, H100);
+    await swap(host.h100, RTX4090);
+    const rtxAgent = as(() => ({ role: 'host', hostId: host.rtx, apiKeyId: 'k', orgId: 'org_admin' }));
+    expect((await rtxAgent('POST', `/h/${host.rtx}/commands/poll`)).body).toEqual([]);
+    await reconcileFailedColdBoots();
+    const [row] = await pg`SELECT state, host_id, error_message FROM sandboxes WHERE id = ${own.body.id}`;
+    expect(row).toMatchObject({ state: 'failed-start', host_id: host.rtx, error_message: expect.stringContaining('gpu_type_mismatch') });
+    expect((await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${own.body.id} AND finished_at IS NULL`)[0].n).toBe(0);
   } finally {
     await clear();
     await pg`DELETE FROM templates WHERE id = ${template}`;
