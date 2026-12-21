@@ -1793,6 +1793,20 @@
       "when": 1797811765357,
       "tag": "0267_chatgpt_logins",
       "breakpoints": true
+    },
+    {
+      "idx": 268,
+      "version": "7",
+      "when": 1797818417234,
+      "tag": "0268_gpu_seconds",
+      "breakpoints": true
+    },
+    {
+      "idx": 269,
+      "version": "7",
+      "when": 1797818427234,
+      "tag": "0269_apps_access_control",
+      "breakpoints": true
     }
   ]
 }

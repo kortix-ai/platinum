@@ -22,7 +22,7 @@ import { apps, appDeployments, appRuntime, gitConnections } from '../apps/schema
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
-import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, sealEnv } from '../apps/env';
+import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv } from '../apps/env';
 import { refusalText } from '../apps/loopback';
 import {
   AppGone, baseRelease, cancelDeploy, cancelPending, configOf, deploymentRef, deploymentView, enqueueDeploy,
@@ -30,10 +30,13 @@ import {
 } from '../apps/deploys';
 import { logPage, logText, readLog } from '../apps/log';
 import { GitSourceError, resolveCommit } from '../apps/git';
+import { plainRepoUrl } from '../repoUrl';
 import { markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { Refused, platform } from '../apps/platform';
 import { PENDING, liveVmState, refreshAppState, type AppRow, type DeploymentRow } from '../apps/state';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
+import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED, accessRule, fitsHeader, openSecret } from '../apps/access';
+import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
@@ -193,7 +196,7 @@ const appUrl = (slug: string): string =>
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, ...rest } = a;
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, accessMode, accessSecretEnc, ...rest } = a;
   return {
     ...rest,
     // Plain values only, as this field always was; build_env says which are secret.
@@ -203,6 +206,9 @@ function appView(a: AppRow, x: { health?: string; deployments?: DeploymentRow[] 
     url: appUrl(a.slug),
     runtime_env: maskEnv(runtimeEnv),
     health_allow_auth: healthAllowAuth,
+    // The secret is write-only: whether one is set, never it or its ciphertext.
+    access_mode: accessMode,
+    has_access_secret: !!accessSecretEnc,
     auto_deploy: autoDeploys(a),
     // 'rollback': paused by a rollback, until the next manual deploy or turned back on.
     auto_deploy_paused_by: autoDeployHold,
@@ -440,6 +446,8 @@ const CreateBody = z.object({
   ram_mb: z.number().int().min(128).max(32768).optional(),
   disk_gb: z.number().int().min(1).max(100).optional(),
   region: z.string().min(1).max(64).optional(),
+  access_mode: z.enum(APP_ACCESS_MODES).optional(),
+  access_secret: z.string().min(8).max(512).nullable().optional(),
 });
 
 const PatchBody = z.object({
@@ -448,13 +456,51 @@ const PatchBody = z.object({
   port: z.number().int().min(1).max(65535).optional(),
   runtime_env: EnvEditZ.optional(),
   build_env: EnvEditZ.optional(),
+  // replace (the default): a plain variable the edit does not name is removed.
+  // merge: only the variables it names change (apps/env.ts patchEnv).
+  env_mode: z.enum(['replace', 'merge']).optional(),
   health_path: z.string().min(1).max(512).optional(),
   health_allow_auth: z.boolean().optional(),
   auto_deploy: z.boolean().optional(),
   cpu: z.number().int().min(1).max(16).nullable().optional(),
   ram_mb: z.number().int().min(128).max(32768).nullable().optional(),
   disk_gb: z.number().int().min(1).max(100).nullable().optional(),
+  access_mode: z.enum(APP_ACCESS_MODES).optional(),
+  access_secret: z.string().min(8).max(512).nullable().optional(),
 });
+
+/** Why an access edit cannot be saved. */
+class AccessRefused extends Error {
+  constructor(readonly code: 'access_secret_required' | 'access_secret_unused' | 'access_secret_invalid', message: string) { super(message); }
+}
+
+type StoredAccess = Pick<AppRow, 'accessMode' | 'accessSecretEnc'>;
+const PUBLIC: StoredAccess = { accessMode: 'public', accessSecretEnc: null };
+const ruleOf = (a: StoredAccess) => accessRule({ mode: a.accessMode, secretEnc: a.accessSecretEnc ?? null });
+
+/**
+ * What an edit makes of the app's access, or null when the rule stays what it
+ * was: the same secret sent again would only be sealed anew. `public` keeps no
+ * secret. `password` and `token` need one, sent now or already stored; a secret
+ * sent without one of them is refused rather than silently dropped.
+ */
+function accessEdit(stored: StoredAccess, edit: { access_mode?: AppRow['accessMode']; access_secret?: string | null }): StoredAccess | null {
+  if (edit.access_mode === undefined && edit.access_secret === undefined) return null;
+  const mode = edit.access_mode ?? stored.accessMode;
+  let next = PUBLIC;
+  if (mode === 'public') {
+    if (typeof edit.access_secret === 'string') throw new AccessRefused('access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
+  } else {
+    const secret = edit.access_secret === undefined ? openSecret(stored.accessSecretEnc ?? null) : edit.access_secret;
+    if (secret === null) throw new AccessRefused('access_secret_required', `access_mode '${mode}' needs an access_secret`);
+    if (mode === 'token' && !fitsHeader(secret)) {
+      throw new AccessRefused('access_secret_invalid', 'a token is sent in a request header: use printable ASCII, with no space at either end'
+        + (edit.access_secret === undefined ? '; the stored password is not that, so send an access_secret' : ''));
+    }
+    next = { accessMode: mode, accessSecretEnc: edit.access_secret === undefined ? stored.accessSecretEnc : encrypt(secret) };
+  }
+  return ruleOf(next) === ruleOf(stored) ? null : next;
+}
 
 /** The refusal for a source a deploy could never build, or null. */
 function sourceRefusal(auth: AuthCtx, source: SourceIn | undefined) {
@@ -462,6 +508,17 @@ function sourceRefusal(auth: AuthCtx, source: SourceIn | undefined) {
   if (unpinned) return unpinned;
   return source?.kind === 'source' && isForeignBuildContextKey(auth, source.context_s3_key) ? FOREIGN_CONTEXT_KEY : null;
 }
+
+/**
+ * The refusal for a repository URL with more in it than an address, or null.
+ * The URL is in every response, so an access token has fields of its own. On an
+ * edit or a deploy it is asked of what the app would have afterwards.
+ */
+const repoRefusal = (source: SourceIn | AppSource | undefined) =>
+  source?.kind !== 'git' || plainRepoUrl(source.repo) === source.repo ? null : {
+    error: 'the repository URL must not carry a user, a password, a query or a fragment', code: 'bad_source',
+    hint: 'Set source.repo to the plain clone address. Send an access token as source.token, or use source.connection_id. Name a branch with source.ref.',
+  };
 
 /**
  * What a handler's work can refuse with, as a response: a source that does not
@@ -474,6 +531,7 @@ async function refusals(c: any, work: () => Promise<Response>): Promise<Response
     if (e instanceof Refused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
     if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
+    if (e instanceof AccessRefused) return c.json({ error: e.message, code: e.code }, 400);
     throw e;
   }
 }
@@ -491,8 +549,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     const body = CreateBody.parse(await c.req.json());
-    const bad = sourceRefusal(auth, body.source);
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
+    const access = accessEdit(PUBLIC, body) ?? PUBLIC;
     // Its template and its VM are made by this control plane, where the app's
     // releases live; another region's would be asked without this caller's credentials.
     if (body.region && !servedHere(body.region)) {
@@ -549,6 +608,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         autoDeploy: body.auto_deploy ?? true,
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
         region: body.region ?? null,
+        ...access,
         state: 'created', createdBy: auth.userId ?? null,
       });
     } catch (e) {
@@ -690,17 +750,21 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app: found, auth } = await loadApp(c);
     if (!found) return c.json({ error: 'app not found' }, 404);
     const body = PatchBody.parse(await c.req.json());
-    const bad = sourceRefusal(auth, body.source);
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source ?? found.source);
     if (bad) return c.json(bad, 400);
     // A new source is checked before it is saved, as on create.
     const source = body.source && sealSource(body.source, found.source);
     const moved = source !== undefined && !sameAs(source, found.source);
     const commit = moved ? await resolveCommit(found.orgId, source) : null;
 
+    const merge = body.env_mode === 'merge';
     // Read and written under the row's lock: two people each adding a variable both keep theirs.
-    const [was, now] = await dbGlobal.transaction(async (tx) => {
+    const [was, now, access] = await dbGlobal.transaction(async (tx) => {
       const [a] = await tx.select().from(apps).where(and(eq(apps.id, found.id), isNull(apps.deletedAt))).for('update').limit(1);
       if (!a) throw new AppGone();
+      const access = accessEdit(a, body);
+      // Only the access was sent, and it is what the app has.
+      if (!access && Object.keys(body).every((k) => k === 'access_mode' || k === 'access_secret')) return [a, a, null] as const;
       const [b] = await tx.update(apps).set({
         updatedAt: new Date(),
         ...(body.name !== undefined ? { name: body.name } : {}),
@@ -711,13 +775,17 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.cpu !== undefined ? { cpu: body.cpu } : {}),
         ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}),
         ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}),
-        ...(body.build_env !== undefined ? { buildEnv: editEnv(a.buildEnv, body.build_env) } : {}),
-        ...(body.runtime_env !== undefined ? { runtimeEnv: editEnv(a.runtimeEnv, body.runtime_env) } : {}),
+        ...(body.build_env !== undefined ? { buildEnv: merge ? patchEnv(a.buildEnv, body.build_env) : editEnv(a.buildEnv, body.build_env) } : {}),
+        ...(body.runtime_env !== undefined ? { runtimeEnv: merge ? patchEnv(a.runtimeEnv, body.runtime_env) : editEnv(a.runtimeEnv, body.runtime_env) } : {}),
         // Choosing it yourself ends a rollback's pause, either way.
         ...(body.auto_deploy !== undefined ? { autoDeploy: body.auto_deploy, autoDeployHold: null } : moved ? { autoDeployHold: null } : {}),
+        ...access,
       }).where(eq(apps.id, a.id)).returning();
-      return [a, b!] as const;
+      return [a, b!, access] as const;
     });
+    // Access is the proxy's, not a release's: it applies from the next request, and
+    // to sockets already open. Before anything else that could fail after the commit.
+    if (access) accessChanged(now, APP_ACCESS_CHANGED);
     await audit(auth, 'app.update', now.id, c);
 
     const changed = !sameAs(recipe(was), recipe(now));
@@ -742,6 +810,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!app) return c.json({ error: 'app not found' }, 404);
     // DESTROY(app-delete): the apps row; its VMs and templates are deleted by the deploy worker (app-retire-vm).
     await dbGlobal.update(apps).set({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null, updatedAt: new Date() }).where(eq(apps.id, app.id));
+    accessChanged(app, APP_DELETED);
     // From here no release can go live: the switch refuses a deleted app. Its
     // releases are cancelled and everything they hold is deleted, retried until
     // it is gone. A control plane that dies between the two statements leaves
@@ -757,7 +826,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
     const body = z.object({ source: SourceZ.optional() }).parse(await c.req.json().catch(() => ({})));
-    const bad = sourceRefusal(auth, body.source);
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source ?? app.source);
     if (bad) return c.json(bad, 400);
     const source = body.source ? sealSource(body.source, app.source) : app.source;
     if (source.kind === 'image' && !source.image) return c.json({ error: 'the app has nothing to deploy; set its source first', code: 'no_source' }, 409);

@@ -43,7 +43,7 @@ const RESOURCE_KINDS: readonly ResourceKind[] = Object.freeze(['compute', 'stora
  * reader must refuse to apportion.
  */
 export type CloseReason =
-  | 'resize'    // cpu / ram / disk changed
+  | 'resize'    // cpu / ram / disk / gpus changed
   | 'price'     // a unit price changed
   | 'period'    // the UTC month rolled; keeps period_start exact
   | 'gap'       // this settlement's base is not where the last one ended
@@ -68,6 +68,8 @@ export type OpenSegment = {
   storagePriceMicros: number | null;
   periodStartMs: number;
   settledThroughMs: number;
+  /** Whole GPUs the segment counts: 0 for a sandbox without, and for one opened before they were recorded. */
+  gpus?: number;
 };
 
 /**
@@ -94,6 +96,8 @@ export type ResourceSettlement = {
   cpuPriceMicros: number | null;
   ramPriceMicros: number | null;
   storagePriceMicros: number | null;
+  /** Whole GPUs held while it ran. Compute only. */
+  gpus?: number;
   /**
    * The cap clipped this settlement: it billed fewer whole seconds than the
    * span it was asked to cover, or its base was moved forward by the arrears
@@ -154,6 +158,7 @@ export type OpenOp = {
   micros: number;
   billedSecs: number;
   segmentVersion: number;
+  gpus?: number;
 };
 
 export type SegmentPlan = { accumulate: AccumulateOp[]; close: CloseOp[]; open: OpenOp[] };
@@ -210,7 +215,7 @@ export function segmentVersionFor(newOpenVer: number, kind: ResourceKind): numbe
 /** Did anything price-affecting change between an open segment and a settlement? */
 function shapeOrPriceReason(open: OpenSegment, s: ResourceSettlement): CloseReason | null {
   if (s.kind === 'compute') {
-    if (open.cpu !== s.cpu || open.ramMb !== s.ramMb) return 'resize';
+    if (open.cpu !== s.cpu || open.ramMb !== s.ramMb || (open.gpus ?? 0) !== (s.gpus ?? 0)) return 'resize';
     if (open.cpuPriceMicros !== s.cpuPriceMicros || open.ramPriceMicros !== s.ramPriceMicros) return 'price';
     return null;
   }
@@ -366,6 +371,7 @@ export function planSegments(args: {
       micros: s.micros,
       billedSecs: s.secs,
       segmentVersion: segmentVersionFor(args.newOpenVer, kind),
+      ...(s.gpus ? { gpus: s.gpus } : {}),
     });
   }
 
@@ -405,7 +411,7 @@ export function settlementsFromRows(args: {
    */
   computeTruncated: boolean;
   storageTruncated: boolean;
-  shape: { cpu: number | null; ramMb: number | null; diskGb: number | null };
+  shape: { cpu: number | null; ramMb: number | null; diskGb: number | null; gpus?: number | null };
   prices: { cpu: number; ram: number; storage: number };
 }): ResourceSettlement[] {
   const out: ResourceSettlement[] = [];
@@ -427,6 +433,7 @@ export function settlementsFromRows(args: {
       cpu: args.shape.cpu, ramMb: args.shape.ramMb, diskGb: null,
       cpuPriceMicros: args.prices.cpu, ramPriceMicros: args.prices.ram, storagePriceMicros: null,
       truncated: args.computeTruncated,
+      ...(args.shape.gpus ? { gpus: args.shape.gpus } : {}),
     });
   }
 

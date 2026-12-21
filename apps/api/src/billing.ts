@@ -355,7 +355,7 @@ import { applySegmentPlans } from './billingSegmentWriter';
 import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, num,
          boundedSecs, meterBaseMs, applyArrearsBound, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
          settlementTruncated,
-         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
+         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpuSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor, archivedSettleSecs } from './billingMeter';
 
 // Keyset page size and a hard loop stop, so one pathological cycle can neither
@@ -511,6 +511,7 @@ export type SampleCandidate = {
   cpu: number | null;
   ramMb: number | null;
   diskGb: number | null;
+  gpus?: number | null;
   /** billed_through: everything before this is billed for COMPUTE. */
   anchorMs: number | null;
   /** storage_billed_through: tracked separately, since a stopped rootfs accrues. */
@@ -536,6 +537,8 @@ type SampleRow = {
   unitPriceMicros: number;
   /** µ$ this row is worth, using the SAME scaling every reader applies. */
   micros: number;
+  /** On a GPU sandbox's cpu row (billingMeter.ts meterGpuSecs). */
+  gpuSecs?: number;
   /**
    * The instant this row is settled THROUGH, and therefore its `ts`.
    *
@@ -678,7 +681,7 @@ export function buildSampleRows(
       const cpuQty = meterCpuSecs(secs, c);
       if (cpuQty > 0) {
         rows.push({ ...common, sizeClass: 'cpu', storageTier: null, quantity: cpuQty,
-                    unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices), tsMs: computeToMs });
+                    unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices), tsMs: computeToMs, ...meterGpuSecs(secs, c) });
       }
       const ramQty = meterRamGibSecs(secs, c);
       if (ramQty > 0) {
@@ -746,7 +749,7 @@ export function parseOpenSegments(raw: unknown): OpenSegment[] {
   const out: OpenSegment[] = [];
   for (const g of arr) {
     if (!Array.isArray(g)) continue;
-    const [id, kind, cpu, ramMb, diskGb, cpuPrice, ramPrice, storagePrice, periodStart, settledThrough] = g;
+    const [id, kind, cpu, ramMb, diskGb, cpuPrice, ramPrice, storagePrice, periodStart, settledThrough, gpus] = g;
     if (kind !== 'compute' && kind !== 'storage') continue;
     out.push({
       id: String(id),
@@ -759,6 +762,7 @@ export function parseOpenSegments(raw: unknown): OpenSegment[] {
       storagePriceMicros: storagePrice == null ? null : Number(storagePrice),
       periodStartMs: new Date(periodStart).getTime(),
       settledThroughMs: new Date(settledThrough).getTime(),
+      gpus: Number(gpus ?? 0),
     });
   }
   return out;
@@ -876,7 +880,7 @@ export async function sampleUptime(
           SELECT json_agg(json_build_array(
                    g.id, g.bill_state, g.cpu, g.ram_mb, g.disk_gb,
                    g.cpu_price_micros, g.ram_price_micros, g.storage_price_micros,
-                   g.period_start, g.settled_through)) AS segs
+                   g.period_start, g.settled_through, g.gpus)) AS segs
             FROM billing_usage_segments g
            WHERE g.sandbox_id = s.id AND g.ended_at IS NULL
         ) seg ON true` : sql``;
@@ -902,6 +906,13 @@ export async function sampleUptime(
     ? sql`,
                       (SELECT value #>> '{}' FROM app_config WHERE key = ${K.COMPACT_READ_FROM}) AS boundary_txt`
     : sql``;
+  // The GPUs of the candidates that have any, { id: gpus }, or null. In the candidate read and so in its snapshot: read
+  // after it, a DELETE in between took a sandbox's last GPU interval with it. On the statement's one row and not a
+  // column of each candidate, whose walk stays an index-only scan. The EXISTS does not depend on the row, so a fleet
+  // without GPUs looks at `hosts` once and at no sandbox.
+  const gpuCounts = sql`(SELECT json_object_agg(gpu_s.id, gpu_s.gpus) FROM c JOIN ${sandboxes} gpu_s ON gpu_s.id = c.id
+                          WHERE c.state IN ('running', 'stopping') AND gpu_s.gpus > 0
+                            AND EXISTS (SELECT 1 FROM hosts WHERE gpu_total > 0 OR gpu_allocated > 0 OR jsonb_typeof(metadata->'gpus') = 'array'))`;
   // NO METERING AT ALL. Not "meter but do not persist" — nothing runs: no
   // watermark moves, no credit is debited, no row is written. While billing is
   // not live, a per-minute accounting loop over usage nobody is charged for is
@@ -997,7 +1008,8 @@ export async function sampleUptime(
         FROM c
         LEFT JOIN (SELECT now() AS sampled_at,
                           (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_WRITE_MODE}) AS mode_txt,
-                          (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_RESUME_AT}) AS resume_txt${segBoundary}) h
+                          (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_RESUME_AT}) AS resume_txt,
+                          ${gpuCounts} AS gpu_counts${segBoundary}) h
           ON c.id = (SELECT min(id) FROM c)
        ORDER BY c.id
     `) as any[];
@@ -1059,11 +1071,12 @@ export async function sampleUptime(
     const rowsBySandbox = new Map<string, SampleRow[]>();
     // Everything the segment planner needs about this settlement, kept per
     // sandbox so it can be replayed for the WINNERS only, after the claim.
+    const gpus = (found[0]?.gpu_counts ?? {}) as Record<string, number>;
     const segCtx = new Map<string, {
       open: OpenSegment[];
       built: ReturnType<typeof buildSampleRows>;
       billable: { compute: boolean; storage: boolean };
-      shape: { cpu: number | null; ramMb: number | null; diskGb: number | null };
+      shape: { cpu: number | null; ramMb: number | null; diskGb: number | null; gpus: number };
     }>();
     for (const r of found) {
       // `raw` is already a millisecond instant here (see anchorMsCeil at the
@@ -1085,7 +1098,7 @@ export async function sampleUptime(
         orgId: r.org_id,
         userId: r.created_by ?? null,
         state: r.state,
-        cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb,
+        cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb, gpus: gpus[r.id] ?? 0,
         // The persisted resume epoch floors the arithmetic only.  The CAS below
         // deliberately retains the original DB anchor text: replacing it here
         // would make every claim miss forever.
@@ -1131,7 +1144,7 @@ export async function sampleUptime(
             compute: isComputeState(r.state),
             storage: billStorage && num(r.disk_gb) > 0,
           },
-          shape: { cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb },
+          shape: { cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb, gpus: gpus[r.id] ?? 0 },
         });
       }
       // THE WATERMARK ADVANCES TO WHAT WAS BILLED, NOT TO WHEN WE LOOKED.
@@ -1411,6 +1424,7 @@ export async function sampleUptime(
             storageTier: r.storageTier,
             quantity: r.quantity,
             unitPriceMicros: r.unitPriceMicros,
+            gpuSecs: r.gpuSecs,
             // The END of the interval this row covers, which is the sample
             // instant unless the clamp fired. Readers already treat ts that
             // way; cutoverUncoveredRows asserts it outright by requiring a
@@ -1845,6 +1859,7 @@ type SandboxUsage = {
   ram_gb_hours: number;    // GB-hours
   storage_gb_hours: number; // GiB-hours of disk (0 unless flags.bill_storage on)
   requests: number;         // external requests through the sandbox proxy (src/requestMeter.ts)
+  gpu_seconds: number;      // whole-GPU seconds; not priced, so in no cost below (billingMeter.ts)
   residential_bytes: number; // bytes through the residential proxy, both directions (egressMetering.ts)
   cost_usd: number;
   cost_breakdown_usd: { cpu: number; ram: number; storage: number; requests: number; residential: number };
@@ -1858,7 +1873,8 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
   const rows = await db.execute(sql`
     SELECT size_class,
            COALESCE(SUM(quantity), 0)                     AS units,
-           COALESCE(SUM(quantity * unit_price_micros), 0) AS micros
+           COALESCE(SUM(quantity * unit_price_micros), 0) AS micros,
+           COALESCE(SUM(gpu_secs), 0)                     AS gpu_secs
       FROM ${usageWindow(since)} usage_events
      WHERE org_id = ${orgId}
        AND sandbox_id = ${sandboxId}
@@ -1866,8 +1882,9 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
      GROUP BY size_class
   `);
   let cpuSec = 0, ramMbSec = 0, cpuMicros = 0, ramMicros = 0, storGibSec = 0, storMicros = 0, requests = 0, reqMicros = 0;
-  let resiBytes = 0, resiMicros = 0;
+  let resiBytes = 0, resiMicros = 0, gpuSec = 0;
   for (const r of (rows as any[])) {
+    gpuSec += Number(r.gpu_secs);
     if (r.size_class === 'cpu')     { cpuSec = Number(r.units); cpuMicros = Number(r.micros); }
     // RAM: accumulate both the legacy MB-second rows (×10) and the new
     // GiB-second rows (×1024) into MB-seconds; cost (micros) sums either way.
@@ -1887,6 +1904,7 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     ram_gb_hours: +(ramMbSec / 1024 / 3600).toFixed(4),
     storage_gb_hours: +(storGibSec / 3600).toFixed(4),
     requests,
+    gpu_seconds: Math.round(gpuSec),
     residential_bytes: resiBytes,
     cost_usd: +((cpuMicros + ramMicros + storMicros + reqMicros + resiMicros) / 1_000_000).toFixed(6),
     cost_breakdown_usd: {
@@ -1926,6 +1944,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
            rv.repo AS runner_repo,
            COALESCE(SUM(CASE WHEN be.size_class = 'cpu' THEN be.quantity END), 0) AS cpu_seconds,
            COALESCE(SUM(CASE WHEN be.size_class = 'requests' THEN be.quantity END), 0) AS requests,
+           COALESCE(SUM(be.gpu_secs), 0) AS gpu_seconds,
            COALESCE(SUM(CASE WHEN be.size_class = 'ram_mb'  THEN be.quantity * 10
                              WHEN be.size_class = 'ram_gib' THEN be.quantity * 1024 END), 0) AS ram_mb_seconds,
            COALESCE(SUM(CASE WHEN be.event_type = 'sandbox.uptime' AND be.size_class = 'storage' THEN be.quantity / 3600.0 END), 0) AS disk_gib_hours,
@@ -1959,6 +1978,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
       runner: r.runner_label ? { label: r.runner_label, repo: r.runner_repo } : null,
       cpu_seconds: Number(r.cpu_seconds),
       requests: Number(r.requests ?? 0),
+      gpu_seconds: Math.round(Number(r.gpu_seconds)),
       cpu_hours: +(Number(r.cpu_seconds) / 3600).toFixed(4),
       ram_gb_hours: +(Number(r.ram_mb_seconds) / 1024 / 3600).toFixed(4),
       disk_gb_hours: +Number(r.disk_gib_hours ?? 0).toFixed(4),
