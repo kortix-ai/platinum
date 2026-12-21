@@ -13,12 +13,12 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
-import { eq, and, desc, isNull, inArray, sql as sqlExpr } from 'drizzle-orm';
+import { eq, and, asc, desc, isNull, inArray, ne, sql as sqlExpr, TransactionRollbackError } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { isUniqueViolation } from '../db/pgErrors';
 import { createHmac, timingSafeEqual } from 'crypto';
-import { apps, appDeployments, appRuntime, gitConnections } from '../apps/schema';
+import { apps, appCustomDomains, appDeployments, appRuntime, gitConnections } from '../apps/schema';
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
@@ -31,6 +31,8 @@ import {
   maskSource, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
+import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVerificationToken, normalizeCustomDomain, type DnsVerdict } from '../apps/domains';
+import { SERVING, announceSuspended, checkDns, holderOf, isServing, proven, recordCheck, suspended, type DomainRow } from '../apps/domainChecks';
 import { redact } from '../apps/redact';
 import { GitSourceError, resolveCommit } from '../apps/git';
 import { carryOut, markRestarting, markUnknown, metricPoints } from '../apps/monitor';
@@ -884,8 +886,15 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
     // DESTROY(app-delete): the apps row; its VMs and templates are deleted by the deploy worker (app-retire-vm).
-    await dbGlobal.update(apps).set({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null, updatedAt: new Date() }).where(eq(apps.id, app.id));
+    // In one transaction with its custom domains: a soft delete fires no ON
+    // DELETE CASCADE, and a hostname left behind would be held by an app that
+    // no longer exists. The proxy is told once it is committed.
+    const released = await dbGlobal.transaction(async (tx) => {
+      await tx.update(apps).set({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null, updatedAt: new Date() }).where(eq(apps.id, app.id));
+      return tx.delete(appCustomDomains).where(eq(appCustomDomains.appId, app.id)).returning({ hostname: appCustomDomains.hostname });
+    });
     accessChanged(app, APP_DELETED);
+    for (const r of released) evictDomainRoute(r.hostname, app.id);
     // From here no release can go live: the switch refuses a deleted app. Its
     // releases are cancelled and everything they hold is deleted, retried until
     // it is gone. A control plane that dies between the two statements leaves
@@ -995,6 +1004,139 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return queued(c, d, c.req.query('wait_for_state') === 'live' ? { rolled_back_to: target.seq } : { rolling_back_to: target.seq });
   }))
 
+  // ── custom domains (apps/domains.ts) ──────────────────────────────────
+  .post('/:id/domains', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const body = await c.req.json().catch(() => null) as { hostname?: unknown } | null;
+    const n = normalizeCustomDomain(body?.hostname);
+    if (!n.ok) return c.json({ error: n.error, code: 'invalid_hostname' }, 400);
+    const hostname = n.hostname;
+    // Held by another app: only while that app's DNS still says so. Whoever has
+    // the name now may add it, to be given a token to prove it with.
+    const holder = await holderOf(hostname, app.id);
+    if (holder) {
+      const theirs = await checkDns(holder.d, holder.slug);
+      await recordCheck(holder.d, theirs);
+      if (theirs.ok || theirs.code === 'dns_timeout') return taken(c, hostname, theirs);
+    }
+    // Under the hostname's lock, so an add and a verify of one name (any app's)
+    // take turns; then the app row's, so two adds cannot both pass the cap.
+    const out = await dbGlobal.transaction(async (tx) => {
+      await tx.execute(lockHostname(hostname));
+      const [a] = await tx.select({ id: apps.id }).from(apps).where(and(eq(apps.id, app.id), isNull(apps.deletedAt))).for('update').limit(1);
+      if (!a) return { status: 404 as const, body: { error: 'app not found' } };
+      const [held] = await tx.select({ id: appCustomDomains.id }).from(appCustomDomains).where(and(
+        eq(appCustomDomains.hostname, hostname), inArray(appCustomDomains.status, SERVING), ne(appCustomDomains.appId, app.id),
+      )).limit(1);
+      if (held && held.id !== holder?.d.id) return { status: 409 as const, body: takenBody(hostname) };
+      const [mine] = await tx.select({ id: appCustomDomains.id }).from(appCustomDomains)
+        .where(and(eq(appCustomDomains.appId, app.id), eq(appCustomDomains.hostname, hostname))).limit(1);
+      if (mine) return { status: 409 as const, body: { error: `${hostname} is already added to this app`, code: 'domain_exists', id: mine.id } };
+      const [{ count }] = await tx.select({ count: sqlExpr<number>`count(*)::int` }).from(appCustomDomains).where(eq(appCustomDomains.appId, app.id));
+      if (count >= MAX_CUSTOM_DOMAINS_PER_APP) {
+        return { status: 429 as const, body: { error: `an app can have at most ${MAX_CUSTOM_DOMAINS_PER_APP} custom domains`, code: 'domain_limit_exceeded', max: MAX_CUSTOM_DOMAINS_PER_APP } };
+      }
+      const [row] = await tx.insert(appCustomDomains).values({
+        id: `dom_${ulid()}`, appId: app.id, orgId: app.orgId, hostname, verificationToken: newVerificationToken(),
+      }).returning();
+      return { status: 201 as const, row: row! };
+    }).catch((e) => {
+      if (isUniqueViolation(e)) return { status: 409 as const, body: { error: `${hostname} is already added to this app`, code: 'domain_exists' } };
+      throw e;
+    });
+    if (out.status !== 201) return c.json(out.body, out.status);
+    await domainAudit(c, 'app.domain.create', app.id, out.row);
+    return c.json(domainView(out.row, app.slug), 201);
+  })
+
+  .get('/:id/domains', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    // Where they are written: a region's copy may not have the one just added.
+    const rows = await dbGlobal.select().from(appCustomDomains).where(eq(appCustomDomains.appId, app.id))
+      .orderBy(asc(appCustomDomains.createdAt), asc(appCustomDomains.id)).limit(MAX_CUSTOM_DOMAINS_PER_APP * 2);
+    return c.json(rows.map((d) => domainView(d, app.slug)));
+  })
+
+  // Always looks at DNS now, whatever the domain's status. Right: it serves, taken
+  // over from another app whose own DNS is wrong now. Wrong: a domain that serves
+  // keeps serving until it has been wrong for days (apps/domainChecks.ts).
+  .post('/:id/domains/:did/verify', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const d = await loadDomain(app, c.req.param('did'));
+    if (!d) return c.json({ error: 'domain not found' }, 404);
+    // It may have become a name of ours since it was added (a region's API origin is live configuration).
+    const n = normalizeCustomDomain(d.hostname);
+    if (!n.ok) return c.json({ error: n.error, code: 'invalid_hostname' }, 400);
+    const seen = await checkDns(d, app.slug);
+    if (isServing(d)) {
+      const row = await recordCheck(d, seen);
+      if (seen.ok) return c.json(domainView(row, app.slug));
+    }
+    if (!seen.ok) {
+      const again = seen.code === 'dns_timeout';
+      if (again) c.header('retry-after', '5');
+      const now = await loadDomain(app, d.id) ?? d;
+      return c.json({ error: seen.error, code: seen.code, details: seen.details, ...pick(domainView(now, app.slug)) }, again ? 503 : 422);
+    }
+    const holder = await holderOf(d.hostname, app.id);
+    if (holder) {
+      const theirs = await checkDns(holder.d, holder.slug);
+      if (theirs.ok) await recordCheck(holder.d, theirs);
+      if (theirs.ok || theirs.code === 'dns_timeout') return taken(c, d.hostname, theirs);
+    }
+    const now = new Date();
+    const mine = and(eq(appCustomDomains.id, d.id), eq(appCustomDomains.appId, app.id), eq(appCustomDomains.orgId, app.orgId));
+    const out = await dbGlobal.transaction(async (tx) => {
+      await tx.execute(lockHostname(d.hostname));
+      const [lost] = holder ? await tx.update(appCustomDomains).set(suspended(now, 'claimed', `${d.hostname} was proved by another app, and its DNS no longer names this one.`))
+        .where(and(eq(appCustomDomains.id, holder.d.id), inArray(appCustomDomains.status, SERVING))).returning() : [];
+      const [row] = await tx.update(appCustomDomains).set({ status: 'verified', verifiedAt: now, ...proven(now) })
+        .where(and(mine, inArray(appCustomDomains.status, ['pending', 'suspended']))).returning();
+      if (!row) {
+        // Verified by another request meanwhile (answer as it is), or deleted: then nothing is taken over either.
+        if (lost) tx.rollback();
+        const [as] = await tx.select().from(appCustomDomains).where(mine).limit(1);
+        return as ? { row: as, verified: false, lost } : null;
+      }
+      // Proven here: claims other apps left pending on the same name are void.
+      await tx.delete(appCustomDomains).where(and(
+        eq(appCustomDomains.hostname, row.hostname), eq(appCustomDomains.status, 'pending'), ne(appCustomDomains.appId, app.id),
+      ));
+      return { row, verified: true, lost };
+    }).catch((e) => {
+      if (isUniqueViolation(e)) return 'taken' as const;
+      if (e instanceof TransactionRollbackError) return null;
+      throw e;
+    });
+    if (out === 'taken') return c.json(takenBody(d.hostname), 409);
+    if (!out) return c.json({ error: 'domain not found' }, 404);
+    if (out.verified) {
+      evictDomainRoute(out.row.hostname, app.id);
+      if (out.lost) await announceSuspended(out.lost);
+      await domainAudit(c, 'app.domain.verify', app.id, out.row);
+    }
+    return c.json(domainView(out.row, app.slug));
+  })
+
+  .delete('/:id/domains/:did', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const [row] = await dbGlobal.delete(appCustomDomains).where(and(
+      eq(appCustomDomains.id, c.req.param('did')), eq(appCustomDomains.appId, app.id), eq(appCustomDomains.orgId, app.orgId),
+    )).returning();
+    if (!row) return c.json({ error: 'domain not found' }, 404);
+    evictDomainRoute(row.hostname, app.id);
+    await domainAudit(c, 'app.domain.delete', app.id, row);
+    return c.json({ id: row.id, deleted: true });
+  })
+
   .post('/:id/stop', (c) => refusals(c, () => stopApp(c)))
   .post('/:id/start', (c) => refusals(c, () => startApp(c)))
   .post('/:id/restart', (c) => refusals(c, () => restartApp(c)))
@@ -1079,6 +1221,35 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ...(r.ok === false ? { timed_out: r.error === 'timeout', error: r.error ?? 'the command failed' } : {}),
     });
   });
+
+/** One writer at a time on a hostname's rows, across apps, orgs and control planes. */
+const lockHostname = (hostname: string) => sqlExpr`SELECT pg_advisory_xact_lock(hashtext(${`app-domain:${hostname}`}))`;
+function domainView(d: DomainRow, slug: string) {
+  return {
+    id: d.id, app_id: d.appId, hostname: d.hostname, status: d.status, verified_at: d.verifiedAt, created_at: d.createdAt,
+    // Its DNS as last answered: failing since when and why, for a domain that still serves or was suspended.
+    checked_at: d.checkedAt, failing_since: d.failingSince,
+    reason: d.checkCode ? { code: d.checkCode, message: d.checkError } : null,
+    dns_instructions: dnsInstructionsFor(d.hostname, d.verificationToken, slug),
+  };
+}
+/** What a failed verify says about the domain besides the DNS answer. */
+const pick = (v: ReturnType<typeof domainView>) => ({ status: v.status, failing_since: v.failing_since, dns_instructions: v.dns_instructions });
+const takenBody = (hostname: string) => ({ error: `${hostname} is already verified for another app`, code: 'domain_taken' });
+/** Refused for the app that holds the hostname: its DNS is right, or did not answer (nothing was decided). */
+function taken(c: any, hostname: string, holder: DnsVerdict): Response {
+  if (holder.ok) return c.json(takenBody(hostname), 409);
+  c.header('retry-after', '5');
+  return c.json({ error: `${hostname} is verified for another app, and DNS did not answer whether it still is. Try again in a moment.`, code: 'dns_timeout' }, 503);
+}
+async function loadDomain(app: AppRow, did: string): Promise<DomainRow | undefined> {
+  const [d] = await dbGlobal.select().from(appCustomDomains).where(and(
+    eq(appCustomDomains.id, did), eq(appCustomDomains.appId, app.id), eq(appCustomDomains.orgId, app.orgId),
+  )).limit(1);
+  return d;
+}
+const domainAudit = (c: any, action: string, appId: string, d: DomainRow) =>
+  writeAudit(c, action, { resourceType: 'app', resourceId: appId, sync: true, metadata: { domain_id: d.id, hostname: d.hostname } });
 
 function execOutputTooLarge(maxBytes: number = MAX_RPC_REPLY_BYTES) {
   return {
