@@ -22,11 +22,11 @@ import { apps, appDeployments, appRuntime, gitConnections } from '../apps/schema
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
-import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, sealEnv } from '../apps/env';
+import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, redactSecrets, sealEnv, sourceSecret } from '../apps/env';
 import { refusalText } from '../apps/loopback';
 import {
   AppGone, baseRelease, cancelDeploy, cancelPending, configOf, deploymentRef, deploymentView, enqueueDeploy,
-  liveRelease, maskSource, releaseConfig, releaseDeletedApp, sameAs, waitForEnd,
+  liveRelease, maskSource, releaseConfig, releaseDeletedApp, sameAs, stripRepoCredentials, waitForEnd,
 } from '../apps/deploys';
 import { logPage, logText, readLog } from '../apps/log';
 import { GitSourceError, resolveCommit } from '../apps/git';
@@ -448,6 +448,9 @@ const PatchBody = z.object({
   port: z.number().int().min(1).max(65535).optional(),
   runtime_env: EnvEditZ.optional(),
   build_env: EnvEditZ.optional(),
+  // replace (the default): a plain variable the edit does not name is removed.
+  // merge: only the variables it names change (apps/env.ts patchEnv).
+  env_mode: z.enum(['replace', 'merge']).optional(),
   health_path: z.string().min(1).max(512).optional(),
   health_allow_auth: z.boolean().optional(),
   auto_deploy: z.boolean().optional(),
@@ -460,6 +463,10 @@ const PatchBody = z.object({
 function sourceRefusal(auth: AuthCtx, source: SourceIn | undefined) {
   const unpinned = unpinnedImage(source);
   if (unpinned) return unpinned;
+  // A URL is shown in every response and log: a credential in it would be too.
+  if (source?.kind === 'git' && stripRepoCredentials(source.repo) !== source.repo) {
+    return { error: 'the repository URL must not carry a credential', code: 'bad_source', hint: 'Send the access token as source.token, or use source.connection_id.' };
+  }
   return source?.kind === 'source' && isForeignBuildContextKey(auth, source.context_s3_key) ? FOREIGN_CONTEXT_KEY : null;
 }
 
@@ -698,6 +705,11 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const moved = source !== undefined && !sameAs(source, found.source);
     const commit = moved ? await resolveCommit(found.orgId, source) : null;
 
+    // A merge that names no variable changes nothing (a replace with none still removes the plain ones).
+    const merge = body.env_mode === 'merge';
+    const edits = (e: z.infer<typeof EnvEditZ> | undefined): e is z.infer<typeof EnvEditZ> => e !== undefined && !(merge && !Object.keys(e).length);
+    const envEdit = merge ? patchEnv : editEnv;
+
     // Read and written under the row's lock: two people each adding a variable both keep theirs.
     const [was, now] = await dbGlobal.transaction(async (tx) => {
       const [a] = await tx.select().from(apps).where(and(eq(apps.id, found.id), isNull(apps.deletedAt))).for('update').limit(1);
@@ -712,8 +724,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.cpu !== undefined ? { cpu: body.cpu } : {}),
         ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}),
         ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}),
-        ...(body.build_env !== undefined ? { buildEnv: editEnv(a.buildEnv, body.build_env) } : {}),
-        ...(body.runtime_env !== undefined ? { runtimeEnv: editEnv(a.runtimeEnv, body.runtime_env) } : {}),
+        ...(edits(body.build_env) ? { buildEnv: envEdit(a.buildEnv, body.build_env) } : {}),
+        ...(edits(body.runtime_env) ? { runtimeEnv: envEdit(a.runtimeEnv, body.runtime_env) } : {}),
         // Choosing it yourself ends a rollback's pause, either way.
         ...(body.auto_deploy !== undefined ? { autoDeploy: body.auto_deploy, autoDeployHold: null } : moved ? { autoDeployHold: null } : {}),
       }).where(eq(apps.id, a.id)).returning();
@@ -780,19 +792,19 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/:id/deployments/:d', async (c) => {
     const g = gate(c); if (g) return g;
-    const { d } = await loadRelease(c);
-    if (!d) return c.json({ error: 'deployment not found' }, 404);
-    return c.json({ ...deploymentView(d), build_logs: await buildLogOf(d) });
+    const { app, d } = await loadRelease(c);
+    if (!app || !d) return c.json({ error: 'deployment not found' }, 404);
+    return c.json({ ...deploymentView(d), build_logs: await releaseLog(app, d) });
   })
 
   // A release's log after ?cursor=: the build's output, then the app's own when
   // its health check failed. Poll it with the cursor it returned until `done`.
   .get('/:id/deployments/:d/logs', async (c) => {
     const g = gate(c); if (g) return g;
-    const { d } = await loadRelease(c);
-    if (!d) return c.json({ error: 'deployment not found' }, 404);
+    const { app, d } = await loadRelease(c);
+    if (!app || !d) return c.json({ error: 'deployment not found' }, 404);
     // `d` was read before the log: a release that was over then has written all of it.
-    const page = logPage(await buildLogOf(d), Number(c.req.query('cursor') ?? 0));
+    const page = logPage(await releaseLog(app, d), Number(c.req.query('cursor') ?? 0));
     return c.json({ ...page, done: !(PENDING as string[]).includes(d.status) });
   })
 
@@ -869,7 +881,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { execInvm } = await import('../invmAgent');
     try {
       const r = await execInvm(app.currentSandboxId, ['sh', '-c', `tail -n ${lines} /var/log/pt-app.log 2>/dev/null || true`], 15000);
-      return c.json({ logs: String((r as any)?.stdout ?? ''), exit_code: (r as any)?.exit_code });
+      const live = await liveRelease(app);
+      const logs = redactSecrets(String((r as any)?.stdout ?? ''), app.runtimeEnv, live?.envSnapshot, app.buildEnv, live?.buildEnv, sourceSecret(app.source));
+      return c.json({ logs, exit_code: (r as any)?.exit_code });
     } catch (e: any) {
       return c.json({ error: 'log fetch failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
     }
@@ -883,6 +897,15 @@ async function loadRelease(c: any): Promise<{ app?: AppRow; d?: DeploymentRow; a
   if (!app) return { auth };
   const [d] = await db.select().from(appDeployments).where(and(eq(appDeployments.id, c.req.param('d')), eq(appDeployments.appId, app.id))).limit(1);
   return { app, d, auth };
+}
+
+/**
+ * A release's whole log, without the secrets of the release or of the app as it
+ * is now. The worker redacts as it copies; this also covers logs kept before it
+ * did, and a secret added since.
+ */
+async function releaseLog(app: AppRow, d: DeploymentRow): Promise<string> {
+  return redactSecrets(await buildLogOf(d), d.buildEnv, app.buildEnv, d.envSnapshot, app.runtimeEnv, sourceSecret(d.source), sourceSecret(app.source));
 }
 
 /** A release's whole log. One from before releases kept their own still reads its template's. */

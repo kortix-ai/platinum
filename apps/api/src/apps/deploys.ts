@@ -179,11 +179,33 @@ export async function baseRelease(a: AppRow): Promise<DeploymentRow | null> {
 
 // ── the public shape ──────────────────────────────────────────────────────
 
-/** Strip a source's stored token before returning it (has_token says there is one). */
+/** Query parameters that carry a credential in a repository URL. */
+const CREDENTIAL_PARAMS = new Set(['token', 'access_token', 'password', 'auth', 'key', 'secret', 'api_key', 'apikey', 'client_secret']);
+
+/**
+ * A repository URL without the credentials it may carry: its user:password and
+ * any credential query parameter. Unchanged when it carries none. One that does
+ * not parse loses everything between `://` and an `@`, and its query.
+ */
+export function stripRepoCredentials(repo: string): string {
+  if (typeof repo !== 'string') return repo;
+  let u: URL;
+  try { u = new URL(repo); } catch {
+    return repo.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/]*@/i, '$1').replace(/\?.*$/s, '');
+  }
+  let cut = false;
+  if (u.username || u.password) { u.username = ''; u.password = ''; cut = true; }
+  for (const k of [...u.searchParams.keys()]) {
+    if (CREDENTIAL_PARAMS.has(k.toLowerCase())) { u.searchParams.delete(k); cut = true; }
+  }
+  return cut ? u.toString() : repo;
+}
+
+/** Strip a source's stored token, and any credential in its URL, before returning it (has_token says there is a token). */
 export function maskSource(source: AppSource): unknown {
   if (source?.kind !== 'git') return source;
   const { token_enc, ...rest } = source;
-  return { ...rest, has_token: !!token_enc };
+  return { ...rest, repo: stripRepoCredentials(rest.repo), has_token: !!token_enc };
 }
 
 const iso = (d: Date | null) => d?.toISOString() ?? null;

@@ -3,7 +3,8 @@
 import { describe, expect, test } from 'bun:test';
 
 process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
-const { EnvEditZ, EnvInZ, UnknownEnvKey, decryptEnv, editEnv, maskEnv, sealEnv } = await import('./env');
+const { EnvEditZ, EnvInZ, UnknownEnvKey, decryptEnv, editEnv, maskEnv, patchEnv, redactSecrets, sealEnv, sourceSecret } = await import('./env');
+const { encrypt } = await import('../secrets');
 
 const stored = sealEnv({ DB_URL: { value: 'postgres://x', secret: true }, MODE: { value: 'prod' } });
 
@@ -33,4 +34,48 @@ test('names a shell cannot export are refused, but one already stored can be rem
   expect(EnvInZ.safeParse({ 'A-B': { value: '1' } }).success).toBe(false);
   expect(EnvEditZ.safeParse({ 'A-B': { value: '1' } }).success).toBe(false);
   expect(EnvEditZ.safeParse({ 'A-B': null }).success).toBe(true);
+});
+
+describe('merging into an environment', () => {
+  test('only the keys it names change: every other key stays, plain or secret', () => {
+    expect(decryptEnv(patchEnv(stored, { LEVEL: { value: 'info' } }))).toEqual({ DB_URL: 'postgres://x', MODE: 'prod', LEVEL: 'info' });
+    expect(decryptEnv(patchEnv(stored, { MODE: { value: 'dev' }, KEY: { value: 'k', secret: true } }))).toEqual({ DB_URL: 'postgres://x', MODE: 'dev', KEY: 'k' });
+  });
+  test('null removes either kind; keep leaves it; a kept secret is the same ciphertext', () => {
+    expect(decryptEnv(patchEnv(stored, { DB_URL: null }))).toEqual({ MODE: 'prod' });
+    expect(decryptEnv(patchEnv(stored, { MODE: null }))).toEqual({ DB_URL: 'postgres://x' });
+    expect(patchEnv(stored, { DB_URL: { keep: true }, GONE: null })).toEqual(stored);
+    expect(patchEnv(stored, {})).toEqual(stored);
+  });
+  test('keeping a key with nothing stored is refused by name', () => {
+    expect(() => patchEnv(stored, { NOPE: { keep: true } })).toThrow(UnknownEnvKey);
+  });
+});
+
+describe('redacting a log', () => {
+  const env = sealEnv({
+    TOKEN: { value: 'tok-123456', secret: true }, LONG: { value: 'tok-123456-and-more', secret: true },
+    SHORT: { value: 'abc', secret: true }, PLAIN: { value: 'visible-plain' },
+  });
+  test('secret values go, longest first; short secrets and plain values stay', () => {
+    const out = redactSecrets('a tok-123456-and-more b tok-123456 c abc d visible-plain', env);
+    expect(out).toBe('a [REDACTED] b [REDACTED] c abc d visible-plain');
+  });
+  test('the user:password of a URL goes, with or without a known secret in it', () => {
+    expect(redactSecrets('cloning https://x-access-token:ghs_zzz@github.com/a/b.git', null))
+      .toBe('cloning https://[REDACTED]@github.com/a/b.git');
+    expect(redactSecrets('GET http://u:tok-123456@h/x and https://github.com/a/b', env))
+      .toBe('GET http://[REDACTED]@h/x and https://github.com/a/b');
+    expect(redactSecrets('DATABASE_URL=postgres://app:pw9@db:5432/x', null)).toBe('DATABASE_URL=postgres://[REDACTED]@db:5432/x');
+  });
+  test('every environment given counts, a git token too, and one that no longer decrypts is skipped', () => {
+    const other = sealEnv({ B: { value: 'second-secret', secret: true } });
+    const broken = { X: { secret: { n: 'AAAA', c: 'BBBB' } } };
+    const git = sourceSecret({ kind: 'git', repo: 'https://github.com/a/b', token_enc: encrypt('ghp_inline_token') });
+    expect(redactSecrets('tok-123456 second-secret ghp_inline_token', env, broken, other, git, undefined))
+      .toBe('[REDACTED] [REDACTED] [REDACTED]');
+  });
+  test('empty text comes back as it is', () => {
+    expect(redactSecrets('', env)).toBe('');
+  });
 });

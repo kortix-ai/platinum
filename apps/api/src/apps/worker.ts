@@ -23,6 +23,7 @@ import { cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { DRAIN_MS, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
+import { redactSecrets, sourceSecret } from './env';
 import { followBuildLog, saveAppLog } from './log';
 import { NotYet, Refused, platform, type Platform } from './platform';
 import { appDeploymentLogs, appDeployments, apps } from './schema';
@@ -191,7 +192,8 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
     return TUNING.pollMs;
   }
   const b = await on.buildState(c.d.templateId);
-  await followBuildLog(c.d.id, b.logs, b.state !== 'building');
+  const logs = scrub(c.d, app, b.logs);
+  await followBuildLog(c.d.id, logs, b.state !== 'building');
   if (b.state !== 'building') await on.forgetBuildSecrets(c.d.templateId);
   if (b.state === 'ready') {
     await c.write({ status: 'booting', steps: withSteps(c.d.steps, { build: 'done', boot: 'running' }) });
@@ -203,10 +205,14 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   }
   return end(c, 'failed', {
     code: 'build_failed',
-    message: b.state === 'gone' ? 'the build was deleted before it finished' : buildFailure(b.logs),
+    message: b.state === 'gone' ? 'the build was deleted before it finished' : buildFailure(logs),
     hint: 'The build log shows the command that failed.',
   });
 }
+
+/** What a release printed, without its secrets or the app's (apps/env.ts redactSecrets), before it is kept. */
+const scrub = (d: DeploymentRow, app: AppRow, text: string): string =>
+  redactSecrets(text, d.buildEnv, app.buildEnv, d.envSnapshot, app.runtimeEnv, sourceSecret(d.source));
 
 /** The line of a failed build's output that says why. */
 export function buildFailure(logs: string): string {
@@ -262,7 +268,7 @@ async function check(c: Claim, app: AppRow): Promise<Next> {
   const vm = await on.vmState(c.d.sandboxId!);
   if (vm.state !== 'running') return end(c, 'failed', { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` });
   if (since(c.d, 'health') < TUNING.healthMaxMs) return TUNING.pollMs;
-  await saveAppLog(c.d.id, await on.appLog(c.d.sandboxId!));
+  await saveAppLog(c.d.id, scrub(c.d, app, await on.appLog(c.d.sandboxId!)));
   const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be reached (${seen.detail})`;
   return end(c, 'failed', { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: healthHint(seen, cfg) });
 }

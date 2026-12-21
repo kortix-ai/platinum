@@ -9,7 +9,7 @@
 
 import { z } from 'zod';
 import { decrypt, encrypt } from '../secrets';
-import type { AppEnvValue } from './schema';
+import type { AppEnvValue, AppSource } from './schema';
 
 type EnvMap = Record<string, AppEnvValue>;
 /** build_env rows written before values could be secret hold plain strings. */
@@ -63,6 +63,22 @@ export function editEnv(stored: StoredEnv, edit: z.infer<typeof EnvEditZ>): EnvM
   return out;
 }
 
+/**
+ * The stored map with only the keys `edit` names changed (env_mode 'merge'):
+ * every other key stays, plain or secret. For a client that sets one variable
+ * without first reading the rest, which a replace would delete.
+ */
+export function patchEnv(stored: StoredEnv, edit: z.infer<typeof EnvEditZ>): EnvMap {
+  const was = normalized(stored);
+  const out: EnvMap = { ...was };
+  for (const [k, v] of Object.entries(edit)) {
+    if (v === null) delete out[k];
+    else if ('keep' in v) { if (!was[k]) throw new UnknownEnvKey(k); }
+    else out[k] = seal(v);
+  }
+  return out;
+}
+
 /** For a response: a secret's value is never echoed. */
 export function maskEnv(env: StoredEnv): Record<string, { secret: boolean; value?: string }> {
   return Object.fromEntries(Object.entries(normalized(env)).map(([k, v]) =>
@@ -73,4 +89,38 @@ export function maskEnv(env: StoredEnv): Record<string, { secret: boolean; value
 export function decryptEnv(env: StoredEnv): Record<string, string> {
   return Object.fromEntries(Object.entries(normalized(env)).map(([k, v]) =>
     [k, 'secret' in v ? decrypt(v.secret) : v.value]));
+}
+
+/** A git source's inline token, as an environment redactSecrets can be given. */
+export const sourceSecret = (source: AppSource | null | undefined): StoredEnv =>
+  source?.kind === 'git' && source.token_enc ? { GIT_TOKEN: { secret: source.token_enc } } : null;
+
+/** A secret shorter than this is left in a log: cutting out every "true" or "1" would wreck it. */
+export const REDACT_MIN = 6;
+/** Any scheme: a database URL in an app's log carries its password as a clone URL does. */
+const URL_CREDENTIALS = /([a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi;
+
+/**
+ * `text` with the secret values of `envs` and the user:password of any URL in
+ * it replaced by [REDACTED]. For what a build or an app printed, before it is
+ * kept or shown: a build that echoes its variables, or a clone URL carrying a
+ * token, would otherwise hand the secret to anyone who can read the log. A
+ * value that no longer decrypts (a rotated-away key) is skipped, never fatal:
+ * a log must stay readable.
+ */
+export function redactSecrets(text: string, ...envs: StoredEnv[]): string {
+  if (!text) return text;
+  const secrets = new Set<string>();
+  for (const env of envs) {
+    for (const v of Object.values(normalized(env))) {
+      if (!('secret' in v)) continue;
+      let plain: string;
+      try { plain = decrypt(v.secret); } catch { continue; }
+      if (plain.length >= REDACT_MIN) secrets.add(plain);
+    }
+  }
+  // Longest first: a secret that contains another is cut out whole.
+  let out = text;
+  for (const s of [...secrets].sort((a, b) => b.length - a.length)) out = out.replaceAll(s, '[REDACTED]');
+  return out.replace(URL_CREDENTIALS, '$1[REDACTED]@');
 }
