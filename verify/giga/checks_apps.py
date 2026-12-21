@@ -120,6 +120,13 @@ def apps_on(ctx):
         _set(ctx, key, FLAG, old_flag is True)
 
 
+@check("apps.experimental_opt_in", "lifecycle", kind="correctness", cost="light", serial=True)
+def experimental_opt_in(ctx):
+    """The experimental namespace is hidden without an org grant, then validates requests after explicit opt-in."""
+    with apps_on(ctx) as apps:
+        apps.call("POST", "", {}, ok=(400,))  # real create validation, no app or VM created
+
+
 @check("apps.deploys", "lifecycle", kind="correctness", cost="light", serial=True)
 def deploys(ctx):
     """An app made from an image goes live in the smallest VM an app may have, and its URL answers."""

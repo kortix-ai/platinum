@@ -65,6 +65,37 @@ describe('a deploy', () => {
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 
+  dbTest('a revoked Apps grant pauses queued work; restoring it resumes the same deployment', async () => {
+    const { K, cfgJson, setConfig } = await import('../config');
+    const { kickApps } = await import('./worker');
+    const grants = cfgJson<Record<string, { apps?: boolean | number }>>(K.ORG_OVERRIDES);
+    const capacity = TUNING.perProcess;
+    TUNING.perProcess = 0;
+    const a = await rig.create('nginx:1.27-grant', 'grant');
+    try {
+      for (const grant of [undefined, false, 0]) {
+        const { apps: _apps, ...rest } = grants[rig.org];
+        await setConfig(K.ORG_OVERRIDES, { ...grants, [rig.org]: grant === undefined ? rest : { ...rest, apps: grant } }, 'apps-rig');
+        TUNING.perProcess = capacity;
+        kickApps();
+        await Bun.sleep(300);
+        const held = await rig.release(a.d);
+        expect([held.status, held.template_id, held.sandbox_id]).toEqual(['queued', null, null]);
+      }
+    } finally {
+      TUNING.perProcess = capacity;
+      await setConfig(K.ORG_OVERRIDES, grants, 'apps-rig');
+      await pg`UPDATE app_deployments SET run_at = now() WHERE id = ${a.d}`;
+      kickApps();
+    }
+    expect((await rig.ended(a.d)).status).toBe('live');
+    // Cleanup remains allowed even if access is revoked after deletion.
+    await rig.call('DELETE', `/${a.id}`);
+    await setConfig(K.ORG_OVERRIDES, {}, 'apps-rig');
+    try { await rig.settled(a.id); }
+    finally { await setConfig(K.ORG_OVERRIDES, grants, 'apps-rig'); }
+  });
+
   dbTest('waits while flags.apps_enabled is off, and goes on when it is back', async () => {
     const { K, setConfig } = await import('../config');
     const { kickApps } = await import('./worker');

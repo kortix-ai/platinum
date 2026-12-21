@@ -421,11 +421,16 @@ The **sandbox preview edge** (`*.<PT_SBX_DOMAIN>`, `*.<region>.<PT_SBX_DOMAIN>`,
 
 (Previously listed gaps for `/files GET` and mTLS were closed in wave 8 — readFile now streams through `/v1/vsock-rpc-stream/<sbx>` and the proxy enforces client-cert auth.)
 
-## GPU support (whole-GPU passthrough)
+## GPU support (EXPERIMENTAL whole-GPU passthrough)
 
 A sandbox created with `gpus: N` gets N whole GPUs of its host, passed through
 with VFIO. There is no sharing (no MIG, no vGPU). GPU sandboxes are not
 generally available: an organization needs GPU access, and no price is set.
+This experimental sandbox prototype is not a hosted GPU offering. Entry points:
+`apps/api/src/api/sandboxes.ts` (create/start/restore) and `apps/api/src/gpu.ts`
+(shared admission). Its default-off feature flag is the existing per-org
+`gpuEnabled` grant, not a second global switch. Test opt-in on Development only;
+prototype review does not provision GPUs or enable Staging/Production.
 
 ### 1. Prepare the host
 

@@ -1945,7 +1945,7 @@ export const REGISTRY: Record<string, CfgDef> = {
     // (VOL_TIER_DEFAULTS.ultra) has no volume-count cap.
     ultra: { inflight: 100, templates: 1000, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 1024, maxTotalRamMb: 2097152, maxTotalDiskGb: 32000 },
   }, validate: validateTiers, category: 'limits', description: 'Named resource tiers: per-sandbox and aggregate compute caps plus inflight/template/sandbox counts.' },
-  'limits.org_overrides':     { type: 'json',   default: {},  validate: validateOrgOverrides, category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
+  'limits.org_overrides':     { type: 'json',   default: {},  validate: validateOrgOverrides, category: 'limits', description: 'EXPERIMENTAL Apps: apps grants access only with flags.apps_enabled also on (appsEnabled, api/apps.ts). GPU sandbox prototype uses its existing admin-only organization metadata.gpuEnabled grant instead; POST /internal/admin/orgs/:id/gpu-enabled, absent/false = off (gpu.ts). Managed PI keeps flags.agents_enabled and the agents grant. Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
   // Retention: how many days a STOPPED sandbox may sit on local host disk
   // before the reconciler auto-archives it (stopped → tar+zstd to S3 → local
   // dir freed → state='archived'; a start re-fetches and resumes it — offload,

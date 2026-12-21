@@ -35,7 +35,7 @@
 import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
-import { cfgBool, K } from '../config';
+import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { templates } from '../db/schema';
@@ -301,6 +301,9 @@ async function step(c: Claim): Promise<Next> {
   if (!app) return null; // its rows go with it
   const pending = c.d.status === 'queued' || (ACTIVE as string[]).includes(c.d.status);
   if (app.deletedAt && pending) return end(c, 'cancelled', { code: 'cancelled', message: 'the app was deleted' });
+  // EXPERIMENTAL Apps needs both switches at each step, including work queued
+  // before an org lost its grant. Finish claimed operations; never block cleanup.
+  if (pending && !appsEnabled(app.orgId)) return 5000;
   switch (c.d.status) {
     case 'queued': return begin(c, app);
     case 'building': return c.d.source.kind === 'static' ? unpack(c, app, c.d.source) : build(c, app);
