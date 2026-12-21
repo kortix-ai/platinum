@@ -56,6 +56,7 @@ test('metadata evidence is off by default, bounded, private and does not change 
     expect(event.message).toBe('shared volume metadata request failed');
     expect(event.extra).toMatchObject({ operation: 'stat', outcome: 'busy', phase: 'response', upstreamStatus: 503, upstreamCode: 'volume_busy', attempts: 1, endpointIndex: 0, timeoutMs: 60_000, suppressed: 0 });
     expect(Number(event.extra.elapsedMs)).toBeGreaterThanOrEqual(0);
+    expect(Object.keys(event.extra)).toHaveLength(12);
     expect(JSON.stringify(event)).not.toContain('PRIVATE_');
     await expect(sfsFiles.stat('PRIVATE_VOLUME', '/PRIVATE_PATH')).rejects.toMatchObject(busy);
     expect(await captured()).toEqual([]);

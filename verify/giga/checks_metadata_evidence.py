@@ -49,8 +49,8 @@ def candidate_evidence(ctx):
     out, rc, _ = ctx.exec(sid, "$HOME/.bun/bin/bun --version && "
                          "$HOME/.bun/bin/bun test /tmp/pdev-metadata-evidence.test.js 2>&1",
                          timeout_ms=60000, check_rc=False)
-    if rc != 0 or "5 pass" not in out or "0 fail" not in out or "44 expect() calls" not in out:
+    if rc != 0 or "5 pass" not in out or "0 fail" not in out or "45 expect() calls" not in out:
         raise Fail("candidate metadata transport boundary failed: " + out[-600:])
     ctx.note("candidate in an isolated live guest; loopback file API and Sentry, not shared CP rollout proof")
     ctx.metric("diagnostic_boundary_tests", 5)
-    ctx.metric("retained_diagnostic_fields", 13)
+    ctx.metric("retained_diagnostic_fields", 12)
