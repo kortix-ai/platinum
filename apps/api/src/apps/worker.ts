@@ -23,8 +23,10 @@ import { cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { DRAIN_MS, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
-import { followBuildLog, saveAppLog } from './log';
+import { secretsOf, sourceSecrets } from './env';
+import { NOT_SHOWN, followBuildLog, saveAppLog, uncut, type Tx } from './log';
 import { NotYet, Refused, platform, type Platform } from './platform';
+import { redact } from './redact';
 import { appDeploymentLogs, appDeployments, apps } from './schema';
 import type { DeployErrorCode, DeployStepName } from './schema';
 import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
@@ -58,19 +60,27 @@ export function __setAppsPauseForTests(f: typeof pause | null): void { pause = f
 /** The release is no longer this claim's: cancelled, or its lease lapsed and another took it. */
 class NotOurs extends Error {}
 
-type Patch = Partial<Omit<typeof appDeployments.$inferInsert, 'runAt'>> & { runAt?: any };
+type Patch = Partial<Omit<typeof appDeployments.$inferInsert, 'runAt' | 'leaseExpiresAt'>> & { runAt?: any; leaseExpiresAt?: any };
 
 class Claim {
   /** `at`: the database's time when the row was claimed. A later run_at is someone else's. */
   constructor(readonly token: string, public d: DeploymentRow, public at: string) {}
 
-  /** Write to the release, as it still is ours and still in the status last read. */
-  async write(patch: Patch): Promise<void> {
-    const [row] = await db.update(appDeployments).set(patch).where(and(
-      eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, this.d.status),
-    )).returning();
-    if (!row) throw new NotOurs();
-    this.d = row;
+  /**
+   * Write to the release, as it still is ours and still in the status last read,
+   * and with it whatever `also` adds (its log): all of it, or nothing. The row is
+   * held meanwhile, so what `also` reads is what it adds to.
+   */
+  async write(patch: Patch, also?: (tx: Tx) => Promise<void>): Promise<void> {
+    this.d = await db.transaction(async (tx) => {
+      const [row] = await tx.update(appDeployments).set(patch).where(and(
+        eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, this.d.status),
+        sql`${appDeployments.leaseExpiresAt} > now()`,
+      )).returning();
+      if (!row) throw new NotOurs();
+      await also?.(tx);
+      return row;
+    });
   }
   /** Write down something this release made, whatever happened to it meanwhile. */
   async made(what: { templateId?: string; sandboxId?: string }): Promise<void> {
@@ -190,23 +200,54 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
     await pause('build:saved', c.d);
     return TUNING.pollMs;
   }
-  const b = await on.buildState(c.d.templateId);
-  await followBuildLog(c.d.id, b.logs, b.state !== 'building');
-  if (b.state !== 'building') await on.forgetBuildSecrets(c.d.templateId);
+  const templateId = c.d.templateId;
+  let b = await on.buildState(templateId);
+  const late = b.state === 'building' && since(c.d, 'build') >= TUNING.buildMaxMs;
+  if (b.state === 'building' && !late) {
+    // Most looks see nothing new, and those end here.
+    if (lastLook.get(c.d.id) !== b.logs) {
+      const secrets = await buildSecrets(c.d, templateId);
+      await c.write({ leaseExpiresAt: later(TUNING.leaseMs) }, (tx) => followBuildLog(tx, c.d.id, b.logs, false, secrets));
+      if (lastLook.size >= 100) lastLook.clear();
+      lastLook.set(c.d.id, b.logs);
+    }
+    return TUNING.pollMs;
+  }
+  lastLook.delete(c.d.id);
+  if (late) { await on.stopBuild(c.d, templateId); b = await on.buildState(templateId); }
+  const secrets = await buildSecrets(c.d, templateId);
+  const close = closeBuild(c.d, templateId, b.logs, secrets);
   if (b.state === 'ready') {
-    await c.write({ status: 'booting', steps: withSteps(c.d.steps, { build: 'done', boot: 'running' }) });
+    await c.write({ status: 'booting', steps: withSteps(c.d.steps, { build: 'done', boot: 'running' }) }, close);
     return 0;
   }
-  if (b.state === 'building') {
-    if (since(c.d, 'build') < TUNING.buildMaxMs) return TUNING.pollMs;
-    return end(c, 'failed', { code: 'build_failed', message: `the build did not finish in ${Math.round(TUNING.buildMaxMs / 60_000)} minutes` });
-  }
+  if (late) return end(c, 'failed', { code: 'build_failed', message: `the build did not finish in ${Math.round(TUNING.buildMaxMs / 60_000)} minutes` }, close);
   return end(c, 'failed', {
     code: 'build_failed',
-    message: b.state === 'gone' ? 'the build was deleted before it finished' : buildFailure(b.logs),
+    message: b.state === 'gone' ? 'the build was deleted before it finished' : secrets ? buildFailure(redact(uncut(b.logs), secrets)) : `the build failed ${NOT_SHOWN.trim()}`,
     hint: 'The build log shows the command that failed.',
-  });
+  }, close);
 }
+
+/** What a running build's output was when this process last looked. In memory only: it is not redacted. */
+const lastLook = new Map<string, string>();
+
+/** Every secret a release was given, or null when one cannot be read. */
+function secretsIn(d: DeploymentRow): string[] | null {
+  try { return [...secretsOf(d.buildEnv, d.envSnapshot), ...sourceSecrets(d.source)]; } catch { return null; }
+}
+/** Those and the repository tokens its build was given. A saved connection's is only known from the build itself. */
+async function buildSecrets(d: DeploymentRow, templateId: string): Promise<string[] | null> {
+  const own = secretsIn(d);
+  if (!own || d.source.kind !== 'git') return own;
+  const tokens = await on.buildTokens(templateId);
+  return tokens ? [...own, ...tokens] : d.source.connection_id && !d.source.token_enc ? null : own;
+}
+/** The last of an ended build's output, and its command's secrets with it: they are what it is redacted by. */
+const closeBuild = (d: DeploymentRow, templateId: string, logs: string, secrets: string[] | null) => async (tx: Tx) => {
+  await followBuildLog(tx, d.id, logs, true, secrets);
+  await on.forgetBuildSecrets(templateId, tx);
+};
 
 /** The line of a failed build's output that says why. */
 export function buildFailure(logs: string): string {
@@ -262,9 +303,10 @@ async function check(c: Claim, app: AppRow): Promise<Next> {
   const vm = await on.vmState(c.d.sandboxId!);
   if (vm.state !== 'running') return end(c, 'failed', { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` });
   if (since(c.d, 'health') < TUNING.healthMaxMs) return TUNING.pollMs;
-  await saveAppLog(c.d.id, await on.appLog(c.d.sandboxId!));
+  const printed = await on.appLog(c.d.sandboxId!);
   const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be reached (${seen.detail})`;
-  return end(c, 'failed', { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: healthHint(seen, cfg) });
+  return end(c, 'failed', { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: healthHint(seen, cfg) },
+    (tx) => saveAppLog(tx, c.d.id, printed, secretsIn(c.d)));
 }
 
 async function switchOver(c: Claim, app: AppRow): Promise<Next> {
@@ -295,13 +337,16 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
   return null;
 }
 
-/** End the release without it going live. It stays due until it holds nothing. */
-async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: { code: DeployErrorCode; message: string; hint?: string | null } | null): Promise<Next> {
+/** End the release without it going live, and add the last of its log (`also`). It stays due until it holds nothing. */
+async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: { code: DeployErrorCode; message: string; hint?: string | null } | null, also?: (tx: Tx) => Promise<void>): Promise<Next> {
   const running = c.d.steps.find((s) => s.status === 'running')?.name ?? null;
+  // Whatever said it: a build, a VM, a refusal, or the app's own health path in it.
+  const secrets = secretsIn(c.d);
+  const said = e && { message: secrets ? redact(e.message, secrets) : NOT_SHOWN.trim(), hint: e.hint && secrets ? redact(e.hint, secrets) : null };
   await c.write({
     status, steps: endedSteps(c.d.steps, status === 'failed' ? 'failed' : 'skipped'), finishedAt: new Date(),
-    error: e && { code: e.code, step: running, message: e.message, hint: e.hint ?? null }, errorMessage: e?.message ?? null,
-  });
+    error: e && { code: e.code, step: running, ...said! }, errorMessage: said?.message ?? null,
+  }, also);
   await refreshAppState(c.d.appId);
   return 0;
 }
@@ -311,6 +356,7 @@ async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: {
 async function giveBack(c: Claim, app: AppRow): Promise<Next> {
   const d = c.d;
   if (d.status === 'live' && !app.deletedAt) return null;
+  if (d.status === 'cancelled' && d.error?.step === 'build' && !d.templateDeletedAt) await closeCancelledBuild(c, app);
   if (!d.vmRetiredAt) {
     const id = d.sandboxId ?? await on.findVm(d);
     // Never the VM the URL points at, whatever this row says.
@@ -327,6 +373,16 @@ async function giveBack(c: Claim, app: AppRow): Promise<Next> {
     }
   }
   return null;
+}
+
+/** A cancel ends a release while its build runs: stop that, then keep the last of its output as any build's. */
+async function closeCancelledBuild(c: Claim, app: AppRow): Promise<void> {
+  const id = c.d.templateId ?? await on.findBuild(app, c.d);
+  if (!id) return;
+  await on.stopBuild(c.d, id);
+  const secrets = await buildSecrets(c.d, id);
+  // Unknown here means that this was done before: the tokens go in the same transaction as the output.
+  if (secrets) await c.write({ leaseExpiresAt: later(TUNING.leaseMs) }, closeBuild(c.d, id, (await on.buildState(id)).logs, secrets));
 }
 
 /**

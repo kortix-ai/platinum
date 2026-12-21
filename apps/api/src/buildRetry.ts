@@ -607,6 +607,11 @@ export function isRequeuedMergeConflict(op?: string | null, errorMessage?: strin
   return op === 'volume.gateway.merge' && (errorMessage ?? '').includes(MERGE_REQUEUED_CONFLICT);
 }
 
+/** Most of a build's output kept in templates.build_logs, and most of a log a host sends when it ends. */
+export const BUILD_LOG_WINDOW = 32 * 1024;
+/** The first line of a log that has lost its beginning (host-agent templates.go). */
+export const BUILD_LOG_CUT = '…(truncated)…\n';
+
 // What a template's build_logs column must contain after a build COMPLETES.
 //
 // `templates` has no error_message column, so build_logs is the ONLY channel the
@@ -624,12 +629,19 @@ export function isRequeuedMergeConflict(op?: string | null, errorMessage?: strin
 //   - failure, no log    → the error alone
 //   - failure, nothing   → a sentence that still tells an operator where to look
 // A failed template can therefore never again reach a customer with no reason.
+//
+// A log the host cut says so in its first line, but not when podman failed: that
+// one is only its last BUILD_LOG_WINDOW bytes. It is marked here, where its length
+// is still what the host sent. A whole one of that length begins with the host's
+// own heading.
 export function buildLogsForCompletion(
   isDone: boolean,
   rawBuildLogs?: unknown,
   errorMessage?: string | null,
 ): string | null {
-  const raw = typeof rawBuildLogs === 'string' ? rawBuildLogs : '';
+  const sent = typeof rawBuildLogs === 'string' ? rawBuildLogs : '';
+  const cut = Buffer.byteLength(sent) >= BUILD_LOG_WINDOW && !sent.startsWith(BUILD_LOG_CUT) && !sent.startsWith('---- ');
+  const raw = cut ? BUILD_LOG_CUT + sent : sent;
   if (isDone) return raw || null;
   const reason = (errorMessage ?? '').trim()
     || 'build failed with no error message and no output — check the host agent journal for this command id';

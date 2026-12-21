@@ -4,9 +4,18 @@
 // 32 KiB while the build runs, then rewritten as a trimmed summary when it ends.
 // A cursor into that jumps. So the worker copies what is new into the release's
 // own log, which only ever grows, up to a bound.
+//
+// Credentials are taken out here, before anything is stored (redact.ts), and only
+// here: a stored log is shown as it is, so a cursor is a place in text that never
+// changes. Every write is part of the transaction that holds the release
+// (worker.ts Claim.write).
 import { eq, sql } from 'drizzle-orm';
+import { BUILD_LOG_CUT, BUILD_LOG_WINDOW } from '../buildRetry';
 import { db } from '../db/client';
+import { redact } from './redact';
 import { appDeploymentLogs } from './schema';
+
+export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 /** Most of a build's output kept per release. */
 export const BUILD_LOG_MAX = 256 * 1024;
@@ -15,6 +24,24 @@ export const APP_LOG_MAX = 32 * 1024;
 const CUT = '\n… the rest of this log is not kept …\n';
 /** Long enough to be unique in build output, short enough to survive a chunk edge. */
 const OVERLAP = 400;
+/** Stands in a log for output that may hold a credential nobody can name any more. */
+export const NOT_SHOWN = '[the output is not shown: a credential that may be in it could not be read]\n';
+
+/** No credential in a URL is taken to be longer than this. */
+const HEAD_MAX = 1024;
+/**
+ * A window without the word it was cut in: what is left of a URL there no
+ * longer says that it holds a credential. A whole one is returned as it is. It
+ * was cut when whoever cut it says so, or when it is as long as the longest kept
+ * while a build runs (counted in characters, as Postgres does).
+ */
+export function uncut(window: string): string {
+  const said = window.startsWith(BUILD_LOG_CUT);
+  if (!said && (window.length < BUILD_LOG_WINDOW || [...window].length < BUILD_LOG_WINDOW)) return window;
+  const text = said ? window.slice(BUILD_LOG_CUT.length) : window;
+  const at = text.slice(0, HEAD_MAX).search(/\s/);
+  return text.slice(at < 0 ? HEAD_MAX : at + 1);
+}
 
 /**
  * What to append to `have` so it also covers `window`, the newest tail of the
@@ -23,7 +50,8 @@ const OVERLAP = 400;
  */
 export function newLogText(have: string, window: string, ended = false): string {
   if (!window) return '';
-  if (!have) return window;
+  // The whole output so far, and nothing repeated in it can be taken for its end.
+  if (window.startsWith(have)) return window.slice(have.length);
   const tail = have.slice(-OVERLAP);
   const at = window.lastIndexOf(tail);
   if (at >= 0) return window.slice(at + tail.length);
@@ -41,22 +69,28 @@ export async function readLog(deploymentId: string): Promise<{ build: string; ap
   return { build: l?.buildLog ?? '', app: l?.appLog ?? null };
 }
 
-/** Append to a release's build log, up to BUILD_LOG_MAX. */
-export async function followBuildLog(deploymentId: string, window: string, ended = false): Promise<void> {
-  const { build } = await readLog(deploymentId);
-  if (build.endsWith(CUT)) return;
+/**
+ * Append what a look at a build's output adds to a release's log, up to
+ * BUILD_LOG_MAX, without `secrets`: all the build was given, the same at every
+ * look. null: they cannot be told, so one line says that nothing is shown.
+ */
+export async function followBuildLog(tx: Tx, deploymentId: string, window: string, ended: boolean, secrets: string[] | null): Promise<void> {
+  const [l] = await tx.select({ build: appDeploymentLogs.buildLog }).from(appDeploymentLogs).where(eq(appDeploymentLogs.deploymentId, deploymentId)).limit(1);
+  const build = l?.build ?? '';
+  if (build.endsWith(CUT) || build.endsWith(NOT_SHOWN)) return;
   // NUL is the one character Postgres text cannot hold.
-  let more = newLogText(build, window.replaceAll('\0', ''), ended);
+  let more = secrets ? newLogText(build, redact(uncut(window.replaceAll('\0', '')), secrets, !ended), ended) : NOT_SHOWN;
   if (!more) return;
   if (build.length + more.length > BUILD_LOG_MAX) more = more.slice(0, Math.max(0, BUILD_LOG_MAX - build.length)) + CUT;
-  await db.insert(appDeploymentLogs).values({ deploymentId, buildLog: more })
+  await tx.insert(appDeploymentLogs).values({ deploymentId, buildLog: more })
     .onConflictDoUpdate({ target: appDeploymentLogs.deploymentId, set: { buildLog: sql`${appDeploymentLogs.buildLog} || excluded.build_log` } });
 }
 
-export async function saveAppLog(deploymentId: string, text: string): Promise<void> {
-  const appLog = text.replaceAll('\0', '').slice(-APP_LOG_MAX);
-  if (!appLog.trim()) return;
-  await db.insert(appDeploymentLogs).values({ deploymentId, appLog })
+/** Keep the end of what the app itself printed, without `secrets` (null as above). */
+export async function saveAppLog(tx: Tx, deploymentId: string, text: string, secrets: string[] | null): Promise<void> {
+  if (!text.trim()) return;
+  const appLog = secrets ? redact(text.replaceAll('\0', ''), secrets).slice(-APP_LOG_MAX) : NOT_SHOWN;
+  await tx.insert(appDeploymentLogs).values({ deploymentId, appLog })
     .onConflictDoUpdate({ target: appDeploymentLogs.deploymentId, set: { appLog } });
 }
 

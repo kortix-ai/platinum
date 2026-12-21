@@ -1,7 +1,8 @@
 // A release's log only grows, so a cursor into it never jumps.
 // Run: bun test src/apps/log.test.ts
 import { describe, expect, test } from 'bun:test';
-import { logPage, logText, newLogText } from './log';
+import { logPage, logText, newLogText, uncut } from './log';
+import { redact } from './redact';
 
 describe('following a build through a window that slides and is rewritten', () => {
   test('each look adds only what is new, and together they are the whole output', () => {
@@ -23,6 +24,23 @@ describe('following a build through a window that slides and is rewritten', () =
     expect(more).toBe('\n[build failed] exit 1\n');
     expect(newLogText(have + more, '---- podman build ----\nSTEP 1\nother\n\n[build failed] exit 1', true).replace(/\s/g, '')).toBe('');
   });
+});
+
+test('a look at every character of a growing output, and one at its end, keep it whole and no part of a secret', () => {
+  const secrets = ['tok-123456', 'one two', 'first line\nsecond line\nQ=='];
+  const out = `Step 1/3 key=tok-123456\nStep 2/3\n${secrets[2]}\nStep 3/3 https://ghp_only@git.test/x one two\nStep 3/3`;
+  let have = '';
+  for (let at = 1; at <= out.length; at++) have += newLogText(have, redact(out.slice(0, at), secrets, at < out.length), at === out.length);
+  expect(have).toBe('Step 1/3 key=[REDACTED]\nStep 2/3\n[REDACTED]\nStep 3/3 https://[REDACTED]@git.test/x [REDACTED]\nStep 3/3');
+});
+
+test('a window loses the word it was cut in, and only when it was cut', () => {
+  const cut = `hunter22@git.test/x next words.\n`.padEnd(32768, 'z\n');
+  expect(uncut(cut)).toBe(cut.slice(cut.indexOf(' ') + 1));
+  expect(uncut(`…(truncated)…\n${cut.slice(0, 500)}`)).toStartWith('next words.\n');
+  for (const whole of ['', 'short', cut.slice(1), '…'.repeat(20_000)]) expect(uncut(whole)).toBe(whole);
+  // One word as long as the window is not all given up.
+  expect(uncut('x'.repeat(32768))).toBe('x'.repeat(32768 - 1024));
 });
 
 test('a page is the text after the cursor; a cursor past the end or not a number is safe', () => {
