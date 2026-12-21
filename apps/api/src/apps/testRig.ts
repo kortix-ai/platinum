@@ -35,6 +35,8 @@ export class Rig {
   answers = new Map<string, AppPlan>();
   /** VMs do not finish booting while this is set. */
   holdBoots = false;
+  /** Deleted VMs do not end while this is set. */
+  holdDeletes = false;
   /** What each build was sent, by template. */
   built = new Map<string, any>();
   releaseCmds = new Map<string, ReleaseCmdPlan>();
@@ -140,6 +142,11 @@ export class Rig {
         await done();
       } else if (c.op === 'sandbox.start') {
         await pg`UPDATE sandboxes SET state = 'running', started_at = now() WHERE id = ${c.sandbox_id} AND state = 'starting'`;
+        await done();
+      } else if (c.op === 'sandbox.delete') {
+        if (this.holdDeletes) continue;
+        // DESTROY(apps-test-rig): what a host reports once a deleted VM has ended.
+        await pg`UPDATE sandboxes SET state = 'deleted' WHERE id = ${c.sandbox_id} AND deleted_at IS NOT NULL`;
         await done();
       } else await done();
     }

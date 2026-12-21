@@ -20,10 +20,11 @@
 // its template.
 //
 // The release command runs at most once per release: in a VM of its own, made
-// under the release's name and deleted as soon as the command ends, and only
-// after the run is taken (Claim.claimReleaseRun). A control plane that died
-// while it ran leaves the outcome unknown; the release then fails rather than
-// run it twice. A release that restores an earlier one does not run it at all:
+// under the release's name, and only after the run is taken
+// (Claim.claimReleaseRun). Its VM has ended before the release's own is made.
+// Once the run is taken, an answer that never came (a control plane that died, a
+// VM that is gone, a reply that did not fit) leaves the outcome unknown; the
+// release then fails and says so, rather than run it twice. A release that restores an earlier one does not run it at all:
 // it is made from what that one was (deploys.ts), which was released already,
 // and what is recovered must not wait on it.
 import { and, desc, eq, inArray, isNotNull, isNull, ne, sql, type SQL } from 'drizzle-orm';
@@ -35,7 +36,7 @@ import { dbGlobal } from '../db/global';
 import { recheckDomains } from './domainChecks';
 import { DRAIN_MS, RestoreRefused, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
 import { releaseSecrets } from './env';
-import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
+import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
 import { appDeploymentLogs, appDeployments, apps } from './schema';
 import type { DeployErrorCode, DeployStepName } from './schema';
@@ -53,6 +54,8 @@ export const TUNING = {
   bootMaxMs: 10 * 60_000,
   /** The release command's wall time, after its VM is running. */
   releaseCmdMaxMs: 5 * 60_000,
+  /** Its VM is asked to end, and waited for, this long before the release fails rather than boot beside it. */
+  releaseVmEndMaxMs: 5 * 60_000,
   /** A first start can run migrations or unpack itself before it serves. */
   healthMaxMs: 180_000,
   /** A step that keeps failing on our side is given up after this many tries in a row. */
@@ -156,7 +159,8 @@ class Claim {
   /**
    * Write how the release command ended and its part of the log, both or
    * neither, and once. Tried again while the database is away: the command does
-   * not run a second time to be asked.
+   * not run a second time to be asked. A release that was cancelled meanwhile
+   * stays as it is, and still keeps what the command printed.
    */
   async writeOutcome(patch: Patch, ran: Ran): Promise<void> {
     const log = releaseLogText(ran, releaseSecrets(this.d));
@@ -166,10 +170,11 @@ class Claim {
         sql`${appDeployments.steps} @> '[{"name": "release", "status": "running"}]'::jsonb`,
       )).returning();
       if (wrote) { await appendLog(tx, this.d.id, log); return wrote; }
-      // Not ours any more, or written by a try whose answer was lost.
-      const [now] = await tx.select().from(appDeployments).where(and(
-        eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, patch.status ?? 'booting'))).limit(1);
-      return now ?? null;
+      // Cancelled meanwhile, or written by a try whose answer was lost.
+      const [now] = await tx.select().from(appDeployments)
+        .where(and(eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token))).for('update').limit(1);
+      if (now && !await logHas(tx, this.d.id, log)) await appendLog(tx, this.d.id, log);
+      return now?.status === (patch.status ?? 'booting') ? now : null;
     }));
     if (!row) throw new NotOurs();
     this.d = row;
@@ -356,6 +361,19 @@ export function buildFailure(logs: string): string {
 
 async function boot(c: Claim, app: AppRow): Promise<Next> {
   if (stepOf(c.d, 'release')?.status === 'running') return release(c, app);
+  if (c.d.releaseSandboxId) {
+    let ended = false, why = 'its host has not said that it ended';
+    try { ended = await endReleaseVm(c); }
+    catch (e: any) { why = e?.message ?? String(e); }
+    if (!ended && since(c.d, 'boot') <= TUNING.releaseVmEndMaxMs) return TUNING.pollMs;
+    if (!ended) {
+      return end(c, 'failed', {
+        code: 'boot_failed', message: `the release command finished, but its VM could not be ended: ${why}`,
+        hint: 'The app is not started beside it. Deploy again in a few minutes; that runs the command again.',
+      });
+    }
+    await c.write({ releaseSandboxId: null });
+  }
   const late = since(c.d, 'boot') > TUNING.bootMaxMs;
   if (!c.d.sandboxId) {
     let sandboxId: string;
@@ -383,11 +401,14 @@ async function boot(c: Claim, app: AppRow): Promise<Next> {
 
 /**
  * The release command, before the release's own VM is made: boot a VM of its
- * own, run the command there once, and delete the VM. A command that fails ends
- * the release; what is live keeps serving, untouched.
+ * own and run the command there once. A command that fails ends the release;
+ * what is live keeps serving, untouched.
  */
 async function release(c: Claim, app: AppRow): Promise<Next> {
   const cfg = releaseConfig(c.d, app);
+  const cmd = cfg.release_cmd!;
+  // Before anything is said of its VM: the command was sent, and whoever sent it is not here to say how it ended.
+  if (c.d.releaseSentAt) return concluded(c, cmd, LOST);
   const late = since(c.d, 'release') > TUNING.bootMaxMs;
   const notStarted = 'Nothing is wrong with the app. Deploy again in a few minutes.';
   if (!c.d.releaseSandboxId) {
@@ -407,38 +428,44 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
     if (!late && ['provisioning', 'starting'].includes(vm.state)) return TUNING.pollMs / 2;
     return end(c, 'failed', { code: 'release_failed', message: `the release command's VM ${vm.error || (late ? 'did not start in time' : `ended as ${vm.state}`)}`, hint: notStarted });
   }
-  const cmd = cfg.release_cmd!;
   await pause('release:ready', c.d);
   const run = await c.claimReleaseRun();
   if (run === 'not wanted') return notWanted(c);
-  if (run === 'taken before') {
-    return end(c, 'failed', {
-      code: 'release_failed', message: 'the deploy stopped while the release command ran, so whether it finished is not known',
-      hint: 'It is not run twice. Check what it changes, then deploy again.',
-    }, undefined, { cmd, stdout: '', stderr: '', how: 'outcome unknown: the deploy stopped while it ran' });
-  }
+  if (run === 'taken before') return concluded(c, cmd, LOST);
   await pause('release:taken', c.d);
   // The last look before it is sent: a cancel since then has said the command may have run, but it need not.
   if (!await insist(() => c.wanted())) return notWanted(c);
   const answer = await runWhileWanted(c, on.runReleaseCmd(id, cmd, TUNING.releaseCmdMaxMs));
   if (!answer) return notWanted(c);
-  const { exitCode, stdout, stderr, error } = answer;
-  const how = error ? `did not finish: ${error}` : `exited ${exitCode}`;
-  if (exitCode === 0 && !error) {
-    await c.writeOutcome({ steps: withSteps(c.d.steps, { release: 'done', boot: 'running' }) }, { cmd, stdout, stderr, how });
-    await retireReleaseVm(c).catch((e) => console.warn(`[apps] release ${c.d.id}: release VM ${id}: ${e?.message ?? e}; deleted when the release ends`));
+  // Cancelled while it ran, and it did answer: that is kept in the log, and changes nothing else.
+  if (!await c.wanted().catch(() => true)) return notWanted(c, ranOf(cmd, answer));
+  return concluded(c, cmd, answer);
+}
+
+type Answer = Awaited<ReturnType<Platform['runReleaseCmd']>>;
+const LOST: Answer = { exitCode: null, stdout: '', stderr: '', error: 'the deploy stopped while it ran' };
+const howOf = (a: Answer): string =>
+  a.exitCode === null ? `outcome unknown: ${a.error}` : a.error ? `could not be started: ${a.error}` : `exited ${a.exitCode}`;
+const ranOf = (cmd: string[], a: Answer): Ran => ({ cmd, stdout: a.stdout, stderr: a.stderr, how: howOf(a) });
+
+/** The one run is over: go on to boot the release, or end it. */
+async function concluded(c: Claim, cmd: string[], a: Answer): Promise<Next> {
+  if (a.exitCode === 0) {
+    await c.writeOutcome({ steps: withSteps(c.d.steps, { release: 'done', boot: 'running' }) }, ranOf(cmd, a));
     return 0;
   }
-  return end(c, 'failed', {
-    code: 'release_failed', message: `the release command ${how}`,
+  return end(c, 'failed', a.exitCode === null ? {
+    code: 'release_failed', message: `whether the release command finished is not known: ${a.error}`,
+    hint: `${a.hint ? `${a.hint} ` : ''}It may have run. Check what it changes before you deploy again: that runs it again.`,
+  } : {
+    code: 'release_failed', message: `the release command ${howOf(a)}`,
     hint: 'Its output is at the end of the log. The live release was not touched.',
-  }, undefined, { cmd, stdout, stderr, how });
+  }, undefined, ranOf(cmd, a));
 }
 
 /** Cancelled, or another's by now: end() finds it is not ours. Else its app was deleted. Either way its VM goes next. */
-const notWanted = (c: Claim): Promise<Next> => end(c, 'cancelled', { code: 'cancelled', message: 'the app was deleted' });
+const notWanted = (c: Claim, ran?: Ran): Promise<Next> => end(c, 'cancelled', { code: 'cancelled', message: 'the app was deleted' }, undefined, ran);
 
-type Answer = Awaited<ReturnType<Platform['runReleaseCmd']>>;
 /** How the command ended, or null as soon as nobody wants it any more: deleting its VM is what stops it. */
 async function runWhileWanted(c: Claim, running: Promise<Answer>): Promise<Answer | null> {
   let over = false;
@@ -452,16 +479,14 @@ async function runWhileWanted(c: Claim, running: Promise<Answer>): Promise<Answe
     }
     return ran;
   })();
-  const r = await Promise.race([ran, dropped]);
-  return r && await wanted() ? r : null;
+  return Promise.race([ran, dropped]);
 }
 
-/** Delete the release VM, if there is one. Its id is cleared once it is gone. */
-async function retireReleaseVm(c: Claim): Promise<void> {
-  const id = c.d.releaseSandboxId;
-  if (!id) return;
+/** Delete the release VM. False until its host says it ended: until then it can still run, and write to its volumes. */
+async function endReleaseVm(c: Claim): Promise<boolean> {
+  const id = c.d.releaseSandboxId!;
   if ((await on.vmState(id)).state !== 'gone') await on.deleteVm(c.d, id);
-  await c.write({ releaseSandboxId: null });
+  return on.vmEnded(id);
 }
 
 /** What to do about a health check that does not pass, from what it last saw. */
@@ -516,8 +541,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
   });
   await expireOldReleases(app.id);
   await refreshAppState(app.id);
-  // A release VM whose delete failed: due again, so giveBack deletes it.
-  return c.d.releaseSandboxId ? 0 : null;
+  return null;
 }
 
 /** Most of an error's message kept, in bytes. */
@@ -542,7 +566,7 @@ async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: {
 // ── giving back what a finished release holds ─────────────────────────────
 
 async function giveBack(c: Claim, app: AppRow): Promise<Next> {
-  await retireReleaseVm(c);
+  if (c.d.releaseSandboxId) { await endReleaseVm(c); await c.write({ releaseSandboxId: null }); }
   const d = c.d;
   if (d.status === 'live' && !app.deletedAt) return null;
   if (!d.templateDeletedAt) await closeAbandonedBuild(c, app);
@@ -747,11 +771,13 @@ async function drive(c: Claim): Promise<void> {
     }
     const pending = (ACTIVE as string[]).includes(c.d.status) || c.d.status === 'queued';
     const moved = c.d.switchingAt !== null;
+    // Only how its command ended is left to write: release() does, and what is said here would hide that it was sent.
+    const sent = c.d.releaseSentAt !== null && stepOf(c.d, 'release')?.status === 'running';
     if (e instanceof Refused && pending && !moved) {
       next = await end(c, 'failed', { code: e.code, message: e.message, hint: e.hint }).catch(() => TUNING.pollMs);
     } else if (e instanceof NotYet) {
       next = e.retryMs;
-    } else if (pending && !moved && c.d.attempts >= TUNING.maxAttempts) {
+    } else if (pending && !moved && !sent && c.d.attempts >= TUNING.maxAttempts) {
       console.warn(`[apps] release ${c.d.id}: giving up in ${c.d.status} after ${c.d.attempts} tries: ${e?.message ?? e}`);
       next = await end(c, 'failed', { code: 'internal', message: 'the deploy hit an error on our side and could not continue', hint: 'Deploy again. If it keeps happening, contact support with this deploy\'s id.' }).catch(() => TUNING.pollMs);
     } else {

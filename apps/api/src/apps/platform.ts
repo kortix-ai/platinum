@@ -19,7 +19,7 @@ import { inGlobalHalf } from '../db/global';
 import { appDeployments, gitConnections } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
-import { execInvm } from '../invmAgent';
+import { RpcReplyTooLarge, execInvm } from '../invmAgent';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { decrypt } from '../secrets';
 import { decryptEnv } from './env';
@@ -320,12 +320,24 @@ export const platform = {
     });
   },
 
-  /** Run the release command as the app would be run; what it printed and how it ended. */
-  async runReleaseCmd(sandboxId: string, cmd: string[], timeoutMs: number): Promise<{ exitCode: number | null; stdout: string; stderr: string; error: string | null }> {
-    const r = await execInvm(sandboxId, releaseArgv(cmd), timeoutMs);
-    const exitCode = typeof r.exit_code === 'number' ? r.exit_code : null;
-    const error = r.error === 'timeout' ? `it was still running after ${Math.round(timeoutMs / 1000)} s` : r.error || 'it reported no exit code';
-    return { exitCode, stdout: r.stdout ?? '', stderr: r.stderr ?? '', error: r.ok === false || exitCode === null ? error : null };
+  /**
+   * Run the release command as the app would be run; what it printed and how it
+   * ended. exitCode null: nobody can say, for the reason in `error`, and it may
+   * have run. With both, it could not be started.
+   */
+  async runReleaseCmd(sandboxId: string, cmd: string[], timeoutMs: number): Promise<{ exitCode: number | null; stdout: string; stderr: string; error: string | null; hint?: string }> {
+    let r: Awaited<ReturnType<typeof execInvm>>;
+    try { r = await execInvm(sandboxId, releaseArgv(cmd), timeoutMs); }
+    catch (e) {
+      if (!(e instanceof RpcReplyTooLarge)) throw e;
+      // It ended, but its exit status came with the output, and all of that was refused.
+      return { exitCode: null, stdout: '', stderr: '', error: `it printed more than ${Math.floor(e.maxBytes / 1024 ** 2)} MiB, and how it ended was lost with that`, hint: 'Have it print less, or write to a file.' };
+    }
+    const out = { stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+    if (r.ok && typeof r.exit_code === 'number') return { ...out, exitCode: r.exit_code, error: null };
+    // The guest agent's answer for a program it could not start (invm-agent runExec).
+    if (r.exit_code === 127 && r.error) return { ...out, exitCode: 127, error: r.error };
+    return { ...out, exitCode: null, error: r.error === 'timeout' ? `it was still running after ${Math.round(timeoutMs / 1000)} s` : r.error || 'it reported no exit code' };
   },
 
   async vmState(sandboxId: string): Promise<VmState> {
@@ -335,6 +347,12 @@ export const platform = {
     }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
     if (!s || s.deletedAt) return { state: 'gone', error: s?.error ?? null };
     return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume };
+  },
+
+  /** Whether a deleted VM has ended: its host said so, or it has none (reconciler.ts reconcileDriftedTombstones settles a lost answer). */
+  async vmEnded(sandboxId: string): Promise<boolean> {
+    const [s] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    return !s || s.state === 'deleted';
   },
 
   /** The VM a release made, when its id was never written down. */

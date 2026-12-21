@@ -482,7 +482,7 @@ describe('across releases', () => {
       await deploy(a.id, 'web:2');
       const v3 = await rollback(a.id, 1);
       expect([v3.status, v3.error]).toEqual(['live', null]);
-      expect(v3.steps.map((s: any) => s.status)).toEqual(['skipped', 'done', 'done', 'done']);
+      expect(v3.steps.map((s: any) => s.status)).toEqual(['skipped', 'skipped', 'done', 'done', 'done']);
       expect(v3.sandbox_id).not.toBe(v1.sandbox_id);
 
       await monitorPass();

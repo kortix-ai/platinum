@@ -918,21 +918,21 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ...await currentView(found.id), redeploy_queued: true, deployment: deploymentRef(d) });
   }))
 
-  .delete('/:id', async (c) => {
+  .delete('/:id', (c) => refusals(c, async () => {
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
     // DESTROY(app-delete): the apps row; its VMs and templates are deleted by the deploy worker (app-retire-vm).
-    const pending = await pendingIds(app.id);
-    // In one transaction with its custom domains: a soft delete fires no ON
-    // DELETE CASCADE, and a hostname left behind would be held by an app that
-    // no longer exists. The proxy is told once it is committed.
-    const released = await dbGlobal.transaction(async (tx) => {
-      await tx.update(apps).set({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null, updatedAt: new Date() }).where(eq(apps.id, app.id));
-      return tx.delete(appCustomDomains).where(eq(appCustomDomains.appId, app.id)).returning({ hostname: appCustomDomains.hostname });
+    // In one with what is under way then: a deploy is there already, and this ends it and says so, or it finds no app.
+    // And with its custom domains: a soft delete fires no ON DELETE CASCADE, and a hostname left behind would be held
+    // by an app that no longer exists.
+    const { pending, hostnames } = await act(app.id, async (x) => {
+      await x.save({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null });
+      return { hostnames: await x.dropDomains(), pending: await pendingIds(app.id, x.tx) };
     });
+    // The proxy is told once it is committed.
     accessChanged(app, APP_DELETED);
-    for (const r of released) evictDomainRoute(r.hostname, app.id);
+    for (const hostname of hostnames) evictDomainRoute(hostname, app.id);
     // From here no release can go live: the switch refuses a deleted app. Its
     // releases are cancelled and everything they hold is deleted, retried until
     // it is gone. A control plane that dies between the two statements leaves
@@ -940,7 +940,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await releaseDeletedApp(app.id);
     await audit(auth, 'app.delete', app.id, c);
     return c.json({ id: app.id, state: 'deleted', ...await mayHaveRun(pending) });
-  })
+  }))
 
   // Deploy. Optional {source} replaces the app's. Git: the branch's commit now.
   .post('/:id/deploy', (c) => refusals(c, async () => {

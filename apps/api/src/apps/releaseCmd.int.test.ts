@@ -1,7 +1,7 @@
 // The release command over the real routes and a real Postgres (apps/testRig.ts
 // says what stands in for a host and a guest). Run: bun test src/apps/releaseCmd.int.test.ts
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, spyOn } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { url as dbUrl } from '../db/client';
@@ -14,7 +14,7 @@ const rig = new Rig(pg);
 let worker: typeof import('./worker');
 let TUNING: typeof import('./worker').TUNING;
 let freshPace: () => void;
-const TUNED = { perProcess: 4, pollMs: 60, drainMs: 300, healthMaxMs: 1500, leaseMs: 3000, keepLogs: 50 };
+const TUNED = { releaseVmEndMaxMs: 300_000,  perProcess: 4, pollMs: 60, drainMs: 300, healthMaxMs: 1500, leaseMs: 3000, keepLogs: 50 };
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -26,7 +26,7 @@ beforeAll(async () => {
   Object.assign(TUNING, TUNED);
 });
 afterEach(() => {
-  rig.builds.clear(); rig.answers.clear(); rig.releaseCmds.clear(); rig.ran = []; rig.holdBoots = false;
+  rig.builds.clear(); rig.answers.clear(); rig.releaseCmds.clear(); rig.ran = []; rig.holdBoots = false; rig.holdDeletes = false;
   if (!DB_READY) return;
   freshPace();
   Object.assign(TUNING, TUNED);
@@ -141,12 +141,12 @@ describe('a release command', () => {
     await remove(a.id);
   });
 
-  dbTest('that cannot be run fails the release, with a bounded error, and is not run again', async () => {
+  dbTest('that is not answered fails the release, with a bounded error that says it may have run, and is not run again', async () => {
     rig.releaseCmds.set('*', { throws: `the guest did not answer ${'é'.repeat(2000)}` });
     const a = await rig.createWithCmd('web:rc-throw', 'rc-throw', MIGRATE);
     const d = await rig.ended(a.d);
     expect(d.error).toMatchObject({ code: 'release_failed', step: 'release' });
-    expect(d.error.message).toStartWith('the release command did not finish: the guest did not answer é');
+    expect(d.error.message).toStartWith('whether the release command finished is not known: the guest did not answer é');
     expect(Buffer.byteLength(d.error.message)).toBeLessThanOrEqual(500);
     expect(d.error.message).not.toContain('\ufffd');
     expect(rig.ran).toHaveLength(1);
@@ -155,23 +155,121 @@ describe('a release command', () => {
     await remove(a.id);
   });
 
-  dbTest('a release VM whose delete failed is deleted after the release goes live', async () => {
-    let refused = false;
+  // The app's VM next to the command's: both write the same volume.
+  dbTest('the release boots only once the command\'s VM has ended on its host, however often its delete fails; the command runs once', async () => {
     const { platform } = await import('./platform');
+    let refused = 0;
+    const beside: unknown[] = [];
     worker.__setAppsPlatformForTests({
-      runReleaseCmd: (id, cmd) => rig.runReleaseCmd(id, cmd),
+      runReleaseCmd: (id, cmd) => { rig.holdDeletes = true; return rig.runReleaseCmd(id, cmd); },
       deleteVm: async (d, id) => {
-        if (rig.ran.some((r) => r.sandboxId === id) && !refused) { refused = true; throw new Error('the host is away'); }
+        if (rig.ran.some((r) => r.sandboxId === id) && refused++ < 3) throw new Error('the host is away');
         return platform.deleteVm(d, id);
+      },
+      createVm: async (app, d, cfg) => {
+        beside.push((await pg`SELECT state FROM sandboxes WHERE id = ${rig.ran[0]!.sandboxId}`)[0]!.state);
+        return platform.createVm(app, d, cfg);
       },
     });
     const a = await rig.createWithCmd('web:rc-left', 'rc-left', MIGRATE);
+    await rig.until('its delete to be taken', async () => (await releaseVmsGone(a.id))[0]);
+    await Bun.sleep(TUNED.pollMs * 6);
+    // Deleted, as the API sees it; its host is still at it.
+    expect(await rig.release(a.d)).toMatchObject({ status: 'booting', sandbox_id: null, release_sandbox_id: rig.ran[0]!.sandboxId });
+    rig.holdDeletes = false;
     const d = await rig.ended(a.d);
-    expect([d.status, refused]).toEqual(['live', true]);
+    expect([d.status, d.release_sandbox_id, refused, rig.ran.length, beside]).toEqual(['live', null, 4, 1, ['deleted']]);
+    await remove(a.id);
+  });
+
+  dbTest('a command\'s VM that cannot be ended fails the release in time; the command is not run again, and what is live keeps serving', async () => {
+    const { platform } = await import('./platform');
+    const a = await rig.create('web:rc-stuck', 'rc-stuck');
+    const v1 = await rig.ended(a.d); await rig.settled(a.id);
+    await pg`UPDATE apps SET release_cmd = ${pg.json(MIGRATE)} WHERE id = ${a.id}`;
+    TUNING.releaseVmEndMaxMs = 500;
+    let away = true, created = 0;
+    worker.__setAppsPlatformForTests({
+      runReleaseCmd: (id, cmd) => rig.runReleaseCmd(id, cmd),
+      deleteVm: async (d, id) => { if (away && rig.ran.some((r) => r.sandboxId === id)) throw new Error('the host is away'); return platform.deleteVm(d, id); },
+      createVm: (...args) => { created++; return platform.createVm(...args); },
+    });
+    const d = await rig.ended(await rig.deploy(a.id, 'web:rc-stuck2'));
+    expect([d.status, step(d, 'release'), d.error.code, d.error.step, d.sandbox_id, created, rig.ran.length]).toEqual(['failed', 'done', 'boot_failed', 'boot', null, 0, 1]);
+    expect(d.error.message).toBe('the release command finished, but its VM could not be ended: the host is away');
+    expect((await rig.call('GET', `/${a.id}/deployments/${d.id}`)).body.release_cmd_may_have_run).toBe(true);
+    expect(await rig.visit(a.slug)).toEqual({ status: 200, body: `sandbox ${v1.sandbox_id}` });
+    away = false;
+    await pg`UPDATE app_deployments SET run_at = now() WHERE id = ${d.id}`; // not in the seconds it would wait
     await rig.settled(a.id);
-    expect((await rig.release(a.d))).toMatchObject({ status: 'live', release_sandbox_id: null });
     expect(await releaseVmsGone(a.id)).toEqual([true]);
-    expect((await rig.app(a.id)).current_sandbox_id).toBe(d.sandbox_id);
+    await remove(a.id);
+  });
+
+  dbTest('a release that failed after its command was sent says that it may have run: where it is shown, and in the answer to a deploy that waits', async () => {
+    const a = await rig.createWithCmd('web:rc-said', 'rc-said', MIGRATE);
+    await rig.ended(a.d);
+    const shown = async (d: string) => [(await rig.call('GET', `/${a.id}/deployments/${d}`)).body.release_cmd_may_have_run, (await rig.call('GET', `/${a.id}/deployments`)).body.find((x: any) => x.id === d).release_cmd_may_have_run];
+    expect(await shown(a.d)).toEqual([undefined, undefined]);
+    for (const plan of [{ throws: 'socket hang up' }, { exit: 1 }]) {
+      rig.releaseCmds.set('*', plan);
+      const r = await rig.call('POST', `/${a.id}/deploy?wait_for_state=live`);
+      expect([r.status, r.body.status, r.body.release_cmd_may_have_run]).toEqual([502, 'failed', true]);
+      expect(await shown(r.body.id)).toEqual([true, true]);
+    }
+    // One that never got as far: a build that failed.
+    rig.builds.set('docker.io/library/web:rc-said-bad', { fail: 'no' });
+    const never = await rig.call('POST', `/${a.id}/deploy?wait_for_state=live`, { source: { kind: 'image', image: 'web:rc-said-bad' } });
+    expect([never.status, never.body.release_cmd_may_have_run]).toEqual([502, undefined]);
+    await remove(a.id);
+  });
+
+  // The guest agent stood in for at its own socket; the call, its framing and its limits are the real ones (invmAgent.ts).
+  dbTest('its answer, as the guest call really gives it: too much output, a cut connection and a program that is not there', async () => {
+    const { platform } = await import('./platform');
+    const { createServer } = await import('node:net');
+    const root = mkdtempSync(join(tmpdir(), 'rcg-')), was = process.env.PT_VM_DATA_ROOT;
+    process.env.PT_VM_DATA_ROOT = root;
+    const frame = (reply: object) => { const body = Buffer.from(JSON.stringify(reply)), n = Buffer.alloc(4); n.writeUInt32BE(body.length); return Buffer.concat([n, body]); };
+    const guest = async (id: string, reply: Buffer | null) => {
+      mkdirSync(join(root, id));
+      const srv = createServer((s) => {
+        let shook = false;
+        s.on('error', () => {});
+        s.on('data', () => { if (!shook) { shook = true; s.write('OK 1024\n'); } else if (reply) s.end(reply); else s.destroy(); });
+      });
+      await new Promise<void>((r) => srv.listen(join(root, id, 'vsock.sock'), r));
+      return srv;
+    };
+    const MiB = 1024 ** 2;
+    const a = await rig.create('web:rc-real', 'rc-real');
+    try {
+      await rig.ended(a.d);
+      await pg`UPDATE apps SET release_cmd = ${pg.json(MIGRATE)} WHERE id = ${a.id}`;
+      for (const [reply, message, said] of [
+        [frame({ ok: true, exit_code: 0, stdout: 'x'.repeat(15 * MiB) }), null, '[release] exited 0'],
+        [frame({ ok: true, exit_code: 0, stdout: 'x'.repeat(17 * MiB) }), 'not known: it printed more than 16 MiB', '[release] outcome unknown: it printed more than 16 MiB'],
+        // A guest that knows the limit keeps no more than that, and says so.
+        [frame({ ok: false, exit_code: 0, error: 'output_too_large', output_too_large: true, output_bytes: 900 * MiB }), 'not known: it printed more than 16 MiB', '[release] outcome unknown: it printed more than 16 MiB'],
+        [frame({ ok: false, exit_code: -1, error: 'timeout', stdout: 'half way\n' }), 'not known: it was still running after 300 s', 'half way\n[release] outcome unknown'],
+        [null, 'whether the release command finished is not known: ', '[release] outcome unknown: '],
+        [frame({ ok: false, exit_code: 127, error: 'fork/exec /bin/sh: no such file or directory' }), 'the release command could not be started: fork/exec /bin/sh', '[release] could not be started'],
+      ] as const) {
+        const servers: import('node:net').Server[] = [];
+        let sent = 0;
+        worker.__setAppsPlatformForTests({ runReleaseCmd: async (id, cmd, ms) => { sent++; servers.push(await guest(id, reply)); return platform.runReleaseCmd(id, cmd, ms); } });
+        const d = await rig.ended(await rig.deploy(a.id, 'web:rc-real'));
+        servers.forEach((s) => s.close());
+        expect([message, sent, d.status, message === null ? d.error : d.error.message.includes(message) || d.error.message]).toEqual([message, 1, message === null ? 'live' : 'failed', message === null ? null : true]);
+        const log = await logOf(a.id, d.id);
+        expect([said, log.slice(-300).includes(said) || log.slice(-300)]).toEqual([said, true]);
+        expect(Buffer.byteLength(log.slice(log.indexOf('\n[release] $')))).toBeLessThanOrEqual(64 * 1024);
+        if (message?.includes('MiB')) expect(d.error.hint).toContain('Have it print less, or write to a file. It may have run.');
+      }
+    } finally {
+      if (was === undefined) delete process.env.PT_VM_DATA_ROOT; else process.env.PT_VM_DATA_ROOT = was;
+      rmSync(root, { recursive: true, force: true });
+    }
     await remove(a.id);
   });
 
@@ -299,6 +397,54 @@ describe('a cancel or a delete', () => {
       await remove(a.id);
     });
   }
+
+  // What it printed says what it changed. Cancelled is cancelled all the same.
+  for (const [what, stop] of [['a cancel', cancel], ['a delete', drop], ['a delete that died half way', deleteHalf]] as const) {
+    dbTest(`${what} just as the command ends: its output is in the log, once and without secrets, and the release stays ended`, async () => {
+      TUNING.pollMs = 1500; // nobody looks before it has answered
+      rig.releaseCmds.set('*', { out: `applied 3 of 5 with hunter2-Zq9\n${'x'.repeat(70_000)}\n` });
+      worker.__setAppsPlatformForTests({ runReleaseCmd: async (id, cmd) => {
+        const r = await rig.runReleaseCmd(id, cmd);
+        const d = (await pg`SELECT id, app_id FROM app_deployments WHERE release_sandbox_id = ${id}`)[0]!;
+        await stop({ id: d.app_id, d: d.id });
+        return r;
+      } });
+      const a = await rig.createWithCmd('web:rc-late-out', 'rc-late-out', ['migrate', 'hunter2-Zq9'], { runtime_env: { RELEASE: { value: 'rc-late-out' }, TOKEN: { value: 'hunter2-Zq9', secret: true } } });
+      const d = await rig.ended(a.d);
+      TUNING.pollMs = TUNED.pollMs;
+      await rig.settled(a.id, 30_000);
+      const after = await rig.release(a.d);
+      expect([d.status, after.status, step(after, 'release'), after.sandbox_id, rig.ran.length]).toEqual(['cancelled', 'cancelled', 'skipped', null, 1]);
+      const [{ build_log: log }] = await pg`SELECT build_log FROM app_deployment_logs WHERE deployment_id = ${a.d}` as any;
+      const part = log.slice(log.indexOf('\n[release] $'));
+      expect([log.match(/\[release\] exited 0/g)?.length, log.includes('hunter2'), Buffer.byteLength(part) <= 64 * 1024, part.endsWith('xxx\n[release] exited 0\n')]).toEqual([1, false, true, true]);
+      expect(await releaseVmsGone(a.id)).toEqual([true]);
+      await remove(a.id);
+    });
+  }
+
+  dbTest('a delete that a deploy got in before knows of that deploy\'s command', async () => {
+    TUNING.perProcess = 0; // this test is the worker
+    const { lockApp } = await import('./deploys');
+    const { db } = await import('../db/client');
+    const { sql } = await import('drizzle-orm');
+    const a = await rig.createWithCmd('web:rc-between', 'rc-between', MIGRATE);
+    await pg`UPDATE app_deployments SET status = 'failed', run_at = NULL WHERE id = ${a.d}`; // nothing under way
+    let gone!: ReturnType<typeof rig.call>;
+    // A deploy holds the app as it commits; its command is sent before the delete is written.
+    await db.transaction(async (tx) => {
+      await lockApp(tx as any, a.id);
+      await tx.execute(sql`SELECT 1 FROM apps WHERE id = ${a.id} FOR NO KEY UPDATE`);
+      gone = rig.call('DELETE', `/${a.id}`);
+      await rig.until('the delete to wait', async () => (await pg`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`).length);
+      await tx.execute(sql`UPDATE app_deployments SET status = 'booting', release_sent_at = now(), run_at = now() WHERE id = ${a.d}`);
+    });
+    expect((await gone).body).toEqual({ id: a.id, state: 'deleted', release_cmd_may_have_run: true });
+    expect((await rig.release(a.d)).status).toBe('cancelled');
+    TUNING.perProcess = TUNED.perProcess;
+    worker.kickApps();
+    await rig.settled(a.id, 30_000);
+  });
 
   dbTest('a delete says the command may have run even when the worker saw the delete first and ended the release', async () => {
     const deploys = await import('./deploys');
@@ -670,11 +816,18 @@ describe('a control plane of its own', () => {
     dbTest(`${when}: it is not run again, and the release fails`, () =>
       killedAt(point, async (a, d) => {
         expect(d.error).toMatchObject({ code: 'release_failed', step: 'release' });
-        expect(d.error.message).toContain('whether it finished is not known');
+        expect(d.error.message).toBe('whether the release command finished is not known: the deploy stopped while it ran');
+        expect(d.error.hint).toContain('It may have run.');
+        expect((await rig.call('GET', `/${a.id}/deployments/${a.d}`)).body.release_cmd_may_have_run).toBe(true);
         expect(await logOf(a.id, a.d)).toContain('[release] outcome unknown');
         expect(runs()).toBe(ran);
       }));
   }
+
+  dbTest('after the run was taken, and the VM is gone before another looks: how it ended is still not known, not that it never started', () =>
+    killedAt('release:ran', async (_a, d) => {
+      expect([d.error.code, d.error.message, runs()]).toEqual(['release_failed', 'whether the release command finished is not known: the deploy stopped while it ran', 1]);
+    }, (a) => pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = (SELECT release_sandbox_id FROM app_deployments WHERE id = ${a.d})`));
 
   dbTest('with a region\'s own grants, where the global tables are copies it may only read, a deploy runs its command and goes live', async () => {
     const role = `rc_region_${process.pid}`;

@@ -413,6 +413,10 @@ export const DESTROY_SITES = {
     file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'DELETE of an app / a git connection; the backing sandbox is released, not tombstoned, here.',
   },
+  'apps-test-rig': {
+    file: 'apps/testRig.ts', sites: 1, safety: 'never-customer-data',
+    why: 'the integration tests\' stand-in for a host: it reports as ended a VM the test\'s own app already deleted (deleted_at is set). Nothing outside tests imports it.',
+  },
   'volume-delete': {
     file: 'vol/service.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'DELETE /v1/volumes/:v soft-deletes a volumes row the owner named, and refuses while any mount pins it. '

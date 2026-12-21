@@ -705,7 +705,8 @@ dbTest('every answer about domains comes from where they are written, not from a
       const add = await call('POST', '', { hostname: '${hostname}' });
       const out = { separate: GLOBAL_DB_IS_SEPARATE, copy: (await sql\`SELECT 1 FROM app_custom_domains\`).length, add: add.status, listed: await list(),
         again: (await call('POST', '', { hostname: '${hostname}' })).body.code, verify: (await call('POST', '/' + add.body.id + '/verify')).status,
-        del: (await call('DELETE', '/' + add.body.id)).status, after: await list() };
+        del: (await call('DELETE', '/' + add.body.id)).status, after: await list(),
+        held: (await call('POST', '', { hostname: '${hostname}' })).status, gone: (await api.request('/${app.id}', { method: 'DELETE' })).status };
       console.log('OUT ' + JSON.stringify(out));
       process.exit(0);`], {
       cwd: `${import.meta.dir}/../..`, stdout: 'pipe', stderr: 'inherit',
@@ -714,7 +715,9 @@ dbTest('every answer about domains comes from where they are written, not from a
     const text = await new Response(child.stdout).text();
     // The name is real DNS's to answer in the child: no such record, or no answer.
     const { verify, ...out } = JSON.parse(/^OUT (.*)$/m.exec(text)?.[1] ?? '{}');
-    expect(out).toEqual({ separate: true, copy: 0, add: 201, listed: [hostname], again: 'domain_exists', del: 200, after: [] });
+    expect(out).toEqual({ separate: true, copy: 0, add: 201, listed: [hostname], again: 'domain_exists', del: 200, after: [], held: 201, gone: 200 });
+    // Deleted from there, the app lets go of the name everywhere.
+    expect(await pg`SELECT 1 FROM app_custom_domains WHERE app_id = ${app.id}`).toHaveLength(0);
     expect([422, 503]).toContain(verify);
   } finally {
     await pg`DELETE FROM audit_outbox WHERE payload->>'orgId' = ${rig.org}`;

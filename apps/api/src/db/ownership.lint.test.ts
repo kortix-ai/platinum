@@ -167,9 +167,10 @@ const TX_ALLOWLIST = new Set<string>([
   // !GLOBAL_DB_IS_SEPARATE (one database); otherwise it runs in its own
   // dbGlobal.transaction right after.
   'api/secrets.ts:orgSecretVersions', 'api/secrets.ts:orgSecrets',
-  // act(), the same way: the app is written through dbGlobal.transaction when
-  // GLOBAL_DB_IS_SEPARATE, and through this transaction only when they are one.
-  'apps/deploys.ts:apps',
+  // act(), the same way: the app, and the custom domains a deleted one lets go of,
+  // are written through dbGlobal.transaction when GLOBAL_DB_IS_SEPARATE, and
+  // through this transaction only when they are one.
+  'apps/deploys.ts:apps', 'apps/deploys.ts:appCustomDomains',
   // getAdminOrgId's create-on-first-boot: reached only when NO admin org row
   // exists, which a regional database (a copy of the home one) never lacks.
   'auth.ts:bauthOrganization',

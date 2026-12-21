@@ -9,7 +9,7 @@
 // here: a stored log is shown as it is, so a cursor is a place in text that never
 // changes. Every write is part of the transaction that holds the release
 // (worker.ts Claim.write).
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { BUILD_LOG_CUT, BUILD_LOG_NOTE, BUILD_LOG_WINDOW } from '../buildRetry';
 import { db } from '../db/client';
 import { releaseSecrets } from './env';
@@ -189,6 +189,11 @@ export async function readLog(deploymentId: string): Promise<{ build: string; ap
 export async function appendLog(tx: Tx, deploymentId: string, text: string): Promise<void> {
   await tx.insert(appDeploymentLogs).values({ deploymentId, buildLog: text })
     .onConflictDoUpdate({ target: appDeploymentLogs.deploymentId, set: { buildLog: sql`${appDeploymentLogs.buildLog} || excluded.build_log` } });
+}
+/** Whether a release's log has this text already. */
+export async function logHas(tx: Tx, deploymentId: string, text: string): Promise<boolean> {
+  return (await tx.select({ id: appDeploymentLogs.deploymentId }).from(appDeploymentLogs)
+    .where(and(eq(appDeploymentLogs.deploymentId, deploymentId), sql`strpos(${appDeploymentLogs.buildLog}, ${text}) > 0`)).limit(1)).length > 0;
 }
 
 const isTail = (b: number) => (b & 0xc0) === 0x80; // inside a character

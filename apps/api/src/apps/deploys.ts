@@ -12,7 +12,7 @@ import { forgetAppRoute } from '../previewRouteCache';
 import { plainRepoUrl } from '../repoUrl';
 import { maskEnv } from './env';
 import { resolveCommit } from './git';
-import { apps, appDeployments, appRuntime } from './schema';
+import { apps, appCustomDomains, appDeployments, appRuntime } from './schema';
 import type { AuthCtx } from '../auth';
 import { admitAppVolumes } from './volumes';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
@@ -141,6 +141,8 @@ export type Acting = {
   save(patch: Partial<typeof apps.$inferInsert>): Promise<AppRow>;
   /** Take an app that never was one back: its row, with no trace of it. */
   unmake(): Promise<void>;
+  /** Take the app's custom domains from it, and return them: they are written where its row is. */
+  dropDomains(): Promise<string[]>;
   /** The commit a source's branch holds now. The repository is asked with nothing held, and the action begins again. */
   commitOf(source: AppSource): Promise<DeployCommit | null>;
   /**
@@ -189,6 +191,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, mak
               return x.app = row!;
             },
             unmake: async () => { await g.delete(apps).where(eq(apps.id, appId)); },
+            dropDomains: async () => (await g.delete(appCustomDomains).where(eq(appCustomDomains.appId, appId)).returning({ hostname: appCustomDomains.hostname })).map((r) => r.hostname),
             commitOf: async (source) => {
               if (source.kind !== 'git') return null;
               if (!asked || !sameAs(asked.ref, refOf(source))) throw new AskRepository(app.orgId, source);
@@ -349,20 +352,23 @@ export async function cancelDeploy(d: Pick<DeploymentRow, 'id' | 'appId'>): Prom
 export const cancelPending = ({ app, tx }: Acting, message: string): Promise<boolean> => cancelRows(tx, eq(appDeployments.appId, app.id), message);
 
 /** The app's releases that are queued or running now. */
-export async function pendingIds(appId: string, ex: Tx | typeof db = db): Promise<string[]> {
+export async function pendingIds(appId: string, ex: Tx): Promise<string[]> {
   return (await ex.select({ id: appDeployments.id }).from(appDeployments)
     .where(and(eq(appDeployments.appId, appId), inArray(appDeployments.status, PENDING as string[])))).map((d) => d.id);
 }
 /**
- * Whether one of these releases was ended after its release command had been
- * sent, so that it may have run. By what is written on it, whoever ended it: the
- * run is taken on the row a cancel writes (apps/worker.ts claimReleaseRun), so
- * without the mark no command is ever sent.
+ * Whether this release ended without going live after its release command had
+ * been sent, so that what the command changes may be done. By what is written on
+ * it, whoever ended it: the run is taken on the row a cancel writes
+ * (apps/worker.ts claimReleaseRun), so without the mark no command is ever sent.
  */
+const ENDED_EARLY = ['cancelled', 'failed'];
+const mayHaveRun = (d: DeploymentRow) => (d.releaseSentAt && ENDED_EARLY.includes(d.status) ? { release_cmd_may_have_run: true } : {});
+/** The same of any of these releases. */
 export async function commandMayHaveRun(ids: string[]): Promise<boolean> {
   if (!ids.length) return false;
   return (await db.select({ id: appDeployments.id }).from(appDeployments).where(and(
-    inArray(appDeployments.id, ids), eq(appDeployments.status, 'cancelled'), isNotNull(appDeployments.releaseSentAt))).limit(1)).length > 0;
+    inArray(appDeployments.id, ids), inArray(appDeployments.status, ENDED_EARLY), isNotNull(appDeployments.releaseSentAt))).limit(1)).length > 0;
 }
 
 /**
@@ -379,7 +385,7 @@ export async function releaseDeletedApp(appId: string): Promise<void> {
       runAt: sql`clock_timestamp()`,
       ...(pending ? { status: 'cancelled', ...finish(d, 'skipped'), error: cancelledBy(d, 'the app was deleted'), errorMessage: 'the app was deleted' } : {}),
       ...(d.status === 'live' ? { status: 'superseded' } : {}),
-          // Not only the step it was read at: the worker can have moved it on since, and then it would run on.
+      // Not only the step it was read at: the worker can have moved it on since, and then it would run on.
     }).where(and(eq(appDeployments.id, d.id), pending ? inArray(appDeployments.status, PENDING as string[]) : eq(appDeployments.status, d.status)));
   }
   await db.delete(appRuntime).where(eq(appRuntime.appId, appId));
@@ -430,7 +436,7 @@ export function deploymentView(d: DeploymentRow) {
     templateId: d.templateId, sandboxId: d.sandboxId, errorMessage: d.errorMessage && told(d, d.errorMessage),
     createdAt: d.createdAt, createdBy: d.createdBy, env_snapshot: maskEnv(d.envSnapshot),
     trigger: d.trigger, commit: d.commit, rollback_of: d.rollbackOf,
-    steps: d.steps, error: errorOf(d),
+    steps: d.steps, error: errorOf(d), ...mayHaveRun(d),
     started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),
     duration_ms: d.startedAt ? (d.finishedAt ?? new Date()).getTime() - d.startedAt.getTime() : null,
     // A superseded release can be restored while its template is kept.
@@ -439,7 +445,7 @@ export function deploymentView(d: DeploymentRow) {
 }
 
 /** What a mutation that queued a release says about it. */
-export const deploymentRef = (d: DeploymentRow) => ({ id: d.id, seq: d.seq, status: d.status });
+export const deploymentRef = (d: DeploymentRow) => ({ id: d.id, seq: d.seq, status: d.status, ...mayHaveRun(d) });
 
 /**
  * For ?wait_for_state=live: the release once it ended (or as it is when the wait ran out). Another process may have
