@@ -1807,6 +1807,13 @@
       "when": 1797818427234,
       "tag": "0269_apps_access_control",
       "breakpoints": true
+    },
+    {
+      "idx": 270,
+      "version": "7",
+      "when": 1797826759957,
+      "tag": "0270_gpu_type",
+      "breakpoints": true
     }
   ]
 }
