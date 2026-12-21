@@ -324,6 +324,17 @@ describe('app tools: errors by code, never the API text', () => {
     }
   });
 
+  it('a missing scope is named as the API names it, whichever it is, and only when it is one', async () => {
+    for (const [required, says] of [['apps:write', 'lacks the apps:write scope'], ['volumes:read', 'lacks the volumes:read scope'], [SECRET, 'lacks a scope this needs'], [undefined, 'lacks a scope this needs']]) {
+      const { client, close } = await connect([{ method: 'POST', path: `/v1/apps/${AID}/deploy`, respond: () => ({ status: 403, json: { error: 'x', code: 'insufficient_scope', required } }) }]);
+      const r = await callTool(client, 'app_deploy', { app_id: AID });
+      expect(r.text).toBe(`Error: Error (403 insufficient_scope): the key or sign-in ${says}.`);
+      expect((r.structuredContent as any).error.required).toBe(says!.includes(':') ? required : undefined);
+      expect(leaks(r)).toEqual([]);
+      await close();
+    }
+  });
+
   it('a missing app is worded for apps, not sandboxes', async () => {
     const { client, close } = await connect([{ method: 'GET', path: `/v1/apps/${AID}`, respond: () => ({ status: 404, json: { error: 'app not found' } }) }]);
     const r = await callTool(client, 'app_get', { app_id: AID });
