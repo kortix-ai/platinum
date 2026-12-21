@@ -156,6 +156,24 @@ afterAll(async () => {
   await pg.end();
 });
 
+describe('a boot with GPUs is not slow while its host pins the RAM', () => {
+  dbTest('two 256 GB GPU boots cordon at 90 s plus a second per GiB, not at 90 s', async () => {
+    const [host] = [await readyHost(), await readyHost()]; // the second is the healthy peer
+    const boots = [await wedgedBoot(host!, 300), await wedgedBoot(host!, 300)];
+    await pg!`UPDATE sandboxes SET gpus = 1, ram_mb = 262144 WHERE id = ANY(${pg!.array(boots)})`;
+    await soloFleet(cordonUnhealthyHosts);
+    expect(await cordonOf(host!)).toBeNull();
+    // Not picked up yet: nothing is being pinned, and 90 s is 90 s.
+    await pg!`UPDATE host_commands SET status = 'pending' WHERE sandbox_id = ANY(${pg!.array(boots)})`;
+    await soloFleet(cordonUnhealthyHosts);
+    expect(await cordonOf(host!)).toBe('slow_boot');
+    await pg!`UPDATE hosts SET metadata = metadata - 'cordoned' - 'cordonReason' WHERE id = ${host!}`;
+    await pg!`UPDATE host_commands SET status = 'in_progress', picked_at = now() - interval '360 seconds' WHERE sandbox_id = ANY(${pg!.array(boots)})`;
+    await soloFleet(cordonUnhealthyHosts);
+    expect(await cordonOf(host!)).toBe('slow_boot');
+  });
+});
+
 describe('busy is not broken', () => {
   dbTest('the 2026-08-13 shape: a host completing boots is NOT cordoned for having a queue', async () => {
     // Host .125 that night: 3 wedged spawns behind a disk rebalance, and 18

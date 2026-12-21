@@ -227,7 +227,7 @@ import {
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { stopMemoryOption } from '../stopMemoryOption';
-import { gpuAccessRefusal, gpuUnsupported } from '../gpu';
+import { CPU_MAX_WITHOUT_GPU, gpuAccessRefusal, gpuUnsupported, RAM_MAX_MB_WITHOUT_GPU } from '../gpu';
 import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
@@ -755,7 +755,12 @@ const PORTS_ALIAS_MSG =
   'ports are exposed with `expose: [{ port, public }]` on create (or POST /v1/sandboxes/:id/expose afterwards); '
   + '`exposed_ports` is the READ-ONLY field on a sandbox row and is not accepted here';
 
-/** The largest disk_gb a sandbox whose root disk is NOT a volume may have. */
+/**
+ * The largest disk_gb a sandbox whose root disk is NOT a volume may have, with
+ * GPUs or without: its backup and its archive are one upload of the whole disk,
+ * which must finish in 40 minutes (hostCommandPolicy.ts
+ * BACKUP_UPLOAD_BUDGET_MAX_S), about 105 GB at the 45 MiB/s measured there.
+ */
 const NON_ROOT_DISK_MAX_GB = 100;
 /** The schema's ceiling on disk_gb: a root-volume sandbox's, before its plan's cap (rootDiskCapGb). */
 const ROOT_DISK_SCHEMA_MAX_GB = 1000;
@@ -764,11 +769,18 @@ const ROOT_DISK_SCHEMA_MAX_GB = 1000;
  * saves a memory image, and the host's prefault budget is sized for at most
  * this (hostCommandPolicy.ts PREFAULT_HOST_CEILING_S, host-agent pause.go).
  */
-const NON_ROOT_RAM_MAX_MB = 32768;
+const NON_ROOT_RAM_MAX_MB = RAM_MAX_MB_WITHOUT_GPU;
 /** A root-volume sandbox's: a stop is a commit of its disk, never a memory image. */
 const ROOT_RAM_SCHEMA_MAX_MB = 65536;
 /** /resize's (and create's) ceiling on cpu. */
-const RESIZE_CPU_SCHEMA_MAX = 16;
+const RESIZE_CPU_SCHEMA_MAX = CPU_MAX_WITHOUT_GPU;
+/**
+ * A GPU sandbox's ceilings on cpu and ram_mb, whatever its root disk is. It
+ * cold-boots and stops without memory, so no memory image bounds its RAM, only
+ * the time a host takes to pin it before the boot (hostCommandPolicy.ts gpuPinS).
+ */
+const GPU_CPU_MAX = 64;
+const GPU_RAM_MAX_MB = 262144;
 
 // Strip RESERVED keys the control plane writes and trusts. 'pool' exempts
 // a VM from the usage sampler AND the negative-balance reaper (perpetual
@@ -898,11 +910,13 @@ const CreateBody = z.object({
   // `POST {template:"kortix-computer"}` would silently get 1c/512m/2g and
   // either OOM (kortix wants 8 GiB) or skip the warm-pool path entirely
   // (the pool config is keyed on the exact 4c/8g/4g shape).
-  cpu:     z.number().int().min(1).max(16).optional(),
-  // Up to 32 GB, or 64 GB when the root disk is a volume (NON_ROOT_RAM_MAX_MB):
-  // only a box with a disk-only stop may be that big (no memory image to save).
-  ram_mb:  z.number().int().min(128).max(ROOT_RAM_SCHEMA_MAX_MB).optional(),
-  ramMb:   z.number().int().min(128).max(ROOT_RAM_SCHEMA_MAX_MB).optional(),
+  // cpu: up to 16, or 64 with GPUs. ram_mb: up to 32 GB, or 64 GB when the root
+  // disk is a volume (NON_ROOT_RAM_MAX_MB), or 256 GB with GPUs: only a box with
+  // a disk-only stop may be that big (no memory image to save). The handler
+  // checks which (overCpuSchemaMax, overRamSchemaMax).
+  cpu:     z.number().int().min(1).max(GPU_CPU_MAX).optional(),
+  ram_mb:  z.number().int().min(128).max(GPU_RAM_MAX_MB).optional(),
+  ramMb:   z.number().int().min(128).max(GPU_RAM_MAX_MB).optional(),
   // Up to 100 GB, or up to 1000 GB when the root disk is a volume
   // (root_volume): checked in the handler (NON_ROOT_DISK_MAX_GB, rootDiskCapGb).
   disk_gb: z.number().int().min(1).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
@@ -1726,9 +1740,15 @@ function liveLimits(row: { orgId?: string; metadata?: unknown }, root: boolean, 
   };
 }
 
+/** A cpu past what a sandbox of this kind can ever have, admins included. */
+function overCpuSchemaMax(cpu: number, gpus: number): number | null {
+  const max = gpus > 0 ? GPU_CPU_MAX : RESIZE_CPU_SCHEMA_MAX;
+  return cpu > max ? max : null;
+}
+
 /** A ram_mb past what a sandbox of this kind can ever have, admins included. */
-function overRamSchemaMax(ramMb: number, root: boolean): number | null {
-  const max = root ? ROOT_RAM_SCHEMA_MAX_MB : NON_ROOT_RAM_MAX_MB;
+function overRamSchemaMax(ramMb: number, root: boolean, gpus: number): number | null {
+  const max = gpus > 0 ? GPU_RAM_MAX_MB : root ? ROOT_RAM_SCHEMA_MAX_MB : NON_ROOT_RAM_MAX_MB;
   return ramMb > max ? max : null;
 }
 
@@ -1736,6 +1756,22 @@ function overRamSchemaMax(ramMb: number, root: boolean): number | null {
 function overDiskSchemaMax(diskGb: number, root: boolean): number | null {
   const max = root ? ROOT_DISK_SCHEMA_MAX_GB : NON_ROOT_DISK_MAX_GB;
   return diskGb > max ? max : null;
+}
+
+/** The 400 body of a create whose size no sandbox of its kind can have, or null. A size not given passes. */
+function pastSchemaMax(spec: { cpu?: number; ram_mb?: number; disk_gb?: number; gpus: number }, root: boolean) {
+  const past = (field: 'cpu' | 'ram_mb' | 'disk_gb', what: string, cap: number, unit: string, more: string) => ({
+    error: `${field}=${spec[field]} is past the ${what} this sandbox can have (${cap}${unit}${more})`,
+    code: 'spec_over_tier_cap', field, requested: spec[field], cap,
+  });
+  const onVolume = root ? '' : '; a sandbox whose root disk is a volume (root_volume) can have more';
+  const withGpu = spec.gpus > 0 ? '' : '; a sandbox with a GPU can have more';
+  const cpu = spec.cpu == null ? null : overCpuSchemaMax(spec.cpu, spec.gpus);
+  if (cpu != null) return past('cpu', 'most vCPUs', cpu, '', withGpu);
+  const ram = spec.ram_mb == null ? null : overRamSchemaMax(spec.ram_mb, root, spec.gpus);
+  if (ram != null) return past('ram_mb', 'largest memory', ram, ' MB', onVolume);
+  const disk = spec.disk_gb == null ? null : overDiskSchemaMax(spec.disk_gb, root);
+  return disk == null ? null : past('disk_gb', 'largest disk', disk, ' GB', onVolume);
 }
 
 // GLOBAL per-sandbox FLOOR (sandboxSpecMin): reject a spec below the boot-safety minimum
@@ -5525,6 +5561,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // and written by the INSERT itself, so no committed sandbox ever lacks it.
     const ttlExpiresAt = raw.ttl_seconds === undefined ? null : expiresAtFor(raw.ttl_seconds, waitSince);
     if (lifetime) raw.metadata = { ...raw.metadata, [LIFETIME_KEY]: lifetime };
+    // Before an inline image is built for it; again below, on the size its template gives.
+    const oversize = pastSchemaMax(raw, !!raw.root_volume);
+    if (oversize) return c.json(oversize, 400);
     // The same bounds as POST /:id/ssh-keys: at most 64 keys of 1..16 KiB each.
     // Create took any number of any length and wrote them all to the guest.
     {
@@ -6360,20 +6399,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Per-sandbox SIZE ceiling for the org's tier (max cpu/ram/disk of ONE sandbox).
     // Admins bypass (platform operator can provision anything). Enforced on the FINAL
     // resolved spec so inheriting a big template default can't bypass it either.
-    const ramMax = overRamSchemaMax(body.ram_mb, !!raw.root_volume);
-    if (ramMax != null) {
-      return c.json({
-        error: `ram_mb=${body.ram_mb} is past the largest memory this sandbox can have (${ramMax} MB${raw.root_volume ? '' : '; a sandbox whose root disk is a volume (root_volume) can have more'})`,
-        code: 'spec_over_tier_cap', field: 'ram_mb', requested: body.ram_mb, cap: ramMax,
-      }, 400);
-    }
-    const diskMax = overDiskSchemaMax(body.disk_gb, !!raw.root_volume);
-    if (diskMax != null) {
-      return c.json({
-        error: `disk_gb=${body.disk_gb} is past the largest disk this sandbox can have (${diskMax} GB${raw.root_volume ? '' : '; a sandbox whose root disk is a volume (root_volume) can have more'})`,
-        code: 'spec_over_tier_cap', field: 'disk_gb', requested: body.disk_gb, cap: diskMax,
-      }, 400);
-    }
+    const past = pastSchemaMax(body, !!raw.root_volume);
+    if (past) return c.json(past, 400);
     if (auth.role !== 'admin') {
       const over = overSpecCap(auth.orgId, body.cpu, body.ram_mb, body.disk_gb, !!raw.root_volume);
       if (over) return c.json({
@@ -12375,8 +12402,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const body = z.object({
-      cpu:     z.number().int().min(1).max(RESIZE_CPU_SCHEMA_MAX).optional(),
-      ram_mb:  z.number().int().min(128).max(ROOT_RAM_SCHEMA_MAX_MB).optional(),
+      cpu:     z.number().int().min(1).max(GPU_CPU_MAX).optional(),
+      ram_mb:  z.number().int().min(128).max(GPU_RAM_MAX_MB).optional(),
       disk_gb: z.number().int().min(1).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
       // The size this sandbox's disk may grow to by itself when it is nearly
       // full (diskGrow.ts autogrowMaxGb); 0 turns that off.
@@ -12398,8 +12425,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A sandbox whose root disk is a volume: its disk grows live into the
     // device it booted on (diskGrow.ts), or at its next start.
     const rootVol = await (await import('../vol/rootVolume')).isRootSandbox(id);
+    if (body.cpu != null) {
+      const cpuMax = overCpuSchemaMax(body.cpu, sbx.gpus ?? 0);
+      if (cpuMax != null) {
+        return err(c, 400, 'spec_over_tier_cap', `cpu=${body.cpu} is past the most vCPUs this sandbox can have (${cpuMax})`, { field: 'cpu', requested: body.cpu, cap: cpuMax });
+      }
+    }
     if (body.ram_mb != null) {
-      const ramMax = overRamSchemaMax(body.ram_mb, rootVol);
+      const ramMax = overRamSchemaMax(body.ram_mb, rootVol, sbx.gpus ?? 0);
       if (ramMax != null) {
         return err(c, 400, 'spec_over_tier_cap', `ram_mb=${body.ram_mb} is past the largest memory this sandbox can have (${ramMax} MB)`, { field: 'ram_mb', requested: body.ram_mb, cap: ramMax });
       }

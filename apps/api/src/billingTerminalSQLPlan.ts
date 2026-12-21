@@ -49,6 +49,7 @@ export function terminalSQLPlan(input: SQL): SQL {
           OR (cur->>'periodStartMs')::bigint<>extract(epoch FROM period)*1000
           OR (kind='compute' AND (
             (cur->>'cpu')::numeric IS DISTINCT FROM shape_cpu OR (cur->>'ramMb')::numeric IS DISTINCT FROM shape_ram
+            OR coalesce((cur->>'gpus')::numeric, 0) <> coalesce((v->'shape'->>'gpus')::numeric, 0)
             OR (cur->>'cpuPriceMicros')::numeric IS DISTINCT FROM price_cpu
             OR (cur->>'ramPriceMicros')::numeric IS DISTINCT FROM price_ram))
           OR (kind='storage' AND (
