@@ -86,7 +86,7 @@ test('a flag it cannot use, or one typed before exec, is refused and nothing run
       [['exec', 'app_1', `${f}=`, 'echo', 'whoami'], `${f} needs a value`],
       [['exec', 'app_1', `${f}=`, '--', 'whoami'], `${f} needs a value`],
       [['exec', 'app_1', f, '--', 'whoami'], `${f} needs a value`],
-      [[`${f}=`, 'exec', 'app_1', '--', 'pwd'], `${f} goes after \`pt app exec\``],
+      [[`${f}=`, 'exec', 'app_1', '--', 'pwd'], `${f}= goes after \`pt app exec\``],
     ]),
     [['--api-url=http://127.0.0.1:1', 'exec', 'app_1', '--', 'pwd'], '--api-url=http://127.0.0.1:1 goes after `pt app exec`'],
     [['--profile', 'p', 'exec', 'app_1', '--', 'pwd'], '--profile goes after `pt app exec`'],

@@ -223,7 +223,16 @@ const logs = defineCommand({
     process.stdout.write((typeof r === 'string' ? r : (r?.logs ?? JSON.stringify(r, null, 2))) + '\n');
   }),
 });
+
 const EXEC_TIMEOUT_S = 30;
+const EXEC_ARGS = {
+  // Missing is said in run: citty, which reads first, would say it of a word that an empty `--cwd=` took.
+  command: { type: 'positional', required: false, rest: true, description: 'A shell command in quotes, or after -- a program and its arguments, run as they are' },
+  cwd: { type: 'string', description: 'Directory to run it in' },
+  env: { type: 'string', repeatable: true, description: 'Variables for this command only "K=V,K2=V2". Repeatable' },
+  timeout: { type: 'string', description: `Command deadline in seconds (default ${EXEC_TIMEOUT_S}; exits 124 when reached)` },
+  json: { type: 'boolean', description: 'Print the answer as JSON (same as -o json)' },
+} as const;
 const exec = strictFlags(defineCommand({
   meta: {
     name: 'exec',
@@ -233,12 +242,7 @@ const exec = strictFlags(defineCommand({
   args: {
     ...GLOBAL_ARGS,
     id: { type: 'positional', required: true, description: 'App id' },
-    // Missing is said in run: citty, which reads first, would say it of a word that an empty `--cwd=` took.
-    command: { type: 'positional', required: false, rest: true, description: 'A shell command in quotes, or after -- a program and its arguments, run as they are' },
-    cwd: { type: 'string', description: 'Directory to run it in' },
-    env: { type: 'string', repeatable: true, description: 'Variables for this command only "K=V,K2=V2". Repeatable' },
-    timeout: { type: 'string', description: `Command deadline in seconds (default ${EXEC_TIMEOUT_S}; exits 124 when reached)` },
-    json: { type: 'boolean', description: 'Print the answer as JSON (same as -o json)' },
+    ...EXEC_ARGS,
   },
   run: (c) => handler(async (ctx, args) => {
     const id = resourceIdSegment(args.id);
