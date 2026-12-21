@@ -91,7 +91,8 @@ if [ "$METADATA_ONLY" = 0 ]; then
       -s3-endpoint|-s3-region|-s3-bucket|-s3-prefix|-vol-root|-prefix) want=$tok ;;
     esac
   done
-  printf '%s\n' ${VERIFY_ARGS[@]+"${VERIFY_ARGS[@]}"} | grep -qx -- -s3-bucket || fdb_die "$METAD_ENV names no -s3-bucket in METAD_ARGS: the chunk check has no bucket to read"
+  # Not a pipe: grep -q stops at the match, and printf's broken pipe then failed the check.
+  grep -qx -- -s3-bucket <<< "$(printf '%s\n' ${VERIFY_ARGS[@]+"${VERIFY_ARGS[@]}"})" || fdb_die "$METAD_ENV names no -s3-bucket in METAD_ARGS: the chunk check has no bucket to read"
   if ! grep -q '^S3_ACCESS_KEY=.' "$METAD_ENV" || ! grep -q '^S3_SECRET_KEY=.' "$METAD_ENV"; then fdb_die "$METAD_ENV has no S3_ACCESS_KEY / S3_SECRET_KEY"; fi
 fi
 fdb_s3_tls

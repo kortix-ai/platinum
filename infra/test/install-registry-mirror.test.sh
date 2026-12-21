@@ -54,6 +54,9 @@ grep -q '^ExecStartPre=+/bin/bash /opt/platinum/infra/scripts/install-registry-m
 grep -q '^User=platinum$' "$u" || fail "mirror unit does not run as platinum"
 grep -q '^Environment=REGISTRY_HTTP_ADDR=10.42.0.1:5000$' "$u" || fail "mirror unit not on the bridge"
 grep -q '^ExecStart=/usr/local/bin/registry serve /opt/platinum/infra/registry-mirror/config.yml$' "$u" || fail "mirror unit config path"
+grep -q '^StartLimitIntervalSec=0$' "$u" || fail "mirror unit gives up after a number of tries"
+grep -q '^Restart=always$' "$u" && ! grep -q '^StartLimitBurst=' "$u" || fail "mirror unit does not keep trying"
+[ "$(grep -A1 'reset-failed platinum-registry-mirror' "$SCRIPT" | grep -c 'restart platinum-registry-mirror')" = 2 ] || fail "an install or a refresh does not clear a mirror that gave up"
 # The repositories folder can be entered but not listed by the registry, on the
 # path it stores under, and what it can no longer clean up the sweep does.
 pre="$(sed -n "s/^ExecStartPre=\/bin\/sh -c '\(.*\)'$/\1/p" "$u")"

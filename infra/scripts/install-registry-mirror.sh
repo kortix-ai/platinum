@@ -164,6 +164,8 @@ case "$MODE" in
   install)
     binary; env_files; guest_ports; units
     "$SYSTEMCTL" enable platinum-registry-mirror platinum-registry-cap.timer platinum-registry-sweep.timer
+    # One that gave up under an earlier unit starts again too.
+    "$SYSTEMCTL" reset-failed platinum-registry-mirror 2>/dev/null || true
     "$SYSTEMCTL" restart platinum-registry-mirror
     "$SYSTEMCTL" start platinum-registry-cap.timer platinum-registry-sweep.timer
     log "installed; health: curl -s http://$BRIDGE_IP:$PORT/v2/ ; templates: PT_DOCKER_MIRROR=http://$BRIDGE_IP:$PORT" ;;

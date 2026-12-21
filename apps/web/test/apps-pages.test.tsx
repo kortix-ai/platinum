@@ -288,3 +288,13 @@ test('a volume row left blank is nothing to save', async () => {
     assert.equal(!!node.querySelector('.ap-save'), false);
   });
 });
+
+test('an app deployed from a folder says so, and its Settings ask for no repository', async () => {
+  const source = { kind: 'source', context_s3_key: 'k' };
+  const get = reads(() => ({ ...APP, source, deployments: [{ id: 'dpl_1', seq: 1, status: 'failed', source, steps: [] }] }));
+  await mount({ get }, page('settings'), async ({ node, text }) => {
+    assert.match(text(), /Deployed from a folder with pt app deploy/);
+    assert.equal([...node.querySelectorAll('button')].some((b: any) => /^(Repository|Docker image)$/.test(b.textContent)), false);
+  });
+  await mount({ get }, page('overview'), async ({ text }) => { assert.match(text(), /Uploaded folder/); assert.doesNotMatch(text(), /build context/i); });
+});

@@ -263,7 +263,7 @@ function buildLines(a: MockApp, d: Dpl): string[] {
         '   Route (app)                Size     First Load JS', '   ┌ ○ /                      5.1 kB          118 kB', '   ├ ○ /changelog             1.9 kB          109 kB', '   └ ● /guides/[slug]         2.4 kB          115 kB', '',
         'STEP 7/9: FROM node:22-alpine', 'STEP 8/9: COPY --from=build /app/.next/standalone ./', 'STEP 9/9: CMD ["node", "server.js"]');
     }
-  } else out.push(`==> Unpacking build context ${s.context_s3_key}`);
+  } else out.push('==> Unpacking the uploaded folder');
   return d.outcome === 'build' ? out : [...out, '==> Saving the image', `Image is ${pick([412, 286, 538, 197], d.seq)} MB`];
 }
 
