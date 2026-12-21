@@ -55,6 +55,7 @@ import {
   type BindingRow as LeaseBindingRow, type SandboxRow as LeaseSandboxRow,
   type SecretRow as LeaseSecretRow,
 } from '../orgSecrets/lease';
+import { KeyEvents, recordKeyEvents } from '../orgSecrets/keyFailover';
 import { egressPayload } from './network';
 import { armWork, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
@@ -265,6 +266,8 @@ const LeaseBody = z.object({
     // memory and free JSON parsing for an authenticated machine credential.
     .refine((h) => Object.keys(h).length <= LEASE_MAX_IDS, { message: `have may name at most ${LEASE_MAX_IDS} sandboxes` })
     .optional(),
+  /** What happened to keys with fallbacks since the last request (orgSecrets/keyFailover.ts). */
+  keyEvents: KeyEvents,
 });
 
 /**
@@ -6569,6 +6572,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgId: sandboxSecretBindings.orgId, secretId: sandboxSecretBindings.secretId,
       envName: sandboxSecretBindings.envName, placeholder: sandboxSecretBindings.placeholder,
       revokedAt: sandboxSecretBindings.revokedAt,
+      fallbackFor: sandboxSecretBindings.fallbackFor, fallbackRank: sandboxSecretBindings.fallbackRank,
     }).from(sandboxSecretBindings)
       .where(and(inArray(sandboxSecretBindings.sandboxId, liveIds), isNull(sandboxSecretBindings.revokedAt))) : [];
     const bindingMap = new Map<string, LeaseBindingRow[]>();
@@ -6766,6 +6770,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           .catch((e: any) => console.warn(`[secrets] leased-epoch stamp failed: ${e?.message ?? e}`));
       }
     }
+
+    if (body.keyEvents?.length) await recordKeyEvents(body.keyEvents, bindingRows, now);
 
     // Binding ids and gens ONLY — never a value, a placeholder or a secret
     // name. See leaseAuditMetadata. Skipped when nothing was sealed so a

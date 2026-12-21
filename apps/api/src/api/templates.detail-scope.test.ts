@@ -61,6 +61,24 @@ test('the owning org and an admin still read them', async () => {
   } finally { currentAuth = { role: 'org', orgId: 'org_a', apiKeyId: 'key_a' }; }
 });
 
+test('the build log of an app\'s template is not read here, whoever asks: it can hold the app\'s secrets', async () => {
+  row = { ...tpl('org_a'), appId: 'app_1', buildLogs: 'npm: NPM_TOKEN=s3cret-build-value' };
+  const prev = currentAuth;
+  try {
+    for (const auth of [
+      { role: 'org', orgId: 'org_a', apiKeyId: 'key_ro', scopes: ['templates:read'] }, { role: 'org', orgId: 'org_a', apiKeyId: 'key_rw', scopes: ['templates:write'] },
+      { role: 'org', orgId: 'org_a', apiKeyId: null }, { role: 'admin', orgId: 'org_admin', apiKeyId: null },
+    ]) {
+      currentAuth = auth;
+      const r = await app.request('/tpl_1');
+      expect(r.status).toBe(200);
+      const text = await r.text();
+      expect(JSON.parse(text)).toMatchObject({ id: 'tpl_1', appId: 'app_1', state: 'ready', buildLogs: null });
+      expect(text).not.toContain('s3cret-build-value');
+    }
+  } finally { currentAuth = prev; }
+});
+
 test('another org\'s template is still a 404', async () => {
   row = tpl('org_b');
   expect((await app.request('/tpl_1')).status).toBe(404);

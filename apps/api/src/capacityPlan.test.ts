@@ -239,3 +239,20 @@ test('an archived org: its past use is still demand, but it is not listed and ho
   expect(plan.orgs.map((o) => o.org_id)).toEqual(['org_live']);
   expect(plan.committed.ramMb).toBe(1024 * GB);
 });
+
+test('a GPU host supplies its raw RAM only: its ratio is at most 1, as placement sells it', () => {
+  // scheduler.ts ramAllocRatioFor, with the general ratio 1.3.
+  const gpuParams = { ...noShare, ramRatioFor: (_p: string, g?: number | null) => ((g ?? 0) > 0 ? Math.min(1.3, 1) : 1.3) };
+  const gpuHost = host('general', { cpuTotal: 128, ramTotalMb: 1_031_000, diskTotalGb: 7000, gpuTotal: 8 });
+  const mixed = computeCapacityPlan({ region: 'eu-west', now: NOW, hosts: [host('general'), host('general'), gpuHost], samples: [], orgs: [], params: gpuParams });
+  const general = mixed.pools.find((p) => p.pool === 'general')!;
+  expect(general.supply.ramMb).toBe(Math.floor(2 * 386303 * 1.3 + 1_031_000 * 1));
+  // The host to buy for CPU demand is the common host without a GPU.
+  expect(general.host_shape).toEqual({ cpu: 240, ramMb: 386303, diskGb: 3500 });
+  // Without GPU hosts the sum is the one it always was.
+  const plain = computeCapacityPlan({ region: 'eu-west', now: NOW, hosts: [host('general'), host('general')], samples: [], orgs: [], params: gpuParams });
+  expect(plain.pools[0]!.supply.ramMb).toBe(Math.floor(2 * 386303 * 1.3));
+  // A pool of GPU hosts only: raw RAM.
+  const gpuOnly = computeCapacityPlan({ region: 'eu-west', now: NOW, hosts: [gpuHost], samples: [], orgs: [], params: gpuParams });
+  expect(gpuOnly.pools[0]!.supply.ramMb).toBe(1_031_000);
+});
