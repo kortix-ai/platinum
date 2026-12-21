@@ -1,0 +1,100 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-mcp",
+  "pr": 4753,
+  "commit": "09564fbb2ab5d4473e80a60ef9ca3269e18e9388",
+  "claim": "An agent on the hosted MCP endpoint gets 14 app tools when it asks for the apps toolset, where it got 0, and renaming an app over MCP queues 0 releases.",
+  "metrics": [
+    {
+      "name": "app tools an agent can load from the hosted endpoint",
+      "unit": "tools",
+      "before": 0,
+      "after": 14,
+      "n": 1,
+      "where": "local",
+      "source": "tools/list on POST /mcp?toolsets=apps&permissions=read,exec,write,manage; before, the same request is a 400 invalid_toolsets"
+    },
+    {
+      "name": "app tools in the list of an agent that names no toolset",
+      "unit": "tools",
+      "before": 0,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "mcp.hosted_toolsets, tools/list on POST /mcp"
+    },
+    {
+      "name": "releases queued by app_deploy with only a name, on a running and on a stopped app",
+      "unit": "releases",
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "apps.mcp: GET /v1/apps/:id/deployments five seconds after each"
+    },
+    {
+      "name": "largest channel of an answer to a command that printed 3 MB",
+      "unit": "bytes",
+      "after": 49960,
+      "n": 1,
+      "where": "local",
+      "source": "app_exec with yes | head -c 3000000 in a real app, the UTF-8 JSON of its structured content"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.mcp",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.mcp",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on a control plane without this change: POST /mcp app_deploy answered HTTP 400, toolsets=\"apps\" is not valid on this endpoint"
+    },
+    {
+      "id": "verify/giga/checks_mcp_toolsets.py::mcp.hosted_toolsets",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match mcp.hosted_toolsets",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "?toolsets=all listed the areas browser, runners, sandbox, secrets and volumes, without apps"
+    },
+    {
+      "id": "packages/mcp/test/appTools.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appTools.test.ts: 46 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with an error's data back in structuredContent, 13 of the 51 app tool tests fail: the client rejects the answer against the tool's output schema"
+    },
+    {
+      "id": "packages/mcp (whole suite) and apps/api/src/mcpHttp*.test.ts",
+      "kind": "unit",
+      "command": "bun test, one process per file: 34 files, 345 pass, 32 skip; mcpHttp 4 files, 19 pass; 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "09564fbb2ab5d4473e80a60ef9ca3269e18e9388",
+      "result": "pass",
+      "detail": "Both checks passed through this commit's hosted handler, with a real host agent in a KVM VM behind it. A script with a standard MCP client passed 33 of 33 steps on a real app: password and sleep without a release, output cut to size, one variable added, roll back, the pause it leaves and its end, stop, rename while stopped, a release that fails its health check, a custom domain refused as unverified, a git URL with a password refused, delete.",
+      "source": "the commands in tests[], and a script of 33 checks over streamable HTTP"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "Apps is off there and no organization is granted it"
+    },
+    {
+      "what": "a sign-in through a browser",
+      "why": "the checks use an API key; the scopes the 401 asks for are tested in apps/api/src/mcpHttp.permissions.test.ts"
+    }
+  ],
+  "rollback": "Revert the commit. Nothing is stored, and agents that do not name the apps toolset see no change."
+}
