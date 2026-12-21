@@ -51,7 +51,7 @@ for f in passwd group; do
   # The gid is the 4th field of passwd; that of group, its 3rd, is where a uid is.
   clash=$(printf '%s\n' "$body" | awk -F: -v f="$first" -v c="$count" -v gid="$([ "$f" = passwd ] && echo 4 || echo 3)" '
     function in_range(n) { return n ~ /^[0-9]+$/ && n + 0 >= f && n + 0 < f + c }
-    in_range($3) || in_range($gid) { print $1; exit }')
+    in_range($3) || in_range($gid) { print $1; exit }') || refuse "cannot check $dir/$f"
   [ -z "$clash" ] || refuse "'$clash' in $dir/$f has an id between $first and $((first + count - 1))"
 done
 
@@ -60,22 +60,33 @@ done
 # on an upgrade.
 proc=${PT_PROC_DIR:-/proc}
 strangers() {
-  # cat, not awk's own reads: a process that exits meanwhile is no error.
-  { cat "$proc"/[0-9]*/status 2>/dev/null || true; } | awk -v f="$first" -v c="$count" '
-    $1 == "State:" { dead = ($2 ~ /^[ZX]/) }
-    $1 == "Pid:" { pid = $2; seen = 1 }
-    $1 == "Uid:" && !dead { for (i = 2; i <= 5; i++) if ($i + 0 >= f && $i + 0 < f + c) { print pid; break } }
-    END { if (!seen) print "none" }' | while read -r pid; do
-    [ "$pid" != none ] || { echo "cannot read $proc"; break; }
-    exe=$(readlink "$proc/$pid/exe" 2>/dev/null) || exe=
-    case "$exe" in
-      /var/lib/platinum/ch-privdrop/cloud-hypervisor | "/var/lib/platinum/ch-privdrop/cloud-hypervisor (deleted)") ;;
-      *) [ ! -e "$proc/$pid/status" ] || echo "pid $pid (${exe:-unknown program})" ;;
+  any=0
+  for d in "$proc"/[0-9]*; do
+    [ -d "$d" ] || continue
+    any=1; state=; uids=
+    while read -r key value; do
+      case "$key" in State:) state=$value ;; Uid:) uids=$value; break ;; esac
+    done 2>/dev/null < "$d/status" || :
+    # Without a Uid line it was not read: no answer, unless the process is gone.
+    case "$uids" in
+      [0-9]*) ;;
+      *) [ ! -e "$d" ] || echo "pid ${d##*/} (cannot read $d/status)"; continue ;;
     esac
+    case "$state" in [ZX]*) continue ;; esac
+    for u in $uids; do
+      if [ "$u" -ge "$first" ] && [ "$u" -lt $((first + count)) ]; then
+        case "$(readlink "$d/exe" 2>/dev/null)" in
+          /var/lib/platinum/ch-privdrop/cloud-hypervisor | "/var/lib/platinum/ch-privdrop/cloud-hypervisor (deleted)") ;;
+          *) [ ! -e "$d" ] || echo "pid ${d##*/} ($(readlink "$d/exe" 2>/dev/null || echo unknown program))" ;;
+        esac
+        break
+      fi
+    done
   done
+  [ "$any" = 1 ] || echo "unknown programs: cannot read $proc"
 }
-found=$(strangers)
+found=$(strangers) || refuse "cannot check $proc"
 # A VM being launched passes through the range as setpriv or sh: look twice.
-if [ -n "$found" ]; then sleep 3; found=$(strangers); fi
-[ -z "$found" ] || refuse "in use by another program: $(printf '%s' "$found" | tr '\n' ',')"
+if [ -n "$found" ]; then sleep 3; found=$(strangers) || refuse "cannot check $proc"; fi
+[ -z "$found" ] || refuse "in use by another program, or cannot tell: $(printf '%s' "$found" | tr '\n' ',')"
 echo "ch uid range: used by nobody else"

@@ -1208,6 +1208,18 @@ rm -rf "$INSTALL_DIR/bin" "$INSTALL_DIR/infra" "$INSTALL_DIR/VERSION" "$INSTALL_
 tar xzf "$BUNDLE_FILE" -C "$INSTALL_DIR"
 rm -f "$BUNDLE_FILE"
 echo "[install] extracted bundle to $INSTALL_DIR (\$(du -sh $INSTALL_DIR | cut -f1))"
+# A GPU host runs each VM's hypervisor in a uid range of its own (stage 6), and the
+# agent kills what else runs in it. Checked before anything on the host changes, so
+# a refused re-install leaves it as it was.
+if [ "\$PT_GPU_PREP" = 1 ]; then
+  stage "1b/10 hypervisor uid range"
+  gpu_uid_range() {
+    sh "$INSTALL_DIR/infra/scripts/ensure-ch-uid-range.sh" --exclusive && return
+    echo "[install] FATAL: --gpu needs the uid range above to itself. Free it (or install without --gpu) and run this again; host.env and the GPU drivers were not touched." >&2
+    exit 1
+  }
+  gpu_uid_range
+fi
 
 # Record installed version (from ./VERSION shipped inside the tarball) so
 # operators + the topology dashboard can detect drift between hosts.
@@ -1238,10 +1250,7 @@ PT_HOST_ROLE=sandbox bash infra/01-bootstrap.sh
 # GPU hosts: bind the GPUs to vfio-pci at the reboot this install ends with.
 # Fails the install on a host with no GPU rather than enroll it without one.
 if [ "\$PT_GPU_PREP" = 1 ]; then
-  # Such a host runs each VM's hypervisor in a uid range of its own (stage 6). The
-  # agent kills what else runs in it, so nobody else may.
-  stage "2a/10 hypervisor uid range"
-  sh infra/scripts/ensure-ch-uid-range.sh --exclusive || { echo "[install] FATAL: --gpu needs the uid range above to itself. Free it (or install without --gpu) and run this again; host.env and the GPU drivers were not touched." >&2; exit 1; }
+  gpu_uid_range # again: bootstrap took minutes, and what follows relies on it
   stage "2b/10 GPU passthrough prep (vfio-pci)"
   bash infra/scripts/prep-gpu-vfio.sh
 fi

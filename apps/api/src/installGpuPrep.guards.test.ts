@@ -36,22 +36,31 @@ test('GPU prep runs after 01-bootstrap.sh, before the reboot, from the shipped i
   expect(SRC).toContain(`'-C', repoRoot, './infra',`);
 });
 
-test('--gpu stops before the GPU prep and host.env when the uid range is not ours alone', () => {
-  const at = INSTALL.indexOf('if [ "\\$PT_GPU_PREP" = 1 ]; then');
-  const block = INSTALL.slice(at, INSTALL.indexOf('\nfi\n', at) + 4).replaceAll('\\$', '$');
-  expect(at).toBeGreaterThan(INSTALL.indexOf('bash infra/01-bootstrap.sh'));
-  expect(at).toBeLessThan(INSTALL.indexOf('cat > /etc/platinum/host.env <<EOF'));
-  const run = (gpu: string, range: number) => {
-    const stubs = `stage() { :; }; sh() { echo "sh $*"; return ${range}; }; bash() { echo "bash $*"; }`;
-    const r = Bun.spawnSync(['bash', '-c', `set -euo pipefail\n${stubs}\n${block}echo went on`], { env: { PT_GPU_PREP: gpu } });
+test('--gpu stops when the uid range is not ours alone: before the host changes, and again before the GPU prep', () => {
+  const block = (from: number) => {
+    const at = INSTALL.indexOf('if [ "\\$PT_GPU_PREP" = 1 ]; then', from);
+    return { at, sh: INSTALL.slice(at, INSTALL.indexOf('\nfi\n', at) + 4).replaceAll('\\$', '$') };
+  };
+  const bootstrap = INSTALL.indexOf('bash infra/01-bootstrap.sh');
+  const early = block(0), late = block(bootstrap);
+  expect(early.at).toBeGreaterThan(INSTALL.indexOf('tar xzf "$BUNDLE_FILE"')); // the script is in the bundle
+  expect(early.at).toBeLessThan(INSTALL.indexOf('install -m 0755 "$INSTALL_DIR/bin/host-agent"'));
+  expect(early.at).toBeLessThan(bootstrap);
+  expect(late.at).toBeLessThan(INSTALL.indexOf('cat > /etc/platinum/host.env <<EOF'));
+  // The range is free for the first `free` checks.
+  const run = (gpu: string, free: number) => {
+    const stubs = `n=0; stage() { :; }; sh() { n=$((n + 1)); echo "sh $*"; [ $n -le ${free} ]; }; bash() { echo "bash $*"; }`;
+    const script = `set -euo pipefail\nINSTALL_DIR=/i\n${stubs}\n${early.sh}echo bootstrap\n${late.sh}echo went on`;
+    const r = Bun.spawnSync(['bash', '-c', script], { env: { PT_GPU_PREP: gpu } });
     return { code: r.exitCode, out: r.stdout.toString().trim().split('\n'), err: r.stderr.toString() };
   };
-  const check = 'sh infra/scripts/ensure-ch-uid-range.sh --exclusive';
-  expect(run('1', 0)).toEqual({ code: 0, out: [check, 'bash infra/scripts/prep-gpu-vfio.sh', 'went on'], err: '' });
-  const refused = run('1', 1);
-  expect([refused.code, refused.out]).toEqual([1, [check]]);
-  expect(refused.err).toContain('--gpu needs the uid range above to itself');
-  expect(run('0', 1)).toEqual({ code: 0, out: ['went on'], err: '' });
+  const check = 'sh /i/infra/scripts/ensure-ch-uid-range.sh --exclusive';
+  expect(run('1', 2)).toEqual({ code: 0, out: [check, 'bootstrap', check, 'bash infra/scripts/prep-gpu-vfio.sh', 'went on'], err: '' });
+  const first = run('1', 0), second = run('1', 1);
+  expect([first.code, first.out]).toEqual([1, [check]]);
+  expect(first.err).toContain('--gpu needs the uid range above to itself');
+  expect([second.code, second.out]).toEqual([1, [check, 'bootstrap', check]]);
+  expect(run('0', 0)).toEqual({ code: 0, out: ['bootstrap', 'went on'], err: '' });
 });
 
 test('--gpu puts PT_CH_UID_PER_VM=1 in host.env; without it host.env is what it was', () => {

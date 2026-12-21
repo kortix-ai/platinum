@@ -115,6 +115,11 @@ fresh; process 81 "$in" /usr/bin/postgres; refused "another program in the range
 for f in passwd group subuid subgid; do
   fresh; rm "$D/$f"; mkdir "$D/$f"; refused "an unreadable $f" "$f"
 done
+fresh; process 82 0 /usr/bin/x; rm "$P/82/status"; mkdir "$P/82/status"; refused "a process whose status cannot be read" "pid 82 (cannot read"
+fresh; process 83 0 /usr/bin/x; printf 'Name:\tx\nState:\tS\n' > "$P/83/status"; refused "a status cut short" "pid 83 (cannot read"
+fresh; process 84 0 /usr/bin/x; rm "$P/84/status"; (sleep 1; rm -r "$P/84") & excl && pass "a process that exits meanwhile is no clash" || bad "said $(cat "$T/out")"; wait
+fresh; mkdir "$T/sick"; printf '#!/bin/sh\nexit 2\n' > "$T/sick/awk"; chmod +x "$T/sick/awk"
+if PATH="$T/sick:$PATH" excl; then bad "a failing awk counted as no clash"; else pass "a failing awk is not an all-clear"; fi
 fresh; rm -r "$P"; refused "no process list" "cannot read"
 fresh; printf 'other:x:%s:100::/:/bin/sh\nedge:x:%s:100::/:/bin/sh\n' $((first - 1)) $((first + scount)) >> "$D/passwd"
 excl && pass "ids next to the range are not in it" || bad "edge ids refused: $(cat "$T/out")"
