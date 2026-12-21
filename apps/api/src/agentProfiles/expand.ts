@@ -5,6 +5,18 @@ import { SecretInputError } from '../api/secrets';
 import { AGENTS, PROVIDERS, providerById, type Provider } from './catalog';
 import type { ProfileAgents, ProfileKeys, ProfileProviderSettings } from './schema';
 
+/** A provider's secret ids in order, whichever way they are stored. */
+export const keyIds = (v: string | string[]): string[] => (Array.isArray(v) ? v : [v]);
+
+/** The keys that pass, in order; a provider left with none is gone. */
+export const onlyKeys = (keys: ProfileKeys, ok: (secretId: string, provider: string) => boolean): ProfileKeys =>
+  Object.fromEntries(Object.entries(keys).map(([p, v]) => [p, keyIds(v).filter((id) => ok(id, p))]).filter(([, ids]) => ids!.length));
+
+/** One `secrets:` entry of a create: a key under an env name, or a further key for one (orgSecrets/keyFailover.ts). */
+export type AttachEntry = { secret: string; alias?: string; fallback_for?: string };
+const attach = (alias: string, keys: string | string[]): AttachEntry[] =>
+  keyIds(keys).map((secret, i) => (i === 0 ? { secret, alias } : { secret, fallback_for: alias }));
+
 export const regionOf = (p: Provider, settings: ProfileProviderSettings): string | undefined =>
   p.region && (settings[p.id]?.region ?? p.region.default);
 
@@ -36,17 +48,18 @@ export function parseProviderSettings(raw: unknown): ProfileProviderSettings {
 /**
  * The secrets and env a profile puts in a sandbox. `keys` holds live secrets only.
  *
- * Every key goes in under its provider's env name (and aliases), so an agent that
+ * Every key goes in under its provider's env name (and aliases), a provider's
+ * further keys as the first one's fallbacks under each name, so an agent that
  * can use several providers finds them all. An agent whose provider is picked by
  * env (`via`) gets the one it is set to, else the first in its list with a key,
  * which is what the dashboard shows.
  */
 export function expandProfile(profile: { keys: ProfileKeys; agents: ProfileAgents; providerSettings: ProfileProviderSettings }): {
-  secrets: { secret: string; alias: string }[]; env: Record<string, string>;
+  secrets: AttachEntry[]; env: Record<string, string>;
 } {
   const { keys, agents, providerSettings } = profile;
   const env: Record<string, string> = {};
-  const agentSecrets: { secret: string; alias: string }[] = [];
+  const agentSecrets: AttachEntry[] = [];
   const excluded = new Set<string>();
 
   for (const agent of AGENTS) {
@@ -59,15 +72,15 @@ export function expandProfile(profile: { keys: ProfileKeys; agents: ProfileAgent
     }
     if (!via) continue;
     Object.assign(env, via.env);
-    if (via.keyEnv) agentSecrets.push({ secret: keys[using!]!, alias: via.keyEnv });
+    if (via.keyEnv) agentSecrets.push(...attach(via.keyEnv, keys[using!]!));
     for (const id of via.excludes ?? []) excluded.add(id);
   }
 
-  const secrets: { secret: string; alias: string }[] = [];
+  const secrets: AttachEntry[] = [];
   for (const p of PROVIDERS) {
-    const secret = keys[p.id];
-    if (!secret || excluded.has(p.id)) continue;
-    for (const alias of [p.env, ...(p.aliases ?? [])]) secrets.push({ secret, alias });
+    const held = keys[p.id];
+    if (!held || excluded.has(p.id)) continue;
+    for (const alias of [p.env, ...(p.aliases ?? [])]) secrets.push(...attach(alias, held));
     Object.assign(env, p.extraEnv);
     if (p.region) env[p.region.env] = regionOf(p, providerSettings)!;
   }

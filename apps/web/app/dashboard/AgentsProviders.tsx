@@ -63,13 +63,12 @@ export function RegionSelect({ provider, value, onChange, disabled }: {
   );
 }
 
-/** Moves a provider to another region: its key is allowed to the new region's hosts first, then the profile is changed. */
+/** Moves a provider to another region: its keys are allowed to the new region's hosts first, then the profile is changed. */
 export async function moveRegion(api: any, profile: any, p: CatalogProvider, region: string) {
-  const id = profile.keys?.[p.id]?.secret_name ? profile.keys[p.id].secret_id : null;
-  if (id) {
-    const secret = await api.get(`/v1/secrets/${id}`);
+  for (const key of (profile.keys?.[p.id]?.list ?? []).filter((k: any) => k.secret_name)) {
+    const secret = await api.get(`/v1/secrets/${key.secret_id}`);
     const missing = hostsOf(p, region).filter(h => !(secret.allow || []).includes(h));
-    if (missing.length) await api.patch(`/v1/secrets/${id}`, { allow: [...(secret.allow || []), ...missing] });
+    if (missing.length) await api.patch(`/v1/secrets/${key.secret_id}`, { allow: [...(secret.allow || []), ...missing] });
   }
   await api.patch(`/v1/secrets/profiles/${profile.id}`, { provider_settings: { [p.id]: { region } } });
 }

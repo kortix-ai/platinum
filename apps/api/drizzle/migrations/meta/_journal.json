@@ -1779,6 +1779,13 @@
       "when": 1797811745924,
       "tag": "0265_agent_profile_provider_settings",
       "breakpoints": true
+    },
+    {
+      "idx": 266,
+      "version": "7",
+      "when": 1797811755898,
+      "tag": "0266_key_failover",
+      "breakpoints": true
     }
   ]
 }

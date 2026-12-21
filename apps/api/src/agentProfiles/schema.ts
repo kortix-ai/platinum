@@ -12,8 +12,9 @@ import { pgTable, text, boolean, jsonb, timestamp, uniqueIndex, index } from 'dr
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
 
-/** provider id (catalog.ts) -> org secret id. */
-export type ProfileKeys = Record<string, string>;
+/** provider id (catalog.ts) -> org secret id, or several in the order they are
+ *  used: the next one takes over when an account runs out (orgSecrets/keyFailover.ts). */
+export type ProfileKeys = Record<string, string | string[]>;
 /** agent id (catalog.ts) -> its settings in this profile. */
 export type ProfileAgents = Record<string, { provider?: string; model?: string }>;
 /** provider id -> its plain settings, e.g. {"amazon-bedrock": {"region": "eu-west-1"}}. */
