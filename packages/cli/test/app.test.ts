@@ -92,6 +92,21 @@ describe('pt app', () => {
     await pt('cancel', 'app_1');
     expect(calls.at(-1)!.path).toBe('/v1/apps/app_1/deployments/dpl_1/cancel');
   });
+
+  test('exec sends the argv as given, prints both streams and exits with the command\'s status', async () => {
+    execReply = { exit_code: 3, stdout: 'out\n', stderr: 'err\n', duration_ms: 5, truncated: true };
+    const r = await ptAs('table', 'exec', 'app_1', '--cwd', '/srv/my app', '--env', 'A=1,B=x=y', '--timeout', '12', '--', 'ls', '-la', "it's");
+    expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps/app_1/exec', body: { cmd: ['ls', '-la', "it's"], cwd: '/srv/my app', env: { A: '1', B: 'x=y' }, timeout_ms: 12_000 } });
+    expect([r.code, r.out]).toEqual([3, 'out\n']);
+    expect(r.err).toContain('err\n');
+    expect(r.err).toContain('cut at 1 MiB');
+    // One quoted operand is a shell command line.
+    execReply = { exit_code: -1, stdout: '', stderr: '', duration_ms: 100, truncated: false, timed_out: true, error: 'timeout' };
+    const t = await pt('exec', 'app_1', 'sleep 99 | cat');
+    expect(calls.at(-1)!.body).toEqual({ cmd: ['sh', '-c', 'sleep 99 | cat'] });
+    expect(t.code).toBe(124);
+    expect(JSON.parse(t.out).timed_out).toBe(true);
+  });
 });
 
 test('flags that contradict or say nothing are refused', () => {
@@ -163,20 +178,5 @@ describe('pt app deploy <folder>', () => {
     expect(slugOf('/x/My App (2)')).toBe('my-app-2');
     expect(exposedPort('EXPOSE 80\nFROM x\nexpose 3000/tcp')).toBe(3000);
     expect(exposedPort('EXPOSE $PORT')).toBeUndefined();
-  });
-
-  test('exec sends the argv as given, prints both streams and exits with the command\'s status', async () => {
-    execReply = { exit_code: 3, stdout: 'out\n', stderr: 'err\n', duration_ms: 5, truncated: true };
-    const r = await ptAs('table', 'exec', 'app_1', '--cwd', '/srv/my app', '--env', 'A=1,B=x=y', '--timeout', '12', '--', 'ls', '-la', "it's");
-    expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps/app_1/exec', body: { cmd: ['ls', '-la', "it's"], cwd: '/srv/my app', env: { A: '1', B: 'x=y' }, timeout_ms: 12_000 } });
-    expect([r.code, r.out]).toEqual([3, 'out\n']);
-    expect(r.err).toContain('err\n');
-    expect(r.err).toContain('cut at 1 MiB');
-    // One quoted operand is a shell command line.
-    execReply = { exit_code: -1, stdout: '', stderr: '', duration_ms: 100, truncated: false, timed_out: true, error: 'timeout' };
-    const t = await pt('exec', 'app_1', 'sleep 99 | cat');
-    expect(calls.at(-1)!.body).toEqual({ cmd: ['sh', '-c', 'sleep 99 | cat'] });
-    expect(t.code).toBe(124);
-    expect(JSON.parse(t.out).timed_out).toBe(true);
   });
 });
