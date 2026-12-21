@@ -1015,6 +1015,15 @@
  * five; the README band carries the same link there */
 @media (max-width: 639px) { .landing-root .pt-tabbar .pt-tab-wide { display: none !important; } }
 
+/* With lib/site-nav.ts phoneNav() on, page.tsx renders .pt-home-top (KRTX-5867): below 1024 px the home page wears
+ * the site header's phone bar, the logo, Star on GitHub and the Menu sheet, the same as /pricing, and the section tab
+ * bar is for wide screens only. Without it nothing here applies. */
+.landing-root .pt-home-top { display: none; }
+@media (max-width: 1023px) {
+  .landing-root .pt-home-top { display: block; }
+  .landing-root:has(.pt-home-top) .pt-tabbar { display: none; }
+}
+
 /* Code block tabs on narrow phones (<= 400 px): no icons and tighter padding, so COPY is never cut to "COI". */
 @media (max-width: 400px) {
   .landing-root .pt-code-tab svg { display: none; }

@@ -70,6 +70,8 @@ test.skipIf(!chrome)('a page sees the Presentation API of a desktop Chrome: reco
   expect(r).not.toBeNull();
   expect(r.activation).toBe(false);
   // With MediaRouter in --disable-features: "NotFoundError: Error joining route: No matching route".
-  expect(r.reconnect).toBe('NotFoundError: Route not found');
+  // Chrome 161 (playwright chromium-1260, in CI's runner cache on 2026-12-21) prefixes the message with
+  // "Failed to execute 'reconnect' on 'PresentationRequest': "; Chrome 159 and older do not.
+  expect(r.reconnect).toMatch(/^NotFoundError: (Failed to execute 'reconnect' on 'PresentationRequest': )?Route not found$/);
   expect(r.availability).toBe('resolved');
 }, 30_000);

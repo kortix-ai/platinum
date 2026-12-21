@@ -552,9 +552,16 @@ async function statefulWarmEligible() {
 }
 
 export async function refreshStatefulTemplates(): Promise<void> {
-  const rows = await db.select().from(templates)
+  // The two-second maintain loop needs only the warm config. build_spec can
+  // contain megabytes of source; selecting the whole catalogue dominated DB egress.
+  const rows = await db.select({
+    id: templates.id, name: templates.name, orgId: templates.orgId,
+    defaultCpu: templates.defaultCpu, defaultRamMb: templates.defaultRamMb,
+    defaultDiskGb: templates.defaultDiskGb, captureCondition: templates.captureCondition,
+    captureEnv: templates.captureEnv,
+  }).from(templates)
     .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), await statefulWarmEligible()));
-  const burst = burstNotGivenUp(allBurstSnapshotConfigs(rows as any[], statefulCfgFor));
+  const burst = burstNotGivenUp(allBurstSnapshotConfigs(rows, statefulCfgFor));
   const wanted = new Set([...rows.map(t => `stateful-${t.id}`), ...burst.keys()]);
   // An idle snapshot can be evicted while this process stays up. If its
   // template becomes active again, rediscover/rebuild from host inventory.
@@ -563,7 +570,7 @@ export async function refreshStatefulTemplates(): Promise<void> {
     if (name.startsWith('stateful-') && !wanted.has(name)) snapshotsBuiltPerHost.delete(key);
   }
   statefulResolved.clear();
-  for (const t of rows) statefulResolved.set(t.id, statefulCfgFor(t as any));
+  for (const t of rows) statefulResolved.set(t.id, statefulCfgFor(t));
   burstResolved.clear();
   for (const [name, cfg] of burst) burstResolved.set(name, cfg);
 }
