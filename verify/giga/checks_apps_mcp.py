@@ -1,0 +1,77 @@
+"""The app tools of the hosted MCP endpoint, as an agent uses them (packages/mcp/src/appTools.ts). Beside
+checks_apps.py, whose rules hold here too: Apps is turned on for this org alone, and put back after."""
+import time
+
+from checks_apps import DEPLOY_S, IMAGE, _named, apps_on
+from checks_deep_volumes import _VOL, Vols
+from core import Fail, check
+
+
+def _mcp(ctx, tool, **args):
+    """One call of an app tool of the target's hosted MCP endpoint, as (is it an error, its text, its data)."""
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}
+    code, b, _ = ctx.req("POST", "/mcp?toolsets=apps&permissions=read,exec,write,manage", msg, timeout=DEPLOY_S, retry_503=False,
+                         headers={"Accept": "application/json, text/event-stream"})
+    r = b.get("result") if code == 200 and isinstance(b, dict) else None
+    if not r:
+        raise Fail(f"POST /mcp {tool} -> HTTP {code}: {str(b)[:300]}")
+    return bool(r.get("isError")), "\n".join(c.get("text", "") for c in r["content"]), r.get("structuredContent") or {}
+
+
+@check("apps.mcp", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_tools(ctx):
+    """An agent deploys an app and runs a command in it over MCP; renaming it, also while it is stopped, deploys and starts nothing."""
+    with apps_on(ctx) as apps:
+        slug = f"giga-mcp-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}"
+        err, text, a = _mcp(ctx, "app_deploy", slug=slug, port=80, source={"kind": "image", "image": IMAGE}, wait=True)
+        if a.get("app_id"):
+            apps.made.append(a["app_id"])
+        if err or (a.get("deployment") or {}).get("status") != "live":
+            raise Fail(f"app_deploy, waited, answered {text[:300]}")
+        me = a["app_id"]
+        if apps.visit(a)[0] != 200:
+            raise Fail(f"app_deploy says it is live and its URL answers {apps.visit(a)}")
+        err, text, r = _mcp(ctx, "app_exec", app_id=me, cmd=["sh", "-c", "echo https://u:gigapass@h/x; exit 7"])
+        if err or (r.get("exit_code"), r.get("stdout")) != (7, "https://[redacted]@h/x\n"):
+            raise Fail(f"app_exec answered {text[:300]}")
+        for state, act in (("running", None), ("stopped", "stop")):
+            if act:
+                err, text, _ = _mcp(ctx, "app_lifecycle", app_id=me, action=act)
+                if err:
+                    raise Fail(f"app_lifecycle {act}: {text[:300]}")
+            err, text, r = _mcp(ctx, "app_deploy", app_id=me, name=f"renamed while {state}")
+            time.sleep(5)  # a start or a release that should not be would show by now
+            now, releases = apps.call("GET", f"/{me}"), len(apps.call("GET", f"/{me}/deployments"))
+            if err or r.get("deployment") or (now["name"], now["state"], releases) != (f"renamed while {state}", state, 1):
+                raise Fail(f"a name alone, on a {state} app: {text[:200]}; now {now['name']!r}, {now['state']}, {releases} releases")
+        err, text, _ = _mcp(ctx, "app_exec", app_id=me, cmd=["true"])
+        if not err or "the app is stopped" not in text:
+            raise Fail(f"app_exec on a stopped app answered {text[:300]}")
+        err, text, _ = _mcp(ctx, "app_delete", app_id=me)
+        if err or ctx.req("GET", f"/v1/apps/{me}", retry_503=False)[0] != 404:
+            raise Fail(f"app_delete: {text[:300]}")
+
+
+@check("apps.mcp_volumes", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_volumes(ctx):
+    """Over MCP an app gets a volume read-only and shows it; a writable mount of one that is not shared is refused, and says what to do."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            with apps_on(ctx) as apps:
+                name, _ = vols.make("app-mcp")
+                made = {"slug": f"giga-mcpv-{int(time.time())}", "port": 80, "source": {"kind": "image", "image": IMAGE}}
+                err, text, _ = _mcp(ctx, "app_deploy", **made, volumes={"/data": name})
+                _named(apps, made["slug"])  # accepted after all: deleted with the others
+                if not err or "mount this one with read_only" not in text:
+                    raise Fail(f"a writable mount of a volume that is not shared: {text[:300]}")
+                err, text, a = _mcp(ctx, "app_deploy", **made, volumes={"/data": {"volume": name, "read_only": True}}, wait=True)
+                _named(apps, made["slug"])
+                if err or (a.get("deployment") or {}).get("status") != "live":
+                    raise Fail(f"app_deploy with a volume, waited, answered {text[:300]}")
+                _, text, r = _mcp(ctx, "app_exec", app_id=a["app_id"], cmd=["sh", "-c", "touch /data/x"])
+                _, shown, now = _mcp(ctx, "app_get", app_id=a["app_id"])
+                if "read-only file system" not in text.lower() or (now.get("volumes") or {}).get("/data", {}).get("read_only") is not True:
+                    raise Fail(f"a write to the read-only mount: {text[:200]}; app_get shows {now.get('volumes')}")
+        finally:
+            vols.cleanup()

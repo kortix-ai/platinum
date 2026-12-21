@@ -278,10 +278,32 @@ if [ -z "$ROOT" ]; then
 fi
 ci_trace remount
 
+# buildkitd.default.toml on stdin with $1 (host[:port]) as docker.io's only
+# mirror and, with $2 = http, plain http for that host. Without $1 the mirror
+# comes out, up to its closing bracket if it is on several lines. All else stays.
+ci_buildkit_mirror() {
+  awk -v m="$1" -v http="$2" '
+    function head(h) { return "[registry.\"" h "\"]" }
+    skip { if (/\]/) skip = 0; next }
+    /^[[:space:]]*\[/ {
+      print; sec = $0; gsub(/^[[:space:]]+|[[:space:]]*(#.*)?$/, "", sec)
+      if (m != "" && sec == head("docker.io")) { print "  mirrors = [\"" m "\"]"; hub = 1 }
+      if (http == "http" && sec == head(m)) { print "  http = true"; plain = 1 }
+      next
+    }
+    sec == head("docker.io") && /^[[:space:]]*mirrors[[:space:]]*=/ { if (!/\]/) skip = 1; next }
+    http == "http" && sec == head(m) && /^[[:space:]]*http[[:space:]]*=/ { next }
+    { print }
+    END {
+      if (m != "" && !hub) print head("docker.io") "\n  mirrors = [\"" m "\"]"
+      if (http == "http" && !plain) print head(m) "\n  http = true"
+    }'
+}
+
 # The Docker Hub mirror (recipe.ts PT_DOCKER_MIRROR) answers only on its host
 # (elsewhere each pull first waits ~30 s): out of daemon.json and BuildKit's
 # config without CI_DOCKER_MIRROR, that value with it; CI_DOCKER_MIRROR_ALL=1
-# also writes a missing daemon.json (http:// as insecure). Never fatal.
+# also writes them where they are missing (http:// as insecure). Never fatal.
 ci_docker_mirror() {
   local dj="$ROOT/etc/docker/daemon.json" bk="$ROOT/home/runner/.docker/buildx/buildkitd.default.toml"
   local mirror="${CI_DOCKER_MIRROR:-}" all="${CI_DOCKER_MIRROR_ALL:-}" changed=0 out insecure=""
@@ -301,10 +323,24 @@ ci_docker_mirror() {
     # Rewritten in place, so the file keeps its owner and mode.
     if [ -n "$out" ]; then printf '%s\n' "$out" > "$dj"; changed=1; fi
   fi
-  # BuildKit's mirror (a docker-container builder reads this file when buildx
-  # creates it): kept when offered, since the build put the host and its CA there.
-  if [ -z "$mirror" ] && [ -f "$bk" ] && grep -qE '^[[:space:]]*mirrors[[:space:]]*=' "$bk"; then
-    out="$(grep -vE '^[[:space:]]*mirrors[[:space:]]*=' "$bk" || true)"
+  # BuildKit's mirror: buildx gives this file to a docker-container builder it
+  # creates without a configuration of its own, as docker/setup-buildx-action's
+  # is. A template's is kept when offered, since the build put the host and its
+  # CA there; with CI_DOCKER_MIRROR_ALL it is this mirror, also where the
+  # template has no file. The first line of one written here names its mirror.
+  local ours="# Written by run-job.sh for " was="" host="${mirror#*://}"
+  [ ! -f "$bk" ] || was="$(sed -n "1s|^$ours||p" "$bk")"
+  if [ -n "$mirror" ] && [ "$all" = 1 ] && [[ "$host" =~ ^[A-Za-z0-9.:-]+$ ]]; then
+    if [ ! -s "$bk" ]; then
+      mkdir -p "$(dirname "$bk")" && printf '%s%s\n' "$ours" "$host" > "$bk" || return 1
+      if [ -z "$ROOT" ]; then chown runner:runner "$ROOT/home/runner/.docker" "$(dirname "$bk")" "$bk" || true; fi
+    fi
+    out="$(ci_buildkit_mirror "$host" "${mirror%%://*}" < "$bk")" || return 1
+    printf '%s\n' "$out" > "$bk"
+  elif [ -z "$mirror" ] && [ -n "$was" ]; then
+    rm -f "$bk"
+  elif [ -z "$mirror" ] && [ -f "$bk" ]; then
+    out="$(ci_buildkit_mirror "" "" < "$bk")" || return 1
     printf '%s\n' "$out" > "$bk"
   fi
   # A dockerd that is already up reloads registry-mirrors on SIGHUP.

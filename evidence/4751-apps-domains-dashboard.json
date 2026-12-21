@@ -1,0 +1,66 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-domains-dashboard",
+  "pr": 4751,
+  "commit": "6228a736b51549b70db2735de8a57e0cccb1c55d",
+  "claim": "The owner of an app can add, check and remove its domains in the dashboard: 10 of 10 added there were in the API, where the page had no way to add one.",
+  "metrics": [
+    {
+      "name": "domains added in the dashboard and read back from the API",
+      "unit": "domains",
+      "before": 0,
+      "after": 10,
+      "n": 10,
+      "where": "local",
+      "source": "a browser on this commit's dashboard against a local control plane, then GET /v1/apps/:id/domains; the page without this change has no such card"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of main 7f1d7cd0d: the dashboard lacks ['The app stops answering on it.']"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test ./test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "6228a736b51549b70db2735de8a57e0cccb1c55d",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit. In a browser: Verify named the missing TXT record of the real DNS, a domain suspended in the database showed its reason and both records, and at 10 domains the form was gone until one was removed.",
+      "source": "the commands in tests[], and the browser run of metrics[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a verification that succeeds, started from the page",
+      "why": "it needs a public DNS name with the right records; the API's own evidence covers the check"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. Domains stay as they are; the API adds, checks and removes them."
+}

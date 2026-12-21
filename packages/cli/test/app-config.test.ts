@@ -21,6 +21,8 @@ cpu = 2
 ram = 1024
 region = "eu"
 dockerfile = "docker/web.Dockerfile"
+sleep = 15
+access = "password"
 
 [env]
 LOG_LEVEL = "info"
@@ -31,7 +33,7 @@ EMPTY = ""
 test('the file reads as the flags it stands for, and its variables whole', () => {
   toml(FULL);
   expect(readAppFile(dir)).toMatchObject({
-    args: { app: 'shop', port: '3000', 'health-path': 'healthz', cpu: '2', ram: '1024', region: 'eu', dockerfile: 'docker/web.Dockerfile' },
+    args: { app: 'shop', port: '3000', 'health-path': 'healthz', cpu: '2', ram: '1024', region: 'eu', dockerfile: 'docker/web.Dockerfile', 'sleep-after': '15', access: 'password' },
     env: { LOG_LEVEL: 'info', LIST: 'a,b=c', EMPTY: '' },
   });
   rmSync(join(dir, 'platinum.toml'));
@@ -43,7 +45,10 @@ test('the file reads as the flags it stands for, and its variables whole', () =>
 const S = 'hunter2value';
 test('what it cannot mean is refused by name and line, and no value is repeated', () => {
   for (const [text, says, line] of [
-    [`name = "shop"\n\nprot = "${S}"\n`, 'unknown key "prot"', 3], [`name = "shop"\n[enviroment]\nA = "${S}"\n`, 'unknown key "enviroment"', 2], [`# x\nname = """\n${S}"""\nsleep = "${S}"`, 'unknown key "sleep"', 4],
+    [`name = "shop"\n\nprot = "${S}"\n`, 'unknown key "prot"', 3], [`name = "shop"\n[enviroment]\nA = "${S}"\n`, 'unknown key "enviroment"', 2], [`# x\nname = """\n${S}"""\nslepe = "${S}"`, 'unknown key "slepe"', 4],
+    // Keys whose settings this API does not have yet.
+    [`release_cmd = "${S}"`, 'unknown key "release_cmd"', 1], [`port = 80\nvolumes = ["${S}:/data"]`, 'unknown key "volumes"', 2],
+    [`sleep = "${S}"`, 'sleep must be a whole number, without quotes', 1], [`port = 80\naccess = "${S}"`, 'access is public, password or token', 2], [`access = { password = "${S}" }`, 'access must be text, in quotes', 1],
     [`port = "${S}"`, 'port must be a whole number, without quotes', 1], [`cpu = 2\nname = 5`, 'name must be text, in quotes', 2], [`region = ["${S}"]`, 'region must be text, in quotes', 1], [`name = ""`, 'name is empty', 1],
     [`port = 3000\nname = "${S}"\nport = 80`, '"port" is there twice', 3], [`[env]\nA = "${S}"\nB = "x"\n"A" = "${S}"`, '"A" is there twice', 4], [`[env]\nA = "${S}"\n[env]\nB = "x"`, '"env" is there twice', 3],
     [`env = "${S}"`, 'env must be a table: [env]', 1], [`[[env]]\nA = "${S}"`, 'env must be a table: [env]', 1],
@@ -65,7 +70,7 @@ test('what it cannot mean is refused by name and line, and no value is repeated'
 
 test('a secret is refused wherever it is put, and says where it goes', () => {
   for (const [text, line] of [
-    [`[secrets]\nA = "${S}"`, 1], [`port = 80\n[secret]\nA = "${S}"`, 2], [`API_KEY = "${S}"`, 1],
+    [`[secrets]\nA = "${S}"`, 1], [`port = 80\n[secret]\nA = "${S}"`, 2], [`API_KEY = "${S}"`, 1], [`access = "password"\naccess_secret = "${S}"`, 2],
     ...['API_KEY', 'STRIPE_SECRET', 'DB_PASSWORD', 'GITHUB_TOKEN', 'SECRET_KEY_BASE', 'AWS_ACCESS_KEY_ID', 'apiKey', 'privateKey', 'DB_PWD', 'GCP_CREDENTIALS'].map((k) => [`[env]\n${k} = "${S}"`, 2] as const),
     [`[env]\nDATABASE_URL = "postgres://me:${S}@db.example.com/shop"`, 2], [`[env]\nX = "redis://:${S}@cache:6379"`, 2],
   ] as const) {
@@ -117,10 +122,11 @@ const NEW = { kind: 'source', context_s3_key: 'new' };
 test('the first deploy creates the app the file describes; a flag wins over it', async () => {
   mkdirSync(join(dir, 'docker'));
   writeFileSync(join(dir, 'docker/web.Dockerfile'), 'FROM nginx:1.27\n');
-  toml(FULL);
+  toml(FULL.replace('access = "password"', 'access = "public"'));
   const r = await deploy();
   expect([r.code, writes()]).toEqual([0, [{ method: 'POST', path: '/v1/apps', body: {
     slug: 'shop', port: 3000, health_path: '/healthz', cpu: 2, ram_mb: 1024, region: 'eu', source: { ...NEW, dockerfile: 'docker/web.Dockerfile' },
+    sleep_after_minutes: 15, access_mode: 'public',
     runtime_env: { LOG_LEVEL: { value: 'info' }, LIST: { value: 'a,b=c' }, EMPTY: { value: '' } } } }]]);
   calls = [];
   await deploy('--app', 'other', '--port', '81', '--dockerfile', 'Dockerfile', '--env', 'LOG_LEVEL=warn', '--secret', 'EMPTY=x');
@@ -184,6 +190,69 @@ test('a flag changes an app that exists, as on its first deploy: who can open it
     expect((await deployWith(vars, '--app', 'shop', ...flags)).err).toContain(says);
     expect(calls.map((c) => c.method)).toEqual(['GET']);
   }
+}, 60_000);
+
+test('sleep and access in the file change the app once, and a deploy with nothing new sends neither', async () => {
+  toml('name = "shop"\nsleep = 15\naccess = "password"\n');
+  app = { ...LIVE, sleep_after_minutes: 15, access_mode: 'password', has_access_secret: true };
+  // The app has its password already: none is asked for, and the environment's does not replace it.
+  for (const env of [{}, { PT_APP_ACCESS_SECRET: 'open-sesame' }] as Record<string, string>[]) {
+    calls = [];
+    const r = await deployWith(env);
+    expect([r.code, r.err.includes('changes'), writes()]).toEqual([0, false, [{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } }]]);
+  }
+  app = { ...LIVE, sleep_after_minutes: null, access_mode: 'public', has_access_secret: false };
+  calls = [];
+  const r = await deployWith({ PT_APP_ACCESS_SECRET: 'open-sesame' });
+  expect([r.code, writes()]).toEqual([0, [{ method: 'PATCH', path: '/v1/apps/app_9', body: { source: NEW, sleep_after_minutes: 15, access_mode: 'password', access_secret: 'open-sesame' } }]]);
+  expect(r.err).toContain('changes sleep_after_minutes, access\n');
+  // 0 is always on.
+  toml('name = "shop"\nsleep = 0\n');
+  app = { ...LIVE, sleep_after_minutes: 15 };
+  calls = [];
+  await deploy();
+  expect(writes()[0]!.body).toEqual({ source: NEW, sleep_after_minutes: null });
+}, 60_000);
+
+test('what sleep and access ask for and cannot have is said with its line, before anything is uploaded', async () => {
+  for (const [on, text, says] of [
+    [null, 'name = "shop"\naccess = "token"', 'platinum.toml line 2: --access token needs the token: give --access-secret, or set PT_APP_ACCESS_SECRET'],
+    [null, 'name = "shop"\nsleep = 5000', 'platinum.toml line 2: --sleep-after must be a whole number'],
+    ...['sleep = 5', 'access = "public"'].map((k) => [LIVE, `name = "shop"\n${k}`, 'this server does not support'] as const),
+  ] as const) {
+    app = on as any; calls = []; toml(text);
+    const r = await deploy();
+    expect([text, r.code, r.err.includes(says) || r.err, calls.map((c) => c.method)]).toEqual([text, 1, true, ['GET']]);
+  }
+}, 60_000);
+
+/** Runs argv on a terminal of its own, types what stdin says once it is asked, and prints all that the terminal showed. */
+const TERMINAL = `import os,pty,sys
+typed=sys.stdin.buffer.read(); pid,fd=pty.fork()
+if pid==0: os.execvp(sys.argv[1],sys.argv[1:])
+out=b''; sent=False
+while True:
+    try: b=os.read(fd,4096)
+    except OSError: break
+    if not b: break
+    out+=b
+    if not sent and b'(not echoed)' in out: os.write(fd,typed+b'\\r'); sent=True
+code=os.waitstatus_to_exitcode(os.waitpid(pid,0)[1]); sys.stdout.buffer.write(out); sys.exit(code)`;
+test('on a terminal the password the file only names is asked for, and not shown', async () => {
+  toml('name = "shop"\naccess = "password"\n');
+  app = { ...LIVE, access_mode: 'public', has_access_secret: false };
+  const run = async (...flags: string[]) => {
+    const p = Bun.spawn(['python3', '-c', TERMINAL, process.execPath, MAIN, 'app', 'deploy', dir, ...flags], {
+      stdin: new TextEncoder().encode('typed-sesame'), stdout: 'pipe', stderr: 'pipe', env: { ...process.env, PT_APP_ACCESS_SECRET: '', PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, PLATINUM_OUTPUT: 'json', NO_COLOR: '1', HOME: root },
+    });
+    return { shown: await new Response(p.stdout).text(), code: await p.exited };
+  };
+  const r = await run();
+  expect([r.code, r.shown.includes('the password that opens shop (not echoed)'), r.shown.includes('typed-sesame')]).toEqual([0, true, false]);
+  expect(writes()[0]!.body).toEqual({ source: NEW, access_mode: 'password', access_secret: 'typed-sesame' });
+  calls = [];
+  const no = await run('--no-input');
+  expect([no.code, no.shown.includes('needs the password'), writes()]).toEqual([1, true, []]);
 }, 60_000);
 
 test('a stopped app takes the change and then the deploy that starts it: still one release', async () => {

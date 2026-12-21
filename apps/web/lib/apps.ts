@@ -26,6 +26,8 @@ export type Deployment = {
 };
 
 export type EnvMask = Record<string, { secret?: boolean; value?: string }>;
+/** A volume in the app's VM, keyed by where it is mounted. */
+export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: string };
 
 export type App = {
   id: string; slug: string; name?: string | null; state: string; source?: AppSource | null; url?: string;
@@ -36,6 +38,7 @@ export type App = {
   git_webhook?: { path: string; secret: string | null } | null;
   /** Minutes with no requests before the app sleeps; null: always on. An older API leaves it out. */
   sleep_after_minutes?: number | null;
+  volumes?: Record<string, AppVolumeMount> | null;
   /** Who can open its URL. The secret itself is never sent back, only whether there is one. */
   access_mode?: AccessMode; has_access_secret?: boolean;
 };
@@ -160,7 +163,7 @@ export function canCancel(d: Deployment): boolean {
 }
 
 export const TRIGGER_LABEL: Record<string, string> = {
-  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Variables', rollback: 'Rollback',
+  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Settings', rollback: 'Rollback',
 };
 
 /* ── steps ────────────────────────────────────────────────────────────────── */
@@ -261,6 +264,113 @@ export function accessProblem({ mode, secret }: AccessForm, stored: boolean): st
 /** What the API is sent: the mode when it changed, a secret only when one was typed for it. */
 export const accessPatch = (f: AccessForm, was: AccessMode): { access_mode?: AccessMode; access_secret?: string } =>
   ({ ...(f.mode !== was ? { access_mode: f.mode } : {}), ...(f.mode !== 'public' && f.secret ? { access_secret: f.secret } : {}) });
+
+/* ── custom domains ───────────────────────────────────────────────────────── */
+
+export type DnsInstructions = {
+  txt: { type: 'TXT'; host: string; value: string }; cname: { type: 'CNAME'; host: string; target: string };
+  is_apex: boolean; apex_note?: string | null;
+};
+/** pending: waiting for its DNS records; verified and active: proven, and the app answers on it; suspended: it was, and
+ *  its DNS stayed wrong for days. `failing_since`: it still answers, but its DNS is wrong; `reason` says how. */
+export type AppCustomDomain = {
+  id: string; app_id?: string; hostname: string; status: 'pending' | 'verified' | 'active' | 'suspended';
+  verified_at: string | null; created_at: string; dns_instructions: DnsInstructions;
+  failing_since?: string | null; reason?: { code: string; message: string | null } | null;
+};
+
+/** The most one app can have (apps/api/src/apps/domains.ts MAX_CUSTOM_DOMAINS_PER_APP). */
+export const DOMAINS_MAX = 10;
+/** The app answers on it (the API serves verified and active alike). */
+export const domainLive = (d: Pick<AppCustomDomain, 'status'>) => d.status === 'verified' || d.status === 'active';
+/** Its DNS has something to put right, and Verify looks at it again. */
+export const domainNeedsDns = (d: Pick<AppCustomDomain, 'status' | 'failing_since'>) => !domainLive(d) || !!d.failing_since;
+export function domainState(d: Pick<AppCustomDomain, 'status' | 'failing_since'>): { label: string; tone: Tone } {
+  if (d.status === 'suspended') return { label: 'Suspended', tone: 'danger' };
+  if (!domainLive(d)) return { label: 'Pending', tone: 'neutral' };
+  if (d.failing_since) return { label: 'DNS failing', tone: 'warn' };
+  return { label: d.status === 'active' ? 'Active' : 'Verified', tone: 'ok' };
+}
+/** The records to add at the DNS provider, in the order they are usually added. */
+export const dnsRecords = (i?: DnsInstructions | null): Array<{ type: string; host: string; value: string }> =>
+  i ? [{ type: 'CNAME', host: i.cname.host, value: i.cname.target }, { type: 'TXT', host: i.txt.host, value: i.txt.value }] : [];
+
+/** What people paste for a domain: a URL, capitals, one trailing dot, an international name (sent as punycode, as the
+ *  API stores it). */
+export function normalizeHostname(v: string): string {
+  let h = v.trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, '').replace(/[/?#].*$/, '');
+  if (h.endsWith('.')) h = h.slice(0, -1);   // the DNS root; a second dot is an empty label, refused below
+  // A port or credentials would be dropped by the URL, not refused: those stay as typed.
+  if (/[^\x00-\x7f]/.test(h) && !/[\s:@\\]/.test(h)) h = urlHost(h) ?? h;
+  return h;
+}
+/** The host as a browser reads it (`127.0x1` is the address 127.0.0.1), or null when it is none. */
+const urlHost = (h: string): string | null => { try { return new URL(`http://${h}`).hostname; } catch { return null; } };
+/** The API's rules (apps/api/src/apps/domains.ts normalizeCustomDomain), so a refusal shows before it is sent: names no
+ *  one can hold in public DNS, this platform's own, and room for the `_platinum-verify.` record's name in DNS's 253. */
+const NOT_PUBLIC = ['localhost', 'local', 'internal', 'invalid', 'test', 'example', 'onion', 'home.arpa'];
+const OURS = ['platinum.dev'];
+const HOSTNAME_MAX = 253 - '_platinum-verify.'.length;
+const atOrUnder = (h: string, d: string) => h === d || h.endsWith(`.${d}`);
+export function hostnameProblem(v: string): string | null {
+  const h = normalizeHostname(v);
+  if (!h) return 'Enter a domain, like www.example.com.';
+  const labels = h.split('.');
+  if (h.length > HOSTNAME_MAX) return `Use a domain of ${HOSTNAME_MAX} characters or fewer.`;
+  if (labels.length < 2 || !labels.every((l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(l)) || /^\d+$/.test(labels.at(-1)!) || urlHost(h) !== h) return `${h} is not a domain name. Use one like www.example.com.`;
+  if (NOT_PUBLIC.some((d) => atOrUnder(h, d))) return `${h} is not a public domain.`;
+  const ours = OURS.find((d) => atOrUnder(h, d));
+  return ours ? `${h} is under ${ours}, a domain of this platform.` : null;
+}
+
+/* ── volumes ──────────────────────────────────────────────────────────────── */
+
+/** One mount in the editor. `volume` is how the API names the volume: its id as stored (`vol_…`), or a name it is
+ *  sent as. The API takes either and stores the id, so a renamed volume stays mounted. */
+export type VolumeRow = { path: string; volume: string; subdir: string; readOnly: boolean };
+/** A volume of the organization, as GET /v1/volumes lists it. `sharedfs` is a shared volume; `block` is not. */
+export type OrgVolume = { id: string; name: string; type?: string };
+
+/** The volume a mount names, by the API's rule (vol/paths.ts namesVolume): an id exactly, a name in any case. Undefined
+ *  when it is not in the list (deleted, or not loaded). */
+export const volumeOf = (vols: OrgVolume[], ref: string): OrgVolume | undefined =>
+  vols.find(/^vol_[0-9A-HJKMNP-TV-Z]{26}$/.test(ref) ? (v) => v.id === ref : (v) => v.name.toLowerCase() === ref.toLowerCase());
+export const volumeName = (vols: OrgVolume[], ref: string) => volumeOf(vols, ref)?.name ?? ref;
+
+/** Rows as the API stores them. A folder saved before the API kept it absolute (`public`) reads as `/public`. */
+export const volumeRows = (v?: Record<string, AppVolumeMount> | null): VolumeRow[] =>
+  Object.entries(v || {}).map(([path, m]) => ({ path, volume: m.volume, subdir: !m.subdir ? '' : m.subdir.startsWith('/') ? m.subdir : `/${m.subdir}`, readOnly: !!m.read_only }));
+const blank = (r: VolumeRow) => !r.volume && !r.path.trim() && r.subdir === '';
+/** The volumes body: every mount that stays. An empty map removes them all. A folder is sent as typed; '' is none. */
+export function volumesValue(rows: VolumeRow[]): Record<string, AppVolumeMount> {
+  return Object.fromEntries(rows.filter((r) => !blank(r)).map((r) => [r.path.trim(), {
+    volume: r.volume, ...(r.readOnly ? { read_only: true } : {}), ...(r.subdir !== '' ? { subdir: r.subdir } : {}),
+  }]));
+}
+/** Whether the mounts differ. Their order says nothing, so the same ones added again are no change. */
+export const volumesChanged = (a: VolumeRow[], b: VolumeRow[]) => {
+  const canon = (rows: VolumeRow[]) => JSON.stringify(Object.entries(volumesValue(rows)).sort(([x], [y]) => (x < y ? -1 : 1)));
+  return canon(a) !== canon(b);
+};
+
+/** A writable mount needs a shared volume: while a deploy switches over, the old and the new release both mount it.
+ *  A volume of unknown type (an older API, or one not in the list) is left to the API to judge. */
+export const needsReadOnly = (r: VolumeRow, vols: OrgVolume[]) => !r.readOnly && volumeOf(vols, r.volume)?.type === 'block';
+const absolute = (p: string) => p.startsWith('/') && !p.split('/').includes('..');
+export function volumesProblem(rows: VolumeRow[], vols: OrgVolume[]): string | null {
+  const seen = new Set<string>();
+  for (const r of rows) {
+    if (blank(r)) continue;
+    const path = r.path.trim(), name = volumeName(vols, r.volume);
+    if (!r.volume) return `Choose a volume for ${path || 'each mount'}.`;
+    if (!absolute(path) || path === '/') return `Mount ${name} at a folder like /data.`;
+    if (seen.has(path)) return `Two volumes are mounted at ${path}.`;
+    seen.add(path);
+    if (r.subdir !== '' && !absolute(r.subdir)) return `The folder inside ${name} starts with /, like /uploads.`;
+    if (needsReadOnly(r, vols)) return `${name} is a block volume: mount it read-only, or use a shared volume to write to it.`;
+  }
+  return null;
+}
 
 /* ── sources and names ────────────────────────────────────────────────────── */
 
@@ -417,5 +527,6 @@ export function errText(e: any): string {
   const issues = Array.isArray(e?.body?.issues) ? e.body.issues : [];
   if (issues.length) return issues.map((i: any) => [Array.isArray(i?.path) ? i.path.join('.') : i?.path, i?.message].filter(Boolean).join(': ')).join('. ');
   if (e?.body?.code === 'slug_taken') return 'That name is taken. Pick another one.';
+  if (e?.body?.code === 'volume_not_shared') return 'A writable mount needs a shared volume. Mount the block volume read-only, or choose a shared one.';
   return String(e?.body?.error || e?.message || e || 'Something went wrong.');
 }

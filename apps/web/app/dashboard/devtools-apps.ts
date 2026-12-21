@@ -26,8 +26,9 @@ type MockApp = {
   id: string; slug: string; name: string | null; source: Source; port: number; healthPath: string;
   cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
-  sleepAfter?: number | null; asleep?: boolean;
+  sleepAfter?: number | null; asleep?: boolean; volumes?: Record<string, { volume: string; read_only?: boolean; subdir?: string }>;
   access?: 'public' | 'password' | 'token'; accessSecret?: string | null;
+  domains?: Array<{ id: string; hostname: string; created: number; verified: number | null; tries: number; active?: boolean; suspended?: boolean }>;
 };
 
 const S = 1000, MIN = 60 * S, HOUR = 60 * MIN, DAY = 24 * HOUR;
@@ -89,6 +90,9 @@ function build(now: number): MockApp[] {
       slug: 'docs-site', name: 'Docs', source: git('docs', 'main', 'apps/docs'), age: 24 * DAY, ramMb: 1024, cpu: 1,
       build: { NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' },
       env: { NEXT_PUBLIC_SITE_URL: plain('https://docs.acme.dev'), ALGOLIA_APP_ID: plain('KX3D9QZ1'), ALGOLIA_ADMIN_KEY: sealed },
+      volumes: { '/data': { volume: 'vol_01DEV000000000000000000001' }, '/models': { volume: 'vol_01DEV000000000000000000004', read_only: true, subdir: '/v2' } },   // by id, as the API stores them
+      domains: [{ id: 'dom_dev1', hostname: 'docs.acme.dev', created: now - 20 * DAY, verified: now - 20 * DAY, tries: 1, active: true }, { id: 'dom_dev2', hostname: 'acme-docs.com', created: now - HOUR, verified: null, tries: 0 },
+        { id: 'dom_dev3', hostname: 'help.acme.dev', created: now - 40 * DAY, verified: now - 40 * DAY, tries: 0, suspended: true }],
     }, [
       { at: 95 * MIN, end: 'live' }, { at: 140 * MIN, end: 'failed', outcome: 'build' }, { at: 26 * HOUR, end: 'skipped' },
       { at: 26 * HOUR + 2 * MIN, end: 'cancelled' }, { at: 3 * DAY, end: 'replaced', trigger: 'env' }, { at: 9 * DAY, end: 'replaced' }, { at: 24 * DAY, end: 'replaced' },
@@ -227,7 +231,7 @@ function appView(a: MockApp, now: number) {
   return {
     id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: Object.fromEntries(Object.entries(a.buildEnv).flatMap(([k, v]) => (v.secret ? [] : [[k, v.value]]))), port: a.port, healthPath: a.healthPath,
     cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
-    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret,
+    build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret,
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? `sbx_${a.id.slice(4)}_${live.seq}` : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
     url: `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
@@ -324,6 +328,47 @@ const REPOS: Record<string, Array<{ full_name: string; private: boolean; default
 /* ── reads ────────────────────────────────────────────────────────────────── */
 
 /** A mock answer with a status of its own (devtools.tsx turns it into the response). */
+/* ── custom domains ───────────────────────────────────────────────────────── */
+
+// The API's contract (apps/domains.ts, domainChecks.ts): pending until a check passes, then verified (and serving),
+// suspended once its DNS stayed wrong for days; at most 10 per app.
+// A domain verifies on its second check, the way a DNS record usually shows up a little after it is added.
+type Domain = NonNullable<MockApp['domains']>[number];
+function domainView(a: MockApp, d: Domain) {
+  const apex = d.hostname.split('.').length === 2;
+  return {
+    id: d.id, app_id: a.id, hostname: d.hostname, status: d.suspended ? 'suspended' : d.verified ? (d.active ? 'active' : 'verified') : 'pending', verified_at: iso(d.verified), created_at: iso(d.created),
+    failing_since: d.suspended ? iso(Date.now() - 4 * DAY) : null, reason: d.suspended ? { code: 'dns_not_pointed', message: `${d.hostname} is a CNAME to old.example.net: add a CNAME record to ${a.slug}.${DOMAIN}, wait for DNS to update, and verify again.` } : null,
+    dns_instructions: {
+      txt: { type: 'TXT', host: `_platinum-verify.${d.hostname}`, value: `pt-verify=${d.id.slice(4)}${a.id.slice(-4)}` },
+      cname: { type: 'CNAME', host: d.hostname, target: `${a.slug}.${DOMAIN}` }, is_apex: apex,
+      apex_note: apex ? 'An apex domain cannot hold a CNAME at most DNS providers. Use your provider\'s CNAME flattening or ALIAS/ANAME record to the target, or A/AAAA records to the same addresses the target resolves to.' : null,
+    },
+  };
+}
+function domainsWrite(a: MockApp, method: string, rest: string, body: any, now: number): any {
+  const list = (a.domains ??= []);
+  if (method === 'POST' && !rest) {
+    const host = String(body?.hostname ?? '').toLowerCase();
+    if (list.some((d) => d.hostname === host)) return refuse(409, 'domain_exists', `${host} is already added to this app`);
+    if (list.length >= 10) return new MockReply(429, { error: 'an app can have at most 10 custom domains', code: 'domain_limit_exceeded', max: 10 });
+    const d = { id: `dom_dev${Math.random().toString(36).slice(2, 8)}`, hostname: host, created: now, verified: null, tries: 0 };
+    list.push(d);
+    return new MockReply(201, domainView(a, d));
+  }
+  const [did, verb] = rest.split('/');
+  const d = list.find((x) => x.id === did);
+  if (!d) return refuse(404, 'not_found', 'domain not found');
+  if (method === 'DELETE' && !verb) { a.domains = list.filter((x) => x !== d); return { id: d.id, deleted: true }; }
+  if (method === 'POST' && verb === 'verify') {
+    const dns = domainView(a, d).dns_instructions;
+    if ((!d.verified || d.suspended) && ++d.tries < 2) return new MockReply(422, { error: `no TXT record "${dns.txt.value}" at ${dns.txt.host} yet. Add it, wait for DNS to update, and verify again.`, code: 'txt_missing', dns_instructions: dns });
+    d.verified ??= now; d.suspended = false;
+    return domainView(a, d);
+  }
+  return refuse(404, 'not_found', 'The dev tools mock has no such action.');
+}
+
 export class MockReply { constructor(readonly status: number, readonly body: any) {} }
 const refuse = (status: number, code: string, error: string) => new MockReply(status, { error, code });
 const PROD = process.env.NODE_ENV === 'production';
@@ -340,6 +385,8 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
   const repos = p.match(/^\/v1\/apps\/connections\/([^/]+)\/repos$/);
   if (repos) return { repos: REPOS[repos[1]] ?? [] };
 
+  const dom = p.match(/^\/v1\/apps\/([^/]+)\/domains$/);
+  if (dom) { const a = store().find((x) => x.id === dom[1]); return a ? (a.domains ?? []).map((d) => domainView(a, d)) : refuse(404, 'not_found', 'app not found'); }
   const m = p.match(/^\/v1\/apps\/([^/]+)(?:\/(deployments|logs|metrics)(?:\/([^/]+)(\/logs)?)?)?$/);
   if (!m) return undefined;
   const a = store().find((x) => x.id === m[1]);
@@ -384,13 +431,15 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (store().some((a) => a.slug === body?.slug)) return refuse(409, 'slug_taken', `slug '${body.slug}' already in use in this org`);
     const a = seed(store().length, now, {
       slug: body.slug, name: body.name ?? null, source: toSource(body.source), port: body.port, healthPath: body.health_path || '/', age: 0,
-      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), sleepAfter: body.sleep_after_minutes || null,
+      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), sleepAfter: body.sleep_after_minutes || null, volumes: body.volumes ?? {},
     }, []);
     a.buildEnv = toEnv(body.build_env, {});
     store().unshift(a);
     const d = enqueue(a, { trigger: 'create' });
     return new MockReply(201, { ...appView(a, now), deployment: brief(a, d, now) });
   }
+  const dom = p.match(/^\/v1\/apps\/([^/]+)\/domains(?:\/(.+))?$/);
+  if (dom) { const a = store().find((x) => x.id === dom[1]); return a ? domainsWrite(a, method, dom[2] ?? '', body, now) : refuse(404, 'not_found', 'app not found'); }
   const m = p.match(/^\/v1\/apps\/([^/]+)(?:\/(deploy|rollback|stop|start|restart)|\/deployments\/([^/]+)\/cancel)?$/);
   if (!m) return refuse(404, 'not_found', 'The dev tools mock has no such action.');
   const a = store().find((x) => x.id === m[1]);
@@ -407,7 +456,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   }
   if (method === 'DELETE' && !m[2]) { STORE = store().filter((x) => x !== a); return { id: a.id, state: 'deleted' }; }
   if (method === 'PATCH' && !m[2]) {
-    const before = JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv]);
+    const before = JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}]);
     if (body.access_mode !== undefined || body.access_secret !== undefined) {   // applied live, by the API's rules
       const mode = body.access_mode ?? a.access ?? 'public', secret = mode === 'public' ? null : body.access_secret ?? a.accessSecret ?? null;
       if (mode === 'public' && body.access_secret) return refuse(400, 'access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
@@ -422,7 +471,8 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     for (const [k, f] of [['port', 'port'], ['health_path', 'healthPath'], ['cpu', 'cpu'], ['ram_mb', 'ramMb'], ['disk_gb', 'diskGb']] as const) if (body[k] != null) (a as any)[f] = body[k];
     if (body.build_env) a.buildEnv = toEnv(body.build_env, a.buildEnv);
     if (body.runtime_env) a.env = toEnv(body.runtime_env, a.env);
-    const changed = before !== JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv]);
+    if (body.volumes !== undefined) a.volumes = body.volumes || {};
+    const changed = before !== JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv, a.volumes ?? {}]);
     const d = changed && liveOf(a, now) ? enqueue(a, { trigger: body.runtime_env || body.build_env ? 'env' : 'manual' }) : null;
     return { ...appView(a, now), redeploy_queued: !!d, ...(d ? { deployment: brief(a, d, now) } : {}) };
   }

@@ -42,7 +42,7 @@
   ],
   "tests": [
     {
-      "id": "verify/giga/checks_apps.py::apps.mcp",
+      "id": "verify/giga/checks_apps_mcp.py::apps.mcp",
       "kind": "giga",
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.mcp",
       "result": "pass",
