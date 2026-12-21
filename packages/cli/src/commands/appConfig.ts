@@ -8,6 +8,8 @@
 //   ram = 1024                 MB
 //   region = "eu"
 //   dockerfile = "Dockerfile"
+//   sleep = 15                 idle minutes before it sleeps; 0: always on
+//   access = "password"        or "token" or "public". The password itself is never here
 //
 //   [env]
 //   LOG_LEVEL = "info"
@@ -17,12 +19,14 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse, TomlError } from 'smol-toml';
 import { CliError } from '../context';
+import { isProtected } from './appSettings';
 
 export const APP_FILE = 'platinum.toml';
 /** A key of the file: the flag of `pt app deploy` it stands for, and the type its value has. */
 const KEYS: Record<string, { flag: string; type: 'string' | 'number' }> = {
   name: { flag: 'app', type: 'string' }, port: { flag: 'port', type: 'number' }, health_path: { flag: 'health-path', type: 'string' },
   cpu: { flag: 'cpu', type: 'number' }, ram: { flag: 'ram', type: 'number' }, region: { flag: 'region', type: 'string' }, dockerfile: { flag: 'dockerfile', type: 'string' },
+  sleep: { flag: 'sleep-after', type: 'number' }, access: { flag: 'access', type: 'string' },
 };
 const TYPES = { string: 'must be text, in quotes', number: 'must be a whole number, without quotes' };
 
@@ -95,6 +99,7 @@ export function readAppFile(dir: string): AppFile {
     }
     if (typeof value !== known.type) throw new CliError(`${where([key])}${key} ${TYPES[known.type]}`);
     if (value === '') throw new CliError(`${where([key])}${key} is empty`, 'leave the key out instead');
+    if (key === 'access' && value !== 'public' && !isProtected(value)) throw new CliError(`${where([key])}access is public, password or token`, 'the password or token itself never goes in this file: set PT_APP_ACCESS_SECRET, or type it when the deploy asks');
     args[known.flag] = String(value);
   }
   const keyOf = (flag: string) => Object.keys(KEYS).find((k) => KEYS[k]!.flag === flag);

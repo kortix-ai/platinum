@@ -122,7 +122,7 @@ function mounts(v: Mounts): string | null {
   }
   return paths.length > 64 ? 'an app can mount at most 64 volumes' : null;
 }
-const isProtected = (mode: unknown) => mode === 'password' || mode === 'token';
+export const isProtected = (mode: unknown) => mode === 'password' || mode === 'token';
 /** The API's limits (apps/api/src/api/apps.ts CreateBody, PatchBody and accessEdit, apps/env.ts, apps/access.ts), each given its value and the whole body. */
 const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string | null> = {
   slug: (v) => (/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(v) ? null : 'an app name is up to 63 lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
