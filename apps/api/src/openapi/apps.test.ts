@@ -61,6 +61,10 @@ test('the document is whole: limits come from the routes, every reference leads 
     if (!op.unsigned) expect([key, ['401', '403', '404'].every((s) => s in op.answers), !!op.body === '400' in op.answers || key.includes('GET')]).toEqual([key, true, true]);
   }
   expect(doc.paths['/v1/apps/{id}/git-push'].post.security).toEqual([]);
+  // Start and restart pass on a refusal of the VM's API, whose codes are not in the list; no other operation does.
+  const vmBusy = { error: 'the app could not be started: it is stopping', code: 'sandbox_not_startable', state: 'stopping' };
+  expect(OPERATIONS['POST /v1/apps/{id}/start']!.answers[409]!.body.safeParse(vmBusy).success).toBe(true);
+  expect(OPERATIONS['POST /v1/apps/{id}/stop']!.answers[409]!.body.safeParse(vmBusy).success).toBe(false);
 });
 
 // ── the public spec ──

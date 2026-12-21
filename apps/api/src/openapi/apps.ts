@@ -104,12 +104,14 @@ const Connection = name('AppGitConnection', z.strictObject({
 const SandboxAnswer = z.looseObject({});
 
 // ── errors: {error, code, …} ──
-type Answer = { says: string; body: z.ZodType; codes?: string[]; html?: true };
+type Answer = { says: string; body: z.ZodType; codes?: string[]; html?: true; made?: [says: string, codes: string[], more: z.ZodRawShape, bare: boolean] };
 /** An error with one of these codes, and what else it may carry. `bare`: it can also come without a code. */
 const refusal = (says: string, codes: string[], more: z.ZodRawShape = {}, bare = false): Answer => {
   const code = z.enum(codes as [string, ...string[]]);
-  return { says: `${says} ${codes.map((c) => `\`${c}\``).join(', ')}`.trim(), codes, body: z.strictObject({ error: z.string(), code: bare ? code.optional() : code, ...more }) };
+  return { made: [says, codes, more, bare], says: `${says} ${codes.map((c) => `\`${c}\``).join(', ')}`.trim(), codes, body: z.strictObject({ error: z.string(), code: bare ? code.optional() : code, ...more }) };
 };
+/** The same error with more codes. */
+export const also = (a: Answer, codes: string[], more: z.ZodRawShape = {}, says = a.made![0]): Answer => refusal(says, [...new Set([...a.made![1], ...codes])], { ...a.made![2], ...more }, a.made![3]);
 const ok = (says: string, body: z.ZodType): Answer => ({ says, body });
 const s = () => z.string().optional();
 
@@ -270,6 +272,10 @@ export const OPERATIONS: Record<string, AppOperation> = {
   },
 };
 
+// What the VM's API refuses with keeps its own code, and can have a status that is in the list for another reason.
+const anyRefusal = z.looseObject({ error: z.string(), code: z.string().optional() });
+for (const op of Object.values(OPERATIONS)) if (op.passesOn) op.answers = Object.fromEntries(Object.entries(op.answers).map(([status, a]) => [status, a.made ? { ...a, body: anyRefusal } : a]));
+
 // ── as OpenAPI ──
 /** The schema as a reader wants it: `open` drops what only makes the check strict. */
 function tidy(v: any, open: boolean): any {
@@ -312,7 +318,7 @@ export function appsOverlay(): { operations: Record<string, JSON>; components: J
     const query = Object.entries(op.query ?? {}).map(([n, p]) => ({ name: n, in: 'query', required: false, description: p.says, schema: p.schema }));
     const responses: JSON = {};
     for (const [status, a] of Object.entries(op.answers)) responses[status] = { description: a.says, content: { [a.html ? 'text/html' : 'application/json']: { schema: a.html ? { type: 'string' } : convert(a.body, 'output', components) } } };
-    if (op.passesOn) responses.default = { description: 'What the VM\'s own API refused with, passed on: no capacity, a limit, a VM that is changing state.', content: { 'application/json': { schema: { type: 'object', properties: { error: { type: 'string' }, code: { type: 'string' } }, required: ['error'] } } } };
+    if (op.passesOn) responses.default = { description: 'What the VM\'s own API refused with, passed on with its status and code, which can be one above: no capacity, a limit, a VM that is changing state.', content: { 'application/json': { schema: { type: 'object', properties: { error: { type: 'string' }, code: { type: 'string' } }, required: ['error'] } } } };
     operations[key] = {
       summary: op.summary, ...(op.says ? { description: op.says } : {}),
       ...(path.length || query.length ? { parameters: [...path, ...query] } : {}),
