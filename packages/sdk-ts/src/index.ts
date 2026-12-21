@@ -1915,7 +1915,7 @@ export type {
   AppDeploymentRef, AppDeployment, AppInfo, AppDetail, AppMutation, AppCreateOptions, AppUpdateOptions, AppDeployOptions,
   AppRollbackOptions, AppWaitOptions, AppQueued, AppOpResult, AppLogs, AppDeploymentLogPage, AppMetrics, AppCustomDomain,
   AppCustomDomainStatus, AppDomainDnsInstructions, AppDeploymentStep, AppDeploymentStepName, AppDeploymentError,
-  GitConnection, GitConnectionList, GitRepository,
+  GitConnection, GitConnectionList, GitRepository, DeployCommit, AppDeploymentWithApp,
 } from './apps.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export type {

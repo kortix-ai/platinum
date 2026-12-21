@@ -307,3 +307,47 @@ describe('apps: redirects are refused', () => {
     });
   }
 });
+
+describe('apps: review 2', () => {
+  test('a waited edit that queued a release must name it live: missing, null, {} or a missing status throw', async () => {
+    const answers: unknown[] = [
+      { redeploy_queued: true },
+      { redeploy_queued: true, deployment: null },
+      { redeploy_queued: true, deployment: {} },
+      { redeploy_queued: true, deployment: { id: 'dpl_2', seq: 2 } },
+      { redeploy_queued: true, deployment: { id: 'dpl_2', seq: 2, status: '' } },
+      { redeploy_queued: false, deployment: {} },
+    ];
+    for (const answer of answers) {
+      const { pt } = client(() => answer);
+      const err = await pt.apps.update('app_1', { port: 81 }, { waitForLive: true }).catch((e) => e);
+      expect(err).toBeInstanceOf(AppDeploymentNotLiveError);
+      expect(err.deployment).toBeNull();
+      expect(err.message).not.toContain('undefined');
+      expect(err.message).toContain('did not go live');
+    }
+    // Nothing queued, nothing named: the edit changed nothing that runs.
+    for (const answer of [{ redeploy_queued: false }, { redeploy_queued: false, deployment: null }, {}]) {
+      const { pt } = client(() => answer);
+      await expect(pt.apps.update('app_1', { name: 'n' }, { waitForLive: true })).resolves.toEqual(answer as any);
+    }
+  });
+
+  test('listDeployments and githubInstall read their routes', async () => {
+    const { pt, calls } = client((c) => (c.url.pathname.endsWith('/install') ? { url: 'https://github.com/apps/x/installations/new?state=s' } : []));
+    expect(await pt.apps.listDeployments()).toEqual([]);
+    expect((await pt.apps.githubInstall()).url).toContain('installations/new');
+    expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual(['GET /v1/apps/deployments', 'GET /v1/apps/github/install']);
+  });
+
+  test("env_mode is only 'replace' or 'merge', and an edit with no field this SDK knows is refused", async () => {
+    const { pt, calls } = client();
+    for (const env_mode of ['Merge', null, 'append', 1]) {
+      await expect(pt.apps.update('app_1', { env_mode: env_mode as any, runtime_env: { A: 'x' } })).rejects.toThrow(/env_mode must be 'replace' or 'merge'/);
+    }
+    await expect(pt.apps.update('app_1', { colour: 'blue' } as any)).rejects.toThrow(/at least one field/);
+    expect(calls).toHaveLength(0);
+    await pt.apps.update('app_1', { colour: 'blue', port: 81 } as any);
+    expect(calls[0].body).toEqual({ colour: 'blue', port: 81 });
+  });
+});

@@ -78,6 +78,9 @@ export interface AppDeploymentError {
   hint: string | null;
 }
 
+/** The commit a git release builds. */
+export type DeployCommit = { sha: string; branch: string | null; message: string | null; author: string | null };
+
 /** One release of an app. */
 export interface AppDeployment {
   id: string;
@@ -94,7 +97,7 @@ export interface AppDeployment {
   createdBy: string | null;
   env_snapshot: Record<string, AppEnvView>;
   trigger: string;
-  commit: { sha: string; branch: string | null; message: string | null; author: string | null } | null;
+  commit: DeployCommit | null;
   rollback_of: string | null;
   steps: AppDeploymentStep[];
   error: AppDeploymentError | null;
@@ -139,6 +142,11 @@ export interface AppInfo {
   createdBy: string | null;
   updatedAt: string;
   [k: string]: unknown;
+}
+
+/** One entry of `apps.listDeployments()`: a release and the app it belongs to. */
+export interface AppDeploymentWithApp extends AppDeployment {
+  app: { id: string; slug: string; name: string | null; state: AppState };
 }
 
 /** `apps.get()`'s answer: the app, its latest releases and, for a git app, its push webhook. */
@@ -311,11 +319,23 @@ const WAIT_FOR_LIVE_MS = 21 * 60_000;
  * `deployment` is the release; `body` the whole answer.
  */
 export class AppDeploymentNotLiveError extends PlatinumError {
-  constructor(readonly deployment: AppDeploymentRef, body: unknown) {
-    super(502, body, `release ${deployment.seq} (${deployment.id}) did not go live: ${deployment.status}${deployment.error ? `: ${deployment.error}` : ''}`,
-      'deployment_not_live');
+  /** The release, or null when the answer named none (or named one without an id, number and status). */
+  readonly deployment: AppDeploymentRef | null;
+  constructor(deployment: Partial<AppDeploymentRef> | null | undefined, body: unknown) {
+    const d = completeRef(deployment);
+    super(502, body, d
+      ? `release ${d.seq} (${d.id}) did not go live: ${d.status}${d.error ? `: ${d.error}` : ''}`
+      : 'the release the call queued did not go live: the answer names no live release', 'deployment_not_live');
+    this.deployment = d;
     this.name = 'AppDeploymentNotLiveError';
   }
+}
+
+/** A release reference with its id, number and status, or null. */
+function completeRef(d: unknown): AppDeploymentRef | null {
+  const r = d as Partial<AppDeploymentRef> | null | undefined;
+  return r && typeof r === 'object' && typeof r.id === 'string' && r.id && typeof r.seq === 'number'
+    && typeof r.status === 'string' && r.status ? r as AppDeploymentRef : null;
 }
 
 /** An object literal (or Object.create(null)): never a Map, Date, array or class instance, which JSON would send as `{}` or worse. */
@@ -355,12 +375,25 @@ export function appBody(opts: AppCreateOptions | AppUpdateOptions, what: string)
   return body;
 }
 
-/** The release a waited answer carries, refused unless it went live. No release (nothing to deploy) passes. */
+/**
+ * A waited answer, refused unless its release went live. Only an answer that
+ * names no release and queued none (an edit that changed nothing, a create
+ * without a source) passes without one.
+ */
 function liveOrThrow<T>(r: T, waited: boolean): T {
-  const d = (r as { deployment?: AppDeploymentRef | null } | null)?.deployment;
-  if (waited && d && d.status !== 'live') throw new AppDeploymentNotLiveError(d, r);
-  return r;
+  if (!waited) return r;
+  const a = r as { deployment?: unknown; redeploy_queued?: unknown } | null;
+  const d = a?.deployment;
+  if (d == null && a?.redeploy_queued !== true) return r;
+  if (completeRef(d)?.status === 'live') return r;
+  throw new AppDeploymentNotLiveError(d as Partial<AppDeploymentRef> | null, r);
 }
+
+/** The fields an edit can change; `env_mode` only says how the env maps apply. */
+const UPDATE_FIELDS = new Set([
+  'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
+  'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'volumes',
+]);
 
 export class AppsClient {
   constructor(private readonly client: Platinum) {}
@@ -411,8 +444,11 @@ export class AppsClient {
   async update(id: string, opts: AppUpdateOptions, reqOpts?: AppWaitOptions): Promise<AppMutation> {
     const path = this.base(id);
     const body = appBody(opts, 'apps.update');
-    // env_mode says how the env maps apply; alone it changes nothing.
-    if (!Object.keys(body).some((k) => k !== 'env_mode')) throw refuse('options', 'apps.update needs at least one field to change');
+    if (body.env_mode !== undefined && body.env_mode !== 'replace' && body.env_mode !== 'merge') {
+      throw refuse('env_mode', "env_mode must be 'replace' or 'merge'");
+    }
+    // env_mode alone, or only fields this SDK does not know, changes nothing it can name.
+    if (!Object.keys(body).some((k) => UPDATE_FIELDS.has(k))) throw refuse('options', 'apps.update needs at least one field to change');
     return this.change('PATCH', path, body, reqOpts);
   }
 
@@ -423,6 +459,13 @@ export class AppsClient {
   async deploy(id: string, opts?: AppDeployOptions, reqOpts?: AppWaitOptions): Promise<AppQueued> {
     return this.change('POST', `${this.base(id)}/deploy`, opts?.source ? { source: opts.source } : {}, reqOpts);
   }
+
+  /** GET /v1/apps/deployments — the organization's latest 100 releases across its apps, newest first. */
+  async listDeployments(): Promise<AppDeploymentWithApp[]> { return this.read('/v1/apps/deployments'); }
+
+  /** GET /v1/apps/github/install — the link that installs the GitHub App for this organization
+   *  (for a signed-in user; a 400 `github_app_unconfigured` where none is set up). */
+  async githubInstall(): Promise<{ url: string }> { return this.read('/v1/apps/github/install'); }
 
   /** GET /v1/apps/:id/deployments — the app's releases, newest first. */
   async deployments(id: string): Promise<AppDeployment[]> { return this.read(`${this.base(id)}/deployments`); }

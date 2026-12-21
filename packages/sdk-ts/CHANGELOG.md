@@ -15,6 +15,8 @@
   sent once and never resent on its own, and no Apps request follows a redirect.
 - `apps.update({ env_mode: 'merge' })`: only the env keys named change, so concurrent edits keep each other's
   variables. Without it the API's default applies (a plain value the edit leaves out is removed).
+- `apps.listDeployments()` (the organization's latest releases across its apps) and `apps.githubInstall()`.
+  A waited edit that queued a release throws `AppDeploymentNotLiveError` unless the answer names it live.
 - `RequestOptions.redirect`: Fetch's redirect mode for one request.
 
 ## 0.13.7
