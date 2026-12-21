@@ -224,7 +224,7 @@ func TestBurstIsDecidedBeforeEveryLaunch(t *testing.T) {
 	if set < 0 || set > strings.Index(sv, "prelaunchCH(") || set > strings.Index(sv, "startCH(") {
 		t.Fatal("a cold boot decides its burst (or clears an earlier one) before its prelaunch and launch")
 	}
-	for _, want := range []string{`"--cpus", chCPUsArg(bootCPU, liveBoot)`, "liveResizeBootFor(sandboxID, gpus, bootCPU, ramMb, rootVol)",
+	for _, want := range []string{`"--cpus", gpuCPUsArg(chCPUsArg(bootCPU, liveBoot), gpus)`, "liveResizeBootFor(sandboxID, gpus, bootCPU, ramMb, rootVol)",
 		"liveRange: liveResizeRangeOfBoot(bootCPU, ramMb, liveBoot)", "cpu: cpu, ramMb: ramMb, epoch: epoch"} {
 		if !strings.Contains(sv, want) {
 			t.Fatalf("startVMAt must boot bootCPU vCPUs and record the charge: missing %q", want)
@@ -241,7 +241,7 @@ func TestBurstIsDecidedBeforeEveryLaunch(t *testing.T) {
 		t.Fatal("a resize's restart must boot the burst it is sent")
 	}
 	pz := readSource(t, "pause.go")
-	if !strings.Contains(pz, "CpuMax: stopMetaCPUMax(sandboxID, cpu), Cid: v.vsockCid, DiskOnly: true") ||
+	if !strings.Contains(pz, "CpuMax: stopMetaCPUMax(sandboxID, cpu), Gpus: v.gpus, Cid: v.vsockCid, DiskOnly: true") ||
 		!strings.Contains(pz, "noteBurstAsk(sandboxID, meta.CpuMax)") {
 		t.Fatal("a disk-only stop keeps the burst floor and its start boots it")
 	}

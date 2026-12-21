@@ -25,11 +25,7 @@ export type AppSource =
   // at build time, injected as x-access-token into the clone URL, never logged.
   // connection_id: a reusable git_connections row (PAT or GitHub App install) —
   // resolved to a fresh token at build time. Preferred over inline token_enc.
-  // given_enc: on a release only, never on an app: the tokens its image was
-  // built with that token_enc does not say (a connection's, or an earlier
-  // release's whose image it runs), encrypted. Kept so that they can be taken
-  // out of its logs after the connection changed. Never in a response.
-  | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; token_enc?: { n: string; c: string }; connection_id?: string; given_enc?: { n: string; c: string }[] };
+  | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; token_enc?: { n: string; c: string }; connection_id?: string };
 
 // runtime_env value: a secret value is encrypted at rest (EncryptedSecret shape
 // {n,c}); a plain value is a string. GET masks secrets (write-only).
@@ -98,6 +94,8 @@ export const apps = pgTable('apps', {
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
 }, (t) => ({
   // Slug is unique per org among live apps — mirrors sandboxes' org-name uniq.
+  // It is also unique across orgs, on lower(slug): apps_live_slug_uniq, built
+  // CONCURRENTLY in migrations/2026-12-21-apps-global-slug-uniq.sql.
   slugUniq: uniqueIndex('apps_org_slug_uniq').on(t.orgId, t.slug).where(sql`${t.deletedAt} is null`),
 }));
 

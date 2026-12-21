@@ -24,13 +24,15 @@
 // Per region: each region's leader keeps its own region's pools (the fill names this control plane's
 // region), and only that region's creates claim from them; a sandbox row is its region's.
 
-import { sql } from 'drizzle-orm';
+import { inArray, sql } from 'drizzle-orm';
 import { db } from './db/client';
-import { regionState } from './db/schema';
+import { regionState, templates } from './db/schema';
 import { cfgJson, K, orgDefaultPool, orgPoolLimits, sandboxPoolBatchClaimEnabled, sandboxPoolWindowsError } from './config';
 import { fulfilled, KeyedBatcher, logBatchFailure, provenRolledBack, rejected } from './gateBatch';
 import type { RegionRoom } from './browsers/poolCapacity';
 import { PT_REGION } from './cpRegion';
+import { poolTiers } from './hostPools';
+import { landingRegionFor, normalizeToPublicRegion } from './regions';
 import { refuseWhen, refusalDetail, pipelinedTransaction } from './db/pipeline';
 import type { AuthCtx } from './auth';
 
@@ -690,6 +692,13 @@ async function saveWindowFills(): Promise<void> {
   } catch (e) { windowFillsDirty = true; throw e; }
 }
 
+/** The host each template is pinned to, if any, and its region. Unread (a database error): no pin known. */
+async function templateHomes(ids: string[]): Promise<Map<string, { hostId: string | null; region: string | null }>> {
+  const rows = await db.select({ id: templates.id, hostId: templates.hostId, region: templates.region }).from(templates)
+    .where(inArray(templates.id, ids)).catch(() => []);
+  return new Map(rows.map((t) => [t.id, t]));
+}
+
 /** Runs `retire` over `list` RETIRE_PARALLEL at a time, at most RETIRE_PER_PASS; the ids it retired. */
 async function retireAll(deps: KeeperDeps, list: Array<{ p: PooledSandbox; why: string }>): Promise<string[]> {
   const done: string[] = [];
@@ -748,8 +757,8 @@ export async function keepSandboxPoolsOnce(deps: KeeperDeps, now = Date.now()): 
   if (!needs.length) return { retired, started: 0, budget: 0 };
   if (held.size) await loadWindowFills(now).catch((e) => console.warn(`[sandbox-pool] reading window fills: ${(e as Error).message}`));
   // Read only here, on the leader: the create route that imports this module never needs it.
-  const { fillBudget, maxRegionShare, minFreeVcpu, regionRoom } = await import('./browsers/poolCapacity');
-  const room = await (deps.room ?? regionRoom)().catch(() => ({ allocatable: 0, free: 0 }));
+  const { fillBudget, fillPlaceable, maxRegionShare, minFreeVcpu, regionRoom } = await import('./browsers/poolCapacity');
+  const room: RegionRoom = await (deps.room ?? (() => regionRoom(needs.flatMap((x) => orgDefaultPool(x.orgId) ?? []))))().catch(() => ({ allocatable: 0, free: 0 }));
   const pooledCpu = kept.reduce((a, p) => a + (p.cpu ?? 0), 0);
   const unplacedCpu = kept.reduce((a, p) => a + (p.placed ? 0 : (p.cpu ?? 0)), 0);
   const share = maxRegionShare();
@@ -762,11 +771,20 @@ export async function keepSandboxPoolsOnce(deps: KeeperDeps, now = Date.now()): 
     const runs = await orgPoolUsage(db, orgId).then((u) => u.cpu).catch(() => Number.POSITIVE_INFINITY);
     orgCpu.set(orgId, runs + kept.filter((p) => p.orgId === orgId).reduce((a, p) => a + (p.cpu ?? 0), 0));
   }
+  // With a GPU host in the region a fill may have no host it can go to (poolCapacity.ts fillPlaceable): each
+  // bucket's pin and region are its template's, as the create route resolves them.
+  const homes = room.fleet ? await templateHomes(needs.map((x) => x.bucket.templateId)) : null;
+  const placeable = (orgId: string, b: Bucket) => {
+    const home = homes?.get(b.templateId);
+    return fillPlaceable(room, { pools: poolTiers({ pool: orgDefaultPool(orgId) }), hostId: home?.hostId ?? null,
+      region: landingRegionFor(normalizeToPublicRegion(b.region) ?? normalizeToPublicRegion(home?.region), PT_REGION) });
+  };
   let started = 0, all = [...orgInflight.values()].reduce((a, b) => a + b, 0);
   for (const { orgId, bucket, n } of needs) {
     const k = `${orgId} ${bucketKey(bucket)}`;
     const bo = backoff.get(k);
     if (bo && bo.until > now) continue;
+    if (!placeable(orgId, bucket)) continue;
     const orgCap = orgPoolLimits(orgId).maxTotalCpu;
     // A window fills its bucket once: what a burst claimed is made again only up to the org's own size.
     const win = held.get(k) ?? null;

@@ -2709,7 +2709,7 @@ const UNCARRIED_METADATA = new Set([
   'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
   'clonedFrom', 'forkedFrom', 'snapshotId',
   'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
-  'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
+  'autoRestoredAt', 'restoreFailedHosts', 'restoreFailedSince', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
   'restart', 'heals', 'healExhaustedAt',
   LIFETIME_KEY,
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
@@ -5319,6 +5319,8 @@ async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
   return c.json({ forked_from: id, memory: true, requested: count, forks }, 201);
 }
 
+const RESTORE_IN_PROGRESS = 'this sandbox is already being restored from its backup';
+
 export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
   // A caller is blocked on these: their statements stay warm whatever else is busy.
@@ -5496,6 +5498,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A sandbox warm-pool fill (sandboxPool.ts): platform inventory (metadata.pool, as a pooled browser's
     // sandbox) until a create claims it, keyed by its bucket.
     const poolMark = sandboxPoolMarkOf(c);
+    // Either kind of warm-pool fill is speculative: it never takes a GPU host
+    // (scheduler.ts excludeGpuHosts), where idle inventory would hold a GPU
+    // create's RAM and vCPUs. poolPlacementOf keeps it so for a re-placement.
+    const warmFill = serviceMeta?.pool === true || !!poolMark;
     if (poolMark) raw.metadata = { ...raw.metadata, pool: true, pool_key: poolMark };
     // The hard lifetime (sandboxTtl.ts): counted from the start of this create,
     // and written by the INSERT itself, so no committed sandbox ever lacks it.
@@ -7018,6 +7024,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       deferCapacityReconcile: defer,
       burstSpread,
       ramOvercommit,
+      ...(warmFill ? { excludeGpuHosts: true } : {}),
       // A Worker's first cell (a later one is pinned above) sets the host
       // every later one joins: it goes to the roomiest one, not where the
       // template already is nor where the queue is shortest (dev
@@ -7521,6 +7528,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // The pin names the host, not the pool: an unpooled create never
               // lands on a dedicated host, a strict pooled one never leaves its pool.
               pools: poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }),
+              excludeGpuHosts: warmFill,
               deferCapacityReconcile: deferral,
             }, tx)
           : await schedule(unpinnedPlacement(deferral, roomiest), tx);
@@ -10933,6 +10941,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('restore-from-backup', 'a backup holds the volume as it was then; delete the sandbox and create a new one on the volume');
       return err(c, e.status, e.code, e.message, e.extra);
     }
+    // Answered before a host is booked for it; the claim below decides a race.
+    const [now] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+    if (now?.state === 'restoring') return err(c, 409, 'restore_in_progress', RESTORE_IN_PROGRESS);
     // Prepaid-credit gate — restoring from backup boots new billable compute
     // (sixth spawn path; audit found it ungated). Same shape as /start/resume:
     // gate on the SANDBOX's org, no caller-role exemption.
@@ -11043,6 +11054,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (!locked || locked.orgId !== sbx.orgId || (locked.deletedAt && !lockedUndelete) || lockedUndelete !== undelete) {
           throw new AdmissionConflictError('restore_state_changed', 'sandbox restore eligibility changed while the request was being admitted; retry');
         }
+        // The row is the claim: the first restore holds it as 'restoring', placed on its host, and any other that
+        // was admitted beside it would queue a second command and book a second host.
+        if (locked.state === 'restoring') throw new AdmissionConflictError('restore_in_progress', RESTORE_IN_PROGRESS);
+        if (locked.hostId !== sbx.hostId) {
+          throw new AdmissionConflictError('restore_state_changed', 'the sandbox moved to another host while restore was being admitted; retry');
+        }
         if ((locked as any).backupS3Key !== bkKey) {
           throw new AdmissionConflictError('restore_state_changed', 'the sandbox backup changed while restore was being admitted; retry');
         }
@@ -11054,6 +11071,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           internalIp: null,
           state: 'restoring',
           errorMessage: null,
+          // The last restore's failed hosts and retry window are not this one's (reconcileRestoringFailures).
+          metadata: sqlExpr`COALESCE(metadata, '{}'::jsonb) - 'restoreFailedHosts' - 'restoreFailedSince'`,
           ...(undelete ? { deletedAt: null } : {}),
         }).where(eq(sandboxes.id, id));
 
@@ -14724,7 +14743,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           UPDATE ${sandboxes}
              -- DESTROY(user-delete-sandbox): the owner asked for this one.
              -- A row with no host goes straight to 'deleted': see below.
-             SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now(),
+             -- set_config notes, for the command below, that this row holds no capacity any more. It reads
+             -- the state in the SET, so it is the row this UPDATE locked and not an earlier snapshot of it.
+             SET state = CASE WHEN host_id IS NULL THEN 'deleted'
+                              WHEN set_config('pt.delete_capacity_freed', CASE WHEN state IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted') THEN id ELSE '' END, true) IS NOT NULL
+                              THEN 'stopping' END, deleted_at = now(),
                  secrets_epoch = secrets_epoch + CASE WHEN EXISTS (SELECT 1 FROM revoked) THEN 1 ELSE 0 END
            WHERE id = ${id} AND current_setting('pt.delete_admitted', true) = ${id}
           RETURNING (SELECT state      FROM prev) AS prev_state,
