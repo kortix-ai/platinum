@@ -53,7 +53,7 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
 import { boundedSecs, catchUpCapSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
          settlementTruncated,
-         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
+         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpuSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor } from './billingMeter';
 import { noteForgiven } from './billingSamplerCounters';
 
@@ -221,6 +221,8 @@ type BillRow = {
   unitPriceMicros: number;
   /** µ$ this row is worth, using the SAME scaling every reader applies. */
   micros: number;
+  /** On a GPU sandbox's cpu row (billingMeter.ts meterGpuSecs). */
+  gpuSecs?: number;
   /**
    * The instant this row is settled THROUGH, and therefore its `ts`.
    *
@@ -247,6 +249,8 @@ export type Spec = {
   cpu: number | null;
   ramMb: number | null;
   diskGb: number | null;
+  /** Read from the sandbox row by finalizeInterval; a caller need not pass it. */
+  gpus?: number | null;
 };
 
 // `num` and `boundedSecs` now live in billingMeter.ts, imported above. They are
@@ -288,7 +292,7 @@ export function buildRows(
     const cpuQty = meterCpuSecs(computeSecs, spec);
     if (cpuQty > 0) {
       rows.push({ ...common, ...computeTs, sizeClass: 'cpu', storageTier: null, quantity: cpuQty,
-                  unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices) });
+                  unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices), ...meterGpuSecs(computeSecs, spec) });
     }
     // Rounds to 0 only below 512/ramMb seconds (1s at the 256MB floor), which the
     // watermark makes self-correcting: an unbilled sub-second remainder stays in
@@ -333,6 +337,7 @@ async function insertRows(tx: any, rows: BillRow[], ts: Date, rowWrite: boolean)
     storageTier: r.storageTier,
     quantity: r.quantity,
     unitPriceMicros: r.unitPriceMicros,
+    gpuSecs: r.gpuSecs,
     ts: Number.isFinite(r.tsMs as number) ? new Date(r.tsMs as number) : ts,
   })));
 }
@@ -482,7 +487,7 @@ async function intervalReads(tx: any, sandboxId: string, orgId: string | null = 
       // Any root mount counts, ended or not: a delete may end the mount before
       // this flush runs, and the disk was the volume's for the whole interval.
       preparedDelete ? Promise.resolve([]) : tx.execute(sql`
-        SELECT 1 AS ok, billable_since,
+        SELECT 1 AS ok, billable_since, gpus,
                EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id AND m.mount_path = '/') AS root_volume
           FROM sandboxes WHERE id = ${sandboxId}`) as Promise<any[]>,
       // Separate statements on THIS connection, behind FOR UPDATE. READ
@@ -493,7 +498,7 @@ async function intervalReads(tx: any, sandboxId: string, orgId: string | null = 
       tx.execute(sql`
         SELECT id, bill_state, cpu, ram_mb, disk_gb,
                cpu_price_micros, ram_price_micros, storage_price_micros,
-               period_start::text AS period_start, settled_through::text AS settled_through
+               period_start::text AS period_start, settled_through::text AS settled_through, gpus
           FROM billing_usage_segments
          WHERE sandbox_id = ${sandboxId} AND ended_at IS NULL`) as Promise<any[]>,
     ]);
@@ -766,7 +771,7 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
         + 'finalized. Something is still holding this id — find it.');
       return NONE;
     }
-    const shape: Spec = alive.root_volume ? { ...spec, diskGb: 0 } : spec;
+    const shape: Spec = { ...spec, gpus: alive.gpus, ...(alive.root_volume ? { diskGb: 0 } : {}) };
 
     // No watermark and nothing to finalize: a sandbox that predates the watermark
     // table and was never sampled. Create one at endAt so future intervals are
@@ -820,6 +825,7 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
           storagePriceMicros: g.storage_price_micros == null ? null : Number(g.storage_price_micros),
           periodStartMs: new Date(g.period_start).getTime(),
           settledThroughMs: new Date(g.settled_through).getTime(),
+          gpus: Number(g.gpus),
         });
       }
     }
@@ -1015,7 +1021,7 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
           // segment it continues.
           computeTruncated: settlementTruncated(computeBaseMs, endMs, computeSecs),
           storageTruncated: settlementTruncated(storageBaseMs, endMs, storageSecs),
-          shape: { cpu: shape.cpu, ramMb: shape.ramMb, diskGb: shape.diskGb },
+          shape: { cpu: shape.cpu, ramMb: shape.ramMb, diskGb: shape.diskGb, gpus: num(shape.gpus) },
           prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
         }),
         billable,
