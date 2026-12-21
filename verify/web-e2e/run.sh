@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # The dashboard's browser control UI, end to end (dashboard-browsers.mjs; its header lists the settings).
+# DASH_E2E_SCRIPT=<file> runs another script here instead (home-phone-nav.mjs: the phone navigation).
 #
 #   verify/web-e2e/run.sh                                        # this checkout's web app, against Dev
 #   DASH_E2E_WEB_DIR=/path/to/worktree/apps/web verify/web-e2e/run.sh   # another branch's web app
@@ -32,4 +33,4 @@ fi
 
 export DASH_E2E_DEPS=$deps
 export DASH_E2E_WEB_DIR=$(cd "$web" && pwd)
-exec node "$here/dashboard-browsers.mjs" "$@"
+exec node "$here/${DASH_E2E_SCRIPT:-dashboard-browsers.mjs}" "$@"
