@@ -1,6 +1,6 @@
-// Apps: custom domains.
+// Apps: custom domains, volumes and the release command.
 import { describe, test, expect } from 'bun:test';
-import { Platinum, ValidationError } from '../src/index.js';
+import { AppDeploymentNotLiveError, Platinum, ValidationError } from '../src/index.js';
 
 type Call = { method: string; path: string; body?: any };
 
@@ -12,6 +12,33 @@ function client(answer: unknown = {}, status = 200) {
   }) as typeof fetch;
   return { pt: new Platinum({ token: 'tok', apiUrl: 'http://t', fetch: f }), calls };
 }
+
+describe('apps: volumes and the release command', () => {
+  test('create and update send them as given, and either alone is an edit', async () => {
+    const { pt, calls } = client();
+    const volumes = { '/data': 'my-vol', '/ref': { volume: 'vol_2', read_only: true, subdir: 'x' } };
+    await pt.apps.create({ slug: 'a', port: 1, volumes, release_cmd: ['bun', 'migrate'] });
+    for (const edit of [{ volumes }, { volumes: null }, { volumes: {} }, { release_cmd: ['bun', 'migrate'] }, { release_cmd: null }]) await pt.apps.update('app_1', edit);
+    expect(calls.map((c) => c.body)).toEqual([
+      { slug: 'a', port: 1, volumes, release_cmd: ['bun', 'migrate'] },
+      { volumes }, { volumes: null }, { volumes: {} }, { release_cmd: ['bun', 'migrate'] }, { release_cmd: null },
+    ]);
+  });
+
+  test('a Map or list of volumes is refused before any request: it would arrive as {} and remove every mount', async () => {
+    const { pt, calls } = client();
+    await expect(pt.apps.update('app_1', { volumes: new Map([['/d', 'v']]) as any })).rejects.toThrow(/volumes must be a plain object/);
+    await expect(pt.apps.create({ slug: 'x', port: 1, volumes: [] as any })).rejects.toThrow(/volumes must be a plain object/);
+    expect(calls).toHaveLength(0);
+  });
+
+  test('a waited release that failed after its command was sent says it may have run', async () => {
+    const { pt } = client({ redeploy_queued: true, deployment: { id: 'dpl_2', seq: 2, status: 'failed', error: 'x', release_cmd_may_have_run: true } });
+    const e = await pt.apps.update('app_1', { port: 2 }, { waitForLive: true }).catch((x) => x);
+    expect(e).toBeInstanceOf(AppDeploymentNotLiveError);
+    expect(e.deployment.release_cmd_may_have_run).toBe(true);
+  });
+});
 
 describe('apps: custom domains', () => {
   test('list, add, verify and remove hit their routes', async () => {
