@@ -210,6 +210,7 @@ const logs = defineCommand({
     process.stdout.write((typeof r === 'string' ? r : (r?.logs ?? JSON.stringify(r, null, 2))) + '\n');
   }),
 });
+
 const EXEC_TIMEOUT_S = 30;
 const EXEC_ARGS = {
   command: { type: 'positional', required: true, rest: true, description: 'A shell command in quotes, or after -- a program and its arguments, run as they are' },

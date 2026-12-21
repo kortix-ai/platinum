@@ -86,29 +86,32 @@ test('a flag it cannot use, or one typed before exec, is refused and nothing run
       [['exec', 'app_1', `${f}=`, 'echo', 'whoami'], `${f} needs a value`],
       [['exec', 'app_1', `${f}=`, '--', 'whoami'], `${f} needs a value`],
       [['exec', 'app_1', f, '--', 'whoami'], `${f} needs a value`],
-      [[`${f}=`, 'exec', 'app_1', '--', 'pwd'], `${f}= goes after \`pt app exec\``],
+      [[`${f}=`, 'exec', 'app_1', '--', 'pwd'], `${f} is in the wrong place`],
     ]),
-    [['--api-url=http://127.0.0.1:1', 'exec', 'app_1', '--', 'pwd'], '--api-url=http://127.0.0.1:1 goes after `pt app exec`'],
-    [['--profile', 'p', 'exec', 'app_1', '--', 'pwd'], '--profile goes after `pt app exec`'],
-    [['-q', 'exec', 'app_1', '--', 'pwd'], '-q goes after `pt app exec`'],
-    [['--cwd', '/x', 'exec', 'app_1', '--', 'pwd'], ''],
-    [['--profile', 'exec', 'rm', 'app_1'], '--profile goes after `pt app exec`'],
+    [['--api-url=http://127.0.0.1:1', 'exec', 'app_1', '--', 'pwd'], '--api-url is in the wrong place'],
+    [['--profile', 'p', 'exec', 'app_1', '--', 'pwd'], '--profile is in the wrong place'],
+    [['-q', 'exec', 'app_1', '--', 'ls', '--help'], '-q is in the wrong place'],
+    [['--cwd', '/x', 'exec', 'app_1', '--', 'pwd'], '--cwd is in the wrong place'],
+    [['--profile', 'exec', 'rm', 'app_1'], '--profile is in the wrong place'], [['--profile', 'rm', 'exec', 'app_1', '--', 'ls', '-h'], '--profile is in the wrong place'],
     [['exec', 'app_1', '--timeout', '0', '--', 'x'], '--timeout must be'], [['exec', 'app_1', '--timeout=-1', '--', 'x'], '--timeout must be'], [['exec', 'app_1', '--timeout', 'abc', '--', 'x'], '--timeout must be'],
-    [['exec', 'app_1', '--env', ',', '--', 'x'], '--env needs KEY=value'], [['exec', 'app_1', '--env', 'A', '--', 'x'], 'not KEY=value'],
+    [['exec', 'app_1', '--env', ',', '--', 'x'], '--env needs KEY=value'], [['exec', 'app_1', '--env', 'A', '--', 'x'], 'is not KEY=value'],
     [['exec', 'app_1', '--cwd', '/a', '--cwd', '/b', '--', 'x'], '--cwd was given more than once'], [['exec', 'app_1', 'ls', '-la'], 'unknown flag -l'],
-    [['exec', 'app_1'], 'which command?'], [['exec', 'app_1', '--'], 'which command?'], [['exec', 'app_1', '--', ''], 'which command?'],
+    [['exec', 'app_1'], 'COMMAND is missing'], [['exec', 'app_1', '--'], 'COMMAND is missing'], [['exec', 'app_1', '--', ''], 'COMMAND is missing'],
   ], async ([args, says]) => {
     const r = await pt('app', ...args);
     expect([args, r.code, r.err.includes(says) ? says : r.err, calls]).toEqual([args, 1, says, []]);
   });
 }, 60_000);
 
-test('help after -- is the command\'s for `pt app exec` typed just so, and ours everywhere else', async () => {
+test('help after -- is the command\'s for `pt app exec`, and ours everywhere else', async () => {
   for (const h of ['--help', '-h']) expect(await sent('app_1', '--', 'ls', h)).toEqual([{ cmd: ['ls', h] }]);
   calls = [];
+  await pt('-q', 'app', 'exec', 'app_1', '--', 'df', '-h');
+  expect(calls.map((c) => c.body)).toEqual([{ cmd: ['df', '-h'] }]);
+  calls = [];
   const lines = [
-    'app exec app_1 H', 'app exec H app_1 -- ls', 'app H exec app_1 -- ls', 'app -q exec app_1 -- ls H', 'app --profile p exec app_1 -- ls H', 'app --profile exec rm app_1 -- H', '--profile p app exec app_1 -- ls H',
-    'app rm app_1 -- H', 'app delete app_1 -- H', 'app --profile rm exec app_1 -- H', 'app stop app_1 -- H', 'app deploy app_1 -- H', 'app rm -- app_1 exec H',
+    'app exec app_1 H', 'app exec H app_1 -- ls', 'app H exec app_1 -- ls', 'H app exec app_1 -- ls',
+    'app rm app_1 -- H', 'app delete app_1 -- H', 'app stop app_1 -- H', 'app deploy app_1 -- H', 'app rm -- app_1 exec H',
     'sandbox exec sbx_1 -- ls H', 'sandbox exec H sbx_1 -- ls', 'sandbox rm sbx_1 -- H', 'sandbox --profile rm exec sbx_1 -- ls H',
     'runner run sbx_1 -- ls H', 'runner delete sbx_1 -- H', 'runner --profile delete run sbx_1 -- ls H',
     'box exec main -- ls H', 'box rm main -- H', 'box --profile rm exec main -- ls H', 'local exec -- ls H', 'local exec ls H',
