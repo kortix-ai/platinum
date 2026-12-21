@@ -58,7 +58,7 @@ import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platfo
 import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
 import { APP_TOKEN_HEADER, appAccessOf, checkAppAccess, stripAccessCookies, type AppAccess } from './apps/access';
-import { cacheRoute, forgetAppRoute, forgetPreviewRoute, forgottenSince, routeCache, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
+import { appRouteKey, cacheRoute, forgetAppRoute, forgetPreviewRoute, forgottenSince, routeCache, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
 import { edgeLeg, noteEdgeTlsFailure, parseEdgeTlsPin, type EdgeTlsPin } from './edgeTls';
 import { EDGE_TLS_HANDSHAKE_TIMEOUT_MS, EdgeTlsUnverified, handshakeFailure, pinnedTlsOptions, type EdgeLegTls } from '../../edge/src/guestWebSocket';
@@ -173,13 +173,13 @@ async function lookupAppRoute(slug: string, missKey?: string): Promise<RouteRow 
   // serving its slug after it was turned off (review 2026-11-16). Off, an app
   // host is a 404 without a database read.
   if (!cfgBool(K.APPS_ENABLED)) return null;
-  const key = 'app:' + slug;
+  const key = appRouteKey(slug);
   const c = routeCache.get(key);
-  const row = c && c.until > Date.now() ? c.row : await budgetedRouteQuery(key, missKey, () => queryAppRoute(slug, key, c));
+  const row = c && c.until > Date.now() ? c.row : await budgetedRouteQuery(key, missKey, () => queryAppRoute(slug, key));
   return row && !appsEnabled(row.orgId) ? null : row;
 }
 
-async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | undefined): Promise<RouteQueryResult> {
+async function queryAppRoute(slug: string, key: string): Promise<RouteQueryResult> {
   const now = Date.now();
   const readSeq = routeReadSeq();
   // LIMIT 2, not 1, so an ambiguous slug is DETECTABLE rather than silently
@@ -226,9 +226,10 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
        LIMIT 2
     `;
   } catch (e) {
-    // Same last-known-good fallback as sandbox routes: an app URL is the
-    // public face of a customer's deployment, and a DB stall must not 500 it.
-    return { row: serveStaleRoute(key, c, e), miss: false };
+    // No last-known-good fallback here, unlike a sandbox route: this row says who
+    // may open the app. A stale one would let in anyone the owner has since shut
+    // out, for as long as the database does not answer. 503 until it does.
+    throw new RouteUnavailableError(`${key}: ${(e as any)?.message ?? e}`);
   }
   // `s.deleted_at IS NULL` is part of the JOIN, not an afterthought: only a
   // claimant that can actually SERVE counts as a claimant. Without it, an org
@@ -373,8 +374,6 @@ type RouteRow = {
 };
 // The cache, and how a lifecycle write drops a sandbox from it: previewRouteCache.ts.
 type RouteCacheEntry = CacheEntry<RouteRow>;
-/** Drop the app at `<slug>` from this process's route cache, after a change to its access has committed. */
-export const evictAppRoute = (slug: string): void => forgetAppRoute(slug);
 export { ROUTE_CACHE_TTL_MS, ROUTE_CACHE_MAX_ENTRIES };
 
 // What users get from each host edge (edgeFailureWatch.ts, kortix-ai/platinum#3249).
@@ -427,7 +426,25 @@ export function forgetRoute(sbxId: string): void {
 }
 
 /**
- * How long a route stays usable AFTER its TTL when the database cannot answer.
+ * Apply a change to who may open an app, once it has committed: the next request
+ * reads the app again (never a cached route, nor the answer of a lookup that
+ * began before the change), and every open WebSocket to it is closed, since it
+ * was let in under the old rule. How many were open.
+ *
+ * This process only, as with forgetRoute: another control plane's cache lasts
+ * ROUTE_CACHE_TTL_MS, and sockets it holds stay open until they close.
+ */
+export function evictAppRoute(app: { id: string; slug: string }, reason: string): number {
+  forgetAppRoute(app);
+  routeQueries.delete(appRouteKey(app.slug));
+  const sockets = [...liveAppSockets.get(app.id) ?? []];
+  for (const ws of sockets) closeForGrant(ws, reason);
+  return sockets.length;
+}
+
+/**
+ * How long a sandbox route stays usable AFTER its TTL when the database cannot
+ * answer. An app route is never served stale (queryAppRoute).
  *
  * 2026-08-08: the CP's DB pool starved, and this lookup — which stands in front
  * of every byte of proxied sandbox traffic — threw the raw driver error:
@@ -815,6 +832,8 @@ export type SandboxProxyWSData = {
   previewPort?: number;
   previewToken?: string | null;
   judgedSeq?: number;
+  /** App hosts: the app whose access rule let this socket in. A change to the rule closes it (evictAppRoute). */
+  appId?: string;
   /**
    * The upgrade said it is plumbing (isPlumbing: the ptxp link's /link, /ports
    * and /mux), so neither it nor any frame on it resets the idle clock
@@ -1087,8 +1106,9 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
 
   // What the socket was let in on, so a later unexpose, rotate or revoke can end
   // it (rejudgeProxySockets). A private port's token passed privatePortVerdict above.
-  let grant: Pick<SandboxProxyWSData, 'previewPort' | 'previewToken' | 'judgedSeq'> = {};
-  if (!appHost) {
+  let grant: Pick<SandboxProxyWSData, 'previewPort' | 'previewToken' | 'judgedSeq' | 'appId'> = {};
+  if (route.appAccess) grant = { appId: route.appAccess.appId, judgedSeq };
+  else if (!appHost) {
     const isPublic = route.exposures[String(parsed!.port)]?.public === true;
     const token = isPublic ? null : extractPreviewToken(req.headers, url);
     grant = { previewPort: parsed!.port, previewToken: token, judgedSeq };
@@ -1137,6 +1157,8 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
 // (apps/edge/src/wsProxy.ts).
 type ProxySocket = import('bun').ServerWebSocket<SandboxProxyWSData>;
 const liveProxySockets = new Map<string, Set<ProxySocket>>();
+/** Every open socket to an app host, by app: closed when the app's access changes (evictAppRoute). */
+const liveAppSockets = new Map<string, Set<ProxySocket>>();
 
 /** How many open preview sockets this process holds to their grant (tests, diagnostics). */
 export function trackedProxySocketCount(sbxId?: string): number {
@@ -1148,12 +1170,23 @@ export function trackedProxySocketCount(sbxId?: string): number {
 
 function closeForGrant(ws: ProxySocket, reason: string, code = 1008): void {
   untrackProxySocket(ws);
-  console.log(`[sbx-proxy-ws] ${ws.data.sbxId}:${ws.data.previewPort}: closing an open preview socket ${code}: ${reason}`);
+  console.log(`[sbx-proxy-ws] ${ws.data.sbxId}:${ws.data.appId ?? ws.data.previewPort}: closing an open preview socket ${code}: ${reason}`);
   try { ws.close(code, reason); } catch {}
 }
 
 function trackProxySocket(ws: ProxySocket): void {
   const d = ws.data;
+  if (d.appId !== undefined) {
+    let open = liveAppSockets.get(d.appId);
+    if (!open) liveAppSockets.set(d.appId, open = new Set());
+    open.add(ws);
+    // The access changed after this socket was judged and before it opened: close
+    // it as the open ones were, once this open has attached its edge leg.
+    if (d.judgedSeq !== undefined && forgottenSince(d.appId, d.judgedSeq)) {
+      queueMicrotask(() => { if (liveAppSockets.get(d.appId!)?.has(ws)) closeForGrant(ws, 'the app\'s access changed'); });
+    }
+    return;
+  }
   if (d.previewPort === undefined) return;
   let set = liveProxySockets.get(d.sbxId);
   if (!set) liveProxySockets.set(d.sbxId, set = new Set());
@@ -1169,10 +1202,11 @@ function trackProxySocket(ws: ProxySocket): void {
 
 function untrackProxySocket(ws: ProxySocket): void {
   const d = ws.data;
-  const set = liveProxySockets.get(d.sbxId);
+  const [index, id] = d.appId !== undefined ? [liveAppSockets, d.appId] as const : [liveProxySockets, d.sbxId] as const;
+  const set = index.get(id);
   if (!set) return;
   set.delete(ws);
-  if (set.size === 0) liveProxySockets.delete(d.sbxId);
+  if (set.size === 0) index.delete(id);
 }
 
 /** Why an open socket's grant is gone under `route`, or null while it holds. The upgrade's rules (privatePortVerdict). */

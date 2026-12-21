@@ -35,7 +35,7 @@ import { Refused, platform } from '../apps/platform';
 import { PENDING, liveVmState, refreshAppState, type AppRow, type DeploymentRow } from '../apps/state';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { APP_ACCESS_MODES } from '../apps/access';
-import { forgetAppRoute } from '../previewRouteCache';
+import { evictAppRoute } from '../sandboxProxy';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
@@ -757,10 +757,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }).where(eq(apps.id, a.id)).returning();
       return [a, b!] as const;
     });
+    // Access is the proxy's, not a release's: it applies from the next request, and
+    // to sockets already open. Before anything else that could fail after the commit.
+    if (was.accessMode !== now.accessMode || !sameAs(was.accessSecretEnc, now.accessSecretEnc)) evictAppRoute(now, 'the app\'s access changed');
     await audit(auth, 'app.update', now.id, c);
-    // Access is the proxy's, not a release's: it applies from the next request,
-    // here at once and on another control plane within its route cache's second.
-    if (was.accessMode !== now.accessMode || !sameAs(was.accessSecretEnc, now.accessSecretEnc)) forgetAppRoute(now.slug);
 
     const changed = !sameAs(recipe(was), recipe(now));
     // An app that never deployed waits for its first deploy; a stopped one for its start.
@@ -784,12 +784,12 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!app) return c.json({ error: 'app not found' }, 404);
     // DESTROY(app-delete): the apps row; its VMs and templates are deleted by the deploy worker (app-retire-vm).
     await dbGlobal.update(apps).set({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null, updatedAt: new Date() }).where(eq(apps.id, app.id));
+    evictAppRoute(app, 'the app was deleted');
     // From here no release can go live: the switch refuses a deleted app. Its
     // releases are cancelled and everything they hold is deleted, retried until
     // it is gone. A control plane that dies between the two statements leaves
     // the rest to the worker's sweep.
     await releaseDeletedApp(app.id);
-    forgetAppRoute(app.slug);
     await audit(auth, 'app.delete', app.id, c);
     return c.json({ id: app.id, state: 'deleted' });
   })

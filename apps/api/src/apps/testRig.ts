@@ -44,7 +44,7 @@ export class Rig {
   constructor(readonly pg: Pg) {}
 
   async up(): Promise<void> {
-    this.edge = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req) => this.serve(req), idleTimeout: 60 });
+    this.edge = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req, srv) => this.serve(req, srv), idleTimeout: 60, websocket: { message(ws, m) { ws.send(m); } } });
     process.env.PT_EDGE_PORT = String(this.edge.port);
     const { appsRoute } = await import('../api/apps');
     const { apiOnError } = await import('../apiOnError');
@@ -127,7 +127,7 @@ export class Rig {
   }
 
   // ── the host edge, and the app behind it ────────────────────────────────
-  private async serve(req: Request): Promise<Response> {
+  private async serve(req: Request, srv: ReturnType<typeof Bun.serve>): Promise<Response> {
     const { decodeRouteHint } = await import('../../../edge/src/routeHint');
     const { buildForwardHeaders } = await import('../../../edge/src/forwardHeaders');
     const { parseSandboxHost } = await import('../../../edge/src/sandboxHost');
@@ -146,6 +146,8 @@ export class Rig {
     const fwd = buildForwardHeaders(req.headers, hint.publicHost ?? host, parsed, '203.0.113.9');
     // received: the headers as the control plane sent them, before this edge's own stripping.
     this.seen.push({ sandboxId: hint.id, path: new URL(req.url).pathname, host: fwd.get('host'), forwardedHost: fwd.get('x-forwarded-host'), received: Object.fromEntries(req.headers) });
+    // The app echoes what a WebSocket sends it.
+    if (req.headers.get('upgrade') && srv.upgrade(req, { data: undefined })) return undefined as unknown as Response;
     return new Response(`sandbox ${hint.id}`, { status: plan.status ?? 200, headers: { 'x-pt-edge-served': '1' } });
   }
 

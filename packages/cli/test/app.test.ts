@@ -63,6 +63,15 @@ describe('pt app', () => {
     expect(calls[0]!.body).toMatchObject({ access_mode: 'password', access_secret: 'open-sesame' });
   });
 
+  test('an access secret with nothing to protect is refused before the app exists', async () => {
+    for (const access of [[], ['--access', 'public']]) {
+      const r = await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', ...access, '--access-secret', 'open-sesame');
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain('--access-secret needs --access password or --access token');
+    }
+    expect(calls).toEqual([]);
+  });
+
   test('deploy --wait prints the log once and says it is live; a release that fails is a failure with its hint', async () => {
     const ok = await pt('deploy', 'app_1', '--image', 'nginx:1.28', '--wait');
     expect(calls[0]).toMatchObject({ method: 'POST', path: '/v1/apps/app_1/deploy', body: { source: { kind: 'image', image: 'nginx:1.28' } } });

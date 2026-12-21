@@ -39,7 +39,7 @@ export const LOGIN_BURST = 10;
 export const LOGIN_RATE_PER_S = 10 / 60;
 
 export type AccessVerdict =
-  /** Forward it. `dropAuthorization`: the Authorization header was this gate's token, not the app's. */
+  /** Forward it. `dropAuthorization`: the Authorization header carries this gate's token, so it is not the app's. */
   | { kind: 'allow'; dropAuthorization: boolean }
   /** Answer with this; nothing is forwarded. */
   | { kind: 'respond'; response: Response };
@@ -123,18 +123,22 @@ function cookieValues(cookieHeader: string | null, name: string): string[] {
   return out;
 }
 
+/** Stands for the app's own origin: a path that resolves here resolves to whatever host serves it. */
+const APP_ORIGIN = 'http://next.invalid';
+const isLocalPath = (p: string) => p.startsWith('/') && !p.startsWith('//') && !p.startsWith('/\\') && !/[\x00-\x1f\x7f]/.test(p);
+
 /**
  * A same-origin path to return to after the login, or '/'. Only a path on this
  * host: never `//host`, `/\host`, a scheme, or a control character a browser
- * strips (a tab or newline in `/\t/host` makes it `//host`).
+ * strips (a tab or newline in `/\t/host` makes it `//host`). What is judged is
+ * the path as it is sent: resolving dot segments turns `/.//host` into `//host`.
  */
 export function safeNext(next: string | null | undefined): string {
-  if (typeof next !== 'string' || next.length > 2048) return '/';
-  if (!next.startsWith('/') || next.startsWith('//') || next.startsWith('/\\') || /[\x00-\x1f\x7f]/.test(next)) return '/';
+  if (typeof next !== 'string' || next.length > 2048 || !isLocalPath(next)) return '/';
   try {
-    const u = new URL(next, 'http://next.invalid');
-    if (u.host !== 'next.invalid' || u.protocol !== 'http:') return '/';
-    return `${u.pathname}${u.search}${u.hash}`;
+    const u = new URL(next, APP_ORIGIN);
+    const path = `${u.pathname}${u.search}${u.hash}`;
+    return isLocalPath(path) && new URL(path, APP_ORIGIN).origin === APP_ORIGIN ? path : '/';
   } catch { return '/'; }
 }
 
@@ -172,7 +176,8 @@ ${error ? `<p class="err" role="alert">${escapeHtml(error)}</p>` : ''}
     headers: {
       'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
       'content-security-policy': LOGIN_PAGE_CSP, 'x-content-type-options': 'nosniff',
-      'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer',
+      // same-origin, not no-referrer: under that one a browser posts this form with `Origin: null`, which login() refuses.
+      'x-frame-options': 'DENY', 'referrer-policy': 'same-origin',
     },
   });
 }
@@ -195,17 +200,20 @@ async function readBounded(req: Request, max: number): Promise<string | null> {
   return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
-/** A login posted from another site is refused: nobody signs a visitor in on someone else's behalf. */
-function crossSite(req: Request): boolean {
+/**
+ * A login posted from another origin is refused: nobody signs a visitor in on
+ * someone else's behalf. The whole origin counts, scheme and port included.
+ */
+function crossSite(req: Request, url: URL): boolean {
   if (req.headers.get('sec-fetch-site')?.toLowerCase() === 'cross-site') return true;
   const origin = req.headers.get('origin');
   if (origin === null) return false;
-  try { return new URL(origin).host.toLowerCase() !== (req.headers.get('host') ?? '').toLowerCase(); }
+  try { return new URL(origin).origin !== new URL(`${isHttps(req, url) ? 'https' : 'http'}://${req.headers.get('host') ?? ''}`).origin; }
   catch { return true; }
 }
 
 async function login(req: Request, url: URL, access: AppAccess, secret: string | null): Promise<Response> {
-  if (crossSite(req)) {
+  if (crossSite(req, url)) {
     void req.body?.cancel().catch(() => {});
     return json(403, { error: 'a login must be posted from the app\'s own page', code: 'app_login_cross_site' });
   }
@@ -246,9 +254,11 @@ export async function checkAppAccess(req: Request, access: AppAccess | undefined
   if (access.mode === 'token') {
     if (secret !== null) {
       const header = req.headers.get(APP_TOKEN_HEADER);
-      if (header !== null && sameSecret(header.trim(), secret)) return { kind: 'allow', dropAuthorization: false };
       const bearer = bearerOf(req.headers.get('authorization'));
-      if (bearer !== null && sameSecret(bearer, secret)) return { kind: 'allow', dropAuthorization: true };
+      const byHeader = header !== null && sameSecret(header.trim(), secret);
+      const byBearer = bearer !== null && sameSecret(bearer, secret);
+      // Judged apart: a client that sends the token both ways leaves neither for the app.
+      if (byHeader || byBearer) return { kind: 'allow', dropAuthorization: byBearer };
     }
     void req.body?.cancel().catch(() => {});
     return { kind: 'respond', response: unauthorized({ 'www-authenticate': 'Bearer realm="app"' }) };

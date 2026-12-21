@@ -113,6 +113,10 @@ const create = defineCommand({
     if (!source) throw new CliError('give the app a source: --image nginx:1.27 or --repo https://github.com/me/app');
     const body: Record<string, unknown> = { ...firstBody(args), slug: args.slug, source, port: Number(args.port) };
     if (args.region) body.region = args.region;
+    // Never dropped: without a mode that uses it, the app would be created open to anyone.
+    if (args['access-secret'] !== undefined && (!args.access || args.access === 'public')) {
+      throw new CliError('--access-secret needs --access password or --access token', 'without one of them anyone can open the app');
+    }
     if (args.access) body.access_mode = args.access;
     const accessSecret = args['access-secret'] ?? process.env.PT_APP_ACCESS_SECRET;
     if (args.access && args.access !== 'public' && accessSecret) body.access_secret = accessSecret;

@@ -66,6 +66,22 @@ describe('token access', () => {
     // The app's own Authorization is its own: only the gate's token is held back.
     expect(rig.seen.at(-1)!.received.authorization).toBe('Basic app-own');
 
+    // Sent both ways, neither copy is left for the app.
+    const both = { 'x-pt-app-token': TOKEN, authorization: `Bearer ${TOKEN}` };
+    expect((await rig.request(a.slug, '/', { headers: both })).status).toBe(200);
+    expect(rig.seen.at(-1)!.received['x-pt-app-token']).toBeUndefined();
+    expect(rig.seen.at(-1)!.received.authorization).toBeUndefined();
+
+    const upstreamOf = async (headers: Record<string, string>) => {
+      const r = await upgrade(a.slug, headers);
+      return r.kind === 'upgrade' ? r.data.upstreamHeaders : null;
+    };
+    const wsBoth = await upstreamOf(both);
+    expect(wsBoth).not.toBeNull();
+    expect(wsBoth!.authorization).toBeUndefined();
+    expect(wsBoth!['x-pt-app-token']).toBeUndefined();
+    expect((await upstreamOf({ ...both, authorization: 'Basic app-own' }))!.authorization).toBe('Basic app-own');
+
     expect((await upgrade(a.slug, {})).kind).toBe('response');
     const ws = await upgrade(a.slug, { authorization: `Bearer ${TOKEN}` });
     expect(ws.kind).toBe('upgrade');
@@ -103,6 +119,8 @@ describe('password access', () => {
     expect(page.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
     expect(page.headers.get('x-content-type-options')).toBe('nosniff');
     expect(page.headers.get('cache-control')).toBe('no-store');
+    // no-referrer would make a browser post the form with `Origin: null`, which the login refuses.
+    expect(page.headers.get('referrer-policy')).toBe('same-origin');
     const body = await page.text();
     expect(body).toContain('action="/__pt_access/login"');
     expect(body).toContain('name="next" value="/dash?tab=1"');
@@ -170,7 +188,7 @@ describe('password access', () => {
   dbTest('the login goes back only to a path on the app, refuses other sites, and is rate limited', async () => {
     const a = await liveApp({ access_mode: 'password', access_secret: 'hunter2-hunter2' });
     const host = `${a.slug}.apps.sbx.test`;
-    for (const next of ['//evil.com', '/\\evil.com', 'https://evil.com', '/\t/evil.com', 'javascript:alert(1)']) {
+    for (const next of ['//evil.com', '/\\evil.com', 'https://evil.com', '/\t/evil.com', 'javascript:alert(1)', '/.//evil.com', '/a/..//evil.com']) {
       const r = await rig.request(a.slug, '/__pt_access/login', form({ password: 'hunter2-hunter2', next }));
       expect(r.status).toBe(303);
       expect(r.headers.get('location')).toBe('/');
@@ -180,7 +198,12 @@ describe('password access', () => {
     expect(cross.headers.get('set-cookie')).toBeNull();
     const fetchSite = await rig.request(a.slug, '/__pt_access/login', form({ password: 'hunter2-hunter2' }, { 'sec-fetch-site': 'cross-site' }));
     expect(fetchSite.status).toBe(403);
-    const same = await rig.request(a.slug, '/__pt_access/login', form({ password: 'hunter2-hunter2' }, { origin: `https://${host}`, 'sec-fetch-site': 'same-origin' }));
+    // The whole origin: the same host over the other scheme, or on another port, is another origin.
+    const https = { 'x-forwarded-proto': 'https' };
+    for (const headers of [{ origin: `https://${host}` }, { ...https, origin: `http://${host}` }, { ...https, origin: `https://${host}:8443` }, { origin: 'null' }]) {
+      expect((await rig.request(a.slug, '/__pt_access/login', form({ password: 'hunter2-hunter2' }, headers))).status).toBe(403);
+    }
+    const same = await rig.request(a.slug, '/__pt_access/login', form({ password: 'hunter2-hunter2' }, { ...https, origin: `https://${host}`, 'sec-fetch-site': 'same-origin' }));
     expect(same.status).toBe(303);
     const big = await rig.request(a.slug, '/__pt_access/login', form({ password: 'x'.repeat(9000) }));
     expect(big.status).toBe(413);
@@ -224,15 +247,83 @@ describe('the access setting', () => {
     expect(open.body).toMatchObject({ access_mode: 'public', has_access_secret: false });
     expect((await rig.app(a.id)).access_secret_enc).toBeNull();
     expect((await rig.request(a.slug)).status).toBe(200);
+    // Its VM's own preview URL is no way around the rule: the VM exposes no port.
+    const [vm] = await pg`SELECT exposed_ports, metadata->'exposures' AS exposures FROM sandboxes WHERE id = ${a.sbx}`;
+    expect(vm!.exposed_ports ?? []).toEqual([]);
+    expect(vm!.exposures ?? {}).toEqual({});
     // None of it was a release.
     expect((await pg`SELECT count(*)::int AS n FROM app_deployments WHERE app_id = ${a.id}`)[0]!.n).toBe(1);
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 });
 
+describe('an open WebSocket', () => {
+  dbTest('is closed when the access it was let in under changes, and by nothing else', async () => {
+    const { resolveSandboxWebSocketUpgrade, prepareSandboxProxyUpstream, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream, drainSandboxProxy } = await import('../sandboxProxy');
+    const { appHost } = await import('../appDomain');
+    // server.ts's upgrade. The client cannot set Host, so the app's rides in the query.
+    const cp = Bun.serve<import('../sandboxProxy').SandboxProxyWSData>({
+      port: 0, hostname: '127.0.0.1',
+      async fetch(req, srv) {
+        const slug = new URL(req.url).searchParams.get('slug');
+        if (!slug) return new Response('not a test socket', { status: 400 });
+        const headers = new Headers(req.headers);
+        headers.set('host', appHost(slug));
+        const r = await resolveSandboxWebSocketUpgrade(new Request(`http://${appHost(slug)}/ws`, { headers }));
+        if (r.kind === 'response') return r.response;
+        const up = await prepareSandboxProxyUpstream(r.data);
+        if (!up.ok) { r.data.release?.(); return up.response; }
+        return srv.upgrade(req, { data: r.data }) ? undefined : new Response('upgrade failed', { status: 500 });
+      },
+      websocket: {
+        open(ws) { openSandboxProxyUpstream(ws); }, message(ws, m) { forwardSandboxProxyMessage(ws, m); },
+        drain(ws) { drainSandboxProxy(ws); }, close(ws, code, reason) { closeSandboxProxyUpstream(ws, code, reason); },
+      },
+    });
+    const connect = async (slug: string, headers: Record<string, string> = {}) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${cp.port}/?slug=${slug}`, { headers } as any);
+      const s = { closed: null as null | { code: number; reason: string }, last: '', echo: async (m: string) => { ws.send(m); await rig.until(`the echo of ${m}`, async () => s.last === m); } };
+      ws.onmessage = (e) => { s.last = String(e.data); };
+      ws.onclose = (e) => { s.closed = { code: e.code, reason: e.reason }; };
+      await rig.until('the socket to open', async () => ws.readyState === WebSocket.OPEN);
+      return s;
+    };
+    const a = await liveApp({});
+    const other = await liveApp({});
+    try {
+      const bystander = await connect(other.slug);
+      const shut = async (s: Awaited<ReturnType<typeof connect>>, why = "the app's access changed") => {
+        await rig.until('the socket to be closed', async () => s.closed, 3000);
+        expect(s.closed).toEqual({ code: 1008, reason: why });
+      };
+      const open = await connect(a.slug);
+      await open.echo('one');
+      await rig.call('PATCH', `/${a.id}`, { name: 'renamed' });
+      await open.echo('two');
+
+      await rig.call('PATCH', `/${a.id}`, { access_mode: 'token', access_secret: TOKEN });
+      await shut(open);
+      const byToken = await connect(a.slug, { 'x-pt-app-token': TOKEN });
+      await byToken.echo('three');
+      const next = [...TOKEN].reverse().join('');
+      await rig.call('PATCH', `/${a.id}`, { access_secret: next });
+      await shut(byToken);
+      const byNext = await connect(a.slug, { 'x-pt-app-token': next });
+      await rig.call('DELETE', `/${a.id}`);
+      await shut(byNext, 'the app was deleted');
+
+      await bystander.echo('still here');
+      expect(bystander.closed).toBeNull();
+    } finally { await cp.stop(true); }
+    await rig.call('DELETE', `/${other.id}`);
+    for (const x of [a, other]) await rig.settled(x.id);
+  });
+});
+
 test('a return path is a path on this host, or /', () => {
-  for (const ok of ['/', '/a/b?c=1#d', '/%2F%2Fx']) expect(safeNext(ok)).toBe(ok);
-  for (const bad of ['//evil.com', '/\\evil.com', '/\t/evil.com', '/\n/evil.com', 'https://evil.com', 'evil', '', null, '/' + 'a'.repeat(3000)]) {
+  for (const ok of ['/', '/a/b?c=1#d', '/%2F%2Fx', '/a?u=//b']) expect(safeNext(ok)).toBe(ok);
+  expect(safeNext('/a/../b')).toBe('/b');
+  for (const bad of ['//evil.com', '/\\evil.com', '/\t/evil.com', '/\n/evil.com', '/.//evil.com', '/..//evil.com', '/a/..//evil.com', '/.\\/evil.com', '/%2e//evil.com', 'https://evil.com', 'evil', '', null, '/' + 'a'.repeat(3000)]) {
     expect(safeNext(bad as any)).toBe('/');
   }
 });
