@@ -305,7 +305,7 @@ async function currentTemplate(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BR
   return keep ? keptTemplate(kind, vcpu) : readCurrentTemplate(kind, vcpu);
 }
 async function readCurrentTemplate(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU) {
-  const [t] = await db.select({ id: templates.id, state: templates.state, region: templates.region }).from(templates)
+  const [t] = await db.select({ id: templates.id, state: templates.state, region: templates.region, hostId: templates.hostId }).from(templates)
     .where(and(isNull(templates.orgId), eq(templates.name, kindSpec(kind, vcpu).template), inArray(templates.state, ['ready', 'building'])))
     .orderBy(sql`CASE ${templates.state} WHEN 'ready' THEN 0 ELSE 1 END`, desc(templates.createdAt)).limit(1);
   return t ?? null;
@@ -2378,6 +2378,12 @@ function ownRegion(): string | null {
 export async function poolBucketAdmits(orgId: string, b: PoolBucket): Promise<boolean> {
   const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
   return poolAdmits(orgId, b, poolRegion(t?.region ?? null));
+}
+
+/** Where a fill of the bucket is placed: its region, and the one host its template is pinned to, if any. */
+export async function poolFillTarget(orgId: string, b: PoolBucket): Promise<{ region: string | null; hostId: string | null }> {
+  const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
+  return { region: poolRegion(t?.region ?? null), hostId: t?.hostId ?? null };
 }
 
 /** The key the org's pool of a bucket has now (warmPool.ts poolClass), or null while the bucket's

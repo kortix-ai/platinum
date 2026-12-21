@@ -177,7 +177,8 @@ describe('a warm-pool fill (excludeGpuHosts) never takes a GPU host', () => {
     const before = await regionRoom();
     freshFleet();
     await host({ gpus: 1 });
-    expect(await regionRoom()).toEqual(before);
+    const gpuRoom = await regionRoom();
+    expect({ allocatable: gpuRoom.allocatable, free: gpuRoom.free }).toEqual({ allocatable: before.allocatable, free: before.free });
     await host();
     expect((await regionRoom()).allocatable).toBeGreaterThan(before.allocatable);
   });

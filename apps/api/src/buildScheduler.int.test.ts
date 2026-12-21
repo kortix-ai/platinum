@@ -246,6 +246,22 @@ dbTest('a move skips full and lineage-avoided hosts without a GPU for a GPU host
   expect(await buildMoveTarget(lineage, src2)).toBe(gpu2);
 });
 
+dbTest('a first pick takes a healthy GPU host over a host without one the lineage keeps failing on', async () => {
+  await isolate();
+  const bad = await host();
+  const gpu = await host();
+  await pg!`UPDATE hosts SET gpu_total = 1 WHERE id = ${gpu}`;
+  const pick = async () => (await pickHealthyBuildHost(REGION, null, { avoidHostIds: [bad] }))?.id;
+  expect(await pick()).toBe(gpu);
+  // Another host without a GPU still comes before the GPU host, and a cordoned GPU host after every other.
+  const good = await host();
+  await build(good, { status: 'in_progress' });
+  expect(await pick()).toBe(good);
+  await pg!`UPDATE hosts SET state = 'draining' WHERE id = ${good}`;
+  await pg!`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"cordoned":"true"}'::jsonb WHERE id = ${gpu}`;
+  expect(await pick()).toBe(bad);
+});
+
 dbTest('a host without a GPU and with a free slot still beats a GPU host for a move', async () => {
   await isolate();
   const src = await host();

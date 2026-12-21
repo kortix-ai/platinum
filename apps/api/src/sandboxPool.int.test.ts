@@ -493,3 +493,83 @@ dbTest('a warm-pool fill never lands on a GPU host, pinned template or not; a re
     await pg`UPDATE hosts SET gpu_total = 0 WHERE id = ${host}`;
   }
 });
+
+// Both keepers with their real room read and fills that go through the real create route: before, each
+// refused fill was a sandbox.create.no_capacity row, and alert-cron paged it as a customer's.
+dbTest('on a fleet whose only host has a GPU neither keeper starts a fill or records a denial, and creates still place', async () => {
+  const { routeDeps } = await import('./sandboxPool');
+  const { keepWarmPoolsOnce, __resetWarmPoolForTests } = await import('./browsers/warmPool');
+  const { internalRequest } = await import('./compat/core/dispatch');
+  const { gather, readConfig } = await import('../scripts/alert-cron');
+  const { flushAudit } = await import('./audit');
+  const P = `fast-gpufleet-${process.pid}`;
+  const cpuHost = `${host}_cpu`;
+  const pinned = await makeTemplate(pg, { hostId: host });
+  await pg`UPDATE templates SET org_id = NULL WHERE id = ${pinned}`;
+  let browserFills = 0;
+  const poolFill = () => internalRequest<any>(poolModule.poolAuth(org), 'POST', '/', { template: tpl }, undefined,
+    { browser_id: 'brw_01ARZ3NDEKTSV4RRFFQ69G5FAW', pool: true });
+  const browserDeps = {
+    keyFor: async () => 'headless/gpufleet', admits: async () => true, retire: async () => false,
+    fill: async () => { browserFills++; const r = await poolFill(); if (r.status >= 300) throw new Error(`HTTP ${r.status}`); return ''; },
+  };
+  const denials = async () => {
+    await new Promise((r) => setTimeout(r, 200));   // the refusal's audit row is queued off the answer's path
+    await flushAudit();
+    return Number((await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${org} AND action = 'sandbox.create.no_capacity'`)[0].n);
+  };
+  const alerting = async () => (await gather(pg, readConfig({}))).metrics.userFacingDenials as number;
+  const orgCfg = { sandboxWarmPool: 2, browserWarmPool: true, maxTotalCpu: 1000, maxTotalRamMb: 4_000_000, maxTotalDiskGb: 100_000 };
+  const sandboxFills = async (b: Bucket = bucket()) => {
+    __resetSandboxPoolForTests();
+    await pg`INSERT INTO region_state (key, value, updated_by) VALUES (${DEMAND_KEY}, ${pg.json({ [org]: { [bucketKey(b)]: Date.now() } })}, 'test')
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+    const real = await routeDeps();
+    return (await keepSandboxPoolsOnce({ ...real, retire: async () => false })).started;
+  };
+  const settings: Array<[string, unknown]> = [['flags.browsers_enabled', true], ['browsers.warm_pool_size', 2],
+    ['browsers.warm_pool_buckets', 'headless'], ['browsers.warm_pool_idle_minutes', 0]];
+  for (const [k, v] of settings) __setConfigValueForTest(k as any, v);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: orgCfg });
+  try {
+    await pg`UPDATE hosts SET gpu_total = 1, cpu_total = 512, cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, last_heartbeat = now() WHERE id = ${host}`;
+    const before = await denials(), alertBefore = await alerting();
+    __resetWarmPoolForTests();
+    expect((await keepWarmPoolsOnce(browserDeps)).started).toBe(0);
+    expect(await sandboxFills()).toBe(0);
+    expect(browserFills).toBe(0);
+    expect((await post({ template: tpl })).status).toBeLessThan(300);
+    expect(await denials()).toBe(before);
+    expect(await alerting()).toBe(alertBefore);
+    // The control: one such fill let through is refused, recorded, and counted by the alert.
+    expect((await poolFill()).status).toBe(503);
+    expect(await denials()).toBe(before + 1);
+    expect(await alerting()).toBe(alertBefore + 1);
+
+    // A host without a GPU in the org's default pool: its sandbox fills go there. A browser names no pool.
+    await pg`INSERT INTO hosts (id, region, zone, public_ip, state, pool, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, family, proxy_reachable, secret_policy_v, metadata)
+             SELECT ${cpuHost}, region, zone, '203.0.113.92', 'ready', ${P}, cpu_total, ram_total_mb, disk_total_gb, now(), now(), family, true, 0, metadata FROM hosts WHERE id = ${host}`;
+    expect(await sandboxFills()).toBe(0);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { ...orgCfg, pools: [P], defaultPool: P } });
+    expect(await sandboxFills()).toBe(2);
+    __resetWarmPoolForTests();
+    expect((await keepWarmPoolsOnce(browserDeps)).started).toBe(0);
+    // The same host in the general fleet: both fill, but never from a template that lives on the GPU host.
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: orgCfg });
+    await pg`UPDATE hosts SET pool = 'general' WHERE id = ${cpuHost}`;
+    expect(await sandboxFills({ ...bucket(), templateId: pinned })).toBe(0);
+    __resetWarmPoolForTests();
+    expect((await keepWarmPoolsOnce({ ...browserDeps, target: async () => ({ region: null, hostId: host }) })).started).toBe(0);
+    __resetWarmPoolForTests();
+    expect((await keepWarmPoolsOnce(browserDeps)).started).toBe(2);
+    expect(await denials()).toBe(before + 1);
+  } finally {
+    for (const [k] of settings) __setConfigValueForTest(k as any, undefined);
+    __resetWarmPoolForTests();
+    await pg`UPDATE hosts SET gpu_total = 0 WHERE id = ${host}`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE host_id = ${cpuHost})`;
+    await pg`DELETE FROM host_commands WHERE host_id = ${cpuHost}`;
+    await pg`DELETE FROM sandboxes WHERE host_id = ${cpuHost}`;
+    await pg`DELETE FROM hosts WHERE id = ${cpuHost}`;
+  }
+}, 60_000);
