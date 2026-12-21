@@ -1,28 +1,165 @@
 // A release's log only grows, so a cursor into it never jumps.
 // Run: bun test src/apps/log.test.ts
 import { describe, expect, test } from 'bun:test';
-import { endedLog, logPage, logText, newLogText, uncut } from './log';
+import { buildLogsForCompletion } from '../buildRetry';
+import { endedLog, isCut, logPage, logText, newLogText, uncut } from './log';
 import { redact } from './redact';
 
-describe('following a build through a window that slides and is rewritten', () => {
+/** A look at a window, as followBuildLog takes it. */
+const look = (have: string, window: string, ended = false, secrets: string[] = []) => have + newLogText(have, ended ? endedLog(window, secrets) : redact(uncut(window), secrets, true), ended, isCut(window));
+
+describe('following a build through a window that slides', () => {
   test('each look adds only what is new, and together they are the whole output', () => {
     const lines = Array.from({ length: 4000 }, (_, i) => `line ${i} ${'x'.repeat(i % 60)}\n`);
     let out = '', have = '';
     for (const l of lines) {
       out += l;
-      if (out.length % 7 === 0) have += newLogText(have, out.slice(-32768));
+      if (out.length % 7 === 0) have = look(have, out.slice(-32768));
     }
-    have += newLogText(have, out.slice(-32768));
-    expect(have).toBe(out);
+    expect(look(have, out.slice(-32768), true)).toBe(out);
   });
-  test('more than a window between two looks is marked, not glued together', () => {
+  test('it meets the log however little is left of what was seen', () => {
+    const out = Array.from({ length: 12_000 }, (_, i) => `line ${i}\n`).join('');
+    for (const left of [12, 40, 399, 401, 5000]) expect(look(look('', out.slice(0, 32000)), out.slice(0, 32000 - left + 32768).slice(-32768), true)).toBe(out.slice(0, 32000 - left + 32768));
+  });
+  test('more than a window between two looks is marked, and all of the window follows', () => {
     expect(newLogText('a'.repeat(500), 'b'.repeat(500))).toBe(`\n…\n${'b'.repeat(500)}`);
+    const have = look('', 'STEP 1\nSTEP 2\n'), window = `cut in ${'the middle\n'.repeat(3000)}`.slice(0, 32768);
+    expect(look(have, window, true)).toBe(`${have}\n…\n${window.slice(4)}`);
   });
-  test('the rewritten summary of an ended build adds its failure line, once', () => {
-    const have = 'STEP 1\nboom\n';
-    const more = newLogText(have, '---- podman build ----\nSTEP 1\nother\n\n[build failed] exit 1', true);
-    expect(more).toBe('\n[build failed] exit 1\n');
-    expect(newLogText(have + more, '---- podman build ----\nSTEP 1\nother\n\n[build failed] exit 1', true).replace(/\s/g, '')).toBe('');
+  test('a line that says the same as an earlier one is not lost, and neither is a long one', () => {
+    for (const [first, all] of [['Step 1/3', 'Step 1/3\nStep 2/3\nStep 3/3\n'], ['ok\n', 'ok\nok\nok\ndone\n'], ['', 'x'.repeat(32_767)], ['a\n', `a\n${'y'.repeat(31_000)}\n`]] as const) {
+      expect(look(look('', first), all, true)).toBe(all);
+    }
+  });
+  test('a build that began again on another host is followed from its beginning, once', () => {
+    let have = 'STEP 1\nSTEP 2\n';
+    for (const w of ['STEP 1\n', 'STEP 1\nother\n', 'STEP 1\nother\nmore\n']) have = look(have, w);
+    expect(have).toBe('STEP 1\nSTEP 2\n\n…\nSTEP 1\nother\nmore\n');
+  });
+});
+
+describe('the summary of an ended build', () => {
+  // As hosts/host-agent templates.go writes it for a build from a repository.
+  type Phases = { clone: string; nixpacks?: string; podman?: string; script?: string; fail?: string };
+  const HEREDOCS = '\x1b[36m▶\x1b[0m Expanded Dockerfile heredocs (podman 4.9 lacks native support)\n\x1b[36m▶\x1b[0m 2 build variable(s) in the environment of 3 RUN step(s)\n';
+  const summary = (p: Phases) => {
+    let logs = `---- git clone (https://git.test/a/b) ----\n${p.clone}`;
+    if (p.nixpacks !== undefined) logs += `\n---- nixpacks (framework detect) ----\n${p.nixpacks}`;
+    if (p.podman !== undefined) logs += `\n---- podman build ----\n${p.podman}`;
+    if (p.script !== undefined) logs += `\n---- template-from-docker.sh ----\n${p.script}`;
+    const bytes = Buffer.from(logs), end = bytes.subarray(Math.max(0, bytes.length - 32768)).toString();
+    const sent = bytes.length <= 32768 ? logs : p.script === undefined ? end : `…(truncated)…\n${end}`;
+    return buildLogsForCompletion(p.fail === undefined, sent, p.fail)!;
+  };
+  const stream = (p: Phases) => `${p.clone}${p.nixpacks ?? ''}${HEREDOCS}${p.podman ?? ''}${p.script ?? ''}`;
+  const FAILED: Phases = { clone: 'Cloning into repo\n', podman: 'STEP 1/2: FROM a\nSTEP 2/2: RUN make\nmissing header.h\n', fail: 'podman build: exit status 1' };
+  const BUILT: Phases = { clone: 'Cloning into repo\n', nixpacks: 'node 20\n', podman: 'STEP 1/1: FROM a\nCOMMIT\n', script: 'mkfs\nsealed\n' };
+
+  test('adds what came after the last look, wherever that was, and says nothing twice', () => {
+    for (const p of [FAILED, BUILT]) {
+      const live = stream(p), end = summary(p);
+      const note = live.indexOf(HEREDOCS);
+      for (let at = 0; at <= live.length; at++) {
+        if (at > note && at < note + HEREDOCS.length) continue; // the host sends its own line whole
+        const seen = look('', live.slice(0, at)), all = look(seen, end, true);
+        const told = all.replace(HEREDOCS, '').replace(/\n?---- .* ----\n/g, '');
+        expect(told).toBe(`${p.fail ? live.trimEnd() : live}${p.fail ? `\n\n[build failed] ${p.fail}` : ''}`.replace(HEREDOCS, ''));
+        expect(all).toStartWith(seen);
+      }
+    }
+  });
+  test('keeps the last step and its diagnostic when they were never looked at', () => {
+    const all = look(look('', 'Cloning into repo\nSTEP 1/2: FROM a\n'), summary(FAILED), true);
+    expect(all).toBe('Cloning into repo\nSTEP 1/2: FROM a\nSTEP 2/2: RUN make\nmissing header.h\n\n[build failed] podman build: exit status 1');
+  });
+  test('that does not line up follows whole, after a line that says so', () => {
+    const end = summary(FAILED), seen = look('', 'something else\n');
+    expect(look(seen, end, true)).toBe(`something else\n\n…\n${end}`);
+    expect(look(look(seen, end, true), end, true)).toBe(look(seen, end, true));
+  });
+  test('a line that reads like a heading is the build\'s own when the build printed it', () => {
+    for (const line of ['---- git clone (x) ----', '---- nixpacks (framework detect) ----', '---- podman build ----', '---- template-from-docker.sh ----']) {
+      for (const before of ['', '\n']) {
+        const p = { ...FAILED, podman: `STEP 1/2: FROM a\nSTEP 2/2: RUN make\n${before}${line}\nmissing header.h\n` }, live = stream(p);
+        const looks = [...live.matchAll(/\n/g)].map((m) => m.index + 1);
+        for (const at of looks) {
+          const all = look(look('', live.slice(0, at)), summary(p), true);
+          expect(all).toContain(`RUN make\n${before}${line}\nmissing header.h`);
+        }
+      }
+    }
+  });
+  test('a build that began again shows what was different, a line of its script too', () => {
+    const attempt = (mb: number): Phases => ({ ...BUILT, script: `\n\x1b[36m▶\x1b[0m ${mb} MB free\nunpacked\nsealed\n` }); // as template-from-docker.sh prints them
+    const first = stream(attempt(3000));
+    const all = look(look('', first.slice(0, first.indexOf('sealed'))), summary(attempt(6000)), true);
+    expect(all).toContain('3000 MB free');
+    expect(all).toContain('6000 MB free');
+  });
+  test('costs no more for text made of unfinished headings', () => {
+    const next = `${'---- git clone ('.repeat(2000)}\nend\n`, have = `${'---- git clone ('.repeat(16_000)}\n`;
+    const at = performance.now();
+    for (const h of [have, `${have}${next}`, '---- git clone (x) ----\n'.repeat(10_000)]) for (const ended of [true, false]) look(h, next, ended);
+    expect(performance.now() - at).toBeLessThan(1000);
+  });
+  const numbered = (n: number, what: string) => Array.from({ length: n }, (_, i) => `${what} ${i} ${'x'.repeat(i % 60)}\n`).join('');
+  test('a build longer than it holds ends with every line once, wherever it was last looked at', () => {
+    for (const p of [
+      { clone: numbered(20, 'clone'), nixpacks: numbered(30, 'plan'), podman: numbered(1500, 'step'), script: numbered(80, 'bake') },
+      { clone: numbered(20, 'clone'), nixpacks: numbered(300, 'plan'), podman: numbered(300, 'step'), script: numbered(300, 'bake') },
+    ] as Phases[]) {
+      const live = stream(p), end = summary(p);
+      expect(end).toStartWith('…(truncated)…');
+      expect(end).toContain('---- template-from-docker.sh ----');
+      for (const back of [0, 1, 5, 40, 79, 80, 81, 200]) {
+        const ends = [0, ...[...live.matchAll(/\n/g)].map((m) => m.index + 1)];
+        let have = '';
+        for (const at of [20_000, 40_000, 60_000].filter((n) => n < ends.at(-1 - back)!)) have = look(have, live.slice(0, live.indexOf('\n', at) + 1).slice(-32768));
+        have = look(have, live.slice(0, ends.at(-1 - back)).slice(-32768));
+        const told = look(have, end, true).split('\n').filter((l) => /^(clone|plan|step|bake) /.test(l));
+        expect(told).toEqual(live.replace(HEREDOCS, '').trimEnd().split('\n'));
+      }
+    }
+  });
+  test('one whose last lines are in it twice is not joined there: it follows whole', () => {
+    const block = numbered(25, 'again');
+    const p: Phases = { clone: 'c\n', podman: `${numbered(1500, 'step')}${block}${numbered(5, 'between')}`, script: `${numbered(20, 'bake')}${block}end\n` };
+    const live = stream(p), have = look('', live.slice(0, live.lastIndexOf('end\n')).slice(-32768));
+    const all = look(have, summary(p), true);
+    expect(all).toContain('\n…\n');
+    expect(all).toEndWith('end\n');
+  });
+  test('one that only repeats, later, what the log ends with loses nothing that came before that', () => {
+    const block = numbered(25, 'again');
+    const p: Phases = { clone: 'c\n', podman: `${block}${numbered(1500, 'step')}`, script: `${numbered(20, 'bake')}${block}end\n` };
+    const have = look('', `c\n${HEREDOCS}${block}`), end = summary(p);
+    expect(end.split(block)).toHaveLength(2);
+    expect(look(have, end, true)).toBe(`${have}\n…\n${look('', end, true)}`);
+  });
+  test('loses and repeats no line of any build, however long, whenever it is looked at', () => {
+    let seed = 11;
+    const r = (n: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return (seed >> 8) % n; };
+    for (let run = 0; run < 300; run++) {
+      let n = 0;
+      const lines = (max: number) => Array.from({ length: r(max) }, () => `line ${n++} ${'é'.repeat(r(3))}${'x'.repeat(r(80))}\n`).join('');
+      const long = run % 2 ? 900 : 60;
+      const p: Phases = { clone: lines(10), ...(r(2) ? { nixpacks: lines(20) } : {}), podman: lines(long), ...(r(2) ? { script: lines(long) } : { fail: 'exit status 1' }) };
+      const live = stream(p);
+      let have = '';
+      // The host sends whole lines.
+      for (let at = r(9000); at < live.length; at += 1 + r(24_000)) { at = live.indexOf('\n', at) + 1; have = look(have, live.slice(0, at).slice(-32768)); }
+      const all = look(have, summary(p), true);
+      const told = all.split('\n');
+      let from = 0;
+      for (const l of live.replace(HEREDOCS, '').trimEnd().split('\n')) {
+        from = told.indexOf(l, from) + 1;
+        if (!from) throw new Error(`run ${run}: lost ${l}`);
+      }
+      const numbers = told.filter((l) => /^line \d+ /.test(l));
+      expect(new Set(numbers).size).toBe(numbers.length);
+      if (p.fail) expect(all).toEndWith('[build failed] exit status 1');
+    }
   });
 });
 
@@ -30,7 +167,7 @@ test('a look at every character of a growing output, and one at its end, keep it
   const secrets = ['tok-123456', 'one two', 'first line\nsecond line\nQ=='];
   const out = `Step 1/3 key=tok-123456\nStep 2/3\n${secrets[2]}\nStep 3/3 https://ghp_only@git.test/x one two\nStep 3/3`;
   let have = '';
-  for (let at = 1; at <= out.length; at++) have += newLogText(have, redact(out.slice(0, at), secrets, at < out.length), at === out.length);
+  for (let at = 1; at <= out.length; at++) have = look(have, out.slice(0, at), at === out.length, secrets);
   expect(have).toBe('Step 1/3 key=[REDACTED]\nStep 2/3\n[REDACTED]\nStep 3/3 https://[REDACTED]@git.test/x [REDACTED]\nStep 3/3');
 });
 
