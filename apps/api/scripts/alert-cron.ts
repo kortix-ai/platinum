@@ -45,6 +45,17 @@ export interface Alert {
   count: number;
   /** Opt-in, bounded probe context; kept out of the grouping message. */
   evidence?: GuestProbeEvidence[];
+  /** Opt-in aggregate refusal classes; no identities or arbitrary audit text. */
+  denialEvidence?: DenialEvidence[];
+}
+
+export interface DenialEvidence {
+  category: 'no_capacity' | 'denied' | 'rejected' | 'exhausted' | 'limit';
+  status: 'error' | 'denied';
+  resource: 'cpu' | 'ram' | 'disk' | 'gpu' | 'volume_hosts' | 'hosts_unavailable' | 'other';
+  pool: 'general' | 'dedicated';
+  fallback: 'any' | 'none' | 'unspecified';
+  count: number;
 }
 
 export interface GuestProbeEvidence {
@@ -790,6 +801,7 @@ export interface GatherResult {
   /** 'org: L/C live runner VMs, N jobs waiting' for up to three orgs at their runner cap, else ''. */
   runnerCapDetail: string;
   guestEvidence?: GuestProbeEvidence[];
+  denialEvidence?: DenialEvidence[];
   /** The check keys, in the exact order their queries were issued. The unit
    *  suite scripts a fake `sql` whose Nth call is the Nth check, so it needs
    *  this to bind scripted rows to metrics BY NAME. Without it, inserting a
@@ -936,7 +948,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
   // Each check runs independently (allSettled): a single failing query degrades
   // just THAT metric to 0 (logged) instead of silencing every alert for the run
   // — a broken query must never hide an unrelated host_silent critical.
-  const all: [CheckKey, Promise<{ n: number | string }[]>][] = [
+  const all: [CheckKey, Promise<{ n: number | string; denial_evidence?: DenialEvidence[] }[]>][] = [
     // Only 'provisioning': created_at is the state-entry time for a fresh spawn.
     // 'starting' (resume/resize/unarchive) carries the row's OLD created_at, so
     // keying on it would false-critical every routine resume — excluded.
@@ -1250,7 +1262,11 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // customer: Kortix CI probes its one-host `fast` pool that way and
     // retries on general. On 2026-10-30 those probes were 100 of 129 "refused
     // requests" while the fast host was drained, and the page read as an outage.
-    ['userFacingDenials', sql`SELECT count(*)::int AS n FROM audit_events
+    // Aggregate ONLY fixed classes from the exact counted rows. Raw action,
+    // reason, pool/region names and identities can contain caller text. The
+    // regional cron supplies region context separately. Keep the existing
+    // count, exclusions and fingerprint even while the evidence flag is off.
+    ['userFacingDenials', sql`WITH affected AS (SELECT action, status, metadata FROM audit_events
         WHERE created_at > now() - make_interval(mins => ${cfg.denialWindowMin})
           AND status IN ('error', 'denied')
           AND action <> 'auth.sign_in_failed'
@@ -1259,7 +1275,23 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
                OR action LIKE '%_limit%')
           AND NOT (action LIKE '%no_capacity%'
                    AND metadata->>'pool_fallback' = 'none'
-                   AND COALESCE(metadata->>'pool', 'general') <> 'general')`],
+                   AND COALESCE(metadata->>'pool', 'general') <> 'general'))
+        SELECT count(*)::int AS n,
+          CASE WHEN (SELECT value = 'true'::jsonb FROM app_config WHERE key = 'flags.user_denied_evidence')
+            THEN (SELECT jsonb_agg(d ORDER BY d.count DESC, d.category, d.status, d.resource, d.pool, d.fallback) FROM (
+              SELECT CASE WHEN action LIKE '%no_capacity%' THEN 'no_capacity'
+                          WHEN action LIKE '%denied%' THEN 'denied'
+                          WHEN action LIKE '%rejected%' THEN 'rejected'
+                          WHEN action LIKE '%exhausted%' THEN 'exhausted' ELSE 'limit' END AS category,
+                     status,
+                     CASE WHEN metadata->>'resource' IN ('cpu', 'ram', 'disk', 'gpu', 'volume_hosts', 'hosts_unavailable')
+                          THEN metadata->>'resource' ELSE 'other' END AS resource,
+                     CASE WHEN COALESCE(metadata->>'pool', 'general') = 'general' THEN 'general' ELSE 'dedicated' END AS pool,
+                     CASE WHEN metadata->>'pool_fallback' IN ('any', 'none') THEN metadata->>'pool_fallback' ELSE 'unspecified' END AS fallback,
+                     count(*)::int AS count
+                FROM affected GROUP BY 1, 2, 3, 4, 5
+                ORDER BY count DESC, category, status, resource, pool, fallback LIMIT 5) d)
+          END AS denial_evidence FROM affected`],
     // Appended LAST on purpose: alert-cron.test.ts mocks `sql` positionally by
     // call index, so inserting a check mid-array silently reshuffles every
     // assertion after it. Order is functionally irrelevant — checks are keyed
@@ -2248,6 +2280,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
   const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, unreachableReadyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volOrgsUnmeasured: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0, runnerQueueStuck: 0, runnerSpawnFailed: 0, runnerVmsLeaked: 0, runnerWebhookSilentSec: 0, runnerControllerAgeSec: 0, runnerQueueP90Sec: 0, runnerOrgsAtCap: 0 };
   let diskDet = '';
   let guestEvidence: GuestProbeEvidence[] | undefined;
+  let denialEvidence: DenialEvidence[] | undefined;
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '', capDetail = '', runnerQueue = '', runnerCap = '';
   // Every check shares one run budget, settled in this same tick (see run()'s
@@ -2298,6 +2331,9 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
       }
       else if (typeof n === 'number') {
         m[key as keyof Metrics] = n;
+        if (key === 'userFacingDenials' && Array.isArray(r.value[0]?.denial_evidence)) {
+          denialEvidence = r.value[0].denial_evidence;
+        }
         if (key === 'guestUnreachable' && Array.isArray((r.value as any)?.[0]?.evidence)) {
           // Creation metadata can predate the first heartbeat: a failed probe
           // carries unreadySince forward. Never export that caller text verbatim.
@@ -2318,7 +2354,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     }
   });
   foldDerived(m);
-  return { metrics: m, failed, total: all.length, skipped, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, runnerQueueDetail: runnerQueue, runnerCapDetail: runnerCap, guestEvidence, keys: all.map((c) => c[0]), checkMs, elapsedMs };
+  return { metrics: m, failed, total: all.length, skipped, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, runnerQueueDetail: runnerQueue, runnerCapDetail: runnerCap, guestEvidence, denialEvidence, keys: all.map((c) => c[0]), checkMs, elapsedMs };
 }
 
 // Where alert-cron keeps its own bookkeeping, and why it moved.
@@ -3282,6 +3318,7 @@ export async function raiseAlerts(alerts: Alert[], scope = alertRegion()): Promi
       severity: a.severity,
       source: 'alert-cron',
       ...(a.evidence ? { evidence: a.evidence } : {}),
+      ...(a.denialEvidence ? { denialEvidence: a.denialEvidence } : {}),
       ...(scope.region ? { region: scope.region } : {}),
     });
   }
@@ -3664,7 +3701,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     const lastGood = await loadLastGood(sql);
     const reuse = slowChecksToReuse(lastGood, (deps.now ?? (() => new Date()))().getTime());
     enterPhase('checks');
-    const { metrics, failed, total, skipped, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, runnerQueueDetail, runnerCapDetail, guestEvidence, checkMs, elapsedMs } = await gather(sql, cfg, CHECK_BUDGET_MS, new Set(reuse));
+    const { metrics, failed, total, skipped, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, runnerQueueDetail, runnerCapDetail, guestEvidence, denialEvidence, checkMs, elapsedMs } = await gather(sql, cfg, CHECK_BUDGET_MS, new Set(reuse));
     const slowest = slowestChecks(checkMs);
     // Unconditional, and BEFORE any early return: the anchor has to be written
     // on the very first tick or no slope is ever computable, and it must keep
@@ -3703,6 +3740,8 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, guestDisk.detail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, runnerQueueDetail, runnerCapDetail);
       const guestAlert = alerts.find((a) => a.key === 'guest_unreachable');
       if (guestAlert && guestEvidence?.length) guestAlert.evidence = guestEvidence;
+      const deniedAlert = alerts.find((a) => a.key === 'user_denied');
+      if (deniedAlert && denialEvidence?.length) deniedAlert.denialEvidence = denialEvidence;
       alerts.push(...checksBlindAlert(failed, total, blindStreak, slowest, filled));
     }
   }

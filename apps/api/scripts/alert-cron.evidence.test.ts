@@ -29,3 +29,20 @@ test('probe evidence reaches both transports without changing regional grouping'
   await raiseAlerts([{ ...alert, evidence: undefined }]);
   expect(captured.at(-1)[2]).not.toHaveProperty('evidence');
 });
+
+test('aggregate refusal evidence reaches both regional transports without changing grouping', async () => {
+  const denialEvidence = [{ category: 'no_capacity' as const, status: 'error' as const, resource: 'ram' as const,
+    pool: 'dedicated' as const, fallback: 'any' as const, count: 2 }];
+  const alert = { key: 'user_denied', severity: 'critical' as const, count: 2, message: '2 requests refused', denialEvidence };
+  for (const scope of [{ region: 'eu-west', home: true }, { region: 'us-east', home: false }]) {
+    await raiseAlerts([alert], scope);
+    const [message, level, context] = captured.at(-1);
+    expect(context.denialEvidence).toEqual(denialEvidence);
+    expect(context.region).toBe(scope.region);
+    expect(level).toBe('error');
+    expect(message).toBe(alertFingerprint({ ...alert, denialEvidence: undefined }, scope));
+  }
+  expect(formatPayload([alert], 'cp_synthetic', '2026-12-21T12:00:00Z').alerts[0].denialEvidence).toEqual(denialEvidence);
+  await raiseAlerts([{ ...alert, denialEvidence: undefined }]);
+  expect(captured.at(-1)[2]).not.toHaveProperty('denialEvidence');
+});
