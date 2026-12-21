@@ -491,19 +491,20 @@ function beginExec(sandboxId: string): () => void {
 }
 
 /**
- * One command in the guest, its whole reply held to MAX_RPC_REPLY_BYTES by the
- * host. `maxOutputBytes` also bounds what the guest itself keeps of it: without
- * one the guest holds all a command prints until it ends, however much. Past it
- * the guest drops the output, lets the command finish and says how much there
- * was, thrown here as the RpcReplyTooLarge the host's refusal is. A guest from
- * before max_output_bytes ignores the field, so there only the host's cap holds.
+ * One command in the guest. Its whole reply is held to MAX_RPC_REPLY_BYTES
+ * twice: by the host, which refuses a larger frame, and by the guest itself,
+ * which keeps no more than that. Without a cap the guest holds all a command
+ * prints until it ends, more than 4x over: 64 MiB of output, twice, in a 512 MB
+ * VM restarted its agent and lost the reply. Past the cap the guest drops the
+ * output, lets the command finish and says how much there was, thrown here as
+ * the RpcReplyTooLarge the host's refusal is. A guest from before
+ * max_output_bytes ignores it, so there only the host's cap holds.
  */
-export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 30000, maxOutputBytes?: number): Promise<ExecResult> {
+export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 30000): Promise<ExecResult> {
   const end = beginExec(sandboxId);
   try {
-    const req = { op: "exec", cmd, timeout_ms: timeoutMs, ...(maxOutputBytes ? { max_output_bytes: maxOutputBytes } : {}) };
-    const r = await rpcJSON<ExecResult>(sandboxId, req, timeoutMs + 2000);
-    if (maxOutputBytes && r?.output_too_large === true) throw guestOutputTooLarge(r, maxOutputBytes);
+    const r = await rpcJSON<ExecResult>(sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs, max_output_bytes: MAX_RPC_REPLY_BYTES }, timeoutMs + 2000);
+    if (r?.output_too_large === true) throw guestOutputTooLarge(r, MAX_RPC_REPLY_BYTES);
     return r;
   } finally {
     end();

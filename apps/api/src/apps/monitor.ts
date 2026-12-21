@@ -26,6 +26,7 @@ import { refusalText, type LoopbackResult } from './loopback';
 import { storable } from './log';
 import { platform, sleepPolicy, type Platform, type VmState } from './platform';
 import { appDeployments, appRuntime, apps } from './schema';
+import { AppVolumeRefusal } from './volumes';
 import type { AppMetricPoint } from './schema';
 import { sleepMinutesOf } from './sleep';
 import { COLD_RESTART, RESTARTING, isRestarting, passes, refreshAppState, type AppRow, type DeploymentRow } from './state';
@@ -151,26 +152,29 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
   // Down.
   const gone = !DOWN.includes(vm.state);
   if (!await conclude(seen, { health: 'unhealthy', detail: gone ? 'the VM no longer exists' : `the VM is ${vm.state}`, checkedAt: now, unhealthySince: rt?.unhealthySince ?? now, healthySince: null })) return;
-  const bootAgain = async () => (await rebuild(app.id, d) ? null : NOT_OURS);
   const start = async () => {
-    const r = await startLive(app, d);
+    const r = await (gone ? bootAgain : startLive)(app, d);
     if (r === NOT_OURS) return r;
     if (r && r.status >= 400) return refusal(r, d);
-    await conclude(seen, { health: 'unknown', unhealthySince: null });
+    if (!gone) await conclude(seen, { health: 'unknown', unhealthySince: null });
     return null;
   };
-  await recover(seen, now, gone ? bootAgain : start, gone ? 'booted again' : 'started');
+  await recover(seen, now, start, gone ? 'booted again' : 'started');
 }
 
 /** What a VM's own route said no with, as it may be kept: it can hold one of the release's secrets. */
 const refusal = (r: LoopbackResult, d: DeploymentRow): string => storable(refusalText(r), d);
+
+/** Boot the live release again, its VM lost. As startLive; a volume it can no longer mount is a refusal like any other. */
+const bootAgain = (app: AppRow, d: DeploymentRow): Promise<LoopbackResult | null | typeof NOT_OURS> =>
+  rebuild(app.id, d, null).then((n) => (n ? null : NOT_OURS), (e) => { if (e instanceof AppVolumeRefusal) return { status: e.status, body: e.body, retryAfterS: null }; throw e; });
 
 /** Start the live release's VM. NOT_OURS = the app is not to run it now; null = it is on its way, or booted again. */
 async function startLive(app: AppRow, d: DeploymentRow): Promise<LoopbackResult | null | typeof NOT_OURS> {
   if (await wanted(app.id, d) !== 'up') return NOT_OURS;
   const r = await on.startVm(d, app.currentSandboxId!);
   // It never ran, so there is no disk to start again from.
-  if (r.body?.code === 'sandbox_not_startable') return await rebuild(app.id, d) ? null : NOT_OURS;
+  if (r.body?.code === 'sandbox_not_startable') return bootAgain(app, d);
   return r.body?.code === 'in_progress' ? null : r;
 }
 
