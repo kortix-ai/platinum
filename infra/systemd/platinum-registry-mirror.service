@@ -4,8 +4,10 @@ Documentation=file:///opt/platinum/infra/scripts/install-registry-mirror.sh
 # Listens on the sandbox bridge (10.42.0.1), which the host agent brings up.
 After=network-online.target platinum-host-agent.service
 Wants=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=10
+# Never give up. The registry asks Docker Hub once as it starts and exits when
+# it cannot reach it; a host cut off for a while had no mirror until its next
+# rollout. Without it jobs pull from Docker Hub, so nothing waits on this.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -24,9 +26,10 @@ EnvironmentFile=-/etc/platinum/registry-mirror.listen.env
 # start, so an `nft flush` or a reboot heals with the next (re)start.
 ExecStartPre=+/bin/bash /opt/platinum/infra/scripts/install-registry-mirror.sh --firewall
 ExecStart=/usr/local/bin/registry serve /opt/platinum/infra/registry-mirror/config.yml
-# The bridge may not exist yet right after boot: retry until it does.
+# The bridge may not exist yet right after boot, nor Docker Hub be reachable:
+# retry until they are.
 Restart=always
-RestartSec=3
+RestartSec=15
 # A guest's VM is worth more than a mirror: under memory pressure this goes
 # first. Dockerd and BuildKit in the VMs fall back to Docker Hub meanwhile.
 OOMScoreAdjust=500
