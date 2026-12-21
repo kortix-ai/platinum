@@ -500,15 +500,37 @@ guest tells: `ok`, one line on what went wrong, or no file while it still loads.
 
 ### 4. Give an organization access
 
-The one switch. Off by default; `POST /v1/sandboxes` with `gpus` answers
-`403 gpu_not_enabled`, and so does starting a stopped GPU sandbox once access is
-taken away. What is running keeps running. The admin token can create anywhere.
+An admin turns GPUs on for one organization at a time, on a self-hosted install
+too. Off by default; `POST /v1/sandboxes` with `gpus` answers
+`403 gpu_not_enabled`, or `400 spec_over_tier_cap` first when the size is over
+the organization's limits. Starting a stopped GPU sandbox once access is taken
+away answers the same 403. What is running keeps running. The admin token can
+create anywhere.
+
+In the console, open `/admin#orgs/flags` and click the organization's button
+under "gpu access". Or with the API (self-hosted: `ADMIN_TOKEN` is in
+`infra/compose/.env`, and `GET /internal/admin/orgs.json` lists the ids):
 
 ```sh
 curl -X POST "$API/internal/admin/orgs/$ORG_ID/gpu-enabled" \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"enabled": true}'
 ```
+
+An organization without a plan gets 2 vCPUs, 2 GB of RAM and a 10 GB disk per
+sandbox, too little for the template above. Raise its limits as well. A GPU
+sandbox may have up to 64 vCPUs and 256 GB. Its disk may have up to 100 GB, as
+any sandbox's; one whose root disk is a volume keeps the limit of root volumes.
+`maxTotal` is for all of the organization's sandboxes together:
+
+```sh
+curl -X PATCH "$API/internal/admin/org-overrides/$ORG_ID" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"set": {"maxCpu": 16, "maxRamMb": 65536, "maxDiskGb": 100,
+               "maxTotalCpu": 128, "maxTotalRamMb": 524288, "maxTotalDiskGb": 2000}}'
+```
+
+A host pins all of a GPU sandbox's RAM before it boots, so a big one starts later.
 
 `GET /internal/admin/orgs.json` shows each organization's access and its GPUs in
 use. The dashboard and `GET /v1/auth/me` (`features.gpuEnabled`) follow it.

@@ -31,6 +31,7 @@ import {
 import { logPage, logText, readLog } from '../apps/log';
 import { GitSourceError, resolveCommit } from '../apps/git';
 import { carryOut, markRestarting, markUnknown, metricPoints } from '../apps/monitor';
+import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
 import { PENDING, isRestarting, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow } from '../apps/state';
@@ -552,6 +553,17 @@ function sourceRefusal(auth: AuthCtx, source: SourceIn | undefined) {
 }
 
 /**
+ * The refusal for a repository URL with more in it than an address, or null.
+ * The URL is in every response, so an access token has fields of its own. On an
+ * edit or a deploy it is asked of what the app would have afterwards.
+ */
+const repoRefusal = (source: SourceIn | AppSource | undefined) =>
+  source?.kind !== 'git' || plainRepoUrl(source.repo) === source.repo ? null : {
+    error: 'the repository URL must not carry a user, a password, a query or a fragment', code: 'bad_source',
+    hint: 'Set source.repo to the plain clone address. Send an access token as source.token, or use source.connection_id. Name a branch with source.ref.',
+  };
+
+/**
  * What a handler's work can refuse with, as a response: a source that does not
  * resolve, an app deleted under it, an edit that names a key with no value.
  */
@@ -580,7 +592,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     const body = CreateBody.parse(await c.req.json());
-    const bad = sourceRefusal(auth, body.source);
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
     const access = accessEdit(PUBLIC, body) ?? PUBLIC;
     // Its template and its VM are made by this control plane, where the app's
@@ -780,7 +792,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app: found, auth } = await loadApp(c);
     if (!found) return c.json({ error: 'app not found' }, 404);
     const body = PatchBody.parse(await c.req.json());
-    const bad = sourceRefusal(auth, body.source);
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source ?? found.source);
     if (bad) return c.json(bad, 400);
     // A new source is checked before it is saved, as on create.
     const source = body.source && sealSource(body.source, found.source);
@@ -858,7 +870,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
     const body = z.object({ source: SourceZ.optional() }).parse(await c.req.json().catch(() => ({})));
-    const bad = sourceRefusal(auth, body.source);
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source ?? app.source);
     if (bad) return c.json(bad, 400);
     const source = body.source ? sealSource(body.source, app.source) : app.source;
     if (source.kind === 'image' && !source.image) return c.json({ error: 'the app has nothing to deploy; set its source first', code: 'no_source' }, 409);
