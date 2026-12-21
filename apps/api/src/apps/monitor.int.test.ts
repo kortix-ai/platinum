@@ -143,6 +143,14 @@ describe('health after going live', () => {
     await remove(a.id);
   });
 
+  dbTest('what a check said is stored without a credential in the health path', async () => {
+    const a = await live('x', { health_path: '/health?token=alpha-diagnostics-777' });
+    rig.answers.set('x', { status: 404 });
+    await monitorPass();
+    expect((await runtime(a.id)).detail).toBe('/health?token=[REDACTED] answered 404');
+    await remove(a.id);
+  });
+
   dbTest('a host this control plane cannot reach is not the app\'s fault: nothing is restarted', async () => {
     const a = await live('x');
     const { __setMonitorPlatformForTests } = await import('./monitor');
