@@ -130,7 +130,7 @@ const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string |
   port: whole('the port', 1, 65535),
   health_path: upTo('the health path', 512),
   cpu: whole('cpu', 1, 16),
-  ram_mb: whole('ram', 128, 32768),
+  ram_mb: whole('ram', 256, 32768),
   sleep_after_minutes: (v) => (v === null ? null : whole('--sleep-after', 0, 1440)(v)),
   region: upTo('the region', 64),
   runtime_env: variables('runtime variables'), build_env: variables('build variables'), volumes: mounts,

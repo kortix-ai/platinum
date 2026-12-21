@@ -6399,19 +6399,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (tpl.defaultCpu && body.cpu < tpl.defaultCpu) {
       return c.json({
         error: `cpu=${body.cpu} is below the template minimum (${tpl.defaultCpu})`,
-        template: tpl.name, requested: body.cpu, minimum: tpl.defaultCpu,
+        code: 'below_template_minimum', field: 'cpu', template: tpl.name, requested: body.cpu, minimum: tpl.defaultCpu,
       }, 400);
     }
     if (tpl.defaultRamMb && body.ram_mb < tpl.defaultRamMb) {
       return c.json({
         error: `ram_mb=${body.ram_mb} is below the template minimum (${tpl.defaultRamMb})`,
-        template: tpl.name, requested: body.ram_mb, minimum: tpl.defaultRamMb,
+        code: 'below_template_minimum', field: 'ram_mb', template: tpl.name, requested: body.ram_mb, minimum: tpl.defaultRamMb,
       }, 400);
     }
     if (tpl.defaultDiskGb && body.disk_gb < tpl.defaultDiskGb) {
       return c.json({
         error: `disk_gb=${body.disk_gb} is below the template minimum (${tpl.defaultDiskGb})`,
-        template: tpl.name, requested: body.disk_gb, minimum: tpl.defaultDiskGb,
+        code: 'below_template_minimum', field: 'disk_gb', template: tpl.name, requested: body.disk_gb, minimum: tpl.defaultDiskGb,
       }, 400);
     }
     // Per-sandbox SIZE ceiling for the org's tier (max cpu/ram/disk of ONE sandbox).

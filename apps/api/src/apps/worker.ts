@@ -27,12 +27,13 @@
 // release then fails and says so, rather than run it twice. A release that restores an earlier one does not run it at all:
 // it is made from what that one was (deploys.ts), which was released already,
 // and what is recovered must not wait on it.
-import { and, desc, eq, inArray, isNotNull, isNull, ne, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, lte, ne, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
 import { cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
+import { templates } from '../db/schema';
 import { forgetAppRoute } from '../previewRouteCache';
 import { recheckDomains } from './domainChecks';
 import { DRAIN_MS, RestoreRefused, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
@@ -41,6 +42,7 @@ import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, rele
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
 import { appDeploymentLogs, appDeployments, apps } from './schema';
 import type { DeployErrorCode, DeployStepName } from './schema';
+import { vmSize } from './size';
 import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
 import { markLive } from './monitor';
 import { NoSiteStorage, sweepSites } from './siteStore';
@@ -304,16 +306,17 @@ const afterBuild = (d: DeploymentRow, app: AppRow) =>
 /**
  * A template this release can run without building: the one it restores, or,
  * when only the environment changed, the one an earlier release built from the
- * same things. A manual deploy always builds: a pinned tag or a base image can
- * have moved.
+ * same things, unless its template takes only bigger VMs than this release's. A
+ * manual deploy always builds: a pinned tag or a base image can have moved.
  */
 async function reusableTemplate(d: DeploymentRow): Promise<string | null> {
   const usable = async (id: string | null) => (id && (await on.buildState(id)).state === 'ready' ? id : null);
   if (d.templateId) return usable(d.templateId);
   if (d.trigger !== 'env' || !d.buildKey) return null;
-  const rows = await db.select({ templateId: appDeployments.templateId }).from(appDeployments).where(and(
-    eq(appDeployments.appId, d.appId), eq(appDeployments.buildKey, d.buildKey), ne(appDeployments.id, d.id),
-    isNotNull(appDeployments.templateId), isNull(appDeployments.templateDeletedAt),
+  const size = vmSize(d.config ?? {});
+  const rows = await db.select({ templateId: appDeployments.templateId }).from(appDeployments).innerJoin(templates, eq(templates.id, appDeployments.templateId)).where(and(
+    eq(appDeployments.appId, d.appId), eq(appDeployments.buildKey, d.buildKey), ne(appDeployments.id, d.id), isNull(appDeployments.templateDeletedAt),
+    lte(templates.defaultCpu, size.cpu), lte(templates.defaultRamMb, size.ram_mb), lte(templates.defaultDiskGb, size.disk_gb),
   )).orderBy(desc(appDeployments.seq)).limit(5);
   for (const r of rows) { const id = await usable(r.templateId); if (id) return id; }
   return null;

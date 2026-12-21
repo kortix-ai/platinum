@@ -38,6 +38,7 @@ import { GitSourceError, resolveCommit } from '../apps/git';
 import { carryOut, markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
+import { tooSmall } from '../apps/size';
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
@@ -528,9 +529,10 @@ const CreateBody = z.object({
   auto_deploy: z.boolean().optional(),
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
-  cpu: z.number().int().min(1).max(16).optional(),
-  ram_mb: z.number().int().min(128).max(32768).optional(),
-  disk_gb: z.number().int().min(1).max(100).optional(),
+  // The least of each is tooSmall's to say (apps/size.ts).
+  cpu: z.number().int().max(16).optional(),
+  ram_mb: z.number().int().max(32768).optional(),
+  disk_gb: z.number().int().max(100).optional(),
   region: z.string().min(1).max(64).optional(),
   sleep_after_minutes: SleepZ,
   access_mode: z.enum(APP_ACCESS_MODES).optional(),
@@ -552,9 +554,9 @@ const PatchBody = z.object({
   health_allow_auth: z.boolean().optional(),
   release_cmd: ReleaseCmdZ,
   auto_deploy: z.boolean().optional(),
-  cpu: z.number().int().min(1).max(16).nullable().optional(),
-  ram_mb: z.number().int().min(128).max(32768).nullable().optional(),
-  disk_gb: z.number().int().min(1).max(100).nullable().optional(),
+  cpu: z.number().int().max(16).nullable().optional(),
+  ram_mb: z.number().int().max(32768).nullable().optional(),
+  disk_gb: z.number().int().max(100).nullable().optional(),
   sleep_after_minutes: SleepZ,
   access_mode: z.enum(APP_ACCESS_MODES).optional(),
   access_secret: z.string().min(8).max(512).nullable().optional(),
@@ -656,7 +658,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     const body = CreateBody.parse(await c.req.json());
-    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source) ?? tooSmall(body);
     if (bad) return c.json(bad, 400);
     const access = accessEdit(PUBLIC, body) ?? PUBLIC;
     // Its template and its VM are made by this control plane, where the app's
@@ -856,7 +858,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app: found, auth } = await loadApp(c);
     if (!found) return c.json({ error: 'app not found' }, 404);
     const body = PatchBody.parse(await c.req.json());
-    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source) ?? tooSmall(body);
     if (bad) return c.json(bad, 400);
     const merge = body.env_mode === 'merge';
     const volumes = body.volumes !== undefined ? await appVolumes(auth, parseAppVolumes(body.volumes)) : undefined;

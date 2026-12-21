@@ -184,7 +184,7 @@ export function BuildFields({ form, onChange }: { form: SourceForm; onChange: (p
   );
 }
 
-const CPUS = [1, 2, 4, 8, 16], RAMS = [512, 1024, 2048, 4096, 8192, 16384, 32768];
+const CPUS = [1, 2, 4, 8, 16], RAMS = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 /** The usual sizes, plus the app's own when it has another one. */
 const withOwn = (xs: number[], v: string) => (v && !xs.includes(+v) ? [...xs, +v].sort((a, b) => a - b) : xs);
 export function RuntimeFields({ form, onChange }: { form: RuntimeForm; onChange: (p: Partial<RuntimeForm>) => void }) {
