@@ -794,24 +794,38 @@ export function poolRamRatios(): Record<string, number> {
   return out;
 }
 
-/** The RAM allocation ratio for a host in `pool` (TS twin of ramAllocRatioSql). */
-export function ramAllocRatioFor(pool: string | null | undefined): number {
-  const r = pool ? poolRamRatios()[pool] : undefined;
-  return r ?? ramAllocRatio();
+// NO RAM OVERCOMMIT ON A GPU HOST (hosts.gpu_total > 0). A GPU guest is booted
+// with its device passed through (VFIO), and passthrough pins ALL of the guest's
+// RAM at boot: it cannot be swapped, reclaimed or ballooned. So a GPU host's
+// RAM is spent the moment a GPU guest starts, not as its guests touch it, and a
+// ratio above 1 there books RAM that does not exist: the host or the VMM is
+// OOM-killed instead of the scheduler saying no. Its ratio is held at 1 at most
+// (a ratio BELOW 1 is a reserve, and stays), and so is every create it takes,
+// GPU or CPU, since all of them share the same physical RAM. Both twins below
+// apply it, so every place that reads the ceiling agrees as before.
+
+/** The RAM allocation ratio for a host in `pool` (TS twin of ramAllocRatioSql); at most 1 on a GPU host. */
+export function ramAllocRatioFor(pool: string | null | undefined, gpuTotal?: number | null): number {
+  const r = (pool ? poolRamRatios()[pool] : undefined) ?? ramAllocRatio();
+  return gpuTotal != null && gpuTotal > 0 ? Math.min(r, 1) : r;
 }
 
 /**
  * SQL fragment: the effective RAM allocation ratio of the host row in scope, as
- * float8. `pool` is that row's pool column (default: unqualified `pool`, for
+ * float8. `pool` and `gpuTotal` are that row's columns (default: unqualified, for
  * queries reading hosts unaliased). With no per-pool entries it renders exactly
- * `<global>::float8`, so an empty map is today's SQL.
+ * `<global>::float8`, so an empty map is today's SQL. The GPU clamp renders only
+ * while some ratio is above 1: at or below 1 it changes nothing, and the SQL
+ * stays today's byte for byte.
  */
-export function ramAllocRatioSql(pool: SQL = sql`pool`): SQL {
+export function ramAllocRatioSql(pool: SQL = sql`pool`, gpuTotal: SQL = sql`gpu_total`): SQL {
   const global = ramAllocRatio();
   const entries = Object.entries(poolRamRatios());
-  if (!entries.length) return sql`${global}::float8`;
-  const whens = entries.map(([p, r]) => sql`WHEN ${p} THEN ${r}::float8`);
-  return sql`(CASE ${pool} ${sql.join(whens, sql` `)} ELSE ${global}::float8 END)`;
+  const ratio = entries.length
+    ? sql`(CASE ${pool} ${sql.join(entries.map(([p, r]) => sql`WHEN ${p} THEN ${r}::float8`), sql` `)} ELSE ${global}::float8 END)`
+    : sql`${global}::float8`;
+  if (Math.max(global, ...entries.map(([, r]) => r)) <= 1) return ratio;
+  return sql`(CASE WHEN ${gpuTotal} > 0 THEN LEAST(${ratio}, 1::float8) ELSE ${ratio} END)`;
 }
 
 // PER-ORG RAM OVERCOMMIT (limits.org_overrides[org].ramOvercommit, config.ts
@@ -826,7 +840,8 @@ export function ramAllocRatioSql(pool: SQL = sql`pool`): SQL {
 // so every other org simply sees less room on a host such an org filled past its
 // line. hostHealthGate's MEASURED memory refuse still applies to every create.
 // The lottery still weighs free RAM against the unscaled ceiling: F decides
-// eligibility, never the ranking.
+// eligibility, never the ranking. A GPU host never takes F (NO RAM OVERCOMMIT ON
+// A GPU HOST above): the factor is 1 there, whoever asks.
 
 /** A placement request's RAM overcommit factor: a finite number in (1, ORG_RAM_OVERCOMMIT_MAX], else 1. */
 export function ramOvercommitOf(f: unknown): number {
@@ -836,10 +851,13 @@ export function ramOvercommitOf(f: unknown): number {
 /**
  * The factor's SQL, appended to `ram_total_mb * ${ramAllocRatioSql()}`. Empty
  * at 1, so a request without the factor renders today's statement byte for byte
- * (scheduler.orgRamOvercommit.test.ts holds it).
+ * (scheduler.orgRamOvercommit.test.ts holds it). 1 on a GPU host.
  */
 function ramOvercommitSql(f: number): SQL {
-  return f === 1 ? sql`` : sql` * ${f}::float8`;
+  // Both branches typed float8 inside the CASE: Postgres types a CASE from its
+  // first branch, so a bare `THEN 1` made the factor's parameter an integer and
+  // any fractional F failed with 22P02 before the statement ran.
+  return f === 1 ? sql`` : sql` * (CASE WHEN gpu_total > 0 THEN 1::float8 ELSE ${f}::float8 END)`;
 }
 
 // One atomic "find a host with room, allocate on it" attempt. Picks via a
@@ -1044,8 +1062,24 @@ function snapshotRank(names: readonly string[]): SQL {
             )`;
 }
 
+/**
+ * A GPU HOST TAKES A CPU SANDBOX LAST (allocationStatement's first ORDER BY key,
+ * spreadRankStatement's k_no_gpu, the same text). A GPU host costs many times a
+ * CPU host, and every CPU sandbox on it is RAM and vCPUs a GPU create can then
+ * not have. So a create that asks for no GPU ranks every host without one above
+ * every host with one, ABOVE warm-snapshot, rootfs and volume locality: a cold
+ * boot on a CPU host is cheaper than a warm fork that squats on a GPU box. A
+ * REORDER, never a filter: a fleet of GPU hosts only (one GPU box run on its
+ * own) still places CPU sandboxes, on them. null for a GPU create: every
+ * candidate has a free GPU (candidateHostsWhere), so the key would not order
+ * anything, and its statement stays today's.
+ */
+function noGpuRank(gpus: number): SQL | null {
+  return gpus > 0 ? null : sql`(gpu_total = 0)`;
+}
+
 function allocationStatement(
-  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null; returnHostFacts?: boolean },
+  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null; returnHostFacts?: boolean; excludeGpuHosts?: boolean },
   gpus: number,
   datacenters: string[] | null,   // resolved DC codes to place on (region → DCs); null = anywhere
   preferTemplateDir: string | null,
@@ -1115,7 +1149,8 @@ function allocationStatement(
       --     within a sub-heartbeat burst.
       -- GREATEST(..., 1) prevents underflow to 0.
       ORDER BY
-        -- Warm-snapshot locality (highest priority): a stateful template's
+        ${noGpuRank(gpus) ? sql`${noGpuRank(gpus)} DESC,` : sql``}
+        -- Warm-snapshot locality: a stateful template's
         -- sub-second fork only happens on a host that carries its warm
         -- snapshot — anywhere else degrades to a multi-second cold boot. As
         -- snapshots propagate host-by-host after a (re)bake, this turns the
@@ -1374,7 +1409,7 @@ const reservedFacts = (r: any): ReservedHostFacts => ({
  * disagree on eligibility.
  */
 function candidateHostsWhere(
-  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null },
+  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null; excludeGpuHosts?: boolean },
   gpus: number,
   datacenters: string[] | null,
   exclude: string[] | null,
@@ -1409,7 +1444,7 @@ function candidateHostsWhere(
         -- accounted number. This keeps a margin under pt-vms.slice's MemoryHigh/Max.
         AND (ram_total_mb * ${ramAllocRatioSql()}${ramOvercommitSql(ramOvercommit)} - ram_allocated_mb) >= ${req.ramMb}
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
-        AND ${gpuRoom(gpus)}
+        AND ${gpuRoom(gpus)}${req.excludeGpuHosts ? sql` AND gpu_total = 0` : sql``}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
         AND ${volGate(vol, md)}
         -- Guest-kernel gate: a template boots only on a host whose guest kernel
@@ -1469,18 +1504,19 @@ function candidateHostsWhere(
 /**
  * THE BURST-SPREAD PICK, PHASE 1 (reserveSpread). Every host allocationStatement
  * could place this request on, each with the keys allocationStatement's ORDER BY
- * ranks it by, in the same order: warm-snapshot locality, rootfs locality, volume
+ * ranks it by, in the same order: no GPU (noGpuRank), warm-snapshot locality, rootfs locality, volume
  * affinity, currently polling, committed in-flight depth, and the weighted
  * lottery draw. A read: nothing is locked or reserved. Each key is the ORDER BY's
  * own text (scheduler.burstSpread.test.ts renders both and holds them equal), so
  * with no uncommitted placement of this process anywhere the pick is the one
  * allocationStatement would make.
  */
-function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null }, a: PlacementArgs, pool: string): SQL {
+function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null; excludeGpuHosts?: boolean }, a: PlacementArgs, pool: string): SQL {
   const prefer = a.preferHosts.length ? a.preferHosts : null;
   const polling = a.pollingHostIds && a.pollingHostIds.length ? a.pollingHostIds : null;
   return sql`
     SELECT id,
+      ${noGpuRank(a.gpus) ? sql`${noGpuRank(a.gpus)}::int` : sql`0`} AS k_no_gpu,
       ${a.preferSnap
         ? snapshotRank(a.preferSnap)
         : sql`0`} AS k_snapshot,
@@ -1558,6 +1594,14 @@ type ScheduleRequest = {
     // while ram_allocated_mb + ramMb <= ram_total_mb x its ratio x this; the
     // booking is still the full ramMb. Absent, 1 or out of range = today's check.
     ramOvercommit?: number | null;
+    // A WARM-POOL FILL NEVER TAKES A GPU HOST (excludeGpuHosts): a speculative
+    // create (a pooled browser or a pooled sandbox, made before anyone asked for
+    // it) is a filter, not a ranking. noGpuRank only puts GPU hosts last, so a
+    // fill that found every CPU host full would park idle inventory on a GPU
+    // host, and a GPU create would then find its RAM and vCPUs gone. A real
+    // create keeps the fallback (a fleet of GPU hosts only still places it); a
+    // fill there simply does not happen. Absent or false: today's statement.
+    excludeGpuHosts?: boolean;
     // Template's on-disk dir name (e.g. "kortix-computer" or "org_XYZ__inline-abc").
     // When set, scheduler prefers hosts that already have this rootfs
     // materialized — see tryAllocateOnAnyHost. Omit for non-template
@@ -1949,10 +1993,10 @@ export const lastSpreadHost = (spread: BurstSpread | null | undefined): string |
 
 /** A candidate of spreadRankStatement: allocationStatement's keys, as numbers. */
 export type SpreadCandidate = {
-  id: string; kSnapshot: number; kTemplate: number; kPrefer: number; kPolling: number; depth: number; score: number;
+  id: string; kNoGpu: number; kSnapshot: number; kTemplate: number; kPrefer: number; kPolling: number; depth: number; score: number;
 };
 const spreadCandidate = (r: any): SpreadCandidate => ({
-  id: String(r.id), kSnapshot: Number(r.k_snapshot), kTemplate: Number(r.k_template), kPrefer: Number(r.k_prefer),
+  id: String(r.id), kNoGpu: Number(r.k_no_gpu), kSnapshot: Number(r.k_snapshot), kTemplate: Number(r.k_template), kPrefer: Number(r.k_prefer),
   kPolling: Number(r.k_polling), depth: Number(r.depth), score: Number(r.score),
 });
 
@@ -1966,6 +2010,7 @@ export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: Reado
   for (const c of cands) {
     const d = c.depth + (uncommitted.get(c.id) ?? 0);
     const above = best === null ? true
+      : c.kNoGpu !== best.kNoGpu ? c.kNoGpu > best.kNoGpu
       : c.kSnapshot !== best.kSnapshot ? c.kSnapshot > best.kSnapshot
       : c.kTemplate !== best.kTemplate ? c.kTemplate > best.kTemplate
       : c.kPrefer !== best.kPrefer ? c.kPrefer > best.kPrefer
@@ -2104,6 +2149,8 @@ export async function scheduleOnHost(
     // not reach a dedicated host it was not granted, nor leave a strict pool.
     // Omitted = no pool fence, for a path that keeps a box on its own host.
     pools?: string[] | null;
+    // See schedule(): a warm-pool fill of a host-pinned template is refused on a GPU host too.
+    excludeGpuHosts?: boolean;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -2151,6 +2198,7 @@ export async function scheduleOnHost(
        AND ${req.pools?.length
          ? sql`${hosts.pool} = ANY(ARRAY[${sql.join(req.pools.map((p) => sql`${p}`), sql`, `)}]::text[])`
          : sql`TRUE`}
+       AND ${req.excludeGpuHosts ? sql`gpu_total = 0` : sql`TRUE`}
        AND ${req.requiredVsockCid != null ? sql`NOT EXISTS (
          SELECT 1 FROM ${sandboxes} cid_owner
           WHERE cid_owner.host_id = ${hostId}
@@ -2441,14 +2489,14 @@ export async function releaseSandboxCapacity(
  */
 export function residentStartFits(
   h: { cpuTotal: number; cpuAllocated: number; ramTotalMb: number; ramAllocatedMb: number;
-       diskTotalGb: number; diskAllocatedGb: number; metadata?: unknown; pool?: string | null },
+       diskTotalGb: number; diskAllocatedGb: number; metadata?: unknown; pool?: string | null; gpuTotal?: number | null },
   box: { cpu: number; ramMb: number; diskGb: number },
 ): boolean {
   const memUsed = (h.metadata as any)?.mem_used_pct;
   const memUsedPct = memUsed == null ? 100 : Number(memUsed);   // missing reads as full, like the SQL
   const cpuOk = h.cpuTotal * cpuAllocRatio() - h.cpuAllocated >= box.cpu;
   const ramOk = h.ramTotalMb - h.ramAllocatedMb >= box.ramMb
-    || (h.ramTotalMb * ramAllocRatioFor(h.pool) - h.ramAllocatedMb >= box.ramMb && memUsedPct < hostRamRefusePct());
+    || (h.ramTotalMb * ramAllocRatioFor(h.pool, h.gpuTotal) - h.ramAllocatedMb >= box.ramMb && memUsedPct < hostRamRefusePct());
   const diskOk = h.diskTotalGb - h.diskAllocatedGb >= box.diskGb;
   return cpuOk && ramOk && diskOk;
 }

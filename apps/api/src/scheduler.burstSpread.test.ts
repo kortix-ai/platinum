@@ -107,7 +107,7 @@ class FakeFleet {
     const open = this.hosts.filter((h) => h.room > 0);
     if (sql.includes(' AS k_snapshot,')) {
       return open.map((h) => ({
-        id: h.id, k_snapshot: h.kSnapshot ?? 0, k_template: 0, k_prefer: 0, k_polling: 0,
+        id: h.id, k_no_gpu: 1, k_snapshot: h.kSnapshot ?? 0, k_template: 0, k_prefer: 0, k_polling: 0,
         depth: h.depth, score: h.weight * this.rnd(),
       }));
     }
@@ -215,8 +215,13 @@ describe('M1: creates sent together spread, though none of their host commands h
 
 describe('pickSpread ranks as allocationStatement does', () => {
   const c = (id: string, o: Partial<SpreadCandidate> = {}): SpreadCandidate =>
-    ({ id, kSnapshot: 0, kTemplate: 0, kPrefer: 0, kPolling: 0, depth: 0, score: 1, ...o });
+    ({ id, kNoGpu: 1, kSnapshot: 0, kTemplate: 0, kPrefer: 0, kPolling: 0, depth: 0, score: 1, ...o });
   const none = new Map<string, number>();
+
+  test('no GPU above every other key: a GPU host is picked only when no host without one is a candidate', () => {
+    expect(pickSpread([c('gpu', { kNoGpu: 0, kSnapshot: 1, kTemplate: 1, kPrefer: 1, kPolling: 1 }), c('cpu', { depth: 99, score: 0 })], none)!.id).toBe('cpu');
+    expect(pickSpread([c('gpu', { kNoGpu: 0 })], none)!.id).toBe('gpu');
+  });
 
   test('snapshot, then rootfs, then volume affinity, then polling, each above any depth', () => {
     expect(pickSpread([c('a', { depth: 0 }), c('b', { kSnapshot: 1, depth: 99 })], none)!.id).toBe('b');
@@ -385,7 +390,8 @@ describe('the ranking read and allocationStatement rank by the same keys', () =>
         .map((k) => k.replace(/\sAS \w+\s*$/, '').trim())
         .filter((k) => k !== '0')
         .map((k) => norm(k.replace(/::(int|float8)$/, ''), rank.params));
-      expect(fromOrder.length).toBe(6);  // snapshot, rootfs, volume affinity, polling, depth, lottery
+      expect(fromOrder.length).toBe(7);  // no GPU, snapshot, rootfs, volume affinity, polling, depth, lottery
+      expect(fromOrder[0]!.text).toBe('(gpu_total = 0)');
       expect(fromRank).toEqual(fromOrder);
       // ...and the same candidates: the read's WHERE is the statement's.
       const after = (q: { sql: string; params: unknown[] }, from: string, to?: string) => {

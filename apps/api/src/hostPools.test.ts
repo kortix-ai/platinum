@@ -37,6 +37,12 @@ describe('pool request rules', () => {
     expect(poolPlacementOf(undefined)).toEqual({ pool: null, poolFallback: 'any' });
   });
 
+  test('a sandbox still in a warm pool is re-placed off GPU hosts; a claimed or ordinary one is not', () => {
+    expect(poolPlacementOf({ pool: null, metadata: { pool: true, pool_key: 'k' } })).toEqual({ pool: null, poolFallback: 'any', excludeGpuHosts: true });
+    expect(poolPlacementOf({ pool: null, metadata: { keep: 1 } })).toEqual({ pool: null, poolFallback: 'any' });
+    expect(poolPlacementOf({ pool: null, metadata: { pool: 'true' } })).toEqual({ pool: null, poolFallback: 'any' });
+  });
+
   test('every pool but general is dedicated', () => {
     expect(isDedicatedPool('general')).toBe(false);
     expect(isDedicatedPool(null)).toBe(false);
