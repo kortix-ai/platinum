@@ -43,6 +43,7 @@ import { appDeploymentLogs, appDeployments, apps } from './schema';
 import type { DeployErrorCode, DeployStepName } from './schema';
 import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
 import { markLive } from './monitor';
+import { NoSiteStorage, sweepSites } from './siteStore';
 
 export const TUNING = {
   leaseMs: 60_000,
@@ -922,7 +923,7 @@ export function startAppsWorker(isLeader: () => boolean, everyMs = 5000): void {
   let n = 0;
   setInterval(() => {
     if (!isLeader()) return;
-    const minute = n++ % 12 === 0;
+    const minute = n % 12 === 0, hour = n++ % 720 === 0;
     // With Apps off too: a domain proved before must not come back proved when Apps does, if its DNS moved on meanwhile.
     if (minute) void recheckDomains().catch((e) => console.warn(`[apps] domain checks: ${e?.message ?? e}`));
     if (!cfgBool(K.APPS_ENABLED)) return;
@@ -930,6 +931,7 @@ export function startAppsWorker(isLeader: () => boolean, everyMs = 5000): void {
     if (minute) {
       void sweepDeletedApps().then(() => closeAbandonedDeploys()).then(() => pruneOldDeployments()).catch((e) => console.warn(`[apps] sweep: ${e?.message ?? e}`));
     }
+    if (hour) void sweepSites().catch((e) => { if (!(e instanceof NoSiteStorage)) console.warn(`[apps] static site sweep: ${e?.message ?? e}`); });
   }, everyMs).unref?.();
 }
 onEnqueued(kickApps);

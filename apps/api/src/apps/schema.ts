@@ -10,7 +10,7 @@
 // dir + the wiring lines and the feature is gone with zero residue in the core
 // path. Nothing in the core schema references these.
 
-import { boolean, pgTable, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { boolean, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
 
@@ -146,6 +146,7 @@ export const appDeployments = pgTable('app_deployments', {
   source: jsonb('source').$type<AppSource>().notNull(),
   templateId: text('template_id'),                // built rootfs (null while building)
   sandboxId: text('sandbox_id'),                  // booted VM (null until boot)
+  siteId: text('site_id'),                        // a static release's files (app_sites), once all of them are stored
   // The VM the release command runs in, while it exists; null once deleted.
   releaseSandboxId: text('release_sandbox_id'),
   // Set in the statement that takes the one run of the release command, before
@@ -197,6 +198,29 @@ export const appDeploymentLogs = pgTable('app_deployment_logs', {
   buildLog: text('build_log').notNull().default(''),
   appLog: text('app_log'),
 });
+
+// The files of a static site, as one upload of them was unpacked (apps/siteStore.ts).
+// Written once and never changed: every release made from that upload points at
+// it (app_deployments.site_id), a rollback included. Its bytes are under a
+// storage prefix of its own, which no other site has ever used.
+export const appSites = pgTable('app_sites', {
+  id: text('id').primaryKey(),                    // site_<ulid>
+  appId: text('app_id').notNull(),
+  orgId: text('org_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// One row per file of a site, deleted with it. Bounded: at most 10,000 a site,
+// and an app keeps the sites of its last ten releases that went live.
+export const appSiteFiles = pgTable('app_site_files', {
+  siteId: text('site_id').notNull().references(() => appSites.id, { onDelete: 'cascade' }),
+  path: text('path').notNull(),                   // no leading slash: index.html, assets/app.1a2b3c4d.js
+  sha256: text('sha256').notNull(),
+  sizeBytes: integer('size_bytes').notNull(),
+  contentType: text('content_type').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.siteId, t.path] }),
+}));
 
 // The live VM of an app as last checked (apps/monitor.ts). One row per app,
 // deleted with it; `metrics` is a ring of bounded length, never a growing log.
