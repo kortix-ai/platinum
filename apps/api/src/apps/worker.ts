@@ -295,9 +295,8 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
   await pause('switch:begun', c.d);
   const r = await switchApp(app.id, { id: c.d.id, seq: c.d.seq, sandboxId: c.d.sandboxId!, config: c.d.config });
   if (!r.ok) {
-    return r.reason === 'deleted'
-      ? end(c, 'cancelled', { code: 'cancelled', message: 'the app was deleted' })
-      : end(c, 'superseded', null);
+    return r.reason === 'newer_live' ? end(c, 'superseded', null)
+      : end(c, 'cancelled', { code: 'cancelled', message: `the app was ${r.reason}` });
   }
   await pause('switch:moved', c.d);
   // The URL has moved. Nothing below may call this release failed: an error is

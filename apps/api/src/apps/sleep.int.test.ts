@@ -414,6 +414,19 @@ describe('the monitor and the owner', () => {
   });
 });
 
+dbTest('an edit that fails leaves the sleep policy, the VM and what was asked for as they were', async () => {
+  const a = await asleep();
+  const before = await runtime(a.id);
+  await pg.unsafe(`CREATE FUNCTION refuse_release() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+    CREATE TRIGGER refuse_release BEFORE INSERT ON app_deployments FOR EACH ROW EXECUTE FUNCTION refuse_release()`);
+  try { expect((await rig.call('PATCH', `/${a.id}`, { sleep_after_minutes: null, port: 9090 })).status).toBe(500); }
+  finally { await pg.unsafe('DROP TRIGGER refuse_release ON app_deployments; DROP FUNCTION refuse_release()'); }
+  expect([(await rig.app(a.id)).sleep_after_minutes, (await runtime(a.id)).detail]).toEqual([5, before.detail]);
+  expect([await policy(a.vm), await commands(a.vm, 'sandbox.start')]).toMatchObject([{ state: 'stopped', auto_stop_minutes: 5 }, []]);
+  expect((await rig.visit(a.slug)).status).toBe(200);
+  await remove(a.id);
+});
+
 describe('across releases', () => {
   const deploy = async (id: string, image: string) => {
     const d = await rig.ended((await rig.call('POST', `/${id}/deploy`, { source: { kind: 'image', image } })).body.deployment.id);
