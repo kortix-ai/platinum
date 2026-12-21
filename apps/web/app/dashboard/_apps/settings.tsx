@@ -1,29 +1,31 @@
 'use client';
 
-// An app's settings: source, runtime, sleep when idle, auto-deploy, the push webhook, delete. Edits wait for Save, and
-// the bar says whether saving redeploys.
+// An app's settings: source, runtime, sleep when idle, who can open it, auto-deploy, the push webhook, delete.
+// Edits wait for Save, and the bar says whether saving redeploys.
 
-import { useState, type ReactNode, type SyntheticEvent } from 'react';
-import { CopySimple, Eye, EyeSlash, Rocket } from '@phosphor-icons/react';
+import { useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
+import { CopySimple, Eye, EyeSlash, GlobeSimple, Key, Password, Rocket } from '@phosphor-icons/react';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Checkbox, Switch } from '@/components/ui/choice';
 import { Field, Input } from '@/components/ui/field';
 import { NumberField } from '@/components/ui/number-input';
-import { afterDeployHref, errText, fmtMem, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, withAnswer, type App } from '@/lib/apps';
-import { go, useApps, type Change, type Draft } from './parts';
+import {
+  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, withAnswer, type AccessForm, type App,
+} from '@/lib/apps';
+import { Copy, go, useApps, type Change, type Draft } from './parts';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
 
 export type RuntimeForm = { port: string; health: string; cpu: string; ram: string; disk: string };
-export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null };
+export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean; sleep: string | null; access: AccessForm };
 
-const draftOf = (a: App): SettingsDraft => ({
-  from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth, sleep: sleepForm(a.sleep_after_minutes),
+export const draftOf = (a: App): SettingsDraft => ({
+  from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth, sleep: sleepForm(a.sleep_after_minutes), access: accessForm(a),
   run: { port: String(a.port ?? ''), health: a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? '') },
 });
 
 /** The PATCH for what changed, and nothing else. `deploys`: the change only takes effect through a new release.
- *  The name and sleeping do not: the API applies sleeping to the running app as it is. */
+ *  The rest does not: the API applies the name, sleeping and who can open it to the running app as it is. */
 export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, unknown>; deploys: boolean } {
   const was = draftOf(a), body: Record<string, unknown> = {};
   if (a.source?.kind !== 'source' && JSON.stringify(sourceOf(d.source)) !== JSON.stringify(sourceOf(was.source))) body.source = sourceOf(d.source);
@@ -34,6 +36,7 @@ export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, 
   const deploys = Object.keys(body).length > 0;
   if (d.name.trim() !== was.name) body.name = d.name.trim() || null;
   if (a.sleep_after_minutes !== undefined && d.sleep !== was.sleep) body.sleep_after_minutes = sleepValue(d.sleep);
+  if (a.access_mode !== undefined) Object.assign(body, accessPatch(d.access, a.access_mode));
   return { body, deploys };
 }
 export const healthPath = (v: string) => `/${v.trim().replace(/^\/+/, '')}`;
@@ -44,16 +47,21 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
   const { draft, saving, err } = form;
   const [resets, setResets] = useState(0);   // Discard remounts the fields that keep a choice of their own
   const d = draft ?? draftOf(app);
-  const change = (p: Partial<SettingsDraft>) => { const next = { ...d, ...p }; form.edit(Object.keys(settingsPatch(next.from, next).body).length ? next : null); };
+  const change = (p: Partial<SettingsDraft>) => {
+    const next = { ...d, ...p };
+    // A secret about to be typed is kept, though there is nothing of it to save yet.
+    const begun = next.access.secret !== null && !!next.from.has_access_secret;
+    form.edit(begun || Object.keys(settingsPatch(next.from, next).body).length ? next : null);
+  };
   const { body, deploys } = settingsPatch(d.from, d);
   const isGit = app.source?.kind === 'git';
 
   const save = async () => {
-    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || sleepProblem(d.sleep);
+    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || sleepProblem(d.sleep) || accessProblem(d.access, !!d.from.has_access_secret);
     if (problem) { form.refuse(problem); return; }
     const r = await form.save(() => api.patch(`/v1/apps/${app.id}`, body, { quiet: true }), withAnswer) as any;
     if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r));
-    else if (r) ui.toast.success('sleep_after_minutes' in body ? 'Saved. The sleep setting needs no rebuild.' : 'Saved');
+    else if (r) ui.toast.success('Saved');
   };
   const [auto, setAuto] = useState<boolean | null>(null);   // the switch while its save is on the way
   const toggle = async (on: boolean) => {
@@ -86,9 +94,11 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         {app.health_allow_auth !== undefined && <Checkbox label="Allow 401 and 403" help="For an app that asks for a login on every path." checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>
       {app.sleep_after_minutes !== undefined && <section><h2 className="ap-h">Sleep when idle</h2>
         <SleepFields key={resets} value={d.sleep} onChange={(sleep) => change({ sleep })} /></section>}
+      {app.access_mode !== undefined && <section><h2 className="ap-h">Who can open it</h2>
+        <AccessFields value={d.access} stored={!!d.from.has_access_secret} onChange={(access) => change({ access })} /></section>}
       <section><h2 className="ap-h">Display name</h2><Input aria-label="Display name" value={d.name} maxLength={128} placeholder={app.slug} onChange={(e) => change({ name: e.target.value })} /></section>
       </Fields>
-      <SaveBar show={!!draft} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={'sleep_after_minutes' in body} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
+      <SaveBar show={Object.keys(body).length > 0} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={['sleep_after_minutes', 'access_mode', 'access_secret'].some((k) => k in body)} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
       <section className="ap-delete"><div><h2 className="ap-h">Delete app</h2><p className="ap-sub">Removes the app, its URL and its history.</p></div><Button variant="danger-outline" onClick={del}>Delete</Button></section>
     </div>
   );
@@ -119,12 +129,38 @@ export function SleepFields({ value, onChange }: { value: string | null; onChang
   );
 }
 
+const ACCESS_MODES = [['public', 'Public', GlobeSimple], ['password', 'Password', Password], ['token', 'Token', Key]] as const;
+/** How a client sends the token (apps/api/src/apps/access.ts). */
+const TOKEN_HEADER = 'x-pt-app-token: YOUR_TOKEN';
+/** Anyone, or whoever has the secret. A stored one shows as dots until it is replaced. */
+export function AccessFields({ value, stored, onChange }: { value: AccessForm; stored: boolean; onChange: (v: AccessForm) => void }) {
+  const [show, setShow] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  const kept = stored && value.secret === null;
+  const swap = (secret: string | null) => { setShow(false); onChange({ ...value, secret }); requestAnimationFrame(() => (box.current?.querySelector('input, button') as HTMLElement | null)?.focus()); };
+  return (
+    <>
+      <div className="ap-presets" role="group" aria-label="Who can open it">
+        {ACCESS_MODES.map(([mode, label, Icon]) => <button key={mode} type="button" aria-pressed={value.mode === mode} onClick={() => onChange({ ...value, mode })}><Icon size={16} aria-hidden />{label}</button>)}
+      </div>
+      {value.mode !== 'public' && <div className="ap-secret" ref={box}>
+        {kept
+          ? <div className="ap-env-sealed"><span aria-label={`Stored ${value.mode}`}>••••••••••</span><Button variant="ghost" size="sm" aria-label={`Replace the ${value.mode}`} onClick={() => swap('')}>Replace</Button></div>
+          : <><Input aria-label={value.mode === 'token' ? 'Token' : 'Password'} type={show ? 'text' : 'password'} value={value.secret ?? ''} placeholder="8 to 512 characters" autoComplete="new-password" spellCheck={false} onChange={(e) => onChange({ ...value, secret: e.target.value })} />
+            <Button variant="ghost" icon aria-label={`${show ? 'Hide' : 'Show'} the ${value.mode}`} onClick={() => setShow(!show)}>{show ? <EyeSlash aria-hidden /> : <Eye aria-hidden />}</Button>
+            {stored && <Button variant="ghost" onClick={() => swap(null)}>Cancel</Button>}</>}
+      </div>}
+      {value.mode === 'token' && <div className="ap-header"><code>{TOKEN_HEADER}</code><Copy value={TOKEN_HEADER} what="Header" /></div>}
+    </>
+  );
+}
+
 /** Stays in view while there is something to save, and says what saving does, or why it was refused. */
 export function SaveBar({ show, busy, deploys, live, err, onSave, onReset }: { show: boolean; busy: boolean; deploys: boolean; live?: boolean; err?: string; onSave: () => void; onReset: () => void }) {
   if (!show) return null;
   return (
     <div className="ap-save">
-      {err ? <p key="err" role="alert" className="ap-danger">{err}</p> : <p>{deploys ? 'Saving redeploys the app. The live release serves until the new one is healthy.' : live ? 'Saving changes the sleep setting without a rebuild.' : 'You have unsaved changes.'}</p>}
+      {err ? <p key="err" role="alert" className="ap-danger">{err}</p> : <p>{deploys ? 'Saving redeploys the app. The live release serves until the new one is healthy.' : live ? 'Saving applies at once, without a redeploy.' : 'You have unsaved changes.'}</p>}
       <div className="flex gap-2"><Button variant="ghost" disabled={busy} onClick={onReset}>Discard</Button>
         <Button variant="accent" loading={busy} onClick={onSave}>{deploys && <Rocket aria-hidden />}{deploys ? 'Save and redeploy' : 'Save'}</Button></div>
     </div>

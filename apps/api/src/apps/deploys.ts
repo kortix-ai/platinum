@@ -13,6 +13,8 @@ import { plainRepoUrl } from '../repoUrl';
 import { maskEnv } from './env';
 import { resolveCommit } from './git';
 import { apps, appDeployments, appRuntime } from './schema';
+import type { AuthCtx } from '../auth';
+import { admitAppVolumes } from './volumes';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
 import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, runningStep, type AppRow, type DeploymentRow } from './state';
 
@@ -39,10 +41,16 @@ export function buildKeyOf(source: AppSource, commit: DeployCommit | null, build
   return sha256hex(canonicalJson([buildSource(source), commit?.sha ?? null, ref, buildEnv ?? {}])).slice(0, 32);
 }
 
+/**
+ * The app's shape for its next release. Not in the build key: a change of
+ * volumes boots the template already built. No volumes is no field, so a
+ * release from before apps had volumes still equals the app it ran.
+ */
 export const configOf = (a: AppRow): ReleaseConfig => ({
   port: a.port, health_path: a.healthPath, health_allow_auth: a.healthAllowAuth,
   cpu: a.cpu, ram_mb: a.ramMb, disk_gb: a.diskGb, region: a.region,
   sleep_after_minutes: a.sleepAfterMinutes ?? null,
+  ...(a.volumes && Object.keys(a.volumes).length ? { volumes: a.volumes } : {}),
 });
 
 /**
@@ -59,9 +67,9 @@ export const sameAs = (a: unknown, b: unknown): boolean => canonicalJson(a) === 
 
 /**
  * A release's own shape; one from before it was recorded ran as the app is now,
- * except that it never slept: it is older than the sleep policy.
+ * except that it never slept and had no volumes: it is older than both.
  */
-export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf(a));
+export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {} }));
 /** Everything a release is made from. */
 type Made = Pick<DeploymentRow, 'source' | 'envSnapshot' | 'buildEnv'> & { config: ReleaseConfig };
 /** The app as it is now. */
@@ -86,6 +94,8 @@ export class AppGone extends Error { constructor() { super('the app was deleted'
 export class SourceMoving extends Error { constructor() { super('the app was given another source each time its repository was read; try again'); } }
 
 type QueueOpts = {
+  /** Who asks: their key must allow mounting what the release mounts. null: the platform (a push, a recovery). */
+  by: AuthCtx | null;
   trigger: DeployTrigger;
   createdBy: string | null;
   commit?: DeployCommit | null;
@@ -182,7 +192,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, mak
  * source yet), both or neither. With the global database elsewhere its row has
  * to be there first; it is taken back only while nothing was released from it.
  */
-export async function createApp(row: typeof apps.$inferInsert, first: Pick<QueueOpts, 'createdBy'> | null): Promise<DeploymentRow | null> {
+export async function createApp(row: typeof apps.$inferInsert, first: Pick<QueueOpts, 'by' | 'createdBy'> | null): Promise<DeploymentRow | null> {
   const make = (g: Pick<Tx, 'insert'>) => g.insert(apps).values(row);
   if (!first) { await make(dbGlobal); return null; }
   const ship = async (x: Acting) => x.queue({ ...first, trigger: 'create', commit: await x.commitOf(x.app.source) });
@@ -211,9 +221,9 @@ export const wanted = async (appId: string, d: DeploymentRow): Promise<'up' | 'd
 };
 
 /** Boot release `d` again, its VM lost, if the app should still run it. A deploy under way brings its own VM. */
-export const rebuild = (appId: string, d: DeploymentRow): Promise<DeploymentRow | null> => act(appId, async ({ app, tx, queue }) => {
+export const rebuild = (appId: string, d: DeploymentRow, by: AuthCtx | null): Promise<DeploymentRow | null> => act(appId, async ({ app, tx, queue }) => {
   if (app.stoppedAt || app.currentDeploymentId !== d.id) return null;
-  return await pendingRelease(appId, tx) ?? await queue({ trigger: 'manual', createdBy: d.createdBy, commit: d.commit, restore: d });
+  return await pendingRelease(appId, tx) ?? await queue({ by, trigger: 'manual', createdBy: d.createdBy, commit: d.commit, restore: d });
 });
 
 /**
@@ -221,22 +231,23 @@ export const rebuild = (appId: string, d: DeploymentRow): Promise<DeploymentRow 
  * variable must not also ship whatever the branch holds now. Another source is
  * at its own branch's commit.
  */
-export async function queueEdited(x: Acting, createdBy: string | null, moved = false): Promise<DeploymentRow> {
+export async function queueEdited(x: Acting, by: AuthCtx, createdBy: string | null, moved = false): Promise<DeploymentRow> {
   const base = moved ? null : await baseRelease(x.app, x.tx);
-  return base && sameAs(base.source, x.app.source) ? x.queue({ trigger: 'env', createdBy, commit: base.commit })
-    : x.queue({ trigger: 'manual', createdBy, commit: await x.commitOf(x.app.source) });
+  return base && sameAs(base.source, x.app.source) ? x.queue({ by, trigger: 'env', createdBy, commit: base.commit })
+    : x.queue({ by, trigger: 'manual', createdBy, commit: await x.commitOf(x.app.source) });
 }
 
 /** Queue what an edit made of the app, unless its newest release is that already; null = nothing to ship, or not yet. */
-export async function shipEdit(x: Acting, createdBy: string | null, moved: boolean): Promise<DeploymentRow | null> {
+export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<DeploymentRow | null> {
   const last = await newestRelease(x.app.id, x.tx);
   // An app that never deployed waits for its first deploy; a stopped one for its start.
-  return last && !x.app.stoppedAt && editedSince(last, x.app) ? queueEdited(x, createdBy, moved) : null;
+  return last && !x.app.stoppedAt && editedSince(last, x.app) ? queueEdited(x, by, by.userId ?? null, moved) : null;
 }
 
 /** The number is taken under the app's lock, so two deploys in the same instant get two. */
 async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> {
   const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app);
+  await admitAppVolumes(app.orgId, o.by, made.config.volumes, tx);
   const commit = o.commit ?? null;
   const last = await newestRelease(app.id, tx);
   await supersedeQueued(tx, app.id);

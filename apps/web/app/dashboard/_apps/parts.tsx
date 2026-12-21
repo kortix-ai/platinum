@@ -4,7 +4,7 @@
 // release line, deployment rows, empty and error states).
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type AnchorHTMLAttributes, type ReactNode } from 'react';
-import { ArrowSquareOut, CircleNotch, CheckCircle, Circle, ClockCounterClockwise, Cloud, DotsThree, FileArchive, GitBranch, GitCommit, Lightning, MinusCircle, Rocket, SlidersHorizontal, User, WarningCircle, XCircle } from '@phosphor-icons/react';
+import { ArrowSquareOut, CircleNotch, CheckCircle, Circle, ClockCounterClockwise, Cloud, CopySimple, DotsThree, FileArchive, GitBranch, GitCommit, Lightning, Lock, MinusCircle, Rocket, SlidersHorizontal, User, WarningCircle, XCircle } from '@phosphor-icons/react';
 import { Button as BaseButton } from '@/components/base/button';
 import { GithubMark } from '@/components/github-mark';
 import { Badge } from '@/components/ui/feedback';
@@ -224,11 +224,21 @@ export function LinkButton({ variant = 'secondary', size = 'md', children, ...re
   return <BaseButton variant={variant} size={size} className="ui-btn" data-variant={variant} render={<a {...rest} />}>{children}</BaseButton>;
 }
 export const NewTab = () => <span className="sr-only"> (opens in a new tab)</span>;
-/** The app's address: a link while it answers, plain text when nothing is behind it. */
+/** Copies a value, and names what it copied. */
+export function Copy({ value, what }: { value: string; what: string }) {
+  const { ui } = useApps();
+  // A page not served over HTTPS has no clipboard at all, and a browser may refuse it: either is said.
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(value); ui.toast.success(`${what} copied`); } catch { ui.toast.error(`Could not copy the ${what.toLowerCase()}. Select it and copy it yourself.`); }
+  };
+  return <Button variant="ghost" size="sm" icon aria-label={`Copy ${what.toLowerCase()}`} onClick={copy}><CopySimple aria-hidden /></Button>;
+}
+/** The app's address: a link while it answers, plain text when nothing is behind it. A lock says it is not public. */
 export function AppUrl({ app, className }: { app: App; className: string }) {
   if (!app.url) return null;
-  if (!app.currentDeploymentId || app.state === 'stopped') return <span className={className}><span className="truncate">{hostOf(app.url)}</span></span>;
-  return <a className={className} href={app.url} target="_blank" rel="noopener noreferrer"><span className="truncate">{hostOf(app.url)}</span><ArrowSquareOut size={14} aria-hidden /><NewTab /></a>;
+  const lock = app.access_mode && app.access_mode !== 'public' && <><Lock size={14} aria-hidden /><span className="sr-only">Needs a {app.access_mode}: </span></>;
+  if (!app.currentDeploymentId || app.state === 'stopped') return <span className={className}>{lock}<span className="truncate">{hostOf(app.url)}</span></span>;
+  return <a className={className} href={app.url} target="_blank" rel="noopener noreferrer">{lock}<span className="truncate">{hostOf(app.url)}</span><ArrowSquareOut size={14} aria-hidden /><NewTab /></a>;
 }
 export const hostOf = (url?: string) => (url || '').replace(/^https?:\/\//, '').replace(/\/$/, '');
 
