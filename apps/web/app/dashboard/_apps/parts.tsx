@@ -11,7 +11,7 @@ import { Badge } from '@/components/ui/feedback';
 import { Button, type ButtonVariant } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import {
-  afterDeployHref, appState, appsHref, canRollBack, commitUrl, deploymentState, durationOf, errText, fmtDuration, isActive, parseAppsHash, releaseTitle, RELEASE_MAY_HAVE_RUN,
+  afterDeployHref, appState, appsHref, canRollBack, commitUrl, deploymentState, durationOf, errText, fmtDuration, fromFolder, isActive, parseAppsHash, releaseTitle, RELEASE_MAY_HAVE_RUN,
   shortSha, TRIGGER_LABEL, withAnswer, type App, type AppSource, type AppsRoute, type Deployment, type StepStatus, type Tone,
 } from '@/lib/apps';
 
@@ -273,7 +273,7 @@ function DockerMark({ size = 16 }: { size?: number }) {
 }
 export function SourceMark({ source, size = 16 }: { source?: AppSource | null; size?: number }) {
   if (source?.kind === 'git') return /github\.com/i.test(source.repo) ? <GithubMark size={size} /> : <GitBranch size={size} aria-hidden />;
-  return source?.kind === 'source' ? <FileArchive size={size} aria-hidden /> : <DockerMark size={size} />;
+  return fromFolder(source) ? <FileArchive size={size} aria-hidden /> : <DockerMark size={size} />;
 }
 const TRIGGER_ICON: Record<string, typeof User> = { create: Rocket, manual: User, push: GitCommit, env: SlidersHorizontal, rollback: ClockCounterClockwise };
 export function Trigger({ name }: { name?: string | null }) {

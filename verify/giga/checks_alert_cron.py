@@ -248,3 +248,65 @@ systemd-run --quiet --wait --pipe --collect -p WorkingDirectory="$WD" $EP \
     if code or out.strip() != "GUEST_EVIDENCE_PASS":
         raise Fail(f"deployed cron evidence probe failed (exit {code}); inspect the lane journal")
     ctx.metric("evidence_probe_pass", 1)
+
+
+_DENIAL_EVIDENCE_TS = r"""
+import postgres from 'postgres';
+import { run, readConfig, type Alert } from './scripts/alert-cron';
+const url = process.env.DATABASE_URL;
+if (!url) throw new Error('DATABASE_URL is required');
+const pg = postgres(url, { max: 1 });
+const rollback = new Error('giga-denial-evidence-rollback');
+try {
+  await pg.begin(async (sql) => {
+    await sql`INSERT INTO audit_events (id, action, status, metadata)
+      VALUES (${crypto.randomUUID()}, 'sandbox.create.no_capacity', 'error',
+        '{"resource":"ram","pool":"private-do-not-export","pool_fallback":"any","reason":"private-do-not-export"}'::jsonb)`;
+    const delivered: Alert[] = [];
+    const one = async (value: boolean) => {
+      await sql`INSERT INTO app_config (key, value) VALUES ('flags.user_denied_evidence', ${sql.json(value)})
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+      await sql`DELETE FROM region_state WHERE key = 'alert.last_delivered'`;
+      await run(sql, readConfig({}), { post: async () => {}, raise: async (a) => { delivered.push(...a); return true; } });
+      const a = delivered.find((a) => a.key === 'user_denied'); delivered.length = 0;
+      if (!a) throw new Error('no denial alert');
+      return a;
+    };
+    const off = await one(false), on = await one(true);
+    if (off.denialEvidence !== undefined || !on.denialEvidence?.length || on.denialEvidence.length > 5)
+      throw new Error('denial evidence off/on or bound failed');
+    if (JSON.stringify(on.denialEvidence).includes('private-do-not-export') || on.message !== off.message || on.count !== off.count)
+      throw new Error('privacy or paging changed');
+    console.log('DENIAL_EVIDENCE_PASS');
+    throw rollback;
+  });
+} catch (e) { if (e !== rollback) throw e; }
+finally { await pg.end(); }
+"""
+
+
+@check("ops.user_denied_evidence", "ops", kind="correctness", cost="heavy")
+def user_denied_evidence(ctx):
+    """The deployed cron's opt-in refusal context survives SQL and delivery; every write rolls back."""
+    from urllib.parse import urlparse
+    if (urlparse(ctx.t.api).hostname or "").endswith("platinum.dev") or not ctx.t.meta.get("lane"):
+        raise Skip("synthetic cron fixtures only on a dedicated lane, never a platinum.dev control plane")
+    code, _, _ = ctx.req("GET", "/health")
+    if code != 200:
+        raise Fail(f"lane health -> {code}")
+    unit = shlex.quote(ctx.t.meta.get("cp_unit") or "platinum-lane-cp")
+    script = r"""
+set -eu
+UNIT=__UNIT__
+WD=$(systemctl show -p WorkingDirectory --value "$UNIT")
+BUN=$(systemctl show -p ExecStart --value "$UNIT" | sed -n 's/^{ path=\([^ ;]*\).*/\1/p')
+ENVS=$(systemctl show -p EnvironmentFiles --value "$UNIT" | sed 's/ (ignore_errors=[a-z]*)$//')
+EP=""; for f in $ENVS; do EP="$EP -p EnvironmentFile=$f"; done
+systemd-run --quiet --wait --pipe --collect -p WorkingDirectory="$WD" $EP \
+  /usr/bin/env -u PT_ALERT_WEBHOOK_URL -u PT_SENTRY_DSN "$BUN" -e __TS__ 2>&1 \
+  | grep -E '^DENIAL_EVIDENCE_PASS$'
+""".replace("__UNIT__", unit).replace("__TS__", shlex.quote(_systemd_literal(_DENIAL_EVIDENCE_TS)))
+    code, out, _ = _cp_shell(ctx, script)
+    if code or out.strip() != "DENIAL_EVIDENCE_PASS":
+        raise Fail(f"deployed cron denial evidence probe failed (exit {code}); inspect the lane journal")
+    ctx.metric("denial_evidence_probe_pass", 1)

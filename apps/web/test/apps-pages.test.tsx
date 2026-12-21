@@ -351,7 +351,7 @@ test('with one VM throughout, and with an API that gives no limit with a sample,
   assert.deepEqual((await memoryChart([[512], [2048, 3072, 3]], 3072)).captions, ['2 GiB of 3 GiB', '512 MiB of 3 GiB']);
 });
 
-test('the release command is saved from Settings, and a static site has no such field', async () => {
+test('the release command is saved from Settings', async () => {
   let app: App = { ...APP, release_cmd: null }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
   await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press }) => {
@@ -360,5 +360,34 @@ test('the release command is saved from Settings, and a static site has no such 
     await press(/^Save/);
   });
   assert.deepEqual(sent, [{ release_cmd: ['npm', 'run', 'migrate'] }]);
-  await mount({ get: reads(() => ({ ...app, source: { kind: 'static', bundle_s3_key: 'k' } })) }, page('settings'), async ({ text }) => assert.doesNotMatch(text(), /Release command/));
+});
+
+test('Settings of a static site: where it came from, who can open it, its name and Delete, and nothing about a VM', async () => {
+  let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, volumes: {}, release_cmd: null, health_allow_auth: false, access_mode: 'public' }; const sent: any[] = [];
+  const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body, has_access_secret: true }); };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, text, type }) => {
+    assert.match(text(), /Deployed from a folder with pt app deploy/);
+    assert.deepEqual([...node.querySelectorAll('.ap-form h2')].map((h: any) => h.textContent), ['Source', 'Who can open it', 'Display name', 'Delete app']);
+    await press(/^Password$/); await type('Password', 'open-sesame'); await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ access_mode: 'password', access_secret: 'open-sesame' }]);
+});
+
+test('a static site\'s pages show nothing that needs a VM, and offer to roll it back', async () => {
+  const source = { kind: 'static' as const, bundle_s3_key: 'k' }, was = { source, templateId: null, sandboxId: null, steps: [{ name: 'switch' as const, status: 'done' as const }] };
+  const app: App = { ...APP, source, health: 'healthy', ramMb: 512, currentDeploymentId: 'dpl_2', deployments: [{ id: 'dpl_2', seq: 2, status: 'live', ...was }, { id: 'dpl_1', seq: 1, status: 'superseded', can_rollback: true, ...was }] };
+  const asked: string[] = [], shown = (node: any, sel: string) => [...node.querySelectorAll(sel)].map((x: any) => x.textContent);
+  const seen = async (a: App) => {
+    let out: any;
+    await mount({ get: reads(() => a, (p) => { asked.push(p); return undefined; }) }, page('logs'), async ({ node }) => {
+      const tabs = shown(node, '.ap-tabs a'), facts = shown(node, '.ap-facts dt'), charts = shown(node, 'h2').includes('Usage'), back = !!node.querySelector('[aria-label="Actions for deployment #1"]');
+      out = { tabs, facts, charts, back };
+    });
+    return out;
+  };
+  assert.deepEqual(await seen(app), { tabs: ['Overview', 'Deployments', 'Settings'], facts: ['Source', 'Region'], charts: false, back: true });
+  assert.ok(!asked.some((p) => /logs|metrics/.test(p)), 'asked for neither a log nor metrics');
+  // Its files are deployed next, but an image still serves it: that one has a VM.
+  const image = { ...app, deployments: [{ ...app.deployments![0], source: APP.source }] };
+  assert.deepEqual((await seen(image)).tabs, ['Overview', 'Deployments', 'Logs', 'Variables', 'Settings']);
 });
