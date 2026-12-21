@@ -11,6 +11,7 @@ import { runCommand, showUsage, defineCommand, type CommandDef } from 'citty';
 import { VERSION } from './version';
 import { updateCheck } from './update';
 import { fail } from './util';
+import { isStrict } from './flags';
 import { CliError } from './context';
 import { paint } from './output';
 import { initCommand } from './commands/init';
@@ -180,8 +181,9 @@ const EXAMPLES: Record<string, [string, string][]> = {
 
 // Resolve the subcommand chain ourselves (citty's resolver is private). Skips
 // global value-flags so `pt sandbox --profile prod` doesn't read "prod" as a
-// subcommand. Returns where we landed + the first unknown token, if any.
-type Walked = { cmd: CommandDef<any>; parent?: CommandDef<any>; path: string[]; badToken?: string };
+// subcommand. Returns where we landed + the first unknown token, if any, and the
+// flags typed before the command's name, which citty never hands to it.
+type Walked = { cmd: CommandDef<any>; parent?: CommandDef<any>; path: string[]; early: string[]; badToken?: string };
 function nextWord(tokens: string[]): number {
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
@@ -196,15 +198,16 @@ function nextWord(tokens: string[]): number {
 }
 function walk(rawArgs: string[]): Walked {
   let cmd: any = main, parent: any;
-  const path = ['pt'];
+  const path = ['pt'], early: string[] = [];
   let rest = rawArgs;
   for (;;) {
     const subs = cmd.subCommands as Record<string, any> | undefined;
-    if (!subs) return { cmd, parent, path };
+    if (!subs) return { cmd, parent, path, early };
     const i = nextWord(rest);
-    if (i === -1) return { cmd, parent, path };
+    if (i === -1) return { cmd, parent, path, early };
     const name = rest[i];
-    if (!subs[name]) return { cmd, parent, path, badToken: name };
+    if (!subs[name]) return { cmd, parent, path, early, badToken: name };
+    early.push(...rest.slice(0, i).filter((t) => t.startsWith('-')));
     parent = cmd; cmd = subs[name]; path.push(name); rest = rest.slice(i + 1);
   }
 }
@@ -287,6 +290,7 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   const w = walk(rawArgs.filter((a) => a !== '--help' && a !== '-h'));
   if (w.badToken) unknownCommand(w);
   if (wantsHelp || (w.cmd as any).subCommands) { await printUsage(w); process.exit(0); }   // explicit help, or a bare namespace
+  if (isStrict(w.cmd) && w.early.length) fail(new CliError(`${w.early[0]} goes after \`${w.path.join(' ')}\``));
   try {
     await runCommand(main, { rawArgs });
   } catch (e) {
