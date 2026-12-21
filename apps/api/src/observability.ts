@@ -138,6 +138,17 @@ export function initObservability(opts: { release: string }): void {
     ignoreErrors: [...IGNORED_ERROR_MESSAGES],
 
     beforeSend(event) {
+      if (event.tags?.alertKey === 'vol_sharedfs_metadata_evidence') {
+        // Metadata diagnostics must not inherit request URLs, headers, tenant
+        // context or breadcrumbs, even when per-request tracing is enabled.
+        const extra: Record<string, unknown> = {};
+        for (const key of ['alertKey', 'operation', 'outcome', 'phase', 'cause', 'elapsedMs', 'timeoutMs', 'attempts', 'endpointIndex', 'upstreamStatus', 'upstreamCode', 'suppressed']) {
+          if (event.extra?.[key] !== undefined) extra[key] = event.extra[key];
+        }
+        event = { type: event.type, event_id: event.event_id, timestamp: event.timestamp, platform: event.platform,
+          level: event.level, message: event.message, release: event.release, environment: event.environment,
+          fingerprint: event.fingerprint, tags: { alertKey: 'vol_sharedfs_metadata_evidence', region: process.env.PT_REGION ?? 'home' }, extra };
+      }
       // Scrub request-borne secrets. Only relevant if request data is ever
       // attached (a future HTTP integration, or PT_SENTRY_TRACES_SAMPLE_RATE>0)
       // — but redact defensively so the scrubber can't advertise protection it

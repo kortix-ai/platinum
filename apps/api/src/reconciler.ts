@@ -2486,6 +2486,14 @@ async function cycle(): Promise<void> {
         if ((reapedKeys as any[]).length > 0) {
           console.log(`[reconciler] purged ${(reapedKeys as any[]).length} idempotency keys (>24h)`);
         }
+        // Webhook receipts are global and contain no second copy of the
+        // signing secret. Expiry is enforced by lookup even before this sweep.
+        if (isHomeRegion()) await dbGlobal.execute(sql`
+          DELETE FROM webhook_create_receipts WHERE ctid IN (
+            SELECT ctid FROM webhook_create_receipts
+             WHERE created_at <= now() - interval '24 hours' LIMIT 5000
+          )
+        `);
         // The process start keys (procIdempotency.ts): the same 24 h.
         const reapedProc = await db.execute(sql`
           DELETE FROM sandbox_process_idempotency_keys
