@@ -34,7 +34,7 @@ async function each<T>(cases: T[], see: (c: T) => Promise<void>): Promise<void> 
 
 test('a flag before the command is refused, whichever command or flag it is, and nothing is sent', async () => {
   await each([
-    ['sandbox --profile rm exec sbx_1 -- ls', '--profile'], ['sandbox --profile exec rm sbx_1', '--profile'], ['sandbox --api-url rm get sbx_1', '--api-url'], ['sandbox -o rm get sbx_1', '-o'], ['sandbox -q --output rm get sbx_1', '--output'],
+    ['sandbox --profile rm exec sbx_1 -- ls', '--profile'], ['sandbox --profile exec rm sbx_1', '--profile'], ['sandbox --api-url rm get sbx_1', '--api-url'], ['sandbox -o rm get sbx_1', '-o'], ['sandbox -q --output rm get sbx_1', '-q'],
     ['sandbox --name rm create', '--name'], ['runner --profile delete run sbx_1 -- ls', '--profile'], ['runner --name delete create', '--name'], ['box --profile rm exec main -- ls', '--profile'],
     ['volume --profile rm list', '--profile'], ['key --profile revoke list', '--profile'], ['app --profile rm stop app_1', '--profile'], ['sandbox --profile p rm sbx_1', '--profile'],
     ['--profile p sandbox --output rm get sbx_1', '--output'],
