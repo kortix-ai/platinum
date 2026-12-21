@@ -65,6 +65,7 @@ import { adminGrowthRoute } from './adminGrowth';
 import { adminRunnersRoute } from './adminRunners';
 import { adminBrowsersRoute } from './adminBrowsers';
 import { sandboxEventRows } from '../sandboxTimeline';
+import { setOrgPlatformKey } from '../orgMetadata';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
 // billing.trial_credit_usd) plus the egress, template build and snapshot
@@ -2103,7 +2104,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   // GPU feature toggle. Stored in bauth_organization.metadata.gpuEnabled
-  // (jsonb merge so other future flags can coexist).
+  // beside the org's other keys (orgMetadata.ts).
   //   POST /internal/admin/orgs/:id/gpu-enabled  {"enabled": true|false}
   .post('/orgs/:id/gpu-enabled', async (c) => {
     const id = c.req.param('id');
@@ -2113,14 +2114,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (typeof body?.enabled !== 'boolean') {
       return c.json({ error: 'body must be {"enabled": true|false}' }, 400);
     }
-    const r = await db.execute(sql`
-      UPDATE bauth_organization
-         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('gpuEnabled', ${body.enabled}::boolean)
-       WHERE id = ${id}
-   RETURNING id, name,
-             COALESCE((metadata->>'gpuEnabled')::boolean, false) AS gpu_enabled
-    `);
-    const row = (r as any[])[0];
+    const row = await setOrgPlatformKey(id, 'gpuEnabled', body.enabled);
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
     // Audit so we can trace who flipped it and when.
     const auth = c.get('auth');
@@ -2130,7 +2124,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
-    return c.json({ ok: true, org: camelize(row) });
+    return c.json({ ok: true, org: { ...row, gpuEnabled: body.enabled } });
   })
 
   // Mark an org's usage as INTERNAL spend (Kortix's own orgs, demos, etc.) — its
@@ -2146,14 +2140,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (typeof body?.enabled !== 'boolean') {
       return c.json({ error: 'body must be {"enabled": true|false}' }, 400);
     }
-    const r = await db.execute(sql`
-      UPDATE bauth_organization
-         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('internal', ${body.enabled}::boolean)
-       WHERE id = ${id}
-   RETURNING id, name,
-             COALESCE((metadata->>'internal')::boolean, false) AS internal
-    `);
-    const row = (r as any[])[0];
+    const row = await setOrgPlatformKey(id, 'internal', body.enabled);
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
     const auth = c.get('auth');
     await auditRaw({
@@ -2162,7 +2149,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
-    return c.json({ ok: true, org: camelize(row) });
+    return c.json({ ok: true, org: { ...row, internal: body.enabled } });
   })
 
   // Mark an org POSTPAID: it is billed like any customer (every meter debits its
@@ -2181,14 +2168,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (typeof body?.enabled !== 'boolean') {
       return c.json({ error: 'body must be {"enabled": true|false}' }, 400);
     }
-    const r = await db.execute(sql`
-      UPDATE bauth_organization
-         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('postpaid', ${body.enabled}::boolean)
-       WHERE id = ${id}
-   RETURNING id, name,
-             COALESCE((metadata->>'postpaid')::boolean, false) AS postpaid
-    `);
-    const row = (r as any[])[0];
+    const row = await setOrgPlatformKey(id, 'postpaid', body.enabled);
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
     // The credit gate's admit cache reads postpaid too (creditGateCache.ts).
     forgetCreditGate(id);
@@ -2198,7 +2178,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
-    return c.json({ ok: true, org: camelize(row) });
+    return c.json({ ok: true, org: { ...row, postpaid: body.enabled } });
   })
 
   // ── Org suspension ──────────────────────────────────────────────────────────
