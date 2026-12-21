@@ -42,6 +42,8 @@ export class Rig {
   releaseCmds = new Map<string, ReleaseCmdPlan>();
   /** Release commands run, oldest first. */
   ran: { sandboxId: string; cmd: string[] }[] = [];
+  /** What the host's edge answers for a VM it no longer has, whatever the hint says of it. */
+  edgeSays = new Map<string, string>();
   /** Requests the edge served to a guest, newest last. */
   seen: { sandboxId: string; path: string; host: string | null; forwardedHost: string | null; received: Record<string, string> }[] = [];
   /** Every signed hint the edge was handed, newest last: may it wake the VM, and is the request activity. */
@@ -174,6 +176,8 @@ export class Rig {
     const hint = await decodeRouteHint(req.headers.get('x-pt-route'), req.headers.get('x-pt-route-sig'), parsed.shortId, { secret: process.env.EDGE_HINT_SECRET! });
     if (!hint) return refuse('no-such-sandbox');
     if (!hint.ports?.includes(parsed.port)) return refuse('port-not-exposed');
+    const says = this.edgeSays.get(hint.id);
+    if (says) return refuse(says, says.startsWith('upstream-') ? 502 : 404);
     const state = hint.state ?? 'running';
     this.hints.push({ sandboxId: hint.id, state, autoResume: hint.autoResume, activity: req.headers.get('x-pt-activity') });
     if (state !== 'running') {

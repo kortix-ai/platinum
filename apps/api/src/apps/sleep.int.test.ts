@@ -105,7 +105,7 @@ describe('sleep when idle, wake on a request', () => {
     await setConfig(K.BILLING_ENFORCED, true, 'apps-sleep-test');
     try {
       const v = await rig.visit(a.slug);
-      expect(v.status).toBe(404);
+      expect(v.status).toBe(503);
       expect(rig.wakes.at(-1)).toEqual({ sandboxId: a.vm, status: 402, code: 'insufficient_credits' });
       expect((await policy(a.vm)).state).toBe('stopped');
     } finally {
