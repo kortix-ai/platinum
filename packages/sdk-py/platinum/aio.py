@@ -51,7 +51,6 @@ from . import (
     _attach_idempotency_key,
     _REDIRECT_STATUSES,
     _answer,
-    _maybe_made,
     _next_hop,
     _origin_of,
     _request_key,
@@ -127,10 +126,10 @@ from ._volumes import (
     _AsyncVolumes,
     serialize_volume_mounts,
 )
-from ._apps import AsyncAppConnectionsAPI, AsyncAppDomainsAPI, AsyncAppsAPI
+from ._apps import AsyncAppConnectionsAPI, AsyncAppsAPI
 
 __all__ = ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess", "AsyncVolume", "AsyncSandboxVolume",
-           "AsyncAppsAPI", "AsyncAppDomainsAPI", "AsyncAppConnectionsAPI"]
+           "AsyncAppsAPI", "AsyncAppConnectionsAPI"]
 
 _Bytes = Union[bytes, bytearray, str]
 
@@ -262,13 +261,11 @@ class AsyncPlatinum:
 
     async def _request_strict(self, method: str, path: str, *, json: Optional[dict[str, Any]] = None,
                               query: Optional[Dict[str, Any]] = None,
-                              timeout: Union[float, httpx.Timeout, None] = None, once: bool = False) -> Any:
+                              timeout: Union[float, httpx.Timeout, None] = None) -> Any:
         """As the sync client's: redirects only within the origin and only while
-        sound, each hop retried on its own, and a change not sent again after a
-        503 the server did not mark retryable. ``once``: nothing sent again."""
-        tries = 0 if once else self._retries
-        r = await self._call(tries, method, path, json=json, query=query, timeout=timeout,
-                             strict=True, raw_response=True, single=once)
+        sound, a change sent once, and a read retried alone."""
+        r = await self._call(self._retries, method, path, json=json, query=query, timeout=timeout,
+                             strict=True, raw_response=True, single=method != "GET")
         seen = {_request_key(method, r.request.url)}
         hop_method, followed, body = method.upper(), 0, json
         while r.status_code in _REDIRECT_STATUSES:
@@ -277,8 +274,9 @@ class AsyncPlatinum:
             # Dropped once a redirect turned the request into a GET; never restored.
             body = body if nxt.method == hop_method else None
             hop_method = nxt.method
-            r = await self._call(tries, nxt.method, nxt.url.raw_path.decode("ascii"), json=body, timeout=timeout,
-                                 strict=True, raw_response=True, single=once, pin_origin=_origin_of(nxt.url))
+            r = await self._call(self._retries, nxt.method, nxt.url.raw_path.decode("ascii"), json=body,
+                                 timeout=timeout, strict=True, raw_response=True, single=nxt.method != "GET",
+                                 pin_origin=_origin_of(nxt.url))
         return _answer(r)
 
     async def _call(self, tries: int, method: str, path: str, *,
@@ -361,7 +359,7 @@ class AsyncPlatinum:
                         if verdict.resend and not once and runtime.now() < deadline:
                             origin = routes.home
                             continue
-                if attempt < tries and should_retry(e, method, path) and not (strict and _maybe_made(e, method)):
+                if attempt < tries and should_retry(e, method, path):
                     wait = retry_delay(e, attempt)
                     if runtime.now() + wait <= deadline:
                         await runtime.asleep(wait)

@@ -1,11 +1,16 @@
 import asyncio
+import inspect
 import json
+import re
+import textwrap
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 import pytest
 
-from platinum import NotFoundError, Platinum, PlatinumError, ServerError, ValidationError
+from platinum import AppDeploymentNotLiveError, NotFoundError, Platinum, PlatinumError, ServerError, ValidationError
+from platinum import _apps
 from platinum.aio import AsyncPlatinum
 
 Seen = List[Tuple[str, str, Dict[str, str], Optional[Any]]]
@@ -23,11 +28,10 @@ ROUTES: List[Tuple[Callable[[Any], Any], str, str, Dict[str, str], Optional[Any]
     (lambda a: a.list(), "GET", "/v1/apps", {}, None),
     (lambda a: a.get("app_1"), "GET", "/v1/apps/app_1", {}, None),
     (lambda a: a.create(slug="web", port=8080, source={"kind": "image", "image": "nginx@sha256:ab"}, cpu=2,
-                        sleep_after_minutes=15, volumes={"/data": "cache", "/ref": {"volume": "ref", "read_only": True}},
-                        wait_for_live=True),
+                        sleep_after_minutes=15, wait_for_live=True),
      "POST", "/v1/apps", {"wait_for_state": "live"},
      {"slug": "web", "port": 8080, "source": {"kind": "image", "image": "nginx@sha256:ab"}, "cpu": 2,
-      "sleep_after_minutes": 15, "volumes": {"/data": "cache", "/ref": {"volume": "ref", "read_only": True}}}),
+      "sleep_after_minutes": 15}),
     (lambda a: a.update("app_1", runtime_env={"A": "1"}, auto_deploy=False), "PATCH", "/v1/apps/app_1", {},
      {"runtime_env": {"A": {"value": "1"}}, "auto_deploy": False}),
     (lambda a: a.update("app_1", env_mode="merge", runtime_env={"A": "1", "B": {"value": "2", "secret": True}, "C": None},
@@ -35,13 +39,12 @@ ROUTES: List[Tuple[Callable[[Any], Any], str, str, Dict[str, str], Optional[Any]
      {"runtime_env": {"A": {"value": "1"}, "B": {"value": "2", "secret": True}, "C": None},
       "build_env": {"D": {"value": ""}, "E": {"keep": True}}, "env_mode": "merge"}),
     (lambda a: a.create(slug="web", port=80, runtime_env={"A": "1"}, build_env={"B": "2"}, access_mode="password",
-                        access_secret="correct horse", release_cmd=["npm", "run", "migrate"]), "POST", "/v1/apps", {},
+                        access_secret="correct horse"), "POST", "/v1/apps", {},
      {"slug": "web", "port": 80, "runtime_env": {"A": {"value": "1"}}, "build_env": {"B": {"value": "2"}},
-      "access_mode": "password", "access_secret": "correct horse", "release_cmd": ["npm", "run", "migrate"]}),
+      "access_mode": "password", "access_secret": "correct horse"}),
     (lambda a: a.update("app_1", access_mode="public"), "PATCH", "/v1/apps/app_1", {}, {"access_mode": "public"}),
-    (lambda a: a.update("app_1", access_mode="token", access_secret="t0ken-t0ken", release_cmd=["./migrate"]),
-     "PATCH", "/v1/apps/app_1", {},
-     {"access_mode": "token", "access_secret": "t0ken-t0ken", "release_cmd": ["./migrate"]}),
+    (lambda a: a.update("app_1", access_mode="token", access_secret="t0ken-t0ken"),
+     "PATCH", "/v1/apps/app_1", {}, {"access_mode": "token", "access_secret": "t0ken-t0ken"}),
     (lambda a: a.exec("app_1", ["ls", "-la"]), "POST", "/v1/apps/app_1/exec", {},
      {"cmd": ["ls", "-la"], "timeout_ms": 30000}),
     (lambda a: a.exec("app_1", ["env"], cwd="/srv", env={"K": "v"}, timeout_ms=85000), "POST", "/v1/apps/app_1/exec", {},
@@ -65,11 +68,6 @@ ROUTES: List[Tuple[Callable[[Any], Any], str, str, Dict[str, str], Optional[Any]
     (lambda a: a.restart("app_1"), "POST", "/v1/apps/app_1/restart", {}, None),
     (lambda a: a.metrics("app_1", range="24h"), "GET", "/v1/apps/app_1/metrics", {"range": "24h"}, None),
     (lambda a: a.logs("app_1", lines=50), "GET", "/v1/apps/app_1/logs", {"lines": "50"}, None),
-    (lambda a: a.domains.list("app_1"), "GET", "/v1/apps/app_1/domains", {}, None),
-    (lambda a: a.domains.add("app_1", "api.example.com"), "POST", "/v1/apps/app_1/domains", {},
-     {"hostname": "api.example.com"}),
-    (lambda a: a.domains.verify("app_1", "dom_3"), "POST", "/v1/apps/app_1/domains/dom_3/verify", {}, None),
-    (lambda a: a.domains.remove("app_1", "dom_3"), "DELETE", "/v1/apps/app_1/domains/dom_3", {}, None),
     (lambda a: a.connections.list(), "GET", "/v1/apps/connections", {}, None),
     (lambda a: a.connections.create("ghp_x", name="ci"), "POST", "/v1/apps/connections", {},
      {"name": "ci", "token": "ghp_x"}),
@@ -97,12 +95,12 @@ def test_null_is_sent_only_when_given() -> None:
     pt = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(_recorder(seen)))
     pt.apps.create(slug="web", port=80)
     pt.apps.create(slug="web", port=80, sleep_after_minutes=None)
-    pt.apps.update("app_1", name=None, cpu=None, sleep_after_minutes=None, release_cmd=None)
+    pt.apps.update("app_1", name=None, cpu=None, sleep_after_minutes=None)
     pt.apps.update("app_1", port=3000)
     assert [b for *_, b in seen] == [
         {"slug": "web", "port": 80},
         {"slug": "web", "port": 80, "sleep_after_minutes": None},
-        {"name": None, "cpu": None, "sleep_after_minutes": None, "release_cmd": None},
+        {"name": None, "cpu": None, "sleep_after_minutes": None},
         {"port": 3000},
     ]
     with pytest.raises(ValueError):
@@ -129,7 +127,6 @@ def test_wait_for_live_extends_only_the_read_timeout_and_never_shortens_it() -> 
     lambda a: a.get("../x"),
     lambda a: a.get(""),
     lambda a: a.get_deployment("app_1", "d/1"),
-    lambda a: a.domains.verify("app_1", "dom?x"),
     lambda a: a.connections.repos("gc 4"),
 ])
 def test_a_bad_id_is_refused_before_any_request(call: Callable[[Any], Any]) -> None:
@@ -165,17 +162,6 @@ def test_errors_raise_typed_and_a_failed_release_is_not_sent_again() -> None:
     assert len(seen) == 1
 
 
-def test_volumes_on_update_omitted_empty_or_cleared() -> None:
-    seen: Seen = []
-    pt = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(_recorder(seen)))
-    pt.apps.update("app_1", port=3000)
-    pt.apps.update("app_1", volumes={})
-    pt.apps.update("app_1", port=3000, volumes=None)
-    pt.apps.update("app_1", volumes={"/data": "cache"})
-    assert [b for *_, b in seen] == [{"port": 3000}, {"volumes": {}}, {"port": 3000, "volumes": None},
-                                     {"volumes": {"/data": "cache"}}]
-
-
 def test_rollback_refuses_an_empty_deployment_id_before_any_request() -> None:
     seen: Seen = []
     pt = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(_recorder(seen)))
@@ -208,7 +194,7 @@ def test_a_waited_update_whose_release_failed_raises() -> None:
               "deployment": {"id": "dep_9", "seq": 9, "status": "failed", "error": "health check failed"}}
     for r in _both(lambda a: a.update("app_1", port=3000, wait_for_live=True),
                    lambda req: httpx.Response(200, json=failed)):
-        assert isinstance(r, PlatinumError) and r.code == "deployment_not_live" and r.body == failed
+        assert isinstance(r, PlatinumError) and r.code == "release_not_live" and r.body == failed
         assert "health check failed" in str(r)
 
     no_proofs: List[Dict[str, Any]] = [{}, {"deployment": None}, {"deployment": {}},
@@ -217,7 +203,7 @@ def test_a_waited_update_whose_release_failed_raises() -> None:
         answer = {"id": "app_1", "redeploy_queued": True, **no_proof}
         for r in _both(lambda a: a.update("app_1", port=3000, wait_for_live=True),
                        lambda req: httpx.Response(200, json=answer)):
-            assert isinstance(r, PlatinumError) and r.code == "deployment_not_live", no_proof
+            assert isinstance(r, PlatinumError) and r.code == "release_not_live", no_proof
 
     nothing_queued = {"id": "app_1", "redeploy_queued": False}
     assert _both(lambda a: a.update("app_1", name="x", wait_for_live=True),
@@ -262,25 +248,29 @@ MUTATIONS: List[Callable[[Any], Any]] = [
     lambda a: a.start("app_1"),
     lambda a: a.restart("app_1"),
     lambda a: a.cancel_deployment("app_1", "dep_1"),
-    lambda a: a.domains.add("app_1", "api.example.com"),
     lambda a: a.connections.create("ghp_x"),
+    lambda a: a.connections.delete("gc_1"),
+    lambda a: a.delete("app_1"),
+    lambda a: a.exec("app_1", ["./charge-cards"]),
 ]
 
 
 @pytest.mark.parametrize("call", MUTATIONS)
-def test_a_change_is_not_sent_again_after_an_unmarked_503(call: Callable[[Any], Any]) -> None:
+@pytest.mark.parametrize("status,body", [
+    (429, {"error": "slow down", "code": "rate_limited"}),
+    (503, {"error": "busy", "code": "unavailable", "retryable": True}),
+    (502, {"error": "no answer", "code": "guest_unreachable"}),
+])
+def test_a_change_is_sent_once_whatever_the_answer(call: Callable[[Any], Any], status: int, body: Dict[str, Any]) -> None:
     seen: Seen = []
-    for r in _both(call, _recorder(seen, 503, {"error": "upstream unavailable"})):
-        assert isinstance(r, ServerError) and r.status == 503
+    for r in _both(call, _recorder(seen, status, body)):
+        assert isinstance(r, PlatinumError) and r.status == status and r.code == body["code"]
     assert len(seen) == 2  # one request each, sync and async
 
 
-def test_a_read_or_a_503_marked_retryable_is_sent_again() -> None:
+def test_a_read_is_sent_again() -> None:
     seen: Seen = []
     _both(lambda a: a.get("app_1"), _recorder(seen, 503, {"error": "upstream unavailable"}), retries=1)
-    assert len(seen) == 4
-    seen.clear()
-    _both(lambda a: a.deploy("app_1"), _recorder(seen, 503, {"error": "busy", "retryable": True}), retries=1)
     assert len(seen) == 4
 
 
@@ -405,26 +395,13 @@ def test_a_redirect_with_credentials_in_its_url_is_refused(userinfo: str) -> Non
     lambda a: a.rollback("app_1", wait_for_live=True),
 ])
 def test_every_waited_release_that_fails_raises_the_same_code(call: Callable[[Any], Any]) -> None:
-    failed = {"id": "app_1", "deployment": {"id": "dep_9", "seq": 9, "status": "failed", "error": "migration failed",
-                                            "release_cmd_may_have_run": True}}
+    failed = {"id": "app_1", "deployment": {"id": "dep_9", "seq": 9, "status": "failed", "error": "health check failed"}}
     # An update answers 200, the others 502.
     for r in _both(call, lambda req: httpx.Response(200 if req.method == "PATCH" else 502, json=failed)):
-        assert isinstance(r, ServerError) and r.code == "deployment_not_live" and r.status == 502
-        assert r.body == failed and "migration failed" in str(r)
+        assert isinstance(r, AppDeploymentNotLiveError) and r.code == "release_not_live" and r.status == 502
+        assert r.body == failed and r.deployment == failed["deployment"] and "health check failed" in str(r)
     for r in _both(call, lambda req: httpx.Response(502, json={"error": "no answer", "code": "git_unreachable"})):
         assert isinstance(r, ServerError) and r.code == "git_unreachable"
-
-
-@pytest.mark.parametrize("status,body", [
-    (429, {"error": "slow down", "code": "rate_limited"}),
-    (503, {"error": "busy", "code": "unavailable", "retryable": True}),
-    (502, {"error": "exec failed", "code": "guest_unreachable"}),
-])
-def test_exec_is_sent_once_even_where_another_change_is_sent_again(status: int, body: Dict[str, Any]) -> None:
-    seen: Seen = []
-    for r in _both(lambda a: a.exec("app_1", ["./charge-cards"]), _recorder(seen, status, body)):
-        assert isinstance(r, PlatinumError) and r.status == status and r.code == body["code"]
-    assert len(seen) == 2
 
 
 def test_exec_waits_longer_than_its_command_may_run() -> None:
@@ -435,17 +412,48 @@ def test_exec_waits_longer_than_its_command_may_run() -> None:
         return httpx.Response(200, json={})
     _both(lambda a: a.exec("app_1", ["sleep", "80"], timeout_ms=85_000), h, timeout=5.0)
     _both(lambda a: a.exec("app_1", ["true"], timeout_ms=1_000), h, timeout=300.0)
-    assert reads == [95.0, 95.0, 300.0, 300.0]
+    assert reads == [115.0, 115.0, 300.0, 300.0]
 
 
-@pytest.mark.parametrize("call", [
-    lambda a: a.exec("app_1", "ls -la"),
-    lambda a: a.create(slug="web", port=80, release_cmd="npm run migrate"),
-    lambda a: a.update("app_1", release_cmd="npm run migrate"),
-])
-def test_a_command_given_as_one_string_is_refused_before_any_request(call: Callable[[Any], Any]) -> None:
+def test_a_command_given_as_one_string_is_refused_before_any_request() -> None:
     seen: Seen = []
-    pt = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(_recorder(seen)))
-    with pytest.raises(ValidationError, match="list of words"):
-        call(pt.apps)
+    for r in _both(lambda a: a.exec("app_1", "ls -la"), _recorder(seen)):
+        assert isinstance(r, ValidationError) and "list of words" in str(r)
     assert seen == []
+
+
+def _run_example(code: str, name: str) -> Seen:
+    """Runs a documented example as a reader would, and answers what it sent."""
+    seen: Seen = []
+    answer = {"id": "app_1", "url": "https://api.apps.example/", "exit_code": 0, "stdout": "",
+              "deployment": {"id": "dep_1", "seq": 1, "status": "live"}}
+    with Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(_recorder(seen, body=answer))) as pt:
+        exec(compile(code, name, "exec"), {name.split(":")[1]: pt, "db_url": "postgres://db"})
+    return seen
+
+
+def test_the_module_docstring_example_runs() -> None:
+    doc = inspect.cleandoc(_apps.__doc__ or "")
+    code = textwrap.dedent("\n".join(ln for ln in doc.splitlines() if ln.startswith("    ")))
+    seen = _run_example(code, "_apps.py:pt")
+    assert [(m, p) for m, p, _, _ in seen][:4] == [
+        ("POST", "/v1/apps"), ("PATCH", "/v1/apps/app_1"), ("POST", "/v1/apps/app_1/exec"),
+        ("POST", "/v1/apps/app_1/rollback")]
+    # What the API takes: a variable is an object, never the bare string (400).
+    assert seen[1][3] == {"env_mode": "merge", "runtime_env": {
+        "LOG_LEVEL": {"value": "debug"}, "API_KEY": {"value": "...", "secret": True}}}
+
+
+def test_the_readme_example_runs() -> None:
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    blocks = [b for b in re.findall(r"```python\n(.*?)```", readme, re.S) if "dn.apps." in b]
+    assert len(blocks) == 1
+    assert _run_example(blocks[0], "README.md:dn") == [
+        ("POST", "/v1/apps", {"wait_for_state": "live"}, {
+            "slug": "api", "port": 8080, "source": {"kind": "git", "repo": "https://github.com/acme/api"},
+            "runtime_env": {"LOG_LEVEL": {"value": "info"}, "DATABASE_URL": {"value": "postgres://db", "secret": True}},
+            "sleep_after_minutes": 30, "access_mode": "password", "access_secret": "correct horse"}),
+        ("PATCH", "/v1/apps/app_1", {}, {"runtime_env": {"LOG_LEVEL": {"value": "debug"}}, "env_mode": "merge"}),
+        ("POST", "/v1/apps/app_1/exec", {}, {"cmd": ["ls", "-la"], "timeout_ms": 30000}),
+        ("POST", "/v1/apps/app_1/rollback", {}, {}),
+    ]

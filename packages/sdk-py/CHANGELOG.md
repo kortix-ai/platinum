@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+- `client.apps`, in `platinum` and `platinum.aio`: create, list, edit, deploy, roll back, stop, start, restart and delete
+  apps, run a command in one (`exec`), read their releases, build logs (`deployment_logs`, by cursor), logs and metrics,
+  cancel a release, list the organization's latest releases (`list_deployments`), and manage saved git credentials
+  (`apps.connections`, `github_install`). An app can sleep when idle (`sleep_after_minutes`) and ask for a password or
+  token (`access_mode`, `access_secret`). `wait_for_live` on create, update, deploy and rollback answers once the queued
+  release has ended; one that does not go live raises `AppDeploymentNotLiveError` (`release_not_live`). A variable may be
+  a string or `{"value", "secret"}`; an edit also takes `{"keep": True}` and `None` (remove), and with
+  `env_mode="merge"` changes only the variables it names. A change is sent once and never resent on its own.
+
 ### Deprecated
 - `sync_mode` on `volumes.open/create` and `volumes.set_sync_mode()`: the API accepts and ignores them. Every new
   volume of that type takes in other mounts' commits on its own.
