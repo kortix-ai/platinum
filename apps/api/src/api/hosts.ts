@@ -4927,7 +4927,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (sbx) await releaseSandboxCapacity(sbx, tx, {
             freedBefore: (origCmd?.payload as any)?.capacityFreed === true,
             // A /resume in place books nothing; the reconciler's next recompute (every 10 s) does.
-            maybeUnbooked: !!sbx.lifecycleClaimedAt && Date.now() - sbx.lifecycleClaimedAt.getTime() < 60_000,
+            maybeUnbooked: !!sbx.lifecycleClaimedAt && Date.now() - sbx.lifecycleClaimedAt.getTime() < 60_000 && 'live',
           });
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
