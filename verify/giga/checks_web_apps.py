@@ -1,0 +1,40 @@
+"""The Apps pages the dashboard ships. Whether an organization sees them is apps.* (checks_apps.py)."""
+from contextlib import nullcontext
+from urllib.parse import urljoin
+
+import checks_web_cm as web
+from checks_web_balance_art import scripts
+from core import Fail, Skip, check
+
+# One sentence of each page, as a person reads it.
+MARKERS = (
+    "The URL stops answering until you start the app again.",
+    "It writes the Dockerfile and deploys for you.",
+    "No GitHub account connected",
+    "Sleep when idle",
+    "Who can open it",
+    "The app stops answering on it.",
+    "Folder in the volume",
+)
+
+
+@check("web.apps_pages", "web", kind="correctness", cost="light")
+def apps_pages(ctx):
+    """The dashboard's scripts hold every Apps page."""
+    origin = web.web_origin(ctx.t.api)
+    with nullcontext(origin) if origin else web._local_origin(ctx.note) as base:
+        url = f"{base}/dashboard"
+        code, headers, body, _ = web._fetch(url)
+        if web._behind_sso(code, headers):
+            raise Skip("dashboard behind SSO")
+        if code != 200:
+            raise Fail(f"GET /dashboard returned {code}")
+        found = set()
+        for src in scripts(body):
+            status, _, js, _ = web._fetch(urljoin(url, src))
+            if status != 200:
+                raise Fail(f"dashboard script returned {status}")
+            found.update(m for m in MARKERS if m in js)
+        ctx.metric("web_apps_pages", len(found))
+        if len(found) != len(MARKERS):
+            raise Fail(f"the dashboard lacks {[m for m in MARKERS if m not in found]}")

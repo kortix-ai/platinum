@@ -127,6 +127,22 @@ test('the page asks for its link and handoff; a view link cannot end a handoff',
   expect(s.toGuest).toEqual([]);
 });
 
+test('native paste is advertised only to control and drive links of an opted-in org', async () => {
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { browserClipboardPaste: true } });
+  try {
+    for (const [mode, org, enabled] of [
+      ['control', 'org_a', true], ['drive', 'org_a', true], ['view', 'org_a', false], ['control', 'org_b', false],
+    ] as const) {
+      const { ws, s } = socket();
+      await tagCdpSocket(ws.data, link({ m: mode, o: org }));
+      openLive(ws, s);
+      cdpMessage(ws, msg({ id: 7, method: 'Platinum.getLiveInfo' }));
+      expect(JSON.parse(s.toClient[0]!).result.clipboard_paste).toBe(enabled);
+      expect(s.toGuest).toEqual([]);
+    }
+  } finally { __setConfigValueForTest(K.ORG_OVERRIDES, undefined); }
+});
+
 test('a handoff that ends tells every link of the browser, and closes the handoff\'s own', async () => {
   const own = socket(), viewer = socket();
   await tagCdpSocket(own.ws.data, link({ m: 'control', k: 'lvl_H', h: 'hnd_A' }));

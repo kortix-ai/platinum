@@ -36,6 +36,7 @@ import {
 } from './ownerGuard';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { routeGlobalWrites } from '../db/globalWrites';
+import { keepPlatformKeys } from '../orgMetadata';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
@@ -55,7 +56,7 @@ import { INVITE_EMAIL_UNVERIFIED, INVITE_TTL_MS, inviterEmailVerified, takeInvit
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
-  oauthResource,
+  oauthResourceAudiences,
 } from '../oauth';
 import * as schema from './schema';
 import { surfaceInfrastructureFailures } from './dbAdapterInfra';
@@ -475,7 +476,7 @@ export const auth = betterAuth({
   // dashboard request was answered 401 on exactly that (us-east CP journal,
   // 2026-10-10 08:40:58, "permission denied for table bauth_session"). One
   // database: routeGlobalWrites returns `db` itself, so nothing changes.
-  database: surfaceInfrastructureFailures(drizzleAdapter(routeGlobalWrites(db, dbGlobal), {
+  database: surfaceInfrastructureFailures(drizzleAdapter(keepPlatformKeys(routeGlobalWrites(db, dbGlobal)), {
     provider: 'pg',
     schema: {
       user:         schema.bauthUser,
@@ -1282,10 +1283,10 @@ export const auth = betterAuth({
       loginPage: `${BASE_URL}/oauth/login`,
       consentPage: `${BASE_URL}/oauth/consent`,
       scopes: [...OAUTH_SUPPORTED_SCOPES],
-      // The two audiences a token may name. Seeded into bauth_oauth_resource
+      // The audiences a token may name (oauth.ts: oauthResourceAudiences). Seeded into bauth_oauth_resource
       // at boot (insert-only). Every client may request either, as before:
       // per-client resource links are not kept, so enforcement stays off.
-      resources: [oauthResource(), `${oauthResource()}/mcp`],
+      resources: oauthResourceAudiences(),
       enforcePerClientResources: false,
       grantTypes: ['authorization_code', 'refresh_token'],
       accessTokenExpiresIn: 15 * 60,

@@ -41,7 +41,7 @@ export PT_API_URL=https://api.platinum.dev
 |---|---|---|
 | `PT_TOKEN` | TypeScript SDK, Python SDK, `pt` CLI | The API key. |
 | `PLATINUM_API_KEY` | `pt` CLI only | The API key. It wins over `PT_TOKEN`. |
-| `PLATINUM_API_URL`, else `PT_API_URL` | TypeScript SDK, Python SDK, `pt` CLI | The API base URL. The default is `https://api.platinum.dev`. The cURL examples below read `PT_API_URL`. `platinum-sdk` before 0.7.0 has no hosted default and reads only `PT_API_URL`: upgrade it. |
+| `PLATINUM_API_URL`, else `PT_API_URL` | TypeScript SDK, Python SDK, `pt` CLI | The API base URL. The default is `https://api.platinum.dev`. The cURL examples below read `PT_API_URL`. `platinum-sdk` before 0.7.0 has no hosted default: upgrade it. |
 
 With `PT_TOKEN` set, `new Platinum()` (TypeScript) and `Platinum()` (Python) need no arguments. To pass the key in code, use `token` where E2B uses `apiKey` or `api_key`.
 
@@ -59,7 +59,7 @@ E2B creates a sandbox with a static call: `Sandbox.create()`. Platinum creates i
 | [`commands.run(cmd)`](https://docs.e2b.dev/commands) | `sbx.exec(cmd)` | `sbx.exec(cmd)` | [Run a command](exec.md#run-a-command) |
 | [`commands.run(cmd, { background: true })`](https://docs.e2b.dev/commands/background) | `sbx.process.start({ cmd })` | `sbx.process.start(cmd)` | [Managed processes](processes.md) |
 | [`command.wait()` / `command.kill()`](https://docs.e2b.dev/commands/background) | `p.wait()` / `p.kill()` | `p.wait()` / `p.kill()` | [Managed processes](processes.md) |
-| [`runCode(code)` / `run_code(code)`](https://docs.e2b.dev/code-interpreting/analyze-data-with-ai) | `POST /v1/sandboxes/:id/run-code` with `"context": "main"`. The published SDKs do not send `context` | Same REST call | [Run code](exec.md#keep-state-between-calls) |
+| [`runCode(code)` / `run_code(code)`](https://docs.e2b.dev/code-interpreting/analyze-data-with-ai) | `sbx.runCode(code, { context: "main" })` | `sbx.run_code(code, context="main")` | [Run code](exec.md#keep-state-between-calls) |
 | [`files.read(path)`](https://docs.e2b.dev/filesystem/read-write) | `sbx.files.read(path)` returns `Uint8Array` | `sbx.files.read(path)` returns `bytes` | [Read and write](filesystem.md#read-and-write) |
 | [`files.write(path, data)`](https://docs.e2b.dev/filesystem/read-write) | `sbx.files.write(path, data)` | `sbx.files.write(path, data)` | [Read and write](filesystem.md#read-and-write) |
 | [`files.list(path)`](https://docs.e2b.dev/sdk-reference/js-sdk/v2.63.0/sandbox-filesystem) | `sbx.files.list(path)` | `sbx.files.list(path)` | [List, stat, mkdir](filesystem.md#list-stat-mkdir) |
@@ -67,8 +67,8 @@ E2B creates a sandbox with a static call: `Sandbox.create()`. Platinum creates i
 | [`watchDir(path, onEvent)`](https://docs.e2b.dev/sdk-reference/js-sdk/v2.63.0/sandbox-filesystem) | `sbx.files.watch(path)` (async iterator) | `sbx.files.watch(path)` (generator) | [Watch for changes](filesystem.md#watch-for-changes) |
 | Upload with [`files.write`](https://docs.e2b.dev/filesystem/upload), download with [`files.read`](https://docs.e2b.dev/filesystem/download) | `sbx.files.write` / `sbx.files.read` | `sbx.files.write` / `sbx.files.read` | [Read and write](filesystem.md#read-and-write) |
 | [`getHost(port)` / `get_host(port)`](https://docs.e2b.dev/network/public-url) | `(await sbx.expose(port)).url` | `sbx.expose(port)["url"]` | [Expose a port](networking.md#expose-a-port-after-create) |
-| [`timeoutMs` / `timeout` at create](https://docs.e2b.dev/sandbox) | `client.sandboxes.create({ auto_stop_minutes: 15 })` (stops after 15 idle minutes) | `client.sandboxes.create(auto_stop_minutes=15)` (stops after 15 idle minutes) | [Auto-stop](sandboxes-auto-stop.md) |
-| [`setTimeout()` / `set_timeout()`](https://docs.e2b.dev/sandbox) | No equivalent. See [Differences](#differences). | No equivalent. See [Differences](#differences). | [Auto-stop](sandboxes-auto-stop.md) |
+| [`timeoutMs` / `timeout` at create](https://docs.e2b.dev/sandbox) | `client.sandboxes.create({ ttl_seconds: 300 })` (deletes it after 300 s), or `{ auto_stop_minutes: 15 }` (stops it after 15 idle minutes) | `client.sandboxes.create(ttl_seconds=300)`, or `auto_stop_minutes=15` | [Auto-stop & cleanup](sandboxes-auto-stop.md) |
+| [`setTimeout()` / `set_timeout()`](https://docs.e2b.dev/sandbox) | `client.sandboxes.update(id, { ttl_seconds: 600 })` | `client.sandboxes.update(id, ttl_seconds=600)` | [Auto-stop & cleanup](sandboxes-auto-stop.md#delete-a-sandbox-after-a-fixed-time) |
 | [`pause()`](https://docs.e2b.dev/sandbox/persistence) | `sbx.pause()` | `sbx.pause()` | [Lifecycle](sandboxes-lifecycle.md) |
 | [`Sandbox.connect(id)` on a paused sandbox](https://docs.e2b.dev/sandbox/persistence) | `sbx.start({ waitForRunning: true })` or `sbx.resume()` | `sbx.start(wait_for_running=True)` or `sbx.resume()` | [Lifecycle](sandboxes-lifecycle.md) |
 | [`kill()`](https://docs.e2b.dev/sandbox) | `sbx.delete()` (alias `sbx.kill()`) | `sbx.delete()` (alias `sbx.kill()`) | [Delete](sandboxes.md#delete-a-sandbox) |
@@ -198,12 +198,12 @@ E2B uses `sandbox.pause()`, then `Sandbox.connect(id)` to resume.
 
 ```ts
 await sbx.pause();                          // returns once the sandbox is stopped
-await sbx.start({ waitForRunning: true });  // resume() also works, without the wait
+await sbx.start({ waitForRunning: true });  // resume() also waits until running
 ```
 
 ```python
 sbx.pause()                       # returns once the sandbox is stopped
-sbx.start(wait_for_running=True)  # resume() also works, without the wait
+sbx.start(wait_for_running=True)  # resume() also waits until running
 ```
 
 ```bash
@@ -269,7 +269,7 @@ Use this when you have no registry. Write each instruction as a [build step](tem
 | `USER <user>` | `.user(user)` |
 | `COPY <src> <dst>` | `.copy(src, dst)`, up to 256 KiB per file |
 | `CMD`, `ENTRYPOINT`, or [`setStartCmd()`](https://docs.e2b.dev/template/start-ready-command) | `.entrypoint(cmd)` |
-| [`setReadyCmd()`](https://docs.e2b.dev/template/start-ready-command) | `.readyCmd(cmd)` / `.ready_cmd(cmd)`. It does not gate boot. |
+| [`setReadyCmd()`](https://docs.e2b.dev/template/start-ready-command) | `.readyCmd(cmd)` / `.ready_cmd(cmd)` |
 | [`cpuCount`, `memoryMB`](https://docs.e2b.dev/template/quickstart) | `default_cpu`, `default_ram_mb` in `build()` |
 | `ADD`, `ARG` | No step. Fetch remote files with `.runCmd()` and write values inline. |
 
@@ -336,17 +336,17 @@ When the template is `ready`, create sandboxes with `template: "my-agent"`. This
 
 ## Differences
 
-> **Warning:** a Platinum sandbox has no lifetime deadline, so it does not end when E2B's timeout would. A stopped sandbox still bills disk. Delete sandboxes you no longer need, or set `auto_stop_minutes` and `auto_delete_days` at create.
+> **Warning:** a Platinum sandbox has no lifetime deadline unless you set `ttl_seconds`. Without it, the sandbox does not end when E2B's timeout would. A stopped sandbox still bills disk. Delete sandboxes you no longer need, or set `ttl_seconds`, `auto_stop_minutes` or `auto_delete_days` at create.
 
 | Area | E2B | Platinum |
 |---|---|---|
-| Lifetime | `timeoutMs` sets a deadline. At the deadline, the sandbox is killed or paused. `setTimeout()` resets it. | A sandbox stays until you delete it, or until its retention timers do. `auto_stop_minutes` stops an idle sandbox. The SDKs set it at create only. See [Auto-stop](sandboxes-auto-stop.md). |
+| Lifetime | `timeoutMs` sets a deadline. At the deadline, the sandbox is killed or paused. `setTimeout()` resets it. | A sandbox stays until you delete it, or until its retention timers do. `ttl_seconds` (60 to 86,400) deletes it at a deadline, and `update()` moves the deadline. `auto_stop_minutes` stops an idle sandbox. The SDKs set it at create only. See [Auto-stop & cleanup](sandboxes-auto-stop.md). |
 | Reconnect | `Sandbox.connect()` resumes a paused sandbox. | `connect()` returns a handle only. Call `start()` or `resume()`. A request to a [preview URL](networking.md#use-preview-urls) also starts a stopped sandbox. |
 | Pause | `pause()` saves the filesystem and memory. | `pause()` is an alias of `stop()`. It keeps memory where it can. The sandbox then reports `stopped`. See [Check what a stop kept](sandboxes-lifecycle.md#check-what-a-stop-kept). |
 | Command output | `onStdout` and `onStderr` stream output. | `exec` returns all output when the command exits. It times out after 30 s by default, and one call waits about 85 s at most. To stream output, start a [managed process](processes.md). A managed process keeps the last 256 KiB of each stream and drops older bytes, so read its output while it runs. |
 | Per-command options | `commands.run()` takes `envs`. | `exec` has no per-call `cwd` or `env`. Use a shell string such as `cd /app && make`, or a managed process. |
 | Default user | The default user is `user`. | Sandboxes give you a root shell. |
-| Code interpreter | `runCode()` keeps variables between calls. It returns rich results, such as charts. | Pass a `context` to `POST /v1/sandboxes/:id/run-code` to keep variables between calls. The published SDKs do not send it. That cell runs in a named Python interpreter. Its result adds `results` (`text/plain`, `text/html`, `image/png`) and `exception`. A sandbox runs at most 8 contexts, and a cell is at most 64 KiB. Without a `context`, each call starts fresh and returns `stdout`, `stderr`, and `exit_code`. See [Keep state between calls](exec.md#keep-state-between-calls). |
+| Code interpreter | `runCode()` keeps variables between calls. It returns rich results, such as charts. | Pass a `context` name to `runCode()` (`run_code()` in Python) to keep variables between calls. That cell runs in a named Python interpreter. Its result adds `results` (`text/plain`, `text/html`, `text/markdown`, `image/png`) and `exception`. A sandbox runs at most 8 contexts, and a cell is at most 64 KiB. Without a `context`, each call starts fresh and returns `stdout`, `stderr`, and `exit_code`. See [Keep state between calls](exec.md#keep-state-between-calls). |
 | File reads | `files.read()` returns text, bytes, a `Blob`, or a stream. | `files.read()` returns bytes. |
 | Many files | `files.write([...])` and `write_files()` write many files in one call. | Send one file per call. |
 | Rename | `files.rename()` | No rename call. Run `mv` with `exec`. |

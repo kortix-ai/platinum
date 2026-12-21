@@ -1,0 +1,116 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "burst-ram-default-template",
+  "pr": 4649,
+  "commit": "5ff6b8c7083b46eb0ddedbcc8738c86ea3c906ea",
+  "claim": "Burst RAM scoped to an org's default template: its other templates restore at their ask (2048, not 8192 MB); a manual re-capture drops 2 stale burst captures for a re-bake.",
+  "metrics": [
+    {
+      "name": "guest RAM of a scoped org's lone create of a non-default template (8192 MB + 4 vCPU grant)",
+      "unit": "MB",
+      "before": 8192,
+      "after": 2048,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/api/sandboxes.burstRamMb.int.test.ts case 'scoped, another template is the default' (Postgres 16, bun 1.4.2): the sandbox.restore_clone payload ramMb and hosts.ram_allocated_mb; with burstRamMbForCreate's scope line and burstSnapshotConfigs' scope reverted 8192 restoring -vcpu4-ram8192, with the change 2048 restoring -vcpu4 (cpuMax 4 kept)"
+    },
+    {
+      "name": "burst captures still listed on a host after an admin re-capture there",
+      "unit": "captures",
+      "before": 2,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/seedBaker.recaptureBurst.int.test.ts case 'a manual re-capture drops ...' (Postgres 16, bun 1.4.2): hosts.metadata.snapshotTemplates and template.drop_snapshot host_commands after captureStatefulTemplate(tpl, host, { dropBurstCaptures: true }); with the drop disabled both stay listed and no drop is queued"
+    },
+    {
+      "name": "Dev: guest MemTotal of an org-owned non-default template's lone create, unscoped vs scoped",
+      "unit": "MiB",
+      "before": 7942,
+      "after": 458,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "dev",
+      "source": "bench-node22-warm (1 vCPU / 512 MB, its -ram8192 capture on the host) created by name while defaultTemplate names another of the org's templates; before = sandboxBurstRamDefaultTemplateOnly unset (7942 x3, burst_ram_mb 8192), after = set (458 x3, burst_ram_mb null); devproof run2.sh/measure.py (lone POST /v1/sandboxes waited to running, then exec MemTotal from /proc/meminfo), Dev bench org with sandboxBurstRamMb 8192, Dev on 9dffa3d57, 2026-12-17 23:35-23:39Z under flock ~/dev/sbx-bench/runs/dev-burst.lock; https://github.com/kortix-ai/platinum/pull/4649#issuecomment-7824780026"
+    },
+    {
+      "name": "Dev: guest MemTotal of the default template's lone create with the scope set",
+      "unit": "MiB",
+      "after": 7942,
+      "n": 3,
+      "where": "dev",
+      "source": "a create naming no template while defaultTemplate is bench-node22-warm and the scope is set: 7942 x3, burst_ram_mb 8192, create to running 774/706/600 ms; devproof run2.sh/measure.py (lone POST /v1/sandboxes waited to running, then exec MemTotal from /proc/meminfo), Dev bench org with sandboxBurstRamMb 8192, Dev on 9dffa3d57, 2026-12-17 23:35-23:39Z under flock ~/dev/sbx-bench/runs/dev-burst.lock; https://github.com/kortix-ai/platinum/pull/4649#issuecomment-7824780026"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.burstRamMb.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=a migrated Postgres 16 bun test ./src/api/sandboxes.burstRamMb.int.test.ts (bun 1.4.2): 8 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the scope reverted in seedBaker.ts: the scoped case fails: 'scoped, another template is the default' and 'scoped, no default template' restore -vcpu4-ram8192 at 8192 with burst_ram_mb 8192 and the host booked 8192 (want -vcpu4 at 2048, null, 2048)"
+    },
+    {
+      "id": "apps/api/src/seedBaker.recaptureBurst.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=a migrated Postgres 16 bun test ./src/seedBaker.recaptureBurst.int.test.ts (bun 1.4.2): 6 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with captureStatefulTemplate's drop disabled: 5 pass 1 fail: an admin re-capture leaves -vcpu8 and -vcpu8-ram16384 listed on its host with no template.drop_snapshot queued"
+    },
+    {
+      "id": "apps/api/src/sandboxBurstRamMb.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/sandboxBurstRamMb.test.ts ./src/sandboxBurstVcpus.test.ts ./src/config.validate.test.ts ./src/hostCommandPolicy.guestSrso.test.ts (bun 1.4.2): pass (13 in sandboxBurstRamMb.test.ts)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the scope reverted in seedBaker.ts: 11 pass 2 fail (burstRamMbForCreate gives 16384 to the org's image template; burstSnapshotConfigs bakes stateful-tpl_img-vcpu8-ram16384); on gh/main the file fails to load: config.ts exports no sandboxBurstRamDefaultTemplateOnly"
+    },
+    {
+      "id": "verify/giga/checks_sandbox_burst_ram_scope.py::sandbox.burst_ram_default_template",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_sandbox_burst_ram_scope: 11 pass (the default template bursts once its capture bakes, another keeps its RAM, an org naming no default gets one named, all put back, a control plane refusing the field or bursting another template fails). Live: the pre-prod gate's heavy tier.",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against gh/main's control plane the check's first PATCH is refused (sandboxBurstRamDefaultTemplateOnly is not patchable) and it fails; test_another_template_that_bursts_fails models gh/main's unscoped burstRamMbForCreate and the check fails it: must keep the RAM it asked for"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "5ff6b8c7083b46eb0ddedbcc8738c86ea3c906ea",
+      "result": "pass",
+      "detail": "On this commit, locally: tsc --noEmit exits 0; the 3 test files above plus seedBaker.owner, poolFence.background, sandboxes.burstRamCopy and orgOverridePatch int files pass on Postgres 16; verify/giga test_sandbox_burst_ram, test_sandbox_burst_ram_scope, test_benchmark_catalog, test_giga_cli, test_serial_pool and test_placement_prefer_hosts pass.",
+      "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=8192 bunx tsc --noEmit (bun 1.4.2)"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "9dffa3d57e894cf5a3fda9bc10f104649c5eb337",
+      "result": "pass",
+      "detail": "Dev on the merge: scoped, the default template's lone creates run 7942 MiB guests and another of the org's templates runs at its 512 MB ask (458 MiB) with its RAM capture on the host; an admin re-capture on host_20XP2S7P7J6E978GCBBE867WRJ queued 5 template.drop_snapshot on that host only 6 s after the base capture, and the wanted -ram8192 was baked again 12 s later; the other hosts kept theirs.",
+      "source": "devproof run2.sh/measure.py (lone POST /v1/sandboxes waited to running, then exec MemTotal from /proc/meminfo), Dev bench org with sandboxBurstRamMb 8192, Dev on 9dffa3d57, 2026-12-17 23:35-23:39Z under flock ~/dev/sbx-bench/runs/dev-burst.lock; https://github.com/kortix-ai/platinum/pull/4649#issuecomment-7824780026; /internal/admin/commands.json for the host commands"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Prod: the image create's first exec with the scope on",
+      "why": "needs a Production release and the operator's PATCH of the org's override"
+    },
+    {
+      "what": "the pre-prod gate on this head",
+      "why": "the release gate runs it on the release; sandbox.burst_ram_default_template is in its heavy tier"
+    },
+    {
+      "what": "Dev: an image create (image.base_image) under the scope",
+      "why": "Dev image creates answered 502 at the inline-image resolve step on 2026-12-17 23:33Z, before any burst code (the org had no grant then); the same case, an org-owned template other than the default, was measured instead"
+    }
+  ],
+  "rollback": "Scope: unset limits.org_overrides[org].sandboxBurstRamDefaultTemplateOnly (no other org is affected). Re-capture drop: revert the PR; it has no switch, and an admin re-capture drops every grant's burst captures of that template on that host, which the seed baker bakes again. No migration.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4649",
+    "https://github.com/kortix-ai/platinum/pull/4636",
+    "apps/api/src/seedBaker.ts",
+    "apps/api/src/api/admin.ts"
+  ]
+}

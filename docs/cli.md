@@ -86,7 +86,7 @@ See [Sandboxes](sandboxes.md).
 
 | Command | What it does |
 | --- | --- |
-| `pt sandbox create [-t template] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--env K=V,K2=V2] [--secret name] [-v NAME:/mount] [--parent id] [--ttl 1h] [--no-wait] [--timeout s]` | Creates a sandbox and waits until it is `running` (default 120 s). Without `-t`, it picks a ready template in your organization. `--ttl` is a hard lifetime, 60 s to 24 h: the sandbox is deleted, not stopped, at its end |
+| `pt sandbox create [-t template] [--name n] [--cpu N] [--ram MB] [--disk GB] [--gpus N] [--region r] [--env K=V,K2=V2] [--secret name] [-v NAME:/mount] [--parent id] [--ttl 1h] [--no-wait] [--timeout s]` | Creates a sandbox and waits until it is `running` (default 120 s). Without `-t`, it picks a ready template in your organization. `--ttl` is a hard lifetime, 60 s to 24 h: the sandbox is deleted, not stopped, at its end |
 | `pt sandbox list [--state s] [--parent id] [--roots] [--limit n]` | Lists sandboxes (default 50) |
 | `pt sandbox get <id\|name>` | Shows one sandbox |
 | `pt sandbox children <id>` | Lists the sandboxes created with this one as their parent |
@@ -172,11 +172,11 @@ pt vol log data                              # history, newest first
 
 | Command | What it does |
 | --- | --- |
-| `pt vol create <name> [--mode drive\|git]` | Creates a volume |
+| `pt vol create <name>` | Creates a volume |
 | `pt vol list [--all] [--limit n]` | Lists volumes. `--all` includes temporary ones |
 | `pt vol info <name>` / `pt vol mounts <name>` | Shows a volume / its live mounts |
 | `pt vol rename <old> <new>` | Renames a volume. Mounts keep working |
-| `pt vol mode <name> [drive\|git]` | Shows or changes the sync mode |
+| `pt vol mode <name>` | Shows the volume's `sync_mode` value |
 | `pt vol delete <name>` | Deletes a volume and its history. Refused while it is mounted |
 | `pt vol limits` | Shows the volume limits and usage of your organization |
 | `pt vol ls <NAME:/dir> [-r] [--at ref]` | Lists a folder, at head or at a commit or tag |
@@ -190,7 +190,12 @@ pt vol log data                              # history, newest first
 | `pt vol diff <name> [from] [to] [--path p]` | Shows the files changed between two commits |
 | `pt vol tag <name> [tag] [ref] [-d]` | Tags a commit. Without a tag, it lists the tags |
 | `pt vol restore <name> <ref>` | Makes a commit or tag the head again, as a new commit |
-| `pt vol fork <name> <new> [--at ref]` | Creates a volume from a commit |
+| `pt vol fork <name> <new> [--at ref]` | Creates a [branch](volumes-branches.md): a new volume from the latest files, or from a commit or tag |
+| `pt vol s3 credentials [name] [--prefix p] [--write] [--ttl s]` | Prints [S3 credentials](volumes-s3.md#get-credentials) for your API key, or for one volume |
+| `pt vol s3 config <name> [--set file] [--clear]` | Shows, replaces or removes a volume's [S3 settings](volumes-s3.md#set-cors-lifecycle-and-upload-rules) |
+| `pt vol source connect <name> --bucket b [--provider p] [--prefix p]` | Connects [your own bucket](volumes-buckets.md) and imports it |
+| `pt vol source show\|test\|runs\|disconnect <name>` | Shows, tests or disconnects the bucket, or lists its syncs |
+| `pt vol source sync <name> [--export]` | Imports changes from the bucket, or exports changes to it |
 | `pt vol attach <sandbox> NAME:/mount[:ro][:subdir=/path]` | Mounts a volume on a running sandbox |
 | `pt vol detach <sandbox>:/mount [--no-commit]` | Unmounts a volume. It commits first unless you pass `--no-commit` |
 | `pt vol commit\|pull\|status <sandbox>:/mount` | Commits a mount, pulls the latest head into it, or shows its state |

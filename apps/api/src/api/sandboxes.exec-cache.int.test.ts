@@ -112,6 +112,16 @@ dbTest('the delete is visible IMMEDIATELY, not after the TTL expires', async () 
   expect(Date.now() - t0).toBeLessThan(1000);   // well inside CACHE_TTL_MS
 });
 
+dbTest('so is the delete of a sandbox no host holds, which takes the row straight to deleted', async () => {
+  const id = await stoppedSbx();
+  expect((await exec(id)).status).toBe(409);
+  // Behind the route's back, so the row it cached stays cached.
+  await pg!`UPDATE sandboxes SET host_id = NULL WHERE id = ${id}`;
+  const del = await app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' });
+  expect([del.status, ((await del.json()) as any).state]).toEqual([200, 'deleted']);
+  expect((await exec(id)).status).toBe(404);
+});
+
 dbTest('invalidateSbx drops the entry for every org bucket', async () => {
   // Keys are org-scoped (a cross-tenant security property), so a delete
   // performed by an admin has to drop the OWNER's cached row too — sweeping by

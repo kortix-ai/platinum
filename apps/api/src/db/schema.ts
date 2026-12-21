@@ -702,6 +702,25 @@ export const hosts = pgTable('hosts', {
 //   aws      → {accessKeyId, secretAccessKey, region}
 //   scaleway → {accessKey, secretKey, projectId, orgId}
 //   hetzner  → {apiToken}            -- robot API uses Basic Auth: stored as token
+
+// Capacity a placement reserved on a host in the last few seconds (scheduler.ts
+// RESERVATION_GRACE_S): one row per reservation, written by the reservation
+// itself. The capacity recomputes add these to the live sum, so a reservation
+// whose create has not committed its sandbox yet is not dropped as a leak. No
+// foreign key: a reference to hosts would take a lock on the host row.
+export const hostRecentReservations = pgTable('host_recent_reservations', {
+  // A primary key for the regional publication's replica identity (db/ownership.ts).
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  hostId: text('host_id').notNull(),
+  cpu: integer('cpu').notNull(),
+  ramMb: integer('ram_mb').notNull(),
+  diskGb: integer('disk_gb').notNull(),
+  gpus: integer('gpus').notNull().default(0),
+  at: timestamp('at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+}, (t) => ({
+  hostAtIdx: index('host_recent_reservations_host_at_idx').on(t.hostId, t.at),
+}));
+
 export const cloudProviders = pgTable('cloud_providers', {
   id:          text('id').primaryKey(),
   kind:        text('kind').notNull(),
@@ -846,6 +865,10 @@ export const templates = pgTable('templates', {
   // build meter attributes the build's minutes to this member for per-member
   // caps; the org pays either way.
   createdBy:        text('created_by'),
+  // The app whose release this is (apps/). Not counted in the org's template
+  // quota: the app keeps and deletes its own (apps/worker.ts). Only the apps
+  // rollout can set it, never a request body.
+  appId:            text('app_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   // Topology/admin filters. Back-ported from prod (migrations/*.sql).
@@ -1000,6 +1023,14 @@ export const sandboxes = pgTable('sandboxes', {
   ramMb: integer('ram_mb').notNull(),
   diskGb: integer('disk_gb').notNull(),
   gpus: integer('gpus').notNull().default(0),
+  // The create's gpu_type (gpuModels.ts), kept so every later start and re-placement gets the same model; NULL = any.
+  gpuType: text('gpu_type'),
+  // Burst RAM (limits.org_overrides[org].sandboxBurstRamMb, config.ts sandboxBurstRamMbFor): the MiB of RAM the
+  // guest was created with above ram_mb, NULL for every other sandbox. ram_mb stays what the create asked for and
+  // is what billing reads; the host it runs on and the org's pool count GREATEST(ram_mb, burst_ram_mb) (scheduler.ts GUEST_RAM_SQL,
+  // sandbox_spawn_check_pool), so a burst guest is never overcommitted. Set by the create; a clone or fork of its
+  // image (which has its RAM) copies it.
+  burstRamMb: integer('burst_ram_mb'),
   vsockCid: integer('vsock_cid'),
   internalIp: text('internal_ip'),
   exposedPorts: jsonb('exposed_ports').$type<number[]>().default([]),
@@ -1648,13 +1679,15 @@ export const volumes = pgTable('volumes', {
   createMs: integer('create_ms'),
   volFormat: integer('vol_format'),
   // How mounts stay in step: 'drive' syncs both ways on its own and keeps
-  // both versions of a file two writers changed; 'git' is explicit commit and
-  // pull with per-file last-writer-wins. Rows from before the column are git.
+  // both versions of a file two writers changed; every new block volume is
+  // drive (vol/service.ts SYNC_MODE). 'git' (explicit commit and pull,
+  // per-file last-writer-wins) marks volumes made before, until the converter
+  // moves them (vol/convertSyncMode.ts), and root disks (rootVolume.ts).
   // Mount mechanism, fixed at create (0191): 'block' = the ext4 volume
   // (vold, every volume before shared volumes); 'sharedfs' = the shared
   // file system (hosts/sharedfs), served to guests over the node-share path.
   fsType: text('fs_type').notNull().default('block'),
-  syncMode: text('sync_mode').notNull().default('git'),
+  syncMode: text('sync_mode').notNull().default('drive'),
   // What an acknowledged fsync survives (docs/internal/shared-volumes.md,
   // milestone A). 'async': a host loss loses at most the RPO (M0's bound);
   // 'fsync': an acknowledged fsync survives the host, on a single-writer
@@ -1667,12 +1700,14 @@ export const volumes = pgTable('volumes', {
   // (vol/policy.ts historyPolicy), every volume before 0241.
   retention: jsonb('retention').$type<{ mode: 'never_expire'; max_stored_bytes?: number } | { mode: 'window'; days: number; keep_last: number }>(),
   // The volume's S3 bucket configuration (vol/s3Config.ts parseS3Config): CORS
-  // rules, lifecycle rules, and upload limits, set by PUT /v1/volumes/:v/s3-config
+  // rules, lifecycle rules, upload limits and public_read, set by PUT /v1/volumes/:v/s3-config
   // or the S3 ?cors / ?lifecycle calls. NULL: none (every volume before 0250).
   s3Config: jsonb('s3_config').$type<{
+    mapped_keys?: string[];
     cors?: Array<{ id?: string; allowed_origins: string[]; allowed_methods: string[]; allowed_headers?: string[]; expose_headers?: string[]; max_age_seconds?: number }>;
     lifecycle?: Array<{ id?: string; enabled: boolean; prefix: string; expiration_days?: number; abort_incomplete_multipart_upload_days?: number }>;
     upload?: { max_object_bytes?: number; content_types?: string[] };
+    public_read?: true;
   }>(),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from
@@ -1886,6 +1921,39 @@ export const volumeSourceRuns = pgTable('volume_source_runs', {
   volumeActive: uniqueIndex('volume_source_runs_volume_active_uniq').on(t.volumeId).where(sql`${t.state} IN ('queued', 'running')`),
   source: index('volume_source_runs_source_idx').on(t.sourceId, t.createdAt),
 }));
+
+// A volume's latest conversion between block and shared that its org asked
+// for (POST /v1/volumes/{v}/convert, vol/convertVolume.ts). One row per volume,
+// replaced by the next run, so the table never holds more rows than there are
+// volumes. Kept here, not in the process that runs it, so GET reads it from
+// any control plane and after a restart: a 'running' row whose heartbeat_at
+// stopped moving lost its process, and reads as interrupted.
+export const volumeConvertRuns = pgTable('volume_convert_runs', {
+  volumeId: text('volume_id').primaryKey().references(() => volumes.id, { onDelete: 'cascade' }),
+  id: text('id').notNull(), // vcr_<ulid>
+  orgId: text('org_id').notNull(),
+  target: text('target').notNull(), // shared|block
+  state: text('state').notNull(), // running|done
+  // vol/driveToShared.ts D2sOutcome: converted|already|blocked|busy|failed|rolled_back; null while running.
+  result: text('result'),
+  step: text('step'),
+  detail: text('detail'),
+  liveMounts: integer('live_mounts'),
+  pauseMs: integer('pause_ms'),
+  createdBy: text('created_by'),
+  startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
+  heartbeatAt: timestamp('heartbeat_at', { withTimezone: true }).defaultNow().notNull(),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+});
+
+// Written under the move lease before detaching any guest or freezing shared writes.
+// Independent of the API 'latest run' row so retries and admin moves cannot erase it.
+export const volumeMoveRecovery = pgTable('volume_move_recovery', {
+  volumeId: text('volume_id').primaryKey().references(() => volumes.id, { onDelete: 'cascade' }),
+  slots: jsonb('slots').notNull(),
+  frozen: boolean('frozen').notNull(),
+  startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
+});
 
 export const volumeCommits = pgTable('volume_commits', {
   id: text('id').primaryKey(),
@@ -2185,6 +2253,10 @@ export const volumeMounts = pgTable('volume_mounts', {
   // its commits only fast-forward the head on its host and generation, and a
   // start waits for its last session's writes (vol/rootVolume.ts).
   exclusive: boolean('exclusive').notNull().default(false),
+  // This writable mount may only be of a shared volume (an app's: two VMs hold
+  // it during a deploy). Asked as the row is written, and while the row is live
+  // the volume cannot be moved back to block (vol/driveToShared.ts).
+  needsShared: boolean('needs_shared').notNull().default(false),
   // The flush level the control plane sent this mount's current generation
   // ('peer'; NULL: commit). A change to the volume's durability reaches a
   // running mount only at its next start, so reads report this, not the
@@ -2839,6 +2911,9 @@ export const billingEvents = pgTable('billing_events', {
   quantity: bigint('quantity', { mode: 'number' }).notNull(),
   unitPriceMicros: bigint('unit_price_micros', { mode: 'number' }).notNull(),
   ts: timestamp('ts', { withTimezone: true }).notNull(),
+  // On a GPU sandbox's cpu row: the GPU-seconds of the same interval. Recorded, not priced
+  // (billingMeter.ts meterGpuSecs). Null everywhere else.
+  gpuSecs: bigint('gpu_secs', { mode: 'number' }),
 }, (t) => ({
   orgTsIdx: index('bill_org_ts_idx').on(t.orgId, t.ts),
   // Per-user usage roll-up (userSpendLimits.ts): SUM over (org_id, user_id, ts).
@@ -4562,6 +4637,54 @@ export const billingUsagePeriodUser = pgTable('billing_usage_period_user', {
   orgPeriodIdx: index('billing_usage_period_user_org_period_idx').on(t.orgId, t.periodStart),
 }));
 
+// ── Monthly usage statements (usageInvoices.ts) ───────────────────────────
+// Both tables are read AND written only through dbGlobal, so neither needs the
+// pt_global publication (docs/multi-region-db.md): no regional reader exists.
+// Each REGION's exact month of one org's usage, per usage key, as that region's
+// own reader (getOrgPeriodUsage) reports it. Global: the invoicer in the home
+// region sums every region's row into one statement. Rewritten in place when a
+// region reports again; the statement keeps its own copy of the lines it sent.
+export const billingUsageRegionReports = pgTable('billing_usage_region_reports', {
+  orgId:       text('org_id').notNull().references(() => bauthOrganization.id),
+  // The UTC month start the report covers.
+  month:       timestamp('month', { withTimezone: true }).notNull(),
+  // The public region whose database was read (usageRegionKey()).
+  region:      text('region').notNull(),
+  // { "<event_type>/<size_class>": { "units": n, "micros": n } }, the by_event map.
+  usage:       jsonb('usage').notNull().default(sql`'{}'::jsonb`),
+  totalMicros: numeric('total_micros', { precision: 38, scale: 6 }).notNull().default('0'),
+  reportedAt:  timestamp('reported_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.month, t.region] }),
+  // The passes ask "which orgs has THIS region reported for this month".
+  monthRegionIdx: index('billing_usage_region_reports_month_idx').on(t.month, t.region),
+}));
+
+// One row per (org, month): the CLAIM that decides who raises the statement,
+// written before any Stripe call, and the lines it sends, so a resumed run
+// replays the same request under the same idempotency keys.
+export const billingUsageInvoices = pgTable('billing_usage_invoices', {
+  orgId:            text('org_id').notNull().references(() => bauthOrganization.id),
+  month:            timestamp('month', { withTimezone: true }).notNull(),
+  // issuing → issued; skipped (no usage, no Stripe customer); stuck (a claim
+  // that outlived Stripe's idempotency window, left for an operator).
+  state:            text('state').notNull().default('issuing'),
+  reason:           text('reason'),
+  lines:            jsonb('lines').notNull().default(sql`'[]'::jsonb`),
+  usageCents:       integer('usage_cents').notNull().default(0),
+  stripeCustomerId: text('stripe_customer_id'),
+  stripeInvoiceId:  text('stripe_invoice_id'),
+  invoiceNumber:    text('invoice_number'),
+  issuedAt:         timestamp('issued_at', { withTimezone: true }),
+  createdAt:        timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt:        timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.month] }),
+  monthIdx: index('billing_usage_invoices_month_idx').on(t.month, t.state),
+  stateCk: check('billing_usage_invoices_state_ck', sql`${t.state} in ('issuing', 'issued', 'skipped', 'stuck')`),
+}));
+
+
 // ── Usage segments — the immutable evidence, at lifecycle grain ────────────
 //
 // This is what replaces two immutable rows per sandbox per minute.
@@ -4679,6 +4802,9 @@ export const billingUsageSegments = pgTable('billing_usage_segments', {
   // above: this is what makes the apportionment contract checkable at read time
   // instead of assumed.
   billedSecs:     bigint('billed_secs', { mode: 'number' }).notNull().default(0),
+  // The sandbox's GPUs (0 on a storage segment). billed_secs * gpus are its
+  // GPU-seconds: recorded, not priced (billingMeter.ts meterGpuSecs).
+  gpus:           integer('gpus').notNull().default(0),
 
   // The watermark value after the last settlement folded into this row, and how
   // many settlements that was.
@@ -5237,7 +5363,8 @@ export const leaderLease = pgTable('leader_lease', {
 // EXPERIMENTAL on-demand app deployment (flag flags.apps_enabled). Self-
 // contained module — re-exported here so drizzle-kit + migrate.ts see the
 // tables. Delete this line + the apps/ dir + the 00NN_apps migration to remove.
-export { apps, appDeployments } from '../apps/schema';
+export { apps, appDeployments, appDeploymentLogs, appRuntime, appCustomDomains, appSites, appSiteFiles } from '../apps/schema';
+export { agents, agentVersions, agentSessions, agentSessionEvents, agentSessionBlobs } from '../agents/schema';
 
 // Org secrets (design v2). Same self-contained shape as apps/schema.ts above.
 //
@@ -5248,6 +5375,8 @@ export { apps, appDeployments } from '../apps/schema';
 // EMPTY migration and reports no error at all, so the feature ships with no
 // tables and the first INSERT is the thing that tells you.
 export { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
+export { agentProfiles } from '../agentProfiles/schema';
+export { chatgptLogins } from '../agentProfiles/chatgpt/schema';
 
 // Platinum Browsers (flags.browsers_enabled). Same self-contained shape; the
 // re-export is what makes drizzle-kit and the migrator see the table.
@@ -5640,6 +5769,48 @@ export const regionState = pgTable('region_state', {
   updatedBy: text('updated_by'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+// ── Org erasure (orgErasure.ts) ─────────────────────────────────────────────
+// Where the erasure of one archived org stands in THIS region's database: the
+// claim that keeps two control planes off the same org, the counts still to
+// erase and erased so far, and when it finished. One row per org per region
+// (each region erases its own copies; the home region also the global rows).
+// It outlives the org's data on purpose and holds no personal data: ids,
+// dates, counts. It is the evidence that the DPA's 90-day deletion ran:
+//   SELECT org_id, archived_at, started_at, erased_at,
+//          erased_at::date - archived_at::date AS days_after_archive
+//     FROM org_erasures WHERE erased_at >= date_trunc('month', now());
+// No foreign key: the org row it names is never deleted, and nothing here may
+// ever block or cascade from anything.
+export const orgErasures = pgTable('org_erasures', {
+  orgId:          text('org_id').primaryKey(),
+  // org_tombstones.deleted_at as this region last read it (the grace clock).
+  archivedAt:     timestamp('archived_at', { withTimezone: true }).notNull(),
+  // planned: seen by a dry_run pass only. erasing: an `on` pass began erasing.
+  // erased: nothing of the org is left in this region (the evidence row).
+  state:          text('state').notNull().default('planned'),
+  // The mode of the last pass that touched the row: dry_run | on.
+  mode:           text('mode').notNull(),
+  claimedBy:      text('claimed_by'),
+  claimExpiresAt: timestamp('claim_expires_at', { withTimezone: true }),
+  firstSeenAt:    timestamp('first_seen_at', { withTimezone: true }).defaultNow().notNull(),
+  startedAt:      timestamp('started_at', { withTimezone: true }),
+  erasedAt:       timestamp('erased_at', { withTimezone: true }),
+  lastPassAt:     timestamp('last_pass_at', { withTimezone: true }),
+  passes:         integer('passes').notNull().default(0),
+  // What the last pass found still to erase, by kind (counts only).
+  remaining:      jsonb('remaining').$type<Record<string, number>>().notNull().default({}),
+  // What `on` passes have erased so far, by kind (counts only).
+  erased:         jsonb('erased').$type<Record<string, number>>().notNull().default({}),
+  // The org's templates as this region first saw them, and whether this
+  // region's copy of each is gone: { <template id>: { dir, capture, done } }.
+  // Recorded because the rows are global and the home region deletes them.
+  templates:      jsonb('templates').$type<Record<string, { dir: string | null; capture: string | null; done: boolean }>>().notNull().default({}),
+  lastError:      text('last_error'),
+}, (t) => ({
+  stateCk: check('org_erasures_state_ck', sql`${t.state} IN ('planned', 'erasing', 'erased')`),
+  modeCk:  check('org_erasures_mode_ck', sql`${t.mode} IN ('dry_run', 'on')`),
+}));
 // ── Volume metering ──────────────────────────────────────────────────────────
 // See drizzle/migrations/0108_volume_metering.sql for the model. In short: one
 // customer-facing product, one rate, quantity is provisioned capacity. Rows are

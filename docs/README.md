@@ -22,8 +22,8 @@ never publish — this README included). Sidebar order lives in `meta.json`.
 
 ## Internal (excluded from the site)
 
-`FEATURES.md`, `LIMITATIONS.md`, `POSITIONING.md`, `PERFORMANCE-PLAN.md`, `git.md`,
-`host-disk-layout.md`, `observability-rollout.md`, `prod-*.md`, `rename-to-pt.md`,
+`FEATURES.md`, `LIMITATIONS.md`, `POSITIONING.md`, `git.md`,
+`host-disk-layout.md`, `observability-rollout.md`, `prod-*.md`,
 `SCALEWAY-INTEGRATION.md`, `stateful-fork-snapshots.md`, this README.
 
 ## Self-host & operate

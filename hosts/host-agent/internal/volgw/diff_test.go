@@ -83,6 +83,19 @@ func TestDiffAddModifyDeleteRenameNested(t *testing.T) {
 		// lost+found churn is never shown
 		put(fileE("lost+found/#123", 24, 26, 1)),
 	)
+	conversion, _, err := diffIndexes(ctx, a, b, "", "", 100, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundParent := false
+	for _, c := range conversion {
+		if c.Path == "/src" && c.After != nil && c.After.Type == "dir" {
+			foundParent = true
+		}
+	}
+	if !foundParent {
+		t.Fatal("conversion diff omitted parent /src")
+	}
 	page, next, err := DiffIndexes(ctx, a, b, "", "", 100)
 	if err != nil {
 		t.Fatal(err)

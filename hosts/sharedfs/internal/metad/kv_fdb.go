@@ -252,6 +252,10 @@ func (t *fdbTx) SnapGet(key []byte) Future {
 	return fdbFut{t.rt.Snapshot().Get(fdb.Key(key))}
 }
 
+// txnLifeVersions: a transaction's read version trails its commit by at
+// most 5 s of versions (FDB's write transaction lifetime); twice that.
+func (k *fdbKV) txnLifeVersions() int64 { return 10_000_000 }
+
 // VersionClock: FDB versions advance ≈ 1e6 per second of wall time.
 func (k *fdbKV) VersionClock() bool { return true }
 
@@ -387,7 +391,7 @@ func (k *fdbKV) update(fn func(Tx) (any, error), hi bool) (any, []byte, int, err
 			return nil, err
 		} else {
 			readStats.grvs.Add(1)
-			noteRV(v, t0.UnixNano())
+			noteRV(v, monoNs(t0))
 			prevRV = v
 		}
 		t1 := time.Now()
@@ -519,7 +523,7 @@ func logConflict(tr fdb.Transaction) {
 	}
 }
 
-// most recent read version this process obtained, and when
+// most recent read version this process obtained, and when (monoNs)
 type rvAt struct{ v, at int64 }
 
 var lastRVp atomic.Pointer[rvAt]
@@ -582,7 +586,7 @@ func (k *fdbKV) cachedRV(notBefore int64, force bool) (int64, error) {
 		readStats.fresh.Add(1)
 		txStats.grv.add(time.Since(t0))
 		if err == nil {
-			noteRV(v, t0.UnixNano())
+			noteRV(v, monoNs(t0))
 		}
 		rvMu.Lock()
 		rvFlight = nil
@@ -629,5 +633,5 @@ func (k *fdbKV) ReadAt(notBefore int64, fn func(Tx) (any, error)) (any, int64, e
 
 func recentRV() (int64, bool) {
 	v, at := lastRVGet()
-	return v, v > 0 && time.Since(time.Unix(0, at)) < time.Second
+	return v, v > 0 && monoNs(time.Now())-at < int64(time.Second)
 }

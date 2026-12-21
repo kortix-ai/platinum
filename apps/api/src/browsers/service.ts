@@ -8,18 +8,19 @@
 // CDP URL, and a status read off the sandbox's state.
 
 import { createHash } from 'node:crypto';
+import type { CreateCommit } from '../createCommit';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
-import { and, asc, count, desc, eq, inArray, isNotNull, isNull, like, lt, ne, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, isNotNull, isNull, like, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
-import { forfeitUnbilled, startBilling } from '../billingHold';
+import { forfeitUnbilled, startBilling, startBillingSql } from '../billingHold';
 import { isUpstream } from './upstream';
 import { hosts, sandboxes, templates } from '../db/schema';
 import { browserProfiles, browsers } from './schema';
 import { browserSealedById, whenFullCdpSealed } from './sealedSandbox';
 import { dbGlobal } from '../db/global';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
-import { invalidateSbx, mintExposedPortUrl } from '../api/sandboxes';
+import { EXPOSE_FAST_COLUMNS, invalidateSbx, mintExposedPortUrl, mintFromExposure, type ExposureRow } from '../api/sandboxes';
 import { orgScope } from '../api/_helpers';
 import { deletePath, execInvm, writeFile } from '../invmAgent';
 import { openStartUrl, startUrlProblem } from './startUrl';
@@ -35,19 +36,20 @@ import { GENERAL_POOL } from '../hostPools';
 import { PT_REGION } from '../cpRegion';
 import { servedHere } from '../crossRegionProxy';
 import { requestResidency, residencyFor } from '../templateResidency';
-import { cpuAllocRatio, hostHealthGate, ramAllocRatioFor } from '../scheduler';
+import { cpuAllocRatio, hostHealthGate, ramAllocRatioSql } from '../scheduler';
 import { regionScope } from '../regionSql';
 import { getAdminOrgId, type AuthCtx } from '../auth';
-import { announceBrowserEvents, recordBrowserEvent } from './events';
+import { announceBrowserEvents, browserEventInsert, recordBrowserEvent, type RawBrowserEvent } from './events';
 import { auditRaw } from '../audit';
-import { blockRecoveryEnabled, blockRecoveryLadderEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserAnswerAtRestoreOn, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
+import { LIST_STEP_ENVS } from './image';
+import { blockRecoveryCloudflareEnabled, blockRecoveryEnabled, blockRecoveryLadderEnabled, blockRecoveryPerimeterXEnabled, browserAccountsEnabled, browserActionSpeedEnabled, browserReducedMotionEnabled, browserFastReadyEnabled, browserAnswerAtRestoreOn, browserFastClaimEnabled, browserInstantReleaseEnabled, browserVcpu4Anywhere, browserVcpuFor, browserWarmPoolEnabled, browserCamoWave, browserDefaultPlatform, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserPlatformAutoEnabled, captchaCarryEnabled, captchaClickEnabled, captchaSlideEnabled, captchaSolvingEnabled, exitHostingFilterEnabled, cfgBool, cfgNumber, K, spawnFewerRoundTripsEnabled } from '../config';
 import { PT_HOME_REGION, isHomeRegion } from '../cpRegion';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, HUMAN_ENV, LAUNCH_FLAGS_ENV, envFor, kindOfTemplate, type BrowserKind,
   browserSpec, DEFAULT_BROWSER_VCPU, type BrowserVcpu,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, proxyListeningCmd, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
-  ACTION_SPEED_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
+  ACTION_SPEED_ENV, REDUCED_MOTION_ENV, FAST_READY_ENV, CAMO_ENV, CAPTCHA_SOLVER_FILE, CAPTCHA_SOLVER_JS, captchaSolverInstallCmd, CDP_ACCESS_ENV, CONSOLE_EVENTS_ENV, consoleEventsMarkCmd, CDP_FILTER_FILE, CDP_FILTER_JS, LAUNCH_DIR, restrictedCdpProbeCmd, restrictedNetCmd, writeRestrictedPolicyCmd, RESTART_CHROMIUM_CMD,
   RESTRICTED_GENERATION, RESTRICTED_LOCK_WAIT_S, RESTRICTED_STATE, RESTRICTED_UPGRADE_EXIT, restrictedMarkCmd, restrictedStateCmd, restrictedUpgradeCmd, restrictedSweepRestartCmd, RESTRICTED_SWEEP_HELD,
   DOH_ENV, SUM_ENV, exitDropCmd, exitReleaseCmd, exitRefuseCmd, exitStateCmd, poolNameProbeCmd, POOL_NAME_PROBE_WAIT_MS, claimViewportCmd,
 } from './image';
@@ -68,10 +70,14 @@ import { describeTarget, hasTargeting, targetFields, targetZone, type Residentia
 import { type Metadata, metadataView, metadataWhere } from './metadata';
 import { CaptchaError, captchaView, checkCaptchaCreate, installCaptchaAgent, mintCaptchaToken, preinstallCaptchaAgent, startPreinstalledCaptchaAgent, type CaptchaSettings } from './captcha';
 import { platformAutoConfig, type PlatformAutoConfig } from './platformAuto';
+import { UNLOCKED_ENV } from './image';
+import { browserUnlockedFor, unlockInputOf } from './unlocked';
 import { RESTRICTED_ENV_SQL, isCurrent, restrictedRecord } from './restrictedGate';
 import { SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage } from './sealedSandbox';
 import { AutoError, autoCreateFields, autoView, type AutoState } from './auto';
 import { solverConfigured } from './captchaSolver';
+import { LEAN_ENV } from './image';
+import { browserLeanLaunchEnabled } from '../config';
 import { inFlightOnce } from './inflight';
 import { waitForCdp } from './cdpWait';
 import { finishRecording, reassertHandoffHold, recorderSettings, releasePauseHold, releaseRecorder, settleOpen, startRecorder } from './recordingCollect';
@@ -81,7 +87,10 @@ import { recordingStore } from './recordingStore';
 import { keepLiveTemplates, liveEligible, liveTemplateFor } from './liveImage';
 import { notePlace, usualPlace } from './poolPlace';
 import { wantsFloorFill } from './preferHosts';
-import { claimPooled, kickWarmPool, noteViewport, poolAdmits, poolBucketOf, poolClass, pooledMachines, usualViewport, type PoolBucket } from './warmPool';
+import { CLAIMED_BROWSER, claimPooled, kickWarmPool, noteViewport, poolAdmits, poolBucketOf, poolClass, pooledMachines, usualViewport, type PoolBucket } from './warmPool';
+import { pipelinedTransaction } from '../db/pipeline';
+import { BFCACHE_ENV } from './image';
+import { browserBackForwardCacheEnabled } from '../config';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleting' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -255,13 +264,21 @@ async function checkedView(b: Row, sbx: Sbx) {
 /** `pooled`: the warm pool's own fill reading the browser it is making (initializeSteps), which is
  *  still pooled; every other read leaves pooled browsers out. */
 async function load(auth: AuthCtx, id: string, pooled = false): Promise<{ row: Row; sbx: Sbx }> {
-  const [r] = await db.select({ row: browsers, sbx: SBX_COLS }).from(browsers)
+  const [r] = await loadQuery(db, auth, id, pooled);
+  if (!r) throw notFound();
+  return loaded(r);
+}
+
+/** load's read, on `q` (db, or a transaction that sends it with others: a fast claim's, claimFromPool). `id`:
+ *  the browser's id, or SQL naming it (warmPool.ts CLAIMED_BROWSER). */
+function loadQuery(q: Pick<typeof db, 'select'>, auth: AuthCtx, id: string | SQL, pooled = false) {
+  return q.select({ row: browsers, sbx: SBX_COLS }).from(browsers)
     .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).leftJoin(templates, eq(templates.id, sandboxes.templateId))
     // A pooled browser (warmPool.ts) is no caller's until a create claims it.
-    .where(and(eq(browsers.id, id), orgScope(auth, browsers), pooled ? isNotNull(browsers.poolKey) : isNull(browsers.poolKey))).limit(1);
-  if (!r) throw notFound();
-  return { row: r.row, sbx: r.sbx?.state ? (r.sbx as NonNullable<Sbx>) : null };
+    .where(and(eq(browsers.id, id as string), orgScope(auth, browsers), pooled ? isNotNull(browsers.poolKey) : isNull(browsers.poolKey))).limit(1);
 }
+const loaded = (r: { row: Row; sbx: unknown }): { row: Row; sbx: Sbx } =>
+  ({ row: r.row, sbx: (r.sbx as { state?: unknown } | null)?.state ? (r.sbx as NonNullable<Sbx>) : null });
 
 // The route already checked browsers:<action>. The in-process sandbox call acts
 // only on this browser's own sandbox, so the key's browsers grant is carried as
@@ -284,11 +301,54 @@ const kindSpec = (kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU) =
 
 // Each kind (image.ts BROWSER_KINDS) has its own template and its own earlier recipes; the
 // prefixes do not overlap, so one kind's template never serves the other's create.
-async function currentTemplate(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU) {
-  const [t] = await db.select({ id: templates.id, state: templates.state, region: templates.region }).from(templates)
+async function currentTemplate(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU, keep = false) {
+  return keep ? keptTemplate(kind, vcpu) : readCurrentTemplate(kind, vcpu);
+}
+async function readCurrentTemplate(kind: BrowserKind, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU) {
+  const [t] = await db.select({ id: templates.id, state: templates.state, region: templates.region, hostId: templates.hostId }).from(templates)
     .where(and(isNull(templates.orgId), eq(templates.name, kindSpec(kind, vcpu).template), inArray(templates.state, ['ready', 'building'])))
     .orderBy(sql`CASE ${templates.state} WHEN 'ready' THEN 0 ELSE 1 END`, desc(templates.createdAt)).limit(1);
   return t ?? null;
+}
+
+/**
+ * flags.browser_fast_claim (readyTemplate `keep`): the current template of a kind and size, kept
+ * TEMPLATE_KEEP_MS from when its read was sent, as a sandbox create keeps its template
+ * (templateLookup.ts); read again in the background once half that old, so steady creates never wait for
+ * it. Only a ready row is kept: a template still building, or none, is read every time, as before. Reads
+ * of one key in flight are shared.
+ */
+const TEMPLATE_KEEP_MS = 5_000;
+type CurrentTemplate = Awaited<ReturnType<typeof readCurrentTemplate>>;
+const keptTemplates = new Map<string, { t: CurrentTemplate; at: number }>();
+const templateReads = new Map<string, Promise<CurrentTemplate>>();
+function keptTemplate(kind: BrowserKind, vcpu: BrowserVcpu): Promise<CurrentTemplate> {
+  const key = `${kind}/${vcpu}`;
+  const hit = keptTemplates.get(key);
+  const age = hit ? Date.now() - hit.at : Infinity;
+  if (hit && age < TEMPLATE_KEEP_MS) {
+    if (age >= TEMPLATE_KEEP_MS / 2) void readTemplateKept(key, kind, vcpu).catch(() => {});
+    return Promise.resolve(hit.t);
+  }
+  return readTemplateKept(key, kind, vcpu);
+}
+function readTemplateKept(key: string, kind: BrowserKind, vcpu: BrowserVcpu): Promise<CurrentTemplate> {
+  const running = templateReads.get(key);
+  if (running) return running;
+  const sent = Date.now();
+  const p = readCurrentTemplate(kind, vcpu).then((t) => {
+    if (t?.state === 'ready') keptTemplates.set(key, { t, at: sent }); else keptTemplates.delete(key);
+    return t;
+  }).finally(() => { if (templateReads.get(key) === p) templateReads.delete(key); });
+  templateReads.set(key, p);
+  return p;
+}
+/** Test seam: forget the kept templates. */
+export function __resetKeptTemplatesForTests(): void { keptTemplates.clear(); templateReads.clear(); }
+/** Starts the reads readyTemplate(keep) makes for a kind at a size, so they run beside the caller's own. */
+function prefetchTemplate(kind: BrowserKind, vcpu: BrowserVcpu): void {
+  if (vcpu !== DEFAULT_BROWSER_VCPU) void keptTemplate(kind, vcpu).catch(() => {});
+  void keptTemplate(kind, DEFAULT_BROWSER_VCPU).catch(() => {});
 }
 
 // The newest ready template of an earlier recipe of this kind (the name carries the recipe,
@@ -502,18 +562,18 @@ function templateUnavailable(auth: AuthCtx, kind: BrowserKind, failure: { id: st
 // the home region (its leader normally started it at boot), and a create nothing serves waits.
 // A proxy needs the current recipe (its supervisor runs the forwarder): while an upgrade
 // builds it, a create with a proxy waits rather than start on the previous image.
-async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU): Promise<BrowserTemplate> {
+async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = false, vcpu: BrowserVcpu = DEFAULT_BROWSER_VCPU, keep = false): Promise<BrowserTemplate> {
   // A bigger browser (config.ts browserVcpuFor): its own template, whose capture is taken at its size, so
   // a create restores it. Until that is built (its first minutes for the org, or after a deploy that
   // changed the recipe), the kind's own template serves it at that size: a cold boot (a capture restores
   // only at the size it was taken at, sandboxes.ts), so slower to start, never smaller.
   if (vcpu !== DEFAULT_BROWSER_VCPU) {
-    const sized = await currentTemplate(kind, vcpu);
+    const sized = await currentTemplate(kind, vcpu, keep);
     if (sized?.state === 'ready') return { id: sized.id, name: kindSpec(kind, vcpu).template, region: sized.region, vcpu };
     if (!sized) void startUpgradeBuild(kind, undefined, vcpu);
   }
   const name = BROWSER_KINDS[kind].template;
-  const t = await currentTemplate(kind);
+  const t = await currentTemplate(kind, DEFAULT_BROWSER_VCPU, keep);
   if (t?.state === 'ready') return { id: t.id, name, region: t.region, vcpu };
   if (!t) void startUpgradeBuild(kind);
   const previous = await previousTemplate(kind);
@@ -752,8 +812,10 @@ async function waitReady(sandboxId: string, answered: unknown, runningDeadline: 
 
 const wsScheme = (url: string) => url.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
 
-async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number): Promise<{ cdp_url: string; expires_at: string }> {
-  let minted = await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
+/** `read`: the sandbox's exposure as a transaction already read it (a cold create's hand-out, handOutInOneTrip):
+ *  the URL is minted from that row, with no read of its own; everything else is as without it. */
+async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number, read?: { exposure: ExposureRow | undefined }): Promise<{ cdp_url: string; expires_at: string; cdp_url_direct?: string }> {
+  let minted = read ? await mintFromExposure(sandboxId, BROWSER_PORT, ttlS, read.exposure) : await mintExposedPortUrl(sandboxId, BROWSER_PORT, ttlS);
   if (!minted) {
     // The exposure was revoked (an unexpose, the operator's sweep): put it back (needs running), as
     // this browser's own (service metadata), the one expose the sandbox API takes on a browser's sandbox.
@@ -776,11 +838,15 @@ async function mintCdp(auth: AuthCtx, sandboxId: string, ttlS: number): Promise<
       throw new BrowserError(409, SEALED_NEEDS_RESTRICTED, sealedNeedsRestrictedMessage('url'));
     }
   }
-  return { cdp_url: wsScheme(minted.url), expires_at: minted.expiresAt.toISOString() };
+  const cdp_url = wsScheme(minted.url);
+  // The same URL on the browser's own host, when its org holds direct routing and that host serves
+  // it (directUrl.ts); the control-plane URL stays the one every client can use.
+  const direct = (await import('../directUrl').then(({ directTwinFor }) => directTwinFor(sandboxId, auth.orgId ?? undefined)).catch(() => null))?.(cdp_url) ?? null;
+  return { cdp_url, expires_at: minted.expiresAt.toISOString(), ...(direct ? { cdp_url_direct: direct } : {}) };
 }
 
-const withCdp = (v: BrowserView, cdp: { cdp_url: string; expires_at: string }) =>
-  ({ ...v, cdp_url: cdp.cdp_url, cdp_url_expires_at: cdp.expires_at });
+const withCdp = (v: BrowserView, cdp: { cdp_url: string; expires_at: string; cdp_url_direct?: string }) =>
+  ({ ...v, cdp_url: cdp.cdp_url, cdp_url_expires_at: cdp.expires_at, ...(cdp.cdp_url_direct ? { cdp_url_direct: cdp.cdp_url_direct } : {}) });
 
 // ── cleanup ─────────────────────────────────────────────────────────────────
 
@@ -981,6 +1047,9 @@ async function withAuto(auth: AuthCtx, input: CreateInput): Promise<CreateInput>
  *  handed out stops and deletes what it made (abandon). */
 export async function createBrowser(
   auth: AuthCtx, input: CreateInput, idemKey: string | null, clientSignal?: AbortSignal,
+  // The route's point of no return (createCommit.ts): set once a warm-pool claim or this browser's row
+  // may have reached the database. Before it, a database failure answers 503 retryable.
+  commit?: CreateCommit,
 ): Promise<{ status: 200 | 201; body: any }> {
   const t0 = Date.now();
   // Cost guardrails (limits.ts): a policy needs its duration, and a create that names no idle
@@ -994,6 +1063,13 @@ export async function createBrowser(
   const prior = async () => idemKey
     ? (await db.select().from(browsers).where(and(eq(browsers.orgId, auth.orgId), eq(browsers.actorKey, actorKey), eq(browsers.idempotencyKey, idemKey))).limit(1))[0]
     : undefined;
+  // flags.browser_fast_claim (config.ts browserFastClaimEnabled), decided once for this create: its template
+  // is the one kept for TEMPLATE_KEEP_MS (keptTemplate), and a warm-pool claim takes one round trip
+  // (warmPool.ts claimPooled `fast`). A fill (input.pool) reads its template as before: the keeper keyed it
+  // on the template it read itself.
+  const fast = !input.pool && browserFastClaimEnabled(auth.orgId);
+  // A keyed create reads its template beside its replay read (readyTemplate then finds it kept, or joins the read).
+  if (fast && idemKey) prefetchTemplate(input.headful ? 'headful' : 'headless', browserVcpuFor(auth.orgId));
   const replayed = await prior();
   if (replayed) return { status: 200, body: await replay(auth, replayed) };
   if (input.mode === 'auto') input = await withAuto(auth, input);
@@ -1030,6 +1106,10 @@ export async function createBrowser(
   if (input.captcha?.solve === 'auto' && captchaSlideEnabled(auth.orgId)) {
     input = { ...input, captcha: { ...input.captcha, slide: true } };
   }
+  // The agent's carry of a solve whose page went away (captchaCarryEnabled), fixed for the browser's life.
+  if (input.captcha?.solve === 'auto' && captchaCarryEnabled(auth.orgId)) {
+    input = { ...input, captcha: { ...input.captcha, carry: true } };
+  }
   // The platform rung (browserPlatformAutoEnabled, platformAuto.ts), fixed for the browser's life: a browser with a
   // fingerprint, never one from a saved profile (its platform is its account's identity) or given saved logins.
   if (input.captcha && input.fingerprint !== false && !input.profileId && !input.credentialIds?.length && browserPlatformAutoEnabled(auth.orgId)) {
@@ -1051,7 +1131,7 @@ export async function createBrowser(
   // A proxy, request signing, restricted CDP, the CAPTCHA solver, recording, a viewport and extensions all need the current recipe's guest.
   // The org's browser size (config.ts browserVcpuFor): its template carries it to the sandbox create.
   const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth || input.cdp_access === 'restricted' || !!input.solve_captchas || !!input.captcha || !!input.auto
-    || !!input.record || !!input.viewport || !!input.extensions?.length, browserVcpuFor(auth.orgId));
+    || !!input.record || !!input.viewport || !!input.extensions?.length, browserVcpuFor(auth.orgId), fast);
   // The current recipe's template of the kind, at the default size or at the org's own (its own template).
   const current = template.name === BROWSER_KINDS[kind].template || template.name === kindSpec(kind, template.vcpu).template;
   // The warm pool (warmPool.ts): a create of a granted org that asks for nothing a pooled browser lacks
@@ -1078,8 +1158,11 @@ export async function createBrowser(
   const poolKey = bucket && template.name === kindSpec(kind, template.vcpu).template ? poolClass(auth.orgId, bucket, template.id, landing) : null;
   // A claim meets the admission a cold create's sandbox create would (warmPool.ts poolAdmits): refused,
   // the create takes the regular path, which answers with its own code (402, 403, 429...).
-  if (poolKey && !input.pool && bucket && await poolAdmits(auth.orgId, bucket, landing, auth.role === 'admin', true)) {
-    const claimed = await claimFromPool(auth, poolKey, input, idemKey, actorKey, prior, t0, idemKey ? undefined : clientSignal);
+  if (poolKey && !input.pool && bucket && await poolAdmits(auth.orgId, bucket, landing, auth.role === 'admin', true, fast)) {
+    if (commit) commit.sent = true;   // a claim whose answer is lost may have taken a pooled browser
+    const claim: ClaimOutcome = {};
+    const claimed = await claimFromPool(auth, poolKey, input, idemKey, actorKey, prior, t0, idemKey ? undefined : clientSignal, fast ? { managed: !!bucket.country } : undefined, claim);
+    if (!claimed && commit && claim.noneTaken) commit.sent = false;   // only an explicit "none" clears it
     if (claimed) return claimed;
   }
   // A fill that cannot carry its pool's key (the current template is not ready) makes nothing: an
@@ -1095,6 +1178,9 @@ export async function createBrowser(
   // is, on the guest's own OS.
   let machine = input.fingerprint === false || !current
     ? null : machineFor(input, id, browserDefaultPlatform());
+  // The unlocked browser (unlocked.ts), decided once here: the row records it (unlocked_at, which load-profile refuses),
+  // and the same answer is the guest's env (and so the live-image exclusion, LIST_STEP_ENVS) in initializeSteps.
+  const unlocked = browserUnlockedFor(auth.orgId, unlockInputOf(input));
   const insert = (q: Pick<typeof db, 'insert'>) => q.insert(browsers).values({
     ...(wba && input.web_bot_auth_key ? { webBotAuthKeyId: input.web_bot_auth_key.kid, webBotAuthKeyLineage: input.web_bot_auth_key.lineage } : {}),
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
@@ -1109,12 +1195,14 @@ export async function createBrowser(
     ...(input.credentialIds?.length ? { credentialIds: input.credentialIds } : {}),
     cdpAccess: input.cdp_access ?? 'full',
     sealedAt: input.sealed ? new Date() : null, pristineAt: new Date(),
+    ...(unlocked ? { unlockedAt: new Date() } : {}),
     ...(input.pool && poolKey ? { poolKey } : {}),
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
   }).onConflictDoNothing().returning({ id: browsers.id });
   // A solve_captchas browser counts against the org's hourly cap, checked and taken in one go.
+  if (commit) commit.sent = true;   // this browser's row may exist from here
   const inserted = input.solve_captchas
     ? await db.transaction(async (tx) => { await solveCaptchasCap(tx, auth.orgId); return insert(tx); })
     : await insert(db);
@@ -1162,7 +1250,7 @@ export async function createBrowser(
       throw e;
     }
   }
-  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null, machine, idemKey ? undefined : clientSignal, cap?.token ?? null) };
+  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null, machine, idemKey ? undefined : clientSignal, cap?.token ?? null, unlocked) };
 }
 
 // The proxy goes in before Chromium is first asked: the check through it, then a restart
@@ -1457,6 +1545,7 @@ export function drawFingerprint(seed: string, kind: BrowserKind, fin: Fingerprin
 async function initialize(
   auth: AuthCtx, id: string, template: BrowserTemplate, kind: BrowserKind, input: CreateInput,
   proxy: ResolvedProxy | null = null, wbaToken: string | null = null, machine: Required<Machine> | null = null, gone?: AbortSignal, captchaToken: string | null = null,
+  unlocked = false,
 ) {
   // Its client left (createBrowser): the browser is deleted at once, and the waits below stop.
   let abandoning: Promise<void> | null = null;
@@ -1464,7 +1553,7 @@ async function initialize(
   gone?.addEventListener('abort', onGone, { once: true });
   if (gone?.aborted) onGone();
   try {
-    return await initializeSteps(auth, id, template, kind, input, proxy, wbaToken, machine, gone, captchaToken);
+    return await initializeSteps(auth, id, template, kind, input, proxy, wbaToken, machine, gone, captchaToken, unlocked);
   } catch (e) {
     if (!abandoning) throw e;
     await abandoning;
@@ -1477,6 +1566,7 @@ async function initialize(
 async function initializeSteps(
   auth: AuthCtx, id: string, template: BrowserTemplate, kind: BrowserKind, input: CreateInput,
   proxy: ResolvedProxy | null, wbaToken: string | null, machine: Required<Machine> | null, gone: AbortSignal | undefined, captchaToken: string | null,
+  unlocked: boolean,
 ) {
   let sandboxId: string | null = null;
   const t0 = Date.now();
@@ -1487,6 +1577,9 @@ async function initializeSteps(
   // browsers.answer_at_restore taken for this create, and how its exit is checked (built once below).
   let answerEarly = false;
   let exitOpts: ExitOptions | null = null;
+  // What the hand-out read in its own transaction once its steps ended (handOutInOneTrip, handedOutReads); null
+  // when it read nothing there.
+  const handOut: { reads: ReturnType<typeof handedOutReads> } = { reads: null };
   const steps = (async () => {
     // The tag rides on the service channel: a caller's browser_id is stripped by the create.
     // So does the profile's, which keys a managed proxy's exit (residentialGrants.ts).
@@ -1626,12 +1719,23 @@ async function initializeSteps(
     const baseEnv: Record<string, string> = {
       ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : input.viewport && kind === 'headless' ? viewportEnv(input.viewport) : {}),
       ...(restricted ? { [CDP_ACCESS_ENV]: 'restricted' } : {}),
+      // The back/forward cache (flags.browser_bfcache, the org's browserBackForwardCache): read at the create.
+      ...(browserBackForwardCacheEnabled(auth.orgId) ? { [BFCACHE_ENV]: '1' } : {}),
       ...(input.console_events ? { [CONSOLE_EVENTS_ENV]: '1' } : {}),
       // Action speed (flags.browser_action_speed, the org's browserActionSpeed): read at the create.
       ...(browserActionSpeedEnabled(auth.orgId) ? { [ACTION_SPEED_ENV]: '1' } : {}),
+      // The lean launch (flags.browser_lean_launch, the org's browserLeanLaunch): the supervisor starts Chromium
+      // from the lean switch list (image.ts LEAN_ENV) at every start of the box.
+      ...(browserLeanLaunchEnabled(auth.orgId) ? { [LEAN_ENV]: '1' } : {}),
+      // Reduced motion (flags.browser_reduced_motion, the org's browserReducedMotion): read at the create.
+      ...(browserReducedMotionEnabled(auth.orgId) ? { [REDUCED_MOTION_ENV]: '1' } : {}),
+      // Fast ready (flags.browser_fast_ready, the org's browserFastReady): read at the create.
+      ...(browserFastReadyEnabled(auth.orgId) ? { [FAST_READY_ENV]: '1' } : {}),
       ...(camo ? { [CAMO_ENV]: String(camo) } : {}),
       ...(agentCompat ? { [AGENT_COMPAT_ENV]: '1' } : {}),
       ...(quickProxy ? { [LAUNCH_FLAGS_ENV]: launchFlags(null, 'managed', saver).join(' ') } : {}),
+      // The unlocked browser (browsers/unlocked.ts), as createBrowser decided and recorded it (browsers.unlocked_at).
+      ...(unlocked ? { [UNLOCKED_ENV]: '1' } : {}),
       // Browsers that read like a person's: on for the org (its grant, else flags.browser_human_like),
       // the guest focuses the start page, presses like a mouse and starts headful Chromium sooner.
       ...(human ? { [HUMAN_ENV]: '1' } : {}),
@@ -1648,7 +1752,8 @@ async function initializeSteps(
       fingerprinted: fp !== null, profile: !!input.profileId || !!input.prepare,
       restricted, webBotAuth: !!wbaToken || !!input.web_bot_auth, consoleEvents: !!input.console_events,
       extensions: !!input.extensions?.length, proxy: proxy?.type ?? null, quickProxy: quickProxy && !follow,
-      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat,
+      // A list step's env (image.ts LIST_STEP_ENVS) changes the regular template's switches, never a live image's.
+      guestSteps: !!input.solve_captchas || !!input.record || !!input.viewport || camo > 0 || human || agentCompat || [...LIST_STEP_ENVS].some((k) => baseEnv[k] === '1'),
     }));
     if (live) console.log(`[browsers] ${id}: live image ${live.name}`);
     // A warm-pool fill whose bucket has fewer than its floor off the org's preferred hosts keeps that floor
@@ -1681,6 +1786,7 @@ async function initializeSteps(
       // Not billed until the browser is handed out (billingHold.ts): a create that fails costs nothing.
       browserBillingHeld: true,
     });
+    const tPre = Date.now();
     let res = await createOn(live ?? template, withEnvSum({ ...baseEnv, ...(live?.env ?? {}) }));
     // The live template went between the lookup and the create (the keeper retired it, or it is no
     // longer ready): the regular template, with the env a create without live images sends.
@@ -1689,6 +1795,7 @@ async function initializeSteps(
       res = await createOn(template, withEnvSum(baseEnv));
     }
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
+    const tSbx = Date.now();
     // An error can come after the sandbox was made (the sandbox route lost its database connection
     // once the create had committed, and answered 503 with no id): its tag still finds it. It is then
     // this create's sandbox, failed and cleaned up below like any other; never a browser row deleted
@@ -1707,8 +1814,13 @@ async function initializeSteps(
       // the same key should try again rather than replay the refusal.
       // The lease first: a row deleted before its lease is released would name a holder no region has.
       await releaseProfile({ id, orgId: auth.orgId, persist: !!input.persist }, auth.role === 'admin');
-      await db.delete(browsers).where(and(eq(browsers.id, id), isNull(browsers.failedAt)));
-      throw passthrough(res);
+      const gone = await db.delete(browsers).where(and(eq(browsers.id, id), isNull(browsers.failedAt))).returning({ id: browsers.id });
+      // The sandbox layer said nothing of its create was saved (a database failure before its COMMIT:
+      // retryable, apiOnError.ts) and this browser's row is gone: so is this create, and it says so.
+      // A row this delete did not remove (marked failed meanwhile) still stands: not retryable then.
+      const refused = passthrough(res);
+      if (res.body?.retryable === true && gone.length === 1) refused.extra = { ...refused.extra, retryable: true };
+      throw refused;
     }
     if (sandboxId) {
       // Not over a failed row either (the deadline passed, or the stale-start sweep marked it):
@@ -1724,6 +1836,7 @@ async function initializeSteps(
       await recordBrowserEvent(id, 'browser.created', 'starting');
     }
     if (res.status >= 400 || !sandboxId) throw new Error(`sandbox create answered ${res.status}: ${res.body?.error ?? 'no sandbox id'}`);
+    const tRow = Date.now();
     // Create exposes the port itself when its 60 s hold saw the box running, and
     // says so in `exposed`. Only a create whose hold ran out needs the call here.
     const exposed = res.status === 201 && Array.isArray(res.body?.exposed)
@@ -1792,6 +1905,7 @@ async function initializeSteps(
         if (input.extensions?.length) await setUpExtensions(auth, id, sid, input.extensions, quickProxy ? launchFlags(null, 'managed', saver) : [], restricted);
       }, gone);
     }
+    const tReady = Date.now();
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.
     if (restricted) await restrictCdp(auth, id, sid, 'prove');
     // Recording from before anything is loaded: a create that asked for it fails rather than hand
@@ -1808,6 +1922,7 @@ async function initializeSteps(
       await failAndClean(auth, id, BLOCK_ADS_FAILED);
       throw new BrowserError(500, 'browser_block_ads_failed', BLOCK_ADS_FAILED);
     }
+    const tExtras = Date.now();
     // The solver goes in beside the steps below (two guest calls), and is proven before the browser
     // is handed out. Settled to its error, so a step below that fails first leaves nothing unhandled.
     const solver = input.solve_captchas ? installSolver(sid).then(() => null, (e: Error) => e) : null;
@@ -1839,7 +1954,11 @@ async function initializeSteps(
         : null;
       // Its exit ladder (browserBlockLadder): up to three checked exits for the browser's first site.
       const ladder = recover && blockRecoveryLadderEnabled(auth.orgId);
-      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover, ladder, platformAuto }); }
+      // A first page Cloudflare's edge refused outright switches its exit too (browserBlockCloudflare).
+      const cf = recover && blockRecoveryCloudflareEnabled(auth.orgId);
+      // A first page PerimeterX challenged gets one switch without the ladder too (browserBlockPerimeterX).
+      const px = recover && blockRecoveryPerimeterXEnabled(auth.orgId);
+      try { await installCaptchaAgent(sandboxId, captchaToken, input.captcha ?? null, input.auto ?? null, { recover, ladder, cf, px, platformAuto }); }
       catch (e) {
         await failAndClean(auth, id, (e as Error).message);
         throw e instanceof CaptchaError ? new BrowserError(e.status, e.code, e.message) : e;
@@ -1848,20 +1967,47 @@ async function initializeSteps(
     // Last, so the start tab's first request goes out as every later one will: through the proxy,
     // signed, with the profile's cookies, through a restricted browser's filter.
     if (input.start_url) await openStart(auth, id, sandboxId, input.start_url);
-    // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
+    // A maximum run time counts from here, not from the create call (limits.ts CLOCK). Its own statement,
+    // before the hand-out's transaction and never in it: that transaction would then hold this sandbox's row
+    // beside the billing watermark's (handOutInOneTrip).
     if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
 
     // Answered before the exit check: ready (readyAt) once finishAfterAnswer has released the hold.
     // Every create but a restored one has seen Chromium answer by now (chromiumAnsweredAt); a
     // restored one's mark is a read's probe's (checkedView), never overwritten here.
+    // A warm-pool fill's answer mark is fillPoolBrowser's, once its create path has returned: the claim
+    // takes only an answered fill, so none is claimed while this create can still fail or pause it.
+    const answered = !(restored || input.pool);
     if (!answerEarly) {
-      const now = new Date();
-      // A warm-pool fill's answer mark is fillPoolBrowser's, once its create path has returned: the claim
-      // takes only an answered fill, so none is claimed while this create can still fail or pause it.
-      const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now, ...(restored || input.pool ? {} : { chromiumAnsweredAt: now }) })
-        .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
-      if (readied.length) { await billFromHandOut(id, sandboxId, now); await recordBrowserEvent(id, 'browser.ready', 'running'); }
+      // In one round trip (handOutInOneTrip): the ready mark, billing from it, browser.ready, and the reads the
+      // hand-out below makes (the row, and the exposure its first URL is minted from), in one transaction, where
+      // the steps one by one took six: ~48 ms fewer at Prod us-east's ~9.5 ms a round trip (2026-12-11). An org
+      // with direct routing still reads its direct URL's host after it (mintCdp), as before.
+      const inOne = await handOutInOneTrip(auth, id, sandboxId, new Date(), { answered, pooled: !!input.pool });
+      handOut.reads = inOne ? handedOutReads(inOne.reads) : null;
+      if (!inOne) {
+        // Its transaction failed, so nothing of it was kept: the same steps one by one, as before. Only a browser
+        // not marked ready yet, which on this path is every one but one whose transaction committed and whose
+        // answer was lost: that one's billing and browser.ready went out with it, and are not sent twice.
+        const now = new Date();
+        const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now, ...(answered ? { chromiumAnsweredAt: now } : {}) })
+          .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt), isNull(browsers.readyAt))).returning({ id: browsers.id });
+        if (readied.length) { await billFromHandOut(id, sandboxId, now); await recordBrowserEvent(id, 'browser.ready', 'running'); }
+      }
     }
+    // Where a create's steps spend their time, in order: pre= the reads before the sandbox create
+    // (egress country, live template, profile exit, floor fill), sbx= the sandbox create (admission,
+    // placement and, when it waits, the host's restore; a second create when the live image is gone),
+    // row= the browser row and its created event, ready= the box running and Chromium answering or its
+    // proxy listening, with expose, the restriction write, the proxy step and extensions (which restart
+    // Chromium), extras= the restriction proof, recording, console, ad hosts, rest= solver, prepare,
+    // signer, CAPTCHA agent, start URL, the clock restart, the ready mark and billing, and with them (in
+    // one round trip, handOutInOneTrip) the row and exposure reads the answer is made from. Not in total=:
+    // createBrowser's work before these steps, and the CDP URL after them (and the reads, for a hand-out
+    // step by step or an early answer). A no-pool create on a busy host (2026-12-11) took 1,085 ms at
+    // p50 against a 346 ms host restore, and nothing said where the other ~740 ms went.
+    const tEnd = Date.now();
+    console.log(`[browser-timing] ${id} ${sandboxId} total=${tEnd - t0} pre=${tPre - t0} sbx=${tSbx - tPre} row=${tRow - tSbx} ready=${tReady - tRow} extras=${tExtras - tReady} rest=${tEnd - tExtras} restored=${restored} early=${answerEarly} pool=${!!input.pool}`);
   })();
   steps.catch(() => {});   // past the deadline nobody awaits it; its failures are handled in it or guarded
   try {
@@ -1882,11 +2028,20 @@ async function initializeSteps(
     // The ready write committed before the failure could: browser.ready went out and the browser
     // is ready, so it is handed out below. Its steps only have the event left to record.
     await steps.catch(() => {});
+    // Read again below, after the failure's own reads and writes, as before.
+    handOut.reads = null;
   }
   // Started before anything below can fail: whatever happens to this answer, the browser's exit
   // check finishes, and either releases its clients or refuses them and cleans up.
   const finishing = answerEarly && proxy && exitOpts ? finishAfterAnswer(auth, id, sandboxId!, proxy, exitOpts, t0) : null;
-  if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
+  // The hand-out's own reads, made in its transaction after its ready mark (handOutInOneTrip): a browser marked
+  // deleted (and not failed) by then is cleaned up here as cleanIfDeleted cleans it, from the same row. A delete
+  // that commits after them lands on a browser already handed out, as one after cleanIfDeleted's read always did.
+  // None (an early answer, a hand-out step by step, its row left out): read now, as before.
+  const handed = handOut.reads;
+  if (handed) {
+    if (handed.row.deletedAt && !handed.row.failedAt) { await deleteSandboxes(auth, handed.row); throw deletedWhileStarting(); }
+  } else if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
   // Past ready the browser has sent browser.ready and is the caller's by id. Only a sandbox that
   // is gone or failed fails it now (browser.failed, cleanup). Anything else, such as a pause
   // landing or a transient error minting the CDP URL, keeps the browser and answers a retryable
@@ -1894,7 +2049,7 @@ async function initializeSteps(
   let v: BrowserView;
   // A warm-pool fill reads the browser it pooled (Dev lane 2026-12-06: with the pooled rows left out
   // here, every fill failed "browser not found" and no create was ever served from a pool).
-  try { const { row, sbx } = await load(auth, id, !!input.pool); v = view(row, sbx); }
+  try { const { row, sbx } = handed ?? await load(auth, id, !!input.pool); v = view(row, sbx); }
   catch (e) { throw notHandedOut(id, (e as Error).message); }
   // A check that already failed is the create's own error, with its code, as with the flag off.
   if (finishing && v.status === 'failed') {
@@ -1912,7 +2067,8 @@ async function initializeSteps(
   // A warm-pool fill is handed to nobody: no URL is minted (its claim mints the first one).
   if (input.pool) return v;
   try {
-    const out = { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events, block_ads: !!input.block_ads };
+    // Minted from the exposure the hand-out read, when it did (mintCdp `read`).
+    const out = { ...withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S, handed ? { exposure: handed.exposure } : undefined)), cdp_access: input.cdp_access ?? 'full', console_events: !!input.console_events, block_ads: !!input.block_ads };
     // The last look before it is handed out: a client gone by now never gets it either.
     if (gone?.aborted) throw new Error(ABANDONED);
     return out;
@@ -1941,6 +2097,84 @@ async function initializeSteps(
 /** How long a claim waits for the CDP proxy to have sized the browser's windows to the viewport (a few ms). */
 const CLAIM_VIEWPORT_WAIT_MS = 3_000;
 
+/** mintCdp's read of a sandbox's exposure (api/sandboxes.ts EXPOSE_FAST_COLUMNS), on `q`: a fast claim sends it
+ *  in its own transaction. `sandboxId`: the id, or SQL naming it. */
+function exposureQuery(q: Pick<typeof db, 'select'>, sandboxId: string | SQL) {
+  return q.select(EXPOSE_FAST_COLUMNS).from(sandboxes).where(eq(sandboxes.id, sandboxId as string)).limit(1);
+}
+
+/**
+ * A fast claim's answer from reads made in its own transaction (loadQuery and exposureQuery, in that order:
+ * warmPool.ts claimPooled `readBack`, or handOutInOneTrip's): the row as load reads it, and the first URL
+ * minted from the exposure the transaction wrote (api/sandboxes.ts mintFromExposure, mintCdp's own check).
+ * An exposure not there (the claim writes it, so never on this path) is put back as mintCdp does. Null when
+ * there were no such reads, or no row: the caller reads them as before.
+ */
+async function fromReadBack(auth: AuthCtx, sandboxId: string, reads: unknown[] | undefined): Promise<[{ row: Row; sbx: Sbx }, { cdp_url: string; expires_at: string }] | null> {
+  if (!reads || reads.length < 2) return null;
+  const [rows, exposures] = reads as [Array<{ row: Row; sbx: unknown }>, ExposureRow[]];
+  if (!rows?.[0]) return null;
+  const minted = await mintFromExposure(sandboxId, BROWSER_PORT, DEFAULT_CDP_TTL_S, exposures?.[0]);
+  const cdp = minted ? { cdp_url: wsScheme(minted.url), expires_at: minted.expiresAt.toISOString() } : await mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S);
+  return [loaded(rows[0]), cdp];
+}
+
+/** What a hand-out in one round trip writes and reads besides its ready mark (handOutInOneTrip). */
+type HandOutOpts = {
+  /** browser.created first: a fast claim's viewport, which the claim left it for. */
+  created?: boolean;
+  /** Chromium marked answered at the ready mark: a cold create that waited for it (initializeSteps). */
+  answered?: boolean;
+  /** A warm-pool fill's own hand-out: its pooled row read back (load `pooled`), and no exposure (no URL is minted). */
+  pooled?: boolean;
+};
+
+/**
+ * A browser handed out in one round trip, in one transaction: browser.created when a claim left it for now
+ * (`created`), its ready mark (with Chromium answered, for `answered`), its billing started from that mark
+ * (billingHold.ts startBillingSql), browser.ready, its row and its exposure read back (loadQuery and exposureQuery,
+ * in that order: `reads`), and COMMIT. Billing and browser.ready only when the mark landed (the browser not deleted
+ * or failed meanwhile), as the separate steps do. The events go to the org's webhooks once it has committed. Null
+ * when the transaction failed, so nothing of it was kept: the caller then takes the steps one by one, as before (a
+ * COMMIT that landed but whose answer was lost would have its events recorded twice, unless the caller's ready mark
+ * is guarded as initializeSteps' is). It locks the browser's row, then its billing watermark, and no other row:
+ * never the sandbox's, which a sandbox DELETE's billing preparation waits for while it holds that watermark
+ * (api/sandboxes.ts), across two connections no deadlock check sees. Used by flags.browser_fast_claim's claims that
+ * applied a viewport or CAPTCHA solving first (claimFromPool), and by every cold create that is handed out when its
+ * steps end (initializeSteps).
+ */
+async function handOutInOneTrip(auth: AuthCtx, id: string, sandboxId: string, now: Date, opts: HandOutOpts = {}): Promise<{ ready: boolean; reads: unknown[] } | null> {
+  const marked = sql`EXISTS (SELECT 1 FROM ${browsers} r WHERE r.id = ${id} AND r.ready_at IS NOT NULL AND r.deleted_at IS NULL AND r.failed_at IS NULL)`;
+  // Where each statement's answer is, in the order sent.
+  const at = { created: -1, mark: -1, ready: -1, reads: -1 };
+  let answers: unknown[];
+  try {
+    answers = await pipelinedTransaction(db, (tx) => {
+      const q: Array<Parameters<typeof tx.send>[0][number]> = [];
+      if (opts.created) at.created = q.push(browserEventInsert(id, 'browser.created', 'starting')) - 1;
+      at.mark = q.push(tx.update(browsers).set({ readyAt: now, updatedAt: now, ...(opts.answered ? { chromiumAnsweredAt: now } : {}) })
+        .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id })) - 1;
+      q.push(startBillingSql(sandboxId, now, marked));
+      at.ready = q.push(browserEventInsert(id, 'browser.ready', 'running', undefined, marked)) - 1;
+      at.reads = q.push(loadQuery(tx as never, auth, id, !!opts.pooled)) - 1;
+      if (!opts.pooled) q.push(exposureQuery(tx as never, sandboxId));
+      return tx.send(q, { commit: true });
+    });
+  } catch (e) {
+    console.warn(`[browsers] ${id}: its hand-out in one transaction failed (${(e as Error).message}); handed out step by step`);
+    return null;
+  }
+  announceBrowserEvents([...(at.created >= 0 ? answers[at.created] as RawBrowserEvent[] : []), ...answers[at.ready] as RawBrowserEvent[]]);
+  return { ready: (answers[at.mark] as unknown[]).length > 0, reads: answers.slice(at.reads) };
+}
+
+/** A cold create's hand-out reads (handOutInOneTrip `reads`): its row as load reads it, and its exposure. Null when the
+ *  row is not there (load's filters left it out): the caller then reads as before. */
+function handedOutReads(reads: unknown[]): { row: Row; sbx: Sbx; exposure: ExposureRow | undefined } | null {
+  const [rows, exposures] = reads as [Array<{ row: Row; sbx: unknown }> | undefined, ExposureRow[] | undefined];
+  return rows?.[0] ? { ...loaded(rows[0]), exposure: exposures?.[0] } : null;
+}
+
 /** The platform rung's config for a claimed pooled browser: its stored machine, drawn as a create of its kind draws it. */
 async function claimPlatformAuto(auth: AuthCtx, id: string, input: CreateInput): Promise<PlatformAutoConfig | null> {
   const [r] = await db.select({ fingerprint: browsers.fingerprint }).from(browsers).where(eq(browsers.id, id));
@@ -1951,10 +2185,20 @@ async function claimPlatformAuto(auth: AuthCtx, id: string, input: CreateInput):
   return platformAutoConfig(auth.orgId, m.platform, (p) => drawFingerprint(m.seed ?? id, kind, { ...fin, platform: p }, browserCamoWave(auth.orgId) >= 3));
 }
 
+/** What a warm-pool claim said when it took nothing (createBrowser's point of no return, createCommit.ts). */
+type ClaimOutcome = { noneTaken?: boolean };
+
 async function claimFromPool(
   auth: AuthCtx, key: string, input: CreateInput, idemKey: string | null, actorKey: string,
   prior: () => Promise<Row | undefined>, t0: number, gone?: AbortSignal,
+  /** flags.browser_fast_claim for this create (createBrowser): `managed`, a managed-proxy bucket's claim. */
+  fastClaim?: { managed: boolean },
+  /** Set `noneTaken` when the claim answered that no pooled browser was there: nothing was taken. */
+  outcome?: ClaimOutcome,
 ): Promise<{ status: 200 | 201; body: any } | null> {
+  const fast = !!fastClaim;
+  // Handed out by the claim with nothing to apply before its answer (no viewport, CAPTCHA agent or ad hosts).
+  const plain = !input.viewport && !input.captcha && !input.block_ads;
   // A viewport: only a pooled browser whose own screen holds its window (its screen is drawn from its
   // machine alone, fingerprint.ts fingerprintFor), so the claim changes nothing but the window, which
   // a cold create with this viewport would have drawn the same. None: the regular path.
@@ -1989,6 +2233,12 @@ async function claimFromPool(
       // The built-in CAPTCHA solving, written with the claim; its agent goes in below, before the hand-out.
       ...(input.captcha ? { captcha: { settings: input.captcha, mint: mintCaptchaToken } } : {}),
       ...(input.viewport ? { viewport: input.viewport, ids } : {}),
+      // A fast claim: one round trip (warmPool.ts claimInOneTrip), its residential pay check in it, and for a
+      // plain claim its row and exposure read back in it too, so its answer needs no read (fromReadBack).
+      ...(fast ? {
+        fast: true, residentialCheck: fastClaim!.managed,
+        ...(plain ? { readBack: (tx: any) => [loadQuery(tx, auth, CLAIMED_BROWSER), exposureQuery(tx, sql`(SELECT b.sandbox_id FROM ${browsers} b WHERE b.id = ${CLAIMED_BROWSER})`)] } : {}),
+      } : {}),
     });
   } catch (e: any) {
     // A concurrent create with the same key won: as on the regular path.
@@ -2000,7 +2250,7 @@ async function claimFromPool(
     console.warn(`[browsers] warm pool claim failed (the regular path): ${e?.message ?? e}`);
     return null;
   }
-  if (!got) return null;
+  if (!got) { if (outcome) outcome.noneTaken = true; return null; }
   kickWarmPool();
   const { id, sandboxId } = got;
   // The sandbox route's cached row (up to 1 s) may still carry the pool mark, which refuses an expose.
@@ -2026,8 +2276,10 @@ async function claimFromPool(
     console.log(`[browsers] ${id}: warm pool claim sized to the viewport ${input.viewport.width}x${input.viewport.height} in ${Date.now() - t1} ms`);
   }
   // browser.created: recorded with the claim (warmPool.ts claimPooled), and with browser.ready when the claim
-  // handed it out; a viewport's only now that the claim is this create's browser.
-  if (input.viewport) await recordBrowserEvent(id, 'browser.created', 'starting');
+  // handed it out; a viewport's only now that the claim is this create's browser. A fast claim's viewport
+  // with nothing else to apply records it with its hand-out (handOutInOneTrip), in the same transaction.
+  const createdWithHandOut = fast && !!input.viewport && !input.captcha && !input.block_ads;
+  if (input.viewport) { if (!createdWithHandOut) await recordBrowserEvent(id, 'browser.created', 'starting'); }
   else announceBrowserEvents(got.events);
   // The CAPTCHA agent, as a create installs it once the page's identity and exit are settled (both are, in
   // a pooled browser): proven to run before the browser is handed out. Till then the claim left the row
@@ -2042,12 +2294,14 @@ async function claimFromPool(
       // pooled browser has no profile, no saved logins and no mode auto, so the grant alone decides.
       const recover = blockRecoveryEnabled(auth.orgId);
       const ladder = recover && blockRecoveryLadderEnabled(auth.orgId);
+      const cf = recover && blockRecoveryCloudflareEnabled(auth.orgId);
+      const px = recover && blockRecoveryPerimeterXEnabled(auth.orgId);
       // The agent the fill left idle (preinstallCaptchaAgent) takes the config at once; none there (a fill
       // of an org without CAPTCHA solving then, or one whose agent did not idle): installed as at a create.
       const t1 = Date.now();
       const platformAuto = input.captcha.platform_auto ? await claimPlatformAuto(auth, id, input).catch(() => null) : null;
-      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover, ladder, platformAuto });
-      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover, ladder, platformAuto });
+      const how = await startPreinstalledCaptchaAgent(sandboxId, id, got.captchaToken, input.captcha, { recover, ladder, cf, px, platformAuto });
+      if (how === 'absent') await installCaptchaAgent(sandboxId, got.captchaToken, input.captcha, null, { recover, ladder, cf, px, platformAuto });
       console.log(`[browsers] ${id}: warm pool claim's CAPTCHA agent ${how === 'started' ? 'started from idle' : 'installed'} in ${Date.now() - t1} ms`);
     } catch (e) {
       await failAndClean(auth, id, (e as Error).message);
@@ -2061,18 +2315,25 @@ async function claimFromPool(
     await failAndClean(auth, id, BLOCK_ADS_FAILED, true);
     throw new BrowserError(500, 'browser_block_ads_failed', BLOCK_ADS_FAILED);
   }
+  // A fast plain claim read its row and exposure in its own round trip.
+  let handed = fast ? await fromReadBack(auth, sandboxId, got.readBack).catch(() => null) : null;
   // Applied and proven: handed out now, and billed from now, as a cold create from its ready mark.
   if (input.captcha || input.viewport) {
     const now = new Date();
-    const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now })
-      .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
-    ready = readied.length > 0;
-    if (ready) await Promise.all([billFromHandOut(id, sandboxId, now), recordBrowserEvent(id, 'browser.ready', 'running')]);
+    const inOne = fast ? await handOutInOneTrip(auth, id, sandboxId, now, { created: createdWithHandOut }) : null;
+    if (inOne) { ready = inOne.ready; handed = await fromReadBack(auth, sandboxId, inOne.reads).catch(() => null); }
+    else {
+      if (createdWithHandOut) await recordBrowserEvent(id, 'browser.created', 'starting');
+      const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now })
+        .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
+      ready = readied.length > 0;
+      if (ready) await Promise.all([billFromHandOut(id, sandboxId, now), recordBrowserEvent(id, 'browser.ready', 'running')]);
+    }
   } else if (input.block_ads) await recordBrowserEvent(id, 'browser.ready', 'running');
   try {
     // The row as the caller sees it, and its first URL: the claim exposed the port, so the URL is only
-    // minted (mintCdp's read finds the exposure), beside the read.
-    const [{ row, sbx }, cdp] = await Promise.all([load(auth, id), mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S)]);
+    // minted (mintCdp's read finds the exposure), beside the read. A fast claim read both already.
+    const [{ row, sbx }, cdp] = handed ?? await Promise.all([load(auth, id), mintCdp(auth, sandboxId, DEFAULT_CDP_TTL_S)]);
     const v = view(row, sbx);
     if (v.status !== 'running') throw notHandedOut(id, `browser is ${v.status}`);
     const body = { ...withCdp(v, cdp), cdp_access: row.cdpAccess === 'restricted' ? 'restricted' as const : 'full' as const, console_events: false, block_ads: !!input.block_ads };
@@ -2117,6 +2378,12 @@ function ownRegion(): string | null {
 export async function poolBucketAdmits(orgId: string, b: PoolBucket): Promise<boolean> {
   const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
   return poolAdmits(orgId, b, poolRegion(t?.region ?? null));
+}
+
+/** Where a fill of the bucket is placed: its region, and the one host its template is pinned to, if any. */
+export async function poolFillTarget(orgId: string, b: PoolBucket): Promise<{ region: string | null; hostId: string | null }> {
+  const t = await currentTemplate(b.kind, browserVcpuFor(orgId));
+  return { region: poolRegion(t?.region ?? null), hostId: t?.hostId ?? null };
 }
 
 /** The key the org's pool of a bucket has now (warmPool.ts poolClass), or null while the bucket's
@@ -2255,7 +2522,7 @@ export async function evictPooledFor(req: { cpu: number; ramMb: number; pool: st
   const rows = await db.execute(sql`
     SELECT b.id, b.org_id, s.host_id, s.cpu, s.ram_mb,
            FLOOR(h.cpu_total * ${cpuAllocRatio()}::float8) - h.cpu_allocated AS cpu_free,
-           FLOOR(h.ram_total_mb * ${ramAllocRatioFor(pool)}::float8) - h.ram_allocated_mb AS ram_free
+           FLOOR(h.ram_total_mb * ${ramAllocRatioSql(sql`h.pool`, sql`h.gpu_total`)}) - h.ram_allocated_mb AS ram_free
       FROM ${browsers} b JOIN ${sandboxes} s ON s.id = b.sandbox_id JOIN ${hosts} h ON h.id = s.host_id
      WHERE b.pool_key IS NOT NULL AND b.deleted_at IS NULL AND s.deleted_at IS NULL AND s.metadata->>'pool' = 'true'
        AND s.host_id IN (SELECT id FROM ${hosts}
@@ -3156,14 +3423,24 @@ async function billFromHandOut(id: string, sandboxId: string | null, at: Date): 
 }
 
 /**
+ * startHeldBilling's read: the handed-out browsers whose watermark is still held and open. It reads
+ * the held, open watermarks along sandbox_billing_watermark_held_open_idx
+ * (migrations/2026-12-10-billing-watermark-held-open-index.sql), a few rows, so keep its predicate
+ * (held IS TRUE AND finalized_at IS NULL) in step. Before that index it walked every open watermark
+ * (78k on prod EU 2026-12-10, each a heap row of a 248 MB table, for the held flag) and usually found
+ * none: 12-19 s of IO/DataFileRead every minute, plus the background lane's hedged copy.
+ */
+export const heldBillingSql = () => sql`
+    SELECT b.id, b.sandbox_id, b.ready_at FROM browsers b JOIN sandbox_billing_watermark w ON w.sandbox_id = b.sandbox_id
+     WHERE b.ready_at IS NOT NULL AND w.held IS TRUE AND w.finalized_at IS NULL
+     LIMIT 100`;
+
+/**
  * The browsers handed out whose sandbox is still held (a start that failed in billFromHandOut, or a
  * control plane that stopped between the ready mark and it): billing started from their ready mark.
  */
 export async function startHeldBilling(): Promise<string[]> {
-  const rows = await db.execute(sql`
-    SELECT b.id, b.sandbox_id, b.ready_at FROM browsers b JOIN sandbox_billing_watermark w ON w.sandbox_id = b.sandbox_id
-     WHERE b.ready_at IS NOT NULL AND w.held IS TRUE AND w.finalized_at IS NULL
-     LIMIT 100`) as unknown as { id: string; sandbox_id: string; ready_at: Date | string }[];
+  const rows = await db.execute(heldBillingSql()) as unknown as { id: string; sandbox_id: string; ready_at: Date | string }[];
   const started: string[] = [];
   for (const r of rows) {
     if (await startBilling(r.sandbox_id, new Date(r.ready_at)).catch(() => false)) started.push(r.id);

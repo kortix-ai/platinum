@@ -10,7 +10,7 @@ import { bootImageMountColumns, bootImageMountWhere, type BootImageMount } from 
 import { inOrder, refusalDetail, refuseWhen } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
-import { K, oneSyncMode, retiredBool, retiredNumber, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled } from '../config';
+import { K, retiredBool, retiredNumber, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled } from '../config';
 import { rpoPolicy } from './policy';
 import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
@@ -26,6 +26,7 @@ import { captureMessage } from '../observability';
 import { VOL_V_ASYNC_INDEX, VOL_V_CHUNK_BEHIND, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_FSYNC, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 import { denseRecipesAllowed } from './denseRecipes';
+import { volEarlyCleanCommitEnabled } from '../config';
 import { boolField } from './validate';
 import { directoryMatters, throwIfElsewhere, volumeElsewhere } from './directory';
 import { newsToMount, shownJoins, shownSeq } from './staleSql';
@@ -227,6 +228,8 @@ export type PreparedMount = {
   behindHead?: boolean;
   /** The caller marked it required: false (MountSpec.required): its row and its boot entry say so. */
   optional?: boolean;
+  /** Writable, and only while the volume is shared (the create's sharedWrites). */
+  needsShared?: true;
   /**
    * A shared volume's mount (vol/sharedfs.ts): no commit, no image, no
    * device. `commit` is SHAREDFS_NO_COMMIT and the row gets no commit ids;
@@ -1226,14 +1229,10 @@ export const syncSubimageServed = { behind: 0 };
  * no departing writer to wait for. It shows its commit and nothing else: it
  * is never a view (volMountPayload), and volume.sync and the drive log pass
  * it over (driveSync.ts enqueueStale, driveLog.ts). A drive volume takes one
- * only when its org has one sync mode (config.ts oneSyncMode), where every
- * new volume is drive and refusing would take mounting history away;
- * otherwise a drive volume is refused, because its read-only mounts are
- * views caught up with the head file by file. A pinned mount already open
- * keeps working either way: a restart re-reads its row (pinnedRefFor), not this.
+ * like any other: every new volume is drive, and refusing would take
+ * mounting history away. A restart re-reads its row (pinnedRefFor), not this.
  */
 async function preparePinned(vol: VolumeRecord, s: MountSpec, subimageWaitMs: number, optional = false): Promise<PreparedMount> {
-  if (vol.syncMode === 'drive' && !oneSyncMode(vol.orgId)) throw new VolConflict(409, 'conflict', `volume ${vol.name} syncs as a drive; mount its head instead of a ref`);
   const c = await resolveRef(vol, s.ref);
   if (!c) throw new VolConflict(404, 'ref_not_found', `${s.ref} is not a tag or commit of volume ${vol.name}`, { volume: vol.name, ref: s.ref });
   if (c.subPath) throw new VolConflict(409, 'conflict', `commit ${c.id} holds only a sub_path mount's subdirectory; mount a tag or a commit of the whole volume`);
@@ -1639,7 +1638,7 @@ export function freshMountRow(p: PreparedMount, sandboxId: string, orgId: string
     id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
     readOnly: p.readOnly, generation: 1, baseCommitId: p.sharedfs ? null : p.baseCommitId, mountedCommitId: p.sharedfs ? null : p.commit.commitId, state: 'pending',
     pinnedCommitId: p.pinnedCommitId ?? null, exclusive: p.exclusive === true,
-    ...(p.optional ? { required: false } : {}), ...share,
+    ...(p.optional ? { required: false } : {}), ...(p.needsShared ? { needsShared: true } : {}), ...share,
   };
 }
 
@@ -1718,6 +1717,21 @@ export async function assertMountedImagesCurrent(tx: Tx, refs: Array<{ commitId:
   if (q) mountedImagesCheck(refs, await tx.execute(q) as Array<{ id: string; image_sha: string }>);
 }
 
+export const notShared = (volume: string): VolConflict =>
+  new VolConflict(409, 'volume_not_shared', `volume ${volume} is not a shared volume, and this mount writes to it`, { volume });
+
+/**
+ * Refuse a needs_shared mount of a volume that was moved to block since it was
+ * prepared. The lock the row's foreign key takes anyway, taken first: a move
+ * (vol/driveToShared.ts, FOR UPDATE) is either seen here or finds the row.
+ */
+async function assertStillShared(tx: Tx, ids: string[]): Promise<void> {
+  if (!ids.length) return;
+  const rows = await tx.execute(sql`SELECT id, fs_type FROM volumes WHERE id IN (${sql.join([...new Set(ids)].sort().map((id) => sql`${id}`), sql`, `)}) ORDER BY id FOR KEY SHARE`) as Array<{ id: string; fs_type: string }>;
+  const block = rows.find((r) => r.fs_type !== 'sharedfs');
+  if (block) throw notShared(block.id);
+}
+
 export async function insertMountRows(
   tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId?: string | null, held: HeldMount[] = [],
   // Create only: called once after all INSERTs are queued, even for empty input.
@@ -1729,6 +1743,7 @@ export async function insertMountRows(
   onInserted?: () => void,
 ): Promise<MountRow[]> {
   if (!prepared.length && !held.length && !afterInsertQueued) return [];
+  await assertStillShared(tx, prepared.filter((p) => p.needsShared).map((p) => p.vol.id));
   const holds = [...held];
   const values = [];
   for (const p of prepared) {
@@ -1902,6 +1917,7 @@ type VolPolicy = {
    * Never on a root disk. A host that predates it ignores the field.
    */
   prewarm?: boolean;
+  earlyCleanCommit?: boolean;
   /**
    * The volume's storage format, sent for format 2 (vol/chunks.ts): its
    * blocks are mostly recipes, so the host looks for a recipe first when it
@@ -2010,6 +2026,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     policy.flushDebounceMs = Math.min(VOL_FLUSH_DEBOUNCE_MS, minIntervalMs);
   }
   if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
+  if (!root && !singleWriter && volEarlyCleanCommitEnabled(orgId)) policy.earlyCleanCommit = true;
   // A root disk of format 2 is told its format like a data volume is.
   // A fork's explicit-commit mount stores whole blocks only where a chunked
   // save would not acknowledge as fast: a host below VOL_V_CHUNK_BEHIND, or
@@ -2078,10 +2095,10 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
  * carries the work RPO. An exclusive mount runs git semantics whatever the
  * volume's sync mode (volMountPayload sends it no drive sync or drive log).
  */
-export function singleWriterMount(row: { mountPath: string; readOnly: boolean; subPath: string; exclusive?: boolean | null }, syncMode?: string | null): boolean {
+export function singleWriterMount(row: { mountPath: string; readOnly: boolean; subPath: string; exclusive?: boolean | null }, _syncMode?: string | null): boolean {
   if (row.readOnly || row.subPath) return false;
-  if (row.exclusive === true) return true;
-  return row.mountPath === '/' && syncMode !== 'drive';
+  // An existing data volume used as a root keeps its stored sync mode.
+  return row.exclusive === true || row.mountPath === '/';
 }
 
 /**
@@ -2466,6 +2483,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     // A detach in flight owns the row (its completion ends it): re-pointed
     // here, the detach was undone and the volume booted again.
     if (row.state === 'unmounting') continue;
+    if (row.needsShared && vinfo?.fsType !== 'sharedfs') throw notShared(row.volumeId);
     if (row.shareEffective === 'node' && vinfo?.fsType === 'sharedfs') {
       // A shared volume: always a share, from this host's client mount.
       // Placement only picks hosts that report sharedfsV for a required one
@@ -3240,7 +3258,13 @@ export async function onSandboxState(sandboxId: string, state: string): Promise<
   if (state === 'running') await import('./driveSync').then((d) => d.scheduleSandboxSync(sandboxId));
   for (const r of changed) notifyVol(mountKey(r.id));
   // A mount waiting on this writer to leave (waitForDepartingWriters) looks again.
-  for (const v of new Set(changed.map((r) => r.volumeId))) notifyVol(headKey(v));
+  const left = [...new Set(changed.map((r) => r.volumeId))];
+  for (const v of left) notifyVol(headKey(v));
+  // A stop still has a memory resume. Only deletion ends these mounts.
+  if (state === 'deleted' && left.length) {
+    void import('./convertSyncMode').then((c) => c.convertWhenQuiet(left))
+      .catch((e: any) => console.warn(`[vol] sync mode on ${sandboxId} ${state}: ${e?.message ?? e}`));
+  }
 }
 
 /** Sandbox states in which an archive has started or finished: its stop is long done, and no VM runs anywhere. */

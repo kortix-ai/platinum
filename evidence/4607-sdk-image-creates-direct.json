@@ -1,0 +1,78 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sdk-image-creates-direct",
+ "pr": 4607,
+ "commit": "9b9c51f17c47f02fa0e4af3afd237d3412625912",
+ "claim": "The TS SDK sends region-less image creates straight to image_create_region's host while the API names it: 258 ms create plus first exec instead of 476 ms.",
+ "metrics": [
+  {
+   "name": "image create + first exec from US-East: via the default host's forward vs straight to the region's host",
+   "unit": "ms",
+   "before": 476.4,
+   "after": 258.3,
+   "n": 5,
+   "where": "prod",
+   "window": "2026-12-15",
+   "source": "#4600's measurement from the eval org's us-east runner sandbox (keep-alive HTTPS, ubuntu:24.04, create with wait_for_state=running then cat /etc/os-release at the answer's api_url, 5 interleaved rounds): through https://api.platinum.dev naming us-east (the forward the flag makes, what 0.13.6 gets) p50 476.4 ms vs sent to https://us-east.api.platinum.dev (what 0.13.7 sends while image_create_region names us-east) p50 258.3 ms"
+  },
+  {
+   "name": "image creates of a 20-create burst sent through the default host while GET /v1/me names us-east",
+   "unit": "count",
+   "before": 20,
+   "after": 0,
+   "n": 20,
+   "where": "local",
+   "source": "cd packages/sdk-ts && bun test test/regional-image-creates.test.ts (bun 1.3.14, recording fetch on the hosted API's hosts): with createShape's image branch reverted every image create goes to https://api.platinum.dev region-less; with the change all 20 go to https://us-east.api.platinum.dev naming us-east after one round of GET /v1/me"
+  }
+ ],
+ "tests": [
+  {
+   "id": "packages/sdk-ts/test/regional-image-creates.test.ts",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/regional-image-creates.test.ts (bun 1.3.14): 11 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with createShape's image branch returning null (as gh/main treats image bodies): 5 of the first 9 fail (straight to us-east, burst of 20, learned from an answer, refused region, the shape)"
+  },
+  {
+   "id": "packages/sdk-ts (whole suite) + typecheck + build",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test && bun x tsc -p tsconfig.json --noEmit && bun run build (bun 1.3.14): 551 pass, 2 skip, 0 fail; tsc exit 0; build ok",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_sdk_create_region.py::sdk.create_region_every_host",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=scratch targets file (key files, GETs only) python3 verify/giga/giga.py run --target dev|prod --check sdk.create_region_every_host: PASS on Dev (run 20261215T143910-c53528, one host) and Prod with a Kortix benchmark org (run 20261215T143910-2c09a3, api and us-east agree); with #4606 the check also compares image_create_region across every host the SDK asks",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "9b9c51f17c47f02fa0e4af3afd237d3412625912",
+   "result": "pass",
+   "detail": "sdk.create_region_every_host passed on Dev and on Prod (GETs only, no sandbox made): every host of the SDK's region map answers GET /v1/me alike, which the image routing reads",
+   "source": "giga runs 20261215T143910-c53528 (target dev) and 20261215T143910-2c09a3 (target prod)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "oci-tti on Prod with 0.13.7 against 0.13.6",
+   "why": "needs #4606 and #4600 on Production and the bench org's imageCreatesFollowPlacement on; the A/B runs after that release and is added in a follow-up"
+  },
+  {
+   "what": "a pre-prod gate run with this change",
+   "why": "development agents do not dispatch it; the gate runs the release's verify/giga after merge"
+  }
+ ],
+ "rollback": "git revert of the squash commit; released SDKs keep 0.13.6's behaviour until a release carries it. Users of 0.13.7: PLATINUM_REGIONAL_CREATES=0. A region a client learned steers for its landing TTL (10 min, 1 min for session tokens)",
+ "links": [
+  "packages/sdk-ts/src/regional.ts",
+  "packages/sdk-ts/test/regional-image-creates.test.ts",
+  "https://github.com/kortix-ai/platinum/pull/4600",
+  "https://github.com/kortix-ai/platinum/pull/4606"
+ ]
+}

@@ -1,0 +1,108 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-burst-vcpus",
+  "pr": 4583,
+  "commit": "03248b64a8951e7e4d838fcdcb9a75f67efd75b3",
+  "claim": "With sandboxBurstVcpus 4 a 1 vCPU sandbox restores with 4 vCPUs charged as 1: cpu-burst headroom 1.08 to 2.89 on Dev (stand-in capture), create to first exec p50 594 to 554 ms.",
+  "metrics": [
+    {
+      "name": "cpu-burst headroom, 1 vCPU restore vs the same template captured at 4 vCPUs (Dev stand-in)",
+      "unit": "x median",
+      "before": 1.08,
+      "after": 2.89,
+      "n_before": 9,
+      "n_after": 9,
+      "where": "dev",
+      "source": "scratchpad burstbench.py on Dev 2026-12-15 01:2xZ, the benchmark's own cpu-burst-workload.js (4 workers, CPU_BURST_PROVISIONED_CPU=1): templates pdev-burst-node-1c (1 vCPU, 2048 MB) and pdev-burst-node-4c (4 vCPU, 2048 MB), both capture stateful, base node:22-slim; 3 rounds x 3 creates per arm, all via restore, nproc 1 vs 4; headroom min/max 0.68/1.18 vs 2.65/5.41. Dev runs main until merge, so the stand-in is weighted 400 where the feature weighs 100, which an idle host does not see"
+    },
+    {
+      "name": "create to first exec, c10 bursts 10 s apart, same stand-in arms (p90 708 to 631)",
+      "unit": "ms p50",
+      "before": 594,
+      "after": 554,
+      "n_before": 40,
+      "n_after": 40,
+      "where": "dev",
+      "source": "scratchpad burstbench.py --conc 10, 4 alternating rounds per arm, Dev 2026-12-15; all 80 via restore on 2 hosts; first exec p50 92 to 62 ms"
+    },
+    {
+      "name": "4 vCPU stand-in restores with a CRNG reseed RPC over 1 s, c10 bursts 3 s apart, deletes in flight",
+      "unit": "of 60 restores",
+      "before": 0,
+      "after": 13,
+      "n_before": 60,
+      "n_after": 60,
+      "where": "dev",
+      "source": "Dev hosts' platinum-host-agent journal restoreClone TOTAL lines joined to the bench's sandbox ids (scratchpad dev-restore-lines.txt); reseed 1.6-2.5 s, all in rounds at 01:31Z, tti p90 714 vs 2032 ms in those rounds"
+    },
+    {
+      "name": "noisy neighbour: 1 vCPU peer's fixed loop beside 4 spinning aggressors, 1 vCPU vs burst-scoped 4 vCPU",
+      "unit": "ms p50",
+      "before": 495,
+      "after": 934,
+      "n_before": 30,
+      "n_after": 30,
+      "where": "dev",
+      "source": "scratchpad neighbour.py on Dev host 51.159.110.159 (2x E5-2640 v3, 16 cores) 2026-12-15: peer 300k-iteration shell loop, n=10 per arm, 3 repetitions; aggressors 4 x 1 vCPU (weight 100, quota 100%) vs 4 x 4 vCPU with weight set to 100 by hand (quota 400%, the burst scope); host 61% vs 100% busy; per repetition p50 488/495/549 vs 1139/695/934; peer vcpu0 schedstat run-queue wait 31-34 ms vs 184-699 ms, run 5.2-5.8 s vs 6.9-9.4 s for the same work"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/cpu_burst_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && umask 022 && GOTOOLCHAIN=go1.26.10 go test -count=1 -run 'Burst|ScopedCmdOfABurst|NativeCreateScope|NativeScope|VMScopeArgs|ResizeLive|CloneHygiene|PinStopImage|MemoryClone|RestorePrelaunch|SnapshotBootVcpus|StopMeta|LaunchScope|ExecPriority' ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "vmScopeArgsCap's quota put back at the charge (cpuQuotaPct := cpu * 100): TestBurstScopeIsWeightedAsTheChargeAndCappedAtTheThreads 'cpu 1 threads 4: CPUWeight=100 CPUQuota=100%, want 100 and 400%', TestScopedCmdOfABurstVM 'burst VM scope: CPUWeight=100 CPUQuota=100%', TestNativeCreateScopePropertiesMatchLaunchLimits 'CPUQuotaPerSecUSec:1000000 want 4000000'"
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.burstVcpus.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://...migrated test db bun test ./src/api/sandboxes.burstVcpus.int.test.ts (bun 1.4.2): 2 pass (create.collapse_spawn_tx off and on)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the restore payload's templateName and cpuMax lines removed from api/sandboxes.ts: 2 fail, cpuMax 4 received undefined and the burst capture's templateName received the plain one"
+    },
+    {
+      "id": "apps/api/src/sandboxBurstVcpus.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/sandboxBurstVcpus.test.ts (bun 1.4.2): 8 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main the file does not load: sandboxBurstVcpusFor is not exported by config.ts, burstSnapshotConfigs not by seedBaker.ts"
+    },
+    {
+      "id": "verify/giga/checks_sandbox_burst_vcpus.py::sandbox.burst_vcpus",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_sandbox_burst_vcpus: 6 pass, the registered check run end to end against a fake control plane: burst then plain passes and puts the grant back, no burst fails, a burst charged above its ask fails, a lost grant answer is still put back, no operator key skips. Live: the lane's per-PR dynamic run.",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "A control plane whose restores keep nproc 1 after the grant (the feature off, or a host-agent without cpu_burst.go): Fail 'no create of giga-burst-run1 restored with nproc=2'; on main the check module does not exist"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "03248b64a8951e7e4d838fcdcb9a75f67efd75b3",
+      "result": "pass",
+      "detail": "On this commit: the host-agent tests above pass under go1.26.10, go vet and gofmt clean; apps/api tsc --noEmit exits 0, 8 unit and the burst, org override PATCH (9), seedBaker retention (8), crossorg (4), fewer-round-trips (11) and create-env-by-ref (3) integration tests pass on a migrated Postgres 16; the 173 verify/giga test modules passed on 70f363c1f and the changed module (6 tests) on this commit.",
+      "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=4096 bun x tsc --noEmit; the tests.yml giga module loop run locally"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test sandbox.burst_vcpus live, and the feature itself on Dev (nproc 4 and the cpu-burst headroom with the grant on and off, create latency with the grant on)",
+      "why": "Dev's hosts and control plane run main until this merges (deploy-hosts rolls Dev from main); the lane's per-PR dynamic run of this head runs the check live, and Dev is measured with the grant on after merge"
+    },
+    {
+      "what": "the effect on a Prod c100 tti burst and on the Prod cpu-burst score",
+      "why": "needs a host roll of this agent and the grant on a Production org, both Production changes for the owner"
+    }
+  ],
+  "rollback": "Unset limits.org_overrides[org].sandboxBurstVcpus with the admin PATCH: new creates restore the plain capture and burst captures leave the keep-list. Or revert the PR. Before rolling a host-agent back, unset every grant.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4583",
+    "hosts/host-agent/cmd/host-agent/cpu_burst.go",
+    "apps/api/src/seedBaker.ts"
+  ]
+}

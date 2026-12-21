@@ -1,0 +1,170 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "shared-file-read-ahead",
+  "pr": 4645,
+  "commit": "5b10f17779785d37d934a3e9bc053f3b6cd9b659",
+  "claim": "A 1 GiB download from a shared volume's file API goes from 1114 to 3496 MiB/s at the median; 512 MiB through the control plane, 1107 to 2819.",
+  "metrics": [
+    {
+      "name": "512 MiB GET through the control plane's volume routes",
+      "unit": "MiB/s",
+      "before": 1107,
+      "after": 2819,
+      "n": 5,
+      "where": "bench",
+      "source": "rig jang, clients/ptfs/e2e stack (real volume routes and Postgres, metad on its memory store with local chunks), main 8a5a7d584 and this change alternating, 5 runs, median of each run's middle GET of 3; bytes of the first GET checked by sha256: cpbench.py (measured on 6fbc80d68, before the stall deadline)"
+    },
+    {
+      "name": "1 GiB GET from the file API, chunks on metad's disk",
+      "unit": "MiB/s",
+      "before": 1147,
+      "after": 3035,
+      "n": 5,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), metad over a 4-process FoundationDB and an S3-compatible store, HTTP client in its own network namespace; main 8a5a7d584 and this change alternating, 5 runs, medians: getbench.sh (fbench get), delay 0 on the client link with netem (measured on 6fbc80d68, before the stall deadline)"
+    },
+    {
+      "name": "1 GiB GET, client 5 ms away",
+      "unit": "MiB/s",
+      "before": 582,
+      "after": 748,
+      "n": 5,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), metad over a 4-process FoundationDB and an S3-compatible store, HTTP client in its own network namespace; main 8a5a7d584 and this change alternating, 5 runs, medians: getbench.sh (fbench get), delay 5 ms on the client link with netem (measured on 6fbc80d68, before the stall deadline)"
+    },
+    {
+      "name": "1 GiB GET, client 20 ms away",
+      "unit": "MiB/s",
+      "before": 177,
+      "after": 191,
+      "n": 5,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), metad over a 4-process FoundationDB and an S3-compatible store, HTTP client in its own network namespace; main 8a5a7d584 and this change alternating, 5 runs, medians: getbench.sh (fbench get), delay 20 ms on the client link with netem (measured on 6fbc80d68, before the stall deadline)"
+    },
+    {
+      "name": "8 GETs of 256 MiB at once, total",
+      "unit": "MiB/s",
+      "before": 2410,
+      "after": 2644,
+      "n": 5,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), metad over a 4-process FoundationDB and an S3-compatible store, HTTP client in its own network namespace; main 8a5a7d584 and this change alternating, 5 runs, medians: getbench.sh (fbench get -conc 8), delay 0 on the client link with netem (measured on 6fbc80d68, before the stall deadline)"
+    },
+    {
+      "name": "first byte of a 1 GiB GET whose chunks come from the object store, p50",
+      "unit": "ms",
+      "before": 12.9,
+      "after": 10.5,
+      "n": 5,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), metad over a 4-process FoundationDB and an S3-compatible store, HTTP client in its own network namespace; main 8a5a7d584 and this change alternating, 5 runs, medians: getbench.sh (fbench get after POST /cache/drop), delay 0 on the client link with netem (measured on 6fbc80d68, before the stall deadline)"
+    },
+    {
+      "name": "first byte of a 1 GiB GET, chunks on metad's disk, p50",
+      "unit": "ms",
+      "before": 5.4,
+      "after": 5.9,
+      "n": 5,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), metad over a 4-process FoundationDB and an S3-compatible store, HTTP client in its own network namespace; main 8a5a7d584 and this change alternating, 5 runs, medians: getbench.sh (fbench get), delay 0 on the client link with netem (measured on 6fbc80d68, before the stall deadline)"
+    },
+    {
+      "name": "1 GiB GET, metad on its memory store, loopback",
+      "unit": "MiB/s",
+      "before": 1114,
+      "after": 3496,
+      "n": 15,
+      "where": "bench",
+      "source": "rig jang, metad -kv mem with local chunks, file API on loopback, main 3fb041f93 vs this commit, 5 reps in rotating order, 3 GETs each: dlbench.sh (fbench get)"
+    },
+    {
+      "name": "1 GiB GET, cost of the 30 s write deadline per 64 KiB piece",
+      "unit": "MiB/s",
+      "before": 3597,
+      "after": 3496,
+      "n": 15,
+      "where": "bench",
+      "source": "rig jang, same as above: read-ahead without the deadline (a9eb56d00) vs with it (this commit); 8 GETs of 256 MiB at once: 3330 vs 3206 MiB/s"
+    },
+    {
+      "name": "1 GiB GET with every byte checked by sha256 on the client",
+      "unit": "MiB/s",
+      "before": 1105,
+      "after": 2085,
+      "n": 5,
+      "where": "bench",
+      "source": "rig jang, dlbench.sh (fbench get -verify), main vs this commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/fileapi/readahead_test.go::TestReadAhead",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 ./internal/fileapi (whole package ok, 50 s, Linux)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the window held at 1 chunk, 3 of 3 runs fail: readahead_test.go:81: 1 chunks in flight at most, want 2..8"
+    },
+    {
+      "id": "hosts/sharedfs/internal/fileapi/readahead_test.go::TestReadAheadBounded",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 ./internal/fileapi (whole package ok, 50 s, Linux)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the window held at 1 chunk: stalled readers hold 0 chunks, want the bound 128 reached (the test stalls at the write, so it no longer depends on the kernel's socket buffers)"
+    },
+    {
+      "id": "hosts/sharedfs/internal/fileapi/readahead_test.go (Sparse, Cancel, BadChunk, ConcurrentVersions)",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 ./internal/fileapi (whole package ok, 50 s, Linux)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/fileapi/readahead_test.go::TestReadAheadStalledReaderLetsGo",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 ./internal/fileapi (whole package ok, Linux)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With readStall at one hour (no deadline in effect): readahead_test.go:276: 8 read-ahead chunks still held after the reads ended"
+    },
+    {
+      "id": "hosts/sharedfs/internal/fileapi/readahead_test.go::TestReadDeadlineEndsWithTheRead",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 ./internal/fileapi (whole package ok, Linux)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.chunked_files_round_trip",
+      "kind": "giga",
+      "command": "clients/ptfs/e2e/start.sh on this tree, then GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.shared.chunked_files_round_trip: PASS 3 of 3 on this commit (runs 20261218T100458-b95d74, -c7c5dd, -7b8bc3)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "5b10f17779785d37d934a3e9bc053f3b6cd9b659",
+      "result": "pass",
+      "detail": "On this commit: volume.shared.chunked_files_round_trip and volume.shared.burst_does_not_shed_other_volume each PASS 3 of 3 through the real control plane volume routes over this tree's metad",
+      "source": "rig jang, 2026-12-18 10:05Z, clients/ptfs/e2e/start.sh then verify/giga/giga.py run --target local --check for each id"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "gain for files read from the object store",
+      "why": "Runs varied from 361 to 1334 MiB/s with the change and 418 to 928 without, so no gain is claimed; the first byte is level"
+    },
+    {
+      "what": "production throughput and latency",
+      "why": "The added delays are a sweep on a rig; production links were not read"
+    },
+    {
+      "what": "the pre-prod gate on this head",
+      "why": "The release gate runs on staging's head"
+    }
+  ],
+  "rollback": "Revert the PR: a download fetches one chunk at a time again and writes without a per-piece deadline. Nothing stored depends on it."
+}

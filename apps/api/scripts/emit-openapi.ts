@@ -18,6 +18,7 @@ import {
   RESPONSE_MEDIA_TYPES,
   HEADER_PARAMS,
 } from '../src/openapi/registry';
+import { DEPRECATED_VOLUME_OPERATIONS } from '../src/vol/publicApi';
 
 const OUT = new URL('../openapi.codegen.json', import.meta.url).pathname;
 const check = process.argv.includes('--check');
@@ -64,6 +65,7 @@ for (const key of keys) {
 
   (paths[path] ??= {})[m] = {
     operationId: opId(method, path),
+    ...(DEPRECATED_VOLUME_OPERATIONS[key] ? { deprecated: true, description: `Deprecated. Use instead: ${DEPRECATED_VOLUME_OPERATIONS[key]}.` } : {}),
     ...(parameters.length ? { parameters } : {}),
     ...(body ? { requestBody: { content: { [REQUEST_MEDIA_TYPES[key] ?? 'application/json']: { schema: body } } } } : {}),
     ...(secured ? { security: [{ bearerAuth: [] }] } : {}),

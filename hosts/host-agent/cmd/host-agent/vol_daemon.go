@@ -264,9 +264,11 @@ func volLockDaemon() error {
 		return err
 	}
 	volDaemonLocks = append(volDaemonLocks, lock)
-	// The holder's pid, for the refusal of the next daemon and for operators.
+	// The holder's pid, for the refusal of the next daemon and for operators,
+	// and its start time: the agent's zombie watch acts on this process only
+	// (vol_zombie.go), never on a later one that reused the pid.
 	if err := lock.Truncate(0); err == nil {
-		_, _ = lock.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0)
+		_, _ = lock.WriteAt([]byte(fmt.Sprintf("%d %d\n", os.Getpid(), volStartTime(os.Getpid()))), 0)
 	}
 	legacy, err := volFlock(volLegacyLockPath(), false)
 	if errors.Is(err, os.ErrNotExist) {
@@ -298,8 +300,8 @@ func volFlock(path string, create bool) (*os.File, error) {
 		f.Close()
 		holder := ""
 		if b, rerr := os.ReadFile(path); rerr == nil {
-			if pid := strings.TrimSpace(string(b)); pid != "" {
-				holder = " (pid " + pid + ")"
+			if f := strings.Fields(string(b)); len(f) > 0 {
+				holder = " (pid " + f[0] + ")"
 			}
 		}
 		return nil, fmt.Errorf("another daemon%s holds %s: %w", holder, path, err)
@@ -640,7 +642,7 @@ func startVolSupervisor(ctx context.Context) {
 				return
 			case <-t.C:
 			}
-			if pid := volDaemonPid.Load(); pid > 0 && volClient() != nil && syscall.Kill(int(pid), 0) == syscall.ESRCH {
+			if pid := volDaemonPid.Load(); pid > 0 && volClient() != nil && (syscall.Kill(int(pid), 0) == syscall.ESRCH || volIsZombie(int(pid))) {
 				log.Printf("[host-agent] volumes: daemon pid=%d exited; restarting it", pid)
 				volSetClient(nil)
 				volDaemonPid.Store(0)
@@ -811,6 +813,9 @@ func volEnsureDaemon(ctx context.Context) error {
 	if pid := volHandoffPid(); pid > 0 && volAwaitHandoff(pid) {
 		return volHandingOff(pid)
 	}
+	// A dead daemon that cannot finish exiting refuses every new one its
+	// lock: watched off this path (vol_zombie.go).
+	volZombieKick()
 	c := vold.NewClient(volSocketPath())
 	envFP := voldEnvFingerprint(os.Environ())
 	want := voldBuildID(agentVersion, envFP)

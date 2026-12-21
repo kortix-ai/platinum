@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/clist"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -328,4 +329,86 @@ func TestReachCoversEverySnapshot(t *testing.T) {
 		t.Fatalf("collecting history did not shrink the reach: %d → %d", len(before), len(after))
 	}
 	check("after GC", names[2:])
+}
+
+// A store may discard and rerun a read callback. Count point reads in each
+// attempt so this also catches resolving an entire inode page in one read.
+type replayReachKV struct {
+	KV
+	inside    bool
+	maxPoints int
+}
+
+type reachTx struct {
+	Tx
+	points int
+}
+
+func (tx *reachTx) SnapGet(key []byte) Future {
+	tx.points++
+	return tx.Tx.SnapGet(key)
+}
+
+func (kv *replayReachKV) Read(fn func(Tx) (any, error)) (any, error) {
+	kv.inside = true
+	defer func() { kv.inside = false }()
+	attempt := func(t Tx) (any, error) {
+		tx := &reachTx{Tx: t}
+		r, err := fn(tx)
+		kv.maxPoints = max(kv.maxPoints, tx.points)
+		return r, err
+	}
+	if _, err := kv.KV.Read(attempt); err != nil {
+		return nil, err
+	}
+	return kv.KV.Read(attempt)
+}
+
+func TestReachBoundedAndRetrySafe(t *testing.T) {
+	kv := &replayReachKV{KV: NewMemKV()}
+	k, err := volKeys(kv, "test", "big", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cross both inode and legacy chunk page boundaries. Each two-chunk
+	// file has its own leaf and shares the first chunk with its neighbors.
+	const count = 2001
+	var last []byte
+	_, _, _, err = kv.Update(func(tx Tx) (any, error) {
+		for i := 1; i <= count; i++ {
+			list := []clist.Hash{sha256.Sum256([]byte("chunk-0")), sha256.Sum256([]byte(fmt.Sprintf("chunk-%d", i)))}
+			root, blocks := clist.Build(list)
+			last = cat(pack("test-lb"), root[:])
+			tx.Set(last, blocks[0].B)
+			tx.Set(k.inode(uint64(i)), encInode(&wire2.Inode{Ino: uint64(i), Type: "f", NChunks: 2, LR: root.String()}))
+		}
+		tx.Set(k.hist(1, 1), encInode(&wire2.Inode{Ino: 1, Ver: 1, Type: "f", NChunks: count}))
+		for i := 0; i < count; i++ {
+			h := sha256.Sum256([]byte(fmt.Sprintf("chunk-%d", i+count+1)))
+			tx.Set(k.chunk(1, 1, i), h[:])
+		}
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int{}
+	inside := false
+	st, err := ReachAll(kv, "test", nil, func(s string) { inside = inside || kv.inside; got[s]++ })
+	want := ReachStats{Inodes: count + 1, ListBlocks: count, Chunks: 2*count + 1}
+	if err != nil || inside || st != want || kv.maxPoints > 128 || kv.maxPoints < 2 {
+		t.Fatalf("reach=%+v want=%+v emitted inside transaction=%t max point reads=%d err=%v", st, want, inside, kv.maxPoints, err)
+	}
+	for i := 0; i <= 2*count; i++ {
+		if got[histSha(i)] != 1 {
+			t.Fatalf("chunk %d reported %d times", i, got[histSha(i)])
+		}
+	}
+	// Losing even the final list block must fail the restore check.
+	if _, _, _, err := kv.Update(func(tx Tx) (any, error) { tx.Clear(last); return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReachAll(kv, "test", nil, func(string) {}); err == nil {
+		t.Fatal("missing block passed reach")
+	}
 }

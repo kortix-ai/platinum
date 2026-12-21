@@ -371,6 +371,15 @@ const FeatureBigIO uint32 = 32
 // BigIO is the transfer size of a FeatureBigIO session.
 const BigIO = 1 << 20
 
+// FeatureWriteBehind: the relay may answer a small WRITE itself and send it
+// on joined to the ones that follow it in the file, if the server says so
+// (WelcomeMsg.WriteBehind). Such a WRITE is an ordinary request to the
+// server, whose unique has WriteBehindUnique set (the kernel's never has).
+const FeatureWriteBehind uint32 = 64
+
+// WriteBehindUnique marks the unique of a WRITE the relay made itself.
+const WriteBehindUnique uint64 = 1 << 63
+
 // MaxAttachment bounds an attachment id.
 const MaxAttachment = 1024
 
@@ -426,6 +435,9 @@ type WelcomeMsg struct {
 	// FlushBehind: the server takes FLUSHes marked FlushBehindMark
 	// (FeatureFlushBehind). An older server leaves the bit clear.
 	FlushBehind bool
+	// WriteBehind: the relay may answer small WRITEs itself
+	// (FeatureWriteBehind). An older server leaves the bit clear.
+	WriteBehind bool
 }
 
 // Encode returns the payload of a Welcome frame.
@@ -441,6 +453,9 @@ func (m WelcomeMsg) Encode() []byte {
 	if m.FlushBehind {
 		fl |= 2
 	}
+	if m.WriteBehind {
+		fl |= 4
+	}
 	return binary.LittleEndian.AppendUint32(b, fl)
 }
 
@@ -455,6 +470,7 @@ func DecodeWelcome(p []byte) (WelcomeMsg, error) {
 	m.Epoch = binary.LittleEndian.Uint64(p[24:])
 	m.Resumed = binary.LittleEndian.Uint32(p[32:])&1 != 0
 	m.FlushBehind = binary.LittleEndian.Uint32(p[32:])&2 != 0
+	m.WriteBehind = binary.LittleEndian.Uint32(p[32:])&4 != 0
 	return m, nil
 }
 

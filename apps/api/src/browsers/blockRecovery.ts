@@ -13,7 +13,15 @@
 //     /v1/browser-captcha/recover), drops the old exit's bot-management cookies and loads the page again;
 //   - a 429 right after a solve: Retry-After on the same exit, then the page again, once, and no
 //     second solve there (the guest alone: nothing is asked here);
-//   - Cloudflare's challenge page: the CAPTCHA ladder's, untouched.
+//   - Cloudflare's challenge page: the CAPTCHA ladder's, untouched;
+//   - Cloudflare's edge refusing the exit outright (only for an org with browserBlockCloudflare): a bare 403 from
+//     Cloudflare with no challenge in it (cf-mitigated absent; the page a short line such as "Forbidden", or
+//     Cloudflare's own "you have been blocked" page), which no wait, click or solve can pass. Measured on Dev,
+//     2026-12-09 (Glassdoor's home, managed US IPRoyal exits, captcha auto with the click, 24 fresh browsers): 18
+//     first pages were the challenge (403, cf-mitigated: challenge) and the click passed every one, 2 loaded at once,
+//     and 4 were a 9-byte "Forbidden" with no cf-mitigated, from exits that edge refuses (AS22773, answered from IAD),
+//     left so for 120 s. It is a switch like the vendors' refusals above, and the page after it may be the challenge:
+//     that is not a refusal of the new exit, and the switch's result waits for the challenge's own end.
 //
 // A switch here is one of two routes:
 //   - residential: a new exit in the browser's country with the page's UTC offset (its fingerprint and
@@ -55,15 +63,25 @@
 //     was refused on, and each switched-to exit whose page was refused again; at most FAILED_KEEP) are refused
 //     at race time for that host for FAILED_TTL_MS. An exit is never remembered across orgs;
 //   - a PerimeterX block on the first request (walmart.com answers 307 to /blocked, others 403, with its
-//     press-and-hold frame) is a switch too (perimeterx_block), only for an org with the ladder.
+//     press-and-hold frame) is a switch too (perimeterx_block), for an org with the ladder.
 // Without the grant every answer, record and memory is as it was, byte for byte.
+//
+// PerimeterX's press-and-hold challenge without the ladder (limits.org_overrides[org].browserBlockPerimeterX, with
+// browserBlockRecovery; off unless granted). Measured on Prod us-east, 2026-12-16/17 (the protected-sites bench, managed
+// US exits, captcha auto, recovery and browserBlockCloudflare granted, no ladder): the first visit of its PerimeterX site
+// failed in 3 of 6 rounds, the challenge left so for 120 s (no wait, click or solve here passes a press-and-hold), each on
+// an exit the site refused (two from one /16 of the pool); the second visit, a new browser on another exit, passed in 3-7 s
+// 6 of 6. On Dev (the same grants and pool), first visits on exits from that /16 passed 3 of 11 without the grant and 10 of
+// 12 with it (each switched once and served in 9.7-12.1 s; 2 were refused again on the new exit). With the grant
+// perimeterx_block is one switch, as any refusal of the exit above: the agent knows that page by its markers
+// (guest/captcha-agent.cjs blockFacts px and pxConfig), never by the site's name.
 
 import { createHash } from 'node:crypto';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
-import { blockRecoveryDirectAllowed, blockRecoveryEnabled, blockRecoveryLadderEnabled, cfgNumber, exitHostingFilterEnabled, K } from '../config';
+import { blockRecoveryCloudflareEnabled, blockRecoveryDirectAllowed, blockRecoveryEnabled, blockRecoveryLadderEnabled, blockRecoveryPerimeterXEnabled, cfgNumber, exitHostingFilterEnabled, K } from '../config';
 import { browserResidential, normalizeDomain, platformApiHost, storedPolicy, type NetworkPolicy } from '../api/network';
 import { EXIT_SESSION_STATE_PREFIX, browserProfileOf, exitRaceCandidates } from '../residentialGrants';
 import { exitRaceSessionKey } from '../residentialProxy';
@@ -77,8 +95,8 @@ import type { ProxyView } from './proxy';
 // ── what the agent sends ────────────────────────────────────────────────────
 
 /** The classes a switch is asked for (guest/captcha-agent.cjs classifyBlock). */
-export const RECOVER_SIGNALS = ['datadome_banned', 'datadome_challenge', 'datadome_interstitial', 'akamai_edge', 'perimeterx_block'] as const;
-/** Classes only an org with the exit ladder switches for. */
+export const RECOVER_SIGNALS = ['datadome_banned', 'datadome_challenge', 'datadome_interstitial', 'akamai_edge', 'perimeterx_block', 'cloudflare_block'] as const;
+/** Classes only an org with the exit ladder switches for (perimeterx_block also with browserBlockPerimeterX, one switch). */
 const LADDER_SIGNALS: ReadonlySet<RecoverSignal> = new Set<RecoverSignal>(['perimeterx_block']);
 export type RecoverSignal = (typeof RECOVER_SIGNALS)[number];
 const httpUrl = z.string().max(4096).refine((u) => /^https?:\/\/[^\s]+$/.test(u), 'url must be an http(s) URL');
@@ -415,7 +433,13 @@ export async function recoverFromBlock(b: RecoverBrowser, body: z.infer<typeof R
   if (!sbx) return none('browser_not_ready', 'the browser\'s sandbox is gone');
   if (sbx.profile) return none('exit_move_profile', 'a browser from a saved profile keeps its exit');
   const ladder = blockRecoveryLadderEnabled(b.orgId);
-  if (!ladder && LADDER_SIGNALS.has(body.signal)) return none('ladder_off', `${body.signal} is switched for only with the exit ladder (browserBlockLadder)`);
+  const pxAlone = body.signal === 'perimeterx_block' && blockRecoveryPerimeterXEnabled(b.orgId);
+  if (!ladder && LADDER_SIGNALS.has(body.signal) && !pxAlone) {
+    return none('ladder_off', `${body.signal} is switched for only with the exit ladder (browserBlockLadder)`);
+  }
+  if (body.signal === 'cloudflare_block' && !blockRecoveryCloudflareEnabled(b.orgId)) {
+    return none('cloudflare_block_off', 'cloudflare_block is switched for only with browserBlockCloudflare');
+  }
   // Asked again for a host this browser already switched for (the switch's push ended the connection the
   // first answer was on: the agent asks once more): the switch that was made, and no other. With the ladder,
   // only for the same rung while its result is still open; a later rung is a switch of its own.

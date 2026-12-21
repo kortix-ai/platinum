@@ -126,6 +126,10 @@ type Entry<T> = { value: T | null; expiresAt: number };
 
 const store = new Map<string, Entry<unknown>>();
 
+/** Bumped by every evict() and flush: primeJoined's "did an eviction run while
+ *  my read was out" (note 3a for rows a wider read brought along). */
+let evictGen = 0;
+
 /** Loads in flight, per key (note 3a). Bounded by concurrent requests, and
  *  every entry is removed when its load settles. */
 type Load = { stale: boolean };
@@ -242,6 +246,7 @@ export async function cached<T>(key: string, loader: () => Promise<T | null>): P
  * must not throw inside a transaction.
  */
 export function evict(key: string): void {
+  evictGen++;
   if (store.delete(key)) evictions++;
   pending.delete(key);
   const inFlight = loading.get(key);
@@ -271,10 +276,34 @@ export function invalidateFromRemote(keys: string[]): void {
  * one reload per live credential and can never keep a revoked one.
  */
 export function invalidateAllFromRemote(): void {
+  evictGen++;
   evictions += store.size;
   store.clear();
   pending.clear();
   for (const set of loading.values()) for (const l of set) l.stale = true;
+}
+
+/** Take before sending a read whose answer primeJoined will store. */
+export function evictionGeneration(): number { return evictGen; }
+
+/**
+ * Store a row that a WIDER read brought along (auth.ts: an API key read joined
+ * with its creator's membership and ban state, flags.api_key_auth_one_read),
+ * under this key's own entry and TTL, exactly as cached() would have stored that
+ * key's own read of it (a null at TTL_MISS_MS). Not stored at all when ANY
+ * eviction ran since `sinceGen` (evictionGeneration() taken before the read was
+ * sent): that read may predate a revoke or removal, and note 3a says such a read
+ * answers its own request only. Coarser than per key on purpose: the keys this
+ * read fills are only known once it answers, and the cost of a skipped prime is
+ * the key's own read on its next use, as before.
+ */
+export function primeJoined<T>(key: string, value: T | null, sinceGen: number): void {
+  if (!ENABLED || evictGen !== sinceGen) return;
+  if (!store.has(key) && store.size >= MAX_ENTRIES) {
+    evictOldest();
+    return;   // the eviction above is one too: nothing read before it is stored
+  }
+  store.set(key, { value, expiresAt: now() + (value === null ? TTL_MISS_MS : TTL_HIT_MS) });
 }
 
 /** Oldest-expiry-first eviction. O(n) over a bounded map, on a path that only

@@ -1,0 +1,103 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-burst-ram",
+  "pr": 4629,
+  "commit": "5a1fb110e6c5a6e156833ac0364395910780a5af",
+  "claim": "A granted org's lone create of less RAM gets a guest of sandboxBurstRamMb MiB, booked on its host and pool at it, billed as asked: Dev stand-in 458 to 7942 MiB MemTotal.",
+  "metrics": [
+    {
+      "name": "host RAM booked for a granted org's lone 2048 MB create under an 8192 MB grant (before: the create without the grant)",
+      "unit": "MB",
+      "before": 2048,
+      "after": 8192,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/api/sandboxes.burstRamMb.int.test.ts first case, hosts.ram_allocated_mb read after the create (Postgres 16, bun 1.4.2): 'not granted' 2048, 'granted, host has the capture at its RAM' 8192"
+    },
+    {
+      "name": "Dev stand-in (no grant before merge): guest MemTotal of a lone create, default 512 MB vs explicit 8192 MB",
+      "unit": "MiB",
+      "before": 458,
+      "after": 7942,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "source": "python3 -I dev_lone.py default 5; python3 -I dev_lone.py explicit8192 5 '{\"ram_mb\": 8192}' (POST /v1/sandboxes wait=true, then exec awk MemTotal /proc/meminfo), bench org, 2026-12-16 21:2xZ, under flock ~/dev/sbx-bench/runs/dev-burst.lock"
+    },
+    {
+      "name": "Dev stand-in: create latency of that lone cold boot, 512 MB vs 8192 MB",
+      "unit": "ms p50",
+      "before": 1241,
+      "after": 1399,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "source": "the same dev_lone.py runs: wall time of POST /v1/sandboxes wait=true; min/max 1120/1447 and 1382/1434"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.burstRamMb.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=a migrated Postgres 16 bun test ./src/api/sandboxes.burstRamMb.int.test.ts (bun 1.4.2): 5 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "burstRamMb forced to 0 in api/sandboxes.ts: 0 pass 5 fail (restore of the plain capture at 2048, host booked 2048, burst_ram_mb null); reconcileHostCapacity summing ram_mb: 4 pass 1 fail (host Expected 8192 Received 2048); sandbox_spawn_check_pool as 0239 wrote it: 4 pass 1 fail (used Expected 8192 Received 2048)"
+    },
+    {
+      "id": "apps/api/src/sandboxBurstRamMb.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/sandboxBurstRamMb.test.ts ./src/sandboxBurstVcpus.test.ts (bun 1.4.2): 18 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main the file fails to load: config.ts exports no sandboxBurstRamMbFor, SANDBOX_BURST_RAM_MB_MIN or burstRamOf, and seedBaker.ts no burstRamMbForCreate or isBurstCaptureOf"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/cpu_burst_test.go::TestBurstCaptureNames",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent/ -run 'Burst|Snapshot|DropSnapshot|Capture' -count=1: ok",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "cpu_burst.go from main: FAIL burst captures [\"stateful-tpl_x-vcpu4\" \"stateful-tpl_x-vcpu8\"] (the -ram16384 and -vcpu8-ram16384 captures are not dropped with their template)"
+    },
+    {
+      "id": "apps/api/src/orgOverridePatch.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test ./src/orgOverridePatch.int.test.ts (bun 1.4.2, Postgres 16): 11 pass",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sandbox_burst_ram.py::sandbox.burst_ram",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_sandbox_burst_ram: 9 pass (grant, lone create MemTotal about 4096 MiB with ram_mb at the template's, grant put back with a retried undo built before the PATCH, own RAM again; Skip on production or without the operator key). Live: the pre-prod gate's heavy tier.",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "5a1fb110e6c5a6e156833ac0364395910780a5af",
+      "result": "pass",
+      "detail": "On this commit: apps/api tsc --noEmit exits 0; the burst RAM, burst vCPU, pool re-check and runner-kind unit tests pass; the burst RAM (5) and org override PATCH (11) integration tests pass on a migrated Postgres 16; migration lint clean; bun test infra/ci 141 pass; every verify/giga test module OK; host-agent go vet clean and its burst tests pass.",
+      "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=4096 bunx tsc --noEmit; bun src/db/lint-migrations.ts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the grant on Dev: a lone default create at 16384 MiB, its create time vs no grant, a 20-create burst, and the restore time of a 16 GiB capture",
+      "why": "Dev's control plane runs main until this merges; measured right after merge and added in a follow-up"
+    },
+    {
+      "what": "the benchmark's build task time on Prod with the grant",
+      "why": "needs a Production release and the operator's grant, the owner's"
+    }
+  ],
+  "rollback": "Unset limits.org_overrides[org].sandboxBurstRamMb (no other org is affected), or revert the PR: migration 0262 is expand-only (a nullable column and the pool function with one more sum) and stays.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4629",
+    "apps/api/src/api/sandboxes.ts",
+    "apps/api/drizzle/migrations/0262_sandbox_burst_ram.sql"
+  ]
+}

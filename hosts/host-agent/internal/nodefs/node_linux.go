@@ -389,6 +389,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	r := n.s.rootGet()
 	defer r.put()
 	seen := n.s.evSeq.Load() // before the file is looked at (coveredByOpen)
+	sole := n.s.soleLease(parentOf(n.volPath()))
 	var fh *file
 	keep := false
 	var cur attrKey // the file's attributes at the open, and whether settled
@@ -437,7 +438,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 				// changes it, and the next open drops what this one cached.
 				// A replaced file's pages are never the guest's cached ones.
 				fh.hold, keep, _, store = n.cache.openedStore(st, !replaced && flags&syscall.O_TRUNC == 0,
-					n.mayStore(flags, st, replaced))
+					n.mayStore(flags, st, replaced), sole)
 				at = *st
 			} else {
 				n.cache.usedBy()
@@ -731,6 +732,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 		return nil, nil, 0, syscall.EMFILE // before the file is made, as a local open would
 	}
 	defer n.s.touch(true, n.volPath())()
+	sole := n.s.soleLease(n.volPath())
 	var ch *fs.Inode
 	var fh *file
 	r := n.s.rootGet() // until the handle is in the table (Open)
@@ -770,7 +772,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 		cn := ch.Operations().(*node)
 		fh = newFile(cn, hfd, r, flags)
 		if flags&syscall.O_APPEND == 0 {
-			fh.hold, _, _ = cn.cache.opened(&st, false)
+			fh.hold, _, _, _ = cn.cache.openedStore(&st, false, false, sole)
 		} else {
 			cn.cache.usedBy()
 		}

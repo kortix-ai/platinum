@@ -2701,9 +2701,12 @@ async fn link(g: &Global, a: LinkArgs) -> anyhow::Result<i32> {
         // start), and when a newer release appears.
         {
             let uc = c.clone();
+            // And the primary kept on (made before it stayed on: its idle timer off, once).
             ptxp_link::daemon::set_on_prepared(std::sync::Arc::new(move |b| {
                 let uc = uc.clone();
-                tokio::spawn(async move { crate::setup::ensure_and_record(&uc, &b).await });
+                tokio::spawn(async move {
+                    tokio::join!(crate::setup::keep_primary_on(&uc), crate::setup::ensure_and_record(&uc, &b));
+                });
             }));
             tokio::spawn(crate::setup::keep_box_current(c.clone(), b.name.clone()));
         }

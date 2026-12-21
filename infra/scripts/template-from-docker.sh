@@ -1123,28 +1123,6 @@ if [ -n "$PT_IP" ]; then
   done
 fi
 
-# ── GPU passthrough hook ────────────────────────────────────────────────
-# When the scheduler attached one or more NVIDIA GPUs via VFIO, the guest sees
-# the PCI device but has no /dev/nvidia* nodes (we run a minimal init — no udev).
-# Without these, nvidia-smi + every CUDA app fails with "No devices were found"
-# even though the driver loaded fine. Auto-create the canonical set when a
-# 10de: PCI device is present. Idempotent + no-op on non-GPU sandboxes.
-if grep -q '^[0-9a-f]\+	10de' /proc/bus/pci/devices 2>/dev/null; then
-  modprobe nvidia        2>/dev/null
-  modprobe nvidia_uvm    2>/dev/null
-  modprobe nvidia_modeset 2>/dev/null
-  # nvidia.ko registers char major 195; uvm picks a dynamic major listed in
-  # /proc/devices. Driver caps live under /dev/nvidia-caps (auto-created by
-  # the driver via /sys/module/nvidia/.../numvfs — but only when /dev/nvidiactl
-  # exists first).
-  [ -e /dev/nvidia0 ]    || mknod -m 666 /dev/nvidia0   c 195 0   2>/dev/null
-  [ -e /dev/nvidiactl ]  || mknod -m 666 /dev/nvidiactl c 195 255 2>/dev/null
-  UVM_MAJ=$(awk '/nvidia-uvm/{print $1; exit}' /proc/devices 2>/dev/null)
-  if [ -n "$UVM_MAJ" ] && [ ! -e /dev/nvidia-uvm ]; then
-    mknod -m 666 /dev/nvidia-uvm c "$UVM_MAJ" 0 2>/dev/null
-  fi
-fi
-
 mkdir -p /dev/pts
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
 ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
@@ -1343,6 +1321,62 @@ if [ "$(cat /proc/sys/kernel/modprobe 2>/dev/null)" = /usr/local/bin/pt-modprobe
   cat /etc/modules-load.d/*.conf /run/modules-load.d/*.conf /usr/lib/modules-load.d/*.conf 2>/dev/null \
     | sed 's/[#;].*//' | while read -r _m _rest; do [ -n "$_m" ] && /usr/local/bin/pt-modprobe -q "$_m"; done
 fi
+# >>> pt-gpu
+# An NVIDIA GPU passed through to this VM: load the image's own driver and make
+# the device nodes, as udev would (there is none). After the module disk above,
+# because nvidia.ko needs modules the image does not carry (ecc). The image's
+# modules.dep is the host's and does not know the driver, so it is loaded from
+# its own list of dependencies. A VM without a GPU does nothing here.
+#
+# The guest agent answers before this is done, so a sandbox is "running" while
+# its driver still loads. /dev/pt-gpu says when it is: "ok", or one line on what
+# went wrong; no file yet means still loading. In /dev, which is empty at every
+# boot: / would show the last boot's answer.
+pt_gpu_loaded() { grep -q "^$(echo "$1" | tr - _) " "${PT_GPU_PROC:-/proc}/modules" 2>/dev/null; }
+pt_gpu_mod() {
+  pt_gpu_loaded "$1" && return 0
+  modprobe "$1" 2>/dev/null && return 0
+  _f=$(find "/lib/modules/$(uname -r)" -name "$1.ko*" 2>/dev/null | head -1)
+  [ -n "$_f" ] || { pt_gpu_err="this image has no $1 module for kernel $(uname -r)"; return 1; }
+  for _d in $(modinfo -F depends "$_f" | tr ',' ' '); do
+    # The module disk may still be on its way: 30 s for all of them.
+    until pt_gpu_loaded "$_d" || _e=$(modprobe "$_d" 2>&1); do
+      [ "$pt_gpu_waits" -lt 60 ] || { pt_gpu_err="$1 needs $_d, which did not load: $_e"; return 1; }
+      sleep 0.5; pt_gpu_waits=$((pt_gpu_waits + 1))
+    done
+  done
+  _e=$(insmod "$_f" 2>&1) || { pt_gpu_err="$1 did not load: $_e"; return 1; }
+}
+pt_gpu_node() {  # name major minor
+  _n=${PT_GPU_DEV:-/dev}/$1 _e=''
+  [ -c "$_n" ] || _e=$(mknod -m 666 "$_n" c "$2" "$3" 2>&1)
+  [ -c "$_n" ] || pt_gpu_err=${pt_gpu_err:-"no device node $_n: $_e"}
+}
+pt_gpus=$(awk '$2 ~ /^10de/' "${PT_GPU_PROC:-/proc}/bus/pci/devices" 2>/dev/null | wc -l)
+if [ "$pt_gpus" -gt 0 ]; then
+  pt_gpu_err='' pt_gpu_waits=0
+  if pt_gpu_mod nvidia; then
+    pt_gpu_mod nvidia-uvm
+    # nvidia is major 195, one minor per GPU; nvidia-uvm's major is dynamic.
+    _i=0
+    while [ "$_i" -lt "$pt_gpus" ] && grep -q '^Device Minor:[[:space:]]*'"$_i"'$' "${PT_GPU_PROC:-/proc}"/driver/nvidia/gpus/*/information 2>/dev/null; do
+      pt_gpu_node "nvidia$_i" 195 "$_i"
+      _i=$((_i + 1))
+    done
+    pt_gpu_node nvidiactl 195 255
+    _m=$(awk '$2 == "nvidia-uvm" {print $1}' "${PT_GPU_PROC:-/proc}/devices")
+    if [ -n "$_m" ]; then
+      pt_gpu_node nvidia-uvm "$_m" 0
+      pt_gpu_node nvidia-uvm-tools "$_m" 1
+    fi
+    [ -n "$pt_gpu_err" ] || [ -n "$_m" ] || pt_gpu_err="nvidia-uvm registered no device"
+    [ -n "$pt_gpu_err" ] || [ "$_i" -eq "$pt_gpus" ] || pt_gpu_err="the driver took $_i of $((pt_gpus)) GPUs"
+  fi
+  [ -z "$pt_gpu_err" ] || echo "[pt-init] GPU: $pt_gpu_err" >&2
+  _r=${PT_GPU_READY:-/dev/pt-gpu}
+  printf '%s\n' "${pt_gpu_err:-ok}" | tr '\n' ' ' | sed 's/ *$//' > "$_r.new" && mv "$_r.new" "$_r"
+fi
+# <<< pt-gpu
 # >>> pt-vm-baseline — keep byte-identical in build-guest-rootfs.sh and
 # template-from-docker.sh (infra/test/guest-vm-baseline.test.sh enforces it).
 #
@@ -1517,6 +1551,7 @@ fi
 #     `-e` vars) override on key collision — exactly Docker precedence.
 #   • /etc/pt-app-user  — the image's Config.User. pt-app drops privilege to it
 #     before exec'ing the entrypoint (empty ⇒ stay root, current behaviour).
+#   • /etc/pt-app-workdir — the image's Config.WorkingDir, where pt-app starts it.
 #
 # We inspect once here (independent of --entrypoint mode, since the image ENV/
 # PATH matters even when a user just execs a shell in). Everything is best-
@@ -1583,6 +1618,11 @@ print(((d.get("Config",{}) or {}).get("WorkingDir","") or "").strip())' 2>/dev/n
   # Bake the runtime user for pt-app to drop to. Absent file ⇒ run as root.
   if [ -n "$IMG_USER" ]; then
     printf '%s\n' "$IMG_USER" > "$(rfs_w /etc/pt-app-user)"
+  fi
+  # And its WORKDIR, for a command run as the app but not by pt-app: an app's
+  # release command (apps/api/src/apps/releaseCmd.ts). Absent file ⇒ pt-app's own.
+  if [ -n "$IMG_WORKDIR" ]; then
+    printf '%s\n' "$IMG_WORKDIR" > "$(rfs_w /etc/pt-app-workdir)"
   fi
 fi
 

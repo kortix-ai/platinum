@@ -1,0 +1,118 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "poll-claim-max",
+ "pr": 4591,
+ "commit": "064285cb95fdf8cf84f223fc4a4dea39766745fc",
+ "claim": "hosts.poll_claim_max lets one host poll claim up to 64 commands instead of 4: Dev c50, polls to deliver 42 creates to one host 18 -> 11, largest batch 4 -> 26.",
+ "metrics": [
+  {
+   "name": "Prod us-east c100 dispatch wait: a create's commit to the poll answer that handed it to its host (knob off, 4 per poll)",
+   "unit": "ms p50",
+   "before": 204,
+   "n": 101,
+   "where": "prod",
+   "window": "2026-12-15T06:10:05Z/PT80S (bench c100 tti-ab2off-us, production config)",
+   "source": "us-cp journal, read-only: journalctl -u 'platinum-control-plane@*' --since 06:10:05 --until 06:11:25 | grep '[create-timing]' for the bench org and '[poll-timing] .*restore_clone'; wait = poll line time - (create-timing line time - post); p90 290, p95 301, max 793; 12 and 14 polls of 4 per host, claims 17-138 ms"
+  },
+  {
+   "name": "Dev c50, poll answers that delivered the 42 creates placed on the busiest host (median of runs)",
+   "unit": "polls",
+   "before": 18,
+   "after": 11,
+   "n_before": 6,
+   "n_after": 5,
+   "where": "dev",
+   "window": "2026-12-15 06:35-06:52Z, runs alternated off/on",
+   "source": "burst.py 50 (Dev bench org, template pdev-dispatch-node-1c, every create a restore_clone) + collect.py + analyze.py: [poll-timing] lines carrying these creates on host ..7WRJ; off runs 13 17 19 19 20 17, on runs 10 11 7 18 18; arm on = Dev CP Caddy rewrite of the host's poll to ?max=32 (the claim hosts.poll_claim_max=32 makes), arm off = ?max=4"
+  },
+  {
+   "name": "Dev c50, the largest batch one poll handed a host",
+   "unit": "commands",
+   "before": 4,
+   "after": 26,
+   "n_before": 300,
+   "n_after": 250,
+   "where": "dev",
+   "source": "the same [poll-timing] lines: max n over every poll that carried a burst create; on-arm maxima per run 7 6 26 4 4 (the cap binds only when more than 4 are due at one claim)"
+  },
+  {
+   "name": "Dev c50 dispatch wait (commit to picked_at), pooled",
+   "unit": "ms p50",
+   "before": 10,
+   "after": 8,
+   "n_before": 300,
+   "n_after": 250,
+   "where": "dev",
+   "source": "analyze.py queue phase: host_commands.picked_at - ([create-timing] log time - post); p95 92 -> 85; Dev claims take 4 ms and its poll cycle ~20 ms, so the cap of 4 rarely binds there"
+  },
+  {
+   "name": "Dev c50 create to first exec (ttiMs), pooled per arm; host restore p50 varied 1.3-2.8 s between runs in both arms",
+   "unit": "ms p50",
+   "before": 3340,
+   "after": 2802,
+   "n_before": 300,
+   "n_after": 250,
+   "where": "dev",
+   "source": "burst.py client times (Dev CP clock via /health offset): off p95 4675 p99 4845 score 61.0; on p95 4061 p99 4462 score 66.3; restore p50 1886 vs 1770 and exec p50 588 vs 399 carry the difference, dispatch wait p50 10 vs 8, so this delta is host variance, not the dispatch change"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/hosts.pollClaimMax.int.test.ts: the real poll and ack routes, knob unset 4/4/2/0, 32 -> 23 in one poll and one ack, 8 -> boots first, 64 -> 64 then 6",
+   "kind": "integration",
+   "command": "cd apps/api && scripts/test-files.sh with TEST_DATABASE_TEMPLATE_URL (Postgres 16, bun 1.4.2, CI migration recipe): 4 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the route's max line reverted to parseInt(?max): 3 fail, Expected 23 Received 4, Expected 8 Received 4, Expected 64 Received 4"
+  },
+  {
+   "id": "apps/api/src/hostCommandClaim.pollMax.test.ts: limit, clamp to 64, below 1 is off, integer-only config, route wiring",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/hostCommandClaim.pollMax.test.ts (bun 1.4.2): 6 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the route-wiring test fails on main's hosts.ts (no pollClaimLimit call, ack max 64 literal); the module has no pollClaimLimit export there"
+  },
+  {
+   "id": "apps/api related files: hosts.pollClaimDeadline, hostCommandClaim, commandLongPoll, sandboxes.start-carries-env, config.* int and unit, archiveSkip, hostPollTiming, commandWake",
+   "kind": "integration",
+   "command": "cd apps/api && scripts/test-files.sh, one process per file: 7 int files ok, 23 unit files ok; bunx tsc --noEmit -p . exit 0",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_dispatch_poll_batch.py::dispatch.poll_claim_max_burst",
+   "kind": "giga",
+   "command": "GIGA_DEV_KEY_FILE=~/.config/pt-climb/dev.key python3 /work/dev/pt-climb/bin/giga-dev-one /work/dev/platinum-dev/.claude/worktrees/agent-ad2d8a664b9df1693 dispatch.poll_claim_max_burst out.jsonl",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "e6f178ef510a",
+   "result": "pass",
+   "detail": "A/B on Dev, 11 c50 bursts alternating off/on (550 creates, every one ran and answered its exec); on = Dev CP's Caddy rewrote the hosts' poll to ?max=32, the same claim with LIMIT 32 that hosts.poll_claim_max=32 runs, since Dev cannot run this branch before merge; a 12th run (on, 06:37Z) is left out: the seed baker built the -vcpu4 captures on all 3 hosts during it and restore reseed took 4.3-5.0 s on both hosts",
+   "source": "ab.sh e1 off on off on off on; ab.sh e2 on off on off on off (runs/ab-e1.log, ab-e2.log); summ.py over runs/clean"
+  },
+  {
+   "kind": "giga",
+   "commit": "064285cb95fdf8cf84f223fc4a4dea39766745fc",
+   "result": "pass",
+   "detail": "dispatch.poll_claim_max_burst on Dev, as-is mode (no operator key on this box, and Dev has no such key before this merges): 18 creates at once all ran and answered one exec, 3 hosts, 8 on one; run 20261215T065330-a4d112",
+   "source": "giga-dev-one on this PR's worktree, check dispatch.poll_claim_max_burst"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the knob itself on Dev and the TTI effect on Prod us-east",
+   "why": "Dev runs main, so the knob exists there only after merge; Prod config is the owner's to change. A replay of the prod burst above (simprod.py, a model, not a measurement) puts the dispatch wait p50 at 98 ms with a batch of 16 or more against 266 ms modelled at 4"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head with every merged change; dispatch.poll_claim_max_burst runs there with the operator key, knob at 16"
+  }
+ ],
+ "rollback": "DELETE /internal/admin/config/hosts.poll_claim_max (or value 0): every poll claims the host's own ?max=4 again within one 20 s config refresh; or revert the PR (no migration, no host change)"
+}

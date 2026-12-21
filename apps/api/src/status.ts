@@ -11,6 +11,7 @@ import { capabilityLost } from './capabilityLoss';
 import * as dbClient from './db/client';
 import { db } from './db/client';
 import { STATUS_DB_MAX } from './db/poolSize';
+import { onRequestPool } from './db/lane';
 import { sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { hostHealthGate, ramAllocRatioSql } from './scheduler';
@@ -86,18 +87,22 @@ export async function computeComponents(diag?: StatusDiag, opts: { recheckMs?: n
   // 1) Control plane + DB. If this query runs, both are up; latency is the
   //    only thing that degrades silently. (If the CP is down the page won't
   //    load at all — which is itself the honest signal.)
+  //    The probe runs on the REQUEST pool (onRequestPool), the pool a user's
+  //    statement waits for. The sampler is a leader loop, outside any request,
+  //    so without it the default background lane (db.background_pool) took the
+  //    probe: there it waited behind leader-loop statements no user waits for,
+  //    and three such samples turned two public days yellow (db/lane.ts
+  //    onRequestPool).
   let api: Level = 'operational';
   let apiDetail: string;
   try {
-    let t0 = performance.now();
-    await db.execute(sql`SELECT 1`);
-    const firstMs = performance.now() - t0;
-    let recheckMs: number | null = null;
-    if (firstMs > API_SLOW_MS) {
-      t0 = performance.now();
-      await db.execute(sql`SELECT 1`);
-      recheckMs = performance.now() - t0;
-    }
+    const probe = async (): Promise<number> => {
+      const t0 = performance.now();
+      await onRequestPool(() => db.execute(sql`SELECT 1`));
+      return performance.now() - t0;
+    };
+    const firstMs = await probe();
+    const recheckMs = firstMs > API_SLOW_MS ? await probe() : null;
     if (diag) { diag.apiMs = Math.round(firstMs); if (recheckMs !== null) diag.apiRecheckMs = Math.round(recheckMs); }
     ({ status: api, detail: apiDetail } = apiLatencyStatus(firstMs, recheckMs));
   } catch { api = 'major_outage'; apiDetail = 'unavailable'; }

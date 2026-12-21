@@ -4,7 +4,7 @@
 //
 // The hint lets a firewalled host skip its own Postgres lookup: the CP resolves
 // the route, signs {id, internalIp, ports, orgId, state, deleted, exposures,
-// autoResume, iat} with EDGE_HINT_SECRET (HMAC-SHA256 over the base64 payload),
+// autoResume, publicHost, iat} with EDGE_HINT_SECRET (HMAC-SHA256 over the base64 payload),
 // and the host edge trusts a valid signature. Because it is a signed credential
 // that names an internal IP, two properties matter beyond the signature:
 //
@@ -82,6 +82,9 @@ export type HintPayload = {
   deleted?: boolean;
   exposures?: Record<string, { public: boolean; has_token: boolean }>;
   autoResume?: boolean;
+  /** The public hostname the visitor used, when it is not the request's Host: an
+   *  app's own URL. The app is told this one (forwardHeaders.ts). */
+  publicHost?: string;
   iat?: number;
 };
 

@@ -1,0 +1,67 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-public-api-39",
+  "pr": 4654,
+  "commit": "0d418f30dd814de7354c18cd22ed4c92aeda346e",
+  "claim": "The documented volume API drops from 60 operations to 39; the 22 earlier routes keep answering as before, now with a Deprecation header naming the replacement.",
+  "metrics": [
+    {
+      "name": "non-deprecated volume operations in the published OpenAPI spec",
+      "unit": "operations",
+      "before": 60,
+      "after": 39,
+      "n": 1,
+      "where": "ci",
+      "source": "python3 count of get/put/post/patch/delete/head under paths matching /volumes(/|$), excluding /layout and deprecated:true, over origin/main:apps/api/openapi.codegen.json (before) and this branch's apps/api/openapi.codegen.json (after)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_volume_public_api.py::volume.public_api",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.example.json python3 -I giga.py run --target dev --check volume.public_api; it goes green on Dev once this merge deploys, and the release gate runs it on the lane before prod",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Dev on main (run 20261219T001154-5f4ffb): FAIL, POST /v1/volumes with if_exists open of a taken name -> 409 volume_exists, since main ignores if_exists"
+    },
+    {
+      "id": "apps/api/src/volumes.publicApi.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/volumes.publicApi.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the route-table test fails on main: no PUBLIC_VOLUME_OPERATIONS module, and if_exists, include, s3_config and dry_run are not read, so each equivalence test gets 409 or a body without the new field"
+    },
+    {
+      "id": "apps/api/src/api/audit-coverage.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/audit-coverage.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "0d418f30dd814de7354c18cd22ed4c92aeda346e",
+      "result": "pass",
+      "detail": "On this branch: apps/api and apps/web tsc clean; volumes.publicApi.int.test.ts 7 pass (incl. calls made without the new fields answer as before), limitsRoutes.int.test.ts 7 pass, requestBodies.test.ts 6 pass, audit-coverage.test.ts 7 pass; CI on d78674fed: 37 jobs pass, only the evidence gate failed.",
+      "source": "commands in tests[]; gh pr checks 4654"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test volume.public_api passing on Dev",
+      "why": "Dev deploys main; the check runs green only once this PR is merged and deployed, then on every release gate"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after merge"
+    },
+    {
+      "what": "calls to the 22 deprecated routes from orgs outside Kortix",
+      "why": "this PR adds the counter (platinum_volume_deprecated_calls_total on /metrics); the number exists only after it is deployed"
+    }
+  ],
+  "rollback": "Revert the squash commit on main and promote the revert. No migration, no flag; the earlier routes were never removed, so clients on either version keep working."
+}

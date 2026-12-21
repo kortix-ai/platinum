@@ -55,6 +55,8 @@ const state: any = {
   invoicePayImpl: null as null | ((id: string, args: any, opts: any) => Promise<any>),
   invoiceRetrieveImpl: null as null | ((id: string, args: any) => Promise<any>),
   piUpdateThrows: null as any,
+  invCreateArgs: [] as any[],
+  itemCreateArgs: [] as any[],
 };
 
 const cfg = { ...(await import('./config')) };
@@ -143,6 +145,7 @@ mock.module('./stripe', () => ({
     },
     invoices: {
       create: async (args: any, opts: any) => {
+        state.invCreateArgs.push(args);
         state.calls.push(['inv.create', opts?.idempotencyKey, args?.auto_advance, args?.pending_invoice_items_behavior]);
         if (state.invoiceCreateImpl) return state.invoiceCreateImpl(args, opts);
         return { id: 'in_1', status: 'draft' };
@@ -165,12 +168,12 @@ mock.module('./stripe', () => ({
       del: async (id: string) => { state.calls.push(['inv.del', id]); return { id, deleted: true }; },
     },
     invoiceItems: {
-      create: async (args: any, opts: any) => { state.calls.push(['item.create', args?.invoice, args?.amount, opts?.idempotencyKey]); return { id: 'ii_1' }; },
+      create: async (args: any, opts: any) => { state.itemCreateArgs.push(args); state.calls.push(['item.create', args?.invoice, args?.amount, opts?.idempotencyKey]); return { id: 'ii_1' }; },
     },
   }),
 }));
 
-const { sweepAutoTopups } = await import('./autoTopup');
+const { sweepAutoTopups, topupInvoiceParams } = await import('./autoTopup');
 
 const M = 1_000_000;
 const CARD = {
@@ -224,6 +227,8 @@ beforeEach(() => {
   state.invoicePayImpl = null;
   state.invoiceRetrieveImpl = null;
   state.piUpdateThrows = null;
+  state.invCreateArgs = [];
+  state.itemCreateArgs = [];
 });
 
 // ── the happy path ────────────────────────────────────────────────────────
@@ -403,6 +408,36 @@ test('a replayed invoice that Stripe already PAID settles instead of being aband
   expect(state.adjustCalls).toHaveLength(1);
   expect(state.adjustCalls[0].idempotencyKey).toBe('topup:tua_inv');
   expect(kinds()).not.toContain('inv.del');
+});
+
+// ── what the invoice says ─────────────────────────────────────────────────
+
+test('the invoice names what was bought and the org it was bought for', async () => {
+  setupSweep();
+  await sweepAutoTopups();
+  const inv = state.invCreateArgs[0];
+  expect(inv.description).toMatch(/^Prepaid credit added to your organization's Platinum balance/);
+  expect(inv.custom_fields).toEqual([{ name: 'Organization ID', value: 'org_a' }]);
+  expect(state.itemCreateArgs[0].description).toBe('Platinum compute credits (auto top-up)');
+  expect(state.itemCreateArgs[0].amount).toBe(5900);
+});
+
+test('the reaper replays the EXACT invoice body the sweep sent — Stripe refuses a replay that differs', async () => {
+  // Under the `:inv` key a differing body is an idempotency_error, and the reaper
+  // reads that as "inconclusive" and holds the org's top-up slot. One builder
+  // feeds both calls; this pins that they cannot drift apart.
+  setupSweep();
+  await sweepAutoTopups();
+  const sent = state.invCreateArgs[0];
+  const attemptId = sent.metadata.topup_attempt_id;
+  expect(sent).toEqual(topupInvoiceParams('org_a', attemptId, CARD as any));
+
+  state.calls = []; state.invCreateArgs = []; state.queries = [];
+  state.handlers = reaperOnly(STALE_INVOICE({ id: attemptId, stripe_invoice_id: null }));
+  state.invoiceCreateImpl = async () => ({ id: 'in_1', status: 'open', amount_due: 5900 });
+  await sweepAutoTopups();
+  expect(state.invCreateArgs).toHaveLength(1);
+  expect(state.invCreateArgs[0]).toEqual(sent);
 });
 
 // ── the flag ──────────────────────────────────────────────────────────────

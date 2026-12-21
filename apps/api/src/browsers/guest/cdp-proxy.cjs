@@ -128,6 +128,19 @@
 //    script (part 2): its first document may run before it. As in every browser, a document with no
 //    request of its own (a data: URL, one a service worker answers) is not held either.
 //
+//    The relay's own cost. Every message of a client's connection passes through this one node
+//    process, beside Chromium on the same two vCPUs: one run of the third-party throughput
+//    benchmark's 10-action loop (Dev, 2026-12-10, 2 vCPU) brought 348 reads from Chromium and 144
+//    from the client (1.6 and 2.1 MB: two screenshots, and Playwright's own script for each new
+//    document), and the relay wrote them on in 745 and 449 writes, a system call each (the client's
+//    socket a packet each, setNoDelay). So what one read of either socket brings goes on in one
+//    write: the destination is corked while the read is handled and a frame's header and payload go
+//    together (write). The method of a client's command is read from its first keys (headMethod:
+//    every client library puts it there), so the scans for the commands the relay reads or changes
+//    run over a command's whole text only when it is one of them; a command whose method is not
+//    there is read in full, as before. A client's payload is unmasked a 32-bit word at a time
+//    (unmask). The bytes either side receives are the same.
+//
 // 5. A page, always. A browser with no page has nothing to show or drive: a client that closed the
 //    last tab, or a Chromium that started with none, left the dashboard's live view on "no open
 //    page". The proxy watches the targets (one discovery session of its own, which attaches to
@@ -210,11 +223,47 @@
 //    requests come in. A page whose viewport does not follow its window (a client's
 //    Emulation.setDeviceMetricsOverride) gets its window back and the fit is refused. Requests run one at a
 //    time, in the order they are read.
+// 11. Reduced motion, for a browser created with it (flags.browser_reduced_motion, its org's
+//    browserReducedMotion: image.ts REDUCED_MOTION_ENV in the env, or a live image's live-opts). Every
+//    page and frame the injector prepares (part 2) reads prefers-reduced-motion: reduce
+//    (Emulation.setEmulatedMedia on the injector's own session, before its first document), as a
+//    person's does whose system has animations turned off. A page whose CSS honours it stops its
+//    endless animations: Wikipedia's "pulsating dot" (an infinite transform and opacity animation)
+//    made a new frame about 55 times a second in the renderer's compositor and the GPU process's
+//    software renderer: an idle browser with one article open and no client kept Chromium at 14.5% of
+//    a vCPU (Dev, 2026-12-10, 2 vCPU, Xeon E5-2640 v3: renderer 8.4%, GPU process 5.5%), and 2.65%
+//    with it (1.4%, 0.8%); on a Xeon E3-1231 v3, 29.7% and 5.3%. Chromium keeps one value of
+//    the feature per page, the last any session set, and a session that goes clears its own: so a
+//    client's own value of it never reaches Chromium (its Emulation.setEmulatedMedia goes on without
+//    that feature, the rest as sent). Playwright sends prefers-reduced-motion: no-preference to every
+//    page it attaches to, which would have undone it, and its disconnect would then have cleared it.
+//    What a page can see: matchMedia('(prefers-reduced-motion: reduce)') and the CSS media query are
+//    true, as for every person who turned animations off (Windows' "Animation effects", macOS's
+//    "Reduce motion"). A client on flat sessions (Playwright's, Puppeteer's) cannot set it back; one
+//    that wraps commands in Target.sendMessageToTarget (a non-flat attach) passes by the relay's
+//    reading, as it does part 4's. A console_events browser is
+//    relayed byte for byte (part 4), so a client there sets its own; a browser created without a
+//    fingerprint has no injector session on its pages, so none of it.
+// 12. Fast ready, for a browser created with it (flags.browser_fast_ready, its org's browserFastReady:
+//    image.ts FAST_READY_ENV in the env). A create answers once this proxy listens, while Chromium is
+//    still starting, so a client's first upgrade waits here for Chromium (below). Two polls stood
+//    between Chromium answering and that client: the session looked for Chromium every
+//    CHROMIUM_POLL_MS (a version read, refused until Chromium listens), and a held upgrade looked
+//    for the session every CHROMIUM_POLL_MS too, 50 ms each, about 50 ms together on average added
+//    to every first connect. With it on, the session tries a bare connection to Chromium's port every
+//    FAST_POLL_MS (refused at once while nothing listens, no request made) and reads the version
+//    once one is taken, Node's WebSocket client is loaded once the port listens rather than at the
+//    session's first open, and a held upgrade goes on the moment the session is ready, on the path
+//    the session found. The fast polls run for FAST_WINDOW_MS after this proxy starts or after an
+//    attached session closes (a Chromium restarting); a Chromium down longer is looked for at
+//    CHROMIUM_POLL_MS. Chromium, its switches and what a client or a page sees are unchanged; only
+//    when the first client gets in. A live image keeps its own waits (its proxy runs with the
+//    builder's env).
 //
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
 // Until Chromium answers, the session is tried again every CHROMIUM_POLL_MS, and an upgrade waits
-// for Chromium up to UPGRADE_WAIT_MS before it answers 503.
+// for Chromium up to UPGRADE_WAIT_MS before it answers 503 (part 12 shortens both waits).
 //
 // A live image (browsers/liveImage.ts, image.ts LIVE_SH) holds this proxy and its Chromium already
 // running: both start in the template's builder, whose env names the image's class
@@ -235,6 +284,116 @@
 // 504. So no client reaches a browser whose exit is unchecked, or one about to be deleted.
 
 'use strict';
+// Prestart (image.ts PROXY_PRESTART, flags.browser_proxy_prestart). A browser template's builder can
+// start this proxy before its capture hold: node boots and compiles this file, then the read below
+// blocks, before any env is read or any random value drawn, and the memory image is taken there. A
+// create restored from the image has its hold write the create's whole PT_BROWSER_ lines to
+// PT_PROXY_RELEASE_ENV and open the FIFO: this read returns, the lines are put in the env, and the
+// rest of this file runs as on a cold start. A cold start of node in the restored guest, beside
+// Chromium's own start on the same vCPUs, is what a create waited ~350 ms for (us-east 2026-12-11).
+// Nothing above this block may read the env or draw a random value: whatever ran before the image
+// was taken is the same in every browser made from it.
+// Whether this proxy was released from a prestart (the timing line below has no boot of its own then).
+let PRESTARTED = false;
+if (process.env.PT_PROXY_PRESTART_FIFO) {
+  const fs0 = require('fs');
+  let envRead = true;
+  // Parked: the builder's hold waits for this before it marks the builder ready to capture.
+  try { fs0.writeFileSync(process.env.PT_PROXY_PRESTART_PARKED || `${process.env.PT_PROXY_PRESTART_FIFO}.parked`, ''); } catch { /* the hold gives up on the prestart */ }
+  // A read that fails (the FIFO gone, an interrupted read) never runs on the builder's env: exit, and the
+  // supervisor's loop starts a proxy once the create's env file is there (image.ts PROXY_PRESTART).
+  try { fs0.readFileSync(process.env.PT_PROXY_PRESTART_FIFO); } catch (e) { console.error(`[cdp-proxy] prestart: the release could not be read (${e.message}); exiting`); process.exit(1); }
+  // Before anything draws a random value (kernelRandom below).
+  kernelRandom(fs0, require('crypto'), globalThis);
+  try {
+    for (const l of fs0.readFileSync(process.env.PT_PROXY_RELEASE_ENV || '', 'utf8').split('\n')) {
+      const i = l.indexOf('=');
+      if (i > 0 && l.startsWith('PT_BROWSER_')) process.env[l.slice(0, i)] = l.slice(i + 1);
+    }
+  } catch (e) { envRead = false; console.error(`[cdp-proxy] prestart: the create's env could not be read (${e.message}); starting with what the env has`); }
+  delete process.env.PT_PROXY_PRESTART_FIFO;
+  delete process.env.PT_PROXY_PRESTART_PARKED;
+  delete process.env.PT_PROXY_RELEASE_ENV;
+  // The guest's record that this browser's proxy came from the image, with a sample of its draws that
+  // is used for nothing else: two browsers restored from one image must log different samples (giga
+  // browsers.proxy_prestart).
+  PRESTARTED = true;
+  if (envRead) console.log(`[cdp-proxy] released from prestart sample=${require('crypto').randomBytes(8).toString('hex')}-${Math.random().toString(36).slice(2, 12)}`);
+  else console.log('[cdp-proxy] prestart: released without the create\'s env; started with what the env has');
+}
+// kernelRandom:begin
+/** A prestarted proxy's random draws, all from the kernel's pool, which the host reseeds at every
+ *  restore (clone hygiene). Node's own generators were seeded before the image was taken, so their
+ *  state is the same in every browser made from it, and a restore is not a fork (same pid): V8's
+ *  Math.random state, and OpenSSL's DRBG behind node's crypto, would hand every clone the same
+ *  values (the captcha solver's pointer paths, stealth.cjs's MARK, cdp-filter's proof certificate key).
+ *  So every JS-level random source of this process is replaced here, at the release, before its
+ *  first draw. What stays the image's: OpenSSL's draws inside a TLS handshake (only the policy
+ *  proof's TLS server on 127.0.0.1, which serves a fixed page to this guest's own Chromium), V8's
+ *  hash seed, and the process's address-space layout (image.ts PROXY_PRESTART says why each is
+ *  acceptable). Reads are pooled 4 KiB at a time; a used byte is zeroed in the pool. */
+function kernelRandom(fs0, crypto, g) {
+  const read = (n) => {
+    const b = Buffer.alloc(n), fd = fs0.openSync('/dev/urandom', 'r');
+    try { for (let o = 0; o < n;) { const r = fs0.readSync(fd, b, o, n - o, null); if (!(r > 0)) throw new Error('/dev/urandom read nothing'); o += r; } } finally { fs0.closeSync(fd); }
+    return b;
+  };
+  let pool = Buffer.alloc(0), at = 0;
+  const bytes = (n) => {
+    if (n > 1024) return read(n);
+    if (at + n > pool.length) { pool = read(4096); at = 0; }
+    const b = Buffer.from(pool.subarray(at, at + n));
+    pool.fill(0, at, at + n); at += n;
+    return b;
+  };
+  const fill = (v, off = 0, size) => {
+    if (v instanceof ArrayBuffer) { fill(new Uint8Array(v), off, size); return v; }
+    if (!ArrayBuffer.isView(v)) throw new TypeError('kernelRandom: expected a Buffer, TypedArray, DataView or ArrayBuffer');
+    const u = new Uint8Array(v.buffer, v.byteOffset, v.byteLength), end = size === undefined ? u.length : off + size;
+    u.set(bytes(end - off), off);
+    return v;
+  };
+  const later = (cb, v) => { process.nextTick(cb, null, v); };
+  g.Math.random = () => { const b = bytes(7); return (b.readUIntBE(0, 6) * 32 + (b[6] >>> 3)) / 9007199254740992; };
+  crypto.randomBytes = (n, cb) => { const b = bytes(n); if (typeof cb !== 'function') return b; later(cb, b); };
+  crypto.randomFillSync = (v, off, size) => fill(v, off || 0, size);
+  crypto.randomFill = (v, a, b, c) => {
+    const cb = [a, b, c].find((x) => typeof x === 'function');
+    later(cb, fill(v, typeof a === 'number' ? a : 0, typeof b === 'number' ? b : undefined));
+  };
+  // crypto.getRandomValues is a getter that forwards to the WebCrypto object (node 22), which is also
+  // globalThis.crypto: its own method replaces all three.
+  const getRandomValues = (v) => fill(v);
+  for (const w of new Set([crypto.webcrypto, g.crypto])) if (w && typeof w === 'object') w.getRandomValues = getRandomValues;
+  const uuid = () => {
+    const b = bytes(16); b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    const h = b.toString('hex');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  };
+  crypto.randomUUID = uuid;
+  if (crypto.webcrypto) crypto.webcrypto.randomUUID = uuid;
+  // The one key generated in this process, the policy proof's (cdp-filter.cjs selfSignedCert): an EC
+  // P-256 key, whose secret OpenSSL would draw inside the call. Made here from the pool instead; a value
+  // outside the curve's order is drawn again. Any other key type has no caller here (a test holds the
+  // guest modules to this one) and goes to OpenSSL.
+  const generateKeyPairSync = crypto.generateKeyPairSync;
+  crypto.generateKeyPairSync = (type, opts) => {
+    if (type !== 'ec' || !opts || !['prime256v1', 'P-256'].includes(opts.namedCurve) || opts.publicKeyEncoding || opts.privateKeyEncoding) return generateKeyPairSync(type, opts);
+    const ecdh = crypto.createECDH('prime256v1');
+    for (;;) { try { ecdh.setPrivateKey(bytes(32)); break; } catch { /* not a valid P-256 scalar */ } }
+    const pub = ecdh.getPublicKey(), b64 = (x) => Buffer.from(x).toString('base64url');
+    const privateKey = crypto.createPrivateKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-256', d: b64(ecdh.getPrivateKey()), x: b64(pub.subarray(1, 33)), y: b64(pub.subarray(33)) } });
+    return { privateKey, publicKey: crypto.createPublicKey(privateKey) };
+  };
+  crypto.randomInt = (min, max, cb) => {
+    if (typeof max !== 'number') { cb = max; max = min; min = 0; }
+    const range = max - min, lim = 281474976710656 - (281474976710656 % range);
+    let x; do x = bytes(6).readUIntBE(0, 6); while (x >= lim);
+    if (typeof cb !== 'function') return min + (x % range);
+    later(cb, min + (x % range));
+  };
+}
+// kernelRandom:end
 const http = require('http'), net = require('net'), path = require('path'), fs = require('fs');
 
 const PORT = Number(process.env.PT_PROXY_PORT || 3000);
@@ -258,6 +417,19 @@ const consoleEvents = () => process.env.PT_BROWSER_CONSOLE_EVENTS === '1' || req
   || (LIVE && liveOpts().PT_BROWSER_CONSOLE_EVENTS === '1');
 const UPGRADE_WAIT_MS = 15000;
 const CHROMIUM_POLL_MS = 50;
+/** Part 12 (fast ready): read at each try of the session and at each client, from the env (a guest restored
+ *  from the template's image has it once its proxy is released). Never a live image's. */
+const fastReady = () => !LIVE && process.env.PT_BROWSER_FAST_READY === '1';
+/** Part 12: how often the session tries Chromium's port while Chromium is still starting. */
+const FAST_POLL_MS = 5;
+/** Part 12: the fast polls run only this long after this proxy's start or after an attached session closed (a
+ *  Chromium restarting); past it a Chromium that is down is looked for at CHROMIUM_POLL_MS, as without part 12.
+ *  Monotonic time: a prestarted proxy is released before the host steps a restored guest's wall clock forward
+ *  from the capture's time (image.ts LIVE_CLOCK), so Date.now() would jump by the image's age. */
+const FAST_WINDOW_MS = 15000;
+let fastUntil = performance.now() + FAST_WINDOW_MS;
+/** Part 12's polls now: the setting, inside the window. */
+const fastPoll = () => fastReady() && performance.now() < fastUntil;
 const EXIT_HOLD_FILE = process.env.PT_EXIT_HOLD_FILE || '/var/lib/pt-browser-launch/exit-hold';
 const EXIT_REFUSED_FILE = process.env.PT_EXIT_REFUSED_FILE || '/var/lib/pt-browser-launch/exit-refused';
 const EXIT_HOLD_WAIT_MS = Number(process.env.PT_EXIT_HOLD_WAIT_MS || 30000);
@@ -274,6 +446,13 @@ const KEEP_RETRY_MAX_MS = 1000;
  *  start-page focus and 6. In the env the capture hold exports before this proxy starts. */
 const HUMAN = process.env.PT_BROWSER_HUMAN === '1';
 const log = (...a) => console.log('[pt-cdp-proxy]', ...a);
+// The proxy's own start, once, when its injector session first attaches ([cdp-proxy] timing): boot is node's
+// start to here (booting and compiling this file), listen is here to the port taking clients (a create
+// returns once it does), injector is here to Chromium answering and the session attached (a client is
+// held until then). With the control plane's [browser-timing] ready= (browsers/service.ts) it splits a
+// create's connect into the proxy's start and Chromium's.
+const T0 = performance.now();
+const startTiming = { listen: null, logged: false };
 
 /** A live image (above). The run directory is root's: the supervisor writes the release there. */
 const LIVE = !!process.env.PT_BROWSER_LIVE_CLASS;
@@ -345,6 +524,20 @@ const browserVersion = () => new Promise((resolve) => {
   g.on('error', () => resolve(null)); g.on('timeout', () => { g.destroy(); resolve(null); });
 });
 const browserPath = async () => (await browserVersion())?.path ?? null;
+/** Part 12: resolves once something takes a bare connection on Chromium's port (closed at once, no request
+ *  sent), trying every FAST_POLL_MS, once `stop()` is true, or after a second (well inside a try's
+ *  INJECTOR_TRY_MS: the version read then fails and the next try starts, as each poll did). */
+async function chromiumListening(stop) {
+  for (const end = performance.now() + 1000; !stop() && performance.now() < end;) {
+    const up = await new Promise((resolve) => {
+      const s = net.connect(CHROMIUM_PORT, '127.0.0.1');
+      s.once('connect', () => { s.destroy(); resolve(true); });
+      s.once('error', () => { s.destroy(); resolve(false); });
+    });
+    if (up) return;
+    await sleep(FAST_POLL_MS);
+  }
+}
 
 // ── the fingerprint ─────────────────────────────────────────────────────────
 
@@ -815,7 +1008,7 @@ function matchVersion(f, product) {
 // `call` sends the session a command; `held` counts the pages being created with a URL whose
 // documents it pauses, `admitting` the paused requests not yet let go, and `fetching` is the
 // Fetch.enable on its way or answered.
-const injector = { ws: null, ready: null, ok: false, dl: null, targets: new Map(), call: null, held: 0, admitting: 0, fetching: null, refit: null, repersona: null, fit: null, send: null };
+const injector = { ws: null, ready: null, ok: false, dl: null, targets: new Map(), call: null, held: 0, admitting: 0, fetching: null, refit: null, repersona: null, fit: null, send: null, path: null };
 /** The Chromium (its browser target's path) whose start page has had the focus: a session opened
  *  again on the same Chromium leaves its pages as they are. */
 let focusedOn = null;
@@ -949,15 +1142,25 @@ function startInjector() {
     if (sock) { sock.onclose = null; try { sock.close(); } catch { /* already closed */ } }
     for (const r of pending.values()) r(null);
     pending.clear();
-    Object.assign(injector, { ws: null, call: null, held: 0, admitting: 0, fetching: null, refit: null, fit: null, send: null });
+    Object.assign(injector, { ws: null, call: null, held: 0, admitting: 0, fetching: null, refit: null, fit: null, send: null, path: null });
     injector.targets.clear(); resetReady(); setTimeout(startInjector, ms);
   };
-  const guard = setTimeout(() => { log('the injector session did not attach in time; opening it again'); retry(CHROMIUM_POLL_MS); }, INJECTOR_TRY_MS);
+  const giveUp = () => { log('the injector session did not attach in time; opening it again'); retry(CHROMIUM_POLL_MS); };
+  let guard = setTimeout(giveUp, INJECTOR_TRY_MS);
 
   (async () => {
+    // Part 12: a Chromium still starting is found by its port, then read; the try's INJECTOR_TRY_MS counts
+    // from there, as it did from a poll that found Chromium.
+    const fast = fastPoll();
+    if (fast) {
+      await chromiumListening(() => over);
+      if (over) return;
+      clearTimeout(guard);
+      guard = setTimeout(giveUp, INJECTOR_TRY_MS);
+    }
     const v = await browserVersion();
     if (over) return;
-    if (!v) return retry(CHROMIUM_POLL_MS);
+    if (!v) return retry(fast ? FAST_POLL_MS : CHROMIUM_POLL_MS);
     // Null until a live image is released: its targets go on with nothing of a browser's own.
     let f = fp && matchVersion(fp, v.product);
     meta = f ? f.uaMetadata : null; uaNow = f ? f.userAgent : null;
@@ -965,11 +1168,16 @@ function startInjector() {
     // A handshake that fails (refused, closed before the upgrade, or Chromium refusing the id of the
     // one it replaced) fires only `error` in Node 22: no `close`, readyState left at 0. Main ignored
     // it, so that try waited out the whole INJECTOR_TRY_MS; it is made again at the poll's pace.
-    ws.onerror = () => retry(CHROMIUM_POLL_MS);
+    ws.onerror = () => retry(fast ? FAST_POLL_MS : CHROMIUM_POLL_MS);
     // A session that was attached closes when Chromium goes away (a restart the create asked for
     // starts the next one at once): look for it again at the poll's pace, as on a first start. One
     // that opened and never attached (Chromium refused the attach) waits a second before it tries again.
-    ws.onclose = () => { log('the injector session closed; opening it again'); retry(injector.ok || LIVE ? CHROMIUM_POLL_MS : 1000); };
+    ws.onclose = () => {
+      log('the injector session closed; opening it again');
+      // Part 12: a session that was on Chromium closes when it goes away: the next one may be found fast again.
+      if (injector.ok) fastUntil = performance.now() + FAST_WINDOW_MS;
+      retry(injector.ok || LIVE ? CHROMIUM_POLL_MS : 1000);
+    };
     ws.onmessage = (m) => {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       if (msg.id) { const r = pending.get(msg.id); if (r) { pending.delete(msg.id); r(msg.error ? null : msg.result); } return; }
@@ -1153,6 +1361,13 @@ function startInjector() {
         return { platform: f.platform, n };
       };
       log(`injector attached (${v.product})`);
+      // Not a live image's proxy: it ran from its builder on, so its numbers would be the builder's.
+      if (!startTiming.logged && !LIVE) {
+        startTiming.logged = true;
+        console.log(`[cdp-proxy] timing boot=${PRESTARTED ? 'prestart' : `${Math.round(T0)}ms`} listen=${startTiming.listen ?? '-'}ms injector=${Math.round(performance.now() - T0)}ms`);
+      }
+      // Part 12: the browser target this session is on, for a client let in while it stays (retry clears it).
+      injector.path = v.path;
       markReady();
     };
   })().catch((e) => { log('injector:', e.message); retry(); });
@@ -1298,6 +1513,8 @@ function startInjector() {
         // This target's own children: its out-of-process frames and its workers.
         q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }),
       );
+      // Reduced motion (part 11): this session's value is the page's, as no client's reaches Chromium.
+      if (reducedMotion()) all.push(q('Emulation.setEmulatedMedia', { features: [REDUCED_MOTION] }));
       // The start page: there before this session (not held for it), the first page of a new Chromium.
       if (HUMAN && t.type === 'page' && !waitingForDebugger && focusedOn !== browser) { focusedOn = browser; all.push(q('Page.bringToFront')); }
     } else if (t.type === 'worker' || t.type === 'shared_worker' || t.type === 'service_worker') {
@@ -1369,7 +1586,9 @@ function captchaSolver() {
   }
   return solver;
 }
-const solverPoll = setInterval(() => { if (captchaSolver() || process.uptime() > 900) clearInterval(solverPoll); }, 1000);
+// From here, not process.uptime(): a prestarted proxy's uptime counts from the builder's start.
+const solverPollFrom = performance.now();
+const solverPoll = setInterval(() => { if (captchaSolver() || performance.now() - solverPollFrom > 900e3) clearInterval(solverPoll); }, 1000);
 
 // ── a page, always (part 5) ─────────────────────────────────────────────────
 
@@ -1455,11 +1674,19 @@ const HIDDEN = /^(page|iframe|worker|shared_worker|service_worker)$/;
  */
 const CLIENT_NAMES = /UtilityScript|pptr:|__puppeteer_evaluation_script__|__playwright_evaluation_script__/;
 const RUNS_CODE = /"method"\s*:\s*"(?:Runtime\.(?:evaluate|callFunctionOn|compileScript)|Page\.addScriptToEvaluateOnNewDocument)"/;
-const CLASS_NAME = 'U' + require('crypto').randomBytes(5).toString('hex');
+// From the kernel's pool, which the host reseeds on every restore (clone hygiene), not node's: a
+// proxy started before the template's image was taken (prestart) carries the same generator state
+// in every browser made from the image.
+const CLASS_NAME = 'U' + (() => {
+  const b = Buffer.alloc(5), fd = fs.openSync('/dev/urandom', 'r');
+  try { fs.readSync(fd, b, 0, 5, null); } finally { fs.closeSync(fd); }
+  return b.toString('hex');
+})();
 const camoWave4 = () => process.env.PT_BROWSER_CAMO === '4';
-/** The message with the client's names out (CLIENT_NAMES), or null when it has none. */
-function clientNames(text) {
-  if (!CLIENT_NAMES.test(text) || !RUNS_CODE.test(text)) return null;
+/** The message with the client's names out (CLIENT_NAMES), or null when it has none. `method`: the command's,
+ *  when headMethod found it (a command that runs no code is then not read), or null. */
+function clientNames(text, method = null) {
+  if (method !== null ? !CODE_METHODS.has(method) || !CLIENT_NAMES.test(text) : !CLIENT_NAMES.test(text) || !RUNS_CODE.test(text)) return null;
   return text.replace(/\bUtilityScript\b/g, CLASS_NAME)
     .replace(/\/\/[#@] sourceURL=(?:pptr:[^"\\\s]*|__puppeteer_evaluation_script__|__playwright_evaluation_script__)/g, '');
 }
@@ -1484,6 +1711,23 @@ function fastShot(m) {
   if (q.optimizeForSpeed !== undefined || (q.format !== undefined && q.format !== 'png')) return null;
   return { ...m, params: { ...q, optimizeForSpeed: true } };
 }
+/** Part 11, read at each client and each target prepared: the create's env, or a live image's live-opts. */
+const reducedMotion = () => process.env.PT_BROWSER_REDUCED_MOTION === '1' || (LIVE && liveOpts().PT_BROWSER_REDUCED_MOTION === '1');
+const REDUCED_MOTION = { name: 'prefers-reduced-motion', value: 'reduce' };
+/** The client commands the relay reads (JSON.parse) whatever their text, by method: it answers or changes them. */
+const READ_METHODS = new Set(['Runtime.enable', 'Runtime.disable', 'Runtime.addBinding', 'Runtime.removeBinding',
+  'Page.createIsolatedWorld', 'Page.addScriptToEvaluateOnNewDocument', 'Target.createTarget']);
+/** The commands that run a client's code (RUNS_CODE): camouflage wave 4 renames in those, and Playwright's
+ *  setContent tag (SET_CONTENT) comes in those it names. */
+const CODE_METHODS = new Set(['Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.compileScript', 'Page.addScriptToEvaluateOnNewDocument']);
+/** The method of a client's command when the command starts with it ({"method":..} or {"id":N,"method":..}:
+ *  Playwright, Puppeteer and the CDP libraries all send it there), or null, and the command is then read in
+ *  full as before. JSON keeps a string's quotes escaped, so what this finds is the command's own key. */
+const HEAD_METHOD = /^\{\s*(?:"id"\s*:\s*-?\d+\s*,\s*)?"method"\s*:\s*"([A-Za-z]+\.[A-Za-z]+)"\s*[,}]/;
+function headMethod(text) {
+  const m = HEAD_METHOD.exec(text.length > 128 ? text.slice(0, 128) : text);
+  return m ? m[1] : null;
+}
 const MAX_MESSAGE_DOWN = Number(process.env.PT_PROXY_MAX_MESSAGE_DOWN) || 128 * 1024 * 1024;
 const TOO_BIG = Buffer.from([0x88, 0x02, 0x03, 0xf1]);
 /** The force a mouse button press carries (part 6): what Chromium gives a mouse that reports none. */
@@ -1501,6 +1745,24 @@ function frameHead(op, n, masked) {
   h[1] = (masked ? 128 : 0) | (n < 126 ? n : n < 65536 ? 126 : 127);
   if (n > 65535) h.writeBigUInt64BE(BigInt(n), 2); else if (n > 125) h.writeUInt16BE(n, 2);
   return h;
+}
+
+/** A client's payload p unmasked in place with the 4-byte key at k[at..at+3] (RFC 6455 5.3): the bytes up
+ *  to a 4-byte boundary of p's memory one at a time, then whole 32-bit words (the key turned to start
+ *  where they do, in memory order, so the platform's byte order does not matter), then the rest. */
+const KEY = new Uint8Array(4), KEY32 = new Uint32Array(KEY.buffer);
+function unmask(p, k, at) {
+  const n = p.length;
+  let i = 0;
+  for (const lead = Math.min(n, (4 - (p.byteOffset & 3)) & 3); i < lead; i++) p[i] ^= k[at + (i & 3)];
+  const words = (n - i) >>> 2;
+  if (words) {
+    for (let j = 0; j < 4; j++) KEY[j] = k[at + ((i + j) & 3)];
+    const w = new Uint32Array(p.buffer, p.byteOffset + i, words), key = KEY32[0];
+    for (let j = 0; j < words; j++) w[j] ^= key;
+    i += words * 4;
+  }
+  for (; i < n; i++) p[i] ^= k[at + (i & 3)];
 }
 
 /** Reads WebSocket frames off a byte stream: each whole message goes to on(payload, raw, op),
@@ -1523,7 +1785,7 @@ function frames(masked, on, max) {
       const raw = b.subarray(0, need), p = raw.subarray(o), op = b[0] & 15;
       q = have > need ? [b.subarray(need)] : []; have -= need; need = 2;
       if (op > 7) { on(null, raw); continue; }
-      if (masked) for (let i = 0; i < n; i++) p[i] ^= raw[o - 4 + (i & 3)];
+      if (masked) unmask(p, raw, o - 4);
       if (op) first = op;
       parts.push(p); size += n;
       if (b[0] & 128) {
@@ -1596,20 +1858,34 @@ const NEEDS_FRONT = /"method"\s*:\s*"(Input\.(dispatch(Mouse|Key|Touch|Drag)Even
  *  request written) and answers the client's Runtime.enable on pages, frames and workers itself
  *  (part 4). Chromium's handshake answer goes on as it is; any error closes both. */
 function hide(c, u, first, guarded) {
-  const speed = actionSpeed();
+  // Read once a client: each is a read of the environment (a call into node's C++ each time).
+  const speed = actionSpeed(), camo4 = camoWave4(), rm = reducedMotion();
   const sessions = new Map(), mine = new Map(), worlds = new Map();
   let next = FIRST_ID, gen = 0;
-  const close = (e) => { if (e && e.tooBig && !c.destroyed) c.write(TOO_BIG); c.destroy(); u.destroy(); };
+  // What the read queued (corked: batched), and a too-big message's close frame, go out before the sockets do.
+  const close = (e) => {
+    if (e && e.tooBig && !c.destroyed) c.write(TOO_BIG);
+    for (const s of [c, u]) while (s.writableCorked) s.uncork();
+    c.destroy(); u.destroy();
+  };
   const key = (sessionId, id) => `${sessionId || ''} ${id}`;
   // What a binding's stand-in (stubFor) answers with its queue: no page knows it.
   // From the kernel, never node's own generator: in a live image this process was started in the
   // builder, so its generator's state is every clone's (image.ts LIVE_SH).
   const secret = urandom(16).toString('hex');
-  // Backpressure: a destination that buffers pauses its source until it drains.
+  // Backpressure: a destination that buffers pauses its source until it drains. A frame's header and
+  // payload go in one write (corked: node then hands them to the kernel together).
   const write = (to, from, ...bufs) => {
     let ok = true;
+    if (bufs.length > 1) to.cork();
     for (const b of bufs) ok = to.write(b) && ok;
+    if (bufs.length > 1) to.uncork();
     if (!ok && !from.isPaused()) { from.pause(); to.once('drain', () => from.resume()); }
+  };
+  /** f run with both sockets corked: what it writes to either goes on in one write once it is done. */
+  const batched = (f) => {
+    c.cork(); u.cork();
+    try { f(); } finally { c.uncork(); u.uncork(); }
   };
   const toClient = (o) => { const b = Buffer.from(JSON.stringify(o)); write(c, u, frameHead(1, b.length), b); };
   // A page created with a URL navigates as Chromium makes it, before any session holds it (part 2):
@@ -1727,8 +2003,9 @@ function hide(c, u, first, guarded) {
 
   const fromClient = frames(true, (p, raw, op) => {
     if (!p) return up(raw);
-    const text = p.toString();
-    if (originGuard && originGuard.command(text, guarded, sessions, toClient, awaitAnswer)) return;
+    const text = p.toString(), method = headMethod(text);
+    // The guard reads a limited link's every command, and another connection's navigations (its NAV).
+    if (originGuard && (guarded || method === null || guardReads(method)) && originGuard.command(text, guarded, sessions, toClient, awaitAnswer)) return;
     if (AGENT_COMPAT) {
       front(text);
       if (text.includes('"DOM.setFileInputFiles"')) {
@@ -1742,13 +2019,23 @@ function hide(c, u, first, guarded) {
       }
     }
     let m = null;
-    if (/"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument)|Target\.createTarget)"/.test(text)
-      || text.includes('--playwright--set--content--') || (HUMAN && text.includes('"Input.dispatchMouseEvent"')) || (speed && text.includes('"Page.captureScreenshot"'))) {
+    if (method !== null
+      ? READ_METHODS.has(method) || (HUMAN && method === 'Input.dispatchMouseEvent') || (speed && method === 'Page.captureScreenshot')
+        || (rm && method === 'Emulation.setEmulatedMedia') || (CODE_METHODS.has(method) && text.includes('--playwright--set--content--'))
+      : /"(Runtime\.(enable|disable|addBinding|removeBinding)|Page\.(createIsolatedWorld|addScriptToEvaluateOnNewDocument)|Target\.createTarget)"/.test(text)
+        || text.includes('--playwright--set--content--') || (HUMAN && text.includes('"Input.dispatchMouseEvent"')) || (speed && text.includes('"Page.captureScreenshot"'))
+        || (rm && text.includes('"Emulation.setEmulatedMedia"'))) {
       try { m = JSON.parse(text); } catch { /* Chromium answers it */ }
     }
     // A mouse's pressure (part 6): a press with no force of the client's own goes on with a mouse's.
     if (HUMAN && m && m.method === 'Input.dispatchMouseEvent' && m.params && m.params.force === undefined && (m.params.pointerType ?? 'mouse') === 'mouse') {
       m.params.force = MOUSE_FORCE;
+      p = Buffer.from(JSON.stringify(m));
+    }
+    // Reduced motion (part 11): the client's own value of the feature stays out of Chromium, the rest goes on.
+    if (rm && m && m.method === 'Emulation.setEmulatedMedia' && m.params && Array.isArray(m.params.features)
+      && m.params.features.some((f) => f && f.name === REDUCED_MOTION.name)) {
+      m.params.features = m.params.features.filter((f) => !(f && f.name === REDUCED_MOTION.name));
       p = Buffer.from(JSON.stringify(m));
     }
     const shot = speed && fastShot(m);
@@ -1788,7 +2075,7 @@ function hide(c, u, first, guarded) {
       if (m.method === 'Page.addScriptToEvaluateOnNewDocument' && q.worldName) s.worlds.add(q.worldName);
       if (m.method === 'Page.createIsolatedWorld') worlds.set(m.id, { sessionId: m.sessionId, frameId: q.frameId, name: q.worldName || '' });
     }
-    if (op === 1 && camoWave4()) { const renamed = clientNames(text); if (renamed !== null) p = Buffer.from(renamed); }
+    if (op === 1 && camo4) { const renamed = clientNames(text, method); if (renamed !== null) p = Buffer.from(renamed); }
     up(frameHead(op, p.length, true), p);
   }, MAX_MESSAGE);
 
@@ -1839,7 +2126,7 @@ function hide(c, u, first, guarded) {
   }, MAX_MESSAGE_DOWN);
 
   let answer = Buffer.alloc(0);
-  u.on('data', (d) => {
+  u.on('data', (d) => batched(() => {
     try {
       if (answer) {
         answer = Buffer.concat([answer, d]);
@@ -1856,9 +2143,9 @@ function hide(c, u, first, guarded) {
       }
       if (d.length) fromChromium(d);
     } catch (e) { close(e); }
-  });
-  c.on('data', (d) => { try { fromClient(d); } catch (e) { close(e); } });
-  if (first && first.length) { try { fromClient(first); } catch (e) { close(e); } }
+  }));
+  c.on('data', (d) => batched(() => { try { fromClient(d); } catch (e) { close(e); } }));
+  if (first && first.length) batched(() => { try { fromClient(first); } catch (e) { close(e); } });
 }
 
 // ── clients ─────────────────────────────────────────────────────────────────
@@ -1886,6 +2173,9 @@ try {
   guardJs = require(path.join(path.dirname(process.argv[1]), 'origin-guard.cjs'));
   originGuard = guardJs.createGuard({ browserPath, port: CHROMIUM_PORT, log, privateContext });
 } catch (e) { log('origin guard: not loaded, limited live links are refused:', e.message); }
+/** Whether the guard reads a command of this method from a connection it does not limit: a navigation, which
+ *  leaves a ticket (origin-guard.cjs NAV_METHODS). A guard that does not name them is given every command. */
+const guardReads = (method) => !(guardJs && guardJs.NAV_METHODS instanceof Set) || guardJs.NAV_METHODS.has(method);
 /** Clients connected now (part 6: the downloads behavior is set again only once none is left). */
 let clients = 0;
 /** A refusal that names why: the code as a header and as the body. */
@@ -1912,13 +2202,19 @@ srv.on('upgrade', async (q, c, head) => {
   // proxy listens, which a live image's has since the bake) waits for both, and a Chromium the
   // supervisor restarts (about 2 s) too. Its options and filter are read once it is let in.
   const builderWatch = LIVE && local(c) && !released();
+  const fast = fastReady();
   if (!builderWatch) {
-    for (const end = Date.now() + (LIVE ? UPGRADE_WAIT_MS : INJECTOR_WAIT_MS); !injector.ok && Date.now() < end && !c.destroyed;) await sleep(CHROMIUM_POLL_MS);
+    // Part 12: woken the moment the session is ready (a session opened again makes a new `ready`, so each
+    // wait still ends within CHROMIUM_POLL_MS to read it, and to see the client gone).
+    for (const end = Date.now() + (LIVE ? UPGRADE_WAIT_MS : INJECTOR_WAIT_MS); !injector.ok && Date.now() < end && !c.destroyed;) {
+      await (fast ? Promise.race([injector.ready, sleep(CHROMIUM_POLL_MS)]) : sleep(CHROMIUM_POLL_MS));
+    }
     // A live browser whose identity is still not on never fails open: the image's identity is not
     // the browser's (a regular one lets a client through without its fingerprint, as before).
     if (LIVE && !injector.ok) return refuse(c, '503 Service Unavailable');
   }
-  let path = await browserPath();
+  // Part 12: the path the ready session is on, without asking a Chromium still starting for it again.
+  let path = (fast && injector.ok && injector.path) || await browserPath();
   for (const end = Date.now() + UPGRADE_WAIT_MS; !path && Date.now() < end && !c.destroyed;) {
     await sleep(CHROMIUM_POLL_MS);
     path = await browserPath();
@@ -1967,6 +2263,12 @@ srv.on('upgrade', async (q, c, head) => {
     hide(b, u, undefined, guarded);
   });
 });
-srv.listen(PORT, process.env.PT_PROXY_HOST || '0.0.0.0');
+srv.listen(PORT, process.env.PT_PROXY_HOST || '0.0.0.0', () => {
+  startTiming.listen = Math.round(performance.now() - T0);
+  // Part 12: Node loads its WebSocket client (undici) on first use, ~30 ms of a fresh process's CPU that the
+  // session's first open paid after Chromium answered. Loaded once the port takes clients (the create waits for
+  // that, never for this), while Chromium is still starting.
+  if (fastReady()) setImmediate(() => void globalThis.WebSocket);
+});
 startInjector();
 startKeeper();

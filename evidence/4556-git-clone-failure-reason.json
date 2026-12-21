@@ -1,0 +1,76 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "git-clone-failure-reason",
+  "pr": 4556,
+  "commit": "5f6d47c0fa729f2b7035573f750a50487e3bdd25",
+  "claim": "With the switch on, 2 synthetic exit-128 Git failures add 2 safe reason tags; off and absent keep 0 tags and the original failures.",
+  "metrics": [
+    {
+      "name": "synthetic_failures_with_reason_tag",
+      "unit": "events",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd hosts/host-agent && go test -race -count=1 -run ^TestGitFailureReasonAtCommandBoundary$ ./cmd/host-agent; base fails both enabled cases; candidate passes both plus off/absent controls"
+    }
+  ],
+  "tests": [
+    {
+      "id": "TestGitFailureReasonAtCommandBoundary",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && go test -race -count=1 -run ^TestGitFailureReason ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "At origin/main, enabled missing ref and enabled missing repository both fail: got reason empty; expected ref_missing and repository_missing_or_denied."
+    },
+    {
+      "id": "hostCommandPolicy.gitFailureReason",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/hostCommandPolicy.gitFailureReason.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the original enqueue adapter, a copied true switch remains true while the current config is false; expected false, received true."
+    },
+    {
+      "id": "verify/giga/checks_git_failure_reason.py::template.git_failure_reason_candidate",
+      "kind": "giga",
+      "command": "uv run /workspace/out/run-live-git-reason.py",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Removing main.go alert tagging makes the live handler check fail both enabled cases; disabled and absent payloads still pass."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "5f6d47c0fa729f2b7035573f750a50487e3bdd25",
+      "detail": "Candidate static host-handler binary through live files/exec on a disposable 1 CPU, 512 MB Dev guest: real Git, captured Sentry, HTTP completion, isolated cleanup; 2 safe reasons, off/absent unchanged. Not shared-host rollout proof.",
+      "source": "uv run /workspace/out/run-live-git-reason.py; status pass; safe_git_reasons=2; pdev Dev API only",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Pre-prod gate and deployed host enablement",
+      "why": "This development agent does not dispatch release workflows or change global host settings. Live Dev proof executes the candidate host-handler binary in its own guest, not the shared host binary."
+    },
+    {
+      "what": "Original incident root cause and 24-hour nonrecurrence",
+      "why": "The two latest events still omit build output. This authorized diagnostic slice keeps pages and failures unchanged; no fixed verdict is claimed."
+    },
+    {
+      "what": "Full host module suite success",
+      "why": "go test ./... hit the 10-minute package timeout in TestVolSyncNeverWaitsOnASubPathDerive; the affected CI cmd-rest race suite completed with 2 journal failures reproduced on base."
+    },
+    {
+      "what": "Full API suite success",
+      "why": "1007 files ran; 8 Chromium-dependent files failed with the same failing cases on base. The 28 affected command-policy and config files had 0 failed."
+    }
+  ],
+  "rollback": "Set flags.git_clone_failure_reason to false; newly enqueued Git builds carry false. Revert this PR to remove the diagnostic tag and registry key.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/git_failure_reason.go",
+    "verify/giga/checks_git_failure_reason.py"
+  ]
+}

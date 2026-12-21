@@ -1,0 +1,139 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-recover-perimeterx",
+  "pr": 4646,
+  "commit": "50d76b58c599a942b2abef99868c9beed1742fe5",
+  "claim": "A first page PerimeterX challenges gets one exit switch with browserBlockPerimeterX: Dev first visits on refused exits passed 3/12 before, 10/12 after.",
+  "metrics": [
+    {
+      "name": "first visits of the bench's PerimeterX site passed within 120 s, on exits from 178.94.0.0/16 (2 of 3 Prod failures)",
+      "unit": "%",
+      "before": 25.0,
+      "after": 83.3,
+      "n_before": 12,
+      "n_after": 12,
+      "where": "dev",
+      "source": "probe.mjs on Dev, our org with the Prod bench org's grants and pool (captchaSolving, browserBlockRecovery, browserBlockCloudflare, no ladder, iproyal); create {viewport 1920x1080, proxy managed US, captcha auto}; only exits matching ^178\\.94\\. visited; the bench's visit loop (DOM read every 1.5 s, its signals, 120 s). Before: main's agent, 9 of 12 challenged (403) for 120 s. After: this change's agent written in; 12 of 12 challenged, each switched once (exit moved), 10 served, 2 refused again on the new exit"
+    },
+    {
+      "name": "time from goto to the passed page for a first page PerimeterX challenged",
+      "unit": "ms",
+      "before": 120000.0,
+      "after": 11096.0,
+      "n_before": 9,
+      "n_after": 10,
+      "where": "dev",
+      "source": "the runs above: before, the 9 challenged first pages never passed (the 120 s deadline); after, median timeToPassMs of the 10 challenged first pages that passed after the switch (9745 to 12094 ms; the challenge was seen 2.3 to 2.7 s in)"
+    },
+    {
+      "name": "unselected first visits of the same site passed within 120 s (the bench's case on Dev, where no challenge came)",
+      "unit": "%",
+      "before": 100.0,
+      "after": 100.0,
+      "n_before": 26,
+      "n_after": 12,
+      "where": "dev",
+      "source": "probe.mjs as above with no exit selection; before: main's agent, 14 on iproyal exits (median 4729 ms) and 12 on brightdata exits (median 4977 ms); after: this change's agent written in, iproyal, median 4998 ms, 0 exit moves (a page that loads costs the control plane nothing)"
+    },
+    {
+      "name": "the giga check browsers.recover_perimeterx's page (PerimeterX's first-party challenge once, then 200) served within 60 s",
+      "unit": "%",
+      "before": 0.0,
+      "after": 100.0,
+      "n_before": 2,
+      "n_after": 3,
+      "where": "dev",
+      "source": "giga_flow_dev.py (the check's own _SITE, _served_ms, _loads and _PX_ON with a minimal ctx, managed US exit, captcha auto, our Dev org): before (main's agent, recover_px absent) 0 of 2, 1 load, exit_moves 0, exit unchanged; after (this change's agent written in, recover_px on) 3 of 3 served at 7194, 8140 and 8180 ms, 2 loads, exit_moves 1, the exit moved each time"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/guest/captcha-agent.recover.e2e.test.ts (18 tests, real Chromium and agent; 4 new on the recorded challenge page fixtures/px-challenge.html: switched once with recover_px; the config counts only with the grant; nothing without either grant; a 200 page asks nothing)",
+      "kind": "e2e",
+      "command": "cd apps/api && bun test src/browsers/guest/captcha-agent.recover.e2e.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's captcha-agent.cjs (-t 'PerimeterX|first-party|config and element'): 4 pass, 2 fail: the recover_px test and the ladder-with-grant test left the challenge (expected 'the results', received null), nothing asked"
+    },
+    {
+      "id": "apps/api/src/browsers/blockRecovery.test.ts (5 new: the grant needs recovery and is a patchable boolean; ladder_off without it, nothing counted or pushed; with it one checked switch without the ladder, its repeat and result; cloudflare_block keeps its own grant; not_first_site)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/blockRecovery.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's config.ts and blockRecovery.ts the file does not load (blockRecoveryPerimeterXEnabled is not exported by config.ts)"
+    },
+    {
+      "id": "apps/api/src/browsers/captchaAgentStart.test.ts (1 new: recover_px reaches the agent config only with recovery and the grant, never as the ladder and never beside mode auto; a warm pool claim writes it too; every agent install in service.ts passes px)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/captchaAgentStart.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's captcha.ts the px option is dropped and the config has no recover_px"
+    },
+    {
+      "id": "apps/api/src/browsers/guest/captcha-agent.blocks.test.ts (1 new: the recorded 403 challenge page is perimeterx_block with opts.px only, not without its markers, not when it loaded with 200)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/guest/captcha-agent.blocks.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/warmPool.guard.test.ts (names the new per-org read as one a pooled browser does not carry)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/warmPool.guard.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_recover_perimeterx.py::browsers.recover_perimeterx_switch",
+      "kind": "giga",
+      "command": "Release gate (load lane): serial, operator key, no sandbox: sets the org's browserBlockPerimeterX true and reads it back, requires a non-boolean refused with 400, restores the org's value. The lane has no residential provider, so the managed-proxy run (browsers.recover_perimeterx) skips there",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Its managed-proxy sibling browsers.recover_perimeterx's page and flow on Dev: main's agent 0 of 2 served, this change's 3 of 3"
+    },
+    {
+      "id": "verify/giga/test_browsers_recover_perimeterx.py (the check's page served by node on loopback: one document load answered as PerimeterX's first-party challenge, 403 with its element and page config and no script from its hosts, every later one served)",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_recover_perimeterx test_serial_pool",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "50d76b58c599a942b2abef99868c9beed1742fe5",
+      "detail": "This change's guest agent written into fresh Dev browsers of our org (recovery on, no ladder), with two Dev-only edits because Dev's control plane runs main until merge: the switch is asked as datadome_banned (main refuses perimeterx_block without the ladder; both take a new residential exit first) and recover_px is added to the config. Refused-range exits 10 of 12 passed (3 of 12 before); unselected 12 of 12 (26 of 26)",
+      "source": "scratchpad px/out/{before-178,sel-asn,pair-a,pair-c,before-sel-1,before-sel-2,after-sel-1,after-sel-2,after-sel-3,base1,base2-iproyal,after-unsel}/results.jsonl and giga-flow.log (probe.mjs, giga_flow_dev.py, summarize.py)",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.recover_perimeterx (a managed-proxy browser switched off a challenged first page) on the load lane",
+      "why": "the lane has no residential provider (create answers 400 residential_proxy_unavailable), so it skips there; the lane gate names browsers.recover_perimeterx_switch, and the check's page and flow ran on Dev with the agent written in by hand (3 of 3 after, 0 of 2 before)"
+    },
+    {
+      "what": "the control-plane half on Dev (the grant, perimeterx_block without the ladder)",
+      "why": "Dev runs main until this merges; blockRecovery.test.ts covers it with the real module and stubbed race and push. After merge: grant browserBlockPerimeterX to our Dev org and rerun the selected first visits without writing the agent in"
+    },
+    {
+      "what": "the same runs on Prod us-east",
+      "why": "Production config writes were out of scope for this change; Prod's 3 failed first visits (12-16 00:58, 12-16 23:58, 12-17 01:10 UTC) were on exits 178.94.226.49, 142.173.162.249 and 178.94.225.222 and left no recovery record and no exit move"
+    },
+    {
+      "what": "pre-prod gate on this head",
+      "why": "the lane gates Prod after merge, with the release"
+    }
+  ],
+  "rollback": "Turn it off per org: limits.org_overrides[org].browserBlockPerimeterX = false (or unset); new browsers' agents never get recover_px and recovery answers ladder_off as before. Revert the PR to drop it. No migration, no API change.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4646",
+    "apps/api/src/browsers/blockRecovery.ts",
+    "apps/api/src/browsers/guest/captcha-agent.cjs",
+    "apps/api/src/browsers/guest/fixtures/px-challenge.html",
+    "verify/giga/checks_browsers_recover_perimeterx.py"
+  ]
+}

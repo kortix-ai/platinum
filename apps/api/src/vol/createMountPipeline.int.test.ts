@@ -152,7 +152,8 @@ dbTest('create captures its boot snapshot behind writer checks and reuses it at 
         return (query: any) => {
           const text = (tx as any).dialect.sqlToQuery(query).sql;
           const result = tx.execute(query);
-          if (text.includes('SELECT deleted_at FROM volumes')) {
+          // The mount check also reads sync_mode while Git mounts can migrate.
+          if (/SELECT deleted_at(?:, sync_mode)? FROM volumes WHERE id = /.test(text)) {
             checksSent = true;
             return Promise.resolve(result).then(async (rows) => { await heldReply; return rows; });
           }

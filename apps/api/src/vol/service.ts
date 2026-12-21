@@ -12,7 +12,7 @@ import { and, desc, eq, inArray, isNotNull, isNull, lt, or, sql, type SQL } from
 import { db } from '../db/client';
 import { retentionDb } from '../retentionDb';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeTags } from '../db/schema';
-import { K, oneSyncMode, retiredBool, VOL_EAGER_EMPTY_MAX_GIB, VOL_GROW_MAX_GIB, VOL_SIZE_CLASSES_GIB, volLimits, volStoredBytesFactor } from '../config';
+import { K, retiredBool, VOL_EAGER_EMPTY_MAX_GIB, VOL_GROW_MAX_GIB, VOL_SIZE_CLASSES_GIB, volLimits, volStoredBytesFactor } from '../config';
 import { maxTags } from './policy';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -392,27 +392,16 @@ export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: stri
  */
 export type SyncMode = 'drive' | 'git';
 /**
- * The one sync mode a new block volume gets when its org has one sync mode
- * (config.ts oneSyncMode, flags.vol_one_sync_mode, default off): every mount
- * follows the head, saves on its own, keeps both versions of a file two
- * writers changed (conflict copies), and every save is a commit (history,
- * tags, restore and fork read them). A request's sync_mode is then accepted
- * and ignored. With the switch off, sync_mode is the request's choice
- * (parseSyncMode). Volumes made in 'git' keep it and sync as before until the
- * converter moves them (vol/convertSyncMode.ts); the column is that marker.
+ * The sync mode every new block volume, and every fork of a data volume, is
+ * made in: every mount follows the head, saves on its own, keeps both
+ * versions of a file two writers changed (conflict copies), and every save is
+ * a commit (history, tags, restore and fork read them). A request's sync_mode
+ * is accepted and ignored. Volumes made in 'git' before keep it and sync as
+ * before until the converter moves them (vol/convertSyncMode.ts); the column
+ * is that marker. A root disk is the exception: it is one writer, never
+ * synced into (rootVolume.ts).
  */
 export const SYNC_MODE: SyncMode = 'drive';
-
-/** A sync_mode from a request (switch off): absent is drive, the default for new volumes. */
-export function parseSyncMode(v: unknown): SyncMode | null {
-  if (v === undefined || v === null || v === '') return 'drive';
-  return v === 'drive' || v === 'git' ? v : null;
-}
-
-/** The mode a new block volume of `orgId` is made in: the one mode when the org has it, else what was asked (absent: drive). */
-export function newVolumeSyncMode(orgId: string, asked?: SyncMode): SyncMode {
-  return oneSyncMode(orgId) ? SYNC_MODE : (asked ?? 'drive');
-}
 
 /** Volume format 1 stores each block whole; format 2 as a recipe of chunks (vol/chunks.ts). */
 export const VOL_FORMAT_CHUNKED = 2;
@@ -439,8 +428,6 @@ export function assertNewVolumeFormat(format: number): number {
 
 export async function createVolume(orgId: string, opts: {
   name?: string | null; temporary?: boolean; author: Author;
-  /** The requested sync mode; ignored when the org has one sync mode (newVolumeSyncMode). */
-  syncMode?: SyncMode;
   /** The volume's type (vol/sharedfs.ts); absent = block. Fixed for the volume's life. */
   fsType?: FsType;
   /** Created to take over a legacy volume's data: its billing ends the instant this one's starts (see handoffLegacyBilling). */
@@ -461,7 +448,7 @@ export async function createVolume(orgId: string, opts: {
   if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
   if (opts.fsType === 'sharedfs') {
     // Its history is the metadata service's, kept on the default policy (vol/sharedfsHistory.ts).
-    if (opts.retention) throw new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
+    if (opts.retention) throw new VolConflict(400, 'bad_request', 'retention applies to Disks only: a Drive keeps its history on the default policy');
     return createSharedfsVolume(orgId, name!, temporary, opts.author, t0);
   }
   // Made at the org's new-volume class, not its ceiling: it grows on demand
@@ -472,21 +459,7 @@ export async function createVolume(orgId: string, opts: {
   if (opts.sizeGiB !== undefined && (!(VOL_SIZE_CLASSES_GIB as readonly number[]).includes(sizeGiB) || sizeGiB > ceilingGiB)) {
     throw new VolConflict(400, 'bad_request', `a volume is made at a size class within the organization's limit (${ceilingGiB} GiB), not ${sizeGiB} GiB`);
   }
-  const s3 = requireS3();
-  // The empty-image receipt belongs to the host's object store, but the CP
-  // performs the copy. Both must name the SAME store and namespace; accepting
-  // any healthy host turned namespace drift into a CopyObject 500.
-  // A format 2 volume's gateway must read chunked blocks: with none, the
-  // create waits for one (503) rather than make a format 1 volume.
-  const format = assertNewVolumeFormat(NEW_VOLUME_FORMAT);
-  // Only commands go to this host here (the empty image); a file call later moves the gateway if it cannot be dialled.
-  const gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, 1, false);
-  if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host matches this control plane\'s object storage configuration; retry shortly', { retry_after: 5 });
-  const empty = await emptyImage(gw.fingerprint, sizeGiB);
-  if (!empty) {
-    await ensureEmptyImage(gw.fingerprint, sizeGiB, gw.id).catch((e) => console.warn(`[vol] mkempty enqueue: ${e?.message ?? e}`));
-    throw new VolConflict(503, 'unavailable', 'volume storage is being initialized; retry shortly', { retry_after: 5 });
-  }
+  const { s3, format, gw, empty } = await emptyStart(sizeGiB);
   // Refusals that need no object storage come before any of it: a create
   // over the count limit or onto a taken name copied the empty image under a
   // volume id no row ever named, and nothing collects those.
@@ -506,7 +479,7 @@ export async function createVolume(orgId: string, opts: {
       const now = new Date();
       const [v] = await tx.insert(volumes).values({
         id, orgId, name: name!, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
-        sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: newVolumeSyncMode(orgId, opts.syncMode),
+        sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: SYNC_MODE,
         storageConfigFingerprint: gw.fingerprint, region: gw.region, gatewayHostId: gw.id,
         temporary, tempHeartbeatAt: temporary ? now : null, volFormat: format, createdBy: opts.author.userId ?? null, updatedAt: now,
         createMs: Date.now() - t0, retention: canonical(opts.retention),
@@ -532,6 +505,67 @@ export async function createVolume(orgId: string, opts: {
 }
 
 /**
+ * Where a block volume's first commit comes from: this control plane's
+ * object store, the volume format, a gateway host on that store, and the
+ * store's canonical empty image of `sizeGiB`. 503 while a piece is missing.
+ * The empty-image receipt belongs to the host's object store, but the CP
+ * performs the copy. Both must name the SAME store and namespace; accepting
+ * any healthy host turned namespace drift into a CopyObject 500. A format 2
+ * volume's gateway must read chunked blocks: with none, the caller waits for
+ * one (503) rather than make a format 1 volume.
+ */
+async function emptyStart(sizeGiB: number) {
+  const s3 = requireS3();
+  const format = assertNewVolumeFormat(NEW_VOLUME_FORMAT);
+  // Only commands go to this host here (the empty image); a file call later moves the gateway if it cannot be dialled.
+  const gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, 1, false);
+  if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host matches this control plane\'s object storage configuration; retry shortly', { retry_after: 5 });
+  const empty = await emptyImage(gw.fingerprint, sizeGiB);
+  if (!empty) {
+    await ensureEmptyImage(gw.fingerprint, sizeGiB, gw.id).catch((e) => console.warn(`[vol] mkempty enqueue: ${e?.message ?? e}`));
+    throw new VolConflict(503, 'unavailable', 'volume storage is being initialized; retry shortly', { retry_after: 5 });
+  }
+  return { s3, format, gw, empty };
+}
+
+/**
+ * Give a volume created as a shared volume a block history to convert into
+ * (vol/driveToShared.ts rollbackDrive): its first commit, an empty image of
+ * `sizeGiB` (as createVolume makes one), and the gateway fields a block
+ * volume's file API needs. The volume stays shared: fs_type, size_gb and
+ * max_bytes are the conversion's flip to change. A volume that already has
+ * a head (an earlier run made it) is answered as it is.
+ */
+export async function addBlockHead(vol: VolumeRecord, sizeGiB: number, author: Author): Promise<VolumeRecord> {
+  if (vol.headCommitId) return vol;
+  const { s3, format, gw, empty } = await emptyStart(sizeGiB);
+  const commitId = newCommitId();
+  await copyCommitFiles(s3, platformEmptyDir(s3.cfg, sizeGiB), commitDir(s3.cfg, vol.orgId, vol.id, commitId));
+  let init: CommitRecord | null = null;
+  try {
+    await db.transaction(async (tx: Tx) => {
+      const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
+      if (!locked || locked.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume not found');
+      if (locked.headCommitId) return; // another run made it meanwhile
+      await tx.update(volumes).set({
+        storageConfigFingerprint: gw.fingerprint, gatewayHostId: gw.id, volFormat: format, region: locked.region ?? gw.region,
+      }).where(eq(volumes.id, vol.id));
+      init = await appendHead(tx, locked, {
+        id: commitId, kind: 'init', ref: { ...empty, commitId }, logicalBytes: 0, fileCount: 0,
+        authorKind: author.kind, authorId: author.id, baseId: null,
+      });
+    });
+  } catch (e) {
+    await discardPreparedRestore(vol, commitId);
+    throw e;
+  }
+  if (init) void writeCommitJson(init);
+  else await discardPreparedRestore(vol, commitId);
+  const [fresh] = await db.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1);
+  return fresh!;
+}
+
+/**
  * A shared volume (vol/sharedfs.ts): only the row. Its namespace lives in the
  * metadata service, which makes it on the first mount; there is no image,
  * no commit and no gateway.
@@ -543,8 +577,15 @@ export async function createVolume(orgId: string, opts: {
  * background (vol/sharedfsDrop.ts), after which the chunk collector frees
  * the chunks no other volume names.
  */
+/**
+ * forkedFrom: the row of a fork being made. It starts out deleted
+ * (FORK_CREATING), so nothing lists, mounts or bills it before its files are
+ * there, and a control plane that stops half way leaves a row the reapers
+ * drop at the metadata service like any deleted volume (sharedfsDrop.ts).
+ * sfsFork makes it live once the fork exists.
+ */
 export async function createSharedfsVolume(orgId: string, name: string, temporary: boolean, author: Author, t0: number,
-  forkedFrom?: { volumeId: string; stamp: string }): Promise<VolumeRecord> {
+  forkedFrom?: { volumeId: string; stamp: string; mappedKeys?: string[] }): Promise<VolumeRecord> {
   const sizeGiB = volLimits(orgId).volMaxGiB;
   // Independent reads, in flight together (one round trip, not three); each
   // is still decided in the order below. The quota's room reads the org's
@@ -566,19 +607,55 @@ export async function createSharedfsVolume(orgId: string, name: string, temporar
         sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: SYNC_MODE,
         region: PT_REGION || null, temporary, tempHeartbeatAt: temporary ? now : null,
         createdBy: author.userId ?? null, updatedAt: now, createMs: Date.now() - t0,
-        ...(forkedFrom ? { forkedFromVolumeId: forkedFrom.volumeId, forkedFromCommitId: forkedFrom.stamp || null } : {}),
+        // A fork inherits the encoding of its files, never bucket access policy.
+        ...(forkedFrom?.mappedKeys?.length ? { s3Config: { mapped_keys: forkedFrom.mappedKeys } } : {}),
+        ...(forkedFrom ? {
+          forkedFromVolumeId: forkedFrom.volumeId, forkedFromCommitId: forkedFrom.stamp || null,
+          deletedAt: now, deletionStartedAt: now, deletionError: FORK_CREATING,
+        } : {}),
       }).returning();
       return v as VolumeRecord;
     });
-    void publishVolume(row);
+    if (!forkedFrom) void publishVolume(row);
     // the org and the quota before the first mount, or its mounts write
     // unbounded until the next metering pass
     await meterP
-      .then(async (m) => m.registerSharedfsOrg(row.id, orgId, await quotaP))
+      .then(async (m) => m.registerSharedfsOrg(row.id, orgId, forkedFrom ? undefined : await quotaP))
       .catch((e: any) => console.warn(`[sharedfs] quota of ${row.id} not set at create: ${e?.message ?? e}`));
     return row;
   } catch (e) {
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
+    throw e;
+  }
+}
+
+/** deletion_error of a fork's row until the fork exists (createSharedfsVolume). */
+export const FORK_CREATING = 'creating: ';
+
+/**
+ * Make a fork's row live: its files exist at the metadata service. Its size
+ * and quota are those of the point it was made at, before any mount can
+ * write. 409/403 when its name or the org's last volume was taken meanwhile.
+ */
+export async function publishSharedfsFork(row: VolumeRecord, f: { stamp: string; files?: number; bytes?: number }): Promise<VolumeRecord> {
+  const logicalBytes = Math.max(0, Number(f.bytes ?? 0)), fileCount = Math.max(0, Number(f.files ?? 0));
+  const meter = await import('./sharedfsMeter');
+  await meter.registerSharedfsOrg(row.id, row.orgId, await meter.newSharedfsQuota(row.orgId, { maxBytes: row.maxBytes, sizeGb: row.sizeGb, logicalBytes }));
+  try {
+    const live = await db.transaction(async (tx: Tx) => {
+      await assertCountQuota(tx, row.orgId);
+      const [v] = await tx.update(volumes).set({
+        deletedAt: null, deletionStartedAt: null, deletionError: null, updatedAt: new Date(),
+        forkedFromCommitId: f.stamp, logicalBytes, fileCount,
+      }).where(and(eq(volumes.id, row.id), eq(volumes.deletionError, FORK_CREATING))).returning();
+      // the reapers took it for abandoned and are dropping it
+      if (!v) throw new VolConflict(503, 'unavailable', 'the branch took too long to create; try again');
+      return v as VolumeRecord;
+    });
+    void publishVolume(live);
+    return live;
+  } catch (e) {
+    if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${row.name} already exists`, { name: row.name });
     throw e;
   }
 }
@@ -645,9 +722,10 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
       const [v] = await tx.insert(volumes).values({
         id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: opts.cache ? CACHE_VOLUME_KIND : 'volume', state: 'available',
         sizeGb: gib, maxBytes: ref.sizeBytes, backingType: 'local_nvme', mountPath: opts.root ? '/' : null,
-        // A fork keeps its source's mode; with one sync mode a new data volume
-        // gets it (a root disk still keeps its source's: it is never synced into).
-        syncMode: !opts.root && oneSyncMode(src.orgId) ? SYNC_MODE : (src.syncMode ?? 'git'),
+        // A data volume's fork is SYNC_MODE; a root disk keeps its source's
+        // (it is never synced into).
+        syncMode: opts.root ? (src.syncMode ?? 'git') : SYNC_MODE,
+        ...(src.s3Config?.mapped_keys?.length ? { s3Config: { mapped_keys: src.s3Config.mapped_keys } } : {}),
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
         // Format 2 whatever the source's format. The head shares the
         // source's blocks: recipes, or a format 1 source's whole blocks,
@@ -735,7 +813,20 @@ export async function growOnDemand(vol: VolumeRecord): Promise<VolumeRecord | nu
   return p;
 }
 
-async function growHead(vol: VolumeRecord, to: number): Promise<VolumeRecord | null> {
+/**
+ * Grow the head's image to `to` bytes now (a size class), as growOnDemand
+ * does on a mount: a conversion to block grows the image to what the shared
+ * side holds before it writes (vol/driveToShared.ts rollbackDrive). The
+ * row's size_gb and max_bytes stay: the volume is still shared, and those
+ * are its shared quota until the conversion's flip sets them from the head.
+ * null: not grown (already that big, or a redaction got there first).
+ */
+export async function growHeadTo(vol: VolumeRecord, to: number): Promise<VolumeRecord | null> {
+  if (vol.mountPath === '/' || vol.deletedAt || !vol.headCommitId) return null;
+  return growHead(vol, to, { keepRowSize: true });
+}
+
+async function growHead(vol: VolumeRecord, to: number, opts: { keepRowSize?: boolean } = {}): Promise<VolumeRecord | null> {
   const [pre] = await db.execute(growBlocked(vol.id)) as Array<{ blocked: boolean }>;
   if (pre?.blocked) return null;
   const head = await commitById(vol.headCommitId!);
@@ -767,7 +858,7 @@ async function growHead(vol: VolumeRecord, to: number): Promise<VolumeRecord | n
         id: commitId, kind: 'restore', ref: { ...refOf(head), ...grown, commitId }, logicalBytes: Number(head.logicalBytes), fileCount: Number(head.fileCount),
         authorKind: 'system', authorId: null, baseId: head.id, stats: { grown_from_bytes: Number(head.sizeBytes) },
       });
-      await tx.update(volumes).set({ sizeGb: Math.ceil(grown.sizeBytes / GIB), maxBytes: grown.sizeBytes }).where(eq(volumes.id, vol.id));
+      if (!opts.keepRowSize) await tx.update(volumes).set({ sizeGb: Math.ceil(grown.sizeBytes / GIB), maxBytes: grown.sizeBytes }).where(eq(volumes.id, vol.id));
       return c;
     });
   } catch (e) {
@@ -882,25 +973,25 @@ export function restored(row: CommitRecord): void {
 }
 
 /**
- * PATCH: a rename, a sync_mode change, a durability change and a retention
- * change as one update. Every field is validated before anything is written,
- * so a request that is refused (a bad or taken name, a temporary volume, a bad
- * retention) changes nothing, not half of itself. With one sync mode
- * (oneSyncMode) sync_mode is ignored: a volume moves to the one mode only
- * through the converter (vol/convertSyncMode.ts), which checks it is safe to.
+ * PATCH: a rename, a durability change and a retention change as one
+ * update. Every field is validated before anything is written, so a request
+ * that is refused (a bad or taken name, a temporary volume, a bad retention)
+ * changes nothing, not half of itself. sync_mode is not a setting (SYNC_MODE):
+ * the route accepts and ignores it, and a volume made in 'git' moves to drive
+ * only through the converter (vol/convertSyncMode.ts), which checks it is safe to.
  *
  * A retention change is never refused for what it drops: from never_expire to
  * a window (or the default), the next retention run expires the history
  * outside the new rule. The same transaction drops the volume's retention
  * mark (vol/gc.ts nextRetentionVisit), so that next run reads it.
  */
-export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; syncMode?: unknown; durability?: unknown; retention?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; syncModeChanged: boolean; durabilityChanged?: boolean; retentionChanged?: boolean }> {
+export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; durability?: unknown; retention?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; durabilityChanged?: boolean; retentionChanged?: boolean }> {
   const retention = parseRetention(patch.retention);
   // null (the default) is accepted on a shared volume: it is what one has. No shared volume
   // carries a setting: create and PATCH refuse one, and the drive-to-shared move skips a
   // volume that has one (vol/driveToShared.ts driveBlocker).
   if (retention && fsTypeOf(vol) === 'sharedfs') {
-    throw new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
+    throw new VolConflict(400, 'bad_request', 'retention applies to Disks only: a Drive keeps its history on the default policy');
   }
   const retentionChanged = retention !== undefined && !sameRetention(retention, vol.retention);
   // What an acknowledged fsync survives (milestone A). It applies from each
@@ -911,11 +1002,6 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
     durability = patch.durability;
   }
   const durabilityChanged = durability !== undefined && durability !== (vol.durability ?? 'async');
-  let syncMode: SyncMode | undefined;
-  if (patch.syncMode !== undefined && !oneSyncMode(vol.orgId)) {
-    if (patch.syncMode !== 'drive' && patch.syncMode !== 'git') throw new VolConflict(400, 'bad_request', 'sync_mode must be "drive" or "git"');
-    syncMode = patch.syncMode;
-  }
   let name: string | undefined;
   if (patch.name !== undefined && patch.name !== vol.name) {
     if (vol.temporary) throw new VolConflict(400, 'bad_request', 'a temporary volume cannot be renamed');
@@ -923,26 +1009,25 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
     if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
     name = patch.name as string;
   }
-  const syncModeChanged = syncMode !== undefined && syncMode !== vol.syncMode;
-  if (name === undefined && !syncModeChanged && !durabilityChanged && !retentionChanged) return { row: vol, renamed: false, syncModeChanged: false, durabilityChanged: false, retentionChanged: false };
+  if (name === undefined && !durabilityChanged && !retentionChanged) return { row: vol, renamed: false, durabilityChanged: false, retentionChanged: false };
   try {
     const row = await db.transaction(async (tx: Tx) => {
       const [r] = await tx.update(volumes).set({
-        ...(name !== undefined ? { name } : {}), ...(syncModeChanged ? { syncMode } : {}), ...(durabilityChanged ? { durability } : {}),
+        ...(name !== undefined ? { name } : {}), ...(durabilityChanged ? { durability } : {}),
         ...(retentionChanged ? { retention: canonical(retention) } : {}), updatedAt: new Date(),
         // A setting only on a block volume, also against a drive-to-shared move that
         // flipped it after this request read it (vol/driveToShared.ts).
       }).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt), retentionChanged && retention ? eq(volumes.fsType, 'block') : undefined)).returning();
       if (!r && retentionChanged && retention) {
         const [live] = await tx.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt))).limit(1);
-        if (live) throw new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
+        if (live) throw new VolConflict(400, 'bad_request', 'retention applies to Disks only: a Drive keeps its history on the default policy');
       }
       if (!r) throw new VolConflict(404, 'volume_not_found', 'volume not found');
       if (retentionChanged) await tx.delete(volumeRetentionMarks).where(eq(volumeRetentionMarks.volumeId, vol.id));
       return r as VolumeRecord;
     });
     if (name !== undefined) void publishVolume(row);
-    return { row, renamed: name !== undefined, syncModeChanged, durabilityChanged, retentionChanged };
+    return { row, renamed: name !== undefined, durabilityChanged, retentionChanged };
   } catch (e) {
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
     throw e;
@@ -1061,7 +1146,7 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
 
 // ── list / history / tags ─────────────────────────────────────────────────
 
-export async function listVolumes(orgId: string, opts: { limit: number; before?: string | null; includeTemporary: boolean; q?: string | null }) {
+export async function listVolumes(orgId: string, opts: { limit: number; before?: string | null; includeTemporary: boolean; q?: string | null; ids?: string[] }) {
   // The cursor is a volume id; anything else used to page past nothing and
   // answer an empty list as if the org had no volumes.
   if (opts.before && !VOLUME_ID_RE.test(opts.before)) throw new VolConflict(400, 'bad_request', 'before must be a volume id (the next_cursor of a previous page)');
@@ -1073,6 +1158,8 @@ export async function listVolumes(orgId: string, opts: { limit: number; before?:
     opts.includeTemporary ? sql`true` : eq(volumes.temporary, false),
     opts.before ? lt(volumes.id, opts.before) : sql`true`,
     q ? sql`(${volumes.name} ILIKE ${`%${like}%`} OR ${volumes.id} LIKE ${`${like}%`})` : sql`true`,
+    // A volume-scoped API key lists only the volumes it names (volumeScope.ts).
+    opts.ids ? (opts.ids.length ? inArray(volumes.id, opts.ids) : sql`false`) : sql`true`,
   )).orderBy(desc(volumes.id)).limit(opts.limit + 1);
   const page = rows.slice(0, opts.limit);
   const ids = page.map((r) => r.id);
@@ -1243,8 +1330,9 @@ const UPLOADED = sql`COALESCE((c.stats->>'uploadedBytes')::bigint, (c.stats->>'u
  * commits, file-API writes and upload plans alike. The budgets count exactly
  * that, plus what open writes and uploads have reserved. Between sweeps the
  * growth is the bill's own cap (raw uploads, before dedup and compression),
- * so a limit can only be stricter than the bill, never looser; the next sweep
- * brings both to the same measured number.
+ * so a limit is stricter than the bill; the next sweep brings both to the
+ * same measured number. One exception: a volume left unmeasured past
+ * STORED_UNMEASURED_MS counts at most its size cap of growth (staleCapped).
  *
  * `growthSinceSweep` is the uploaded-since-sweep sum for the volumes `where`
  * selects. It reads volume_commit_uploads, the same per-commit number (UPLOADED)
@@ -1252,10 +1340,34 @@ const UPLOADED = sql`COALESCE((c.stats->>'uploadedBytes')::bigint, (c.stats->>'u
  * per volume; read from volume_commits it was one wide heap page per commit
  * (prod 2026-11-01: ~11.6k pages for one org, 7-30 s, 503 at the 30 s timeout).
  */
-const growthSinceSweep = (where: SQL) => sql`(SELECT COALESCE(sum(g.u), 0)::bigint FROM volumes v
+const growthSinceSweep = (where: SQL) => sql`(SELECT COALESCE(sum(${staleCapped(sql`g.u`)}), 0)::bigint FROM volumes v
   CROSS JOIN LATERAL (SELECT COALESCE(sum(cu.uploaded_bytes), 0) AS u FROM volume_commit_uploads cu
                        WHERE cu.volume_id = v.id AND cu.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)) g
   WHERE ${where})`;
+
+/**
+ * A volume the block sweep has not measured for this long (its swept_at, or
+ * its creation when never swept) is unmeasured, not growing: the sweep records
+ * every volume of an org it measures each day, so this is a sweep that stopped
+ * for its org (prod 2026-12-01..15: Kortix's sweep aborted every run on one
+ * broken volume, and a ~82 GiB volume's raw uploads since counted 400 GiB, its
+ * whole budget, refusing writes). The same 36 h the stale-sweep page uses.
+ */
+export const STORED_UNMEASURED_MS = 36 * 3_600_000;
+/**
+ * A volume's growth since its sweep, `u`, as the budgets count it (v is its
+ * volumes row): all of it while the volume is measured; past
+ * STORED_UNMEASURED_MS, at most its size cap. The raw uploads of days of
+ * rewrites stand for nothing the store holds once dedup and the trash are
+ * done with them, and without a measurement the estimate would otherwise only
+ * grow, until it refuses every write. The bill is not this figure: it bills
+ * the next sweep's measured rise (recordSweep), so capping the estimate can
+ * only let a write pass, never change what is charged. The stale sweep pages
+ * (alert-cron vol_org_unmeasured), so this is the time to repair it, not a
+ * new steady state.
+ */
+const staleCapped = (u: SQL) => sql`CASE WHEN COALESCE(v.swept_at, v.created_at) < now() - make_interval(secs => ${STORED_UNMEASURED_MS / 1000})
+    THEN least(${u}, COALESCE(v.max_bytes, v.size_gb::bigint * 1073741824)) ELSE ${u} END`;
 /** The volumes the org budget counts: live v1 volumes that are not a root disk (volume_org_usage's rows). */
 const orgCounted = (orgId: string) => sql`v.org_id = ${orgId} AND v.driver = 'vold' AND v.deleted_at IS NULL AND v.mount_path IS DISTINCT FROM '/'`;
 
@@ -1856,6 +1968,57 @@ export async function orgStoredBytes(orgId: string, ex: Tx = db, opts: { bounded
            ${pendingReserved(sql`org_id = ${orgId}`)} AS p
   `) as any[];
   return Number(o?.b ?? 0) + Number(o?.g ?? 0) + Number(o?.p ?? 0);
+}
+
+/**
+ * An exact read a caller may keep for a while (vol/sharedfsMeter.ts orgRoom):
+ * the org's counted volumes' growth since their sweeps from uploads at or
+ * before `cutoff` (GROWTH_SLACK_S before the read, by the database's clock).
+ */
+export type OrgStoredMark = { cutoff: string; growth: number };
+
+/**
+ * orgStoredBytes, exactly, and the mark of the read: one statement, the same
+ * per-volume probes, each summing its uploads twice (all of them, and those at
+ * or before the cutoff).
+ */
+export async function orgStoredExactMarked(orgId: string, ex: Tx = db): Promise<{ bytes: number; mark: OrgStoredMark }> {
+  const [o] = await ex.execute(sql`
+    WITH c AS (SELECT now() - make_interval(secs => ${GROWTH_SLACK_S}) AS cutoff)
+    SELECT (SELECT cutoff FROM c)::text AS cutoff, ${orgSwept(orgId)} AS b, g.u AS g, g.uc AS gc,
+           ${pendingReserved(sql`org_id = ${orgId}`)} AS p
+      FROM (SELECT COALESCE(sum(x.u), 0)::bigint AS u, COALESCE(sum(x.uc), 0)::bigint AS uc FROM volumes v
+             CROSS JOIN LATERAL (SELECT COALESCE(sum(cu.uploaded_bytes), 0) AS u,
+                                        COALESCE(sum(cu.uploaded_bytes) FILTER (WHERE cu.created_at <= (SELECT cutoff FROM c)), 0) AS uc
+                                   FROM volume_commit_uploads cu
+                                  WHERE cu.volume_id = v.id AND cu.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)) x
+            WHERE ${orgCounted(orgId)}) g
+  `) as any[];
+  return { bytes: Number(o?.b ?? 0) + Number(o?.g ?? 0) + Number(o?.p ?? 0), mark: { cutoff: String(o.cutoff), growth: Number(o?.gc ?? 0) } };
+}
+
+/**
+ * The org's stored bytes from a kept read: the swept bytes as they are now,
+ * the mark's growth, the uploads after its cutoff (uploadsAfterCutoff), and the
+ * open reservations as they are now. Null when the cutoff is older than
+ * uploadsAfterCutoff's window.
+ *
+ * Never below the exact number, for the reasons orgStoredBound's is not (see
+ * GROWTH_SLACK_S above): no upload at or before the cutoff commits after the
+ * read; swept_at only moves forward, so a volume swept since counts its new
+ * unique_bytes plus a growth the mark still holds; a volume deleted or made a
+ * root disk since leaves the swept bytes and its growth stays in the mark; a
+ * volume made since has every upload after the cutoff. Unlike a snapshot it
+ * does not need the swept bytes unchanged: it reads them now.
+ */
+export async function orgStoredFromMark(orgId: string, mark: OrgStoredMark, ex: Tx = db): Promise<number | null> {
+  const [o] = await ex.execute(sql`
+    SELECT ${orgSwept(orgId)} AS swept, ${mark.cutoff}::timestamptz > now() - ${GROWTH_WINDOW} AS fresh,
+           ${uploadsAfterCutoff(orgId, mark.cutoff, null)} AS since,
+           ${pendingReserved(sql`org_id = ${orgId}`)} AS p
+  `) as any[];
+  if (o?.fresh !== true) return null;
+  return Number(o?.swept ?? 0) + mark.growth + Number(o?.since ?? 0) + Number(o?.p ?? 0);
 }
 
 /**

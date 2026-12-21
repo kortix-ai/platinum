@@ -7,11 +7,13 @@
 
 import { afterAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { BFCACHE_ENV, BFCACHE_OFF_SWITCH } from './image';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import { KILL_CHROMIUM, NO_DAD, ROOT_NO_BARRIER } from './image';
+import { LIST_STEPS, LIST_STEP_ENVS } from './image';
 import {
   BROWSER_KINDS, BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS, CHROMIUM_START_URL,
   DESKTOP_FONT_PACKAGES, HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES, HEADFUL_WORK_AREA,
@@ -21,8 +23,10 @@ import {
   DOH_ENV, DOH_POLICY, DOH_POLICY_FILE, DOH_TEMPLATES, CAPTCHA_AGENT_READY, captchaAgentInstallCmd,
 } from './image';
 import { SPEC_LINE_MAX_BYTES, TEMPLATE_ENTRYPOINT_MAX_GLOBAL, specCmdLineBytes, specSteps } from '../api/templateSpecSteps';
+import { UNLOCKED_ENV, UNLOCKED_SWITCHES, CHROMIUM_FLAGS_UNLOCKED, CHROMIUM_FLAGS_CAMO3_UNLOCKED, HEADFUL_FLAGS_UNLOCKED, HEADFUL_FLAGS_CAMO3_UNLOCKED, CDP_ACCESS_ENV } from './image';
 import { claimPorts } from '../test/ports';
 import { FONT_SETS, windowsFontConfig } from './fontPersona';
+import { LEAN_ENV, LEAN_DISABLED_FEATURES, CHROMIUM_FLAGS_LEAN, CHROMIUM_FLAGS_CAMO3_LEAN, HEADFUL_FLAGS_LEAN, HEADFUL_FLAGS_CAMO3_LEAN } from './image';
 
 // The headful supervisor sources its display and capture hold from the guest bundle (image.ts
 // HEADFUL_FILES); this is the script it runs, those files put back where they are sourced.
@@ -32,6 +36,9 @@ const expanded = (sup: string, names: string[]) => {
   for (const n of names) expect(sup).toContain(`. $R/${n}\n`);
   return names.reduce((t, n) => t.replace(`. $R/${n}\n`, f[n]), sup);
 };
+/** A supervisor's own text, without the guest bundle's base64 (guestFiles reads that): its bytes are any letters, and
+ *  a bundle once spelled Xvfb by chance, so a check that a word is absent reads the script, not the payload. */
+const scriptOf = (sup: string) => sup.replace(/[A-Za-z0-9+/]{200,}={0,2}/g, '');
 const HEADFUL_EXPANDED = expanded(HEADFUL_SUPERVISOR, ['display.sh', 'hold.sh', 'workarea.sh']);
 const BROWSER_EXPANDED = expanded(BROWSER_SUPERVISOR, ['hold.sh']);
 
@@ -122,7 +129,8 @@ test('the guest starts Chromium as the unprivileged user and nothing of the imag
   expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=kernel --regid=kernel --init-groups -- /usr/bin/chromium $(cat $R/$cf) ');
   expect(guestFiles(BROWSER_SUPERVISOR)['chromium.flags']).toStartWith('--headless=new --remote-debugging-port=9222 ');
   expect(BROWSER_SUPERVISOR).not.toContain('--remote-allow-origins');
-  expect(BROWSER_SUPERVISOR).not.toMatch(/\/wrapper|supervisord|kernel-images-api|Xvfb|chromedriver|pulseaudio/);
+  expect(scriptOf(BROWSER_SUPERVISOR)).not.toMatch(/\/wrapper|supervisord|kernel-images-api|Xvfb|chromedriver|pulseaudio/);
+  expect(scriptOf(BROWSER_SUPERVISOR).length).toBeLessThan(BROWSER_SUPERVISOR.length / 2);
 });
 
 test('the headless template is the pinned image with the headful image\'s fonts installed by its build, not at boot', () => {
@@ -143,9 +151,14 @@ test('the headless template is the pinned image with the headful image\'s fonts 
   expect(step.op).toBe('run');
   expect(step.cmd).not.toContain('\n');
   expect(Bun.spawnSync(['sh', '-n', '-c', step.cmd]).exitCode).toBe(0);
-  // From one dated Ubuntu snapshot and no other source, failing on any fetch that fails.
+  // From one dated Ubuntu snapshot, plus Ubuntu's archive for jammy's frozen release pocket only (same files, so
+  // apt takes each from whichever answers: the snapshot 503'd most font fetches on Prod 2026-12-10), failing on any
+  // fetch that still fails after ten tries backing off up to 60 s.
   expect(step.cmd).toMatch(/^export DEBIAN_FRONTEND=noninteractive S=https:\/\/snapshot\.ubuntu\.com\/ubuntu\/\d{8}T\d{6}Z && /);
-  expect(step.cmd).toContain("A='-o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/tmp/pt-fonts -o Acquire::Retries=5'");
+  expect(step.cmd).toContain("printf 'deb %s jammy main universe\\ndeb %s jammy-updates main universe\\ndeb %s jammy-security main universe\\ndeb http://archive.ubuntu.com/ubuntu jammy main universe\\n' $S $S $S >/tmp/pt-fonts/fonts.list");
+  // The archive serves no moving pocket: -updates and -security come from the pin alone.
+  expect(step.cmd).not.toMatch(/archive\.ubuntu\.com\/ubuntu jammy-(updates|security)/);
+  expect(step.cmd).toContain("A='-o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/tmp/pt-fonts -o Acquire::Retries=10 -o Acquire::Retries::Delay::Maximum=60'");
   expect(step.cmd).toContain(`apt-get $A update --error-on=any && apt-get $A install -y --no-install-recommends ${DESKTOP_FONT_PACKAGES.join(' ')} && `);
   // The sources list, the fetched packages and the lists go (the image's apt keeps every package it fetches), then fc-cache.
   expect(step.cmd).toEndWith(' && rm -r /tmp/pt-fonts && apt-get clean && rm -rf /var/lib/apt/lists/* && fc-cache -f');
@@ -165,7 +178,9 @@ test('the supervisor runs the watch with bash beside each Chromium, and the log 
   const w = watchSh();
   expect(Bun.spawnSync(['bash', '-n', '-c', w]).exitCode).toBe(0);
   expect(w).toContain(`websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/`);
-  expect(w).toContain(`echo '{"id":1,"method":"Browser.getVersion"}' | timeout 5 websocat`);
+  expect(w).toContain(`echo '{"id":1,"method":"Browser.getVersion"}' | timeout $a websocat`);
+  // 5 s an ask, 15 s while the guest is starved for CPU.
+  expect(w).toContain('a=5; [ -n "$starved" ] && a=15');
   // Once Chromium's own port still answers, only the proxy goes, once; else both.
   expect(w).toContain("pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'; soft= n=0");
   expect(w).toContain(`pkill -9 -u kernel -f '^node /run/pt-browser/cdp-proxy.js'; kill -9 "$c" 2>/dev/null; exit`);
@@ -173,25 +188,44 @@ test('the supervisor runs the watch with bash beside each Chromium, and the log 
   expect(w).not.toMatch(/\b(sleep|date|awk)\b/);
 });
 
-// The watch, run for real with its probe and pressure file replaced: under memory pressure it
-// starts no probe and acts on nothing; without it, it asks every second until an answer and acts
-// on a browser that never answers once armed.
-async function runWatch(psiFull: string, probeAnswers: boolean, seconds: number, boot = 90) {
+// The watch, run for real with its probe, its pressure files and /proc/stat replaced: under memory pressure it
+// starts no probe and acts on nothing; without it, it asks every second until an answer and acts on a browser that
+// never answers once armed. `fast`: one ask a second once armed (5 s in the guest) and a hang window of
+// `hangS`; `cpuSome`: cpu "some" pressure; `stealPct`: the share of CPU time /proc/stat shows the host taking;
+// `port`: where the proxy's port is (a listener of the test's, or one nothing listens on).
+type WatchOpts = { cpuSome?: string; stealPct?: number; port?: number; fast?: boolean; hangS?: number; memAfterS?: number };
+async function runWatch(psiFull: string, probeAnswers: boolean, seconds: number, boot = 90, o: WatchOpts = {}) {
   const d = mkdtempSync(join(tmpdir(), 'browser-watch-'));
   writeFileSync(join(d, 'psi'), `some avg10=60.00 avg60=1.00 avg300=0.00 total=1\nfull avg10=${psiFull} avg60=0.50 avg300=0.00 total=1\n`);
+  writeFileSync(join(d, 'cpu'), `some avg10=${o.cpuSome ?? '0.00'} avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n`);
+  // /proc/stat's cpu line, its counters moving as a guest's do: 100 ticks each tick, `stealPct` of them stolen.
+  let ticks = 0;
+  const stat = () => {
+    const sl = Math.round(ticks * (o.stealPct ?? 0) / 100), rest = ticks - sl;
+    writeFileSync(join(d, 'stat.tmp'), `cpu  ${Math.round(rest / 2)} 0 ${Math.round(rest / 4)} ${rest - Math.round(rest / 2) - Math.round(rest / 4)} 0 0 0 ${sl} 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\n`);
+    Bun.spawnSync(['mv', '-f', join(d, 'stat.tmp'), join(d, 'stat')]);
+  };
+  stat();
+  const clock = setInterval(() => { ticks += 100; stat(); }, 100);
   Bun.spawnSync(['mkfifo', join(d, 'tick')]);
   // The probe counts its runs and answers (or not) as Chromium would.
   writeFileSync(join(d, 'websocat'), `#!/bin/sh\necho x >> ${d}/asked\n${probeAnswers ? `echo '{"id":1,"result":{"product":"Chrome/155"}}'` : 'exit 1'}\n`, { mode: 0o755 });
   for (const t of ['curl', 'pkill']) writeFileSync(join(d, t), `#!/bin/sh\necho ${t} >> ${d}/acted\nexit 1\n`, { mode: 0o755 });
-  const script = watchSh().replaceAll('/proc/pressure/memory', join(d, 'psi')).replaceAll('/run/pt-browser/tick', join(d, 'tick'))
-    .replace(/-ge 90 \]/, `-ge ${boot} ]`);
+  let script = watchSh().replaceAll('/proc/pressure/memory', join(d, 'psi')).replaceAll('/proc/pressure/cpu', join(d, 'cpu'))
+    .replaceAll('/proc/stat', join(d, 'stat')).replaceAll('/run/pt-browser/tick', join(d, 'tick')).replace(/-ge 90 \]/, `-ge ${boot} ]`);
+  if (o.port) script = script.replaceAll(`127.0.0.1:${BROWSER_PORT}/`, `127.0.0.1:${o.port}/`).replaceAll(`127.0.0.1/${BROWSER_PORT}`, `127.0.0.1/${o.port}`);
+  if (o.fast) script = script.replace('left=$((5 -', 'left=$((1 -').replace(/-ge 180 \]/, `-ge ${o.hangS ?? 180} ]`);
   writeFileSync(join(d, 'watch.sh'), script);
   const victim = Bun.spawn(['sleep', '60']);
   const w = Bun.spawn(['bash', join(d, 'watch.sh'), String(victim.pid)], { env: { ...process.env, PATH: `${d}:${process.env.PATH}` }, stdout: 'pipe' });
-  await Bun.sleep(seconds * 1000);
-  w.kill(); victim.kill();
+  try {
+    // A memory stall from memAfterS on (memory "full" pressure 55%).
+    if (o.memAfterS !== undefined) { await Bun.sleep(o.memAfterS * 1000); writeFileSync(join(d, 'psi'), 'some avg10=60.00 avg60=1.00 avg300=0.00 total=1\nfull avg10=55.00 avg60=0.50 avg300=0.00 total=1\n'); }
+    await Bun.sleep((seconds - (o.memAfterS ?? 0)) * 1000);
+  } finally { w.kill(); victim.kill(); clearInterval(clock); }
   const count = (f: string) => { try { return readFileSync(join(d, f), 'utf8').trim().split('\n').filter(Boolean).length; } catch { return 0; } };
-  return { asked: count('asked'), acted: count('acted') };
+  const log = await new Response(w.stdout).text();
+  return { asked: count('asked'), acted: count('acted'), log };
 }
 
 test('under memory pressure the watch starts no probe and acts on nothing', async () => {
@@ -207,6 +241,71 @@ test('without pressure the watch asks every second until the first answer', asyn
   const silent = await runWatch('0.00', false, 3.5);
   expect(silent.asked).toBeGreaterThanOrEqual(3);
 }, 10_000);
+
+// CPU starvation (WATCH_HOLD_CPU_SOME, WATCH_HOLD_STEAL): 23 browsers at once on one Dev host left a slow but live proxy
+// unanswered for six asks in a row, and the watch's restart dropped its client. A proxy that still takes connections
+// while the guest is starved is held, not restarted, until WATCH_HANG_S passes with no answer at all.
+describe('the watch under CPU starvation', () => {
+  /** A listener where the proxy's port is: it takes connections and never answers, as a proxy late under starvation. */
+  async function lateProxy() {
+    const port = await claimPorts(1);
+    const srv = net.createServer(() => {}).listen(port, '127.0.0.1');
+    await new Promise((r) => srv.once('listening', r));
+    return { port, close: () => srv.close() };
+  }
+
+  test('cpu pressure: a proxy that takes connections and does not answer is held for six asks and more, and says why once', async () => {
+    const p = await lateProxy();
+    try {
+      const r = await runWatch('0.00', false, 9, 0, { cpuSome: '93.10', port: p.port, fast: true });
+      expect(r.asked).toBeGreaterThanOrEqual(6);
+      expect(r.acted).toBe(0);
+      expect(r.log.match(/is late under CPU starvation \(cpu some 93%, steal \d+%\); not counted as a miss/g)?.length).toBe(1);
+    } finally { p.close(); }
+  }, 15_000);
+
+  test('steal the guest\'s own pressure does not see: the same proxy is held too', async () => {
+    const p = await lateProxy();
+    try {
+      const r = await runWatch('0.00', false, 9, 0, { stealPct: 70, port: p.port, fast: true });
+      expect(r.asked).toBeGreaterThanOrEqual(6);
+      expect(r.acted).toBe(0);
+    } finally { p.close(); }
+  }, 15_000);
+
+  test('an idle guest: six asks with no answer restart, as before', async () => {
+    const p = await lateProxy();
+    try {
+      const r = await runWatch('0.00', false, 9, 0, { stealPct: 1, port: p.port, fast: true });
+      expect(r.acted).toBeGreaterThanOrEqual(1);
+      expect(r.log).toContain('has not answered for 6 checks in a row (0 while starved)');
+    } finally { p.close(); }
+  }, 15_000);
+
+  test('a memory stall after a held miss: no hang window runs under it, nothing is started (the memory guard\'s)', async () => {
+    const p = await lateProxy();
+    try {
+      const r = await runWatch('0.00', false, 8, 0, { cpuSome: '93.10', port: p.port, fast: true, hangS: 2, memAfterS: 1 });
+      expect(r.acted).toBe(0);
+    } finally { p.close(); }
+  }, 15_000);
+
+  test('a starved guest whose proxy takes no connection: every ask is a miss', async () => {
+    const port = await claimPorts(1);
+    const r = await runWatch('0.00', false, 9, 0, { cpuSome: '93.10', port, fast: true });
+    expect(r.acted).toBeGreaterThanOrEqual(1);
+    expect(r.log).toContain('has not answered for 6 checks in a row (0 while starved)');
+  }, 15_000);
+
+  test('no answer for the whole hang window restarts, starved or not', async () => {
+    const p = await lateProxy();
+    try {
+      const r = await runWatch('0.00', false, 7, 0, { cpuSome: '93.10', port: p.port, fast: true, hangS: 3 });
+      expect(r.acted).toBeGreaterThanOrEqual(1);
+      expect(r.log).toMatch(/has not answered for \d+ checks in a row \([1-9]\d* while starved\)/);
+    } finally { p.close(); }
+  }, 15_000);
+});
 
 test('root never writes through a path the browser user could have redirected', () => {
   expect(BROWSER_SUPERVISOR).toContain('rm -rf $R; [ -L /var/lib/platinum-browser/profile ] && rm -f /var/lib/platinum-browser/profile');
@@ -582,7 +681,7 @@ test('the template is captured held before Chromium, with the builder env, never
   expect(HEADFUL_EXPANDED.slice(HEADFUL_EXPANDED.indexOf('[ -n "$w" ] ||'))).toMatch(/^[^\n]*\n  cat \/proc\/sys\/kernel\/random\/boot_id >\/dev\/null\n  : >\/run\/pt-browser\/warm\n/);
   expect(BROWSER_EXPANDED).not.toContain('kill -0 $c');
   // The headless supervisor has no display.
-  expect(BROWSER_EXPANDED).not.toContain('Xvfb');
+  expect(scriptOf(BROWSER_EXPANDED)).not.toContain('Xvfb');
   // Both still fit a global template's entrypoint cap (both templates are global), as a
   // from-image build takes it and as a from-spec build's Dockerfile line.
   for (const b of [BROWSER_TEMPLATE_BUILD, HEADFUL_TEMPLATE_BUILD]) {
@@ -1046,6 +1145,25 @@ const IMAGE_POLICY = `{
 }
 `;
 
+test('back/forward cache: Chromium starts from its list less --disable-back-forward-cache only when the create asked for it', () => {
+  expect(BFCACHE_OFF_SWITCH).toBe('--disable-back-forward-cache');
+  expect(LIST_STEP_ENVS.has(BFCACHE_ENV)).toBe(true);
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
+    const files = guestFiles(sup);
+    for (const [camo, bf, list, on] of [['', '', 'chromium.flags', false], ['', '1', 'chromium.flags', true], ['3', '1', 'chromium-camo3.flags', true],
+      ['4', '1', 'chromium-camo3.flags', true], ['3', '', 'chromium-camo3.flags', false], ['', '0', 'chromium.flags', false], ['', 'yes', 'chromium.flags', false]] as const) {
+      const base = files[list].split(' ');
+      // The switch sits between two others in every shipped list, where the step's pattern (a space each side) finds it.
+      expect(base.indexOf(BFCACHE_OFF_SWITCH)).toBeGreaterThan(0);
+      expect(base.indexOf(BFCACHE_OFF_SWITCH)).toBeLessThan(base.length - 1);
+      const got = listChosen(sup, { ...(camo ? { [CAMO_ENV]: camo } : {}), ...(bf ? { [BFCACHE_ENV]: bf } : {}) });
+      expect([camo, bf, got]).toEqual([camo, bf, on ? base.filter((f) => f !== BFCACHE_OFF_SWITCH) : base]);
+    }
+  }
+  // The capture builder's warm-up keeps the regular list.
+  expect(BROWSER_EXPANDED).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile');
+});
+
 test('the boot policy edit: permissions at their defaults, new tabs blank, no file dialog, valid JSON, idempotent', () => {
   const d = mkdtempSync(join(tmpdir(), 'browser-policy-'));
   const f = join(d, 'policy.json');
@@ -1070,6 +1188,38 @@ test('the boot policy edit: permissions at their defaults, new tabs blank, no fi
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
 
+test('unlocked off: Chromium gets the switches it had before, byte for byte; on: the same with site isolation off', () => {
+  // The lists every browser gets without the grant are main's, as the wave-3 test below pins them.
+  expect([sha(CHROMIUM_FLAGS.join(' ')), sha(HEADFUL_FLAGS.join(' '))]).toEqual(['57fdde4a310beafe', '79c2d24861c4ac9c']);
+  expect(UNLOCKED_SWITCHES).toEqual({ add: ['--disable-site-isolation-trials'], disableFeatures: ['IsolateOrigins', 'site-per-process'] });
+  const list = (flags: readonly string[], k: string) => flags.find((f) => f.startsWith(k))!.slice(k.length).split(',');
+  for (const [a, b] of [[CHROMIUM_FLAGS, CHROMIUM_FLAGS_UNLOCKED], [CHROMIUM_FLAGS_CAMO3, CHROMIUM_FLAGS_CAMO3_UNLOCKED],
+    [HEADFUL_FLAGS, HEADFUL_FLAGS_UNLOCKED], [HEADFUL_FLAGS_CAMO3, HEADFUL_FLAGS_CAMO3_UNLOCKED]] as const) {
+    // Every other switch as it was, in order, then the one added; the disabled features gain the two, at the end.
+    expect(b.filter((f) => !f.startsWith('--disable-features='))).toEqual([...a.filter((f) => !f.startsWith('--disable-features=')), '--disable-site-isolation-trials']);
+    expect(list(b, '--disable-features=')).toEqual([...list(a, '--disable-features='), 'IsolateOrigins', 'site-per-process']);
+    // Nothing a page reads moves: the Media Router stays on, the enabled features are the same, the sandbox switch as it was.
+    expect(list(b, '--disable-features=')).not.toContain('MediaRouter');
+    expect(list(b, '--enable-features=')).toEqual(list(a, '--enable-features='));
+    expect(b.includes('--no-zygote')).toBe(false);
+  }
+});
+
+test('the supervisor starts Chromium from the unlocked list only when the create asked for it, never for a restricted browser', () => {
+  expect(LIST_STEP_ENVS.has(UNLOCKED_ENV)).toBe(true);
+  for (const [sup, off, offCamo, on, onCamo] of [
+    [BROWSER_SUPERVISOR, CHROMIUM_FLAGS, CHROMIUM_FLAGS_CAMO3, CHROMIUM_FLAGS_UNLOCKED, CHROMIUM_FLAGS_CAMO3_UNLOCKED],
+    [HEADFUL_SUPERVISOR, HEADFUL_FLAGS, HEADFUL_FLAGS_CAMO3, HEADFUL_FLAGS_UNLOCKED, HEADFUL_FLAGS_CAMO3_UNLOCKED]] as const) {
+    for (const [camo, u, cdp, want] of [['', '', '', off], ['', '1', '', on], ['3', '1', '', onCamo], ['4', '1', '', onCamo], ['3', '', '', offCamo],
+      ['', '1', 'restricted', off], ['3', '1', 'restricted', offCamo], ['', '0', '', off], ['', 'yes', '', off]] as const) {
+      const got = listChosen(sup, { ...(camo ? { [CAMO_ENV]: camo } : {}), ...(u ? { [UNLOCKED_ENV]: u } : {}), ...(cdp ? { [CDP_ACCESS_ENV]: cdp } : {}) });
+      expect([camo, u, cdp, got]).toEqual([camo, u, cdp, [...want]]);
+    }
+  }
+  // The capture builder's warm-up keeps the regular list.
+  expect(BROWSER_EXPANDED).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile');
+});
+
 test('wave 3 off: Chromium gets the switches it had before, byte for byte; on: the same less six', () => {
   // The browser fold's CHROMIUM_FLAGS and HEADFUL_FLAGS without wave 3 (its merge base in #3923, 9db4aa737^1,
   // which carries #3977's Media Router and the other members' switches), joined as the guest's chromium.flags.
@@ -1090,6 +1240,36 @@ test('wave 3 off: Chromium gets the switches it had before, byte for byte; on: t
   }
 });
 
+test('lean launch off: Chromium gets the switches it had before, byte for byte; on: the same with the omnibox popups\' WebUI off', () => {
+  // The lists every browser gets without the grant are main's, as the wave-3 test below pins them.
+  expect([sha(CHROMIUM_FLAGS.join(' ')), sha(HEADFUL_FLAGS.join(' '))]).toEqual(['57fdde4a310beafe', '79c2d24861c4ac9c']);
+  expect(LEAN_DISABLED_FEATURES).toEqual(['WebUIOmniboxPopup', 'WebUIOmniboxAimPopup']);
+  const list = (flags: readonly string[], k: string) => flags.find((f) => f.startsWith(k))!.slice(k.length).split(',');
+  for (const [off, on] of [[CHROMIUM_FLAGS, CHROMIUM_FLAGS_LEAN], [CHROMIUM_FLAGS_CAMO3, CHROMIUM_FLAGS_CAMO3_LEAN],
+    [HEADFUL_FLAGS, HEADFUL_FLAGS_LEAN], [HEADFUL_FLAGS_CAMO3, HEADFUL_FLAGS_CAMO3_LEAN]] as const) {
+    // Every other switch as it was, in order; the disabled features gain the two, at the end.
+    expect(on.filter((f) => !f.startsWith('--disable-features='))).toEqual(off.filter((f) => !f.startsWith('--disable-features=')));
+    expect(list(on, '--disable-features=')).toEqual([...list(off, '--disable-features='), ...LEAN_DISABLED_FEATURES]);
+    // Nothing a page reads moves: the Media Router stays on, the enabled features are the same.
+    expect(list(on, '--disable-features=')).not.toContain('MediaRouter');
+    expect(list(on, '--enable-features=')).toEqual(list(off, '--enable-features='));
+  }
+});
+
+test('the supervisor starts Chromium from the lean list only when the create asked for it, on either wave', () => {
+  expect(LIST_STEP_ENVS.has(LEAN_ENV)).toBe(true);
+  for (const [sup, off, offCamo, on, onCamo] of [
+    [BROWSER_SUPERVISOR, CHROMIUM_FLAGS, CHROMIUM_FLAGS_CAMO3, CHROMIUM_FLAGS_LEAN, CHROMIUM_FLAGS_CAMO3_LEAN],
+    [HEADFUL_SUPERVISOR, HEADFUL_FLAGS, HEADFUL_FLAGS_CAMO3, HEADFUL_FLAGS_LEAN, HEADFUL_FLAGS_CAMO3_LEAN]] as const) {
+    for (const [camo, l, want] of [['', '', off], ['', '1', on], ['3', '', offCamo], ['3', '1', onCamo], ['4', '1', onCamo], ['', '0', off], ['', 'yes', off]] as const) {
+      const got = listChosen(sup, { ...(camo ? { [CAMO_ENV]: camo } : {}), ...(l ? { [LEAN_ENV]: l } : {}) });
+      expect([camo, l, got]).toEqual([camo, l, [...want]]);
+    }
+  }
+  // The capture builder's warm-up and a live image's Chromium keep the regular list.
+  expect(BROWSER_EXPANDED).toContain('/usr/bin/chromium $(cat $R/chromium.flags) --user-data-dir=/run/pt-browser/warm-profile');
+});
+
 test('the supervisor starts Chromium with the wave-3 switches only when the create asked for wave 3 or 4', () => {
   const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes('cf=chromium.flags'))!;
   expect(line).toContain(`case "$${CAMO_ENV}" in 3|4)`);
@@ -1100,6 +1280,32 @@ test('the supervisor starts Chromium with the wave-3 switches only when the crea
   }
   expect(BROWSER_SUPERVISOR).toContain('/usr/bin/chromium $(cat $R/$cf)');
   expect(HEADFUL_SUPERVISOR).toContain('/usr/bin/chromium $(cat $R/$cf)');
+});
+
+/** The supervisor's list choice and list steps, run in sh over its guest bundle: the switches Chromium starts with. */
+function listChosen(sup: string, env: Record<string, string>): string[] {
+  const lines = sup.split('\n');
+  const at = lines.findIndex((l) => l.includes('cf=chromium.flags'));
+  const R = mkdtempSync(join(tmpdir(), 'list-'));
+  try {
+    for (const [k, v] of Object.entries(guestFiles(sup))) if (k.endsWith('.flags') || /^flags-[a-z]+\.sh$/.test(k)) writeFileSync(join(R, k), v);
+    const r = Bun.spawnSync(['sh', '-c', `${lines[at]}\n${lines[at + 1]}\ncat "$R/$cf"`], { env: { PATH: process.env.PATH!, R, ...env } });
+    if (r.exitCode !== 0) throw new Error(`list choice: ${r.stderr.toString()}`);
+    return r.stdout.toString().trim().split(/\s+/);
+  } finally { rmSync(R, { recursive: true, force: true }); }
+}
+
+test('list steps: the supervisor sources each one after it picks a list; with no step env set, Chromium gets the shipped list', () => {
+  for (const sup of [BROWSER_SUPERVISOR, HEADFUL_SUPERVISOR]) {
+    const lines = sup.split('\n');
+    const at = lines.findIndex((l) => l.includes('cf=chromium.flags'));
+    expect(lines[at + 1]).toBe('  for s in $R/flags-*.sh; do [ -f "$s" ] && . "$s"; done');
+    const files = guestFiles(sup);
+    for (const name of Object.keys(LIST_STEPS)) expect(files[name]).toBe(LIST_STEPS[name]);
+    expect(listChosen(sup, {})).toEqual(files['chromium.flags'].split(' '));
+    expect(listChosen(sup, { [CAMO_ENV]: '3' })).toEqual(files['chromium-camo3.flags'].split(' '));
+  }
+  expect(LIST_STEP_ENVS.size).toBe(Object.keys(LIST_STEPS).length);
 });
 
 test('the shipped init script: wave 3 strict, the script every other browser gets as it shipped before', () => {

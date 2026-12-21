@@ -23,11 +23,10 @@ const SITE = 'https://www.platinum.dev';
 export function guideProducts(f: GuideFeatures | null | undefined): Array<{ key: string; phrase: string; doc: string }> {
   const all = [
     { key: 'sandboxes', on: true, doc: '/docs/sandboxes',
-      phrase: 'sandboxes (microVMs that start in about 0.6 s; stop, resume or fork them)' },
+      phrase: 'sandboxes (microVMs that start in under a second; stop, resume or fork them)' },
     { key: 'browsers', on: !!f?.browsersEnabled, doc: '/docs/browsers', phrase: 'browsers that stay signed in between runs' },
     { key: 'volumes', on: !!f?.volumes, doc: '/docs/volumes', phrase: 'volumes that outlive sandboxes' },
     { key: 'templates', on: true, doc: '/docs/templates', phrase: 'templates from any Docker image' },
-    // The dashboard calls inference "AI Gateway" (owner call 12-07); the docs page and the API keep "inference".
     { key: 'inference', on: f?.namedInferenceEnabled !== false, doc: '/docs/inference',
       phrase: 'an AI gateway with an OpenAI-compatible API' },
     { key: 'runners', on: !!f?.runnersEnabled, doc: '/docs/runners', phrase: 'GitHub Actions runners' },

@@ -12,7 +12,7 @@ Everything else is in the code; read this when you're paged or planning a change
 | **CPU** | **5×** (env `PT_CPU_OVERCOMMIT`) | `host-agent::hostCapacity` reports `physical_cores × 5` to the CP | per-VM `CPUWeight=cpu×100` via cgroup. Fair-share when bursts collide; idle VMs cost ~0% |
 | **RAM** | **1× hard cap** | not overcommitted | per-VM cgroup `MemoryMax = ram_mb + max(256 MiB, ram_mb/16)`. Slack absorbs CH RSS + page tables + snapshot writeback |
 | **Disk** | **1× tracked** | `disk_allocated_gb = SUM(sandboxes.disk_gb)` | not enforced. Rootfs is sparse + reflinked, so apparent ≫ physical (live h2: 43 GiB logical / 493 GiB physical of 1 TiB) |
-| **GPU** | **1×** (exclusive) | VFIO passthrough; one BDF per VM | hard count in `vmGpuAssignments` |
+| **GPU** | **1×** (exclusive) | VFIO passthrough of whole devices (DEPLOY.md, GPU support) | `hosts.gpu_total - gpu_allocated` at placement; one owner per device on the host (host-agent `gpu.go`) |
 
 **The "we overcommit CPU but not RAM" rule** is correct *as a guarantee to the user*:
 - A user who requested 8 GiB gets 8 GiB they can actually fault into shmem.
@@ -286,6 +286,8 @@ non-request line, redacted.
 | `EDGE_TRUSTED_PEERS` | empty | The lane's CP addresses, as the host sees them (commas or spaces; addresses or CIDRs). Loopback is always trusted. Dev `151.115.144.133`, EU prod `51.158.243.127`, US prod `23.227.187.215` (2026-10-23: `ss` on every Dev/EU/US host and 15 min of request capture on every EU/US prod host saw no other legitimate peer, only scanners). A new or moved CP must be added here before it serves previews. |
 | `EDGE_HOST_ID` | written by `render-edge-env.sh` | This host's id. A route the edge reads from its own database for a sandbox placed on another host is refused (404 `sandbox-not-on-this-host`): guest addresses repeat across hosts (`apps/edge/src/hostBinding.ts`). Without it the edge logs `host check OFF` at start and routes as before. |
 | `EDGE_HOST_CHECK` | unset (enforce) | Break-glass for the above: `audit` logs and serves, `off` skips it. |
+| `EDGE_CP_TLS_PORT` | unset (off) | The CP's preview leg over TLS (`apps/edge/src/cpTls.ts`, `apps/api/src/edgeTls.ts`). The edge serves its `:80` handlers on this port too (suggested `18443`), with a P-256 key it makes in `/var/lib/platinum-edge/cp-tls` (never leaves the host) and a self-signed certificate for `cp.edge.pt.invalid`, which it publishes to its CP once bound (`POST /internal/hosts/self/edge-tls`, the per-host key). The CP pins exactly that certificate for this host. A roll runs `infra/scripts/ensure-edge-cp-tls-firewall.sh`, which sends the port to the `vsock_rpc` chain (the CP's addresses only) before the edge restarts. The CP uses it only with `flags.edge_tls` = `prefer` or `require` (default `off`). |
+| `EDGE_CP_TLS_DIR` | `/var/lib/platinum-edge/cp-tls` | Where that key and certificate live. |
 
 **Turning on `EDGE_PEER_GATE`, per lane.** Nothing on the CP changes, so
 there is no deploy order, but a wrong address refuses the CP and takes every
@@ -347,6 +349,8 @@ unit env and restarting the CP. No DB migration, no schema.
 | `PT_ORG_MUT_BURST` | 60 | per-org write burst |
 | `PT_ORG_PROC_IO_RATE` | 1000 | per-org process I/O req/s: `POST /v1/sandboxes/:id/processes/:handle/{stdin,resize,signal}`. Its own budget so keystrokes do not compete with creates for the 20 write tokens (99.3% of a week's prod refusals were stdin, 2026-10-17; org peak 79/s, so 200 was 2.5x headroom; raised to 1000 on 2026-10-18 after one org reached 213/s and the per-call audit row that made stdin expensive was folded per process). `0` disables. Admins exempt. 429 body `bucket: "org_proc_io"`. Gauges `platinum_org_proc_io_rate_per_s` / `_burst`. |
 | `PT_ORG_PROC_IO_BURST` | 2000 | per-org process I/O burst |
+| `PT_ORG_S3_WRITE_RATE` | 200 | per-org S3 object writes/s on the volume S3 API: each PutObject, CopyObject, DeleteObject and multipart call (a part's own bytes are free; UploadPartCopy is charged), and each 10 keys of a DeleteObjects or a lifecycle sweep. Its own budget, so an app storing small objects neither spends the `PT_ORG_MUT_RATE` tokens a sandbox create needs nor is held to 20 objects/s. Per org: `limits.org_overrides["<org>"].s3MutRatePerS` / `.s3MutBurst` (org admin patch fields; same maxima as `mutRatePerS` / `mutBurst`, 1000 and 10000; never from a tier). `0` disables. Refusal is S3 `503 SlowDown` with `Retry-After`. Gauges `platinum_org_s3_write_rate_per_s` / `_burst` (platform values); `/metrics` reason `org_s3_write`. |
+| `PT_ORG_S3_WRITE_BURST` | 400 | per-org S3 object write burst |
 | `PT_SBX_RPC_RATE` | 50 | per-sandbox guest-RPC req/s, shared by `/exec`, `/run-code`, `/logs` and every `/processes` route (one vsock channel; one bucket so alternating verbs cannot double the budget). `0` disables. Admins exempt. 429 body `bucket: "sandbox_rpc"`. The busiest prod sandbox peaked at 54 stdin writes in one second over a week, inside the burst. |
 | `PT_SBX_RPC_BURST` | 100 | per-sandbox guest-RPC burst |
 | `PT_AUTH_MAX_CONC` | 24 | max concurrent auth verifications in the `user` lane; `0` = unlimited (kill switch) |

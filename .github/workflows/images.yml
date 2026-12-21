@@ -70,6 +70,11 @@ jobs:
           if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref }}" = refs/heads/main ]; then publish=true; fi
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
+      # The jobs of one host share Docker Hub's limit on anonymous pulls. dockerd
+      # pulls the builder's image and the smoke test's; the builder pulls the rest.
+      - name: Public images through a mirror
+        run: bash infra/ci/hub-mirror.sh
+
       # The builder, and where the layer cache lives (infra/ci/image-builder.sh
       # says why): on a Platinum runner with a sticky disk, dockerd's own
       # BuildKit with its cache on the disk, plus the GitHub Actions cache for a
@@ -87,6 +92,10 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
         with:
           driver: ${{ steps.builder.outputs.driver }}
+          # Not read by dockerd's own BuildKit (driver docker), which has dockerd's mirrors.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Metadata (api)
         id: meta_api
@@ -242,7 +251,14 @@ jobs:
           echo "short=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
           echo "latest=$([ "$highest" = "$tag" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
+      - name: Public images through a mirror
+        run: bash infra/ci/hub-mirror.sh
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        with:
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6
         with:

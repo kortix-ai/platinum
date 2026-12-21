@@ -30,6 +30,8 @@ import { ARCHIVED_SETTLE_SECS } from '../src/billingMeter';
 import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
 import { inferenceVendorCheck } from '../src/inferenceVendorHealth';
 import { sharedfsHealthCheck } from '../src/sharedfsHealth';
+import { volApiHealthCheck, type VolApiLimits } from '../src/vol/volApiStats';
+import { globalReplicationCheck } from '../src/replicationAlert';
 
 export type Severity = 'critical' | 'warning';
 
@@ -41,6 +43,16 @@ export interface Alert {
   severity: Severity;
   message: string;
   count: number;
+  /** Opt-in, bounded probe context; kept out of the grouping message. */
+  evidence?: GuestProbeEvidence[];
+}
+
+export interface GuestProbeEvidence {
+  sandboxId: string;
+  hostId: string | null;
+  misses: number;
+  sampleAt: string;
+  unreadySince: string | null;
 }
 
 export interface Config {
@@ -120,6 +132,11 @@ export interface Config {
   runnerQueueP90Sec: number;
   runnerQueueP90WindowMin: number;
   runnerWebhookMinDeliveries: number;
+  /** Volume S3 API and shared volume file API, as the control planes count them (src/vol/volApiStats.ts). */
+  volApi: VolApiLimits;
+  /** sharedfs_kv_slow: metad commit latency EWMA and median read-version wait (ms) that warn. */
+  sharedfsKvCommitMs: number;
+  sharedfsKvGrvMs: number;
   webhookUrl: string;
 }
 
@@ -295,6 +312,26 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // A healthy start is well inside a minute; five is a queue customers feel.
     runnerQueueP90Sec:       num('PT_ALERT_RUNNER_QUEUE_P90_SEC', 300),
     runnerQueueP90WindowMin: num('PT_ALERT_RUNNER_QUEUE_P90_WINDOW_MIN', 15),
+    // Volume S3 API and the shared volume file API, from the counters every
+    // control plane writes once a minute (src/vol/volApiStats.ts; at most its
+    // RING_MIN, 15, minutes). Minimum counts keep a quiet region from paging
+    // on two failed calls. 5x a threshold is critical.
+    volApi: {
+      windowMin:     num('PT_ALERT_VOL_API_WINDOW_MIN', 10),
+      s3ErrPct:      num('PT_ALERT_VOL_S3_5XX_PCT', 5),
+      s3MinRequests: num('PT_ALERT_VOL_S3_MIN_REQUESTS', 20),
+      // small GET/HEAD/PUT (<= 8 MiB): a healthy one answers well inside a second
+      s3P95Ms:       num('PT_ALERT_VOL_S3_P95_MS', 2000),
+      s3MinLatency:  num('PT_ALERT_VOL_S3_MIN_LATENCY_SAMPLES', 20),
+      sfsFailPct:    num('PT_ALERT_VOL_SHAREDFS_FAIL_PCT', 5),
+      sfsBusyPct:    num('PT_ALERT_VOL_SHAREDFS_BUSY_PCT', 10),
+      sfsMinCalls:   num('PT_ALERT_VOL_SHAREDFS_MIN_CALLS', 20),
+    },
+    // A healthy FDB commits in a few ms and hands out read versions in about
+    // one; 100 ms of commit EWMA, or a 50 ms median GRV (ratekeeper throttling),
+    // is a store every shared-volume op is queueing behind.
+    sharedfsKvCommitMs:   num('PT_ALERT_SHAREDFS_KV_COMMIT_MS', 100),
+    sharedfsKvGrvMs:      num('PT_ALERT_SHAREDFS_KV_GRV_MS', 50),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -500,6 +537,8 @@ export interface Metrics {
   volCommitJsonLag: number;
   /** Orgs whose last block sweep aborted: nothing reclaimed or billed for them. */
   volSweepAborted: number;
+  /** Orgs none of whose live block volumes the sweep has measured for volSweepStaleHours: their stored-bytes estimates are not measured. */
+  volOrgsUnmeasured: number;
   /** Commits whose inline metadata is still only in Postgres after 5 minutes (the CP flushes at 30 s). */
   volMetaFlushLag: number;
   /** Volumes with a fast-acked block not in S3 after 5 minutes: it lives only on its writer and the L2 node. */
@@ -750,6 +789,7 @@ export interface GatherResult {
   runnerQueueDetail: string;
   /** 'org: L/C live runner VMs, N jobs waiting' for up to three orgs at their runner cap, else ''. */
   runnerCapDetail: string;
+  guestEvidence?: GuestProbeEvidence[];
   /** The check keys, in the exact order their queries were issued. The unit
    *  suite scripts a fake `sql` whose Nth call is the Nth check, so it needs
    *  this to bind scripted rows to metrics BY NAME. Without it, inserting a
@@ -1047,13 +1087,16 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // room is the fewest boxes any one of its CPU, RAM and disk allocations
     // can still take, the three clauses scheduler.ts places with. The CPU
     // ratio comes from app_config the same way (overcommit.cpu_alloc_ratio,
-    // 1.0 when absent, its registry default).
+    // 1.0 when absent, its registry default). A GPU host's RAM ratio is at most
+    // 1, as scheduler.ts places it (NO RAM OVERCOMMIT ON A GPU HOST): LEAST with
+    // 1 there, with +Infinity (no bound) everywhere else.
     ['fleetSlots', sql`SELECT COALESCE(SUM(FLOOR(GREATEST(LEAST(
-            (ram_total_mb::float8 * (SELECT COALESCE(
+            (ram_total_mb::float8 * LEAST((SELECT COALESCE(
                 (SELECT (value #>> '{}')::float8 FROM app_config
                   WHERE key = 'overcommit.ram_alloc_ratio'
                     AND jsonb_typeof(value) = 'number'),
-                ${cfg.ramAllocRatio}::float8))
+                ${cfg.ramAllocRatio}::float8)),
+                CASE WHEN gpu_total > 0 THEN 1::float8 ELSE 'Infinity'::float8 END)
               - ram_allocated_mb::float8) / ${cfg.boxRamMb}::float8,
             (cpu_total::float8 * (SELECT COALESCE(
                 (SELECT (value #>> '{}')::float8 FROM app_config
@@ -1933,6 +1976,12 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
         WHERE s3_written = false AND created_at < now() - interval '10 minutes'`],
     ['volSweepAborted', sql`SELECT COALESCE((SELECT (value->>'abortedCount')::int FROM region_state
         WHERE key = 'vol.gc.block_sweep'), 0) AS n`],
+    // Every run records each volume it measures (swept_at), so an org whose
+    // newest measurement is this old is one whose runs stopped (aborted
+    // every night, or never reached): prod 2026-12-01..15, Kortix.
+    ['volOrgsUnmeasured', sql`SELECT count(*)::int AS n FROM (SELECT org_id FROM volumes
+        WHERE driver = 'vold' AND fs_type = 'block' AND deleted_at IS NULL
+        GROUP BY org_id HAVING max(swept_at) < now() - make_interval(hours => ${cfg.volSweepStaleHours})) o`],
     ['volMetaFlushLag', sql`SELECT count(*)::int AS n FROM volume_commits
         WHERE meta_flushed = false AND created_at < now() - interval '5 minutes'`],
     ['volFastAckPendingStale', sql`SELECT count(DISTINCT volume_id)::int AS n FROM volume_pending_blocks
@@ -2026,12 +2075,23 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // sample must be fresh (the host is still reporting; a silent host is
     // host_silent's), and the box must have been running for two minutes, so a
     // guest that is still booting is not counted.
-    ['guestUnreachable', sql`SELECT count(*)::int AS n FROM sandboxes s
-        WHERE s.deleted_at IS NULL AND s.state = 'running'
+    // Count and evidence share one predicate and one snapshot. Do not copy the
+    // metadata blob: it can contain guest text. Only probe facts leave the DB.
+    ['guestUnreachable', sql`WITH affected AS (
+        SELECT s.id AS "sandboxId", s.host_id AS "hostId",
+               (s.metadata->'agent'->>'misses')::int AS misses,
+               s.metadata->'agent'->>'at' AS "sampleAt",
+               s.metadata->'agent'->>'unreadySince' AS "unreadySince"
+          FROM sandboxes s
+         WHERE s.deleted_at IS NULL AND s.state = 'running'
           AND s.metadata->'agent'->>'ready' = 'false'
           AND COALESCE((s.metadata->'agent'->>'misses')::int, 0) >= ${cfg.guestUnreachableMisses}
           AND (s.metadata->'agent'->>'at')::timestamptz > now() - interval '3 minutes'
-          AND COALESCE(s.started_at, s.created_at) < now() - interval '2 minutes'`],
+          AND COALESCE(s.started_at, s.created_at) < now() - interval '2 minutes')
+        SELECT count(*)::int AS n,
+          CASE WHEN (SELECT value = 'true'::jsonb FROM app_config WHERE key = 'flags.guest_unreachable_evidence')
+            THEN (SELECT jsonb_agg(d) FROM (SELECT * FROM affected ORDER BY misses DESC, "sandboxId" LIMIT 3) d)
+          END AS evidence FROM affected`],
     ['chStuckExits', sql`SELECT COALESCE(sum(jsonb_array_length(h.metadata->'chStuckExits')), 0)::int AS n FROM hosts h
         WHERE jsonb_typeof(h.metadata->'chStuckExits') = 'array' AND h.state <> 'gone'
           AND h.last_heartbeat > now() - interval '5 minutes'`],
@@ -2185,8 +2245,9 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, unreachableReadyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0, runnerQueueStuck: 0, runnerSpawnFailed: 0, runnerVmsLeaked: 0, runnerWebhookSilentSec: 0, runnerControllerAgeSec: 0, runnerQueueP90Sec: 0, runnerOrgsAtCap: 0 };
+  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, unreachableReadyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volOrgsUnmeasured: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0, runnerQueueStuck: 0, runnerSpawnFailed: 0, runnerVmsLeaked: 0, runnerWebhookSilentSec: 0, runnerControllerAgeSec: 0, runnerQueueP90Sec: 0, runnerOrgsAtCap: 0 };
   let diskDet = '';
+  let guestEvidence: GuestProbeEvidence[] | undefined;
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '', capDetail = '', runnerQueue = '', runnerCap = '';
   // Every check shares one run budget, settled in this same tick (see run()'s
@@ -2235,7 +2296,21 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
         const parsed = typeof n === 'string' ? Number(n) : Number(n);
         m.diskDaysToValve = Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
       }
-      else if (typeof n === 'number') m[key as keyof Metrics] = n;
+      else if (typeof n === 'number') {
+        m[key as keyof Metrics] = n;
+        if (key === 'guestUnreachable' && Array.isArray((r.value as any)?.[0]?.evidence)) {
+          // Creation metadata can predate the first heartbeat: a failed probe
+          // carries unreadySince forward. Never export that caller text verbatim.
+          const timestamp = (v: unknown) => {
+            const ms = typeof v === 'string' ? Date.parse(v) : NaN;
+            return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+          };
+          guestEvidence = (r.value as any)[0].evidence.map((e: GuestProbeEvidence) => ({
+            sandboxId: e.sandboxId, hostId: e.hostId, misses: e.misses,
+            sampleAt: timestamp(e.sampleAt)!, unreadySince: timestamp(e.unreadySince),
+          }));
+        }
+      }
       else { failed.push(key); console.error(`[alert-cron] check ${key} returned a malformed row`); }
     } else {
       failed.push(key);
@@ -2243,7 +2318,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     }
   });
   foldDerived(m);
-  return { metrics: m, failed, total: all.length, skipped, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, runnerQueueDetail: runnerQueue, runnerCapDetail: runnerCap, keys: all.map((c) => c[0]), checkMs, elapsedMs };
+  return { metrics: m, failed, total: all.length, skipped, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, runnerQueueDetail: runnerQueue, runnerCapDetail: runnerCap, guestEvidence, keys: all.map((c) => c[0]), checkMs, elapsedMs };
 }
 
 // Where alert-cron keeps its own bookkeeping, and why it moved.
@@ -3000,6 +3075,13 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `no CAS chunk sweep run has finished for ${Math.round(m.casSweepStaleSec / 3600)}h, so nothing is reclaiming dead chunks from S3. `
         + 'Check systemctl list-timers platinum-cas-gc.timer and journalctl -u platinum-cas-gc-tick; a timer stuck in "running" needs systemctl restart. '
         + `region_state 'cas.gc.sweep_report' holds the last run.` });
+  // Louder than an aborted run: these orgs' stored-bytes estimates are not
+  // measured, so their volume writes are judged on a capped guess (vol/service.ts
+  // staleCapped) and their storage is not billed.
+  if (m.volOrgsUnmeasured > 0)
+    alerts.push({ key: 'vol_org_unmeasured', severity: 'critical', count: m.volOrgsUnmeasured,
+      message: `${m.volOrgsUnmeasured} org(s) have had no volume measured by the block sweep for over ${cfg.volSweepStaleHours}h: their storage is not billed `
+        + `and their volume budgets are judged on an estimate. region_state 'vol.gc.block_sweep' -> abortedWhy says why; repair that, the estimate is not a steady state` });
   if (m.volSweepAborted > 0)
     alerts.push({ key: 'vol_sweep_aborted', severity: 'warning', count: m.volSweepAborted,
       message: `the last volume block sweep aborted for ${m.volSweepAborted} org(s): their unique_bytes (the bill) was not refreshed and `
@@ -3199,6 +3281,7 @@ export async function raiseAlerts(alerts: Alert[], scope = alertRegion()): Promi
       count: a.count,
       severity: a.severity,
       source: 'alert-cron',
+      ...(a.evidence ? { evidence: a.evidence } : {}),
       ...(scope.region ? { region: scope.region } : {}),
     });
   }
@@ -3290,6 +3373,10 @@ export interface RunDeps {
   inference?: (sql: postgres.Sql, cfg: { windowMin: number; unservedMin: number }) => Promise<Alert[]>;
   /** The shared-volume checks (main() passes sharedfsHealthCheck); unset = not checked. */
   sharedfs?: (sql: postgres.Sql) => Promise<Alert[]>;
+  /** Global-table replication into this region (main() passes globalReplicationCheck); unset = not checked. */
+  replication?: (sql: postgres.Sql) => Promise<Alert[]>;
+  /** The volume S3 API / shared volume file API counters (main() passes volApiHealthCheck); unset = not checked. */
+  volApi?: (sql: postgres.Sql, limits: VolApiLimits) => Promise<Alert[]>;
 }
 
 /** Stamp cordonAlertedAt on every ready+cordoned host that has not been
@@ -3577,7 +3664,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     const lastGood = await loadLastGood(sql);
     const reuse = slowChecksToReuse(lastGood, (deps.now ?? (() => new Date()))().getTime());
     enterPhase('checks');
-    const { metrics, failed, total, skipped, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, runnerQueueDetail, runnerCapDetail, checkMs, elapsedMs } = await gather(sql, cfg, CHECK_BUDGET_MS, new Set(reuse));
+    const { metrics, failed, total, skipped, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, runnerQueueDetail, runnerCapDetail, guestEvidence, checkMs, elapsedMs } = await gather(sql, cfg, CHECK_BUDGET_MS, new Set(reuse));
     const slowest = slowestChecks(checkMs);
     // Unconditional, and BEFORE any early return: the anchor has to be written
     // on the very first tick or no slope is ever computable, and it must keep
@@ -3614,6 +3701,8 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       const guestDisk = await trackGuestDiskFull(sql, cfg, nowMs);
       metrics.guestDiskFull = guestDisk.count;
       alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, guestDisk.detail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, runnerQueueDetail, runnerCapDetail);
+      const guestAlert = alerts.find((a) => a.key === 'guest_unreachable');
+      if (guestAlert && guestEvidence?.length) guestAlert.evidence = guestEvidence;
       alerts.push(...checksBlindAlert(failed, total, blindStreak, slowest, filled));
     }
   }
@@ -3638,6 +3727,26 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       alerts.push(...await deps.sharedfs(sql));
     } catch (e) {
       console.error('[alert-cron] sharedfs check failed:', (e as Error)?.message ?? e);
+    }
+  }
+  // Global-table replication into a regional database (src/replicationAlert.ts):
+  // 2026-12-10 the home database lost us-east's slot and nothing paged for 12 h.
+  // Its streak lives in region_state, so only on a tick where the database answered.
+  if (deps.replication && !alerts.some((a) => a.key === 'db_unreachable')) {
+    try {
+      alerts.push(...await deps.replication(sql));
+    } catch (e) {
+      console.error('[alert-cron] replication check failed:', (e as Error)?.message ?? e);
+    }
+  }
+  // The volume S3 API and the shared volume file API, as the control planes
+  // count them (src/vol/volApiStats.ts): 5xx share, small-object p95, failed
+  // and busy file API calls. The counters live in region_state.
+  if (deps.volApi && !alerts.some((a) => a.key === 'db_unreachable')) {
+    try {
+      alerts.push(...await deps.volApi(sql, cfg.volApi));
+    } catch (e) {
+      console.error('[alert-cron] volume API check failed:', (e as Error)?.message ?? e);
     }
   }
   if (alerts.length === 0) return alerts;
@@ -3791,7 +3900,7 @@ async function main() {
     process.exit(2);
   }
   try {
-    const raised = await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s) });
+    const raised = await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s, { kv: { commitMs: cfg.sharedfsKvCommitMs, grvMs: cfg.sharedfsKvGrvMs } }), replication: (s) => globalReplicationCheck(s), volApi: (s, l) => volApiHealthCheck(s, l) });
     enterPhase('heartbeat');
     await recordRunHeartbeat(sql, { ms: Date.now() - startedAt, alerts: raised.length,
       release: alertCronRelease(process.env.PT_SOURCE_VERSION), host: os.hostname() });

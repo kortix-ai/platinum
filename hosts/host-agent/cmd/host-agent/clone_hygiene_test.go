@@ -302,13 +302,14 @@ func TestStartCloneHygieneReportsANativeAgentOnlyWhenItAnswered(t *testing.T) {
 		t.Fatal("restoreCloneFrom must restamp the MAC by shell unless the org asked for fastNet AND the agent is native")
 	}
 	// Off by default: only the restore_clone payload's fastNet turns it on, and
-	// every other path (restoreClone, forks) restores with fastNet false.
+	// every other path (restoreClone, forks) restores with fastNet false (and no
+	// CPU headroom, restore_cpu_headroom.go, and no burst, cpu_burst.go).
 	if !strings.Contains(funcBody(t, readSource(t, "snapshot.go"), "func restoreClone("),
-		"return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false)") {
+		"return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false, 0, false, false, 0)") {
 		t.Fatal("restoreClone must restore without fastNet")
 	}
-	if !strings.Contains(readSource(t, "main.go"), "restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet)") {
-		t.Fatal("restore_clone must pass the payload's fastNet and nothing else")
+	if !strings.Contains(readSource(t, "main.go"), "restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine)") {
+		t.Fatal("restore_clone must pass the payload's fastNet, cpuHeadroom, execPriority, cpuMax, holesNative, deferChores and hotRefine and nothing else")
 	}
 }
 

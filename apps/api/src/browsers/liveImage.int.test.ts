@@ -80,7 +80,7 @@ beforeAll(async () => {
 // Every ready host qualifies (Intel with RDRAND) unless a test says otherwise.
 beforeEach(() => { __setFleetForTest([true]); __resetKeeperForTest(); });
 afterEach(async () => {
-  for (const k of [K.ORG_OVERRIDES, K.BROWSERS_LIVE_IMAGE, K.BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS]) __setConfigValueForTest(k, undefined);
+  for (const k of [K.ORG_OVERRIDES, K.BROWSERS_LIVE_IMAGE, K.BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS, K.BROWSERS_LIVE_IMAGE_ANY_CPU]) __setConfigValueForTest(k, undefined);
   __setFleetForTest(null);
   __resetKeeperForTest();
   setSystemTime();
@@ -207,6 +207,28 @@ describe('the home region keeps one live template per class', () => {
       expect(derives()).toEqual([]);
     }
     __setFleetForTest([true, true]);
+    await keepLiveTemplates();
+    expect(derives().length).toBe(2);
+  });
+
+  dbTest('on any CPU for an org that has live images: hosts that do not qualify are baked for; the grant alone, or with no ready host, bakes nothing', async () => {
+    await seed(PARENT, HOUR);
+    __setFleetForTest([false, false]);
+    // The grant alone (live images off): nothing to bake for.
+    __setConfigValueForTest(K.ORG_OVERRIDES, { org_zztest_live: { browserLiveImageAnyCpu: true } });
+    await keepLiveTemplates();
+    expect(derives()).toEqual([]);
+    // Live images for one org and the grant for another: still none.
+    __setConfigValueForTest(K.ORG_OVERRIDES, { org_zztest_live: { browserLiveImage: true }, org_zztest_other: { browserLiveImageAnyCpu: true } });
+    await keepLiveTemplates();
+    expect(derives()).toEqual([]);
+    // No ready host: none.
+    __setConfigValueForTest(K.ORG_OVERRIDES, { org_zztest_live: { browserLiveImage: true, browserLiveImageAnyCpu: true } });
+    __setFleetForTest([]);
+    await keepLiveTemplates();
+    expect(derives()).toEqual([]);
+    // Both for one org, on AMD hosts: one per class.
+    __setFleetForTest([false, false]);
     await keepLiveTemplates();
     expect(derives().length).toBe(2);
   });

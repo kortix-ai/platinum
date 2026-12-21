@@ -95,10 +95,10 @@ func dialCreateScopeBus(ctx context.Context, path string) (*nativeScopeConnectio
 }
 func (c *nativeScopeConnection) Close() { c.conn.Close() }
 
-func nativeCreateScope(ctx context.Context, unit string, pid, cpu, ramMb int) error {
-	return createScopeBus.admit(ctx, unit, pid, cpu, ramMb)
+func nativeCreateScope(ctx context.Context, unit string, pid, cpu, cpuMax, ramMb int) error {
+	return createScopeBus.admit(ctx, unit, pid, cpu, cpuMax, ramMb)
 }
-func (client *nativeScopeClient) admit(ctx context.Context, unit string, pid, cpu, ramMb int) (err error) {
+func (client *nativeScopeClient) admit(ctx context.Context, unit string, pid, cpu, cpuMax, ramMb int) (err error) {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -123,7 +123,7 @@ func (client *nativeScopeClient) admit(ctx context.Context, unit string, pid, cp
 			client.bus = nil
 		}
 	}()
-	props, err := nativeVMScopeProperties(pid, cpu, ramMb)
+	props, err := nativeVMScopeProperties(pid, cpu, cpuMax, ramMb)
 	if err != nil {
 		return err
 	}
@@ -173,11 +173,12 @@ func awaitNativeScopeJob(ctx context.Context, signals <-chan *dbus.Signal, job d
 	}
 }
 
-// vmScopeArgs is the shared source of limits; unknown properties fail closed.
-func nativeVMScopeProperties(pid, cpu, ramMb int) ([]nativeScopeProperty, error) {
+// vmScopeArgsCap is the shared source of limits; unknown properties fail closed.
+// cpuMax is a burst VM's threads (cpu_burst.go), cpu for every other VM.
+func nativeVMScopeProperties(pid, cpu, cpuMax, ramMb int) ([]nativeScopeProperty, error) {
 	prop := func(name string, v any) nativeScopeProperty { return nativeScopeProperty{name, dbus.MakeVariant(v)} }
 	p := []nativeScopeProperty{prop("PIDs", []uint32{uint32(pid)}), prop("CollectMode", "inactive-or-failed")}
-	for _, arg := range vmScopeArgs("native", cpu, ramMb) {
+	for _, arg := range vmScopeArgsCap("native", cpu, cpuMax, ramMb) {
 		if strings.HasPrefix(arg, "--slice=") {
 			p = append(p, prop("Slice", strings.TrimPrefix(arg, "--slice=")))
 			continue
@@ -224,7 +225,7 @@ func verifyNativeScopePID(pid int, unit string) error {
 	return fmt.Errorf("pid %d not in confirmed VM scope %s", pid, unit)
 }
 func startNativeCreateGate(argv []string, r *os.File, chLog *os.File, sandboxID string, cpu, ramMb int,
-	admit func(context.Context, string, int, int, int) error) (*exec.Cmd, error) {
+	admit func(context.Context, string, int, int, int, int) error) (*exec.Cmd, error) {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = sandboxChildProcessEnv()
 	cmd.ExtraFiles = []*os.File{r}
@@ -236,7 +237,8 @@ func startNativeCreateGate(argv []string, r *os.File, chLog *os.File, sandboxID 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	unit := fmt.Sprintf("pt-vm-%s-%d.scope", sandboxID, time.Now().UnixNano())
-	if err := admit(ctx, unit, cmd.Process.Pid, cpu, ramMb); err != nil {
+	// A burst VM (cpu_burst.go) is capped at its threads, as scopedCmd does.
+	if err := admit(ctx, unit, cmd.Process.Pid, cpu, vmCPUMaxFor(sandboxID, cpu), ramMb); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return nil, err

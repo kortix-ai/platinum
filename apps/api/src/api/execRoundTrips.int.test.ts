@@ -38,7 +38,7 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0, tls: { cert: hostA_CE
 } });
 process.env.PT_VSOCK_PROXY_PORT = String(server.port);
 process.env.PT_VSOCK_PROXY_CA = join(dir, 'ca.pem');
-const { sandboxesRoute, armExecRoutePrime, invalidateSbx } = await import('./sandboxes');
+const { sandboxesRoute, armExecRoutePrime, invalidateSbx, __sbxCachedForTests } = await import('./sandboxes');
 const { hostsRoute } = await import('./hosts');
 const { sandboxRegionRouter, prefetchSandboxRegion, __resetProxyDecisionCacheForTests } = await import('../crossRegionProxy');
 const { __setConfigValueForTest } = await import('../config');
@@ -108,6 +108,8 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   __setConfigValueForTest('limits.org_overrides', {});
+  __setConfigValueForTest('flags.billing_enforced', undefined);
+  __resetSandboxPoolForTests();
   if (DB_READY) {
     for (const id of ids) {
       await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id=${id}`;
@@ -212,3 +214,60 @@ dbTest('the region and address primes are dropped with the cache reset, and an e
 function camel(r: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(r).map(([k, v]) => [k.replace(/_([a-z])/g, (_, ch) => ch.toUpperCase()), v]));
 }
+
+// A WARM-POOL CLAIM (POST /v1/sandboxes answered from the org's pool, sandboxPool.ts): the claimed sandbox has
+// been running since it was pooled, so no host report primes it. With the setting on, the claim's own statement
+// returns the host address and region and the create primes them, and reads the row without waiting: the first
+// exec after the 201 waits for nothing. Prod 2026-12-09, a bench org: that first exec took 93-118 ms in the
+// control plane against ~50 ms for the next ones.
+const { bucketKey, __resetSandboxPoolForTests } = await import('../sandboxPool');
+const { normalizeToPublicRegion, landingRegionFor } = await import('../regions');
+const { makeCreditAccount } = await import('../test/factories');
+
+async function claimedFromPool(prime: boolean): Promise<string> {
+  __resetSandboxPoolForTests();
+  __resetProxyDecisionCacheForTests();
+  __setConfigValueForTest('flags.billing_enforced', false);
+  __setConfigValueForTest('limits.org_overrides', { [org]: { sandboxWarmPool: 2, ...(prime ? { execRoutePrime: true } : {}) } });
+  await pg`UPDATE templates SET org_id = NULL WHERE id = ${tpl}`;
+  const region = normalizeToPublicRegion(landingRegionFor(null, 'eu-west'));
+  const id = await makeSandbox(pg, { orgId: org, hostId: host, templateId: tpl }, { state: 'running', billedThrough: '2026-01-01T00:00:00Z' });
+  ids.push(id);
+  await pg`UPDATE sandboxes SET internal_ip = '10.9.0.4', created_at = now() - interval '30 seconds',
+             metadata = ${pg.json({ pool: true, pool_key: bucketKey({ templateId: tpl, cpu: 1, ramMb: 512, diskGb: 2, region }), keep: 'fill' })}
+           WHERE id = ${id}`;
+  const res = await app.request('/v1/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ template: tpl }) });
+  const body = await res.json() as any;
+  expect(res.status, JSON.stringify(body)).toBe(201);
+  expect(body).toMatchObject({ id, via: 'pool' });
+  return id;
+}
+
+dbTest('warm-pool claim, execRoutePrime off: its first exec waits for three reads in a row', async () => {
+  await makeCreditAccount(pg, org, 100_000_000).catch(() => {});
+  const id = await claimedFromPool(false);
+  const { rt, trace } = await firstExec(id);
+  expect(trace).toContain('host_region');
+  expect(trace).toContain('SELECT h.public_ip');
+  expect(rt, trace).toBe(3);
+});
+
+dbTest('warm-pool claim, execRoutePrime on: its first exec dials the host without waiting for the database', async () => {
+  const id = await claimedFromPool(true);
+  // The row read the claim started without waiting (a client's next request is a round trip away).
+  for (let i = 0; i < 100 && !__sbxCachedForTests(id); i++) await Bun.sleep(5);
+  expect(__sbxCachedForTests(id)).toBe(true);
+  const { rt, trace } = await firstExec(id);
+  expect(trace).not.toContain('host_region');
+  expect(trace).not.toContain('SELECT h.public_ip');
+  expect(rt, trace).toBe(0);
+});
+
+dbTest('warm-pool claim, execRoutePrime on: an exec sent before the row read lands waits for that one read only', async () => {
+  const id = await claimedFromPool(true);
+  invalidateSbx(id);     // as if the exec raced the claim's own read
+  const { rt, trace } = await firstExec(id);
+  expect(trace).not.toContain('host_region');
+  expect(trace).not.toContain('SELECT h.public_ip');
+  expect(rt, trace).toBe(1);
+});

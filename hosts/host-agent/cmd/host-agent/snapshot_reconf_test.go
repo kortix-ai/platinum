@@ -20,8 +20,12 @@ func TestGuestSendRetryOutlastsASlowGuest(t *testing.T) {
 		}
 		return nil
 	}
-	if err := guestSendRetry("sbx_slow", map[string]any{"op": "reconfigure_net"}, 30*time.Second); err != nil {
+	n, err := guestSendRetryN("sbx_slow", map[string]any{"op": "reconfigure_net"}, 30*time.Second)
+	if err != nil {
 		t.Fatalf("slow guest: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("slow guest: %d sends reported, want 3 (the early net settle falls back on more than one)", n)
 	}
 	if len(timeouts) != 3 || timeouts[0] != 2*time.Second || timeouts[1] != 4*time.Second || timeouts[2] != 8*time.Second {
 		t.Fatalf("attempt timeouts %v, want 2s 4s 8s", timeouts)
@@ -34,8 +38,12 @@ func TestGuestSendRetryOutlastsASlowGuest(t *testing.T) {
 		return errors.New("i/o timeout")
 	}
 	start := time.Now()
-	if err := guestSendRetry("sbx_dead", map[string]any{"op": "reconfigure_net"}, 300*time.Millisecond); err == nil {
+	n, err = guestSendRetryN("sbx_dead", map[string]any{"op": "reconfigure_net"}, 300*time.Millisecond)
+	if err == nil {
 		t.Fatal("dead guest answered")
+	}
+	if n != calls {
+		t.Fatalf("dead guest: %d sends reported, %d made", n, calls)
 	}
 	if calls < 2 || time.Since(start) > 2*time.Second {
 		t.Fatalf("dead guest: %d calls in %s", calls, time.Since(start))

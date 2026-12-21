@@ -1060,19 +1060,6 @@ html:is(.pt-dash-dark, .pt-boot-light) :is([role='tab'], [role='tablist'] > butt
 .dx-ref-terms summary::before { content: '+'; display: inline-block; width: 10px; color: var(--ui-muted); }
 .dx-ref-terms[open] summary::before { content: '−'; }
 
-/* An app's log console (AppsTab): fills the drawer under its controls instead of a fixed share of the window. */
-.app-console { height: calc(100dvh - 300px); min-height: 240px; }
-
-/* New app: the source radio cards (AppsTab). Hairline at rest, a step darker on hover, the text colour's outline and a
- * faint tint when chosen. The mark takes the text colour; colours and borders ease, nothing moves. */
-.na-source { border-color: var(--dx-line); color: var(--dx-text); background: transparent;
-  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease; }
-.na-source .na-source-mark { color: var(--dx-muted); transition: color 150ms ease; }
-@media (hover: hover) and (pointer: fine) { .na-source:hover { border-color: var(--dx-line-strong); } }
-.na-source:is([aria-checked='true'], [aria-pressed='true']) { border-color: var(--ui-head); background: color-mix(in srgb, var(--ui-head) 4%, transparent); }
-.na-source:is([aria-checked='true'], [aria-pressed='true']) .na-source-mark { color: var(--ui-head); }
-.na-source:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: 2px; }
-
 /* ── organization page (OrganizationTab.tsx, PlanPanel.tsx) ─────────────────
  * Built on the settings groups above. A group head can carry an action; member rows lead with the avatar;
  * a pool limit is a thin bar and its figure. */

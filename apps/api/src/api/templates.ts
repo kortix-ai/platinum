@@ -1,6 +1,7 @@
 import { isLiveBrowserTemplate } from '../browsers/liveTemplate';
 import { Hono } from 'hono';
 import { publicTemplate } from './publicShape';
+import { plainRepoUrl } from '../repoUrl';
 import type { Context } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
@@ -144,7 +145,13 @@ export const BUILD_HOST_TOLERANCE_S = 300;
 export async function pickHealthyBuildHost(
   region?: string | null,
   excludeHostId?: string | null,
-  opts: { avoidHostIds?: readonly string[] } = {},
+  // `forMove`: a queued build looking for a host that can run it now
+  // (buildMoveTarget). GPU hosts then rank last among the hosts that can, below
+  // the free-slot key too: above it, a full host without a GPU hid a GPU host
+  // with a free slot. The cordon stays first and nothing is filtered, so a move
+  // never leaves a live host's queue for a cordoned or stale host because the
+  // healthy ones are full.
+  opts: { avoidHostIds?: readonly string[]; forMove?: boolean } = {},
 ): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; stale: boolean } | null> {
   const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
@@ -190,12 +197,17 @@ export async function pickHealthyBuildHost(
   // minutes of joining. Each one was ratified with guest_kernel 6.8.0-100 and
   // then failed to boot on every general host ("cold-boot exhausted 3
   // host(s)"), and the builds ate capacity the pool exists to keep free.
-  // Then, in order (PROD 2026-10-24, one eu-west host took 8 builds in a row
+  // In order, below the cordon (PROD 2026-10-24, one eu-west host took 8 builds in a row
   // while others sat idle; one waited 73 min for a slot):
   //   1. not a host this build's lineage keeps failing on (buildScheduler.ts);
-  //   2. a free build slot (slots minus pending + in_progress builds);
-  //   3. the fewest open builds;
-  //   4. the freshest heartbeat.
+  //   2. not a GPU host (gpu_total > 0): a build needs no GPU, and the vCPUs and
+  //      RAM it holds for minutes there are a GPU create's (scheduler.ts
+  //      noGpuRank). A preference, so a fleet of GPU hosts only still builds,
+  //      and below 1, so a build does not go back to a host it fails on while a
+  //      GPU host is healthy. For a move, below 3 (`forMove` above);
+  //   3. a free build slot (slots minus pending + in_progress builds);
+  //   4. the fewest open builds;
+  //   5. the freshest heartbeat.
   // A host with no free slot is still a valid answer: the build waits there as
   // `pending` and reconcileQueuedBuilds moves it the moment another host frees.
   // Concurrent picks read the same loads, so a parallel burst can land on one
@@ -219,7 +231,9 @@ export async function pickHealthyBuildHost(
          AND ${dcs ? sqlExpr`hosts.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
        ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
                 ${avoid.length ? sqlExpr`(hosts.id = ANY(ARRAY[${sqlExpr.join(avoid.map((h) => sqlExpr`${h}`), sqlExpr`, `)}]::text[])) ASC,` : sqlExpr``}
+                ${opts.forMove ? sqlExpr`` : sqlExpr`(hosts.gpu_total > 0) ASC,`}
                 (${HOST_BUILD_SLOTS_SQL} - load.open > 0) DESC,
+                ${opts.forMove ? sqlExpr`(hosts.gpu_total > 0) ASC,` : sqlExpr``}
                 load.open ASC,
                 hosts.last_heartbeat DESC
        LIMIT 1`);
@@ -426,14 +440,17 @@ async function admitBaseTemplateBuild(
         .limit(1);
       if (collision) return { kind: 'existing', template: collision };
 
+      // An app's releases are not the org's templates: the app keeps a bounded
+      // number of them itself (apps/worker.ts). Counted, the cap stopped every
+      // app of an org after about ten deploys in all.
       const rows = await tx.execute(sqlExpr`
         SELECT count(*)::int AS count FROM templates
          WHERE org_id = ${auth.orgId} AND state IN ('ready', 'building')
-           AND build_spec->>'derived_from' IS NULL
+           AND build_spec->>'derived_from' IS NULL AND app_id IS NULL
       `) as any[];
       const used = Number(rows[0]?.count ?? 0);
       const cap = orgLimits(auth.orgId).templates;
-      if (used >= cap) return { kind: 'quota_exceeded', used, cap };
+      if (!values.appId && used >= cap) return { kind: 'quota_exceeded', used, cap };
       // Last, so a dedup or a quota refusal spends no build start (BUILD_START_PACE).
       const wait = takeBuildStart(auth);
       if (wait !== null) return { kind: 'paced', retryAfterS: wait };
@@ -595,11 +612,34 @@ export function inlineCaptureCondition(spec: ImageSpec): { cmd: string } | null 
 export const BAKER_GAVE_UP = 'stateful capture unmet';
 
 
-export async function resolveImageSpecToTemplate(
-  spec: ImageSpec,
-  auth: AuthCtx,
-  opts?: { waitTimeoutMs?: number },
-): Promise<{ templateId: string; built: boolean; hash: string }> {
+// ── THE INLINE LOOKUP CACHE (org setting spawnFewerRoundTrips; off by default) ─
+// A create with an image reads its inline template by name (`inline-<hash>`, per
+// org) before anything else can use it. That read was never cached, and it waited
+// for the credit gate's answer: one more sequential round trip on every such
+// create (prod: ~14 ms, and a request-pool connection while it runs). For an org
+// with the setting (the route decides, readInlineTemplate `mode`):
+//   - the read goes out beside the credit gate (api/sandboxes.ts); the gate still
+//     refuses first, and nothing but this read is sent before it has;
+//   - a READY row is kept per (org, name) for INLINE_CACHE_MS, aged from when its
+//     read was SENT. Only ready rows: building, failed and missing ones take the
+//     path they always did, read fresh every time.
+// A STALE ENTRY. A ready inline template stops being one only by deprecation (it
+// is renamed in the same UPDATE: DELETE /v1/templates/:id, the seed baker's reap,
+// the reconciler's retirements). The spawn transaction does not re-check the
+// template, so the route re-checks a cached answer with the by-id lookup it makes
+// anyway (lookupTemplate, its own 5 s cache): a row that is gone, not ready, or a
+// different row reads the inline template again, uncached, as before. A delete in
+// THIS process also drops the entry at once (forgetInlineTemplate). What remains
+// is the by-id lookup's own window, the one every by-id and by-name create
+// already has: a template deprecated on another control plane may still be
+// booted for up to 5 s.
+const INLINE_CACHE_MS = 5_000;
+type InlineHit = { id: string; capture: string | null; gaveUp: boolean; expires: number };
+const inlineCache = new Map<string, InlineHit>();
+
+/** The name, scope and cache key a spec's inline template is read under, computed once per create. */
+type InlineKey = { hash: string; region: string | null; contract: number; name: string; orgScope: AuthCtx['orgId']; cacheKey: string };
+function inlineKey(spec: ImageSpec, auth: AuthCtx): InlineKey {
   const hash = hashImageSpec(spec);
   const region = normalizeToPublicRegion(spec.region) ?? publicRegionForDatacenter(PT_REGION);
   // flags.inline_guest_contract: the guest contract joins the cache key, so a
@@ -610,10 +650,67 @@ export async function resolveImageSpecToTemplate(
   // Inline sandbox-image builds (POST /v1/sandboxes with body.image) are always
   // org-scoped — an implementation detail of that org's sandbox, never a global.
   const orgScope = auth.orgId;
+  return { hash, region, contract, name, orgScope, cacheKey: `${orgScope ?? '*'}:${name}` };
+}
+
+/** resolveImageSpecToTemplate's first read: the row, or (mode 'cached') a ready row kept from an earlier read. */
+export type InlineRead = { key: InlineKey; row?: typeof templates.$inferSelect; hit?: InlineHit };
+
+/**
+ * Read a spec's inline template by name, as resolveImageSpecToTemplate does
+ * first. `off`: exactly that read (an org without spawnFewerRoundTrips).
+ * `cached`: a kept ready row if one is under INLINE_CACHE_MS old, else the read,
+ * whose ready row is kept. `fresh`: the read, kept (a cached answer that failed
+ * its re-check). See THE INLINE LOOKUP CACHE.
+ */
+export async function readInlineTemplate(spec: ImageSpec, auth: AuthCtx, mode: 'off' | 'cached' | 'fresh'): Promise<InlineRead> {
+  const key = inlineKey(spec, auth);
+  if (mode === 'cached') {
+    const hit = inlineCache.get(key.cacheKey);
+    if (hit && hit.expires > Date.now()) return { key, hit };
+  }
+  const scope = key.orgScope ? eq(templates.orgId, key.orgScope) : sqlExpr`${templates.orgId} IS NULL`;
+  const sent = Date.now();
+  // Cache lookup: same org + same hash-derived name.
+  const [row] = await db.select().from(templates).where(and(eq(templates.name, key.name), scope)).limit(1);
+  if (mode !== 'off') {
+    if (row?.state === 'ready') {
+      if (inlineCache.size >= 10_000) inlineCache.clear();   // unbounded-growth backstop
+      inlineCache.set(key.cacheKey, {
+        id: row.id, capture: row.capture ?? null, gaveUp: (row.buildLogs ?? '').includes(BAKER_GAVE_UP), expires: sent + INLINE_CACHE_MS,
+      });
+    } else inlineCache.delete(key.cacheKey);
+  }
+  return { key, row };
+}
+
+/** Drop every kept inline answer naming this template (it was deprecated in this process). */
+export function forgetInlineTemplate(templateId: string): void {
+  for (const [k, v] of inlineCache) if (v.id === templateId) inlineCache.delete(k);
+}
+
+export async function resolveImageSpecToTemplate(
+  spec: ImageSpec,
+  auth: AuthCtx,
+  // read: the route's readInlineTemplate, sent beside its credit gate (spawnFewerRoundTrips); none = read here, uncached.
+  opts?: { waitTimeoutMs?: number; read?: Promise<InlineRead> },
+): Promise<{ templateId: string; built: boolean; hash: string; cached?: true }> {
+  const { key, row: existing, hit } = await (opts?.read ?? readInlineTemplate(spec, auth, 'off'));
+  const { hash, region, contract, name, orgScope } = key;
   const scope = orgScope ? eq(templates.orgId, orgScope) : sqlExpr`${templates.orgId} IS NULL`;
 
-  // Cache lookup: same org + same hash-derived name.
-  const [existing] = await db.select().from(templates).where(and(eq(templates.name, name), scope)).limit(1);
+  if (hit) {
+    // A kept ready row (THE INLINE LOOKUP CACHE): the ready answer below, from what that read saw. The
+    // stateful upgrade is sent once per kept row; its statement re-checks capture, as below.
+    if (hit.capture === 'none' && !hit.gaveUp && inlineStatefulEnabled(orgScope)) {
+      hit.capture = 'stateful';
+      void dbGlobal.update(templates).set({ capture: 'stateful', captureCondition: inlineCaptureCondition(spec) as never })
+        .where(and(eq(templates.id, hit.id), eq(templates.capture, 'none'),
+          sqlExpr`position(${BAKER_GAVE_UP} in coalesce(${templates.buildLogs}, '')) = 0`))
+        .catch((e) => console.warn(`[templates] ${hit.id}: making the inline template stateful: ${(e as Error).message}`));
+    }
+    return { templateId: hit.id, built: false, hash, cached: true };
+  }
 
   const waitMs = opts?.waitTimeoutMs ?? 300_000;
   if (existing?.state === 'ready') {
@@ -925,7 +1022,57 @@ export function templateDirName(orgId: string | null, name: string): string {
   return orgId == null ? name : `${orgId}__${name}`.toLowerCase();
 }
 
-export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+/**
+ * What an app's deploy adds to a build (apps/platform.ts), on the in-process
+ * request only: no request body can set it. `env` reaches the build's RUN steps
+ * and is never in the image; `envKey` changes whenever it does (host-agent
+ * build_env.go).
+ */
+export type AppBuild = { appId: string; commit: string | null; env: Record<string, string>; envKey: string };
+const appBuildPayload = (b: AppBuild | undefined) => (b
+  ? { appId: b.appId, ...(Object.keys(b.env).length ? { buildEnv: b.env, buildEnvKey: b.envKey } : {}) } : {});
+
+/**
+ * End every build of a template that is queued or runs, and have its host kill
+ * it. Returns how many. Found by the template, in the statement that ends it: a
+ * retry gives the command a new id (hosts.ts /commands/complete), and a pending
+ * one can be claimed, between a look and a write. finished_at makes a late
+ * /commands/complete a duplicate, so the reaper and the host change nothing more.
+ */
+export async function endBuildCommands(tpl: Pick<typeof templates.$inferSelect, 'id' | 'hostId' | 'orgId' | 'createdBy'>): Promise<number> {
+  const ended = await db.execute(sqlExpr`
+    UPDATE host_commands
+       SET status = 'failed', finished_at = NOW(),
+           error_message = 'cancelled by user'
+     WHERE op IN ${BUILD_PRODUCING_OPS_SQL}
+       AND payload->>'templateId' = ${tpl.id}
+       AND status IN ('pending', 'in_progress') AND finished_at IS NULL
+     RETURNING id, op, host_id, picked_at`) as any[];
+  for (const cmd of ended) {
+    const hostId = cmd.host_id ?? tpl.hostId;
+    if (hostId) await enqueueHostCommand({ hostId, sandboxId: null, op: 'template.build_cancel', payload: { templateId: tpl.id } });
+    // Bill the CPU the build already burned before the SIGKILL. Without this,
+    // a start→cancel loop is unmetered free compute on the shared build fleet:
+    // the /commands/complete ratify path (hosts.ts) only meters ready /
+    // tenant-fault builds, and the finished_at we just set makes a late
+    // completion a no-op there. Only a build that was picked up (a never-claimed
+    // 'pending' one burned nothing). Wall-clock picked_at→now; no host-reported
+    // active window survives the kill, so wall-clock stands, exactly as it does
+    // for an agent too old to report one. Idempotent on the command id, so a
+    // concurrent ratify/stall meter never double-bills. Fired off the response
+    // path (like ratify): a metering slip must not fail a cancel the user asked for.
+    if (cmd.picked_at) {
+      void import('../buildMetering').then(({ meterTemplateBuild }) => meterTemplateBuild({
+        commandId: cmd.id, op: cmd.op, templateId: tpl.id,
+        orgId: tpl.orgId ?? null, userId: tpl.createdBy ?? null,
+        pickedAt: new Date(cmd.picked_at), finishedAt: new Date(), outcome: 'cancelled',
+      })).catch((e: any) => console.error(`[build-billing] cancel ${cmd.id} not metered: ${e?.message ?? e}`));
+    }
+  }
+  return ended.length;
+}
+
+export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: AppBuild } }>()
   .get('/', async (c) => {
     const auth = c.get('auth');
     // finiteInt, not parseInt: `?limit=abc` was NaN, and drizzle drops a NaN
@@ -1254,6 +1401,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       captureCondition: body.capture_condition ?? body.captureCondition ?? null,
       captureEnv: body.capture_env ?? null,
       buildLogs: '',
+      appId: c.get('appBuild')?.appId ?? null,
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
     if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
@@ -1516,6 +1664,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       captureCondition: body.capture_condition ?? null,
       captureEnv: body.capture_env ?? null,
       buildLogs: '',
+      appId: c.get('appBuild')?.appId ?? null,
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
     if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
@@ -1533,6 +1682,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         rootfsPath: expectedRootfs,
         // RUN --mount=type=cache sees only this org's caches (buildCacheScope.ts).
         cacheScope: buildCacheScope(scope.orgId),
+        ...appBuildPayload(c.get('appBuild')),
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
@@ -1582,6 +1732,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
+    // The build clones the address it was given, a credential in it included. What
+    // is kept of it, on the template and in the audit log, is the address alone.
+    const shownRepo = plainRepoUrl(body.repo);
+
     const tplId = `tpl_${ulid()}`;
     const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
@@ -1596,12 +1750,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       rootfsPath: expectedRootfs,
       defaultCpu: body.default_cpu, defaultRamMb: body.default_ram_mb, defaultDiskGb: body.default_disk_gb,
       state: 'building',
-      image: `git:${body.repo}`.slice(0, 256),
+      image: `git:${shownRepo}`.slice(0, 256),
       entrypoint: null,
       capture: 'none',
       captureCondition: null,
       captureEnv: null,
       buildLogs: '',
+      appId: c.get('appBuild')?.appId ?? null,
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
     if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
@@ -1617,10 +1772,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         rootfsPath: expectedRootfs,
         // RUN --mount=type=cache sees only this org's caches (buildCacheScope.ts).
         cacheScope: buildCacheScope(scope.orgId),
+        commit: c.get('appBuild')?.commit ?? '',
+        ...appBuildPayload(c.get('appBuild')),
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
-      metadata: { name: body.name, source: 'git', repo: body.repo, ref: body.ref ?? null } });
+      metadata: { name: body.name, source: 'git', repo: shownRepo, ref: body.ref ?? null } });
     return c.json({
       id: tplId, name: body.name, state: 'building',
       message: 'build queued — poll GET /v1/templates for state=ready (or failed with build_logs)',
@@ -1966,63 +2123,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (tpl.state !== 'building') {
       return c.json({ id, state: tpl.state, cancelled: false, message: 'template is not building — nothing to cancel' });
     }
-    // Find the live build command (if any) so we can (a) terminalize it and (b)
-    // learn which host to send the kill to. A stuck row whose command already went
-    // terminal (host lost / visibility timeout) has no live command — we still flip
-    // the template to failed so it's deletable (parity with DELETE's escape hatch).
-    const live = await db.execute(sqlExpr`
-      SELECT id, host_id, op, picked_at FROM host_commands
-       WHERE op IN ${BUILD_PRODUCING_OPS_SQL}
-         AND payload->>'templateId' = ${id}
-         AND status IN ('pending', 'in_progress')
-       ORDER BY created_at DESC
-       LIMIT 1`) as any[];
-    const cmd = live[0];
-    if (cmd) {
-      // Terminalize the command so the reconciler's reaper won't re-fire and a late
-      // /commands/complete lands as a finished-row duplicate. finished_at set so the
-      // idempotency guard in commands/complete short-circuits. RETURNING host_id
-      // re-reads the CURRENT owner: a 'pending' command can be claimed by a host (and
-      // its host_id set) in the window between the SELECT above and this UPDATE — the
-      // build then starts there. Reading host_id from the UPDATE (not the stale SELECT
-      // row) guarantees we send the SIGKILL to whoever actually holds the build, so a
-      // just-claimed build can't run on uncancelled.
-      const term = await db.execute(sqlExpr`
-        UPDATE host_commands
-           SET status = 'failed', finished_at = NOW(),
-               error_message = 'cancelled by user'
-         WHERE id = ${cmd.id} AND finished_at IS NULL
-         RETURNING host_id, picked_at`) as any[];
-      // Signal the host to SIGKILL the running build pgroup for this template.
-      const hostId = term[0]?.host_id ?? cmd.host_id ?? tpl.hostId;
-      if (hostId) {
-        await enqueueHostCommand({
-          hostId, sandboxId: null,
-          op: 'template.build_cancel',
-          payload: { templateId: id },
-        });
-      }
-      // Bill the CPU the build already burned before the SIGKILL. Without this,
-      // a start→cancel loop is unmetered free compute on the shared build fleet:
-      // the /commands/complete ratify path (hosts.ts) only meters ready /
-      // tenant-fault builds, and the finished_at we just set makes a late
-      // completion a no-op there. Only when WE won the terminalize race (term has
-      // a row) and the build had actually been picked up (picked_at set — a
-      // never-claimed 'pending' build burned nothing). Wall-clock picked_at→now;
-      // no host-reported active window survives the kill, so wall-clock stands,
-      // exactly as it does for an agent too old to report one. Idempotent on the
-      // command id, so a concurrent ratify/stall meter never double-bills. Fired
-      // off the response path (like ratify) — a metering slip must not fail a
-      // cancel the user asked for.
-      const pickedAt = term[0]?.picked_at ? new Date(term[0].picked_at) : null;
-      if (term.length && pickedAt) {
-        void import('../buildMetering').then(({ meterTemplateBuild }) => meterTemplateBuild({
-          commandId: cmd.id, op: cmd.op, templateId: id,
-          orgId: tpl.orgId ?? null, userId: tpl.createdBy ?? null,
-          pickedAt, finishedAt: new Date(), outcome: 'cancelled',
-        })).catch((e: any) => console.error(`[build-billing] cancel ${cmd.id} not metered: ${e?.message ?? e}`));
-      }
-    }
+    const ended = await endBuildCommands(tpl);
     // Flip the template to failed with a cancel note so it's now deletable. Guard
     // on state='building' so we never clobber a build that raced to ready/failed in
     // the meantime, and never resurrect a deprecated row.
@@ -2033,8 +2134,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).where(and(eq(templates.id, id), eq(templates.state, 'building')))
       .returning({ id: templates.id });
     await audit(c, 'template.build_cancelled', { resourceType: 'template', resourceId: id,
-      metadata: { cancelled: flipped.length > 0, killed_command: !!cmd } });
-    return c.json({ id, state: 'failed', cancelled: flipped.length > 0, killedCommand: !!cmd });
+      metadata: { cancelled: flipped.length > 0, killed_command: ended > 0 } });
+    return c.json({ id, state: 'failed', cancelled: flipped.length > 0, killedCommand: ended > 0 });
   })
 
   // DELETE /v1/templates/:id  — org users can delete their own templates to free
@@ -2098,6 +2199,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (and its templateId) intact for audit while releasing the original name.
     const freedName = `${tpl.name}__deleted_${id.slice(4, 12)}`;
     await dbGlobal.update(templates).set({ state: 'deprecated', name: freedName }).where(eq(templates.id, id));
+    forgetInlineTemplate(id);   // THE INLINE LOOKUP CACHE: this process never serves it again
     // A build no host ever worked on left nothing on any host: it never became
     // ready (so no warm snapshot and no derived child), has no CAS manifest,
     // and no host ever posted /build-logs for it (every accepted post stamps
@@ -2112,14 +2214,17 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // reaper (different directory tree), so drop them explicitly.
     // The hosts' commands are independent: queued TEMPLATE_DELETE_FANOUT at a
     // time, not one host after another (see evictRootfs).
+    // Each with the burst captures of it the host reports (seedBaker.ts snapshotDropNames): an older agent drops
+    // only some of them with it.
     const dropSnapshots = async (tplIds: string[]) => {
       if (!tplIds.length) return;
-      const ready = await db.execute(sqlExpr`SELECT id FROM ${hosts} WHERE state = 'ready'`);
-      const commands = (ready as any[]).flatMap((h) => tplIds.map((t) => ({ hostId: h.id as string, t })));
-      await forEachBounded(commands, TEMPLATE_DELETE_FANOUT, ({ hostId, t }) => enqueueHostCommand({
+      const { snapshotDropNames } = await import('../seedBaker');
+      const ready = await db.execute(sqlExpr`SELECT id, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps FROM ${hosts} WHERE state = 'ready'`);
+      const commands = (ready as any[]).flatMap((h) => tplIds.flatMap((t) => snapshotDropNames(`stateful-${t}`, h.snaps).map((name) => ({ hostId: h.id as string, name }))));
+      await forEachBounded(commands, TEMPLATE_DELETE_FANOUT, ({ hostId, name }) => enqueueHostCommand({
         hostId, sandboxId: null,
         op: 'template.drop_snapshot',
-        payload: { name: `stateful-${t}` },
+        payload: { name },
       }));
     };
     await dropSnapshots(tpl.capture === 'stateful' && !neverOnAHost ? [id] : []);

@@ -1,0 +1,122 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "guest-tmp-no-flush",
+  "pr": 4584,
+  "commit": "6cb226f9e3d545e045b52d692c01bd453425ed22",
+  "claim": "With flags.guest_tmp_no_flush a guest's /tmp no longer flushes the host disk on fsync: a 4 KiB write + fdatasync 3.17 -> 0.08 ms on Prod us-east, 14.5 -> 0.20 ms on Dev.",
+  "metrics": [
+    {
+      "name": "4 KiB write + fdatasync on /tmp, mean of 50 per run, median run: Prod us-east 1 vCPU / 1 GB guest on the EPYC 7452 host",
+      "unit": "ms",
+      "before": 3.17,
+      "after": 0.08,
+      "n_before": 3,
+      "n_after": 2,
+      "where": "prod",
+      "source": "micro.c (pwrite 4 KiB + fdatasync, 50 times, on /tmp) in a bench-org node22-us sandbox, 2026-12-15 01:0xZ; runs 3.22, 3.04, 3.17 ms; after: the same remount this change makes (mount -o remount,nobarrier /tmp) done by hand in that guest, no host or config change: 0.08, 0.08 ms. The root disk's own (/var/tmp): 1.65 ms"
+    },
+    {
+      "name": "4 KiB write + fdatasync on /tmp, mean of 50 per run, median run: Dev 1 vCPU / 1 GB node:22 guest, 20 GB disk",
+      "unit": "ms",
+      "before": 14.54,
+      "after": 0.2,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "source": "micro.c on /tmp in sbx_01M9VMDQAEPK60CCP5AE94HJ11 (api-dev, host E3-1240 v3), 2026-12-15 01:1x-01:3xZ; before 17.40, 17.73, 14.54, 12.63, 13.96 ms; after 0.17, 0.20, 0.18 ms with the on script guestTmpFlushScript() generates at 158db34a6 and 0.22, 0.23 ms with the same remount by hand"
+    },
+    {
+      "name": "SQLite suite on /tmp, synchronous=FULL with a rollback journal: suite total, median: Dev 1 vCPU guest",
+      "unit": "ms",
+      "before": 1555,
+      "after": 1211,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "source": "one node process (node:sqlite) on /tmp/bench.db: 5,000 sequential and 20,000 batch inserts, range and LIKE queries, updates, deletes, transaction inserts, aggregates, a join and 4 reader threads; same guest as above; before 1788, 1584, 1449, 1555, 1433; after 1177, 1211 (remount by hand), 1151, 2169, 1233 (generated script; 2169 ran while the Dev host was busy: its LIKE phase 2.5x the others)"
+    },
+    {
+      "name": "SQLite suite on /tmp, WAL with synchronous=NORMAL and 250,000 rows (8 MB cache): suite total, median: Dev 1 vCPU guest",
+      "unit": "ms",
+      "before": 17581,
+      "after": 16047,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "source": "the same suite at 50,000 + 200,000 rows; before 17477, 19490, 17434, 17581, 17582; after 16047, 15881 (by hand), 22439 (busy host), 16534, 15999 (generated script); updates + deletes + transaction inserts about 1,250 ms before and about 200 ms after"
+    },
+    {
+      "name": "SQLite suite on /tmp, synchronous=FULL, rollback journal: suite total: Prod us-east 1 vCPU guest, EPYC 7452",
+      "unit": "ms",
+      "before": 1213,
+      "after": 1143,
+      "n_before": 3,
+      "n_after": 2,
+      "where": "prod",
+      "source": "the same suite in the bench-org node22-us sandbox, 2026-12-15 01:0xZ; before 1215, 1210, 1213; after (the remount by hand) 1151, 1136. The WAL suite moved about 45 ms of 3,000, inside its noise: it is CPU-bound (LIKE scans and reader-thread startup)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/guest_tmp_flush_test.go::TestGuestTmpFlushFollowsTheFlag",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -count=3 -run 'TestGuestTmp|TestGuestBaseline|TestGuestSysctl' ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With guestTmpFlushScript() removed from guestBaselineScript, 5 of 14 subtests failed, e.g. on: the pt-tmp /tmp is remounted nobarrier: mount calls [], want exactly \"-o remount,rw,nosuid,nodev,relatime,nobarrier /dev/loop0 /tmp\"; off: a pt-tmp /tmp without flushes gets them back: mount calls [], want exactly \"-o remount,rw,nosuid,nodev,relatime,barrier /dev/loop0 /tmp\"."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/guest_tmp_flush_test.go::TestGuestTmpNoFlushHeartbeatField",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -count=3 -run 'TestGuestTmp|TestGuestBaseline|TestGuestSysctl' ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the heartbeat's noteGuestTmpNoFlush(resp.GuestTmpNoFlush) call removed from main.go: guest_tmp_flush_test.go:186: the heartbeat does not apply guestTmpNoFlush."
+    },
+    {
+      "id": "verify/giga/checks_guest_tmp_flush.py::guest.tmp_no_flush",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_guest_tmp_flush: 14 pass; the registered check run end to end against a fake control plane and guest: this agent passes, an agent that ignores the flag fails, one that never reverts fails, a fresh boot and a tmpfs /tmp skip, the flag is put back every time. Live: the lane's per-PR dynamic run.",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "A guest whose /tmp stays barrier with the flag on (an agent without guest_tmp_flush.go): Fail 'on: the flag is on but /tmp is mounted nodev,nosuid,relatime,rw'; on main the check module does not exist."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "6cb226f9e3d545e045b52d692c01bd453425ed22",
+      "result": "pass",
+      "detail": "The on and off scripts guestTmpFlushScript() generates and the whole guestBaselineScript, flag on and off, ran in a Dev node:22 guest: each changed /tmp once with one line, a rerun printed nothing, rw,nosuid,nodev,relatime kept, also with an fstab /tmp line (tmpfs, noexec, size=100m; at 158db34a6); a synchronous 4 KiB /tmp write 9,576 us with flushes, 86-154 us without. Dev runs main's agent: the heartbeat path was not exercised.",
+      "source": "scripts dumped from the package and run through POST /v1/sandboxes/sbx_01M9VMDQAEPK60CCP5AE94HJ11/exec on api-dev, 2026-12-15 01:3x-02:2xZ"
+    },
+    {
+      "kind": "ci",
+      "commit": "6cb226f9e3d545e045b52d692c01bd453425ed22",
+      "result": "pass",
+      "detail": "On this commit: the host-agent tests above pass under go1.26.10, go vet and gofmt clean, CI's cmd-rest part of ./cmd/host-agent passes (with CI's umask 022); apps/api tsc --noEmit exits 0 and the config tests (40) pass; the giga module loop's 173 modules pass (test_dynamic_cases on a rerun alone, a wall-clock test that failed under load).",
+      "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=4096 bunx tsc --noEmit; the tests.yml giga module loop run locally"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the live giga check guest.tmp_no_flush on hosts running this agent",
+      "why": "Dev and Prod run the agent from before this change; the lane's per-PR dynamic run and the pre-prod gate run it once the PR is admitted."
+    },
+    {
+      "what": "the pre-prod gate run on this head",
+      "why": "The lane runs it after ready-for-test; with the flag off everywhere the baseline touches no /tmp, so it exercises the old behaviour."
+    },
+    {
+      "what": "the effect on Prod with the flag on through the agent",
+      "why": "It needs this release, a host roll and the flag. The Prod numbers above are the same remount made by hand in a guest of the bench org."
+    }
+  ],
+  "rollback": "Set flags.guest_tmp_no_flush to false (PUT /internal/admin/config/flags.guest_tmp_no_flush {\"value\":false}) and let it reach the hosts (about 25 s): each guest gets its /tmp flushes back at its next restore or resume, and every boot recreates /tmp. Then revert if wanted; no schema or API change.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/guest_tmp_flush.go",
+    "hosts/host-agent/cmd/host-agent/guest_baseline.go",
+    "apps/api/src/config.ts",
+    "verify/giga/checks_guest_tmp_flush.py"
+  ]
+}

@@ -1,0 +1,169 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "restore-holes-native",
+  "pr": 4597,
+  "commit": "e50d289a8daba3169f976416bb294ce9064af93b",
+  "claim": "With restoreHolesNative and CH 0013, a restored browser's all-hole memory blocks skip the userfault handler: Dev create to first CDP answer p50 1540 -> 1457 ms, p90 1660 -> 1570 ms.",
+  "metrics": [
+    {
+      "name": "Dev browser create to first CDP answer, E5-2640 v3 host, 2 vCPU, CH 0001-0013, recorded list, THP advise",
+      "unit": "ms p50",
+      "before": 1540,
+      "after": 1457,
+      "n_before": 16,
+      "n_after": 16,
+      "where": "dev",
+      "source": "scratch probe.py (POST https://api-dev.platinum.dev/v1/browsers {\"name\":\"pdev-holes-ab2\"}, raw WebSocket upgrade to cdp_url, Browser.getVersion, guest exec of gtl.js and integrity.sh, DELETE) x51 on 2026-12-15 13:08-13:18Z; on Dev host 51.159.110.159 hn_dev.sh run stateful-tpl_01M9TY35HSYA6NRYS77KKVFHCY w:2,off:8,on:8,off:8,on:8 toggled uffd-holes-native beside the template's memory-ranges per block and logged each restore's ch.log and CH VmRSS/RssShmem; joined by sandbox id (an_hn.py); off 1483-1725, on 1346-1694"
+    },
+    {
+      "name": "the same, p90",
+      "unit": "ms p90",
+      "before": 1660,
+      "after": 1570,
+      "n_before": 16,
+      "n_after": 16,
+      "where": "dev",
+      "source": "same run as above (an_hn.py)"
+    },
+    {
+      "name": "Dev release to first CDP client let through (cdp-proxy timing injector=), same A/B",
+      "unit": "ms p50",
+      "before": 862,
+      "after": 794,
+      "n_before": 16,
+      "n_after": 16,
+      "where": "dev",
+      "source": "same run; guest /var/log/pt-app.log '[cdp-proxy] timing ... injector=' per browser; p90 958 -> 880; Chromium's renderer started at p50 631 -> 540 ms after the release; create p50 729 -> 678"
+    },
+    {
+      "name": "Dev demand faults per browser restore (ch.log 'UFFD handler: prefault done ... served='), same A/B",
+      "unit": "pages p50",
+      "before": 6260,
+      "after": 2590,
+      "n_before": 16,
+      "n_after": 16,
+      "where": "dev",
+      "source": "same run; ch.log of each restore read by hn_dev.sh before the teardown: off 3919-10457, on 1702-3730; with the marker CH logged 'holes served by the kernel: registered 5 data span(s), 1117782016 of 2147483648 bytes (0 region(s) whole); 6132 of 20337 wake-up pages kept'"
+    },
+    {
+      "name": "Dev CH resident shared memory 1 s after a browser restore's prefault, same A/B",
+      "unit": "MiB p50",
+      "before": 1244,
+      "after": 1245,
+      "n_before": 16,
+      "n_after": 16,
+      "where": "dev",
+      "source": "same run; /proc/CH_PID/status RssShmem read by hn_dev.sh 1 s after 'prefault done': off 1269700-1279116 kB, on 1269200-1282296 kB (VmRSS off 1279112-1288568, on 1277560-1290732 kB)"
+    },
+    {
+      "name": "Dev guests with a kernel fault or memory differing from disk after the restore",
+      "unit": "browsers",
+      "before": 0,
+      "after": 0,
+      "n": 51,
+      "where": "dev",
+      "source": "same run; integrity.sh in each guest: dmesg BUG/Oops/general protection fault count, sha256 of /opt/chrome-for-testing/chromium and /usr/local/bin/node through the page cache and with dd iflag=direct: 51 of 51 'integrity faults=0 chromium_same=1 node_same=1' (19 of them with the marker)"
+    },
+    {
+      "name": "Prod us-node1 (EPYC 7452) browser restore: userfault pages while Chromium starts, of them snapshot holes",
+      "unit": "pages/restore",
+      "before": 12926,
+      "n": 4,
+      "where": "prod",
+      "source": "read-only bpftrace on us-node1 2026-12-15 11:51Z (kprobe:handle_userfault per CH mm, tracepoint:kvm:kvm_page_fault), four bench-lab us-east browser restores replaying the template's 24,043-page list: 12,565-13,371 userfault pages, 4,115-4,576 in snapshot holes (lseek SEEK_DATA/SEEK_HOLE of each clone's memory-ranges), 81-100% the same pages from restore to restore"
+    },
+    {
+      "name": "Prod us-node1 browser restore: 4 KiB nested page faults (kvm_page_fault) in its first 0.9 s",
+      "unit": "faults/restore",
+      "before": 76500,
+      "n": 4,
+      "where": "prod",
+      "source": "same bpftrace run: 76,303-76,799 level-1 SPTEs (kvmmmu:kvm_mmu_set_spte), 16-19 at level 2; 20,067-20,097 of the faults in GPA 1-1.125 GiB, the hole region fresh guest memory comes from"
+    },
+    {
+      "name": "Prod us-node1 browser: Chromium start after the restore's release (renderer started / first CDP client let through)",
+      "unit": "ms p50",
+      "before": 623,
+      "n": 14,
+      "where": "prod",
+      "source": "scratch probe.py against https://us-east.api.platinum.dev as the bench-lab org (User-Agent sbx-bench/1.0), guest gtl.js timeline relative to the hold's release (prestart/release.env mtime): zygote +182, GPU +262, renderer +493, injector= 623 (p50, n=14, 2026-12-15 11:22-11:51Z); OVH Ryzen 9950X3D: +48, +109, +173, 221 (n=13); Chromium killed and restarted in the same us-node1 guest after the prefault with a fresh profile (trest.js): ready 304 ms p50 (n=6)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/holes_native_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -count=1 -run 'HolesNative|ExecPriority|CloneHygiene|RestorePrelaunch|RestoreClone|CaptureFreeze|TemplateHot|RestoreCPUHeadroom|CpuBurst' ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With holesNativePrepare's marker write removed: FAIL TestHolesNativeMarkerWhenAskedAndCHReadsIt 'no marker for a restore that asked: stat .../uffd-holes-native: no such file or directory'."
+    },
+    {
+      "id": "infra/ch/patches/0013-vmm-serve-snapshot-holes-natively.patch",
+      "kind": "unit",
+      "command": "build-patched-ch.sh's fork commit and rust image, patches 0001-0013 applied: docker run ... cargo test --locked --release -p vmm --features kvm,io_uring --lib memory_manager::unit_tests (20 passed, among them data_spans_register_the_data_and_leave_the_holes, with data ending mid-block, expecting whole 2 MiB blocks, and holes_native_is_asked_for_by_a_file_beside_memory_ranges)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 0001-0012 alone the two tests do not compile: data_spans, in_gpa_spans, holes_native_requested and HOLES_NATIVE_FILENAME do not exist."
+    },
+    {
+      "id": "apps/api/src/restoreHolesNative.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/restoreHolesNative.test.ts ./src/restoreCpuHeadroom.test.ts ./src/restoreExecPriority.test.ts ./src/config.validate.test.ts ./src/configWriters.lint.test.ts (bun 1.4.2: 49 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the payload line removed from api/sandboxes.ts: (fail) the create sends it on the restore_clone payload, beside the CPU headroom (3 pass, 1 fail)."
+    },
+    {
+      "id": "verify/giga/checks_browsers_holes_native.py::browsers.holes_native",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_holes_native: 13 pass, the registered check run end to end against a fake control plane and host: on with CH's line and a whole guest passes, a CH without 0013 passes with on=0 noted, corrupt restored memory fails, the setting off fails, CH registering everything fails, no restore skips, no host access skips; the override is put back each time",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "A host journal with no holes-native line (the setting off, or an agent without holes_native.go): Fail 'sbx_B1: its host-agent logged no holes-native line'; on main the check module does not exist."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "e50d289a8daba3169f976416bb294ce9064af93b",
+      "detail": "CH built from this commit's infra/ch (0001-0013, sha256 93f18628b419) installed by hand on Dev host 51.159.110.159 13:08-13:18Z, the marker toggled beside the browser template's memory-ranges, 34 restores: each marked one logged 'holes served by the kernel: registered 5 data span(s)', every browser answered CDP and passed the integrity probe; the host's CH d50411522d11, shmem never and its wake-up lists were put back after.",
+      "result": "pass",
+      "source": "scratch hn_dev.sh install/run/restore via ptxp local exec -> ssh; probe.py hn2.json; an_hn.py; integrity.sh"
+    },
+    {
+      "kind": "ci",
+      "commit": "e50d289a8daba3169f976416bb294ce9064af93b",
+      "detail": "On this commit: the host-agent tests above under go1.26.10 with -race, go vet and gofmt clean; apps/api 49 tests and tsc --noEmit exit 0 (bun 1.4.2); 219 verify/giga test_browsers* tests; infra/test/ch-patches.test.sh and ch-supply-pins.test.sh; the 0001-0012 rebuild with the same pins reproduced Prod's 2df2a7370e33 binary.",
+      "result": "pass",
+      "source": "local runs on the PR head before push"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the effect on Prod us-node1 and the OVH host",
+      "why": "it needs a CH roll (deploy-hosts ch=patched), a host-agent roll and the flag on, all Production changes for the owner; the Prod numbers above are the before"
+    },
+    {
+      "what": "the size of a later memory snapshot of a VM restored with holes native",
+      "why": "browsers on the bench are deleted, not stopped; a whole-hole 2 MiB block the guest touched is one huge shmem folio, the same as on a cold-booted VM on these hosts"
+    },
+    {
+      "what": "dynamic test browsers.holes_native live with this agent",
+      "why": "Dev's hosts and the lane run main's agent and a CH without 0013 until this merges and a CH roll reaches them; on a CH without 0013 the check passes on the agent's off(ch cannot) line"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "not run by hand; the gate runs at release on the candidate"
+    },
+    {
+      "what": "restores of a stopped sandbox (loadAndResume) and its memory clones",
+      "why": "only restore_clone from a template capture writes the marker"
+    }
+  ],
+  "rollback": "Unset limits.org_overrides[org].restoreHolesNative or set flags.restore_holes_native false: new restores register all of guest RAM again. A host on a CH without 0013 (deploy-hosts ch=prev) ignores the marker; git revert of this commit removes the field, the marker and the patch.",
+  "links": [
+    "infra/ch/patches/0013-vmm-serve-snapshot-holes-natively.patch",
+    "hosts/host-agent/cmd/host-agent/holes_native.go"
+  ]
+}

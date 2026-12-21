@@ -25,18 +25,19 @@ import { moveInvitation } from '../inviteState';
 import { apiKeys } from '../db/schema';
 import { audit, auditRaw, ctxActor } from '../audit';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession, bauthUserAvatar } from '../auth/schema';
-import { eq, and, desc, isNull, sql } from 'drizzle-orm';
+import { eq, and, desc, isNull, sql, getTableColumns } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 import { refuseOAuth } from './_helpers';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
+import { resolveVolumeScopes } from '../volumeScope';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
 import { runnerAppConfigured } from '../runners/github';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, browserProxySaver, browserProxySaverAds, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
+import { agentProfilesEnabled, orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, browserProxySaver, browserProxySaverAds, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { residentialTargetingEnabled } from '../residentialGrants';
 import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
@@ -244,15 +245,17 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         personal: isPersonalOrg(r, r.my_email ?? null),
       }));
     }
-    const [org] = await db.select().from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).limit(1);
+    // gpuEnabled as create reads it: drizzle decodes an owner's jsonb string too, whose keys say nothing.
+    const [org] = await db.select({ ...getTableColumns(bauthOrganization), gpuEnabled: sql<string | null>`${bauthOrganization.metadata}->>'gpuEnabled'` })
+      .from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).limit(1);
     if (org) activeOrg = { id: org.id, name: org.name, slug: org.slug };
     // gpu_enabled feature — was an int flag on legacy `orgs`. Now lives in
     // bauth_organization.metadata.gpuEnabled (set via /internal/admin/orgs/:id/gpu-enabled).
     const features = {
-      gpuEnabled: !!(org?.metadata as any)?.gpuEnabled,
+      gpuEnabled: org?.gpuEnabled === 'true',
       // EXPERIMENTAL on-demand app deployments. Gates the dashboard Apps tab
       // (flags.apps_enabled). Removable with the feature — delete this line.
-      appsEnabled: appsEnabled(auth.orgId, auth.role === 'admin'),
+      appsEnabled: appsEnabled(auth.orgId),
       // Platinum Browsers (flags.browsers_enabled): the same predicate the
       // /v1/browsers namespace 404s behind, so the tab and the API agree.
       browsersEnabled: browsersEnabled(auth.orgId, auth.role === 'admin'),
@@ -282,6 +285,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // override). The one answer the web's /ptxp pages, installer and releases
       // routes, `ptxp` and `pt box` all check before showing or doing anything.
       ptxpEnabled: ptxpEnabled(auth.orgId),
+      // Agent profiles (flags.agent_profiles / the org's `agentProfiles` override): gates the dashboard
+      // Agents page. The same predicate /v1/secrets/profiles answers 404 behind. Absent while off:
+      // the answer must not name a feature the org does not have.
+      ...(agentProfilesEnabled(auth.orgId) ? { agentProfilesEnabled: true } : {}),
       // Residential proxy (network.residential_proxy): a provider credential is
       // configured and flags.residential_proxy_enabled is on. The create modal
       // offers the exit choice only then, so it never offers what create refuses.
@@ -572,7 +579,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // enforcement + per-host cpu_allocated use — stopped/archived free it).
     const poolUsed = (async () => {
       const rows = await db.execute<any>(sql`
-        SELECT COALESCE(SUM(cpu),0)::int AS cpu, COALESCE(SUM(ram_mb),0)::int AS ram_mb, COALESCE(SUM(disk_gb),0)::int AS disk_gb
+        SELECT COALESCE(SUM(cpu),0)::int AS cpu, COALESCE(SUM(GREATEST(ram_mb, COALESCE(burst_ram_mb, 0))),0)::int AS ram_mb, COALESCE(SUM(disk_gb),0)::int AS disk_gb
           FROM sandboxes
          WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
            AND state NOT IN ('failed-start','archived','archiving','stopped','deleted')`);
@@ -593,7 +600,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       count(sql`
         SELECT count(*)::int AS used FROM templates
          WHERE org_id = ${auth.orgId} AND state IN ('ready','building')
-           AND build_spec->>'derived_from' IS NULL`),
+           AND build_spec->>'derived_from' IS NULL AND app_id IS NULL`),
     ]);
 
     // Per-sandbox SIZE ceiling + the AGGREGATE resource pool — display-only. Pool cap
@@ -1350,7 +1357,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: `at most ${API_KEY_SCOPES_MAX} scopes per key`, code: 'bad_scope' }, 400);
     }
     let scopes: string[];
-    try { scopes = normalizeScopes(body.scopes); }
+    try { scopes = await resolveVolumeScopes(auth.orgId, normalizeScopes(body.scopes)); }
     catch (e: any) { return c.json({ error: String(e?.message ?? e), code: 'bad_scope' }, 400); }
     if (scopes.length > API_KEY_SCOPES_MAX) {
       return c.json({ error: `at most ${API_KEY_SCOPES_MAX} scopes per key`, code: 'bad_scope' }, 400);

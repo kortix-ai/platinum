@@ -130,6 +130,15 @@ async function runSyncs(vol: string): Promise<void> {
   for (const c of cmds as any[]) await finishSync(c, head);
 }
 
+dbTest('an existing drive used as a sandbox root never receives a head sync', async () => {
+  const f = await fleet([]);
+  const next = newCommitId();
+  await commit(f.vol, { id: next, onHead: true, seq: 2, baseId: f.head });
+  await pg`UPDATE volume_mounts SET mount_path = '/' WHERE id = ${f.parent}`;
+  await pg`UPDATE volumes SET head_commit_id = ${next}, commit_seq = 2 WHERE id = ${f.vol}`;
+  expect(await syncsFor(f.vol)).toEqual(new Set());
+});
+
 dbTest('a batch of disjoint child subtrees syncs the parent, never the children: the writers hold their own change', async () => {
   const f = await fleet(['children/a', 'children/b', 'children/c', 'children/ab']);
   const m = await merge(f.vol, [{ subPath: 'children/a', mountId: f.kids['children/a']! }, { subPath: 'children/b', mountId: f.kids['children/b']! }]);

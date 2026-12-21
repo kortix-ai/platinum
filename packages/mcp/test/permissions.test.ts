@@ -26,7 +26,7 @@ const WRITE = ['fs_write', 'fs_mkdir', 'fs_delete',
 const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose',
   'sandbox_unexpose', 'sandbox_revoke_exposure', 'sandbox_set_egress',
   'secret_bind', 'secret_unbind', 'secret_delete',
-  'volume_create', 'volume_delete', 'volume_restore', 'volume_fork',
+  'volume_create', 'volume_delete', 'volume_restore', 'volume_fork', 'volume_convert',
   'browser_create', 'browser_delete', 'browser_load_profile', 'browser_live_url', 'runner_create', 'runner_finish'];
 // Opt-in like manage: solving a CAPTCHA can break a site's terms.
 const SOLVE = ['browser_captcha_solve', 'browser_captcha_solve_billed'];

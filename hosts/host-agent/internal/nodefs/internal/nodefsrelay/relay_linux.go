@@ -28,6 +28,10 @@
 // LOOKUP of a name such a directory does not have (ENOENT), from what the
 // lease tells it (lease_linux.go, nodefswire.FeatureDirLease).
 //
+// And it answers a small WRITE before the server has it, and sends it on
+// joined to the ones that follow it (writebehind_linux.go,
+// nodefswire.FeatureWriteBehind).
+//
 // Notifications are written to the kernel from a goroutine of their own,
 // except one that only invalidates an inode's attributes and a store of a
 // file's bytes, which are written in line, before any reply after them
@@ -131,6 +135,7 @@ type Relay struct {
 	// notesQ / notesW count notifications queued and written to the kernel;
 	// lockReqs holds the unique ids of the lock requests out (lockReply).
 	notesQ, notesW atomic.Uint64
+	notesErr       atomic.Uint64 // written but refused by the kernel (ENOENT aside)
 	lockReqs       sync.Map
 
 	// Directory leases (lease_linux.go).
@@ -142,6 +147,8 @@ type Relay struct {
 	localAnswers atomic.Uint64
 	flushBehinds atomic.Uint64
 	behindOK     atomic.Bool // the server takes FLUSHes answered here (WelcomeMsg.FlushBehind)
+
+	wb writeBehind // small WRITEs answered here (writebehind_linux.go)
 
 	wg       sync.WaitGroup
 	failOnce sync.Once
@@ -196,6 +203,7 @@ func Mount(opts Options) (*Relay, error) {
 		ackKick: make(chan struct{}, 1),
 	}
 	r.leaseInit()
+	r.wb.init()
 	conn, w, err := r.connect()
 	if err != nil {
 		return nil, err
@@ -230,7 +238,9 @@ func Mount(opts Options) (*Relay, error) {
 	r.connID = connIDOf(r.target)
 	r.conn = conn
 
-	r.wg.Add(4)
+	r.wg.Add(6)
+	go r.writeSender()
+	go r.invalidator()
 	go r.leaser()
 	go r.notifications()
 	go r.acker()
@@ -255,7 +265,7 @@ func (r *Relay) connect() (net.Conn, nodefswire.WelcomeMsg, error) {
 	conn.SetDeadline(deadline)
 	hello := nodefswire.HelloMsg{Session: r.session, Token: r.token, Recv: r.recvSeq.Load(), Attachment: r.opts.Attachment,
 		Features: nodefswire.FeatureOrderedAttrInval | nodefswire.FeatureOrderedStore | nodefswire.FeatureDirLease |
-			nodefswire.FeatureLeaseNames | nodefswire.FeatureFlushBehind | nodefswire.FeatureBigIO}
+			nodefswire.FeatureLeaseNames | nodefswire.FeatureFlushBehind | nodefswire.FeatureBigIO | nodefswire.FeatureWriteBehind}
 	if _, err := conn.Write(nodefswire.AppendFrame(nil, nodefswire.Hello, 0, 0, hello.Encode())); err != nil {
 		conn.Close()
 		return nil, nodefswire.WelcomeMsg{}, fmt.Errorf("nodefsrelay: hello: %w", err)
@@ -284,6 +294,7 @@ func (r *Relay) connect() (net.Conn, nodefswire.WelcomeMsg, error) {
 	conn.SetDeadline(time.Time{})
 	conn = nodefswire.Blocking(conn)
 	r.behindOK.Store(w.FlushBehind)
+	r.wb.on.Store(w.WriteBehind)
 	// Everything up to h.Ack reached the server.
 	r.trim(h.Ack)
 	return conn, w, nil
@@ -490,6 +501,10 @@ func (r *Relay) toServer() {
 			return
 		}
 		msg := buf[:n]
+		if r.writeLocally(msg) {
+			bufPool.Put(bp)
+			continue
+		}
 		if len(msg) >= nodefswire.FuseInHeaderLen {
 			if op := binary.LittleEndian.Uint32(msg[4:]); op == opSetlk || op == opSetlkw {
 				r.lockReqs.Store(binary.LittleEndian.Uint64(msg[8:]), struct{}{})
@@ -506,6 +521,7 @@ func (r *Relay) toServer() {
 			bufPool.Put(bp)
 			bp = nil
 		}
+		r.writeBarrier(msg)
 		if r.flushBehind(msg) {
 			continue // sent: the message is retained
 		}
@@ -637,7 +653,7 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		if h.Seq != last+1 || len(p) < nodefswire.FuseOutHeaderLen {
 			return &RejectedError{Code: nodefswire.RejectMalformed, Msg: fmt.Sprintf("reply %d after %d", h.Seq, last)}
 		}
-		if r.behindReply(p) {
+		if r.writeReply(p) || r.behindReply(p) {
 			r.recvSeq.Store(h.Seq)
 			r.kickAck()
 			continue
@@ -777,7 +793,10 @@ func (r *Relay) notifications() {
 			return
 		case msg := <-r.notes:
 			err := writeDev(r.dev, msg)
-			r.notesW.Add(1)
+			r.notesW.Add(1) // handled: lockWait waits for it either way
+			if err != nil && err != unix.ENOENT {
+				r.notesErr.Add(1)
+			}
 			if err == unix.ENODEV {
 				r.fail(errors.New("nodefsrelay: fuse connection ended"))
 				return
@@ -793,6 +812,7 @@ func (r *Relay) fail(err error) {
 	r.failOnce.Do(func() {
 		r.err = err
 		close(r.done)
+		r.wb.wake()
 		r.abort()
 		r.wmu.Lock()
 		if r.conn != nil {

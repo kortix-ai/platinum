@@ -10,7 +10,7 @@
 // dir + the wiring lines and the feature is gone with zero residue in the core
 // path. Nothing in the core schema references these.
 
-import { pgTable, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { boolean, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
 
@@ -25,11 +25,55 @@ export type AppSource =
   // at build time, injected as x-access-token into the clone URL, never logged.
   // connection_id: a reusable git_connections row (PAT or GitHub App install) —
   // resolved to a fresh token at build time. Preferred over inline token_enc.
-  | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; token_enc?: { n: string; c: string }; connection_id?: string };
+  | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; token_enc?: { n: string; c: string }; connection_id?: string }
+  // static: an uploaded folder served as it is, with no VM (apps/siteUpload.ts). The key names its org.
+  // spa: a path with no file and no extension answers with index.html.
+  | { kind: 'static'; bundle_s3_key: string; spa?: boolean };
 
 // runtime_env value: a secret value is encrypted at rest (EncryptedSecret shape
 // {n,c}); a plain value is a string. GET masks secrets (write-only).
 export type AppEnvValue = { value: string } | { secret: { n: string; c: string } };
+
+export type DeployTrigger = 'create' | 'manual' | 'push' | 'env' | 'rollback';
+export type DeployStepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
+export type DeployStep = {
+  name: DeployStepName;
+  status: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+  started_at: string | null;
+  finished_at: string | null;
+};
+export type DeployErrorCode = 'build_failed' | 'release_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
+export type DeployError = { code: DeployErrorCode; step: DeployStepName | null; message: string; hint: string | null };
+export type DeployCommit = { sha: string; branch: string | null; message: string | null; author: string | null };
+/**
+ * A volume an app mounts, keyed by its guest path. `volume` is the volume's id,
+ * never its name: a rename must not move what a release or a rollback mounts.
+ */
+export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: string };
+export type AppVolumesMap = Record<string, AppVolumeMount>;
+/** The app's shape as a release runs it: editing the app changes the next release, never the live one. */
+export type ReleaseConfig = {
+  port: number; health_path: string; health_allow_auth: boolean;
+  cpu: number | null; ram_mb: number | null; disk_gb: number | null; region: string | null;
+  /** Idle minutes before the VM sleeps; null = always on. Absent on releases from before it. */
+  sleep_after_minutes?: number | null;
+  /** A rollback's: the app's policy its own takes the place of when it goes live (apps/state.ts switchApp). */
+  sleep_replaces?: number | null;
+  /**
+   * Mounts belong to a release, as its port and variables do: one that is
+   * removed goes away when a release without it goes live. Until then the live
+   * release keeps it, through a restart, a recovery and a rebuild of a lost VM.
+   * Absent: none.
+   */
+  volumes?: AppVolumesMap;
+  /** Run once per release, in a VM of its own, before the release's VM boots (apps/worker.ts). Not part of the build. */
+  release_cmd?: string[] | null;
+};
+/** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
+export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
+export type AppAccessMode = 'public' | 'password' | 'token';
+/** One sample of the live VM: epoch seconds, CPU % of its allocation, resident MB. */
+export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null };
 
 // An App = stable identity (app_<ulid>, org-unique slug) + source + env +
 // pointers to the CURRENT live deployment/VM + a stable name-based URL.
@@ -39,21 +83,48 @@ export const apps = pgTable('apps', {
   slug: text('slug').notNull(),                   // DNS label → <slug>.apps.<domain>
   name: text('name'),
   source: jsonb('source').$type<AppSource>().notNull(),
-  // Build-time args (→ from-spec steps / build channel). Distinct from runtime.
-  buildEnv: jsonb('build_env').$type<Record<string, string>>().notNull().default({}),
+  // Build-time variables (apps/env.ts). Rows from before a build value could be
+  // secret hold plain strings.
+  buildEnv: jsonb('build_env').$type<Record<string, AppEnvValue | string>>().notNull().default({}),
   // Runtime env (→ /etc/pt-env). Secret values encrypted at rest.
   runtimeEnv: jsonb('runtime_env').$type<Record<string, AppEnvValue>>().notNull().default({}),
   port: integer('port').notNull(),                // the app's HTTP port (health + URL front)
   healthPath: text('health_path').notNull().default('/'),
+  // The health path may answer 401 or 403 and still pass: for an app whose every
+  // path asks for a login. Off, only 2xx and 3xx pass.
+  healthAllowAuth: boolean('health_allow_auth').notNull().default(false),
   cpu: integer('cpu'),
   ramMb: integer('ram_mb'),
   diskGb: integer('disk_gb'),
   region: text('region'),
+  // What the next release mounts (apps/volumes.ts).
+  volumes: jsonb('volumes').$type<AppVolumesMap>().notNull().default({}),
+  // A command each release runs before it serves, in a VM of its own that is
+  // deleted after (database migrations). Null = none. Changing it never rebuilds.
+  releaseCmd: jsonb('release_cmd').$type<string[] | null>(),
   // The live release + its VM. current_sandbox_id is denormalized so the CP
   // proxy resolves the slug → VM in one JOIN. Both null until the first deploy
   // reaches healthy.
   currentDeploymentId: text('current_deployment_id'),
   currentSandboxId: text('current_sandbox_id'),
+  // The live release's number. The switch moves it forward only, in the same
+  // statement as current_*, so an older deploy can never replace a newer one.
+  currentSeq: integer('current_seq'),
+  // Deploy on push. auto_deploy_hold is why it is paused without the user having
+  // turned it off ('rollback'): the next manual deploy lifts it.
+  autoDeploy: boolean('auto_deploy').notNull().default(true),
+  autoDeployHold: text('auto_deploy_hold'),
+  // Scale to zero: idle this many minutes, the VM stops with its memory and the
+  // next request wakes it. Null = always on. Changing it rebuilds nothing.
+  sleepAfterMinutes: integer('sleep_after_minutes'),
+  // The owner stopped the app: nothing but Start or a deploy of theirs wakes it.
+  stoppedAt: timestamp('stopped_at', { withTimezone: true }),
+  // Who may open the app's URL (apps/access.ts): anyone, a visitor who knows the
+  // password, or a client sending the token. The secret is encrypted at rest
+  // and never returned. Read by the proxy, not by a release: a change applies
+  // at once, without a redeploy.
+  accessMode: text('access_mode').$type<AppAccessMode>().notNull().default('public'),
+  accessSecretEnc: jsonb('access_secret_enc').$type<{ n: string; c: string } | null>(),
   // created | deploying | running | degraded | stopped | failed
   state: text('state').notNull().default('created'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -62,11 +133,14 @@ export const apps = pgTable('apps', {
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
 }, (t) => ({
   // Slug is unique per org among live apps — mirrors sandboxes' org-name uniq.
+  // It is also unique across orgs, on lower(slug): apps_live_slug_uniq, built
+  // CONCURRENTLY in migrations/2026-12-21-apps-global-slug-uniq.sql.
   slugUniq: uniqueIndex('apps_org_slug_uniq').on(t.orgId, t.slug).where(sql`${t.deletedAt} is null`),
 }));
 
-// A Deployment = one immutable release. env_snapshot freezes the (decryptable)
-// env at deploy so a rollback restores the exact image+env of that release.
+// A Deployment = one immutable release, and its place in the deploy queue
+// (apps/worker.ts). env_snapshot, build_env and config freeze what it was made
+// from, so a rollback restores that release.
 export const appDeployments = pgTable('app_deployments', {
   id: text('id').primaryKey(),                    // dpl_<ulid>
   appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
@@ -75,15 +149,96 @@ export const appDeployments = pgTable('app_deployments', {
   source: jsonb('source').$type<AppSource>().notNull(),
   templateId: text('template_id'),                // built rootfs (null while building)
   sandboxId: text('sandbox_id'),                  // booted VM (null until boot)
+  siteId: text('site_id'),                        // a static release's files (app_sites), once all of them are stored
+  // The VM the release command runs in, while it exists; null once deleted.
+  releaseSandboxId: text('release_sandbox_id'),
+  // Set in the statement that takes the one run of the release command, before
+  // it is sent: from here it may have run, whatever becomes of the release.
+  releaseSentAt: timestamp('release_sent_at', { withTimezone: true }),
   envSnapshot: jsonb('env_snapshot').$type<Record<string, AppEnvValue>>(),
-  // building | booting | healthy | live | superseded | failed
+  buildEnv: jsonb('build_env').$type<Record<string, AppEnvValue | string>>(),
+  config: jsonb('config').$type<ReleaseConfig>(), // null on releases from before the column
+  // Fingerprint of everything the build reads. Two releases with the same one
+  // can share a template (an environment change needs no rebuild).
+  buildKey: text('build_key'),
+  // queued | building | booting | checking | live | superseded | failed | cancelled (apps/state.ts)
   status: text('status').notNull().default('building'),
+  trigger: text('trigger').$type<DeployTrigger>().notNull().default('manual'),
+  commit: jsonb('commit').$type<DeployCommit>(),
+  rollbackOf: text('rollback_of'),                // the release this one restores
+  // The release this one is again: a rollback's, or the live one's when its VM
+  // was lost (which is no rollback). Its release command is not run again.
+  restoreOf: text('restore_of'),
+  steps: jsonb('steps').$type<DeployStep[]>().notNull().default([]),
+  error: jsonb('error').$type<DeployError>(),
   errorMessage: text('error_message'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   createdBy: text('created_by'),
+  startedAt: timestamp('started_at', { withTimezone: true }),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+  // Set just before the URL moves: from here the deploy cannot be cancelled.
+  switchingAt: timestamp('switching_at', { withTimezone: true }),
+  // When this row next needs work; null = none. A finished release keeps one
+  // until its VM (after the drain) and any template it must give up are deleted.
+  runAt: timestamp('run_at', { withTimezone: true }),
+  leaseOwner: text('lease_owner'),
+  leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+  attempts: integer('attempts').notNull().default(0),
+  vmRetiredAt: timestamp('vm_retired_at', { withTimezone: true }),
+  templateDeletedAt: timestamp('template_deleted_at', { withTimezone: true }),
 }, (t) => ({
   seqUniq: uniqueIndex('app_deployments_app_seq_uniq').on(t.appId, t.seq),
+  // One deploy of an app at a time, in the database, not in a process.
+  oneActive: uniqueIndex('app_deployments_one_active').on(t.appId).where(sql`${t.status} in ('building', 'booting', 'checking')`),
+  dueIdx: index('app_deployments_due_idx').on(t.runAt).where(sql`${t.runAt} is not null`),
 }));
+
+// What a release printed: its build's output and, when its health check failed,
+// the app's own log. Apart from app_deployments so listing releases never reads
+// it. Bounded per release (apps/log.ts) and dropped with old releases.
+export const appDeploymentLogs = pgTable('app_deployment_logs', {
+  deploymentId: text('deployment_id').primaryKey().references(() => appDeployments.id, { onDelete: 'cascade' }),
+  buildLog: text('build_log').notNull().default(''),
+  appLog: text('app_log'),
+});
+
+// The files of a static site, as one upload of them was unpacked (apps/siteStore.ts).
+// Written once and never changed: every release made from that upload points at
+// it (app_deployments.site_id), a rollback included. Its bytes are under a
+// storage prefix of its own, which no other site has ever used.
+export const appSites = pgTable('app_sites', {
+  id: text('id').primaryKey(),                    // site_<ulid>
+  appId: text('app_id').notNull(),
+  orgId: text('org_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// One row per file of a site, deleted with it. Bounded: at most 10,000 a site,
+// and an app keeps the sites of its last ten releases that went live.
+export const appSiteFiles = pgTable('app_site_files', {
+  siteId: text('site_id').notNull().references(() => appSites.id, { onDelete: 'cascade' }),
+  path: text('path').notNull(),                   // no leading slash: index.html, assets/app.1a2b3c4d.js
+  sha256: text('sha256').notNull(),
+  sizeBytes: integer('size_bytes').notNull(),
+  contentType: text('content_type').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.siteId, t.path] }),
+}));
+
+// The live VM of an app as last checked (apps/monitor.ts). One row per app,
+// deleted with it; `metrics` is a ring of bounded length, never a growing log.
+export const appRuntime = pgTable('app_runtime', {
+  appId: text('app_id').primaryKey().references(() => apps.id, { onDelete: 'cascade' }),
+  health: text('health').$type<AppHealth>().notNull().default('unknown'),
+  detail: text('detail'),
+  checkedAt: timestamp('checked_at', { withTimezone: true }),
+  healthySince: timestamp('healthy_since', { withTimezone: true }),
+  unhealthySince: timestamp('unhealthy_since', { withTimezone: true }),
+  // Automatic recoveries since it was last healthy for long, and when the next may run.
+  restarts: integer('restarts').notNull().default(0),
+  nextRestartAt: timestamp('next_restart_at', { withTimezone: true }),
+  metrics: jsonb('metrics').$type<AppMetricPoint[]>().notNull().default([]),
+});
 
 // A reusable git provider connection, per org. Two kinds:
 //   'pat'                      — token_enc = encrypted {pat}
@@ -106,4 +261,36 @@ export const gitConnections = pgTable('git_connections', {
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
 }, (t) => ({
   orgIdx: index('git_connections_org_idx').on(t.orgId),
+}));
+
+// A hostname of the customer's own that serves an app (apps/domains.ts). Added
+// as pending with a token; verified once DNS carries the token and points at
+// the app. At most one verified or active row per hostname across every org,
+// held by the partial unique index, so a pending claim can never squat a name
+// someone else proved. Its DNS is looked at again for as long as it serves, and
+// it is suspended once that has been wrong for days (apps/domainChecks.ts):
+// checked_at and failures are of confirmed answers only. Bounded: MAX_CUSTOM_DOMAINS_PER_APP rows per app, and
+// deleted with the app (cascade, and by hand on the app's soft delete).
+export type CustomDomainStatus = 'pending' | 'verified' | 'active' | 'suspended';
+export const appCustomDomains = pgTable('app_custom_domains', {
+  id: text('id').primaryKey(),                        // dom_<ulid>
+  appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  hostname: text('hostname').notNull(),               // lowercase FQDN, no trailing dot
+  verificationToken: text('verification_token').notNull(),
+  status: text('status').$type<CustomDomainStatus>().notNull().default('pending'),
+  verifiedAt: timestamp('verified_at', { withTimezone: true }),
+  checkedAt: timestamp('checked_at', { withTimezone: true }),
+  nextCheckAt: timestamp('next_check_at', { withTimezone: true }), // null unless it serves
+  failingSince: timestamp('failing_since', { withTimezone: true }),
+  failures: integer('failures').notNull().default(0),
+  checkCode: text('check_code'),                      // why it is failing, or was suspended
+  checkError: text('check_error'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  // Hostname first: it is also how a hostname's rows are found, whatever their status.
+  hostnameAppUniq: uniqueIndex('app_custom_domains_hostname_app_uniq').on(t.hostname, t.appId),
+  verifiedHostnameUniq: uniqueIndex('app_custom_domains_verified_hostname_uniq').on(t.hostname).where(sql`${t.status} in ('verified', 'active')`),
+  appIdx: index('app_custom_domains_app_idx').on(t.appId),
+  dueIdx: index('app_custom_domains_due_idx').on(t.nextCheckAt).where(sql`${t.nextCheckAt} is not null`),
 }));

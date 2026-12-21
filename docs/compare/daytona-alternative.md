@@ -43,6 +43,8 @@ export DAYTONA_API_KEY="$PT_TOKEN"   # a Platinum API key
 export DAYTONA_API_URL=https://api.platinum.dev/api/daytona
 ```
 
+Use the 0.x SDK: `npm install @daytona/sdk@0` (tested with 0.199.0 and 0.240.0). Do not use SDK 2.x (released 2026-11-13): it works only with Daytona Cloud. It refuses a custom `apiUrl`, and with the environment variables above it ignores `DAYTONA_API_URL` and sends `DAYTONA_API_KEY`, your Platinum key, to `app.daytona.io` (checked with 2.12.0).
+
 Keep your Daytona code as it is. Daytona's `snapshot` parameter selects a Platinum [template](/docs/templates), such as `pt-base`.
 
 ```ts
@@ -119,3 +121,7 @@ The fork carries files, not memory or processes. Each fork reserves the parent's
 - You want to fork any sandbox, or roll it back to a [snapshot](/docs/snapshots), without choosing a VM class first.
 
 Start with the [Quickstart](/docs/quickstart), then switch one Daytona workload with the two variables above.
+
+## Related reading
+
+- [Runloop alternatives](/blog/runloop-alternatives): compare memory-preserving pauses and follow a production heap-restore test.

@@ -19,6 +19,7 @@ type Node struct {
 	typ        string // file | dir | symlink | other
 	size       int64
 	mtime      time.Time
+	nfsTick    time.Duration
 	mode       uint32 // permission bits only
 	uid, gid   uint32
 	version    string // a shared volume's file version ("" on block volumes)
@@ -45,6 +46,7 @@ type Attr struct {
 	Type     string
 	Size     int64
 	Mtime    time.Time
+	nfsTick  time.Duration
 	Mode     uint32
 	UID, GID uint32
 	Version  string
@@ -144,7 +146,7 @@ func (t *Tree) Attr(n *Node) Attr {
 }
 
 func (t *Tree) attrLocked(n *Node) Attr {
-	a := Attr{Ino: n.Ino, Name: n.name, Path: n.path, Type: n.typ, Size: n.size, Mtime: n.mtime, Mode: n.mode,
+	a := Attr{Ino: n.Ino, Name: n.name, Path: n.path, Type: n.typ, Size: n.size, Mtime: n.mtime, nfsTick: n.nfsTick, Mode: n.mode,
 		UID: n.uid, GID: n.gid, Version: n.version, At: n.at, Target: n.target, Gone: n.gone}
 	if t.owner != nil {
 		a.UID, a.GID = t.owner[0], t.owner[1]
@@ -353,6 +355,16 @@ func (t *Tree) Apply(stamp string, entries []Entry) []Change {
 		// names no version) stay good while it is unchanged.
 		if changed || n.at == "" {
 			n.at = stamp
+		}
+		// macOS NFS validates cached pages by size and mtime. The API stores
+		// milliseconds. Advance only the NFS sub-millisecond part when
+		// a replacement is otherwise indistinguishable to the kernel.
+		if typ == "file" && n.mtime.UnixMilli() == e.Mtime {
+			if n.version != e.Version && n.size == e.Size {
+				n.nfsTick = (n.nfsTick + time.Microsecond) % time.Millisecond
+			}
+		} else {
+			n.nfsTick = 0
 		}
 		n.size = e.Size
 		if typ == "dir" {

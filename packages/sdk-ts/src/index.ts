@@ -60,12 +60,22 @@ export interface PlatinumOptions {
   /** Send each call about a sandbox or browser straight to the API host of
    *  its region (e.g. `https://us-east.api.platinum.dev`), and a create that
    *  names a region to that region's host, instead of through the default
-   *  host, which forwards them. Default: on for the hosted API
-   *  (`https://api.platinum.dev`), off for any other `apiUrl`. `false` (or the
-   *  environment variable PLATINUM_REGIONAL_ROUTING=0) keeps every call on
-   *  `apiUrl`, except a sandbox handle's, which pins to the sandbox's
-   *  `api_url` as before. A call the regional host cannot serve goes to the
-   *  default host once; see `src/regional.ts`. */
+   *  host, which forwards them. A create that names no region goes to the
+   *  default host until one such create has shown where they land (its
+   *  answer's `region`); later ones go to that region's host with the region
+   *  named, which is where the default host would have sent them. Before the
+   *  first such create the client reads GET /v1/me once per token every 10
+   *  minutes (`create_region`, `browser_create_region`), from every host of
+   *  the region map at once, the first answer naming one releasing the creates
+   *  and the default host's answer steering the creates after it (it waits at
+   *  most 2 s, and not longer than the create's own timeout), so a first burst already
+   *  goes there; without an answer it goes as described above
+   *  (PLATINUM_REGIONAL_CREATES=0 turns this part off alone). Default: on for
+   *  the hosted API (`https://api.platinum.dev`), off for any other `apiUrl`.
+   *  `false` (or the environment variable PLATINUM_REGIONAL_ROUTING=0) keeps
+   *  every call on `apiUrl`, except a sandbox handle's, which pins to the
+   *  sandbox's `api_url` as before. A call the regional host cannot serve goes
+   *  to the default host once; see `src/regional.ts`. */
   regionalRouting?: boolean;
 }
 
@@ -92,6 +102,9 @@ export interface RequestOptions {
   /** Send no `authorization` header (routes that authenticate by their body,
    *  such as POST /v1/auth/oidc/exchange). */
   anonymous?: boolean;
+  /** Fetch's redirect mode. `'error'` fails the request on any redirect instead
+   *  of following it: a 307/308 to another origin would resend the body there. */
+  redirect?: 'follow' | 'error' | 'manual';
 }
 
 /** Inline declarative image spec — alternative to `template`. Mirror of
@@ -146,7 +159,15 @@ export interface SandboxSpec {
   cpu?:               number;      // default = template default
   ram_mb?:            number;
   disk_gb?:           number;
-  gpus?:              number;      // default 0 — requires hosts with vfio-bound GPUs
+  /** Whole GPUs to attach, default 0. Only for organizations with GPU access
+   *  (403 `gpu_not_enabled` otherwise); not generally available. Such a sandbox
+   *  stops without its memory, and what needs a memory image (snapshot, restore,
+   *  fork, clone) answers 409 `gpu_unsupported`. One with a `root_volume` can be
+   *  forked and cloned: the copy gets its own GPUs. */
+  gpus?:              number;
+  /** Which model the GPUs are: a name such as `'h100'`, or a PCI id such as
+   *  `'10de:2330'`. Kept for every later start. Omitted = any. Only with `gpus`. */
+  gpu_type?:          string;
   /** Env vars — written to /etc/environment on boot AND set on the running guest. */
   env?:               Record<string, string>;
   /** Alias of `env` for E2B compatibility. Both are merged. */
@@ -1842,9 +1863,12 @@ export type { VolumeHolder } from './errors.js';
 // The value import is one-way: process.ts imports Platinum as a TYPE only, so
 // there is no runtime cycle to unwind here.
 import { SandboxProcesses } from './process.js';
+import { SandboxAgents } from './agent-runs.js';
 import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
-import { RegionalRoutes, createRegion, isBareResource, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
+import { CREATE_REGION_READ_MS, RegionalRoutes, callerTag, createRegion, createRegionKind, createShape, isBareResource, landedTtlFor, learnedCreateFallback, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
+import { AppsClient } from './apps.js';
+import { httpTransport, type HttpTransport } from './transport.js';
 export {
   RUNNER_SIZES, RUNNER_IMAGES, RUNNER_DEFAULT_TTL_SECONDS, TTL_MIN_SECONDS, TTL_MAX_SECONDS,
   CACHE_TAG_PATTERN, MAX_CACHES_PER_RUNNER, CACHE_SIZE_GB_MAX, RUNNER_FINISH_OUTCOMES,
@@ -1883,10 +1907,10 @@ export interface RunnerCreateWait {
 
 export {
   Volume, Volumes, VolumeListing, VolumeMountSpec, VolumeUploader, SandboxVolume, SandboxVolumes,
-  VOLUME_BLOCK_SIZE, VOLUME_MAX_PUT_BYTES,
+  VOLUME_BLOCK_SIZE, VOLUME_MAX_PUT_BYTES, VOLUME_CONVERT_TARGETS,
 } from './volumes.js';
 export type {
-  VolumeData, SyncMode, VolumeType, VolumeRetention, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
+  VolumeData, SyncMode, VolumeType, VolumeRetention, VolumeConvertRun, VolumeConvertCheck, VolumeConvertTarget, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
   VolumeMount, VolumeShareMode, VolumeShareFallback, VolumeDurability, VolumeTag, VolumeLimits, VolumeHealth, VolumeHealthReason, VolumePage, VolumeHistoryPage, VolumeWriteResult, VolumePublish, VolumeWaitResult,
   VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
   VolumeUploadOptions, VolumeUploadInfo, VolumeFilePage, VolumeWriteData,
@@ -1894,7 +1918,20 @@ export type {
   VolumeOwnLimits, VolumeMountedFolder, VolumeTransfer, VolumeFolderUsage,
   VolumeSource, VolumeSourceInput, VolumeSourceProvider, VolumeSourceRun,
 } from './volumes.js';
+export { AppsClient, AppDeploymentNotLiveError, APP_STATES, APP_HEALTHS, APP_ACCESS_MODES } from './apps.js';
+export type {
+  AppState, AppHealth, AppAccessMode, AppDeploymentStatus, AppSource, AppSourceView, AppEnvValue, AppEnvEdit, AppEnvView,
+  AppDeploymentRef, AppDeployment, AppInfo, AppDetail, AppMutation, AppCreateOptions, AppUpdateOptions, AppDeployOptions,
+  AppRollbackOptions, AppWaitOptions, AppQueued, AppOpResult, AppExecOptions, AppExecResult, AppLogs, AppDeploymentLogPage,
+  AppMetrics, AppDeploymentStep, AppDeploymentStepName, AppDeploymentError, AppDeploymentWithApp, DeployCommit,
+  GitConnection, GitConnectionList, GitRepository,
+  AppCustomDomain, AppCustomDomainStatus, AppDomainDnsInstructions, AppVolumeMount, AppVolumeView,
+} from './apps.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
+export { SandboxAgents, AgentRun } from './agent-runs.js';
+export type {
+  AgentName, AgentRunEvent, AgentRunEventsOptions, AgentRunInfo, AgentRunStartOptions, AgentRunStatus, AgentRunUsage,
+} from './agent-runs.js';
 export type {
   ManagedProcess, ProcessLogs, ProcessStreamEvent, ProcessSignal, ProcessSignalName,
   ProcessStartSpec, ProcessStartOptions, ProcessCallOptions, ProcessLogsOptions,
@@ -1907,6 +1944,9 @@ export class Platinum {
   readonly apiUrl: string;
   readonly token: string;
   private readonly _fetch: typeof fetch;
+  /** @internal Node.js: the process's connection pool with shared DNS answers
+   *  (transport.ts); null with a `fetch` option, elsewhere, or when off. */
+  private _transport: HttpTransport | null;
   readonly timeoutMs: number;
   readonly retries: number;
 
@@ -1914,6 +1954,11 @@ export class Platinum {
    *  by every client of the same default host in this process, so a client
    *  made per call still routes a resource another client created. */
   readonly _routes: RegionalRoutes | null;
+  /** @internal Who learned where creates land (a digest of the token), and
+   *  whether region-less creates may follow it (PLATINUM_REGIONAL_CREATES). */
+  private readonly _caller: string;
+  private readonly _learnCreates: boolean;
+  private readonly _landedTtl: number;
 
   /** `routes` is internal: forOrigin() passes its own to the pinned client. */
   constructor(opts: PlatinumOptions = {}, routes?: RegionalRoutes | null) {
@@ -1933,11 +1978,16 @@ export class Platinum {
     }
     this.token = token;
     this._fetch = opts.fetch ?? fetch;
+    this._transport = opts.fetch ? null : httpTransport();
     this.timeoutMs = opts.timeoutMs ?? 60_000;
     this.retries = retriesOption(opts.retries);
     const routingEnv = typeof process !== 'undefined' ? process.env?.PLATINUM_REGIONAL_ROUTING : undefined;
     this._routes = routes !== undefined ? routes
       : regionalRoutesFor(this.apiUrl, DEFAULT_API_URL, opts.regionalRouting, routingEnv);
+    this._caller = callerTag(token);
+    this._landedTtl = landedTtlFor(token);
+    const createsEnv = typeof process !== 'undefined' ? process.env?.PLATINUM_REGIONAL_CREATES : undefined;
+    this._learnCreates = !/^(0|false|off|no)$/i.test((createsEnv ?? '').trim());
   }
 
   /**
@@ -1977,6 +2027,7 @@ export class Platinum {
       // The pinned client shares this one's routes: a call it cannot get
       // served there goes to the default host once (regional.ts).
       pinned = new Platinum({ apiUrl: o, token: this.token, fetch: this._fetch, timeoutMs: this.timeoutMs, retries: this.retries }, this._routes);
+      pinned._transport = this._transport;
       this._origins.set(o, pinned);
     }
     return pinned;
@@ -2005,32 +2056,78 @@ export class Platinum {
     const once = single || !resendable(opts?.rawBody);
     if (once) retries = 0;
     // The waits between attempts stay inside the request's own timeout.
-    const deadline = retryRuntime.now() + (opts?.timeoutMs ?? (this.timeoutMs || 60_000));
+    let deadline = retryRuntime.now() + (opts?.timeoutMs ?? (this.timeoutMs || 60_000));
     const routes = this._routes;
     let origin = routes ? await this.originFor(routes, method, path, body) : this.apiUrl;
+    // A create that names no region (regional.ts LEARNED CREATES): `landing` is
+    // its (caller, shape) key; `learned`, while it goes to the region such a
+    // create was seen landing in, with that region named in the body.
+    const shape = routes && !once && this._learnCreates && this.apiUrl === routes.home && !opts?.rawResponse
+      ? createShape(method, path, body, opts?.headers) : null;
+    const landing = shape === null ? null : `${this._caller}\u0000${shape}`;
+    let learned: { region: string; host: string } | null = null;
+    const kind = shape === null ? null : createRegionKind(shape);
+    if (landing !== null) {
+      // Nothing learned for this create yet (regional.ts CREATE REGION LOOKUP):
+      // GET /v1/me says where it lands, asked of every host of the region map at
+      // once (the first answer releases the creates), once however many creates wait.
+      // The wait is the read's own: the create's retries keep their whole budget.
+      if (kind !== null && routes!.landedRegion(landing) === null && routes!.holdsRegionalHost()) {
+        const waitFrom = retryRuntime.now();
+        await routes!.readCreateRegions(this._caller,
+          (host, signal) => this.send(host, 'GET', '/v1/me', undefined, { timeoutMs: CREATE_REGION_READ_MS, signal }),
+          this._landedTtl, deadline - waitFrom, opts?.signal);
+        deadline += retryRuntime.now() - waitFrom;
+        routes!.landedFromCreateRegion(this._caller, kind, landing);
+      }
+      // A learned region the map holds no host for yet waits for GET /v1/regions
+      // (already under way since the create that taught it), as a create naming it would.
+      const region = routes!.landedRegion(landing);
+      if (region !== null && routes!.hostOfRegion(region) === undefined && routes!.needsRegions(region)) {
+        await routes!.readRegions(() => this.call('GET', '/v1/regions', undefined, { timeoutMs: 5_000 }, 0));
+      }
+      learned = routes!.learnedCreate(landing);
+      if (learned) origin = learned.host;
+    }
     for (let attempt = 0; ; ) {
       try {
-        const answer = await this.send<T>(origin, method, path, body, opts);
+        const sent = learned ? { ...(body as Record<string, unknown>), region: learned.region } : body;
+        const answer = await this.send<T>(origin, method, path, sent, opts);
         if (routes && !opts?.rawResponse) routes.learn(method, path, answer);
+        // The default host's answer to the caller's own region-less body: where
+        // such creates land now.
+        if (landing !== null && !learned && origin === routes!.home) this.landed(routes!, landing, answer);
         return answer;
       } catch (e: unknown) {
         // A regional host that could not serve the call: the default host
         // gets it once, within the deadline, before (and apart from) the
-        // retries below.
+        // retries below. A learned create goes there as the caller wrote it.
         // A caller whose own signal fired (a raw read's deadline, a cancel) made
         // this failure: it says nothing about the host, and resending is moot.
+        let stands = false;
         if (routes && origin !== routes.home && !opts?.signal?.aborted) {
-          const verdict = regionalFallback(e, method, { pinned: this.apiUrl !== routes.home, bare: isBareResource(path), routed: routedId(path) !== null });
+          const verdict = learned ? learnedCreateFallback(e, retries > 0)
+            : regionalFallback(e, method, { pinned: this.apiUrl !== routes.home, bare: isBareResource(path), routed: routedId(path) !== null });
           if (verdict) {
             routes.failed(origin, path, verdict);
+            if (learned && verdict.forget) {
+              routes.forgetLanding(landing!);
+              if (kind !== null) routes.forgetCreateRegion(this._caller, kind);
+            }
             if (verdict.resend && !once && retryRuntime.now() < deadline) {
               origin = routes.home;
+              learned = null;
               continue;
             }
           }
+          // A learned create's 5xx that learnedCreateFallback lets stand may have
+          // made the sandbox or browser (a 503 tcp_ports_exhausted, unavailable,
+          // browser_not_ready, a 500): the retries below would send it again to
+          // the same host and make a second one.
+          if (learned && !verdict?.resend && e instanceof PlatinumError && e.status >= 500) stands = true;
         }
         // A signal the caller already fired fails every resend at once: stop here.
-        if (attempt < retries && !opts?.signal?.aborted && shouldRetry(e, method)) {
+        if (!stands && attempt < retries && !opts?.signal?.aborted && shouldRetry(e, method, path)) {
           const wait = retryDelayMs(e, attempt++);
           if (retryRuntime.now() + wait <= deadline && await retryRuntime.sleep(wait, opts?.signal)) continue;
         }
@@ -2041,6 +2138,17 @@ export class Platinum {
         if (key && e instanceof PlatinumError && e.idempotencyKey === undefined) e.idempotencyKey = key;
         throw e;
       }
+    }
+  }
+
+  /** Remembers where a region-less create landed. A region the map holds no
+   *  host for yet is looked up in GET /v1/regions in the background (at most
+   *  once per REGIONS_TTL_MS), so the next create can use it. */
+  private landed(routes: RegionalRoutes, landing: string, answer: unknown): void {
+    routes.landed(landing, answer, this._landedTtl);
+    const region = routes.landedRegion(landing);
+    if (region !== null && routes.hostOfRegion(region) === undefined && routes.needsRegions(region)) {
+      void routes.readRegions(() => this.call('GET', '/v1/regions', undefined, { timeoutMs: 5_000 }, 0));
     }
   }
 
@@ -2079,14 +2187,21 @@ export class Platinum {
     }
     const url = origin + path + q;
     // Node's fetch requires `duplex: 'half'` for a ReadableStream request body.
-    // Browsers ignore the extension.
+    // Browsers ignore the extension. `dispatcher` is the process's pool
+    // (transport.ts), an extension only Node's fetch reads.
+    const transport = this._transport?.current() ? this._transport : null;
     const requestInit = (signal?: AbortSignal) => ({
       method,
       headers,
       body: payload,
       ...(opts?.rawBody instanceof ReadableStream ? { duplex: 'half' as const } : {}),
+      ...(opts?.redirect ? { redirect: opts.redirect } : {}),
       ...(signal ? { signal } : {}),
+      ...(transport ? { dispatcher: transport.dispatcher } : {}),
     });
+    // One event-loop turn first: a connection an answer just freed is back in
+    // the pool then, so a call made as that answer arrives goes out on it.
+    if (transport) await transport.turn();
 
     // Raw-response WITH a caller-owned signal: the caller owns the deadline, and
     // its timer must span reading the body — which happens AFTER we hand the
@@ -2373,6 +2488,12 @@ export class Platinum {
    *  directly with `vol.files.*`. See `Volume`. */
   readonly volumes = new Volumes(this);
 
+  /** Apps: long-running services built from an image, a build context or a
+   *  git repository, behind a stable URL. Each create, edit, deploy or rollback
+   *  queues a release the API builds, boots, health-checks and switches to;
+   *  `waitForLive` answers once that release has ended. See `AppsClient`. */
+  readonly apps: AppsClient = new AppsClient(this);
+
   /** Runners: sandboxes sized, imaged and placed for CI work by the API
    *  (`POST /v1/sandboxes { runner }`). Run commands on one with the sandbox
    *  handle (`runner.sandbox.process.start`, `.exec`, `.sh`), then `finish` it:
@@ -2481,6 +2602,7 @@ export class Platinum {
     create: async (opts?: BrowserCreateOptions): Promise<BrowserWithCdp> => {
       const body: Record<string, unknown> = {};
       if (opts?.name !== undefined) body.name = opts.name;
+      if (opts?.mode !== undefined) body.mode = opts.mode;
       if (opts?.idle_timeout_minutes !== undefined) body.idle_timeout_minutes = opts.idle_timeout_minutes;
       if (opts?.region !== undefined) body.region = opts.region;
       if (opts?.max_duration_minutes !== undefined) body.max_duration_minutes = opts.max_duration_minutes;
@@ -3016,8 +3138,11 @@ export class Platinum {
     check: async (): Promise<{ status: string; ts: string; version?: string; commit?: string | null }> => this.request('GET', '/health'),
   };
 
-  /** Identity + role of the current bearer. */
-  async me(): Promise<{ orgId: string; role: 'admin' | 'org'; userId?: string; orgRole?: 'owner' | 'admin' | 'member' }> {
+  /** Identity + role of the current bearer, and where its creates that name no
+   *  region land (`create_region`: a sandbox naming no template;
+   *  `browser_create_region`: a browser; `image_create_region`: a sandbox from
+   *  an image, while the API moves those), each when the API knows. */
+  async me(): Promise<{ orgId: string; role: 'admin' | 'org'; userId?: string; orgRole?: 'owner' | 'admin' | 'member'; create_region?: string; browser_create_region?: string; image_create_region?: string }> {
     return this.request('GET', '/v1/me');
   }
 }
@@ -3092,6 +3217,8 @@ export class Sandbox {
    *  (`client`, `id`) are not assigned until the body runs, so an initializer
    *  would capture undefined for both. */
   readonly process: SandboxProcesses;
+  /** EXPERIMENTAL: coding agents working in this sandbox. */
+  readonly agents: SandboxAgents;
 
   /** Volumes mounted on this sandbox:
    *
@@ -3108,6 +3235,7 @@ export class Sandbox {
     this.placedPool = init.placedPool ?? null;
     this._exposed = init.exposed ? [...init.exposed] : [];
     this.process = new SandboxProcesses(client, this.id);
+    this.agents = new SandboxAgents(client, this.id);
     this.volumes = new SandboxVolumes(client, this.id);
   }
 
@@ -3391,12 +3519,14 @@ export class Sandbox {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/restore-from-backup`, {});
   }
 
-  /** One PUT of the whole body (files.write's single-request path). */
-  private async putFileOnce(path: string, body: FileBody, opts?: { atomic?: boolean; timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
+  /** One PUT of the whole body (files.write's single-request path). `stream`
+   *  asks the API to write the bytes into the sandbox as they arrive (a part:
+   *  a scratch file removed on failure; an API without it ignores it). */
+  private async putFileOnce(path: string, body: FileBody, opts?: { atomic?: boolean; stream?: boolean; timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
     const route = `/v1/sandboxes/${this.id}/files${opts?.atomic ? '/atomic' : ''}`;
     try {
       await this.client.request('PUT', route, undefined,
-        { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+        { query: { path, stream: opts?.stream ? 'true' : undefined }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
     } catch (e) {
       // The route itself is missing → an older control plane. A genuinely
       // missing sandbox is also a 404, but it carries `sandbox_not_found` and
@@ -3445,8 +3575,11 @@ export class Sandbox {
         const i = next++;
         const start = i * partBytes;
         try {
+          // A part is a scratch file removed on any failure, so the API may write
+          // it into the sandbox while it uploads instead of after (stream=true):
+          // the part costs its upload's time, not the upload plus the copy.
           await this.putFileOnce(parts[i], fileBodySlice(body, start, Math.min(size, start + partBytes)),
-            { timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+            { stream: true, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
         } catch (e) {
           if (stop) return;
           stop = true;

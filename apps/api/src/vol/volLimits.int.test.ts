@@ -87,7 +87,7 @@ dbTest('paid tiers: unlimited count, 1024 GiB ceiling, new volumes at 100 GiB, a
   expect([...VOL_SIZE_CLASSES_GIB]).toEqual([10, 50, 100, 250, 500, 1024, 16384, 40960, 131072, 1048576, 10485760]);
   await patchOrgOverride(orgId, { unset: ['volMaxCount', 'volMaxGiB', 'volMaxStoredGiB'] }, 'test');
   // Before: t1 10 x 50 GiB x 4, the rest 25 x 100 GiB x 4 (ultra explicit).
-  for (const [tier, stored] of [['t1', 2000], ['t2', 10000], ['t3', 10000], ['t4', 10000], ['pro', 10000], ['enterprise', 10000], ['ultra', 51200]] as const) {
+  for (const [tier, stored] of [['t1', 2000], ['t2', 10000], ['t3', 10000], ['t4', 10000], ['t5', 10000], ['pro', 10000], ['enterprise', 10000], ['ultra', 51200]] as const) {
     await patchOrgOverride(orgId, { set: { tier } }, 'test');
     expect(volLimits(orgId)).toMatchObject({ volMaxCount: null, volMaxGiB: 1024, volNewGiB: 100, volMaxStoredGiB: stored });
   }

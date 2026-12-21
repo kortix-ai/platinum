@@ -42,6 +42,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeHost } from './test/factories';
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
+import { inOrder } from './db/pipeline';
 import {
   newBurstSpread, ramAllocRatio, reserveHost, reserveHostStatements, schedule, settleBurstSpread, uncommittedSpawns,
   SPAWN_NOTE_MAX_MS,
@@ -57,8 +58,11 @@ import {
 test('the depth key ranks BELOW locality and ABOVE the resource lottery', () => {
   const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
   const order = SRC.slice(SRC.indexOf('      ORDER BY'), SRC.indexOf('      LIMIT 1'));
-  const snapshot = order.indexOf("s->>'name' = ${preferSnapshotName}");
-  const rootfs = order.indexOf("p->>'name' = ${preferTemplateDir}");
+  const snapshot = order.indexOf('${snapshotRank(preferSnapshotName)} DESC,');
+  // The rootfs presence is read once per host in placementMetadata; the ORDER BY ranks by its boolean.
+  const rootfs = order.indexOf('${preferTemplateDir ? sql`u.tpl_local`');
+  const lateral = SRC.slice(SRC.indexOf('function placementMetadata('), SRC.indexOf('function allocationStatement('));
+  expect(lateral).toContain("p->>'name' = ${preferTemplateDir}");
   const depth = order.indexOf('${hostInFlightDepth()} ASC,');
   const lottery = order.indexOf('ram_total_mb * ${ramAllocRatioSql()}');
   for (const [i, what] of [[snapshot, 'snapshot locality'], [rootfs, 'rootfs locality'],
@@ -82,7 +86,7 @@ const freshFleet = () => ++policyV;
 
 // Prod host shape, 2026-08-14: cpu_total 240 and ram_total_mb 386303 on all three.
 const RAM_TOTAL = 386303;
-const REQ = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0 };
+const REQ = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0, gpuType: null };
 
 /** A ready host with prod's committed RAM and reported CPU. */
 async function host(o: { ramAllocMb: number; cpuUsedPct: number }): Promise<string> {
@@ -380,8 +384,8 @@ describe('in-flight disk-queue depth in placement', () => {
         const seed = (i + 1) / 41;
         off.push(await draw(seed, async () => (await reserveHost({ ...req, burstSpread: null }, tx))?.id ?? null));
         main.push(await draw(seed, async () => {
-          const [r] = await tx.execute(reserveHostStatements(req)[0]!.statement) as any[];
-          return r?.id ?? null;
+          const [, rows] = await Promise.all(inOrder(tx, reserveHostStatements(req)[0]!.reservation.statements)) as [unknown, any[]];
+          return rows[0]?.id ?? null;
         }));
       }
       throw new Done();

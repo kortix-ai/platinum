@@ -129,11 +129,13 @@ class WebSiteChrome(unittest.TestCase):
         with self.assertRaisesRegex(Fail, r"no-such-product -> 200"):
             self.run_check(images={"/og/no-such-product": (200, "image/png", png())})
 
-    def test_the_landing_states_0_6_s_and_not_400_ms(self):
+    def test_the_landing_states_under_a_second_or_0_6_s_and_not_400_ms(self):
         with self.assertRaisesRegex(Fail, r"still says '400 ms'"):
             self.run_check(pages={"/": (200, HOME + "<p>running in 400 ms</p>")})
-        with self.assertRaisesRegex(Fail, r"does not state the 0.6 s"):
+        with self.assertRaisesRegex(Fail, r"states no boot time"):
             self.run_check(pages={"/": (200, "<p>fast</p>")})
+        # The approved wording since #4571 (apps/web/BRAND.md).
+        self.run_check(pages={"/": (200, '<p>Running in under a second</p><span class="text-green-400 ms-auto">GET</span>')})
 
     def test_png_size_reads_ihdr_and_refuses_other_bytes(self):
         self.assertEqual(s.png_size(png(1200, 630)), (1200, 630))

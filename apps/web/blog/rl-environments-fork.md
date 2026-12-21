@@ -48,6 +48,6 @@ We cloned the snapshot four times at once:
 
 `fork` takes a snapshot and clones it in one call. Use it to branch a sandbox you are working in. For many rollouts from one state, snapshot once and clone, so every rollout starts from the same copy.
 
-Every clone is a whole sandbox with CPU and RAM of its own, so your capacity, not the API, sets how wide a batch can go. A snapshot is a full disk copy and stays until you delete it. See [Clone or fork a sandbox](/docs/snapshots#clone-or-fork-a-sandbox).
+Every clone is a whole sandbox with CPU and RAM of its own, so your capacity, not the API, sets how wide a batch can go. A snapshot is a full disk copy and stays until you delete it. See [Clone or fork a sandbox](/docs/snapshots#fork-a-sandbox).
 
 Sources, checked November 2026: [snapshots](/docs/snapshots), [processes](/docs/processes). Run 2026-11-19 on Platinum's development environment, 1 vCPU and 1 GiB per sandbox.

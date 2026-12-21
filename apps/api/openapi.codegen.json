@@ -23,7 +23,7 @@
         "required": [
           "size"
         ],
-        "description": "Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = \"api\". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at a cap while its first try committed.",
+        "description": "Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = \"api\". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, gpu_type, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at a cap while its first try committed.",
         "properties": {
           "size": {
             "type": "string",
@@ -1584,6 +1584,10 @@
             "type": "string",
             "description": "wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it."
           },
+          "cdp_url_direct": {
+            "type": "string",
+            "description": "Only with direct routing (off by default, per organization): the same URL and token on the host that runs the browser, one network hop shorter per CDP round trip. Refused while a person has control (a handoff) or once the grant is off; cdp_url always works."
+          },
           "expires_at": {
             "type": "string"
           }
@@ -1606,6 +1610,10 @@
               },
               "cdp_url_expires_at": {
                 "type": "string"
+              },
+              "cdp_url_direct": {
+                "type": "string",
+                "description": "Only with direct routing: cdp_url on the browser's own host (see BrowserCdpUrl)."
               },
               "cdp_access": {
                 "type": "string",
@@ -3590,6 +3598,10 @@
           "direct_url": {
             "type": "string",
             "description": "tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path."
+          },
+          "url_direct": {
+            "type": "string",
+            "description": "http, private, only with direct routing (off by default, per organization): the same URL and token on the host that runs the sandbox. `url` always works."
           }
         },
         "required": [
@@ -4061,6 +4073,17 @@
           "diskGb": {
             "type": "integer"
           },
+          "gpus": {
+            "type": "integer",
+            "description": "GPUs held while it runs."
+          },
+          "gpuType": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The gpu_type it was created with, kept for every later start; null = any model, or no GPU."
+          },
           "runtime": {
             "type": "string",
             "description": "Execution backend; one of GET /v1/runtimes. Default microvm."
@@ -4077,7 +4100,7 @@
               "string",
               "null"
             ],
-            "description": "Host pool the create asked for (`pool`); null = none, the general fleet only."
+            "description": "Host pool the create was placed by: the one it asked for (`pool`), or its organization's default pool when it named none and one is set; null = none, the general fleet only."
           },
           "poolFallback": {
             "type": [
@@ -4209,7 +4232,7 @@
                 "type": "null"
               }
             ],
-            "description": "The sandbox's writable mount of a shared volume under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO."
+            "description": "The sandbox's writable mount of a Drive under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO."
           }
         },
         "required": [
@@ -4455,6 +4478,10 @@
             ],
             "description": "Host pool it landed in ('general' or the requested pool)."
           },
+          "gpu_type": {
+            "type": "string",
+            "description": "Present when the create set gpu_type."
+          },
           "expires_at": {
             "type": "string",
             "format": "date-time",
@@ -4550,7 +4577,7 @@
         ]
       },
       "VolumeRetention": {
-        "description": "A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.",
+        "description": "A Disk's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A Drive takes none (400), and a Disk with one is never converted to a Drive.",
         "oneOf": [
           {
             "type": "object",
@@ -4625,7 +4652,7 @@
               "sharedfs",
               "block"
             ],
-            "description": "How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits."
+            "description": "How the volume is mounted, fixed at create. sharedfs is a Drive: one live file system every mount reads and writes at once. block is a Disk: a private copy per mount, shared by commits."
           },
           "temporary": {
             "type": "boolean",
@@ -5261,7 +5288,7 @@
           },
           "version": {
             "type": "string",
-            "description": "Shared volumes: the file's version, its read ETag and the If-Match a write names. Equal versions are the same bytes."
+            "description": "Drives: the file's version, its read ETag and the If-Match a write names. Equal versions are the same bytes."
           }
         },
         "required": [
@@ -5354,6 +5381,103 @@
         ],
         "additionalProperties": false
       },
+      "VolumeConvertRun": {
+        "type": "object",
+        "description": "A volume's latest conversion between a Disk and a Drive (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "vcr_…; absent when state is none."
+          },
+          "volume_id": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string",
+            "enum": [
+              "shared",
+              "block"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "none",
+              "running",
+              "done",
+              "interrupted"
+            ],
+            "description": "none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes."
+          },
+          "result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "converted",
+              "already",
+              "blocked",
+              "busy",
+              "failed",
+              "rolled_back",
+              null
+            ],
+            "description": "converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the Drive mounts could not be attached, so the volume went back to a Disk. null while running."
+          },
+          "step": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where it stopped: check, copy, seal, fence, settle, final, flip, attach (to shared); check, fence, write_back, flip, reattach (to block)."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it stopped; for a finished run to a Disk, what the Disk could not carry (links, hard links as separate files, skipped special entries)."
+          },
+          "live_mounts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Running sandboxes switched without a restart."
+          },
+          "pause_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "How long writes under the mount path were refused (EPERM) while the mounts were switched."
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "block",
+              "sharedfs"
+            ],
+            "description": "The volume's type now (GET only)."
+          }
+        },
+        "required": [
+          "volume_id",
+          "state"
+        ]
+      },
       "VolumeCommit": {
         "type": "object",
         "properties": {
@@ -5434,14 +5558,14 @@
                 "type": "null"
               }
             ],
-            "description": "Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a shared volume's own commits, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, drive-to-shared). A volume that was moved from block to shared keeps its earlier block commits in its history, each with the pair it was recorded with."
+            "description": "Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a Drive's own commits, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, a conversion). A volume that was converted from a Disk to a Drive keeps its earlier Disk commits in its history, each with the pair it was recorded with."
           },
           "message": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Why, paired with on_behalf_of: same sources and the same merge rule. Null on a shared volume's own commits; the earlier block commits of a volume moved from block to shared keep theirs."
+            "description": "Why, paired with on_behalf_of: same sources and the same merge rule. Null on a Drive's own commits; the earlier Disk commits of a volume converted from a Disk to a Drive keep theirs."
           },
           "created_at": {
             "type": "string"
@@ -5497,7 +5621,7 @@
       },
       "VolumeRedaction": {
         "type": "object",
-        "description": "One redaction of a block volume's versions. Never holds file content: removed_paths are the paths each redacted version added or changed.",
+        "description": "One redaction of a Disk's versions. Never holds file content: removed_paths are the paths each redacted version added or changed.",
         "properties": {
           "id": {
             "type": "string"
@@ -5759,7 +5883,7 @@
       },
       "SharedfsFileWrite": {
         "type": "object",
-        "description": "A shared volume's answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the shared volume's version that holds it.",
+        "description": "A Drive's answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the Drive's version that holds it.",
         "properties": {
           "outcome": {
             "type": "string",
@@ -5893,14 +6017,14 @@
               "node",
               "private"
             ],
-            "description": "What the mount runs: \"node\" for a sharedfs volume (shared), \"private\" for a block volume (its own disk)."
+            "description": "What the mount runs: \"node\" for a Drive (shared live), \"private\" for a Disk (its own copy)."
           },
           "share_fallback_reason": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Why a \"node\" request runs private: \"block_private\" (a block volume mount is always private). Mounts made earlier may show an older reason. null otherwise."
+            "description": "Why a \"node\" request runs private: \"block_private\" (a Disk mount is always private). Mounts made earlier may show an older reason. null otherwise."
           },
           "stale": {
             "type": "boolean",
@@ -6075,7 +6199,7 @@
               "private"
             ],
             "default": "private",
-            "description": "Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, \"node\" included; a sharedfs volume mount is always shared. share_effective says what runs."
+            "description": "Accepted for compatibility and ignored: a Disk mount is always private (its own copy) and counts toward max_mounts_per_sandbox, \"node\" included; a Drive mount is always shared. share_effective says what runs."
           },
           "share_fallback": {
             "type": "string",
@@ -6233,6 +6357,25 @@
               "limits": {
                 "$ref": "#/components/schemas/VolumeLimitsOfVolume"
               },
+              "branch": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "description": "Where a shared volume sits among its branches: how many volumes it was branched through (0: an original), and the depth at which it can no longer be branched. null: no such limit, or not known right now.",
+                "properties": {
+                  "depth": {
+                    "type": "integer"
+                  },
+                  "max_depth": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "depth",
+                  "max_depth"
+                ]
+              },
               "usage": {
                 "type": "object",
                 "properties": {
@@ -6245,10 +6388,37 @@
                   },
                   "stored_bytes": {
                     "type": "integer",
-                    "description": "Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion."
+                    "description": "Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. A branch counts only what it adds: what it shares is counted on the volume it was branched from."
                   },
                   "file_count": {
                     "type": "integer"
+                  },
+                  "scan": {
+                    "type": "object",
+                    "description": "Only with include=usage: counted from the files. used_bytes and file_count are null with too_large past 20,000 entries on a Drive.",
+                    "properties": {
+                      "used_bytes": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "file_count": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "last_change_at": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "too_large": {
+                        "type": "boolean"
+                      }
+                    }
                   }
                 },
                 "required": [
@@ -6257,6 +6427,18 @@
                   "stored_bytes",
                   "file_count"
                 ]
+              },
+              "conversion": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/VolumeConvertRun"
+                  }
+                ],
+                "description": "Only with include=conversion: the latest conversion between a Disk and a Drive (state \"none\" if there was none), and the volume's type now."
+              },
+              "s3_config": {
+                "type": "object",
+                "description": "Only with include=s3_config: the volume's settings as an S3 bucket ({} when none are set)."
               },
               "folders": {
                 "type": "array",
@@ -6518,6 +6700,18 @@
               "admin",
               "member"
             ]
+          },
+          "create_region": {
+            "type": "string",
+            "description": "The region a sandbox create that names no region and no template lands in for this caller (the organization's default template's region, else the region of the API host that answered). Left out when not known, or when such a create would be refused."
+          },
+          "browser_create_region": {
+            "type": "string",
+            "description": "The region a browser create that names no region lands in for this caller: the organization's default browser region. Left out when the organization has none it may use."
+          },
+          "image_create_region": {
+            "type": "string",
+            "description": "The region a sandbox create from an `image` lands in for this caller while the organization's image creates follow its placement (the region of its own default template): a create that names no region, no template and no other field that places it (volumes, a parent, a pool, a runtime, a runner, a worker, GPUs), sent without an Idempotency-Key. Left out when not known, or when such a create lands on the control plane that receives it."
           }
         },
         "required": [
@@ -8513,6 +8707,12 @@
                     "maximum": 1000000,
                     "description": "Spend cap for this sandbox over its life, in dollars; null removes it."
                   },
+                  "auto_stop_minutes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 43200,
+                    "description": "The idle timer: a running sandbox with no activity for this many minutes is stopped. 0 = never stopped for idleness (a spend cap or ttl_seconds still stops it). Audited as sandbox.lifecycle_timers.update."
+                  },
                   "ttl_seconds": {
                     "type": "integer",
                     "minimum": 60,
@@ -8658,6 +8858,18 @@
             "schema": {
               "type": "string",
               "description": "Octal permission bits (e.g. `0755`), applied to the file whether it is new or not. Without it a new file is 0644 and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode."
+            }
+          },
+          {
+            "name": "stream",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true"
+              ],
+              "description": "For a scratch file you remove if the write fails: the guest writes the bytes as they arrive instead of after the whole body, so a large write takes about the upload's time rather than the upload plus the copy into the sandbox. Needs Content-Length. A failed upload can leave the file partly written (a plain write never touches the file before the body is whole). The response carries `streamed: true` when it streamed; a control plane without it ignores the parameter. The SDKs send it for the parts of a write over one request's limit."
             }
           }
         ],
@@ -9038,6 +9250,8 @@
       },
       "get": {
         "operationId": "getV1SandboxesIdVolumesMount",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: GET /v1/sandboxes/{id}/volumes.",
         "parameters": [
           {
             "name": "id",
@@ -9133,7 +9347,7 @@
                       "private"
                     ],
                     "default": "private",
-                    "description": "Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, \"node\" included; a sharedfs volume mount is always shared. share_effective says what runs."
+                    "description": "Accepted for compatibility and ignored: a Disk mount is always private (its own copy) and counts toward max_mounts_per_sandbox, \"node\" included; a Drive mount is always shared. share_effective says what runs."
                   },
                   "share_fallback": {
                     "type": "string",
@@ -9493,6 +9707,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Comma-separated: usage (counted from the files), conversion (the latest Disk/Drive conversion), s3_config (the S3 bucket settings)."
+            }
           }
         ],
         "security": [
@@ -9543,7 +9766,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change writes a volume.update audit entry (the old and the new setting) before the answer; if that write fails, the change stands and the failure is logged. It applies at the next hourly retention run.",
+                "description": "Any of name, durability and retention, in one update (vol/service.ts updateVolume). sync_mode is accepted and ignored. An empty body is a 400. A retention change writes a volume.update audit entry (the old and the new setting) before the answer; if that write fails, the change stands and the failure is logged. It applies at the next hourly retention run.",
                 "minProperties": 1,
                 "properties": {
                   "name": {
@@ -9552,11 +9775,8 @@
                   },
                   "sync_mode": {
                     "type": "string",
-                    "enum": [
-                      "drive",
-                      "git"
-                    ],
-                    "description": "\"drive\" (the default for new block volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is \"drive\", and a volume made before in \"git\" keeps it until it is converted; GET says which."
+                    "deprecated": true,
+                    "description": "Deprecated: every value is accepted and ignored. It is how a Disk syncs, not the volume type. Every new Disk answers \"drive\": its mounts take in each new commit file by file, on their own, and keep both versions of a file two writers changed. An older Disk may answer \"git\" until it is converted. Naming sync_mode without a type still asks for type block (a Disk); with type sharedfs it is a 400."
                   },
                   "durability": {
                     "type": "string",
@@ -9575,7 +9795,12 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The volume's own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A shared volume takes only null (400 otherwise)."
+                    "description": "The volume's own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A Drive takes only null (400 otherwise)."
+                  },
+                  "s3_config": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "description": "The volume's settings as an S3 bucket: only the sections named change (cors, lifecycle, upload, public_read, mapped_keys), and null removes one. Applied after the other fields; the answer carries the whole result."
                   }
                 }
               }
@@ -9625,6 +9850,8 @@
       },
       "put": {
         "operationId": "putV1VolumesV",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: POST /v1/volumes with \"if_exists\": \"open\".",
         "parameters": [
           {
             "name": "v",
@@ -9640,15 +9867,12 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume's is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has. An open never changes retention: it compares the mode, a window's days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing shared volume is a 400.",
+                "description": "Open the volume named in the path, or create it. sync_mode is accepted and ignored: an existing volume opens as it is. An open never changes retention: it compares the mode, a window's days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing Drive is a 400.",
                 "properties": {
                   "sync_mode": {
                     "type": "string",
-                    "enum": [
-                      "drive",
-                      "git"
-                    ],
-                    "description": "\"drive\" (the default for new block volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is \"drive\", and a volume made before in \"git\" keeps it until it is converted; GET says which."
+                    "deprecated": true,
+                    "description": "Deprecated: every value is accepted and ignored. It is how a Disk syncs, not the volume type. Every new Disk answers \"drive\": its mounts take in each new commit file by file, on their own, and keep both versions of a file two writers changed. An older Disk may answer \"git\" until it is converted. Naming sync_mode without a type still asks for type block (a Disk); with type sharedfs it is a 400."
                   },
                   "retention": {
                     "oneOf": [
@@ -9754,7 +9978,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 32,
-              "description": "Block volumes: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none. Each follows the rules of the OnBehalfOf field it sets."
+              "description": "Disks: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none. Each follows the rules of the OnBehalfOf field it sets."
             }
           },
           {
@@ -9765,7 +9989,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 128,
-              "description": "Block volumes: on_behalf_of.id on the commit."
+              "description": "Disks: on_behalf_of.id on the commit."
             }
           },
           {
@@ -9776,7 +10000,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 200,
-              "description": "Block volumes: on_behalf_of.label on the commit."
+              "description": "Disks: on_behalf_of.label on the commit."
             }
           },
           {
@@ -9787,7 +10011,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 2000,
-              "description": "Block volumes: why, recorded as the commit's message. Not blank; no control characters except newline and tab. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload's JSON body."
+              "description": "Disks: why, recorded as the commit's message. Not blank; no control characters except newline and tab. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload's JSON body."
             }
           }
         ],
@@ -9810,7 +10034,7 @@
                       "$ref": "#/components/schemas/SharedfsFileWrite"
                     }
                   ],
-                  "description": "A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome removed)."
+                  "description": "A Disk answers a CommitResult, a Drive a SharedfsFileWrite (outcome removed)."
                 }
               }
             }
@@ -9917,6 +10141,8 @@
       },
       "patch": {
         "operationId": "patchV1VolumesVFiles",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: use a mount.",
         "parameters": [
           {
             "name": "v",
@@ -9932,7 +10158,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Shared volumes only (a block volume answers 422 block_unsupported). Sets an existing file's, folder's or link's permission bits and/or modification time without rewriting it: the bytes and the version stay. At least one of mode (not 0) and mtime_ms is required. A link takes no mode (400). The body is read up to 64 KiB (413 payload_too_large past it).",
+                "description": "Drives only (a Disk answers 422 block_unsupported). Sets an existing file's, folder's or link's permission bits and/or modification time without rewriting it: the bytes and the version stay. At least one of mode (not 0) and mtime_ms is required. A link takes no mode (400). The body is read up to 64 KiB (413 payload_too_large past it).",
                 "properties": {
                   "path": {
                     "type": "string"
@@ -10151,6 +10377,24 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "runs: add the sync runs, newest first."
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "With include=runs: at most this many (default 20, at most 100)."
+            }
           }
         ],
         "security": [
@@ -10164,7 +10408,23 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VolumeSource"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/VolumeSource"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "runs": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/VolumeSourceRun"
+                          },
+                          "description": "Only with include=runs: sync runs, newest first."
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -10200,7 +10460,20 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/VolumeSourceInput"
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/VolumeSourceInput"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "dry_run": {
+                        "type": "boolean",
+                        "description": "Test the bucket and save nothing. With no other field, tests the connected bucket's stored keys."
+                      }
+                    }
+                  }
+                ]
               }
             }
           }
@@ -10359,6 +10632,116 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/webhooks/{id}": {
+      "delete": {
+        "operationId": "deleteV1WebhooksId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchV1WebhooksId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "url": {
+                    "type": "string",
+                    "format": "uri"
+                  },
+                  "events": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
           },
           "401": {
             "description": "Unauthorized"
@@ -12869,7 +13252,7 @@
                   "pool": {
                     "type": "string",
                     "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-                    "description": "Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool."
+                    "description": "Host pool to place on, e.g. 'fast'. 'general' = the general fleet only. Omitted = the general fleet, or the organization's default pool when one is set for it (an operator setting, with the pool's grant; a full default pool falls back to the general fleet). A dedicated pool must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool."
                   },
                   "pool_fallback": {
                     "type": "string",
@@ -12883,13 +13266,14 @@
                   "cpu": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 16
+                    "maximum": 64,
+                    "description": "At most 16, or up to 64 (within your plan) with gpus."
                   },
                   "ram_mb": {
                     "type": "integer",
                     "minimum": 128,
-                    "maximum": 65536,
-                    "description": "At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume)."
+                    "maximum": 262144,
+                    "description": "At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume), or up to 262144 with gpus."
                   },
                   "disk_gb": {
                     "type": "integer",
@@ -12910,7 +13294,13 @@
                   "gpus": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 8
+                    "maximum": 8,
+                    "description": "Whole GPUs attached to the sandbox. Only for organizations with GPU access (403 gpu_not_enabled otherwise); not generally available. Such a sandbox stops without its memory, and what needs a memory image (snapshot, restore, fork, clone) answers 409 gpu_unsupported. One with a root_volume can be forked and cloned: the copy gets its own GPUs."
+                  },
+                  "gpu_type": {
+                    "type": "string",
+                    "maxLength": 32,
+                    "description": "Which model the GPUs are: a name such as h100, l40s, rtx-4090 or rtx-pro-4500, or a PCI vendor:device id such as 10de:2330 for one without a name or for one exact board. Only with gpus. Placed only where every GPU of the host is that model, at create and at every later start. 400 gpu_type_unavailable, naming the valid types, when no host has it; 503 capacity when they are all taken. Omitted: any model."
                   },
                   "env": {
                     "type": "object",
@@ -14368,6 +14758,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "limits: add the organization's volume quotas and use."
+            }
           }
         ],
         "security": [
@@ -14401,6 +14800,10 @@
                         "$ref": "#/components/schemas/LegacyVolume"
                       },
                       "description": "Only with include_legacy=true."
+                    },
+                    "limits": {
+                      "type": "object",
+                      "description": "Only with include=limits: the organization's volume quotas and what it uses of them."
                     }
                   },
                   "required": [
@@ -14434,11 +14837,8 @@
                   },
                   "sync_mode": {
                     "type": "string",
-                    "enum": [
-                      "drive",
-                      "git"
-                    ],
-                    "description": "\"drive\" (the default for new block volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is \"drive\", and a volume made before in \"git\" keeps it until it is converted; GET says which."
+                    "deprecated": true,
+                    "description": "Deprecated: every value is accepted and ignored. It is how a Disk syncs, not the volume type. Every new Disk answers \"drive\": its mounts take in each new commit file by file, on their own, and keep both versions of a file two writers changed. An older Disk may answer \"git\" until it is converted. Naming sync_mode without a type still asks for type block (a Disk); with type sharedfs it is a 400."
                   },
                   "type": {
                     "type": "string",
@@ -14446,7 +14846,7 @@
                       "sharedfs",
                       "block"
                     ],
-                    "description": "The volume type, fixed at create. Default sharedfs while a host serves shared volumes, block otherwise; block when only sync_mode is given. An explicit \"sharedfs\" where no host serves shared volumes answers 503 sharedfs_unavailable, never block instead."
+                    "description": "The volume type, fixed at create: sharedfs is a Drive, block is a Disk. Default sharedfs while a host serves Drives, block otherwise; block when only sync_mode is given. An explicit \"sharedfs\" where no host serves Drives answers 503 sharedfs_unavailable, never block instead."
                   },
                   "region": {
                     "type": "string",
@@ -14464,7 +14864,16 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The volume's own history retention; absent or null: the default policy. Block volumes only: it asks for a block volume when no type is given, and with type \"sharedfs\" it is a 400."
+                    "description": "The volume's own history retention; absent or null: the default policy. Disks only: it asks for a Disk when no type is given, and with type \"sharedfs\" it is a 400."
+                  },
+                  "if_exists": {
+                    "type": "string",
+                    "enum": [
+                      "open",
+                      "error"
+                    ],
+                    "default": "error",
+                    "description": "What a taken name does. \"error\": a 409 volume_exists. \"open\": answers that volume (200) instead of making one (201). An open never changes retention: a different one is a 409 retention_mismatch. Not with temporary."
                   }
                 }
               }
@@ -14526,6 +14935,8 @@
     "/v1/volumes/limits": {
       "get": {
         "operationId": "getV1VolumesLimits",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: GET /v1/volumes?include=limits.",
         "security": [
           {
             "bearerAuth": []
@@ -14561,7 +14972,7 @@
                     },
                     "max_mounts_per_sandbox": {
                       "type": "integer",
-                      "description": "Private (block volume) mounts per sandbox, each a disk in the VM, share \"node\" included. Shared (sharedfs) volume mounts do not count."
+                      "description": "Disk mounts per sandbox, each a disk in the VM, share \"node\" included. Drive mounts do not count."
                     },
                     "max_total_mounts_per_sandbox": {
                       "type": "integer",
@@ -14569,7 +14980,7 @@
                     },
                     "node_share": {
                       "type": "boolean",
-                      "description": "Always false, kept for compatibility: a share \"node\" mount of a block volume runs private and counts toward max_mounts_per_sandbox."
+                      "description": "Always false, kept for compatibility: a share \"node\" mount of a Disk runs private and counts toward max_mounts_per_sandbox."
                     },
                     "subdir_max_bytes": {
                       "type": "integer",
@@ -14776,6 +15187,159 @@
             "description": "Unauthorized"
           },
           "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/volumes/{v}/convert": {
+      "get": {
+        "operationId": "getV1VolumesVConvert",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: GET /v1/volumes/{v}?include=conversion.",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeConvertRun"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1VolumesVConvert",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "The body is read up to 64 KiB (413 payload_too_large past it). Converts a volume between a Disk and a Drive, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. to \"shared\" makes a Disk a Drive; to \"block\" makes a Drive a Disk, whether it was converted before or created as a Drive. Refused, starting nothing: 409 already_shared, already_block, not_drive_mode (an older Disk whose sync the platform has not updated yet: detach all mounts and wait), temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.",
+                "properties": {
+                  "to": {
+                    "type": "string",
+                    "enum": [
+                      "shared",
+                      "block"
+                    ],
+                    "description": "shared makes the volume a Drive (type sharedfs); block makes it a Disk (type block)."
+                  },
+                  "dry_run": {
+                    "type": "boolean",
+                    "description": "Run the checks and start nothing: 200 eligible, or the refusal."
+                  }
+                },
+                "required": [
+                  "to"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "dry_run: the volume can be converted.",
+                  "properties": {
+                    "dry_run": {
+                      "type": "boolean"
+                    },
+                    "volume_id": {
+                      "type": "string"
+                    },
+                    "to": {
+                      "type": "string"
+                    },
+                    "eligible": {
+                      "type": "boolean"
+                    },
+                    "logical_bytes": {
+                      "type": "integer"
+                    },
+                    "file_count": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "dry_run",
+                    "volume_id",
+                    "eligible"
+                  ]
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeConvertRun"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "OK",
             "content": {
               "application/json": {
@@ -15022,7 +15586,7 @@
             "schema": {
               "type": "integer",
               "minimum": 0,
-              "description": "Shared volumes: the file's modification time, unix milliseconds (default now)."
+              "description": "Drives: the file's modification time, unix milliseconds (default now)."
             }
           },
           {
@@ -15033,7 +15597,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 32,
-              "description": "Block volumes: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none. Each follows the rules of the OnBehalfOf field it sets."
+              "description": "Disks: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none. Each follows the rules of the OnBehalfOf field it sets."
             }
           },
           {
@@ -15044,7 +15608,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 128,
-              "description": "Block volumes: on_behalf_of.id on the commit."
+              "description": "Disks: on_behalf_of.id on the commit."
             }
           },
           {
@@ -15055,7 +15619,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 200,
-              "description": "Block volumes: on_behalf_of.label on the commit."
+              "description": "Disks: on_behalf_of.label on the commit."
             }
           },
           {
@@ -15066,7 +15630,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 2000,
-              "description": "Block volumes: why, recorded as the commit's message. Not blank; no control characters except newline and tab. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload's JSON body."
+              "description": "Disks: why, recorded as the commit's message. Not blank; no control characters except newline and tab. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload's JSON body."
             }
           },
           {
@@ -15187,6 +15751,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "usage: add a folder's size against the folder-mount cap (Disks)."
+            }
           }
         ],
         "security": [
@@ -15200,7 +15773,24 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VolumeStat"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/VolumeStat"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "usage": {
+                          "allOf": [
+                            {
+                              "$ref": "#/components/schemas/VolumeFolderUsage"
+                            }
+                          ],
+                          "description": "Only with include=usage (Disks): the folder's size against the folder-mount cap."
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -15217,6 +15807,16 @@
                 }
               }
             }
+          },
+          "422": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -15224,6 +15824,8 @@
     "/v1/volumes/{v}/files/upload": {
       "get": {
         "operationId": "getV1VolumesVFilesUpload",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: internal.",
         "parameters": [
           {
             "name": "v",
@@ -15513,6 +16115,8 @@
     "/v1/volumes/{v}/files/usage": {
       "get": {
         "operationId": "getV1VolumesVFilesUsage",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: GET /v1/volumes/{v}/files/stat?include=usage.",
         "parameters": [
           {
             "name": "v",
@@ -15783,6 +16387,8 @@
     "/v1/volumes/{v}/mounts/{mount}/wait": {
       "get": {
         "operationId": "getV1VolumesVMountsMountWait",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: internal.",
         "parameters": [
           {
             "name": "v",
@@ -15894,6 +16500,8 @@
     "/v1/volumes/{v}/redactions/{id}": {
       "get": {
         "operationId": "getV1VolumesVRedactionsId",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: on request.",
         "parameters": [
           {
             "name": "v",
@@ -15944,9 +16552,294 @@
         }
       }
     },
+    "/v1/volumes/{v}/s3-config": {
+      "get": {
+        "operationId": "getV1VolumesVS3config",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: GET /v1/volumes/{v}?include=s3_config.",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "cors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "lifecycle": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "upload": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchV1VolumesVS3config",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: PATCH /v1/volumes/{v} with \"s3_config\".",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Updates one or more S3 config sections (cors, lifecycle, upload); pass null for a section to clear it.",
+                "properties": {
+                  "cors": {
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object"
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "lifecycle": {
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object"
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "upload": {
+                    "oneOf": [
+                      {
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "cors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "lifecycle": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "upload": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "putV1VolumesVS3config",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: PATCH /v1/volumes/{v} with \"s3_config\".",
+        "parameters": [
+          {
+            "name": "v",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Replaces the volume's S3 CORS, lifecycle, and upload settings.",
+                "properties": {
+                  "cors": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  },
+                  "lifecycle": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  },
+                  "upload": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "cors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "lifecycle": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "upload": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/volumes/{v}/source/runs": {
       "get": {
         "operationId": "getV1VolumesVSourceRuns",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: GET /v1/volumes/{v}/source?include=runs.",
         "parameters": [
           {
             "name": "v",
@@ -16039,6 +16932,8 @@
     "/v1/volumes/{v}/usage": {
       "get": {
         "operationId": "getV1VolumesVUsage",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: GET /v1/volumes/{v}?include=usage.",
         "parameters": [
           {
             "name": "v",
@@ -16061,7 +16956,7 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "What the volume holds now. A block volume answers from its head commit; a shared volume counts its files (null with too_large past 20,000 entries).",
+                  "description": "What the volume holds now. A Disk answers from its head commit; a Drive counts its files (null with too_large past 20,000 entries).",
                   "properties": {
                     "used_bytes": {
                       "type": [
@@ -16080,7 +16975,7 @@
                         "string",
                         "null"
                       ],
-                      "description": "Block: the last commit. Shared: the newest change time of any file or folder."
+                      "description": "Disk: the last commit. Drive: the newest change time of any file or folder."
                     },
                     "too_large": {
                       "type": "boolean"
@@ -16105,6 +17000,8 @@
     "/v1/volumes/{v}/wait": {
       "get": {
         "operationId": "getV1VolumesVWait",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: internal.",
         "parameters": [
           {
             "name": "v",
@@ -16293,6 +17190,84 @@
         }
       }
     },
+    "/v1/templates/{id}": {
+      "patch": {
+        "operationId": "patchV1TemplatesId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "version": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "default_cpu": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16
+                  },
+                  "default_ram_mb": {
+                    "type": "integer",
+                    "minimum": 128,
+                    "maximum": 32768
+                  },
+                  "default_disk_gb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  },
+                  "ready_cmd": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "entrypoint": {
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/auth/oidc/exchange": {
       "post": {
         "operationId": "postV1AuthOidcExchange",
@@ -16368,6 +17343,65 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/billing/auto-topup": {
+      "post": {
+        "operationId": "postV1BillingAutotopup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "threshold_usd": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "minimum": 0,
+                    "description": "Trigger an automatic top-up when balance drops below this USD amount."
+                  },
+                  "target_usd": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "minimum": 0,
+                    "description": "Target USD balance to bring the account back up to."
+                  },
+                  "amount_usd": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "exclusiveMinimum": 0,
+                    "description": "Legacy top-up delta in USD (prefer target_usd)."
+                  }
+                },
+                "required": [
+                  "enabled"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
           },
           "401": {
             "description": "Unauthorized"
@@ -17345,6 +18379,44 @@
         }
       }
     },
+    "/v1/sandboxes/from-snapshot": {
+      "post": {
+        "operationId": "postV1SandboxesFromsnapshot",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "snapshot_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "User snapshot ID to boot a new sandbox from."
+                  }
+                },
+                "required": [
+                  "snapshot_id"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/sandboxes/{id}/clone": {
       "post": {
         "operationId": "postV1SandboxesIdClone",
@@ -17576,6 +18648,68 @@
             }
           }
         ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/files/replace": {
+      "post": {
+        "operationId": "postV1SandboxesIdFilesReplace",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "description": "Directory or file path inside the sandbox."
+                  },
+                  "find": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Extended regular expression to match (sed -E)."
+                  },
+                  "replace": {
+                    "type": "string",
+                    "description": "Replacement text."
+                  },
+                  "glob": {
+                    "type": "string",
+                    "default": "*",
+                    "description": "Filename glob filter (find -name)."
+                  }
+                },
+                "required": [
+                  "path",
+                  "find",
+                  "replace"
+                ]
+              }
+            }
+          }
+        },
         "security": [
           {
             "bearerAuth": []
@@ -18038,6 +19172,109 @@
         }
       }
     },
+    "/v1/sandboxes/{id}/resize": {
+      "post": {
+        "operationId": "postV1SandboxesIdResize",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Provide at least one of cpu, ram_mb, disk_gb, or disk_autogrow_max_gb.",
+                "properties": {
+                  "cpu": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 64,
+                    "description": "At most 16, or up to 64 (within your plan) for a sandbox with GPUs."
+                  },
+                  "ram_mb": {
+                    "type": "integer",
+                    "minimum": 128,
+                    "maximum": 262144,
+                    "description": "At most 32768, or up to 65536 (within your plan) when the root disk is a volume, or up to 262144 for a sandbox with GPUs."
+                  },
+                  "disk_gb": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "disk_autogrow_max_gb": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/restore": {
+      "post": {
+        "operationId": "postV1SandboxesIdRestore",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "snapshot_id": {
+                    "type": "string",
+                    "description": "Snapshot ID to restore (defaults to latest snapshot)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/sandboxes/{id}/resume": {
       "post": {
         "operationId": "postV1SandboxesIdResume",
@@ -18231,9 +19468,61 @@
         }
       }
     },
+    "/v1/sandboxes/{id}/ssh-keys": {
+      "post": {
+        "operationId": "postV1SandboxesIdSshkeys",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "keys": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "SSH public keys to write to /root/.ssh/authorized_keys."
+                  }
+                },
+                "required": [
+                  "keys"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/sandboxes/{id}/volumes/{mount}/commit": {
       "post": {
         "operationId": "postV1SandboxesIdVolumesMountCommit",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: POST /v1/volumes/{v}/commit with \"mount_id\".",
         "parameters": [
           {
             "name": "id",
@@ -18600,6 +19889,370 @@
         }
       }
     },
+    "/v1/templates/from-build": {
+      "post": {
+        "operationId": "postV1TemplatesFrombuild",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Lowercase template name ([a-z0-9][a-z0-9._-]*)."
+                  },
+                  "context_s3_key": {
+                    "type": "string",
+                    "description": "Build context key returned by POST /v1/templates/from-build/presign."
+                  },
+                  "dockerfile": {
+                    "type": "string",
+                    "default": "Dockerfile"
+                  },
+                  "version": {
+                    "type": "string",
+                    "default": "1.0.0"
+                  },
+                  "region": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "context_s3_key"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/templates/from-build/presign": {
+      "post": {
+        "operationId": "postV1TemplatesFrombuildPresign",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "region": {
+                    "type": "string",
+                    "description": "Target build region (optional; defaults to home region)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/templates/from-image": {
+      "post": {
+        "operationId": "postV1TemplatesFromimage",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Lowercase template name ([a-z0-9][a-z0-9._-]*)."
+                  },
+                  "image": {
+                    "type": "string",
+                    "description": "OCI container image reference."
+                  },
+                  "version": {
+                    "type": "string",
+                    "default": "1.0.0"
+                  },
+                  "entrypoint": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "default_cpu": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16
+                  },
+                  "default_ram_mb": {
+                    "type": "integer",
+                    "minimum": 128,
+                    "maximum": 32768
+                  },
+                  "default_disk_gb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  },
+                  "region": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "image"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/templates/from-patch": {
+      "post": {
+        "operationId": "postV1TemplatesFrompatch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Lowercase template name ([a-z0-9][a-z0-9._-]*)."
+                  },
+                  "source_template_name": {
+                    "type": "string",
+                    "description": "Ready CAS-chunked source template to patch."
+                  },
+                  "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "s3_key": {
+                          "type": "string",
+                          "description": "Key uploaded via /from-build/presign."
+                        },
+                        "guest_path": {
+                          "type": "string",
+                          "description": "Clean absolute path inside the guest rootfs."
+                        },
+                        "mode": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 65535
+                        }
+                      },
+                      "required": [
+                        "s3_key",
+                        "guest_path"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "name",
+                  "source_template_name",
+                  "files"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/templates/from-spec": {
+      "post": {
+        "operationId": "postV1TemplatesFromspec",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Lowercase template name ([a-z0-9][a-z0-9._-]*)."
+                  },
+                  "base_image": {
+                    "type": "string",
+                    "description": "Base OCI image reference."
+                  },
+                  "version": {
+                    "type": "string",
+                    "default": "1.0.0"
+                  },
+                  "steps": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    },
+                    "description": "Declarative build steps (run, copy, env, workdir, etc.)."
+                  },
+                  "default_cpu": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16
+                  },
+                  "default_ram_mb": {
+                    "type": "integer",
+                    "minimum": 128,
+                    "maximum": 32768
+                  },
+                  "default_disk_gb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  },
+                  "region": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "base_image"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/templates/{id}/derive": {
+      "post": {
+        "operationId": "postV1TemplatesIdDerive",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "capture_condition": {
+                    "type": "object"
+                  },
+                  "capture_env": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "default_cpu": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16
+                  },
+                  "default_ram_mb": {
+                    "type": "integer",
+                    "minimum": 128,
+                    "maximum": 32768
+                  },
+                  "default_disk_gb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/templates/{id}/materialize": {
       "post": {
         "operationId": "postV1TemplatesIdMaterialize",
@@ -18801,9 +20454,175 @@
         }
       }
     },
+    "/v1/volumes/s3-credentials": {
+      "post": {
+        "operationId": "postV1VolumesS3credentials",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Call it with the API key the credentials act as. Without volume: that key's own credentials, for every volume it may reach. With volume: a credential for that one volume, which stops working when it expires, when the API key is revoked or when the volume is deleted. Every other field needs volume (400 otherwise).",
+                "properties": {
+                  "volume": {
+                    "type": "string",
+                    "description": "The volume (name or id) the credential is for."
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "maxLength": 1024,
+                    "description": "The credential reaches only keys that start with this, with no leading \"/\". Default: the whole volume."
+                  },
+                  "access": {
+                    "type": "string",
+                    "enum": [
+                      "read",
+                      "read-write"
+                    ],
+                    "default": "read",
+                    "description": "What the credential may do. read-write needs an API key that may write volumes (403 otherwise)."
+                  },
+                  "ttl_seconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 604800,
+                    "default": 3600,
+                    "description": "How long the credential lives, in seconds. At most 7 days."
+                  },
+                  "max_object_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The largest object a write may have, in bytes."
+                  },
+                  "content_types": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "The Content-Types a write may have: type/subtype, type/* or */*."
+                  },
+                  "read_only_keys": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Exact file keys the credential may read (GET and HEAD) and never change, inside prefix or outside it. At most 1024 bytes as JSON. It also refuses a write, copy, delete or upload to a folder that holds one of them. The access_key_id then starts with PTV2 instead of PTV1."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "bucket and every field after it: only for a credential made with volume.",
+                  "properties": {
+                    "access_key_id": {
+                      "type": "string",
+                      "description": "For a credential made with volume: starts with PTV1, or PTV2 when it has read_only_keys. Treat the rest as opaque."
+                    },
+                    "secret_access_key": {
+                      "type": "string"
+                    },
+                    "endpoint": {
+                      "type": "string"
+                    },
+                    "region": {
+                      "type": "string"
+                    },
+                    "bucket": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The volume's name."
+                    },
+                    "prefix": {
+                      "type": "string"
+                    },
+                    "access": {
+                      "type": "string",
+                      "enum": [
+                        "read",
+                        "read-write"
+                      ]
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "max_object_bytes": {
+                      "type": "integer"
+                    },
+                    "content_types": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "volume_id": {
+                      "type": "string",
+                      "description": "Only with read_only_keys."
+                    },
+                    "read_only_keys": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "access_key_id",
+                    "secret_access_key",
+                    "endpoint",
+                    "region"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/volumes/sources/test": {
       "post": {
         "operationId": "postV1VolumesSourcesTest",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: POST /v1/volumes with \"source\" (a create tests the bucket first).",
         "requestBody": {
           "content": {
             "application/json": {
@@ -19074,7 +20893,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given."
                   },
                   "message": {
                     "type": [
@@ -19142,11 +20961,11 @@
                   },
                   "mode": {
                     "type": "integer",
-                    "description": "Shared volumes: the folder's mode."
+                    "description": "Drives: the folder's mode."
                   },
                   "mtime_ms": {
                     "type": "integer",
-                    "description": "Shared volumes: its modification time, unix ms."
+                    "description": "Drives: its modification time, unix ms."
                   },
                   "on_behalf_of": {
                     "oneOf": [
@@ -19157,7 +20976,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given."
                   },
                   "message": {
                     "type": [
@@ -19187,7 +21006,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "description": "A block volume answers a CommitResult with files and path. It has no on_behalf_of and no message: GET /v1/volumes/{v}/commits returns the pair a commit recorded. A shared volume answers a SharedfsFileWrite (outcome created).",
+                  "description": "A Disk answers a CommitResult with files and path. It has no on_behalf_of and no message: GET /v1/volumes/{v}/commits returns the pair a commit recorded. A Drive answers a SharedfsFileWrite (outcome created).",
                   "oneOf": [
                     {
                       "allOf": [
@@ -19259,7 +21078,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given."
                   },
                   "message": {
                     "type": [
@@ -19298,7 +21117,7 @@
                       "$ref": "#/components/schemas/SharedfsFileWrite"
                     }
                   ],
-                  "description": "A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome moved)."
+                  "description": "A Disk answers a CommitResult, a Drive a SharedfsFileWrite (outcome moved)."
                 }
               }
             }
@@ -19312,6 +21131,8 @@
     "/v1/volumes/{v}/files/symlink": {
       "post": {
         "operationId": "postV1VolumesVFilesSymlink",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: use a mount.",
         "parameters": [
           {
             "name": "v",
@@ -19327,7 +21148,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Shared volumes only (a block volume answers 422 block_unsupported). Makes path a symbolic link to target, with any missing parents; a link already at path is replaced, a file or folder there is 409 path_exists. The body is read up to 64 KiB (413 payload_too_large past it).",
+                "description": "Drives only (a Disk answers 422 block_unsupported). Makes path a symbolic link to target, with any missing parents; a link already at path is replaced, a file or folder there is 409 path_exists. The body is read up to 64 KiB (413 payload_too_large past it).",
                 "properties": {
                   "path": {
                     "type": "string",
@@ -19413,7 +21234,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given."
                   },
                   "message": {
                     "type": [
@@ -19572,6 +21393,8 @@
     "/v1/volumes/{v}/heartbeat": {
       "post": {
         "operationId": "postV1VolumesVHeartbeat",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: internal (temporary volumes).",
         "parameters": [
           {
             "name": "v",
@@ -19607,6 +21430,8 @@
     "/v1/volumes/{v}/redactions": {
       "post": {
         "operationId": "postV1VolumesVRedactions",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: on request.",
         "parameters": [
           {
             "name": "v",
@@ -19796,7 +21621,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given."
                   },
                   "message": {
                     "type": [
@@ -19975,6 +21800,8 @@
     "/v1/volumes/{v}/source/test": {
       "post": {
         "operationId": "postV1VolumesVSourceTest",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: POST /v1/volumes/{v}/source with \"dry_run\": true.",
         "parameters": [
           {
             "name": "v",
@@ -20037,6 +21864,58 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/v1/webhooks": {
+      "post": {
+        "operationId": "postV1Webhooks",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "description": "HTTPS destination URL for signed webhook deliveries."
+                  },
+                  "secret": {
+                    "type": "string",
+                    "minLength": 16,
+                    "description": "HMAC-SHA256 signing secret (at least 16 chars; auto-generated if omitted)."
+                  },
+                  "events": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": [
+                      "*"
+                    ],
+                    "description": "Event types to subscribe to (default [\"*\"] for all events)."
+                  }
+                },
+                "required": [
+                  "url"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
           }
         }
       }
@@ -20199,6 +22078,102 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/billing/limits": {
+      "put": {
+        "operationId": "putV1BillingLimits",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Set or clear the organization monthly spend cap and soft alert threshold. Omit a field to leave it unchanged; pass null to clear it.",
+                "properties": {
+                  "usage_limit_usd": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "exclusiveMinimum": 0,
+                    "description": "Hard monthly spend cap in USD (null clears)."
+                  },
+                  "usage_alert_usd": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "minimum": 0,
+                    "description": "Soft alert threshold in USD; must sit below usage_limit_usd when both are set (null clears)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/billing/user-limits/{userId}": {
+      "put": {
+        "operationId": "putV1BillingUserlimitsUserId",
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "limit_usd": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "exclusiveMinimum": 0,
+                    "description": "Per-member monthly spend cap in USD (null clears)."
+                  }
+                },
+                "required": [
+                  "limit_usd"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
           },
           "401": {
             "description": "Unauthorized"

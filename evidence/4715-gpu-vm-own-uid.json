@@ -1,0 +1,155 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-vm-own-uid",
+  "pr": 4715,
+  "commit": "35bdb718f6c33fbd418a54f51f273366e4491af6",
+  "claim": "The hypervisor of 0 of 5 GPU VMs ran as root (5 of 5 before) or could read host.env, and each guest's device still did DMA; a host without a uid per VM offers 0 GPUs, not 3.",
+  "metrics": [
+    {
+      "name": "hypervisors of GPU VMs running as uid 0",
+      "unit": "processes",
+      "before": 5,
+      "after": 0,
+      "n": 5,
+      "where": "local",
+      "source": "Uid in /proc/PID/status of the running cloud-hypervisor: a KVM VM (Ubuntu 24.04, kernel 6.8.0-155, emulated IOMMU, 3 emulated PCI devices on vfio-pci) where a test program calls each commit's own initGPUs, claimGPUs and startCH under PT_CH_UID_PER_VM=1, 5 launches of 1,024 MB with 1 device each; before 89b5075a2, after 35bdb718f (uids 1610612741 to 1610612745)"
+    },
+    {
+      "name": "hypervisors of GPU VMs whose uid can read /etc/platinum/host.env (root, 0600)",
+      "unit": "processes",
+      "before": 5,
+      "after": 0,
+      "n": 5,
+      "where": "local",
+      "source": "setpriv --reuid=UID --regid=UID --clear-groups --inh-caps=-all --bounding-set=-all cat /etc/platinum/host.env, UID being the running hypervisor's: a KVM VM (Ubuntu 24.04, kernel 6.8.0-155, emulated IOMMU, 3 emulated PCI devices on vfio-pci) where a test program calls each commit's own initGPUs, claimGPUs and startCH under PT_CH_UID_PER_VM=1, 5 launches of 1,024 MB with 1 device each"
+    },
+    {
+      "name": "capabilities the hypervisor of a GPU VM holds",
+      "unit": "capabilities",
+      "before": 1,
+      "after": 0,
+      "n": 5,
+      "where": "local",
+      "source": "bits set in CapEff and CapBnd of /proc/PID/status, the same in all 5: 0x4000 (CAP_IPC_LOCK) before, 0 after; a KVM VM (Ubuntu 24.04, kernel 6.8.0-155, emulated IOMMU, 3 emulated PCI devices on vfio-pci) where a test program calls each commit's own initGPUs, claimGPUs and startCH under PT_CH_UID_PER_VM=1, 5 launches of 1,024 MB with 1 device each"
+    },
+    {
+      "name": "RLIMIT_MEMLOCK of the hypervisor of a 1,024 MB GPU VM",
+      "unit": "bytes",
+      "before": 8388608,
+      "after": 1140850688,
+      "n": 5,
+      "where": "local",
+      "source": "'Max locked memory' in /proc/PID/limits; VmLck in /proc/PID/status read 1,048,576 kB, the guest's RAM, in all 5 before and after; a KVM VM (Ubuntu 24.04, kernel 6.8.0-155, emulated IOMMU, 3 emulated PCI devices on vfio-pci) where a test program calls each commit's own initGPUs, claimGPUs and startCH under PT_CH_UID_PER_VM=1, 5 launches of 1,024 MB with 1 device each"
+    },
+    {
+      "name": "uids other than the VM's own that could open its VFIO node",
+      "unit": "uids",
+      "before": 0,
+      "after": 0,
+      "n": 5,
+      "where": "local",
+      "source": "open for read and write of /dev/vfio/GROUP as uid 1610672736 with the kvm and platinum groups, while the VM ran: Permission denied 5 of 5 before and after; a KVM VM (Ubuntu 24.04, kernel 6.8.0-155, emulated IOMMU, 3 emulated PCI devices on vfio-pci) where a test program calls each commit's own initGPUs, claimGPUs and startCH under PT_CH_UID_PER_VM=1, 5 launches of 1,024 MB with 1 device each"
+    },
+    {
+      "name": "smallest RLIMIT_MEMLOCK a 512 MB GPU VM boots under",
+      "unit": "bytes",
+      "after": 536870912,
+      "n": 3,
+      "where": "local",
+      "source": "the same rig at 35bdb718f with prlimit --memlock set to 8,388,608, 536,866,816 and 536,870,912: the first two end in VfioDmaMap(IommuDmaMap(Error(12))), the third boots"
+    },
+    {
+      "name": "GPUs offered by a host with 3 and PT_CH_UID_PER_VM unset",
+      "unit": "GPUs",
+      "before": 3,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "SELECT gpu_total FROM hosts, after that rig's real host agent (built from 89b5075a2, then 35bdb718f) registered over /internal/hosts with a private control plane; with PT_CH_UID_PER_VM=1 the new agent offers 3"
+    },
+    {
+      "name": "launch commands that differ for a VM without GPUs",
+      "unit": "commands",
+      "after": 0,
+      "n": 16,
+      "where": "local",
+      "source": "diff of the argv launchCHAs builds at 89b5075a2 and at 35bdb718f, unit name and temp path masked: a boot and a restore, in a scope and direct, for no drop, PT_CH_PRIVDROP, PT_CH_UID and PT_CH_UID_PER_VM"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/gpu_test.go: TestGPUsAreNotOfferedWhereTheyCannotLaunch",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=3 -run 'TestGPU|TestCHPerVM|TestCHUID|TestLaunch|TestScratch|TestOnlyALaunch|TestStartScoped|TestScopeTarget|TestPrelaunch|TestVerifyLaunch|TestACL|TestBoot' ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the PT_CH_UID_PER_VM rule taken out, a host of the shared user, one with only the capability drop and one with neither offer both GPUs: B is resetting where quarantined is expected"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/gpu_test.go: TestGPUNodeIsOpenOnlyWhileAssigned",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=3 -run 'TestGPU|TestCHPerVM|TestCHUID|TestLaunch|TestScratch|TestOnlyALaunch|TestStartScoped|TestScopeTarget|TestPrelaunch|TestVerifyLaunch|TestACL|TestBoot' ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the close before a reset taken out it fails at 'open before the launch': a node that was left open stays open"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/ch_privdrop_test.go: TestLaunchCHPrivDropOnWrapsCHInSetpriv",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=3 -run 'TestGPU|TestCHPerVM|TestCHUID|TestLaunch|TestScratch|TestOnlyALaunch|TestStartScoped|TestScopeTarget|TestPrelaunch|TestVerifyLaunch|TestACL|TestBoot' ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pin limit taken out the launch with a device has no prlimit in front of setpriv and the argv comparison fails; the boot and restore cases without a device still match"
+    },
+    {
+      "id": "verify/giga/checks_gpu_uid.py::hosts.gpu_offer_needs_own_uid",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig15 --cost light,heavy --match hosts.gpu_offer_needs_own_uid",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the host agent of 89b5075a2 (run 20261221T025953-1446e0): the host offers 3 GPUs without a uid per VM and does not name PT_CH_UID_PER_VM as what its GPUs need"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "35bdb718f6c33fbd418a54f51f273366e4491af6",
+      "result": "pass",
+      "detail": "Run 20261221T025950-90191e against a private control plane at this commit and 2 hosts registered by this commit's real host agent, 3 emulated devices on vfio-pci each: the one without PT_CH_UID_PER_VM offers 0 and says why on all 3, the one with it offers 3. No sandbox was made through the API.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig15 --cost light,heavy --match hosts.gpu_offer_needs_own_uid; targets.json names the first host in meta.gpu_hosts_without_own_uid"
+    },
+    {
+      "kind": "bench",
+      "commit": "35bdb718f6c33fbd418a54f51f273366e4491af6",
+      "result": "pass",
+      "detail": "On the VFIO rig, 1 VM with 2 devices: each device copied 64 bytes of guest RAM to itself and back by DMA; its node stayed its own through udev change events and an agent restart, closed 0.3 s after the release while the VM still ran, and stayed closed after kill -9 and the reset. The next VM booted with all 3 devices.",
+      "source": "the rig's test program of metrics[0]: TestRigLifecycle, 33.77 s, and TestRigLaunches, 5 of 5, DMA word 0xCAFE0001 read back in each"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a GPU VM on a real GPU host: a driver, CUDA, and the reset of a real card",
+      "why": "the devices were emulated PCI devices behind an emulated IOMMU; no host with a usable GPU was available"
+    },
+    {
+      "what": "a GPU sandbox made through the API",
+      "why": "the API side of GPU sandboxes is in other open PRs; the VMs measured here were started by the host agent's own launch code with a small test guest"
+    },
+    {
+      "what": "the rig as a test in this repository",
+      "why": "it needs nested KVM and an emulated IOMMU, which CI runners do not offer; its test program calls the agent's own functions and is described in each source"
+    },
+    {
+      "what": "Dev, staging and the pre-prod gate",
+      "why": "Dev runs main, not this branch, and no lane has a GPU host; there hosts.gpu_offer_needs_own_uid proves nothing about an offer, and says so in a note"
+    },
+    {
+      "what": "the whole host-agent package passing in one run on the machine used here",
+      "why": "2 of 2,374 tests failed there, both on volume code this PR does not touch: one fails the same way on the base 89b5075a2, the other passed when run again"
+    }
+  ],
+  "rollback": "Revert the PR and roll the host agent. No table, column or flag is added; a host's GPUs come back on offer when PT_CH_UID_PER_VM=1 is in its host.env and the agent restarts.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4715"
+  ]
+}

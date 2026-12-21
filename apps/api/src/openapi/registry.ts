@@ -17,6 +17,7 @@
 
 import { API_SANDBOX_STATES } from '../sandboxState';
 import { METADATA_FILTER_MAX_KEYS, METADATA_KEY_MAX, METADATA_MAX_KEYS, METADATA_VALUE_MAX } from '../browsers/metadata';
+import { CONVERT_TARGETS } from '../vol/convertTargets';
 
 type JSON = Record<string, unknown>;
 const ref = (name: string): JSON => ({ $ref: `#/components/schemas/${name}` });
@@ -61,7 +62,7 @@ export const COMPONENTS: Record<string, JSON> = {
     description: 'Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), '
       + 'pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, '
       + 'the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, '
-      + 'disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or '
+      + 'disk_gb, gpus, gpu_type, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or '
       + 'scratch_gb (400 runner_field_conflict). The organization\'s caps still apply, counted across every region it may use '
       + '(live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, '
       + 'retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room '
@@ -533,6 +534,7 @@ export const COMPONENTS: Record<string, JSON> = {
     type: 'object',
     properties: {
       cdp_url: { type: 'string', description: 'wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it.' },
+      cdp_url_direct: { type: 'string', description: 'Only with direct routing (off by default, per organization): the same URL and token on the host that runs the browser, one network hop shorter per CDP round trip. Refused while a person has control (a handoff) or once the grant is off; cdp_url always works.' },
       expires_at: { type: 'string' },
     },
     required: ['cdp_url', 'expires_at'],
@@ -542,6 +544,7 @@ export const COMPONENTS: Record<string, JSON> = {
       type: 'object',
       properties: {
         cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' },
+        cdp_url_direct: { type: 'string', description: 'Only with direct routing: cdp_url on the browser\'s own host (see BrowserCdpUrl).' },
         cdp_access: { type: 'string', enum: ['full', 'restricted'], description: 'On the create\'s answer: what a holder of a CDP URL may do, as created. It never changes.' },
         console_events: { type: 'boolean', description: 'On the create\'s answer: whether CDP clients get the page\'s console calls and uncaught errors, as created. It never changes.' },
         block_ads: { type: 'boolean', description: 'On the create\'s answer: whether the browser blocks the built-in ad and tracker hosts, as created. It never changes.' },
@@ -1155,6 +1158,7 @@ export const COMPONENTS: Record<string, JSON> = {
       direct: { type: 'boolean', description: 'tcp only: the port is also open on the host that runs the sandbox.' },
       direct_host: { type: 'string', description: 'tcp + direct only: the host address, present once the sandbox is placed. It changes if the sandbox moves to another host; `host` stays stable.' },
       direct_url: { type: 'string', description: 'tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path.' },
+      url_direct: { type: 'string', description: 'http, private, only with direct routing (off by default, per organization): the same URL and token on the host that runs the sandbox. `url` always works.' },
     },
     required: ['port', 'url', 'public'],
   },
@@ -1298,9 +1302,11 @@ export const COMPONENTS: Record<string, JSON> = {
       cpu: { type: 'integer' },
       ramMb: { type: 'integer' },
       diskGb: { type: 'integer' },
+      gpus: { type: 'integer', description: 'GPUs held while it runs.' },
+      gpuType: { type: ['string', 'null'], description: 'The gpu_type it was created with, kept for every later start; null = any model, or no GPU.' },
       runtime: { type: 'string', description: 'Execution backend; one of GET /v1/runtimes. Default microvm.' },
       worker: { type: ['string', 'null'], description: "A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root." },
-      pool: { type: ['string', 'null'], description: 'Host pool the create asked for (`pool`); null = none, the general fleet only.' },
+      pool: { type: ['string', 'null'], description: 'Host pool the create was placed by: the one it asked for (`pool`), or its organization\'s default pool when it named none and one is set; null = none, the general fleet only.' },
       poolFallback: { type: ['string', 'null'], description: "The create's `pool_fallback` ('any' | 'none'); null without a pool. Also governs later re-placements of this sandbox." },
       placedPool: { type: ['string', 'null'], description: "Host pool the sandbox actually landed in ('general' or e.g. 'fast'). pool='fast' with placedPool='general' is a spillover. null for sandboxes placed before host pools existed." },
       vsockCid: { type: ['integer', 'null'] },
@@ -1319,7 +1325,7 @@ export const COMPONENTS: Record<string, JSON> = {
       root_disk: { oneOf: [ref('RootDisk'), { type: 'null' }], description: "The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved." },
       scratch_disk: { oneOf: [ref('ScratchDisk'), { type: 'null' }], description: "The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none." },
       work_disk: { oneOf: [ref('WorkDisk'), { type: 'null' }], description: "The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved." },
-      home_disk: { oneOf: [ref('WorkDisk'), { type: 'null' }], description: "The sandbox's writable mount of a shared volume under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO." },
+      home_disk: { oneOf: [ref('WorkDisk'), { type: 'null' }], description: "The sandbox's writable mount of a Drive under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO." },
     },
     required: ['id', 'name', 'state', 'cpu', 'ramMb', 'diskGb', 'createdAt'],
   },
@@ -1388,6 +1394,7 @@ export const COMPONENTS: Record<string, JSON> = {
       pool: { type: ['string', 'null'], description: 'Host pool requested; null = none.' },
       pool_fallback: { type: ['string', 'null'], description: "'any' | 'none'; null without a pool." },
       placed_pool: { type: ['string', 'null'], description: "Host pool it landed in ('general' or the requested pool)." },
+      gpu_type: { type: 'string', description: 'Present when the create set gpu_type.' },
       expires_at: { type: 'string', format: 'date-time', description: 'Present when the create set ttl_seconds (or runner): the sandbox is deleted at this time.' },
       runner: ref('RunnerInfo'),
       exposed: { type: 'array', items: ref('ExposedPort') },
@@ -1421,7 +1428,7 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   // ── Volumes v1 ──
   VolumeRetention: {
-    description: 'A block volume\'s own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume\'s stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.',
+    description: 'A Disk\'s own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume\'s stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A Drive takes none (400), and a Disk with one is never converted to a Drive.',
     oneOf: [
       { type: 'object', additionalProperties: false, required: ['mode'], properties: {
         mode: { type: 'string', const: 'never_expire' },
@@ -1441,7 +1448,7 @@ export const COMPONENTS: Record<string, JSON> = {
       id: { type: 'string', description: 'vol_<ulid>' },
       name: { type: 'string' },
       kind: { type: 'string', enum: ['volume'] },
-      type: { type: 'string', enum: ['sharedfs', 'block'], description: 'How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.' },
+      type: { type: 'string', enum: ['sharedfs', 'block'], description: 'How the volume is mounted, fixed at create. sharedfs is a Drive: one live file system every mount reads and writes at once. block is a Disk: a private copy per mount, shared by commits.' },
       temporary: { type: 'boolean', description: 'Deleted 10 minutes after its last heartbeat or live mount.' },
       head_commit_id: { type: ['string', 'null'] },
       size_limit_bytes: { type: 'integer', description: 'The filesystem size; the tier cap.' },
@@ -1561,7 +1568,7 @@ export const COMPONENTS: Record<string, JSON> = {
       type: { type: 'string', enum: ['file', 'dir', 'symlink', 'other'] },
       size: { type: 'integer' },
       mtime: { type: 'integer', description: 'Unix milliseconds.' },
-      version: { type: 'string', description: 'Shared volumes: the file\'s version, its read ETag and the If-Match a write names. Equal versions are the same bytes.' },
+      version: { type: 'string', description: 'Drives: the file\'s version, its read ETag and the If-Match a write names. Equal versions are the same bytes.' },
     },
     required: ['path', 'type', 'size', 'mtime'],
   },
@@ -1595,6 +1602,25 @@ export const COMPONENTS: Record<string, JSON> = {
     required: ['kind', 'id', 'label'],
     additionalProperties: false,
   },
+  VolumeConvertRun: {
+    type: 'object',
+    description: 'A volume\'s latest conversion between a Disk and a Drive (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too.',
+    properties: {
+      id: { type: 'string', description: 'vcr_…; absent when state is none.' },
+      volume_id: { type: 'string' },
+      to: { type: 'string', enum: [...CONVERT_TARGETS] },
+      state: { type: 'string', enum: ['none', 'running', 'done', 'interrupted'], description: 'none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes.' },
+      result: { type: ['string', 'null'], enum: ['converted', 'already', 'blocked', 'busy', 'failed', 'rolled_back', null], description: 'converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the Drive mounts could not be attached, so the volume went back to a Disk. null while running.' },
+      step: { type: ['string', 'null'], description: 'Where it stopped: check, copy, seal, fence, settle, final, flip, attach (to shared); check, fence, write_back, flip, reattach (to block).' },
+      detail: { type: ['string', 'null'], description: 'Why it stopped; for a finished run to a Disk, what the Disk could not carry (links, hard links as separate files, skipped special entries).' },
+      live_mounts: { type: ['integer', 'null'], description: 'Running sandboxes switched without a restart.' },
+      pause_ms: { type: ['integer', 'null'], description: 'How long writes under the mount path were refused (EPERM) while the mounts were switched.' },
+      started_at: { type: 'string', format: 'date-time' },
+      finished_at: { type: ['string', 'null'], format: 'date-time' },
+      type: { type: 'string', enum: ['block', 'sharedfs'], description: 'The volume\'s type now (GET only).' },
+    },
+    required: ['volume_id', 'state'],
+  },
   VolumeCommit: {
     type: 'object',
     properties: {
@@ -1605,8 +1631,8 @@ export const COMPONENTS: Record<string, JSON> = {
       parent_id: { type: ['string', 'null'] }, base_id: { type: ['string', 'null'] },
       merged_from: { type: 'array', items: { type: 'string' } },
       author: { type: 'object', properties: { kind: { type: 'string' }, id: { type: ['string', 'null'] }, mount_id: { type: ['string', 'null'] } } },
-      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a shared volume\'s own commits, and on commits no API call names (fork, a sandbox mount\'s commit, bucket-source sync, internal rewind, drive-to-shared). A volume that was moved from block to shared keeps its earlier block commits in its history, each with the pair it was recorded with.' },
-      message: { type: ['string', 'null'], description: 'Why, paired with on_behalf_of: same sources and the same merge rule. Null on a shared volume\'s own commits; the earlier block commits of a volume moved from block to shared keep theirs.' },
+      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a Drive\'s own commits, and on commits no API call names (fork, a sandbox mount\'s commit, bucket-source sync, internal rewind, a conversion). A volume that was converted from a Disk to a Drive keeps its earlier Disk commits in its history, each with the pair it was recorded with.' },
+      message: { type: ['string', 'null'], description: 'Why, paired with on_behalf_of: same sources and the same merge rule. Null on a Drive\'s own commits; the earlier Disk commits of a volume converted from a Disk to a Drive keep theirs.' },
       created_at: { type: 'string' },
       logical_bytes: { type: 'integer' }, file_count: { type: 'integer' },
       overwritten_count: { type: 'integer' },
@@ -1620,7 +1646,7 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   VolumeRedaction: {
     type: 'object',
-    description: 'One redaction of a block volume\'s versions. Never holds file content: removed_paths are the paths each redacted version added or changed.',
+    description: 'One redaction of a Disk\'s versions. Never holds file content: removed_paths are the paths each redacted version added or changed.',
     properties: {
       id: { type: 'string' }, volume_id: { type: 'string' },
       state: { type: 'string', enum: ['running', 'cleaning', 'done', 'failed'], description: 'running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.' },
@@ -1663,7 +1689,7 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   SharedfsFileWrite: {
     type: 'object',
-    description: 'A shared volume\'s answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the shared volume\'s version that holds it.',
+    description: 'A Drive\'s answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the Drive\'s version that holds it.',
     properties: {
       outcome: { type: 'string', enum: ['created', 'moved', 'removed', 'updated'] },
       commit_id: { type: 'string', description: 'The same value as stamp.' },
@@ -1687,8 +1713,8 @@ export const COMPONENTS: Record<string, JSON> = {
       dirty_bytes: { type: 'integer' }, unflushed: { type: 'boolean' },
       error: { type: ['string', 'null'], description: 'Why the mount could not last catch up, commit or pull; null when the last attempt worked.' },
       share: { type: 'string', enum: ['node', 'private'], description: 'The share mode the attach asked for ("private" when it named none).' },
-      share_effective: { type: 'string', enum: ['node', 'private'], description: 'What the mount runs: "node" for a sharedfs volume (shared), "private" for a block volume (its own disk).' },
-      share_fallback_reason: { type: ['string', 'null'], description: 'Why a "node" request runs private: "block_private" (a block volume mount is always private). Mounts made earlier may show an older reason. null otherwise.' },
+      share_effective: { type: 'string', enum: ['node', 'private'], description: 'What the mount runs: "node" for a Drive (shared live), "private" for a Disk (its own copy).' },
+      share_fallback_reason: { type: ['string', 'null'], description: 'Why a "node" request runs private: "block_private" (a Disk mount is always private). Mounts made earlier may show an older reason. null otherwise.' },
       stale: { type: 'boolean', description: 'The volume\'s head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts.' },
       durability: { type: 'string', enum: ['commit', 'node', 'peer'], description: 'When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume\'s durability reaches a running mount at its next start.' },
       durability_fallback_reason: { type: ['string', 'null'], description: 'Why a mount of a volume with durability "fsync" runs "commit": read_only, sub_path, shared_mount (not the volume\'s single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for "fsync"; its next start runs "peer"). null otherwise.' },
@@ -1730,7 +1756,7 @@ export const COMPONENTS: Record<string, JSON> = {
       exclusive: { type: 'boolean', default: false, description: 'Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session\'s writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref). Map form only.' },
       delete_with_sandbox: { type: 'boolean', default: false, description: 'With exclusive only: the volume belongs to this sandbox and is deleted when the sandbox is.' },
       required: { type: 'boolean', default: true, description: 'false: the mount never fails the create (or attach). When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume\'s head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.' },
-      share: { type: 'string', enum: ['node', 'private'], default: 'private', description: 'Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.' }, share_fallback: { type: 'string', enum: ['refuse', 'private'], description: 'Accepted for compatibility and ignored.' },
+      share: { type: 'string', enum: ['node', 'private'], default: 'private', description: 'Accepted for compatibility and ignored: a Disk mount is always private (its own copy) and counts toward max_mounts_per_sandbox, "node" included; a Drive mount is always shared. share_effective says what runs.' }, share_fallback: { type: 'string', enum: ['refuse', 'private'], description: 'Accepted for compatibility and ignored.' },
     },
     required: ['volume'],
   },
@@ -1779,15 +1805,24 @@ export const COMPONENTS: Record<string, JSON> = {
       type: 'object',
       properties: {
         limits: ref('VolumeLimitsOfVolume'),
+        branch: {
+          type: ['object', 'null'],
+          description: 'Where a shared volume sits among its branches: how many volumes it was branched through (0: an original), and the depth at which it can no longer be branched. null: no such limit, or not known right now.',
+          properties: { depth: { type: 'integer' }, max_depth: { type: 'integer' } },
+          required: ['depth', 'max_depth'],
+        },
         usage: {
           type: 'object',
           properties: {
             logical_bytes: { type: 'integer' }, free_bytes: { type: 'integer', description: 'size_bytes - logical_bytes; the filesystem keeps some of it for metadata.' },
-            stored_bytes: { type: 'integer', description: 'Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion.' },
+            stored_bytes: { type: 'integer', description: 'Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. A branch counts only what it adds: what it shares is counted on the volume it was branched from.' },
             file_count: { type: 'integer' },
+            scan: { type: 'object', description: 'Only with include=usage: counted from the files. used_bytes and file_count are null with too_large past 20,000 entries on a Drive.', properties: { used_bytes: { type: ['integer', 'null'] }, file_count: { type: ['integer', 'null'] }, last_change_at: { type: ['string', 'null'] }, too_large: { type: 'boolean' } } },
           },
           required: ['logical_bytes', 'free_bytes', 'stored_bytes', 'file_count'],
         },
+        conversion: { allOf: [ref('VolumeConvertRun')], description: 'Only with include=conversion: the latest conversion between a Disk and a Drive (state "none" if there was none), and the volume\'s type now.' },
+        s3_config: { type: 'object', description: 'Only with include=s3_config: the volume\'s settings as an S3 bucket ({} when none are set).' },
         folders: {
           type: 'array',
           description: 'Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet.',
@@ -1862,6 +1897,9 @@ export const COMPONENTS: Record<string, JSON> = {
       role: { type: 'string', enum: ['admin', 'org'] },
       userId: { type: 'string' },
       orgRole: { type: 'string', enum: ['owner', 'admin', 'member'] },
+      create_region: { type: 'string', description: 'The region a sandbox create that names no region and no template lands in for this caller (the organization\'s default template\'s region, else the region of the API host that answered). Left out when not known, or when such a create would be refused.' },
+      browser_create_region: { type: 'string', description: 'The region a browser create that names no region lands in for this caller: the organization\'s default browser region. Left out when the organization has none it may use.' },
+      image_create_region: { type: 'string', description: 'The region a sandbox create from an `image` lands in for this caller while the organization\'s image creates follow its placement (the region of its own default template): a create that names no region, no template and no other field that places it (volumes, a parent, a pool, a runtime, a runner, a worker, GPUs), sent without an Idempotency-Key. Left out when not known, or when such a create lands on the control plane that receives it.' },
     },
     required: ['orgId', 'role'],
   },
@@ -2141,8 +2179,8 @@ const NetworkSpec: JSON = {
   },
 };
 const syncMode: JSON = {
-  type: 'string', enum: ['drive', 'git'],
-  description: '"drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others\' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.',
+  type: 'string', deprecated: true,
+  description: 'Deprecated: every value is accepted and ignored. It is how a Disk syncs, not the volume type. Every new Disk answers "drive": its mounts take in each new commit file by file, on their own, and keep both versions of a file two writers changed. An older Disk may answer "git" until it is converted. Naming sync_mode without a type still asks for type block (a Disk); with type sharedfs it is a 400.',
 };
 const allowInternetAccess: JSON = { type: 'boolean', description: 'false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}.' };
 
@@ -2158,14 +2196,15 @@ const CreateRequest: JSON = {
     network: { ...NetworkSpec, description: 'Outbound network policy, applied before the sandbox first boots.' },
     allow_internet_access: allowInternetAccess,
     region: { type: 'string' },
-    pool: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,31}$', description: "Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool." },
+    pool: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,31}$', description: "Host pool to place on, e.g. 'fast'. 'general' = the general fleet only. Omitted = the general fleet, or the organization's default pool when one is set for it (an operator setting, with the pool's grant; a full default pool falls back to the general fleet). A dedicated pool must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool." },
     pool_fallback: { type: 'string', enum: ['any', 'none'], default: 'any', description: "When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`." },
-    cpu: { type: 'integer', minimum: 1, maximum: 16 },
-    ram_mb: { type: 'integer', minimum: 128, maximum: 65536, description: 'At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume).' },
+    cpu: { type: 'integer', minimum: 1, maximum: 64, description: 'At most 16, or up to 64 (within your plan) with gpus.' },
+    ram_mb: { type: 'integer', minimum: 128, maximum: 262144, description: 'At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume), or up to 262144 with gpus.' },
     disk_gb: { type: 'integer', minimum: 1, maximum: 1000, description: 'At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume).' },
     scratch_gb: { type: 'integer', minimum: 0, maximum: 400, description: 'A scratch disk of this many GiB at /scratch: never saved or replicated, for caches, package stores, node_modules, build output, Docker and dev databases. Only with root_volume, and only where scratch disks are enabled for the organization. Billed by the bytes it holds. 0 or omitted: none.' },
     scratch_from: { type: 'string', description: 'A sandbox of this organization whose scratch disk this one starts as a copy of, when it is placed on the same host (preferred); empty otherwise. Needs scratch_gb.' },
-    gpus: { type: 'integer', minimum: 0, maximum: 8 },
+    gpus: { type: 'integer', minimum: 0, maximum: 8, description: 'Whole GPUs attached to the sandbox. Only for organizations with GPU access (403 gpu_not_enabled otherwise); not generally available. Such a sandbox stops without its memory, and what needs a memory image (snapshot, restore, fork, clone) answers 409 gpu_unsupported. One with a root_volume can be forked and cloned: the copy gets its own GPUs.' },
+    gpu_type: { type: 'string', maxLength: 32, description: 'Which model the GPUs are: a name such as h100, l40s, rtx-4090 or rtx-pro-4500, or a PCI vendor:device id such as 10de:2330 for one without a name or for one exact board. Only with gpus. Placed only where every GPU of the host is that model, at create and at every later start. 400 gpu_type_unavailable, naming the valid types, when no host has it; 503 capacity when they are all taken. Omitted: any model.' },
     env: { type: 'object', additionalProperties: { type: 'string' } },
     ssh_keys: { type: 'array', items: { type: 'string' } },
     language: { type: 'string', enum: ['python', 'bash', 'node', 'sh'] },
@@ -2218,7 +2257,7 @@ const CreateRequest: JSON = {
 // returned by history. A shared volume refuses them (422 sharedfs_unsupported).
 const onBehalfOfField: JSON = {
   oneOf: [ref('OnBehalfOf'), { type: 'null' }],
-  description: 'Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given.',
+  description: 'Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given.',
 };
 const messageField: JSON = {
   type: ['string', 'null'], minLength: 1, maxLength: 2000,
@@ -2580,18 +2619,21 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     description: 'Either a name or {"temporary": true}.',
     properties: {
       name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' }, temporary: { type: 'boolean' }, sync_mode: syncMode,
-      type: { type: 'string', enum: ['sharedfs', 'block'], description: 'The volume type, fixed at create. Default sharedfs while a host serves shared volumes, block otherwise; block when only sync_mode is given. An explicit \"sharedfs\" where no host serves shared volumes answers 503 sharedfs_unavailable, never block instead.' },
+      type: { type: 'string', enum: ['sharedfs', 'block'], description: 'The volume type, fixed at create: sharedfs is a Drive, block is a Disk. Default sharedfs while a host serves Drives, block otherwise; block when only sync_mode is given. An explicit \"sharedfs\" where no host serves Drives answers 503 sharedfs_unavailable, never block instead.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them. Default: the region of the control plane that serves the request. The volume can only be mounted by sandboxes in its region.' },
       source: ref('VolumeSourceInput'),
-      retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'The volume\'s own history retention; absent or null: the default policy. Block volumes only: it asks for a block volume when no type is given, and with type "sharedfs" it is a 400.' },
+      retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'The volume\'s own history retention; absent or null: the default policy. Disks only: it asks for a Disk when no type is given, and with type "sharedfs" it is a 400.' },
+      if_exists: { type: 'string', enum: ['open', 'error'], default: 'error', description: 'What a taken name does. "error": a 409 volume_exists. "open": answers that volume (200) instead of making one (201). An open never changes retention: a different one is a 409 retention_mismatch. Not with temporary.' },
     },
   },
   'PUT /v1/volumes/{v}': {
     type: 'object',
-    description: 'Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume\'s is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has. An open never changes retention: it compares the mode, a window\'s days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing shared volume is a 400.',
+    description: 'Open the volume named in the path, or create it. sync_mode is accepted and ignored: an existing volume opens as it is. An open never changes retention: it compares the mode, a window\'s days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing Drive is a 400.',
     properties: { sync_mode: syncMode, retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'For a create: the volume\'s own history retention.' } },
   },
-  'POST /v1/volumes/{v}/source': ref('VolumeSourceInput'),
+  'POST /v1/volumes/{v}/source': {
+    allOf: [ref('VolumeSourceInput'), { type: 'object', properties: { dry_run: { type: 'boolean', description: 'Test the bucket and save nothing. With no other field, tests the connected bucket\'s stored keys.' } } }],
+  },
   'POST /v1/volumes/sources/test': { type: 'object', properties: { source: ref('VolumeSourceInput') }, required: ['source'] },
   'POST /v1/volumes/{v}/source/sync': { type: 'object', properties: {
     direction: { type: 'string', enum: ['import', 'export', 'verify'], default: 'import', description: 'verify compares the bucket with the volume (count, size, MD5 or SHA-256) and writes neither.' },
@@ -2599,16 +2641,26 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   } },
   'PATCH /v1/volumes/{v}': {
     type: 'object',
-    description: 'Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change writes a volume.update audit entry (the old and the new setting) before the answer; if that write fails, the change stands and the failure is logged. It applies at the next hourly retention run.',
+    description: 'Any of name, durability and retention, in one update (vol/service.ts updateVolume). sync_mode is accepted and ignored. An empty body is a 400. A retention change writes a volume.update audit entry (the old and the new setting) before the answer; if that write fails, the change stands and the failure is logged. It applies at the next hourly retention run.',
     minProperties: 1,
     properties: {
       name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' },
       sync_mode: syncMode,
       durability: { type: 'string', enum: ['async', 'fsync'], description: '"fsync": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount\'s next start.' },
-      retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'The volume\'s own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A shared volume takes only null (400 otherwise).' },
+      retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'The volume\'s own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A Drive takes only null (400 otherwise).' },
+      s3_config: { type: 'object', minProperties: 1, description: 'The volume\'s settings as an S3 bucket: only the sections named change (cors, lifecycle, upload, public_read, mapped_keys), and null removes one. Applied after the other fields; the answer carries the whole result.' },
     },
   },
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
+  'POST /v1/volumes/{v}/convert': {
+    type: 'object',
+    description: `${SMALL_BODY} Converts a volume between a Disk and a Drive, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. to "shared" makes a Disk a Drive; to "block" makes a Drive a Disk, whether it was converted before or created as a Drive. Refused, starting nothing: 409 already_shared, already_block, not_drive_mode (an older Disk whose sync the platform has not updated yet: detach all mounts and wait), temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.`,
+    properties: {
+      to: { type: 'string', enum: [...CONVERT_TARGETS], description: 'shared makes the volume a Drive (type sharedfs); block makes it a Disk (type block).' },
+      dry_run: { type: 'boolean', description: 'Run the checks and start nothing: 200 eligible, or the refusal.' },
+    },
+    required: ['to'],
+  },
   'POST /v1/volumes/{v}/restore': {
     type: 'object',
     description: SMALL_BODY,
@@ -2671,7 +2723,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: { src: { type: 'string' }, dst: { type: 'string' }, overwrite: { type: 'boolean' }, on_behalf_of: onBehalfOfField, message: messageField }, required: ['src', 'dst'],
   },
   'POST /v1/volumes/{v}/files/symlink': {
-    type: 'object', description: `Shared volumes only (a block volume answers 422 block_unsupported). Makes path a symbolic link to target, with any missing parents; a link already at path is replaced, a file or folder there is 409 path_exists. ${SMALL_BODY}`,
+    type: 'object', description: `Drives only (a Disk answers 422 block_unsupported). Makes path a symbolic link to target, with any missing parents; a link already at path is replaced, a file or folder there is 409 path_exists. ${SMALL_BODY}`,
     properties: {
       path: { type: 'string', description: 'The link.' }, target: { type: 'string', description: 'What the link points to, 1 to 4095 bytes, kept as given.' },
       mtime_ms: { type: 'integer', description: 'The link\'s modification time, unix ms.' },
@@ -2679,7 +2731,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     required: ['path', 'target'],
   },
   'PATCH /v1/volumes/{v}/files': {
-    type: 'object', description: `Shared volumes only (a block volume answers 422 block_unsupported). Sets an existing file's, folder's or link's permission bits and/or modification time without rewriting it: the bytes and the version stay. At least one of mode (not 0) and mtime_ms is required. A link takes no mode (400). ${SMALL_BODY}`,
+    type: 'object', description: `Drives only (a Disk answers 422 block_unsupported). Sets an existing file's, folder's or link's permission bits and/or modification time without rewriting it: the bytes and the version stay. At least one of mode (not 0) and mtime_ms is required. A link takes no mode (400). ${SMALL_BODY}`,
     properties: {
       path: { type: 'string' },
       mode: { type: 'integer', description: 'Permission bits (an integer, or an octal string such as "755").' },
@@ -2691,7 +2743,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'object', description: SMALL_BODY,
     properties: {
       path: { type: 'string', description: 'The folder, created with any missing parents.' },
-      mode: { type: 'integer', description: 'Shared volumes: the folder\'s mode.' }, mtime_ms: { type: 'integer', description: 'Shared volumes: its modification time, unix ms.' },
+      mode: { type: 'integer', description: 'Drives: the folder\'s mode.' }, mtime_ms: { type: 'integer', description: 'Drives: its modification time, unix ms.' },
       on_behalf_of: onBehalfOfField, message: messageField,
     },
     required: ['path'],
@@ -2699,7 +2751,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/sandboxes/{id}/volumes/{mount}': {
     type: 'object',
     description: '{mount} is the URL-encoded absolute mount path (e.g. %2Fdata).',
-    properties: { volume: { type: 'string' }, read_only: { type: 'boolean' }, subdir: { type: 'string' }, required: { type: 'boolean', default: true, description: 'false: the mount never fails the attach: one that cannot be prepared answers 202 with the mount held. When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume\'s head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.' }, ref: { type: 'string', description: 'Read-only mounts only: a tag or commit id to serve instead of the head.' }, mount_path: { type: 'string', description: 'The mount path, when {mount} is not one.' }, share: { type: 'string', enum: ['node', 'private'], default: 'private', description: 'Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.' }, share_fallback: { type: 'string', enum: ['refuse', 'private'], description: 'Accepted for compatibility and ignored.' } },
+    properties: { volume: { type: 'string' }, read_only: { type: 'boolean' }, subdir: { type: 'string' }, required: { type: 'boolean', default: true, description: 'false: the mount never fails the attach: one that cannot be prepared answers 202 with the mount held. When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume\'s head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.' }, ref: { type: 'string', description: 'Read-only mounts only: a tag or commit id to serve instead of the head.' }, mount_path: { type: 'string', description: 'The mount path, when {mount} is not one.' }, share: { type: 'string', enum: ['node', 'private'], default: 'private', description: 'Accepted for compatibility and ignored: a Disk mount is always private (its own copy) and counts toward max_mounts_per_sandbox, "node" included; a Drive mount is always shared. share_effective says what runs.' }, share_fallback: { type: 'string', enum: ['refuse', 'private'], description: 'Accepted for compatibility and ignored.' } },
     required: ['volume'],
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/commit': { type: 'object', properties: { wait: { type: 'boolean', default: true }, command_id: { type: 'string', description: 'Poll a commit this mount already started (the command_id of its 202) instead of starting one.' } } },
@@ -2809,6 +2861,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' },
       auto_resume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived.' },
       max_cost_usd: { type: ['number', 'null'], exclusiveMinimum: 0, maximum: 1000000, description: 'Spend cap for this sandbox over its life, in dollars; null removes it.' },
+      auto_stop_minutes: { type: 'integer', minimum: 0, maximum: 43200, description: 'The idle timer: a running sandbox with no activity for this many minutes is stopped. 0 = never stopped for idleness (a spend cap or ttl_seconds still stops it). Audited as sandbox.lifecycle_timers.update.' },
       ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, description: 'A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten). Applied together with the other fields: a PATCH refused for any of them (409 name_taken) leaves expires_at unchanged.' },
     },
   },
@@ -2945,6 +2998,209 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       anyOf: [base('secret_id'), base('secret')],
     };
   })(),
+  'POST /v1/webhooks': {
+    type: 'object',
+    properties: {
+      url: { type: 'string', format: 'uri', description: 'HTTPS destination URL for signed webhook deliveries.' },
+      secret: { type: 'string', minLength: 16, description: 'HMAC-SHA256 signing secret (at least 16 chars; auto-generated if omitted).' },
+      events: { type: 'array', items: { type: 'string' }, default: ['*'], description: 'Event types to subscribe to (default ["*"] for all events).' },
+    },
+    required: ['url'],
+  },
+  'PATCH /v1/webhooks/{id}': {
+    type: 'object',
+    properties: {
+      enabled: { type: 'boolean' },
+      url: { type: 'string', format: 'uri' },
+      events: { type: 'array', items: { type: 'string' } },
+    },
+  },
+  'PUT /v1/billing/limits': {
+    type: 'object',
+    description: 'Set or clear the organization monthly spend cap and soft alert threshold. Omit a field to leave it unchanged; pass null to clear it.',
+    properties: {
+      usage_limit_usd: { type: ['number', 'null'], exclusiveMinimum: 0, description: 'Hard monthly spend cap in USD (null clears).' },
+      usage_alert_usd: { type: ['number', 'null'], minimum: 0, description: 'Soft alert threshold in USD; must sit below usage_limit_usd when both are set (null clears).' },
+    },
+  },
+  'PUT /v1/billing/user-limits/{userId}': {
+    type: 'object',
+    properties: {
+      limit_usd: { type: ['number', 'null'], exclusiveMinimum: 0, description: 'Per-member monthly spend cap in USD (null clears).' },
+    },
+    required: ['limit_usd'],
+  },
+  'POST /v1/billing/auto-topup': {
+    type: 'object',
+    properties: {
+      enabled: { type: 'boolean' },
+      threshold_usd: { type: ['number', 'null'], minimum: 0, description: 'Trigger an automatic top-up when balance drops below this USD amount.' },
+      target_usd: { type: ['number', 'null'], minimum: 0, description: 'Target USD balance to bring the account back up to.' },
+      amount_usd: { type: ['number', 'null'], exclusiveMinimum: 0, description: 'Legacy top-up delta in USD (prefer target_usd).' },
+    },
+    required: ['enabled'],
+  },
+  'POST /v1/templates/from-image': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Lowercase template name ([a-z0-9][a-z0-9._-]*).' },
+      image: { type: 'string', description: 'OCI container image reference.' },
+      version: { type: 'string', default: '1.0.0' },
+      entrypoint: { type: 'array', items: { type: 'string' } },
+      default_cpu: { type: 'integer', minimum: 1, maximum: 16 },
+      default_ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      default_disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+      region: { type: 'string' },
+    },
+    required: ['name', 'image'],
+  },
+  'POST /v1/templates/from-spec': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Lowercase template name ([a-z0-9][a-z0-9._-]*).' },
+      base_image: { type: 'string', description: 'Base OCI image reference.' },
+      version: { type: 'string', default: '1.0.0' },
+      steps: { type: 'array', items: { type: 'object' }, description: 'Declarative build steps (run, copy, env, workdir, etc.).' },
+      default_cpu: { type: 'integer', minimum: 1, maximum: 16 },
+      default_ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      default_disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+      region: { type: 'string' },
+    },
+    required: ['name', 'base_image'],
+  },
+  'POST /v1/templates/from-build/presign': {
+    type: 'object',
+    properties: {
+      region: { type: 'string', description: 'Target build region (optional; defaults to home region).' },
+    },
+  },
+  'POST /v1/templates/from-build': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Lowercase template name ([a-z0-9][a-z0-9._-]*).' },
+      context_s3_key: { type: 'string', description: 'Build context key returned by POST /v1/templates/from-build/presign.' },
+      dockerfile: { type: 'string', default: 'Dockerfile' },
+      version: { type: 'string', default: '1.0.0' },
+      region: { type: 'string' },
+    },
+    required: ['name', 'context_s3_key'],
+  },
+  'POST /v1/templates/from-patch': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Lowercase template name ([a-z0-9][a-z0-9._-]*).' },
+      source_template_name: { type: 'string', description: 'Ready CAS-chunked source template to patch.' },
+      files: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 32,
+        items: {
+          type: 'object',
+          properties: {
+            s3_key: { type: 'string', description: 'Key uploaded via /from-build/presign.' },
+            guest_path: { type: 'string', description: 'Clean absolute path inside the guest rootfs.' },
+            mode: { type: 'integer', minimum: 0, maximum: 65535 },
+          },
+          required: ['s3_key', 'guest_path'],
+        },
+      },
+    },
+    required: ['name', 'source_template_name', 'files'],
+  },
+  'POST /v1/templates/{id}/derive': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 128 },
+      capture_condition: { type: 'object' },
+      capture_env: { type: 'object', additionalProperties: { type: 'string' } },
+      default_cpu: { type: 'integer', minimum: 1, maximum: 16 },
+      default_ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      default_disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+    },
+    required: ['name'],
+  },
+  'PATCH /v1/templates/{id}': {
+    type: 'object',
+    properties: {
+      version: { type: 'string', minLength: 1, maxLength: 64 },
+      default_cpu: { type: 'integer', minimum: 1, maximum: 16 },
+      default_ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      default_disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+      ready_cmd: { type: ['string', 'null'] },
+      entrypoint: { oneOf: [{ type: 'array', items: { type: 'string' } }, { type: 'null' }] },
+    },
+  },
+  'POST /v1/sandboxes/{id}/files/replace': {
+    type: 'object',
+    properties: {
+      path: { type: 'string', description: 'Directory or file path inside the sandbox.' },
+      find: { type: 'string', minLength: 1, description: 'Extended regular expression to match (sed -E).' },
+      replace: { type: 'string', description: 'Replacement text.' },
+      glob: { type: 'string', default: '*', description: 'Filename glob filter (find -name).' },
+    },
+    required: ['path', 'find', 'replace'],
+  },
+  'POST /v1/sandboxes/{id}/ssh-keys': {
+    type: 'object',
+    properties: {
+      keys: { type: 'array', minItems: 1, items: { type: 'string' }, description: 'SSH public keys to write to /root/.ssh/authorized_keys.' },
+    },
+    required: ['keys'],
+  },
+  'POST /v1/sandboxes/{id}/resize': {
+    type: 'object',
+    description: 'Provide at least one of cpu, ram_mb, disk_gb, or disk_autogrow_max_gb.',
+    properties: {
+      cpu: { type: 'integer', minimum: 1, maximum: 64, description: 'At most 16, or up to 64 (within your plan) for a sandbox with GPUs.' },
+      ram_mb: { type: 'integer', minimum: 128, maximum: 262144, description: 'At most 32768, or up to 65536 (within your plan) when the root disk is a volume, or up to 262144 for a sandbox with GPUs.' },
+      disk_gb: { type: 'integer', minimum: 1 },
+      disk_autogrow_max_gb: { type: 'integer', minimum: 0 },
+    },
+  },
+  'POST /v1/sandboxes/{id}/restore': {
+    type: 'object',
+    properties: {
+      snapshot_id: { type: 'string', description: 'Snapshot ID to restore (defaults to latest snapshot).' },
+    },
+  },
+  'POST /v1/sandboxes/from-snapshot': {
+    type: 'object',
+    properties: {
+      snapshot_id: { type: 'string', minLength: 1, maxLength: 64, description: 'User snapshot ID to boot a new sandbox from.' },
+    },
+    required: ['snapshot_id'],
+  },
+  'POST /v1/volumes/s3-credentials': {
+    type: 'object',
+    description: 'Call it with the API key the credentials act as. Without volume: that key\'s own credentials, for every volume it may reach. With volume: a credential for that one volume, which stops working when it expires, when the API key is revoked or when the volume is deleted. Every other field needs volume (400 otherwise).',
+    properties: {
+      volume: { type: 'string', description: 'The volume (name or id) the credential is for.' },
+      prefix: { type: 'string', maxLength: 1024, description: 'The credential reaches only keys that start with this, with no leading "/". Default: the whole volume.' },
+      access: { type: 'string', enum: ['read', 'read-write'], default: 'read', description: 'What the credential may do. read-write needs an API key that may write volumes (403 otherwise).' },
+      ttl_seconds: { type: 'integer', minimum: 60, maximum: 604800, default: 3600, description: 'How long the credential lives, in seconds. At most 7 days.' },
+      max_object_bytes: { type: 'integer', minimum: 1, description: 'The largest object a write may have, in bytes.' },
+      content_types: { type: 'array', items: { type: 'string' }, description: 'The Content-Types a write may have: type/subtype, type/* or */*.' },
+      read_only_keys: { type: 'array', minItems: 1, items: { type: 'string' }, description: 'Exact file keys the credential may read (GET and HEAD) and never change, inside prefix or outside it. At most 1024 bytes as JSON. It also refuses a write, copy, delete or upload to a folder that holds one of them. The access_key_id then starts with PTV2 instead of PTV1.' },
+    },
+  },
+  'PUT /v1/volumes/{v}/s3-config': {
+    type: 'object',
+    description: 'Replaces the volume\'s S3 CORS, lifecycle, and upload settings.',
+    properties: {
+      cors: { type: 'array', items: { type: 'object' } },
+      lifecycle: { type: 'array', items: { type: 'object' } },
+      upload: { type: 'object' },
+    },
+  },
+  'PATCH /v1/volumes/{v}/s3-config': {
+    type: 'object',
+    description: 'Updates one or more S3 config sections (cors, lifecycle, upload); pass null for a section to clear it.',
+    properties: {
+      cors: { oneOf: [{ type: 'array', items: { type: 'object' } }, { type: 'null' }] },
+      lifecycle: { oneOf: [{ type: 'array', items: { type: 'object' } }, { type: 'null' }] },
+      upload: { oneOf: [{ type: 'object' }, { type: 'null' }] },
+    },
+  },
 };
 // web_bot_auth on a browser create also takes one of the organization's own keys (browsers/signingKeys.ts).
 (REQUEST_BODIES['POST /v1/browsers'].properties as Record<string, JSON>).web_bot_auth = {
@@ -3526,6 +3782,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       properties: {
         volumes: { type: 'array', items: ref('Volume') }, next_cursor: { type: ['string', 'null'] },
         legacy_volumes: { type: 'array', items: ref('LegacyVolume'), description: 'Only with include_legacy=true.' },
+        limits: { type: 'object', description: 'Only with include=limits: the organization\'s volume quotas and what it uses of them.' },
       },
       required: ['volumes', 'next_cursor'],
     },
@@ -3536,7 +3793,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       properties: {
         max_volumes: { type: ['integer', 'null'], description: 'null = unlimited.' }, max_bytes_per_volume: { type: 'integer' }, commits_per_minute: { type: 'integer' },
         max_stored_bytes: { type: ['integer', 'null'], description: 'Organization budget for stored volume bytes, history and pending uploads included. null = unlimited.' },
-        max_mounts_per_sandbox: { type: 'integer', description: 'Private (block volume) mounts per sandbox, each a disk in the VM, share "node" included. Shared (sharedfs) volume mounts do not count.' }, max_total_mounts_per_sandbox: { type: 'integer', description: 'Mounts per sandbox of any engine.' }, node_share: { type: 'boolean', description: 'Always false, kept for compatibility: a share "node" mount of a block volume runs private and counts toward max_mounts_per_sandbox.' }, subdir_max_bytes: { type: 'integer', description: 'The older name of sub_path_max_bytes; the same number.' }, used_volumes: { type: 'integer' },
+        max_mounts_per_sandbox: { type: 'integer', description: 'Disk mounts per sandbox, each a disk in the VM, share "node" included. Drive mounts do not count.' }, max_total_mounts_per_sandbox: { type: 'integer', description: 'Mounts per sandbox of any engine.' }, node_share: { type: 'boolean', description: 'Always false, kept for compatibility: a share "node" mount of a Disk runs private and counts toward max_mounts_per_sandbox.' }, subdir_max_bytes: { type: 'integer', description: 'The older name of sub_path_max_bytes; the same number.' }, used_volumes: { type: 'integer' },
         used_stored_bytes: { type: 'integer', description: 'Against max_stored_bytes: the live volumes\' unique bytes (last sweep) plus open write and upload reservations.' },
         sub_path_max_bytes: { type: 'integer', description: 'The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path, at most max_bytes_per_volume. A file-API write that would take a mounted folder past it: 422 sub_path_too_large, limit "sub_path_bytes". A larger folder still mounts.' },
         max_file_bytes: { type: 'integer', description: 'One file, at most (the volume size). An upload plan naming a larger one: 413 file_too_large.' },
@@ -3559,7 +3816,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'PUT /v1/volumes/{v}': { '200': ref('Volume'), '201': ref('Volume'), '400': ref('ApiError'), '409': ref('ApiError') },
   'GET /v1/volumes/{v}': { '200': ref('VolumeDetail'), '404': ref('ApiError') },
-  'GET /v1/volumes/{v}/source': { '200': ref('VolumeSource'), '404': ref('ApiError') },
+  'GET /v1/volumes/{v}/source': { '200': { allOf: [ref('VolumeSource'), { type: 'object', properties: { runs: { type: 'array', items: ref('VolumeSourceRun'), description: 'Only with include=runs: sync runs, newest first.' } } }] }, '404': ref('ApiError') },
   'POST /v1/volumes/{v}/source': { '201': ref('VolumeSource'), '400': ref('ApiError'), '403': ref('ApiError'), '409': ref('ApiError'), '429': ref('ApiError') },
   'DELETE /v1/volumes/{v}/source': { '200': { type: 'object', properties: { id: { type: 'string' }, disconnected: { type: 'boolean' } }, required: ['id', 'disconnected'] }, '404': ref('ApiError') },
   'POST /v1/volumes/{v}/source/test': { '200': { type: 'object', properties: { ok: { type: 'boolean' }, objects_found: { type: 'integer' }, more: { type: 'boolean' } }, required: ['ok'] }, '403': ref('ApiError'), '404': ref('ApiError') },
@@ -3570,7 +3827,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'PATCH /v1/volumes/{v}': { '200': ref('Volume'), '400': ref('ApiError'), '409': ref('ApiError') },
   'DELETE /v1/volumes/{v}': { '204': { type: 'null' }, '404': ref('ApiError'), '409': ref('ApiError') },
   'POST /v1/volumes/{v}/heartbeat': { '204': { type: 'null' } },
-  'GET /v1/volumes/{v}/usage': { '200': { type: 'object', description: 'What the volume holds now. A block volume answers from its head commit; a shared volume counts its files (null with too_large past 20,000 entries).', properties: { used_bytes: { type: ['integer', 'null'] }, file_count: { type: ['integer', 'null'] }, last_change_at: { type: ['string', 'null'], description: 'Block: the last commit. Shared: the newest change time of any file or folder.' }, too_large: { type: 'boolean' } }, required: ['used_bytes', 'file_count', 'last_change_at', 'too_large'] } },
+  'GET /v1/volumes/{v}/usage': { '200': { type: 'object', description: 'What the volume holds now. A Disk answers from its head commit; a Drive counts its files (null with too_large past 20,000 entries).', properties: { used_bytes: { type: ['integer', 'null'] }, file_count: { type: ['integer', 'null'] }, last_change_at: { type: ['string', 'null'], description: 'Disk: the last commit. Drive: the newest change time of any file or folder.' }, too_large: { type: 'boolean' } }, required: ['used_bytes', 'file_count', 'last_change_at', 'too_large'] } },
   'GET /v1/volumes/{v}/mounts': { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('VolumeMount') } }, required: ['mounts'] } },
   'GET /v1/volumes/{v}/health': {
     '200': {
@@ -3621,6 +3878,13 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/volumes/{v}/tags': { '200': { type: 'object', properties: { tags: { type: 'array', items: ref('VolumeTag') } }, required: ['tags'] } },
   'PUT /v1/volumes/{v}/tags/{tag}': { '200': ref('VolumeTag') },
   'DELETE /v1/volumes/{v}/tags/{tag}': { '204': { type: 'null' } },
+  'POST /v1/volumes/{v}/convert': {
+    '200': { type: 'object', description: 'dry_run: the volume can be converted.', properties: { dry_run: { type: 'boolean' }, volume_id: { type: 'string' }, to: { type: 'string' }, eligible: { type: 'boolean' }, logical_bytes: { type: 'integer' }, file_count: { type: 'integer' } }, required: ['dry_run', 'volume_id', 'eligible'] },
+    '202': ref('VolumeConvertRun'),
+    '409': ref('ApiError'),
+    '503': ref('ApiError'),
+  },
+  'GET /v1/volumes/{v}/convert': { '200': ref('VolumeConvertRun') },
   'POST /v1/volumes/{v}/restore': { '200': ref('VolumeCommit') },
   'POST /v1/volumes/{v}/fork': { '201': ref('Volume') },
   'POST /v1/volumes/{v}/redactions': {
@@ -3650,7 +3914,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
     '400': ref('ApiError'), '404': ref('ApiError'),
   },
-  'GET /v1/volumes/{v}/files/stat': { '200': ref('VolumeStat'), '404': ref('ApiError') },
+  'GET /v1/volumes/{v}/files/stat': { '200': { allOf: [ref('VolumeStat'), { type: 'object', properties: { usage: { allOf: [ref('VolumeFolderUsage')], description: 'Only with include=usage (Disks): the folder\'s size against the folder-mount cap.' } } }] }, '404': ref('ApiError'), '422': ref('ApiError') },
   'GET /v1/volumes/{v}/files/usage': { '200': ref('VolumeFolderUsage'), '404': ref('ApiError') },
   'GET /v1/volumes/{v}/files/content': { '200': { type: 'string', format: 'binary' }, '206': { type: 'string', format: 'binary' } },
   'PUT /v1/volumes/{v}/files/content': {
@@ -3712,10 +3976,10 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '409': { ...ref('ApiError'), description: 'head_moved: the upload is bound to a base (the plan\'s or this call\'s base_id) and the volume\'s head is not that commit (head_commit_id names the head), or a merge is pending (merge_pending: true); nothing changed, upload_released is true, and every later call of the upload answers head_moved. path_not_found: a path the plan removes does not exist at its base (path names it); upload_released is true and nothing changed. path_exists and the other refusals of a path keep their codes.' } as JSON,
   },
   'POST /v1/volumes/{v}/files/copy': { '200': ref('CommitResult') },
-  'POST /v1/volumes/{v}/files/move': { '200': { oneOf: [ref('CommitResult'), ref('SharedfsFileWrite')], description: 'A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome moved).' } },
+  'POST /v1/volumes/{v}/files/move': { '200': { oneOf: [ref('CommitResult'), ref('SharedfsFileWrite')], description: 'A Disk answers a CommitResult, a Drive a SharedfsFileWrite (outcome moved).' } },
   'POST /v1/volumes/{v}/files/folder': {
     '201': {
-      description: 'A block volume answers a CommitResult with files and path. It has no on_behalf_of and no message: GET /v1/volumes/{v}/commits returns the pair a commit recorded. A shared volume answers a SharedfsFileWrite (outcome created).',
+      description: 'A Disk answers a CommitResult with files and path. It has no on_behalf_of and no message: GET /v1/volumes/{v}/commits returns the pair a commit recorded. A Drive answers a SharedfsFileWrite (outcome created).',
       oneOf: [
         { allOf: [ref('CommitResult'), { type: 'object', properties: { files: { type: 'integer' }, path: { type: 'string' } } }] },
         ref('SharedfsFileWrite'),
@@ -3724,7 +3988,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'POST /v1/volumes/{v}/files/symlink': { '201': ref('SharedfsFileWrite') },
   'PATCH /v1/volumes/{v}/files': { '200': { allOf: [ref('SharedfsFileWrite'), { type: 'object', properties: { type: { type: 'string' }, size: { type: 'integer' }, mtime: { type: 'integer' }, mode: { type: 'integer' }, version: { type: 'string' } } }], description: 'outcome updated, with the entry as it now is.' } },
-  'DELETE /v1/volumes/{v}/files': { '200': { oneOf: [ref('CommitResult'), ref('SharedfsFileWrite')], description: 'A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome removed).' } },
+  'DELETE /v1/volumes/{v}/files': { '200': { oneOf: [ref('CommitResult'), ref('SharedfsFileWrite')], description: 'A Disk answers a CommitResult, a Drive a SharedfsFileWrite (outcome removed).' } },
   'GET /v1/sandboxes/{id}/volumes': { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('VolumeMount') } }, required: ['mounts'] } },
   'GET /v1/sandboxes/{id}/volumes/{mount}': { '200': ref('VolumeMount') },
   'POST /v1/sandboxes/{id}/volumes/{mount}': { '201': ref('VolumeMount'), '202': ref('VolumeMount'), '409': ref('ApiError') },
@@ -3752,6 +4016,11 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/browsers/events': { '200': ref('BrowserEventPage') },
   'GET /v1/browsers/{id}/events': { '200': ref('BrowserEventPage') },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
+  'GET /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '404': ref('ApiError') },
+  'PUT /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '400': ref('ApiError'), '404': ref('ApiError') },
+  'PATCH /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '400': ref('ApiError'), '404': ref('ApiError') },
+  'POST /v1/volumes/s3-credentials': { '200': { type: 'object', description: 'bucket and every field after it: only for a credential made with volume.', properties: { access_key_id: { type: 'string', description: 'For a credential made with volume: starts with PTV1, or PTV2 when it has read_only_keys. Treat the rest as opaque.' }, secret_access_key: { type: 'string' }, endpoint: { type: 'string' }, region: { type: 'string' }, bucket: { type: ['string', 'null'], description: 'The volume\'s name.' }, prefix: { type: 'string' }, access: { type: 'string', enum: ['read', 'read-write'] }, expires_at: { type: 'string', format: 'date-time' }, max_object_bytes: { type: 'integer' }, content_types: { type: 'array', items: { type: 'string' } }, volume_id: { type: 'string', description: 'Only with read_only_keys.' }, read_only_keys: { type: 'array', items: { type: 'string' } } }, required: ['access_key_id', 'secret_access_key', 'endpoint', 'region'] }, '400': ref('ApiError'), '404': ref('ApiError') },
+  'DELETE /v1/webhooks/{id}': { '200': { type: 'object', properties: { ok: { type: 'boolean' } } }, '403': ref('ApiError'), '404': ref('ApiError') },
   'GET /v1/me': { '200': ref('Identity') },
   'GET /health': { '200': ref('Health') },
 };
@@ -3764,14 +4033,23 @@ const putFileMode = q('mode', 'string', false, {
     + 'and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode.',
 });
 
+const putFileStream = q('stream', 'string', false, {
+  enum: ['true'],
+  description: 'For a scratch file you remove if the write fails: the guest writes the bytes as they arrive instead of after the '
+    + 'whole body, so a large write takes about the upload\'s time rather than the upload plus the copy into the sandbox. Needs '
+    + 'Content-Length. A failed upload can leave the file partly written (a plain write never touches the file before the body '
+    + 'is whole). The response carries `streamed: true` when it streamed; a control plane without it ignores the parameter. '
+    + 'The SDKs send it for the parts of a write over one request\'s limit.',
+});
+
 
 // PUT files/content and DELETE files carry on_behalf_of and message in the
 // query: the PUT's body is the file, a DELETE has none.
 const ATTRIBUTION_QUERY: JSON[] = [
-  q('on_behalf_of_kind', 'string', false, { minLength: 1, maxLength: 32, description: 'Block volumes: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none. Each follows the rules of the OnBehalfOf field it sets.' }),
-  q('on_behalf_of_id', 'string', false, { minLength: 1, maxLength: 128, description: 'Block volumes: on_behalf_of.id on the commit.' }),
-  q('on_behalf_of_label', 'string', false, { minLength: 1, maxLength: 200, description: 'Block volumes: on_behalf_of.label on the commit.' }),
-  q('message', 'string', false, { minLength: 1, maxLength: 2000, description: 'Block volumes: why, recorded as the commit\'s message. Not blank; no control characters except newline and tab. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload\'s JSON body.' }),
+  q('on_behalf_of_kind', 'string', false, { minLength: 1, maxLength: 32, description: 'Disks: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none. Each follows the rules of the OnBehalfOf field it sets.' }),
+  q('on_behalf_of_id', 'string', false, { minLength: 1, maxLength: 128, description: 'Disks: on_behalf_of.id on the commit.' }),
+  q('on_behalf_of_label', 'string', false, { minLength: 1, maxLength: 200, description: 'Disks: on_behalf_of.label on the commit.' }),
+  q('message', 'string', false, { minLength: 1, maxLength: 2000, description: 'Disks: why, recorded as the commit\'s message. Not blank; no control characters except newline and tab. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload\'s JSON body.' }),
 ];
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
@@ -3824,7 +4102,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'), q('worker'),
   ],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
-  'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), putFileMode],
+  'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), putFileMode, putFileStream],
   // Atomic whole-file replace: the guest writes a temp file and renames it over
   // the destination instead of truncating it in place — the difference a second
   // reader of a shared volume can see. Its OWN route, not a flag on the write
@@ -3852,7 +4130,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('encoding'), q('max_seconds', 'integer'),
   ],
   'GET /v1/secrets': [q('limit', 'integer'), q('cursor')],
-  'GET /v1/volumes': [q('limit', 'integer'), q('before'), q('include_temporary', 'boolean'), q('include_legacy', 'boolean')],
+  'GET /v1/volumes': [q('limit', 'integer'), q('before'), q('include_temporary', 'boolean'), q('include_legacy', 'boolean'), q('include', 'string', false, { description: 'limits: add the organization\'s volume quotas and use.' })],
   'DELETE /v1/volumes/{v}': [q('missing_ok', 'boolean')],
   'GET /v1/volumes/{v}/commits': [q('limit', 'integer'), q('before'), q('include_side', 'boolean')],
   'GET /v1/volumes/{v}/health': [q('probe', 'boolean')],
@@ -3860,11 +4138,13 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{v}/mounts/{mount}/wait': [q('commit'), q('timeout', 'number')],
   'GET /v1/volumes/{v}/files': [q('path'), q('recursive', 'boolean'), q('limit', 'integer'), q('cursor'), q('at')],
   'GET /v1/volumes/{v}/diff': [q('from'), q('to'), q('path'), q('limit', 'integer'), q('cursor')],
-  'GET /v1/volumes/{v}/files/stat': [q('path', 'string', true), q('at')],
+  'GET /v1/volumes/{v}/files/stat': [q('path', 'string', true), q('at'), q('include', 'string', false, { description: 'usage: add a folder\'s size against the folder-mount cap (Disks).' })],
+  'GET /v1/volumes/{v}': [q('include', 'string', false, { description: 'Comma-separated: usage (counted from the files), conversion (the latest Disk/Drive conversion), s3_config (the S3 bucket settings).' })],
+  'GET /v1/volumes/{v}/source': [q('include', 'string', false, { description: 'runs: add the sync runs, newest first.' }), q('limit', 'integer', false, { description: 'With include=runs: at most this many (default 20, at most 100).' })],
   'GET /v1/volumes/{v}/files/usage': [q('path'), q('at')],
   'GET /v1/volumes/{v}/files/content': [q('path', 'string', true), q('at')],
   'PUT /v1/volumes/{v}/files/content': [
-    q('path', 'string', true), q('overwrite', 'boolean'), q('mode'), q('mtime_ms', 'integer', false, { minimum: 0, description: 'Shared volumes: the file\'s modification time, unix milliseconds (default now).' }),
+    q('path', 'string', true), q('overwrite', 'boolean'), q('mode'), q('mtime_ms', 'integer', false, { minimum: 0, description: 'Drives: the file\'s modification time, unix milliseconds (default now).' }),
     ...ATTRIBUTION_QUERY,
   ],
   'DELETE /v1/volumes/{v}/files': [q('path', 'string', true), q('recursive', 'boolean'), ...ATTRIBUTION_QUERY],

@@ -36,7 +36,7 @@ export const HOMEPAGE_MARKDOWN = `# Platinum
 
 > The sandbox cloud for AI agents.
 
-Platinum provides hardware-isolated microVM sandboxes for running agent-generated code. Sandboxes are running in about 0.6 s (p50, production), support stop and resume, snapshot and fork, and bill by the second.
+Platinum provides hardware-isolated microVM sandboxes for running agent-generated code. Sandboxes are running in under a second, support stop and resume, snapshot and fork, and bill by the second.
 
 ## Start
 
@@ -143,6 +143,10 @@ export const MCP_SERVER_CARD = {
         {
           name: 'Authorization',
           value: 'Bearer {credential}',
+          // Optional header (OAuth needs none); its variable stays required so
+          // a client never sends it empty over its OAuth token.
+          isRequired: false,
+          description: 'Optional. A scoped Platinum API key; without it the client signs in with OAuth.',
           variables: {
             credential: {
               description: 'An OAuth resource access token or scoped Platinum API key.',

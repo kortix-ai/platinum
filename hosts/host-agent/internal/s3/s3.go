@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -33,6 +34,9 @@ type Config struct {
 	SecretKey string
 	Prefix    string // optional path prefix inside the bucket, e.g. "prod/"
 	UseSSL    bool   // default true
+	// Fallback, when set, answers object reads the primary 404s (a bucket
+	// move between providers; fallback.go). Zero value: off.
+	Fallback FallbackConfig
 }
 
 // FromEnv reads PT_S3_* env vars. Returns a zero-value Config if the
@@ -50,6 +54,7 @@ func FromEnv() Config {
 		SecretKey: os.Getenv("PT_S3_SECRET_KEY"),
 		Prefix:    os.Getenv("PT_S3_PREFIX"),
 		UseSSL:    useSSL,
+		Fallback:  fallbackFromEnv(),
 	}
 }
 
@@ -61,6 +66,10 @@ type Client struct {
 	cfg Config
 	mc  *minio.Client
 }
+
+// fallbackSummaryOnce starts the fallback summary logger for the first client
+// that turns a fallback on (several clients share the process counters).
+var fallbackSummaryOnce sync.Once
 
 func New(cfg Config) (*Client, error) {
 	if !cfg.Enabled() {
@@ -79,11 +88,23 @@ func New(cfg Config) (*Client, error) {
 	}
 	tr.MaxIdleConnsPerHost = 256
 	tr.DialContext = DialContext
+	var rt http.RoundTripper = tr
+	if cfg.Fallback.Enabled() {
+		// A bad fallback is logged and left out, never fatal: failing New
+		// turns S3 off for the whole host over an optional migration knob.
+		if ft, ferr := newFallbackTransport(tr, cfg, endpoint); ferr != nil {
+			log.Printf("[s3] read-fallback NOT active: %v", ferr)
+		} else {
+			log.Printf("[s3] read-fallback active: object reads that %s answers 404 retry on %s", endpoint, ft.fbHost)
+			fallbackSummaryOnce.Do(startFallbackSummary)
+			rt = ft
+		}
+	}
 	mc, err := minio.New(endpoint, &minio.Options{
 		Creds:     credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
 		Secure:    secure,
 		Region:    cfg.Region,
-		Transport: tr,
+		Transport: rt,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("s3: minio client: %w", err)

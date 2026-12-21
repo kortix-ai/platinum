@@ -124,9 +124,10 @@ _STREAM_MAX_SECONDS = 1800  # the server's own cap on one stream connection
 _MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 
 # Request-size limits of the filesystem API. One PUT /files is capped by the
-# host proxy (PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES, 16 MiB by default, less 4
-# KiB of header room); a deployment with another cap answers 413 with its
-# `max_bytes`, and uploads shrink their parts to it.
+# host proxy (PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES less 4 KiB of header room:
+# 128 MiB by default since #4466, 16 MiB on older control planes); a deployment
+# with another cap answers 413 with its `max_bytes`, and uploads shrink their
+# parts to it. Parts stay at 16 MiB, which every deployment takes.
 _MAX_UPLOAD_PART_BYTES = 16 * 1024 * 1024 - 4096
 _MAX_RANGE_READ_BYTES = 50 * 1024 * 1024  # GET /files?offset&limit cap per range
 _UPLOAD_PARTS_ROOT = "/tmp"  # where the parts of a large upload wait for the join

@@ -1,0 +1,74 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "vol-scoped-keys",
+ "pr": 4424,
+ "commit": "dff0ae26c81e85218edb2e3c9c42773f53388256",
+ "claim": "An API key can be confined to named volumes: in an org with 2 volumes, a key for one lists and writes 1 bucket instead of 2, over REST and S3.",
+ "metrics": [
+  {
+   "name": "buckets listed by S3 ListBuckets with the narrowest key for one volume (org with 2 volumes)",
+   "unit": "buckets",
+   "before": 2,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "local CP on :3150 (scratch Postgres, local sharedfs metad), aws s3 ls with the S3 credential of a volumes:write key (before: the narrowest grant that existed) vs a volumes:write + volume:m-a key (after)"
+  },
+  {
+   "name": "volumes a file PUT succeeds on with the narrowest key for one volume (org with 2 volumes)",
+   "unit": "volumes",
+   "before": 2,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "same rig: curl -X PUT /v1/volumes/{m-a,m-b}/files/content with each key, counting 201 answers"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/volumeScope.full.int.test.ts: mint rules, REST and S3 confinement, read-only, full key unchanged",
+   "kind": "integration",
+   "command": "cd apps/api && bun --no-env-file test ./src/volumeScope.full.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the /v1 gate's volume check disabled: 2 pass, 1 fail (the REST/S3 confinement test: a DELETE of the other volume was not 403)"
+  },
+  {
+   "id": "verify/giga/checks_volume_scoped_keys.py::volume.scoped_keys",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.scoped_keys",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "dff0ae26c81e85218edb2e3c9c42773f53388256",
+   "result": "pass",
+   "detail": "local runs on this commit: volumeScope.full.int 3/3, scopes 65, volumeS3.int 13, oidc 21 + 13, auth.apikeylimits 10, sandboxKeys.full.int 9, regionsScope.full.int 5; apps/api tsc --noEmit clean",
+   "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_test_volscope bun --no-env-file test --timeout 60000 ./src/volumeScope.full.int.test.ts (and each listed file, one process per file)"
+  },
+  {
+   "kind": "giga",
+   "commit": "dff0ae26c81e85218edb2e3c9c42773f53388256",
+   "result": "pass",
+   "detail": "volume.scoped_keys against a local control plane running this commit: run 20261210T225509-d7e1b2, 1 pass, 0 fail",
+   "source": "GIGA_TARGETS=scratch/targets.json python3 verify/giga/giga.py run --target local --check volume.scoped_keys (target local = http://localhost:3150 with a full-access key)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head with every merged change; this PR is admitted on CI and gated with the next release"
+  },
+  {
+   "what": "giga check without the change",
+   "why": "on main a volume scope token is refused at mint as an unknown resource, so the check fails at its mint step rather than at the confinement it asserts"
+  }
+ ],
+ "rollback": "revoke every key whose scopes carry a volume: token, then git revert the PR (no migration); after a revert such a key would reach every volume its volumes grant covers",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4424"
+ ]
+}

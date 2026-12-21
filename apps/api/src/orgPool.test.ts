@@ -64,3 +64,34 @@ test('the 429 body names the share ceiling when it is what binds', () => {
   expect(b.code).toBe('pool_exceeded');
   expect(b.error).toContain("this org's share of the region");
 });
+
+// A background refresh (regionSupply `ahead`) that fails keeps the entry it was
+// refreshing: storing its null would drop the share ceiling for a whole TTL.
+test('a failed background supply read keeps the cached supply', async () => {
+  resetRegionSupplyCache();
+  const good = { execute: async () => [{ pool: 'general', cpu_total: 64, ram_total_mb: 65536, disk_total_gb: 2000 }] };
+  const failing = { execute: async () => { throw new Error('connection dropped'); } };
+  const t0 = 1_000_000;
+  const first = await regionSupply(good as any, t0);
+  expect(first?.hosts).toBe(1);
+  // Past half the TTL: answered from the entry, and a background read is sent (it fails).
+  const answered = await regionSupply(failing as any, t0 + 20_000, true);
+  expect(answered?.hosts).toBe(1);
+  await new Promise((res) => setTimeout(res, 10));
+  // Still the good entry, inside its TTL.
+  expect((await regionSupply(failing as any, t0 + 25_000))?.hosts).toBe(1);
+  resetRegionSupplyCache();
+});
+
+// scheduler.ts NO RAM OVERCOMMIT ON A GPU HOST: placement sells a GPU host's raw
+// RAM only, so its supply (and the share ceiling built on it) is that, not ×1.3.
+test('a GPU host supplies its raw RAM only, whatever the ratio', async () => {
+  cfgRows = [{ key: 'overcommit.ram_alloc_ratio', value: 1.3 }];
+  await loadConfig();
+  hostRows = [host(), { ...host(), ram_total_mb: 1_031_000, gpu_total: 8 }];
+  resetRegionSupplyCache();
+  const supply = await regionSupply();
+  expect(supply!.ramMb).toBe(Math.floor(386303 * 1.3) + 1_031_000);
+  expect(supply!.maxHost.ramMb).toBe(1_031_000);
+  resetRegionSupplyCache();
+});

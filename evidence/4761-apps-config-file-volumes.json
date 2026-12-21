@@ -1,0 +1,63 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-config-file-volumes",
+  "pr": 4761,
+  "commit": "68f8f02429d9ca6ae42dcb18d91239d8e9a52586",
+  "claim": "A deploy from a folder gives an app the 1 mount its platinum.toml names, and a second deploy of the same file changes no mount.",
+  "metrics": [
+    {
+      "name": "deploys with volumes in platinum.toml after which the app had that mount and served the volume's page",
+      "unit": "deploys",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "the check apps.volumes, apps_volume_from_file 1: the first deploy said that it changes volumes, the second did not; main's CLI at 6c2ccc420 refused the file on the first deploy"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.volumes",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.volumes",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI at 6c2ccc420 and the same check: pt app deploy exited 1, platinum.toml line 1: unknown key \"volumes\", and the app kept the read-only mount it had"
+    },
+    {
+      "id": "verify/giga/checks_apps.py::apps.cli_config",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.cli_config",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "68f8f02429d9ca6ae42dcb18d91239d8e9a52586",
+      "result": "pass",
+      "detail": "apps.volumes and apps.cli_config passed with this commit's CLI against real apps on a local stack at main 6c2ccc420 that serves shared volumes. This commit contains that main and changes only the CLI and one live check file. The app had the volume mounted read-only; the file mounts it read/write in the same place.",
+      "source": "the two commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a mount with subdir or ro from the file on a real app",
+      "why": "the live check mounts a whole volume read/write; the CLI tests cover both words"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit; the CLI is not released until a version is published. Apps keep the mounts they have."
+}

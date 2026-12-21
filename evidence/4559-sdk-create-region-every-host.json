@@ -1,0 +1,176 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sdk-create-region-every-host",
+ "pr": 4559,
+ "commit": "92db08dab2ba03047f6a0aa680b1894d7cd129b5",
+ "claim": "The TS SDK's create-region read asks every region-map host at once; with a 227 ms default host and a 74 ms us-east host a 100-create burst leaves at 76 ms p50, not 230.",
+ "metrics": [
+  {
+   "name": "cold GET /v1/me on https://api.platinum.dev from a US-East client, fastest read reported",
+   "unit": "ms",
+   "before": 227,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-12-14",
+   "source": "cold GET /v1/me (new TLS connection) timed from a US-East runner against https://api.platinum.dev on 2026-12-14, the measurement this PR was opened for: the reads took 227-543 ms; this is the fastest one"
+  },
+  {
+   "name": "cold GET /v1/me on https://api.platinum.dev from a US-East client, slowest read reported",
+   "unit": "ms",
+   "before": 543,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-12-14",
+   "source": "the same 2026-12-14 US-East measurement of cold GET /v1/me against https://api.platinum.dev: the slowest of its reads"
+  },
+  {
+   "name": "cold GET /v1/me on https://us-east.api.platinum.dev from the same US-East client (identical body)",
+   "unit": "ms",
+   "before": 74,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-12-14",
+   "source": "the same 2026-12-14 US-East measurement, cold GET /v1/me against https://us-east.api.platinum.dev with the same key: 74 ms, the same create_region and browser_create_region as the default host"
+  },
+  {
+   "name": "client time to interactive, 100 concurrent region-less creates from a US-East runner, published TS SDK",
+   "unit": "ms",
+   "before": 2734,
+   "n": 100,
+   "where": "prod",
+   "window": "2026-12-14",
+   "source": "c100 time-to-interactive burst of a third-party sandbox benchmark run from a US-East runner against https://api.platinum.dev with the published TS SDK (default options), 2026-12-14: p50 of the 100 per-sandbox values it reported"
+  },
+  {
+   "name": "control-plane create time for the same 100 creates",
+   "unit": "ms",
+   "before": 1141,
+   "n": 100,
+   "where": "prod",
+   "window": "2026-12-14",
+   "source": "the control plane's [req] log lines for POST /v1/sandboxes during that 2026-12-14 burst: p50 of the 100 request durations"
+  },
+  {
+   "name": "wait before each create of a fresh 100-create burst leaves, default host GET /v1/me 227 ms, us-east 74 ms",
+   "unit": "ms",
+   "before": 229.6,
+   "after": 76.0,
+   "n": 500,
+   "where": "local",
+   "source": "bun burst-wait.ts SRC 227 74 (a scratch script: 5 fresh-client bursts of 100 region-less sandboxes.create({}) through a recording fetch; GET /v1/me answers create_region us-east after HOME_MS on https://api.platinum.dev and 74 ms on https://us-east.api.platinum.dev and honors abort; creates answer at once; the value is the time from the burst's start to each POST reaching the fetch), bun 1.3.14; SRC = gh/main's packages/sdk-ts/src (before) or this branch's at 92db08dab2ba (after); both sent all 500 creates to us-east naming it"
+  },
+  {
+   "name": "the same wait with the default host's GET /v1/me at 543 ms (the slowest US-East read)",
+   "unit": "ms",
+   "before": 545.5,
+   "after": 76.2,
+   "n": 500,
+   "where": "local",
+   "source": "bun burst-wait.ts SRC 543 74 (a scratch script: 5 fresh-client bursts of 100 region-less sandboxes.create({}) through a recording fetch; GET /v1/me answers create_region us-east after HOME_MS on https://api.platinum.dev and 74 ms on https://us-east.api.platinum.dev and honors abort; creates answer at once; the value is the time from the burst's start to each POST reaching the fetch), bun 1.3.14; SRC = gh/main's packages/sdk-ts/src (before) or this branch's at 92db08dab2ba (after); both sent all 500 creates to us-east naming it"
+  },
+  {
+   "name": "the same wait for an EU client: default host 20 ms, us-east 110 ms (no regression)",
+   "unit": "ms",
+   "before": 23.2,
+   "after": 23.1,
+   "n": 500,
+   "where": "local",
+   "source": "bun burst-wait.ts SRC 20 110 (a scratch script: 5 fresh-client bursts of 100 region-less sandboxes.create({}) through a recording fetch; GET /v1/me answers create_region us-east after HOME_MS on https://api.platinum.dev and 74 ms on https://us-east.api.platinum.dev and honors abort; creates answer at once; the value is the time from the burst's start to each POST reaching the fetch), bun 1.3.14; SRC = gh/main's packages/sdk-ts/src (before) or this branch's at 92db08dab2ba (after); both sent all 500 creates to us-east naming it; here us-east answers in 110 ms"
+  },
+  {
+   "name": "create-region lookup until settled, cold, EU client against Prod, p50",
+   "unit": "ms",
+   "before": 73.65,
+   "after": 72.45,
+   "n": 20,
+   "where": "prod",
+   "window": "2026-12-14T15:47Z/2026-12-14T15:48Z",
+   "source": "bun me-race.ts SRC, 20 runs per side alternating, each a fresh process (cold TLS) from an EU (NL) machine against Prod with a test organization's key read from a file: the SDK at SRC runs its create-region lookup (GET /v1/me only, read-only) as before a region-less create, and the run reports ms until it settled; SRC = gh/main's packages/sdk-ts/src (before) or 92db08dab2ba (after); 2026-12-14T15:47Z-15:48Z"
+  },
+  {
+   "name": "create-region lookup until settled, cold, EU client against Prod, slowest of 20",
+   "unit": "ms",
+   "before": 2000.8,
+   "after": 264,
+   "n": 20,
+   "where": "prod",
+   "window": "2026-12-14T15:47Z/2026-12-14T15:48Z",
+   "source": "bun me-race.ts SRC, 20 runs per side alternating, each a fresh process (cold TLS) from an EU (NL) machine against Prod with a test organization's key read from a file: the SDK at SRC runs its create-region lookup (GET /v1/me only, read-only) as before a region-less create, and the run reports ms until it settled; SRC = gh/main's packages/sdk-ts/src (before) or 92db08dab2ba (after); 2026-12-14T15:47Z-15:48Z; the 2,000.8 ms before-run hit CREATE_REGION_READ_MS with no answer and learned nothing; after, the slowest settled on us-east's answer"
+  }
+ ],
+ "tests": [
+  {
+   "id": "packages/sdk-ts/test/regional-create-region.test.ts",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/regional-create-region.test.ts (bun 1.3.14, recording fetch on the hosted API's hosts): 44 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's src/regional.ts and src/index.ts (the 2 tests naming the new helpers left out): 29 of 42 fail; with a 400 ms default host, 'default host answered' came before every one of the 100 creates was sent, and GET /v1/me went only to https://api.platinum.dev"
+  },
+  {
+   "id": "packages/sdk-ts/test/regional-creates.test.ts + regional-routing.test.ts",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/regional-creates.test.ts test/regional-routing.test.ts (bun 1.3.14): one round of GET /v1/me now reads both hosts; every learned-create case unchanged",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/test_sdk_create_region_every_host.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_sdk_create_region_every_host: 15 OK (host filter mirrors regionalHost(), seed mirrors KNOWN_REGIONAL_HOSTS, single-region pass, disagreement fails after 2 re-reads)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_sdk_create_region.py::sdk.create_region_every_host",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=scratch targets file (key files, budget_sandboxes 0) python3 verify/giga/giga.py run --target dev|prod --check sdk.create_region_every_host: PASS on Dev (run 20261214T154805-7ecabe, one host) and Prod (run 20261214T154807-7ba30e, api and us-east both eu-west, GETs only)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "packages/sdk-ts (whole suite) + typecheck",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test && bun x tsc -p tsconfig.json --noEmit (bun 1.3.14): 516 pass, 2 skip, 0 fail; tsc exit 0",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "92db08dab2ba03047f6a0aa680b1894d7cd129b5",
+   "result": "pass",
+   "detail": "sdk.create_region_every_host passed on Dev, a single-region API where the SDK's map is the default host alone (the lane's branch), and on Prod, where https://api.platinum.dev and https://us-east.api.platinum.dev answered the same create regions for one key; no sandbox made",
+   "source": "giga runs 20261214T154805-7ecabe (target dev) and 20261214T154807-7ba30e (target prod)"
+  },
+  {
+   "kind": "live-prod",
+   "commit": "92db08dab2ba03047f6a0aa680b1894d7cd129b5",
+   "result": "pass",
+   "detail": "This commit's SDK ran its create-region lookup 20 times against Prod from an EU client (read-only GET /v1/me on both hosts): every run learned create_region eu-west, the same as gh/main's SDK, p50 72.45 vs 73.65 ms; 18 settled on the default host's answer and 2 on us-east's",
+   "source": "bun me-race.ts runs 2026-12-14T15:47Z-15:48Z (the eval source of the lookup metrics)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "client time to interactive of the 100-create burst from a US-East client with this change",
+   "why": "needs an @platinum-dev/sdk release carrying it and a US-East runner; development agents do not publish to npm. Measure with the same c100 burst once released"
+  },
+  {
+   "what": "a pre-prod gate run with this change",
+   "why": "development agents do not dispatch it; the gate runs the release's verify/giga, including sdk.create_region_every_host, on the single-region load lane after merge"
+  },
+  {
+   "what": "the Python SDK",
+   "why": "packages/sdk-py has no create-region lookup; nothing to change there"
+  }
+ ],
+ "rollback": "git revert of the squash commit; released SDKs are unaffected until a release carries it. Client side: PLATINUM_REGIONAL_CREATES=0, PLATINUM_REGIONAL_ROUTING=0 or regionalRouting: false. No server or schema change",
+ "links": [
+  "packages/sdk-ts/src/regional.ts",
+  "packages/sdk-ts/test/regional-create-region.test.ts",
+  "verify/giga/checks_sdk_create_region.py",
+  "verify/giga/test_sdk_create_region_every_host.py"
+ ]
+}

@@ -1,0 +1,115 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "edge-wake-notice",
+  "pr": 4747,
+  "commit": "4f64827135ed2125a90847efc9afb46b5dde9df2",
+  "claim": "The edge knows a woken sandbox runs after 242 ms on average, not 382, with 2 requests per wake, not 6.5. A visitor's whole wait did not change measurably: median 2310 and 2374 ms.",
+  "metrics": [
+    {
+      "name": "time from the control plane recording the sandbox running to the edge having read it, mean",
+      "unit": "ms",
+      "before": 382,
+      "after": 242,
+      "n_before": 20,
+      "n_after": 20,
+      "where": "local",
+      "source": "20 wakes from memory per edge of one 512 MB sandbox on one local stack, taking turns, main's edge at 6c80bfe41 and this one at 8359180e0, whose edge code is this commit's; each edge reached the control plane through a recording proxy on the control plane's machine; started_at of the sandbox against the end of the read that said running"
+    },
+    {
+      "name": "the same time, worst",
+      "unit": "ms",
+      "before": 589,
+      "after": 283,
+      "n_before": 20,
+      "n_after": 20,
+      "where": "local",
+      "source": "the same 40 wakes"
+    },
+    {
+      "name": "requests to the control plane per wake, mean",
+      "unit": "requests",
+      "before": 6.5,
+      "after": 2,
+      "n_before": 20,
+      "n_after": 20,
+      "where": "local",
+      "source": "the same 40 wakes, as counted by the proxies: 130 and 40 in all"
+    },
+    {
+      "name": "the visitor's whole wait for a wake from memory, median",
+      "unit": "ms",
+      "before": 2310,
+      "after": 2374,
+      "n_before": 20,
+      "n_after": 20,
+      "where": "local",
+      "source": "the same 40 wakes, from sending the request to the end of its answer; before: 2184 to 3922, quartiles 2212 and 2782; after: 2108 to 4682, quartiles 2165 and 2654; the 95 percent bootstrap interval of the difference is -244 to 256 ms, so none is shown"
+    },
+    {
+      "name": "time from the control plane recording a 1 GB sandbox running to its visitor's answer, mean",
+      "unit": "ms",
+      "before": 1366,
+      "after": 1278,
+      "n_before": 20,
+      "n_after": 20,
+      "where": "local",
+      "source": "visit_wake_notice_ms of network.visit_wake_noticed, 8 runs of 5 timed visits, main's edge and this one in the order abbabaab on one stack; before: 1069 to 1810, median 1308; after: 1009 to 1561, median 1296; a shuffle test of the difference gives p 0.20, so none is shown"
+    },
+    {
+      "name": "answer to the held /resume after the control plane recorded the sandbox running, mean",
+      "unit": "ms",
+      "after": 4,
+      "n": 20,
+      "where": "local",
+      "source": "the same 20 wakes with this edge; the read that follows it took 235 ms on average"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_deep_network.py::network.visit_wake_noticed",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_VISIT_WAKES=10 GIGA_TARGETS=targets.json python3 giga.py run --target rig --match network.visit_wake_noticed",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/edge/src/autoResume.test.ts",
+      "kind": "unit",
+      "command": "cd apps/edge && bun test src/autoResume.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's autoResume.ts, given only the two constants the test imports: 5 of 21 fail. A 1 s wake is noticed 251 ms late on average instead of 20, worst 498, with 5 requests instead of 2."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "4f64827135ed2125a90847efc9afb46b5dde9df2",
+      "result": "pass",
+      "detail": "network.visit_wake_noticed passed on real VMs on a local stack at this commit: 10 single visits and 10 at once, each the first to a stopped sandbox, were all answered. It then passed 4 of 4 times with this edge and 4 of 4 with main's in turns. An earlier pair of runs, one after the other on a busy machine, had means of 2029 ms with this edge and 1445 with main's; the runs in turns did not repeat that.",
+      "source": "the first command in tests[]"
+    },
+    {
+      "kind": "bench",
+      "commit": "4f64827135ed2125a90847efc9afb46b5dde9df2",
+      "result": "pass",
+      "detail": "All 40 wakes were answered 200 by the same guest process, one request each. A sandbox in the archive came back through both edges, polled as before. One with auto_resume off got the same 404 from both, with no request to the control plane, and stayed stopped.",
+      "source": "the script behind metrics[], at the edge code of this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "more than one control-plane process",
+      "why": "the local stack runs one; with several, a report to another process is noticed by the half-second check"
+    },
+    {
+      "what": "wakes on production hosts",
+      "why": "the change takes effect there when the hosts' edge is updated"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit and update the hosts' edge; no config or schema change."
+}

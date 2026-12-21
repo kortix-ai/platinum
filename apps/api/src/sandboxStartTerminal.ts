@@ -10,6 +10,7 @@ import { hasCompleteImmutableResumeRefs, snapRefsFreshForCurrentStop } from './m
 import { cpuFeaturesGate, cpuFeaturesOf } from './cpuFeatures';
 import { effectiveOrgPool, regionSupply } from './orgPool';
 import { prepareHostCommand } from './hostCommandPolicy';
+import { guestRamMb } from './scheduler';
 import { startEnvPayloadOfRow } from './hostCommandEnv';
 import { isGuestIpConflict } from './buildRetry';
 import type { HeldStartOpening } from './sandboxStartOpening';
@@ -69,7 +70,8 @@ export async function prepareResidentTerminal(s: typeof sandboxes.$inferSelect &
       AND NOT coalesce(h.metadata->'wedgedSandboxes', '[]'::jsonb) @> jsonb_build_array(${s.id}::text)
       AND ${cpuFeaturesGate(cpuFeaturesOf({ cpuFeatures: s.stopCpuFeatures }), sql`h.metadata`)})
     AND (SELECT coalesce(sum(cpu),0) + ${s.cpu} <= ${pool.maxTotalCpu}
-      AND coalesce(sum(ram_mb),0) + ${s.ramMb} <= ${pool.maxTotalRamMb}
+      -- The guests' RAM, this one's too (scheduler.ts GUEST_RAM_SQL, guestRamMb).
+      AND coalesce(sum(GREATEST(ram_mb, coalesce(burst_ram_mb, 0))),0) + ${guestRamMb(s)} <= ${pool.maxTotalRamMb}
       AND coalesce(sum(disk_gb),0) + ${s.diskGb} <= ${pool.maxTotalDiskGb}
       FROM sandboxes u WHERE u.org_id = ${s.orgId} AND u.id <> ${s.id} AND u.deleted_at IS NULL
       AND u.state NOT IN ('failed-start','archived','archiving','stopped','deleted'))`;
@@ -77,7 +79,7 @@ export async function prepareResidentTerminal(s: typeof sandboxes.$inferSelect &
   // Wrapping the existing atomic statement adds a NOWAIT owner lock without
   // inventing a second implementation of capacity or command policy.
   return token => prepared.terminalStartSQL(sql`EXISTS (SELECT 1 FROM terminal_owner)`, {
-    cpu: s.cpu, ramMb: s.ramMb, diskGb: s.diskGb, gpus: 0, minSecretPolicyV: 0, ...volNeeds,
+    cpu: s.cpu, ramMb: guestRamMb(s), diskGb: s.diskGb, gpus: 0, minSecretPolicyV: 0, ...volNeeds,
   }, sql`terminal_owner AS MATERIALIZED (SELECT id FROM sandboxes WHERE id = ${s.id}
     AND ${guard(token)} FOR UPDATE NOWAIT)`);
 }

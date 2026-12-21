@@ -430,6 +430,13 @@ func (c *conn) reader() {
 			return
 		}
 		req := &reqL.Req
+		// From here on conditional deletes use the usual leases and ordering.
+		if req.Op == wire2.OUnlinkIf {
+			if req.IfDest == "" {
+				return
+			}
+			req.Op = wire2.OUnlink
+		}
 		cid, ep, sess, upID := c.hello.ClientID, c.hello.Epoch, "", req.ID
 		if c.hello.Mux {
 			if req.Op == wire2.OSessEnd {

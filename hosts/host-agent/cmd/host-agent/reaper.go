@@ -254,6 +254,9 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) (survivors []int) {
 	}()
 	if cmd != nil && cmd.Process != nil {
 		pid := cmd.Process.Pid
+		// PT_TEARDOWN_IDLE_WEIGHT=1 (teardown_idle.go): past the prefault gate,
+		// the exit yields its CPU to live VMs for chTermGrace at most.
+		putBack := teardownYield(pid)
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
 		done := make(chan struct{})
 		// Captured here: the reap goroutine can outlive this call (a wedged
@@ -264,6 +267,7 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) (survivors []int) {
 		select {
 		case <-done:
 		case <-time.After(chTermGrace):
+			putBack() // a slow exit gets its weight back before the SIGKILL and the reap wait
 			_ = syscall.Kill(-pid, syscall.SIGKILL)
 			// Followed off this path (ch_stuck_exit.go): one still here
 			// chStuckExitAfter from now is reported and alerted, even if the
@@ -531,6 +535,8 @@ func sweepUnusedSnapshotTemplates() {
 	}
 	if evicted > 0 {
 		log.Printf("[snapshot-evict] freed %d orphaned snapshot-template dir(s)", evicted)
+		// Their baked addresses go back to the pool (template_ip_claims.go).
+		refreshTemplateIPClaims()
 	}
 }
 

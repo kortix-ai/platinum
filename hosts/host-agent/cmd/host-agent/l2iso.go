@@ -34,7 +34,6 @@ import (
 	"os/exec"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
@@ -57,7 +56,9 @@ var (
 )
 
 var (
-	l2Mu               sync.Mutex
+	// A sync.Mutex whose starts can go ahead of queued teardowns
+	// (netlocks_create_first.go).
+	l2Mu               createFirstMutex
 	antispoofInstalled bool
 	// antispoofExempt is the exempt set's content as last armed: the bridge
 	// ports with no binding. Sorted. Empty in the steady state.
@@ -249,6 +250,7 @@ func ensureL2Isolation() error {
 		removeNat6()
 	}
 	ensureBridgeGateway6(!guestIP6Disabled())
+	ensureBridgeNeighProbe(l2iso.BridgeIface)
 	setGuestIP6Status(guestIP6Status{On: ip6.On(), Uplink: ip6.Uplink, Reason: why})
 	ignoreGuestRouterAdverts()
 	return nil
@@ -350,7 +352,7 @@ func stageTapBindings(tap string, binds ...l2iso.Binding) {
 	if tap == "" {
 		return
 	}
-	l2Mu.Lock()
+	l2Mu.LockStart()
 	defer l2Mu.Unlock()
 	managedTaps[tap] = struct{}{}
 	addTapBindings(tap, binds...)
@@ -367,6 +369,22 @@ func releaseTapBindings(tap string) {
 		return
 	}
 	l2Mu.Lock()
+	releaseTapBindingsLocked(tap)
+}
+
+// releaseTapBindingsBehindStarts is teardownTAP's call. Its two nft processes
+// let a queued start's one-millisecond staging go first
+// (netlocks_create_first.go).
+func releaseTapBindingsBehindStarts(tap string) {
+	if tap == "" {
+		return
+	}
+	l2Mu.LockBehindStarts()
+	releaseTapBindingsLocked(tap)
+}
+
+// releaseTapBindingsLocked does the release and unlocks l2Mu.
+func releaseTapBindingsLocked(tap string) {
 	defer l2Mu.Unlock()
 	delete(managedTaps, tap)
 	// PEER ELEMENTS FIRST, and this order is load-bearing rather than tidy.

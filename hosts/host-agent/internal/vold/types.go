@@ -118,7 +118,9 @@ type Policy struct {
 	DenseRecipes  bool  `json:"denseRecipes,omitempty"`
 	BackgroundMs  int64 `json:"backgroundMs"`
 	MinIntervalMs int64 `json:"minIntervalMs"`
-	L2            bool  `json:"l2"`
+	// EarlyCleanCommit lets a guest-confirmed API no-op finish during the minimum interval.
+	EarlyCleanCommit bool `json:"earlyCleanCommit,omitempty"`
+	L2               bool `json:"l2"`
 	// DriveLog (a drive-mode read/write mount, behind the control plane's
 	// per-volume flag): after each durable commit the host appends the
 	// ordinary files the commit created, replaced or removed to the volume's

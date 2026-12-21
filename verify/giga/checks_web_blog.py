@@ -4,7 +4,8 @@ The blog's contract, read from the served site as a crawler or an answer engine 
 
 - While no post is published, there is no blog: /blog and /blog/rss.xml answer 404, and neither sitemap.xml nor
   llms.txt names a /blog URL.
-- Once one is: /blog/rss.xml lists the posts; /blog lists every one; each post page answers 200, names its own
+- Once one is: /blog/rss.xml lists the posts; /blog's Blog JSON-LD names every one and its visible list
+  links at least one (people see only `listed: true` posts since #4578); each post page answers 200, names its own
   URL as canonical (the feed's link, on the www host), carries BlogPosting JSON-LD with its title, an og:image
   that is a PNG, and a Markdown twin at /blog/<slug>.md; sitemap.xml and llms.txt list it.
 - Its dates agree: dateModified is on or after datePublished and equals the post's sitemap lastmod; a refreshed
@@ -59,6 +60,22 @@ def blog_postings(body: str) -> list[dict]:
         for obj in (data.get("@graph", [data]) if isinstance(data, dict) else data):
             if isinstance(obj, dict) and obj.get("@type") == "BlogPosting":
                 out.append(obj)
+    return out
+
+
+def blog_index_paths(body: str) -> set[str]:
+    """Paths of the posts that /blog's Blog JSON-LD names (blogPost[].url)."""
+    out = set()
+    for raw in re.findall(r'<script type="application/ld\+json">(.*?)</script>', body, re.S):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        for obj in (data.get("@graph", [data]) if isinstance(data, dict) else data):
+            if isinstance(obj, dict) and obj.get("@type") == "Blog":
+                for post in obj.get("blogPost") or []:
+                    if isinstance(post, dict) and isinstance(post.get("url"), str):
+                        out.add(urllib.parse.urlsplit(post["url"]).path)
     return out
 
 
@@ -149,10 +166,18 @@ def assert_blog(ctx, origin: str):
     index_code, index = brand._follow(f"{origin}/blog")[1:4:2]
     if index_code != 200:
         raise Fail(f"the feed lists {len(items)} posts but GET /blog -> {index_code}")
+    # #4578 (2026-12-14): /blog's visible list shows only the posts a person marked `listed: true`; every published
+    # post stays in its structured data. So each post must be named there, and people must see at least one.
+    named = blog_index_paths(index)
+    shown = [link for _, link in items if f'href="{urllib.parse.urlsplit(link).path}"' in index]
+    if not shown:
+        raise Fail(f"/blog links none of the feed's {len(items)} posts: people see no post")
+    ctx.metric("blog_posts_shown", len(shown))
+    for title, link in items:
+        if urllib.parse.urlsplit(link).path not in named:
+            raise Fail(f"/blog's structured data does not name {urllib.parse.urlsplit(link).path} ({title!r})")
     for title, link in items[:MAX_POSTS]:
         path = urllib.parse.urlsplit(link).path
-        if f'href="{path}"' not in index:
-            raise Fail(f"/blog does not link {path} ({title!r})")
         pcode, page = brand._follow(_on(origin, link))[1:4:2]
         if pcode != 200:
             raise Fail(f"GET {path} -> {pcode}, wanted 200 (the feed lists it)")

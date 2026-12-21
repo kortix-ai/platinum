@@ -50,7 +50,7 @@ pt sandbox get <id> -o yaml     # YAML
 | `pt auth oidc exchange` · `pt auth oidc trusts …` | log in from CI with the job's OIDC token |
 | `pt secret …` | org secrets the egress proxy spends on a sandbox's behalf |
 | `pt template list/get/rm` | VM templates |
-| `pt app list/get/deploy/logs/rm` | on-demand apps |
+| `pt app list/get/create/deploy/env/rollback/cancel/logs/rm` | on-demand apps; `pt app deploy .` deploys a folder with a Dockerfile |
 | `pt key list/create/rm/scopes` | API keys |
 | `pt webhook list/create/test/rm` | webhooks |
 | `pt api <METHOD> <path>` | authenticated passthrough to **any** endpoint |

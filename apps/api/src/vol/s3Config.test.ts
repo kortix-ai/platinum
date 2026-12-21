@@ -13,9 +13,12 @@ test('a configuration is validated whole: unknown fields, bad methods, empty act
     { lifecycle: [{ prefix: 'a/', expiration_days: 0 }] },
     { upload: { max_object_bytes: -1 } },
     { upload: { content_types: ['text'] } },
+    { public_read: 'yes' },
   ]) expect(() => parseS3Config(bad)).toThrow(S3ConfigError);
   expect(parseS3Config({ lifecycle: [{ prefix: 'tmp/', expiration_days: 30 }], upload: { content_types: ['Image/*'] } }))
     .toEqual({ lifecycle: [{ enabled: true, prefix: 'tmp/', expiration_days: 30 }], upload: { content_types: ['image/*'] } });
+  expect(parseS3Config({ public_read: true })).toEqual({ public_read: true });
+  expect(parseS3Config({ public_read: false })).toBeNull();
   expect(withSection({ cors: [{ allowed_origins: ['*'], allowed_methods: ['GET'] }] }, 'cors', null)).toBeNull();
 });
 
@@ -47,4 +50,14 @@ test('Content-Type limits: exact, type/*, */*, parameters ignored; no type is re
   expect(contentTypeAllowed(['application/pdf'], 'application/pdfx')).toBe(false);
   expect(contentTypeAllowed(['*/*'], 'text/html')).toBe(true);
   expect(contentTypeAllowed(['image/*'], null)).toBe(false);
+});
+
+test('mapped keys must be exceptional, bounded, unambiguous leaves', () => {
+  const wide = '界'.repeat(86);
+  const valid = { mapped_keys: ['a/', 'b/' + wide, 'x'.repeat(1024)] };
+  expect(parseS3Config(valid)).toEqual(valid);
+  for (const keys of [['a'], ['a/', 'a/'], ['../x/'], ['/'], ['//'], ['a//b/'], ['lost+found/'],
+    ['x'.repeat(1025)], [wide + '/a/'], ['a\0/'], ['\ud800/'], Array.from({ length: 17 }, (_, i) => i + '/')]) {
+    expect(() => parseS3Config({ mapped_keys: keys })).toThrow(S3ConfigError);
+  }
 });

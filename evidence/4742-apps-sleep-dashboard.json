@@ -1,0 +1,66 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-sleep-dashboard",
+  "pr": 4742,
+  "commit": "5dedcbd567d1bc178c109bc1c75c8e5d9b6616cf",
+  "claim": "The owner of an app can set when it sleeps from the dashboard: 3 of 3 settings saved and read back from the API, where the page had 0 before.",
+  "metrics": [
+    {
+      "name": "sleep settings saved in the dashboard and read back from the API",
+      "unit": "settings",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "a browser on this commit's dashboard against a local control plane: 15 min, 45 typed under Other, and Always on, each followed by GET /v1/apps/:id; the page on main has no such control"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of b9520039586c: the dashboard lacks ['Sleep when idle']"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test ./test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "5dedcbd567d1bc178c109bc1c75c8e5d9b6616cf",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit. The settings page was also used in a browser, in light and dark, against a local control plane.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app falling asleep and waking after its setting was changed from the dashboard",
+      "why": "the stack used here had no host to run apps; apps.scale_to_zero covers it for the same API field"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. An app keeps the sleep setting it has; PATCH /v1/apps/:id with sleep_after_minutes null turns it off."
+}

@@ -44,7 +44,7 @@ const RAW_ALLOWLIST = new Set<string>([
   // of these gets "permission denied for table …" at runtime, so the rule is
   // enforced twice — by this list, and by the grants on the regional role
   // (scripts/regional-grants.ts).
-  'api/admin.ts:bauth_organization', 'api/admin.ts:org_suspensions', 'api/admin.ts:templates',
+  'api/admin.ts:org_suspensions', 'api/admin.ts:templates',
   'api/billing.ts:audit_events', 'api/billing.ts:billing_customers',
   // auth/index.ts:org_tombstones is GONE on purpose: Better Auth's
   // /organization/delete is served by every control plane, a regional one
@@ -64,7 +64,7 @@ const RAW_ALLOWLIST = new Set<string>([
 const ALLOWLIST = new Set<string>([
   // settlement + money paths: regional and global writes in one transaction today (split in the billing PR)
   'api/hosts.ts:orgSecrets',
-  'api/apps.ts:apps', 'api/providers.ts:cloudProviders',
+  'api/providers.ts:cloudProviders',
   // Admin maintenance is home-region work (see RAW_ALLOWLIST): the admin
   // invite flow creating an org + owner seat. (The admin invite revoke now
   // writes through dbGlobal, inviteState.ts.)
@@ -167,6 +167,10 @@ const TX_ALLOWLIST = new Set<string>([
   // !GLOBAL_DB_IS_SEPARATE (one database); otherwise it runs in its own
   // dbGlobal.transaction right after.
   'api/secrets.ts:orgSecretVersions', 'api/secrets.ts:orgSecrets',
+  // act(), the same way: the app, and the custom domains a deleted one lets go of,
+  // are written through dbGlobal.transaction when GLOBAL_DB_IS_SEPARATE, and
+  // through this transaction only when they are one.
+  'apps/deploys.ts:apps', 'apps/deploys.ts:appCustomDomains',
   // getAdminOrgId's create-on-first-boot: reached only when NO admin org row
   // exists, which a regional database (a copy of the home one) never lacks.
   'auth.ts:bauthOrganization',

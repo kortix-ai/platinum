@@ -9,21 +9,7 @@ import { test, expect, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { PgDialect } from 'drizzle-orm/pg-core';
 
-const actualConfig = await import('../config');
-mock.module('../config', () => ({ ...actualConfig, appsEnabled: () => true }));
-
-const deploys: Array<{ appId: string; source: any }> = [];
-const actualRollout = await import('../apps/rollout');
-mock.module('../apps/rollout', () => ({
-  ...actualRollout,
-  deploy: async (_auth: any, appId: string, opts?: { source?: any }) => {
-    deploys.push({ appId, source: opts?.source });
-    return { id: 'dpl_test', seq: 1, status: 'live', errorMessage: null };
-  },
-}));
-const actualAudit = await import('../audit');
-mock.module('../audit', () => ({ ...actualAudit, audit: async () => {} }));
-
+// First: db/global.ts keeps the handle it was loaded with.
 const dialect = new PgDialect();
 const inserted: any[] = [];
 const updated: any[] = [];
@@ -40,6 +26,23 @@ mock.module('../db/client', () => {
     sql: {}, url: '',
   };
 });
+
+const actualConfig = await import('../config');
+mock.module('../config', () => ({ ...actualConfig, appsEnabled: () => true }));
+
+const deploys: Array<{ appId: string }> = [];
+const actualAudit = await import('../audit');
+mock.module('../audit', () => ({ ...actualAudit, audit: async () => {} }));
+
+const actualDeploys = await import('../apps/deploys');
+const actingQueue = async (appId: string) => { deploys.push({ appId }); return { id: 'dpl_test', seq: 1, status: 'queued' }; };
+mock.module('../apps/deploys', () => ({
+  ...actualDeploys,
+  createApp: async (row: any, first: unknown) => { inserted.push(row); return first ? actingQueue(row.id) : null; },
+  act: async (appId: string, work: any) => work({
+    app: appRow, commitOf: async () => null, save: async (v: any) => { updated.push(v); }, queue: () => actingQueue(appId),
+  }),
+}));
 
 const { appsRoute } = await import('./apps');
 const { apiOnError } = await import('../apiOnError');

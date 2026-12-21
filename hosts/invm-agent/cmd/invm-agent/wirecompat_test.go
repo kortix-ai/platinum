@@ -16,6 +16,8 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -239,5 +241,59 @@ func TestNewRequestFieldsDoNotDisturbOldVerbs(t *testing.T) {
 	got := w.call(`{"op":"exec","cmd":["/bin/echo","x"],"cwd":"/nope","pty":true,"handle":"p_junk","signal":9,"group":false,"close_stdin":true,"stderr_offset":99}`)
 	if got != `{"ok":true,"stdout":"x\n","exit_code":0}` {
 		t.Errorf("exec honoured a proc_* field it must ignore: %s", got)
+	}
+}
+
+// A guest reset retains the attached disks but loses the kernel mount table.
+// Exercise the same framed calls a running sandbox can still receive.
+func TestVolumeBootReadiness(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "block"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	const root = "36 25 253:0 / / rw - ext4 /dev/vda rw\n"
+	write("mountinfo", root)
+	bootVolumes = &volumeBootCheck{blocks: filepath.Join(dir, "block"), mountinfo: filepath.Join(dir, "mountinfo"), settle: time.Now().Add(time.Minute)}
+	t.Cleanup(func() { bootVolumes = nil })
+	if !bootVolumes.pending() {
+		t.Fatal("empty sysfs passed the boot check")
+	}
+	write("block/vda/dev", "253:0")
+	if bootVolumes.pending() {
+		t.Fatal("a plain root disk must not wait for a serial")
+	}
+	write("block/vdb/dev", "253:16")
+	if !bootVolumes.pending() {
+		t.Fatal("still probing vdb passed the boot check")
+	}
+	write("block/vdb/serial", "pvmnopqrstuvwx-1\x00\n")
+	w := newWireClient(t)
+	if got := w.call(`{"op":"ping"}`); !strings.Contains(got, `"runtime_ready":false`) || !strings.Contains(got, `"runtime_reason":"volume_not_mounted"`) || !strings.Contains(got, `"ok":true`) {
+		t.Errorf("live guest with absent workspace: %s", got)
+	}
+	for _, op := range []string{"exec", "proc_start", "write_file", "pty", "stage_files"} {
+		if got := newWireClient(t).call(`{"op":"` + op + `","cmd":["/bin/true"]}`); !strings.Contains(got, "volume_busy:") {
+			t.Fatalf("%s accepted or wrong error: %s", op, got)
+		}
+	}
+	if got := w.call(`{"op":"vol_mount","serial":"bad"}`); !strings.Contains(got, "bad_request") {
+		t.Fatalf("mount repair blocked: %s", got)
+	}
+	write("mountinfo", root+"37 36 253:16 / /run/pt-vol/pvmnopqrstuvwx-1 rw - ext4 /dev/vdb rw\n")
+	if !bootVolumes.pending() {
+		t.Fatal("a private view alone is not a public mount")
+	}
+	write("mountinfo", root+"37 36 253:16 / /workspace rw - ext4 /dev/vdb rw\n")
+	if got := w.call(`{"op":"exec","cmd":["/bin/true"]}`); got != `{"ok":true,"exit_code":0}` {
+		t.Fatalf("mounted workspace: %s", got)
 	}
 }

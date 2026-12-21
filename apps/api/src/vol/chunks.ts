@@ -43,7 +43,7 @@
 // recipes, never this table, so a stale row can cost a writer an extra
 // upload but can never keep or lose data: a writer that finds a named pack
 // gone reports it (gone) and its rows are dropped, and the sweep drops the
-// rows of every pack it deletes.
+// rows of every pack it quarantines or deletes.
 //
 // The catalog spends a bounded time per upload (2026-10-28, main2's work
 // disk: 3.5 h unsaved). Its rows are keyed by a random sha, so a claim reads
@@ -669,7 +669,7 @@ export async function chunksStored(orgId: string, upload: string, refs: ChunkRef
   return accepted;
 }
 
-/** The sweep deleted these packs for good: their rows name nothing. */
+/** The sweep quarantined these packs, or deleted them for good: their rows name nothing a writer should reuse. */
 export async function forgetPacks(orgId: string, packs: string[]): Promise<number> {
   if (!packs.length) return 0;
   const rows = await db.execute(dsql`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId}

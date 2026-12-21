@@ -657,7 +657,8 @@ export const AgentEventBody = z.object({
   // The rung that earned a free pass (the agent's ladder): the slide's (DataDome's slider, dragged in the
   // browser) is said in the webhook; the wait's and the click's are as before (`clicks` says the click's).
   rung: z.enum(['wait', 'click', 'slide']).optional(),
-  code: z.enum(['captcha_repeats', 'clearance_rejected', 'page_navigated', 'slide_rejected']).optional(),
+  // passed_meanwhile: a solve carried to a widget that passed by itself meanwhile (guest/captcha-agent.cjs land): not used.
+  code: z.enum(['captcha_repeats', 'clearance_rejected', 'page_navigated', 'passed_meanwhile', 'slide_rejected']).optional(),
   solve_id: S(64).optional(),
   reason: S(300).optional(),
 });
@@ -688,7 +689,17 @@ async function agentReport(b: TokenBrowser, ev: z.infer<typeof AgentEventBody>):
     return;
   }
   if (ev.event === 'captcha.failed' && ev.code) {
-    emit(b, 'browser.captcha_failed', { solve_id: ev.solve_id ?? null, type: ev.type, host, code: ev.code, error: ev.reason ?? ev.code });
+    // A solve the agent dropped because its page went away (page_navigated), or carried to a widget that had passed by
+    // itself meanwhile (passed_meanwhile): its row says so. It stays solved and billed (the solver charged for it); the
+    // code is what tells a paid solve that was used from one that was not.
+    if ((ev.code === 'page_navigated' || ev.code === 'passed_meanwhile') && ev.solve_id) {
+      await db.update(browserCaptchaSolves).set({ errorCode: ev.code, updatedAt: new Date() })
+        .where(and(eq(browserCaptchaSolves.id, ev.solve_id), eq(browserCaptchaSolves.browserId, b.id), eq(browserCaptchaSolves.status, 'solved')));
+    }
+    // The widget did pass (free, browser.captcha_solved): no captcha_failed for it, only the solve's row says it was unused.
+    if (ev.code !== 'passed_meanwhile') {
+      emit(b, 'browser.captcha_failed', { solve_id: ev.solve_id ?? null, type: ev.type, host, code: ev.code, error: ev.reason ?? ev.code });
+    }
   }
 }
 
@@ -837,7 +848,7 @@ const AGENT_READY_WAIT_S = 20;
 
 /** The agent's config (guest/captcha-agent.cjs): where it asks, its token, how it solves; `nonce`, a
  *  warm-pool claim's, which the agent names in its start line (startPreinstalledCaptchaAgent). */
-function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState | null, opts: { recover?: boolean; ladder?: boolean; nonce?: string; platformAuto?: PlatformAutoConfig | null } = {}): string {
+function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState | null, opts: { recover?: boolean; ladder?: boolean; cf?: boolean; px?: boolean; nonce?: string; platformAuto?: PlatformAutoConfig | null } = {}): string {
   let wait: Record<string, unknown> = {};
   try { wait = cfgJson<Record<string, unknown>>(K.CAPTCHA_WAIT_MS) ?? {}; } catch { /* the agent's own */ }
   // A clicking browser's Turnstile wait is its click window (guest/captcha-agent.cjs waitFor), written out whole: an agent
@@ -852,14 +863,23 @@ function agentConfig(token: string, s: CaptchaSettings | null, auto: AutoState |
   // `recover`: first-page block recovery (blockRecovery.ts), never beside auto's own egress ladder.
   // `click`: the auto ladder's click rung on a Cloudflare challenge page (captchaClickEnabled at create).
   // `slide`: the auto ladder's slide rung on DataDome's "slide right" CAPTCHA (captchaSlideEnabled at create).
+  // `carry`: the agent's carry of a solve whose page went away (captchaCarryEnabled at create).
   const recover = !!opts.recover && !!s && !egress;
   // `recover_switches`, `recover_budget_ms`: recovery's exit ladder (browserBlockLadder, blockRecovery.ts); absent,
   // the agent takes one exit per site, as before.
   const ladder = recover && !!opts.ladder;
+  // `recover_cf`: recovery also switches the exit of a page Cloudflare's edge refused outright (browserBlockCloudflare,
+  // classifyBlock cloudflare_block); absent, such a page is left as it is, as before.
+  const cf = recover && !!opts.cf;
+  // `recover_px`: recovery also switches the exit once for a page PerimeterX answered with its press-and-hold challenge
+  // (browserBlockPerimeterX, classifyBlock perimeterx_block), without the ladder; absent, only the ladder does, as before.
+  const px = recover && !!opts.px;
   return JSON.stringify({ endpoint: publicApiUrl().replace(/\/+$/, ''), token, mode: s?.solve ?? 'off', wait,
     ...(s?.click && s.solve === 'auto' ? { click: true } : {}), ...(s?.slide && s.solve === 'auto' ? { slide: true } : {}),
+    ...(s?.carry && s.solve === 'auto' ? { carry: true } : {}),
     ...(egress ? { egress, reset_sockets: true } : {}),
     ...(recover ? { recover: true } : {}), ...(ladder ? { recover_switches: RECOVER_LADDER.switches, recover_budget_ms: RECOVER_LADDER.budgetMs } : {}),
+    ...(cf ? { recover_cf: true } : {}), ...(px ? { recover_px: true } : {}),
     ...(opts.nonce ? { nonce: opts.nonce } : {}),
     // `platform_auto`: the platform rung (browsers/platformAuto.ts), for a browser created with it.
     ...(s?.platform_auto && opts.platformAuto ? { platform_auto: opts.platformAuto } : {}) });
@@ -897,11 +917,11 @@ export async function preinstallCaptchaAgent(sandboxId: string): Promise<boolean
  * agent that does not start is the regular install's failure: browser_captcha_failed.
  */
 export async function startPreinstalledCaptchaAgent(sandboxId: string, browserId: string, token: string, s: CaptchaSettings,
-  opts: { recover?: boolean; ladder?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<'started' | 'absent'> {
+  opts: { recover?: boolean; ladder?: boolean; cf?: boolean; px?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<'started' | 'absent'> {
   const nonce = browserId.slice(-12) + Date.now().toString(36);
   let code = -1;
   try {
-    await writeFile(sandboxId, `${CAPTCHA_CONFIG}.new`, Buffer.from(agentConfig(token, s, null, { recover: opts.recover, ladder: opts.ladder, nonce, platformAuto: opts.platformAuto })), 0o600, 30_000);
+    await writeFile(sandboxId, `${CAPTCHA_CONFIG}.new`, Buffer.from(agentConfig(token, s, null, { recover: opts.recover, ladder: opts.ladder, cf: opts.cf, px: opts.px, nonce, platformAuto: opts.platformAuto })), 0o600, 30_000);
     const r = await execInvm(sandboxId, captchaAgentClaimCmd(nonce, AGENT_CLAIM_WAIT_MS), AGENT_CLAIM_WAIT_MS + 15_000);
     code = r?.exit_code ?? -1;
   } catch { /* reported below */ }
@@ -916,8 +936,8 @@ export async function startPreinstalledCaptchaAgent(sandboxId: string, browserId
  * The agent goes first, so the supervisor's loop never starts the config without it.
  */
 export async function installCaptchaAgent(sandboxId: string, token: string, s: CaptchaSettings | null, auto: AutoState | null = null,
-  opts: { recover?: boolean; ladder?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<void> {
-  const config = agentConfig(token, s, auto, { recover: opts.recover, ladder: opts.ladder, platformAuto: opts.platformAuto });
+  opts: { recover?: boolean; ladder?: boolean; cf?: boolean; px?: boolean; platformAuto?: PlatformAutoConfig | null } = {}): Promise<void> {
+  const config = agentConfig(token, s, auto, { recover: opts.recover, ladder: opts.ladder, cf: opts.cf, px: opts.px, platformAuto: opts.platformAuto });
   let ok = false;
   try {
     await writeFile(sandboxId, `${CAPTCHA_AGENT_FILE}.new`, Buffer.from(CAPTCHA_AGENT_JS), 0o644, 30_000);

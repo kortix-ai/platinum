@@ -1,0 +1,308 @@
+// flags.create_gate_batch through POST /v1/sandboxes (gateBatch.ts).
+//
+// Real Postgres, the real create route, the prod create path on (the early
+// host reservation, the collapsed spawn transaction, the skipped spawn lock, so
+// every create admits through sandbox_spawn_admit_pool) and the burst-spread
+// pick, as a burst create takes on prod. The fleet is two hosts in a pool of
+// this file's own, granted to its org.
+//
+// What must hold with the setting on: creates sent at once go out with their
+// admissions and reservations batched (fewer transactions than creates), and
+// every limit those gates enforce is exactly what it is one create at a time:
+// the org's in-flight cap admits exactly the cap, the hosts' capacity reserves
+// exactly what fits, and no admission or allocation is left behind.
+import { beforeAll, afterAll, afterEach, expect, spyOn } from 'bun:test';
+import { Hono } from 'hono';
+import { DB_READY, dbTest, intPg } from '../test/integration';
+import { makeOrg, makeTemplate, makeHost, cleanupOrg } from '../test/factories';
+import { K, setConfig } from '../config';
+import * as wake from '../commandWake';
+import { __resetBucketsForTest } from '../rateLimit';
+import { flushAudit } from '../audit';
+import { admitBatchCounters } from '../spawnInflightGate';
+import { reservationBatchCounters } from '../scheduler';
+import * as pipeline from '../db/pipeline';
+import { sandboxesRoute } from './sandboxes';
+
+const pg = intPg();
+const POOL = `gatebatch-${process.pid}`;
+let org = '', tpl = '', seq = 0;
+const fleet: string[] = [];
+const templateName = `gate-batch-${process.pid}`;
+const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED, K.CREATE_GATE_BATCH];
+let saved: any[] = [];
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, scopes: undefined, apiKeyId: 'key-gate-batch' }); await next(); });
+app.route('/v1/sandboxes', sandboxesRoute);
+app.onError((e, c) => c.json({ error: String(e) }, 500));
+const create = () => app.request('/v1/sandboxes', {
+  method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ template: templateName, name: `gate-batch-${process.pid}-${++seq}`, cpu: 1, ram_mb: 512, disk_gb: 2,
+    wait: false, pool: POOL, pool_fallback: 'none' }),
+});
+/** The org's settings: the spread pick on (a burst create's path), the batch per `batch`, and its in-flight cap. */
+const setting = (batch: boolean | null, inflight = 1000) => setConfig(K.ORG_OVERRIDES, {
+  ...(saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {}),
+  [org]: { tier: 'enterprise', inflight, pools: [POOL], schedBurstSpread: true, spawnIpBurst: 200, spawnBurst: 300,
+    ...(batch === null ? {} : { createGateBatch: batch }) },
+}, 'gate-batch-test');
+
+async function reset() {
+  await pg`DELETE FROM host_commands WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
+  await pg`DELETE FROM sandbox_spawn_admissions WHERE org_id = ${org}`;
+  await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
+  await pg`DELETE FROM host_recent_reservations WHERE host_id = ANY(${fleet})`;
+  await pg`UPDATE hosts SET cpu_total = 1000, cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0 WHERE id = ANY(${fleet})`;
+}
+
+/** Every committed sandbox's resources, against what the hosts' counters say is allocated. */
+async function ledger() {
+  const [s] = await pg`SELECT count(*)::int AS n, COALESCE(sum(cpu), 0)::int AS cpu FROM sandboxes WHERE org_id = ${org} AND deleted_at IS NULL`;
+  const [h] = await pg`SELECT COALESCE(sum(cpu_allocated), 0)::int AS cpu FROM hosts WHERE id = ANY(${fleet})`;
+  const [a] = await pg`SELECT count(*)::int AS n FROM sandbox_spawn_admissions WHERE org_id = ${org}`;
+  return { sandboxes: s.n, sandboxCpu: s.cpu, allocatedCpu: h.cpu, admissions: a.n };
+}
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  org = await makeOrg(pg);
+  tpl = await makeTemplate(pg, { state: 'ready', hostId: null });
+  await pg`UPDATE templates SET org_id = ${org}, name = ${templateName}, manifest_s3_key = ${`templates/${tpl}/manifest.json`} WHERE id = ${tpl}`;
+  for (let i = 0; i < 2; i++) {
+    const id = await makeHost(pg, { state: 'ready', region: 'fr-par' });
+    fleet.push(id);
+    await pg`UPDATE hosts SET pool = ${POOL}, cpu_total = 1000, ram_total_mb = 1048576, disk_total_gb = 100000,
+      proxy_reachable = true, last_heartbeat = now(),
+      metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, netPolicyV: 0 })} WHERE id = ${id}`;
+  }
+  saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${keys})`;
+  for (const key of [K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED]) {
+    await setConfig(key, key !== K.BILLING_ENFORCED, 'gate-batch-test');
+  }
+  await setConfig(K.CREATE_GATE_BATCH, false, 'gate-batch-test');
+});
+afterEach(async () => { __resetBucketsForTest(); if (DB_READY) await reset(); });
+afterAll(async () => {
+  if (!DB_READY) return pg.end();
+  await flushAudit();
+  await reset();
+  await pg`DELETE FROM sandbox_idempotency_keys WHERE org_id = ${org}`;
+  await pg`DELETE FROM templates WHERE id = ${tpl}`;
+  await pg`DELETE FROM hosts WHERE id = ANY(${fleet})`;
+  await cleanupOrg(pg, org);
+  for (const key of keys) {
+    const row = saved.find((r) => r.key === key);
+    if (row) await setConfig(key, row.value, 'gate-batch-restore');
+    else await pg`DELETE FROM app_config WHERE key = ${key}`;
+  }
+  await pg.end();
+});
+
+const T = 90_000;
+const delta = (a: { batches: number; items: number }, b: { batches: number; items: number }) => ({ batches: b.batches - a.batches, items: b.items - a.items });
+
+/**
+ * `n` creates sent at once while another connection holds the org's admission
+ * lock and both hosts' rows: the first batches of each gate block on the server,
+ * every later gate queues behind them in its batcher, and all go out once the
+ * locks are let go. Batching is then certain, not a matter of how fast this
+ * machine runs the requests.
+ */
+async function burstBehindLocks(n: number): Promise<Response[]> {
+  const held = await pg.reserve();
+  try {
+    await held`BEGIN`;
+    await held`SELECT pg_advisory_xact_lock(hashtext(${`sbx-admit:${org}`}))`;
+    await held`SELECT id FROM hosts WHERE id = ANY(${fleet}) ORDER BY id FOR NO KEY UPDATE`;
+    const sent = Promise.all(Array.from({ length: n }, () => create()));
+    await Bun.sleep(1_000);
+    await held`COMMIT`;
+    return await sent;
+  } finally {
+    await held`ROLLBACK`.catch(() => {});
+    held.release();
+  }
+}
+
+dbTest('setting off: 16 creates at once, every gate its own statement, nothing batched', async () => {
+  await setting(null);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const [a0, r0] = [admitBatchCounters(), reservationBatchCounters()];
+    const rs = await Promise.all(Array.from({ length: 16 }, () => create()));
+    for (const r of rs) expect(r.status, await r.clone().text()).toBe(201);
+    expect(delta(a0, admitBatchCounters())).toEqual({ batches: 0, items: 0 });
+    expect(delta(r0, reservationBatchCounters())).toEqual({ batches: 0, items: 0 });
+    expect(await ledger()).toEqual({ sandboxes: 16, sandboxCpu: 16, allocatedCpu: 16, admissions: 0 });
+  } finally { signal.mockRestore(); }
+}, T);
+
+dbTest('setting on: 24 creates at once go out in fewer admission and reservation transactions than creates, all placed, nothing left over', async () => {
+  await setting(true);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const [a0, r0] = [admitBatchCounters(), reservationBatchCounters()];
+    const rs = await burstBehindLocks(24);
+    for (const r of rs) expect(r.status, await r.clone().text()).toBe(201);
+    const adm = delta(a0, admitBatchCounters()), resv = delta(r0, reservationBatchCounters());
+    // Every admission and every spread reservation went through a batcher...
+    expect(adm.items).toBe(24);
+    expect(resv.items).toBe(24);
+    // ...and those queued behind the two in flight per key went out together:
+    // the org's 24 admissions in 3 transactions (2 blocked, then the rest). A
+    // reservation queues only once its rank read is back, and a read can wait
+    // on a pooled connection behind a blocked admission, so fewer of them meet
+    // in the queue; still fewer transactions than reservations.
+    expect(adm.items).toBe(24);
+    expect(adm.batches, JSON.stringify(adm)).toBeLessThanOrEqual(6);
+    expect(resv.batches, JSON.stringify(resv)).toBeLessThan(resv.items);
+    expect(await ledger()).toEqual({ sandboxes: 24, sandboxCpu: 24, allocatedCpu: 24, admissions: 0 });
+    // The spread still spreads: neither host took the whole burst.
+    const rows = await pg`SELECT host_id, count(*)::int AS n FROM sandboxes WHERE org_id = ${org} GROUP BY host_id`;
+    expect(rows.length).toBe(2);
+  } finally { signal.mockRestore(); }
+}, T);
+
+dbTest('setting on: the in-flight cap admits exactly the cap of 20 creates sent at once, and the refused leave no reservation', async () => {
+  await setting(true, 7);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const a0 = admitBatchCounters();
+    const rs = await burstBehindLocks(20);
+    const codes = rs.map((r) => r.status);
+    expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(7);
+    expect(codes.filter((c) => c === 429).length, JSON.stringify(codes)).toBe(13);
+    // The queued admissions went out together: the cap held inside the batch.
+    const adm = delta(a0, admitBatchCounters());
+    expect(adm.items).toBe(20);
+    expect(adm.batches, JSON.stringify(adm)).toBeLessThanOrEqual(6);
+    expect(await ledger()).toEqual({ sandboxes: 7, sandboxCpu: 7, allocatedCpu: 7, admissions: 0 });
+  } finally { signal.mockRestore(); }
+}, T);
+
+dbTest('setting on: hosts with room for 10 take exactly 10 of 16 creates sent at once', async () => {
+  await setting(true);
+  // 5 vCPU per host at the default 1x CPU ratio: 10 one-vCPU creates fit in all.
+  await pg`UPDATE hosts SET cpu_total = 5 WHERE id = ANY(${fleet})`;
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const r0 = reservationBatchCounters();
+    const rs = await burstBehindLocks(16);
+    const codes = rs.map((r) => r.status);
+    expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(10);
+    // Each host's queued reservations went out together and its room was re-checked inside the batch.
+    const resv = delta(r0, reservationBatchCounters());
+    expect(resv.batches, JSON.stringify(resv)).toBeLessThan(resv.items);
+    expect(await ledger()).toEqual({ sandboxes: 10, sandboxCpu: 10, allocatedCpu: 10, admissions: 0 });
+    const [h] = await pg`SELECT max(cpu_allocated)::int AS most FROM hosts WHERE id = ANY(${fleet})`;
+    expect(h.most).toBe(5);
+  } finally { signal.mockRestore(); }
+}, T);
+
+// A FAILED BATCH. The batch transaction is made to fail the two ways that matter:
+// the server refusing a statement (nothing committed: each gate runs again on its
+// own), and the connection lost after the COMMIT ran (it committed: running the
+// gates again would count or reserve them twice). `kind` says which batch to fail:
+// the first multi-gate one whose rows are admissions, or reservations.
+function failBatch(kind: 'admission' | 'reservation', how: 'refused' | 'lost' | 'dropped') {
+  const real = pipeline.pipelinedTransaction;
+  let armed = true;
+  const isKind = (rows: any) => Array.isArray(rows) && rows.length > 2 && rows[0]?.[0] !== undefined
+    && (kind === 'admission' ? 'admitted' in rows[0][0] : 'pick' in rows[0][0]);
+  return spyOn(pipeline, 'pipelinedTransaction').mockImplementation((async (db: any, run: any, opts: any) => {
+    if (armed && (how === 'refused' || how === 'dropped')) {
+      // Run it inside a transaction that is rolled back, to learn what it is, then refuse it as the server would.
+      let rows: any;
+      try {
+        await real(db, async (tx: any) => {
+          const send = tx.send;
+          tx.send = async (qs: any, o: any) => { rows = await send(qs, { ...o, commit: false }); throw new Error('rollback probe'); };
+          return run(tx);
+        }, opts);
+      } catch { /* rolled back */ }
+      if (isKind(rows)) {
+        armed = false;
+        if (how === 'dropped') throw Object.assign(new Error('write CONNECTION_CLOSED'), { code: 'CONNECTION_CLOSED' });
+        throw Object.assign(new Error('deadlock detected'), { name: 'PostgresError', code: '40P01' });
+      }
+      return real(db, run, opts);
+    }
+    const out = await real(db, run, opts);
+    if (armed && how === 'lost' && isKind(out)) {
+      armed = false;
+      throw Object.assign(new Error('write CONNECTION_CLOSED'), { code: 'CONNECTION_CLOSED' });
+    }
+    return out;
+  }) as any);
+}
+
+dbTest('setting on: an admission batch the server refused runs again gate by gate, and the cap still holds exactly', async () => {
+  await setting(true, 7);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  const fail = failBatch('admission', 'refused');
+  try {
+    const a0 = admitBatchCounters();
+    const rs = await burstBehindLocks(20);
+    const codes = rs.map((r) => r.status);
+    expect(admitBatchCounters().failures - a0.failures).toBe(1);
+    expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(7);
+    expect(codes.filter((c) => c === 429).length, JSON.stringify(codes)).toBe(13);
+    expect(await ledger()).toEqual({ sandboxes: 7, sandboxCpu: 7, allocatedCpu: 7, admissions: 0 });
+  } finally { fail.mockRestore(); signal.mockRestore(); }
+}, T);
+
+dbTest('setting on: an admission batch whose COMMIT answer was lost is settled under the org lock: the cap still holds exactly, no admission left', async () => {
+  await setting(true, 7);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  const fail = failBatch('admission', 'lost');
+  try {
+    const a0 = admitBatchCounters();
+    const rs = await burstBehindLocks(20);
+    const codes = rs.map((r) => r.status);
+    expect(admitBatchCounters().failures - a0.failures).toBe(1);
+    // Run again blindly, the batch's gates would have counted its own committed rows and been
+    // refused (429), those rows counting against the org until they expired; failed open, all of
+    // them would have skipped the cap. Settled under the org lock, the batch's admitted ids stand
+    // and the rest run again on their own.
+    expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(7);
+    expect(codes.filter((c) => c === 429).length, JSON.stringify(codes)).toBe(13);
+    expect(await ledger()).toEqual({ sandboxes: 7, sandboxCpu: 7, allocatedCpu: 7, admissions: 0 });
+  } finally { fail.mockRestore(); signal.mockRestore(); }
+}, T);
+
+dbTest('setting on: an admission batch whose connection dropped before it ran is settled the same way: none committed, each runs again', async () => {
+  await setting(true, 7);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  const fail = failBatch('admission', 'dropped');
+  try {
+    const a0 = admitBatchCounters();
+    const rs = await burstBehindLocks(20);
+    const codes = rs.map((r) => r.status);
+    expect(admitBatchCounters().failures - a0.failures).toBe(1);
+    expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(7);
+    expect(codes.filter((c) => c === 429).length, JSON.stringify(codes)).toBe(13);
+    expect(await ledger()).toEqual({ sandboxes: 7, sandboxCpu: 7, allocatedCpu: 7, admissions: 0 });
+  } finally { fail.mockRestore(); signal.mockRestore(); }
+}, T);
+
+dbTest('setting on: a reservation batch whose COMMIT answer was lost is not run again: its creates fail, each reserved once', async () => {
+  await setting(true);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  const fail = failBatch('reservation', 'lost');
+  try {
+    const r0 = reservationBatchCounters();
+    const rs = await burstBehindLocks(16);
+    const codes = rs.map((r) => r.status);
+    expect(reservationBatchCounters().failures - r0.failures).toBe(1);
+    const failed = codes.filter((c) => c >= 500).length;
+    expect(failed, JSON.stringify(codes)).toBeGreaterThan(0);
+    expect(codes.filter((c) => c === 201).length + failed, JSON.stringify(codes)).toBe(16);
+    // The lost batch did commit: its allocations stay (the reconciler's recompute reclaims
+    // them), once each. Run again, they would have been reserved a second time.
+    const l = await ledger();
+    expect(l.allocatedCpu - l.sandboxCpu).toBe(failed);
+    expect(l.admissions).toBe(0);
+  } finally { fail.mockRestore(); signal.mockRestore(); }
+}, T);
+

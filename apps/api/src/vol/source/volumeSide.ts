@@ -6,7 +6,7 @@
 // (baseId), so nothing the decisions did not see can be overwritten.
 
 import { VolConflict, commitById, type CommitRecord, type VolumeRecord } from '../commits';
-import { commitUpload, diffCommits, listFiles, planUpload, putUploadBlock, readFile, uploadCommitId } from '../files';
+import { cancelUpload, commitUpload, diffCommits, listFiles, planUpload, putUploadBlock, readFile, uploadCommitId } from '../files';
 import { withVolumeWriteSlot } from '../writeSlots';
 import { assertPlanFits } from '../folderUsage';
 import { db } from '../../db/client';
@@ -18,7 +18,7 @@ import { SourceError } from './providers';
 export type VolEntry = {
   path: string; type: string; size: number; mtime: number;
   /** Permission bits and link target, where the side lists them (a block volume's index does). */
-  mode?: number; target?: string;
+  mode?: number; nlink?: number; target?: string;
   /** The content fingerprint, where the side keeps one (a shared volume: "<ino>.<ver>"). */
   fp?: string;
 };
@@ -30,6 +30,8 @@ export type VolEntry = {
  */
 export type WriteItem = {
   path: string; size: number; mtime: number;
+  /** Permission bits for a block side (0o644 when absent: a bucket object has none). */
+  mode?: number;
   blocks?: string[];
   /** Block k's bytes (1 MiB blocks), fetched again when not held. */
   block?: (k: number) => Promise<Uint8Array>;
@@ -136,7 +138,7 @@ export function gatewayVolumeSide(volumeId: string, orgId: string, author: Autho
         for (const e of page.entries as any[]) {
           out.push({
             path: String(e.path).replace(/^\//, ''), type: e.type, size: Number(e.size), mtime: Number(e.mtime),
-            ...(e.mode !== undefined ? { mode: Number(e.mode) } : {}), ...(typeof e.symlink_target === 'string' ? { target: e.symlink_target } : {}),
+            ...(e.nlink !== undefined ? { nlink: Number(e.nlink) } : {}), ...(e.mode !== undefined ? { mode: Number(e.mode) } : {}), ...(typeof e.symlink_target === 'string' ? { target: e.symlink_target } : {}),
           });
         }
         if (out.length > max) throw new SourceError(413, 'source_too_large', `the volume holds more than ${max} files and folders; a sync handles at most that many`);
@@ -176,7 +178,7 @@ export function gatewayVolumeSide(volumeId: string, orgId: string, author: Autho
     async write(base, items, onCommitId) {
       const vol = await load();
       if (vol.headCommitId !== base) return 'head_moved';
-      const plan = { overwrite: true, dirs: [], removes: [], files: items.map((i) => ({ path: `/${i.path}`, size: i.size, mtime: i.mtime, mode: 0o644, blocks: i.blocks! })) };
+      const plan = { overwrite: true, dirs: [], removes: [], files: items.map((i) => ({ path: `/${i.path}`, size: i.size, mtime: i.mtime, mode: i.mode ?? 0o644, modeSet: i.mode !== undefined, blocks: i.blocks! })) };
       const release = await assertPlanFits(vol, plan);
       try {
         let r: Awaited<ReturnType<typeof planUpload>>;
@@ -184,7 +186,7 @@ export function gatewayVolumeSide(volumeId: string, orgId: string, author: Autho
         const where = new Map<string, [WriteItem, number]>();
         items.forEach((it) => it.blocks!.forEach((sha, k) => { if (!where.has(sha)) where.set(sha, [it, k]); }));
         const queue = [...r.missing];
-        await Promise.all(Array.from({ length: BLOCK_CONCURRENCY }, async () => {
+        const stage = async () => {
           for (let sha = queue.shift(); sha !== undefined; sha = queue.shift()) {
             const hit = where.get(sha);
             if (!hit) throw new SourceError(502, 'unavailable', 'the gateway asked for a block the batch does not hold');
@@ -192,7 +194,18 @@ export function gatewayVolumeSide(volumeId: string, orgId: string, author: Autho
             if (bytes.byteLength > BLOCK) throw new SourceError(502, 'unavailable', 'a block is larger than 1 MiB');
             await putUploadBlock(vol, r.upload_id, sha, bytes);
           }
-        }));
+        };
+        const staged = await Promise.allSettled(Array.from({ length: BLOCK_CONCURRENCY }, () => stage().catch((err) => {
+          queue.length = 0;
+          throw err;
+        })));
+        const failure = staged.find((r) => r.status === 'rejected');
+        if (failure?.status === 'rejected') {
+          // No commit attempted. Retire the upload and its reservation
+          // before the caller can replan with corrected block lengths.
+          await cancelUpload(vol, r.upload_id).catch(() => {});
+          throw failure.reason;
+        }
         const commitId = await uploadCommitId(vol, r.upload_id);
         if (commitId) await onCommitId(commitId);
         try {

@@ -1,0 +1,112 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "deepseek-flash-1214",
+ "pr": 4616,
+ "commit": "4c1a47706bb9f35763f116cb9e38bcc4552baf0f",
+ "claim": "deepseek-v4.1-flash serves DeepSeek's 1214 checkpoint on Morph and OpenRouter; Morph 1214 passed 5 of 5 live checks (chat, reasoning none/high, tool call, image) on 2026-12-15.",
+ "metrics": [
+  {
+   "name": "Live Morph checks passed: 1017 (before) vs 1214 (after)",
+   "unit": "checks",
+   "before": 5,
+   "after": 5,
+   "n": 5,
+   "where": "prod",
+   "source": "dsv1214_probe.py run on the prod control plane (python3, keys from /etc/platinum.env, never printed): POST https://api.morphllm.com/v1/chat/completions with model morph-dsv41flash-1214 and morph-dsv41flash-1017, five cases each (plain 'pong', 17*23 with reasoning_effort none and high, get_weather tool call, 8x8 red PNG), one request per case, wall time per request"
+  },
+  {
+   "name": "Morph tool-call latency, 1017 vs 1214",
+   "unit": "s",
+   "before": 0.51,
+   "after": 0.64,
+   "n": 1,
+   "where": "prod",
+   "source": "dsv1214_probe.py run on the prod control plane (python3, keys from /etc/platinum.env, never printed): POST https://api.morphllm.com/v1/chat/completions with model morph-dsv41flash-1214 and morph-dsv41flash-1017, five cases each (plain 'pong', 17*23 with reasoning_effort none and high, get_weather tool call, 8x8 red PNG), one request per case, wall time per request"
+  },
+  {
+   "name": "Morph reasoning-off latency, 1017 vs 1214",
+   "unit": "s",
+   "before": 0.42,
+   "after": 0.38,
+   "n": 1,
+   "where": "prod",
+   "source": "dsv1214_probe.py run on the prod control plane (python3, keys from /etc/platinum.env, never printed): POST https://api.morphllm.com/v1/chat/completions with model morph-dsv41flash-1214 and morph-dsv41flash-1017, five cases each (plain 'pong', 17*23 with reasoning_effort none and high, get_weather tool call, 8x8 red PNG), one request per case, wall time per request"
+  },
+  {
+   "name": "Dev gateway deepseek-v4.1-flash tool call through Platinum before the swap (1017 on Morph)",
+   "unit": "ms",
+   "before": 1366,
+   "n": 4,
+   "where": "dev",
+   "source": "verify/giga giga.py run --target dev --check inference.deepseek_flash_served, 4 runs 2026-12-15 16:3x-16:4xZ; tool-call times 1809, 1795, 1366, 1428 ms; the lowest is recorded"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/inference.router.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/api/inference.router.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With main's apps/api/src/inferenceModels.ts: 24 pass, 1 fail (the first upstream got model morph-dsv41flash-1017, expected morph-dsv41flash-1214)."
+  },
+  {
+   "id": "apps/api/src/inferenceVendorHealth.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/inferenceVendorHealth.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With main's inferenceModels.ts: 15 pass, 1 fail (probeModel('morph') was morph-dsv41flash-1017)."
+  },
+  {
+   "id": "apps/api/src/api/inference.private.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/api/inference.private.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With main's inferenceModels.ts: 33 pass, 1 fail (the voice fast model's Morph step sent morph-dsv41flash-1017)."
+  },
+  {
+   "id": "verify/giga/checks_inference.py::inference.deepseek_flash_served",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target dev --check inference.deepseek_flash_served",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "4c1a47706bb9f35763f116cb9e38bcc4552baf0f",
+   "result": "pass",
+   "source": "local, bun 1.4.2: api/inference*.test.ts and inference*.test.ts one process each; inference.billing/ga/idleTx/int .int.test.ts on postgres 16 migrated with CI's recipe; apps/api tsc --noEmit",
+   "detail": "10 unit files 0 fail (router 26 pass); integration 6+5+2+7 pass; tsc exit 0."
+  },
+  {
+   "kind": "live-prod",
+   "commit": "4c1a47706bb9f35763f116cb9e38bcc4552baf0f",
+   "result": "pass",
+   "source": "dsv1214_probe.py run on the prod control plane (python3, keys from /etc/platinum.env, never printed): POST https://api.morphllm.com/v1/chat/completions with model morph-dsv41flash-1214 and morph-dsv41flash-1017, five cases each (plain 'pong', 17*23 with reasoning_effort none and high, get_weather tool call, 8x8 red PNG), one request per case, wall time per request",
+   "detail": "morph-dsv41flash-1214: pong 0.80 s, 391 with reasoning none 0.38 s (0 reasoning tokens), 391 with reasoning high 0.56 s, get_weather {\"city\":\"Paris\"} 0.64 s, 'Red' for the image 0.69 s. Zen deepseek-v4.1-flash-1214 answered 400 Model is unavailable, so Zen is unchanged."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test proof that Platinum's gateway served 1214",
+   "why": "the upstream id is not visible to a caller; the giga check proves the model answers plain, tool and no-reasoning requests through the gateway, and alert-cron's vendor probe sends the routed Morph id every 2 minutes and pages on a 404. It runs on Dev after merge."
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the gate runs on bench/main at release time; the load lane holds no vendor keys, where the check asserts the 503 model_unavailable path."
+  },
+  {
+   "what": "OpenRouter 1214 request",
+   "why": "prod and this box hold no OpenRouter key; the public endpoints list shows deepinfra/fp8 serving 1214 at the 1017 price."
+  }
+ ],
+ "rollback": "Revert the PR; the Morph and OpenRouter ids return to 1017. Nothing persists.",
+ "links": [
+  "docs/internal/inference-router.md",
+  "verify/giga/checks_inference.py"
+ ]
+}

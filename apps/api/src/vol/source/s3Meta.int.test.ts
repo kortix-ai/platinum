@@ -22,6 +22,7 @@ const { hasGo, startTestMetad } = await import('../../test/sharedfsMetad');
 const { volumesRoute } = await import('../../api/volumes');
 const { volumeS3Front, volumeS3Credential, sweepS3Lifecycle } = await import('../../api/volumeS3');
 const { internalAuth, internalRequest } = await import('../../internalRequest');
+const { mappedName } = await import('../s3MappedKeys');
 const { recordImported, objectMeta } = await import('../s3Objects');
 const svc = await import('./service');
 const { MemBucket } = await import('./testDoubles');
@@ -104,7 +105,9 @@ dbTest('an object imported into a shared volume answers S3 GET and HEAD with its
   const [vol] = await pg`SELECT id, fs_type FROM volumes WHERE org_id = ${org} AND name = ${name} AND deleted_at IS NULL`;
   expect(vol!.fs_type).toBe('sharedfs');
 
+  await pg`UPDATE volumes SET s3_config = ${pg.json({ mapped_keys: ['img/'] })} WHERE id = ${vol!.id}`;
   const bucket = new MemBucket();
+  bucket.set('img/', 'image-bytes').contentType = 'image/png';
   bucket.set('img/photo', 'not-really-a-png').contentType = 'image/png';
   bucket.set('reports/q3', 'a,b\n1,2\n').contentType = 'text/csv';
   bucket.set('notes.txt', 'no type at the source');
@@ -115,10 +118,13 @@ dbTest('an object imported into a shared volume answers S3 GET and HEAD with its
   const run = await svc.enqueueRun({ id, orgId: org, volumeId: vol!.id, prefix: '' } as any, 'import', null);
   await settled(run.id);
   const r = await runOf(run.id);
-  expect([r.state, r.copied]).toEqual(['done', 3]);
+  expect([r.state, r.copied]).toEqual(['done', 4]);
 
   // Before: an extension-less key answered application/octet-stream whatever the source said.
   for (const m of ['GET', 'HEAD']) {
+    const marker = await call(m, `/${name}/img/`);
+    expect([marker.status, marker.headers.get('content-type')]).toEqual([200, 'image/png']);
+    if (m === 'GET') expect(await marker.text()).toBe('image-bytes');
     const photo = await call(m, `/${name}/img/photo`);
     expect([photo.status, photo.headers.get('content-type')]).toEqual([200, 'image/png']);
     const csv = await call(m, `/${name}/reports/q3`);
@@ -127,8 +133,8 @@ dbTest('an object imported into a shared volume answers S3 GET and HEAD with its
   expect(await (await call('GET', `/${name}/img/photo`)).text()).toBe('not-really-a-png');
   // No type at the source: no record; the key's extension answers, as for any file.
   expect((await call('HEAD', `/${name}/notes.txt`)).headers.get('content-type')).toStartWith('text/plain');
-  const rows = await pg`SELECT path FROM volume_s3_objects WHERE volume_id = ${vol!.id} ORDER BY path`;
-  expect(rows.map((x: any) => x.path)).toEqual(['/img/photo', '/reports/q3']);
+  const rows = await pg`SELECT path FROM volume_s3_objects WHERE volume_id = ${vol!.id} ORDER BY path COLLATE "C"`;
+  expect(rows.map((x: any) => x.path)).toEqual(['/' + mappedName('img/'), '/img/photo', '/reports/q3']);
 }, 120_000);
 
 dbTest('an import keeps a record S3 wrote after its write began, and replaces an older one', async () => {

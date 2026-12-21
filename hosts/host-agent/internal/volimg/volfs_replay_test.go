@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -355,20 +356,48 @@ func kernelAndCut(t *testing.T, name string) (string, string) {
 }
 
 func replayCut(t *testing.T, helper, img string) *Volfs {
+	fs, _ := replayCutCounted(t, helper, img)
+	return fs
+}
+
+// countedIO is fileIO counting the image frames the helper sends.
+type countedIO struct {
+	fileIO
+	reads, writes *atomic.Int64
+}
+
+func (x countedIO) ReadAt(p []byte, off int64) (int, error) {
+	x.reads.Add(1)
+	return x.fileIO.ReadAt(p, off)
+}
+
+func (x countedIO) WriteAt(p []byte, off int64) (int, error) {
+	x.writes.Add(1)
+	return x.fileIO.WriteAt(p, off)
+}
+
+// replayIO is the image frames one replay took.
+type replayIO struct{ reads, writes int64 }
+
+// replayCutCounted is replayCut, also counting the image frames: the host's
+// round trips, and the blocks the helper wrote (each block home, then the
+// journal's superblock and the filesystem's).
+func replayCutCounted(t *testing.T, helper, img string) (*Volfs, replayIO) {
 	t.Helper()
 	f, err := os.OpenFile(img, os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	fs, err := StartVolfs(context.Background(), VolfsOptions{Helper: helper, ReplayJournal: true}, fileIO{f})
+	cio := countedIO{fileIO: fileIO{f}, reads: new(atomic.Int64), writes: new(atomic.Int64)}
+	fs, err := StartVolfs(context.Background(), VolfsOptions{Helper: helper, ReplayJournal: true}, cio)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := fs.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return fs
+	return fs, replayIO{reads: cio.reads.Load(), writes: cio.writes.Load()}
 }
 
 // treeOf mounts img (the kernel recovers a journal that needs it) and lists
@@ -638,4 +667,358 @@ func journalField(t *testing.T, img, key string) string {
 		}
 	}
 	return ""
+}
+
+// A busy guest logs the same few metadata blocks in thousands of
+// transactions, and the replay walked that log three times, one image read
+// (a round trip to the host) per log block, and wrote every copy home: on
+// prod (main2, 2026-12-03) a crash-consistent save of 82 dirty blocks spent
+// ~48 s in it. The replay reads the log in windows and writes each block once,
+// from its last copy, and still recovers what the kernel does.
+// Needs root, a loop device, e2fsprogs and PT_VOLFS_TEST_HELPER.
+func TestJournalReplayOfABusyLogReadsInWindowsAndWritesEachBlockOnce(t *testing.T) {
+	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
+	if helper == "" || os.Geteuid() != 0 {
+		t.Skip("needs root and PT_VOLFS_TEST_HELPER")
+	}
+	run := func(name string, args ...string) {
+		t.Helper()
+		if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
+			t.Fatalf("%s %v: %v\n%s", name, args, err, out)
+		}
+	}
+	dir := t.TempDir()
+	img, cut, mnt := filepath.Join(dir, "img"), filepath.Join(dir, "cut"), filepath.Join(dir, "mnt")
+	run(helper, "mkfs", "--size", fmt.Sprint(256<<20), "--out", img)
+	if err := os.Mkdir(mnt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run("mount", "-o", "loop", img, mnt)
+	mounted := true
+	defer func() {
+		if mounted {
+			_ = exec.Command("umount", mnt).Run()
+		}
+	}()
+	// An agent's transcripts and a cache: small files rewritten and
+	// renamed in place, each fsynced (a transaction apiece, logging the
+	// same inode table, bitmap and directory blocks every time).
+	for i := 0; i < 1500; i++ {
+		d := filepath.Join(mnt, fmt.Sprintf("d%d", i%4))
+		_ = os.MkdirAll(d, 0o755)
+		p := filepath.Join(d, fmt.Sprintf("f%d", i%25))
+		f, err := os.Create(p + ".tmp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(f, "%d %s", i, strings.Repeat("y", 100+i%3000))
+		if err := f.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		if err := os.Rename(p+".tmp", p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("sync")
+	run("cp", "--sparse=always", img, cut)
+	run("umount", mnt)
+	mounted = false
+	if h, _ := exec.Command("dumpe2fs", "-h", cut).CombinedOutput(); !strings.Contains(string(h), "needs_recovery") {
+		t.Fatalf("the cut has no journal to replay:\n%s", h)
+	}
+	kernelCopy := cut + ".kernel"
+	copyFile(t, cut, kernelCopy)
+	kernel := treeOf(t, kernelCopy)
+
+	fs, st := replayCutCounted(t, helper, cut)
+	t.Logf("replayed %d; %+v", fs.Replay, st)
+	if fs.Replay < 500 {
+		t.Fatalf("not a busy log: %d copies replayed", fs.Replay)
+	}
+	// Block by block, three passes read at least one frame per copy.
+	if st.reads*8 > int64(fs.Replay) {
+		t.Fatalf("the log was read block by block: %d reads for %d copies replayed", st.reads, fs.Replay)
+	}
+	if (st.writes-2)*4 > int64(fs.Replay) {
+		t.Fatalf("wrote %d blocks for %d copies replayed: each block once, from its last copy", st.writes-2, fs.Replay)
+	}
+	if out, err := exec.Command("e2fsck", "-fn", cut).CombinedOutput(); err != nil {
+		t.Fatalf("e2fsck after the replay: %v\n%s", err, out)
+	}
+	if got := treeOf(t, cut); got != kernel {
+		t.Fatalf("the replay's tree differs from the kernel's:\n%s", treeDiff(kernel, got))
+	}
+}
+
+// Writing each block once, from its last copy, is what writing every copy in
+// log order leaves, revokes included: a revoke covers every copy up to its
+// transaction. Except where a logged block lands inside the journal itself
+// (only a crafted journal does that): a copy written there changes what the
+// rest of the log reads, so every copy is then written in order, as the
+// kernel does. Both are checked against the kernel's own recovery.
+// Needs root, a loop device, e2fsprogs and PT_VOLFS_TEST_HELPER.
+func TestJournalReplayLastCopiesMatchTheKernel(t *testing.T) {
+	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
+	if helper == "" || os.Geteuid() != 0 {
+		t.Skip("needs root and PT_VOLFS_TEST_HELPER")
+	}
+	const seq = 7
+	const a, b, c = 6000, 6001, 6002 // free blocks of a 32 MiB image
+	fill := func(j *testJournal, v byte) []byte { return bytes.Repeat([]byte{v}, int(j.bs)) }
+	cases := []struct {
+		name    string
+		make    func(j *testJournal) (next uint32)
+		targets []int64
+	}{
+		{"copies and revokes", func(j *testJournal) uint32 {
+			n := uint32(1)
+			tx := func(s uint32, target uint32, v byte) {
+				j.block(n, j.desc(s, target))
+				j.block(n+1, fill(j, v))
+				j.block(n+2, j.hdr(2, s))
+				n += 3
+			}
+			tx(seq, a, 1)
+			tx(seq+1, b, 2)
+			tx(seq+2, a, 3) // a's last copy
+			tx(seq+3, b, 4)
+			tx(seq+4, c, 5)
+			// b revoked after its last copy: none of its copies is replayed.
+			r := j.revoke(seq+5, 16+4)
+			put32(r[16:], b)
+			j.block(n, r)
+			j.block(n+1, j.hdr(2, seq+5))
+			n += 2
+			tx(seq+6, c, 6) // c logged again after: its last copy is replayed
+			return n
+		}, []int64{a, b, c}},
+		{"a copy that rewrites the log ahead", func(j *testJournal) uint32 {
+			// Transaction seq logs a block whose home is the journal's
+			// block 6, the data of transaction seq+1: the kernel then
+			// replays seq+1 from what seq wrote there.
+			d := j.desc(seq, uint32(j.phys[6]))
+			j.block(1, d)
+			j.block(2, fill(j, 9))
+			j.block(3, j.hdr(2, seq))
+			j.block(4, j.hdr(2, seq+1)) // an empty transaction: seq+1 commits nothing
+			j.block(5, j.desc(seq+2, a))
+			j.block(6, fill(j, 8))
+			j.block(7, j.hdr(2, seq+2))
+			return 8
+		}, []int64{a}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			img := filepath.Join(t.TempDir(), "img")
+			if out, err := exec.Command(helper, "mkfs", "--size", fmt.Sprint(32<<20), "--out", img).CombinedOutput(); err != nil {
+				t.Fatalf("mkfs: %v\n%s", err, out)
+			}
+			j := openTestJournal(t, img)
+			j.sb(func(sb []byte) {
+				put32(sb[24:], seq)
+				put32(sb[28:], 1)
+				put32(sb[36:], 0) // no checksums: these journals are about structure
+				put32(sb[40:], 0)
+				put32(sb[44:], 0)
+			})
+			end := tc.make(j)
+			j.block(end, make([]byte, j.bs)) // the log ends here
+			j.close()
+			if out, err := exec.Command("debugfs", "-w", "-R", "feature needs_recovery", img).CombinedOutput(); err != nil {
+				t.Fatalf("debugfs: %v\n%s", err, out)
+			}
+			kernelCopy := img + ".kernel"
+			copyFile(t, img, kernelCopy)
+			mnt := t.TempDir()
+			if out, err := exec.Command("mount", "-o", "loop", kernelCopy, mnt).CombinedOutput(); err != nil {
+				t.Fatalf("the kernel's recovery: %v\n%s", err, out)
+			}
+			_ = exec.Command("umount", mnt).Run()
+			replayCut(t, helper, img)
+			for _, blk := range tc.targets {
+				want, got := blockOf(t, kernelCopy, blk), blockOf(t, img, blk)
+				if !bytes.Equal(want, got) {
+					t.Fatalf("block %d: the kernel has %x..., the replay %x...", blk, want[:8], got[:8])
+				}
+			}
+		})
+	}
+}
+
+func blockOf(t *testing.T, img string, blk int64) []byte {
+	t.Helper()
+	f, err := os.Open(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	p := make([]byte, 4096)
+	if _, err := f.ReadAt(p, blk*4096); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// The same, without root (CI runs these unprivileged): a log of 7 copies of
+// three blocks, one of them revoked, is replayed by writing the last copy of
+// each block that is not revoked, read in windows, not a frame a block.
+// Needs e2fsprogs and PT_VOLFS_TEST_HELPER.
+func TestJournalReplayWritesEachBlockOnceFromItsLastCopy(t *testing.T) {
+	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
+	if helper == "" {
+		t.Skip("needs PT_VOLFS_TEST_HELPER")
+	}
+	const seq = 7
+	const a, b, c = 6000, 6001, 6002
+	img := filepath.Join(t.TempDir(), "img")
+	if out, err := exec.Command(helper, "mkfs", "--size", fmt.Sprint(32<<20), "--out", img).CombinedOutput(); err != nil {
+		t.Fatalf("mkfs: %v\n%s", err, out)
+	}
+	j := openTestJournal(t, img)
+	j.sb(func(sb []byte) {
+		put32(sb[24:], seq)
+		put32(sb[28:], 1)
+		put32(sb[36:], 0)
+		put32(sb[40:], 0)
+		put32(sb[44:], 0)
+	})
+	fill := func(v byte) []byte { return bytes.Repeat([]byte{v}, int(j.bs)) }
+	n := uint32(1)
+	tx := func(s, target uint32, v byte) {
+		j.block(n, j.desc(s, target))
+		j.block(n+1, fill(v))
+		j.block(n+2, j.hdr(2, s))
+		n += 3
+	}
+	tx(seq, a, 1)
+	tx(seq+1, b, 2)
+	tx(seq+2, a, 3)
+	tx(seq+3, b, 4)
+	tx(seq+4, c, 5)
+	r := j.revoke(seq+5, 16+4)
+	put32(r[16:], b)
+	j.block(n, r)
+	j.block(n+1, j.hdr(2, seq+5))
+	n += 2
+	tx(seq+6, c, 6)
+	j.block(n, make([]byte, j.bs))
+	j.close()
+
+	fs, st := replayCutCounted(t, helper, img)
+	// Written: a and c once each, then the journal's superblock and the
+	// filesystem's.
+	if fs.Replay != 4 || st.writes != 2+2 {
+		t.Fatalf("replayed %d, %+v; want 4 replayed (b's 2 revoked), 2 blocks written home (a and c, once each) + 2 superblocks", fs.Replay, st)
+	}
+	// Block by block: three passes over a %d-block log, and every copy
+	// read again in pass 2. In windows: one a pass, and the opening reads.
+	if st.reads > 3*int64(n)/2 {
+		t.Fatalf("%d image reads for a %d-block log: want a window per pass", st.reads, n)
+	}
+	t.Logf("%d-block log: %+v", n, st)
+	for blk, want := range map[int64]byte{a: 3, b: 0, c: 6} {
+		if got := blockOf(t, img, blk); !bytes.Equal(got, fill(want)) {
+			t.Fatalf("block %d holds %x..., want its last copy %x", blk, got[:4], want)
+		}
+	}
+}
+
+// A replay from a mark walks pass 2 from the mark while pass 1 walks the
+// whole log from the tail: the copy each block is written from must be the
+// same copy in both walks. Here a and b are logged before the mark and
+// after it, c only after it, d only before it (a carried block): from the
+// mark, a, b and c get their last copies, d is left to the host (eligible),
+// and the whole replay ends with the same blocks.
+// Needs e2fsprogs and PT_VOLFS_TEST_HELPER.
+func TestJournalReplayFromAMarkWritesEachBlockFromItsLastCopy(t *testing.T) {
+	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
+	if helper == "" {
+		t.Skip("needs PT_VOLFS_TEST_HELPER")
+	}
+	const seq = 7
+	const a, b, c, d = 6000, 6001, 6002, 6003
+	build := func() (string, [16]byte, []byte) {
+		img := filepath.Join(t.TempDir(), "img")
+		if out, err := exec.Command(helper, "mkfs", "--size", fmt.Sprint(32<<20), "--out", img).CombinedOutput(); err != nil {
+			t.Fatalf("mkfs: %v\n%s", err, out)
+		}
+		j := openTestJournal(t, img)
+		j.sb(func(sb []byte) {
+			put32(sb[24:], seq)
+			put32(sb[28:], 1)
+			put32(sb[36:], 0)
+			put32(sb[40:], 0)
+			put32(sb[44:], 0)
+		})
+		var uuid [16]byte
+		copy(uuid[:], j.read(0)[48:64])
+		if be32(j.read(0)[4:]) != 4 {
+			t.Skip("the helper's mkfs made a v1 journal superblock: no marks")
+		}
+		n := uint32(1)
+		tx := func(s, target uint32, v byte) {
+			j.block(n, j.desc(s, target))
+			j.block(n+1, bytes.Repeat([]byte{v}, int(j.bs)))
+			j.block(n+2, j.hdr(2, s))
+			n += 3
+		}
+		tx(seq, a, 1)   // 1-3
+		tx(seq+1, d, 2) // 4-6
+		tx(seq+2, b, 3) // 7-9: the mark is transaction seq+3 at block 10
+		tx(seq+3, a, 4) // 10-12
+		tx(seq+4, b, 5) // 13-15
+		tx(seq+5, a, 6) // 16-18
+		tx(seq+6, c, 7) // 19-21
+		j.block(n, make([]byte, j.bs))
+		zero := make([]byte, j.bs)
+		j.close()
+		return img, uuid, zero
+	}
+	replay := func(img string, from *JournalMark) (*Volfs, replayIO) {
+		t.Helper()
+		f, err := os.OpenFile(img, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		cio := countedIO{fileIO: fileIO{f}, reads: new(atomic.Int64), writes: new(atomic.Int64)}
+		fs, err := StartVolfs(context.Background(), VolfsOptions{Helper: helper, ReplayJournal: true, ReplayMarks: true, ReplayFrom: from}, cio)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return fs, replayIO{reads: cio.reads.Load(), writes: cio.writes.Load()}
+	}
+	fill := func(v byte) []byte { return bytes.Repeat([]byte{v}, 4096) }
+
+	whole, _, _ := build()
+	fs, st := replay(whole, nil)
+	if fs.ReplayOut == nil || fs.ReplayOut.FromMark || fs.Replay != 7 || st.writes != 4+2 {
+		t.Fatalf("whole: replayed %d, %+v, %+v; want 7 copies, a b c d written once each + 2 superblocks", fs.Replay, fs.ReplayOut, st)
+	}
+	for blk, want := range map[int64]byte{a: 6, b: 5, c: 7, d: 2} {
+		if got := blockOf(t, whole, blk); !bytes.Equal(got, fill(want)) {
+			t.Fatalf("whole: block %d holds %x..., want its last copy %x", blk, got[:4], want)
+		}
+	}
+
+	img, uuid, zero := build()
+	mark := &JournalMark{UUID: uuid, Seq: seq + 3, Block: 10, Carry: []JournalCarry{{Block: d, Seq: seq + 1}, {Block: b, Seq: seq + 2}}}
+	fs, st = replay(img, mark)
+	out := fs.ReplayOut
+	if out == nil || !out.FromMark || fs.Replay != 4 || st.writes != 3+2 {
+		t.Fatalf("from the mark: replayed %d, %+v, %+v; want 4 copies from the mark, a b c written once each + 2 superblocks", fs.Replay, out, st)
+	}
+	// d is the host's to lay back; b is logged again after the mark.
+	if len(out.Eligible) != 1 || out.Eligible[0] != d {
+		t.Fatalf("from the mark: eligible %v, want [%d]", out.Eligible, d)
+	}
+	for blk, want := range map[int64][]byte{a: fill(6), b: fill(5), c: fill(7), d: zero} {
+		if got := blockOf(t, img, blk); !bytes.Equal(got, want) {
+			t.Fatalf("from the mark: block %d holds %x..., want %x...", blk, got[:4], want[:4])
+		}
+	}
 }

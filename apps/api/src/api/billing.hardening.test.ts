@@ -18,6 +18,7 @@
 
 import { test, expect, beforeEach, mock } from 'bun:test';
 import { Hono } from 'hono';
+import { PgDialect } from 'drizzle-orm/pg-core';
 
 const state: any = {
   packs: [{ id: 'starter', usd: 10 }] as any[],
@@ -35,6 +36,8 @@ const state: any = {
   ledgerRows: [] as any[],
   ledgerCalls: [] as any[],
   usageCalls: [] as any[],
+  usageEx: undefined as unknown,
+  otherEx: undefined as unknown,
   setAutoTopupCalls: [] as any[],
   setPmCalls: [] as any[],
   recoverCalls: [] as string[],
@@ -50,12 +53,29 @@ const state: any = {
   orderBySession: {} as Record<string, any>,
   enforced: false,
   postpaid: false,
+  // Invoices the mirror holds, and what Stripe returns for a fresh retrieve.
+  invoiceRows: [] as any[],
+  stmtCalls: [] as any[],
+  stmtIssued: null as any,
+  stmtCharged: 2_500_000,
+  invoiceRetrieve: [] as string[],
+  invoiceRetrieveImpl: null as null | ((id: string) => Promise<any>),
 };
 
+const pgDialect = new PgDialect();
 mock.module('../db/client', () => {
   const chain: any = { from() { return this; }, where() { return this; }, limit() { return Promise.resolve([{ orgId: 'org_a', stripeCustomerId: 'cus_1' }]); } };
   return {
-    db: { select: () => chain, execute: async (q: any) => { state.executed.push(q); return state.ledgerRows; } },
+    db: { select: () => chain, execute: async (q: any) => {
+      state.executed.push(q);
+      // getInvoice(org, id): answer like the real table, scoped by BOTH params.
+      let r: { sql: string; params: any[] } | null = null;
+      try { r = pgDialect.sqlToQuery(q); } catch { /* not a drizzle query */ }
+      if (r && r.sql.includes('FROM billing_invoices') && r.sql.includes('org_id =')) {
+        return state.invoiceRows.filter((row: any) => r!.params.includes(row.id) && r!.params.includes(row.org_id));
+      }
+      return state.ledgerRows;
+    } },
     sql: (s: any) => s, url: '',
   };
 });
@@ -90,6 +110,13 @@ mock.module('../stripe', () => ({
       create: async () => ({ id: 'cus_1' }),
       update: async (id: string, a: any) => { state.customerUpdates.push({ id, ...a }); return { id }; },
     },
+    invoices: {
+      retrieve: async (id: string) => {
+        state.invoiceRetrieve.push(id);
+        if (state.invoiceRetrieveImpl) return state.invoiceRetrieveImpl(id);
+        return { id, status: 'paid', invoice_pdf: 'https://pay.stripe.com/invoice/fresh/pdf', hosted_invoice_url: 'https://invoice.stripe.com/i/fresh', metadata: {} };
+      },
+    },
     checkout: {
       sessions: {
         create: async (a: any) => {
@@ -109,6 +136,25 @@ mock.module('../stripe', () => ({
 
 // billing.ts imports getTierStatus from ../tierUpgrade; stub it so the real engine
 // (which imports addCredits from the mocked ../credits below) isn't loaded here.
+mock.module('../usageInvoices', () => ({
+  STATEMENT_DELAY_MS: 6 * 3600_000,
+  previewStatement: async (org: string, month: number, opts: any) => {
+    state.stmtCalls.push([org, month, !!opts?.live]);
+    return {
+      org_id: org, month: 'x', regions: [], global_usd: 2.5, reported_usd: 2.5, missing_regions: [], complete: true,
+      usage_cents: 250,
+      lines: [
+        { description: 'Compute: 10 vCPU-hours', amount_cents: 200, keys: ['sandbox.uptime/cpu'] },
+        { description: 'Memory: 40 GiB-hours', amount_cents: 50, keys: ['sandbox.uptime/ram_gib'] },
+        { description: 'Charged to your Platinum credit balance', amount_cents: -250, keys: [] },
+      ],
+    };
+  },
+  issuedStatement: async () => state.stmtIssued,
+  chargedMicros: async () => state.stmtCharged,
+  chargedInFull: (charged: number, p: any) => charged >= Math.round(p.reported_usd * 1e6) - 10_000,
+}));
+
 mock.module('../tierUpgrade', () => ({
   getTierStatus: async () => ({ enabled: false, managed: false, currentTier: 'free', limits: {} }),
 }));
@@ -139,7 +185,7 @@ mock.module('../credits', () => ({
 mock.module('../billing', () => ({
   getOrgUsage: async (o: string, since?: number) => { state.usageCalls.push(['usage', since]); return { by_event: {}, total_micros: 0, total_usd: 0 }; },
   // The route reads usage through the rollup-backed reader now (billing.ts); it is the same usage read.
-  getOrgUsageFromRollup: async (o: string, since?: number) => { state.usageCalls.push(['usage', since]); return { by_event: {}, total_micros: 0, total_usd: 0 }; },
+  getOrgUsageFromRollup: async (o: string, since?: number, ex?: unknown) => { state.usageCalls.push(['usage', since]); state.usageEx = ex; return { by_event: {}, total_micros: 0, total_usd: 0 }; },
   getOrgUsageBySandbox: async (o: string, since?: number, limit?: number) => { state.usageCalls.push(['by_sandbox', since, limit]); return { by_sandbox: [] }; },
   countSandboxesCreated: async () => 0,
   getOrgUsageSeries: async (o: string, since?: number) => { state.usageCalls.push(['series', since]); return { series: [] }; },
@@ -151,7 +197,7 @@ mock.module('../spendLimits', () => ({
   refreshOrgOverLimit: async () => {},
   getUsageLimits: async () => ({ usageLimitMicros: null, usageAlertMicros: null, periodSpendMicros: 0, periodStart: '2026-07-01' }),
   setUsageLimits: async () => {},
-  otherRegionsUsageMicros: async () => 0,
+  otherRegionsUsageMicros: async (o: string, since: number, ex?: unknown) => { state.otherEx = ex; return 0; },
   monthStartMs: (now = Date.now()) => { const d = new Date(now); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); },
 }));
 
@@ -256,6 +302,8 @@ beforeEach(() => {
   state.ledgerRows = [];
   state.ledgerCalls = [];
   state.usageCalls = [];
+  state.usageEx = undefined;
+  state.otherEx = undefined;
   state.setAutoTopupCalls = [];
   state.setPmCalls = [];
   state.recoverCalls = [];
@@ -270,6 +318,12 @@ beforeEach(() => {
   state.billingConfigured = true;
   state.orderBySession = {};
   state.enforced = false;
+  state.invoiceRows = [];
+  state.stmtCalls = [];
+  state.stmtIssued = null;
+  state.stmtCharged = 2_500_000;
+  state.invoiceRetrieve = [];
+  state.invoiceRetrieveImpl = null;
   state.postpaid = false;
 });
 
@@ -318,6 +372,15 @@ test('GET /usage?since_ms=9999999999999999 → 200 (was 500 via RangeError)', as
   expect(r.status).toBe(200);
   const [, since] = state.usageCalls[0];
   expect(() => new Date(since).toISOString()).not.toThrow();
+});
+
+// Prod 2026-12-09: the cross-region figure is an exact month-to-date aggregate
+// per period (seconds of IO for a heavy org), and it ran on the request pool
+// while every other read of this route ran on the route's own client.
+test('GET /usage reads the other regions\' share on the same client as the usage itself, not the request pool', async () => {
+  expect((await get('/usage')).status).toBe(200);
+  expect(state.usageEx).toBeDefined();
+  expect(state.otherEx).toBe(state.usageEx);
 });
 
 test('GET /usage?since_ms=abc → 200, no since filter applied', async () => {
@@ -466,6 +529,22 @@ test('the line-item amount ALWAYS equals the quoted charge (the webhook asserts 
   await post('/checkout', { pack_id: 'odd' });
   expect(state.sessionCreate[0].line_items[0].price_data.unit_amount)
     .toBe(state.createOrderCalls[0].quotedChargeCents);
+});
+
+test('the purchase line and its invoice say what was bought, for which org', async () => {
+  // A receipt that reads "Platinum credits — starter ($10)" left a customer's
+  // accountant asking what the charge was. The line names the product and, for
+  // a pack, the credit it grants (a bonus pack grants more than it costs).
+  state.packs = [{ id: 'pro', usd: 100, bonus_pct: 10 }];
+  await post('/checkout', { pack_id: 'pro' });
+  const s = state.sessionCreate[0];
+  expect(s.line_items[0].price_data.product_data.name).toBe('Platinum compute credits (pro pack, $110 credit)');
+  expect(s.invoice_creation.invoice_data.description).toMatch(/^Prepaid credit added to your organization's Platinum balance/);
+  expect(s.invoice_creation.invoice_data.custom_fields).toEqual([{ name: 'Organization ID', value: 'org_a' }]);
+
+  state.sessionCreate = [];
+  await post('/checkout', { amount_usd: 25.5 });
+  expect(state.sessionCreate[0].line_items[0].price_data.product_data.name).toBe('Platinum compute credits (custom amount)');
 });
 
 test('a custom amount is credited 1:1 and quoted the same way', async () => {
@@ -1082,4 +1161,116 @@ test('an order owned by ANOTHER org does not unlock the session either', async (
   state.orderBySession = { cs_test_other001: { id: 'bo_2', orgId: 'org_b' } };
   const r = await get('/checkout-session/cs_test_other001');
   expect(r.status).toBe(404);
+});
+
+// ── invoice PDF: always a fresh link, never another org's ──────────────────
+
+const INV_A = { id: 'in_a1', org_id: 'org_a', number: 'PT-0001', status: 'paid', amount_due_cents: 5000, amount_paid_cents: 5000,
+  currency: 'usd', hosted_url: 'https://invoice.stripe.com/i/stale', pdf_url: 'https://pay.stripe.com/invoice/stale/pdf',
+  source: 'purchase', order_id: null, topup_attempt_id: null, payment_intent_id: 'pi_1', issued_at: null, due_at: null, paid_at: null };
+
+test('the PDF link redirects to the link Stripe gives NOW, not the stale stored one', async () => {
+  // Prod 2026-12: a six-week-old stored invoice_pdf served Stripe's hosted-page
+  // HTML (745 bytes) instead of the PDF; a fresh retrieve gave a working link.
+  state.invoiceRows = [INV_A];
+  const r = await get('/invoices/in_a1/pdf');
+  expect(r.status).toBe(302);
+  expect(r.headers.get('location')).toBe('https://pay.stripe.com/invoice/fresh/pdf');
+  expect(state.invoiceRetrieve).toEqual(['in_a1']);
+});
+
+test('another org cannot pull an invoice through the PDF route, and Stripe is never asked', async () => {
+  state.invoiceRows = [INV_A];
+  as(OWNER_B);
+  const r = await get('/invoices/in_a1/pdf');
+  expect(r.status).toBe(404);
+  expect(state.invoiceRetrieve).toEqual([]);
+});
+
+test('a member cannot download the org\'s invoices', async () => {
+  state.invoiceRows = [INV_A];
+  as(MEMBER_A);
+  expect((await get('/invoices/in_a1/pdf')).status).toBe(403);
+  expect(state.invoiceRetrieve).toEqual([]);
+});
+
+test('a malformed id is a 404 before any lookup', async () => {
+  const r = await get('/invoices/x%27%20or%201=1/pdf');
+  expect(r.status).toBe(404);
+  expect(state.invoiceRetrieve).toEqual([]);
+});
+
+test('a Stripe outage is a 502, not a redirect to the stale link', async () => {
+  state.invoiceRows = [INV_A];
+  state.invoiceRetrieveImpl = async () => { throw new Error('stripe down'); };
+  const r = await get('/invoices/in_a1/pdf');
+  expect(r.status).toBe(502);
+  expect(r.headers.get('location')).toBeNull();
+});
+
+test('an invoice with no PDF yet falls back to its hosted page', async () => {
+  state.invoiceRows = [INV_A];
+  state.invoiceRetrieveImpl = async (id: string) => ({ id, status: 'open', invoice_pdf: null, hosted_invoice_url: 'https://invoice.stripe.com/i/fresh', metadata: {} });
+  const r = await get('/invoices/in_a1/pdf');
+  expect(r.status).toBe(302);
+  expect(r.headers.get('location')).toBe('https://invoice.stripe.com/i/fresh');
+});
+
+// ── usage statement: what the credit paid for, one month ──────────────────
+
+test('the usage statement reads this org\'s month, live, as lines that total $0', async () => {
+  const r = await get('/usage-statement?month=2026-11');
+  expect(r.status).toBe(200);
+  const b = await r.json() as any;
+  expect(b).toMatchObject({ month: '2026-11', complete: true, usage_usd: 2.5, invoice_id: null });
+  expect(b.lines.map((l: any) => l.amount_cents)).toEqual([200, 50, -250]);
+  expect(b.lines[0]).toEqual({ description: 'Compute: 10 vCPU-hours', amount_cents: 200, amount_usd: 2 });
+  expect(state.stmtCalls).toEqual([['org_a', Date.UTC(2026, 10, 1), true]]);
+  // Internal region names never reach a customer.
+  expect(JSON.stringify(b)).not.toContain('regions');
+});
+
+test('a month metered but not charged in full shows its usage without the balance line, and is not complete', async () => {
+  // Before billing was enforced: metered $2.50, charged $0.40.
+  state.stmtCharged = 400_000;
+  const b = await (await get('/usage-statement?month=2026-11')).json() as any;
+  expect(b).toMatchObject({ month: '2026-11', complete: false, usage_usd: 2.5, charged_usd: 0.4 });
+  expect(b.lines.map((l: any) => l.description)).toEqual(['Compute: 10 vCPU-hours', 'Memory: 40 GiB-hours']);
+  state.stmtCharged = 2_500_000;
+  const full = await (await get('/usage-statement?month=2026-11')).json() as any;
+  expect(full).toMatchObject({ complete: true, charged_usd: 2.5 });
+  expect(full.lines.at(-1).description).toBe('Charged to your Platinum credit balance');
+});
+
+test('a month still running keeps its balance line though the ledger trails the live usage', async () => {
+  // Debits settle after the usage is read live: mid-month the ledger is behind
+  // by design. The lines still total $0, and the month is not complete.
+  state.stmtCharged = 400_000;
+  const b = await (await get('/usage-statement')).json() as any;
+  expect(b).toMatchObject({ complete: false, usage_usd: 2.5, charged_usd: 0.4 });
+  expect(b.lines.map((l: any) => l.amount_cents)).toEqual([200, 50, -250]);
+});
+
+test('the usage statement names the Stripe statement once one was raised', async () => {
+  state.stmtIssued = { invoice_id: 'in_usage_1', number: 'USG-0001' };
+  const b = await (await get('/usage-statement?month=2026-11')).json() as any;
+  expect(b.invoice_id).toBe('in_usage_1');
+  expect(b.invoice_number).toBe('USG-0001');
+});
+
+test('the usage statement: members are refused, and only real, recent, non-future months are read', async () => {
+  as(MEMBER_A);
+  expect((await get('/usage-statement?month=2026-11')).status).toBe(403);
+  as(OWNER_A);
+  const d = new Date();
+  const ym = (y: number, m: number) => new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 7);
+  expect((await get(`/usage-statement?month=${ym(d.getUTCFullYear(), d.getUTCMonth() + 1)}`)).status).toBe(400);
+  expect((await get(`/usage-statement?month=${ym(d.getUTCFullYear(), d.getUTCMonth() - 13)}`)).status).toBe(400);
+  for (const m of ['2026-13', 'nope', '2026-1']) expect((await get(`/usage-statement?month=${m}`)).status).toBe(400);
+  expect(state.stmtCalls).toEqual([]);
+  // No month = this month, and a month still running is never complete.
+  const cur = await get('/usage-statement');
+  expect(cur.status).toBe(200);
+  expect((await cur.json() as any).complete).toBe(false);
+  expect(state.stmtCalls[0][1]).toBe(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
 });

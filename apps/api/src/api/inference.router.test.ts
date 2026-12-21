@@ -95,7 +95,7 @@ test('the first upstream (Morph) serves under its own model id; the caller sees 
   expect(res.status).toBe(200);
   const j = await res.json() as any;
   expect(hits.map((h) => h.upstream)).toEqual(['morph']);
-  expect(hits[0]!.body.model).toBe('morph-dsv41flash-1017');
+  expect(hits[0]!.body.model).toBe('morph-dsv41flash-1214');
   expect(hits[0]!.headers.get('authorization')).toBe('Bearer morph-key');
   expect(j.model).toBe('deepseek-v4.1-flash');
   expect(j.provider).toBeUndefined();
@@ -441,4 +441,15 @@ test('a messages array with a null entry or a null content part is a 400 before 
   const ok = await chat({ model: 'glm-5.3-flash', messages: [{ role: 'user', content: [{ type: 'text', text: 'a' }] }] });
   expect(ok.status).toBe(200);
   expect(hits.length).toBe(1);
+});
+
+test('DeepSeek V4.1 Flash routes the 1214 checkpoint to Morph and OpenRouter; Zen keeps its default id', () => {
+  const chain = inferenceModel('deepseek-v4.1-flash')!.chain;
+  const ids = chain.map((s) => [s.upstream, 'model' in s ? s.model : undefined]);
+  expect(ids).toEqual([
+    ['morph', 'morph-dsv41flash-1214'],
+    // Zen listed deepseek-v4.1-flash-1214 but answered "Model is unavailable" on 2026-12-15.
+    ['zen', undefined],
+    ['openrouter', 'deepseek/deepseek-v4.1-flash-1214'],
+  ]);
 });

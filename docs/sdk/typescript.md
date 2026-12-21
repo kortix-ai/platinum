@@ -229,15 +229,19 @@ console.log(await vol.files.readText("/result.txt"));   // "done\n"
 
 | `client.volumes` | Returns |
 | --- | --- |
-| `open(name, { syncMode? })` | `Volume`. Creates it when the name is free |
-| `create(name, { syncMode? })` | `Volume`. Throws `VolumeExistsError` when the name is taken |
+| `open(name, { type? })` | `Volume`. Creates it when the name is free |
+| `create(name, { type?, source? })` | `Volume`. Throws `VolumeExistsError` when the name is taken |
 | `get(nameOrId)` | `Volume` |
 | `list({ limit?, before?, includeTemporary? })` | Await it for one page `{ volumes, nextCursor }`, or use `for await` for every volume |
 | `rename(oldName, newName)` | `Volume` |
-| `setSyncMode(nameOrId, syncMode)` | `Volume`. `syncMode` is `drive` or `git` |
 | `delete(nameOrId, { missingOk? })` | Nothing. Refused while the volume is mounted |
 | `temp()` | A temporary `Volume`. `close()` deletes it |
 | `limits()` | The volume limits and usage of your organization |
+| `s3Credentials({ volume?, prefix?, access?, ttlSeconds?, maxObjectBytes?, contentTypes? })` | [S3 credentials](../volumes-s3.md#get-credentials) for your API key, or for one volume |
+| `s3Config(nameOrId)` / `setS3Config(nameOrId, config)` | The volume's [S3 settings](../volumes-s3.md#set-cors-lifecycle-and-upload-rules) |
+| `testSource(source)` | `{ ok, objects_found, more }`. Tests a bucket's keys before you [connect it](../volumes-buckets.md) |
+
+`type` is `"sharedfs"` for a [Drive](../volumes.md#pick-a-type) (the default) or `"block"` for a Disk.
 
 | `Volume` | Returns |
 | --- | --- |
@@ -250,8 +254,11 @@ console.log(await vol.files.readText("/result.txt"));   // "done\n"
 | `history({ limit?, before? })` | `{ commits, nextCursor }`, newest first |
 | `getCommit(ref)` / `diff({ from?, to?, path? })` | One commit / the changed files |
 | `tag(name, commit?)` / `untag(name)` / `tags()` | Named commits |
-| `restore(ref)` / `fork(name, { at? })` | A new head commit / a new `Volume` |
+| `restore(ref)` / `fork(name, { at? })` | A new head commit / a new `Volume`, as a [branch](../volumes-branches.md) |
+| `connectSource(source)` / `source()` / `testSource()` / `disconnectSource()` | Connects, reads, tests or disconnects [your own bucket](../volumes-buckets.md) |
+| `syncSource(direction?, { resume? })` / `cancelSourceSync()` / `sourceRuns({ limit? })` | Starts, cancels or lists syncs of that bucket |
 | `subdir(path)` / `readOnly()` / `optional()` | Mount specs for `volumes` and `attach` |
+| `convert(to, { dryRun? })` / `conversion()` | Starts making the volume a Drive (`"shared"`) or a Disk (`"block"`) / the latest conversion |
 | `mounts()` / `health()` | The live mounts / why a volume is stuck |
 | `refresh()` / `rename(name)` / `delete()` | The volume, re-read or renamed / nothing |
 

@@ -1,10 +1,10 @@
-import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, isNull, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { sandboxes, hostCommands } from './db/schema';
 import { policyFor, stopVisibilityTimeoutSql } from './hostCommandPolicy';
 import { ulid } from 'ulid';
 import { wakeHost } from './commandWake';
 import { forgetPreviewRoute } from './previewRouteCache';
-import { forkStopKeepsMemory } from './config';
+import { forkStopKeepsMemory, stopKeepsForkMemoryOrgs } from './config';
 import { CDP_PORT, STOP_CLOSE, browserSandboxSql } from './browsers/cdpClose';
 
 type StopState = 'running' | 'starting';
@@ -32,16 +32,26 @@ export async function claimAndEnqueueSandboxStop(
      *  (`POST /:id/stop {"memory":"discard"}`): the host syncs the guest, keeps
      *  the disk and takes no memory image, so the next start cold-boots.
      *  `keepForkMemory`: a warm fork stops with a memory image too (host
-     *  stop_discard_memory.go); defaults to flags.fork_stop_keeps_memory, is
-     *  never sent with discardMemory or guestHung, and for now only for a
-     *  browser's sandbox (metadata browser_id): a Kortix pool fork of up to
-     *  8 GiB would wait out its prefault gate and upload the whole image on
-     *  every stop. */
+     *  stop_discard_memory.go), and is never sent with discardMemory or
+     *  guestHung. For a browser's sandbox (metadata browser_id) it defaults to
+     *  flags.fork_stop_keeps_memory. For any other sandbox it is sent only when
+     *  its org has stopKeepsForkMemory (flags.sandbox_fork_stop_keeps_memory,
+     *  off by default), decided on the claimed row, and `false` withholds it:
+     *  the setting is the opt-in to the cost, since a Kortix pool fork of up
+     *  to 8 GiB then waits out its prefault gate and writes and uploads its
+     *  whole memory image on every stop, as any sandbox's stop does. The host
+     *  ignores the hint for a sandbox that is not a warm fork. */
     hints?: { guestHung?: boolean; discardMemory?: boolean; keepForkMemory?: boolean };
   },
 ): Promise<string | null> {
-  const askKeepForkMemory = !args.hints?.discardMemory && !args.hints?.guestHung
-    && (args.hints?.keepForkMemory ?? forkStopKeepsMemory());
+  const mayKeep = !args.hints?.discardMemory && !args.hints?.guestHung;
+  // A browser: as before, the caller's word, else flags.fork_stop_keeps_memory.
+  const browserKeeps = mayKeep && (args.hints?.keepForkMemory ?? forkStopKeepsMemory());
+  // Any other sandbox: its org's setting, on the claimed row's org_id.
+  const otherKeeps = mayKeep && args.hints?.keepForkMemory !== false ? orgKeepsForkMemorySql(sql`c.org_id`) : null;
+  const keep = sql`jsonb_build_object('keepForkMemory', true)`, none = sql`'{}'::jsonb`;
+  const keepForkMemory = !browserKeeps && !otherKeeps ? none
+    : sql`CASE WHEN c.gpus > 0 THEN ${none} WHEN c.browser THEN ${browserKeeps ? keep : none}${otherKeeps ? sql` WHEN ${otherKeeps} THEN ${keep}` : sql``} ELSE '{}'::jsonb END`;
   // ONE STATEMENT. This used to be a transaction of five round trips — BEGIN,
   // the guarded UPDATE, a SELECT of ram_mb for the deadline, the command
   // INSERT, COMMIT — on the critical path of every stop. A data-modifying CTE
@@ -62,20 +72,24 @@ export async function claimAndEnqueueSandboxStop(
   // `browser`: the claimed sandbox is a browser's. Its stop may keep the fork's
   // memory (keepForkMemory, above), and this process closes its open CDP
   // sockets once the claim committed (browsers/cdpClose.ts), memory kept or not.
+  // `org_id`: whose stopKeepsForkMemory decides for any other sandbox.
   const rows = await database.execute(sql`
     WITH claimed AS (
       UPDATE ${sandboxes}
          SET state = 'stopping'
        WHERE ${and(...conditions)!}
-      RETURNING ${sandboxes.id} AS id, ${sandboxes.runtime} AS runtime, ${sandboxes.ramMb} AS ram_mb, ${browserSandboxSql()} AS browser
+      -- ram_mb: the guest's (a burst RAM sandbox's burst_ram_mb above it), what its stop image and the host's prefault wait hold.
+      RETURNING ${sandboxes.id} AS id, ${sandboxes.orgId} AS org_id, ${sandboxes.runtime} AS runtime,
+                GREATEST(${sandboxes.ramMb}, COALESCE(${sandboxes.burstRamMb}, 0)) AS ram_mb, ${sandboxes.gpus} AS gpus, ${browserSandboxSql()} AS browser
     ), command AS (
       INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
       SELECT ${commandId}, ${args.hostId}, c.id, 'sandbox.stop',
              jsonb_build_object('sandboxId', c.id)
                || CASE WHEN c.runtime IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('runtime', c.runtime) END
                || ${args.hints?.guestHung ? sql`jsonb_build_object('guestHung', true)` : sql`'{}'::jsonb`}
-               || ${args.hints?.discardMemory ? sql`jsonb_build_object('discardMemory', true)` : sql`'{}'::jsonb`}
-               || ${askKeepForkMemory ? sql`CASE WHEN c.browser THEN jsonb_build_object('keepForkMemory', true) ELSE '{}'::jsonb END` : sql`'{}'::jsonb`},
+               -- A GPU's state cannot be saved: whoever stops such a sandbox, it stops without memory (gpu.ts).
+               || ${args.hints?.discardMemory ? sql`jsonb_build_object('discardMemory', true)` : sql`CASE WHEN c.gpus > 0 THEN jsonb_build_object('discardMemory', true) ELSE '{}'::jsonb END`}
+               || ${keepForkMemory},
              'pending',
              ${stopVisibilityTimeoutSql(sql`c.ram_mb`)},
              ${policy.maxAttempts}
@@ -94,6 +108,19 @@ export async function claimAndEnqueueSandboxStop(
     wakeHost(args.hostId);
   }
   return inserted;
+}
+
+/**
+ * Whether the org in `orgId` (the claimed row's column) has stopKeepsForkMemory: its own override,
+ * else flags.sandbox_fork_stop_keeps_memory (config.ts stopKeepsForkMemoryOrgs). Null when no org
+ * has it, so the statement is the one it was before.
+ */
+function orgKeepsForkMemorySql(orgId: SQL): SQL | null {
+  const orgs = stopKeepsForkMemoryOrgs();
+  const byFlag = orgs.all ? (orgs.off.length ? notInArray(orgId, orgs.off) : sql`true`) : null;
+  if (!orgs.on.length) return byFlag;
+  const granted = inArray(orgId, orgs.on);
+  return byFlag ? or(granted, byFlag)! : granted;
 }
 
 /**

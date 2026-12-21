@@ -33,7 +33,7 @@ import { getVolumeUsage } from '../volumeMeteringUsage';
 import { getUsageLimits, setUsageLimits, refreshOrgOverLimit, otherRegionsUsageMicros } from '../spendLimits';
 import { getUserLimit, getUserLimitsBulk, setUserLimit, refreshUserOverLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
 import { attachSession, createOrder, getOrderBySession, listOrders, validateQuote } from '../billingOrders';
-import { listInvoices, type InvoiceStatus } from '../billingInvoices';
+import { getInvoice, listInvoices, upsertInvoice, type InvoiceStatus } from '../billingInvoices';
 import { listOrgCharges } from '../orgCharges';
 import {
   cardPublic, claimCardFromSetupSession, detachPaymentMethod, getPaymentMethod, getPaymentMethodById,
@@ -47,6 +47,8 @@ import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
 import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
 import { refuseOAuth } from './_helpers';
+import { CREDIT_MEMO, orgCustomFields, purchaseLine } from '../billingDocText';
+import { BALANCE_LINE, monthKey, monthOf, nextMonth, parseMonth } from '../usageInvoiceLines';
 
 // Upper bound (USD) for any spend cap/alert we accept. Keeps a fat-fingered
 // value from overflowing the bigint µ$ column ($1B × 1e6 = 1e15, well within int8).
@@ -630,6 +632,105 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // GET /v1/billing/invoices/:id/pdf — the invoice PDF, fresh from Stripe.
+  //
+  // The mirror's pdf_url cannot be handed out as-is: Stripe's invoice_pdf link
+  // goes stale (prod, 2026-12: a stored link six weeks old served the hosted
+  // page's 745-byte HTML instead of the PDF, while a fresh retrieve gave a
+  // working one). So the dashboard links here, and this asks Stripe for the
+  // current link and redirects to it. Cookie auth rides the same-origin
+  // navigation, so a plain <a href> works.
+  //
+  // The org check comes FIRST: the id arrives in a URL, and getInvoice() only
+  // finds invoices filed under the caller's org, so one org can never pull
+  // another's document through this route.
+  .get('/invoices/:id/pdf', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
+    const id = c.req.param('id');
+    if (!/^in_[A-Za-z0-9]{1,255}$/.test(id)) return err(c, 404, 'not_found', 'invoice not found');
+    const row = await getInvoice(auth.orgId, id);
+    if (!row) return err(c, 404, 'not_found', 'invoice not found');
+    // One Stripe read per click. Bounded per org so a scripted loop cannot spend
+    // the account-wide Stripe rate budget the webhook and checkouts share.
+    if (!rateAllow(`invpdf:${auth.orgId}`, 1, 10)) {
+      return err(c, 429, 'rate_limited', 'too many invoice downloads, try again shortly');
+    }
+    if (!billingConfigured()) return err(c, 503, 'billing_unavailable', 'billing is not configured');
+    let fresh: any;
+    try {
+      fresh = await getStripe().invoices.retrieve(id);
+    } catch (e: any) {
+      console.warn(`[invoices] pdf link for ${id} could not be read from Stripe: ${e?.message ?? e}`);
+      return err(c, 502, 'upstream_error', 'the invoice could not be fetched from the payment provider, try again shortly');
+    }
+    // Keep the mirror's links current while we hold a fresh copy. Paperwork only:
+    // a failed write must not fail the download.
+    try { await upsertInvoice(fresh, { orgId: auth.orgId }); } catch (e: any) {
+      console.warn(`[invoices] mirror refresh for ${id} failed: ${e?.message ?? e}`);
+    }
+    const url = [fresh?.invoice_pdf, fresh?.hosted_invoice_url]
+      .find((u) => typeof u === 'string' && u.startsWith('https://'));
+    if (!url) return err(c, 404, 'not_found', 'this invoice has no document yet');
+    return c.redirect(url, 302);
+  })
+
+  // GET /v1/billing/usage-statement?month=YYYY-MM — what this org's credit
+  // balance was charged for in one month, as the lines of a usage statement:
+  // one line per resource with its quantity, small ones folded into "Other
+  // usage", and the balance line that brings the total to $0 (usageInvoices.ts).
+  //
+  // This region is read live; other regions come from the shares their leaders
+  // record after the month closes, so a month in progress (or an org not opted
+  // in to statements) may be `complete: false`. Read-only: no Stripe call, no
+  // write. Owner/admin, like every other org-money read here. The month-long
+  // exact read costs real IO on a big org, hence the per-org throttle and the
+  // twelve-month bound.
+  .get('/usage-statement', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
+    const now = monthOf(Date.now());
+    const raw = c.req.query('month');
+    const monthMs = raw === undefined ? now : parseMonth(raw);
+    if (monthMs == null) return err(c, 400, 'bad_request', 'month must be "YYYY-MM"');
+    if (monthMs > now) return err(c, 400, 'bad_request', 'month is in the future');
+    if (monthMs < Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth() - 12, 1)) {
+      return err(c, 400, 'bad_request', 'month is more than twelve months ago');
+    }
+    if (!rateAllow(`usage-stmt:${auth.orgId}`, 1 / 10, 3)) {
+      return err(c, 429, 'rate_limited', 'too many usage statement reads, try again shortly');
+    }
+    // Loaded on use, like ../billingEvents: the route suites stub ../billing and
+    // friends partially, and a static import would fail them at load.
+    const { chargedInFull, chargedMicros, issuedStatement, previewStatement, STATEMENT_DELAY_MS } = await import('../usageInvoices');
+    const [p, issued, charged] = await Promise.all([
+      previewStatement(auth.orgId, monthMs, { live: true, ex: usageReadDb() }),
+      issuedStatement(auth.orgId, monthMs),
+      chargedMicros(auth.orgId, monthMs),
+    ]);
+    // The balance line says the usage was charged. A CLOSED month metered but
+    // not (or only partly) debited, such as one before billing was enforced,
+    // shows the usage without it, and what the ledger did charge. A month still
+    // running keeps it: its debits settle after the usage is read live, so the
+    // ledger trails it by design, and the month is not complete anyway.
+    const closed = Date.now() >= nextMonth(monthMs) + STATEMENT_DELAY_MS;
+    const inFull = chargedInFull(charged, p);
+    const lines = !closed || inFull ? p.lines : p.lines.filter((l) => l.description !== BALANCE_LINE);
+    return c.json({
+      month: monthKey(monthMs),
+      // The month is closed, settled, every region's share is in and the
+      // balance was charged for it: these lines are its final word. Never true
+      // for a month still running.
+      complete: p.complete && inFull && closed,
+      usage_usd: p.usage_cents / 100,
+      charged_usd: charged / 1e6,
+      lines: lines.map((l) => ({ description: l.description, amount_cents: l.amount_cents, amount_usd: l.amount_cents / 100 })),
+      // The Stripe statement raised for this month, once there is one.
+      invoice_id: issued?.invoice_id ?? null,
+      invoice_number: issued?.number ?? null,
+    });
+  })
+
   // ── charges ────────────────────────────────────────────────────────────
   // Every payment attempt on this org INCLUDING the failures — which is the half
   // that did not exist anywhere in the product before. A declined auto top-up
@@ -702,9 +803,9 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.pack_id) {
       const pack = packs().find((p) => p.id === body.pack_id);
       if (!pack) return err(c, 400, 'bad_request', `unknown credit pack '${body.pack_id}'`);
-      label = `Platinum credits — ${pack.id} ($${pack.usd})`;
       usd = pack.usd;
       creditMicros = packCreditMicros(pack);
+      label = purchaseLine({ packId: pack.id, creditUsd: creditMicros / 1_000_000 });
       metaPackId = pack.id;
       snapshot = { ...pack };
     } else {
@@ -716,7 +817,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       // Round to whole cents so the Stripe charge and the credit match exactly.
       usd = Math.round(amt * 100) / 100;
-      label = `Platinum credits — custom ($${usd})`;
+      label = purchaseLine({ custom: true });
       creditMicros = Math.round(usd * 1_000_000);
       metaPackId = 'custom';
       snapshot = { id: 'custom', usd, source: 'custom_amount' };
@@ -800,7 +901,11 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           invoice_creation: {
             enabled: true,
             invoice_data: {
-              description: label,
+              // The memo says what the credit pays for; the line item (label)
+              // says which purchase it was. Organization ID is the handle a
+              // customer quotes to support.
+              description: CREDIT_MEMO,
+              custom_fields: orgCustomFields(auth.orgId),
               metadata: {
                 org_id: auth.orgId, order_id: order.id, pack_id: metaPackId, source: 'purchase',
               },
@@ -1541,7 +1646,9 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Whole settled hours from the hourly rollup, edges raw (getOrgUsageFromRollup).
     const usage = await getOrgUsageFromRollup(orgId, since, usageReadDb());
     usage.sandboxes_created = await countSandboxesCreated(orgId, Date.parse(usage.since), usageReadDb());
-    const other = await otherRegionsUsageMicros(orgId, Date.parse(usage.since));
+    // On this route's own client like every other read here: it is an exact
+    // month-to-date aggregate per period, seconds of IO for a heavy org.
+    const other = await otherRegionsUsageMicros(orgId, Date.parse(usage.since), usageReadDb());
     if (other > 0) {
       usage.by_event['other_regions/-'] = { units: 0, micros: other, rows: 0 };
       usage.total_micros += other;

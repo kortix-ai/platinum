@@ -8,7 +8,7 @@
 import { BlogCover, BlogShell } from '../shell';
 import { CodeBlock } from '../code-block';
 import Row from '../../_landing/row';
-import { getPost, posts } from '@/lib/blog-source';
+import { getPost, listedPosts, posts } from '@/lib/blog-source';
 import { blogParams, blogPostJsonLd, blogPostMetadata, formatDate, jsonLdScript, readingMinutes, shownUpdate } from '@/lib/blog';
 import { BLOG_PATH, blogMarkdownPath } from '@/lib/blog-routes';
 import CtaRow from '../../_landing/cta-row';
@@ -64,9 +64,10 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
   // in the side column and cluttered every post (all ran 2-3 minutes on 2026-11-22).
   const sections = minutes >= TOC_MIN_MINUTES ? toc.filter((t) => t.depth === 2 || t.depth === 3) : [];
   // posts is newest first: the one before this is newer, the one after it older
-  const at = posts.findIndex((p) => p.slug === post.slug);
-  const newer = at > 0 ? posts[at - 1] : undefined;
-  const older = at < posts.length - 1 ? posts[at + 1] : undefined;
+  // (listed posts only: a post without `listed: true` links to none, and no listed post links to it)
+  const at = listedPosts.findIndex((p) => p.slug === post.slug);
+  const newer = at > 0 ? listedPosts[at - 1] : undefined;
+  const older = at >= 0 && at < listedPosts.length - 1 ? listedPosts[at + 1] : undefined;
   return (
     <BlogShell>
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: jsonLdScript(blogPostJsonLd(post, SITE_ORIGIN)) }} />

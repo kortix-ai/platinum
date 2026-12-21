@@ -89,15 +89,20 @@ func TestRefusedMkdirDropsOnlyItsDependents(t *testing.T) {
 	if errno := a.syncLease(l, time.Now().Add(10*time.Second)); errno != 0 {
 		t.Fatal(errno)
 	}
-	// metad gets "logs" behind the cache's back (a direct request: the
-	// lease is this client's own, so metad lets it through)
+	// A direct mkdir under our lease commits at metad. Wait for its event
+	// before making the cache stale, or it can restore "logs" between the
+	// cache edit and leasedNew and cause a local EEXIST.
 	ino, _ := a.allocIno()
-	if _, errno := a.call(wire2.Req{Op: wire2.OMkdir, Parent: d, Name: "logs", Mode: 0o755, NewIno: ino}); errno != 0 {
+	r, errno := a.call(wire2.Req{Op: wire2.OMkdir, Parent: d, Name: "logs", Mode: 0o755, NewIno: ino})
+	if errno != 0 {
 		t.Fatal(errno)
+	}
+	if !a.settle(r.Stamp) {
+		t.Fatal("mkdir event did not reach the cache")
 	}
 	a.mu.Lock()
 	if dc := a.dirs[d]; dc != nil {
-		delete(dc.ents, "logs")
+		dc.del("logs")
 	}
 	a.mu.Unlock()
 	logs := leasedOK(t, a, wire2.OMkdir, d, "logs") // acknowledged on the stale view

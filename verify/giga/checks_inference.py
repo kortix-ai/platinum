@@ -420,3 +420,109 @@ def abliterated_private(ctx):
         if c != 200 or r.get("model") != mid or not isinstance(cost, (int, float)) or cost <= 0:
             raise Fail(f"{mid} completion -> {c} {str(r)[:300]}")
         ctx.metric(f"{mid.replace('-', '_').replace('.', '')}_cost_usd", cost)
+
+
+DSV_FLASH = "deepseek-v4.1-flash"
+WEATHER_TOOL = [{"type": "function", "function": {
+    "name": "get_weather", "description": "Current weather for a city",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+
+
+@check("inference.deepseek_flash_served", "inference", kind="correctness", cost="light")
+def deepseek_flash_served(ctx):
+    """DeepSeek V4.1 Flash, the first-listed model (Morph serves the 1214 checkpoint first since 2026-12-15),
+    answers a plain line, calls a tool with the right argument, and answers with reasoning off, all under
+    its public id. Which checkpoint served is not visible to a caller: alert-cron's vendor probe sends the
+    routed Morph id every 2 minutes and pages on a 404."""
+    code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False)
+    if code in (403, 404):
+        raise Skip(f"inference is not enabled for this key on this target ({code})")
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/inference/models -> {code}: {str(b)[:160]}")
+    public = [m for m in b.get("data") or [] if isinstance(m, dict) and m.get("owned_by") == "platinum" and not m.get("private")
+              and (m.get("pricing") or {}).get("input") is not None]
+    if not public:
+        # No vendor key on this target (the load lane holds none): the catalog still knows the model and
+        # refuses it by name, as ergo_served checks.
+        admin = _operator_key(ctx)
+        c, r = _chat(ctx, DSV_FLASH, headers=_as(admin) if admin else None)
+        err = (r or {}).get("error") if isinstance(r, dict) else None
+        if c != 503 or not isinstance(err, dict) or err.get("code") != "model_unavailable" or DSV_FLASH not in str(err.get("message")):
+            raise Fail(f"no named model listed, and {DSV_FLASH} completion -> {c} {str(r)[:300]} (wanted 503 model_unavailable)")
+        ctx.metric("dsv_flash_known_without_vendor_key", 1)
+        return
+    if not any(m.get("id") == DSV_FLASH for m in public):
+        raise Fail(f"{DSV_FLASH} is not in /v1/inference/models while {sorted(m.get('id') for m in public)} are")
+
+    def ask(body, label):
+        t0 = time.time()
+        c, r, _ = ctx.req("POST", "/v1/inference/chat/completions", dict(body, model=DSV_FLASH), timeout=120, retry_503=False)
+        if c == 402:
+            raise Skip(f"this target's org cannot pay for inference: {str(r)[:200]}")
+        if c != 200 or not isinstance(r, dict) or r.get("model") != DSV_FLASH:
+            raise Fail(f"{DSV_FLASH} {label} -> {c} {str(r)[:300]}")
+        ctx.time(f"dsv_flash_{label}", (time.time() - t0) * 1000)
+        choice = r["choices"][0]
+        return dict(choice["message"], finish_reason=choice.get("finish_reason"))
+
+    # Effort low and room to spare: a vendor that reasons by default must not spend the budget before the answer.
+    m = ask({"max_tokens": 1024, "reasoning_effort": "low",
+             "messages": [{"role": "user", "content": "Reply with exactly the word: pong"}]}, "plain")
+    if "pong" not in (m.get("content") or "").lower():
+        raise Fail(f"{DSV_FLASH} plain answered {str(m.get('content'))[:120]!r} (finish_reason {m.get('finish_reason')})")
+    m = ask({"max_tokens": 1024, "reasoning_effort": "low", "tools": WEATHER_TOOL,
+             "messages": [{"role": "user", "content": "What's the weather in Paris right now? Use the tool."}]}, "tool")
+    calls = [c.get("function") or {} for c in m.get("tool_calls") or []]
+    if not any(f.get("name") == "get_weather" and "paris" in str(f.get("arguments")).lower() for f in calls):
+        raise Fail(f"{DSV_FLASH} did not call get_weather for Paris (finish_reason {m.get('finish_reason')}): {str(m)[:300]}")
+    m = ask({"max_tokens": 50, "reasoning_effort": "none",
+             "messages": [{"role": "user", "content": "What is 17*23? Answer with the number only."}]}, "no_reasoning")
+    if "391" not in (m.get("content") or ""):
+        raise Fail(f"{DSV_FLASH} with reasoning off answered {str(m.get('content'))[:120]!r} (finish_reason {m.get('finish_reason')})")
+
+
+VOICE_FAST = ("qwen3.8-27b", "gpt-oss-20b")
+
+
+@check("inference.voice_fast_served", "inference", kind="correctness", cost="light")
+def voice_fast_served(ctx):
+    """The Kortix voice's fast models (DeepSeek V4.1 Flash, Morph 1214 first since 2026-12-16, Zen second behind a
+    2.5 s failover) are private: an org without the grant gets 404 model_not_found. The operator gets a voice-sized
+    answer (JSON, 40 tokens, reasoning off, the voice's Groq/OpenRouter fields included) under each public id, or on a
+    target with no vendor key a 503 model_unavailable naming it. Per-request latency is recorded."""
+    code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False)
+    if code in (403, 404):
+        raise Skip(f"inference is not enabled for this key on this target ({code})")
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/inference/models -> {code}: {str(b)[:160]}")
+    granted = {m.get("id") for m in b.get("data") or [] if isinstance(m, dict)} & set(VOICE_FAST)
+    admin = _operator_key(ctx)
+    if not granted:
+        for mid in VOICE_FAST:
+            c, r = _chat(ctx, mid)
+            err = (r or {}).get("error") if isinstance(r, dict) else None
+            if c != 404 or not isinstance(err, dict) or err.get("code") != "model_not_found":
+                raise Fail(f"an org without the grant: {mid} completion -> {c} {str(r)[:200]} (wanted 404 model_not_found)")
+    if not admin and not granted:
+        return
+    headers = _as(admin) if admin and not granted else None
+    for mid in VOICE_FAST:
+        t0 = time.time()
+        c, r, _ = ctx.req("POST", "/v1/inference/chat/completions", {
+            "model": mid, "max_tokens": 40, "reasoning_effort": "none", "reasoning_format": "hidden",
+            "provider": {"only": ["x"]}, "response_format": {"type": "json_object"},
+            "messages": [{"role": "system", "content": 'Reply with JSON only: {"intent": "<one word>"}'},
+                         {"role": "user", "content": "play some jazz"}]}, timeout=60, retry_503=False, headers=headers)
+        ms = (time.time() - t0) * 1000
+        if c == 503:
+            err = (r or {}).get("error") if isinstance(r, dict) else None
+            if not isinstance(err, dict) or err.get("code") != "model_unavailable" or mid not in str(err.get("message")):
+                raise Fail(f"{mid} completion -> 503 {str(r)[:200]} (wanted model_unavailable naming it)")
+            ctx.metric(f"{mid.replace('-', '_').replace('.', '')}_known_without_vendor_key", 1)
+            continue
+        if c == 402:
+            raise Skip(f"this target's org cannot pay for inference: {str(r)[:200]}")
+        content = _content(r) if c == 200 else None
+        if c != 200 or not isinstance(r, dict) or r.get("model") != mid or not (content or "").strip().startswith("{"):
+            raise Fail(f"{mid} voice-sized completion -> {c} {str(r)[:300]}")
+        ctx.time(f"voice_{mid.replace('-', '_').replace('.', '')}", ms)

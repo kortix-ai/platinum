@@ -16,11 +16,11 @@ import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { JsonBodyTooLargeError, readBytesCapped } from '../jsonBodyCap';
-import { audit } from '../audit';
+import { audit, sourceOf as clientOf } from '../audit';
 import { browserSandboxSealed, pooledBrowserSandbox, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
-import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, volStoredBytesFactor, rootVolumeEnabled, oneSyncMode } from '../config';
+import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, volStoredBytesFactor, rootVolumeEnabled } from '../config';
 import { enqueueHostCommand, enqueueHostCommandUnless, hostCommandInsert } from '../hostCommandPolicy';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { wakeHost } from '../commandWake';
@@ -35,17 +35,16 @@ import { takeVolumeFileToken } from '../vol/fileRate';
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
 import {
-  assertCountQuota, createVolume, parseSyncMode, deleteTag, deleteVolume, forkVolume, history, listLegacyVolumes, listTags, listVolumes, liveMountCounts, putTag,
+  assertCountQuota, createVolume, deleteTag, deleteVolume, forkVolume, history, listLegacyVolumes, listTags, listVolumes, liveMountCounts, putTag,
   updateVolume, resolveRef, resolveVolume, restorableCommit, restoreVolume, serializeCommit, serializeTag, serializeVolume, splitOverwritten, tagsFor, volumeFormat,
   type Author,
 } from '../vol/service';
 import { claimCommitObjects } from '../vol/gc';
-import { scheduleDriveSync } from '../vol/driveSync';
 import { templateVolumeSupport, type MountRow } from '../vol/mounts';
 import { parseShare, parseShareFallback, requestedShare, shareColumns, type ShareMode } from '../vol/nodeShare';
 import { hostVolV } from '../vol/fastack';
 import {
-  awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, diffCommits, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
+  awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, diffCommits, listFiles, listUploads, mutateFiles, removeFiles, removeIfVersion, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
   type CommitResultApi,
 } from '../vol/files';
 import { contentResponse } from '../vol/files';
@@ -61,7 +60,7 @@ import {
   assertNoSharedAttribution, assertNotLostFound, attributionFromBody, attributionFromQuery, baseIdField, boolField, cappedText, isLostFound, jsonObjectBody, parseModeParam, parseModeValue, parseMtimeValue,
   pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange, type Attribution,
 } from '../vol/validate';
-import { throwIfElsewhere } from '../vol/directory';
+import { throwIfElsewhere, volumeElsewhere } from '../vol/directory';
 import { volumeHealth } from '../vol/health';
 import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, limitRefusal, subPathMaxBytes, volumeLimitsOf, volumeSizeCap } from '../vol/limits';
 import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFolder, releasePlan } from '../vol/folderUsage';
@@ -73,6 +72,9 @@ import { finishRedaction, parseRedactBody, redactionById, serializeRedaction, st
 import { canonical, openMatches, parseRetention } from '../vol/retention';
 import { sharedfsWriterChecks, GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestCanShare, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
+import { defaultVolumeRegionFor, followsPlacement, placementCallerOf } from '../vol/defaultRegion';
+import { apiOriginForRegion } from '../regions';
+import { forwardCreateToRegion, servedHere } from '../crossRegionProxy';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
 import { versionSharedfsWrite } from '../vol/sharedfsCheckpoint';
 import { blockRef, sfsCommitNow, sfsCommitOf, sfsHeadCommit, sfsDeleteTag, sfsFork, sfsHistoryPage, sfsListTags, sfsPutTag, sfsResolve, sfsRestore } from '../vol/sharedfsHistory';
@@ -84,10 +86,14 @@ import {
 } from '../vol/source/service';
 import { openSourceKeys } from '../vol/source/keys';
 import { VOLUME_S3_PATH, forgetCorsLookups, volumeS3Credential } from './volumeS3';
+import { mappedName } from '../vol/s3MappedKeys';
 import { S3ConfigError, parseS3Config, type S3Config } from '../vol/s3Config';
-import { SCOPED_TTL_DEFAULT_S, SCOPED_TTL_MAX_S, mintVolumeS3Credential } from '../vol/s3Credentials';
+import { SCOPED_TTL_DEFAULT_S, SCOPED_TTL_MAX_S, mintVolumeS3Credential, validReadOnlyKeys } from '../vol/s3Credentials';
 import { forgetVolumeObjects } from '../vol/s3Objects';
 import { scopeAllows } from '../scopes';
+import { scopedVolumeIds } from '../volumeScope';
+import { internalAuth, internalRemovals, internalVolume } from '../internalRequest';
+import { DEPRECATED_VOLUME_OPERATIONS, noteDeprecatedVolumeCall, operationKey } from '../vol/publicApi';
 import { publicApiUrl } from '../publicUrl';
 
 
@@ -110,7 +116,9 @@ import { publicApiUrl } from '../publicUrl';
 // 35 s and 503'd the whole /limits answer on every poll.
 const orgStoredBytesForLimits = storedBytesCache((orgId) => orgStoredBytes(orgId, undefined, { bounded: true }));
 
-type Env = { Variables: { auth: AuthCtx } };
+// inProcessCaller: set by a caller that sends a request through volumesRoute in process with no credential of its
+// own (agents/provisioner.ts volumeCall), so nothing here forwards it to another region (vol/defaultRegion.ts).
+type Env = { Variables: { auth: AuthCtx; inProcessCaller?: boolean } };
 
 const BUFFERED_WRITE_MAX_BYTES = 4 * 1024 * 1024;
 /** Upload plans in progress per org on one gateway (volgw upload.go maxUploadsPerOrg). */
@@ -224,6 +232,10 @@ export async function volumeSpendGate(c: any): Promise<Response | null> {
 
 async function loadVolume(c: any) {
   const auth = c.get('auth') as AuthCtx;
+  // The volume S3 API sends the record it just read with its request
+  // (internalRequest.ts): a copy, as a block write refreshes its record in place.
+  const given = internalVolume(c.req.raw, auth.orgId, c.req.param('v'));
+  if (given) return { ...given };
   const vol = await resolveVolume(auth.orgId, c.req.param('v'));
   if (!vol) {
     await throwIfElsewhere(auth.orgId, c.req.param('v'));
@@ -421,7 +433,227 @@ async function volumeGate(c: any, next: () => Promise<void>) {
   return next();
 }
 
+// An operation that left the public reference (vol/publicApi.ts) answers as
+// it always did, says so in a Deprecation header with what replaces it, and is
+// counted. A call the server sends itself (the volume S3 API) is not counted.
+const markDeprecated = async (c: any, next: () => Promise<void>) => {
+  await next();
+  const op = operationKey(c.req.method === 'HEAD' ? 'GET' : c.req.method, c.req.routePath);
+  const use = DEPRECATED_VOLUME_OPERATIONS[op];
+  if (!use || internalAuth(c.req.raw)) return;
+  try {
+    c.res.headers.set('Deprecation', 'true');
+    if (!use.startsWith('none')) c.res.headers.set('X-Pt-Replaced-By', use);
+  } catch { /* a proxied answer's headers can be immutable: the count still runs */ }
+  const auth = c.get('auth') as AuthCtx | undefined;
+  if (auth?.orgId) noteDeprecatedVolumeCall(op, auth.orgId, clientOf(auth, c.req.raw.headers) ?? null);
+};
+
+/** The `include` values a read asks for (`include=a,b` or repeated), or a 400 naming the ones it takes. */
+function includes(c: any, allowed: readonly string[]): Set<string> {
+  const asked = ((c.req.queries('include') ?? []) as string[]).flatMap((s) => s.split(',')).map((s) => s.trim()).filter(Boolean);
+  const bad = asked.filter((s) => !allowed.includes(s));
+  if (bad.length) throw new VolConflict(400, 'bad_request', `include takes ${allowed.join(', ')}; not ${bad.join(', ')}`);
+  return new Set(asked);
+}
+
+/** The organization's volume quotas and what it uses of them (GET /v1/volumes?include=limits, and the earlier GET /limits). */
+async function orgVolumeLimits(auth: AuthCtx) {
+  const l = volLimits(auth.orgId);
+  // Root disks of sandboxes (vol/rootVolume.ts) are counted apart: they are
+  // not held against max_volumes.
+  // Volume cache entries' own volumes are not held against max_volumes either (cacheVolumeCount).
+  const [{ n, roots }] = await db.execute(sql`
+    SELECT (count(*) FILTER (WHERE mount_path IS DISTINCT FROM '/'))::int - ${cacheVolumeCount(auth.orgId)} AS n, count(*) FILTER (WHERE mount_path = '/')::int AS roots
+      FROM volumes WHERE org_id = ${auth.orgId} AND driver = 'vold' AND deleted_at IS NULL
+  `) as any[];
+  const gib = 1024 ** 3;
+  const rate = volumeFileRate(auth.orgId);
+  // null = unlimited (max_volumes, max_stored_bytes, rates and caps that are off).
+  return {
+    max_volumes: l.volMaxCount, max_bytes_per_volume: l.volMaxGiB * gib, commits_per_minute: l.volCommitsPerMinute,
+    max_stored_bytes: l.volMaxStoredGiB === null ? null : l.volMaxStoredGiB * gib,
+    used_stored_bytes: await orgStoredBytesForLimits(auth.orgId),
+    max_mounts_per_sandbox: l.volMaxMountsPerSandbox, max_total_mounts_per_sandbox: MAX_MOUNTS_PER_SANDBOX,
+    // Always false: a share "node" request on a block volume runs private
+    // and counts toward max_mounts_per_sandbox. Kept for older clients.
+    node_share: false,
+    // The folder-mount cap (sub_path), the same number twice: subdir_max_bytes is its older name.
+    subdir_max_bytes: l.volSubPathMaxBytes, sub_path_max_bytes: l.volSubPathMaxBytes,
+    max_file_bytes: l.volMaxGiB * gib,
+    single_put_max_bytes: SINGLE_PUT_MAX_BYTES,
+    max_request_body_bytes: MAX_REQUEST_BODY_BYTES,
+    upload: {
+      max_files: UPLOAD_MAX_FILES, max_blocks: UPLOAD_MAX_BLOCKS, block_bytes: BLOCK_MAX_BYTES,
+      max_in_progress: UPLOADS_PER_ORG, lease_seconds: Math.round(UPLOAD_LEASE_MS / 1000),
+    },
+    file_requests_per_second: rate > 0 ? rate : null,
+    transfer: orgTransfer(auth.orgId),
+    used_volumes: Number(n),
+    ...(rootVolumeEnabled(auth.orgId) ? { root_volumes: Number(roots) } : {}),
+  };
+}
+
+/**
+ * The volume of this name, made when there is none: 200 with the existing
+ * volume, 201 when created. POST /v1/volumes with if_exists "open" and the
+ * earlier PUT /v1/volumes/{name} both answer through it.
+ */
+async function openVolume(c: any, name: string, body: Record<string, any>): Promise<Response> {
+  const auth = c.get('auth');
+  // The sync_mode in the body or the query is accepted and ignored: a new
+  // volume gets vol/service.ts SYNC_MODE, and an existing one is opened in
+  // whatever mode it has (a volume made before keeps 'git' until the
+  // converter moves it), never a 409.
+  const asked = body.sync_mode ?? c.req.query('sync_mode');
+  // The volume's own history retention, for a create; null or absent opens
+  // whatever exists. One that names a retention gets a volume with that
+  // retention or a 409: an open never changes it. The
+  // compare is vol/retention.ts openMatches: the mode, a window's numbers,
+  // and max_stored_bytes only when the open names it.
+  const retention = parseRetention(body.retention) ?? null;
+  const mismatch = (v: VolumeRecord) => {
+    // A shared volume takes no setting at all (create and PATCH answer the same).
+    if (retention && isSharedfs(v)) {
+      return new VolConflict(400, 'bad_request', 'retention applies to Disks only: a Drive keeps its history on the default policy');
+    }
+    if (retention && !openMatches(retention, v.retention)) {
+      return new VolConflict(409, 'retention_mismatch', `volume ${v.name} exists with retention ${JSON.stringify(canonical(v.retention))}, not ${JSON.stringify(canonical(retention))}; change it with PATCH, or open it without retention`,
+        { retention: canonical(v.retention), requested: canonical(retention), volume_id: v.id });
+    }
+    return null;
+  };
+  const existing = await resolveVolume(auth.orgId, name);
+  if (existing) {
+    const m = mismatch(existing);
+    if (m) throw m;
+    await audit(c, 'volume.open', { resourceType: 'volume', resourceId: existing.id });
+    const counts = await liveMountCounts([existing.id]);
+    return c.json(serializeVolume(existing, counts.get(existing.id) ?? 0), 200);
+  }
+  // The name is taken in another region: opening it here would create a
+  // second, empty volume of the same name that the caller never asked for.
+  // With volumes following placement (flags.volumes_follow_placement) that
+  // region opens it, so an open that created a volume where the org's
+  // sandboxes land opens the same volume the next time; else 409.
+  const placed = followsPlacement(placementCallerOf(c));
+  if (placed) {
+    const e = await volumeElsewhere(auth.orgId, name);
+    if (e) return forwardCreateToRegion(c, apiOriginForRegion(e.region), e.region);
+  } else {
+    await throwIfElsewhere(auth.orgId, name);
+  }
+  const blocked = await volumeSpendGate(c);
+  if (blocked) return blocked;
+  // The create half, with volumes following placement: made where the org's
+  // region-less sandboxes land, as a POST that names no region is.
+  if (placed) {
+    const home = await defaultVolumeRegionFor(c);
+    if (home) {
+      const regional = await regionalCreate(c, home);
+      if (regional) return regional;
+    }
+  }
+  // The type as a POST create picks it (vol/sharedfs.ts createFsType), except
+  // that an open naming sync_mode "drive" (the default every open of a drive
+  // sends) is an untyped open, so it gets a shared volume; "git" still asks
+  // for a block volume (the mode itself is ignored: the volume is drive).
+  const fsType = await createFsType({ type: body.type, ...(asked === 'git' ? { sync_mode: 'git' } : {}), retention }, () => sharedfsServed(db));
+  if (typeof fsType !== 'string' && 'problem' in fsType) return err(c, 400, 'bad_request', fsType.problem);
+  if (typeof fsType !== 'string') {
+    return err(c, 503, 'sharedfs_unavailable', 'no host serves Drives right now; retry, or pass "type": "block" for a Disk',
+      { retryable: true, retry_after: 30 });
+  }
+  try {
+    const vol = await createVolume(auth.orgId, { name, fsType, author: authorOf(auth), retention });
+    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open', type: fsType, ...(retention ? { retention } : {}) } });
+    return c.json(serializeVolume(vol), 201);
+  } catch (e) {
+    // Lost a create race to another open of the same name: that one is ours too.
+    if (e instanceof VolConflict && e.code === 'volume_exists') {
+      const again = await resolveVolume(auth.orgId, name);
+      if (again) {
+        const m = mismatch(again);
+        if (m) throw m;
+        await audit(c, 'volume.open', { resourceType: 'volume', resourceId: again.id });
+        return c.json(serializeVolume(again), 200);
+      }
+    }
+    throw e;
+  }
+}
+
+/** Set the sections of a volume's S3 settings that `body` names, null removing one: PATCH /v1/volumes/{v} with s3_config and the earlier PATCH /s3-config. */
+async function patchS3Config(c: any, vol: VolumeRecord, body: Record<string, any>): Promise<S3Config | null> {
+  const parsed = parseS3ConfigOr400(Object.fromEntries(Object.entries(body).filter(([, v]) => v !== null)));
+  // One statement: a concurrent PATCH of another section (PutBucketCors
+  // beside PutBucketLifecycleConfiguration) keeps its own.
+  const set: Record<string, unknown> = {};
+  const drop: string[] = [];
+  for (const k of ['cors', 'lifecycle', 'upload', 'public_read', 'mapped_keys'] as const) {
+    if (!(k in body)) continue;
+    if (parsed?.[k] !== undefined) set[k] = parsed[k]; else drop.push(k);
+  }
+  await checkMappingSlots(vol, parsed?.mapped_keys);
+  const [row] = await db.update(volumes).set({
+    s3Config: sql`nullif((coalesce(${volumes.s3Config}, '{}'::jsonb) - ${`{${drop.join(",")}}`}::text[]) || ${JSON.stringify(set)}::jsonb, '{}'::jsonb)`,
+  }).where(and(eq(volumes.id, vol.id), 'mapped_keys' in body ? retainMappings(parsed) : undefined))
+    .returning({ s3Config: volumes.s3Config });
+  if (!row) throw mappingConflict();
+  const cfg = (row?.s3Config ?? null) as S3Config | null;
+  forgetCorsLookups();
+  await audit(c, 'volume.s3_config', { resourceType: 'volume', resourceId: vol.id, metadata: { s3_config: cfg?.mapped_keys ? { ...cfg, mapped_keys: cfg.mapped_keys.length } : cfg } });
+  return cfg;
+}
+
+/** What a volume holds now and when it last changed, counted from its files (GET /v1/volumes/{v}?include=usage, the earlier /usage). */
+async function usageOf(vol: VolumeRecord) {
+  if (isSharedfs(vol)) return sharedfsUsage(vol.id);
+  return {
+    used_bytes: Number(vol.logicalBytes), file_count: Number(vol.fileCount),
+    last_change_at: vol.lastCommitAt ? new Date(vol.lastCommitAt).toISOString() : null, too_large: false,
+  };
+}
+
+/** The volume's latest conversion and its type now (include=conversion, the earlier GET /convert). */
+async function conversionOf(vol: VolumeRecord) {
+  // type: the volume's type now ("sharedfs" or "block" once a move flipped it).
+  const { readConvertRun, volumeTypeNow } = await import('../vol/convertVolume');
+  const [run, type] = await Promise.all([readConvertRun(vol), volumeTypeNow(vol.id)]);
+  return { ...(run ?? { volume_id: vol.id, state: 'none' }), type };
+}
+
+/** Test the connected bucket's stored keys, which never leave the server (POST /source with dry_run, the earlier /source/test). */
+async function testConnectedSource(c: any, vol: VolumeRecord): Promise<Response> {
+  const s = await sourceOf(vol.orgId, vol.id);
+  if (!s) return err(c, 404, 'source_not_found', 'no bucket is connected to this volume');
+  try {
+    const r = await testSource({ provider: s.provider as any, endpoint: s.endpoint, region: s.region, bucket: s.bucket, prefix: s.prefix, keys: openSourceKeys(s) });
+    await audit(c, 'volume.source.test', { resourceType: 'volume', resourceId: vol.id, metadata: { source_id: s.id, outcome: 'ok' } });
+    return c.json(r);
+  } catch (e) {
+    await audit(c, 'volume.source.test', { resourceType: 'volume', resourceId: vol.id, metadata: { source_id: s.id, outcome: e instanceof SourceError ? e.code : 'error' } });
+    throw e;
+  }
+}
+
+/** A folder's size (its files summed, as a sub_path mount counts it) against the folder-mount cap (files/stat?include=usage, the earlier /files/usage). */
+async function folderUsageOf(vol: VolumeRecord, at: CommitRecord, rawPath: string) {
+  const path = normalizeVolPath(rawPath);
+  hideLostFound(path);
+  const u = await measureFolder(vol, at, path);
+  const cap = subPathMaxBytes(vol);
+  return {
+    path: `/${path}`, commit_id: at.id, type: u.kind === 'missing' ? null : u.kind,
+    bytes: u.bytes, files: u.files, dirs: u.dirs, complete: u.complete, stopped: u.stopped,
+    sub_path_max_bytes: cap,
+    // A sub_path mount needs a directory (a missing one starts empty); any size mounts.
+    mountable: u.kind !== 'file' && path !== '',
+  };
+}
+
 export const volumesRoute = new Hono<Env>()
+  .use('*', markDeprecated)
   .use('*', volumeGate)
   // One pattern: Hono's `/:v/files/*` also matches `/:v/files`, and a second
   // `.use('/:v/files')` charged every list call twice.
@@ -429,6 +661,22 @@ export const volumesRoute = new Hono<Env>()
 
   .post('/', wrap(async (c) => {
     const auth = c.get('auth');
+    // if_exists "open": the volume of that name, made when there is none (the
+    // earlier PUT /v1/volumes/{name}, the same code). "error", the default: a
+    // taken name is a 409. Only a body naming if_exists is read before the
+    // spend gate, so a create without it answers exactly as before.
+    const early = await jsonObjectBody(c.req).catch(() => null);
+    if (early && early.if_exists !== undefined) {
+      if (early.if_exists !== 'open' && early.if_exists !== 'error') {
+        return err(c, 400, 'bad_request', 'if_exists must be "open" or "error"');
+      }
+      if (early.if_exists === 'open') {
+        if (early.temporary === true) return err(c, 400, 'bad_request', 'a temporary volume has no name to open: leave out if_exists');
+        const nameProblem = volumeNameProblem(early.name);
+        if (nameProblem) return err(c, 400, 'bad_request', nameProblem);
+        return openVolume(c, early.name, early);
+      }
+    }
     // Read beside the spend gate (one round trip, not two); asked only when
     // the create turns out to want a shared volume (createFsType).
     const servedP = sharedfsServed(db);
@@ -439,23 +687,37 @@ export const volumesRoute = new Hono<Env>()
     const temporary = boolField(body.temporary, 'temporary');
     const nameProblem = temporary ? null : volumeNameProblem(body?.name);
     if (nameProblem) return err(c, 400, 'bad_request', nameProblem);
-    // sync_mode: the request's choice (absent: drive), unless the org has
-    // one sync mode (config.ts oneSyncMode), when it is accepted and ignored
-    // and a new block volume gets vol/service.ts SYNC_MODE. Naming it still
-    // asks for a block volume when no type is given (vol/sharedfs.ts parseFsType).
-    const one = oneSyncMode(auth.orgId);
-    const syncMode = one ? undefined : parseSyncMode(body?.sync_mode);
-    if (!one && !syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
+    // sync_mode is accepted and ignored: a new block volume gets
+    // vol/service.ts SYNC_MODE. Naming it still asks for a block volume when
+    // no type is given (vol/sharedfs.ts parseFsType).
     // The volume's own history retention (vol/retention.ts): a 400 names the
     // rule. Naming it asks for a block volume, as sync_mode does.
     const retention = parseRetention(body.retention) ?? null;
     // A region other than this control plane's: the create runs on that
     // region's control plane (as a sandbox create does), so the volume lives
-    // where its hosts are. Absent: this region.
+    // where its hosts are. Absent: this region, or, with volumes following
+    // placement (flags.volumes_follow_placement), the region where the org's
+    // region-less sandboxes land (vol/defaultRegion.ts). A temporary volume
+    // stays here: it is never in the volume directory, so its later calls
+    // (the heartbeat that keeps it) could not find it in another region.
     if (body.region !== undefined && body.region !== null && body.region !== '') {
       if (typeof body.region !== 'string') return err(c, 400, 'bad_request', 'region must be a string');
       const regional = await regionalCreate(c, body.region);
       if (regional) return regional;
+    } else if (!temporary) {
+      const home = await defaultVolumeRegionFor(c);
+      if (home && !servedHere(home)) {
+        // A name is the org's in every region: a create sent elsewhere would
+        // otherwise make a second volume of a name taken here, or in a third
+        // region, since that region checks only its own.
+        await assertNameFree(auth.orgId, body.name);
+        const taken = await volumeElsewhere(auth.orgId, body.name);
+        if (taken) throw new VolConflict(409, 'volume_exists', `a volume named ${body.name} already exists in region ${taken.region}`, { name: body.name, region: taken.region });
+      }
+      if (home) {
+        const regional = await regionalCreate(c, home);
+        if (regional) return regional;
+      }
     }
     // The volume's type, fixed at create (vol/sharedfs.ts createFsType). An
     // explicit "sharedfs" where no host serves shared volumes is refused,
@@ -464,7 +726,7 @@ export const volumesRoute = new Hono<Env>()
     const fsType = await createFsType(body, () => servedP);
     if (typeof fsType !== 'string' && 'problem' in fsType) return err(c, 400, 'bad_request', fsType.problem);
     if (typeof fsType !== 'string') {
-      return err(c, 503, 'sharedfs_unavailable', 'no host serves shared volumes right now; retry, or pass "type": "block" for a block volume',
+      return err(c, 503, 'sharedfs_unavailable', 'no host serves Drives right now; retry, or pass "type": "block" for a Disk',
         { retryable: true, retry_after: 30 });
     }
     // A bucket to start from: checked and tested before the volume exists,
@@ -479,8 +741,8 @@ export const volumesRoute = new Hono<Env>()
       if (limited) return limited;
       await testSource(source);
     }
-    const vol = await createVolume(auth.orgId, { name: body?.name, temporary, syncMode: syncMode ?? undefined, fsType, author: authorOf(auth), retention });
-    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary, ...(syncMode ? { sync_mode: syncMode } : {}), type: fsType, ...(retention ? { retention } : {}), ...(source ? { source: sourceAudit(source) } : {}) } });
+    const vol = await createVolume(auth.orgId, { name: body?.name, temporary, fsType, author: authorOf(auth), retention });
+    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary, type: fsType, ...(retention ? { retention } : {}), ...(source ? { source: sourceAudit(source) } : {}) } });
     if (!source) return c.json(serializeVolume(vol), 201);
     const view = await connectSource(auth.orgId, vol.id, source, actorId(auth), { tested: true });
     await audit(c, 'volume.source.connect', { resourceType: 'volume', resourceId: vol.id, metadata: sourceAudit(source) });
@@ -505,7 +767,7 @@ export const volumesRoute = new Hono<Env>()
     const body = await jsonObjectBody(c.req);
     const endpoint = `${publicApiUrl(new URL(c.req.url).origin)}${VOLUME_S3_PATH}`;
     if (body.volume === undefined || body.volume === null) {
-      for (const k of ['prefix', 'access', 'ttl_seconds', 'max_object_bytes', 'content_types']) {
+      for (const k of ['prefix', 'access', 'ttl_seconds', 'max_object_bytes', 'content_types', 'read_only_keys']) {
         if (body[k] !== undefined) return err(c, 400, 'bad_request', `${k} scopes a credential to one volume: send volume too`);
       }
       const cred = await volumeS3Credential(auth.apiKeyId);
@@ -521,6 +783,10 @@ export const volumesRoute = new Hono<Env>()
     if (access === 'read-write' && Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'volumes', 'write')) {
       return err(c, 403, 'forbidden', 'this API key may not write volumes, so it cannot mint a read-write credential');
     }
+    const readOnlyKeys = body.read_only_keys;
+    if (readOnlyKeys !== undefined && !validReadOnlyKeys(readOnlyKeys)) {
+      return err(c, 400, 'bad_request', 'read_only_keys must be a non-empty list of exact file keys, at most 1024 bytes of JSON');
+    }
     const ttl = body.ttl_seconds ?? SCOPED_TTL_DEFAULT_S;
     if (!Number.isInteger(ttl) || ttl < 60 || ttl > SCOPED_TTL_MAX_S) return err(c, 400, 'bad_request', `ttl_seconds is 60 to ${SCOPED_TTL_MAX_S}`);
     let limits: S3Config['upload'] | undefined;
@@ -532,22 +798,33 @@ export const volumesRoute = new Hono<Env>()
     }
     const vol = await resolveVolume(auth.orgId, body.volume);
     if (!vol) {
+      // With volumes following placement (flags.volumes_follow_placement), the
+      // volume's own region mints it: its endpoint is then that region's API,
+      // which holds the bucket. Else 409 volume_in_other_region, as before.
+      if (followsPlacement(placementCallerOf(c))) {
+        const e = await volumeElsewhere(auth.orgId, body.volume);
+        if (e) return forwardCreateToRegion(c, apiOriginForRegion(e.region), e.region);
+      }
       await throwIfElsewhere(auth.orgId, body.volume);
       return err(c, 404, 'volume_not_found', 'volume not found');
     }
+    const confined = scopedVolumeIds(auth.scopes);
+    if (confined.length && !confined.includes(vol.id)) return err(c, 403, 'volume_out_of_scope', 'this API key is not scoped to this volume');
     const [key] = await db.select({ prefix: apiKeys.prefix }).from(apiKeys).where(and(eq(apiKeys.id, auth.apiKeyId), isNull(apiKeys.revokedAt))).limit(1);
     if (!key) return err(c, 404, 'not_found', 'the API key is not live');
     const now = Date.now();
     const expiresAt = Math.floor(now / 1000) + ttl;
     const cred = mintVolumeS3Credential({
       orgId: auth.orgId, volumeId: vol.id, bucket: vol.name ?? body.volume, prefix, access, expiresAt,
+      ...(readOnlyKeys ? { readOnlyKeys } : {}),
       apiKeyId: auth.apiKeyId, apiKeyPrefix: key.prefix, userId: auth.userId ?? null, issuedAt: now,
       ...(limits?.max_object_bytes !== undefined ? { maxObjectBytes: limits.max_object_bytes } : {}),
       ...(limits?.content_types ? { contentTypes: limits.content_types } : {}),
     });
-    await audit(c, 'volume.s3_credentials', { resourceType: 'volume', resourceId: vol.id, metadata: { scoped: true, prefix, access, ttl_seconds: ttl, ...(limits ?? {}) } });
+    await audit(c, 'volume.s3_credentials', { resourceType: 'volume', resourceId: vol.id, metadata: { scoped: true, prefix, access, ttl_seconds: ttl, ...(readOnlyKeys ? { read_only_keys: readOnlyKeys } : {}), ...(limits ?? {}) } });
     return c.json({
       access_key_id: cred.accessKeyId, secret_access_key: cred.secretAccessKey, endpoint, region: 'auto',
+      ...(readOnlyKeys ? { volume_id: vol.id, read_only_keys: readOnlyKeys } : {}),
       bucket: vol.name, prefix, access, expires_at: new Date(expiresAt * 1000).toISOString(),
       ...(limits?.max_object_bytes !== undefined ? { max_object_bytes: limits.max_object_bytes } : {}),
       ...(limits?.content_types ? { content_types: limits.content_types } : {}),
@@ -572,133 +849,28 @@ export const volumesRoute = new Hono<Env>()
 
   .get('/', wrap(async (c) => {
     const auth = c.get('auth');
+    const want = includes(c, ['limits']);
     const page = await listVolumes(auth.orgId, {
       limit: clampInt(c.req.query('limit'), 50, 1, 200), before: c.req.query('before') || null,
       includeTemporary: boolQ(c.req.query('include_temporary')), q: c.req.query('q') || null,
+      ...(scopedVolumeIds(auth.scopes).length ? { ids: scopedVolumeIds(auth.scopes) } : {}),
     });
     // A connected bucket shows on its volume's row: one query for the page.
     const sources = await sourceViews(auth.orgId, page.volumes.map((v: { id: string }) => v.id));
     if (sources.size) page.volumes = page.volumes.map((v: any) => (sources.has(v.id) ? { ...v, source: sources.get(v.id) } : v));
+    // include=limits: the organization's quotas and use beside the page (the earlier GET /limits).
+    const out: Record<string, unknown> = { ...page, ...(want.has('limits') ? { limits: await orgVolumeLimits(auth) } : {}) };
     // Volumes of the retired engines, read-only, so an owner can see what
     // still awaits import. Never paginated with v1 rows: a separate list.
-    if (boolQ(c.req.query('include_legacy'))) return c.json({ ...page, legacy_volumes: await listLegacyVolumes(auth.orgId) });
-    return c.json(page);
+    if (boolQ(c.req.query('include_legacy'))) out.legacy_volumes = await listLegacyVolumes(auth.orgId);
+    return c.json(out);
   }))
 
-  .get('/limits', wrap(async (c) => {
-    const auth = c.get('auth');
-    const l = volLimits(auth.orgId);
-    // Root disks of sandboxes (vol/rootVolume.ts) are counted apart: they are
-    // not held against max_volumes.
-    // Volume cache entries' own volumes are not held against max_volumes either (cacheVolumeCount).
-    const [{ n, roots }] = await db.execute(sql`
-      SELECT (count(*) FILTER (WHERE mount_path IS DISTINCT FROM '/'))::int - ${cacheVolumeCount(auth.orgId)} AS n, count(*) FILTER (WHERE mount_path = '/')::int AS roots
-        FROM volumes WHERE org_id = ${auth.orgId} AND driver = 'vold' AND deleted_at IS NULL
-    `) as any[];
-    const gib = 1024 ** 3;
-    const rate = volumeFileRate(auth.orgId);
-    // null = unlimited (max_volumes, max_stored_bytes, rates and caps that are off).
-    return c.json({
-      max_volumes: l.volMaxCount, max_bytes_per_volume: l.volMaxGiB * gib, commits_per_minute: l.volCommitsPerMinute,
-      max_stored_bytes: l.volMaxStoredGiB === null ? null : l.volMaxStoredGiB * gib,
-      used_stored_bytes: await orgStoredBytesForLimits(auth.orgId),
-      max_mounts_per_sandbox: l.volMaxMountsPerSandbox, max_total_mounts_per_sandbox: MAX_MOUNTS_PER_SANDBOX,
-      // Always false: a share "node" request on a block volume runs private
-      // and counts toward max_mounts_per_sandbox. Kept for older clients.
-      node_share: false,
-      // The folder-mount cap (sub_path), the same number twice: subdir_max_bytes is its older name.
-      subdir_max_bytes: l.volSubPathMaxBytes, sub_path_max_bytes: l.volSubPathMaxBytes,
-      max_file_bytes: l.volMaxGiB * gib,
-      single_put_max_bytes: SINGLE_PUT_MAX_BYTES,
-      max_request_body_bytes: MAX_REQUEST_BODY_BYTES,
-      upload: {
-        max_files: UPLOAD_MAX_FILES, max_blocks: UPLOAD_MAX_BLOCKS, block_bytes: BLOCK_MAX_BYTES,
-        max_in_progress: UPLOADS_PER_ORG, lease_seconds: Math.round(UPLOAD_LEASE_MS / 1000),
-      },
-      file_requests_per_second: rate > 0 ? rate : null,
-      transfer: orgTransfer(auth.orgId),
-      used_volumes: Number(n),
-      ...(rootVolumeEnabled(auth.orgId) ? { root_volumes: Number(roots) } : {}),
-    });
-  }))
+  .get('/limits', wrap(async (c) => c.json(await orgVolumeLimits(c.get('auth')))))
 
   // Open-or-create by name: 200 with the existing volume, 201 when created.
-  .put('/:v', wrap(async (c) => {
-    const auth = c.get('auth');
-    const name = c.req.param('v');
-    const body = await jsonObjectBody(c.req);
-    // With one sync mode (config.ts oneSyncMode) the sync_mode in the body or
-    // the query is accepted and ignored: a new volume gets vol/service.ts
-    // SYNC_MODE, and an existing one is opened in whatever mode it has (a
-    // volume made before keeps 'git' until the converter moves it), never a 409.
-    const one = oneSyncMode(auth.orgId);
-    const asked = one ? undefined : body.sync_mode ?? c.req.query('sync_mode');
-    const syncMode = one ? undefined : parseSyncMode(asked);
-    if (!one && !syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
-    // The volume's own history retention, for a create; null or absent opens
-    // whatever exists. One that names a retention gets a volume with that
-    // retention or a 409, as for sync_mode: an open never changes it. The
-    // compare is vol/retention.ts openMatches: the mode, a window's numbers,
-    // and max_stored_bytes only when the open names it.
-    const retention = parseRetention(body.retention) ?? null;
-    // Otherwise an open that names a sync_mode gets a volume in that mode or
-    // a 409, never silently the other one: the two modes sync very differently.
-    const mismatch = (v: VolumeRecord) => {
-      // A shared volume takes no setting at all (create and PATCH answer the same).
-      if (retention && isSharedfs(v)) {
-        return new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
-      }
-      if (retention && !openMatches(retention, v.retention)) {
-        return new VolConflict(409, 'retention_mismatch', `volume ${v.name} exists with retention ${JSON.stringify(canonical(v.retention))}, not ${JSON.stringify(canonical(retention))}; change it with PATCH, or open it without retention`,
-          { retention: canonical(v.retention), requested: canonical(retention), volume_id: v.id });
-      }
-      if (one) return null;
-      const have = (v.syncMode ?? 'git') as string;
-      return asked !== undefined && asked !== null && asked !== '' && have !== syncMode
-        ? new VolConflict(409, 'sync_mode_mismatch', `volume ${v.name} exists with sync_mode "${have}", not "${syncMode}"; change it with PATCH, or open it without sync_mode`, { sync_mode: have, requested: syncMode, volume_id: v.id })
-        : null;
-    };
-    const existing = await resolveVolume(auth.orgId, name);
-    if (existing) {
-      const m = mismatch(existing);
-      if (m) throw m;
-      await audit(c, 'volume.open', { resourceType: 'volume', resourceId: existing.id });
-      const counts = await liveMountCounts([existing.id]);
-      return c.json(serializeVolume(existing, counts.get(existing.id) ?? 0), 200);
-    }
-    // The name is taken in another region: opening it here would create a
-    // second, empty volume of the same name that the caller never asked for.
-    await throwIfElsewhere(auth.orgId, name);
-    const blocked = await volumeSpendGate(c);
-    if (blocked) return blocked;
-    // The type as a POST create picks it (vol/sharedfs.ts createFsType), except
-    // that an open naming sync_mode "drive" (the default every open of a drive
-    // sends) is an untyped open, so it gets a shared volume; only "git" asks
-    // for a block volume.
-    const fsType = await createFsType({ type: body.type, ...(asked === 'git' ? { sync_mode: 'git' } : {}), retention }, () => sharedfsServed(db));
-    if (typeof fsType !== 'string' && 'problem' in fsType) return err(c, 400, 'bad_request', fsType.problem);
-    if (typeof fsType !== 'string') {
-      return err(c, 503, 'sharedfs_unavailable', 'no host serves shared volumes right now; retry, or pass "type": "block" for a block volume',
-        { retryable: true, retry_after: 30 });
-    }
-    try {
-      const vol = await createVolume(auth.orgId, { name, syncMode: syncMode ?? undefined, fsType, author: authorOf(auth), retention });
-      await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open', type: fsType, ...(syncMode ? { sync_mode: syncMode } : {}), ...(retention ? { retention } : {}) } });
-      return c.json(serializeVolume(vol), 201);
-    } catch (e) {
-      // Lost a create race to another open of the same name: that one is ours too.
-      if (e instanceof VolConflict && e.code === 'volume_exists') {
-        const again = await resolveVolume(auth.orgId, name);
-        if (again) {
-          const m = mismatch(again);
-          if (m) throw m;
-          await audit(c, 'volume.open', { resourceType: 'volume', resourceId: again.id });
-          return c.json(serializeVolume(again), 200);
-        }
-      }
-      throw e;
-    }
-  }))
+  .put('/:v', wrap(async (c) => openVolume(c, c.req.param('v'), await jsonObjectBody(c.req))))
+
 
   .get('/:v', wrap(async (c) => {
     // The row and everything below it but the bucket and a shared volume's
@@ -710,6 +882,12 @@ export const volumesRoute = new Hono<Env>()
       throw new VolConflict(404, 'volume_not_found', 'volume not found');
     }
     const { vol, stored, folders, durability: dur } = view;
+    // Slower or larger parts, only when asked: the earlier /usage, /convert and /s3-config reads.
+    const want = includes(c, ['usage', 'conversion', 's3_config']);
+    const [scan, conversion] = await Promise.all([
+      want.has('usage') ? usageOf(vol) : null,
+      want.has('conversion') ? conversionOf(vol) : null,
+    ]);
     const source = view.sourceId ? await sourceView(vol.orgId, vol.id) : null;
     const factor = volStoredBytesFactor();
     const size = volumeSizeCap(vol);
@@ -725,9 +903,12 @@ export const volumesRoute = new Hono<Env>()
     // shared commit (or an answer) the row's stay (a drive moved onto a
     // shared volume keeps its block head).
     let head: { head_commit_id: string; last_commit_at: string | null } | null = null;
+    // Where it sits in its branch family, and how deep one may go (a block
+    // volume's forks have no limit: null).
+    let branch: { depth: number; max_depth: number } | null = null;
     if (isSharedfs(vol)) {
       const [m, hc] = await Promise.all([sfsMeter(vol.id).catch(() => null), sfsHeadCommit(vol).catch(() => null)]);
-      if (m) { logical = Number(m.bytes); files = Number(m.files); storedNow = m.stored_exact ? Number(m.stored) : Math.max(stored, Number(m.bytes)); headStamp = m.head ?? null; }
+      if (m) { logical = Number(m.bytes); files = Number(m.files); storedNow = m.stored_exact ? Number(m.stored) : m.fork ? stored : Math.max(stored, Number(m.bytes)); headStamp = m.head ?? null; if (m.max_depth) branch = { depth: Number(m.depth ?? 0), max_depth: Number(m.max_depth) }; }
       if (hc) head = { head_commit_id: hc.id, last_commit_at: hc.at };
     }
     return c.json({
@@ -736,11 +917,16 @@ export const volumesRoute = new Hono<Env>()
       ...dur,
       // The connected bucket, without its keys; null when none is.
       source,
+      branch,
       limits: volumeLimitsOf(vol, factor),
       usage: {
         logical_bytes: logical, free_bytes: Math.max(0, size - logical),
         stored_bytes: storedNow, file_count: files,
+        // include=usage: counted from the files themselves, with when they last changed.
+        ...(scan ? { scan } : {}),
       },
+      ...(conversion ? { conversion } : {}),
+      ...(want.has('s3_config') ? { s3_config: vol.s3Config ?? {} } : {}),
       // Folders sandboxes mount by sub_path, with the size their last derived image counted.
       folders,
       transfer: volumeTransfer(vol.id),
@@ -750,15 +936,26 @@ export const volumesRoute = new Hono<Env>()
   .patch('/:v', wrap(async (c) => {
     const vol = await loadVolume(c);
     const body = await jsonObjectBody(c.req, { allowEmpty: false });
-    // With one sync mode (config.ts oneSyncMode) sync_mode is accepted and
-    // ignored (vol/service.ts updateVolume): a body of only sync_mode changes
-    // nothing and answers 200.
-    if (body.name === undefined && body.sync_mode === undefined && body.durability === undefined && body.retention === undefined) {
-      return err(c, 400, 'bad_request', 'nothing to update: send name, sync_mode, durability and/or retention');
+    // sync_mode is accepted and ignored (vol/service.ts updateVolume): a body
+    // of only sync_mode changes nothing and answers 200.
+    // s3_config: the sections of the volume's S3 settings to set, null removing
+    // one (the earlier PATCH /s3-config, the same code). Applied after the
+    // other fields, so a refused rename leaves the settings as they were.
+    const s3 = body.s3_config;
+    if (s3 !== undefined && (s3 === null || typeof s3 !== 'object' || Array.isArray(s3) || !Object.keys(s3).length)) {
+      return err(c, 400, 'bad_request', 's3_config must be an object naming the sections to set (cors, lifecycle, upload, public_read, mapped_keys); null removes one');
     }
-    // One validated update: a refused rename leaves the sync_mode, the
-    // durability and the retention of the same request unapplied.
-    const r = await updateVolume(vol, { name: body.name, syncMode: body.sync_mode, durability: body.durability, retention: body.retention });
+    const fields = body.name !== undefined || body.sync_mode !== undefined || body.durability !== undefined || body.retention !== undefined;
+    if (!fields && s3 === undefined) {
+      return err(c, 400, 'bad_request', 'nothing to update: send name, durability, retention and/or s3_config');
+    }
+    if (!fields) {
+      const cfg = await patchS3Config(c, vol, s3);
+      return c.json({ ...serializeVolume(vol), ...await volumeDurabilityEffective(vol), s3_config: cfg ?? {} });
+    }
+    // One validated update: a refused rename leaves the durability and the
+    // retention of the same request unapplied.
+    const r = await updateVolume(vol, { name: body.name, durability: body.durability, retention: body.retention });
     if (r.retentionChanged) {
       // From never_expire to a window: the next retention run expires what
       // falls outside it. The entry keeps what the volume had.
@@ -769,13 +966,10 @@ export const volumesRoute = new Hono<Env>()
     if (r.durabilityChanged) {
       await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { durability: r.row.durability } });
     }
-    if (r.syncModeChanged) {
-      await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { sync_mode: r.row.syncMode } });
-      if (r.row.syncMode === 'drive') void scheduleDriveSync(vol.id);
-    }
     if (r.renamed) await audit(c, 'volume.rename', { resourceType: 'volume', resourceId: vol.id, metadata: { from: vol.name, to: r.row.name } });
+    const cfg = s3 === undefined ? undefined : await patchS3Config(c, r.row, s3);
     // The setting is per volume, the level per mount: say what the mounts get.
-    return c.json({ ...serializeVolume(r.row), ...await volumeDurabilityEffective(r.row) });
+    return c.json({ ...serializeVolume(r.row), ...await volumeDurabilityEffective(r.row), ...(cfg === undefined ? {} : { s3_config: cfg ?? {} }) });
   }))
 
   .delete('/:v', wrap(async (c) => {
@@ -804,7 +998,7 @@ export const volumesRoute = new Hono<Env>()
   }))
 
   // ── the volume as an S3 bucket (vol/s3Config.ts) ─────────────────────────
-  // Its CORS rules, lifecycle rules and upload limits. PUT replaces the whole
+  // Its CORS rules, lifecycle rules, upload limits and public_read. PUT replaces the whole
   // configuration ({} or null clears it); PATCH replaces only the sections it
   // names (null removes one), which is what the S3 ?cors and ?lifecycle calls
   // send.
@@ -816,47 +1010,59 @@ export const volumesRoute = new Hono<Env>()
   .put('/:v/s3-config', wrap(async (c) => {
     const vol = await loadVolume(c);
     const cfg = parseS3ConfigOr400(await jsonObjectBody(c.req));
-    await db.update(volumes).set({ s3Config: cfg }).where(eq(volumes.id, vol.id));
+    await checkMappingSlots(vol, cfg?.mapped_keys);
+    const [saved] = await db.update(volumes).set({ s3Config: cfg })
+      .where(and(eq(volumes.id, vol.id), retainMappings(cfg))).returning({ id: volumes.id });
+    if (!saved) throw mappingConflict();
     forgetCorsLookups();
-    await audit(c, 'volume.s3_config', { resourceType: 'volume', resourceId: vol.id, metadata: { s3_config: cfg } });
+    await audit(c, 'volume.s3_config', { resourceType: 'volume', resourceId: vol.id, metadata: { s3_config: cfg?.mapped_keys ? { ...cfg, mapped_keys: cfg.mapped_keys.length } : cfg } });
     return c.json(cfg ?? {});
   }))
 
   .patch('/:v/s3-config', wrap(async (c) => {
     const vol = await loadVolume(c);
-    const body = await jsonObjectBody(c.req, { allowEmpty: false });
-    const parsed = parseS3ConfigOr400(Object.fromEntries(Object.entries(body).filter(([, v]) => v !== null)));
-    // One statement: a concurrent PATCH of another section (PutBucketCors
-    // beside PutBucketLifecycleConfiguration) keeps its own.
-    const set: Record<string, unknown> = {};
-    const drop: string[] = [];
-    for (const k of ['cors', 'lifecycle', 'upload'] as const) {
-      if (!(k in body)) continue;
-      if (parsed?.[k] !== undefined) set[k] = parsed[k]; else drop.push(k);
-    }
-    const [row] = await db.update(volumes).set({
-      s3Config: sql`nullif((coalesce(${volumes.s3Config}, '{}'::jsonb) - ${`{${drop.join(",")}}`}::text[]) || ${JSON.stringify(set)}::jsonb, '{}'::jsonb)`,
-    }).where(eq(volumes.id, vol.id)).returning({ s3Config: volumes.s3Config });
-    const cfg = (row?.s3Config ?? null) as S3Config | null;
-    forgetCorsLookups();
-    await audit(c, 'volume.s3_config', { resourceType: 'volume', resourceId: vol.id, metadata: { s3_config: cfg } });
-    return c.json(cfg ?? {});
+    return c.json((await patchS3Config(c, vol, await jsonObjectBody(c.req, { allowEmpty: false }))) ?? {});
   }))
 
   // ── a connected bucket (vol/source) ──────────────────────────────────────
   .get('/:v/source', wrap(async (c) => {
     const vol = await loadVolume(c);
+    const want = includes(c, ['runs']);
     const view = await sourceView(vol.orgId, vol.id);
     if (!view) return err(c, 404, 'source_not_found', 'no bucket is connected to this volume');
-    return c.json(view);
+    if (!want.has('runs')) return c.json(view);
+    // include=runs: its sync runs, newest first (the earlier GET /source/runs).
+    const s = await sourceOf(vol.orgId, vol.id);
+    return c.json({ ...view, runs: s ? await listRuns(s.id, clampInt(c.req.query('limit'), 20, 1, 100)) : [] });
   }))
 
   .post('/:v/source', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
+    // A body without dry_run takes the earlier path unchanged: the spend gate,
+    // then the same body checks and messages.
+    const early = await jsonObjectBody(c.req).catch(() => null);
+    const { dry_run: dryRaw, ...raw } = early ?? {};
+    // dry_run: test a bucket and save nothing. With no bucket named, the
+    // connected one's stored keys (the earlier POST /source/test).
+    if (boolField(dryRaw, 'dry_run')) {
+      const limited = sourceProbeLimited(c);
+      if (limited) return limited;
+      if (!Object.keys(raw).length) return testConnectedSource(c, vol);
+      const input = normalizeSourceInput(raw);
+      try {
+        const r = await testSource(input);
+        await audit(c, 'volume.source.test', { resourceType: 'volume', resourceId: vol.id, metadata: { ...sourceAudit(input), outcome: 'ok' } });
+        return c.json(r);
+      } catch (e) {
+        await audit(c, 'volume.source.test', { resourceType: 'volume', resourceId: vol.id, metadata: { ...sourceAudit(input), outcome: e instanceof SourceError ? e.code : 'error' } });
+        throw e;
+      }
+    }
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
-    const input = normalizeSourceInput(await jsonObjectBody(c.req, { allowEmpty: false }));
+    const { dry_run: _ignored, ...body } = await jsonObjectBody(c.req, { allowEmpty: false });
+    const input = normalizeSourceInput(body);
     const limited = sourceProbeLimited(c);
     if (limited) return limited;
     const view = await connectSource(auth.orgId, vol.id, input, actorId(auth));
@@ -876,16 +1082,7 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const limited = sourceProbeLimited(c);
     if (limited) return limited;
-    const s = await sourceOf(vol.orgId, vol.id);
-    if (!s) return err(c, 404, 'source_not_found', 'no bucket is connected to this volume');
-    try {
-      const r = await testSource({ provider: s.provider as any, endpoint: s.endpoint, region: s.region, bucket: s.bucket, prefix: s.prefix, keys: openSourceKeys(s) });
-      await audit(c, 'volume.source.test', { resourceType: 'volume', resourceId: vol.id, metadata: { source_id: s.id, outcome: 'ok' } });
-      return c.json(r);
-    } catch (e) {
-      await audit(c, 'volume.source.test', { resourceType: 'volume', resourceId: vol.id, metadata: { source_id: s.id, outcome: e instanceof SourceError ? e.code : 'error' } });
-      throw e;
-    }
+    return testConnectedSource(c, vol);
   }))
 
   .post('/:v/source/sync', wrap(async (c) => {
@@ -942,14 +1139,7 @@ export const volumesRoute = new Hono<Env>()
   // What a volume holds now and when it last changed, one shape for both
   // types. A block volume answers from its head commit; a shared volume has
   // no commits, so its files are counted (vol/sharedfsFiles.ts sharedfsUsage).
-  .get('/:v/usage', wrap(async (c) => {
-    const vol = await loadVolume(c);
-    if (isSharedfs(vol)) return c.json(await sharedfsUsage(vol.id));
-    return c.json({
-      used_bytes: Number(vol.logicalBytes), file_count: Number(vol.fileCount),
-      last_change_at: vol.lastCommitAt ? new Date(vol.lastCommitAt).toISOString() : null, too_large: false,
-    });
-  }))
+  .get('/:v/usage', wrap(async (c) => c.json(await usageOf(await loadVolume(c)))))
 
   // Why a volume is stuck: its gateway lock, open intents, merge queue,
   // mounts and fast-acked blocks, with a verdict (vol/health.ts). Read-only:
@@ -1156,12 +1346,42 @@ export const volumesRoute = new Hono<Env>()
       await audit(c, 'volume.restore', { resourceType: 'volume', resourceId: vol.id, metadata: { to: body.to, path: `/${rpath}`, commit_id: r.commit.id } });
       return c.json({ ...r.commit, restore: r.restore });
     }
-    if (rpath !== '') return err(c, 422, 'block_unsupported', 'a block volume restores whole: restore without path, or copy the path from the commit');
+    if (rpath !== '') return err(c, 422, 'block_unsupported', 'a Disk restores whole: restore without path, or copy the path from the commit');
     const to = await pinnable(vol, await resolveOr404(vol, body.to), { auth, paced: true });
     const row = await restoreVolume(vol, to, authorOf(auth, said));
     await audit(c, 'volume.restore', { resourceType: 'volume', resourceId: vol.id, metadata: { to: to.id, commit_id: row.id } });
     return c.json(serializeCommit(row));
   }))
+
+  // POST /:v/convert {"to": "shared" | "block", "dry_run"?}: convert the
+  // volume between block and shared, live and in place (vol/convertVolume.ts,
+  // the admin's drive-to-shared engine both ways): same id, name, size and
+  // mount paths. 202 with the run; GET reads it. A volume the move would
+  // refuse answers its code here, before anything runs. dry_run answers the
+  // same checks and starts nothing.
+  .post('/:v/convert', wrap(async (c) => {
+    const auth = c.get('auth') as AuthCtx;
+    const vol = await loadVolume(c);
+    const body = await jsonObjectBody(cappedText(c.req.raw));
+    const { isConvertTarget, CONVERT_TARGETS_TEXT } = await import('../vol/convertTargets');
+    if (!isConvertTarget(body.to)) return err(c, 400, 'bad_request', `to must be ${CONVERT_TARGETS_TEXT}`);
+    const to = body.to;
+    const dryRun = boolField(body.dry_run, 'dry_run');
+    const { convertRefusal, startConvertRun } = await import('../vol/convertVolume');
+    const refused = await convertRefusal(vol, to);
+    if (refused) {
+      if (!dryRun) await audit(c, 'volume.convert', { resourceType: 'volume', resourceId: vol.id, status: 'denied', metadata: { to, code: refused.code } });
+      throw refused;
+    }
+    if (dryRun) {
+      return c.json({ dry_run: true, volume_id: vol.id, to, eligible: true, logical_bytes: Number(vol.logicalBytes), file_count: Number(vol.fileCount) });
+    }
+    const run = await startConvertRun(vol, to, { createdBy: actorId(auth) });
+    await audit(c, 'volume.convert', { resourceType: 'volume', resourceId: vol.id, metadata: { to, run_id: run.id }, sync: true });
+    return c.json(run, 202);
+  }))
+
+  .get('/:v/convert', wrap(async (c) => c.json(await conversionOf(await loadVolume(c)))))
 
   .post('/:v/fork', wrap(async (c) => {
     const auth = c.get('auth');
@@ -1310,22 +1530,15 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_BLOCK_ONLY);
     const at = await refForRead(vol, c.req.query('at'));
-    const path = normalizeVolPath(c.req.query('path') ?? '/');
-    hideLostFound(path);
-    const u = await measureFolder(vol, at, path);
-    const cap = subPathMaxBytes(vol);
     c.header('X-Pt-Commit', at.id);
-    return c.json({
-      path: `/${path}`, commit_id: at.id, type: u.kind === 'missing' ? null : u.kind,
-      bytes: u.bytes, files: u.files, dirs: u.dirs, complete: u.complete, stopped: u.stopped,
-      sub_path_max_bytes: cap,
-      // A sub_path mount needs a directory (a missing one starts empty); any size mounts.
-      mountable: u.kind !== 'file' && path !== '',
-    });
+    return c.json(await folderUsageOf(vol, at, c.req.query('path') ?? '/'));
   }))
 
   .get('/:v/files/stat', wrap(async (c) => {
     const vol = await loadVolume(c);
+    // include=usage: a folder's size against the folder-mount cap (Disks).
+    const want = includes(c, ['usage']);
+    if (want.has('usage') && isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_BLOCK_ONLY);
     if (isSharedfs(vol) && !blockRef(vol, c.req.query('at'))) {
       const path = normalizeVolPath(c.req.query('path'));
       const atQ = c.req.query('at');
@@ -1337,7 +1550,7 @@ export const volumesRoute = new Hono<Env>()
     hideLostFound(path);
     const res = await statFile(vol, at, path);
     c.header('X-Pt-Commit', at.id);
-    return c.json(res);
+    return c.json(want.has('usage') ? { ...res, usage: await folderUsageOf(vol, at, c.req.query('path') ?? '/') } : res);
   }))
 
   .get('/:v/files/content', wrap(async (c) => {
@@ -1619,25 +1832,65 @@ export const volumesRoute = new Hono<Env>()
   .delete('/:v/files', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
+    // Many paths of a block volume, removed in one commit: only a sender in
+    // this process names them (internalRequest.ts; the S3 API's DeleteObjects).
+    const together = internalRemovals(c.req.raw);
+    if (together) {
+      if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_BLOCK_ONLY);
+      const paths = together.map((p) => {
+        const path = normalizeVolPath(p);
+        if (!path) throw new VolConflict(400, 'bad_request', 'the volume root cannot be removed');
+        assertNotLostFound(path);
+        return path;
+      });
+      const r = await withVolumeWriteSlot(vol.id, () => removeFiles(vol, authorOf(auth, attributionFromQuery(() => undefined)), paths));
+      await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { paths: paths.length, commit_id: r.commitId } });
+      return c.json({ outcome: 'removed', commit_id: r.commitId, kept: r.kept.map(apiPath) });
+    }
     const path = normalizeVolPath(c.req.query('path'));
+    const expected = c.req.header('x-pt-if-version');
+    if (expected !== undefined && (!expected || boolQ(c.req.query('recursive')))) return err(c, 400, 'bad_request', 'expected a file version');
     if (!path) return err(c, 400, 'bad_request', 'the volume root cannot be removed');
     const said = attributionFromQuery((k) => c.req.query(k));
     if (isSharedfs(vol)) {
       assertNoSharedAttribution(said);
       const recursive = boolQ(c.req.query('recursive'));
-      const r = await sfsFiles.remove(vol.id, `/${path}`, recursive);
+      const r = await sfsFiles.remove(vol.id, `/${path}`, recursive, { expected });
       // a folder's removal counts the folder: what was in it is not known here
       await versionSharedfsWrite(vol.id, r.stamp, { changed: 0, deleted: 1, truncated: recursive });
       await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
       return c.json({ outcome: 'removed', commit_id: r.stamp, stamp: r.stamp, path: `/${path}` });
     }
     assertNotLostFound(path);
-    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth, said), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]));
+    const r = await withVolumeWriteSlot(vol.id, () => expected
+      ? removeIfVersion(vol, authorOf(auth, said), path, expected)
+      : mutateFiles(vol, authorOf(auth, said), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]));
     await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }));
 
 /** An S3 configuration body, or a 400 naming what is wrong with it. */
+// Never silently reinterpret an existing file or drop a key on concurrent
+// configuration edits. The containment check runs in the UPDATE itself.
+const retainMappings = (cfg: S3Config | null) =>
+  sql`coalesce(${volumes.s3Config}->'mapped_keys', '[]'::jsonb) <@ ${JSON.stringify(cfg?.mapped_keys ?? [])}::jsonb`;
+const mappingConflict = () => new VolConflict(409, 'conflict', 'keep all existing mapped_keys when updating S3 configuration');
+
+async function checkMappingSlots(vol: VolumeRecord, keys?: string[]) {
+  for (const key of keys ?? []) {
+    if (vol.s3Config?.mapped_keys?.includes(key)) continue;
+    const name = mappedName(key);
+    try {
+      if (isSharedfs(vol)) await sfsFiles.stat(vol.id, '/' + name);
+      else await statFile(vol, await refForRead(vol, undefined), name);
+    } catch (e) {
+      if ((e instanceof VolConflict || e instanceof GatewayError) && e.status === 404) continue;
+      throw e;
+    }
+    throw new VolConflict(409, 'conflict', 'a mapped key would shadow an existing volume entry');
+  }
+}
+
 function parseS3ConfigOr400(v: unknown): S3Config | null {
   try {
     return parseS3Config(v);
@@ -1667,6 +1920,7 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
   const ifMatch = c.req.header('if-match')?.trim().replace(/^W\//, '').replace(/^"|"$/g, '');
   // '*' is any existing file: the file API checks it (and a version) in the
   // rename that installs the write, so a missing file is never created.
+  if (c.req.header('if-match') !== undefined && (!ifMatch || ifMatch === 'absent')) return err(c, 412, 'precondition_failed', 'invalid file version');
   const cond = ifMatch ? ifMatch : overwrite ? undefined : 'absent';
   // Without a declared length the body is buffered, bounded by the block cap.
   const body: ReadableStream<Uint8Array> | Uint8Array = len === undefined
@@ -1723,10 +1977,10 @@ async function assertSharedfsRoom(vol: VolumeRecord, size: number): Promise<void
 // STREAMED_BODY_MAX_BYTES.
 
 /** Routes a shared volume answers 422 on: they work on block commits. */
-const SHAREDFS_BLOCK_ONLY = 'this works on block volumes only; on a shared volume write files with PUT /files/content and create folders with POST /files/folder';
+const SHAREDFS_BLOCK_ONLY = 'this works on Disks only; on a Drive write files with PUT /files/content and create folders with POST /files/folder';
 
 /** Routes a block volume answers 422 on: they change a shared volume's files in place. */
-const SHAREDFS_ONLY = 'this works on shared volumes only; a block volume changes by commits (PUT /files/content, the upload protocol)';
+const SHAREDFS_ONLY = 'this works on Drives only; a Disk changes by commits (PUT /files/content, the upload protocol)';
 
 /**
  * Commit, pull, tag, restore and fork on a shared volume. The host's volume
@@ -1734,7 +1988,7 @@ const SHAREDFS_ONLY = 'this works on shared volumes only; a block volume changes
  * come back as a detached mount (404), and the rest found no commit "head"
  * (404); the answer is given here instead.
  */
-const SHAREDFS_NO_COMMITS = 'a shared volume has no pull: every write is live on every mount already';
+const SHAREDFS_NO_COMMITS = 'a Drive has no pull: every write is live on every mount already';
 
 /**
  * A mount of a shared volume. Only such a mount is node-shared
@@ -1909,6 +2163,12 @@ async function loadSandbox(c: any) {
   const sbx = await sandboxRow(c);
   if (!sbx || sbx.deletedAt) throw new VolConflict(404, 'sandbox_not_found', 'sandbox not found');
   return sbx;
+}
+
+/** What a sandbox that runs an app mounts is its release's to say, not a caller's. */
+async function notAnAppVm(sbx: typeof sandboxes.$inferSelect): Promise<void> {
+  const app = await (await import('../apps/platform')).appOfVm(sbx);
+  if (app) throw new VolConflict(409, 'managed_by_app', `this sandbox runs an app: change the app's volumes instead (PATCH /v1/apps/${app})`, { app_id: app });
 }
 
 /**
@@ -2130,6 +2390,7 @@ async function sealedVolumeGate(c: any, next: () => Promise<void>) {
 }
 
 export const sandboxVolumesRoute = new Hono<Env>()
+  .use('/:id/volumes/*', markDeprecated)
   .use('/:id/volumes', sealedVolumeGate)
   .use('/:id/volumes/*', sealedVolumeGate)
   .use('/:id/layout', sealedVolumeGate)
@@ -2176,10 +2437,12 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // order the checks below make.
     const liveP = findSandboxMount(sbx.id, mountPath);
     const hostP = hostVolFacts(sbx.hostId);
-    liveP.catch(() => {}); hostP.catch(() => {});
+    const ownP = notAnAppVm(sbx);
+    liveP.catch(() => {}); hostP.catch(() => {}); ownP.catch(() => {});
     if ((await templateVolumeSupport(sbx.templateId)) === false) {
       return err(c, 409, 'template_lacks_volume_support', "this sandbox's template was built before volumes were available; build a new template from any image (for example `pt template build my-template --image ubuntu:24.04 --wait`) and create the sandbox from it; see the Templates docs", { template_id: sbx.templateId });
     }
+    await ownP;
     const ref = mountRef(body.ref, readOnly, 'ref');
     const subdir = normalizeSubdir(body.subdir);
     const share = parseShare(body.share);
@@ -2215,7 +2478,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // A shared volume is served by the host's shared-volume client: a host
     // without one cannot attach it (sharedfsBootEntry refuses it at boot too).
     if (prepared?.sharedfs && !hostServesSharedfs(hostFacts)) {
-      const why = "this sandbox's host does not serve shared volumes right now; retry, or attach it with \"required\": false";
+      const why = "this sandbox's host does not serve Drives right now; retry, or attach it with \"required\": false";
       if (required) return err(c, 503, 'sharedfs_unavailable', why, { retryable: true, retry_after: 30 });
       held = await holdFor(auth.orgId, spec, withHoldCode(new VolConflict(503, 'sharedfs_unavailable', why), 'host_cannot_mount'), mayWriteVolumes(auth));
       prepared = undefined;
@@ -2453,7 +2716,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
 
   .delete('/:id/volumes/:mount', wrap(async (c) => {
     const sbx = await loadSandbox(c);
-    const m = await findSandboxMount(sbx.id, mountParam(c));
+    const [m] = await Promise.all([findSandboxMount(sbx.id, mountParam(c)), notAnAppVm(sbx)]);
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
     if (m.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');
@@ -2640,7 +2903,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
           if (cur.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');
           if (sbx.state !== 'running' || !sbx.hostId || cur.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
           if (cur.pinnedCommitId) throw new VolConflict(409, 'conflict', 'this mount is pinned to a ref; detach it and mount the new ref instead');
-          if (cur.shareEffective === 'node') throw new VolConflict(409, 'conflict', 'this mount is a shared volume: every write is live on every mount, so there is nothing to pull');
+          if (cur.shareEffective === 'node') throw new VolConflict(409, 'conflict', 'this mount is a Drive: every write is live on every mount, so there is nothing to pull');
           const [vol] = await db.select().from(volumes).where(eq(volumes.id, cur.volumeId)).limit(1);
           const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
           if (!vol || !head) return err(c, 404, 'volume_not_found', 'volume not found');

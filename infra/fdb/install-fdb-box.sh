@@ -6,7 +6,8 @@
 #   infra/fdb/install-fdb-box.sh --private-ip 10.0.0.1 --allow-cidr 10.0.0.0/22 \
 #       --cluster-file /root/fdb.cluster [--configure-new] [--yes] \
 #       [--log-dev /dev/nvme0n1p3 --data-dev /dev/nvme1n1p3] [--fdb-cpus "0-11 16-27"] \
-#       [--ntp ntp.example] --ssh-from 203.0.113.7/32 [--ssh-from ...] [--sentry-dsn-from <a host's host.env copy>]
+#       [--ntp ntp.example] --ssh-from 203.0.113.7/32 [--ssh-from ...] [--fdb-client 10.0.8.2 ...] \
+#       [--sentry-dsn-from <a host's host.env copy>]
 #   infra/fdb/install-fdb-box.sh ... --render DIR   # write every file under DIR, touch nothing
 #
 # The box: Scaleway EM-I220E-NVMe (AMD EPYC 8124P, 16 cores / 32 threads, one
@@ -36,7 +37,8 @@
 #          drop; established traffic, ICMP, DHCP replies, SSH from --ssh-from
 #          (required outside --render) and FDB/metad ports from --allow-cidr;
 #        inet platinum_fdb (platinum-fdb-firewall.service): FDB (4500-4509)
-#          and metad (7600-7602) ports only from --allow-cidr
+#          only from the cluster file's coordinators and each --fdb-client (a
+#          metad off these boxes), metad (7600-7602) only from --allow-cidr
 #   7. the watch timer (fdb-watch.sh) and /etc/platinum/fdb-box.env
 #   8. --configure-new (first box only, after all three are installed):
 #      `configure new $FDB_CONFIGURE_NEW` (lib.sh) if the database has no
@@ -66,11 +68,12 @@ FDB_LOG_TAG=install-fdb-box
 
 PRIVATE_IP="" CLUSTER_SRC="" CONFIGURE_NEW=0 YES=0 RENDER="" ENV_FROM=""
 LOG_DEV="" DATA_DEV="" FDB_CPUS="0-11 16-27"
-ALLOW=() NTP=() SSH=()
+ALLOW=() NTP=() SSH=() FDB_CLIENT=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --private-ip) PRIVATE_IP=$2; shift 2 ;;
     --allow-cidr) ALLOW+=("$2"); shift 2 ;;
+    --fdb-client) FDB_CLIENT+=("$2"); shift 2 ;;
     --cluster-file) CLUSTER_SRC=$2; shift 2 ;;
     --configure-new) CONFIGURE_NEW=1; shift ;;
     --yes) YES=1; shift ;;
@@ -90,6 +93,7 @@ cidr_ok() { [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]; }
 [ "${#ALLOW[@]}" -gt 0 ] || fdb_die "--allow-cidr is required (the private network the other boxes, hosts and control plane use)"
 for c in "${ALLOW[@]}"; do cidr_ok "$c" || fdb_die "--allow-cidr $c is not an IPv4 CIDR"; done
 for c in ${SSH[@]+"${SSH[@]}"}; do cidr_ok "$c" || fdb_die "--ssh-from $c is not an IPv4 CIDR"; done
+for c in ${FDB_CLIENT[@]+"${FDB_CLIENT[@]}"}; do [[ "$c" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || fdb_die "--fdb-client $c is not an IPv4 address"; done
 # The base firewall drops every other input: without --ssh-from a real install
 # would lock SSH out.
 if [ -z "$RENDER" ] && [ "${#SSH[@]}" = 0 ]; then fdb_die "--ssh-from is required (the base firewall drops SSH from anywhere else)"; fi
@@ -313,6 +317,11 @@ printf '[Unit]\nRequiresMountsFor=%s %s\nRequires=%s\nAfter=%s\n\n[Service]\nCPU
 
 # --- 6. firewall -------------------------------------------------------------------
 allow_set=$(IFS=,; echo "${ALLOW[*]}")
+# FoundationDB's own ports answer only the cluster's boxes (the coordinators of
+# the cluster file) and each --fdb-client: a metad that runs off these boxes
+# (the US metad runs on its control plane). Hosts and the control plane talk to
+# metad (7600-7602), never to FoundationDB, so they get no route to it.
+fdb_peers=$( { echo "${CLUSTER_LINE#*@}" | tr ',' '\n' | sed 's/:.*//'; printf '%s\n' ${FDB_CLIENT[@]+"${FDB_CLIENT[@]}"}; } | grep . | sort -u | paste -sd, -)
 ssh_rule="" ssh_accept="    tcp dport 22 accept"
 if [ -n "$SSH_FROM" ]; then
   ssh_rule="    tcp dport 22 ip saddr != { $SSH_FROM, $allow_set } drop"
@@ -346,15 +355,17 @@ EOF
 cat <<EOF | put 0644 /etc/platinum/fdb-firewall.nft || true
 #!/usr/sbin/nft -f
 # Rendered by infra/fdb/install-fdb-box.sh, loaded by platinum-fdb-firewall.service.
-# FoundationDB (4500-4509) and metad (7600 ops, 7601 chunks, 7602 file API)
-# answer only the private network; metad's own -allow filters again.
+# FoundationDB (4500-4509) answers only the cluster's boxes (the cluster file's
+# coordinators); metad (7600 ops, 7601 chunks, 7602 file API) answers the
+# private network (hosts, control plane), and metad's own -allow filters again.
 table inet platinum_fdb
 delete table inet platinum_fdb
 table inet platinum_fdb {
   chain input {
     type filter hook input priority filter - 5; policy accept;
     iif lo accept
-    tcp dport { 4500-4509, 7600-7602 } ip saddr { $allow_set } accept
+    tcp dport 4500-4509 ip saddr { $fdb_peers } accept
+    tcp dport 7600-7602 ip saddr { $allow_set } accept
     tcp dport { 4500-4509, 7600-7602 } drop
 $ssh_rule
   }

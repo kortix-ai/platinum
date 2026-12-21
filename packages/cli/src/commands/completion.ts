@@ -15,7 +15,7 @@ const TOP = ['login', 'logout', 'configure', 'whoami', 'sandbox', 'shell', 'vol'
 const SUB: Record<string, string[]> = {
   secret: ['create', 'list', 'ls', 'get', 'update', 'rotate', 'rm', 'delete', 'bind', 'unbind'],
   vol: ['create', 'list', 'info', 'mounts', 'delete', 'rename', 'limits', 'ls', 'cat', 'cp', 'mv', 'rm',
-    'log', 'tag', 'restore', 'fork', 'commit', 'pull', 'status'],
+    'log', 'tag', 'restore', 'fork', 'convert', 'commit', 'pull', 'status'],
   browser: ['create', 'list', 'ls', 'get', 'pause', 'resume', 'cdp-url', 'save-profile', 'profile', 'rm', 'delete', 'events'],
 };
 

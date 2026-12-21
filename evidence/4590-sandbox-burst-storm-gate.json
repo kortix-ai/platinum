@@ -1,0 +1,68 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-burst-storm-gate",
+  "pr": 4590,
+  "commit": "96676069449b3f5cfe7ce6c7882232114879554a",
+  "claim": "A granted org's create storm (8+ creates under way: in flight, or arrived in 2 s) gets no burst vCPUs; on Prod c100 tti scored 59.8-72.2 with the burst, 74.7-76.6 without.",
+  "metrics": [
+    {
+      "name": "c100 tti score, burst on every create (what a storm got before this gate) vs no burst (a storm's creates now)",
+      "unit": "score mean",
+      "before": 67.97,
+      "after": 75.73,
+      "n_before": 3,
+      "n_after": 4,
+      "where": "prod",
+      "source": "operator's Prod A/B on bench-lab (client mirror, sandboxBurstVcpus 4), ABBA 2026-12-15 06:08-06:20Z: burst on 59.8, 71.9, 72.2 (the full suite's run); burst off 75.6, 74.7, 76.0, 76.6"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.burstVcpus.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=a migrated Postgres 16 bun test ./src/api/sandboxes.burstVcpus.int.test.ts (bun 1.4.2): 4 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With burstStormed forced to false in api/sandboxes.ts: the storm case fails, 6 of 6 concurrent creates burst where 2 should (limits.sandbox_burst_storm_creates 3); counting requests in flight only (storm = inFlight in createStorm.ts): 6 of 6 creates sent one after another inside the window burst where 2 should"
+    },
+    {
+      "id": "apps/api/src/sandboxBurstVcpus.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/sandboxBurstVcpus.test.ts (bun 1.4.2): 11 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main the storm test fails to load createStorm.ts and sandboxBurstStormed is not exported by config.ts"
+    },
+    {
+      "id": "verify/giga/checks_sandbox_burst_vcpus.py::sandbox.burst_vcpus",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_sandbox_burst_vcpus: 8 pass (the registered burst check, one create at a time, so below any storm). Live: the lane's per-PR dynamic run.",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "96676069449b3f5cfe7ce6c7882232114879554a",
+      "result": "pass",
+      "detail": "On this commit: apps/api tsc --noEmit exits 0; 11 burst unit tests and 88 config and scheduler unit tests pass; the burst (4), fewer-round-trips (11), create-env-by-ref (3) and sandboxPreferHosts (7) integration tests pass on a migrated Postgres 16.",
+      "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=4096 bun x tsc --noEmit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the gate on Dev: a 20-create burst with nproc 1 against a lone create with nproc 4",
+      "why": "Dev's control plane runs main until this merges; measured right after merge and posted on the PR"
+    },
+    {
+      "what": "Prod c100 tti with the grant on and this gate",
+      "why": "needs a Production release, the owner's"
+    }
+  ],
+  "rollback": "Set limits.sandbox_burst_storm_creates to 1000 (no storm is ever counted) or revert the PR; orgs without sandboxBurstVcpus are unaffected either way.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4590",
+    "apps/api/src/createStorm.ts"
+  ]
+}

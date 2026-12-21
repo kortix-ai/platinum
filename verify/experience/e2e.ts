@@ -1163,6 +1163,11 @@ async function r19Scale(): Promise<void> {
     const m = v.auto_stop_minutes ?? v.autoStopMinutes ?? v.auto_stop_interval;
     return { ok: m === 30, detail: `auto_stop ${m}` };
   });
+  await check('R28', 'the primary never sleeps by itself (founder, 2026-12-12)', async () => {
+    const v = await api('GET', `/v1/sandboxes/${(await mustBox(BOX)).id}`);
+    const m = v.auto_stop_minutes ?? v.autoStopMinutes ?? v.auto_stop_interval;
+    return { ok: m === 0, detail: `auto_stop ${m}` };
+  });
   for (const n of [`${BOX}-1`, `${BOX}-2`]) {
     await check('R5', `${n}: running, carries /work and the home`, async () => {
       const b = await mustBox(n);

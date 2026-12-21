@@ -6,7 +6,7 @@ description: Read, write, search and watch files in a running sandbox over HTTP.
 
 The filesystem API reads, writes, searches and watches files in a sandbox. Use it to move code and data in and out without a shell or network setup.
 
-Browse files in the **Files** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes). Every call needs a `running` sandbox. All paths are absolute.
+Every call needs a `running` sandbox, and every path is absolute. Browse the same files in the **Files** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes).
 
 ## Quickstart
 
@@ -71,6 +71,8 @@ curl "$PT_API_URL/v1/sandboxes/$ID/files?path=/workspace/app.py" \
 ```
 
 A write creates missing parent directories and replaces the whole file. There is no append. A new file gets mode `0644`, and an existing file keeps its mode. Over REST, `mode` sets octal bits on any write.
+
+The SDKs send a body over 64 MiB in parts and join them in the sandbox. Over REST, `stream=true` writes the file while it uploads. Use it only for a file you delete when the upload fails: a failed upload leaves it partly written. A plain write leaves the file alone until the whole body has arrived.
 
 Move files over 256 MiB through a [volume](volumes.md), or download them from inside the sandbox with [exec](exec.md).
 

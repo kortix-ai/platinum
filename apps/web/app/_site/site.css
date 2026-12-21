@@ -219,10 +219,10 @@ html[data-pt-theme='light'] .landing-root .pt-foot-status[data-level='major_outa
 @media (hover: hover) and (pointer: fine) { .landing-root .pt-foot-theme button:hover { color: var(--pt-100); } }
 
 @media (min-width: 768px) {
-  .landing-root .pt-site-foot-in { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .landing-root .pt-site-foot-in { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (min-width: 1024px) {
-  .landing-root .pt-site-foot-in { grid-template-columns: minmax(0, 1.5fr) repeat(4, minmax(0, 1fr)); padding-top: 80px; padding-bottom: 72px; }
+  .landing-root .pt-site-foot-in { grid-template-columns: minmax(0, 1.5fr) repeat(5, minmax(0, 1fr)); padding-top: 80px; padding-bottom: 72px; }
   .landing-root .pt-site-foot-brand { grid-column: auto; min-height: 100%; }
 }
 /* the base row's hairline runs the full width; its contents stay in the column */
@@ -250,3 +250,12 @@ html[data-pt-theme='light'] .landing-root .pt-foot-status[data-level='major_outa
 @media (hover: hover) and (pointer: fine) {
   .landing-root .pt-site-foot-legal a:hover { color: var(--pt-100); }
 }
+.landing-root .pt-site-star { align-items: center; gap: 6px; }
+
+/* Products menu: what is coming, under the products (lib/coming.ts) */
+.landing-root .pt-site-coming { margin-top: 18px; padding-top: 16px; border-top: var(--pt-hair); }
+.landing-root .pt-site-coming-h { display: block; font-size: 12px; color: var(--pt-500); margin-bottom: 10px; }
+.landing-root .pt-site-coming ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 8px 24px; }
+.landing-root .pt-site-coming li { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; color: var(--pt-200); }
+.landing-root .pt-site-coming-tag { font-size: 11px; color: var(--pt-500); }
+.landing-root .pt-site-coming-tag[data-stage='Early access'] { color: var(--pt-accent); }

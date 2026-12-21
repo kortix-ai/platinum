@@ -14,15 +14,14 @@ const pt = (f: typeof fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock'
 
 async function registered(permissions: Permission[]): Promise<string[]> {
   const { client, close } = await connectServer(pt(routeMock([]).fetch), { permissions });
-  // Browser tools are not in a published release yet, so the docs leave them out.
-  const names = (await client.listTools()).tools.map((t) => t.name).filter((n) => !n.startsWith('browser_')).sort();
+  // Browser tools ship in published releases (pt 0.11.0) and on the hosted endpoint, so the docs list them too.
+  const names = (await client.listTools()).tools.map((t) => t.name).sort();
   await close();
   return names;
 }
 
 describe('docs/agents.md tool table', () => {
-  // solve only registers browser tools.
-  for (const group of ALL_PERMISSIONS.filter((g) => g !== 'solve')) {
+  for (const group of ALL_PERMISSIONS) {
     it(`the ${group} row names exactly the tools the ${group} group registers`, async () => {
       const row = DOC.split('\n').find((l) => l.startsWith(`| \`${group}\` |`));
       expect(row, `docs/agents.md has a row for ${group}`).toBeTruthy();

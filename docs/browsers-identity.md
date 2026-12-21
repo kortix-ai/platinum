@@ -5,7 +5,18 @@ sidebarTitle: Fingerprint & proxies
 description: Set the desktop a browser presents, route its traffic through a proxy, and sign its requests.
 ---
 
-Every browser presents one consistent desktop Chrome, and you choose where its traffic leaves from. This page shows how to set the fingerprint, use a proxy, sign requests with Web Bot Auth, and let the browser click Cloudflare Turnstile. All four are set at create and cannot be changed later. Your organization's signing keys are managed on their own.
+Every browser presents one consistent desktop Chrome, and you choose where its traffic leaves from. Set the fingerprint, the proxy and request signing at create. They cannot change later.
+
+| To | Use |
+| --- | --- |
+| Present a desktop that matches the exit address | [`fingerprint`](#set-the-fingerprint) |
+| Send traffic through your own proxy | [`proxy: { server }`](#route-through-your-own-proxy) |
+| Leave from a residential address | [`proxy: { type: "managed" }`](#use-the-managed-residential-proxy) |
+| Tell sites the browser is a signed agent | [`web_bot_auth`](#sign-requests-with-web-bot-auth) |
+| Click Cloudflare Turnstile checkboxes, at no charge | [`solve_captchas`](#let-the-browser-click-turnstile) |
+| Keep pages from telling a CDP client is attached | [Console events off](#hide-the-cdp-client), the default |
+
+To solve every kind of CAPTCHA, see [Solve CAPTCHAs](browsers-captcha.md). To let the browser choose its network by itself, see [Auto mode](browsers-auto.md).
 
 ## Set the fingerprint
 
@@ -14,12 +25,16 @@ Pass `fingerprint` at create. Without it, the browser presents a US desktop on L
 The user agent and client hints agree with the platform and never say `HeadlessChrome`. The browser also reports a screen and window size, core and memory counts, a WebGL GPU, languages, a locale and a timezone. The same values hold in every page, frame and worker.
 
 ```ts
-// POST /v1/browsers with this field in the body (see the curl tab).
+const browser = await client.browsers.create({
+  profile_id: "bpf_01...",
+  fingerprint: { country: "DE", platform: "windows" },
+});
 ```
 ```python
-# POST /v1/browsers with this field in the body (see the curl tab).
+browser = client.browsers.create(profile_id="bpf_01...", fingerprint={"country": "DE", "platform": "windows"})
 ```
 ```bash
+# pt browser create has no --fingerprint flag. Send the body with pt api.
 pt api POST /v1/browsers -d '{"profile_id": "bpf_01...", "fingerprint": {"country": "DE", "platform": "windows"}}'
 ```
 ```curl
@@ -52,7 +67,7 @@ Never use `windows` or `mac` for a site behind DataDome (its block page is answe
 Where Platinum turns it on for an organization, a browser with `captcha` set switches its platform by itself for a site that refuses the one it presents, and loads the page again: to `linux` when DataDome's device check bans a `windows` or `mac` browser, and to `windows` when a site refuses a Linux desktop's user agent ("your browser looks like an automated program"). The user agent and its client hints, `navigator.platform`, the WebGL GPU and the speech voices change; the window, screen and fonts the browser started with stay, and your client keeps its connection and its tabs. It switches once per site and at most twice per browser, never while a person has the browser, and never for a browser from a [saved profile](browsers-profiles.md) or one given saved logins. Your organization's later browsers start each site on the platform that passed there, for 24 hours.
 
 ```ts
-// POST /v1/browsers with this field in the body (see the curl tab).
+const browser = await client.browsers.create({ fingerprint: { platform: "windows" } });
 ```
 ```python
 browser = client.browsers.create(fingerprint={"platform": "windows"})
@@ -90,13 +105,20 @@ Route a browser through your own HTTP, HTTPS or SOCKS5 proxy by passing `proxy` 
 4. Click **Create**.
 
 ```ts
-// POST /v1/browsers with this field in the body (see the curl tab).
+const browser = await client.browsers.create({
+  proxy: { server: "socks5://proxy.example.com:1080", username: "me", password: process.env.PROXY_PASSWORD, country: "DE" },
+});
 ```
 ```python
-# POST /v1/browsers with this field in the body (see the curl tab).
+import os
+
+browser = client.browsers.create(proxy={
+    "server": "socks5://proxy.example.com:1080", "username": "me",
+    "password": os.environ["PROXY_PASSWORD"], "country": "DE",
+})
 ```
 ```bash
-# create.json holds the same body as the curl tab.
+# create.json holds the same body as the curl tab. pt browser create has no --proxy flag.
 pt api POST /v1/browsers -d @create.json
 ```
 ```curl
@@ -118,13 +140,13 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 
 ## Use the managed residential proxy
 
-Use Platinum's residential proxy by passing `proxy` with `type: "managed"`. It is the same proxy that sandboxes use with [`network.residential_proxy`](networking.md). `country` picks the exit country.
+Use Platinum's residential proxy by passing `proxy` with `type: "managed"`. It is the same proxy that sandboxes use with [`network.residential_proxy`](residential-proxy.md). `country` picks the exit country.
 
 ```ts
-// POST /v1/browsers with this field in the body (see the curl tab).
+const browser = await client.browsers.create({ proxy: { type: "managed", country: "US" } });
 ```
 ```python
-# POST /v1/browsers with this field in the body (see the curl tab).
+browser = client.browsers.create(proxy={"type": "managed", "country": "US"})
 ```
 ```bash
 pt api POST /v1/browsers -d '{"proxy": {"type": "managed", "country": "US"}}'
@@ -338,13 +360,13 @@ curl -X DELETE "$PT_API_URL/v1/browsers/signing-keys/$KEY_ID" -H "Authorization:
 
 ## Let the browser click Turnstile
 
-Create the browser with `solve_captchas: true` to have it click the checkbox of a Cloudflare Turnstile widget or challenge page by itself. It works with Playwright, Puppeteer or no client at all. Your code just waits for the page.
+Create the browser with `solve_captchas: true` to have it click the checkbox of a Cloudflare Turnstile widget or challenge page by itself. It works with Playwright, Puppeteer or no client at all. Your code waits for the page.
 
 ```ts
-// POST /v1/browsers with this field in the body (see the curl tab).
+const browser = await client.browsers.create({ solve_captchas: true, proxy: { type: "managed", country: "US" } });
 ```
 ```python
-# POST /v1/browsers with this field in the body (see the curl tab).
+browser = client.browsers.create(solve_captchas=True, proxy={"type": "managed", "country": "US"})
 ```
 ```bash
 pt api POST /v1/browsers -d '{"solve_captchas": true, "proxy": {"type": "managed", "country": "US"}}'
@@ -371,6 +393,37 @@ How the browser clicks:
 Reads of the browser return `"solve_captchas": true`. It cannot be combined with `web_bot_auth` or `"fingerprint": false`. An organization creates at most 20 browsers with `solve_captchas` an hour in each region, deleted ones included.
 
 On Dev, headless browsers with `solve_captchas` and a client that never clicked passed the Turnstile widget 30 of 30 times and the challenge page 38 of 40 times.
+
+## Hide the CDP client
+
+With console events off, the default, a page cannot tell that a CDP client is attached. Playwright and Puppeteer turn on Chrome's `Runtime` domain for every page, and Chrome then copies every console call's arguments for the client. A page that logs a large object and times it sees that cost, so detection sites report "CDP detected". The browser answers the `Runtime` domain for your client instead, so the copying never happens.
+
+What your client sees with console events off:
+
+- No console calls (`console.log` and the like) and no uncaught errors from the page.
+- A function you expose (`exposeFunction`, `exposeBinding`) is a JavaScript stand-in for the first moments of each new document. Calls the page makes then reach your client right after, in order. A page that leaves the document within those moments loses those calls.
+- Execution contexts have no `uniqueId`.
+
+With [`console_events: true`](browsers.md#console-events), pages can tell that a client is attached. A page your client opens with its URL in one step (`Target.createTarget` with a `url`, not `newPage()` then `goto()`) can also run its first document before the fingerprint is in place. Your client's commands reach the browser exactly as sent, so a mouse event with no `force` reads `pressure` 0 even with human-like input on.
+
+### Match Chrome's defaults
+
+Two more sets of changes make a page see what it would see in Chrome. Both are off by default, and Platinum turns them on per organization. They apply to browsers created after that, headless and headful.
+
+The first set makes some things wait for a user gesture, as in Chrome:
+
+- A popup opens, and media plays with sound, only after a gesture. A click your client sends is one. So is an evaluate with `userGesture: true`, which Playwright and Puppeteer send. A raw `Runtime.evaluate` without it gets `null` from `window.open`.
+- A headless page that scrolls shows a 15 px scrollbar, as a headful one does. Screenshots keep their size.
+- A frame from another site stores its data apart, keyed by the site that embeds it. A [saved profile](browsers-profiles.md) keeps each site's own storage, not what a site stored inside another site's frame.
+- A page can change its history at most 200 times in 10 seconds.
+- Pages get the WebMCP interfaces (`ModelContext`, `WebMCPEvent`) only with Chrome's origin trial token. The `WebMCP` CDP domain still answers your client.
+
+The second set includes the first, and adds:
+
+- Code your client runs in a page carries none of its library's names. A stack read inside your `evaluate` shows no `UtilityScript` (Playwright) and no `pptr:` script URL (Puppeteer).
+- With a `windows` or `mac` fingerprint, `CompressionStream("gzip")` names that system in its header, as Chrome there does.
+
+Some things stay the browser's own whatever the fingerprint: `navigator.gpu.requestAdapter()` resolves `null`, and with a `windows` or `mac` fingerprint the CSS system colors are Linux's.
 
 ## Errors
 

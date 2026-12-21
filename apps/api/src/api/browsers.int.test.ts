@@ -3076,6 +3076,65 @@ dbTest('live images: on for the org, an in-class create takes the live template 
   }
 }, 60_000);
 
+dbTest('live images on any CPU: granted to the org, hosts that are not Intel with RDRAND serve, and the summed env asks the guest to reseed; the grant without live images, or for another org, changes nothing', async () => {
+  const { __setConfigValueForTest } = await import('../config');
+  const { __setFleetForTest, liveTemplateName } = await import('../browsers/liveImage');
+  await setFlag(true);
+  bootState = 'running'; via = 'restore';
+  await pg`UPDATE templates SET state = 'deprecated' WHERE org_id IS NULL AND name LIKE 'live-browser-%'`;
+  const host = await makeHost(pg, { state: 'ready' });
+  const live = await makeTemplate(pg);
+  moreTemplates.push(live);
+  await pg`UPDATE templates SET name = ${liveTemplateName('us-en-bare', new Date(Date.now() - 3_600_000))}, org_id = NULL, state = 'ready',
+             created_at = now() - interval '1 hour' WHERE id = ${live}`;
+  await pg`UPDATE hosts SET metadata = ${pg.json({ snapshotTemplates: [{ name: `stateful-${live}` }] })} WHERE id = ${host}`;
+  const created = async () => {
+    calls.length = 0;
+    const r = await call(orgA, 'POST', '/v1/browsers', {});
+    expect(r.status).toBe(201);
+    const c = calls.find((x) => x.method === 'POST' && x.path === '/')!.body;
+    await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+    return c;
+  };
+  const anyCpu = (c: { envVars?: Record<string, string> }) => c.envVars?.PT_BROWSER_LIVE_ANY_CPU;
+  // Every ready host is AMD (none qualifies).
+  __setFleetForTest([false, false]);
+  try {
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { browserLiveImage: true } });
+    expect((await created()).template).toBe(templateId);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { browserLiveImageAnyCpu: true } });
+    expect((await created()).template).toBe(templateId);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { browserLiveImage: true }, [orgB]: { browserLiveImageAnyCpu: true } });
+    expect((await created()).template).toBe(templateId);
+    // Both for the org: the live template, and the guest is asked to reseed (in the whole-env sum).
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { browserLiveImage: true, browserLiveImageAnyCpu: true } });
+    const c = await created();
+    expect(c.template).toBe(live);
+    expect(c.envVars).toMatchObject({ PT_BROWSER_LIVE: '1', PT_BROWSER_LIVE_ANY_CPU: '1', PT_BROWSER_START: '2' });
+    const { PT_BROWSER_SUM: _s, ...rest } = c.envVars;
+    expect(c.envVars).toEqual(withEnvSum(rest));
+    // The flag grants it to every org that has live images.
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgA]: { browserLiveImage: true } });
+    __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE_ANY_CPU, true);
+    expect(anyCpu(await created())).toBe('1');
+    // No ready host at all: the regular template, granted or not.
+    __setFleetForTest([]);
+    expect((await created()).template).toBe(templateId);
+    // Intel hosts: live either way; the guest reseeds only when granted.
+    __setFleetForTest([true]);
+    expect(anyCpu(await created())).toBe('1');
+    __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE_ANY_CPU, undefined);
+    const i = await created();
+    expect(i.template).toBe(live);
+    expect(anyCpu(i)).toBeUndefined();
+  } finally {
+    for (const k of [K.ORG_OVERRIDES, K.BROWSERS_LIVE_IMAGE_ANY_CPU]) __setConfigValueForTest(k, undefined);
+    __setFleetForTest(null);
+    via = 'cold-boot';
+    await pg`DELETE FROM hosts WHERE id = ${host}`;
+  }
+}, 60_000);
+
 dbTest('live images: a live template gone between the lookup and the create (404, 409): the browser starts on the regular template, with the env of a create without live images', async () => {
   const { __setConfigValueForTest } = await import('../config');
   const { __setFleetForTest, liveTemplateName } = await import('../browsers/liveImage');

@@ -97,6 +97,16 @@ describe('buildLogsForCompletion', () => {
     expect(out).toContain('host agent journal');
   });
 
+  test('a log as long as the most a host sends is marked as cut, once; a shorter one, or one with its heading, never', () => {
+    const full = 'x'.repeat(32 * 1024);
+    for (const done of [true, false]) {
+      expect(buildLogsForCompletion(done, full, 'boom')).toStartWith('…(truncated)…\nxxx');
+      expect(buildLogsForCompletion(done, `…(truncated)…\n${full}`, 'boom')).toStartWith('…(truncated)…\nxxx');
+      expect(buildLogsForCompletion(done, full.slice(1), 'boom')).toStartWith('xxx');
+      expect(buildLogsForCompletion(done, `---- podman build ----\n${full}`, 'boom')).toStartWith('---- podman');
+    }
+  });
+
   test('success passes the log through untouched, null when empty', () => {
     expect(buildLogsForCompletion(true, 'built ok')).toBe('built ok');
     expect(buildLogsForCompletion(true, '')).toBeNull();
@@ -758,4 +768,16 @@ test('only terminal failures a host can cause count against the host', () => {
   for (const p of TERMINAL_BUILD_PATTERNS) expect(isDeterministicInputFailure(null, p.sample), p.name).toBe(!p.host);
   // A RUN step exiting 1 is retried, and broken egress looks exactly like it.
   expect(isDeterministicInputFailure(null, 'Error: building at STEP "RUN apt-get update": while running runtime: exit status 1')).toBe(false);
+});
+
+// Prod 2026-12-14: uploads named .tar.gz that were not gzip, as the host words it now.
+test('an upload that is not gzip is the tenant\'s and is not retried; a broken stream is ours', () => {
+  const key = 'build-contexts/01M9SCTPXW4PGJNGATHBG7CXXZ-effdce053d37d360.tar.gz';
+  const patch = `template.patch: stage files[0] (${key}): gunzip ${key}: `;
+  for (const msg of [`${patch}gzip: invalid header`, 'extract build context: gunzip build context: gzip: invalid header: ']) {
+    expect(isTenantBuildFault(msg, null), msg).toBe(true);
+    expect(isTerminalBuildFailure(msg, null), msg).toBe(true);
+  }
+  expect(isTenantBuildFault(`${patch}unexpected EOF`, null)).toBe(false);
+  expect(isTenantBuildFault('template.patch: materialize source rootfs (template=tpl_1): gunzip chunk: gzip: invalid header', null)).toBe(false);
 });

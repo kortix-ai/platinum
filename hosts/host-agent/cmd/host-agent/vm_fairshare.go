@@ -82,6 +82,9 @@ const (
 	envNetFairGuestPct  = "PT_NET_FAIR_GUEST_PCT"
 	envNetFairFloorMbps = "PT_NET_FAIR_FLOOR_MBPS"
 	envNetFairTxMbps    = "PT_NET_FAIR_TX_MBPS"
+	// envNetFairBatch=1 lets attaches that queue together share one tc run
+	// (fairAttach). Unset, every attach runs tc on its own, as before.
+	envNetFairBatch = "PT_NET_FAIR_BATCH"
 
 	fairTxDev = "pt-fair-tx" // the IFB guest TX is shaped on
 
@@ -203,8 +206,8 @@ func htbRates(rate, ceil uint64) string {
 }
 
 // fairHostCmds builds the host qdiscs. haveTx/haveRx say whether the HTB roots
-// already exist (an agent restart): they are then kept, with their per-guest
-// classes, and only the shared classes are re-set to c.
+// already exist: they are then kept and only the shared classes are re-set to
+// c. At an agent start they never do (fairResetHostQdiscs runs first).
 func fairHostCmds(c *fairShareCfg, haveTx, haveRx bool) []string {
 	var cmds []string
 	add := func(dev string, major int, have bool, defCeil uint64) {
@@ -330,19 +333,50 @@ var (
 // skip whose link still exists, and drops entries whose link is gone (the
 // orphan-TAP reaper deletes links without teardownTAP). fairMu held.
 func fairLiveIDsLocked(skip string) []uint16 {
+	return fairLiveIDsExceptLocked(map[string]bool{skip: true})
+}
+
+// fairLiveIDsExceptLocked is fairLiveIDsLocked for a set of TAPs to skip: the
+// TAPs of one attach batch. fairMu held.
+//
+// A dropped entry's class, fq_codel and RX filter go with it here, unless a
+// live TAP holds the same id. Its own detach cannot do it: teardownTAPOrdered
+// deletes the link first and only then waits for fairMu, so in a burst another
+// attach or detach takes fairMu in between, lands here, and drops the entry;
+// the detach then finds nothing in fairTaps and returns. Before this, every
+// such guest left its entries for good: a 100-create burst on prod
+// pt-us-east-fast-1 (2026-12-20) left 124 of them, each with its filter and
+// both classes, and a lone create and delete left none.
+func fairLiveIDsExceptLocked(skip map[string]bool) []uint16 {
 	seen := map[uint16]bool{}
-	var ids []uint16
+	var ids, gone []uint16
 	for tap, id := range fairTaps {
-		if tap == skip {
+		if skip[tap] {
 			continue
 		}
 		if !fairLinkExists(tap) {
 			delete(fairTaps, tap)
+			gone = append(gone, id)
 			continue
 		}
 		if !seen[id] {
 			seen[id] = true
 			ids = append(ids, id)
+		}
+	}
+	if len(gone) > 0 && fairActive.Load() != nil {
+		var cmds []string
+		dropped := map[uint16]bool{}
+		for _, id := range gone {
+			// A TAP of this batch (skip) may be about to take the id: its own
+			// lines replace the classes after these deletes, in the same order.
+			if !seen[id] && !dropped[id] {
+				dropped[id] = true
+				cmds = append(cmds, fairUntapCmds(id)...)
+			}
+		}
+		if len(cmds) > 0 {
+			tcRunAll(cmds) // best effort, as in fairShareDetachTap
 		}
 	}
 	return ids
@@ -363,7 +397,18 @@ var fairTapRedirects = func(tap string) bool {
 // RX filter are re-set. A fresh TAP (createTapLink, setupTAPDetached) never has
 // one. fairMu is held across tc so a detach of the same class id (a guest
 // address reused before the old TAP's teardown) cannot delete the classes
-// between this tc run and the bookkeeping below.
+// between a tc run and the bookkeeping after it.
+//
+// Attaches that arrive together go to tc together (group commit). Every attach
+// queues itself, then takes fairMu; whoever holds it runs every queued attach
+// in ONE tc batch, and the others find their answer waiting when they get the
+// lock. One tc process per attach, all serialized on fairMu, is what a burst
+// used to wait for: tc is a fork and exec, ~15 ms on a busy host, so 80
+// restores landing at once queued for up to 1.2 s each in tapup= (Prod OVH
+// pt-us-east-fast-1, a c100, 2026-12-19: tapup p50 583 ms, p90 1,182 ms,
+// against 5 ms before fair sharing). A lone attach is a batch of one and runs
+// exactly as before. Only with PT_NET_FAIR_BATCH=1: otherwise nothing queues,
+// and each attach takes fairMu and runs its own tc, as before batching.
 func fairAttach(tap, mac string, recovered bool) error {
 	c := fairActive.Load()
 	if c == nil {
@@ -373,12 +418,170 @@ func fairAttach(tap, mac string, recovered bool) error {
 	if err != nil {
 		return err
 	}
-	keepRedirect := recovered && fairTapRedirects(tap)
+	r := &fairAttachReq{tap: tap, mac: mac, id: id, keepRedirect: recovered && fairTapRedirects(tap), done: make(chan error, 1)}
+	if !fairBatchOn() {
+		// The old path, unchanged: each attach its own tc run, and it returns as
+		// soon as that run is done, not after the ones queued with it.
+		fairMu.Lock()
+		defer fairMu.Unlock()
+		return fairAttachOneLocked(c, r)
+	}
+	fairQueueMu.Lock()
+	fairQueue = append(fairQueue, r)
+	fairQueueMu.Unlock()
 	fairMu.Lock()
 	defer fairMu.Unlock()
+	// A holder of fairMu before us may have taken this attach in its batch: it
+	// answers before it lets go of fairMu, so the answer is here now or never
+	// will be without us.
+	select {
+	case err := <-r.done:
+		return err
+	default:
+	}
+	fairQueueMu.Lock()
+	batch := fairQueue
+	fairQueue = nil
+	fairQueueMu.Unlock()
+	// Whatever happens in the batch (a panic a caller recovers included), every
+	// other request in it is answered before fairMu goes: one left unanswered
+	// would hold its goroutine on <-done with fairMu, and every later attach and
+	// detach behind it. done is buffered and only its owner reads it, after it
+	// holds fairMu, so another request's empty done here is one the batch did
+	// not answer. Ours is read below, before this runs: it is skipped.
+	defer func() {
+		for _, q := range batch {
+			if q == r {
+				continue
+			}
+			select {
+			case q.done <- fmt.Errorf("fair-share: attach %s: its batch stopped before answering it", q.tap):
+			default:
+			}
+		}
+	}()
+	fairAttachBatchLocked(c, batch)
+	return <-r.done
+}
+
+// fairAttachReq is one attach waiting in fairQueue.
+type fairAttachReq struct {
+	tap, mac     string
+	id           uint16
+	keepRedirect bool
+	done         chan error // buffered: the batch answers without waiting
+}
+
+var (
+	// fairQueueMu guards fairQueue, the attaches waiting for fairMu. It is held
+	// only to append or to take the whole queue, never across tc.
+	fairQueueMu sync.Mutex
+	fairQueue   []*fairAttachReq
+)
+
+// fairAttachBatchLocked attaches every request of batch and answers each on its
+// done channel. Admission is per request, in queue order, exactly as one
+// attach after another would decide it; the floor is the one the last admitted
+// guest sets, which is where one-by-one attaches would leave every class. The
+// others are lowered first, then each new guest is added at that floor, so
+// the floors never add up past the budget, not even between two lines. If the
+// batch fails, tc does not say whose line it was: every admitted request is
+// then attached again on its own (fairAttachOneLocked), which answers it with
+// its own error and undoes its own part, as before batching. fairMu held.
+func fairAttachBatchLocked(c *fairShareCfg, batch []*fairAttachReq) {
+	if len(batch) == 1 {
+		batch[0].done <- fairAttachOneLocked(c, batch[0])
+		return
+	}
+	skip := make(map[string]bool, len(batch))
+	for _, r := range batch {
+		skip[r.tap] = true
+	}
+	others := fairLiveIDsExceptLocked(skip)
+	ids := make(map[uint16]bool, len(others)+len(batch))
+	for _, o := range others {
+		ids[o] = true
+	}
+	var admitted []*fairAttachReq
+	var floor uint64
+	guests := 0 // n of the last admitted request
+	for _, r := range batch {
+		n := len(ids)
+		if !ids[r.id] {
+			n++
+		}
+		if fairStartupGuests > n {
+			n = fairStartupGuests
+		}
+		f := fairFloorFor(c, n)
+		if f == 0 {
+			r.done <- fmt.Errorf("fair-share: attach %s refused: %d guests cannot each get 1 Mb/s of the %d Mb/s guest budget", r.tap, n, c.GuestMbps)
+			continue
+		}
+		ids[r.id] = true
+		admitted = append(admitted, r)
+		floor, guests = f, n
+	}
+	if len(admitted) == 0 {
+		return
+	}
+	var cmds []string
+	if floor != fairFloorSet {
+		cmds = fairRescaleCmds(c, others, floor)
+		if floor < c.FloorMbps {
+			log.Printf("[host-agent] fair-share: %d guests: floor lowered from %d to %d Mb/s each so all floors fit the %d Mb/s guest budget",
+				guests, c.FloorMbps, floor, c.GuestMbps)
+		}
+	}
+	for _, r := range admitted {
+		tapCmds := fairTapCmds(c, r.tap, r.mac, r.id, floor)
+		if r.keepRedirect {
+			tapCmds = tapCmds[:len(tapCmds)-2]
+		}
+		cmds = append(cmds, tapCmds...)
+	}
+	out, err := tcRun(cmds)
+	if err == nil {
+		for _, r := range admitted {
+			fairTaps[r.tap] = r.id
+		}
+		fairFloorSet = floor
+		for _, r := range admitted {
+			r.done <- nil
+		}
+		return
+	}
+	fairFloorSet = 0 // the batch stopped part way: re-set every floor next time
+	log.Printf("[host-agent] fair-share: a batch of %d attaches failed, attaching them one by one: %v: %s", len(admitted), err, strings.TrimSpace(string(out)))
+	// The lines that did apply hold classes at the batch's floor, sized for
+	// all its guests. One by one, the first retries would count fewer guests
+	// and raise every class back up while those are still there, past the
+	// budget; so they are sized for the batch's count, as at an agent start
+	// (fairStartupGuests). Floors rise again with the next detach.
+	prev := fairStartupGuests
+	if guests > fairStartupGuests {
+		fairStartupGuests = guests
+	}
+	defer func() { fairStartupGuests = prev }()
+	for _, r := range admitted {
+		// The batch may have added this TAP's redirect before it stopped, and a
+		// matchall cannot be replaced: keep one that is there.
+		r.keepRedirect = r.keepRedirect || fairTapRedirects(r.tap)
+		r.done <- fairAttachOneLocked(c, r)
+	}
+}
+
+// fairBatchOn reports PT_NET_FAIR_BATCH=1, read at each batch so a test or an
+// agent restart with the line removed turns it off.
+func fairBatchOn() bool { return strings.TrimSpace(os.Getenv(envNetFairBatch)) == "1" }
+
+// fairAttachOneLocked attaches one TAP on its own: one tc batch for it alone.
+// fairMu held.
+func fairAttachOneLocked(c *fairShareCfg, r *fairAttachReq) error {
 	// Admission. This guest's id joins the others' (a reused id adds none),
 	// and every floor is sized so all of them plus the default class fit the
 	// budget.
+	tap, mac, id := r.tap, r.mac, r.id
 	others := fairLiveIDsLocked(tap)
 	held := false
 	for _, o := range others {
@@ -406,7 +609,7 @@ func fairAttach(tap, mac string, recovered bool) error {
 		}
 	}
 	tapCmds := fairTapCmds(c, tap, mac, id, floor)
-	if keepRedirect {
+	if r.keepRedirect {
 		tapCmds = tapCmds[:len(tapCmds)-2] // the TAP's clsact and redirect are there
 	}
 	if out, err := tcRun(append(cmds, tapCmds...)); err != nil {
@@ -475,8 +678,9 @@ func fairShareDetachTap(tap string) {
 // fairLinkExists is linkExists, a var for tests.
 var fairLinkExists = linkExists
 
-// fairShareStartup installs (or, after a restart, keeps and re-sets) the host
-// qdiscs and attaches every recovered guest. Called once, after
+// fairShareStartup installs the host qdiscs fresh (after a restart, it first
+// deletes the ones an earlier run left) and attaches every recovered guest,
+// held ones included. Called once, after
 // recoverRunningVMs and before the poll loop starts any VM.
 func fairShareStartup() {
 	c := fairShareFromEnv()
@@ -486,6 +690,18 @@ func fairShareStartup() {
 			go fairOffRetryLoop()
 		}
 		return
+	}
+	// Start from fresh host qdiscs. The ones an earlier run left hold a class,
+	// a fq_codel and a filter for every guest that went away without a detach
+	// this agent could see (one gone while it was down, a TAP replaced under a
+	// name the map still held): fairShareDetachTap only deletes what fairTaps
+	// knows. Nothing ever removed them, and every tc change on those devices
+	// pays for them: prod pt-us-east-fast-1 on 2026-12-20 held 5,292 RX and
+	// 4,786 TX classes for 3 live guests, and a 100-create burst's tapup= was
+	// p50 461 / p90 646 ms there against 3 ms on a host without sharing. The
+	// recovered guests are attached again just below.
+	if rx, tx := fairResetHostQdiscs(); rx+tx > 0 {
+		log.Printf("[host-agent] fair-share: started from fresh host qdiscs (dropped %d RX and %d TX classes an earlier run left)", rx, tx)
 	}
 	if err := fairShareInstallHost(c); err != nil {
 		log.Printf("[host-agent] WARN fair-share: %v: sharing stays OFF, guests keep %s", err, envVMNetMbps)
@@ -506,6 +722,19 @@ func fairShareStartup() {
 		}
 	}
 	vmsMu.Unlock()
+	// Guests held after a failed startup probe (recovery_pending.go) are still
+	// running and are not in vms[] yet; nothing attaches them later, and the
+	// reset above took their classes, so they are attached here too.
+	held := map[string]bool{}
+	for _, t := range live {
+		held[t.tap] = true
+	}
+	for _, p := range pendingBindings() {
+		if !held[p.tap] {
+			held[p.tap] = true
+			live = append(live, tm{p.tap, p.mac})
+		}
+	}
 	var up []tm
 	for _, t := range live {
 		if linkExists(t.tap) {
@@ -651,6 +880,29 @@ var fairRemoveRxRoot = func() {
 	if strings.Contains(tcShow("qdisc", "show", "dev", bridgeName, "root"), fmt.Sprintf("htb %d:", fairRxMajor)) {
 		exec.Command("tc", "qdisc", "del", "dev", bridgeName, "root").Run()
 	}
+}
+
+// fairResetHostQdiscs deletes both fair-share roots, each only if it is ours,
+// and reports how many classes each held. It keeps the IFB: a live guest's TAP
+// redirects into it, and its root comes back with fairShareInstallHost. A var
+// for tests.
+var fairResetHostQdiscs = func() (rx, tx int) {
+	del := func(dev string, major int) int {
+		if !strings.Contains(tcShow("qdisc", "show", "dev", dev, "root"), fmt.Sprintf("htb %d:", major)) {
+			return 0
+		}
+		n := strings.Count(tcShow("class", "show", "dev", dev), "class htb ")
+		if out, err := exec.Command("tc", "qdisc", "del", "dev", dev, "root").CombinedOutput(); err != nil {
+			log.Printf("[host-agent] WARN fair-share: tc qdisc del dev %s root: %v: %s", dev, err, strings.TrimSpace(string(out)))
+			return 0
+		}
+		return n
+	}
+	rx = del(bridgeName, fairRxMajor)
+	if fairLinkExists(fairTxDev) {
+		tx = del(fairTxDev, fairTxMajor)
+	}
+	return rx, tx
 }
 
 // fairRemoveHost deletes the RX root and the IFB. A var for tests.

@@ -368,6 +368,9 @@ func (a *landApplier) txn(name string, part []landChange, events, finish bool, e
 		ct := newCacheTx(tx)
 		c := &txc{v: v, k: v.k, tx: ct, req: &wire2.Req{}, cid: a.cid, ep: a.ep, now: time.Now().UnixNano(), batch: true}
 		cc := &txc{v: cv, k: cv.k, tx: ct, req: &wire2.Req{}, now: c.now}
+		if err := c.roCheck(); err != nil {
+			return nil, err
+		}
 		var lfs [2]leaseFut
 		for i, vol := range []*Volume{v, cv} {
 			lfs[i] = leaseGet(ct, vol.k, wire2.RootIno, true)

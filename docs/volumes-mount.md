@@ -2,10 +2,10 @@
 icon: FloppyDisk
 sidebarTitle: Mount on your machine
 title: Mount a volume on your machine
-description: Mount a volume as a folder on Linux or macOS. A shared volume mounts read-write and shows changes from everywhere else within seconds.
+description: Mount a volume as a folder on Linux or macOS. A Drive mounts read-write and shows changes from everywhere else within seconds.
 ---
 
-Mount any volume as a folder on your own Linux or macOS machine. Edit it with your usual tools. A shared volume is read-write and live: sandboxes and other machines see your saved files, and you see theirs, within seconds.
+`pt vol mount` mounts a volume as a folder on your Linux or macOS machine. Edit its files with your usual tools. A Drive mounts read-write and live: sandboxes and other machines see your saved files, and you see theirs, within seconds.
 
 ```bash
 pt vol mount data ~/data          # mounts and returns
@@ -27,7 +27,7 @@ pt vol unmount ~/data             # saves pending writes, then unmounts
 ## Mount a volume
 
 ```bash
-pt vol mount data ~/data                    # read-write (shared volume)
+pt vol mount data ~/data                    # read-write (Drive)
 pt vol mount data ~/data --read-only        # never writes
 pt vol mount data ~/data-v1 --at v1         # a tag or commit, read-only
 pt vol mount data ~/data --foreground       # stays attached; Ctrl-C unmounts
@@ -39,9 +39,9 @@ How a volume mounts depends on its type and your key:
 
 | Volume | Mount |
 | --- | --- |
-| Shared | Read-write, live |
-| Shared, with `--at` | Read-only, as of that version |
-| Block | Read-only, as of its head when you mount it |
+| Drive | Read-write, live |
+| Drive, with `--at` | Read-only, as of that version |
+| Disk | Read-only, as of its head when you mount it |
 | Any, with a key limited to `volumes:read` | Read-only |
 
 ## Unmount
@@ -80,7 +80,7 @@ Two machines writing the same file at once do not merge. The last one to save wi
 
 ## Run ptfs yourself
 
-`ptfs` takes its key from `PT_API_KEY`, or from the `default` entry of `~/.config/platinum/credentials` that `pt login` writes. It never accepts a key as an argument.
+`ptfs` takes its key from `PT_API_KEY`, or from the `default` entry (`--profile`) of `~/.config/platinum/credentials` that `pt login` writes. It never accepts a key as an argument.
 
 ```bash
 export PT_API_KEY=pt_live_...
@@ -98,6 +98,8 @@ ptfs unmount ~/data
 | `--nfs` | on for macOS | Linux: serve over NFS loopback instead of FUSE. Mounting NFS on Linux needs root. |
 | `--cache DIR`, `--cache-max-mb` | user cache folder, 10240 | Content cache |
 | `--rate`, `--concurrency` | 20, 8 | Requests per second and in flight |
+| `--profile` | `default` | The entry of `~/.config/platinum/credentials` to use |
+| `--keep-owner` | off | Show the volume's own owner and group instead of yours |
 
 ## Troubleshooting
 
@@ -105,7 +107,7 @@ ptfs unmount ~/data
 | --- | --- |
 | `fusermount3: not found` or `/dev/fuse` missing | Install `fuse3`. In a container, run with `--device /dev/fuse` and the `SYS_ADMIN` capability. |
 | `is not empty` | Mount on an empty folder |
-| `Read-only file system` on write | The volume is a block volume, you passed `--at` or `--read-only`, or your key may only read |
+| `Read-only file system` on write | The volume is a Disk, you passed `--at` or `--read-only`, or your key may only read |
 | `Resource busy` on unmount | A program has a file open there. Find it with `lsof +D ~/data`. |
 | A change from elsewhere does not show | Wait for the refresh interval. Then reopen the file. |
 | `No space left on device` on save | The volume or your organization is full. The bytes stay on your machine while the mount runs. |

@@ -18,7 +18,8 @@ const { loadConfig } = await import('../config');
 const { hasGo, startTestMetad } = await import('../test/sharedfsMetad');
 const { volumesRoute } = await import('./volumes');
 const { volumeS3Front, volumeS3Credential } = await import('./volumeS3');
-const { internalAuth } = await import('../internalRequest');
+const { internalAuth, internalRequest } = await import('../internalRequest');
+const { auditSafetyNet, flushAudit } = await import('../audit');
 const { checksumOf } = await import('../s3Checksum');
 
 const pg = intPg();
@@ -36,6 +37,7 @@ app.use('/v1/*', async (c, next) => {
   c.set('auth', a);
   await next();
 });
+app.use('/v1/*', auditSafetyNet);
 app.route('/v1/volumes', volumesRoute);
 
 async function orgWithKey(): Promise<{ org: string; keyId: string; s3: InstanceType<typeof AwsClient> }> {
@@ -130,6 +132,106 @@ dbTest('an API key\'s S3 credential drives its org\'s shared volume: write, read
   expect(await code(await call(s3, 'GET', `/${b}?list-type=2`))).toBe('NoSuchBucket');
 }, 60_000);
 
+dbTest('mapped S3 keys preserve long filenames and slash objects alongside ordinary children', async () => {
+  if (!hasGo) return;
+  const { org, keyId, s3 } = await orgWithKey();
+  const b = `s3mapped-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const folder = 'photos/';
+  const stem = folder + 'x'.repeat(252);
+  const long = stem + '1.jpg';
+  // A 255-byte physical cursor falls inside the 4-byte code point.
+  const boundary = stem + '€';
+  const unicode = stem + '🌈.jpg';
+  const child = folder + 'child';
+  const object = (method: string, key: string, body?: string) => call(s3, method, `/${b}/${key}`, { body });
+  expect((await object('PUT', long, 'jpeg')).status).toBe(400);
+  expect((await object('PUT', folder, 'png')).status).toBe(400);
+
+  const configure = (keys: string[] | null, method = 'PUT') => app.fetch(internalRequest(`/v1/volumes/${b}/s3-config`, {
+    method, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mapped_keys: keys }),
+  }, { orgId: org, apiKeyId: keyId, role: 'org', scopes: ['*'] }));
+  // An existing ordinary file must never become a different object's backing file.
+  const backing = '.pt-s3-' + createHash('sha256').update(long).digest('hex');
+  expect((await object('PUT', backing, 'occupied')).status).toBe(200);
+  expect((await configure([long])).status).toBe(409);
+  expect(await (await object('GET', backing)).text()).toBe('occupied');
+  expect((await object('DELETE', backing)).status).toBe(204);
+  const config = await configure([long, unicode, folder]);
+  expect(config.status, await config.clone().text()).toBe(200);
+  expect((await object('PUT', stem + '2.jpg', 'other')).status).toBe(400);
+  const entries = [['photos.txt', 'text'], [folder, 'png'], [child, 'child'], [long, 'jpeg'], [boundary, 'regular'], [unicode, 'unicode'], ['z', 'last']] as const;
+  expect((await object('PUT', folder, 'png')).status).toBe(200);
+  expect(await code(await call(s3, 'DELETE', `/${b}`))).toBe('BucketNotEmpty');
+  for (const [key, body] of entries) {
+    if (key !== folder) expect((await object('PUT', key, body)).status).toBe(200);
+  }
+
+  // Removing mappings would turn the physical names into ordinary S3 keys.
+  expect((await configure([folder])).status).toBe(409);
+  expect((await configure(null, 'PATCH')).status).toBe(409);
+
+  // The original key is the only way to reach the data through S3.
+  expect((await object('GET', backing)).ok).toBe(false);
+  await object('DELETE', backing);
+  await object('DELETE', backing + '/');
+  await object('DELETE', 'photos');
+  for (const [key, body] of entries) expect(await (await object('GET', key)).text()).toBe(body);
+
+  const scoped = await app.fetch(internalRequest('/v1/volumes/s3-credentials', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ volume: b, prefix: folder, access: 'read' }),
+  }, { orgId: org, apiKeyId: keyId, role: 'org', scopes: ['*'] }));
+  expect(scoped.status).toBe(200);
+  const cred = await scoped.json() as { access_key_id: string; secret_access_key: string };
+  const reader = new AwsClient({ accessKeyId: cred.access_key_id, secretAccessKey: cred.secret_access_key, service: 's3', region: 'auto' });
+  expect(await (await call(reader, 'GET', `/${b}/${long}`)).text()).toBe('jpeg');
+  expect((await call(reader, 'GET', `/${b}/${backing}`)).status).toBe(403);
+  expect((await call(reader, 'GET', `/${b}?list-type=2`)).status).toBe(403);
+
+  expect((await call(reader, 'GET', `/${b}?list-type=2&prefix=photos%2F..%2F`)).status).toBe(400);
+
+  const fork = await app.fetch(internalRequest(`/v1/volumes/${b}/fork`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: b + '-fork' }),
+  }, { orgId: org, apiKeyId: keyId, role: 'org', scopes: ['*'] }));
+  expect(fork.status, await fork.clone().text()).toBe(201);
+  expect(await (await call(s3, 'GET', `/${b}-fork/${folder}`)).text()).toBe('png');
+  expect(await (await call(s3, 'GET', `/${b}-fork/${long}`)).text()).toBe('jpeg');
+  expect(await (await call(s3, 'GET', `/${b}-fork?list-type=2`)).text()).not.toContain('.pt-s3-');
+
+  // A single item per page forces both cursor formats to resume on the slash
+  // object and on the long name, without losing ordinary siblings.
+  for (const v2 of [false, true]) {
+    const keys: string[] = [];
+    let cursor = '';
+    for (let i = 0; i <= entries.length; i++) {
+      const page = await call(s3, 'GET', `/${b}?max-keys=1${v2 ? '&list-type=2' : ''}${cursor}`);
+      const xml = await page.text();
+      expect(page.status, xml).toBe(200);
+      expect(xml).not.toContain(backing);
+      const item = /<Key>([^<]*)</.exec(xml);
+      if (item) keys.push(item[1]!);
+      if (xml.includes('<IsTruncated>false<')) break;
+      expect(i).toBeLessThan(entries.length);
+      const next = (v2 ? /<NextContinuationToken>([^<]*)</ : /<NextMarker>([^<]*)</).exec(xml)?.[1];
+      expect(next, xml).toBeTruthy();
+      cursor = `&${v2 ? 'continuation-token' : 'marker'}=${encodeURIComponent(next!)}`;
+    }
+    expect(keys).toEqual(entries.map(([key]) => key));
+  }
+  const grouped = await (await call(s3, 'GET', `/${b}?list-type=2&delimiter=/`)).text();
+  expect(grouped.match(/<CommonPrefixes><Prefix>photos\/<\/Prefix>/g)).toHaveLength(1);
+  expect(grouped).not.toContain('<Key>photos/');
+  const prefixed = await (await call(reader, 'GET', `/${b}?list-type=2&prefix=photos/&delimiter=/`)).text();
+  expect([...prefixed.matchAll(/<Key>([^<]*)</g)].map(m => m[1])).toEqual([folder, child, long, boundary, unicode]);
+
+  const bulk = await call(s3, 'POST', `/${b}?delete`, {
+    body: `<Delete><Object><Key>${folder}</Key></Object><Object><Key>${long}</Key></Object></Delete>`,
+  });
+  expect((await bulk.text()).match(/<Deleted>/g)).toHaveLength(2);
+  for (const key of [folder, long]) expect(await code(await object('GET', key))).toBe('NoSuchKey');
+  expect(await (await object('GET', child)).text()).toBe('child');
+}, 60_000);
+
 dbTest('a credential reaches only its own org, dies with its key, and binds the body it signed', async () => {
   if (!hasGo) return;
   const a = await orgWithKey();
@@ -188,19 +290,47 @@ dbTest('a credential reaches only its own org, dies with its key, and binds the 
   expect(await volumeS3Credential(a.keyId)).toBeNull();
 }, 60_000);
 
-/** Run `fn` with the org mutation budget at `rate`/s, burst `burst` (writeLimit.ts reads both per call). */
-async function withMutationBudget<T>(rate: number, burst: number, fn: () => Promise<T>): Promise<T> {
-  const was = { rate: process.env.PT_ORG_MUT_RATE, burst: process.env.PT_ORG_MUT_BURST };
-  process.env.PT_ORG_MUT_RATE = String(rate);
-  process.env.PT_ORG_MUT_BURST = String(burst);
+/** Run `fn` with an org budget (`MUT`: PT_ORG_MUT_*, `S3_WRITE`: PT_ORG_S3_WRITE_*) at `rate`/s, burst `burst` (writeLimit.ts reads both per call). */
+async function withBudget<T>(which: 'MUT' | 'S3_WRITE', rate: number, burst: number, fn: () => Promise<T>): Promise<T> {
+  const rk = `PT_ORG_${which}_RATE`, bk = `PT_ORG_${which}_BURST`;
+  const was = { rate: process.env[rk], burst: process.env[bk] };
+  process.env[rk] = String(rate);
+  process.env[bk] = String(burst);
   try { return await fn(); } finally {
-    for (const [k, v] of [['PT_ORG_MUT_RATE', was.rate], ['PT_ORG_MUT_BURST', was.burst]] as const) {
+    for (const [k, v] of [[rk, was.rate], [bk, was.burst]] as const) {
       if (v === undefined) delete process.env[k]; else process.env[k] = v;
     }
   }
 }
+const withS3WriteBudget = <T>(rate: number, burst: number, fn: () => Promise<T>) => withBudget('S3_WRITE', rate, burst, fn);
 
-dbTest('DeleteObjects draws one org write per 10 keys: past the burst a block waits for its token, and every key is deleted', async () => {
+dbTest('S3 object writes draw the org\'s S3 write budget, never its mutation budget: small-object traffic cannot starve a sandbox create', async () => {
+  if (!hasGo) return;
+  const { org, s3 } = await orgWithKey();
+  const b = `s3budget-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const { orgWriteDecision } = await import('../writeLimit');
+  // A mutation budget of one token: before, the first PUT spent it and every
+  // later one was SlowDown; and the org had nothing left for a create.
+  const puts = await withBudget('MUT', 1, 1, async () => {
+    const codes: number[] = [];
+    for (let i = 0; i < 10; i++) codes.push((await call(s3, 'PUT', `/${b}/o/${i}`, { body: `v${i}` })).status);
+    codes.push((await call(s3, 'DELETE', `/${b}/o/0`)).status);
+    codes.push((await call(s3, 'PUT', `/${b}/o/copy`, { headers: { 'x-amz-copy-source': `/${b}/o/1` } })).status);
+    return { codes, create: orgWriteDecision(org, 'POST', '/v1/sandboxes').ok };
+  });
+  expect(puts.codes).toEqual([...Array(10).fill(200), 204, 200]);
+  expect(puts.create).toBe(true);
+  // The S3 budget is what an S3 write spends: at one token the second PUT is SlowDown, with Retry-After.
+  const [first, second] = await withS3WriteBudget(1, 1, async () => [
+    await call(s3, 'PUT', `/${b}/p/1`, { body: 'x' }),
+    await call(s3, 'PUT', `/${b}/p/2`, { body: 'x' }),
+  ]);
+  expect(first.status).toBe(200);
+  expect([second.status, await code(second), second.headers.get('retry-after')]).toEqual([503, 'SlowDown', '1']);
+}, 60_000);
+
+dbTest('DeleteObjects draws one S3 write per 10 keys: past the burst a block waits for its token, and every key is deleted', async () => {
   if (!hasGo) return;
   const { s3 } = await orgWithKey();
   const b = `s3del-${process.pid}`;
@@ -212,7 +342,7 @@ dbTest('DeleteObjects draws one org write per 10 keys: past the burst a block wa
   // Now: the call's token covers keys 0-9; keys 10-19 and 20-29 each wait for
   // one more at 1/s, so at least ~1.5 s, and every key is still deleted.
   const t0 = Date.now();
-  const x = await withMutationBudget(1, 1, async () => {
+  const x = await withS3WriteBudget(1, 1, async () => {
     const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete>${keys.map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>` });
     expect(r.status).toBe(200);
     return r.text();
@@ -224,6 +354,57 @@ dbTest('DeleteObjects draws one org write per 10 keys: past the burst a block wa
   expect((await (await call(s3, 'GET', `/${b}?list-type=2&prefix=k/`)).text())).not.toContain('<Key>k/');
 }, 60_000);
 
+dbTest('deleting the key "a/" removes the folder a, never the file a', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3slash-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  expect((await call(s3, 'PUT', `/${b}/a`, { body: 'keep me' })).status).toBe(200);
+  expect((await call(s3, 'HEAD', `/${b}/a/`)).status).toBe(404);
+  expect((await call(s3, 'DELETE', `/${b}/a/`)).status).toBe(204);
+  const r = await call(s3, 'POST', `/${b}?delete`, { body: '<Delete><Object><Key>a/</Key></Object></Delete>' });
+  expect(r.status).toBe(200);
+  expect(await (await call(s3, 'GET', `/${b}/a`)).text()).toBe('keep me');
+  // A real folder key still goes.
+  expect((await call(s3, 'PUT', `/${b}/d/`, { body: '' })).status).toBe(200);
+  expect((await call(s3, 'HEAD', `/${b}/d/`)).status).toBe(200);
+  expect((await call(s3, 'DELETE', `/${b}/d/`)).status).toBe(204);
+  expect((await call(s3, 'HEAD', `/${b}/d/`)).status).toBe(404);
+});
+
+dbTest('a 1000-key DeleteObjects writes one audit row, not one per key; a single DeleteObject still writes its own', async () => {
+  if (!hasGo) return;
+  const { org, s3 } = await orgWithKey();
+  const b = `s3delaudit-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const keys = Array.from({ length: 1000 }, (_, i) => `k/${String(i).padStart(4, '0')}`);
+  const removes = async () => {
+    await flushAudit();
+    return await pg`SELECT status, metadata FROM audit_events WHERE org_id = ${org} AND action = 'volume.file.remove' ORDER BY created_at` as any[];
+  };
+  await withS3WriteBudget(100_000, 100_000, async () => {
+    for (let i = 0; i < keys.length; i += 50) {
+      const r = await Promise.all(keys.slice(i, i + 50).map((k) => call(s3, 'PUT', `/${b}/${k}`, { body: k })));
+      expect(r.map((x) => x.status)).toEqual(r.map(() => 200));
+    }
+    expect((await call(s3, 'PUT', `/${b}/single`, { body: 'x' })).status).toBe(200);
+    const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete>${keys.map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>` });
+    expect(r.status).toBe(200);
+    expect((await r.text()).match(/<Deleted>/g)?.length).toBe(1000);
+  });
+  // Before: 1000 rows, one per internal delete.
+  const rows = await removes();
+  expect(rows.length).toBe(1);
+  expect(rows[0].status).toBe('ok');
+  expect(rows[0].metadata).toMatchObject({ s3: 'DeleteObjects', keys: 1000, deleted: 1000, failed: 0 });
+  expect(rows[0].metadata.paths).toEqual(keys.slice(0, 10).map((k) => `/${k}`));
+  // An external request cannot ask for the skip: a plain DeleteObject audits as before.
+  expect((await call(s3, 'DELETE', `/${b}/single`, { headers: { 'x-pt-audited-by-sender': '1' } })).status).toBe(204);
+  const after = await removes();
+  expect(after.length).toBe(2);
+  expect(after[1].metadata).toMatchObject({ path: '/single' });
+}, 180_000);
+
 dbTest('DeleteObjects: keys whose block still waits for the budget at the deadline answer SlowDown and are not deleted', async () => {
   if (!hasGo) return;
   const { s3 } = await orgWithKey();
@@ -234,7 +415,7 @@ dbTest('DeleteObjects: keys whose block still waits for the budget at the deadli
   const { __setDeletePaceDeadlineForTests } = await import('./volumeS3');
   __setDeletePaceDeadlineForTests(600);
   try {
-    const x = await withMutationBudget(1, 1, async () => {
+    const x = await withS3WriteBudget(1, 1, async () => {
       const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete>${keys.map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>` });
       expect(r.status).toBe(200);
       return r.text();
@@ -272,7 +453,7 @@ dbTest('a CopyObject from another volume holds one of the org\'s server-side cop
   expect((await copy()).status).toBe(200);
 }, 60_000);
 
-dbTest('UploadPartCopy draws an org write (a server-side copy); a body part stays exempt', async () => {
+dbTest('UploadPartCopy draws an S3 write (a server-side copy); a body part stays exempt', async () => {
   if (!hasGo) return;
   const { s3 } = await orgWithKey();
   const b = `s3upc-${process.pid}`;
@@ -280,7 +461,7 @@ dbTest('UploadPartCopy draws an org write (a server-side copy); a body part stay
   expect((await call(s3, 'PUT', `/${b}/src.bin`, { body: 'source bytes' })).status).toBe(200);
   // The budget's one token goes to a PUT; the copy right after finds none.
   // (The upload id names no upload: a charged call is refused before it is looked up.)
-  const [put, copy, part] = await withMutationBudget(1, 1, async () => [
+  const [put, copy, part] = await withS3WriteBudget(1, 1, async () => [
     await call(s3, 'PUT', `/${b}/other.bin`, { body: 'x' }),
     await call(s3, 'PUT', `/${b}/dst.bin?partNumber=1&uploadId=nosuch`, { headers: { 'x-amz-copy-source': `/${b}/src.bin` } }),
     await call(s3, 'PUT', `/${b}/dst.bin?partNumber=1&uploadId=nosuch`, { body: 'part bytes' }),
@@ -296,7 +477,7 @@ dbTest('DeleteBucket reads a bounded number of folders: one it cannot prove empt
   const b = `s3wide-${process.pid}`;
   expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
   // 1,001 empty folders: one listing of the root, then one listing each.
-  await withMutationBudget(0, 0, async () => {
+  await withS3WriteBudget(0, 0, async () => {
     for (let i = 0; i < 1001; i++) expect((await call(s3, 'PUT', `/${b}/d${String(i).padStart(4, '0')}/`, { body: '' })).status).toBe(200);
   });
   // Before: the emptiness walk listed every folder (no bound however many) and deleted the volume.
@@ -413,4 +594,94 @@ dbTest('the CRT client\'s signed content-length: 0, dropped by a proxy on a DELE
   // Before: 403 AccessDenied "the request is not signed with AWS Signature Version 4".
   expect((await bare('DELETE')).status).toBe(204);
   expect(await code(await call(s3, 'GET', `/${b}/a.txt`))).toBe('NoSuchKey');
+}, 60_000);
+
+dbTest('a public-read volume answers an unsigned GET or HEAD of an object by volume id; nothing else is answered unsigned', async () => {
+  if (!hasGo) return;
+  const { org, keyId, s3 } = await orgWithKey();
+  const b = `s3pub-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  expect((await call(s3, 'PUT', `/${b}/img/a.png`, { body: 'hello world', headers: { 'content-type': 'image/png' } })).status).toBe(200);
+  const [{ id }] = await pg`SELECT id FROM volumes WHERE org_id = ${org} AND name = ${b}`;
+  const anon = (method: string, path: string, headers: Record<string, string> = {}) => app.fetch(new Request(`${S3}${path}`, { method, headers }));
+  const s3Config = (body: unknown) => app.fetch(internalRequest(`/v1/volumes/${b}/s3-config`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, { orgId: org, apiKeyId: keyId, role: 'org', scopes: ['*'] }));
+  const refused = async (r: Response) => [r.status, r.headers.get('cache-control'), await code(r)];
+
+  // Private: refused, the same answer as a volume that does not exist, or one named by its name.
+  const denied = [403, 'no-store', 'AccessDenied'];
+  expect(await refused(await anon('GET', `/${id}/img/a.png`))).toEqual(denied);
+  expect(await refused(await anon('GET', '/vol_00000000000000000000000000/img/a.png'))).toEqual(denied);
+  expect(await refused(await anon('GET', `/${b}/img/a.png`))).toEqual(denied);
+
+  const on = await s3Config({ public_read: true });
+  expect([on.status, await on.json()]).toEqual([200, { public_read: true }]);
+  const get = await anon('GET', `/${id}/img/a.png?v=123`);
+  expect([get.status, await get.text(), get.headers.get('content-type'), get.headers.get('cache-control')]).toEqual([200, 'hello world', 'image/png', 'public, max-age=300']);
+  const etag = get.headers.get('etag')!;
+  expect(get.headers.get('last-modified')).toBeTruthy();
+  const part = await anon('GET', `/${id}/img/a.png`, { range: 'bytes=6-' });
+  expect([part.status, await part.text(), part.headers.get('content-range')]).toEqual([206, 'world', 'bytes 6-10/11']);
+  const head = await anon('HEAD', `/${id}/img/a.png`);
+  expect([head.status, head.headers.get('content-length'), head.headers.get('etag')]).toEqual([200, '11', etag]);
+  expect((await anon('GET', `/${id}/img/a.png`, { 'if-none-match': etag })).status).toBe(304);
+  // A response-* override does not change what a public object is served as.
+  expect((await anon('GET', `/${id}/img/a.png?response-content-type=text/html`)).headers.get('content-type')).toBe('image/png');
+  expect(await refused(await anon('GET', `/${id}/img/missing.png`))).toEqual([404, 'no-store', 'NoSuchKey']);
+  // Never a listing, a write, a delete, a bucket call, or the volume by its name.
+  for (const [m, path] of [['GET', `/${id}`], ['GET', `/${id}?list-type=2`], ['HEAD', `/${id}`], ['GET', '/'], ['PUT', `/${id}/img/b.png`], ['DELETE', `/${id}/img/a.png`], ['POST', `/${id}/img/c.png?uploads`], ['GET', `/${b}/img/a.png`]] as const) {
+    expect([m, path, (await anon(m, path)).status]).toEqual([m, path, 403]);
+  }
+  expect((await call(s3, 'GET', `/${b}/img/a.png`)).status).toBe(200);
+
+  const origin = 'https://app.example';
+  const cors = [{ allowed_origins: [origin], allowed_methods: ['GET', 'HEAD'], expose_headers: ['ETag'] }];
+  expect((await s3Config({ cors })).status).toBe(200);
+  for (const method of ['GET', 'HEAD']) {
+    const allowed = await anon(method, `/${id}/img/a.png`, { origin });
+    expect([allowed.status, await allowed.text()]).toEqual([200, method === 'HEAD' ? '' : 'hello world']);
+    expect(allowed.headers.get('access-control-allow-origin')).toBe(origin);
+    expect(allowed.headers.get('access-control-expose-headers')).toBe('ETag');
+    expect(allowed.headers.get('vary')).toContain('Origin');
+    expect(allowed.headers.get('x-amz-request-id')).toBeTruthy();
+  }
+  // A public response cached for a plain image tag must not hide CORS headers on a later fetch.
+  for (const headers of [undefined, { origin: 'https://other.example' }]) {
+    const plain = await anon('GET', `/${id}/img/a.png`, headers);
+    expect(plain.status).toBe(200);
+    expect(plain.headers.get('vary')).toContain('Origin');
+    expect(plain.headers.has('access-control-allow-origin')).toBeFalse();
+  }
+
+  // A replacement can change the cache policy. Revalidating the new object
+  // must not reset it to the public bucket's default freshness lifetime.
+  const expires = 'Thu, 01 Jan 1970 00:00:00 GMT';
+  expect((await call(s3, 'PUT', `/${b}/img/a.png`, { body: 'replacement', headers: { 'cache-control': 'no-store', expires } })).status).toBe(200);
+  const path = `/${id}/img/a.png`;
+  const fresh = await anon('GET', path, { 'if-none-match': etag });
+  expect([fresh.status, await fresh.text(), fresh.headers.get('cache-control')]).toEqual([200, 'replacement', 'no-store']);
+  const newTag = fresh.headers.get('etag')!;
+  const nextHead = await anon('HEAD', path);
+  const nextPart = await anon('GET', path, { range: 'bytes=0-2' });
+  expect([nextHead.status, nextHead.headers.get('cache-control'), nextPart.status, await nextPart.text(), nextPart.headers.get('cache-control')])
+    .toEqual([200, 'no-store', 206, 'rep', 'no-store']);
+  for (const r of [
+    await anon('GET', path + '?response-cache-control=public', { 'if-none-match': newTag }),
+    await anon('HEAD', path, { 'if-modified-since': fresh.headers.get('last-modified')! }),
+  ]) {
+    expect([r.status, r.headers.get('etag'), r.headers.get('cache-control'), r.headers.get('expires')]).toEqual([304, newTag, 'no-store', expires]);
+  }
+
+  const signed = await call(s3, 'GET', `/${b}/img/a.png?response-cache-control=max-age%3D0`, { headers: { 'if-none-match': newTag } });
+  expect([signed.status, signed.headers.get('cache-control')]).toEqual([304, 'max-age=0']);
+  // A proxied read must preserve the signed bytes even with a cache override.
+  const edge = await call(s3, 'GET', `/${b}/img/a.png?response-cache-control=max-age%3D0`, { headers: { 'cf-ray': 'fixture' } });
+  expect([edge.status, await edge.text(), edge.headers.get('cache-control'), edge.headers.get('cloudflare-cdn-cache-control')])
+    .toEqual([200, 'replacement', 'max-age=0, no-transform', 'no-store']);
+  const cached = await anon('GET', path, { 'cf-ray': 'fixture', 'if-none-match': newTag });
+  expect([cached.status, cached.headers.get('cache-control')]).toEqual([304, 'no-store, no-transform']);
+
+  expect((await s3Config({ public_read: false })).status).toBe(200);
+  const closed = await anon('GET', `/${id}/img/a.png`, { origin });
+  expect(closed.headers.has('access-control-allow-origin')).toBeFalse();
+  expect(await refused(closed)).toEqual(denied);
 }, 60_000);

@@ -619,3 +619,30 @@ func TestUploadDoneMarksAreBounded(t *testing.T) {
 		t.Fatalf("marks after expiry = %d, want %d", len(tb.done), maxDoneUploads-1)
 	}
 }
+
+// A conversion uploads files first, then restores links and directory
+// attributes. Verify the published ext4 index rather than the request.
+func TestConversionRestoresMetadata(t *testing.T) {
+	r := newMergeRig(t, 0)
+	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: func(string, ...any) {}})
+	r.must(err)
+	base := r.genesis(64<<20, func(*volimg.Volfs, *volimg.Layered) {})
+	plan, err := g.UploadPlan(r.ctx, PlanReq{Org: r.org, Volume: r.vol, Base: base, CommitID: r.commitID(), Files: []UploadFile{{Path: "/d/private", ModeSet: true}}, Dirs: []string{"/d"}})
+	r.must(err)
+	up, err := g.UploadCommit(r.ctx, plan.UploadID, UploadCommitReq{Org: r.org, Volume: r.vol})
+	r.must(err)
+	out, err := g.Mutate(r.ctx, MutateReq{Org: r.org, Volume: r.vol, Base: up.Commit, CommitID: r.commitID(), Ops: []MutateOp{
+		{Op: "restore_symlink", Path: "/d/link", Target: "private", Mtime: 1700000000123},
+		{Op: "restore_attrs", Path: "/d", Mode: 0o700, Mtime: 1700000000456},
+	}})
+	r.must(err)
+	for _, p := range []string{"d", "d/private", "d/link"} {
+		f, err := g.Stat(r.ctx, r.org, r.vol, out.Commit, p)
+		r.must(err)
+		if p == "d" && (f.Mode != 0o700 || f.Mtime != 1700000000456) ||
+			p == "d/link" && (f.SymlinkTarget == nil || *f.SymlinkTarget != "private" || f.Mtime != 1700000000123) ||
+			p == "d/private" && (f.Mode != 0 || f.Nlink != 1) {
+			t.Fatalf("%s: %+v", p, f)
+		}
+	}
+}

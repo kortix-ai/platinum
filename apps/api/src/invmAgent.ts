@@ -285,10 +285,43 @@ export class CrossRegionDialError extends Error {
 const PROXY_PORT = parseInt(process.env.PT_VSOCK_PROXY_PORT ?? "18048");
 const _proxyCache = new Map<string, { url: string; hostHeartbeating: boolean; until: number }>();
 const PROXY_CACHE_TTL_MS = 5000;
+// One read per sandbox at a time: a caller that misses while a read is out
+// waits for that read instead of sending its own (prefetchProxyRoute starts one
+// as a files request arrives; the request's own dial then joins it).
+const _proxyInflight = new Map<string, Promise<string>>();
 async function vsockProxyURLFor(sandboxId: string): Promise<string> {
-  const now = Date.now();
   const cached = _proxyCache.get(sandboxId);
-  if (cached && cached.until > now) return cached.url;
+  if (cached && cached.until > Date.now()) return cached.url;
+  const pending = _proxyInflight.get(sandboxId);
+  if (pending) return pending;
+  const read = readProxyRoute(sandboxId).finally(() => {
+    if (_proxyInflight.get(sandboxId) === read) _proxyInflight.delete(sandboxId);
+  });
+  _proxyInflight.set(sandboxId, read);
+  return read;
+}
+
+/**
+ * Start the host address read for a request about to dial this sandbox's host
+ * (flags.files_fast_path, api/sandboxes.ts prefetchFilesRow), so it overlaps
+ * the request's other reads instead of following them. Nothing when the
+ * address is cached or the sandbox's socket is on this machine. Never throws.
+ */
+export function prefetchProxyRoute(sandboxId: string): void {
+  if ((_proxyCache.get(sandboxId)?.until ?? 0) > Date.now() || !viaProxy(sandboxId)) return;
+  vsockProxyURLFor(sandboxId).catch(() => {});
+}
+
+// forgetProxyRoute's stamp per sandbox (a global counter), so a read that was
+// already out when the host moved the sandbox answers its own callers but never
+// stores the address from before the move. Cleared whole past 10k entries: a
+// read out across that clear stores as every read did before the stamp.
+let _proxyEpoch = 0;
+const _proxyForgotten = new Map<string, number>();
+
+async function readProxyRoute(sandboxId: string): Promise<string> {
+  const now = Date.now();
+  const epoch = _proxyEpoch;
   // host_alive rides along on the lookup the dial already does — no extra query,
   // no extra round-trip — and is what lets a refused connection be told apart
   // from a dead box (see hostHeartbeating below). 60s matches the freshness
@@ -303,7 +336,7 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
      WHERE s.id = ${sandboxId}
      LIMIT 1
   `) as Array<ReadinessProxyRow>;
-  return cacheProxyRow(sandboxId, rows[0], now);
+  return cacheProxyRow(sandboxId, rows[0], now, (_proxyForgotten.get(sandboxId) ?? 0) <= epoch);
 }
 
 export type ReadinessProxyRow = {
@@ -324,6 +357,11 @@ export function primeReadinessProxy(sandboxId: string, row: ReadinessProxyRow | 
 /** Drop the cached host address of this sandbox: the host that reported it (api/hosts.ts) moved it off running. */
 export function forgetProxyRoute(sandboxId: string): void {
   _proxyCache.delete(sandboxId);
+  // A read already out may answer with the address from before the move: the
+  // next caller sends its own, and that read stores nothing (readProxyRoute).
+  _proxyInflight.delete(sandboxId);
+  if (_proxyForgotten.size >= 10_000) _proxyForgotten.clear();
+  _proxyForgotten.set(sandboxId, ++_proxyEpoch);
 }
 
 /** Is this sandbox's host address cached right now ([exec-timing]: did the dial read it)? */
@@ -331,7 +369,7 @@ export function proxyRouteCached(sandboxId: string): boolean {
   return VSOCK_PROXY_URL !== '' || (_proxyCache.get(sandboxId)?.until ?? 0) > Date.now();
 }
 
-function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number): string {
+function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number, store = true): string {
   // A CP dials ONLY hosts in its own region. Refuse loudly rather than build a
   // URL we should never open.
   //
@@ -372,7 +410,7 @@ function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, no
   // Fail OPEN: only a definite false disables the restart retry. An absent or
   // unexpected value means we did not learn anything about the host, and the
   // retry — which is safe on this error by construction — is the right default.
-  _proxyCache.set(sandboxId, { url, hostHeartbeating: row.host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
+  if (store) _proxyCache.set(sandboxId, { url, hostHeartbeating: row.host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
   return url;
 }
 
@@ -452,13 +490,31 @@ function beginExec(sandboxId: string): () => void {
   };
 }
 
+/**
+ * One command in the guest. Its whole reply is held to MAX_RPC_REPLY_BYTES
+ * twice: by the host, which refuses a larger frame, and by the guest itself,
+ * which keeps no more than that. Without a cap the guest holds all a command
+ * prints until it ends, more than 4x over: 64 MiB of output, twice, in a 512 MB
+ * VM restarted its agent and lost the reply. Past the cap the guest drops the
+ * output, lets the command finish and says how much there was, thrown here as
+ * the RpcReplyTooLarge the host's refusal is. A guest from before
+ * max_output_bytes ignores it, so there only the host's cap holds.
+ */
 export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 30000): Promise<ExecResult> {
   const end = beginExec(sandboxId);
   try {
-    return await rpcJSON<ExecResult>(sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs }, timeoutMs + 2000);
+    const r = await rpcJSON<ExecResult>(sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs, max_output_bytes: MAX_RPC_REPLY_BYTES }, timeoutMs + 2000);
+    if (r?.output_too_large === true) throw guestOutputTooLarge(r, MAX_RPC_REPLY_BYTES);
+    return r;
   } finally {
     end();
   }
+}
+
+/** The guest's answer in place of output over the cap it was given. */
+function guestOutputTooLarge(r: ExecResult, cap: number): RpcReplyTooLarge {
+  const n = Number.isSafeInteger(r.output_bytes) ? r.output_bytes! : null;
+  return new RpcReplyTooLarge(`guest: output ${n ?? '?'} bytes over the ${cap} byte cap`, n, cap);
 }
 
 /**
@@ -485,10 +541,7 @@ export async function execInvmLargeReply(
   try {
     const r = await rpcJSON<ExecResult | StreamedExecReply>(
       sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs, max_output_bytes: cap }, timeoutMs + 2000, { maxBytes: cap, org });
-    if (!isStreamedExecReply(r) && r?.output_too_large === true) {
-      const n = Number.isSafeInteger(r.output_bytes) ? r.output_bytes! : null;
-      throw new RpcReplyTooLarge(`guest: output ${n ?? '?'} bytes over the ${cap} byte cap`, n, cap);
-    }
+    if (!isStreamedExecReply(r) && r?.output_too_large === true) throw guestOutputTooLarge(r, cap);
     return r;
   } finally {
     end();
@@ -1558,17 +1611,22 @@ async function sendWriteFileSession(sess: Session, header: Uint8Array, body: Rea
   }
 }
 
-// The host proxy's single-reply request cap. Until host-agent commit
-// "vsock-rpc: request body exceeds …" is rolled, the fleet's proxy silently
-// TRUNCATES a body over 16 MiB (prod 2026-09-16: a 24 MiB PUT hung 97 s, 500,
-// and left 16,777,141 bytes on the guest). Refuse here, whole and at once,
-// with a 413 the client can act on. Raise via PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES
-// once every host runs the higher limit (128 MiB + header room).
+// The host proxy's single-request cap. Before host-agent #1062 (2026-09-16)
+// the proxy silently TRUNCATED a body over 16 MiB (prod 2026-09-16: a 24 MiB
+// PUT hung 97 s, 500, and left 16,777,141 bytes on the guest), so this cap
+// defaulted to 16 MiB and Production raised it with
+// PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES=128 MiB once its hosts ran #1062. Every
+// host has run it since (vsockrpc.go vsockRPCMaxRequestBytes = 128 MiB +
+// 64 KiB, maxWriteFileBytes = 128 MiB), so the default is Production's value:
+// Development and Staging, which never set it, refused every write over
+// 16 MiB - 4 KiB, and the SDKs' 64 MiB parts there went up whole, were thrown
+// away and went up again in 16 MiB parts (Dev 2026-12-11: a 128 MiB write
+// 7.9 s). A body over it is still refused here, whole, with a 413.
 function parseBytesEnv(raw: string | undefined, dflt: number): number {
   const v = Number(raw);
   return Number.isFinite(v) && v > 0 ? Math.floor(v) : dflt;
 }
-export const VSOCK_RPC_PROXY_MAX_REQUEST_BYTES = parseBytesEnv(process.env.PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES, 16 * 1024 * 1024);
+export const VSOCK_RPC_PROXY_MAX_REQUEST_BYTES = parseBytesEnv(process.env.PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES, 128 * 1024 * 1024);
 /** Header room reserved inside VSOCK_RPC_PROXY_MAX_REQUEST_BYTES for the JSON write_file frame. */
 export const WRITE_FILE_HEADER_ROOM_BYTES = 4096;
 export class WriteTooLargeForTransport extends Error {
@@ -2473,7 +2531,7 @@ const publicPathHosts = new Set<string>();
 const PUBLIC_FALLBACK = process.env.PT_VSOCK_PUBLIC_FALLBACK !== '0';
 
 /** Test-only. */
-export function __resetPublicPathForTest(): void { publicPathHosts.clear(); _proxyCache.clear(); }
+export function __resetPublicPathForTest(): void { publicPathHosts.clear(); _proxyCache.clear(); _proxyInflight.clear(); _proxyForgotten.clear(); }
 /** Is RPC to this host (by public_ip) currently on the public fallback path? */
 export function usingPublicPath(publicIp: string): boolean { return publicPathHosts.has(publicIp); }
 

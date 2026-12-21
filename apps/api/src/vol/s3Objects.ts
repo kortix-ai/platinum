@@ -16,7 +16,8 @@
 // its rows (forgetVolumeObjects); and the region leader's GC (api/volumeS3.ts
 // gcS3Objects) removes, a bounded batch a run, rows of deleted volumes and rows
 // whose file is gone or changed outside S3.
-import { and, asc, eq, gt, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { mappedName } from './s3MappedKeys';
+import { notInArray, or, and, asc, eq, gt, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumeS3Objects, volumes } from '../db/schema';
 import type { ChecksumAlgo } from '../s3Checksum';
@@ -63,10 +64,16 @@ const rowMeta = (r: typeof volumeS3Objects.$inferSelect): S3ObjectMeta => ({
   checksum: r.checksumAlgo && r.checksum ? { algo: r.checksumAlgo as ChecksumAlgo, value: r.checksum, type: /-\d+$/.test(r.checksum) ? 'COMPOSITE' : 'FULL_OBJECT' } : null,
 });
 
+/** The path's record, and the file version it describes; null when there is none. */
+export async function objectRecord(volumeId: string, path: string): Promise<{ version: string; meta: S3ObjectMeta } | null> {
+  const [r] = await db.select().from(volumeS3Objects).where(and(eq(volumeS3Objects.volumeId, volumeId), eq(volumeS3Objects.path, path))).limit(1);
+  return r ? { version: r.version, meta: rowMeta(r) } : null;
+}
+
 /** The object's record when it describes the file at `version`; null otherwise. */
 export async function objectMeta(volumeId: string, path: string, version: string): Promise<S3ObjectMeta | null> {
-  const [r] = await db.select().from(volumeS3Objects).where(and(eq(volumeS3Objects.volumeId, volumeId), eq(volumeS3Objects.path, path))).limit(1);
-  return r && r.version === version ? rowMeta(r) : null;
+  const r = await objectRecord(volumeId, path);
+  return r && r.version === version ? r.meta : null;
 }
 
 /** Record what an object was written as, at the version the write made, and when (now). */
@@ -114,18 +121,34 @@ export async function forgetObjects(volumeId: string, paths: string[]): Promise<
 }
 
 /**
+ * Drop the records of keys deleted at the times given, in one statement. A
+ * record written after its key's delete (an S3 write of the key since) is
+ * kept: it describes the new file.
+ */
+export async function forgetDeleted(volumeId: string, deleted: Array<{ path: string; deletedAt: Date }>): Promise<void> {
+  if (!deleted.length) return;
+  const rows = sql.join(deleted.map((d) => sql`(${d.path}::text, ${d.deletedAt.toISOString()}::timestamptz)`), sql`, `);
+  await db.execute(sql`DELETE FROM volume_s3_objects o USING (VALUES ${rows}) AS d(path, deleted_at)
+    WHERE o.volume_id = ${volumeId} AND o.path = d.path AND o.updated_at <= d.deleted_at`);
+}
+
+/**
  * The S3 objects of a volume under `pathPrefix` (a path, "/tmp/") last written
  * by the S3 API (never an import's record) before `cutoff`, in path order after `afterPath`: what a lifecycle
  * rule may expire. A row whose file changed since is still listed; the sweep
  * checks the version before deleting.
  */
-export async function objectsWrittenBefore(volumeId: string, pathPrefix: string, cutoff: Date, afterPath: string, limit: number): Promise<Array<{ path: string; version: string }>> {
+export async function objectsWrittenBefore(volumeId: string, pathPrefix: string, cutoff: Date, afterPath: string, limit: number, mapped: string[] = []): Promise<Array<{ path: string; version: string }>> {
+  const path = volumeS3Objects.path;
+  const ordinary = sql`left(${path}, length(${pathPrefix})) = ${pathPrefix}`;
+  const backing = (key: string) => '/' + mappedName(key);
+  const matching = mapped.filter(key => ('/' + key).startsWith(pathPrefix));
   return db.select({ path: volumeS3Objects.path, version: volumeS3Objects.version }).from(volumeS3Objects)
     .where(and(
       eq(volumeS3Objects.volumeId, volumeId), lt(volumeS3Objects.updatedAt, cutoff), gt(volumeS3Objects.path, afterPath),
       // Only what the S3 API wrote: an imported object is the bucket's copy, not an S3 write.
       isNull(volumeS3Objects.origin),
-      sql`left(${volumeS3Objects.path}, length(${pathPrefix})) = ${pathPrefix}`,
+      mapped.length ? or(and(ordinary, notInArray(path, mapped.map(backing))), inArray(path, matching.map(backing))) : ordinary,
     ))
     .orderBy(asc(volumeS3Objects.path)).limit(limit);
 }

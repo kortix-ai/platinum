@@ -124,10 +124,18 @@ func signV4(req *http.Request, c *s3Cred, encPath string, q url.Values, now time
 	day := amzDate[:8]
 	req.Header.Set("X-Amz-Date", amzDate)
 	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
-	signed := "host;x-amz-content-sha256;x-amz-date"
+	signed := "host;"
+	headers := "host:" + req.URL.Host + "\n"
+	for _, key := range []string{"if-match", "if-none-match"} {
+		if value := req.Header.Get(key); value != "" {
+			signed += key + ";"
+			headers += key + ":" + value + "\n"
+		}
+	}
+	signed += "x-amz-content-sha256;x-amz-date"
 	canon := strings.Join([]string{
 		req.Method, encPath, canonicalQuery(q),
-		"host:" + req.URL.Host + "\nx-amz-content-sha256:UNSIGNED-PAYLOAD\nx-amz-date:" + amzDate + "\n",
+		headers + "x-amz-content-sha256:UNSIGNED-PAYLOAD\nx-amz-date:" + amzDate + "\n",
 		signed, "UNSIGNED-PAYLOAD",
 	}, "\n")
 	sum := sha256.Sum256([]byte(canon))
@@ -156,6 +164,8 @@ func s3ErrCode(b []byte) (code, msg string) {
 		msg = string(mm[1])
 	}
 	switch string(m[1]) {
+	case "PreconditionFailed":
+		return "precondition_failed", msg
 	case "QuotaExceeded":
 		return "quota_exceeded", msg
 	case "EntityTooLarge":
@@ -172,7 +182,7 @@ func s3ErrCode(b []byte) (code, msg string) {
 
 // s3Call sends one signed request on the volume's object and returns its
 // answer's body (a 2xx); hdrOut, when set, receives the answer's headers.
-func (a *API) s3Call(ctx context.Context, c *s3Cred, method, file string, q url.Values, b body, hdrOut *http.Header) ([]byte, error) {
+func (a *API) s3Call(ctx context.Context, c *s3Cred, method, file string, q url.Values, b body, hdrOut *http.Header, cond string) ([]byte, error) {
 	ep, err := url.Parse(c.Endpoint)
 	if err != nil {
 		return nil, err
@@ -180,6 +190,11 @@ func (a *API) s3Call(ctx context.Context, c *s3Cred, method, file string, q url.
 	enc := objectPath(ep.Path, a.volume, file)
 	u := ep.Scheme + "://" + ep.Host + enc + "?" + canonicalQuery(q)
 	resp, _, err := a.doPaced(ctx, a.bulk, method, u, nil, b, func(r *http.Request) {
+		if cond == "absent" {
+			r.Header.Set("If-None-Match", "*")
+		} else if cond != "" {
+			r.Header.Set("If-Match", `"`+cond+`"`)
+		}
 		r.URL.Opaque = enc // sent exactly as signed
 		signV4(r, c, enc, q, time.Now())
 	})
@@ -227,7 +242,7 @@ func (a *API) PutMultipart(ctx context.Context, path string, size int64, section
 		}
 		return nil, errNoMultipart
 	}
-	b, err := a.s3Call(ctx, c, "POST", path, url.Values{"uploads": {""}}, func() (io.Reader, int64, error) { return http.NoBody, 0, nil }, nil)
+	b, err := a.s3Call(ctx, c, "POST", path, url.Values{"uploads": {""}}, func() (io.Reader, int64, error) { return http.NoBody, 0, nil }, nil, "")
 	if err != nil {
 		var ae *APIError
 		if errors.As(err, &ae) && (ae.Status == 503 || ae.Status == 501 || ae.Code == "not_found") {
@@ -245,7 +260,7 @@ func (a *API) PutMultipart(ctx context.Context, path string, size int64, section
 	}
 	id := string(m[1])
 	abort := func() {
-		_, _ = a.s3Call(context.Background(), c, "DELETE", path, url.Values{"uploadId": {id}}, nil, nil)
+		_, _ = a.s3Call(context.Background(), c, "DELETE", path, url.Values{"uploadId": {id}}, nil, nil, "")
 	}
 	n := int((size + partSize - 1) / partSize)
 	etags := make([]string, n)
@@ -262,7 +277,7 @@ func (a *API) PutMultipart(ctx context.Context, path string, size int64, section
 			defer func() { <-sem }()
 			var h http.Header
 			_, err := a.s3Call(ctx, c, "PUT", path, url.Values{"partNumber": {strconv.Itoa(i + 1)}, "uploadId": {id}},
-				func() (io.Reader, int64, error) { return section(off, ln), ln, nil }, &h)
+				func() (io.Reader, int64, error) { return section(off, ln), ln, nil }, &h, "")
 			if err != nil {
 				errs <- fmt.Errorf("part %d: %w", i+1, err)
 				return
@@ -283,7 +298,7 @@ func (a *API) PutMultipart(ctx context.Context, path string, size int64, section
 	}
 	x.WriteString("</CompleteMultipartUpload>")
 	doc := []byte(x.String())
-	b, err = a.s3Call(ctx, c, "POST", path, url.Values{"uploadId": {id}}, func() (io.Reader, int64, error) { return bytes.NewReader(doc), int64(len(doc)), nil }, nil)
+	b, err = a.s3Call(ctx, c, "POST", path, url.Values{"uploadId": {id}}, func() (io.Reader, int64, error) { return bytes.NewReader(doc), int64(len(doc)), nil }, nil, o.Cond)
 	if err != nil {
 		abort()
 		return nil, err

@@ -94,7 +94,7 @@ func TestTheCompletionIsPostedBeforeTheGuestIsAskedForCaps(t *testing.T) {
 	if strings.Contains(body, "volBootResult(") || strings.Contains(body, "volBootCapsFn(") {
 		t.Fatal("handle() probes the guest's caps on the completion's path again")
 	}
-	send := strings.Index(body, "if cerr = post(); cerr == nil {")
+	send := strings.Index(body, "cerr := postCompleteWithRetry(post, time.Sleep)")
 	probe := strings.Index(body, "go volBootCapsAfterComplete(c.Op, c.ID, stateUpdate)")
 	if send < 0 || probe < 0 {
 		t.Fatalf("send loop at %d, caps probe at %d: both must exist", send, probe)

@@ -1,0 +1,493 @@
+// Releases as rows: queueing one, cancelling one, and the public shape.
+//
+// Postgres is the queue. Everything here only writes rows; apps/worker.ts does
+// the work, on any control plane, and picks up where a dead one stopped.
+import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL } from 'drizzle-orm';
+import { ulid } from 'ulid';
+import { db } from '../db/client';
+import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
+import { sandboxes, templates } from '../db/schema';
+import { canonicalJson, sha256hex } from '../idempotency';
+import { forgetAppRoute } from '../previewRouteCache';
+import { plainRepoUrl } from '../repoUrl';
+import { uploadExpired } from './siteUpload';
+import { maskEnv } from './env';
+import { resolveCommit } from './git';
+import { apps, appCustomDomains, appDeployments, appRuntime } from './schema';
+import type { AuthCtx } from '../auth';
+import { admitAppVolumes } from './volumes';
+import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
+import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, runningStep, type AppRow, type DeploymentRow } from './state';
+
+/** How long a replaced release's VM keeps running, for its open requests and for an instant rollback. */
+export const DRAIN_MS = 60_000;
+
+export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+/** One writer at a time on an app's releases, across control planes. */
+export const lockApp = (tx: Tx, appId: string) => tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`app-deploy:${appId}`}))`);
+
+/** Wakes the worker in this process; set by apps/worker.ts (which imports this file). */
+let wake: () => void = () => {};
+export const onEnqueued = (fn: () => void): void => { wake = fn; };
+
+/** A source without its credentials: what decides what gets built. */
+function buildSource(source: AppSource): unknown {
+  if (source.kind !== 'git') return source;
+  const { repo, subdir, dockerfile } = source;
+  return { kind: 'git', repo, subdir: subdir ?? null, dockerfile: dockerfile ?? null };
+}
+/** Two releases with the same key would build the same thing. A secret's key is its ciphertext: kept, it is the same. */
+export function buildKeyOf(source: AppSource, commit: DeployCommit | null, buildEnv: DeploymentRow['buildEnv']): string {
+  const ref = source.kind === 'git' && !commit ? source.ref ?? null : null;
+  return sha256hex(canonicalJson([buildSource(source), commit?.sha ?? null, ref, buildEnv ?? {}])).slice(0, 32);
+}
+
+/**
+ * The app's shape for its next release. Not in the build key: a change of
+ * volumes boots the template already built, and a release command runs on it.
+ * None of either is no field, so a release from before apps had them still
+ * equals the app it ran.
+ */
+export const configOf = (a: AppRow): ReleaseConfig => ({
+  port: a.port, health_path: a.healthPath, health_allow_auth: a.healthAllowAuth,
+  cpu: a.cpu, ram_mb: a.ramMb, disk_gb: a.diskGb, region: a.region,
+  sleep_after_minutes: a.sleepAfterMinutes ?? null,
+  ...(a.volumes && Object.keys(a.volumes).length ? { volumes: a.volumes } : {}),
+  ...(a.releaseCmd?.length ? { release_cmd: a.releaseCmd } : {}),
+});
+
+/**
+ * A release's shape without its sleep policy: what a VM must be rebuilt or
+ * booted again for. The policy is set on the live VM in place (apps/monitor.ts).
+ */
+const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces'> => {
+  const { sleep_after_minutes: _sleep, sleep_replaces: _was, ...shape } = c;
+  return shape;
+};
+
+/** Equal values as one string: jsonb gives an object back with its keys in another order. */
+export const sameAs = (a: unknown, b: unknown): boolean => canonicalJson(a) === canonicalJson(b);
+
+/**
+ * A release's own shape; one from before it was recorded ran as the app is now,
+ * except that it never slept and had no volumes and no release command: it is older
+ * than all three.
+ */
+export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {}, releaseCmd: null }));
+/**
+ * What a release of this source mounts. A static site has no VM, so nothing: the app's volumes stay in its config,
+ * for a rollback to leave the app with them, but no one has to be allowed them, and they need not exist.
+ */
+export const mountsOf = (source: AppSource, config: Pick<ReleaseConfig, 'volumes'>): ReleaseConfig['volumes'] => (source.kind === 'static' ? undefined : config.volumes);
+/** Everything a release is made from. */
+type Made = Pick<DeploymentRow, 'source' | 'envSnapshot' | 'buildEnv'> & { config: ReleaseConfig };
+/** The app as it is now. */
+const madeOfApp = (a: AppRow): Made => ({ source: a.source, envSnapshot: a.runtimeEnv, buildEnv: a.buildEnv, config: configOf(a) });
+/** A release again, as it was made: never an edit saved since (one a failed deploy carried, say). */
+const madeOfRelease = (d: DeploymentRow, a: AppRow): Made => {
+  // Not that it was itself a rollback: that took effect when it went live.
+  const { sleep_replaces: _done, ...config } = releaseConfig(d, a);
+  return { source: d.source, envSnapshot: d.envSnapshot ?? a.runtimeEnv, buildEnv: d.buildEnv ?? a.buildEnv, config };
+};
+
+/**
+ * Whether the app says something else than this release was made from. A kept
+ * secret is the same ciphertext. Not the sleep policy: the live VM is given it in place.
+ */
+export const editedSince = (d: DeploymentRow, a: AppRow): boolean => {
+  const shape = (m: Made) => ({ ...m, config: runShape(m.config) });
+  return !sameAs(shape(madeOfRelease(d, a)), shape(madeOfApp(a)));
+};
+
+export class AppGone extends Error { constructor() { super('the app was deleted'); } }
+export class SourceMoving extends Error { constructor() { super('the app was given another source each time its repository was read; try again'); } }
+
+/** A release that is not to be restored: why, and what to do instead. */
+export class RestoreRefused extends Error {
+  constructor() {
+    super('this release has a release command, and neither its VM nor its image is left. Built again it could be other code, which the command never ran for. Deploy the app again: that builds it and runs the command.');
+  }
+}
+/**
+ * Whether going back to `d` would have to build it again though it has a release
+ * command. A restore does not run the command, and what a tag, a branch or a
+ * base image names can have moved since: only what was built then is known to
+ * be what the command ran for. Without a command there is nothing to have missed,
+ * and a static site's files are never built again: they are there, or it says so.
+ * Inside an action, `ex` is its transaction.
+ */
+export async function mustNotRestore(d: DeploymentRow, a: AppRow, ex: Tx | typeof db = db): Promise<boolean> {
+  if (d.source.kind === 'static' || !releaseConfig(d, a).release_cmd?.length) return false;
+  if (d.templateId && !d.templateDeletedAt) {
+    const [t] = await ex.select({ state: templates.state }).from(templates).where(eq(templates.id, d.templateId)).limit(1);
+    if (t?.state === 'ready') return false;
+  }
+  if (!d.sandboxId || d.vmRetiredAt) return true;
+  const [vm] = await ex.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(sandboxes).where(eq(sandboxes.id, d.sandboxId)).limit(1);
+  return vm?.state !== 'running' || !!vm.deletedAt;
+}
+
+type QueueOpts = {
+  /** Who asks: their key must allow mounting what the release mounts. null: the platform (a push, a recovery). */
+  by: AuthCtx | null;
+  trigger: DeployTrigger;
+  createdBy: string | null;
+  commit?: DeployCommit | null;
+  /** Restore this release: its template or its site, its VM when that still runs, and everything it was made from. */
+  restore?: DeploymentRow;
+  /** Recorded as a rollback to `restore` (a rebuild of the live release restores it without being one). */
+  rollbackOf?: string | null;
+};
+
+/** One action's hold on an app. */
+export type Acting = {
+  /** The app as it is, and stays until the action ends. */
+  app: AppRow;
+  tx: Tx;
+  /** Every save gives the row another updated_at. */
+  save(patch: Partial<typeof apps.$inferInsert>): Promise<AppRow>;
+  /** Take an app that never was one back: its row, with no trace of it. */
+  unmake(): Promise<void>;
+  /** Take the app's custom domains from it, and return them: they are written where its row is. */
+  dropDomains(): Promise<string[]>;
+  /** The commit a source's branch holds now. The repository is asked with nothing held, and the action begins again. */
+  commitOf(source: AppSource): Promise<DeployCommit | null>;
+  /**
+   * Queue a release of the app as it is now, or with `restore`, of that release
+   * again as it was made. It replaces any release still waiting, which is
+   * marked superseded: when the one running ends, the newest goes next.
+   */
+  queue(o: QueueOpts): Promise<DeploymentRow>;
+};
+class AskRepository extends Error { constructor(readonly orgId: string, readonly source: AppSource) { super('ask the repository first'); } }
+const refOf = (s: AppSource): unknown => (s.kind === 'git' ? [s.repo, s.ref ?? null] : null);
+
+/** What was written is done, whatever becomes of this: the worker looks by itself, and the monitor refreshes every app. */
+async function afterwards(appId: string): Promise<void> {
+  wake();
+  await refreshAppState(appId).catch((e) => console.warn(`[apps] state of ${appId}: ${e?.message ?? e}`));
+}
+
+/**
+ * One action on an app at a time, each decided on the app and its releases as
+ * they are then: whichever takes the lock later wins. All of it is written, or
+ * none. Nothing in it may call a VM or a repository, or use a connection but
+ * `tx`: it writes what is wanted, and what follows is done after it.
+ *
+ * With the global database elsewhere the app's row commits there just before
+ * its releases do here. What is lost between the two, the next edit or a retry
+ * puts right: it compares the app with its newest release (shipEdit).
+ */
+export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, make?: (g: Tx) => Promise<unknown>): Promise<T> {
+  let asked: { ref: unknown; commit: DeployCommit | null } | null = null;
+  for (let asks = 0; ; asks++) {
+    const wrote: AppRow[] = [];
+    try {
+      const out = await db.transaction(async (tx) => {
+        await lockApp(tx, appId);
+        const onApp = async (g: Tx): Promise<T> => {
+          await make?.(g);
+          // Not FOR UPDATE: a release row that names the app is written meanwhile.
+          const [app] = await g.select().from(apps).where(and(eq(apps.id, appId), isNull(apps.deletedAt))).for('no key update').limit(1);
+          if (!app) throw new AppGone();
+          const x: Acting = {
+            app, tx,
+            save: async (patch) => {
+              wrote.push(x.app);
+              const [row] = await g.update(apps).set({ ...patch, updatedAt: new Date(Math.max(Date.now(), x.app.updatedAt.getTime() + 1)) }).where(eq(apps.id, appId)).returning();
+              return x.app = row!;
+            },
+            unmake: async () => { await g.delete(apps).where(eq(apps.id, appId)); },
+            dropDomains: async () => (await g.delete(appCustomDomains).where(eq(appCustomDomains.appId, appId)).returning({ hostname: appCustomDomains.hostname })).map((r) => r.hostname),
+            commitOf: async (source) => {
+              if (source.kind !== 'git') return null;
+              if (!asked || !sameAs(asked.ref, refOf(source))) throw new AskRepository(app.orgId, source);
+              return asked.commit;
+            },
+            queue: (o) => { wrote.push(x.app); return queue(tx, x.app, o); },
+          };
+          return work(x);
+        };
+        return GLOBAL_DB_IS_SEPARATE ? dbGlobal.transaction(onApp) : onApp(tx);
+      });
+      if (wrote[0]) {
+        // Its address may answer something else now: the next request here asks.
+        forgetAppRoute(wrote[0]);
+        await afterwards(appId);
+      }
+      return out;
+    } catch (e) {
+      if (!(e instanceof AskRepository)) throw e;
+      if (asks === 3) throw new SourceMoving();
+      asked = { ref: refOf(e.source), commit: await resolveCommit(e.orgId, e.source) };
+    }
+  }
+}
+
+/**
+ * Make an app and queue its first release (`first`; none for an app with no
+ * source yet), both or neither. With the global database elsewhere its row has
+ * to be there first; it is taken back only while nothing was released from it.
+ */
+export async function createApp(row: typeof apps.$inferInsert, first: Pick<QueueOpts, 'by' | 'createdBy'> | null): Promise<DeploymentRow | null> {
+  const make = (g: Pick<Tx, 'insert'>) => g.insert(apps).values(row);
+  if (!first) { await make(dbGlobal); return null; }
+  const ship = async (x: Acting) => x.queue({ ...first, trigger: 'create', commit: await x.commitOf(x.app.source) });
+  if (!GLOBAL_DB_IS_SEPARATE) return act(row.id, ship, make);
+  await make(dbGlobal);
+  try { return await act(row.id, ship); }
+  catch (e) {
+    await act(row.id, async (x) => { if (!await newestRelease(row.id, x.tx)) await x.unmake(); })
+      .catch((left) => console.warn(`[apps] ${row.id} was not made and is left: ${left?.message ?? left}`));
+    throw e;
+  }
+}
+
+/** The app as its owner last wrote it, with no action on it half done; null = deleted. */
+export const asItIs = (appId: string): Promise<AppRow | null> =>
+  act(appId, async ({ app }) => app).catch((e) => { if (e instanceof AppGone) return null; throw e; });
+
+/**
+ * Whether the VM of release `d` should be up or down now; null when it is not
+ * what the app runs any more. Asked just before the VM is, by whatever has
+ * waited since it last knew. The moment between is the monitor's to correct.
+ */
+export const wanted = async (appId: string, d: DeploymentRow): Promise<'up' | 'down' | null> => {
+  const app = await asItIs(appId);
+  return app?.currentDeploymentId !== d.id ? null : app.stoppedAt ? 'down' : 'up';
+};
+
+/** Boot release `d` again, its VM lost, if the app should still run it. A deploy under way brings its own VM. */
+export const rebuild = (appId: string, d: DeploymentRow, by: AuthCtx | null): Promise<DeploymentRow | null> => act(appId, async ({ app, tx, queue }) => {
+  if (app.stoppedAt || app.currentDeploymentId !== d.id) return null;
+  return await pendingRelease(appId, tx) ?? await queue({ by, trigger: 'manual', createdBy: d.createdBy, commit: d.commit, restore: d });
+});
+
+/**
+ * A release of the app as it was edited. The same code as before: an edited
+ * variable must not also ship whatever the branch holds now. Another source is
+ * at its own branch's commit.
+ */
+export async function queueEdited(x: Acting, by: AuthCtx, createdBy: string | null, moved = false): Promise<DeploymentRow> {
+  const base = moved ? null : await baseRelease(x.app, x.tx);
+  return base && sameAs(base.source, x.app.source) ? x.queue({ by, trigger: 'env', createdBy, commit: base.commit })
+    : x.queue({ by, trigger: 'manual', createdBy, commit: await x.commitOf(x.app.source) });
+}
+
+/** Queue what an edit made of the app, unless its newest release is that already; null = nothing to ship, or not yet. */
+export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<DeploymentRow | null> {
+  const last = await newestRelease(x.app.id, x.tx);
+  // An app that never deployed waits for its first deploy; a stopped one for its start.
+  return last && !x.app.stoppedAt && editedSince(last, x.app) ? queueEdited(x, by, by.userId ?? null, moved) : null;
+}
+
+/** The number is taken under the app's lock, so two deploys in the same instant get two. */
+async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> {
+  if (o.restore && await mustNotRestore(o.restore, app, tx)) throw new RestoreRefused();
+  const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app);
+  await admitAppVolumes(app.orgId, o.by, mountsOf(made.source, made.config), tx);
+  const commit = o.commit ?? null;
+  const last = await newestRelease(app.id, tx);
+  await supersedeQueued(tx, app.id);
+  const adopted = o.restore ? await adoptVm(tx, o.restore.id) : null;
+  const siteId = made.source.kind === 'static' ? await siteOf(tx, app.id, made.source.bundle_s3_key, o.restore?.id) : null;
+  const [d] = await tx.insert(appDeployments).values({
+    id: `dpl_${ulid()}`, appId: app.id, orgId: app.orgId, seq: (last?.seq ?? 0) + 1,
+    source: made.source, commit, envSnapshot: made.envSnapshot, buildEnv: made.buildEnv,
+    // A rollback brings the release's sleep policy too, as it goes live: what serves until then sleeps
+    // and wakes by its own. One from before the policy was always on. Booting the live release again
+    // changes nothing about the app: its policy stays what the owner last set, in place.
+    config: o.restore && o.rollbackOf ? { ...made.config, sleep_after_minutes: made.config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : made.config,
+    buildKey: buildKeyOf(made.source, commit, made.buildEnv),
+    templateId: o.restore?.templateId ?? null, sandboxId: adopted, siteId, rollbackOf: o.rollbackOf ?? null, restoreOf: o.restore?.id ?? null,
+    status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,
+  }).returning();
+  return d!;
+}
+
+/**
+ * The site an upload was already unpacked into for this app, `prefer`red from one release: a rollback, a changed
+ * setting or a second deploy of the same upload serves it, and reads nothing. Under the app's lock, as is the last
+ * release that needs a site giving it back (apps/worker.ts), so a site found here is not being removed.
+ */
+async function siteOf(tx: Pick<Tx, 'execute'>, appId: string, key: string, prefer?: string): Promise<string | null> {
+  const [r] = await tx.execute(sql`SELECT site_id FROM app_deployments
+    WHERE app_id = ${appId} AND source->>'bundle_s3_key' = ${key} AND site_id IS NOT NULL AND template_deleted_at IS NULL
+    ORDER BY (id = ${prefer ?? ''}) DESC, seq DESC LIMIT 1`) as any[];
+  return r?.site_id ?? null;
+}
+/** Whether a deploy of this source would find nothing to serve: its upload is too old, and the app has no site from it. */
+export async function uploadGone(appId: string | null, source: AppSource | undefined, on: Pick<Tx, 'execute'> = db): Promise<boolean> {
+  if (source?.kind !== 'static' || !uploadExpired(source.bundle_s3_key)) return false;
+  return !appId || await siteOf(on, appId, source.bundle_s3_key) === null;
+}
+
+const finish = (d: Pick<DeploymentRow, 'steps'>, as: 'failed' | 'skipped') => ({ steps: endedSteps(d.steps, as), finishedAt: new Date(), attempts: 0 });
+
+async function supersedeQueued(tx: Tx, appId: string): Promise<void> {
+  const waiting = await tx.select().from(appDeployments).where(and(eq(appDeployments.appId, appId), eq(appDeployments.status, 'queued')));
+  // run_at stays due: the worker gives back whatever the row holds.
+  for (const d of waiting) {
+    await tx.update(appDeployments).set({ status: 'superseded', ...finish(d, 'skipped'), runAt: sql`now()` })
+      .where(and(eq(appDeployments.id, d.id), eq(appDeployments.status, 'queued')));
+  }
+}
+
+/**
+ * Take over a replaced release's VM while it still drains, so going back to it
+ * boots nothing. The VM changes hands under the release's row lock, guarded on
+ * the retire not having started; null = too late, or the VM is not running (it
+ * fell asleep): boot one from its template.
+ */
+async function adoptVm(tx: Tx, deploymentId: string): Promise<string | null> {
+  const [d] = await tx.select({ sandboxId: appDeployments.sandboxId }).from(appDeployments).where(and(
+    eq(appDeployments.id, deploymentId), eq(appDeployments.status, 'superseded'), isNull(appDeployments.vmRetiredAt),
+    sql`${appDeployments.runAt} > now() + interval '2 seconds'`, isNull(appDeployments.leaseOwner),
+  )).for('update').limit(1);
+  if (!d?.sandboxId) return null;
+  // Always on until it is live again, as a VM a deploy boots is (platform.ts
+  // createVm): asleep before its health check, it would fail the rollback.
+  const [vm] = await tx.update(sandboxes).set({ autoStopMinutes: 0 })
+    .where(and(eq(sandboxes.id, d.sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
+  if (!vm) return null;
+  await tx.update(appDeployments).set({ vmRetiredAt: new Date() }).where(eq(appDeployments.id, deploymentId));
+  return vm.id;
+}
+
+const cancelledBy = (d: DeploymentRow, message: string): DeployError =>
+  ({ code: 'cancelled', step: runningStep(d.steps), message, hint: null });
+
+/** End those of these releases that have not begun to switch, as they are now; the worker then stops the build and deletes what was made. */
+async function cancelRows(tx: Tx, which: SQL, message: string): Promise<boolean> {
+  const rows = await tx.select().from(appDeployments)
+    .where(and(which, inArray(appDeployments.status, PENDING as string[]), isNull(appDeployments.switchingAt))).for('update');
+  for (const d of rows) {
+    await tx.update(appDeployments).set({ status: 'cancelled', ...finish(d, 'skipped'), error: cancelledBy(d, message), errorMessage: message, runAt: sql`now()` })
+      .where(eq(appDeployments.id, d.id));
+  }
+  return rows.length > 0;
+}
+/** Stop a release. False = it is switching, or over. */
+export async function cancelDeploy(d: Pick<DeploymentRow, 'id' | 'appId'>): Promise<boolean> {
+  if (!await db.transaction((tx) => cancelRows(tx, eq(appDeployments.id, d.id), 'cancelled'))) return false;
+  await afterwards(d.appId);
+  return true;
+}
+/** Cancel whatever of the app's is queued or running (Stop, a rollback). */
+export const cancelPending = ({ app, tx }: Acting, message: string): Promise<boolean> => cancelRows(tx, eq(appDeployments.appId, app.id), message);
+
+/** The app's releases that are queued or running now. */
+export async function pendingIds(appId: string, ex: Tx): Promise<string[]> {
+  return (await ex.select({ id: appDeployments.id }).from(appDeployments)
+    .where(and(eq(appDeployments.appId, appId), inArray(appDeployments.status, PENDING as string[])))).map((d) => d.id);
+}
+/**
+ * Whether this release ended without going live after its release command had
+ * been sent, so that what the command changes may be done. By what is written on
+ * it, whoever ended it: the run is taken on the row a cancel writes
+ * (apps/worker.ts claimReleaseRun), so without the mark no command is ever sent.
+ */
+const ENDED_EARLY = ['cancelled', 'failed'];
+const mayHaveRun = (d: DeploymentRow) => (d.releaseSentAt && ENDED_EARLY.includes(d.status) ? { release_cmd_may_have_run: true } : {});
+/** The same of any of these releases. */
+export async function commandMayHaveRun(ids: string[]): Promise<boolean> {
+  if (!ids.length) return false;
+  return (await db.select({ id: appDeployments.id }).from(appDeployments).where(and(
+    inArray(appDeployments.id, ids), inArray(appDeployments.status, ENDED_EARLY), isNotNull(appDeployments.releaseSentAt))).limit(1)).length > 0;
+}
+
+/**
+ * Every release of a deleted app gives up its VM and its template. Run by the
+ * delete, and again by the leader's sweep for a delete that died half way, so
+ * it must be safe to repeat.
+ */
+export async function releaseDeletedApp(appId: string): Promise<void> {
+  const rows = await db.select().from(appDeployments).where(and(eq(appDeployments.appId, appId),
+    sql`(${appDeployments.vmRetiredAt} IS NULL OR ${appDeployments.templateDeletedAt} IS NULL)`));
+  for (const d of rows) {
+    const pending = (PENDING as string[]).includes(d.status);
+    await db.update(appDeployments).set({
+      runAt: sql`clock_timestamp()`,
+      ...(pending ? { status: 'cancelled', ...finish(d, 'skipped'), error: cancelledBy(d, 'the app was deleted'), errorMessage: 'the app was deleted' } : {}),
+      ...(d.status === 'live' ? { status: 'superseded' } : {}),
+      // Not only the step it was read at: the worker can have moved it on since, and then it would run on.
+    }).where(and(eq(appDeployments.id, d.id), pending ? inArray(appDeployments.status, PENDING as string[]) : eq(appDeployments.status, d.status)));
+  }
+  await db.delete(appRuntime).where(eq(appRuntime.appId, appId));
+  wake();
+}
+
+/** The release an app runs, with everything it was made from; null before the first. */
+export async function liveRelease(a: AppRow, ex: Tx | typeof db = db): Promise<DeploymentRow | null> {
+  if (!a.currentDeploymentId) return null;
+  const [d] = await ex.select().from(appDeployments).where(eq(appDeployments.id, a.currentDeploymentId)).limit(1);
+  return d ?? null;
+}
+async function newestRelease(appId: string, ex: Tx, only?: SQL): Promise<DeploymentRow | null> {
+  const [d] = await ex.select().from(appDeployments).where(and(eq(appDeployments.appId, appId), only)).orderBy(desc(appDeployments.seq)).limit(1);
+  return d ?? null;
+}
+export const pendingRelease = (appId: string, ex: Tx) => newestRelease(appId, ex, inArray(appDeployments.status, PENDING as string[]));
+
+/** The app's newest release that is queued or running, else the live one, else its newest. */
+const baseRelease = async (a: AppRow, ex: Tx): Promise<DeploymentRow | null> =>
+  await pendingRelease(a.id, ex) ?? await liveRelease(a, ex) ?? newestRelease(a.id, ex);
+
+// ── the public shape ──────────────────────────────────────────────────────
+
+/** Strip a source's stored token before returning it (has_token says there is one). */
+export function maskSource(source: AppSource): unknown {
+  if (source?.kind !== 'git') return source;
+  const { token_enc, ...rest } = source;
+  // Only a plain address is accepted (api/apps.ts repoRefusal); no response shows more of any other.
+  return { ...rest, repo: plainRepoUrl(rest.repo), has_token: !!token_enc };
+}
+
+const iso = (d: Date | null) => d?.toISOString() ?? null;
+
+/** Why a release ended, as it is told: a cancel does not take back a release command that was sent. */
+const told = (d: DeploymentRow, message: string): string =>
+  d.status === 'cancelled' && d.releaseSentAt ? `${message}; its release command had been sent, and may have run` : message;
+
+/** A failed release from before errors were structured still says what went wrong. */
+function errorOf(d: DeploymentRow): DeployError | null {
+  if (d.error) return { ...d.error, message: told(d, d.error.message) };
+  return d.status === 'failed' ? { code: 'internal', step: null, message: d.errorMessage ?? 'the deploy failed', hint: null } : null;
+}
+
+export function deploymentView(d: DeploymentRow) {
+  return {
+    id: d.id, appId: d.appId, orgId: d.orgId, seq: d.seq, status: d.status, source: maskSource(d.source),
+    templateId: d.templateId, sandboxId: d.sandboxId, errorMessage: d.errorMessage && told(d, d.errorMessage),
+    createdAt: d.createdAt, createdBy: d.createdBy, env_snapshot: maskEnv(d.envSnapshot),
+    trigger: d.trigger, commit: d.commit, rollback_of: d.rollbackOf,
+    steps: d.steps, error: errorOf(d), ...mayHaveRun(d),
+    started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),
+    duration_ms: d.startedAt ? (d.finishedAt ?? new Date()).getTime() - d.startedAt.getTime() : null,
+    // A superseded release can be restored while its template, or its static site, is kept.
+    can_rollback: d.status === 'superseded' && !!(d.templateId ?? d.siteId) && !d.templateDeletedAt,
+  };
+}
+
+/** What a mutation that queued a release says about it. */
+export const deploymentRef = (d: DeploymentRow) => ({ id: d.id, seq: d.seq, status: d.status, ...mayHaveRun(d) });
+
+/**
+ * For ?wait_for_state=live: the release once it ended (or as it is when the wait ran out). Another process may have
+ * done the switch, so this one forgets the app's route: who is told it is live and asks again here gets that release.
+ */
+export async function waitForEnd(id: string, maxMs = 20 * 60_000): Promise<DeploymentRow> {
+  const until = Date.now() + maxMs;
+  for (;;) {
+    const [d] = await db.select().from(appDeployments).where(eq(appDeployments.id, id)).limit(1);
+    if (!d) throw new AppGone();
+    if (!(PENDING as string[]).includes(d.status) || Date.now() > until) {
+      const [a] = await db.select({ id: apps.id, slug: apps.slug }).from(apps).where(eq(apps.id, d.appId)).limit(1);
+      if (a) forgetAppRoute(a);
+      return { ...d, errorMessage: d.errorMessage && told(d, d.errorMessage) };
+    }
+    await Bun.sleep(1000);
+  }
+}
+
+export { ACTIVE };

@@ -162,19 +162,13 @@ func TestCHPerVMSetprivArgv(t *testing.T) {
 	want := []string{"/usr/bin/setpriv", "--reuid=1610612740", "--regid=1610612740", "--groups=993,988", "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "--"}
 	for _, env := range []string{"", "1"} {
 		t.Setenv(chUIDPerVMEnv, env)
-		if got := chPrivDropPrefixAs(nil, id); !reflect.DeepEqual(got, want) {
+		if got := chPrivDropPrefixAs(id); !reflect.DeepEqual(got, want) {
 			t.Fatalf("PT_CH_UID_PER_VM=%q:\n got %q\nwant %q", env, got, want)
 		}
 	}
 	none := &chVMIdentity{UID: 1610612740, GID: 1610612740}
-	if got := chPrivDropPrefixAs(nil, none); !reflect.DeepEqual(got[1:4], []string{"--reuid=1610612740", "--regid=1610612740", "--clear-groups"}) {
+	if got := chPrivDropPrefixAs(none); !reflect.DeepEqual(got[1:4], []string{"--reuid=1610612740", "--regid=1610612740", "--clear-groups"}) {
 		t.Fatalf("no kvm/platinum group on the host: want --clear-groups, got %q", got)
-	}
-	// VFIO stays on today's uid-0 path even when a uid was allocated.
-	t.Setenv(chPrivDropEnv, "1")
-	vfio := []string{"--api-socket", "/tmp/x.sock", "--device", "path=/sys/bus/pci/devices/0000:01:00.0,iommu=on"}
-	if got := chPrivDropPrefixAs(vfio, id); !reflect.DeepEqual(got, wantPrivDropVFIO) {
-		t.Fatalf("VFIO:\n got %q\nwant %q", got, wantPrivDropVFIO)
 	}
 	// Scope confirmation still finds CH behind the per-VM flags.
 	full := cat([]string{"systemd-run", "--scope", "--"}, want, []string{"/x/cloud-hypervisor", "--api-socket", "a"})
@@ -189,7 +183,7 @@ func TestLaunchCHAsRunsCHAsItsUID(t *testing.T) {
 	_, capFree := fakeCH(t)
 	t.Setenv(chUIDPerVMEnv, "1")
 	id := &chVMIdentity{UID: 1610612741, GID: 1610612741, Groups: []int{993}}
-	drop := chPrivDropPrefixAs(nil, id)
+	drop := chPrivDropPrefixAs(id)
 	boot := []string{"--api-socket", "/tmp/x.sock", "--seccomp", "true"}
 	setLaunchMode(launchMode{SystemdRun: true, VMSlice: true, BuildSlice: true})
 	cmd := launchCHAs("sbx1", 2, 1024, boot, id)
@@ -220,18 +214,18 @@ func TestCHPerVMOffChangesNothing(t *testing.T) {
 	if chPerVMEnabled() || chDropEnabled() {
 		t.Fatal("flag unset must leave the drop off")
 	}
-	if got := chPrivDropPrefix(nil); got != nil {
+	if got := chPrivDropPrefix(); got != nil {
 		t.Fatalf("all flags off: prefix must be nil, got %q", got)
 	}
 	if chPerVMPrivateDirPerm() != 0o755 {
 		t.Fatalf("new jail dirs must stay 0755 with the flag off, got %o", chPerVMPrivateDirPerm())
 	}
 	t.Setenv(chPrivDropEnv, "1")
-	if got := chPrivDropPrefix(nil); !reflect.DeepEqual(got, wantPrivDrop) {
+	if got := chPrivDropPrefix(); !reflect.DeepEqual(got, wantPrivDrop) {
 		t.Fatalf("privdrop only:\n got %q\nwant %q", got, wantPrivDrop)
 	}
 	pinCHUID(t)
-	if got := chPrivDropPrefix(nil); !reflect.DeepEqual(got, wantUIDDrop) {
+	if got := chPrivDropPrefix(); !reflect.DeepEqual(got, wantUIDDrop) {
 		t.Fatalf("shared user:\n got %q\nwant %q", got, wantUIDDrop)
 	}
 	for _, v := range []string{"0", "true", "yes", " "} {
@@ -773,7 +767,7 @@ func TestCHPerVMRollbackKeepsRunningVMsWorking(t *testing.T) {
 
 	t.Setenv(chUIDPerVMEnv, "")
 	pinCHUID(t) // PT_CH_UID=platinum-vmm (421), as on prod
-	if got := chPrivDropPrefix(nil); !reflect.DeepEqual(got, wantUIDDrop) {
+	if got := chPrivDropPrefix(); !reflect.DeepEqual(got, wantUIDDrop) {
 		t.Fatalf("after rollback a new launch must use the shared user:\n got %q\nwant %q", got, wantUIDDrop)
 	}
 	// The stop of the still-running per-VM VM.
@@ -805,7 +799,7 @@ func TestCHPerVMRollbackKeepsRunningVMsWorking(t *testing.T) {
 }
 
 // With the flag on, nothing is handed to a "configured user" before a launch:
-// the launch's own uid does not exist yet, and a VFIO launch runs as uid 0.
+// the launch's own uid does not exist yet.
 func TestCHPerVMNoConfiguredUserBeforeLaunch(t *testing.T) {
 	newPerVMHarness(t)
 	pinCHUID(t)
@@ -822,25 +816,31 @@ func TestCHPerVMNoConfiguredUserBeforeLaunch(t *testing.T) {
 	}
 }
 
-// A VFIO launch is never given a uid (CAP_IPC_LOCK): under the flag it runs as
-// uid 0 without capabilities, so it is handed its jail as root, whoever held it
-// (here the shared user, from a launch before the flag), and startCH does not
-// allocate for it.
-func TestCHPerVMVFIOLaunchOwnsItsJailAsRoot(t *testing.T) {
+// A launch with GPUs gets a uid of its own too, and that uid gets the VFIO nodes of
+// the devices it was assigned: recorded, and gone with the uid.
+func TestCHPerVMLaunchWithGPUs(t *testing.T) {
 	h := newPerVMHarness(t)
-	j := h.jail("sbx_gpu")
-	for _, p := range h.tree(j) {
-		h.owners[p] = [2]int{997, 987}
+	g := newGPUTree(t)
+	g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
+	g.device(gpuB, "0x030200", "2", "vfio-pci", "flr")
+	startGPUs()
+	waitGPU(t, "both free", func() bool { return gpuStateOf(gpuA) == "free" && gpuStateOf(gpuB) == "free" })
+	h.jail("sbx_gpu")
+	_, got, err := claimGPUs("sbx_gpu", 1)
+	if err != nil {
+		t.Fatal(err)
 	}
-	chownJailForCH(j)
-	for _, p := range h.tree(j) {
-		if o := h.owner(p); o != [2]int{0, 0} {
-			t.Fatalf("VFIO jail %s owned by %v, want root (the uid it runs as)", p, o)
-		}
+	id, err := chPerVMPrepareLaunch("sbx_gpu", append(bootArgs("sbx_gpu"), gpuDeviceArgs(got)...))
+	if err != nil {
+		t.Fatal(err)
 	}
-	src := readSrc(t, "chlaunch.go")
-	if !strings.Contains(src, "if chPerVMEnabled() && len(chKeepCaps(args)) == 0 {") {
-		t.Fatal("startCH must not allocate a per-VM uid for a VFIO launch")
+	if !g.canOpen("vfio", id.UID) || !g.canOpen("1", id.UID) || g.canOpen("2", id.UID) {
+		t.Fatalf("uid %d: want the container and group 1 only", id.UID)
+	}
+	h.now = h.now.Add(chUIDLaunchGrace)
+	chUIDs.reconcile() // nothing runs as it: released
+	if g.canOpen("vfio", id.UID) || g.canOpen("1", id.UID) {
+		t.Fatal("a released uid still opens VFIO nodes")
 	}
 }
 
@@ -950,6 +950,10 @@ func TestCHCanTraverse(t *testing.T) {
 	_ = os.MkdirAll(open, 0o755)
 	shut := filepath.Join(base, "shut", "vms")
 	_ = os.MkdirAll(shut, 0o755)
+	// Chmod, not MkdirAll's mode: a 077 umask would shut every one of them.
+	for _, p := range []string{filepath.Join(base, "open"), open, shut} {
+		_ = os.Chmod(p, 0o755)
+	}
 	_ = os.Chmod(filepath.Join(base, "shut"), 0o750)
 	id := &chVMIdentity{UID: chPerVMProbeUID, GID: chPerVMProbeUID, Groups: []int{4242424}}
 	if blocked, ok := chCanTraverse(open, id); !ok {

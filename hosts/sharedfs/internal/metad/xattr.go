@@ -50,6 +50,25 @@ func (c *txc) xattrsUsed() bool {
 	return c.xused == 2
 }
 
+// xattrsInherited: whether a volume this one was forked from ever had an
+// xattr: its files' lists are read through to it. Read once per volume: one
+// set there after the fork is not this volume's.
+func (c *txc) xattrsInherited() bool {
+	if !c.v.isFork() {
+		return false
+	}
+	if c.v.xinherit.Load() == 0 {
+		n := int32(1)
+		for _, l := range c.v.chain[1:] {
+			if must(c.tx.SnapGet(l.k.xused())) != nil {
+				n = 2
+			}
+		}
+		c.v.xinherit.Store(n)
+	}
+	return c.v.xinherit.Load() == 2
+}
+
 func (c *txc) xattrList(ino uint64) []wire2.Xattr {
 	out, _ := c.xattrListL(ino)
 	return out

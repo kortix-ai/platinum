@@ -1,13 +1,25 @@
+import { posix } from 'node:path';
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler, note } from '../util';
+import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
-import { CliError } from '../context';
+import { CliError, type Ctx } from '../context';
+import { getToken } from '../auth';
+import { resolveSettings } from '../config';
+import { readCommand, type Typed } from '../flags';
+import { ApiError } from '../client';
+import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, pack, packStatic, slugOf } from './appFolder';
+import { APP_FILE, readAppFile } from './appConfig';
+import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting, type Mounts } from './appSettings';
 
-const st = (s: string) => s === 'running' || s === 'live' ? paint.green(s) : /fail/.test(s) ? paint.red(s) : paint.yellow(s);
+// Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
+
+/** A state's colour. Given to a column as `color`: a painted cell value would be made terminal-safe, escapes and all. */
+const tone = (s: string) => s === 'running' || s === 'live' || s === 'active' ? paint.green : s === 'sleeping' || s === 'verified' ? paint.cyan : /fail|suspended/.test(s) ? paint.red : paint.yellow;
+const stateCol = (key: string, header?: string): Column => ({ key, header, get: (r) => String(r[key] ?? '-'), color: (r) => tone(String(r[key] ?? '-')) });
 const COLS: Column[] = [
   { key: 'slug' },
-  { key: 'state', get: (r) => st(String(r.state ?? '-')) },
+  stateCol('state'),
   { key: 'url', get: (r) => (r.url ? String(r.url).replace(/^https?:\/\//, '') : '-') },
   { key: 'id' },
 ];
@@ -22,67 +34,381 @@ const get = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/apps/${args.id}`), ctx.output)),
 });
+
+const SOURCE_ARGS = {
+  image: { type: 'string', description: 'Container image, e.g. nginx:1.27' },
+  repo: { type: 'string', description: 'Git repository URL, e.g. https://github.com/me/app' },
+  branch: { type: 'string', description: 'Branch or tag (default: the repository\'s default branch)' },
+  dockerfile: { type: 'string', description: 'Path of the Dockerfile in the repository' },
+  subdir: { type: 'string', description: 'Directory of the app in the repository' },
+  connection: { type: 'string', description: 'GitHub connection id, for a private repository' },
+} as const;
+
+/** The source the flags name, or undefined when they name none. */
+export function sourceOf(args: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (args.image && args.repo) throw new CliError('--image and --repo are two different sources; give one');
+  const git = { ref: args.branch, dockerfile: args.dockerfile, subdir: args.subdir, connection_id: args.connection };
+  if (args.repo) return { kind: 'git', repo: args.repo, ...Object.fromEntries(Object.entries(git).filter(([, v]) => v !== undefined)) };
+  if (Object.values(git).some((v) => v !== undefined)) throw new CliError('--branch, --dockerfile, --subdir and --connection go with --repo');
+  if (args.image) return { kind: 'image', image: args.image };
+  return undefined;
+}
+
+type Deployment = { id: string; seq: number; status: string };
+const OVER = ['live', 'superseded', 'failed', 'cancelled'];
+
+/** Print a release's log as it comes and return the release once it ended. */
+async function follow(ctx: Ctx, app: string, id: string): Promise<any> {
+  for (let cursor = 0; ;) {
+    const page = await ctx.client.get(`/v1/apps/${app}/deployments/${id}/logs?cursor=${cursor}`);
+    if (page.text) process.stderr.write(page.text);
+    cursor = page.cursor;
+    if (page.done) return ctx.client.get(`/v1/apps/${app}/deployments/${id}`);
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+
+/** Say a release was queued; with --wait, follow it and fail unless it went live. */
+async function queued(ctx: Ctx, args: Record<string, unknown>, app: string, d: Deployment | undefined, what: string): Promise<void> {
+  if (!d) return note(ctx, paint.yellow('•') + ` ${what}: nothing to deploy`);
+  note(ctx, paint.green('✓') + ` ${what} as release ${d.seq} (${d.id})`);
+  if (!args.wait) return;
+  const end = await follow(ctx, app, d.id);
+  if (end.status === 'live') return note(ctx, paint.green('✓') + ` release ${end.seq} is live`);
+  throw new CliError(`release ${end.seq} ${end.status}${end.error ? `: ${end.error.message}` : ''}`, end.error?.hint ?? undefined);
+}
+const WAIT_ARG = { wait: { type: 'boolean', description: 'Follow the build and wait until it is live' } } as const;
+
+const SLEEP_ARG = { 'sleep-after': { type: 'string', description: 'Sleep after this many idle minutes (1-1440; 0: always on); the next request wakes it' } } as const;
+const VOLUME_ARG = { volume: { type: 'string', alias: 'v', repeatable: true, description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable. Writing needs a shared volume' } } as const;
+const RUNTIME_ARGS = {
+  'health-path': { type: 'string', description: 'Health check path (default /); it must answer 2xx or 3xx' },
+  env: { type: 'string', repeatable: true, description: 'Runtime env "K=V,K2=V2". Repeatable' },
+  secret: { type: 'string', repeatable: true, description: 'Runtime secrets "K=V,K2=V2" (never shown again). Repeatable' },
+  'build-env': { type: 'string', repeatable: true, description: 'Build variables "K=V,K2=V2" (in the build\'s RUN steps, not in the image). Repeatable' },
+  cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' },
+  ...SLEEP_ARG, ...VOLUME_ARG,
+  access: { type: 'string', description: 'Who may open the URL: public (default), password or token' },
+  'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
+} as const;
+
+/**
+ * Create an app and queue its first release from what `source` makes.
+ *
+ * A protected app is created empty, and `source` is not even called before the
+ * answer shows the rule: an API from before access rules ignores them, and
+ * would put the app online for anyone. An app whose first release could not be
+ * queued is deleted again; it never ran.
+ */
+async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: () => Promise<unknown>): Promise<any> {
+  if (settings.access_secret === undefined) return ctx.client.post('/v1/apps', { ...settings, source: await source() });
+  const app = await ctx.client.post('/v1/apps', settings);
+  try {
+    if (app.access_mode !== settings.access_mode || app.has_access_secret !== true) {
+      throw new CliError('this server does not support --access, so nothing was deployed', 'update the server, or leave --access out for an app anyone can open');
+    }
+    const r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source: await source() });
+    return { ...app, deployment: r.deployment };
+  } catch (e: any) {
+    await ctx.client.del(`/v1/apps/${app.id}`).catch(() => {
+      throw new CliError(`${e?.message ?? e}; the app was created empty and could not be removed`, `to remove it: pt app rm ${app.id}`);
+    });
+    throw e;
+  }
+}
+
 const create = defineCommand({
-  meta: { name: 'create', description: 'Create an app from a container image. (Git-source apps: `pt api POST /v1/apps`.)' },
+  meta: { name: 'create', description: 'Create an app from a container image or a git repository, and deploy it.' },
   args: {
     ...GLOBAL_ARGS,
     slug: { type: 'positional', required: true, description: 'DNS label (lowercase, hyphens)' },
-    image: { type: 'string', required: true, description: 'Container image, e.g. nginx:1.27' },
-    port: { type: 'string', required: true, description: 'Container port to expose' },
-    'health-path': { type: 'string', description: 'Health check path (default /)' },
-    env: { type: 'string', description: 'Runtime env "K=V,K2=V2"' },
-    cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' }, region: { type: 'string' },
+    ...SOURCE_ARGS,
+    port: { type: 'string', required: true, description: 'Port the app listens on (0.0.0.0)' },
+    ...RUNTIME_ARGS, region: { type: 'string' },
+    ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
-    const body: Record<string, unknown> = {
-      slug: args.slug,
-      source: { kind: 'image', image: args.image },
-      port: Number(args.port),
-    };
-    if (args['health-path']) body.health_path = args['health-path'];
-    if (args.cpu) body.cpu = Number(args.cpu);
-    if (args.ram) body.ram_mb = Number(args.ram);
-    if (args.region) body.region = args.region;
-    if (args.env) {
-      const env: Record<string, { value: string }> = {};
-      for (const kv of String(args.env).split(',')) { const i = kv.indexOf('='); if (i > 0) env[kv.slice(0, i)] = { value: kv.slice(i + 1) }; }
-      body.runtime_env = env;
-    }
-    const r = await ctx.client.post('/v1/apps', body);
+    const source = sourceOf(args);
+    if (!source) throw new CliError('give the app a source: --image nginx:1.27 or --repo https://github.com/me/app');
+    const { source: from, ...settings } = checkSettings({ slug: args.slug, source, ...settingsOf(args) });
+    const r = await createApp(ctx, settings, async () => from);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
+    await queued(ctx, args, r.id, r.deployment, 'deploying');
     render(r, ctx.output);
   }),
 });
+const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
+
+/** The mounts as the API keeps them: a volume by its id, so that the same one given by name is no change. One that is not
+ *  there is told before anything is uploaded. */
+async function keptMounts(ctx: Ctx, mounts: Mounts, at: string): Promise<Mounts> {
+  const all = Object.entries(mounts);
+  return Object.fromEntries(await Promise.all(all.map(async ([path, m], i) => {
+    const { id } = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/.test(m.volume) ? { id: m.volume } : await ctx.client.get(`/v1/volumes/${encodeURIComponent(m.volume)}`).catch((e) => {
+      if (e?.status === 404) throw new CliError(`${at}--volume${all.length > 1 ? ` number ${i + 1}` : ''}: there is no such volume`, 'see `pt vol list`, or make it with `pt vol create`');
+      if (e?.status === 403) return { id: m.volume };   // a key that may not look: the API says whether it may mount
+      throw e;
+    });
+    const subdir = m.subdir ? posix.normalize(m.subdir).replace(/(.)\/$/, '$1') : '/';
+    return [path, { volume: id, ...(m.read_only ? { read_only: true } : {}), ...(subdir === '/' ? {} : { subdir }) }];
+  })));
+}
+
+/** Options that configure a process: a static site runs none. */
+const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram', 'sleep-after', 'volume'] as const;
+/** The API asks an app for a port until it has a source that needs none. */
+const UNUSED_PORT = 80;
+/** What an app deploys from, for a refusal to replace it. */
+const deploysFrom = (app: any): string =>
+  ({ git: 'a repository', source: 'a folder with a Dockerfile', static: 'the files of a static site' } as Record<string, string>)[app.source?.kind] ?? 'an image';
+
+/** Pack the folder, upload it and deploy it: to the app it names, which the first deploy creates. The settings are what
+ *  its platinum.toml says and the flags say over it; a later deploy changes what differs in the app, in the one release.
+ *  With --static the folder's files are the site, served as they are with no VM: no Dockerfile, no port. */
+async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): Promise<void> {
+  if (flags.image || flags.repo || flags.branch || flags.subdir || flags.connection) throw new CliError('a folder is the source; leave --image, --repo and their options out');
+  if (flags.spa && !flags.static) throw new CliError('--spa goes with --static', 'to serve this folder\'s files as a single-page app: --static --spa');
+  mustBeFolder(dir);
+  const file = readAppFile(dir), args: Record<string, any> = { ...file.args, ...flags };
+  /** Where the file sets this, when no flag does. */
+  const written = (flag: string) => (flags[flag] === undefined && !(flag === 'env' && flags.secret) ? file.at(flag) : '');
+  const slug = args.app ?? slugOf(dir);
+  if (args.static) {
+    const [given] = NOT_STATIC.filter((k) => args[k] !== undefined || (k === 'env' && Object.keys(file.env).length));
+    if (given) throw new CliError(`${written(given) || '--'}${given}: a static site runs no process`, 'leave it out, or deploy a folder with a Dockerfile');
+  }
+  const dockerfile = args.static ? '' : dockerfileOf(dir, args.dockerfile, written('dockerfile'));
+  // What it deploys from: all that will be sent of it but the upload's key.
+  const from = args.static ? { kind: 'static', ...(args.spa ? { spa: true } : {}) } : { kind: 'source', ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
+  let settings = settingsOf(args, file.env);
+  const app = (await ctx.client.get('/v1/apps')).find((a: any) => a.slug === slug || (flags.app && a.id === flags.app));
+  if (app) {
+    settings = settingsOfExisting(args, file.env);
+    // Left empty by a first deploy that was interrupted.
+    const empty = app.source?.kind === 'image' && !app.source.image;
+    // An app that deploys from elsewhere and only shares the folder's name is not replaced by accident. The file does
+    // not say it is meant: it is in the repository the app may deploy from.
+    if (!flags.app && !empty && app.source?.kind !== from.kind) throw new CliError(`the app ${slug} deploys from ${deploysFrom(app)}`, `to replace that with this folder: --app ${slug}; for another app: --app other-name`);
+    if (settings.region !== undefined && settings.region !== app.region) throw new CliError(`${written('region')}the region is fixed when an app is created, and this app was not created in that one`, 'leave the region out, or deploy to a new app with --app other-name');
+    const secret = Object.keys(file.env).find((k) => app.runtime_env?.[k]?.secret && !(settings.runtime_env as any)[k].secret);
+    if (secret) throw new CliError(`${file.at('env', secret)}${secret} is a secret on the app, and would become a plain variable`, `take it out of [env]; if it is meant, remove the secret first: pt app env ${app.id} --unset ${secret}`);
+    // An API from before access rules would put the new code online for anyone, and none says that it left a setting out.
+    for (const [k, what] of Object.entries({ access_mode: '--access', sleep_after_minutes: 'apps that sleep', volumes: 'volumes in an app' })) {
+      if (settings[k] !== undefined && app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was deployed`, 'update the server');
+    }
+    // Who can open it is as asked already: there is no secret to ask for, and the variable's is for a rule that a flag names.
+    if (isProtected(settings.access_mode) && app.access_mode === settings.access_mode && app.has_access_secret && args['access-secret'] === undefined && (flags.access === undefined || settings.access_secret === undefined)) {
+      delete settings.access_mode;
+      delete settings.access_secret;
+    }
+  }
+  const port = args.static ? UNUSED_PORT : exposedPort(dockerfile);
+  if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', 'give --port 3000, or add EXPOSE to the Dockerfile');
+  if (isProtected(settings.access_mode) && settings.access_secret === undefined && process.stdin.isTTY && !ctx.noInput) {
+    settings.access_secret = await promptHidden(paint.dim(`the ${settings.access_mode} that opens ${slug} (not echoed): `));
+  }
+  // All that will be sent; of an app that exists, what differs is.
+  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', source: 'dockerfile' };
+  const body = checkSettings(app ? { ...settings, source: from } : { slug, port, ...settings, source: from }, (k) => written(FLAG[k] ?? k));
+  if (settings.volumes) settings.volumes = (body as Record<string, unknown>).volumes = await keptMounts(ctx, settings.volumes as Mounts, written('volume'));
+  const { edit, names } = app ? changesTo(app, settings) : { edit: {}, names: [] };
+  const moved = !args.static && app?.source?.kind === 'source' && (app.source.dockerfile ?? 'Dockerfile') !== (args.dockerfile ?? 'Dockerfile');
+  const said = moved ? [...names, 'dockerfile'] : names;
+  if (said.length) note(ctx, paint.yellow('•') + ` this deploy also changes ${said.join(', ')}`);
+
+  const site = args.static ? await packStatic(dir) : null, packed = site ?? await pack(dir);
+  if (packed.left.length) note(ctx, paint.yellow('•') + ` left out ${packed.left.join(', ')}; ${site ? `env files and ${APP_FILE} are never served` : 'set them with --secret or `pt app env`'}`);
+  if (site?.links.length) note(ctx, paint.yellow('•') + ` left out ${site.links.join(', ')}; links are not served, copy the file in instead`);
+  const upload = async () => {
+    const up = site ? await ctx.client.post('/v1/apps/static/presign', { size_bytes: site.bytes.length }) : await ctx.client.post('/v1/templates/from-build/presign', {});
+    const put = await fetch(up.upload_url, { method: 'PUT', body: new Uint8Array(packed.bytes) });
+    if (!put.ok) throw new CliError(`the upload failed (${put.status})`, 'try again');
+    note(ctx, paint.green('✓') + ` uploaded ${packed.files} files (${(packed.bytes.length / 1024 ** 2).toFixed(1)} MB)`);
+    return { ...from, ...(site ? { bundle_s3_key: up.key } : { context_s3_key: up.context_s3_key }) };
+  };
+  let r: any;
+  if (!app) {
+    const { source: _, ...first } = body as Record<string, unknown>;
+    r = await createApp(ctx, first, upload);
+  } else {
+    const source = await upload();
+    // An edit that brings a new source queues the release for both. A stopped app, or one with no release yet, keeps
+    // the edit and queues none: the deploy that starts it is then the one release.
+    if (names.length) r = await ctx.client.patch(`/v1/apps/${app.id}`, { ...edit, source });
+    if (!r?.deployment) r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, names.length ? {} : { source });
+  }
+  const now = app ?? r;
+  await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
+  if (now.url) note(ctx, `  ${now.url}`);
+  render(r, ctx.output);
+}
+
 const deploy = defineCommand({
-  meta: { name: 'deploy', description: 'Trigger a new deployment.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => { await ctx.client.post(`/v1/apps/${args.id}/deploy`, {}); note(ctx, paint.green('✓') + ` deploy queued for ${args.id}`); }),
+  meta: {
+    name: 'deploy',
+    description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one. '
+      + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
+      + 'With --static its files are served as they are, with no VM. '
+      + 'A flag wins over the file; what neither says stays as it is on the app. Only folder deploys read the file so far, not builds from a repository.',
+  },
+  args: {
+    ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'A folder (with a Dockerfile, or --static), or an app id' }, ...SOURCE_ARGS,
+    app: { type: 'string', description: `Folder only: the app to deploy to (default: the name in ${APP_FILE}, else the folder's); created if there is none` },
+    port: { type: 'string', description: 'Folder only: port the app listens on (default for a new app: the Dockerfile\'s EXPOSE)' },
+    static: { type: 'boolean', description: 'Folder only: serve its files as a static site, with no Dockerfile and no VM' },
+    spa: { type: 'boolean', description: 'With --static: a path with no file answers with index.html (single-page apps)' },
+    ...RUNTIME_ARGS, ...WAIT_ARG,
+  },
+  run: handler(async (ctx, args) => {
+    // `dist` could be an app's id: with --static it is the folder, when there is one.
+    if (isFolder(args.id) || (args.static && isFolderHere(args.id))) return deployFolder(ctx, args.id, args);
+    const id = resourceIdSegment(args.id);
+    const source = sourceOf(args);
+    const only = ['app', 'static', 'spa', ...FOLDER_ONLY].filter((k) => args[k] !== undefined);
+    if (only.length) throw new CliError(`${only.map((k) => `--${k}`).join(', ')}: only when deploying a folder`, 'for a folder give its path, e.g. `pt app deploy .`');
+    const r = await ctx.client.post(`/v1/apps/${id}/deploy`, source ? { source } : {});
+    await queued(ctx, args, id, r.deployment, 'queued');
+  }, { resourceIds: false }),
+});
+const ENV_ARGS = {
+  set: { type: 'string', repeatable: true, description: '"K=V,K2=V2". Repeatable' },
+  secret: { type: 'string', repeatable: true, description: 'Secrets "K=V,K2=V2" (never shown again). Repeatable' },
+  unset: { type: 'string', repeatable: true, description: '"K,K2". Repeatable' },
+} as const;
+const env = defineCommand({
+  meta: { name: 'env', description: 'Set or remove runtime variables. Deploys again; what you do not name stays.' },
+  args: {
+    ...GLOBAL_ARGS, id: { type: 'positional', required: true },
+    ...ENV_ARGS,
+    ...WAIT_ARG,
+  },
+  run: handler(async (ctx, args) => {
+    // Read before the API is asked: what is mistyped changes nothing.
+    const set = parseEnv(args.set, 'set'), secret = parseEnv(args.secret, 'secret', true);
+    const gone = Object.fromEntries(entriesOf(args.unset, 'unset').map((k) => [k, null]));
+    const app = await ctx.client.get(`/v1/apps/${args.id}`);
+    if (!args.set && !args.secret && !args.unset) return render(app.runtime_env, ctx.output);
+    const kept = Object.fromEntries(Object.keys(app.runtime_env ?? {}).map((k) => [k, { keep: true }]));
+    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { runtime_env: { ...kept, ...set, ...secret, ...gone } });
+    await queued(ctx, args, args.id, r.deployment, 'saved, deploying');
+  }),
+});
+const SET_ARGS = {
+  name: { type: 'string', empty: true, description: 'Display name ("" clears it)' },
+  port: { type: 'string', description: 'Port the app listens on' },
+  'health-path': { type: 'string', description: 'Health check path; it must answer 2xx or 3xx' },
+  ...SLEEP_ARG,
+  volume: { ...VOLUME_ARG.volume, description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable; replaces every mount the app has' },
+  'clear-volumes': { type: 'boolean', description: 'Remove every volume mount' },
+  access: { type: 'string', description: 'Who may open the URL: public, password or token' },
+  'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
+} as const;
+const set = defineCommand({
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path or volumes deploy again; a name, --sleep-after or --access needs no redeploy.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
+  run: handler(async (ctx, args) => {
+    if (args.volume && args['clear-volumes']) throw new CliError('--volume and --clear-volumes: give one');
+    const body: Record<string, unknown> = checkSettings({ ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}) });
+    if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
+    const r = await ctx.client.patch(`/v1/apps/${args.id}`, body);
+    // An API from before access rules ignores them, and the app would stay as open as it was.
+    if (body.access_mode && r?.access_mode !== body.access_mode) throw new CliError('this server does not support --access: who can open the app did not change', 'update the server');
+    // The push webhook's secret is bound to the mounts (apps.ts gitWebhookSecret). The answer does not say whether
+    // these are new ones: the same mounts again keep the secret.
+    if (body.volumes && r?.source?.kind === 'git') note(ctx, paint.yellow('•') + ` if this changed the mounts, the push webhook has a new secret: \`pt app get ${args.id}\` shows it, and the repository's webhook needs it`);
+    if (r?.redeploy_queued) return queued(ctx, args, args.id, r.deployment, 'saved, deploying');
+    const now = Object.keys(body).every((k) => ['name', 'sleep_after_minutes', 'access_mode', 'access_secret'].includes(k));
+    note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));
+    // A stopped app neither sleeps nor wakes on a request until it is started.
+    if ('sleep_after_minutes' in body) note(ctx, paint.dim((r?.state === 'stopped' ? '  once started: ' : '  ') + (body.sleep_after_minutes ? `sleeps after ${body.sleep_after_minutes} idle minutes; the next request wakes it` : 'always on')));
+  }),
+});
+const cancel = defineCommand({
+  meta: { name: 'cancel', description: 'Cancel a deployment that has not gone live (default: the one running).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, deployment: { type: 'string', description: 'Deployment id' } },
+  run: handler(async (ctx, args) => {
+    let d = args.deployment as string | undefined;
+    if (!d) d = (await ctx.client.get(`/v1/apps/${args.id}/deployments`)).find((x: Deployment) => !OVER.includes(x.status))?.id;
+    if (!d) throw new CliError('nothing is deploying');
+    await ctx.client.post(`/v1/apps/${args.id}/deployments/${resourceIdSegment(d, 'deployment id')}/cancel`, {});
+    note(ctx, paint.green('✓') + ` cancelled ${d}`);
+  }),
 });
 const deployments = defineCommand({
   meta: { name: 'deployments', description: 'List an app\'s deployments (release history).' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/apps/${args.id}/deployments`), ctx.output, [
-    { key: 'seq', header: 'release' }, { key: 'status', get: (d) => st(String(d.status ?? '-')) },
+    { key: 'seq', header: 'release' }, stateCol('status'), { key: 'trigger' },
+    { key: 'commit', get: (d) => (d.commit ? `${d.commit.sha.slice(0, 7)}${d.commit.branch ? ` ${d.commit.branch}` : ''}` : '-') },
     { key: 'createdAt', header: 'created', get: (d) => (d.createdAt || d.created_at || '').slice(0, 19).replace('T', ' ') }, { key: 'id' },
   ])),
 });
 const rollback = defineCommand({
   meta: { name: 'rollback', description: 'Roll back to a previous release (default: the last one).' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, release: { type: 'string', description: 'Release number (seq) to roll back to' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, release: { type: 'string', description: 'Release number (seq) to roll back to' }, ...WAIT_ARG },
   run: handler(async (ctx, args) => {
-    const body = args.release ? { to_release: Number(args.release) } : {};
-    await ctx.client.post(`/v1/apps/${args.id}/rollback`, body);
-    note(ctx, paint.green('✓') + ` rolled back ${args.id}${args.release ? ` → release ${args.release}` : ''}`);
+    const r = await ctx.client.post(`/v1/apps/${args.id}/rollback`, args.release ? { to_release: Number(args.release) } : {});
+    await queued(ctx, args, args.id, r.deployment, `rolling back to release ${r.rolling_back_to}`);
+    note(ctx, paint.dim('auto-deploy is paused until you deploy by hand'));
   }),
 });
 const logs = defineCommand({
-  meta: { name: 'logs', description: 'Show recent app logs.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+  meta: { name: 'logs', description: 'Show the app\'s own recent output, or a deployment\'s build log.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, deployment: { type: 'string', description: 'Deployment id: its build log, followed until it ends' } },
   run: handler(async (ctx, args) => {
+    if (args.deployment) { await follow(ctx, args.id, resourceIdSegment(args.deployment, 'deployment id')); return; }
     const r = await ctx.client.get(`/v1/apps/${args.id}/logs`);
     process.stdout.write((typeof r === 'string' ? r : (r?.logs ?? JSON.stringify(r, null, 2))) + '\n');
   }),
 });
+
+const EXEC_TIMEOUT_S = 30;
+const EXEC_ARGS = {
+  command: { type: 'positional', required: true, rest: true, description: 'A shell command in quotes, or after -- a program and its arguments, run as they are' },
+  cwd: { type: 'string', description: 'Directory to run it in' },
+  env: { type: 'string', repeatable: true, description: 'Variables for this command only "K=V,K2=V2". Repeatable' },
+  timeout: { type: 'string', description: `Command deadline in seconds (default ${EXEC_TIMEOUT_S}; exits 124 when reached)` },
+  json: { type: 'boolean', description: 'Print the answer as JSON (same as -o json)' },
+} as const;
+const exec = defineCommand({
+  meta: {
+    name: 'exec',
+    description: "Run a command in the app's live VM: `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…`. "
+      + `Waits for it (default deadline ${EXEC_TIMEOUT_S}s, --timeout to raise it, about 85s at most). Each of stdout and stderr returns at most 1 MiB.`,
+  },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'App id' },
+    ...EXEC_ARGS,
+  },
+  run: (c) => handler(async (ctx, args) => {
+    const id = resourceIdSegment(args.id);
+    const words: string[] = args._.slice(1);
+    // One word is a shell's command line only when no -- says it is a program.
+    const body: Record<string, unknown> = { cmd: words.length === 1 && !c.rawArgs.includes('--') ? ['sh', '-c', words[0]] : words };
+    if (args.cwd !== undefined) body.cwd = args.cwd;
+    if (args.env !== undefined) body.env = Object.fromEntries(Object.entries(parseEnv(args.env, 'env')).map(([k, v]) => [k, v.value]));
+    if (args.timeout !== undefined) {
+      const s = Number(args.timeout);
+      if (!Number.isFinite(s) || s <= 0) throw new CliError('--timeout must be a positive number of seconds');
+      body.timeout_ms = Math.max(Math.round(s * 1000), 100);
+    }
+    const r = await ctx.client.post(`/v1/apps/${id}/exec`, body).catch((e) => {
+      throw e?.body?.state === 'sleeping' ? new CliError('the app is asleep, so nothing was run', `a request to its URL wakes it: pt app open ${id}`) : e;
+    });
+    // Not process.exit(): it drops what a pipe has not taken yet, and an answer can be megabytes.
+    // A command with no status of its own (-1) did not succeed.
+    process.exitCode = r.timed_out ? 124 : r.exit_code >= 0 && r.exit_code <= 255 ? r.exit_code : 1;
+    const format = args.json ? 'json' : ctx.output;
+    if (format !== 'table') return render(r, format);
+    if (r.stdout) process.stdout.write(r.stdout);
+    if (r.stderr) process.stderr.write(r.stderr);
+    if (r.truncated) process.stderr.write(paint.yellow('•') + ' output cut at 1 MiB per stream; write it to a file to read it all\n');
+    if (r.timed_out) process.stderr.write(paint.red('✗ ') + `command timed out after ${Number(args.timeout ?? EXEC_TIMEOUT_S)}s\n`);
+    else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + r.error + '\n');
+  }, { resourceIds: false })(c),
+});
+
 const open = defineCommand({
   meta: { name: 'open', description: 'Open the app\'s URL in the browser.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
@@ -99,19 +425,119 @@ const rm = defineCommand({
   run: handler(async (ctx, args) => { await ctx.client.del(`/v1/apps/${args.id}`); note(ctx, paint.green('✓') + ` deleted ${args.id}`); }),
 });
 
+/* ── custom domains ─────────────────────────────────────────────────────── */
+
+type Dns = { txt: { host: string; value: string }; cname: { host: string; target: string }; is_apex?: boolean; apex_note?: string | null };
+/** The two records a domain needs, as lines to copy into a DNS provider. */
+export function dnsLines(i: Dns | undefined): string[] {
+  if (!i) return [];
+  const w = Math.max(i.cname.host.length, i.txt.host.length);
+  return [`  CNAME  ${i.cname.host.padEnd(w)}  ${i.cname.target}`, `  TXT    ${i.txt.host.padEnd(w)}  ${i.txt.value}`];
+}
+function sayDns(ctx: Ctx, app: string, d: { id?: string; dns_instructions?: Dns }): void {
+  const i = d.dns_instructions;
+  if (!i) return;
+  note(ctx, 'Add these records at your DNS provider:');
+  for (const l of dnsLines(i)) note(ctx, l);
+  if (i.is_apex && i.apex_note) note(ctx, paint.yellow('•') + ` ${i.apex_note}`);
+  if (d.id) note(ctx, paint.dim(`then: pt app domain verify ${app} ${d.id}`));
+}
+const DOMAIN_COLS: Column[] = [
+  { key: 'hostname' }, stateCol('status'),
+  { key: 'reason', header: 'dns', get: (d) => d.reason?.code ?? '-' },
+  { key: 'verified_at', header: 'verified', get: (d) => (d.verified_at ? String(d.verified_at).slice(0, 19).replace('T', ' ') : '-') }, { key: 'id' },
+];
+const APP_ID = { id: { type: 'positional', required: true, description: 'App id' } } as const;
+const DOMAIN_ID = { domain: { type: 'positional', required: true, description: 'Domain id, from `pt app domain ls`' } } as const;
+
+const domainAdd = defineCommand({
+  meta: { name: 'add', description: 'Point a domain you own at the app. Prints the DNS records to add.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, hostname: { type: 'positional', required: true, description: 'e.g. www.example.com' } },
+  run: handler(async (ctx, args) => {
+    // A pasted URL's scheme and closing slash go; the rest is the API's to read, or to refuse, as typed.
+    const hostname = String(args.hostname).trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+    // An app's domain limit is a 429 that no retry lifts: it is answered at once.
+    const d = await ctx.client.request('POST', `/v1/apps/${args.id}/domains`, { body: { hostname }, retry429: false });
+    note(ctx, paint.green('✓') + ` added ${d.hostname ?? hostname} (${d.id}), pending`);
+    sayDns(ctx, args.id, d);
+    render(d, ctx.output);
+  }),
+});
+const domainList = defineCommand({
+  meta: { name: 'ls', description: 'List the app\'s custom domains.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/apps/${args.id}/domains`), ctx.output, DOMAIN_COLS)),
+});
+const domainVerify = defineCommand({
+  meta: { name: 'verify', description: 'Check the domain\'s DNS records, and serve the app on it once they are right.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, ...DOMAIN_ID },
+  run: handler(async (ctx, args) => {
+    const did = resourceIdSegment(args.domain, 'domain id');
+    try {
+      const d = await ctx.client.post(`/v1/apps/${args.id}/domains/${did}/verify`, {});
+      note(ctx, paint.green('✓') + ` ${d.hostname ?? did} is ${d.status ?? 'verified'}`);
+      render(d, ctx.output);
+    } catch (e) {
+      if (!(e instanceof ApiError)) throw e;
+      if (e.code === 'dns_timeout') throw new CliError(`not verified: ${e.message}`);   // nothing was decided about the records
+      if (e.status !== 400 && e.status !== 422) throw e;
+      const seen = e.body as { status?: string; dns_instructions?: Dns } | undefined;
+      sayDns(ctx, args.id, { dns_instructions: seen?.dns_instructions });
+      const serves = seen?.status === 'verified' || seen?.status === 'active';
+      throw new CliError(`${serves ? 'the domain still serves, but its DNS is wrong' : 'not verified'}: ${e.message}${e.code ? ` [${e.code}]` : ''}`,
+        serves ? 'it is suspended if this stays wrong; run verify again once the records are back' : 'DNS changes can take a few minutes to show; run verify again once the records are in place');
+    }
+  }),
+});
+const domainRm = defineCommand({
+  meta: { name: 'rm', description: 'Remove a custom domain from the app.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, ...DOMAIN_ID },
+  run: handler(async (ctx, args) => {
+    const did = resourceIdSegment(args.domain, 'domain id');
+    const r = await ctx.client.del(`/v1/apps/${args.id}/domains/${did}`);
+    note(ctx, paint.green('✓') + ` removed ${did}`);
+    if (ctx.output !== 'table') render(r, ctx.output);
+  }),
+});
+const domain = defineCommand({
+  meta: { name: 'domain', description: 'Serve the app on your own domains.' },
+  subCommands: { add: domainAdd, ls: domainList, list: domainList, verify: domainVerify, rm: domainRm, delete: domainRm },
+});
+
 function lifecycle(name: string, verb: string, done: string) {
   return defineCommand({
     meta: { name, description: `${name[0].toUpperCase() + name.slice(1)} an app.` },
     args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
-    run: handler(async (ctx, args) => { await ctx.client.post(`/v1/apps/${args.id}/${verb}`, {}); note(ctx, paint.green('✓') + ` ${done} ${args.id}`); }),
+    run: handler(async (ctx, args) => {
+      const r = await ctx.client.post(`/v1/apps/${args.id}/${verb}`, {});
+      note(ctx, paint.green('✓') + ` ${done} ${args.id}${r?.deployment ? ` (release ${r.deployment.seq} is booting it again)` : ''}`);
+    }),
   });
 }
 
 export const appCommand = defineCommand({
   meta: { name: 'app', description: 'Manage on-demand apps.' },
   subCommands: {
-    list, ls: list, get, create, deploy, deployments, rollback, logs, open,
-    start: lifecycle('start', 'start', 'started'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarted'),
-    rm, delete: rm,
+    list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
+    start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
+    domain, rm, delete: rm,
   },
 });
+
+/** `app` in the list of `pt`'s commands, and no more than that. citty reads the other commands' lines, and must never
+ *  run one of these: a line that readApp did not take to be ours is refused here, whatever it says. */
+export const appListing = defineCommand({
+  meta: appCommand.meta,
+  run() { throw new CliError('this pt app line could not be read', 'write it as pt app COMMAND …; see pt app --help'); },
+});
+
+const FORMATS = ['table', 'json', 'yaml'];
+/** The `pt app` command a line names, ready to run; null when the line is for another command (../flags.ts). */
+export function readApp(words: string[], others: string[]): Typed | null {
+  const t = readCommand(words, 'app', appCommand, others, GLOBAL_ARGS);
+  if (!t?.args) return t;
+  const { profile, output } = resolveSettings({ profile: t.args.profile, output: t.args.output });
+  if (!FORMATS.includes(output)) throw new CliError(`${t.args.output ? '--output' : 'the default output'} is not table, json or yaml`, t.args.output ? undefined : 'it comes from PLATINUM_OUTPUT or the profile');
+  if (!getToken(profile)) throw new CliError(`not authenticated${t.args.profile ? ' for the profile given with --profile' : ''}`, 'run `pt login` to sign in, or set PLATINUM_API_KEY');
+  return t;
+}

@@ -23,7 +23,7 @@ Every meter below draws from the organization balance. A month is 730 hours.
 | Egress | $0.04 per GiB | The data a sandbox sends to the internet |
 | Residential proxy | $8 per GiB | The traffic through the residential proxy, both directions |
 | Template builds | $0.0018 per build-minute | The run time of each template build, per second |
-| Inference | per model | The tokens of each request. See [Inference](inference.md). |
+| AI Gateway | per model | The tokens of each request. See [AI Gateway](inference.md). |
 | Scratch disks | $0.000036 per GiB-hour ($0.0263 per GiB-month) | The bytes a scratch disk holds on its host. Proposed rate: scratch disks are not generally available. |
 | Worker storage | $0.000082 per GiB-hour ($0.0599 per GiB-month) | The bytes in each Worker's storage folder. Recorded at $0 until Platinum announces the charge. |
 | Legacy volume snapshots | $0.000055 per GiB-hour ($0.0402 per GiB-month) | Snapshots of the retired volume engines. None bill today. |
@@ -71,7 +71,7 @@ A build bills the run time of its last attempt. Time in the queue does not bill.
 | Disk | The sandbox is deleted. Archive it to halve the rate. |
 | Snapshot | You delete the snapshot or its sandbox |
 | Volume | You delete the volume |
-| Egress, residential proxy, inference | Nothing is sent |
+| Egress, residential proxy, AI Gateway | Nothing is sent |
 
 ## Add credits
 
@@ -136,17 +136,20 @@ Platinum never deletes data because a balance ran out. A stopped sandbox keeps i
 
 ## Sandbox limits
 
-Your organization's tier caps the size of one sandbox and how many templates it keeps. A create past a cap is refused with the cap it hit.
+Your organization's tier caps the size of one sandbox, the pool its running sandboxes share, and how many templates it keeps. A create past a cap is refused with the cap it hit.
 
-| Tier | Per sandbox | Templates |
-|---|---|---|
-| free | 2 vCPU, 2 GiB RAM, 10 GB disk | 10 |
-| t1 | 4 vCPU, 4 GiB RAM, 20 GB disk | 20 |
-| t2 | 8 vCPU, 16 GiB RAM, 50 GB disk | 50 |
-| t3 | 16 vCPU, 32 GiB RAM, 100 GB disk | 200 |
-| t4 | 16 vCPU, 32 GiB RAM, 100 GB disk | 500 |
+Tiers rise automatically as the organization pays. No request is needed and no card has to be saved. "Paid" counts payments for credit since October 30, 2026, net of refunds; promotional credit does not count.
 
-The tier also sets a pool: the total vCPU, RAM, and disk that the organization's running sandboxes may hold. A stopped or archived sandbox frees its share. Read your tier, caps, and current use:
+| Tier | Reached with | Pool | Per sandbox | Templates |
+|---|---|---|---|---|
+| free | A new organization | 4 vCPU, 8 GiB RAM, 40 GB disk | 2 vCPU, 2 GiB RAM, 10 GB disk | 10 |
+| t1 | Verified email and $5 paid | 10 vCPU, 10 GiB RAM, 100 GB disk | 4 vCPU, 4 GiB RAM, 20 GB disk | 20 |
+| t2 | Verified email and $25 paid | 64 vCPU, 128 GiB RAM, 1,000 GB disk | 8 vCPU, 16 GiB RAM, 50 GB disk | 50 |
+| t3 | Verified email and $100 paid | 128 vCPU, 256 GiB RAM, 2,000 GB disk | 16 vCPU, 32 GiB RAM, 100 GB disk | 200 |
+| t4 | Verified email and $500 paid | 256 vCPU, 512 GiB RAM, 4,000 GB disk | 16 vCPU, 32 GiB RAM, 100 GB disk | 500 |
+| t5 | Verified email and $2,000 paid in the last 30 days | 512 vCPU, 1 TiB RAM, 8,000 GB disk | 16 vCPU, 32 GiB RAM, 100 GB disk | 500 |
+
+The pool is the total vCPU, RAM, and disk that the organization's running sandboxes may hold. A stopped or archived sandbox frees its share. A refund that takes the amount paid below a threshold lowers the tier again. Read your tier, caps, and current use:
 
 ```ts
 const quota = await client.request("GET", "/v1/auth/orgs/quota");

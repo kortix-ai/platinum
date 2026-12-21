@@ -1,0 +1,1059 @@
+// The deploy worker: claims one release that is due, does one short step of it,
+// and gives it back with the time it is next due.
+//
+// Built like vol/source/service.ts: Postgres is the queue, a claim is a lease
+// (FOR UPDATE SKIP LOCKED), every write is fenced on the claim that makes it,
+// and the region leader's loop picks up what a dead control plane held. It
+// differs in one way: a build takes minutes and is another machine's work, so a
+// claim never waits for one. It looks, writes down what it saw, and yields.
+//
+// Any step can be interrupted anywhere and run again:
+//   - a template and a VM are made under a name the release already has
+//     (apps/platform.ts), so a repeat finds the one there is;
+//   - a VM's id is written with the VM, and to a release that has ended none is
+//     made; a template's is written the moment it exists, even when the release
+//     was cancelled meanwhile. So what was made is always found and deleted;
+//   - the switch is one statement that can be repeated.
+//
+// A finished release stays due until what it holds is gone: its VM (a replaced
+// one after the drain), its release VM, and, when nothing can roll back to it,
+// its template.
+//
+// The release command runs at most once per release: in a VM of its own, made
+// under the release's name, and only after the run is taken
+// (Claim.claimReleaseRun). Its VM has ended before the release's own is made.
+// Once the run is taken, an answer that never came (a control plane that died, a
+// VM that is gone, a reply that did not fit) leaves the outcome unknown; the
+// release then fails and says so, rather than run it twice. A release that restores an earlier one does not run it at all:
+// it is made from what that one was (deploys.ts), which was released already,
+// and what is recovered must not wait on it.
+//
+// A static release makes neither. Its one step unpacks its upload into a site
+// (apps/siteUpload.ts), unless the app has one from that upload, and switches.
+// It gives the site back as another gives back its template: when no release
+// that can still be rolled back to needs it.
+import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from 'drizzle-orm';
+import { ulid } from 'ulid';
+import { appAuthority } from '../appDomain';
+import { cfgBool, K } from '../config';
+import { db } from '../db/client';
+import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
+import { templates } from '../db/schema';
+import { forgetAppRoute } from '../previewRouteCache';
+import { recheckDomains } from './domainChecks';
+import { DRAIN_MS, RestoreRefused, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
+import { releaseSecrets } from './env';
+import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
+import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
+import { appDeploymentLogs, appDeployments, apps } from './schema';
+import type { AppSource, DeployErrorCode, DeployStepName } from './schema';
+import { vmSize } from './size';
+import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
+import { markLive } from './monitor';
+import { NoSiteStorage, removeSite, sweepSites } from './siteStore';
+import { ReleaseLost, SiteUploadError, SiteUploadMissing, UnpackTooLong, sweepUploads, unpackSite } from './siteUpload';
+
+export const TUNING = {
+  leaseMs: 60_000,
+  /** Steps in flight in one process. */
+  perProcess: 4,
+  /** And of those that unpack or remove a static site, which have slots of their own (`sites`): one an organization. */
+  sitesPerProcess: 2,
+  /** What a release has to give back waits behind releases that want to go live, but not longer than this. */
+  overdueMs: 10 * 60_000,
+  pollMs: 1500,
+  drainMs: DRAIN_MS,
+  /** The host gives a build 90 minutes of wall time; past this it is not coming back. */
+  buildMaxMs: 100 * 60_000,
+  bootMaxMs: 10 * 60_000,
+  /** The release command's wall time, after its VM is running. */
+  releaseCmdMaxMs: 5 * 60_000,
+  /** Its VM is asked to end, and waited for, this long before the release fails rather than boot beside it. */
+  releaseVmEndMaxMs: 5 * 60_000,
+  /** A first start can run migrations or unpack itself before it serves. */
+  healthMaxMs: 180_000,
+  /** A step that keeps failing on our side is given up after this many tries in a row. */
+  maxAttempts: 10,
+  /** Releases whose template is kept to roll back to, per app. */
+  keepReleases: 10,
+  /** Releases whose log is kept, per app. */
+  keepLogs: 50,
+  /** Releases whose row is kept, per app. Older ones that hold nothing are deleted. */
+  keepDeployments: 200,
+  /** A release that holds nothing is deleted this long after it was made, however few the app has. */
+  maxDeploymentAgeDays: 90,
+  /** One that ran is kept this long after it ended: a worker cut off inside a create may still finish it. */
+  endedKeepMs: 24 * 3_600_000,
+};
+
+/** Test seams: stand in for the platform, and stop at a named point of a step. */
+let on: Platform = platform;
+let pause: (point: string, d: DeploymentRow) => Promise<void> | void = () => {};
+export function __setAppsPlatformForTests(p: Partial<Platform> | null): void { on = p ? { ...platform, ...p } : platform; }
+export function __setAppsPauseForTests(f: typeof pause | null): void { pause = f ?? (() => {}); }
+
+/** The release is no longer this claim's: cancelled, or its lease lapsed and another took it. */
+class NotOurs extends Error {}
+
+type Patch = Partial<Omit<typeof appDeployments.$inferInsert, 'runAt' | 'leaseExpiresAt'>> & { runAt?: any; leaseExpiresAt?: any };
+
+class Claim {
+  /** `at`: the database's time when the row was claimed. A later run_at is someone else's. */
+  constructor(readonly token: string, public d: DeploymentRow, public at: string) {}
+
+  /**
+   * Write to the release, as it still is ours and still in the status last read,
+   * and, when given, only if `still`. With it goes whatever `also` adds (its
+   * log): all of it, or nothing. The row is held meanwhile, so what `also` reads
+   * is what it adds to. `within` the caller's transaction, when it has one.
+   */
+  async write(patch: Patch, o: { still?: SQL; also?: (tx: Tx) => Promise<void>; within?: Tx } = {}): Promise<void> {
+    const write = async (tx: Tx) => {
+      const [row] = await tx.update(appDeployments).set(patch).where(and(
+        eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, this.d.status),
+        sql`${appDeployments.leaseExpiresAt} > now()`, o.still,
+      )).returning();
+      if (!row) throw new NotOurs();
+      await o.also?.(tx);
+      return row;
+    };
+    this.d = await (o.within ? write(o.within) : db.transaction(write));
+  }
+  /** Whether the release still is this claim's to work on. */
+  async held(): Promise<boolean> {
+    const [row] = await db.select({ id: appDeployments.id }).from(appDeployments).where(and(
+      eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, this.d.status),
+      sql`${appDeployments.leaseExpiresAt} > now()`,
+    )).limit(1);
+    return !!row;
+  }
+  /**
+   * Write down something this release made, whatever happened to it meanwhile.
+   * A create can finish long after its worker lost the claim, when the release
+   * has been cancelled, given back and even deleted. Deleted, it is put back as
+   * a cancelled one that is due: what was made is then found and deleted like
+   * any other release's, for as many tries as that takes.
+   */
+  async made(what: { templateId?: string; sandboxId?: string }): Promise<void> {
+    // Due again, and held again, even if it was already given back as empty.
+    const held = {
+      ...what, runAt: sql`now()`, ...(what.sandboxId ? { vmRetiredAt: null } : {}), ...(what.templateId ? { templateDeletedAt: null } : {}),
+    };
+    const record = () => db.update(appDeployments).set(held).where(eq(appDeployments.id, this.d.id)).returning({ at: sql<string>`now()::text` });
+    const [row] = await record();
+    if (!row) {
+      // Another worker cut off in the same create may be putting it back too. No
+      // conflict target: the row has two unique keys, and either can be the one hit.
+      const back = await db.insert(appDeployments).values({
+        ...this.d, ...held, status: 'cancelled', steps: endedSteps(this.d.steps, 'skipped'), finishedAt: new Date(),
+        leaseOwner: null, leaseExpiresAt: null, attempts: 0,
+      }).onConflictDoNothing().returning({ id: appDeployments.id });
+      if (!back.length) await record();
+      throw new NotOurs();
+    }
+    this.at = row.at;
+    Object.assign(this.d, what);
+  }
+  /**
+   * The release is still this claim's to run: not cancelled, nor another's by
+   * now, nor its app deleted. Reads `apps` and locks nothing of it: in a region
+   * it is a copy this database may not write (db/ownership.ts). What a cancel
+   * or a delete is ordered against is the release's own row.
+   */
+  private wantedRow = () => and(
+    eq(appDeployments.id, this.d.id), eq(appDeployments.status, 'booting'), eq(appDeployments.leaseOwner, this.token),
+    sql`EXISTS (SELECT 1 FROM apps a WHERE a.id = ${appDeployments.appId} AND a.deleted_at IS NULL)`,
+  );
+  async wanted(): Promise<boolean> {
+    return (await db.select({ id: appDeployments.id }).from(appDeployments).where(this.wantedRow()).limit(1)).length > 0;
+  }
+  /**
+   * Take the one run of the release command, in one statement on the release's
+   * row. A cancel or a delete writes the same row (deploys.ts cancelDeploy): it
+   * is there already, and this takes nothing, or it comes after and says that
+   * the command may have run. Nobody takes a run again.
+   */
+  async claimReleaseRun(): Promise<'taken' | 'taken before' | 'not wanted'> {
+    const [row] = await db.update(appDeployments).set({ releaseSentAt: sql`now()`, leaseExpiresAt: later(TUNING.leaseMs) })
+      .where(and(this.wantedRow(), isNull(appDeployments.releaseSentAt))).returning();
+    if (row) { this.d = row; return 'taken'; }
+    return await this.wanted() ? 'taken before' : 'not wanted';
+  }
+  /**
+   * Write how the release command ended and its part of the log, both or
+   * neither, and once. Tried again while the database is away: the command does
+   * not run a second time to be asked. A release that was cancelled meanwhile
+   * stays as it is, and still keeps what the command printed.
+   */
+  async writeOutcome(patch: Patch, ran: Ran): Promise<void> {
+    const log = releaseLogText(ran, releaseSecrets(this.d));
+    const row = await insist(() => db.transaction(async (tx) => {
+      const [wrote] = await tx.update(appDeployments).set(patch).where(and(
+        eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, 'booting'),
+        sql`${appDeployments.steps} @> '[{"name": "release", "status": "running"}]'::jsonb`,
+      )).returning();
+      if (wrote) { await appendLog(tx, this.d.id, log); return wrote; }
+      // Cancelled meanwhile, or written by a try whose answer was lost.
+      const [now] = await tx.select().from(appDeployments)
+        .where(and(eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token))).for('update').limit(1);
+      if (now && !await logHas(tx, this.d.id, log)) await appendLog(tx, this.d.id, log);
+      return now?.status === (patch.status ?? 'booting') ? now : null;
+    }));
+    if (!row) throw new NotOurs();
+    this.d = row;
+  }
+  /**
+   * Do this only if the release is still this claim's, in the status last read,
+   * and hold it as such: until this is done nobody can claim it, end it or give
+   * back its VM, and nothing else is decided about the app. Its lock comes
+   * first, as in every action on an app (deploys.ts act).
+   */
+  async whileOurs<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
+    return db.transaction(async (tx) => {
+      await lockApp(tx, this.d.appId);
+      // Not now(): that is when the transaction began, before it waited for the lock.
+      const [ours] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(and(
+        eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, this.d.status),
+        sql`${appDeployments.leaseExpiresAt} > clock_timestamp()`,
+      )).for('update').limit(1);
+      if (!ours) throw new NotOurs();
+      return work(tx);
+    });
+  }
+  async renew(): Promise<void> {
+    await db.update(appDeployments).set({ leaseExpiresAt: later(TUNING.leaseMs) })
+      .where(and(eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token)));
+  }
+}
+
+/** Do this until it works, for about 15 seconds. */
+async function insist<T>(work: () => Promise<T>): Promise<T> {
+  for (let n = 0; ; n++) {
+    try { return await work(); }
+    catch (e) { if (n >= 6) throw e; await Bun.sleep(250 * 2 ** n); }
+  }
+}
+
+const later = (ms: number) => sql`(now() + ${`${Math.round(ms)} milliseconds`}::interval)`;
+const since = (d: DeploymentRow, step: DeployStepName): number => {
+  const at = d.steps.find((s) => s.name === step)?.started_at;
+  return at ? Date.now() - Date.parse(at) : 0;
+};
+
+// ── claiming ──────────────────────────────────────────────────────────────
+
+/** Rows `d` with work to do. A queued release has none while another of its app runs. */
+const startable = sql`d.run_at IS NOT NULL AND (d.status <> 'queued' OR NOT EXISTS (
+  SELECT 1 FROM app_deployments o WHERE o.app_id = d.app_id AND o.status IN ('building', 'booting', 'checking')))`;
+
+/**
+ * Unpacking an upload, or removing a site, is up to 10,000 calls to storage.
+ * That work has a lane of its own: it holds up no other deploy, and one
+ * organization's holds up nobody else's. A deploy that serves a site there is
+ * already is not of that kind.
+ */
+type Lane = 'deploys' | 'sites';
+const siteWork = sql`(COALESCE(d.source->>'kind', '') = 'static'
+  AND ((d.status = 'building' AND d.site_id IS NULL) OR d.status IN ('superseded', 'failed', 'cancelled')))`;
+/** Organizations whose site this process is working on. */
+const busy = new Set<string>();
+/** Test seam: work goes on as another control plane's would, which knows nothing of what this one holds. */
+export function __asAnotherProcessForTests(): void { busy.clear(); kickApps(); }
+const inLane = (lane: Lane): SQL => (lane === 'deploys' ? sql`${startable} AND NOT ${siteWork}`
+  : sql`${startable} AND ${siteWork} ${busy.size ? sql`AND d.org_id NOT IN (${sql.join([...busy].map((o) => sql`${o}`), sql`, `)})` : sql``}`);
+/** One claim of site work at a time, so that two never take one organization's. */
+let claiming: Promise<unknown> = Promise.resolve();
+function claimSite(): Promise<Claim | null> {
+  const mine = claiming.then(async () => { const c = await claim('sites'); if (c) busy.add(c.d.orgId); return c; });
+  claiming = mine.catch(() => {});
+  return mine;
+}
+
+/** The release that has been due longest; none while Apps is off (a step already claimed finishes). */
+async function claim(lane: Lane): Promise<Claim | null> {
+  if (!cfgBool(K.APPS_ENABLED)) return null;
+  const token = `${process.pid}-${ulid()}`;
+  // The row as this wrote it. Read again after, it could be another worker's by then, and pass for this one's.
+  const [row] = await db.update(appDeployments)
+    .set({ leaseOwner: token, leaseExpiresAt: later(TUNING.leaseMs), attempts: sql`${appDeployments.attempts} + 1` })
+    .where(sql`${appDeployments.id} = (
+       SELECT d.id FROM app_deployments d
+        WHERE ${inLane(lane)} AND d.run_at <= now() AND (d.lease_expires_at IS NULL OR d.lease_expires_at < now())
+        ORDER BY ${lane === 'sites' ? sql`(d.status = 'building' OR d.run_at < ${later(-TUNING.overdueMs)}) DESC,` : sql``} d.run_at LIMIT 1 FOR UPDATE SKIP LOCKED)`)
+    .returning({ ...getTableColumns(appDeployments), at: sql<string>`now()::text` });
+  if (!row) return null;
+  const { at, ...d } = row;
+  return new Claim(token, d, at);
+}
+
+async function appOf(d: DeploymentRow, ex: Pick<typeof db, 'select'> = dbGlobal): Promise<AppRow | null> {
+  const [a] = await ex.select().from(apps).where(eq(apps.id, d.appId)).limit(1);
+  return a ?? null;
+}
+
+// ── the steps ─────────────────────────────────────────────────────────────
+
+/** What a step asks for next: to run again after this long, or nothing (null). */
+type Next = number | null;
+
+async function step(c: Claim): Promise<Next> {
+  const app = await appOf(c.d);
+  if (!app) return null; // its rows go with it
+  const pending = c.d.status === 'queued' || (ACTIVE as string[]).includes(c.d.status);
+  if (app.deletedAt && pending) return end(c, 'cancelled', { code: 'cancelled', message: 'the app was deleted' });
+  switch (c.d.status) {
+    case 'queued': return begin(c, app);
+    case 'building': return c.d.source.kind === 'static' ? unpack(c, app, c.d.source) : build(c, app);
+    case 'booting': return boot(c, app);
+    case 'checking': return c.d.switchingAt ? switchOver(c, app) : check(c, app);
+    default: return giveBack(c, app);
+  }
+}
+
+/** Take the release off the queue, at the first step it needs. */
+async function begin(c: Claim, app: AppRow): Promise<Next> {
+  const site = c.d.source.kind === 'static';
+  const ready = site ? null : await reusableTemplate(c.d);
+  // Its image went after the restore was queued (deploys.ts mustNotRestore): never built again without its command.
+  if (!site && c.d.restoreOf && !c.d.sandboxId && !ready && releaseConfig(c.d, app).release_cmd?.length) {
+    return end(c, 'failed', { code: 'release_failed', message: new RestoreRefused().message });
+  }
+  return db.transaction(async (tx) => {
+    await lockApp(tx, app.id);
+    const [busy] = await tx.select({ id: appDeployments.id }).from(appDeployments)
+      .where(and(eq(appDeployments.appId, app.id), inArray(appDeployments.status, ACTIVE as string[]))).limit(1);
+    if (busy) return TUNING.pollMs;
+    if (ready && !c.d.templateId) {
+      // An earlier release's, found before the lock: giveTemplateUp may have taken it since. Look again.
+      const [there] = await tx.select({ id: appDeployments.id }).from(appDeployments)
+        .where(and(eq(appDeployments.appId, app.id), eq(appDeployments.templateId, ready), isNull(appDeployments.templateDeletedAt))).limit(1);
+      if (!there) return 0;
+    }
+    const warm = c.d.sandboxId !== null;
+    const status = warm ? 'checking' : ready ? 'booting' : 'building';
+    const steps = withSteps(c.d.steps, site ? { build: c.d.siteId ? 'skipped' : 'running', release: 'skipped', boot: 'skipped', health: 'skipped' }
+      : warm ? { build: 'skipped', release: 'skipped', boot: 'skipped', health: 'running' }
+      : ready ? { build: 'skipped', ...afterBuild(c.d, app) } : { build: 'running' });
+    const [row] = await tx.update(appDeployments).set({ status, steps, startedAt: new Date(), templateId: ready })
+      .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'queued'))).returning();
+    if (!row) throw new NotOurs();
+    c.d = row;
+    return 0;
+  });
+}
+
+const stepOf = (d: DeploymentRow, name: DeployStepName) => d.steps.find((s) => s.name === name);
+/** The release command's step, or the boot's when the release has none to run. */
+const afterBuild = (d: DeploymentRow, app: AppRow) =>
+  releaseConfig(d, app).release_cmd?.length && !d.restoreOf
+    ? { release: 'running' as const } : { release: 'skipped' as const, boot: 'running' as const };
+
+/**
+ * A template this release can run without building: the one it restores, or,
+ * when only the environment changed, the one an earlier release built from the
+ * same things, unless its template takes only bigger VMs than this release's. A
+ * manual deploy always builds: a pinned tag or a base image can have moved.
+ */
+async function reusableTemplate(d: DeploymentRow): Promise<string | null> {
+  const usable = async (id: string | null) => (id && (await on.buildState(id)).state === 'ready' ? id : null);
+  if (d.templateId) return usable(d.templateId);
+  if (d.trigger !== 'env' || !d.buildKey) return null;
+  const size = vmSize(d.config ?? {});
+  const rows = await db.select({ templateId: appDeployments.templateId }).from(appDeployments).innerJoin(templates, eq(templates.id, appDeployments.templateId)).where(and(
+    eq(appDeployments.appId, d.appId), eq(appDeployments.buildKey, d.buildKey), ne(appDeployments.id, d.id), isNull(appDeployments.templateDeletedAt),
+    lte(templates.defaultCpu, size.cpu), lte(templates.defaultRamMb, size.ram_mb), lte(templates.defaultDiskGb, size.disk_gb),
+  )).orderBy(desc(appDeployments.seq)).limit(5);
+  for (const r of rows) { const id = await usable(r.templateId); if (id) return id; }
+  return null;
+}
+
+async function build(c: Claim, app: AppRow): Promise<Next> {
+  if (!c.d.templateId) {
+    let templateId: string;
+    try { templateId = await on.startBuild(app, c.d, releaseConfig(c.d, app)); }
+    catch (e) {
+      if (e instanceof NotYet && since(c.d, 'build') > TUNING.bootMaxMs) return end(c, 'failed', { code: 'build_failed', message: e.message, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' });
+      throw e;
+    }
+    await pause('build:started', c.d);
+    await c.made({ templateId });
+    await pause('build:saved', c.d);
+    return TUNING.pollMs;
+  }
+  const templateId = c.d.templateId;
+  let b = await on.buildState(templateId);
+  const late = b.state === 'building' && since(c.d, 'build') >= TUNING.buildMaxMs;
+  if (b.state === 'building' && !late) {
+    // Most looks see nothing new, and those end here.
+    if (lastLook.get(c.d.id) !== b.logs) {
+      const secrets = await buildSecrets(c.d, templateId);
+      await c.write({ leaseExpiresAt: later(TUNING.leaseMs) }, { also: (tx) => followBuildLog(tx, c.d.id, b.logs, false, secrets) });
+      if (lastLook.size >= 100) lastLook.clear();
+      lastLook.set(c.d.id, b.logs);
+    }
+    return TUNING.pollMs;
+  }
+  lastLook.delete(c.d.id);
+  await on.stopBuild(c.d, templateId); // also one that failed while a retry of it was being queued
+  if (late) b = await on.buildState(templateId);
+  const secrets = await buildSecrets(c.d, templateId);
+  const close = closeBuild(c.d, templateId, b.logs, secrets);
+  if (b.state === 'ready') {
+    await c.write({ status: 'booting', steps: withSteps(c.d.steps, { build: 'done', ...afterBuild(c.d, app) }) }, { also: close });
+    return 0;
+  }
+  if (late) return end(c, 'failed', { code: 'build_failed', message: `the build did not finish in ${Math.round(TUNING.buildMaxMs / 60_000)} minutes` }, close);
+  return end(c, 'failed', {
+    code: 'build_failed',
+    message: b.state === 'gone' ? 'the build was deleted before it finished' : secrets ? buildFailure(endedLog(b.logs, secrets)) : `the build failed ${NOT_SHOWN.trim()}`,
+    hint: 'The build log shows the command that failed.',
+  }, close);
+}
+
+/** What a running build's output was when this process last looked. In memory only: it is not redacted. */
+const lastLook = new Map<string, string>();
+
+/** Every secret a release's build was given, or null when one cannot be told. A saved connection's token is only known from the build itself. */
+async function buildSecrets(d: DeploymentRow, templateId: string): Promise<string[] | null> {
+  const own = releaseSecrets(d);
+  if (!own || d.source.kind !== 'git') return own;
+  const tokens = await on.buildTokens(templateId);
+  return tokens ? [...own, ...tokens] : d.source.connection_id && !d.source.token_enc ? null : own;
+}
+/** The last of an ended build's output, and the secrets out of all else that is kept of it: they are what it is redacted by. */
+const closeBuild = (d: DeploymentRow, templateId: string, logs: string, secrets: string[] | null) => async (tx: Tx) => {
+  await followBuildLog(tx, d.id, logs, true, secrets);
+  await on.forgetBuildSecrets(templateId, secrets, tx);
+};
+
+/** A static release's one step: a site from its upload, unless it was queued with one, then the switch. */
+async function unpack(c: Claim, app: AppRow, src: Extract<AppSource, { kind: 'static' }>): Promise<Next> {
+  let made: string | null = null;
+  if (!c.d.siteId) {
+    try { made = await unpackSite({ orgId: c.d.orgId, appId: app.id, key: src.bundle_s3_key }, () => c.held()); }
+    catch (e) {
+      if (e instanceof ReleaseLost) throw new NotOurs();
+      if (e instanceof SiteUploadError) throw new Refused('build_failed', e.message, 'Fix the folder and deploy it again.');
+      if (e instanceof SiteUploadMissing) throw new Refused('build_failed', e.message);
+      if (e instanceof UnpackTooLong) throw new Refused('build_failed', e.message, 'Nothing is wrong with the app. Deploy again in a few minutes.');
+      throw e;
+    }
+    await pause('site:unpacked', c.d);
+  }
+  try {
+    // From here a cancel is refused: the URL is about to move. There is no VM to retire.
+    await c.write({
+      status: 'checking', switchingAt: new Date(), vmRetiredAt: new Date(), siteId: made ?? c.d.siteId,
+      steps: withSteps(c.d.steps, { ...(made ? { build: 'done' } : {}), switch: 'running' }),
+    });
+  } catch (e) {
+    // Not ours any more, so the site is no release's. What fails here is swept.
+    if (made && e instanceof NotOurs) await removeSite({ id: made, orgId: c.d.orgId }).catch(() => {});
+    throw e;
+  }
+  return switchOver(c, app);
+}
+
+/** The line of a failed build's output that says why. */
+export function buildFailure(logs: string): string {
+  const at = logs.lastIndexOf('[build failed]');
+  const why = (at >= 0 ? logs.slice(at + '[build failed]'.length) : logs.trimEnd().split('\n').at(-1) ?? '').trim();
+  return why ? why.slice(0, 500) : 'the build failed without any output';
+}
+
+async function boot(c: Claim, app: AppRow): Promise<Next> {
+  if (stepOf(c.d, 'release')?.status === 'running') return release(c, app);
+  if (c.d.releaseSandboxId) {
+    let ended = false, why = 'its host has not said that it ended';
+    try { ended = await endReleaseVm(c); }
+    catch (e: any) { why = e?.message ?? String(e); }
+    if (!ended && since(c.d, 'boot') <= TUNING.releaseVmEndMaxMs) return TUNING.pollMs;
+    if (!ended) {
+      return end(c, 'failed', {
+        code: 'boot_failed', message: `the release command finished, but its VM could not be ended: ${why}`,
+        hint: 'The app is not started beside it. Deploy again in a few minutes; that runs the command again.',
+      });
+    }
+    await c.write({ releaseSandboxId: null });
+  }
+  const late = since(c.d, 'boot') > TUNING.bootMaxMs;
+  if (!c.d.sandboxId) {
+    let sandboxId: string;
+    try { sandboxId = await on.createVm(app, c.d, releaseConfig(c.d, app)); }
+    catch (e) {
+      if (e instanceof VmNotWanted) throw new NotOurs();
+      // No capacity for this long: say so, rather than wait without end.
+      if (e instanceof NotYet && late) return end(c, 'failed', { code: 'boot_failed', message: e.message, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' });
+      throw e;
+    }
+    await pause('boot:created', c.d);
+    await c.made({ sandboxId });
+    await pause('boot:saved', c.d);
+  }
+  const vm = await on.vmState(c.d.sandboxId!);
+  if (vm.state === 'running') {
+    await c.write({ status: 'checking', steps: withSteps(c.d.steps, { boot: 'done', health: 'running' }) });
+    return 0;
+  }
+  if (late || !['provisioning', 'starting'].includes(vm.state)) {
+    return end(c, 'failed', { code: 'boot_failed', message: vm.error || (late ? 'the VM did not start in time' : `the VM ended as ${vm.state}`) });
+  }
+  return TUNING.pollMs / 2;
+}
+
+/**
+ * The release command, before the release's own VM is made: boot a VM of its
+ * own and run the command there once. A command that fails ends the release;
+ * what is live keeps serving, untouched.
+ */
+async function release(c: Claim, app: AppRow): Promise<Next> {
+  const cfg = releaseConfig(c.d, app);
+  const cmd = cfg.release_cmd!;
+  // Before anything is said of its VM: the command was sent, and whoever sent it is not here to say how it ended.
+  if (c.d.releaseSentAt) return concluded(c, cmd, LOST);
+  const late = since(c.d, 'release') > TUNING.bootMaxMs;
+  const notStarted = 'Nothing is wrong with the app. Deploy again in a few minutes.';
+  if (!c.d.releaseSandboxId) {
+    let id: string;
+    try { id = await on.createReleaseVm(app, c.d, cfg); }
+    catch (e) {
+      if (e instanceof VmNotWanted) throw new NotOurs();
+      if (e instanceof NotYet && late) return end(c, 'failed', { code: 'release_failed', message: `the release command's VM could not start: ${e.message}`, hint: notStarted });
+      throw e;
+    }
+    await pause('release:created', c.d);
+    c.d.releaseSandboxId = id; // written with the VM (platform.ts makeVm)
+  }
+  const id = c.d.releaseSandboxId!;
+  const vm = await on.vmState(id);
+  if (vm.state !== 'running') {
+    if (!late && ['provisioning', 'starting'].includes(vm.state)) return TUNING.pollMs / 2;
+    return end(c, 'failed', { code: 'release_failed', message: `the release command's VM ${vm.error || (late ? 'did not start in time' : `ended as ${vm.state}`)}`, hint: notStarted });
+  }
+  await pause('release:ready', c.d);
+  const run = await c.claimReleaseRun();
+  if (run === 'not wanted') return notWanted(c);
+  if (run === 'taken before') return concluded(c, cmd, LOST);
+  await pause('release:taken', c.d);
+  // The last look before it is sent: a cancel since then has said the command may have run, but it need not.
+  if (!await insist(() => c.wanted())) return notWanted(c);
+  const answer = await runWhileWanted(c, on.runReleaseCmd(id, cmd, TUNING.releaseCmdMaxMs));
+  if (!answer) return notWanted(c);
+  // Cancelled while it ran, and it did answer: that is kept in the log, and changes nothing else.
+  if (!await c.wanted().catch(() => true)) return notWanted(c, ranOf(cmd, answer));
+  return concluded(c, cmd, answer);
+}
+
+type Answer = Awaited<ReturnType<Platform['runReleaseCmd']>>;
+const LOST: Answer = { exitCode: null, stdout: '', stderr: '', error: 'the deploy stopped while it ran' };
+const howOf = (a: Answer): string =>
+  a.exitCode === null ? `outcome unknown: ${a.error}` : a.error ? `could not be started: ${a.error}` : `exited ${a.exitCode}`;
+const ranOf = (cmd: string[], a: Answer): Ran => ({ cmd, stdout: a.stdout, stderr: a.stderr, how: howOf(a) });
+
+/** The one run is over: go on to boot the release, or end it. */
+async function concluded(c: Claim, cmd: string[], a: Answer): Promise<Next> {
+  if (a.exitCode === 0) {
+    await c.writeOutcome({ steps: withSteps(c.d.steps, { release: 'done', boot: 'running' }) }, ranOf(cmd, a));
+    return 0;
+  }
+  return end(c, 'failed', a.exitCode === null ? {
+    code: 'release_failed', message: `whether the release command finished is not known: ${a.error}`,
+    hint: `${a.hint ? `${a.hint} ` : ''}It may have run. Check what it changes before you deploy again: that runs it again.`,
+  } : {
+    code: 'release_failed', message: `the release command ${howOf(a)}`,
+    hint: 'Its output is at the end of the log. The live release was not touched.',
+  }, undefined, ranOf(cmd, a));
+}
+
+/** Cancelled, or another's by now: end() finds it is not ours. Else its app was deleted. Either way its VM goes next. */
+const notWanted = (c: Claim, ran?: Ran): Promise<Next> => end(c, 'cancelled', { code: 'cancelled', message: 'the app was deleted' }, undefined, ran);
+
+/** How the command ended, or null as soon as nobody wants it any more: deleting its VM is what stops it. */
+async function runWhileWanted(c: Claim, running: Promise<Answer>): Promise<Answer | null> {
+  let over = false;
+  const ran = running.catch((e: any): Answer => ({ exitCode: null, stdout: '', stderr: '', error: e?.message ?? String(e) })).finally(() => { over = true; });
+  // A look that fails says nothing about the release: keep waiting.
+  const wanted = () => c.wanted().catch(() => true);
+  const dropped = (async () => {
+    while (!over) {
+      await Bun.sleep(TUNING.pollMs);
+      if (!over && !await wanted()) return null;
+    }
+    return ran;
+  })();
+  return Promise.race([ran, dropped]);
+}
+
+/** Delete the release VM. False until its host says it ended: until then it can still run, and write to its volumes. */
+async function endReleaseVm(c: Claim): Promise<boolean> {
+  const id = c.d.releaseSandboxId!;
+  if ((await on.vmState(id)).state !== 'gone') await on.deleteVm(c.d, id);
+  return on.vmEnded(id);
+}
+
+/** What to do about a health check that does not pass, from what it last saw. */
+export function healthHint(seen: { kind: string; status?: number }, cfg: { port: number; health_path: string }): string {
+  if (seen.kind === 'unreachable') return 'The app\'s host could not be reached, so the app was never asked. Deploy again in a few minutes.';
+  if (seen.kind === 'no_answer') return `Nothing answered on port ${cfg.port}. The app must listen on 0.0.0.0:${cfg.port} (PORT is set to it), not only on 127.0.0.1.`;
+  if (seen.status === 401 || seen.status === 403) return 'The health path asks for a login. Point it at a path that does not, or turn on "allow 401 and 403" if every path does.';
+  if (seen.status === 400) return 'The app refused the request. If it only accepts known host names, allow the name in X-Forwarded-Host, or turn its host check off.';
+  if (seen.status === 404) return `The app is up but has nothing at ${cfg.health_path}. Set the health path to one it serves.`;
+  return 'The app is up but answers with an error. Its own log is below the build log.';
+}
+
+async function check(c: Claim, app: AppRow): Promise<Next> {
+  const cfg = releaseConfig(c.d, app);
+  const seen = await on.probe(c.d.sandboxId!, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) });
+  await pause('health:probed', c.d);
+  if (seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth)) {
+    // From here a cancel is refused: the URL is about to move.
+    await c.write({ switchingAt: new Date(), steps: withSteps(c.d.steps, { health: 'done', switch: 'running' }) });
+    return switchOver(c, app);
+  }
+  const vm = await on.vmState(c.d.sandboxId!);
+  if (vm.state !== 'running') return end(c, 'failed', { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` });
+  if (since(c.d, 'health') < TUNING.healthMaxMs) return TUNING.pollMs;
+  const printed = await on.appLog(c.d.sandboxId!);
+  const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be reached (${seen.detail})`;
+  return end(c, 'failed', { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: healthHint(seen, cfg) },
+    (tx) => saveAppLog(tx, c.d.id, printed, releaseSecrets(c.d)));
+}
+
+async function switchOver(c: Claim, app: AppRow): Promise<Next> {
+  await pause('switch:begun', c.d);
+  // Where apps is another database's, the move commits there while the release is still held here.
+  const r = await c.whileOurs((tx) => switchApp(app.id, { id: c.d.id, seq: c.d.seq, sandboxId: c.d.sandboxId, config: c.d.config }, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx));
+  if (!r.ok) {
+    return r.reason === 'newer_live' ? end(c, 'superseded', null)
+      : end(c, 'cancelled', { code: 'cancelled', message: `the app was ${r.reason}` });
+  }
+  forgetAppRoute(r.app);
+  await pause('switch:moved', c.d);
+  // The URL has moved. Nothing below may call this release failed: an error is
+  // retried, and every part can run twice.
+  await db.transaction(async (tx) => {
+    await lockApp(tx, app.id);
+    // Whatever else was live was replaced by this, however many switches ago.
+    // Its VM keeps serving the requests it has until the drain ends.
+    await tx.update(appDeployments).set({ status: 'superseded', runAt: later(TUNING.drainMs), attempts: 0 })
+      .where(and(eq(appDeployments.appId, app.id), eq(appDeployments.status, 'live'), ne(appDeployments.id, c.d.id)));
+    const [row] = await tx.update(appDeployments).set({ status: 'live', steps: withSteps(c.d.steps, { switch: 'done' }), finishedAt: new Date(), errorMessage: null })
+      .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'checking'))).returning();
+    if (!row) throw new NotOurs();
+    await markLive(tx, app.id);
+    c.d = row;
+  });
+  await expireOldReleases(app.id);
+  await refreshAppState(app.id);
+  return null;
+}
+
+/** Most of an error's message kept, in bytes. */
+const ERROR_MAX = 500;
+/**
+ * End the release without it going live, and add the last of its log (`also`, or
+ * `ran`: how its release command ended). It stays due until it holds nothing.
+ */
+async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: { code: DeployErrorCode; message: string; hint?: string | null } | null, also?: (tx: Tx) => Promise<void>, ran?: Ran): Promise<Next> {
+  const running = c.d.steps.find((s) => s.status === 'running')?.name ?? null;
+  // Whatever said it: a build, a VM, a refusal, or the app's own health path in it.
+  const said = e && { message: headBytes(storable(e.message.replaceAll('\0', ''), c.d), ERROR_MAX), hint: e.hint ? storable(e.hint, c.d) : null };
+  const patch: Patch = {
+    status, steps: endedSteps(c.d.steps, status === 'failed' ? 'failed' : 'skipped'), finishedAt: new Date(),
+    error: e && { code: e.code, step: running, ...said! }, errorMessage: said?.message ?? null,
+  };
+  await (ran ? c.writeOutcome(patch, ran) : c.write(patch, { also }));
+  await refreshAppState(c.d.appId);
+  return 0;
+}
+
+// ── giving back what a finished release holds ─────────────────────────────
+
+async function giveBack(c: Claim, app: AppRow): Promise<Next> {
+  if (c.d.releaseSandboxId) { await endReleaseVm(c); await c.write({ releaseSandboxId: null }); }
+  const d = c.d;
+  if (d.status === 'live' && !app.deletedAt) return null;
+  if (d.source.kind === 'static') return giveBackSite(c, app);
+  if (!d.templateDeletedAt) await closeAbandonedBuild(c, app);
+  // A create that was cut off can finish while this looks (Claim.made). What it
+  // wrote is then not what was looked at: nothing is written off, the release is
+  // still due, and the next try reads it again.
+  if (!d.vmRetiredAt) {
+    const id = d.sandboxId ?? await on.findVm(d);
+    // Never the VM the URL points at, whatever this row says.
+    if (id && (id !== app.currentSandboxId || app.deletedAt)) await on.deleteVm(d, id);
+    await c.write({ vmRetiredAt: new Date(), ...(id && !d.sandboxId ? { sandboxId: id } : {}) },
+      { still: sql`${appDeployments.sandboxId} IS NOT DISTINCT FROM ${d.sandboxId} AND ${appDeployments.vmRetiredAt} IS NULL` });
+  }
+  await pause('release:vm-gone', d);
+  if (!c.d.templateDeletedAt) await giveTemplateUp(c, d.templateId ?? await on.findBuild(app, d));
+  // Also what a worker that died in the delete left: the release is due until this has worked.
+  if (c.d.templateDeletedAt && c.d.templateId) await on.deleteTemplate(c.d, c.d.templateId);
+  await pruneLogs(app.id);
+  return null;
+}
+
+/**
+ * A release that ended while its build ran, by a cancel or by giving up: stop
+ * that, then keep the last of its output as any build's. Goes by the build that
+ * is there under the release's own name, not by what the release says it was
+ * doing. It comes before vm_retired_at is written, which the log's readers wait
+ * for (api/apps.ts).
+ */
+async function closeAbandonedBuild(c: Claim, app: AppRow): Promise<void> {
+  const d = c.d;
+  if (d.error?.code === 'build_failed' || d.steps.find((s) => s.name === 'build')?.status === 'done') return; // closed with the build
+  const id = await on.findBuild(app, d);
+  if (!id) return;
+  await on.stopBuild(d, id);
+  // Done before, and what comes after it is tried again: the secrets go last, once the output is kept.
+  if (await on.secretsForgotten(id)) return;
+  const secrets = await buildSecrets(d, id);
+  await c.write({ leaseExpiresAt: later(TUNING.leaseMs) }, { also: closeBuild(d, id, (await on.buildState(id)).logs, secrets) });
+}
+
+/**
+ * Write that the release's template (`id`; null = it has none) is gone, before
+ * it is deleted, unless the app still needs it. Under the app's lock, as a
+ * rollback is: one that came first has queued a release that keeps it, one that
+ * comes after finds it gone.
+ */
+async function giveTemplateUp(c: Claim, id: string | null): Promise<void> {
+  c.d = await c.whileOurs(async (tx) => {
+    if (id && (await keptReleases(c.d, tx)).some((r) => r.templateId === id)) return c.d;
+    const gone = { templateDeletedAt: new Date() };
+    // Every release that ran on it loses it, not only this one.
+    if (id) {
+      await tx.update(appDeployments).set(gone).where(and(
+        eq(appDeployments.appId, c.d.appId), eq(appDeployments.templateId, id), isNull(appDeployments.templateDeletedAt),
+        ne(appDeployments.id, c.d.id), inArray(appDeployments.status, ['superseded', 'failed', 'cancelled'])));
+    }
+    const [row] = await tx.update(appDeployments).set({ ...gone, templateId: id }).where(and(
+      eq(appDeployments.id, c.d.id), sql`${appDeployments.templateId} IS NOT DISTINCT FROM ${c.d.templateId}`)).returning();
+    if (!row) throw new NotOurs(); // made just now (Claim.made): it is due again
+    return row;
+  });
+}
+
+/**
+ * Give back a static release's site once nothing can roll back to it, and remove the site when that was the last
+ * release that needed it. The release says it needs it no more under the app's lock, where a new one would take it
+ * up (deploys.ts siteOf), and stays due until the site is gone: with no storage to delete from, that is later.
+ */
+async function giveBackSite(c: Claim, app: AppRow): Promise<Next> {
+  await pause('site:giving-back', c.d);
+  const unneeded = await db.transaction(async (tx) => {
+    await lockApp(tx, app.id);
+    if (!c.d.templateDeletedAt) {
+      const kept = (await keptReleases(c.d, tx)).some((r) => r.id === c.d.id);
+      await c.write({ vmRetiredAt: c.d.vmRetiredAt ?? new Date(), ...(kept ? {} : { templateDeletedAt: new Date() }) }, { within: tx });
+      if (kept) return null;
+    }
+    const { siteId } = c.d;
+    if (!siteId) return null;
+    const [other] = await tx.select({ id: appDeployments.id }).from(appDeployments)
+      .where(and(eq(appDeployments.appId, app.id), eq(appDeployments.siteId, siteId), isNull(appDeployments.templateDeletedAt))).limit(1);
+    await pause('site:decided', c.d);
+    return other ? null : siteId;
+  });
+  await pause('site:given-back', c.d);
+  if (unneeded) await removeSite({ id: unneeded, orgId: c.d.orgId });
+  return null;
+}
+
+/**
+ * Releases whose template or static site the app still needs: the live one, the
+ * last keepReleases that went live, and any that is queued or running. None
+ * once the app is deleted.
+ */
+async function keptReleases(d: DeploymentRow, tx: Tx): Promise<{ id: string; templateId: string | null }[]> {
+  const app = await appOf(d, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx);
+  if (!app || app.deletedAt) return [];
+  const rows = await tx.select({ id: appDeployments.id, templateId: appDeployments.templateId, status: appDeployments.status, finishedAt: appDeployments.finishedAt, switchingAt: appDeployments.switchingAt, steps: appDeployments.steps })
+    .from(appDeployments).where(and(eq(appDeployments.appId, app.id), isNull(appDeployments.templateDeletedAt),
+      or(isNotNull(appDeployments.templateId), isNotNull(appDeployments.siteId))))
+    .orderBy(desc(appDeployments.seq));
+  const kept: typeof rows = [];
+  let releases = 0;
+  for (const r of rows) {
+    const wentLive = r.status === 'live' || (r.status === 'superseded' && servedOnce(r));
+    if (r.id === app.currentDeploymentId || r.status === 'queued' || (ACTIVE as string[]).includes(r.status)) kept.push(r);
+    else if (wentLive && releases < TUNING.keepReleases) kept.push(r);
+    if (wentLive) releases++;
+  }
+  return kept;
+}
+/** Superseded after serving, not while it waited. A release from before steps were recorded had served. */
+const servedOnce = (r: Pick<DeploymentRow, 'steps'>) => !r.steps.length || r.steps.some((s) => s.name === 'switch' && s.status === 'done');
+
+/** Keep the logs of the app's newest releases. Whatever way a release ends, it comes by here. */
+async function pruneLogs(appId: string): Promise<void> {
+  await db.delete(appDeploymentLogs).where(sql`${appDeploymentLogs.deploymentId} IN (
+    SELECT id FROM app_deployments WHERE app_id = ${appId} ORDER BY seq DESC OFFSET ${TUNING.keepLogs})`);
+}
+
+/**
+ * Whether another release answers for d's template. Releases share one when
+ * only the environment changed. The newest that went live (or was to) answers
+ * for it: it falls due when it leaves the kept range, and its give back is
+ * every release's. The others can go before the template does.
+ */
+const sharesTemplate = sql`EXISTS (
+  SELECT 1 FROM app_deployments o
+   WHERE o.app_id = d.app_id AND o.template_id = d.template_id AND o.template_deleted_at IS NULL
+     AND o.status IN ('live', 'superseded') AND (o.seq > d.seq OR d.status IN ('failed', 'cancelled')))`;
+
+/** Make releases that fell out of the kept range due, so their templates and static sites go. */
+async function giveBackOldReleases(appId: string, only = sql``): Promise<void> {
+  await db.execute(sql`
+    UPDATE app_deployments d SET run_at = now(), attempts = 0
+     WHERE d.id IN (
+       SELECT id FROM (
+         SELECT id, run_at, row_number() OVER (ORDER BY seq DESC) AS n FROM app_deployments
+          WHERE app_id = ${appId} AND status IN ('live', 'superseded') AND (template_id IS NOT NULL OR site_id IS NOT NULL) AND template_deleted_at IS NULL) r
+        WHERE r.n > ${TUNING.keepReleases} AND r.run_at IS NULL)
+       AND d.status = 'superseded' AND NOT ${sharesTemplate} ${only}`);
+}
+/** What a switch does for the releases before it. A process that dies between the two leaves it to pruneOldDeployments. */
+async function expireOldReleases(appId: string): Promise<void> {
+  await giveBackOldReleases(appId);
+  await pruneLogs(appId);
+  await pruneDeployments(appId);
+}
+
+/**
+ * Ended, given back, nothing due, and no worker cut off inside a create that may
+ * still finish it. vm_retired_at is written after its log is closed (giveBack),
+ * so a release is never deleted with a log that is still to get its end.
+ */
+const settled = () => sql`
+  d.status IN ('superseded', 'failed', 'cancelled') AND d.run_at IS NULL AND d.lease_owner IS NULL AND d.vm_retired_at IS NOT NULL
+  AND d.release_sandbox_id IS NULL
+  AND (d.started_at IS NULL OR COALESCE(d.finished_at, d.created_at) < ${later(-TUNING.endedKeepMs)})`;
+
+/**
+ * Delete the rows of an app's releases that can never matter again: settled,
+ * past keepDeployments or maxDeploymentAgeDays, the VM gone, the template or
+ * static site given back or answered for by another. Kept whatever their age:
+ *   - the newest, whose number the next one is counted from;
+ *   - the one the URL points at, and the keepReleases a rollback can go to
+ *     (counted as keptReleases counts them).
+ * A log goes with its release (ON DELETE CASCADE).
+ */
+async function pruneDeployments(appId: string): Promise<number> {
+  // Settled is asked again of the row itself: one claimed or made due since it
+  // was ranked is checked as it is now, and kept.
+  const rows = await db.execute(sql`
+    DELETE FROM app_deployments d WHERE ${settled()} AND d.id IN (
+      SELECT d.id FROM (
+        SELECT r.*, row_number() OVER newest AS n, count(*) FILTER (WHERE r.restorable) OVER newest AS nth_restorable
+          FROM (SELECT id, app_id, seq, status, created_at, sandbox_id, vm_retired_at, template_id, site_id, template_deleted_at,
+                       COALESCE(template_id, site_id) IS NOT NULL AND template_deleted_at IS NULL AND (status = 'live' OR status = 'superseded'
+                       AND (steps = '[]'::jsonb OR steps @> '[{"name": "switch", "status": "done"}]'::jsonb)) AS restorable
+                  FROM app_deployments WHERE app_id = ${appId}) r
+        WINDOW newest AS (ORDER BY r.seq DESC)) d
+        JOIN apps a ON a.id = d.app_id AND a.deleted_at IS NULL
+       WHERE d.n > 1 AND d.id IS DISTINCT FROM a.current_deployment_id
+         AND (d.n > ${TUNING.keepDeployments} OR d.created_at < now() - make_interval(days => ${TUNING.maxDeploymentAgeDays}))
+         AND NOT (d.restorable AND d.nth_restorable <= ${TUNING.keepReleases})
+         AND (d.template_deleted_at IS NOT NULL OR (d.site_id IS NULL AND (d.template_id IS NULL OR ${sharesTemplate}))))
+    RETURNING d.id`) as any[];
+  return rows.length;
+}
+
+/**
+ * A deleted app keeps no release once all that one held is gone. Under the
+ * app's lock: a deploy that found the app just before it was deleted counts its
+ * number from the last release, so it goes first and this looks after it.
+ */
+async function pruneDeletedApp(appId: string): Promise<number> {
+  return db.transaction(async (tx) => {
+    await lockApp(tx, appId);
+    const rows = await tx.execute(sql`
+      DELETE FROM app_deployments d USING apps a
+       WHERE d.app_id = ${appId} AND a.id = d.app_id AND a.deleted_at IS NOT NULL
+         AND ${settled()} AND d.template_deleted_at IS NOT NULL
+      RETURNING d.id`) as any[];
+    return rows.length;
+  });
+}
+
+/** The app the last pass of the sweep below ended at; null until this process has made one. */
+let pruneAfter: string | null = null;
+/**
+ * The same for apps that stopped going live, or were deleted: no switch does it
+ * for them. The next `limitApps` apps that have releases, in turn, so a pass
+ * costs the same however many there are. The first starts anywhere, so that
+ * processes that live shorter than a whole round still reach every app.
+ * Returns the releases deleted. It also finds what a switch did not come to: its
+ * process died after the app had moved and before the releases that fell out of
+ * the kept range were made due. Of static releases only: without that their
+ * sites, up to 10,000 rows each, would stay for good.
+ */
+export async function pruneOldDeployments(limitApps = 50): Promise<number> {
+  if (pruneAfter === null) {
+    const [at] = await db.execute(sql`SELECT id FROM apps ORDER BY id OFFSET floor(random() * (SELECT count(*) FROM apps))::bigint LIMIT 1`) as any[];
+    pruneAfter = at?.id ?? '';
+  }
+  const next = await db.execute(sql`
+    SELECT n.app_id, a.deleted_at IS NOT NULL AS deleted
+      FROM (SELECT DISTINCT app_id FROM app_deployments WHERE app_id > ${pruneAfter} ORDER BY app_id LIMIT ${limitApps}) n
+      JOIN apps a ON a.id = n.app_id ORDER BY n.app_id`) as any[];
+  pruneAfter = next.length < limitApps ? '' : next.at(-1)!.app_id as string;
+  let deleted = 0;
+  for (const a of next) {
+    try {
+      if (!a.deleted) await giveBackOldReleases(a.app_id, sql`AND d.site_id IS NOT NULL`);
+      deleted += await (a.deleted ? pruneDeletedApp : pruneDeployments)(a.app_id);
+    } catch (e: any) { console.warn(`[apps] prune ${a.app_id}: ${e?.message ?? e}`); }
+  }
+  return deleted;
+}
+
+// ── driving ───────────────────────────────────────────────────────────────
+
+async function drive(c: Claim): Promise<void> {
+  const renew = setInterval(() => { void c.renew().catch(() => {}); }, TUNING.leaseMs / 3);
+  let next: Next;
+  let attempts: number | undefined = 0;
+  try {
+    next = await step(c);
+  } catch (e: any) {
+    if (e instanceof NotOurs) {
+      // Cancelled under us: its row says what is left to do. Only let go of it.
+      await db.update(appDeployments).set({ leaseOwner: null, leaseExpiresAt: null })
+        .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token)));
+      return;
+    }
+    const pending = (ACTIVE as string[]).includes(c.d.status) || c.d.status === 'queued';
+    const moved = c.d.switchingAt !== null;
+    // Only how its command ended is left to write: release() does, and what is said here would hide that it was sent.
+    const sent = c.d.releaseSentAt !== null && stepOf(c.d, 'release')?.status === 'running';
+    if (e instanceof Refused && pending && !moved) {
+      next = await end(c, 'failed', { code: e.code, message: e.message, hint: e.hint }).catch(() => TUNING.pollMs);
+    } else if (e instanceof NotYet) {
+      next = e.retryMs;
+    } else if (pending && !moved && !sent && c.d.attempts >= TUNING.maxAttempts) {
+      console.warn(`[apps] release ${c.d.id}: giving up in ${c.d.status} after ${c.d.attempts} tries: ${e?.message ?? e}`);
+      next = await end(c, 'failed', { code: 'internal', message: 'the deploy hit an error on our side and could not continue', hint: 'Deploy again. If it keeps happening, contact support with this deploy\'s id.' }).catch(() => TUNING.pollMs);
+    } else {
+      // Something on our side: again, slower each time. What a finished release
+      // holds is retried for as long as it takes; leaving it would bill on.
+      attempts = undefined;
+      next = Math.min(5 * 60_000, 2000 * 2 ** Math.min(c.d.attempts, 8));
+      console.warn(`[apps] release ${c.d.id} (${c.d.status}): ${e?.message ?? e}; again in ${Math.round(next / 1000)} s`);
+    }
+  } finally {
+    clearInterval(renew);
+  }
+  // A cancel or a delete that landed during the step made the row due now. A cancel also changed its status; a
+  // delete of the app leaves a finished release's as it was, so the time tells. Keep their run_at.
+  const runAt = next === null ? null : later(next);
+  await db.update(appDeployments).set({
+    leaseOwner: null, leaseExpiresAt: null, ...(attempts === undefined ? {} : { attempts }),
+    runAt: sql`CASE WHEN ${appDeployments.status} = ${c.d.status} AND (${appDeployments.runAt} IS NULL OR ${appDeployments.runAt} <= ${c.at}::timestamptz) THEN ${runAt}::timestamptz ELSE ${appDeployments.runAt} END`,
+  }).where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token)));
+}
+
+const running: Record<Lane, number> = { deploys: 0, sites: 0 };
+let timer: ReturnType<typeof setTimeout> | null = null;
+let timerAt = Infinity;
+
+/** Work on what is due, then sleep until the next thing this process knows of. */
+export function kickApps(): void {
+  // Each takes everything due in turn, so a kick adds one or two, not all.
+  while (running.deploys < TUNING.perProcess) { run('deploys'); if (running.deploys >= 2) break; }
+  while (running.sites < TUNING.sitesPerProcess) run('sites');
+}
+
+function run(lane: Lane): void {
+  running[lane]++;
+  void (async () => {
+    try {
+      for (;;) {
+        const c = await (lane === 'sites' ? claimSite() : claim('deploys'));
+        if (!c) break;
+        try { await drive(c); } finally { if (lane === 'sites') busy.delete(c.d.orgId); }
+        // Its next step may be the other lane's, which could be asleep.
+        if (c.d.source.kind === 'static') setTimeout(kickApps, 0);
+      }
+      await sleepUntilDue(lane);
+    } catch (e: any) {
+      console.warn(`[apps] deploy worker: ${e?.message ?? e}`);
+      wakeIn(5000);
+    } finally {
+      running[lane]--;
+    }
+  })();
+}
+
+function wakeIn(ms: number): void {
+  const at = Date.now() + ms;
+  if (timer && at >= timerAt) return;
+  if (timer) clearTimeout(timer);
+  timerAt = at;
+  timer = setTimeout(() => { timer = null; timerAt = Infinity; kickApps(); }, ms);
+  timer.unref?.();
+}
+
+async function sleepUntilDue(lane: Lane): Promise<void> {
+  if (!cfgBool(K.APPS_ENABLED)) return; // turned on again, the leader's loop starts it
+  const [r] = await db.execute(sql`
+    SELECT extract(epoch FROM min(GREATEST(run_at, COALESCE(lease_expires_at, run_at))) - now()) * 1000 AS ms
+      FROM app_deployments d WHERE ${inLane(lane)}`) as any[];
+  if (r?.ms !== null && r?.ms !== undefined) wakeIn(Math.max(250, Math.min(Number(r.ms), 60_000)));
+}
+
+/**
+ * Deletes that died between the app and its releases: the app is gone, and a
+ * release of it still holds a VM or a template with nothing due.
+ */
+export async function sweepDeletedApps(): Promise<number> {
+  const rows = await db.execute(sql`
+    SELECT DISTINCT d.app_id FROM app_deployments d JOIN apps a ON a.id = d.app_id
+     WHERE a.deleted_at IS NOT NULL AND d.run_at IS NULL AND d.lease_owner IS NULL
+       AND (d.vm_retired_at IS NULL OR d.template_deleted_at IS NULL)
+     LIMIT 50`) as any[];
+  for (const r of rows) await releaseDeletedApp(r.app_id);
+  return rows.length;
+}
+
+/**
+ * Deploys a control plane from before the queue was running when it went away.
+ * They ran inside it, so nothing else moves them, and one blocks its app.
+ */
+export async function closeAbandonedDeploys(olderThanS = 45 * 60): Promise<number> {
+  const rows = await db.execute(sql`
+    UPDATE app_deployments SET status = 'failed', finished_at = now(), run_at = now(),
+           error_message = 'deploy abandoned: the control plane running it stopped before it finished'
+     WHERE status IN ('building', 'booting') AND run_at IS NULL AND lease_owner IS NULL
+       AND created_at < now() - ${`${olderThanS} seconds`}::interval
+    RETURNING app_id`) as any[];
+  for (const r of rows) await refreshAppState(r.app_id);
+  return rows.length;
+}
+
+let started = false;
+/** The region leader's backstop: whatever a dead control plane left due. */
+export function startAppsWorker(isLeader: () => boolean, everyMs = 5000): void {
+  if (started) return;
+  started = true;
+  let n = 0;
+  setInterval(() => {
+    if (!isLeader()) return;
+    const minute = n % 12 === 0, hour = n++ % 720 === 0;
+    // With Apps off too: a domain proved before must not come back proved when Apps does, if its DNS moved on meanwhile.
+    if (minute) void recheckDomains().catch((e) => console.warn(`[apps] domain checks: ${e?.message ?? e}`));
+    if (!cfgBool(K.APPS_ENABLED)) return;
+    kickApps();
+    if (minute) {
+      void sweepDeletedApps().then(() => closeAbandonedDeploys()).then(() => pruneOldDeployments()).catch((e) => console.warn(`[apps] sweep: ${e?.message ?? e}`));
+    }
+    if (hour) {
+      const failed = (what: string) => (e: any) => { if (!(e instanceof NoSiteStorage)) console.warn(`[apps] sweep of static ${what}: ${e?.message ?? e}`); };
+      void sweepSites().catch(failed('sites'));
+      void sweepUploads().catch(failed('uploads'));
+    }
+  }, everyMs).unref?.();
+}
+onEnqueued(kickApps);

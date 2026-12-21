@@ -2,7 +2,7 @@
 
 The check speaks JSON-RPC to the target's own MCP endpoint (POST /mcp). A request with the default
 groups (read, exec, write) must list browser_captcha_detect and not browser_captcha_solve; one with
-/mcp?permissions=read,exec,write,solve lists both; manage is refused there with a 400. A browser made
+/mcp?permissions=read,exec,write,solve lists both; an unknown group is refused with a 400. A browser made
 over REST serves, from inside its own guest on localhost, a page with Cloudflare's real Turnstile widget
 and Cloudflare's always-interactive test sitekey (it works on any hostname, never judges the visitor,
 and needs one click). The agent detects the widget unsolved, solves it with one click, and detects it
@@ -20,15 +20,21 @@ from checks_mcp_browsers import ACCEPT, LEAK, _ok, _text
 from core import Fail, check, clock
 
 PORT = 18124
-SOLVE_PATH = "/mcp?permissions=read,exec,write,solve"
+# Every toolset, so an org with the lean default (flags.mcp_hosted_lean_default) still lists the browser tools.
+PLAIN_PATH = "/mcp?toolsets=all"
+SOLVE_PATH = "/mcp?permissions=read,exec,write,solve&toolsets=all"
 # The token Cloudflare's test sitekeys hand back: it must never reach the agent.
 DUMMY_TOKEN = "XXXX.DUMMY.TOKEN.XXXX"
+
+# Both MCP tools return the page title. A script load event alone does not prove a widget rendered.
+_SCRIPT_STATES = {"giga captcha": "pending", "giga captcha loaded": "loaded", "giga captcha error": "error"}
 
 # Runs in the browser's guest as root: serves the test page on 127.0.0.1, says when it listens.
 _PAGE_SERVER = r"""
 const http = require('http'), fs = require('fs');
 const page = '<!doctype html><html><head><title>giga captcha</title>'
-  + '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head>'
+  + `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer
+       onload="document.title='giga captcha loaded'" onerror="document.title='giga captcha error'"></script></head>`
   + '<body style="margin:0;padding:40px"><h1>giga captcha</h1>'
   + '<form><div class="cf-turnstile" data-sitekey="3x00000000000000000000FF"></div></form></body></html>';
 http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(page); })
@@ -39,7 +45,7 @@ http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/htm
 class _Mcp:
     """JSON-RPC over the target's stateless MCP endpoint at `path`: one POST per message."""
 
-    def __init__(self, ctx, path="/mcp"):
+    def __init__(self, ctx, path=PLAIN_PATH):
         self.ctx, self.path, self.n = ctx, path, 0
 
     def rpc(self, method, params, timeout=300):
@@ -83,10 +89,11 @@ def _groups(ctx):
         raise Fail("the default groups list browser_captcha_solve: solving must be opt-in")
     if not {"browser_captcha_detect", "browser_captcha_solve"} <= _Mcp(ctx, SOLVE_PATH).tools():
         raise Fail(f"{SOLVE_PATH} does not list both CAPTCHA tools")
-    code, b, _ = ctx.req("POST", "/mcp?permissions=read,manage", {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+    # manage is offered on request; an unknown group is still refused.
+    code, b, _ = ctx.req("POST", "/mcp?permissions=read,root", {"jsonrpc": "2.0", "id": 1, "method": "ping"},
                          retry_503=False, headers=ACCEPT)
     if code != 400 or not isinstance(b, dict) or b.get("code") != "invalid_permissions":
-        raise Fail(f"/mcp?permissions=read,manage -> {code}: {str(b)[:200]}")
+        raise Fail(f"/mcp?permissions=read,root -> {code}: {str(b)[:200]}")
 
 
 def _detect_turnstile(m, bid, within_s=30):
@@ -98,7 +105,8 @@ def _detect_turnstile(m, bid, within_s=30):
         if ts:
             return d, ts[0]
         if clock() > end:
-            raise Fail(f"no Turnstile widget detected within {within_s} s: {str(d)[:300]}")
+            state = _SCRIPT_STATES.get(d.get("title"), "unknown")
+            raise Fail(f"no Turnstile widget detected within {within_s} s (fixture script={state})")
         time.sleep(1)
 
 
@@ -114,8 +122,9 @@ def _solve(ctx):
                       "i=0; until [ -f /tmp/giga-captcha.ready ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done; "
                       "[ -f /tmp/giga-captcha.ready ] || { tail -c 300 /tmp/giga-captcha.log; exit 1; }", timeout_ms=30000)
         nav = _ok("browser_navigate", m.call("browser_navigate", {"browser_id": bid, "url": f"http://localhost:{PORT}/"}))
-        if nav.get("title") != "giga captcha":
-            raise Fail(f"browser_navigate -> {nav}")
+        if nav.get("title") not in _SCRIPT_STATES:
+            raise Fail("browser_navigate did not reach the CAPTCHA test page")
+        ctx.metric("mcp_captcha_navigation", {"loaded": nav.get("loaded"), "script": _SCRIPT_STATES[nav["title"]]})
         t0 = clock()
         d, w = _detect_turnstile(m, bid)
         ctx.time("mcp_captcha_detect_first_seen", (clock() - t0) * 1000)

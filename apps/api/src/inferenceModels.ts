@@ -129,9 +129,9 @@ const NOTICE_2026_10_18 = '2026-11-24';
 // The voice's two fast ids (qwen3.8-27b, gpt-oss-20b): DeepSeek V4.1 Flash on
 // two vendors, reasoning pinned off on both. See the note above those models.
 const VOICE_FAST_CHAIN: readonly ChainStep[] = [
+  { upstream: 'morph', model: 'morph-dsv41flash-1214', cost: price(0.15, 0.003, 0.6), reasoningEffort: 'none' },
   // Zen's public price for DeepSeek V4.1 Flash (opencode.ai/docs/zen, 2026-10-21).
   { upstream: 'zen', model: 'deepseek-v4.1-flash', cost: price(0.3, 0.006, 1.2), reasoningEffort: 'none' },
-  { upstream: 'morph', model: 'morph-dsv41flash-1017', cost: price(0.15, 0.003, 0.6), reasoningEffort: 'none' },
 ];
 const VOICE_FAILOVER_MS = 2_500;
 
@@ -146,12 +146,16 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     reasoningEfforts: ['none', 'low', 'high', 'max'],
     price: price(0.3, 0.006, 1.2),
     chain: [
-      { upstream: 'morph', model: 'morph-dsv41flash-1017', cost: price(0.15, 0.003, 0.6) },
+      // The 2026-12-14 checkpoint (1214) since 2026-12-15, on Morph and OpenRouter; checked live on
+      // Morph that day: chat, reasoning none/high, tool call and image input. Morph publishes no
+      // separate 1214 price, so `cost` stays its 1017 contract price. Zen lists
+      // deepseek-v4.1-flash-1214 but answered "Model is unavailable", so Zen keeps its default id.
+      { upstream: 'morph', model: 'morph-dsv41flash-1214', cost: price(0.15, 0.003, 0.6) },
       // Zen's public price (opencode.ai/docs/zen, 2026-10-21).
       { upstream: 'zen', cost: price(0.3, 0.006, 1.2) },
       {
         upstream: 'openrouter',
-        model: 'deepseek/deepseek-v4.1-flash-1017',
+        model: 'deepseek/deepseek-v4.1-flash-1214',
         pool: [
           { tag: 'deepinfra/fp8', from: NOTICE_2026_10_18 },
           { tag: 'deepinfra/fp8/priority', from: NOTICE_2026_10_18 },
@@ -221,12 +225,17 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
   // Flash's price, with reasoning pinned off: a voice step asks for 4-60
   // tokens, and `low` spent all 4 of them reasoning (content null,
   // reasoning_tokens 4). Two vendors, so one dead key or empty balance never
-  // silences a call again: Zen first, Morph second. Voice-sized requests
-  // (JSON, 40 tokens, effort none), n=20 each, 2026-11-11: Zen p50 392 ms,
-  // 1/20 over 2.5 s (5.4 s); Morph p50 761 ms, 6/20 over 2.5 s (up to 13.7 s).
+  // silences a call again: Morph first, Zen second. Voice-sized requests
+  // (JSON, 40 tokens, effort none) from the prod control plane, interleaved:
+  //   2026-11-11, n=20: Zen p50 392 ms, 1/20 over 2.5 s; Morph (1017) p50
+  //   761 ms, 6/20 over 2.5 s (up to 13.7 s), so Zen went first.
+  //   2026-12-16, n=50 in two runs: Morph (1214) p50 386-406 ms, p90 555-620 ms,
+  //   max 1,075 ms, 0/50 over 2.5 s; Zen p50 1,143-1,171 ms, max 2,748 ms,
+  //   1/50 over 2.5 s. Morph went first. Morph takes the voice's Groq and
+  //   OpenRouter fields (reasoning_format, provider) as it ignores them.
   // A vendor that has not answered in 2.5 s is abandoned for the other. Zen
   // bills DeepSeek at its list price, which is ours: margin-neutral, like GLM
-  // on Zen. The ids stay so the Kortix voice keeps working without a release;
+  // on Zen; Morph bills half of it. The ids stay so the Kortix voice keeps working without a release;
   // the efforts it sends stay accepted.
   {
     id: 'qwen3.8-27b',

@@ -666,3 +666,24 @@ func TestReadHonoursClientDeadline(t *testing.T) {
 	}
 	a.ok(wire2.Req{Op: wire2.OGetattr, Ino: d, Dl: time.Now().Add(time.Minute).UnixNano()})
 }
+
+func TestConversionFenceLeases(t *testing.T) {
+	e := newEnv(t, nil)
+	c := e.dial("switch", "A", false, "")
+	d := c.ok(mkdir(root, "leased")).Inode.Ino
+	gen := c.mustLease(d)
+	v, _, err := e.s.volume("switch", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.changeFence("", true); err != errFenceBusy {
+		t.Fatalf("freeze with delegated writes: %v", err)
+	}
+	c.unlease(d, gen)
+	if _, err := v.changeFence("", true); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.lease(d); got.Errno != wire2.EROFS {
+		t.Fatalf("delegation granted after freeze: %+v", got)
+	}
+}

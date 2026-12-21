@@ -41,7 +41,9 @@ test('the seed baker asks for densify only through the resolver', () => {
   expect(at).toBeGreaterThan(0);
   expect(src.slice(at, at + 200)).toContain('payload: templateSnapshotPayload(cfg, builderId)');
   const fn = src.slice(src.indexOf('export function templateSnapshotPayload('));
-  expect(fn.slice(0, fn.indexOf('\n}\n'))).toContain('...(templateDensifyEnabled(cfg.ownerOrgId) ? { densify: true as const } : {}),');
+  const body = fn.slice(0, fn.indexOf('\n}\n'));
+  expect(body).toContain('const densify = templateDensifyEnabled(cfg.ownerOrgId) || (keepsPageCache(cfg) && browserTemplateDensifyEnabled());');
+  expect(body).toContain('...(densify ? { densify: true as const } : {}),');
 });
 
 // Review of #4066: the payload always carried densify:false. Off, it is now

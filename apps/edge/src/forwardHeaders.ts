@@ -4,8 +4,8 @@
 // This used to be four inline `fwHeaders.set(...)` lines in the middle of the
 // request handler, which meant nothing could test it — and one of them was
 // wrong for as long as the edge has existed: `x-forwarded-proto` was hardcoded
-// to `'http'`, describing the LAST HOP (CP → edge is plain HTTP inside the
-// private network) rather than the request the user made. Every preview URL is
+// to `'http'`, describing the LAST HOP (CP → edge: plain HTTP on :80, or TLS on
+// EDGE_CP_TLS_PORT with flags.edge_tls, cpTls.ts) rather than the request the user made. Every preview URL is
 // served over HTTPS via Caddy, so every guest app on the fleet was told its
 // HTTPS request was plain HTTP.
 //
@@ -46,7 +46,10 @@ export function isInternalEdgeHeader(name: string): boolean {
 /**
  * Build the headers the edge sends upstream to the guest.
  *
- * `incoming` is the client's request headers, `host` the public Host it used.
+ * `incoming` is the client's request headers, `host` the public Host it used:
+ * the request's own, or for an app URL the one the CP's signed hint names
+ * (routeHint.ts publicHost), since the CP has to rewrite Host to reach the VM.
+ * Never the incoming x-forwarded-host, which a client can send.
  * Returns a NEW Headers object; the input is never mutated.
  */
 export function buildForwardHeaders(

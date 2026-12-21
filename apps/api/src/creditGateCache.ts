@@ -8,6 +8,10 @@
 // forgetCreditGate, and their importers, unit tests with partial module mocks
 // among them, must not pull the gate's own dependencies in with them.
 import type { GateBlockReason } from './billingGate';
+import { importOnce } from './importOnce';
+
+// ./billingGate, imported on the first gate read and once (importOnce.ts): every read of an org's gate asked import().
+const billingGateModule = importOnce(() => import('./billingGate'));
 
 // ── THE ADMIT CACHE (org setting spawnFewerRoundTrips; off by default) ─────────
 //
@@ -48,7 +52,7 @@ export const CREDIT_GATE_CACHE_MS = 2_000;
 const CREDIT_GATE_CACHE_MAX_ORGS = 10_000;
 
 export function createCreditGateCache(
-  ask: (orgId: string) => Promise<{ reason: GateBlockReason | null; looked: boolean }> = (orgId) => import('./billingGate').then((g) => g.creditGateAnswer(orgId)),
+  ask: (orgId: string) => Promise<{ reason: GateBlockReason | null; looked: boolean }> = (orgId) => billingGateModule().then((g) => g.creditGateAnswer(orgId)),
   now: () => number = () => performance.now(),
   wall: () => number = () => Date.now(),
 ) {

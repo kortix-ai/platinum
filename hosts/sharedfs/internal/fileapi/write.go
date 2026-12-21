@@ -9,6 +9,7 @@ package fileapi
 // without delegation leases, so nothing it writes waits in a local journal.
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -54,8 +55,9 @@ type writer struct {
 }
 
 type writers struct {
-	mu   sync.Mutex
-	vols map[string]*writer
+	mu       sync.Mutex
+	vols     map[string]*writer
+	draining map[string]bool
 }
 
 // errWritersFull: metad refused the client (the volume's writer cap).
@@ -67,6 +69,10 @@ var errWritersFull = errors.New("writers full")
 // the open going for the next request, and holds up no other volume.
 func (a *API) acquire(vol string) (*client2.Client, func(), error) {
 	a.w.mu.Lock()
+	if a.w.draining[vol] {
+		a.w.mu.Unlock()
+		return nil, nil, errBusy
+	}
 	if a.w.vols == nil {
 		a.w.vols = map[string]*writer{}
 	}
@@ -135,7 +141,7 @@ func (a *API) startWriter(vol string) (*client2.Client, error) {
 	cfg := client2.Config{
 		Metad: a.cfg.Metad, HTTP: a.cfg.MetadHTTP, Vol: vol, Cache: cache,
 		ID: "files-api/" + vol, Mountpoint: "/files-api",
-		NoLeases: true, CTO: "strict",
+		NoLeases: true, CTO: "strict", TLS: a.cfg.TLS,
 	}
 	if a.cfg.Keys != nil {
 		cfg.Cred, cfg.CredPoll = a.writerCred(vol), credTTL/20
@@ -263,6 +269,7 @@ func dirOf(c *client2.Client, parts []string, mkdirs bool) (uint64, error) {
 
 // putOpts: a write's conditions.
 type putOpts struct {
+	ModeSet bool
 	// If: "" = any, "absent" = only if nothing has the name, else the
 	// fingerprint (Entry.Fp) the file must still have.
 	If      string
@@ -330,13 +337,32 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 	if err := checkIf(o.If, cur, path); err != nil {
 		return Entry{}, err
 	}
-	tmp := tmpPrefix + randHex(6) + "-" + name
-	if len(tmp) > 255 {
-		tmp = tmp[:255]
-	}
 	mode := o.Mode
 	if mode == 0 {
 		mode = 0o644
+	}
+	// A small file under a name nothing has needs no temporary one: name,
+	// bytes and attributes commit in one transaction, refused if the name
+	// was taken meanwhile. The whole body is read first.
+	if cur == nil && (o.If == "" || o.If == "absent") && !(o.ModeSet && o.Mode == 0) {
+		head := make([]byte, wire2.InlineMax+1)
+		n, rerr := io.ReadFull(body, head)
+		head = head[:n]
+		if (rerr == io.EOF || rerr == io.ErrUnexpectedEOF) && (o.Size < 0 || int64(n) == o.Size) {
+			in, whole, e := c.LibCreateWhole(dir, name, mode, max(o.MtimeMs, 0)*1e6, head)
+			if whole {
+				c.LibForget(in.Ino)
+				return entryOf(path, in), nil
+			}
+			if e != 0 && !isErr(e, wire2.EEXIST, syscall.EEXIST) {
+				return Entry{}, errnoError(e, path)
+			}
+		}
+		body = io.MultiReader(bytes.NewReader(head), body)
+	}
+	tmp := tmpPrefix + randHex(6) + "-" + name
+	if len(tmp) > 255 {
+		tmp = tmp[:255]
 	}
 	// a small body goes with the create and its mtime: one transaction
 	ino, n, e := c.LibCreateFrom(dir, tmp, mode, max(o.MtimeMs, 0)*1e6, body)
@@ -349,8 +375,24 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 	if e != 0 {
 		return Entry{}, errnoError(e, path)
 	}
+	// Metad treats mode zero on create as the default. Correct it while
+	// the inode is still private, before the rename publishes the file.
+	if o.ModeSet && o.Mode == 0 {
+		if _, errno := c.LibSetattr(ino, wire2.SetMode, 0, 0); errno != 0 {
+			return Entry{}, errnoError(errno, path)
+		}
+	}
 	if o.Size >= 0 && n != o.Size {
 		return Entry{}, aerr(400, "bad_request", fmt.Sprintf("the body was %d bytes, not the %d declared", n, o.Size))
+	}
+	// The reply describes the version this write installs, read while the
+	// inode is still private under its temporary name. The rename does not
+	// change it, but once it lands another writer may replace the name and
+	// free the inode before a read after it, which made a committed write
+	// answer path_not_found.
+	in, e := c.LibGetattr(ino)
+	if e != 0 {
+		return Entry{}, errnoError(e, path)
 	}
 	// the condition is checked in the rename's own transaction: "absent"
 	// as RENAME_NOREPLACE, "*" or a fingerprint as the target's
@@ -383,20 +425,15 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 		return Entry{}, errnoError(e, path)
 	}
 	ok = true
-	// the version this write installed (the name may already be another
-	// writer's): its own inode, which the rename moved into place
-	in, e := c.LibGetattr(ino)
 	c.LibForget(ino) // published: the writer's cache need not keep it
-	if e != 0 {
-		return Entry{}, errnoError(e, path)
-	}
 	return entryOf(path, in), nil
 }
 
-// dirAttrs: a folder's permission bits and modification time to set (zero =
-// leave it). A converter sets them after the folder's children are written,
+// dirAttrs: a folder's permission bits and modification time to set.
+// ModeSet distinguishes 000 from an omitted mode. A converter sets them after the folder's children are written,
 // since a child's create moves the folder's mtime.
 type dirAttrs struct {
+	ModeSet bool
 	Mode    uint32
 	MtimeMs int64
 }
@@ -429,16 +466,16 @@ func (a *API) mkdir(vol string, parts []string, o dirAttrs) (Entry, error) {
 	if in.Type != "d" {
 		return Entry{}, aerr(409, "path_exists", joinPath(parts)+" exists and is not a folder")
 	}
-	if in, err = setAttrs(c, in, o.Mode, o.MtimeMs, joinPath(parts)); err != nil {
+	if in, err = setAttrs(c, in, o.Mode, o.MtimeMs, joinPath(parts), o.ModeSet); err != nil {
 		return Entry{}, err
 	}
 	return entryOf(joinPath(parts), in), nil
 }
 
 // setAttrs applies a mode (permission bits) and an mtime (unix ms) when given.
-func setAttrs(c *client2.Client, in *wire2.Inode, mode uint32, mtimeMs int64, path string) (*wire2.Inode, error) {
+func setAttrs(c *client2.Client, in *wire2.Inode, mode uint32, mtimeMs int64, path string, modeSet bool) (*wire2.Inode, error) {
 	var set uint32
-	if mode != 0 {
+	if modeSet || mode != 0 {
 		set |= wire2.SetMode
 	}
 	if mtimeMs > 0 {
@@ -482,7 +519,7 @@ func (a *API) symlink(vol string, parts []string, target string, mtimeMs int64) 
 			return Entry{}, aerr(409, "path_exists", path+" exists and is not a symbolic link")
 		}
 		if cur.Target == target {
-			if cur, err = setAttrs(c, cur, 0, mtimeMs, path); err != nil {
+			if cur, err = setAttrs(c, cur, 0, mtimeMs, path, false); err != nil {
 				return Entry{}, err
 			}
 			return entryOf(path, cur), nil
@@ -498,7 +535,7 @@ func (a *API) symlink(vol string, parts []string, target string, mtimeMs int64) 
 	if e != 0 {
 		return Entry{}, errnoError(e, path)
 	}
-	if in, err = setAttrs(c, in, 0, mtimeMs, path); err != nil {
+	if in, err = setAttrs(c, in, 0, mtimeMs, path, false); err != nil {
 		return Entry{}, err
 	}
 	return entryOf(path, in), nil
@@ -542,7 +579,7 @@ func (a *API) setattr(vol string, parts []string, mode uint32, mtimeMs int64) (E
 	if in.Type == "l" && mode != 0 {
 		return Entry{}, aerr(400, "bad_request", path+" is a symbolic link; a link has no mode of its own")
 	}
-	out, err := setAttrs(c, in, mode, mtimeMs, path)
+	out, err := setAttrs(c, in, mode, mtimeMs, path, false)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -550,7 +587,7 @@ func (a *API) setattr(vol string, parts []string, mode uint32, mtimeMs int64) (E
 }
 
 // remove deletes a file, a link or (recursive, or empty) a folder.
-func (a *API) remove(vol string, parts []string, recursive bool) error {
+func (a *API) remove(vol string, parts []string, recursive bool, expected string) error {
 	if len(parts) == 0 {
 		return aerr(400, "bad_request", "the volume root cannot be removed")
 	}
@@ -572,10 +609,16 @@ func (a *API) remove(vol string, parts []string, recursive bool) error {
 		return errnoError(e, joinPath(parts))
 	}
 	if in.Type != "d" {
-		if e := c.LibUnlink(parent, name); e != 0 {
+		if e := c.LibUnlinkIf(parent, name, in.Ino, expected); e != 0 {
+			if expected != "" && isErr(e, wire2.ESTALE, syscall.ESTALE) {
+				return aerr(412, "precondition_failed", "file changed before unlink")
+			}
 			return errnoError(e, joinPath(parts))
 		}
 		return nil
+	}
+	if expected != "" {
+		return aerr(412, "precondition_failed", "expected a file")
 	}
 	if recursive {
 		if err := removeTree(c, in.Ino, joinPath(parts)); err != nil {

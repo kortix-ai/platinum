@@ -18,7 +18,7 @@ const pg = intPg(4);
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({ ...realInvm, execInvm: async () => ({ ok: true, exit_code: 0, stdout: '', stderr: '' }) }));
 const { __setConfigValueForTest, loadConfig } = await import('../config');
-const { fillBudget } = await import('./poolCapacity');
+const { fillBudget, fillPlaceable } = await import('./poolCapacity');
 const { __resetRegionRoomForTests, __resetWarmPoolForTests, keepWarmPoolsOnce } = await import('./warmPool');
 const { sandboxesRoute } = await import('../api/sandboxes');
 const { internalRequest } = await import('../compat/core/dispatch');
@@ -140,6 +140,23 @@ test('the budget: the share less what is pooled, the free room less the floor an
   expect(fillBudget({ allocatable: 240, free: 40 }, 0, 6, 1, 32)).toEqual({ cpu: 2, by: 'free' });
   // No host taking placements: nothing to hold the pool to, and no fill could be placed anyway.
   expect(fillBudget({ allocatable: 0, free: 0 }, 0, 0, 0.25, 32).cpu).toBe(Number.POSITIVE_INFINITY);
+  // The same with a GPU host in the region: no fill can be placed there, so none is started.
+  expect(fillBudget({ allocatable: 0, free: 0, fleet: [] }, 0, 0, 0.25, 32)).toEqual({ cpu: 0, by: 'gpu' });
+});
+
+test('a fill is placeable unless the hosts it can reach are GPU hosts with none without one taking placements', () => {
+  const h = (id: string, over = {}) => ({ id, region: 'fr-par', pool: 'general', gpu: false, takesFill: true, ...over });
+  const gpu = h('gpu', { gpu: true, takesFill: false });
+  const to = (fleet: any[] | undefined, over = {}) => fillPlaceable({ allocatable: 0, free: 0, fleet }, { pools: ['general'], region: null, hostId: null, ...over });
+  expect(to(undefined)).toBe(true);                                   // no GPU host in the region: as before
+  expect(to([gpu])).toBe(false);
+  expect(to([gpu, h('cpu')])).toBe(true);
+  expect(to([gpu, h('cpu', { takesFill: false })])).toBe(false);      // the one CPU host cordoned or silent
+  expect(to([gpu, h('fast', { pool: 'fast' })])).toBe(false);         // a pool this org's creates do not go to
+  expect(to([gpu, h('fast', { pool: 'fast' })], { pools: ['fast', 'general'] })).toBe(true);
+  expect(to([gpu, h('cpu')], { hostId: 'gpu' })).toBe(false);         // its template lives on the GPU host only
+  expect(to([gpu, h('cpu')], { hostId: 'cpu' })).toBe(true);
+  expect(to([gpu, h('cpu', { region: 'us-east' })], { region: 'fr-par' })).toBe(false);
 });
 
 dbTest('pooled browsers never take more than the region\'s share of its vCPU: fills stop there, said once', async () => {

@@ -64,6 +64,26 @@ export function footerColumns(blog: boolean): FooterColumn[] {
       ],
     },
     {
+      // The comparison pages and the rival-alternatives posts: linked from every site page (and the landing), so
+      // search engines and AI crawlers reach them in one hop from anywhere on platinum.dev.
+      id: 'compare',
+      label: 'Compare',
+      links: [
+        { id: 'compare-all', label: 'Sandboxes compared', href: '/docs/compare/agent-sandboxes' },
+        { id: 'compare-e2b', label: 'E2B alternative', href: '/docs/compare/e2b-alternative' },
+        { id: 'compare-daytona', label: 'Daytona alternative', href: '/docs/compare/daytona-alternative' },
+        { id: 'compare-modal', label: 'Modal alternative', href: '/docs/compare/modal-alternative' },
+        ...(blog
+          ? [
+              { id: 'compare-cloudflare', label: 'Cloudflare Sandbox alternatives', href: '/blog/cloudflare-sandbox-alternatives' },
+              { id: 'compare-runloop', label: 'Runloop alternatives', href: '/blog/runloop-alternatives' },
+              { id: 'compare-fly', label: 'Fly Machines alternatives', href: '/blog/fly-machines-alternatives' },
+              { id: 'compare-railway', label: 'Railway Sandbox alternatives', href: '/blog/railway-sandboxes-alternatives' },
+            ]
+          : []),
+      ],
+    },
+    {
       id: 'company',
       label: 'Company',
       links: [
@@ -78,6 +98,7 @@ export function footerColumns(blog: boolean): FooterColumn[] {
       links: [
         { id: 'privacy', label: 'Privacy policy', href: '/privacy' },
         { id: 'terms', label: 'Terms of service', href: '/terms' },
+        { id: 'subprocessors', label: 'Subprocessors', href: '/subprocessors' },
       ],
     },
   ];

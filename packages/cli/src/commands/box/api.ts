@@ -107,6 +107,10 @@ export async function ensureHome(ctx: Ctx): Promise<{ name: string }> {
 
 export async function createBox(ctx: Ctx, name: string, size: Partial<typeof BOX_DEFAULTS> = {}): Promise<Box> {
   const home = homeVolume();
+  // ptxp's rule (ptxp-api boxes.rs Kind): a box made while another one lives
+  // is an extra machine (pt.role=extra) and sleeps after 30 idle minutes; the
+  // first one is the user's primary and never sleeps by itself.
+  const extra = (await listBoxes(ctx)).some((b) => b.name !== name && !['error', 'failed', 'lost', 'destroyed'].includes(String(b.state)));
   const body: Record<string, unknown> = {
     template: TEMPLATE,
     name: BOX_PREFIX + name,
@@ -115,13 +119,14 @@ export async function createBox(ctx: Ctx, name: string, size: Partial<typeof BOX
     disk_gb: size.disk_gb ?? BOX_DEFAULTS.disk_gb,
     root_volume: true,
     volumes: { [HOME_MOUNT]: { volume: home } },
-    metadata: { [META.kind]: 'box', [META.box]: name, [META.home]: home },
+    metadata: { [META.kind]: 'box', [META.box]: name, [META.home]: home, ...(extra ? { 'pt.role': 'extra' } : {}) },
     // No env vars: a root-volume box with env fails to boot on hosts before
     // fix/root-volume-boot-env ("inject boot environment … not a regular file").
     // The box's name reaches its shells through /etc/pt-experience/box instead.
-    // A dev box sleeps when you leave it (stop = a final commit of its root
-    // volume) and is never archived or deleted for it.
-    auto_stop_minutes: 60,
+    // The primary never sleeps by itself and runs until `ptxp stop` (founder,
+    // 2026-12-12; ptxp/CONTEXT.md "Idle"); an extra sleeps after 30 idle
+    // minutes. Neither is ever archived or deleted for it.
+    auto_stop_minutes: extra ? 30 : 0,
     auto_archive_days: 0,
     auto_delete_days: 0,
   };

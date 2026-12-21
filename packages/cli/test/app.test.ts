@@ -1,0 +1,603 @@
+// `pt app`: what each command asks of the API and what it tells the user.
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { sourceOf } from '../src/commands/app';
+import { appVolumes, checkSettings, parseEnv, settingsOf } from '../src/commands/appSettings';
+import { exposedPort, isFolder, slugOf } from '../src/commands/appFolder';
+import { toTable } from '../src/output';
+
+const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
+let server: ReturnType<typeof Bun.serve>;
+let calls: { method: string; path: string; body: any }[] = [];
+let end: Record<string, unknown> = {};
+let mine: Record<string, unknown>[] = [];
+let uploaded: Buffer | null = null;
+/** An API from before access rules: it ignores the fields and answers without them. */
+let old = false;
+/** Requests that are refused. */
+let broken: string[] = [];
+let stopped = false;
+let verify: 'missing' | 'timeout' | 'failing' | 'ok' = 'missing';
+const DNS = { txt: { type: 'TXT', host: '_platinum-verify.shop.dev', value: 'pt-verify=abc' }, cname: { type: 'CNAME', host: 'shop.dev', target: 'shop.apps.test' }, is_apex: true, apex_note: 'Use an ALIAS record at the root.' };
+
+beforeAll(() => {
+  server = Bun.serve({ port: 0, async fetch(req) {
+    const u = new URL(req.url);
+    if (u.pathname === '/') return new Response('');   // something on the machine that looks at every port that opens
+    if (u.pathname === '/upload') { uploaded = Buffer.from(await req.arrayBuffer()); calls.push({ method: 'PUT', path: '/upload', body: req.headers.get('authorization') }); return new Response(''); }
+    const body = req.method === 'GET' ? null : await req.json().catch(() => null);
+    calls.push({ method: req.method, path: u.pathname + u.search, body });
+    const d = { id: 'dpl_1', seq: 4, status: 'queued' };
+    if (broken.includes(`${req.method} ${u.pathname}`)) return Response.json({ error: 'it broke' }, { status: 400 });
+    if (u.pathname === '/v1/apps' && req.method === 'GET') return Response.json(mine);
+    if (u.pathname.endsWith('/domains') && req.method === 'POST' && body?.hostname === 'full.dev') return Response.json({ error: 'an app can have at most 10 custom domains', code: 'domain_limit_exceeded', max: 10 }, { status: 429 });
+    if (u.pathname.endsWith('/domains') && req.method === 'POST') return Response.json({ id: 'dom_1', hostname: body.hostname, status: 'pending', verified_at: null, dns_instructions: DNS }, { status: 201 });
+    if (u.pathname.endsWith('/domains')) return Response.json([{ id: 'dom_1', hostname: 'shop.dev', status: 'active', verified_at: '2026-12-01T10:00:00Z' }]);
+    if (u.pathname.endsWith('/verify') && verify === 'timeout') return Response.json({ error: 'DNS for shop.dev did not answer. Nothing was decided; verify again in a moment.', code: 'dns_timeout', dns_instructions: DNS }, { status: 503, headers: { 'retry-after': '5' } });
+    if (u.pathname.endsWith('/verify')) return verify === 'ok' ? Response.json({ id: 'dom_1', hostname: 'shop.dev', status: 'active' }) : Response.json({ error: 'no TXT record "pt-verify=abc" at _platinum-verify.shop.dev yet. Add it, wait for DNS to update, and verify again.', code: 'txt_missing', status: verify === 'failing' ? 'verified' : 'pending', dns_instructions: DNS }, { status: 422 });
+    if (req.method === 'DELETE' && u.pathname.includes('/domains/')) return Response.json({ id: 'dom_1', deleted: true });
+    if (u.pathname === '/v1/apps/static/presign') return Response.json({ key: 'static-bundles/org_1/01JTESTKEY0000000000000000.tar.gz', upload_url: `http://127.0.0.1:${server.port}/upload`, expires_in_s: 900 });
+    if (u.pathname.endsWith('/presign')) return Response.json({ context_s3_key: 'build-contexts/k.tar.gz', upload_url: `http://127.0.0.1:${server.port}/upload` });
+    if (u.pathname.endsWith('/logs')) {
+      const n = Number(u.searchParams.get('cursor'));
+      return Response.json(n === 0 ? { text: 'STEP 1\n', cursor: 7, done: false } : { text: 'STEP 2\n', cursor: 14, done: true });
+    }
+    if (u.pathname.endsWith('/deployments')) return Response.json([{ ...d, status: 'building' }, { ...d, id: 'dpl_0', status: 'live' }]);
+    if (u.pathname.includes('/deployments/dpl_1') && req.method === 'GET') return Response.json({ ...d, ...end });
+    if (u.pathname.endsWith('/cancel')) return Response.json({ deployment: d }, { status: 202 });
+    if (u.pathname.endsWith('/rollback')) return Response.json({ queued: true, rolling_back_to: 2, deployment: d }, { status: 202 });
+    if (req.method === 'PATCH' && body?.access_mode) return Response.json({ id: 'app_1', redeploy_queued: false, ...(old ? {} : { access_mode: body.access_mode, has_access_secret: !!body.access_secret }) });
+    if (req.method === 'PATCH' && body?.volumes) return Response.json({ id: 'app_1', source: { kind: 'git', repo: 'https://github.com/me/shop' }, redeploy_queued: false });
+    if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
+    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } } });
+    if (u.pathname === '/v1/apps' && !old && body?.access_mode) {
+      return Response.json({ id: 'app_1', slug: 'shop', url: 'https://shop.apps.test/', access_mode: body.access_mode, has_access_secret: !!body.access_secret, ...(body.source ? { deployment: d } : {}) }, { status: 201 });
+    }
+    return Response.json({ id: 'app_1', slug: 'shop', deployment: d }, { status: 202 });
+  } });
+});
+afterAll(() => server?.stop(true));
+beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; });
+/** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
+const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
+
+const pt = (...args: string[]) => ptWith({}, ...args);
+const ptIn = (cwd: string, ...args: string[]) => ptRun({ cwd }, args);
+const ptWith = (env: Record<string, string>, ...args: string[]) => ptRun({ env }, args);
+async function ptRun({ env, cwd }: { env?: Record<string, string>; cwd?: string }, args: string[]): Promise<{ code: number; out: string; err: string }> {
+  const p = Bun.spawn([process.execPath, MAIN, 'app', ...args, '--api-url', `http://127.0.0.1:${server.port}`], {
+    cwd, stdin: new TextEncoder().encode(''), stdout: 'pipe', stderr: 'pipe',
+    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'json', PT_APP_ACCESS_SECRET: '', ...env },
+  });
+  const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+  return { code, out, err };
+}
+
+describe('pt app', () => {
+  test('create from a repository, with secrets and build variables', async () => {
+    const r = await pt('create', 'shop', '--repo', 'https://github.com/me/shop', '--branch', 'dev', '--port', '3000', '--env', 'A=1', '--secret', 'T=x=y', '--build-env', 'B=2');
+    expect(r.code).toBe(0);
+    expect(calls[0]!.body).toEqual({
+      slug: 'shop', port: 3000, source: { kind: 'git', repo: 'https://github.com/me/shop', ref: 'dev' },
+      runtime_env: { A: { value: '1' }, T: { value: 'x=y', secret: true } }, build_env: { B: { value: '2' } },
+    });
+    expect(r.err).toContain('release 4 (dpl_1)');
+  });
+
+  test('a protected app is created empty, and sent its source once the answer shows the rule', async () => {
+    const r = await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--access', 'password', '--access-secret', 'open-sesame');
+    expect(r.code).toBe(0);
+    expect(calls).toEqual([
+      { method: 'POST', path: '/v1/apps', body: { slug: 'shop', port: 80, access_mode: 'password', access_secret: 'open-sesame' } },
+      { method: 'POST', path: '/v1/apps/app_1/deploy', body: { source: { kind: 'image', image: 'nginx:1.27' } } },
+    ]);
+    expect(r.err).toContain('release 4 (dpl_1)');
+    expect(JSON.parse(r.out)).toMatchObject({ access_mode: 'password', deployment: { id: 'dpl_1' } });
+    // One anyone may open has nothing to check first.
+    calls = [];
+    await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--access', 'public');
+    expect(calls).toEqual([{ method: 'POST', path: '/v1/apps', body: { slug: 'shop', port: 80, access_mode: 'public', source: { kind: 'image', image: 'nginx:1.27' } } }]);
+  });
+
+  test('a protected app whose source is refused is not left behind', async () => {
+    broken = ['POST /v1/apps/app_1/deploy'];
+    const args = ['create', 'shop', '--image', 'nginx', '--port', '80', '--access', 'token', '--access-secret', 'open-sesame'];
+    const r = await pt(...args);
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('it broke');
+    expect(calls.at(-1)).toMatchObject({ method: 'DELETE', path: '/v1/apps/app_1' });
+    broken.push('DELETE /v1/apps/app_1');
+    const left = await pt(...args);
+    expect(left.err).toContain('it broke');
+    expect(left.err).toContain('pt app rm app_1');
+  });
+
+  test('deploy --wait prints the log once and says it is live; a release that fails is a failure with its hint', async () => {
+    const ok = await pt('deploy', 'app_1', '--image', 'nginx:1.28', '--wait');
+    expect(calls[0]).toMatchObject({ method: 'POST', path: '/v1/apps/app_1/deploy', body: { source: { kind: 'image', image: 'nginx:1.28' } } });
+    expect(ok.err.match(/STEP \d/g)).toEqual(['STEP 1', 'STEP 2']);
+    expect(ok.err).toContain('release 4 is live');
+    end = { status: 'failed', error: { code: 'health_failed', message: 'answered 500', hint: 'look at the app log' } };
+    const bad = await pt('deploy', 'app_1', '--wait');
+    expect(bad.code).not.toBe(0);
+    expect(bad.err).toContain('release 4 failed: answered 500');
+    expect(bad.err).toContain('look at the app log');
+  });
+
+  test('env changes only what it names', async () => {
+    await pt('env', 'app_1', '--set', 'NEW=1', '--unset', 'MODE');
+    expect(calls.at(-1)).toEqual({ method: 'PATCH', path: '/v1/apps/app_1', body: { runtime_env: { TOKEN: { keep: true }, MODE: null, NEW: { value: '1' } } } });
+  });
+
+  test('a rollback is queued, not done, and says auto-deploy is paused', async () => {
+    const r = await pt('rollback', 'app_1');
+    expect(r.err).toContain('rolling back to release 2 as release 4');
+    expect(r.err).not.toContain('rolled back');
+    expect(r.err).toContain('auto-deploy is paused');
+  });
+
+  test('set sends only the flags given; sleeping needs no redeploy and 0 turns it off', async () => {
+    const r = await pt('set', 'app_1', '--sleep-after', '0');
+    expect(r.code).toBe(0);
+    expect(last('PATCH')).toEqual({ method: 'PATCH', path: '/v1/apps/app_1', body: { sleep_after_minutes: null } });
+    expect(r.err).toContain('no redeploy needed');
+    // A secret in the environment is for an app that is made, not for this one.
+    await ptWith({ PT_APP_ACCESS_SECRET: 'open-sesame' }, 'update', 'app_1', '--sleep-after', '15', '--name', 'Shop');
+    expect(last('PATCH').body).toEqual({ name: 'Shop', sleep_after_minutes: 15 });
+    await pt('set', 'app_1', '--name', '');
+    expect(last('PATCH').body).toEqual({ name: null });
+    calls = [];
+    // What set cannot change is refused with the rest of the line, not skipped.
+    for (const [flags, says] of [[[], 'nothing to change'], [['--name'], '--name needs a value'], [['--port', '1e2'], 'the port must be'], [['--cpu', '4', '--sleep-after', '15'], 'unknown flag --cpu']] as const) {
+      const bad = await pt('set', 'app_1', ...flags);
+      expect([flags, bad.code, bad.err.includes(says)]).toEqual([flags, 1, true]);
+    }
+    expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
+  }, 30_000);
+
+  test('a stopped app is not told its sleep setting is at work', async () => {
+    stopped = true;
+    expect((await pt('set', 'app_1', '--sleep-after', '15')).err).toContain('once started: sleeps after 15 idle minutes');
+  });
+
+  test('set --access changes who can open the app; the secret comes from its flag or the variable', async () => {
+    const secret = 'open-sesame', env = { PT_APP_ACCESS_SECRET: secret };
+    const r = await pt('set', 'app_1', '--access', 'password', '--access-secret', secret);
+    expect(last('PATCH').body).toEqual({ access_mode: 'password', access_secret: secret });
+    expect([r.code, r.err.includes('no redeploy needed'), r.err.includes(secret)]).toEqual([0, true, false]);
+    await ptWith(env, 'set', 'app_1', '--access', 'token');
+    expect(last('PATCH').body).toEqual({ access_mode: 'token', access_secret: secret });
+    // The variable is not for an app made public, nor for a change of something else.
+    await ptWith(env, 'set', 'app_1', '--access', 'public');
+    expect(last('PATCH').body).toEqual({ access_mode: 'public' });
+    await ptWith(env, 'set', 'app_1', '--name', 'Shop');
+    expect(last('PATCH').body).toEqual({ name: 'Shop' });
+    old = true;
+    const kept = await pt('set', 'app_1', '--access', 'password', '--access-secret', secret);
+    expect([kept.code, kept.err.includes('does not support --access')]).toEqual([1, true]);
+    calls = [];
+    for (const [flags, says] of [
+      [['--access-secret', secret], 'needs --access password or --access token'], [['--access', 'public', '--access-secret', secret], 'needs --access password or --access token'],
+      [['--access', 'password'], '--access password needs the password'], [['--access', 'pasword', '--access-secret', secret], '--access is public, password or token'],
+      [['--access', 'password', '--access-secret', 'open'], 'the password must be 8 to 512 characters'], [['--access', 'token', '--access-secret', `${secret} `], 'no space at either end'],
+    ] as const) {
+      const bad = await pt('set', 'app_1', ...flags);
+      expect([flags, bad.code, bad.err.includes(says), bad.err.includes(secret)]).toEqual([flags, 1, true, false]);
+    }
+    expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
+  }, 30_000);
+
+  test('domain add sends the bare host name and prints the two records, with the root-domain note', async () => {
+    const r = await pt('domain', 'add', 'app_1', 'https://Shop.dev/');
+    expect(last('POST')).toEqual({ method: 'POST', path: '/v1/apps/app_1/domains', body: { hostname: 'shop.dev' } });
+    expect(r.err).toMatch(/CNAME\s+shop\.dev\s+shop\.apps\.test/);
+    expect(r.err).toMatch(/TXT\s+_platinum-verify\.shop\.dev\s+pt-verify=abc/);
+    expect(r.err).toContain('ALIAS record');
+    expect(r.err).toContain('pt app domain verify app_1 dom_1');
+    // One trailing dot is the DNS root and two are a mistake: the API reads both, so they reach it as typed.
+    await pt('domain', 'add', 'app_1', 'example.com..');
+    expect(last('POST').body).toEqual({ hostname: 'example.com..' });
+  });
+
+  test('domain verify says why it failed and what to add; once DNS is right it says so', async () => {
+    const bad = await pt('domain', 'verify', 'app_1', 'dom_1');
+    expect(bad.code).not.toBe(0);
+    expect(bad.err).toContain('not verified: no TXT record "pt-verify=abc" at _platinum-verify.shop.dev yet');
+    expect(bad.err).toContain('[txt_missing]');
+    expect(bad.err).toMatch(/TXT\s+_platinum-verify\.shop\.dev\s+pt-verify=abc/);
+    // DNS that did not answer decided nothing: the records may be right, so nothing says to add them.
+    verify = 'timeout';
+    const later = await pt('domain', 'verify', 'app_1', 'dom_1');
+    expect(later.code).not.toBe(0);
+    expect(later.err).toContain('did not answer');
+    expect(later.err).not.toContain('Add these records');
+    // A domain that serves is not cut off by one wrong answer, and is not called unverified.
+    verify = 'failing';
+    const wrong = await pt('domain', 'verify', 'app_1', 'dom_1');
+    expect(wrong.code).not.toBe(0);
+    expect(wrong.err).toContain('the domain still serves, but its DNS is wrong: no TXT record');
+    verify = 'ok';
+    const ok = await pt('domain', 'verify', 'app_1', 'dom_1');
+    expect(ok.code).toBe(0);
+    expect(ok.err).toContain('shop.dev is active');
+  }, 30_000);
+
+  test('domain ls and rm; a domain id that is not one is refused before any call', async () => {
+    expect(JSON.parse((await pt('domain', 'ls', 'app_1')).out)[0].hostname).toBe('shop.dev');
+    const rm = await pt('domain', 'rm', 'app_1', 'dom_1');
+    expect(last('DELETE')).toEqual({ method: 'DELETE', path: '/v1/apps/app_1/domains/dom_1', body: null });
+    expect(JSON.parse(rm.out)).toEqual({ id: 'dom_1', deleted: true });
+    calls = [];
+    expect((await pt('domain', 'rm', 'app_1', '../x')).err).toContain('domain id must be');
+    expect((await pt('domain', 'rm', 'app_1', 'dom_1', 'dom_2')).err).toContain('only ID and DOMAIN is expected');
+    expect(calls.filter((c) => c.method === 'DELETE')).toEqual([]);
+  }, 30_000);
+
+  test('an app at its domain limit is told at once, not asked again', async () => {
+    const r = await pt('domain', 'add', 'app_1', 'full.dev');
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('at most 10 custom domains');
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+  });
+
+  test('volumes: create mounts each --volume; set replaces them all, or clears them', async () => {
+    const both = { '/data': { volume: 'data' }, '/models': { volume: 'models', read_only: true, subdir: '/v2' } };
+    await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--volume', 'data:/data', '--volume', 'models:/models:ro:subdir=/v2');
+    expect(last('POST').body.volumes).toEqual(both);
+    // -v and --volume together: every mount is kept, whichever way it was written.
+    await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '-v', 'data:/data', '--volume', 'models:/models:ro:subdir=/v2');
+    expect(last('POST').body.volumes).toEqual(both);
+    await pt('set', 'app_1', '--volume=data:/data', '-v', 'models:/models:ro:subdir=/v2');
+    expect(last('PATCH').body).toEqual({ volumes: both });
+    const cleared = await pt('set', 'app_1', '--clear-volumes');
+    expect(last('PATCH').body).toEqual({ volumes: {} });
+    // The API does not say whether the mounts are new ones, so nothing claims the secret changed.
+    expect(cleared.err).toContain('if this changed the mounts, the push webhook has a new secret');
+    calls = [];
+    // set replaces the whole map: a mount or a clear that is misread would take the others away.
+    for (const [flags, says] of [
+      [['-qv', 'data:/data', '--volume', 'models:/models:ro'], 'write -v on its own'], [['--clear-volumes=false', '--clear-volumes=false'], 'more than once'],
+      [['--clear-volumes=false'], 'nothing to change'], [['-v', 'data:/data', '--volume', ''], '--volume needs a value'], [['-v', 'data:/data', '--clear-volumes'], 'give one'],
+      [['-v', 'data:/data:subdir=/public:subdir='], 'give subdir once'], [['-v', 'data:/data:ro:rw'], 'give ro or rw once'],
+    ] as const) {
+      const bad = await pt('set', 'app_1', ...flags);
+      expect([flags, bad.code, bad.err.includes(says)]).toEqual([flags, 1, true]);
+    }
+    expect(calls.filter((c) => c.method !== 'GET' && c.method !== 'HEAD')).toEqual([]);
+  }, 30_000);
+
+  test('cancel finds the deployment that is running', async () => {
+    await pt('cancel', 'app_1');
+    expect(calls.at(-1)!.path).toBe('/v1/apps/app_1/deployments/dpl_1/cancel');
+  });
+});
+
+test('flags that contradict or say nothing are refused', () => {
+  expect(() => sourceOf({ image: 'a:1', repo: 'https://x/y' })).toThrow('give one');
+  expect(() => sourceOf({ branch: 'dev' })).toThrow('go with --repo');
+  expect(() => sourceOf({ image: 'a:1', branch: 'dev' })).toThrow('go with --repo');
+  expect(sourceOf({})).toBeUndefined();
+  expect(() => parseEnv('A', 'env')).toThrow('entry 1 is not KEY=value');
+});
+
+test('a mount says one thing: a word that is missing, repeated or against another is refused', () => {
+  expect(appVolumes(['data:/data:rw', 'vol_01TEST00000000000000000001:/m:subdir=/a b:ro'])).toEqual({ '/data': { volume: 'data' }, '/m': { volume: 'vol_01TEST00000000000000000001', read_only: true, subdir: '/a b' } });
+  for (const [flags, says] of [
+    [['data'], 'where to mount it'], [['data:ro:/data'], 'where to mount it'], [[':/data'], 'name or id'], [['data:/data:optional'], 'takes ro and subdir, nothing else'], [['data:/data:'], 'nothing else'],
+    [['data:/data:subdir=/public:subdir='], 'give subdir once'], [['data:/data:subdir='], 'subdir needs a folder'], [['data:/data:ro:rw'], 'give ro or rw once'], [['data:/data:ro:ro'], 'give ro or rw once'], [['a:/x', 'b:/x'], '--volume number 2: another volume'],
+  ] as const) expect(() => appVolumes([...flags])).toThrow(says);
+});
+
+test('settings are read as typed and checked as they will be sent', () => {
+  const read = (args: Record<string, unknown>) => checkSettings(settingsOf(args));
+  expect(read({ name: ' Shop ', 'sleep-after': '015' })).toEqual({ name: 'Shop', sleep_after_minutes: 15 });
+  expect(read({ name: '', 'sleep-after': '0' })).toEqual({ name: null, sleep_after_minutes: null });
+  expect(read({ port: '8080', 'health-path': 'up', cpu: '2', ram: '512', region: 'eu', env: ['A=1'], secret: ['T=x=y'], 'build-env': ['B=2'] })).toEqual({
+    port: 8080, health_path: '/up', cpu: 2, ram_mb: 512, region: 'eu', runtime_env: { A: { value: '1' }, T: { value: 'x=y', secret: true } }, build_env: { B: { value: '2' } } });
+  expect(read({ volume: ['data:/data:subdir=/a/../b'] })).toEqual({ volumes: { '/data': { volume: 'data', subdir: '/a/../b' } } });
+  const x = (n: number) => 'x'.repeat(n);
+  expect(read({ 'health-path': x(511) }).health_path).toHaveLength(512);
+  for (const [args, says] of [
+    [{ port: '0' }, 'the port must be'], [{ port: '65536' }, 'the port must be'], [{ port: '1e2' }, 'the port must be'], [{ port: '0x10' }, 'the port must be'], [{ port: ' 80' }, 'the port must be'],
+    [{ cpu: '17' }, 'from 1 to 16'], [{ cpu: 'two' }, 'from 1 to 16'], [{ cpu: '1.5' }, 'from 1 to 16'], [{ cpu: '-1' }, 'from 1 to 16'], [{ ram: '10' }, 'from 384 to 32768'], [{ ram: '1e3' }, 'from 384 to 32768'],
+    [{ 'sleep-after': '1441' }, 'from 0 to 1440'], [{ 'sleep-after': '-1' }, 'from 0 to 1440'], [{ 'sleep-after': '2.5' }, 'from 0 to 1440'], [{ name: x(129) }, 'the name is 129'],
+    [{ volume: ['data:/'] }, 'is not a folder like /data'], [{ volume: ['data:/a/../b'] }, 'is not a folder like /data'], [{ volume: ['data:/a b'] }, 'is not a folder like /data'], [{ volume: ['data:/etc/app'] }, 'is in /etc, which belongs to the system'],
+    [{ volume: [`data:/${'あ'.repeat(350)}`] }, 'is 1051 bytes long; the most is 1024'], [{ volume: ['a:/data', 'b:/data/in'] }, "inside another's"],
+    [{ volume: ['data:/data:subdir=public'] }, 'subdir does not start with /'], [{ volume: ['data:/data:subdir=/../uploads'] }, 'subdir leaves the volume'], [{ volume: ['data:/data:subdir=/a/../../b'] }, 'subdir leaves the volume'],
+    [{ 'health-path': x(512) }, 'the health path is 513 characters'], [{ region: x(65) }, 'the region is 65'],
+    [{ env: [`${x(257)}=1`] }, 'name is 257 characters'], [{ secret: ['1A=x'] }, 'does not start with a digit'], [{ 'build-env': [`A=${x(65537)}`] }, 'value is 65537'],
+  ] as const) expect(() => read(args)).toThrow(says);
+});
+
+test('a coloured status keeps its colour in a table, while server text is still made safe', () => {
+  const cyan = (v: string) => `\x1b[36m${v}\x1b[39m`;
+  const out = toTable([{ hostname: 'a\x1b]8;;x\x07', status: 'verified' }], [{ key: 'hostname' }, { key: 'status', color: () => cyan }]);
+  expect(out).toContain('\x1b[36mverified\x1b[39m');
+  expect(out).not.toContain('?[36m');
+  expect(out).toContain('a?]8;;x?');
+});
+
+describe('pt app deploy <folder>', () => {
+  let root = '';
+  beforeAll(() => { root = mkdtempSync(join(tmpdir(), 'pt-app-test-')); });
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  /** A folder of these files; `git` makes it a checkout. */
+  const folder = (name: string, files: Record<string, string>, git = false): string => {
+    const dir = join(root, name);
+    for (const [f, text] of Object.entries(files)) { mkdirSync(join(dir, f, '..'), { recursive: true }); writeFileSync(join(dir, f), text); }
+    if (git) Bun.spawnSync(['git', 'init', '-q'], { cwd: dir });
+    return dir;
+  };
+  const sent = (): string[] => {
+    const at = join(root, 'sent.tar.gz');
+    require('node:fs').writeFileSync(at, uploaded!);
+    return Bun.spawnSync(['tar', '-tzf', at]).stdout.toString().trim().split('\n').map((f) => f.replace(/^\.\//, '')).sort();
+  };
+  const APP = { Dockerfile: 'FROM nginx:1.27\nEXPOSE 8080/tcp\n', 'src/index.html': 'hi', '-rf': 'a name tar could take for an option', '.env': 'KEY=secret', '.env.example': 'KEY=' };
+
+  test('the first deploy creates an app named after the folder, on the Dockerfile\'s port', async () => {
+    const r = await pt('deploy', `${folder('My Shop', { ...APP, 'node_modules/x/index.js': '' })}/`, '--secret', 'KEY=v');
+    expect(r.err).toContain('created my-shop');
+    expect(r.code).toBe(0);
+    expect(sent()).toEqual(['-rf', '.env.example', 'Dockerfile', 'src/index.html']);
+    expect(r.err).toContain('left out .env');
+    // The upload goes to object storage: the API key is not for it.
+    expect(calls.find((c) => c.path === '/upload')!.body).toBeNull();
+    expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps', body: {
+      slug: 'my-shop', port: 8080, source: { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' }, runtime_env: { KEY: { value: 'v', secret: true } } } });
+  });
+
+  test('an API from before access rules never gets the source of an app that was to be protected', async () => {
+    old = true;
+    const dir = folder('old', APP);
+    for (const [args, slug, port] of [
+      [['deploy', dir], 'old', 8080], [['create', 'shop', '--image', 'nginx:1.27', '--port', '80'], 'shop', 80], [['create', 'shop', '--repo', 'https://github.com/me/shop', '--port', '80'], 'shop', 80],
+    ] as const) {
+      for (const access of ['password', 'token']) {
+        calls = [];
+        const r = await pt(...args, '--access', access, '--access-secret', 'open-sesame');
+        expect(r.code).not.toBe(0);
+        expect(r.err).toContain('does not support --access');
+        // Everything it was sent: no source, no upload, no deploy. The empty app is gone again.
+        expect(calls.filter((c) => c.method !== 'GET')).toEqual([
+          { method: 'POST', path: '/v1/apps', body: { slug, port, access_mode: access, access_secret: 'open-sesame' } },
+          { method: 'DELETE', path: '/v1/apps/app_1', body: null },
+        ]);
+      }
+    }
+    expect(uploaded).toBeNull();
+  });
+
+  test('the first deploy of a protected folder uploads it only after the app has its rule', async () => {
+    const r = await ptWith({ PT_APP_ACCESS_SECRET: 'open-sesame' }, 'deploy', folder('guarded', APP), '--access', 'password', '--cpu', '2');
+    expect(r.code).toBe(0);
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['GET /v1/apps', 'POST /v1/apps', 'POST /v1/templates/from-build/presign', 'PUT /upload', 'POST /v1/apps/app_1/deploy']);
+    expect(calls[1]!.body).toEqual({ slug: 'guarded', port: 8080, cpu: 2, access_mode: 'password', access_secret: 'open-sesame' });
+    expect(calls[4]!.body).toEqual({ source: { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' } });
+    expect(r.err).toContain('created guarded');
+    expect(r.err).toContain('https://shop.apps.test/');
+  });
+
+  test('access flags that contradict, or that the server would drop, are refused before anything is sent', async () => {
+    const dir = folder('strict', APP), secret = 'open-sesame', env = { PT_APP_ACCESS_SECRET: secret };
+    for (const [flags, why] of [
+      [['--access-secret', secret], 'needs --access password or --access token'],
+      [['--access', 'public', '--access-secret', secret], 'needs --access password or --access token'],
+      [['--access', 'password'], '--access password needs the password'],
+      [['--access', 'pasword', '--access-secret', secret], '--access is public, password or token'],
+      [['--access', 'password', '--access-secret', 'open'], 'the password must be 8 to 512 characters'],
+      [['--access', 'token', '--access-secret', `${secret} `], 'no space at either end'],
+      [['--access', 'password', '--access-secret', secret, '--access-secret', secret], '--access-secret was given more than once'],
+      [['--acces', 'password'], 'unknown flag --acces'],
+    ] as const) {
+      const r = await pt('deploy', dir, ...flags);
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain(why);
+      expect(r.err).not.toContain(secret);
+      expect(r.err).not.toContain('pasword');
+    }
+    const set = await ptWith(env, 'deploy', dir);
+    expect(set.err).toContain('PT_APP_ACCESS_SECRET, needs --access');
+    expect(set.err).not.toContain(secret);
+    const flags = ['--access', 'password', '--access-secret', secret];
+    mine = [{ id: 'app_9', slug: 'strict', source: { kind: 'source' } }];
+    // An API from before access rules, asked about an app that exists.
+    expect((await pt('deploy', dir, ...flags)).err).toContain('does not support --access, so nothing was deployed');
+    expect(calls.every((c) => c.method === 'GET')).toBe(true);
+    // One left empty by an interrupted first deploy takes the folder. An app that exists has its rule: the variable is not for it.
+    mine = [{ id: 'app_9', slug: 'strict', source: { kind: 'image', image: '' } }];
+    expect((await ptWith(env, 'deploy', dir)).code).toBe(0);
+    expect(calls.at(-1)).toMatchObject({ method: 'POST', path: '/v1/apps/app_9/deploy' });
+    // Open on purpose, with the variable set.
+    mine = [];
+    expect((await ptWith(env, 'deploy', dir, '--access', 'public')).code).toBe(0);
+    expect(calls.at(-1)!.body).toMatchObject({ access_mode: 'public', source: { kind: 'source' } });
+    expect(calls.at(-1)!.body.access_secret).toBeUndefined();
+  });
+
+  test('in a git checkout, what .gitignore names is not sent', async () => {
+    await pt('deploy', folder('repo', { ...APP, '.gitignore': 'dist\n', 'dist/big.js': 'x' }, true));
+    expect(sent()).toEqual(['-rf', '.env.example', '.gitignore', 'Dockerfile', 'src/index.html']);
+  });
+
+  test('an app with that name is deployed again, unless it deploys from somewhere else', async () => {
+    const dir = folder('again', APP);
+    mine = [{ id: 'app_9', slug: 'again', url: 'https://again.apps.test/', source: { kind: 'source' } }];
+    const r = await pt('deploy', dir);
+    expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' } } });
+    expect(r.err).toContain('https://again.apps.test/');
+    mine = [{ id: 'app_9', slug: 'again', source: { kind: 'git' } }];
+    calls = [];
+    const no = await pt('deploy', dir);
+    expect(no.code).not.toBe(0);
+    expect(no.err).toContain('deploys from a repository');
+    expect(calls.map((c) => c.method)).toEqual(['GET']);
+    expect((await pt('deploy', dir, '--app', 'again')).code).toBe(0);
+  });
+
+  test('no Dockerfile, no port, or a setting the API would refuse is said before anything is uploaded', async () => {
+    expect((await pt('deploy', folder('bare', { 'a.txt': 'a' }))).err).toContain('there is no Dockerfile');
+    expect((await pt('deploy', folder('portless', { Dockerfile: 'FROM nginx:1.27\n' }))).err).toContain('which port');
+    // The values as they would be sent: a path once it has its slash, a port once the Dockerfile gave it.
+    const bad = { ...APP, Dockerfile: 'FROM nginx:1.27\nEXPOSE 99999\n' };
+    for (const [files, flags, says] of [
+      [bad, [], 'the port must be a whole number from 1 to 65535'], [APP, ['--health-path', 'x'.repeat(512)], 'the health path is 513 characters'],
+      [APP, ['--app', 'My_Shop'], 'an app name is'], [APP, ['--env', 'BROKEN'], 'entry 1 is not KEY=value'],
+      [APP, ['-v', 'data:/data:subdir=/../uploads'], 'subdir leaves the volume'],
+    ] as const) {
+      const r = await pt('deploy', folder('flags', files), ...flags);
+      expect([says, r.code, r.err.includes(says)]).toEqual([says, 1, true]);
+    }
+    expect(calls.some((c) => c.path.endsWith('/presign'))).toBe(false);
+    expect(uploaded).toBeNull();
+  }, 30_000);
+
+  test('--static sends every regular file of the folder, needs no Dockerfile or port, and creates a static app', async () => {
+    const dir = folder('site', { 'index.html': '<h1>hi</h1>', 'assets/app.js': 'x', '.env': 'KEY=secret', '.gitignore': 'assets\n' }, true);
+    require('node:fs').symlinkSync('/etc/passwd', join(dir, 'link.txt'));
+    const r = await pt('deploy', dir, '--static', '--spa');
+    expect(r.code).toBe(0);
+    // A build folder is usually ignored by git: --static does not ask git what to send.
+    expect(sent()).toEqual(['.gitignore', 'assets/app.js', 'index.html']);
+    expect(r.err).toContain('left out .env');
+    expect(r.err).toContain('left out link.txt');
+    expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps', body: {
+      slug: 'site', port: 80, source: { kind: 'static', bundle_s3_key: 'static-bundles/org_1/01JTESTKEY0000000000000000.tar.gz', spa: true } } });
+    mine = [{ id: 'app_7', slug: 'site', source: { kind: 'static' } }];
+    await pt('deploy', dir, '--static');
+    expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps/app_7/deploy', body: { source: { kind: 'static', bundle_s3_key: 'static-bundles/org_1/01JTESTKEY0000000000000000.tar.gz' } } });
+    mine = [{ id: 'app_7', slug: 'site', source: { kind: 'source' } }];
+    expect((await pt('deploy', dir, '--static')).err).toContain('deploys from a folder with a Dockerfile');
+    mine = [{ id: 'app_7', slug: 'site', source: { kind: 'static' } }];
+    writeFileSync(join(dir, 'Dockerfile'), 'FROM nginx:1.27\nEXPOSE 80\n');
+    expect((await pt('deploy', dir)).err).toContain('deploys from the files of a static site');
+    calls = []; uploaded = null;
+    expect((await pt('deploy', dir, '--static', '--app', 'Not A Name')).err).toContain('an app name is up to 63');
+    expect(uploaded).toBeNull();
+    for (const [flag, value] of [['--port', '80'], ['--sleep-after', '80'], ['--volume', 'data:/data']]) expect((await pt('deploy', dir, '--static', flag!, value!)).err).toContain(`${flag}: a static site runs no process`);
+    expect((await pt('deploy', 'app_7', '--static')).err).toContain('only when deploying a folder');
+  });
+
+  test('--static with --access uploads nothing before the app has its rule, and never drops the flag', async () => {
+    const dir = folder('closed', { 'index.html': 'for us' }), flags = ['--access', 'password', '--access-secret', 'open-sesame'];
+    const r = await pt('deploy', dir, '--static', ...flags);
+    expect(r.code).toBe(0);
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['GET /v1/apps', 'POST /v1/apps', 'POST /v1/apps/static/presign', 'PUT /upload', 'POST /v1/apps/app_1/deploy']);
+    expect(calls[1]!.body).toEqual({ slug: 'closed', port: 80, access_mode: 'password', access_secret: 'open-sesame' });
+    // An API that does not know the rule gets no file.
+    old = true; calls = []; uploaded = null;
+    expect((await pt('deploy', dir, '--static', ...flags)).err).toContain('does not support --access');
+    expect([uploaded, calls.at(-1)!.method]).toEqual([null, 'DELETE']);
+    // An app that exists gets the rule with the new files, in one request; not from an API that would ignore it.
+    old = false; mine = [{ id: 'app_7', slug: 'closed', source: { kind: 'static' }, access_mode: 'public' }];
+    expect((await pt('deploy', dir, '--static', ...flags)).code).toBe(0);
+    expect(last('PATCH')).toEqual({ method: 'PATCH', path: '/v1/apps/app_7', body: { access_mode: 'password', access_secret: 'open-sesame', source: { kind: 'static', bundle_s3_key: expect.any(String) } } });
+    calls = []; mine = [{ id: 'app_7', slug: 'closed', source: { kind: 'static' } }];
+    expect((await pt('deploy', dir, '--static', ...flags)).err).toContain('does not support --access');
+    mine = [];
+    expect((await pt('deploy', dir, '--static', '--access', 'password')).err).toContain('needs the password');
+    expect((await ptWith({ PT_APP_ACCESS_SECRET: 'open-sesame' }, 'deploy', dir, '--static')).err).toContain('needs --access');
+    expect(calls.every((c) => c.method === 'GET')).toBe(true);
+  }, 30_000);
+
+  test('--static takes its name from platinum.toml, refuses what it says of a process, and does not put the file online', async () => {
+    const dir = folder('built', { 'index.html': 'hi', 'platinum.toml': 'name = "docs"\n', 'sub/platinum.toml': 'a page of the site' });
+    const r = await pt('deploy', dir, '--static');
+    expect([r.code, last('POST').body.slug, sent()]).toEqual([0, 'docs', ['index.html', 'sub/platinum.toml']]);
+    expect(r.err).toContain('left out platinum.toml');
+    writeFileSync(join(dir, 'platinum.toml'), 'access = "password"\n');
+    calls = []; uploaded = null;
+    expect((await pt('deploy', dir, '--static')).err).toContain('needs the password');
+    expect([uploaded, calls.every((c) => c.method === 'GET')]).toEqual([null, true]);
+    expect((await ptWith({ PT_APP_ACCESS_SECRET: 'open-sesame' }, 'deploy', dir, '--static')).code).toBe(0);
+    expect(calls.find((c) => c.path === '/v1/apps' && c.method === 'POST')!.body).toMatchObject({ access_mode: 'password', access_secret: 'open-sesame' });
+    calls = [];
+    for (const [toml, line] of [['name = "docs"\nport = 3000\n', 'platinum.toml line 2: port'], ['[env]\nMODE = "x"\n', 'platinum.toml line 1: env'], ['volumes = ["data:/data"]\n', 'platinum.toml line 1: volume']] as const) {
+      writeFileSync(join(dir, 'platinum.toml'), toml);
+      expect((await pt('deploy', dir, '--static')).err).toContain(`${line}: a static site runs no process`);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test('--static packs every file with its own bytes: hard-linked, empty, long and accented names', async () => {
+    const long = `${'deep/'.repeat(30)}${'n'.repeat(60)}.txt`;
+    const dir = folder('odd', { 'a.txt': 'shared bytes', 'empty.txt': '', 'été.html': 'summer', [long]: 'far down', 'big.bin': 'x'.repeat(300_000) });
+    require('node:fs').linkSync(join(dir, 'a.txt'), join(dir, 'b.txt'));
+    expect((await pt('deploy', dir, '--static')).code).toBe(0);
+    expect(calls.find((c) => c.path === '/v1/apps/static/presign')!.body).toEqual({ size_bytes: uploaded!.length });
+    // What another tar reads from it.
+    const at = join(root, 'odd.tar.gz'), out = join(root, 'odd-out');
+    writeFileSync(at, uploaded!); mkdirSync(out);
+    expect(Bun.spawnSync(['tar', '-xzf', at, '-C', out]).exitCode).toBe(0);
+    const read = (f: string) => require('node:fs').readFileSync(join(out, f), 'utf8');
+    expect([read('a.txt'), read('b.txt'), read('empty.txt'), read('été.html'), read(long), read('big.bin').length]).toEqual(['shared bytes', 'shared bytes', '', 'summer', 'far down', 300_000]);
+    // `h` marks a hard link, which the API refuses.
+    expect(Bun.spawnSync(['tar', '-tvzf', at]).stdout.toString().split('\n').filter((l) => l && !l.startsWith('-'))).toEqual([]);
+  });
+
+  test('--static refuses what the API would, from the folder\'s listing alone, and says which file it could not read', async () => {
+    const { truncateSync, chmodSync } = require('node:fs');
+    const MB = 1024 ** 2, sized = (name: string, sizes: Record<string, number>) => {
+      const dir = folder(name, Object.fromEntries(Object.keys(sizes).map((f) => [f, ''])));
+      for (const [f, n] of Object.entries(sizes)) truncateSync(join(dir, f), n);   // holes: as large as a real one, and empty
+      return dir;
+    };
+    const many = folder('many', Object.fromEntries(Array.from({ length: 10_001 }, (_, i) => [`${i}`, ''])));
+    for (const [dir, why] of [
+      [sized('one', { 'index.html': 1, 'film.mp4': 50 * MB + 1 }), 'film.mp4 is 51 MB; the limit is 50 MB a file'],
+      [sized('all', Object.fromEntries([1, 2, 3, 4, 5, 6].map((i) => [`${i}.bin`, 45 * MB]))), "the folder's files are more than 250 MB"],
+      [many, 'more than 10,000 files'],
+    ] as const) {
+      const r = await pt('deploy', dir, '--static');
+      expect([r.code === 0, r.err.includes(why)]).toEqual([false, true]);
+    }
+    if (process.getuid?.() !== 0) {
+      const dir = folder('shut', { 'index.html': 'x', 'secret.txt': 'y' });
+      chmodSync(join(dir, 'secret.txt'), 0);
+      const r = await pt('deploy', dir, '--static');
+      expect([r.code === 0, r.err.includes('secret.txt cannot be read: EACCES')]).toEqual([false, true]);
+    }
+    expect([uploaded, calls.every((c) => c.method === 'GET')]).toEqual([null, true]);
+  }, 60_000);
+
+  test('--static takes a folder by its bare name; without one of that name it is an app id', async () => {
+    folder('dist', { 'index.html': 'hi' });
+    const r = await ptIn(root, 'deploy', 'dist', '--static');
+    expect([r.code, last('POST').body.slug, sent()]).toEqual([0, 'dist', ['index.html']]);
+    calls = [];
+    expect((await ptIn(root, 'deploy', 'app_7', '--static')).err).toContain('only when deploying a folder');
+    // Without --static a bare name still is an app's id, folder or not.
+    expect((await ptIn(root, 'deploy', 'dist')).code).toBe(0);
+    expect(calls).toEqual([{ method: 'POST', path: '/v1/apps/dist/deploy', body: {} }]);
+  });
+
+  test('a folder named through a link is what the link points at', async () => {
+    const link = join(root, 'current');
+    require('node:fs').symlinkSync(folder('release-42', { ...APP, 'index.html': 'hi' }), link);
+    for (const how of [[], ['--static']]) {
+      const r = await pt('deploy', link, ...how);
+      expect([how, r.code, calls.at(-1)!.body.slug]).toEqual([how, 0, 'current']);
+      expect(sent()).toContain('index.html');
+    }
+    expect((await pt('deploy', join(root, 'nowhere'), '--static')).err).toContain('is not a folder');
+  });
+
+  test('--spa without --static is refused before anything is sent', async () => {
+    const r = await pt('deploy', folder('spa-only', APP), '--spa');
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('--spa goes with --static');
+    expect([calls, uploaded]).toEqual([[], null]);
+  });
+
+  test('a folder is told from an app id; names and ports are read', () => {
+    expect(['.', '..', './x', '../x', '/srv/x', 'a/b', 'C:\\x'].every(isFolder)).toBe(true);
+    expect(['app_01ABC', 'shop'].some(isFolder)).toBe(false);
+    expect(slugOf('/x/My App (2)')).toBe('my-app-2');
+    expect(exposedPort('EXPOSE 80\nFROM x\nexpose 3000/tcp')).toBe(3000);
+    expect(exposedPort('EXPOSE $PORT')).toBeUndefined();
+    expect(exposedPort('EXPOSE 1e2')).toBeUndefined();   // not port 1
+    expect([exposedPort('EXPOSE 8000-8010/tcp'), exposedPort('EXPOSE 99999')]).toEqual([8000, 99999]);
+  });
+});

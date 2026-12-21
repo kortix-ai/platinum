@@ -4,7 +4,7 @@
 // Static server markup.
 
 const STATS = [
-  { v: '0.6 s', k: 'Create to running, p50' },
+  { v: '<1 s', k: 'Create to running' },
   { v: '35.7%', k: 'Less per vCPU-hour' },
   { v: '1 s', k: 'Billing granularity' },
   { v: '3/3', k: 'Host losses survived' },

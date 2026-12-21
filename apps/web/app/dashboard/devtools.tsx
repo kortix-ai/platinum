@@ -13,7 +13,7 @@
 import { Flask as FlaskConical, X } from '@phosphor-icons/react';
 import { useEffect, useState } from 'react';
 import { toast } from '@/lib/toast';
-import { mockApps } from './devtools-apps';
+import { MockReply, mockApps, mockAppsWrite } from './devtools-apps';
 import { mockRunners } from './devtools-runners';
 import { mockWorkerCell, mockWorkers } from './devtools-workers';
 
@@ -65,7 +65,8 @@ function templates(c: Config) {
 }
 function volumes(c: Config) {
   return Array.from({ length: Math.min(c.count, 6) }, (_, i) => ({
-    id: `vol_dev${i + 1}`, name: pick(['datasets', 'model-cache', 'workspace', 'artifacts', 'checkpoints', 'logs'], i),
+    id: `vol_01DEV00000000000000000000${i + 1}`, name: pick(['datasets', 'model-cache', 'workspace', 'artifacts', 'checkpoints', 'logs'], i),
+    type: i % 3 === 2 ? 'block' : 'sharedfs',
     region: pick(['eu-west', 'us-east'], i), logical_bytes: (i + 1) * 734_003_200, file_count: (i + 1) * 1_284,
     created_at: ago(60 * 24 * (i + 3)), last_commit_at: ago(30 * (i + 1)), live_mounts: i % 3, mounted_by: [], sync_mode: 'async',
   }));
@@ -118,7 +119,12 @@ function invoices(c: Config) {
 
 /* ── routes ───────────────────────────────────────────────────────────────── */
 
-type Route = { key: string; label: string; match: (path: string) => boolean; mock?: (live: any, c: Config, url: URL) => any };
+// `alone`: the mock answers without asking the API first. `write`: in Mock mode the route's writes are simulated too;
+// without it they reach the real API.
+type Route = {
+  key: string; label: string; match: (path: string) => boolean; mock?: (live: any, c: Config, url: URL) => any;
+  alone?: boolean; write?: (method: string, url: URL, body: any) => any;
+};
 const exact = (p: string) => (path: string) => path === p;
 export const ROUTES: Route[] = [
   { key: 'sandboxes', label: 'Sandboxes', match: exact('/v1/sandboxes'),
@@ -139,7 +145,8 @@ export const ROUTES: Route[] = [
   { key: 'members', label: 'Members', match: (p) => p.startsWith('/v1/auth/orgs/members') || p.startsWith('/v1/auth/orgs/invites') },
   // Whole pages with many endpoints: each module answers the paths it knows and passes the rest through (undefined).
   { key: 'runners', label: 'Runners', match: (p) => p.startsWith('/v1/runners'), mock: (l, c, url) => mockRunners(url.pathname, url, l, c.count) ?? l },
-  { key: 'apps', label: 'Apps', match: (p) => p.startsWith('/v1/apps'), mock: (l, c, url) => mockApps(url.pathname, url, l, c.count) ?? l },
+  { key: 'apps', label: 'Apps', match: (p) => p.startsWith('/v1/apps'), alone: true,
+    mock: (l, c, url) => mockApps(url.pathname, url, l, c.count) ?? l, write: (method, url, body) => mockAppsWrite(method, url.pathname, body) },
   { key: 'workers', label: 'Workers', match: (p) => p.startsWith('/v1/workers') || p.startsWith('/v1/sandboxes/sbx_cell'),
     mock: (l, c, url) => mockWorkers(url.pathname, url, l, c.count) ?? mockWorkerCell(url.pathname, c.count) ?? l },
 ];
@@ -158,6 +165,9 @@ function emptied(v: any): any {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'x-pt-devtools': '1' } });
 
+/** A mock's answer: its own status when it names one (a refusal, a 202), else 200. */
+const reply = (body: any) => body instanceof MockReply ? json(body.body, body.status) : json(body ?? { error: 'not found', code: 'not_found' }, body == null ? 404 : 200);
+
 /* ── fetch patch ──────────────────────────────────────────────────────────── */
 
 let installed = false;
@@ -168,10 +178,17 @@ export function installDevFetch() {
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, window.location.origin);
-    if (method !== 'GET' || url.origin !== window.location.origin) return real(input, init);
+    if (url.origin !== window.location.origin) return real(input, init);
     const c = read();
     const route = ROUTES.find(r => r.match(url.pathname));
     const mode: Mode = (route && c.routes[route.key]) || 'live';
+    if (method !== 'GET') {
+      if (mode !== 'mock' || !route?.write) return real(input, init);
+      if (c.latency > 0) await new Promise(r => setTimeout(r, c.latency));
+      let body: any = null;
+      try { body = JSON.parse(String(init?.body ?? 'null')); } catch { /* no body */ }
+      return reply(route.write(method, url, body));
+    }
     if (c.latency > 0 && route) await new Promise(r => setTimeout(r, c.latency));
     if (!route || mode === 'live') return real(input, init);
     if (mode === 'loading') return new Promise<Response>(() => {});   // never answers: the view stays in its loading state
@@ -179,6 +196,7 @@ export function installDevFetch() {
     // An upstream error passes through as is: dressing `{ error }` up as a 200 would hand a list view an object.
     // Mock mode is the exception when the route can build the body on its own: a page whose API is switched off
     // locally (or not migrated) still shows its sample data.
+    if (mode === 'mock' && route.alone && route.mock) return reply(route.mock(null, c, url));
     const res = await real(input, init).catch(() => null);
     if (res && !res.ok) {
       const own = mode === 'mock' && route.mock ? route.mock(null, c, url) : undefined;
@@ -284,7 +302,7 @@ export function DevTools() {
           </div>
 
           <div className="dx-dev-foot">
-            <span className="dx-dev-note">Mock rows are for display; actions on them reach the real API.</span>
+            <span className="dx-dev-note">Mock rows are for display; actions on them reach the real API. Apps are fully simulated.</span>
             <span className="dx-dev-btns">
               <button type="button" onClick={reset} disabled={active === 0}>Reset all</button>
             </span>

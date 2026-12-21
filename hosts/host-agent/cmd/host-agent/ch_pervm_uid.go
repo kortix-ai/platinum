@@ -51,6 +51,7 @@ package main
 //     the kortix-ai/cloud-hypervisor fork, ae713bde) and the uffd-handler thread
 //     keeps that File for as long as it serves faults, so nothing that happens
 //     to the path after the open can break a running restore either way;
+//   - the VFIO nodes of the GPUs it was assigned: an ACL entry each (grantGPUs);
 //   - a snapshot DESTINATION a running CH writes into (stop-snap, template
 //     capture): owned by that CH's own uid, read from /proc (chOwnerForRunningCH);
 //     an out-of-jail one is recorded as N's.
@@ -72,8 +73,6 @@ package main
 // every other identity also works under: a 0700 jail is owned by whoever its CH
 // runs as (root, platinum-vmm, or N), and a locked source is either owned by the
 // shared user (chownTreeForCH) or readable through the ACL.
-//
-// VFIO/GPU launches keep today's uid-0 path (CAP_IPC_LOCK; see ch_uid.go).
 
 import (
 	"bufio"
@@ -601,7 +600,7 @@ func (a *chUIDAllocator) grantLaunch(sandboxID string, id *chVMIdentity, chArgs 
 			return fmt.Errorf("restore source %s: %w", src.dir, err)
 		}
 	}
-	return nil
+	return grantGPUs(sandboxID, chArgs, id.UID, func(node string) error { return a.recordLocked(r, &r.ACLs, node) })
 }
 
 // grantSourceLocked gives r's uid read access to a restore source through its

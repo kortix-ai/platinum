@@ -10,6 +10,8 @@ it says block_ads false and its /etc/hosts holds none of the lines, and its page
 """
 import os
 
+import gutil as g
+
 from core import Fail, Skip, check
 from checks_browsers import browsers_on, failure_metric
 from checks_browsers_proxy_saver import ADS_MARK, AD_HOST, _page_fetches
@@ -36,7 +38,8 @@ def _seen(ctx, b):
     marked = ctx.exec(sid, f"grep -c '{ADS_MARK}$' /etc/hosts", check_rc=False)[0].strip()
     lines = int(marked) if marked.isdigit() else 0
     has_host = lines > 0 and AD_HOST in ctx.exec(sid, f"grep '{ADS_MARK}$' /etc/hosts", check_rc=False)[0]
-    fetched = _page_fetches(b["cdp_url"], [AD_URL, OTHER_URL])
+    with g.EGRESS_LOAD_LOCK:  # never judged beside a deliberate flood of the link (network.fair_share_*)
+        fetched = _page_fetches(b["cdp_url"], [AD_URL, OTHER_URL])
     return lines, has_host, fetched
 
 

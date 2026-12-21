@@ -80,7 +80,7 @@ export function displayTemplateName(name: string | null | undefined, env: NodeJS
 const INLINE_SUFFIX = /^(?:g[1-9][0-9]*|[0-9a-f]{8}|g[1-9][0-9]*-[0-9a-f]{8})$/;
 
 /** What resolveOrgDefaultTemplate judges of a template row. */
-type DefaultTemplateRow = { id: string; orgId: string | null; state: string };
+export type DefaultTemplateRow = { id: string; orgId: string | null; state: string };
 
 const ORG_DEFAULT_WARN_EVERY_MS = 60_000;
 const orgDefaultWarnedAt = new Map<string, number>();

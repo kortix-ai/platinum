@@ -1,7 +1,6 @@
 package metad
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -9,7 +8,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,6 +18,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/pagecache"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -27,9 +26,10 @@ import (
 // front of S3, where chunks are stored in volume format 2 (fmt2.go,
 // packer.go).
 //
-//   - PUT: durable locally (file + dir fsync), then on the peer (if any);
-//     with -durability s3 also in S3 before the reply. Otherwise S3 is
-//     write-behind.
+//   - PUT: durable locally (file + dir fsync) and on the peer (if any; the
+//     peer's copy streams beside the local one, pair.go); with -durability
+//     s3 also in S3 before the reply. Otherwise S3 is write-behind. One node
+//     of a peer pair uploads each chunk (pair.go).
 //   - Write-behind queue is persistent by construction: a chunk file with
 //     mode 0644 is not yet confirmed in S3, 0444 is. On start every 0644
 //     file is queued again. Packer workers store queued chunks a batch at
@@ -50,7 +50,12 @@ type ChunkStore struct {
 	peer   string
 	client *http.Client
 	auth   func() string // the credential replica requests to the peer carry (Server.peerCred); nil = none
+	link   *peerLink     // the peer's state, shared by this node's stores (peerdown.go); nil: no peer
 	tmp    atomic.Uint64
+
+	// peerTLS: the pins an https:// peer is verified against (sfstls); org
+	// stores copy it from the base store
+	peerTLS *sfstls.Pins
 
 	s3         *S3
 	durability string // node | peer | s3
@@ -84,13 +89,19 @@ type ChunkStore struct {
 	// fresh: what queued uploads' PUTs kept of them (fresh.go)
 	fresh      map[string]*freshChunk
 	freshBytes int64
+	// pair (pair.go): chunks waiting for the peer's upload, and chunks
+	// whose upload here first claims a copy already in S3
+	pairWaits  map[string]*pairWait
+	claimFirst map[string]bool
+	pairDue    time.Time // no deferred chunk is due before this (mu)
+	pairDown   time.Time // since when the peer's answers fail (zero: they do not; pairChecker only)
 
 	puts, peerPuts, peerFails, gets, peerGets                         atomic.Int64
 	s3Puts, s3PutBytes, s3Retries, s3Gets, s3GetBytes, evicts, s3Errs atomic.Int64
 	pending, stuck                                                    atomic.Int64
 	packPuts, recipePuts, recipeGets, packGets, looseGets             atomic.Int64
 	dedupeChunks, newPieceBytes, claims, refreshes, restored          atomic.Int64
-	rewrites, unconfirmed, legacyReads, adopted                       atomic.Int64
+	rewrites, unconfirmed, legacyReads, adopted, adoptedByName        atomic.Int64
 
 	// arriving: durable (-durability s3) PUTs on their way to the upload
 	// queue (body arriving, local copy being stored): a filling batch
@@ -106,6 +117,11 @@ type ChunkStore struct {
 	overlapped atomic.Int64
 	// cutReuse: delta chunks cut by reusing their base's pieces (reuseCuts)
 	cutReuse atomic.Int64
+	// pair (pair.go): replica copies streamed, streamed copies that failed
+	// (sent again after the local store), deferred chunks confirmed by the
+	// peer's upload, taken over (uploaded here), found already in S3 by
+	// the claim first, and failed questions to the peer
+	pairStreamed, pairStreamFails, pairConfirmed, pairTaken, pairClaimed, pairErrs atomic.Int64
 	// acked: chunks whose PUTs this store answered lately, for lease
 	// batches that wait for them (chunkwait.go)
 	acked ackSet
@@ -159,6 +175,12 @@ func (s *ChunkStore) verifiedRecently(sha string) bool {
 var ErrNotFound = errors.New("not found")
 
 func NewChunkStore(dir string, fsync bool, peer string) (*ChunkStore, error) {
+	return newChunkStore(dir, fsync, peer, nil)
+}
+
+// newChunkStore is NewChunkStore whose peer requests (replica copies, reads,
+// the down prober) are verified against peerTLS when the peer is https://.
+func newChunkStore(dir string, fsync bool, peer string, peerTLS *sfstls.Pins) (*ChunkStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -180,10 +202,14 @@ func NewChunkStore(dir string, fsync bool, peer string) (*ChunkStore, error) {
 	if peer != "" {
 		d = "peer"
 	}
-	return &ChunkStore{dir: dir, fsync: fsync, peer: strings.TrimRight(peer, "/"), durability: d,
+	s := &ChunkStore{dir: dir, fsync: fsync, peer: strings.TrimRight(peer, "/"), durability: d,
 		ents: map[string]*centry{}, queued: map[string]bool{}, ups: map[string]*upState{}, waiters: map[string][]chan error{},
-		client: &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
-			MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second}}}, nil
+		client:  &http.Client{Timeout: 30 * time.Second, Transport: peerTransport(64, 90*time.Second, peerTLS)},
+		peerTLS: peerTLS}
+	if s.peer != "" {
+		s.link = newPeerLink(s.peer, peerTLS)
+	}
+	return s, nil
 }
 
 // EnableS3 turns on the S3 tier: scans the store, re-queues unconfirmed
@@ -212,6 +238,10 @@ func (s *ChunkStore) enableS3(c *S3, durability string, cacheMax int64, quit <-c
 		c.Bucket, c.Endpoint, c.Prefix, durability, cacheMax, n, unconf)
 	go s.batcher(quit)
 	go s.housekeeper(quit)
+	if s.peer != "" {
+		s.link.join(s)
+		go s.pairChecker(quit)
+	}
 	return nil
 }
 
@@ -246,6 +276,15 @@ func (s *ChunkStore) scan() (int, int, error) {
 		n++
 		if !conf {
 			unconf++
+			if s.peer != "" {
+				// the peer may have stored it in S3 already (pair.go)
+				s.mu.Lock()
+				if s.claimFirst == nil {
+					s.claimFirst = map[string]bool{}
+				}
+				s.claimFirst[name] = true
+				s.mu.Unlock()
+			}
 			s.enqueue(name)
 		}
 		return nil
@@ -263,6 +302,7 @@ func (s *ChunkStore) enqueue(sha string) {
 		return
 	}
 	s.queued[sha] = true
+	s.undeferLocked(sha) // uploaded here after all (pair.go)
 	s.mu.Unlock()
 	s.pending.Add(1)
 	select {
@@ -319,16 +359,20 @@ func (s *ChunkStore) S3Status(limit int) map[string]any {
 		"failing": failing, "stuck": n, "stuck_chunks": list}
 }
 
-func (s *ChunkStore) confirm(sha string) {
+func (s *ChunkStore) confirm(sha string) { s.confirmAt(sha, time.Now()) }
+
+// confirmAt marks the local copy as in S3 since at; false: no such copy.
+func (s *ChunkStore) confirmAt(sha string, at time.Time) bool {
 	p := s.path(sha)
 	os.Chmod(p, 0o444)
-	now := time.Now()
-	os.Chtimes(p, now, now)
+	os.Chtimes(p, at, at)
 	s.mu.Lock()
-	if e := s.ents[sha]; e != nil {
-		e.confirmed, e.conf = true, now.UnixNano()
+	defer s.mu.Unlock()
+	e := s.ents[sha]
+	if e != nil {
+		e.confirmed, e.conf = true, at.UnixNano()
 	}
-	s.mu.Unlock()
+	return e != nil
 }
 
 // unconfirm: a local copy the S3 tier turns out not to hold (the sweep
@@ -367,7 +411,7 @@ func (s *ChunkStore) housekeeper(quit <-chan struct{}) {
 			var redo []string
 			s.mu.Lock()
 			for sha, e := range s.ents {
-				if !e.confirmed && !s.queued[sha] {
+				if !e.confirmed && !s.queued[sha] && s.pairWaits[sha] == nil {
 					redo = append(redo, sha)
 				}
 			}
@@ -527,6 +571,17 @@ func (s *ChunkStore) putLocalR(sha string, data []byte, confirmed, inReserve boo
 // putLocalF: fc (nil: none) is what the PUT learned of a chunk it stores
 // new, kept for its upload (fresh.go).
 func (s *ChunkStore) putLocalF(sha string, data []byte, confirmed, inReserve bool, fc *freshChunk) error {
+	return s.putLocalD(sha, data, confirmed, inReserve, fc, false)
+}
+
+// putLocalD: deferUp leaves a chunk stored new here for the peer to upload
+// (pair.go): it is neither kept fresh nor queued, unless too many wait.
+func (s *ChunkStore) putLocalD(sha string, data []byte, confirmed, inReserve bool, fc *freshChunk, deferUp bool) error {
+	return s.putLocalP(sha, data, confirmed, inReserve, fc, deferUp, pairFirstCheck.get())
+}
+
+// putLocalP: putLocalD whose deferred chunk is first asked about after ask.
+func (s *ChunkStore) putLocalP(sha string, data []byte, confirmed, inReserve bool, fc *freshChunk, deferUp bool, ask time.Duration) error {
 	if !validSha(sha) {
 		return fmt.Errorf("bad sha %q", sha)
 	}
@@ -598,10 +653,13 @@ func (s *ChunkStore) putLocalF(sha string, data []byte, confirmed, inReserve boo
 	}
 	s.mu.Unlock()
 	s.puts.Add(1)
-	if fc != nil && !confirmed && s.s3 != nil {
+	if confirmed || s.s3 == nil || deferUp && s.deferUpload(sha, ask) {
+		return nil
+	}
+	if fc != nil {
 		s.addFresh(sha, fc)
 	}
-	if !confirmed && s.s3 != nil && s.durability != "s3" {
+	if s.durability != "s3" {
 		s.enqueue(sha)
 	}
 	return nil
@@ -691,39 +749,53 @@ func (s *ChunkStore) arrival() func() {
 
 // putReplicatedA: putReplicatedF counted by arrived (arrival).
 func (s *ChunkStore) putReplicatedA(sha string, data []byte, inReserve bool, fc *freshChunk, arrived func()) error {
+	return s.putReplicatedS(sha, data, inReserve, fc, arrived, nil)
+}
+
+// putReplicatedS: putReplicatedA whose peer copy may already be streaming
+// (ps, nil: none; pair.go).
+func (s *ChunkStore) putReplicatedS(sha string, data []byte, inReserve bool, fc *freshChunk, arrived func(), ps *peerStream) error {
+	_, err := s.putReplicatedM(sha, data, inReserve, fc, arrived, ps)
+	return err
+}
+
+// putReplicatedM: putReplicatedS; solo: acked by the upload here alone, its
+// peer down (peerdown.go).
+func (s *ChunkStore) putReplicatedM(sha string, data []byte, inReserve bool, fc *freshChunk, arrived func(), ps *peerStream) (solo bool, err error) {
 	if s.overlapsUpload(sha, inReserve, fc) {
-		return s.putOverlapped(sha, data, inReserve, arrived)
+		return false, s.putOverlapped(sha, data, inReserve, arrived)
 	}
-	if err := s.putLocalF(sha, data, false, inReserve, fc); err != nil {
-		return err
+	// a deferred copy is asked about once this PUT is answered: the
+	// peer's copy may still be arriving there until then
+	deferUp := s.pairDefers(true)
+	if err := s.putLocalP(sha, data, false, inReserve, fc, deferUp, pairHold.get()); err != nil {
+		return false, err
 	}
-	if s.peer != "" {
-		req, _ := http.NewRequest(http.MethodPut, s.peerURL(sha, ""), bytes.NewReader(data))
-		req.Header.Set("X-Sfs-Replica", "1")
-		s.setAuth(req)
-		resp, err := s.client.Do(req)
-		if err != nil {
-			s.peerFails.Add(1)
-			return fmt.Errorf("peer put: %w", err)
-		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusInsufficientStorage {
-			s.peerFails.Add(1)
-			return fmt.Errorf("peer put: %w", ErrDiskLow)
-		}
-		if resp.StatusCode/100 != 2 {
-			s.peerFails.Add(1)
-			return fmt.Errorf("peer put: %s", resp.Status)
-		}
-		s.peerPuts.Add(1)
+	if deferUp {
+		defer s.armPairWait(sha)
 	}
-	if s.s3 != nil && s.durability == "s3" {
+	solo = s.alone()
+	if s.peer != "" && !solo {
+		if err := s.peerCopy(sha, data, ps); err != nil {
+			if !s.canWriteAlone(err) {
+				return false, err
+			}
+			// the peer is down: this PUT, and the next ones, are
+			// answered by the upload here (peerdown.go)
+			s.peerLost(err)
+			solo = true
+		}
+	}
+	if solo || s.s3 != nil && s.durability == "s3" {
+		// a chunk left to the peer to upload is uploaded here (enqueue)
 		if err := s.waitStoredQ(sha, time.Now().Add(60*time.Second), arrived); err != nil {
-			return fmt.Errorf("s3 put: %w", err)
+			return false, fmt.Errorf("s3 put: %w", err)
+		}
+		if solo {
+			s.link.soloPuts.Add(1)
 		}
 	}
-	return nil
+	return solo, nil
 }
 
 // With -durability s3 (and no peer) the local copy is a cache, not where
@@ -783,10 +855,12 @@ func (s *ChunkStore) getAny(sha string) ([]byte, error) {
 	if err == nil || !errors.Is(err, ErrNotFound) {
 		return b, err
 	}
-	if s.peer != "" {
+	if s.peer != "" && !s.alone() {
 		if b, err := s.peerGet(sha); err == nil {
 			s.peerGets.Add(1)
-			s.putLocal(sha, b)
+			// the peer has it: its upload, or its copy in S3, is this
+			// one's too (pair.go)
+			s.putLocalD(sha, b, false, false, nil, s.s3 != nil && !noPairDefer.Load())
 			return b, nil
 		}
 	}
@@ -807,20 +881,7 @@ func (s *ChunkStore) setAuth(req *http.Request) {
 
 // peerURL is sha's chunk URL on the peer, in this store's org (the peer's
 // store for the same org, not its base store).
-func (s *ChunkStore) peerURL(sha, flag string) string {
-	q := url.Values{}
-	if s.org != "" {
-		q.Set("o", s.org)
-	}
-	if flag != "" {
-		q.Set(flag, "1")
-	}
-	u := s.peer + "/chunk/" + sha
-	if len(q) > 0 {
-		u += "?" + q.Encode()
-	}
-	return u
-}
+func (s *ChunkStore) peerURL(sha, flag string) string { return s.peerAt("/chunk/"+sha, flag) }
 
 // peerGet reads sha from the peer's store for this org. An org store also
 // looks in the peer's base store: replicas of org chunks went there before
@@ -859,8 +920,13 @@ func (s *ChunkStore) peerGetURL(sha, u string) ([]byte, error) {
 
 func (s *ChunkStore) Stats() map[string]int64 {
 	s.mu.Lock()
-	used, n := s.used, int64(len(s.ents))
+	used, n, waits := s.used, int64(len(s.ents)), int64(len(s.pairWaits))
 	s.mu.Unlock()
+	solo, soloMs := s.link.soloStats()
+	var switches, backs, soloPuts int64
+	if s.link != nil {
+		switches, backs, soloPuts = s.link.switches.Load(), s.link.backs.Load(), s.link.soloPuts.Load()
+	}
 	low := int64(0)
 	if s.diskLow() { // also refreshes disk free / total
 		low = 1
@@ -873,9 +939,12 @@ func (s *ChunkStore) Stats() map[string]int64 {
 		"s3_get_bytes": s.s3GetBytes.Load(), "evictions": s.evicts.Load(),
 		"f2_pack_puts": s.packPuts.Load(), "f2_recipe_puts": s.recipePuts.Load(), "f2_rewrites": s.rewrites.Load(),
 		"f2_recipe_reads": s.recipeGets.Load(), "f2_pack_gets": s.packGets.Load(), "f2_loose_gets": s.looseGets.Load(),
-		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_claims": s.claims.Load(), "f2_refreshes": s.refreshes.Load(), "f2_legacy_reads": s.legacyReads.Load(), "f2_adopted_chunks": s.adopted.Load(),
+		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_claims": s.claims.Load(), "f2_refreshes": s.refreshes.Load(), "f2_legacy_reads": s.legacyReads.Load(), "f2_adopted_chunks": s.adopted.Load(), "f2_adopted_by_name": s.adoptedByName.Load(),
 		"f2_restored": s.restored.Load(), "f2_unconfirmed": s.unconfirmed.Load(),
 		"f2_whole_pack_gets": s.ra.wholeGets.Load(), "f2_extra_frames": s.ra.extraFrames.Load(), "f2_file_ahead_chunks": s.fa.fetched.Load(),
 		"f2_range_gets": s.ra.rangeGets.Load(), "f2_read_packs": s.ra.readPacks.Load(), "f2_fill_waits": s.fillWaits.Load(),
-		"delta_puts": s.deltas.Load(), "overlapped_puts": s.overlapped.Load(), "cut_reuse": s.cutReuse.Load(), "batch_need_waits": s.needWaits.Load(), "batch_need_slow": s.needSlow.Load(), "delta_base_hits": s.deltaHits.Load(), "delta_refused": s.deltaRefused.Load()}
+		"delta_puts": s.deltas.Load(), "overlapped_puts": s.overlapped.Load(), "cut_reuse": s.cutReuse.Load(), "batch_need_waits": s.needWaits.Load(), "batch_need_slow": s.needSlow.Load(), "delta_base_hits": s.deltaHits.Load(), "delta_refused": s.deltaRefused.Load(),
+		"pair_deferred": waits, "pair_streamed": s.pairStreamed.Load(), "pair_stream_fails": s.pairStreamFails.Load(), "pair_peer_confirmed": s.pairConfirmed.Load(),
+		"pair_taken_over": s.pairTaken.Load(), "pair_claimed": s.pairClaimed.Load(), "pair_check_errors": s.pairErrs.Load(),
+		"pair_solo": solo, "pair_solo_ms": soloMs, "pair_solo_switches": switches, "pair_solo_backs": backs, "pair_solo_puts": soloPuts}
 }

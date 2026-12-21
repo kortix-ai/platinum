@@ -9,6 +9,10 @@ workload.
 
 `infra/01-bootstrap.sh` auto-detects two layouts:
 
+**Encryption at rest:** with `PT_DATA_CRYPT=1` the installer puts layout (A)'s array under
+LUKS2 (key sealed to the host's TPM2), encrypts swap, and refuses layout (B). See
+[`docs/internal/host-disk-encryption.md`](internal/host-disk-encryption.md).
+
 ## (A) NATIVE — preferred, full 2-drive capacity
 
 Install the OS with a dedicated data volume **labelled `pt-data`**: a tiny mirrored

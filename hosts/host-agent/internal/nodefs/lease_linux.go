@@ -303,6 +303,33 @@ func (s *Session) touchTree(p string) (done func()) {
 	}
 }
 
+// soleLease is the id of the lease s holds on directory dir (a path below
+// Options.Root), or 0. Until that lease ends, only s changes the names in
+// dir and the files they name: any other guest ends it first (touch), and
+// another host waits for the host client, whose term must not have run out.
+// The client gives terms on one key only while it has held that lease at
+// metad without a break, so the same id found later means nobody else came
+// in between.
+func (s *Session) soleLease(dir string) uint64 {
+	t := s.leaseTab()
+	if t.n.Load() == 0 {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	l := t.byPath[dir]
+	now := time.Now()
+	if l == nil || l.s != s || l.key == nil || !now.Before(l.key.until) {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.state != leaseGranted || !now.Before(l.until) {
+		return 0
+	}
+	return l.id
+}
+
 func parentOf(p string) string {
 	d := path.Dir(p)
 	if d == "." || d == "/" {
@@ -805,10 +832,25 @@ func (s *Session) onNote(p []byte) {
 			l.mu.Unlock()
 		}
 	case nodefswire.NoteRenew:
-		// Off the reader: a recall may wait.
-		go s.renew(time.Now(), m)
+		// Off the reader (its NoteRenewed write may wait on the guest), but
+		// at most maxRenews at once: past that the reader waits, so the
+		// guest's connection is not read. A correct relay sends one every
+		// renewEvery.
+		h := time.Now()
+		select {
+		case s.renewSlots <- struct{}{}:
+		case <-s.teardown:
+			return
+		}
+		go func() {
+			defer func() { <-s.renewSlots }()
+			s.renew(h, m)
+		}()
 	}
 }
+
+// maxRenews bounds the NoteRenews of one session being answered at once.
+const maxRenews = 4
 
 // renew answers NoteRenew m, received at h: every lease of s the host
 // client's term still covers lasts until h + LeaseTerm (+ margin); the
@@ -830,15 +872,20 @@ func (s *Session) renew(h time.Time, m nodefswire.NoteMsg) {
 	var stale []*dirLease
 	for _, l := range ls {
 		if dropped[l.id] {
-			// The relay gave it up by itself before it sent this.
+			// The relay gave it up by itself before it sent this. A lease
+			// already revoking has its recall; one more per NoteRenew that
+			// names it again would pile up goroutines.
 			l.mu.Lock()
-			if l.state == leaseGranted {
+			st := l.state
+			if st == leaseGranted {
 				l.state = leaseRevoking
 				l.mark = m.Node
 				l.ack()
 			}
 			l.mu.Unlock()
-			go t.recall(l)
+			if st == leaseGranted || st == leasePending {
+				go t.recall(l)
+			}
 			continue
 		}
 		t.mu.Lock()
@@ -859,14 +906,17 @@ func (s *Session) renew(h time.Time, m nodefswire.NoteMsg) {
 	for _, l := range stale {
 		// Send its NoteRevoke now (in recall), before the NoteRenewed.
 		l.mu.Lock()
-		if l.state == leaseGranted {
+		revoked := l.state == leaseGranted
+		if revoked {
 			l.state = leaseRevoking
 			l.ref = t.revoke.Add(1)
 			s.leaseNote(nodefswire.NoteMsg{Kind: nodefswire.NoteRevoke, Lease: l.id, Ref: l.ref})
 			s.leaseRevokes.Add(1)
 		}
 		l.mu.Unlock()
-		go t.recall(l)
+		if revoked {
+			go t.recall(l)
+		}
 	}
 	s.leaseNote(nodefswire.NoteMsg{Kind: nodefswire.NoteRenewed, Ref: m.Ref})
 }

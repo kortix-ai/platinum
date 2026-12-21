@@ -1,33 +1,59 @@
 // EXPERIMENTAL on-demand app deployment API (/v1/apps).
 //
-// An App = a persistent, edge-exposed VM built from a Docker image (or a build
-// context), carrying deployment env, behind a STABLE name-based URL
-// (<slug>.apps.<domain>), with blue-green build→boot→health→URL-flip→retire
-// rollout. Handlers are THIN: validate → write apps/app_deployments → call the
-// rollout state machine, which drives the real /v1/templates + /v1/sandboxes
-// handlers in-process. No new build/boot/expose/proxy mechanism.
+// An App = a persistent, edge-exposed VM built from a Docker image, a build
+// context or a git repository, carrying its environment, behind a STABLE URL
+// (<slug>.<apps domain>, appDomain.ts). Handlers are THIN: validate, write the
+// app, queue a release. apps/worker.ts builds, boots, checks and switches it;
+// apps/monitor.ts keeps the live one up.
 //
 // ISOLATED + FLAG-GATED: mounted behind a gate that 404s when
 // flags.apps_enabled is off (server.ts). Each handler re-checks appsEnabled
-// (defense-in-depth). Nothing in the core imports this module. Delete the apps/
-// dir + api/apps.ts + the wiring lines + the migration + the flag to remove.
+// (defense-in-depth).
 
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
-import { eq, and, desc, sql as sqlExpr } from 'drizzle-orm';
+import { eq, and, asc, desc, isNull, inArray, ne, sql as sqlExpr, TransactionRollbackError } from 'drizzle-orm';
 import { db } from '../db/client';
+import { dbGlobal } from '../db/global';
+import { isUniqueViolation } from '../db/pgErrors';
 import { createHmac, timingSafeEqual } from 'crypto';
-import { apps, appDeployments, gitConnections } from '../apps/schema';
-import { sandboxes, templates } from '../db/schema';
-import type { AppSource, AppEnvValue } from '../apps/schema';
+import { apps, appCustomDomains, appDeployments, appRuntime, gitConnections } from '../apps/schema';
+import { sandboxes } from '../db/schema';
+import type { AppSource, DeployCommit } from '../apps/schema';
+import { appAuthority, appScheme, appsDomain } from '../appDomain';
+import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv, secretsOf, sourceSecrets } from '../apps/env';
+import { refusalText } from '../apps/loopback';
+import { capUtf8, execArgv } from '../apps/exec';
+import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
+import {
+  AppGone, RestoreRefused, SourceMoving, act, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, mountsOf,
+  maskSource, mustNotRestore, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
+} from '../apps/deploys';
+import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
+import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVerificationToken, normalizeCustomDomain, type DnsVerdict } from '../apps/domains';
+import { SERVING, announceSuspended, checkDns, holderOf, isServing, proven, recordCheck, suspended, type DomainRow } from '../apps/domainChecks';
+import { redact } from '../apps/redact';
+import { GitSourceError, resolveCommit } from '../apps/git';
+import { carryOut, markLive, markRestarting, markUnknown, metricPoints } from '../apps/monitor';
+import { plainRepoUrl } from '../repoUrl';
+import { Refused, platform } from '../apps/platform';
+import { tooSmall } from '../apps/size';
+import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
+import { canonicalJson } from '../idempotency';
+import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
+import { PENDING, isRestarting, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow } from '../apps/state';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
+import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED, accessRule, fitsHeader, openSecret } from '../apps/access';
+import { accessChanged } from '../apps/accessChange';
+import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit } from '../audit';
 import { orgScope } from './_helpers';
+import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
+import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
-import { deploy } from '../apps/rollout';
 import { creditGateBlockReason } from '../billingGate';
 import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
@@ -35,6 +61,10 @@ import { authenticateRequest, type AuthCtx } from '../auth';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
 import { imageRefZ } from '../imageRef';
+import { MAX_STATIC_BUNDLE_BYTES, isForeignUpload, uploadKey, uploadKeyField } from '../apps/siteUpload';
+import { bucketKey } from '../apps/siteStore';
+import { clientS3Cfg, presignObjectUrl, s3Cfg } from '../s3';
+import { rateCheck } from '../rateLimit';
 import { floatingImageRefusal } from '../imageTag';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
@@ -56,26 +86,29 @@ const SourceZ = z.discriminatedUnion('kind', [
     dockerfile: z.string().min(1).max(256).optional(),
     // Private-repo access token (write-only). Encrypted at rest immediately;
     // the plaintext never touches the DB or any response.
-    token: z.string().min(1).max(512).optional(),
+    token: z.string().min(1).max(512).nullish(),
     // OR a reusable git_connections row (PAT / GitHub App) — resolved to a token
     // at build time. Preferred over an inline token.
     connection_id: z.string().min(1).max(64).optional(),
   }),
+  // static: files served as they are, no VM. A key from POST /v1/apps/static/presign, for this org.
+  z.object({ kind: z.literal('static'), bundle_s3_key: uploadKeyField(), spa: z.boolean().optional() }),
 ]);
 
-// Encrypt a git source's inline token → token_enc (write-only) before storage,
-// so a PRIVATE-repo PAT is never persisted or echoed in plaintext. Idempotent
-// for non-git / tokenless sources.
-function sealSource(source: AppSource | undefined): AppSource | undefined {
-  if (!source || source.kind !== 'git') return source;
-  const { token, ...rest } = source as any;
-  return token ? { ...rest, token_enc: encrypt(token) } : rest;
-}
-// Strip the encrypted token from a source before returning it (show has_token).
-function maskSource(source: AppSource): any {
-  if (source?.kind !== 'git') return source;
-  const { token_enc, ...rest } = source as any;
-  return { ...rest, has_token: !!token_enc };
+type SourceIn = z.infer<typeof SourceZ>;
+
+/**
+ * A source as it is stored: its inline token encrypted, never in plaintext. The
+ * token is write-only, so a client editing the branch cannot send it back; for
+ * the same repository the stored one is kept (`token: null` removes it). For
+ * another repository it is dropped: it was given for that one.
+ */
+export function sealSource(input: SourceIn, stored?: AppSource): AppSource {
+  if (input.kind !== 'git') return input;
+  const { token, ...rest } = input;
+  if (token) return { ...rest, token_enc: encrypt(token) };
+  const keeps = token === undefined && !rest.connection_id && stored?.kind === 'git' && stored.repo === rest.repo && stored.token_enc;
+  return keeps ? { ...rest, token_enc: stored.token_enc } : rest;
 }
 // Never expose the stored token / raw row shape of a connection.
 function maskConnection(c: typeof gitConnections.$inferSelect) {
@@ -166,54 +199,89 @@ export async function handleGithubCallback(c: any): Promise<Response> {
   return c.html('<p>✓ GitHub connected. You can close this window.</p><script>setTimeout(()=>window.close(),400)</script>');
 }
 
-// runtime_env / build_env input: {KEY: {value} | {secret: true, value}}. Secret
-// values are encrypted at rest; build_env is plain (travels the build channel).
-const EnvInZ = z.record(z.string(), z.object({ value: z.string(), secret: z.boolean().optional() }));
-
 // The template build's own parser and 400 body (imageTag.ts): an untagged
 // image is :latest, a registry port is not a tag (`localhost:5000/img` is
 // untagged), and a digest pins.
 const unpinnedImage = (source: { kind: string; image?: string } | undefined) =>
   source?.kind === 'image' && source.image !== undefined ? floatingImageRefusal(source.image) : null;
 
-// Encrypt secret values for storage; plain values stay {value}.
-function encEnv(env: Record<string, { value: string; secret?: boolean }> | undefined): Record<string, AppEnvValue> {
-  const out: Record<string, AppEnvValue> = {};
-  for (const [k, v] of Object.entries(env ?? {})) {
-    out[k] = v.secret ? { secret: encrypt(v.value) } : { value: v.value };
-  }
-  return out;
-}
+const appUrl = (slug: string): string =>
+  appsDomain() ? `${appScheme()}://${appAuthority(slug)}/` : '';
 
-// Mask env for GET — secret values are WRITE-ONLY (never echoed).
-function maskEnv(env: Record<string, AppEnvValue> | null | undefined): Record<string, { secret: boolean; value?: string }> {
-  const out: Record<string, { secret: boolean; value?: string }> = {};
-  for (const [k, v] of Object.entries(env ?? {})) {
-    out[k] = 'secret' in v ? { secret: true } : { secret: false, value: v.value };
-  }
-  return out;
-}
+/** For an answer that ended these deploys: the release command of one had been sent, so what it changes may have changed. */
+const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { release_cmd_may_have_run: true } : {});
 
-function appUrl(slug: string): string {
-  const domain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
-  if (!domain) return '';
-  const publicPort = parseInt(process.env.PT_SBX_PUBLIC_PORT ?? '443');
-  const scheme = publicPort === 80 ? 'http' : 'https';
-  const suffix = publicPort === 443 || publicPort === 80 ? '' : `:${publicPort}`;
-  return `${scheme}://${slug}.apps.${domain}${suffix}/`;
-}
+/** Deploys on push: on, and not paused by a rollback. */
+const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
-function appView(a: typeof apps.$inferSelect, deployments?: typeof appDeployments.$inferSelect[]) {
-  const { runtimeEnv, ...rest } = a;
+function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd: _cmd, ...rest } = a;
   return {
     ...rest,
+    ...(x.state ? { state: x.state } : {}),
+    // Plain values only, as this field always was; build_env says which are secret.
+    buildEnv: Object.fromEntries(Object.entries(maskEnv(buildEnv)).flatMap(([k, v]) => v.secret ? [] : [[k, v.value]])),
+    build_env: maskEnv(buildEnv),
     source: maskSource(a.source),
     url: appUrl(a.slug),
     runtime_env: maskEnv(runtimeEnv),
-    ...(deployments ? {
-      deployments: deployments.map((d) => ({ ...d, source: maskSource(d.source), envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot) })),
-    } : {}),
+    health_allow_auth: healthAllowAuth,
+    // The secret is write-only: whether one is set, never it or its ciphertext.
+    access_mode: accessMode,
+    has_access_secret: !!accessSecretEnc,
+    volumes: a.volumes ?? {},
+    auto_deploy: autoDeploys(a),
+    // 'rollback': paused by a rollback, until the next manual deploy or turned back on.
+    auto_deploy_paused_by: autoDeployHold,
+    stopped_at: stoppedAt,
+    // Idle minutes before the VM sleeps until the next request; null = always on.
+    sleep_after_minutes: sleepAfterMinutes ?? null,
+    health: x.health ?? 'unknown',
+    ...(x.deployments ? { deployments: x.deployments.map(deploymentView) } : {}),
   };
+}
+
+type Health = { health: string; detail: string | null };
+const healthOf = async (ids: string[]): Promise<Map<string, Health>> => new Map(ids.length
+  ? (await db.select({ id: appRuntime.appId, health: appRuntime.health, detail: appRuntime.detail }).from(appRuntime).where(inArray(appRuntime.appId, ids)).limit(ids.length)).map((r) => [r.id, { health: r.health, detail: r.detail }])
+  : []);
+
+/**
+ * The state and health of each app that sleeps when idle, from its VM as it is
+ * now: the stored state is the last health pass's, and a VM falls asleep or is
+ * woken between two. One read for all of them. Asleep while it wakes.
+ */
+async function sleepStates(rows: AppRow[], health: Map<string, Health>): Promise<Map<string, { state: AppState; health: string }>> {
+  const may = rows.filter((a) => sleepMinutesOf(a) > 0 && !a.stoppedAt && a.currentSandboxId && a.state !== 'deploying'
+    && health.get(a.id)?.health !== 'unhealthy' && !isRestarting(health.get(a.id)?.detail));
+  if (!may.length) return new Map();
+  const vms = await db.select({ id: sandboxes.id, state: sandboxes.state }).from(sandboxes)
+    .where(and(inArray(sandboxes.id, may.map((a) => a.currentSandboxId!)), isNull(sandboxes.deletedAt))).limit(may.length);
+  const vm = new Map(vms.map((v) => [v.id, v.state]));
+  const out = new Map<string, { state: AppState; health: string }>();
+  for (const a of may) {
+    const s = vm.get(a.currentSandboxId!);
+    if (s === 'stopped') out.set(a.id, { state: 'sleeping', health: 'sleeping' });
+    else if (s === 'running' && (a.state === 'sleeping' || health.get(a.id)?.health === 'sleeping')) {
+      // Just woken: nothing has asked it for its health yet.
+      const h = health.get(a.id)?.health ?? 'unknown';
+      out.set(a.id, { state: 'running', health: h === 'sleeping' ? 'unknown' : h });
+    }
+  }
+  return out;
+}
+
+/** Apps as the API shows them: stored state, health, and whether each sleeps now. */
+async function viewsOf(rows: AppRow[], deployments?: DeploymentRow[]) {
+  const health = await healthOf(rows.map((a) => a.id));
+  const asleep = await sleepStates(rows, health);
+  return rows.map((a) => appView(a, { health: health.get(a.id)?.health, ...asleep.get(a.id), ...(deployments ? { deployments } : {}) }));
+}
+
+/** The app as it is now, for a mutation's response. */
+async function currentView(id: string) {
+  const [a] = await dbGlobal.select().from(apps).where(eq(apps.id, id)).limit(1);
+  return (await viewsOf([a!]))[0]!;
 }
 
 async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) {
@@ -226,12 +294,16 @@ async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) 
 // push with it and we verify the HMAC over the raw body. Root: EDGE_HINT_SECRET,
 // else ADMIN_TOKEN; never a published literal.
 const WEBHOOK_ROOT = resolveAppsRootSecret();
-function gitWebhookSecret(appId: string): string {
-  return createHmac('sha256', WEBHOOK_ROOT).update('app-git-webhook:' + appId).digest('hex').slice(0, 32);
+// A push deploys the app's mounts, so the secret is also bound to them: the
+// one shown to a caller allowed to mount them stops working when they change.
+// An app with none keeps the secret it always had.
+function gitWebhookSecret(a: Pick<AppRow, 'id' | 'volumes'>): string {
+  const mounts = a.volumes && Object.keys(a.volumes).length ? `:volumes:${canonicalJson(a.volumes)}` : '';
+  return createHmac('sha256', WEBHOOK_ROOT).update('app-git-webhook:' + a.id + mounts).digest('hex').slice(0, 32);
 }
 function gitWebhookInfo(a: typeof apps.$inferSelect) {
   if ((a.source as AppSource)?.kind !== 'git') return undefined;
-  return { path: `/v1/apps/${a.id}/git-push`, secret: gitWebhookSecret(a.id), content_type: 'application/json', events: ['push'] };
+  return { path: `/v1/apps/${a.id}/git-push`, secret: gitWebhookSecret(a), content_type: 'application/json', events: ['push'] };
 }
 
 // The spend gates a push must pass, because nothing else on its path asks them
@@ -329,6 +401,31 @@ export function leadingPushRef(head: string): string | null {
   try { return JSON.parse(`"${m[1]}"`); } catch { return null; }
 }
 
+/**
+ * Whether a push deploys the app, and which branch it moved. `tracked` is the
+ * app's branch; blank means the repository's default branch, and only that one
+ * (it used to mean every branch, so a push to any feature branch, or deleting
+ * one, shipped).
+ */
+export function pushTarget(payload: any, tracked: string | undefined): { branch: string; ignored?: undefined } | { ignored: string; branch?: undefined } {
+  const ref = String(payload?.ref ?? '');
+  if (!ref.startsWith('refs/heads/')) return { ignored: ref ? `ref ${ref}` : 'no ref' };
+  const branch = ref.slice('refs/heads/'.length);
+  if (payload.deleted === true || /^0+$/.test(String(payload.after ?? ''))) return { ignored: `branch ${branch} was deleted` };
+  const want = tracked || payload.repository?.default_branch;
+  if (!want) return { ignored: `branch ${branch} (the delivery does not name the default branch; set the app's branch)` };
+  return branch === want ? { branch } : { ignored: `branch ${branch}` };
+}
+
+/** The commit a push moved the branch to, when the delivery was short enough to read it. */
+function pushCommit(payload: any, branch: string): DeployCommit | null {
+  const sha = String(payload.after ?? '');
+  if (!/^[0-9a-f]{40}$/.test(sha)) return null;
+  const head = payload.head_commit;
+  return { sha, branch, message: clip(head?.message, 2000), author: clip(head?.author?.username ?? head?.author?.name, 200) };
+}
+const clip = (v: unknown, n: number): string | null => (typeof v === 'string' && v ? v.slice(0, n) : null);
+
 const gitPushTooLarge = (c: any) =>
   c.json({ error: 'request body too large', code: 'payload_too_large', max_bytes: GIT_PUSH_MAX_BYTES }, 413);
 
@@ -339,8 +436,8 @@ export async function handleGitPush(c: any): Promise<Response> {
   if (!cfgBool(K.APPS_ENABLED)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   const id = c.req.param('id');
   const [app] = await db.select().from(apps).where(and(eq(apps.id, id), sqlExpr`${apps.deletedAt} IS NULL`)).limit(1);
-  if (!app || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
-  const read = await readGitPushBody(c.req.raw, gitWebhookSecret(app.id));
+  if (!app || !appsEnabled(app.orgId) || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
+  const read = await readGitPushBody(c.req.raw, gitWebhookSecret(app));
   if (!read.ok) return gitPushTooLarge(c);
   const sig = c.req.header('x-hub-signature-256') || '';
   const expected = 'sha256=' + read.hmacHex;
@@ -360,35 +457,41 @@ export async function handleGitPush(c: any): Promise<Response> {
     if (ref === null) return gitPushTooLarge(c);
     payload = { ref };
   }
-  const branch = String(payload.ref || '').replace('refs/heads/', '');
-  const wantRef = (app.source as any).ref || '';
-  if (wantRef && branch && branch !== wantRef) return c.json({ ok: true, ignored: `branch ${branch}` });
+  const push = pushTo(app, payload);
+  if (push.ignored) return c.json({ ok: true, ignored: push.ignored });
+  const branch = push.branch!;
   const refused = await gitPushSpendRefusal(app);
   if (refused) {
     console.warn(`[apps] webhook redeploy ${app.id} refused for org ${app.orgId}: ${refused.body.code}`);
     return c.json(refused.body, refused.status);
   }
-  // Deploy as the app owner (org-scoped, same as a normal redeploy).
-  const auth = { orgId: app.orgId, role: 'org', userId: null, apiKeyId: 'git-webhook' } as unknown as AuthCtx;
-  void deploy(auth, app.id).catch((e) => console.warn(`[apps] webhook redeploy ${app.id} failed: ${e?.message ?? e}`));
-  return c.json({ ok: true, deploying: true, branch: branch || null });
+  // A delivery too long to keep does not say which commit: ask the repository,
+  // and failing that the build takes the branch as it finds it.
+  const commit = pushCommit(payload, branch) ?? await resolveCommit(app.orgId, app.source).catch(() => null);
+  return refusals(c, () => act(app.id, async (x) => {
+    // The commit is of the repository that was pushed to.
+    const now = pushTo(x.app, payload, app.source);
+    if (now.ignored) return c.json({ ok: true, ignored: now.ignored });
+    // Its signature covers the mounts the app had, and no others.
+    if (!sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
+    return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ by: null, trigger: 'push', createdBy: null, commit })) });
+  }));
+}
+
+/** Whether a push (to the repository of `from`) deploys the app, and which branch it moved. */
+function pushTo(app: AppRow, payload: any, from: AppSource = app.source): ReturnType<typeof pushTarget> {
+  if (app.source.kind !== 'git' || from.kind !== 'git' || app.source.repo !== from.repo) return { ignored: 'the app is built from something else now' };
+  if (!autoDeploys(app)) return { ignored: app.autoDeployHold ? 'auto-deploy is paused since a rollback' : 'auto-deploy is off' };
+  if (app.stoppedAt) return { ignored: 'the app is stopped' };
+  return pushTarget(payload, app.source.ref);
 }
 
 // Defense-in-depth gate — even though server.ts 404s the whole namespace when
 // the flag is off, re-check per request so a misconfigured mount can't leak.
 function gate(c: any): Response | null {
   const auth = c.get('auth') as AuthCtx;
-  if (!appsEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'no such route', code: 'not_found' }, 404);
+  if (!appsEnabled(auth.orgId)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   return null;
-}
-
-// Drive a mounted route in-process as `auth` (mirrors authMiddleware). Same
-// helper rollout.ts uses; kept local so nothing else depends on it.
-async function loopback(route: Hono<any>, auth: AuthCtx, method: string, path: string): Promise<Response> {
-  const w = new Hono();
-  w.use('*', async (cc: any, n: any) => { cc.set('auth', auth); await n(); });
-  w.route('/', route);
-  return Promise.resolve(w.request(path, { method }));
 }
 
 async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefined; auth: AuthCtx; id: string }> {
@@ -400,33 +503,191 @@ async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefi
   return { app, auth, id };
 }
 
-const CreateBody = z.object({
-  slug: z.string().min(1).max(63).regex(/^[a-z0-9][a-z0-9-]*$/, 'DNS label: lowercase alnum + hyphen, must start alnum'),
-  name: z.string().max(128).optional(),
-  source: SourceZ.optional(),
-  port: z.number().int().min(1).max(65535),
-  health_path: z.string().min(1).max(512).default('/'),
-  build_env: EnvInZ.optional(),
-  runtime_env: EnvInZ.optional(),
-  cpu: z.number().int().min(1).max(16).optional(),
-  ram_mb: z.number().int().min(128).max(32768).optional(),
-  disk_gb: z.number().int().min(1).max(100).optional(),
-  region: z.string().min(1).max(64).optional(),
+/** The answer to what needs the app's VM, when it has none. */
+const noVm = async (app: AppRow) => ({ error: (await liveRelease(app))?.siteId ? 'a static site has no VM: nothing runs in it, and nothing is logged' : 'the app has no live release yet', code: 'not_running' });
+
+/** One word of a command: a NUL cannot be carried in an argv. */
+const execWord = (max: number) => z.string().max(max).refine((s) => !s.includes('\0'), 'must not contain NUL');
+const ExecBody = z.object({
+  cmd: z.array(execWord(4096)).min(1).max(64).refine((a) => a[0] !== '', 'the first word is the program to run; it must not be empty'),
+  cwd: execWord(1024).min(1).optional(),
+  env: z.record(EnvKeyZ, execWord(8192))
+    .refine((o) => Object.keys(o).length <= 64, 'at most 64 env vars').optional(),
+  timeout_ms: z.number().int().min(100).max(MAX_EXEC_TIMEOUT_MS).default(30_000),
 });
 
-// Plain build_env → string map for storage (build args are not secret at rest).
-const plainEnv = (env?: Record<string, { value: string; secret?: boolean }>): Record<string, string> =>
-  Object.fromEntries(Object.entries(env ?? {}).map(([k, v]) => [k, v.value]));
+/** Scale to zero: idle minutes before the VM sleeps (at most a day); 0 or null = always on. Kept but without effect on a static site: it has no VM. */
+const SleepZ = z.number().int().min(0).max(1440).nullable().optional();
+const sleepIn = (v: number | null | undefined): number | null => (v ? v : null);
+
+/**
+ * Not taken yet, and said so: left out of the schema it would be dropped, and
+ * the deploy would go live without the command its caller asked for.
+ */
+const ReleaseCmdZ = z.never({ message: 'this API does not take a release command yet' }).optional();
+
+/** A static site needs no port; the field keeps a value for the release config. */
+const STATIC_PORT = 80;
+/** Upload URLs for static sites, per org: well above any deploy pipeline. */
+const STATIC_PRESIGN_PACE = Object.freeze({ ratePerS: 1 / 10, burst: 30 });
+const STATIC_PRESIGN_S = 900;
+const FOREIGN_UPLOAD = { error: 'static bundle key does not belong to this organization', code: 'bad_request' } as const;
+const UPLOAD_GONE = { error: 'this upload has expired; upload the folder again', code: 'upload_expired' } as const;
+
+const CreateBody = z.object({
+  slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
+    .regex(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/, 'lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
+  name: z.string().max(128).optional(),
+  source: SourceZ.optional(),
+  // Required unless the source is static.
+  port: z.number().int().min(1).max(65535).optional(),
+  health_path: z.string().min(1).max(512).default('/'),
+  health_allow_auth: z.boolean().optional(),
+  release_cmd: ReleaseCmdZ,
+  auto_deploy: z.boolean().optional(),
+  build_env: EnvInZ.optional(),
+  runtime_env: EnvInZ.optional(),
+  // The least of each is tooSmall's to say (apps/size.ts).
+  cpu: z.number().int().max(16).optional(),
+  ram_mb: z.number().int().max(32768).optional(),
+  disk_gb: z.number().int().max(100).optional(),
+  region: z.string().min(1).max(64).optional(),
+  sleep_after_minutes: SleepZ,
+  access_mode: z.enum(APP_ACCESS_MODES).optional(),
+  access_secret: z.string().min(8).max(512).nullable().optional(),
+  // {"/data": {"volume", "read_only", "subdir"}}: checked by apps/volumes.ts.
+  volumes: z.unknown().optional(),
+}).superRefine((b, ctx) => {
+  if (b.port === undefined && b.source?.kind !== 'static') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
+});
+
+const PatchBody = z.object({
+  name: z.string().max(128).nullable().optional(),
+  source: SourceZ.optional(),
+  port: z.number().int().min(1).max(65535).optional(),
+  runtime_env: EnvEditZ.optional(),
+  build_env: EnvEditZ.optional(),
+  // replace (the default): a plain variable the edit does not name is removed.
+  // merge: only the variables it names change (apps/env.ts patchEnv).
+  env_mode: z.enum(['replace', 'merge']).optional(),
+  health_path: z.string().min(1).max(512).optional(),
+  health_allow_auth: z.boolean().optional(),
+  release_cmd: ReleaseCmdZ,
+  auto_deploy: z.boolean().optional(),
+  cpu: z.number().int().max(16).nullable().optional(),
+  ram_mb: z.number().int().max(32768).nullable().optional(),
+  disk_gb: z.number().int().max(100).nullable().optional(),
+  sleep_after_minutes: SleepZ,
+  access_mode: z.enum(APP_ACCESS_MODES).optional(),
+  access_secret: z.string().min(8).max(512).nullable().optional(),
+  // Replaces the app's mounts; {} or null removes them all.
+  volumes: z.unknown().optional(),
+});
+
+class AppStopped extends Error { constructor(message = 'the app was stopped meanwhile') { super(message); } }
+const movedOn = () => new AppStopped('the app was stopped or given a new release meanwhile');
+/** A stop that came while the request waited (for a repository, or its own body) is not undone by it. */
+function notStoppedSince(asked: AppRow, now: AppRow): void {
+  if (now.stoppedAt && now.stoppedAt.getTime() !== asked.stoppedAt?.getTime()) throw new AppStopped();
+}
+
+/** Fields of a PATCH that no release has. */
+const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'access_mode', 'access_secret']);
+
+/** Why an access edit cannot be saved. */
+class AccessRefused extends Error {
+  constructor(readonly code: 'access_secret_required' | 'access_secret_unused' | 'access_secret_invalid', message: string) { super(message); }
+}
+
+type StoredAccess = Pick<AppRow, 'accessMode' | 'accessSecretEnc'>;
+const PUBLIC: StoredAccess = { accessMode: 'public', accessSecretEnc: null };
+const ruleOf = (a: StoredAccess) => accessRule({ mode: a.accessMode, secretEnc: a.accessSecretEnc ?? null });
+
+/**
+ * What an edit makes of the app's access, or null when the rule stays what it
+ * was: the same secret sent again would only be sealed anew. `public` keeps no
+ * secret. `password` and `token` need one, sent now or already stored; a secret
+ * sent without one of them is refused rather than silently dropped.
+ */
+function accessEdit(stored: StoredAccess, edit: { access_mode?: AppRow['accessMode']; access_secret?: string | null }): StoredAccess | null {
+  if (edit.access_mode === undefined && edit.access_secret === undefined) return null;
+  const mode = edit.access_mode ?? stored.accessMode;
+  let next = PUBLIC;
+  if (mode === 'public') {
+    if (typeof edit.access_secret === 'string') throw new AccessRefused('access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
+  } else {
+    const secret = edit.access_secret === undefined ? openSecret(stored.accessSecretEnc ?? null) : edit.access_secret;
+    if (secret === null) throw new AccessRefused('access_secret_required', `access_mode '${mode}' needs an access_secret`);
+    if (mode === 'token' && !fitsHeader(secret)) {
+      throw new AccessRefused('access_secret_invalid', 'a token is sent in a request header: use printable ASCII, with no space at either end'
+        + (edit.access_secret === undefined ? '; the stored password is not that, so send an access_secret' : ''));
+    }
+    next = { accessMode: mode, accessSecretEnc: edit.access_secret === undefined ? stored.accessSecretEnc : encrypt(secret) };
+  }
+  return ruleOf(next) === ruleOf(stored) ? null : next;
+}
+
+/** The refusal for a source a deploy could never build, or null. */
+function sourceRefusal(auth: AuthCtx, source: SourceIn | undefined) {
+  const unpinned = unpinnedImage(source);
+  if (unpinned) return unpinned;
+  if (source?.kind === 'static' && isForeignUpload(auth, source.bundle_s3_key)) return FOREIGN_UPLOAD;
+  return source?.kind === 'source' && isForeignBuildContextKey(auth, source.context_s3_key) ? FOREIGN_CONTEXT_KEY : null;
+}
+
+/**
+ * The refusal for a repository URL with more in it than an address, or null.
+ * The URL is in every response, so an access token has fields of its own. On an
+ * edit or a deploy it is asked of what the app would have afterwards.
+ */
+const repoRefusal = (source: SourceIn | AppSource | undefined) =>
+  source?.kind !== 'git' || plainRepoUrl(source.repo) === source.repo ? null : {
+    error: 'the repository URL must not carry a user, a password, a query or a fragment', code: 'bad_source',
+    hint: 'Set source.repo to the plain clone address. Send an access token as source.token, or use source.connection_id. Name a branch with source.ref.',
+  };
+
+/**
+ * What a handler's work can refuse with, as a response: a source that does not
+ * resolve, an app deleted under it, an edit that names a key with no value.
+ */
+async function refusals(c: any, work: () => Promise<Response>): Promise<Response> {
+  try { return await work(); }
+  catch (e) {
+    if (e instanceof GitSourceError) return c.json({ error: e.message, code: e.code }, e.status);
+    if (e instanceof Refused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
+    if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
+    if (e instanceof AppStopped) return c.json({ error: e.message, code: 'app_stopped' }, 409);
+    if (e instanceof SourceMoving) return c.json({ error: e.message, code: 'source_changed' }, 409);
+    if (e instanceof RestoreRefused) return c.json({ error: e.message, code: 'restore_refused' }, 409);
+    if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
+    if (e instanceof AccessRefused) return c.json({ error: e.message, code: e.code }, 400);
+    if (e instanceof AppVolumeRefusal) return c.json(e.body, e.status);
+    throw e;
+  }
+}
+
+/** Answer for a release just queued: at once, or with ?wait_for_state=live once it ended. */
+async function queued(c: any, d: DeploymentRow, extra: Record<string, unknown> = {}): Promise<Response> {
+  if (c.req.query('wait_for_state') !== 'live') return c.json({ queued: true, ...extra, deployment: deploymentRef(d) }, 202);
+  const end = await waitForEnd(d.id);
+  return c.json({ ...deploymentRef(end), error: end.errorMessage, ...extra, deployment: deploymentRef(end) }, end.status === 'live' ? 200 : 502);
+}
 
 export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
-  .post('/', async (c) => {
+  .post('/', (c) => refusals(c, async () => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     const body = CreateBody.parse(await c.req.json());
-    const unpinned = unpinnedImage(body.source);
-    if (unpinned) return c.json(unpinned, 400);
-    if (body.source?.kind === 'source' && isForeignBuildContextKey(auth, body.source.context_s3_key)) return c.json(FOREIGN_CONTEXT_KEY, 400);
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source) ?? tooSmall(body);
+    if (bad) return c.json(bad, 400);
+    const access = accessEdit(PUBLIC, body) ?? PUBLIC;
+    // Its template and its VM are made by this control plane, where the app's
+    // releases live; another region's would be asked without this caller's credentials.
+    if (body.region && !servedHere(body.region)) {
+      return c.json({ error: `apps cannot run in region '${body.region}' from here yet; leave region out`, code: 'region_unsupported' }, 400);
+    }
+    const volumes = await appVolumes(auth, parseAppVolumes(body.volumes));
 
     // Per-org live-app quota.
     if (auth.role !== 'admin') {
@@ -446,63 +707,88 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // an app-enabled org squat another org's hostname and receive its traffic
     // and cookies. Reject the collision here so no new one can form.
     //
-    // Racy by construction (two orgs claiming the same new slug in the same
-    // instant both pass this check), but lookupAppRoute fails closed on an
-    // ambiguous slug, so the race degrades to "neither routes" rather than
-    // "the wrong one routes". A global unique index is the durable fix and
-    // wants its own expand-only migration.
+    // Two orgs claiming the same new slug in the same instant both pass this
+    // check; apps_live_slug_uniq (migrations/2026-12-21) then fails the second
+    // insert, answered with the same 409 below.
     // A slug another org DELETED stays theirs for SLUG_HOLD_DAYS: its
     // <slug>.apps.<domain> sits in their links, OAuth redirect URIs and
     // webhook registrations elsewhere, and a new owner claiming it at once
     // would receive that traffic (review 2026-11-16).
     const [taken] = await db.execute(sqlExpr`
       SELECT org_id FROM apps
-       WHERE slug = lower(${body.slug}) AND org_id <> ${auth.orgId}
+       WHERE lower(slug) = lower(${body.slug}) AND org_id <> ${auth.orgId}
          AND (deleted_at IS NULL OR deleted_at > now() - make_interval(days => ${SLUG_HOLD_DAYS}))
        LIMIT 1`) as any[];
     if (taken) {
       return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
     }
 
+    const source = body.source && sealSource(body.source);
+    if (await uploadGone(null, source)) return c.json(UPLOAD_GONE, 409);
     const id = `app_${ulid()}`;
+    let d: DeploymentRow | null;
     try {
-      await db.insert(apps).values({
+      // With deploy #1 when a source was given. A repository or branch that is
+      // not there is the answer to this request, not a release that fails a
+      // moment later; refused, there is no app, and its slug is free.
+      d = await createApp({
         id, orgId: auth.orgId, slug: body.slug, name: body.name ?? null,
-        source: (sealSource(body.source) ?? { kind: 'image', image: '' }) as AppSource,
-        buildEnv: plainEnv(body.build_env),
-        runtimeEnv: encEnv(body.runtime_env),
-        port: body.port, healthPath: body.health_path,
+        source: source ?? { kind: 'image', image: '' },
+        buildEnv: sealEnv(body.build_env),
+        runtimeEnv: sealEnv(body.runtime_env),
+        port: body.port ?? STATIC_PORT, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
+        autoDeploy: body.auto_deploy ?? true,
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
-        region: body.region ?? null,
+        region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes),
+        ...access,
         state: 'created', createdBy: auth.userId ?? null,
-      });
-    } catch (e: any) {
-      if (e?.code === '23505') return c.json({ error: `slug '${body.slug}' already in use in this org`, code: 'slug_taken' }, 409);
+      }, source ? { by: auth, createdBy: auth.userId ?? null } : null);
+    } catch (e) {
+      // This org's own index or the global one: the answer does not say which org holds it.
+      if (isUniqueViolation(e)) return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
       throw e;
     }
     await audit(auth, 'app.create', id, c);
-
-    // Deploy #1 when a source was given. ?wait_for_state=live blocks until the
-    // rollout finishes; otherwise it runs in the background.
-    if (body.source) {
-      const wait = c.req.query('wait_for_state') === 'live';
-      if (wait) {
-        const dpl = await deploy(auth, id);
-        const [app] = await db.select().from(apps).where(eq(apps.id, id)).limit(1);
-        return c.json({ ...appView(app!), deployment: { id: dpl.id, seq: dpl.seq, status: dpl.status, error: dpl.errorMessage } }, dpl.status === 'live' ? 201 : 502);
-      }
-      void deploy(auth, id).catch((e) => console.warn(`[apps] deploy#1 ${id} failed: ${e?.message ?? e}`));
-    }
-    const [app] = await db.select().from(apps).where(eq(apps.id, id)).limit(1);
-    return c.json(appView(app!), 201);
-  })
+    // ?wait_for_state=live holds the answer until it ended.
+    if (!d) return c.json(await currentView(id), 201);
+    if (c.req.query('wait_for_state') !== 'live') return c.json({ ...await currentView(id), deployment: deploymentRef(d) }, 201);
+    const end = await waitForEnd(d.id);
+    return c.json({ ...await currentView(id), deployment: { ...deploymentRef(end), error: end.errorMessage } }, end.status === 'live' ? 201 : 502);
+  }))
 
   .get('/', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
-    const rows = await db.select().from(apps).where(and(orgScope(auth, apps), sqlExpr`${apps.deletedAt} IS NULL`))
+    const rows = await db.select().from(apps).where(and(orgScope(auth, apps), isNull(apps.deletedAt)))
       .orderBy(desc(apps.createdAt)).limit(200);
-    return c.json(rows.map((a) => appView(a)));
+    return c.json(await viewsOf(rows));
+  })
+
+  // An upload URL for a static site's .tar.gz (apps/siteUpload.ts). The key names
+  // this org: create, deploy and the worker refuse it from any other. It can be
+  // deployed for most of a day, then the upload is deleted. `size_bytes` binds the
+  // URL to an upload of that size; without it the store takes any, and one that
+  // is too large is only refused when it is unpacked.
+  .post('/static/presign', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    if (auth.role !== 'admin') {
+      const d = rateCheck(`static-presign:${auth.orgId}`, STATIC_PRESIGN_PACE.ratePerS, STATIC_PRESIGN_PACE.burst);
+      if (!d.ok) {
+        c.header('retry-after', String(d.retryAfterS));
+        return c.json({ error: 'too many uploads requested, try again shortly', code: 'rate_limited' }, 429);
+      }
+    }
+    const { size_bytes: size } = z.object({ size_bytes: z.number().int().min(1).optional() }).parse(await c.req.json().catch(() => ({})) ?? {});
+    if (size !== undefined && size > MAX_STATIC_BUNDLE_BYTES) {
+      return c.json({ error: `the upload is ${Math.ceil(size / 1024 ** 2)} MiB; the limit is ${MAX_STATIC_BUNDLE_BYTES / 1024 ** 2} MiB`, code: 'upload_too_large', max_bytes: MAX_STATIC_BUNDLE_BYTES }, 413);
+    }
+    const cfg = s3Cfg();
+    if (!cfg) return c.json({ error: 'static sites need object storage (PT_S3_* not configured)', code: 'unavailable' }, 503);
+    const key = uploadKey(String(auth.orgId ?? ''));
+    const url = await presignObjectUrl(clientS3Cfg(cfg), await bucketKey(cfg, key), { method: 'PUT', expiresIn: STATIC_PRESIGN_S, contentLength: size });
+    await writeAudit(c, 'app.upload_presigned', { resourceType: 'app', metadata: { bundle_s3_key: key } });
+    return c.json({ key, upload_url: url, expires_in_s: STATIC_PRESIGN_S });
   })
 
   // ── Git connections (org-level, reusable across apps) ─────────────────────
@@ -510,6 +796,23 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // A git app references one via source.connection_id; the actual clone token is
   // resolved FRESH at build time (PAT decrypt / App installation-token mint).
   // Static '/connections' outranks the '/:id' param route in Hono's router.
+  // The newest releases of every app of the org, each with the app it is of. Static, like
+  // '/connections': it outranks '/:id'.
+  .get('/deployments', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    // Through the org's apps: releases are indexed by app, not by org.
+    const mine = await db.select().from(apps).where(and(eq(apps.orgId, auth.orgId), isNull(apps.deletedAt))).limit(1000);
+    if (!mine.length) return c.json([]);
+    const rows = await db.select().from(appDeployments).where(inArray(appDeployments.appId, mine.map((a) => a.id)))
+      .orderBy(desc(appDeployments.createdAt)).limit(100);
+    const byId = new Map(mine.map((a) => [a.id, a]));
+    return c.json(rows.map((d) => {
+      const a = byId.get(d.appId)!;
+      return { ...deploymentView(d), app: { id: a.id, slug: a.slug, name: a.name, state: a.state } };
+    }));
+  })
+
   .post('/connections', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
@@ -591,87 +894,131 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // scopes) and an apps:write key still see it.
     const hook = gitWebhookInfo(app);
     const auth = c.get('auth') as AuthCtx;
-    const canWrite = !Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write');
-    return c.json({ ...appView(app, deployments), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook });
+    // A push deploys the app's mounts: the secret also needs the scope to mount them.
+    const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);
+    const [view] = await viewsOf([app], deployments);
+    return c.json({ ...view!, git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook });
   })
 
-  // PATCH — edit name/env/shape. An env change triggers a redeploy (v1: always
-  // correct; a running VM's boot-time env is immutable).
-  .patch('/:id', async (c) => {
+  // PATCH: edit the app. Anything a release is made from queues one, which
+  // never changes the running release: it keeps serving as it was until then.
+  .patch('/:id', (c) => refusals(c, async () => {
+    const g = gate(c); if (g) return g;
+    const { app: found, auth } = await loadApp(c);
+    if (!found) return c.json({ error: 'app not found' }, 404);
+    const body = PatchBody.parse(await c.req.json());
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source) ?? tooSmall(body);
+    if (bad) return c.json(bad, 400);
+    const merge = body.env_mode === 'merge';
+    const volumes = body.volumes !== undefined ? await appVolumes(auth, parseAppVolumes(body.volumes)) : undefined;
+    // Made to the app as it then is: two people each adding a variable both keep theirs.
+    let slept = false;
+    const done = await act(found.id, async (x) => {
+      const { app } = x;
+      const source = body.source && sealSource(body.source, app.source);
+      const bad = repoRefusal(source ?? app.source);
+      if (bad) return c.json(bad, 400);
+      const moved = !!source && !sameAs(source, app.source);
+      if (moved && await uploadGone(app.id, source, x.tx)) return c.json(UPLOAD_GONE, 409);
+      const access = accessEdit(app, body);
+      // Only the access was sent, and it is what the app has.
+      if (!access && Object.keys(body).every((k) => k === 'access_mode' || k === 'access_secret')) return { d: null, access };
+      // A new source is checked before it is saved, as on create.
+      if (moved) { notStoppedSince(found, app); await x.commitOf(source); }
+      await x.save({
+        ...(body.name !== undefined ? { name: body.name } : {}),
+        ...(source ? { source } : {}),
+        ...(body.port !== undefined ? { port: body.port } : {}),
+        ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}),
+        ...(body.health_allow_auth !== undefined ? { healthAllowAuth: body.health_allow_auth } : {}),
+        ...(body.cpu !== undefined ? { cpu: body.cpu } : {}),
+        ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}),
+        ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}),
+        ...(volumes !== undefined ? { volumes } : {}),
+        ...(body.sleep_after_minutes !== undefined ? { sleepAfterMinutes: sleepIn(body.sleep_after_minutes) } : {}),
+        ...(body.build_env !== undefined ? { buildEnv: merge ? patchEnv(app.buildEnv, body.build_env) : editEnv(app.buildEnv, body.build_env) } : {}),
+        ...(body.runtime_env !== undefined ? { runtimeEnv: merge ? patchEnv(app.runtimeEnv, body.runtime_env) : editEnv(app.runtimeEnv, body.runtime_env) } : {}),
+        // Choosing it yourself ends a rollback's pause, either way.
+        ...(body.auto_deploy !== undefined ? { autoDeploy: body.auto_deploy, autoDeployHold: null } : moved ? { autoDeployHold: null } : {}),
+        ...access,
+      });
+      // Deploys on push back on: a push mounts the app's volumes.
+      const refused = autoDeploys(x.app) && !autoDeploys(app) && volumeScopeRefusal(auth, x.app.volumes);
+      if (refused) throw refused;
+      // The live VM is given the policy after this, in place. Always on from now, it must also be up: no
+      // visit will wake it. The owner asked for that, so it is not one of the monitor's recoveries, which run out.
+      slept = sleepMinutesOf(app) !== sleepMinutesOf(x.app) && !x.app.stoppedAt && !!x.app.currentSandboxId;
+      if (slept && sleepMinutesOf(x.app) === 0) await markRestarting(x.app.id, x.tx);
+      if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k))) return { d: null, access };
+      const d = await shipEdit(x, auth, moved);
+      // Not shipped yet, but the next release mounts the app's volumes with this edit in it.
+      if (!d) await admitAppVolumes(app.orgId, auth, mountsOf(x.app.source, x.app), x.tx);
+      return { d, access };
+    });
+    if (done instanceof Response) return done;
+    const { d, access } = done;
+    // Access is the proxy's, not a release's: it applies from the next request, and
+    // to sockets already open. Before anything else that could fail after the commit.
+    if (access) accessChanged(found, APP_ACCESS_CHANGED);
+    await audit(auth, 'app.update', found.id, c);
+    if (slept) { await carryOut(found.id); await refreshAppState(found.id); }
+    if (!d) return c.json({ ...await currentView(found.id), redeploy_queued: false });
+    if (c.req.query('wait_for_state') === 'live') {
+      const end = await waitForEnd(d.id);
+      return c.json({ ...await currentView(found.id), redeployed: true, redeploy_queued: true, deployment: { ...deploymentRef(end), error: end.errorMessage } });
+    }
+    return c.json({ ...await currentView(found.id), redeploy_queued: true, deployment: deploymentRef(d) });
+  }))
+
+  .delete('/:id', (c) => refusals(c, async () => {
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const body = z.object({
-      name: z.string().max(128).nullable().optional(),
-      runtime_env: EnvInZ.optional(),
-      build_env: EnvInZ.optional(),
-      health_path: z.string().min(1).max(512).optional(),
-      cpu: z.number().int().min(1).max(16).nullable().optional(),
-      ram_mb: z.number().int().min(128).max(32768).nullable().optional(),
-      disk_gb: z.number().int().min(1).max(100).nullable().optional(),
-    }).parse(await c.req.json());
-    const set: Record<string, unknown> = { updatedAt: new Date() };
-    let needsRedeploy = false;
-    if (body.name !== undefined) set.name = body.name;
-    if (body.health_path !== undefined) { set.healthPath = body.health_path; needsRedeploy = true; }
-    if (body.cpu !== undefined) { set.cpu = body.cpu; needsRedeploy = true; }
-    if (body.ram_mb !== undefined) { set.ramMb = body.ram_mb; needsRedeploy = true; }
-    if (body.disk_gb !== undefined) { set.diskGb = body.disk_gb; needsRedeploy = true; }
-    if (body.build_env !== undefined) { set.buildEnv = plainEnv(body.build_env); needsRedeploy = true; }
-    if (body.runtime_env !== undefined) { set.runtimeEnv = encEnv(body.runtime_env); needsRedeploy = true; }
-    await db.update(apps).set(set).where(eq(apps.id, app.id));
-    await audit(auth, 'app.update', app.id, c);
-    if (needsRedeploy && app.currentSandboxId) {
-      const wait = c.req.query('wait_for_state') === 'live';
-      if (wait) { const dpl = await deploy(auth, app.id); return c.json({ redeployed: true, deployment: { id: dpl.id, seq: dpl.seq, status: dpl.status, error: dpl.errorMessage } }); }
-      void deploy(auth, app.id).catch((e) => console.warn(`[apps] redeploy ${app.id} failed: ${e?.message ?? e}`));
-    }
-    const [updated] = await db.select().from(apps).where(eq(apps.id, app.id)).limit(1);
-    return c.json({ ...appView(updated!), redeploy_queued: needsRedeploy && !!app.currentSandboxId });
-  })
-
-  .delete('/:id', async (c) => {
-    const g = gate(c); if (g) return g;
-    const { app, auth } = await loadApp(c);
-    if (!app) return c.json({ error: 'app not found' }, 404);
-    // DESTROY(app-delete): the apps row; the backing sandbox is detached, not tombstoned, here.
-    await db.update(apps).set({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null, updatedAt: new Date() }).where(eq(apps.id, app.id));
-    // Tear down the live VM (best-effort — reconciler reaps a leak).
-    if (app.currentSandboxId) {
-      const { sandboxesRoute } = await import('./sandboxes');
-      // DESTROY(app-delete-vm): the owner deleted the app; its live VM goes with it.
-      await loopback(sandboxesRoute, auth, 'DELETE', `/${app.currentSandboxId}`).catch(() => {});
-    }
-    // Reap the app's per-deployment templates (each a multi-GB rootfs kept as a
-    // rollback target). With the app gone there's nothing to roll back to, so
-    // leaving them would leak storage. Best-effort; DELETE deprecates + GCs CAS.
-    const tpls = await db.selectDistinct({ templateId: appDeployments.templateId }).from(appDeployments)
-      .where(eq(appDeployments.appId, app.id));
-    const { templatesRoute } = await import('./templates');
-    for (const { templateId } of tpls) {
-      if (templateId) await loopback(templatesRoute, auth, 'DELETE', `/${templateId}`).catch(() => {});
-    }
+    // DESTROY(app-delete): the apps row; its VMs and templates are deleted by the deploy worker (app-retire-vm).
+    // In one with what is under way then: a deploy is there already, and this ends it and says so, or it finds no app.
+    // And with its custom domains: a soft delete fires no ON DELETE CASCADE, and a hostname left behind would be held
+    // by an app that no longer exists.
+    const { pending, hostnames } = await act(app.id, async (x) => {
+      await x.save({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null });
+      return { hostnames: await x.dropDomains(), pending: await pendingIds(app.id, x.tx) };
+    });
+    // The proxy is told once it is committed.
+    accessChanged(app, APP_DELETED);
+    for (const hostname of hostnames) evictDomainRoute(hostname, app.id);
+    // From here no release can go live: the switch refuses a deleted app. Its
+    // releases are cancelled and everything they hold is deleted, retried until
+    // it is gone. A control plane that dies between the two statements leaves
+    // the rest to the worker's sweep.
+    await releaseDeletedApp(app.id);
     await audit(auth, 'app.delete', app.id, c);
-    return c.json({ id: app.id, state: 'deleted' });
-  })
+    return c.json({ id: app.id, state: 'deleted', ...await mayHaveRun(pending) });
+  }))
 
-  // Trigger a new release (blue-green). Optional {source} overrides the app's.
-  .post('/:id/deploy', async (c) => {
+  // Deploy. Optional {source} replaces the app's. Git: the branch's commit now.
+  .post('/:id/deploy', (c) => refusals(c, async () => {
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const body = z.object({ source: SourceZ.optional() }).parse(await c.req.json().catch(() => ({})));
-    const unpinned = unpinnedImage(body.source);
-    if (unpinned) return c.json(unpinned, 400);
-    if (body.source?.kind === 'source' && isForeignBuildContextKey(auth, body.source.context_s3_key)) return c.json(FOREIGN_CONTEXT_KEY, 400);
-    const sealed = sealSource(body.source);
-    if (sealed) await db.update(apps).set({ source: sealed as AppSource, updatedAt: new Date() }).where(eq(apps.id, app.id));
+    const body = z.object({ source: SourceZ.optional(), release_cmd: ReleaseCmdZ }).parse(await c.req.json().catch(() => ({})));
+    const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
+    if (bad) return c.json(bad, 400);
+    const d = await act(app.id, async (x) => {
+      notStoppedSince(app, x.app);
+      const source = body.source ? sealSource(body.source, x.app.source) : x.app.source;
+      const bad = repoRefusal(source);
+      if (bad) return c.json(bad, 400);
+      if (source.kind === 'image' && !source.image) return null;
+      if (await uploadGone(x.app.id, source, x.tx)) return c.json(UPLOAD_GONE, 409);
+      const commit = await x.commitOf(source);
+      // Deploying by hand starts a stopped app and ends a rollback's pause.
+      await x.save({ source, stoppedAt: null, autoDeployHold: null });
+      return x.queue({ by: auth, trigger: 'manual', createdBy: auth.userId ?? null, commit });
+    });
+    if (d instanceof Response) return d;
+    if (!d) return c.json({ error: 'the app has nothing to deploy; set its source first', code: 'no_source' }, 409);
     await audit(auth, 'app.deploy', app.id, c);
-    const wait = c.req.query('wait_for_state') === 'live';
-    if (wait) { const dpl = await deploy(auth, app.id, { source: sealed }); return c.json({ id: dpl.id, seq: dpl.seq, status: dpl.status, error: dpl.errorMessage }, dpl.status === 'live' ? 200 : 502); }
-    void deploy(auth, app.id, { source: sealed }).catch((e) => console.warn(`[apps] deploy ${app.id} failed: ${e?.message ?? e}`));
-    return c.json({ queued: true }, 202);
-  })
+    return queued(c, d);
+  }))
 
   .get('/:id/deployments', async (c) => {
     const g = gate(c); if (g) return g;
@@ -679,83 +1026,484 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!app) return c.json({ error: 'app not found' }, 404);
     const rows = await db.select().from(appDeployments).where(eq(appDeployments.appId, app.id))
       .orderBy(desc(appDeployments.seq)).limit(200);
-    return c.json(rows.map((d) => ({ ...d, source: maskSource(d.source), envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot) })));
+    return c.json(rows.map(deploymentView));
   })
 
   .get('/:id/deployments/:d', async (c) => {
     const g = gate(c); if (g) return g;
+    const { d } = await loadRelease(c);
+    if (!d) return c.json({ error: 'deployment not found' }, 404);
+    return c.json({ ...deploymentView(d), build_logs: await buildLogOf(d) });
+  })
+
+  // A release's log after ?cursor=: the build's output, then the app's own when
+  // its health check failed. Poll it with the cursor it returned until `done`.
+  .get('/:id/deployments/:d/logs', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { d } = await loadRelease(c);
+    if (!d) return c.json({ error: 'deployment not found' }, 404);
+    // `d` was read before the log: a release that was over then has written all of it.
+    const page = logPage(await buildLogOf(d), Number(c.req.query('cursor') ?? 0));
+    // A cancelled one gets the last of its build's output when that has stopped (worker.ts closeAbandonedBuild).
+    // One that had a VM had finished building.
+    const closing = d.status === 'cancelled' && !d.sandboxId && !d.vmRetiredAt;
+    return c.json({ ...page, done: !closing && !(PENDING as string[]).includes(d.status) });
+  })
+
+  // Stop a release that has not begun to switch.
+  .post('/:id/deployments/:d/cancel', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app, d, auth } = await loadRelease(c);
+    if (!app || !d) return c.json({ error: 'deployment not found' }, 404);
+    if (!await cancelDeploy(d)) {
+      const [now] = await db.select().from(appDeployments).where(eq(appDeployments.id, d.id)).limit(1);
+      const switching = now && (PENDING as string[]).includes(now.status);
+      return c.json({ error: switching ? 'the deploy is already switching to the new release' : `the deploy is already ${now?.status ?? 'over'}`, code: 'not_cancellable', status: now?.status }, 409);
+    }
+    await audit(auth, 'app.deploy.cancel', app.id, c);
+    return c.json({ deployment: { id: d.id, seq: d.seq, status: 'cancelled' }, ...await mayHaveRun([d.id]) }, 202);
+  })
+
+  // Go back to an earlier release: its code, environment and shape become the
+  // app's, so the next change builds on it, and pushes wait until the owner
+  // deploys by hand or turns auto-deploy back on.
+  .post('/:id/rollback', (c) => refusals(c, async () => {
+    const g = gate(c); if (g) return g;
+    const { app: found, auth } = await loadApp(c);
+    if (!found) return c.json({ error: 'app not found' }, 404);
+    const body = z.object({ to_release: z.number().int().optional(), to_deployment_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
+    const back = await act(found.id, async (x) => {
+      const { app } = x;
+      notStoppedSince(found, app);
+      const target = await rollbackTarget(x, body);
+      if (!target) return c.json({ error: 'no earlier release to roll back to', code: 'no_rollback_target' }, 409);
+      if (target.id === app.currentDeploymentId) return c.json({ error: `release ${target.seq} is the one running`, code: 'already_live' }, 409);
+      if (!deploymentView(target).can_rollback) return c.json({ error: `release ${target.seq} cannot be restored: ${target.templateDeletedAt ? (target.source.kind === 'static' ? 'its files are no longer kept' : 'its image is no longer kept') : 'it never went live'}`, code: 'no_rollback_target' }, 409);
+      if (await mustNotRestore(target, app, x.tx)) throw new RestoreRefused();
+      // What is building now would be replaced the moment it went live.
+      const pending = await pendingIds(app.id, x.tx);
+      await cancelPending(x, `replaced by a rollback to release ${target.seq}`);
+      const cfg = releaseConfig(target, app);
+      await x.save({
+        source: target.source, runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
+        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null,
+        autoDeployHold: 'rollback', stoppedAt: null,
+      });
+      return { target, pending, d: await x.queue({ by: auth, trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };
+    });
+    if (back instanceof Response) return back;
+    const { target, pending, d } = back;
+    await audit(auth, 'app.rollback', found.id, c);
+    const sent = await mayHaveRun(pending);
+    return queued(c, d, c.req.query('wait_for_state') === 'live' ? { rolled_back_to: target.seq, ...sent } : { rolling_back_to: target.seq, ...sent });
+  }))
+
+  // ── custom domains (apps/domains.ts) ──────────────────────────────────
+  .post('/:id/domains', async (c) => {
+    const g = gate(c); if (g) return g;
     const { app } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const [d] = await db.select().from(appDeployments).where(and(
-      eq(appDeployments.id, c.req.param('d')), eq(appDeployments.appId, app.id))).limit(1);
-    if (!d) return c.json({ error: 'deployment not found' }, 404);
-    // Surface the BUILD logs (clone/nixpacks/podman/rootfs output) for this
-    // release — Vercel-style build output. Stored on the deployment's template.
-    let build_logs = '';
-    if (d.templateId) {
-      const [t] = await db.select({ logs: templates.buildLogs }).from(templates).where(eq(templates.id, d.templateId)).limit(1);
-      build_logs = t?.logs ?? '';
+    const body = await c.req.json().catch(() => null) as { hostname?: unknown } | null;
+    const n = normalizeCustomDomain(body?.hostname);
+    if (!n.ok) return c.json({ error: n.error, code: 'invalid_hostname' }, 400);
+    const hostname = n.hostname;
+    // Held by another app: only while that app's DNS still says so. Whoever has
+    // the name now may add it, to be given a token to prove it with.
+    const holder = await holderOf(hostname, app.id);
+    if (holder) {
+      const theirs = await checkDns(holder.d, holder.slug);
+      await recordCheck(holder.d, theirs);
+      if (theirs.ok || theirs.code === 'dns_timeout') return taken(c, hostname, theirs);
     }
-    return c.json({ ...d, source: maskSource(d.source), envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot), build_logs });
+    // Under the hostname's lock, so an add and a verify of one name (any app's)
+    // take turns; then the app row's, so two adds cannot both pass the cap.
+    const out = await dbGlobal.transaction(async (tx) => {
+      await tx.execute(lockHostname(hostname));
+      const [a] = await tx.select({ id: apps.id }).from(apps).where(and(eq(apps.id, app.id), isNull(apps.deletedAt))).for('update').limit(1);
+      if (!a) return { status: 404 as const, body: { error: 'app not found' } };
+      const [held] = await tx.select({ id: appCustomDomains.id }).from(appCustomDomains).where(and(
+        eq(appCustomDomains.hostname, hostname), inArray(appCustomDomains.status, SERVING), ne(appCustomDomains.appId, app.id),
+      )).limit(1);
+      if (held && held.id !== holder?.d.id) return { status: 409 as const, body: takenBody(hostname) };
+      const [mine] = await tx.select({ id: appCustomDomains.id }).from(appCustomDomains)
+        .where(and(eq(appCustomDomains.appId, app.id), eq(appCustomDomains.hostname, hostname))).limit(1);
+      if (mine) return { status: 409 as const, body: { error: `${hostname} is already added to this app`, code: 'domain_exists', id: mine.id } };
+      const [{ count }] = await tx.select({ count: sqlExpr<number>`count(*)::int` }).from(appCustomDomains).where(eq(appCustomDomains.appId, app.id));
+      if (count >= MAX_CUSTOM_DOMAINS_PER_APP) {
+        return { status: 429 as const, body: { error: `an app can have at most ${MAX_CUSTOM_DOMAINS_PER_APP} custom domains`, code: 'domain_limit_exceeded', max: MAX_CUSTOM_DOMAINS_PER_APP } };
+      }
+      const [row] = await tx.insert(appCustomDomains).values({
+        id: `dom_${ulid()}`, appId: app.id, orgId: app.orgId, hostname, verificationToken: newVerificationToken(),
+      }).returning();
+      return { status: 201 as const, row: row! };
+    }).catch((e) => {
+      if (isUniqueViolation(e)) return { status: 409 as const, body: { error: `${hostname} is already added to this app`, code: 'domain_exists' } };
+      throw e;
+    });
+    if (out.status !== 201) return c.json(out.body, out.status);
+    await domainAudit(c, 'app.domain.create', app.id, out.row);
+    return c.json(domainView(out.row, app.slug), 201);
   })
 
-  // Roll back to a prior deployment's retained template + env (skips build).
-  .post('/:id/rollback', async (c) => {
+  .get('/:id/domains', async (c) => {
     const g = gate(c); if (g) return g;
-    const { app, auth } = await loadApp(c);
+    const { app } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    const body = z.object({ to_release: z.number().int().optional(), to_deployment_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
-    // Resolve target: explicit id, else by seq, else the newest superseded one.
-    let target = body.to_deployment_id
-      ? (await db.select().from(appDeployments).where(and(eq(appDeployments.id, body.to_deployment_id), eq(appDeployments.appId, app.id))).limit(1))[0]
-      : body.to_release != null
-        ? (await db.select().from(appDeployments).where(and(eq(appDeployments.appId, app.id), eq(appDeployments.seq, body.to_release))).limit(1))[0]
-        : (await db.select().from(appDeployments).where(and(eq(appDeployments.appId, app.id), eq(appDeployments.status, 'superseded'))).orderBy(desc(appDeployments.seq)).limit(1))[0];
-    if (!target || !target.templateId) return c.json({ error: 'no rollback target with a built template', code: 'no_rollback_target' }, 409);
-    await audit(auth, 'app.rollback', app.id, c);
-    const wait = c.req.query('wait_for_state') === 'live';
-    if (wait) { const dpl = await deploy(auth, app.id, { reuseDeploymentId: target.id }); return c.json({ id: dpl.id, seq: dpl.seq, status: dpl.status, rolled_back_to: target.seq, error: dpl.errorMessage }, dpl.status === 'live' ? 200 : 502); }
-    void deploy(auth, app.id, { reuseDeploymentId: target.id }).catch((e) => console.warn(`[apps] rollback ${app.id} failed: ${e?.message ?? e}`));
-    return c.json({ queued: true, rolling_back_to: target.seq }, 202);
+    // Where they are written: a region's copy may not have the one just added.
+    const rows = await dbGlobal.select().from(appCustomDomains).where(eq(appCustomDomains.appId, app.id))
+      .orderBy(asc(appCustomDomains.createdAt), asc(appCustomDomains.id)).limit(MAX_CUSTOM_DOMAINS_PER_APP * 2);
+    return c.json(rows.map((d) => domainView(d, app.slug)));
   })
 
-  .post('/:id/stop', (c) => appSbxOp(c, 'stop'))
-  .post('/:id/start', (c) => appSbxOp(c, 'start'))
-  .post('/:id/restart', (c) => appSbxOp(c, 'restart'))
+  // Always looks at DNS now, whatever the domain's status. Right: it serves, taken
+  // over from another app whose own DNS is wrong now. Wrong: a domain that serves
+  // keeps serving until it has been wrong for days (apps/domainChecks.ts).
+  .post('/:id/domains/:did/verify', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const d = await loadDomain(app, c.req.param('did'));
+    if (!d) return c.json({ error: 'domain not found' }, 404);
+    // It may have become a name of ours since it was added (a region's API origin is live configuration).
+    const n = normalizeCustomDomain(d.hostname);
+    if (!n.ok) return c.json({ error: n.error, code: 'invalid_hostname' }, 400);
+    const seen = await checkDns(d, app.slug);
+    if (isServing(d)) {
+      const row = await recordCheck(d, seen);
+      if (seen.ok) return c.json(domainView(row, app.slug));
+    }
+    if (!seen.ok) {
+      const again = seen.code === 'dns_timeout';
+      if (again) c.header('retry-after', '5');
+      const now = await loadDomain(app, d.id) ?? d;
+      return c.json({ error: seen.error, code: seen.code, details: seen.details, ...pick(domainView(now, app.slug)) }, again ? 503 : 422);
+    }
+    const holder = await holderOf(d.hostname, app.id);
+    if (holder) {
+      const theirs = await checkDns(holder.d, holder.slug);
+      if (theirs.ok) await recordCheck(holder.d, theirs);
+      if (theirs.ok || theirs.code === 'dns_timeout') return taken(c, d.hostname, theirs);
+    }
+    const now = new Date();
+    const mine = and(eq(appCustomDomains.id, d.id), eq(appCustomDomains.appId, app.id), eq(appCustomDomains.orgId, app.orgId));
+    const out = await dbGlobal.transaction(async (tx) => {
+      await tx.execute(lockHostname(d.hostname));
+      const [lost] = holder ? await tx.update(appCustomDomains).set(suspended(now, 'claimed', `${d.hostname} was proved by another app, and its DNS no longer names this one.`))
+        .where(and(eq(appCustomDomains.id, holder.d.id), inArray(appCustomDomains.status, SERVING))).returning() : [];
+      const [row] = await tx.update(appCustomDomains).set({ status: 'verified', verifiedAt: now, ...proven(now) })
+        .where(and(mine, inArray(appCustomDomains.status, ['pending', 'suspended']))).returning();
+      if (!row) {
+        // Verified by another request meanwhile (answer as it is), or deleted: then nothing is taken over either.
+        if (lost) tx.rollback();
+        const [as] = await tx.select().from(appCustomDomains).where(mine).limit(1);
+        return as ? { row: as, verified: false, lost } : null;
+      }
+      // Proven here: claims other apps left pending on the same name are void.
+      await tx.delete(appCustomDomains).where(and(
+        eq(appCustomDomains.hostname, row.hostname), eq(appCustomDomains.status, 'pending'), ne(appCustomDomains.appId, app.id),
+      ));
+      return { row, verified: true, lost };
+    }).catch((e) => {
+      if (isUniqueViolation(e)) return 'taken' as const;
+      if (e instanceof TransactionRollbackError) return null;
+      throw e;
+    });
+    if (out === 'taken') return c.json(takenBody(d.hostname), 409);
+    if (!out) return c.json({ error: 'domain not found' }, 404);
+    if (out.verified) {
+      evictDomainRoute(out.row.hostname, app.id);
+      if (out.lost) await announceSuspended(out.lost);
+      await domainAudit(c, 'app.domain.verify', app.id, out.row);
+    }
+    return c.json(domainView(out.row, app.slug));
+  })
+
+  .delete('/:id/domains/:did', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const [row] = await dbGlobal.delete(appCustomDomains).where(and(
+      eq(appCustomDomains.id, c.req.param('did')), eq(appCustomDomains.appId, app.id), eq(appCustomDomains.orgId, app.orgId),
+    )).returning();
+    if (!row) return c.json({ error: 'domain not found' }, 404);
+    evictDomainRoute(row.hostname, app.id);
+    await domainAudit(c, 'app.domain.delete', app.id, row);
+    return c.json({ id: row.id, deleted: true });
+  })
+
+  .post('/:id/stop', (c) => refusals(c, () => stopApp(c)))
+  .post('/:id/start', (c) => refusals(c, () => startApp(c)))
+  .post('/:id/restart', (c) => refusals(c, () => restartApp(c)))
+
+  // CPU and memory of the live VM: the samples its host already reports, kept by
+  // the minute for an hour and by the quarter hour for a day (apps/monitor.ts).
+  .get('/:id/metrics', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const range = c.req.query('range') ?? '1h';
+    if (range !== '1h' && range !== '24h') return c.json({ error: 'range must be 1h or 24h', code: 'bad_request' }, 400);
+    const [rt] = await db.select({ points: appRuntime.metrics }).from(appRuntime).where(eq(appRuntime.appId, app.id)).limit(1);
+    const [vm] = app.currentSandboxId
+      ? await db.select({ state: sandboxes.state, metadata: sandboxes.metadata, ramMb: sandboxes.ramMb }).from(sandboxes).where(eq(sandboxes.id, app.currentSandboxId)).limit(1) : [];
+    return c.json({
+      points: metricPoints(rt?.points ?? [], range, Math.floor(Date.now() / 1000)),
+      // The ceiling mem_mb is measured against, as the host reports it; the VM's size until it has.
+      mem_limit_mb: (vm ? liveUtil(vm)?.mem_limit_mb : null) ?? vm?.ramMb ?? null,
+    });
+  })
 
   // Best-effort log tail from inside the guest.
   .get('/:id/logs', async (c) => {
     const g = gate(c); if (g) return g;
     const { app } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    if (!app.currentSandboxId) return c.json({ error: 'app has no live VM' }, 409);
-    const [sbx] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, app.currentSandboxId)).limit(1);
-    if (sbx?.state !== 'running') return c.json({ error: 'app VM not running', state: sbx?.state }, 409);
-    const lines = Math.min(Math.max(parseInt(c.req.query('lines') ?? '200'), 1), 2000);
+    if (!app.currentSandboxId) return c.json(await noVm(app), 409);
+    const state = await liveVmState(app.currentSandboxId);
+    if (state === 'stopped' && !app.stoppedAt && sleepMinutesOf(app) > 0) return c.json({ error: 'the app is sleeping', code: 'not_running', state: 'sleeping' }, 409);
+    if (state !== 'running') return c.json({ error: app.stoppedAt ? 'the app is stopped' : `the app's VM is ${state}`, code: 'not_running', state }, 409);
+    const lines = Math.min(Math.max(parseInt(c.req.query('lines') ?? '200') || 200, 1), 2000);
     const { execInvm } = await import('../invmAgent');
     try {
-      const r = await execInvm(app.currentSandboxId, ['sh', '-c', `(cat /var/log/pt-app.log 2>/dev/null; dmesg 2>/dev/null) | tail -n ${lines}`], 15000);
-      return c.json({ logs: String((r as any)?.stdout ?? ''), exit_code: (r as any)?.exit_code });
+      const r = await execInvm(app.currentSandboxId, ['sh', '-c', `tail -n ${lines} /var/log/pt-app.log 2>/dev/null || true`], 15000);
+      return c.json({ logs: withoutSecrets(String((r as any)?.stdout ?? ''), app, await liveRelease(app)), exit_code: (r as any)?.exit_code });
     } catch (e: any) {
-      return c.json({ error: 'log fetch failed', detail: String(e?.message ?? e) }, 502);
+      return c.json({ error: 'log fetch failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
     }
+  })
+
+  // One command in the live VM, answered when it ends. Not retried: the command
+  // may have run. The audit row names the app only, never the command or env.
+  .post('/:id/exec', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app, auth } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    if (Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'apps', 'write')) {
+      return c.json({ error: 'insufficient scope', code: 'insufficient_scope', required: 'apps:write' }, 403);
+    }
+    const body = ExecBody.parse(await c.req.json());
+    // What the owner asked for, not what the VM has got to: a stop is written before its VM is down.
+    if (app.stoppedAt) return c.json({ error: 'the app is stopped', code: 'not_running', state: 'stopped' }, 409);
+    if (!app.currentSandboxId) return c.json(await noVm(app), 409);
+    // A command reaches the files of what the live release mounts.
+    const live = Array.isArray(auth.scopes) ? await liveRelease(app) : null;
+    const refused = live && volumeScopeRefusal(auth, releaseConfig(live, app).volumes);
+    if (refused) return c.json(refused.body, refused.status);
+    // Its VM is found running and its idle time starts again in one write, so it cannot fall asleep before the
+    // command starts. While the command runs, execInvm writes it again every 30 s; the shortest sleep is a minute.
+    const [awake] = await db.update(sandboxes).set({ lastActivityAt: sqlExpr`now()` })
+      .where(and(eq(sandboxes.id, app.currentSandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
+    if (!awake) {
+      const state = await liveVmState(app.currentSandboxId);
+      if (state === 'stopped' && sleepMinutesOf(app) > 0) return c.json({ error: 'the app is sleeping', code: 'not_running', state: 'sleeping' }, 409);
+      return c.json({ error: `the app's VM is ${state}`, code: 'not_running', state }, 409);
+    }
+    await audit(auth, 'app.exec', app.id, c);
+    const { execInvm } = await import('../invmAgent');
+    const start = Date.now();
+    let r: Awaited<ReturnType<typeof execInvm>>;
+    try {
+      r = await execInvm(app.currentSandboxId, execArgv(body.cmd, body.cwd, body.env), body.timeout_ms);
+    } catch (e: any) {
+      // The command ran and its output is over the reply cap: a typed 413, as sandbox /exec answers.
+      if (isRpcReplyTooLarge(e)) return c.json(execOutputTooLarge(e?.maxBytes), 413);
+      return c.json({ error: 'exec failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
+    }
+    const out = capUtf8(String(r.stdout ?? '')), err = capUtf8(String(r.stderr ?? ''));
+    return c.json({
+      exit_code: typeof r.exit_code === 'number' ? r.exit_code : -1,
+      stdout: out.text, stderr: err.text,
+      duration_ms: Date.now() - start,
+      truncated: out.cut || err.cut,
+      // The guest's own word when the command did not run or did not end: "timeout", or why it could not start.
+      ...(r.ok === false ? { timed_out: r.error === 'timeout', error: r.error ?? 'the command failed' } : {}),
+    });
   });
 
-// stop/start/restart the app's live VM by driving the sandbox route in-process.
-async function appSbxOp(c: any, op: 'stop' | 'start' | 'restart'): Promise<Response> {
-  const g = gate(c); if (g) return g;
+/** One writer at a time on a hostname's rows, across apps, orgs and control planes. */
+const lockHostname = (hostname: string) => sqlExpr`SELECT pg_advisory_xact_lock(hashtext(${`app-domain:${hostname}`}))`;
+function domainView(d: DomainRow, slug: string) {
+  return {
+    id: d.id, app_id: d.appId, hostname: d.hostname, status: d.status, verified_at: d.verifiedAt, created_at: d.createdAt,
+    // Its DNS as last answered: failing since when and why, for a domain that still serves or was suspended.
+    checked_at: d.checkedAt, failing_since: d.failingSince,
+    reason: d.checkCode ? { code: d.checkCode, message: d.checkError } : null,
+    dns_instructions: dnsInstructionsFor(d.hostname, d.verificationToken, slug),
+  };
+}
+/** What a failed verify says about the domain besides the DNS answer. */
+const pick = (v: ReturnType<typeof domainView>) => ({ status: v.status, failing_since: v.failing_since, dns_instructions: v.dns_instructions });
+const takenBody = (hostname: string) => ({ error: `${hostname} is already verified for another app`, code: 'domain_taken' });
+/** Refused for the app that holds the hostname: its DNS is right, or did not answer (nothing was decided). */
+function taken(c: any, hostname: string, holder: DnsVerdict): Response {
+  if (holder.ok) return c.json(takenBody(hostname), 409);
+  c.header('retry-after', '5');
+  return c.json({ error: `${hostname} is verified for another app, and DNS did not answer whether it still is. Try again in a moment.`, code: 'dns_timeout' }, 503);
+}
+async function loadDomain(app: AppRow, did: string): Promise<DomainRow | undefined> {
+  const [d] = await dbGlobal.select().from(appCustomDomains).where(and(
+    eq(appCustomDomains.id, did), eq(appCustomDomains.appId, app.id), eq(appCustomDomains.orgId, app.orgId),
+  )).limit(1);
+  return d;
+}
+const domainAudit = (c: any, action: string, appId: string, d: DomainRow) =>
+  writeAudit(c, action, { resourceType: 'app', resourceId: appId, sync: true, metadata: { domain_id: d.id, hostname: d.hostname } });
+
+function execOutputTooLarge(maxBytes: number = MAX_RPC_REPLY_BYTES) {
+  return {
+    error: `the command ran, but its output (stdout and stderr together) is larger than the ${maxBytes / (1024 * 1024)} MiB one call can carry, `
+      + 'so it was not returned. Sending the call again runs the command again. Redirect the output to a file '
+      + '(`cmd > /tmp/out.log 2>&1`) and read it in parts.',
+    code: 'output_too_large',
+    max_bytes: maxBytes,
+  };
+}
+
+async function loadRelease(c: any): Promise<{ app?: AppRow; d?: DeploymentRow; auth: AuthCtx }> {
   const { app, auth } = await loadApp(c);
-  if (!app) return c.json({ error: 'app not found' }, 404);
-  if (!app.currentSandboxId) return c.json({ error: 'app has no live VM' }, 409);
-  const { sandboxesRoute } = await import('./sandboxes');
-  const call = (path: string) => loopback(sandboxesRoute, auth, 'POST', path);
-  await audit(auth, `app.${op}`, app.id, c);
-  if (op === 'restart') {
-    await call(`/${app.currentSandboxId}/stop`);
-    const r = await call(`/${app.currentSandboxId}/start?wait_for_state=running`);
-    return c.json({ id: app.id, op, sandbox_status: r.status });
+  if (!app) return { auth };
+  const [d] = await db.select().from(appDeployments).where(and(eq(appDeployments.id, c.req.param('d')), eq(appDeployments.appId, app.id))).limit(1);
+  return { app, d, auth };
+}
+
+/** A release's whole log, as the worker kept it. */
+const buildLogOf = async (d: DeploymentRow): Promise<string> => logText(await readLog(d.id));
+
+/** What the live VM printed. Nothing keeps that, so its secrets, the release's and the app's as they are now, are taken out here. */
+function withoutSecrets(text: string, app: AppRow, live: DeploymentRow | null): string {
+  let secrets: string[];
+  try { secrets = [...secretsOf(live?.envSnapshot, live?.buildEnv, app.runtimeEnv, app.buildEnv), ...sourceSecrets(live?.source), ...sourceSecrets(app.source)]; }
+  catch { return NOT_SHOWN; }
+  return redact(text, secrets);
+}
+
+/**
+ * The release a rollback goes to: the one named, else the one that served
+ * before the code now live. A rollback counts as the release it restored, so
+ * rolling back twice goes back two releases (it used to return to the bad one).
+ */
+async function rollbackTarget({ app, tx }: Acting, want: { to_release?: number; to_deployment_id?: string }): Promise<DeploymentRow | undefined> {
+  const ofApp = eq(appDeployments.appId, app.id);
+  if (want.to_deployment_id) return (await tx.select().from(appDeployments).where(and(ofApp, eq(appDeployments.id, want.to_deployment_id))).limit(1))[0];
+  if (want.to_release !== undefined) return (await tx.select().from(appDeployments).where(and(ofApp, eq(appDeployments.seq, want.to_release))).limit(1))[0];
+  let at = await liveRelease(app, tx);
+  for (let i = 0; at?.rollbackOf && i < 50; i++) {
+    const [of] = await tx.select().from(appDeployments).where(and(ofApp, eq(appDeployments.id, at.rollbackOf))).limit(1);
+    // Too old to be kept, so whatever served before it is gone too. Going to a newer one would be a guess.
+    if (!of) return undefined;
+    at = of;
   }
-  const r = await call(`/${app.currentSandboxId}/${op}${op === 'start' ? '?wait_for_state=running' : ''}`);
-  const j = await r.json().catch(() => ({}));
-  return c.json({ id: app.id, op, sandbox: j }, r.status);
+  const rows = await tx.select().from(appDeployments).where(and(ofApp, eq(appDeployments.status, 'superseded'), isNull(appDeployments.rollbackOf),
+    ...(at ? [sqlExpr`${appDeployments.seq} < ${at.seq}`] : []))).orderBy(desc(appDeployments.seq)).limit(50);
+  return rows.find((d) => deploymentView(d).can_rollback);
+}
+
+// ── stop, start, restart ──────────────────────────────────────────────────
+// Each writes what the owner wants first, then acts on it. apps/monitor.ts
+// carries on from what is written, so a control plane that dies in between
+// leaves the app where its owner asked for it.
+
+/** Decide `op` on the app and its live release as they are, and write it; the VM is asked after that. */
+async function appOp<T>(c: any, op: string, decide: (x: Acting, d: DeploymentRow, auth: AuthCtx) => Promise<T>): Promise<{ app: AppRow; d: DeploymentRow; auth: AuthCtx; out: T } | Response> {
+  const g = gate(c); if (g) return g;
+  const { app: found, auth } = await loadApp(c);
+  if (!found) return c.json({ error: 'app not found' }, 404);
+  const t = await act(found.id, async (x) => {
+    const d = await liveRelease(x.app, x.tx);
+    return d && (x.app.currentSandboxId ?? d.siteId) ? { out: await decide(x, d, auth), app: x.app, d, auth } : null;
+  });
+  if (!t) return c.json({ error: 'the app has no live release yet; deploy it first', code: 'no_release' }, 409);
+  await audit(auth, `app.${op}`, found.id, c);
+  return t;
+}
+
+async function stopApp(c: any): Promise<Response> {
+  const t = await appOp(c, 'stop', async (x) => {
+    await x.save({ stoppedAt: new Date() });
+    const pending = await pendingIds(x.app.id, x.tx);
+    await cancelPending(x, 'the app was stopped');
+    await markUnknown(x.app.id, x.tx);
+    return pending;
+  });
+  if (t instanceof Response) return t;
+  const { app, d, out } = t;
+  // A static site has no VM: its URL answers 503 app-stopped from now on.
+  if (!app.currentSandboxId) return c.json({ id: app.id, op: 'stop', state: await refreshAppState(app.id), sandbox: null, ...await mayHaveRun(out) });
+  await platform.neverWakeOnVisit(d, app.currentSandboxId!);
+  // From here a visit that was waking it cannot: its claim is taken back, or finds the app stopped.
+  const down = await wanted(app.id, d) === 'down';
+  if (down) await takeBackVisit(app.currentSandboxId!);
+  const r = down ? await platform.stopVm(d, app.currentSandboxId!) : null;
+  const state = await refreshAppState(app.id);
+  // Already down; or on its way up, woken just before: stopped as soon as it is.
+  if (r && r.status >= 400) await carryOut(app.id);
+  return c.json({ id: app.id, op: 'stop', state, sandbox: r && r.status < 400 ? r.body : null, ...await mayHaveRun(out) });
+}
+
+/** What the monitor is told of an app its owner wants up. A static site is up already: there is no VM to wait for. */
+const comingUp = ({ app, tx }: Acting, cold = false) => (app.currentSandboxId ? markRestarting(app.id, tx, cold) : markLive(tx, app.id));
+
+async function startApp(c: any): Promise<Response> {
+  const t = await appOp(c, 'start', async (x, d, auth) => {
+    const { stoppedAt } = x.app;
+    // Edited while it was stopped: what starts is the app as it is now.
+    const edited = editedSince(d, x.app);
+    if (!edited) await admitAppVolumes(x.app.orgId, auth, mountsOf(d.source, releaseConfig(d, x.app)), x.tx); // a new release is asked as it is queued
+    await x.save({ stoppedAt: null });
+    await comingUp(x);
+    return { stoppedAt, next: edited ? await queueEdited(x, auth, d.createdBy) : null };
+  });
+  if (t instanceof Response) return t;
+  const { app, d, auth, out: { stoppedAt, next } } = t;
+  const deploying = (n: DeploymentRow) => c.json({ id: app.id, op: 'start', state: 'deploying', deployment: deploymentRef(n) }, 202);
+  if (next) return deploying(next);
+  if (!app.currentSandboxId) return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: null });
+  /** Not started after all: stopped as it was, unless anything else was done to the app since this start. */
+  const undo = () => act(app.id, async (x) => {
+    if (x.app.updatedAt.getTime() !== app.updatedAt.getTime() || await pendingRelease(app.id, x.tx)) return;
+    await x.save({ stoppedAt });
+    await markUnknown(app.id, x.tx);
+  });
+  const vm = await platform.vmState(app.currentSandboxId!);
+  if (await wanted(app.id, d) !== 'up') throw movedOn();
+  const r = vm.state === 'running' ? null : await platform.startVm(d, app.currentSandboxId!);
+  if (vm.state === 'gone' || r?.body?.code === 'sandbox_not_found' || r?.body?.code === 'sandbox_not_startable') {
+    // Its VM is gone: boot the same release again from its template.
+    const again = await rebuild(app.id, d, auth).catch(async (e) => { await undo(); throw e; });
+    if (again) return deploying(again);
+  } else if (r && r.status >= 400 && r.body?.code !== 'in_progress') {
+    await undo();
+    return c.json({ ...r.body, error: `the app could not be started: ${refusalText(r)}` }, r.status);
+  }
+  return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: r?.body ?? { id: app.currentSandboxId, state: 'running' } });
+}
+
+/**
+ * A cold restart: the VM is stopped without its memory and booted from its
+ * disk. A start from the memory a stop keeps brings a crashed or wedged process
+ * back exactly as it was. It runs the live release again, not edits saved since.
+ */
+async function restartApp(c: any): Promise<Response> {
+  const t = await appOp(c, 'restart', async (x, d, auth) => {
+    if (x.app.stoppedAt) return;
+    await admitAppVolumes(x.app.orgId, auth, mountsOf(d.source, releaseConfig(d, x.app)), x.tx);
+    await comingUp(x, true);
+  });
+  if (t instanceof Response) return t;
+  const { app, d } = t;
+  if (app.stoppedAt) return c.json({ error: 'the app is stopped; start it', code: 'app_stopped' }, 409);
+  // A static site has no process: it is serving, which is what a restart is asked for.
+  if (!app.currentSandboxId) return c.json({ id: app.id, op: 'restart', state: await refreshAppState(app.id), sandbox: null });
+  if ((await platform.vmState(app.currentSandboxId!)).state === 'gone') {
+    const next = await rebuild(app.id, d, t.auth);
+    if (!next) throw movedOn();
+    return c.json({ id: app.id, op: 'restart', state: 'deploying', deployment: deploymentRef(next) }, 202);
+  }
+  if (await wanted(app.id, d) !== 'up') throw movedOn();
+  const r = await carryOut(app.id);
+  if (r) {
+    await markUnknown(app.id);
+    return c.json({ ...r.body, error: `the app could not be restarted: ${refusalText(r)}` }, r.status);
+  }
+  return c.json({ id: app.id, op: 'restart', state: await refreshAppState(app.id) }, 202);
 }

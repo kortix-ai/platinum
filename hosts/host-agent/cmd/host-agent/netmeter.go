@@ -425,7 +425,9 @@ type meterBinding struct {
 }
 
 var meter = struct {
-	sync.Mutex
+	// A sync.Mutex whose starts can go ahead of queued teardowns
+	// (netlocks_create_first.go).
+	createFirstMutex
 	byTap map[string]*meterBinding
 	// owner is OUR belief of which counter each address maps to. Release
 	// deletes an element only while it still points at the releasing counter:
@@ -441,7 +443,7 @@ func meterBindTap(sandboxID, tapName, ip string) {
 	if tapName == "" || ip == "" {
 		return
 	}
-	meter.Lock()
+	meter.LockStart()
 	defer meter.Unlock()
 	meterBindLocked(sandboxID, tapName, ip, true)
 }
@@ -492,9 +494,22 @@ func meterBindLocked(sandboxID, tapName, ip string, steal bool) {
 	}
 }
 
-// meterReleaseTap is teardownTAP's half: final read, spool, delete.
+// meterReleaseTap is the final read, spool and delete of a TAP's counter, in
+// the plain lock order: a resume clearing its own TAP's previous life.
 func meterReleaseTap(tapName string) {
 	meter.Lock()
+	meterReleaseLocked(tapName)
+}
+
+// meterReleaseTapBehindStarts is teardownTAP's half. Its three nft processes
+// let a queued start's one-millisecond bind go first (netlocks_create_first.go).
+func meterReleaseTapBehindStarts(tapName string) {
+	meter.LockBehindStarts()
+	meterReleaseLocked(tapName)
+}
+
+// meterReleaseLocked does the release and unlocks meter.
+func meterReleaseLocked(tapName string) {
 	defer meter.Unlock()
 	b := meter.byTap[tapName]
 	if b == nil {

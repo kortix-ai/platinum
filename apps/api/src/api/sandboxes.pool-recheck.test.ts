@@ -102,21 +102,24 @@ test('clone and fork re-check the pool under the spawn lock before their sandbox
   for (const [path, r] of [['restoreSnapshotAsNewSandbox', shared], ['/:id/fork', route('/:id/fork')]] as const) {
     const tx = r.indexOf('db.transaction(async (tx) => {\n', r.indexOf('writeWithVsockCid('));
     expect(tx).toBeGreaterThan(-1);
-    const recheck = r.indexOf('await lockedPoolRecheck(tx, sbx);', tx);
+    // `src`: the source as the copy counts it (diskCopyRam: a disk copy of a burst RAM source at its ask).
+    const recheck = r.indexOf('await lockedPoolRecheck(tx, src);', tx);
     const ins = r.indexOf('tx.insert(sandboxes)', tx);
     expect({ path, recheckBeforeInsert: recheck > tx && recheck < ins }).toEqual({ path, recheckBeforeInsert: true });
-    expect(r).toMatch(/await releaseCapacity\([^)]*\)\.catch\(\(\) => \{\}\);\n\s*(\/\/[^\n]*\n\s*)?if \(error instanceof PoolRefusedError\) return (\{ ok: false, res: )?c\.json\(/);
+    // Its arguments may call (guestRamMb(src): the copy's guest RAM).
+    expect(r).toMatch(/await releaseCapacity\((?:[^()]|\([^()]*\))*\)\.catch\(\(\) => \{\}\);\n\s*(\/\/[^\n]*\n\s*)?if \(error instanceof PoolRefusedError\) return (\{ ok: false, res: )?c\.json\(/);
   }
   const fn = SRC.slice(SRC.indexOf('async function lockedPoolRecheck('), SRC.indexOf('async function lockedPoolRecheck(') + 800);
   expect(fn).toContain('`sbx-spawn:${sbx.orgId}:${normalizeToPublicRegion(sbx.region) ?? \'any\'}`');
   expect(fn).toContain('pg_advisory_xact_lock(hashtext(${key}))');
-  expect(fn).toContain('await poolViolation(tx, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb)');
+  // A copy of a burst RAM sandbox's image has its guest's RAM (scheduler.ts guestRamMb).
+  expect(fn).toContain('await poolViolation(tx, sbx.orgId, sbx.cpu, guestRamMb(sbx), sbx.diskGb)');
 });
 
 test('/resume counts the pool after its claim, excluding itself, and gives the claim back on refusal', () => {
   const r = route('/:id/resume');
   const claim = r.indexOf('const resumeClaim = await db.execute(');
-  const pool = r.indexOf('await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb, id)');
+  const pool = r.indexOf('await poolViolation(db, sbx.orgId, sbx.cpu, guestRamMb(sbx), sbx.diskGb, id)');
   expect(claim).toBeGreaterThan(-1);
   expect(pool).toBeGreaterThan(claim);
   // Exactly one pool read in the route: none left in front of the claim.

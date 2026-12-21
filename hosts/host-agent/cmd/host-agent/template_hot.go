@@ -330,11 +330,16 @@ type templateHotStep struct {
 	Mode  string // "replay", "record", or "" (neither; Why says why)
 	Pages int    // replay: pages handed to CH
 	Why   string
+	// Refine: a replaying restore that also records its misses (template_hot_refine.go).
+	Refine bool
 }
 
 func (s templateHotStep) String() string {
 	switch s.Mode {
 	case "replay":
+		if s.Refine {
+			return fmt.Sprintf("replay pages=%d refine", s.Pages)
+		}
 		return fmt.Sprintf("replay pages=%d", s.Pages)
 	case "record":
 		return "record"
@@ -476,6 +481,9 @@ type templateHotRecording struct {
 	sandboxID, snapDir, id string
 	jailDir                string
 	deadline               time.Time
+	// refine: a replaying restore's misses, appended to the list
+	// (template_hot_refine.go), not a first list.
+	refine bool
 
 	mu      sync.Mutex
 	settled bool
@@ -531,6 +539,23 @@ func (r *templateHotRecording) collect() {
 // finish keeps a complete list, or logs why there is none. Called settled.
 func (r *templateHotRecording) finish(pages []uint64, why string) {
 	tpl := filepath.Base(r.snapDir)
+	if r.refine {
+		if why != "" {
+			// The clone, not the image, ended it (its jail went before the record was complete): given back.
+			if why == templateHotJailGone {
+				refundTemplateHotRefine(r.snapDir, r.id)
+			}
+			log.Printf("[template-hot] %s: no refinement from %s: %s", tpl, r.sandboxID, why)
+			return
+		}
+		added, total, err := r.keepRefined(pages)
+		if err != nil {
+			log.Printf("[template-hot] %s: refinement from %s not kept: %v", tpl, r.sandboxID, err)
+			return
+		}
+		log.Printf("[template-hot] %s: refined by %s: %d missed pages of %d added, %d in the list", tpl, r.sandboxID, added, len(pages), total)
+		return
+	}
 	if why != "" {
 		log.Printf("[template-hot] %s: no list from %s: %s", tpl, r.sandboxID, why)
 		return
@@ -569,18 +594,25 @@ func templateHotBeforeKill(jailDir string) {
 	}
 	r.settle(func() {
 		removeHotRecord(jailDir)
-		refundTemplateHotAttempt(r.snapDir, r.id)
+		if r.refine {
+			refundTemplateHotRefine(r.snapDir, r.id)
+		} else {
+			refundTemplateHotAttempt(r.snapDir, r.id)
+		}
 		log.Printf("[template-hot] %s: %s torn down before its prefault was done; its recording is withdrawn and the attempt given back",
 			filepath.Base(r.snapDir), r.sandboxID)
 	})
 }
+
+// templateHotJailGone: why a recording ended because its clone's jail (and record) went.
+const templateHotJailGone = "the clone's jail is gone"
 
 // poll looks at the record once. done with why=="" and pages: a complete list
 // from a session that reached its prefault. done with why: give up.
 func (r *templateHotRecording) poll() (pages []uint64, why string, done bool) {
 	data, err := readHotRecord(r.jailDir)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, "the clone's jail is gone", true
+		return nil, templateHotJailGone, true
 	}
 	if err != nil {
 		return nil, err.Error(), true
@@ -591,6 +623,14 @@ func (r *templateHotRecording) poll() (pages []uint64, why string, done bool) {
 	pages, err = parseHotPages(data)
 	if errors.Is(err, errHotIncomplete) {
 		return nil, "", false
+	}
+	// A refining session that missed nothing writes a record of no pages
+	// (template_hot_refine.go): complete once the prefault is done.
+	if r.refine && errors.Is(parseHotRecordEmpty(data), errHotEmpty) {
+		if !chLogHasPrefaultDone(r.jailDir) {
+			return nil, "", false
+		}
+		return nil, "", true
 	}
 	if err != nil {
 		return nil, err.Error(), true

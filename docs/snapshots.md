@@ -80,6 +80,8 @@ curl -sS "$PT_API_URL/v1/sandboxes/$SBX/snapshots" -H "Authorization: Bearer $PT
 curl -sS -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/snapshots/snap_…" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
+The call waits up to 180 seconds for the copy. A slower snapshot returns `202` with `state: "in_progress"` and its `id`. List the snapshots until that `id` appears.
+
 ### Remove secrets before the snapshot
 
 Pass scrub flags to remove secrets from the disk before the copy. They change the running sandbox too.
@@ -156,27 +158,38 @@ A clone has the size of its source, counts against your organization's total, an
 
 ## Keep snapshots after the sandbox
 
-With durable snapshots on for your organization, a snapshot you take stays when you delete its sandbox. Boot new sandboxes from it later, as many as you like, and delete it by its id when you no longer need it. Ask support to turn it on; it applies to snapshots taken after that.
+With durable snapshots on for your organization, a snapshot stays when you delete its sandbox. Boot new sandboxes from it by its id, and delete it when you no longer need it. Ask support to turn on durable snapshots. The setting applies to snapshots taken after that.
 
+```ts
+// a new sandbox from the snapshot, also after its sandbox was deleted
+const copy = await client.sandboxes.fromSnapshot("snap_…", { waitForRunning: true });
+
+// find it, or delete it, by its id alone
+const snap = await client.snapshots.get("snap_…");   // { …, durable: true, sandbox_deleted: true }
+await client.snapshots.delete("snap_…");
+```
+```python
+copy = client.sandboxes.from_snapshot("snap_…", wait_for_running=True)
+
+snap = client.snapshots.get("snap_…")
+client.snapshots.delete("snap_…")
+```
+```bash
+# no porcelain command: pt api sends the raw request
+pt api POST "/v1/sandboxes/from-snapshot" --query "wait_for_state=running" -d '{"snapshot_id":"snap_…"}'
+pt api GET /v1/sandboxes/snapshots/snap_…
+pt api DELETE /v1/sandboxes/snapshots/snap_…
+```
 ```curl
-# a new sandbox from the snapshot, also after its sandbox was deleted
 curl -sS -X POST "$PT_API_URL/v1/sandboxes/from-snapshot?wait_for_state=running" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
   -d '{"snapshot_id":"snap_…"}'
 # {"id":"sbx_…","snapshot_id":"snap_…","snapshot_of":"sbx_…","state":"running"}
-
-# find it, or delete it, by its id alone
 curl -sS "$PT_API_URL/v1/sandboxes/snapshots/snap_…" -H "Authorization: Bearer $PT_TOKEN"
 curl -sS -X DELETE "$PT_API_URL/v1/sandboxes/snapshots/snap_…" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-The new sandbox has the size of the snapshot's sandbox and boots on the host that holds the snapshot. A kept snapshot bills as snapshot storage and counts toward your organization's snapshot limit until you delete it. An API key scoped to one sandbox cannot use these routes.
-
-| Status | `code` | Meaning |
-| --- | --- | --- |
-| `404` | `snapshot_not_found` | No snapshot with this id in your organization. |
-| `410` | `snapshot_gone` | The snapshot was removed with its sandbox (taken without durable snapshots), or the host that held it is gone. Delete it to stop its bill. |
-| `503` | `snapshot_host_unavailable` | The host that holds the snapshot is not available. Retry later. |
+The new sandbox has the size of the snapshot's sandbox. It boots on the host that holds the snapshot. A kept snapshot bills and counts toward your organization's snapshot limit until you delete it. An API key scoped to one sandbox cannot use these calls.
 
 ## Fork a sandbox
 
@@ -232,7 +245,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/restore-from-backup" -H "Authori
 | How many | One per sandbox. Each backup replaces the last. Use snapshots for points in time. |
 | Turn off | Create the sandbox with `backup_interval_min: 0`. A `backup` call still works. |
 
-When a sandbox's host stops answering for 10 minutes, Platinum restores the sandbox on another host from its backup. It does so only when the backup is at most 1.5 × `backup_interval_min` old: 90 minutes by default. Disk writes after the backup are lost. With an older backup, or none, the sandbox goes to `failed-start` and its backup stays. Call `restore-from-backup` to accept the older copy.
+When a sandbox's host stops answering for about 15 minutes, Platinum restores the sandbox on another host from its backup. It does so only when the backup is at most 1.5 × `backup_interval_min` old: 90 minutes by default. Disk writes after the backup are lost. With an older backup, or none, the sandbox goes to `failed-start` and its backup stays. Call `restore-from-backup` to accept the older copy.
 
 ## Limits
 
@@ -247,7 +260,9 @@ When a sandbox's host stops answering for 10 minutes, Platinum restores the sand
 
 | Status | `code` | Cause |
 |---|---|---|
+| `402` | `insufficient_credits` | Your organization is out of credits. Add credits. |
 | `404` | none | The sandbox has no snapshot with that id. |
+| `404` | `snapshot_not_found` | No snapshot with that id in your organization. |
 | `409` | `volume_busy` | A clone or fork source has [volumes](volumes.md) mounted. Detach them, copy, then mount them on the copy. |
 | `409` | `sandbox_not_running` | Snapshot, restore and fork need a `running` sandbox. |
 | `409` | `snapshot_limit` | 32 snapshots on the sandbox, or 256 in the organization. Delete one. |
@@ -255,7 +270,9 @@ When a sandbox's host stops answering for 10 minutes, Platinum restores the sand
 | `409` | none | `restore-from-backup` on a sandbox with no backup. |
 | `429` | `pool_exceeded` | The copy would pass your organization's total. Stop or delete sandboxes. |
 | `429` | `rate_limited` | Over the snapshot rate. |
-| `503` | `capacity` | A clone boots on its source's host, and that host is full. Try again later, or use `fork`. |
+| `410` | `snapshot_gone` | A create from a snapshot that went with its sandbox, or with its host. Delete it to stop its bill. |
+| `503` | `capacity` | A clone or fork boots on its source's host, and that host is full. A failed fork keeps its snapshot: clone its `snapshot_id` later instead of forking again. |
+| `503` | `snapshot_host_unavailable` | The host that holds the snapshot is not available. Try again later. |
 | `503` | `scrub_unverifiable` | The sandbox did not answer the scrub check. Try again. |
 
 ## Billing

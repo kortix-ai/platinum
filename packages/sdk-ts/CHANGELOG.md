@@ -1,6 +1,163 @@
 # @platinum-dev/sdk changelog
 
-## Unreleased
+## 0.14.0
+
+### Added
+- `client.apps`: create, list, edit, deploy, roll back, stop, start, restart and delete apps (`/v1/apps`), run a command
+  in one (`exec`), read their releases, build logs (`deploymentLogs`, by cursor), runtime logs and metrics, cancel a
+  release, list the organization's latest releases (`listDeployments`), and manage saved git credentials
+  (`apps.connections`, `githubInstall`). An app can sleep when idle (`sleep_after_minutes`) and ask for a password or
+  token (`access_mode`, `access_secret`).
+  `waitForLive` on create, update, deploy and rollback answers once the queued release has ended
+  (`?wait_for_state=live`); one that does not go live (failed, cancelled, superseded, or still under way when the API
+  stopped waiting) throws `AppDeploymentNotLiveError` (`release_not_live`).
+  An environment value may be a bare string or `{ value, secret }`; an edit also takes `{ keep: true }` and `null`
+  (remove), and with `env_mode: 'merge'` changes only the keys it names. Every id is checked before the request is sent,
+  as are the env maps (plain objects only: a `Map` would arrive as `{}`, which removes every plain variable). An edit
+  that names nothing is refused. A change is sent once and never resent on its own, and no Apps request follows a
+  redirect.
+- Apps can mount volumes (`volumes`) and serve hostnames of your own (`apps.domains`).
+- `RequestOptions.redirect`: Fetch's redirect mode for one request.
+
+## 0.13.7
+
+### Changed
+- A sandbox create from an `image` object that names no region and no template (and nothing else that places it:
+  no volume, pool, runtime, Idempotency-Key…) is now a learned create of its own, and it reads `image_create_region`
+  from the `GET /v1/me` read the client already makes for template creates (one per token every 10 minutes; the first
+  image create waits for it, as a template create does). The API names that field only while it moves such creates
+  to the region of the organization's default template (`flags.image_creates_follow_placement`, per organization);
+  the client then sends the create itself straight to that region's API host, naming the region, instead of through
+  `https://api.platinum.dev` (its exec and delete already followed the sandbox's `api_url`). On Prod from a US-East
+  client, create plus first exec took 539 ms with the image sandbox in eu-west, 476 ms when the API forwarded it to
+  us-east, and 258 ms when sent straight to us-east (5 rounds each, 2026-12-15). Without the field (the flag off, or
+  an API before it) the first image create goes to the default host as before; when its answer shows it landed in
+  another region, later ones go there directly. A region learned this way steers for 10 minutes (1 minute for a
+  session token), so turning the flag off reaches a client within that time. Off with `PLATINUM_REGIONAL_CREATES=0`,
+  `PLATINUM_REGIONAL_ROUTING=0`, `regionalRouting: false`, another `apiUrl`, or a create that names its region.
+
+## 0.13.6
+
+### Changed
+- In Node.js 20.16+ / 22.3+, every call of the process goes through one connection pool whose new connections share
+  one DNS lookup per host name (kept 30 s), and each call waits one event-loop turn first, so a call made as another
+  call's answer arrives goes out on the connection that answer freed. Before, Node's fetch resolved the host name once
+  per new connection, through getaddrinfo on libuv's 4-thread pool: a fresh process creating 100 sandboxes at once
+  made 102-104 lookups of the same name. On Prod from a US-East client whose resolver keeps no cache, the creates
+  reached the API 127-200 ms (p50) after they were released; with this change it is 82-86 ms, with 2 lookups
+  (3 runs each, 2026-12-15). A sandbox's first exec after its create also opened a second connection: undici frees a
+  connection one event-loop turn after its answer. Through `https://api.platinum.dev`, whose CDN path to the API is
+  cold on about half of new connections (390-455 ms to the first byte, against 99-127 ms on a kept one), that first
+  exec took 163-415 ms. With this change it is 145-153 ms, on the create's connection.
+  - Only where Node's fetch uses undici's default dispatcher: an `Agent` with no options, or undici 8's wrapper of
+    one. A proxy, an Agent with options or its own factory, one composed with interceptors, and a dispatcher
+    installed later are left alone, as are Bun, Deno and a client given `fetch`.
+  - `PLATINUM_HTTP_POOL=0` turns it off.
+
+### Fixed
+- `browsers.create({ mode: 'auto' })` sends `mode`. Before, the option was typed but never put in the request body,
+  so auto mode stayed off from TypeScript.
+
+## 0.13.5
+
+### Changed
+- The `GET /v1/me` read before a fresh client's first region-less create asks every host of the region map at once
+  (`https://api.platinum.dev` and `https://us-east.api.platinum.dev` for the hosted API, else the hosts
+  `GET /v1/regions` names that the client accepts; no other host gets the token), and the first answer that names
+  `create_region` or `browser_create_region` releases the waiting creates. Before, it asked only the default host,
+  and from a US-East client that cold read took 227-543 ms where `https://us-east.api.platinum.dev` answers the same
+  read in 74 ms (Prod, 2026-12-14), while every create of the burst waited for it. The default host's read is never
+  aborted for a regional answer: when it names a region, its answer (what the SDK learned before) replaces what a
+  regional host said for the creates after it, since a regional control plane reads a replica that can lag. A failed
+  or field-less answer from one host decides nothing; a regional host the read cannot connect to is skipped by the
+  creates too; when none answers in time the creates go exactly as before. Still one round of reads per token however
+  many creates wait, and off wherever learned creates are off.
+
+## 0.13.4
+
+### Deprecated
+- `syncMode` on `volumes.open/create` and `volumes.setSyncMode()`: the API accepts and ignores them. Every new
+  volume of that type takes in other mounts' commits on its own.
+
+### Changed
+- A fresh client's first burst of creates that name no region goes straight to the region they land in. Before the
+  first such create (a browser, or a sandbox naming no template or `pt-base`) the client reads `GET /v1/me` once per
+  token, however many creates are waiting, and follows its `create_region` / `browser_create_region` the way learned
+  creates follow a create's answer. Before, every create of a burst left before any answer and went through
+  `https://api.platinum.dev`: on Prod, 100 concurrent creates of an organization whose sandboxes land in us-east
+  waited 2,721 ms at p50 for a control-plane create of 1,241 ms. The read is made once per token every 10 minutes (1
+  minute for a session token). The creates wait for it at most 2 s and at most their own timeout, and the wait does not
+  use up their retries; a failed or late read, or an API without the fields, leaves them as before. Off with learned
+  creates (`PLATINUM_REGIONAL_CREATES=0`, `regionalRouting: false`). Needs the API release that adds the fields.
+- `files.write()` of a body over one request (64 MiB, or the `max_bytes` an API's 413 states) sends each part with
+  `stream=true`. An API that has it writes the part into the sandbox while it uploads, instead of after the whole
+  part arrived: on Dev a 179 MB write's parts took 2.2 s instead of 4.1 s (83 instead of 44 MB/s). An API without it
+  ignores the parameter and writes as before. A part is a hidden scratch file that a failed write removes, so a
+  part left partly written by a failed upload changes nothing.
+
+## 0.13.3
+
+- Large file writes stream to the sandbox while uploading (`PUT /files?stream=true`), ~1.5x faster for 128 MiB+.
+
+## 0.13.2
+
+A create the API saved and then answered 503 is no longer sent again (#4377): such a create made a second sandbox or
+browser, up to `retries` times. A create's 503 is now re-sent only on an explicit retry signal or a code the API
+answers before anything is made. Needs the API release that carries #4377: its server half marks a database failure
+before a sandbox or browser create's COMMIT retryable, so those creates are still re-sent. (A learned create's 5xx
+that may have made something already stood in 0.13.1.) The 0.10 line gets the same change as 0.10.4.
+
+### Fixed
+- A create that the API answered with a 503 after it had saved the sandbox or browser was sent again, up to `retries`
+  times, each making another one: `sandboxes.create({ expose })` answered `tcp_ports_exhausted` (created without its
+  exposures), any create answered `unavailable` after a lost database commit acknowledgement, a browser create
+  answered `browser_not_ready`. A create POST (sandboxes, browsers, volumes, templates, forks, clones, snapshots,
+  backups, keys, webhooks, secrets, browser profiles, signing keys, extensions, credentials, worker versions) now
+  sends a 503 again only when the server marked it retryable or its code is one the API answers before a create makes
+  anything (`REFUSED_BEFORE_CREATE`: `capacity`, `spawn_busy`, `creation_disabled`, `overloaded`…). The API now marks
+  a database failure that came before a sandbox or browser create's COMMIT as retryable (`retryable: true`,
+  `Should-Retry: true`), so those creates are still sent again and succeed; an unmarked `unavailable` on them (a
+  COMMIT whose acknowledgement was lost) is not. Other create routes keep re-sending `unavailable` until the API marks
+  theirs. Every other request keeps the old rule.
+
+## 0.13.1
+
+Learned creates (#4371): a US caller's `browsers.create()` or `sandboxes.create()` that names no region goes straight
+to the region such creates land in, once the client has seen one land, instead of through `https://api.platinum.dev`,
+which forwards it. Also the volume S3 credentials and bucket configuration (#4322), resumable and verifiable volume
+source syncs (#4325), and the API types of the releases since 0.13.0. The 0.10 line gets learned creates as 0.10.3.
+
+### Added
+- Learned creates: with the default URL, a `browsers.create()` or `sandboxes.create()` that names no region goes to
+  `https://api.platinum.dev` until one such create has answered where they land; later ones (same token, any client in
+  the process) go straight to that region's host with the region named, which is where the default host would have
+  forwarded them, so the answer is the same. A browser lands in its organization's default browser region, a sandbox
+  in its template's (learned per template); sandbox creates with an image, volumes, a pool, a runner, GPUs, a parent
+  or an `Idempotency-Key` always go as written. Learned for 10 minutes (1 minute for a token that is not a `pt_live_`
+  key). A regional refusal of the region or a connection that never opened sends the create, as written, to the
+  default host once; so does a refusal made before anything was created (a 503 `capacity`, `spawn_busy`,
+  `creation_disabled`, `overloaded`…, or a 5xx marked retryable), unless `retries: 0`. Any other 5xx stands with no
+  retry anywhere, since the create may have been made. Measured on Prod from a us-east caller: a region-less
+  `sandboxes.create()` from a us-east template 265.0 → 42.4 ms p50 (n=10); a browser create whose default region is
+  us-east costs 443.2 ms p50 through the default host and 80.6 ms sent to us-east as a learned create sends it (n=12
+  each). `PLATINUM_REGIONAL_CREATES=0` turns it off.
+- `volumes.s3Credentials({ volume?, prefix?, access?, ttlSeconds?, maxObjectBytes?, contentTypes? })`: credentials for
+  the volume S3 API (volumes are buckets, file paths are keys): this API key's own credential for every volume it may
+  reach, or, with `volume`, a scoped one for that bucket and `prefix`, `read` or `read-write`, expiring after
+  `ttlSeconds` (default 3600, at most 604800). `volumes.s3Config(nameOrId)` / `volumes.setS3Config(nameOrId, config |
+  null)` read and replace a volume's bucket configuration: CORS rules, lifecycle rules, upload limits
+  (`VolumeS3Config`). (#4322)
+- Volume sources (#4325): `vol.syncSource('verify')` compares the volume with its bucket (count, size, MD5 or SHA-256)
+  and writes neither; `vol.syncSource('import', { resume: true })` continues the last failed or cancelled import where
+  it stopped; `vol.cancelSourceSync()` stops the running sync. A source's credentials take a `sessionToken` (temporary
+  credentials), and a `custom` endpoint may carry the path its S3 API is served under. `VolumeSourceRun` gains
+  `scanned` / `scanned_bytes`, `resumable` and a verify run's `summary`; its `state` can be `canceled`, a source's
+  `verifying`.
+
+### Changed
+- API types (`src/generated/schema.d.ts`): `cdp_url_direct` on a browser's CDP URL and `url_direct` on a sandbox's
+  exposures, for an organization with direct routing (#4313); the ptfs symlink and chmod/mtime routes and versions in
+  shared-volume file listings (#4318); request and response schemas for the public endpoints that lacked them (#4359).
 
 ## 0.13.0
 

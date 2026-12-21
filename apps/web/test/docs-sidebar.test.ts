@@ -121,7 +121,8 @@ test('no group heading repeats as the entry right under it', () => {
 });
 
 test('group names are in sentence case, like every other heading on the site', () => {
-  for (const h of HEADINGS) {
+  // Product names keep their capitals.
+  for (const h of HEADINGS.filter((h) => h !== 'AI Gateway')) {
     const rest = h.split(/\s+/).slice(1).filter((w) => !/^(API|SDKs?|MCP|CLI)$/.test(w));
     assert.ok(rest.every((w) => w === w.toLowerCase() || w === '&'), `"${h}"`);
   }
@@ -136,7 +137,8 @@ const ICONS = Object.fromEntries(
 
 test('every icon a sidebar entry names exists, and no two entries share one', () => {
   assert.ok(Object.keys(ICONS).length > 20, 'DOC_ICONS parsed out of lib/source.ts');
-  assert.match(SOURCE, /folderPath === 'api' \? \{ \.\.\.node, name: 'Endpoints', icon: createElement\(BracketsAngle\), root: true \}/);
+  // its index is /docs/api: without it that page's sidebar showed the guides
+  assert.match(SOURCE, /folderPath === 'api' \? \{ \.\.\.node, name: 'Endpoints', icon: createElement\(BracketsAngle\), root: true, index: \{ type: 'page', name: 'API reference', url: '\/docs\/api' \} \}/);
   const owner = new Map<string, string>();
   for (const e of ALL) {
     if (!e.icon) continue;

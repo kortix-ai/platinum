@@ -52,7 +52,8 @@ test('FENCE: a started body may be silent 100 s at the edge, and the CP waits lo
 });
 
 test('FENCE: the CP holds its timer before it forwards, at every preview entry', () => {
-  const proxy = read('apps/api/src/sandboxProxy.ts');
+  // From the visitor's entry on: an app's health probe forwards too, with no visitor's timer to hold.
+  const proxy = read('apps/api/src/sandboxProxy.ts').split('export async function proxySandboxRequest(')[1] ?? '';
   const hold = proxy.indexOf('holdServerTimeout?.(PROXY_RESPONSE_HEAD_TIMEOUT_S)');
   const fwd = proxy.indexOf('await forwardOverTcp({');
   expect(hold, 'proxySandboxRequest no longer holds the server timer').toBeGreaterThan(0);

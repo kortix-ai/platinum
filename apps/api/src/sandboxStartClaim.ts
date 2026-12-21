@@ -118,7 +118,8 @@ function residentReadySQL(id: string, token: string): SQL {
     EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL) AS "hasVolMounts",
     (SELECT coalesce(sum(cpu), 0)::int FROM sandboxes WHERE org_id = s.org_id AND id <> s.id
       AND deleted_at IS NULL AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')) AS "usedCpu",
-    (SELECT coalesce(sum(ram_mb), 0)::bigint FROM sandboxes WHERE org_id = s.org_id AND id <> s.id
+    -- The guests' RAM (scheduler.ts GUEST_RAM_SQL): a burst RAM sandbox's burst_ram_mb above its ram_mb.
+    (SELECT coalesce(sum(GREATEST(ram_mb, coalesce(burst_ram_mb, 0))), 0)::bigint FROM sandboxes WHERE org_id = s.org_id AND id <> s.id
       AND deleted_at IS NULL AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')) AS "usedRam",
     (SELECT coalesce(sum(disk_gb), 0)::int FROM sandboxes WHERE org_id = s.org_id AND id <> s.id
       AND deleted_at IS NULL AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')) AS "usedDisk"

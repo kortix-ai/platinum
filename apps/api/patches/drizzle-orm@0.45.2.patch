@@ -1,5 +1,186 @@
-Platinum patch revision 1. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch.
+Platinum patch revision 3. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch.
 drizzle-orm 0.44+ wraps every failed pg query in DrizzleQueryError (message = the SQL and its params, driver error on .cause). This rethrows the postgres.js error unchanged, as 0.36 did: the control plane classifies database failures by the driver error's own fields (code, constraint_name, message; db/pgErrors.ts, dbErrors.ts, apiOnError.ts), and query params must not reach error messages or logs.
+Revision 2, building statements (the ESM build, which every import in the API loads; a require('drizzle-orm') gets the unpatched CJS copy and builds the same statements, slower; src/db/drizzleBuild.test.ts): is() remembers its answer per value prototype and type; SQL.buildQueryFromSourceParams writes one result as it walks the chunks instead of a part per chunk merged level by level (same text, params and typings as 0.45.2); a PgDatabase (every transaction is one) makes its relational query builders on the first read of .query, not one per schema table up front. A local 100-create burst spent 32% of the control plane's main-thread CPU in drizzle building SQL and 3% making transactions' builders (2026-12-16).
+Revision 3, building statements faster again (same text, params and typings; src/db/drizzleBuild.test.ts): a chunk made by StringChunk, Param, SQL or Name itself takes its branch without asking is() of every earlier kind, and SQL's constructor does not ask whether it is a Table; is() answers a yes from instanceof before its memo; PgDialect.prepareTyping answers per encoder prototype; a nested SQL reuses its parent's config when its inlineParams is unchanged; sql`` and sql.join walk arrays by index; a one-part StringChunk is its string; escapeName skips its regular expression for a name with no double quote. The widest statements of a create built 30-37% faster (2026-12-16).
+diff --git a/entity.js b/entity.js
+index d940b54e243fc7cc9046c5411e47781d37a2b451..9ee75aad15659be91299fd9a38cc997a0f0faed4 100644
+--- a/entity.js
++++ b/entity.js
+@@ -1,9 +1,6 @@
+ const entityKind = Symbol.for("drizzle:entityKind");
+ const hasOwnEntityKind = Symbol.for("drizzle:hasOwnEntityKind");
+-function is(value, type) {
+-  if (!value || typeof value !== "object") {
+-    return false;
+-  }
++function isUncached(value, type) {
+   if (value instanceof type) {
+     return true;
+   }
+@@ -23,6 +20,36 @@ function is(value, type) {
+   }
+   return false;
+ }
++// Platinum patch: is()'s answer, per value prototype and type. Both checks above read only the value's
++// prototype chain and the classes on it, which drizzle never changes once defined, so the answer for one
++// prototype is the answer for every value built on it. Building one statement asks is() several times per
++// chunk (StringChunk? Name? SQL? Table? Column? ...), and every "no" walked the value's class chain.
++const isAnswers = /* @__PURE__ */ new WeakMap();
++function is(value, type) {
++  if (!value || typeof value !== "object") {
++    return false;
++  }
++  // Platinum patch (revision 3): a yes from instanceof first, as 0.45.2 asked it first; only a no is remembered
++  // per prototype and type below (the class-chain walk).
++  if (value instanceof type) {
++    return true;
++  }
++  const proto = Object.getPrototypeOf(value);
++  if (proto === null) {
++    return isUncached(value, type);
++  }
++  let answers = isAnswers.get(proto);
++  if (answers === void 0) {
++    answers = /* @__PURE__ */ new Map();
++    isAnswers.set(proto, answers);
++  }
++  let answer = answers.get(type);
++  if (answer === void 0) {
++    answer = isUncached(value, type);
++    answers.set(type, answer);
++  }
++  return answer;
++}
+ export {
+   entityKind,
+   hasOwnEntityKind,
+diff --git a/pg-core/db.js b/pg-core/db.js
+index a0f53374e423ae94c1e4f3d4c02f6329b2cdf97b..7c2476651c43dde2394f70e03634321fbb1ef5de 100644
+--- a/pg-core/db.js
++++ b/pg-core/db.js
+@@ -30,17 +30,33 @@ class PgDatabase {
+     };
+     this.query = {};
+     if (this._.schema) {
+-      for (const [tableName, columns] of Object.entries(this._.schema)) {
+-        this.query[tableName] = new RelationalQueryBuilder(
+-          schema.fullSchema,
+-          this._.schema,
+-          this._.tableNamesMap,
+-          schema.fullSchema[tableName],
+-          columns,
+-          dialect,
+-          session
+-        );
+-      }
++      // Platinum patch: the relational query builders are made on the first read of `query`, not here. Every
++      // transaction is a new PgDatabase, and 0.45.2 made one builder per schema table for each (226 tables,
++      // ~43 us a transaction, 2026-12-16), which only a relational query (db.query.<table>) ever reads.
++      const build = () => {
++        const query = {};
++        for (const [tableName, columns] of Object.entries(this._.schema)) {
++          query[tableName] = new RelationalQueryBuilder(
++            schema.fullSchema,
++            this._.schema,
++            this._.tableNamesMap,
++            schema.fullSchema[tableName],
++            columns,
++            dialect,
++            session
++          );
++        }
++        return query;
++      };
++      let built;
++      Object.defineProperty(this, "query", {
++        configurable: true,
++        enumerable: true,
++        get: () => built ??= build(),
++        set: (value) => {
++          built = value;
++        }
++      });
+     }
+     this.$cache = { invalidate: async (_params) => {
+     } };
+diff --git a/pg-core/dialect.js b/pg-core/dialect.js
+index 31a019cc0a6bc67303a745fdf9ad613e8fbdcb5f..7489aa3db7326f21fbb59c53daac4f882d75685e 100644
+--- a/pg-core/dialect.js
++++ b/pg-core/dialect.js
+@@ -34,6 +34,27 @@ import { getTableName, getTableUniqueName, Table } from "../table.js";
+ import { orderSelectedFields } from "../utils.js";
+ import { ViewBaseConfig } from "../view-common.js";
+ import { PgViewBase } from "./view-base.js";
++// Platinum patch (revision 3): PgDialect.prepareTyping's answer, per encoder prototype. It asks only is() of the
++// encoder, and is() answers per value prototype (entity.js), so one prototype has one answer. A statement asks
++// once per parameter, up to 10 is() each (a text column's encoder: every one of them "no").
++const prepareTypingAnswers = /* @__PURE__ */ new WeakMap();
++function prepareTypingUncached(encoder) {
++  if (is(encoder, PgJsonb) || is(encoder, PgJson)) {
++    return "json";
++  } else if (is(encoder, PgNumeric)) {
++    return "decimal";
++  } else if (is(encoder, PgTime)) {
++    return "time";
++  } else if (is(encoder, PgTimestamp) || is(encoder, PgTimestampString)) {
++    return "timestamp";
++  } else if (is(encoder, PgDate) || is(encoder, PgDateString)) {
++    return "date";
++  } else if (is(encoder, PgUUID)) {
++    return "uuid";
++  } else {
++    return "none";
++  }
++}
+ class PgDialect {
+   static [entityKind] = "PgDialect";
+   /** @internal */
+@@ -71,6 +92,11 @@ class PgDialect {
+     });
+   }
+   escapeName(name) {
++    // Platinum patch (revision 3): a name with no double quote in it is quoted as it is (what replace() returns
++    // for it), without running the regular expression.
++    if (typeof name === "string" && !name.includes('"')) {
++      return '"' + name + '"';
++    }
+     return `"${name.replace(/"/g, '""')}"`;
+   }
+   escapeParam(num) {
+@@ -409,21 +435,19 @@ class PgDialect {
+     return sql`refresh materialized view${concurrentlySql} ${view}${withNoDataSql}`;
+   }
+   prepareTyping(encoder) {
+-    if (is(encoder, PgJsonb) || is(encoder, PgJson)) {
+-      return "json";
+-    } else if (is(encoder, PgNumeric)) {
+-      return "decimal";
+-    } else if (is(encoder, PgTime)) {
+-      return "time";
+-    } else if (is(encoder, PgTimestamp) || is(encoder, PgTimestampString)) {
+-      return "timestamp";
+-    } else if (is(encoder, PgDate) || is(encoder, PgDateString)) {
+-      return "date";
+-    } else if (is(encoder, PgUUID)) {
+-      return "uuid";
+-    } else {
+-      return "none";
++    // Platinum patch (revision 3): the answer per encoder prototype (prepareTypingAnswers).
++    if (encoder && typeof encoder === "object") {
++      const proto = Object.getPrototypeOf(encoder);
++      if (proto !== null) {
++        let typing = prepareTypingAnswers.get(proto);
++        if (typing === void 0) {
++          typing = prepareTypingUncached(encoder);
++          prepareTypingAnswers.set(proto, typing);
++        }
++        return typing;
++      }
+     }
++    return prepareTypingUncached(encoder);
+   }
+   sqlToQuery(sql2, invokeSource) {
+     return sql2.toQuery({
 diff --git a/pg-core/session.cjs b/pg-core/session.cjs
 index 99dcd0002d050c309f05ffc14de58443139fca51..1f68d8514ecf89bf9cc1d8027230276795d528db 100644
 --- a/pg-core/session.cjs
@@ -112,3 +293,306 @@ index 0c57e9eea869659239bc220c24da30d457eee394..93639a3c8a4e03a2769f3debf9d5a789
      }
    }
  }
+diff --git a/sql/sql.js b/sql/sql.js
+index b5645d336dd04583b262b46b35bac635107fa133..179233efad2de3b31d63bf145d9982143d734907 100644
+--- a/sql/sql.js
++++ b/sql/sql.js
+@@ -8,6 +8,19 @@ import { IsAlias, Table } from "../table.js";
+ class FakePrimitiveParam {
+   static [entityKind] = "FakePrimitiveParam";
+ }
++/**
++ * Platinum patch (revision 3): is `chunk` made by StringChunk, Param, SQL or Name itself? Such a chunk is an
++ * instance of its own class and of no other drizzle kind: is() is true for a type when the value is an
++ * instanceof it or a class on its prototype chain carries the type's entityKind, and each of these four classes
++ * extends nothing and carries its own kind. So is(chunk, Table), is(chunk, Column) and the rest are false for it.
++ */
++function exactPlainChunk(chunk) {
++  if (typeof chunk !== "object" || chunk === null) {
++    return false;
++  }
++  const proto = Object.getPrototypeOf(chunk);
++  return proto === StringChunk.prototype || proto === Param.prototype || proto === SQL.prototype || proto === Name.prototype;
++}
+ function isSQLWrapper(value) {
+   return value !== null && value !== void 0 && typeof value.getSQL === "function";
+ }
+@@ -39,6 +52,11 @@ class SQL {
+   constructor(queryChunks) {
+     this.queryChunks = queryChunks;
+     for (const chunk of queryChunks) {
++      // Platinum patch (revision 3): a chunk of one of the four kinds most statements are made of is not a
++      // Table (exactPlainChunk), so is() is not asked.
++      if (exactPlainChunk(chunk)) {
++        continue;
++      }
+       if (is(chunk, Table)) {
+         const schemaName = chunk[Table.Symbol.Schema];
+         this.usedTables.push(
+@@ -72,6 +90,18 @@ class SQL {
+       inlineParams: _config.inlineParams || this.shouldInlineParams,
+       paramStartIndex: _config.paramStartIndex || { value: 0 }
+     });
++    const out = { sql: "", params: [] };
++    this.appendSourceParams(out, chunks, config, _config);
++    return out;
++  }
++  /**
++   * @internal One level of buildQueryFromSourceParams, written into `out` as it goes (Platinum patch).
++   * 0.45.2 returned a {sql, params, typings} part per chunk, merged the parts level by level and copied the
++   * config at every nested fragment. A nested level's config here is the one 0.45.2 handed it: the copy it
++   * made added nothing, since `this` is the root SQL at every level and the root's config already carries
++   * inlineParams || this.shouldInlineParams and its paramStartIndex. Same text, params, typings, order.
++   */
++  appendSourceParams(out, chunks, config, _config) {
+     const {
+       casing,
+       escapeName,
+@@ -80,115 +110,168 @@ class SQL {
+       inlineParams,
+       paramStartIndex
+     } = config;
+-    return mergeQueries(chunks.map((chunk) => {
++    const nested = (more, passed) => this.appendSourceParams(out, more, passed, passed);
++    const param = (text, value, typing) => {
++      out.sql += text;
++      out.params.push(value);
++      (out.typings ??= []).push(typing);
++    };
++    // Platinum patch (revision 3): a nested SQL's config is 0.45.2's {...config, inlineParams: inlineParams ||
++    // chunk.shouldInlineParams}. When that leaves inlineParams as it is (it is already on, or the chunk does not
++    // ask for it), every field of the copy equals this config's, so this config is passed and nothing is copied.
++    const nestedConfig = (chunk) => {
++      const value = inlineParams || chunk.shouldInlineParams;
++      return value === inlineParams ? config : { ...config, inlineParams: value };
++    };
++    // A Param chunk's branch, as 0.45.2 wrote it (one copy, for the fast path and the is() walk).
++    const paramChunk = (chunk) => {
++      if (is(chunk.value, Placeholder)) {
++        param(escapeParam(paramStartIndex.value++, chunk), chunk, "none");
++        return;
++      }
++      const mappedValue = chunk.value === null ? null : chunk.encoder.mapToDriverValue(chunk.value);
++      if (is(mappedValue, SQL)) {
++        nested([mappedValue], config);
++        return;
++      }
++      if (inlineParams) {
++        out.sql += this.mapInlineParam(mappedValue, config);
++        return;
++      }
++      let typing = "none";
++      if (prepareTyping) {
++        typing = prepareTyping(chunk.encoder);
++      }
++      param(escapeParam(paramStartIndex.value++, mappedValue), mappedValue, typing);
++    };
++    for (let i = 0, n = chunks.length; i < n; i++) {
++      if (!(i in chunks)) {
++        continue;
++      }
++      const chunk = chunks[i];
++      // Platinum patch (revision 3): a chunk made by StringChunk, Param, SQL or Name itself (not a subclass) takes
++      // the branch below that the first is() true for it leads to, without asking is() of every earlier kind:
++      // an instance of one of these classes is an instance of no other kind this walk asks about first
++      // (exactPlainChunk). 0.45.2 asked up to 7 is() before a Param's branch.
++      const proto = typeof chunk === "object" && chunk !== null ? Object.getPrototypeOf(chunk) : null;
++      if (proto === StringChunk.prototype) {
++        // One string part (every StringChunk sql`` and sql.raw() make) is the text join("") would make of it.
++        const parts = chunk.value;
++        out.sql += parts.length === 1 && typeof parts[0] === "string" ? parts[0] : parts.join("");
++        continue;
++      }
++      if (proto === Param.prototype) {
++        paramChunk(chunk);
++        continue;
++      }
++      if (proto === SQL.prototype) {
++        nested(chunk.queryChunks, nestedConfig(chunk));
++        continue;
++      }
++      if (proto === Name.prototype) {
++        out.sql += escapeName(chunk.value);
++        continue;
++      }
+       if (is(chunk, StringChunk)) {
+-        return { sql: chunk.value.join(""), params: [] };
++        out.sql += chunk.value.join("");
++        continue;
+       }
+       if (is(chunk, Name)) {
+-        return { sql: escapeName(chunk.value), params: [] };
++        out.sql += escapeName(chunk.value);
++        continue;
+       }
+       if (chunk === void 0) {
+-        return { sql: "", params: [] };
++        continue;
+       }
+       if (Array.isArray(chunk)) {
+         const result = [new StringChunk("(")];
+-        for (const [i, p] of chunk.entries()) {
++        for (const [j, p] of chunk.entries()) {
+           result.push(p);
+-          if (i < chunk.length - 1) {
++          if (j < chunk.length - 1) {
+             result.push(new StringChunk(", "));
+           }
+         }
+         result.push(new StringChunk(")"));
+-        return this.buildQueryFromSourceParams(result, config);
++        nested(result, config);
++        continue;
+       }
+       if (is(chunk, SQL)) {
+-        return this.buildQueryFromSourceParams(chunk.queryChunks, {
+-          ...config,
+-          inlineParams: inlineParams || chunk.shouldInlineParams
+-        });
++        nested(chunk.queryChunks, nestedConfig(chunk));
++        continue;
+       }
+       if (is(chunk, Table)) {
+         const schemaName = chunk[Table.Symbol.Schema];
+         const tableName = chunk[Table.Symbol.Name];
+-        return {
+-          sql: schemaName === void 0 || chunk[IsAlias] ? escapeName(tableName) : escapeName(schemaName) + "." + escapeName(tableName),
+-          params: []
+-        };
++        out.sql += schemaName === void 0 || chunk[IsAlias] ? escapeName(tableName) : escapeName(schemaName) + "." + escapeName(tableName);
++        continue;
+       }
+       if (is(chunk, Column)) {
+         const columnName = casing.getColumnCasing(chunk);
+         if (_config.invokeSource === "indexes") {
+-          return { sql: escapeName(columnName), params: [] };
++          out.sql += escapeName(columnName);
++          continue;
+         }
+         const schemaName = chunk.table[Table.Symbol.Schema];
+-        return {
+-          sql: chunk.table[IsAlias] || schemaName === void 0 ? escapeName(chunk.table[Table.Symbol.Name]) + "." + escapeName(columnName) : escapeName(schemaName) + "." + escapeName(chunk.table[Table.Symbol.Name]) + "." + escapeName(columnName),
+-          params: []
+-        };
++        out.sql += chunk.table[IsAlias] || schemaName === void 0 ? escapeName(chunk.table[Table.Symbol.Name]) + "." + escapeName(columnName) : escapeName(schemaName) + "." + escapeName(chunk.table[Table.Symbol.Name]) + "." + escapeName(columnName);
++        continue;
+       }
+       if (is(chunk, View)) {
+         const schemaName = chunk[ViewBaseConfig].schema;
+         const viewName = chunk[ViewBaseConfig].name;
+-        return {
+-          sql: schemaName === void 0 || chunk[ViewBaseConfig].isAlias ? escapeName(viewName) : escapeName(schemaName) + "." + escapeName(viewName),
+-          params: []
+-        };
++        out.sql += schemaName === void 0 || chunk[ViewBaseConfig].isAlias ? escapeName(viewName) : escapeName(schemaName) + "." + escapeName(viewName);
++        continue;
+       }
+       if (is(chunk, Param)) {
+-        if (is(chunk.value, Placeholder)) {
+-          return { sql: escapeParam(paramStartIndex.value++, chunk), params: [chunk], typings: ["none"] };
+-        }
+-        const mappedValue = chunk.value === null ? null : chunk.encoder.mapToDriverValue(chunk.value);
+-        if (is(mappedValue, SQL)) {
+-          return this.buildQueryFromSourceParams([mappedValue], config);
+-        }
+-        if (inlineParams) {
+-          return { sql: this.mapInlineParam(mappedValue, config), params: [] };
+-        }
+-        let typings = ["none"];
+-        if (prepareTyping) {
+-          typings = [prepareTyping(chunk.encoder)];
+-        }
+-        return { sql: escapeParam(paramStartIndex.value++, mappedValue), params: [mappedValue], typings };
++        paramChunk(chunk);
++        continue;
+       }
+       if (is(chunk, Placeholder)) {
+-        return { sql: escapeParam(paramStartIndex.value++, chunk), params: [chunk], typings: ["none"] };
++        param(escapeParam(paramStartIndex.value++, chunk), chunk, "none");
++        continue;
+       }
+       if (is(chunk, SQL.Aliased) && chunk.fieldAlias !== void 0) {
+-        return { sql: escapeName(chunk.fieldAlias), params: [] };
++        out.sql += escapeName(chunk.fieldAlias);
++        continue;
+       }
+       if (is(chunk, Subquery)) {
+         if (chunk._.isWith) {
+-          return { sql: escapeName(chunk._.alias), params: [] };
++          out.sql += escapeName(chunk._.alias);
++          continue;
+         }
+-        return this.buildQueryFromSourceParams([
++        nested([
+           new StringChunk("("),
+           chunk._.sql,
+           new StringChunk(") "),
+           new Name(chunk._.alias)
+         ], config);
++        continue;
+       }
+       if (isPgEnum(chunk)) {
+         if (chunk.schema) {
+-          return { sql: escapeName(chunk.schema) + "." + escapeName(chunk.enumName), params: [] };
++          out.sql += escapeName(chunk.schema) + "." + escapeName(chunk.enumName);
++          continue;
+         }
+-        return { sql: escapeName(chunk.enumName), params: [] };
++        out.sql += escapeName(chunk.enumName);
++        continue;
+       }
+       if (isSQLWrapper(chunk)) {
+         if (chunk.shouldOmitSQLParens?.()) {
+-          return this.buildQueryFromSourceParams([chunk.getSQL()], config);
++          nested([chunk.getSQL()], config);
++          continue;
+         }
+-        return this.buildQueryFromSourceParams([
++        nested([
+           new StringChunk("("),
+           chunk.getSQL(),
+           new StringChunk(")")
+         ], config);
++        continue;
+       }
+       if (inlineParams) {
+-        return { sql: this.mapInlineParam(chunk, config), params: [] };
++        out.sql += this.mapInlineParam(chunk, config);
++        continue;
+       }
+-      return { sql: escapeParam(paramStartIndex.value++, chunk), params: [chunk], typings: ["none"] };
+-    }));
++      param(escapeParam(paramStartIndex.value++, chunk), chunk, "none");
++    }
+   }
+   mapInlineParam(chunk, { escapeString }) {
+     if (chunk === null) {
+@@ -285,8 +368,9 @@ function sql(strings, ...params) {
+   if (params.length > 0 || strings.length > 0 && strings[0] !== "") {
+     queryChunks.push(new StringChunk(strings[0]));
+   }
+-  for (const [paramIndex, param2] of params.entries()) {
+-    queryChunks.push(param2, new StringChunk(strings[paramIndex + 1]));
++  // Platinum patch (revision 3): an index loop over the rest array, not params.entries() (same chunks, same order).
++  for (let paramIndex = 0, n = params.length; paramIndex < n; paramIndex++) {
++    queryChunks.push(params[paramIndex], new StringChunk(strings[paramIndex + 1]));
+   }
+   return new SQL(queryChunks);
+ }
+@@ -305,6 +389,16 @@ function sql(strings, ...params) {
+   sql2.raw = raw;
+   function join(chunks, separator) {
+     const result = [];
++    // Platinum patch (revision 3): an array is walked by index (what its entries() yields, holes as undefined).
++    if (Array.isArray(chunks)) {
++      for (let i = 0, n = chunks.length; i < n; i++) {
++        if (i > 0 && separator !== void 0) {
++          result.push(separator);
++        }
++        result.push(chunks[i]);
++      }
++      return new SQL(result);
++    }
+     for (const [i, chunk] of chunks.entries()) {
+       if (i > 0 && separator !== void 0) {
+         result.push(separator);

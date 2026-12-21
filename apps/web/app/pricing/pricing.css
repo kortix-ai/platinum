@@ -12,3 +12,35 @@
 .landing-root.pr-page #pricing { min-height: calc(100svh - 61px); }
 .landing-root.pr-page #pricing > .pl-main > :last-child { flex: 1 1 auto; }
 .landing-root.pr-page #pricing .pl-price-out { justify-content: center; }
+
+/* the rate tables under the calculator (rates.tsx): hairline rows, names left, prices right, Modal-style */
+.landing-root.pr-page .pr-rates { display: flex; flex-direction: column; gap: 1px; }
+.landing-root.pr-page .pr-sec { padding: clamp(28px, 4vw, 48px) var(--pl-px); }
+.landing-root.pr-page .pr-sec-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 24px; flex-wrap: wrap; margin-bottom: 24px; }
+.landing-root.pr-page .pr-h2 { color: var(--pt-100); font-size: clamp(22px, 2.4vw, 30px); font-weight: 500; letter-spacing: -0.025em; margin-top: 8px; }
+.landing-root.pr-page .pr-lead { color: var(--pt-400); font-size: 14px; line-height: 1.6; margin-top: 8px; max-width: 640px; }
+.landing-root.pr-page .pr-table { border-top: 1px solid var(--pt-800); }
+.landing-root.pr-page .pr-tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px; align-items: center; padding: 14px 0; border-bottom: 1px solid var(--pt-800); font-size: 14px; color: var(--pt-300); }
+.landing-root.pr-page .pr-th { color: var(--pt-500); font-size: 12px; padding: 10px 0; }
+.landing-root.pr-page .pr-name { color: var(--pt-100); font-weight: 500; }
+.landing-root.pr-page .pr-name code, .landing-root.pr-page .pr-note code { font-size: 12.5px; }
+.landing-root.pr-page .pr-note { color: var(--pt-500); font-size: 13px; margin-top: 3px; line-height: 1.5; }
+.landing-root.pr-page .pr-price { display: flex; align-items: baseline; gap: 8px; justify-content: flex-end; text-align: right; }
+.landing-root.pr-page .pr-price .tabular-nums { color: var(--pt-100); font-size: 16px; }
+.landing-root.pr-page .pr-unit { color: var(--pt-500); font-size: 13px; white-space: nowrap; }
+.landing-root.pr-page .pr-cols { display: grid; grid-template-columns: repeat(3, 96px); gap: 8px; text-align: right; color: var(--pt-100); }
+.landing-root.pr-page .pr-th .pr-cols { color: var(--pt-500); }
+.landing-root.pr-page .pr-tier { grid-template-columns: 64px minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1.4fr); align-items: start; }
+@media (max-width: 720px) {
+  .landing-root.pr-page .pr-tier { grid-template-columns: 1fr; gap: 4px; }
+  .landing-root.pr-page .pr-tier.pr-th { display: none; }
+  .landing-root.pr-page .pr-cols { grid-template-columns: repeat(3, minmax(56px, 1fr)); }
+  .landing-root.pr-page .pr-tr:not(.pr-tier) { grid-template-columns: 1fr; }
+  .landing-root.pr-page .pr-price, .landing-root.pr-page .pr-cols { justify-content: flex-start; text-align: left; }
+}
+.landing-root.pr-page .pr-free { display: grid; gap: 10px; color: var(--pt-300); font-size: 14px; }
+@media (min-width: 720px) { .landing-root.pr-page .pr-free { grid-template-columns: 1fr 1fr; } }
+.landing-root.pr-page .pr-free li::before { content: '$0  '; color: var(--pt-accent); font-family: var(--font-mono), ui-monospace, monospace; }
+.landing-root.pr-page .pr-switch { display: inline-flex; border: 1px solid var(--pt-800); }
+.landing-root.pr-page .pr-switch button { height: 32px; padding: 0 14px; font-size: 13px; color: var(--pt-400); cursor: pointer; }
+.landing-root.pr-page .pr-switch button[aria-pressed='true'] { background: var(--pt-100); color: var(--pt-950); }

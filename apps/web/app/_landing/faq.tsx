@@ -8,7 +8,7 @@
 export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: string }[] }[] = [
   {
     q: 'What exactly is a Platinum sandbox?',
-    a: 'A full microVM with its own kernel, disk, and network, hardware-isolated. That makes it a complete, ready-to-use VM, not a locked-down runtime: install packages, run daemons and long-lived processes, SSH in, expose ports, keep files. Anything you can do with a VM, you can do here. It is running in about 0.6 s (p50, production), driven from the TypeScript or Python SDK, the pt CLI, the REST API, or the dashboard.',
+    a: 'A full microVM with its own kernel, disk, and network, hardware-isolated. That makes it a complete, ready-to-use VM, not a locked-down runtime: install packages, run daemons and long-lived processes, SSH in, expose ports, keep files. Anything you can do with a VM, you can do here. It is running in under a second, driven from the TypeScript or Python SDK, the pt CLI, the REST API, or the dashboard.',
   },
   {
     q: 'How does billing work?',
@@ -30,7 +30,7 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
   },
   {
     q: 'How big can a sandbox be, and how many can I run?',
-    a: 'Up to 16 vCPU, 32 GB RAM, and 100 GB disk per sandbox. Limits rise automatically as your org verifies and pays: a new org runs 4 vCPU in total, $25 paid with a saved card lifts that to 128 vCPU, and the top tier runs 512. Stopped sandboxes do not count. Larger shapes and pools by arrangement.',
+    a: 'Up to 16 vCPU, 32 GB RAM, and 100 GB disk per sandbox. Limits rise automatically as your org verifies and pays: a new org runs 4 vCPU in total, $25 paid lifts that to 64 vCPU, $100 to 128, and the top tier runs 512. Stopped sandboxes do not count. Larger shapes and pools by arrangement.',
     links: [{ href: '/docs/billing#sandbox-limits', label: 'Limits by tier →' }],
   },
   {
@@ -50,8 +50,11 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
   },
   {
     q: 'Can I run Platinum on-prem?',
-    a: 'Yes. Platinum is available as a licensed on-prem deployment: the full platform on your hardware, set up and supported by us. It is not self-serve; talk to us and we will scope it together.',
-    links: [{ href: '/contact', label: 'Ask about on-prem →' }],
+    a: 'Yes. The source is public under the Elastic License 2.0. The same API, SDKs and console run on KVM machines you control: one for an evaluation, a fleet for production. For an install that we set up and support, talk to us.',
+    links: [
+      { href: '/docs/self-hosting', label: 'Self-hosting docs →' },
+      { href: '/contact', label: 'Ask about a supported install →' },
+    ],
   },
 ];
 

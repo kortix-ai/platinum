@@ -10,6 +10,7 @@ export const entryOut = (e: any) => ({ path: e.path, type: e.type, size: Number(
  */
 export const listEntryOut = (e: any) => ({
   ...entryOut(e),
+  ...(e.nlink !== undefined ? { nlink: Number(e.nlink) } : {}),
   ...(e.mode !== undefined ? { mode: Number(e.mode), uid: Number(e.uid ?? 0), gid: Number(e.gid ?? 0) } : {}),
   ...(typeof e.symlinkTarget === 'string' ? { symlink_target: e.symlinkTarget } : {}),
 });

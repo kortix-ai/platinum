@@ -9,7 +9,7 @@
 import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { pipelinedTransaction } from '../db/pipeline';
-import { hostCommands, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts } from '../db/schema';
+import { hostCommands, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeMoveRecovery } from '../db/schema';
 import { notifyCommand, notifySandbox } from '../sandboxEvents';
 import { K, retiredNumber } from '../config';
 import { enqueueHostCommand, mergeVisibilityTimeoutS, MERGE_VISIBILITY_MAX_S } from '../hostCommandPolicy';
@@ -24,7 +24,7 @@ import { ensureGateway, GatewayError } from './gateway';
 import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX } from './mergeQueue';
 import { captureMessage } from '../observability';
 import { commitMetaQueries, VOL_V_INLINE_META, type MetaEntry } from './meta';
-import { durableSeqOnAdvance, hostVolV, mergeWaitUntil, pendingBlockQueries, pendingBlockWaits } from './fastack';
+import { durableSeqOnAdvance, hostReadsL2, hostVolV, mergeWaitUntil, pendingBlockQueries, pendingBlockWaits } from './fastack';
 
 const OVERWRITTEN_CAP = 1000;
 
@@ -80,8 +80,10 @@ export async function beginIntent(args: {
   // redaction's final transaction (vol/redact.ts) locks it FOR UPDATE before
   // it reads the blockers, so this intent is either seen there or opened
   // after the redaction committed, on the image this read returns. The
-  // intent takes no volume row lock (its row has no foreign key).
-  if (args.baseCommitId && ex === db) return db.transaction((tx: Tx) => beginIntent(args, tx));
+  // intent has no FK. Take KEY SHARE explicitly before the base lock:
+  // compatible with ordinary head movement, excludes a sync mode flip.
+  if (ex === db) return db.transaction((tx: Tx) => beginIntent(args, tx));
+  await ex.execute(sql`SELECT id FROM volumes WHERE id = ${args.volumeId} FOR KEY SHARE`);
   if (args.baseCommitId) {
     const [b] = await ex.select({ id: volumeCommits.id, imageSha: volumeCommits.imageSha }).from(volumeCommits)
       .where(eq(volumeCommits.id, args.baseCommitId)).limit(1).for('share');
@@ -137,6 +139,7 @@ export async function beginIntentGuarded(args: {
           FROM volumes v
          WHERE v.id = ${args.volumeId} AND ${served}
            AND NOT EXISTS (SELECT 1 FROM volume_commit_intents i WHERE ${mine})
+           FOR KEY SHARE OF v
         RETURNING id`,
     sql`SELECT i.id, i.lease_expires_at FROM volume_commit_intents i WHERE ${mine} AND ${served} LIMIT 1`,
   ], { commit: true }));
@@ -887,6 +890,9 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // goes along on the chance it is needed; a sole writer's commit ignores it.
     const authorize = argsIn.authorize;
     const wantGiven = !!args.mountId;
+    // Only the conversion engine writes the hidden block tree while shared.
+    // Attribution from the request cannot select this internal author.
+    const apiWrite = args.headKind === 'api' && !(args.authorKind === 'system' && args.authorId === 'drive-to-shared');
     const one = (r: any[] | undefined) => r?.[0] ?? null;
     // BEGIN goes ahead of this batch (tx.send), so it is the transaction's
     // first round trip as well as its reads'.
@@ -898,12 +904,18 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
       ...(args.baseCommitId ? [tx.select().from(volumeCommits).where(eq(volumeCommits.id, args.baseCommitId)).limit(1)] : []),
       tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
         .where(and(eq(volumeMergeJobs.volumeId, args.volumeId), inArray(volumeMergeJobs.state, ['pending', 'running']))).limit(1),
+      // A separate statement after the volume lock sees a fence that
+      // committed while the lock waited, under READ COMMITTED.
+      ...(apiWrite ? [tx.select({ frozen: volumeMoveRecovery.frozen }).from(volumeMoveRecovery)
+        .where(eq(volumeMoveRecovery.volumeId, args.volumeId)).limit(1)] : []),
       ...(wantGiven ? [givenRowQuery(tx, args.volumeId, args.mountId!)] : []),
     ]);
     const authRows = authorize ? sent.shift()! : null;
     const [lockedP, priorP, rootP] = sent.splice(0, 3);
     const baseP = args.baseCommitId ? sent.shift()! : [];
-    const [busyP, givenP] = sent;
+    const busyP = sent.shift();
+    const fenced = apiWrite && one(sent.shift())?.frozen;
+    const givenP = sent.shift();
     const givenRead: Promise<GivenRow | null> | undefined = wantGiven ? Promise.resolve(one(givenP)) : undefined;
     const auth = authRows;
     const vol = one(lockedP) as VolumeRecord | null, prior = one(priorP) as CommitRecord | null;
@@ -950,6 +962,9 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
       return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id, record: prior };
     }
     if (vol.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume was deleted');
+    if (apiWrite && (vol.fsType !== 'block' || fenced)) {
+      throw new VolConflict(503, 'volume_converting', 'the volume is changing storage type; retry the write', { retryable: true, retry_after: 1 });
+    }
     if (!ended) checkRootWriter(root, vol, args);
     // A sole writer's commit only ever moves the head forward: it is never a
     // side commit and never merged. A merge still queued from before the
@@ -1307,22 +1322,24 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     scheduleRedispatch(volumeId, new Date(head.notBefore).getTime());
     return null;
   }
-  // A fast-acked side commit whose blocks are still only on its writer and
-  // L2: give them up to MERGE_PENDING_WAIT_MS to reach S3 (blocksFlushed
-  // redispatches the moment they do), then merge anyway and let the gateway
-  // read through L2. Here only the FIFO's first job is asked: one behind it
-  // that must wait ends the batch below instead of holding all of it.
-  const waitUntil = await mergeWaitUntil(volumeId);
-  if (waitUntil !== null) {
-    scheduleRedispatch(volumeId, waitUntil);
-    return null;
-  }
   let gw: { id: string };
   // A merge is a host command the gateway polls for: a failed dial probe does not hold it.
   try { gw = await ensureGateway(volPeek, false); }
   catch (e) {
     if (e instanceof GatewayError) return null; // no gateway right now; the reaper loop retries
     throw e;
+  }
+  // A fast-acked side commit whose blocks are still only on its writer and
+  // L2: give them up to MERGE_PENDING_WAIT_MS to reach S3 (blocksFlushed
+  // redispatches the moment they do), then merge anyway and let the gateway
+  // read through L2. A gateway the L2 is off for cannot read them there: it
+  // waits until they are in S3. Here only the FIFO's first job is asked: one
+  // behind it that must wait ends the batch below instead of holding all of it.
+  const throughL2 = await hostReadsL2(gw.id);
+  const waitUntil = await mergeWaitUntil(volumeId, Date.now(), throughL2);
+  if (waitUntil !== null) {
+    scheduleRedispatch(volumeId, waitUntil);
+    return null;
   }
   if (await hostVolV(gw.id) < VOL_V_INLINE_META) {
     // A gateway from before inline metadata reads commit metadata from S3 only.
@@ -1344,7 +1361,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
         .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'pending')))
         .orderBy(asc(volumeMergeJobs.seq)).limit(MERGE_BATCH_MAX),
       commitById(vol.headCommitId, tx),
-      pendingBlockWaits(volumeId, Date.now(), tx),
+      pendingBlockWaits(volumeId, Date.now(), tx, throughL2),
       exclusiveHolder(tx, volumeId),
     ]);
     if (running.length) return null;

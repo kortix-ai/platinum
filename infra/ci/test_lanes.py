@@ -35,7 +35,7 @@ PROTECTED = ("main", "staging", "prod")
 
 # Read by no lane's tests but test-guards' (checked by grep when the lanes were drawn).
 # Root-level files only for the globs.
-INERT = ["research/", "research_notes/", "reports/", "evidence/", "*.md", "LICENSE", "pt-cover.png"]
+INERT = ["research/", "research_notes/", "reports/", "evidence/", "*.md", "LICENSE"]
 ALL = ["*"]
 
 SUITES = {

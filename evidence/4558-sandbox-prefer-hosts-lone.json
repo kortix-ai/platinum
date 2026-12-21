@@ -1,0 +1,110 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-prefer-hosts-lone",
+  "pr": 4558,
+  "commit": "73e15e3f3ad00f1ce96c534dcb89e053742860e5",
+  "claim": "With sandboxPreferHostsLone, 6 of 6 lone 1 vCPU creates land on the org's listed host (2 of 3 by turn without it), while 6 creates sent at once put 1 there, as before.",
+  "metrics": [
+    {
+      "name": "lone 1 vCPU creates (one after another) on the preferred host, one of two hosts listed",
+      "unit": "creates",
+      "before": 2,
+      "after": 6,
+      "n_before": 3,
+      "n_after": 6,
+      "where": "local",
+      "source": "python3 verify/giga/giga.py run --target rig --check placement.sandbox_prefer_hosts_lone against this branch's whole API server (bun 1.4.2, Postgres 16, two fake general hosts that heartbeat and mark sandboxes running). After: run 20261214T152517-587127 on 73e15e3f3, lone_on_preferred 3 + 3. Before: run 20261214T152928-6a98a2, the same server without the lone argument, round 1 only (the check stops at its first failure)."
+    },
+    {
+      "name": "creates sent 6 at once on the preferred host with the setting on (burst placement unchanged)",
+      "unit": "creates",
+      "after": 2,
+      "n": 12,
+      "where": "local",
+      "source": "the same giga run 20261214T152517-587127 on 73e15e3f3: burst_on_preferred 1 + 1 of 6 + 6 (the first create of each burst arrives alone)"
+    },
+    {
+      "name": "fs-io SQLite task time in a 1 vCPU sandbox, by host: EPYC 7452 (before) vs 9950X3D (after)",
+      "unit": "ms",
+      "before": 3186.2,
+      "after": 908.5,
+      "n_before": 15,
+      "n_after": 12,
+      "where": "prod",
+      "source": "totalMs of every task of three runs of the sandbox fs-io benchmark in us-east (2026-12-12 05:54Z, 12-13 23:26Z, 12-14 06:14Z; a Kortix org), each mapped to its host by sandboxes.host_id (read-only us-east DB, the org's sandboxes in each run window); median per host"
+    },
+    {
+      "name": "rootfs small-file ops/s in a 1 vCPU sandbox, by host: EPYC 7452 (before) vs 9950X3D (after)",
+      "unit": "ops/s",
+      "before": 245.1,
+      "after": 1122.3,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "prod",
+      "source": "smallFileOpsPerSec of every task of three runs of the rootfs benchmark in us-east (2026-12-12 03:40Z, 12-13 23:27Z, 12-14 06:15Z; a Kortix org), mapped to hosts by sandboxes.host_id as above; median per host"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxPreferHosts.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=a local migrated Postgres 16 bun test ./src/sandboxPreferHosts.int.test.ts (bun 1.4.2): 7 pass, 0 fail; lone 1/2/4/8 vCPU on P, the same sizes with another create of the org in flight [R, R, P, P]",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the lone argument in sandboxes.ts: 6 pass, 1 fail, lone 1 and 2 vCPU creates on R (want P). With lone forced true for every create, bursts included: 6 pass, 1 fail, the in-burst 1 and 2 vCPU creates on P (want R)."
+    },
+    {
+      "id": "apps/api/src/sandboxPreferHosts.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/sandboxPreferHosts.test.ts (bun 1.4.2): 5 pass, 0 fail (reader lone field, lone vs in-burst by size, PATCH boolean)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_placement_prefer_hosts.py::placement.sandbox_prefer_hosts_lone",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig --check placement.sandbox_prefer_hosts_lone: PASS 98.1 s, run 20261214T152517-587127 on 73e15e3f3 (local rig: this branch's API server, two fake general hosts)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Same rig, server without the lone argument (run 20261214T152928-6a98a2): FAIL, 1 of 3 lone 1 vCPU creates landed elsewhere."
+    },
+    {
+      "id": "verify/giga/checks_placement_prefer_hosts.py::placement.sandbox_prefer_hosts",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig --check placement.sandbox_prefer_hosts: PASS 107.5 s, run 20261214T152700-32c864 on 73e15e3f3 (it now also clears and restores sandboxPreferHostsLone)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/test_placement_prefer_hosts.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_placement_prefer_hosts test_serial_pool: 35 tests OK",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "73e15e3f3ad00f1ce96c534dcb89e053742860e5",
+      "result": "pass",
+      "detail": "Locally on this commit: tsc --noEmit clean; sandboxPreferHosts unit 5/0 and int 7/0; browsers/preferHosts.int 9/0; orgOverridePatch.int 8/0; config.validate 34/0; scheduler.burstSpread 23/0; both placement giga checks PASS on the local rig.",
+      "source": "the commands in tests[] plus cd apps/api && bunx tsc --noEmit (bun 1.4.2, Postgres 16 in Docker)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate run on this head, and the giga checks on the load lane",
+      "why": "The lane runs the release's verify/giga at the pre-prod gate on staging's head after merge; agents do not roll the lane for a PR head. Both checks are serial and need the lane's two general hosts and the operator key, which the lane has."
+    },
+    {
+      "what": "the benchmark scores in Prod us-east with the setting on",
+      "why": "Turning it on is a Production org-override change, which this PR does not make. Rescored per host with the benchmark's scoring, the suite composite reads 82.7 today, 83.4 with minimum 4, 84.6 with minimum 4 and lone creates."
+    }
+  ],
+  "rollback": "Unset limits.org_overrides[org].sandboxPreferHostsLone with the org-overrides PATCH ({\"unset\":[\"sandboxPreferHostsLone\"]}), or revert this PR; no migration.",
+  "links": [
+    "apps/api/src/sandboxPreferHosts.ts",
+    "evidence/4554-sandbox-prefer-hosts.json"
+  ]
+}

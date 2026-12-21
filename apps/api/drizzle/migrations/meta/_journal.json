@@ -1695,6 +1695,160 @@
       "when": 1796697401333,
       "tag": "0251_vol_source_paged",
       "breakpoints": true
+    },
+    {
+      "idx": 252,
+      "version": "7",
+      "when": 1796855852351,
+      "tag": "0252_browser_unlocked",
+      "breakpoints": true
+    },
+    {
+      "idx": 253,
+      "version": "7",
+      "when": 1796937677811,
+      "tag": "0253_host_recent_reservations",
+      "breakpoints": true
+    },
+    {
+      "idx": 256,
+      "version": "7",
+      "when": 1796999370821,
+      "tag": "0256_org_erasures",
+      "breakpoints": true
+    },
+    {
+      "idx": 257,
+      "version": "7",
+      "when": 1797021160967,
+      "tag": "0257_agents",
+      "breakpoints": true
+    },
+    {
+      "idx": 258,
+      "version": "7",
+      "when": 1797037415961,
+      "tag": "0258_volume_convert_runs",
+      "breakpoints": true
+    },
+    {
+      "idx": 259,
+      "version": "7",
+      "when": 1797037555011,
+      "tag": "0259_volume_move_recovery",
+      "breakpoints": true
+    },
+    {
+      "idx": 260,
+      "version": "7",
+      "when": 1797037714259,
+      "tag": "0260_vol_sync_mode_default_drive",
+      "breakpoints": true
+    },
+    {
+      "idx": 261,
+      "version": "7",
+      "when": 1797265890556,
+      "tag": "0261_usage_statements",
+      "breakpoints": true
+    },
+    {
+      "idx": 262,
+      "version": "7",
+      "when": 1797454160564,
+      "tag": "0262_sandbox_burst_ram",
+      "breakpoints": true
+    },
+    {
+      "idx": 263,
+      "version": "7",
+      "when": 1797639539458,
+      "tag": "0263_apps_v2",
+      "breakpoints": true
+    },
+    {
+      "idx": 264,
+      "version": "7",
+      "when": 1797811737176,
+      "tag": "0264_agent_profiles",
+      "breakpoints": true
+    },
+    {
+      "idx": 265,
+      "version": "7",
+      "when": 1797811745924,
+      "tag": "0265_agent_profile_provider_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 266,
+      "version": "7",
+      "when": 1797811755898,
+      "tag": "0266_key_failover",
+      "breakpoints": true
+    },
+    {
+      "idx": 267,
+      "version": "7",
+      "when": 1797811765357,
+      "tag": "0267_chatgpt_logins",
+      "breakpoints": true
+    },
+    {
+      "idx": 268,
+      "version": "7",
+      "when": 1797818417234,
+      "tag": "0268_gpu_seconds",
+      "breakpoints": true
+    },
+    {
+      "idx": 269,
+      "version": "7",
+      "when": 1797818427234,
+      "tag": "0269_apps_access_control",
+      "breakpoints": true
+    },
+    {
+      "idx": 270,
+      "version": "7",
+      "when": 1797826759957,
+      "tag": "0270_gpu_type",
+      "breakpoints": true
+    },
+    {
+      "idx": 271,
+      "version": "7",
+      "when": 1797826769957,
+      "tag": "0271_apps_sleep_after",
+      "breakpoints": true
+    },
+    {
+      "idx": 272,
+      "version": "7",
+      "when": 1797826779957,
+      "tag": "0272_app_custom_domains",
+      "breakpoints": true
+    },
+    {
+      "idx": 273,
+      "version": "7",
+      "when": 1797837804996,
+      "tag": "0273_apps_volumes",
+      "breakpoints": true
+    },
+    {
+      "idx": 274,
+      "version": "7",
+      "when": 1797837864996,
+      "tag": "0274_apps_release_cmd",
+      "breakpoints": true
+    },
+    {
+      "idx": 275,
+      "version": "7",
+      "when": 1797846289000,
+      "tag": "0275_app_site_files",
+      "breakpoints": true
     }
   ]
 }

@@ -1,0 +1,73 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "s3-read-only-keys",
+  "pr": 4522,
+  "commit": "ea73393323216ebad3e51fc51a97caca73b9afe5",
+  "claim": "A scoped S3 credential can name exact files it reads but cannot change: 2 of 2 policy files readable, 4 of 4 overwrite and delete attempts refused.",
+  "metrics": [
+    {
+      "name": "Policy overwrite and delete attempts refused",
+      "unit": "requests",
+      "n": 4,
+      "after": 4,
+      "where": "local",
+      "source": "Integration harness on 64c32586f and on this branch: mint with read_only_keys, then GET, PUT and DELETE both policy files with the device credential",
+      "before": 2
+    },
+    {
+      "name": "Policy files a device credential can read",
+      "unit": "files",
+      "n": 2,
+      "after": 2,
+      "where": "local",
+      "source": "Integration harness on 64c32586f and on this branch: mint with read_only_keys, then GET, PUT and DELETE both policy files with the device credential",
+      "before": 1
+    },
+    {
+      "name": "S3 object store integration tests passing",
+      "unit": "tests",
+      "n": 15,
+      "after": 15,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/volumeS3.objectStore.int.test.ts"
+    }
+  ],
+  "tests": [
+    {
+      "id": "volumeS3.objectStore.int.test.ts a scoped credential reaches its bucket and prefix",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/volumeS3.objectStore.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 64c32586f the API ignored read_only_keys and issued a PTV1 credential, so the PTV2 assertion failed."
+    },
+    {
+      "id": "verify/giga/checks_volume_s3.py::volume.s3.read_only_keys",
+      "kind": "giga",
+      "command": "Run checks_volume_s3.s3_read_only_keys(ctx) against a local HTTP API with isolated Postgres and sharedfs metad.",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 64c32586f the check failed: s3-credentials with read_only_keys answered 200 with a PTV1 credential."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "ea73393323216ebad3e51fc51a97caca73b9afe5",
+      "result": "pass",
+      "source": "cd apps/api && bun test src/api/volumeS3.objectStore.int.test.ts",
+      "detail": "Local Postgres 16 and sharedfs metad passed all 15 tests with 308 assertions, and the API typecheck passed."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "The pre-prod gate and a hosted Dev run",
+      "why": "Not run on this PR. The release gate runs the new giga check on the release that carries it."
+    },
+    {
+      "what": "A real capture device using these credentials",
+      "why": "The client side ships separately and stays off until its settings are present."
+    }
+  ],
+  "rollback": "Revert the commit and promote through the regular release lanes. No schema or stored data change. Issued PTV2 credentials stop working and expire by themselves."
+}

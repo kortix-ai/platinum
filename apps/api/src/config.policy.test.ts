@@ -214,7 +214,7 @@ describe('docs/billing.md', () => {
       'Residential proxy': { price: CODE.residentialGib, unit: 'GiB' },
       'Template builds': { price: CODE.buildMinute, unit: 'build-minute' },
       // Priced per model in inferenceModels.ts; inference.md is its home.
-      'Inference': 'per model',
+      'AI Gateway': 'per model',
     };
     // A new row must be pinned here before it can ship.
     expect(body.map(([label]) => label).sort()).toEqual(Object.keys(want).sort());

@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, cleanupOrg } from './test/factories';
-import { auditOverCapOrgsQuery, auditRetentionPass, auditTrimOrgQuery } from './auditRetention';
+import { AUDIT_TRIM_BATCH, auditOverCapOrgsQuery, auditRetentionPass, auditTrimOrgQuery } from './auditRetention';
 
 const MIGRATION = readFileSync(join(import.meta.dir, '../migrations/2026-11-03-audit-org-live-time-index.sql'), 'utf8');
 const RETAINED = `action <> 'auth.admin_token_used'`;
@@ -146,17 +146,46 @@ describe('the audit retention', () => {
     const limitsOf = (id: string) => (id === orgId
       ? { auditMaxRows: CAP - 100, auditMaxAgeDays: 90 }
       : { auditMaxRows: 1_000_000_000, auditMaxAgeDays: 100_000 });
-    const state = { lastScanAt: 0, backlog: [] };
+    const state: { lastScanAt: number; backlog: string[] } = { lastScanAt: 0, backlog: [] };
     const now = Date.now();
 
     const first = await auditRetentionPass(ex, CAP - 100, 90, limitsOf, { now, state });
     expect(first.scanned).toBe(true);
     expect(first.reaped).toBe(100);
+    expect(state.backlog).toEqual([orgId]);
+
+    // Rows were trimmed, so the org is looked at once more; nothing new, so it drops off.
+    executed.length = 0;
+    const second = await auditRetentionPass(ex, CAP - 100, 90, limitsOf, { now: now + 60_000, state });
+    expect(second).toEqual({ scanned: false, orgs: 1, reaped: 0 });
     expect(state.backlog).toEqual([]);
 
     executed.length = 0;
-    const second = await auditRetentionPass(ex, CAP - 100, 90, limitsOf, { now: now + 5 * 60_000, state });
-    expect(second).toEqual({ scanned: false, orgs: 0, reaped: 0 });
+    const third = await auditRetentionPass(ex, CAP - 100, 90, limitsOf, { now: now + 120_000, state });
+    expect(third).toEqual({ scanned: false, orgs: 0, reaped: 0 });
     expect(executed).toEqual([]);
   });
+
+  // An org at its 500/s S3 write budget adds 30,000 rows a minute; one 20,000-row
+  // batch per pass could never catch up. One pass drains it to its cap.
+  dbTest('one pass drains an org backlog of several batches, and leaves its platform rows', async () => {
+    const big = await makeOrg(pg!);
+    const BIG_ROWS = 2 * AUDIT_TRIM_BATCH + 5_000, BIG_CAP = 1_000;
+    try {
+      await pg!`INSERT INTO audit_events (id, org_id, action, metadata, created_at)
+               SELECT ${prefix} || 'big_' || g, ${big}, 'volume.file.write', '{}'::jsonb, now() - g * interval '1 millisecond'
+                 FROM generate_series(1, ${BIG_ROWS}) g`;
+      const ex = { execute: async (query: any) => { const q = dialect.sqlToQuery(query); return await pg!.unsafe(q.sql, q.params as any[]) as unknown; } };
+      const state = { lastScanAt: Date.now(), backlog: [big] };
+      const r = await auditRetentionPass(ex, BIG_CAP, 90, () => ({ auditMaxRows: BIG_CAP, auditMaxAgeDays: 90 }), { state });
+      expect(r.reaped).toBe(BIG_ROWS - BIG_CAP);
+      const [left] = await pg!`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${big}` as any[];
+      expect(left.n).toBe(BIG_CAP);
+      const [platform] = await pg!`SELECT count(*)::int AS n FROM audit_events WHERE id LIKE ${prefix + '%'} AND org_id IS NULL` as any[];
+      expect(platform.n).toBe(PLATFORM_ROWS);
+    } finally {
+      await pg!`DELETE FROM audit_events WHERE org_id = ${big}`;
+      await cleanupOrg(pg!, big).catch(() => {});
+    }
+  }, 120_000);
 });

@@ -22,6 +22,8 @@ const EPERM = 1
 // Volume is the metad view of one volume: key builders + helpers. Stateless
 // apart from caches; any number of metads may serve the same volume.
 type Volume struct {
+	xinherit atomic.Int32 // xattrsInherited: 0 not read yet, 1 no, 2 yes
+
 	srv  *Server
 	name string
 	k    *keys
@@ -182,7 +184,10 @@ func (c *txc) dent(f Future) (uint64, string, bool) {
 	return ino, typ, true
 }
 
-func (c *txc) putInode(in *wire2.Inode) { c.vset(kI, encInode(in), in.Ino) }
+func (c *txc) putInode(in *wire2.Inode) {
+	c.claimRefs(in)
+	c.vset(kI, encInode(in), in.Ino)
+}
 
 // logEvent appends the txn's single log entry and moves head; both get the
 // txn versionstamp.
@@ -237,7 +242,7 @@ func (c *txc) reapInode(in *wire2.Inode) {
 	c.putHist(in)
 	c.vclear(kI, in.Ino)
 	c.vclear(kPA, in.Ino)
-	if c.xattrsUsed() {
+	if c.xattrsUsed() || c.xattrsInherited() {
 		c.xattrGone(in.Ino)
 		c.clearXattrs(in.Ino)
 	}
@@ -292,7 +297,7 @@ func (v *Volume) DoAt(cid, ep string, at []byte, req *wire2.Req) *wire2.Resp {
 	resp.ID = req.ID
 	v.srv.stats.record(req.Op, time.Since(t0), attempts, resp.Errno)
 	if t := v.tail.Load(); resp.Stamp != "" && t != nil {
-		t.kickNow()
+		t.kickWaiter()
 	}
 	return resp
 }
@@ -319,12 +324,16 @@ func (v *Volume) do(cid, ep string, at []byte, req *wire2.Req) (resp *wire2.Resp
 		var le *leasedErr
 		h := ShedHook.Load()
 		shed := h != nil && (*h)(round)
-		if shed || !v.admitShared(cid, ep, req, func() { resp, n, le = v.attempt(cid, ep, at, req) }) || resp != nil && resp.shed {
+		var shedResp *wire2.Resp
+		if shed || !v.admitShared(cid, ep, req, &shedResp, func() { resp, n, le = v.attempt(cid, ep, at, req) }) || resp != nil && resp.shed {
 			if kvRetries > 0 {
 				// an earlier attempt failed in the store and may have
 				// committed: "shed, nothing done" would be a lie; the client
 				// re-sends the same id and the idempotency record answers
 				return &wire2.Resp{Errno: wire2.EUNKNOWN, Detail: "metad overloaded after a store error: outcome unknown, re-send"}, attempts
+			}
+			if shedResp != nil {
+				return shedResp, attempts
 			}
 			return &wire2.Resp{Errno: wire2.EBUSY, Detail: "metad overloaded: shared op shed, retry", RetryMs: 200}, attempts
 		}
@@ -587,7 +596,7 @@ func (v *Volume) allocIno() (uint64, error) {
 
 func (c *txc) read() (any, error) {
 	r := c.req
-	if err := c.checkHistFloor(); err != nil {
+	if err := c.checkFloor(true); err != nil {
 		return nil, err
 	}
 	switch r.Op {
@@ -759,7 +768,7 @@ func (c *txc) create() (*wire2.Resp, error) {
 	switch r.Op {
 	case wire2.OCreate:
 		in.Type, ev.Kind, in.Ver = "f", wire2.EvCreate, 1
-		if in.Mode == 0 {
+		if in.Mode == 0 && r.Set&wire2.SetMode == 0 {
 			in.Mode = 0o644
 		}
 		if len(r.Data) > 0 { // create + first publish in one txn
@@ -775,7 +784,7 @@ func (c *txc) create() (*wire2.Resp, error) {
 		}
 	case wire2.OMkdir:
 		in.Type, in.Nlink, ev.Kind = "d", 2, wire2.EvMkdir
-		if in.Mode == 0 {
+		if in.Mode == 0 && r.Set&wire2.SetMode == 0 {
 			in.Mode = 0o755
 		}
 	case wire2.OSymlink:
@@ -851,6 +860,9 @@ func (c *txc) unlink() (*wire2.Resp, error) {
 	in := c.inode(ino)
 	if in == nil {
 		return nil, fail(wire2.EIO, "dangling dentry")
+	}
+	if r.IfDest != "" && fmt.Sprintf("%d.%d", in.Ino, in.Ver) != r.IfDest {
+		return nil, fail(wire2.ESTALE, "file changed before unlink")
 	}
 	c.vclear(kD, r.Parent, r.Name)
 	ev := &wire2.Event{Kind: wire2.EvUnlink, Parent: r.Parent, Name: r.Name, Ino: ino}
@@ -1349,7 +1361,7 @@ func (v *Volume) ensureOpt(create, noHist bool) (*wire2.Inode, error) {
 func (v *Volume) rootAt(at []byte) (*wire2.Inode, error) {
 	rr, err := v.srv.kv.Read(func(tx Tx) (any, error) {
 		c := &txc{v: v, k: v.k, tx: tx, req: &wire2.Req{}, at: at}
-		if err := c.checkHistFloor(); err != nil {
+		if err := c.checkFloor(true); err != nil {
 			return nil, err
 		}
 		return c.inode(wire2.RootIno), nil

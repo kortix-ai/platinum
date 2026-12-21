@@ -40,7 +40,7 @@ import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, driveSubimageFallbacks, markHostMountsLost, parkArchivedSandboxMounts, subimageDerives, syncSubimageServed } from './mounts';
 import { optionalMountStats } from './optionalMounts';
 import { BOOT_TRACE_FILE, deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
-import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type Census, type DryRunCandidates, type HeadDedup, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
+import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type Census, type DryRunCandidates, type HeadDedup, type BrokenRoot, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { platformSweepIO } from './platformSweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, verifyHeldMeta, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
@@ -1173,7 +1173,7 @@ function sweepDb(): typeof db {
   return sweepClient;
 }
 
-type OrgSweepResult = { org: string; ran: boolean; reason?: string; kept?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number; walk?: SweepWalkStats };
+type OrgSweepResult = { org: string; ran: boolean; reason?: string; kept?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; brokenRoots?: BrokenRoot[]; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number; walk?: SweepWalkStats };
 /** What one call's walk and recipe resolve read. */
 type SweepWalkStats = { rootReads: number; mapReads: number; reachHits: number; recipeReads: number; recipeListed: number; wholeBlocks: number; cblkRecords: number; resolveMs: number; peakReachBytes: number };
 
@@ -1433,8 +1433,8 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
            WHERE payload->>'volumeId' IN (${sql.join(fmt1.map((id) => sql`${id}`), sql`, `)}) AND op = 'volume.gateway.convert'
              AND created_at > now() - make_interval(days => ${PRECONVERT_KEEP_DAYS}) AND COALESCE((payload->>'noFlip')::boolean, false)`)) as Array<{ id: string }>).map((r) => r.id) : []);
         yield page.map((v) => {
-          // A shared volume: no commits; its chunks (format 2, in this org's
-          // store) are what its metadata service names (sharedfsReach.ts).
+          // Shared volumes also mark metadata-service chunks (sharedfsReach.ts)
+          // alongside any retained commit roots.
           // Ranked after every block volume, so an object both reach is
           // billed to the block volume; the shared meter bills its own.
           if (v.fsType === 'sharedfs') {
@@ -1448,6 +1448,8 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
             id: v.id, ageKey: `${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt, chunked: chunked || preconverted.has(v.id),
             logicalBytes: Number(v.logicalBytes ?? 0),
             head: measured ? { commitId: v.headCommitId!, logicalBytes: Number(v.logicalBytes), fork: !!v.forkedFromVolumeId } : undefined,
+            // Lets a broken old version fence itself (sweep.ts walkRoots); never the head.
+            headCommitId: !v.deletedAt && v.headCommitId ? v.headCommitId : undefined,
           };
         });
         if (page.length < VOLUME_PAGE) return;
@@ -1673,6 +1675,35 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       res.deletedMissing = out.deletedMissing;
       console.warn(`[vol-gc] sweep ${org}: ${out.deletedMissing} object(s) of recently deleted volumes are already gone; skipped`);
     }
+    const fenced = out.brokenRoots?.filter((b) => !b.held) ?? [];
+    if (out.brokenRoots?.length) res.brokenRoots = out.brokenRoots;
+    if (fenced.length) {
+      // Old versions (never a head) that name a map segment no store holds:
+      // fenced, so the org's sweep went on. That version cannot be read back
+      // whole; the volume's head and every other version are unaffected.
+      const list = fenced.slice(0, 10).map((b) => `${b.volumeId} commit ${b.commitId} maps/${b.segment}`).join('; ');
+      console.warn(`[vol-gc] sweep ${org}: ${fenced.length} retained old version(s) name a missing map segment, fenced (the rest of what they reach is kept): ${list}`);
+      captureMessage('volume block sweep fenced a broken old version', 'warning', { alertKey: 'vol_sweep_broken_root', org, count: fenced.length, broken: fenced.slice(0, 10) });
+    }
+    /** Volumes this run could not walk whole: their bill is not recorded from it. */
+    const unmeasured = new Set([...(out.brokenRoots ?? []).filter((b) => b.held).map((b) => b.volumeId), ...(out.heldVolumes ?? [])]);
+    if (out.held) {
+      // A live volume that cannot be walked whole (its head names a map
+      // segment no store holds, or a commit root is gone), or a store that
+      // failed more candidate copies than sweep.ts allows. Either used to abort
+      // the org's whole sweep, every run: no volume of the org was measured,
+      // so every volume's stored-bytes estimate kept adding raw uploads until
+      // writes were refused (prod 2026-12-15: Kortix, unmeasured since 12-01,
+      // a ~82 GiB volume counted at 400 GiB). Now the org is still walked and
+      // billed and nothing more of it is deleted from that point (a store hold
+      // comes mid-pass, after what it had already moved); the broken volumes
+      // keep their last measurement (never billed from a partial walk) until
+      // repaired.
+      res.kept = res.kept ? `${res.kept}; held: ${out.held}` : `held: ${out.held}`;
+      const vols = [...unmeasured];
+      console.warn(`[vol-gc] sweep ${org}: ${out.held}; billing as usual, deleting nothing more this run`);
+      captureMessage(`volume block sweep held its deletes: ${vols.length ? 'a live volume cannot be walked whole' : 'the object store failed too many candidate copies'}`, 'error', { alertKey: 'vol_sweep_held', org, reason: out.held, volumes: vols.slice(0, 10) });
+    }
     if (!out.complete) {
       res.paused = true;
       res.ran = true;
@@ -1713,7 +1744,7 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       let held: PendingBill[] = [];
       for await (const page of io.volumes()) {
         for (let at = 0; at < page.length; at += RECORD_PAGE) {
-          const part = page.slice(at, at + RECORD_PAGE).filter((v) => !v.sharedfs).map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 }));
+          const part = page.slice(at, at + RECORD_PAGE).filter((v) => !v.sharedfs && !unmeasured.has(v.id)).map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 }));
           if (!part.length) continue; // shared volumes: billed by their own meter (sharedfsMeter.ts)
           const busy = new Set<string>();
           try {
@@ -2030,7 +2061,8 @@ async function blockSweepRun(opts: BlockSweepOpts): Promise<OrgSweepResult[]> {
         // Stopped for a deploy or a pause: not the org's fault, and its finished shards are saved.
         if (halted() && !r.ran) { lost = true; lostWhy = haltReason(); break; }
         console.log(`[vol-gc] sweep ${org}: ${r.paused ? 'sliced, resumes next round' : r.reason ? 'stopped' : 'finished'}${r.resumed ? ' (resumed)' : ''}: `
-          + `live ${r.live}, listed ${r.listed}, quarantined ${r.quarantined}, trash deleted ${r.trashDeleted}, restored ${r.trashRestored}`);
+          + `live ${r.live}, listed ${r.listed}, quarantined ${r.quarantined}, trash deleted ${r.trashDeleted}, restored ${r.trashRestored}`
+          + `${r.brokenRoots?.length ? `, broken old versions fenced ${r.brokenRoots.length}` : ''}`);
         if (r.paused) { next.push(org); continue; }
         const tries = infraTries.get(org) ?? 0;
         if (r.infra && tries < waits.length) {
@@ -2305,9 +2337,11 @@ async function reapAll(): Promise<void> {
   await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());
   await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
+  await step('volume-move-recovery', async () => (await import('./driveToShared')).recoverVolumeMoves());
   await step('merge-fifo', reapMergeJobs);
   // Redactions whose command ended without the hook, and the bucket work of applied ones (vol/redact.ts).
   await step('redactions', async () => { await (await import('./redact')).resumeRedactions(); });
+  await step('git-to-drive', convertQuietGitVolumesEvery10Min);
   await step('drive-sync', reconcileDriveSync);
   await step('drive-log-drain', drainDriveLog);
   await step('drive-log-compact', reapDriveLog);
@@ -2363,6 +2397,19 @@ export async function reapDeletedSandboxMounts(opts: { full?: boolean } = {}): P
     `);
   }
   if (full) deletedMountsFullAt = Date.now();
+}
+
+/**
+ * Git block volumes that went quiet after detach or deletion (a merge landed,
+ * an ended mount's host reported its flush) move to drive (convertSyncMode.ts).
+ * Every ten minutes, 200 at most. Sandbox deletion also checks immediately.
+ */
+const GIT_TO_DRIVE_MS = 10 * 60_000;
+let gitToDriveAt = 0;
+async function convertQuietGitVolumesEvery10Min(): Promise<void> {
+  if (Date.now() - gitToDriveAt < GIT_TO_DRIVE_MS) return;
+  gitToDriveAt = Date.now();
+  await (await import('./convertSyncMode')).convertQuietGitVolumes({ max: 200 });
 }
 
 /**

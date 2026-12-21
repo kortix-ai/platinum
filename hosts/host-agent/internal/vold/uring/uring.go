@@ -179,6 +179,9 @@ func (r *Ring) GetSQE() SQE {
 func (r *Ring) Submit(waitNr uint32) (int, error) {
 	atomic.StoreUint32(r.sqTail, r.localTail)
 	toSubmit := r.localTail - r.published
+	if toSubmit == 0 && waitNr == 0 {
+		return 0, nil
+	}
 	flags := uintptr(0)
 	if waitNr > 0 {
 		flags |= enterGetEvents

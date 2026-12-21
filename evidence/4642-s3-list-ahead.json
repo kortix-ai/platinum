@@ -1,0 +1,133 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "s3-list-ahead",
+  "pr": 4642,
+  "commit": "da5dad2255d6c9e897c373a4a00fd8ae79fde288",
+  "claim": "A recursive S3 listing of 1,000 keys in 200 folders takes 198 ms, not 1,579 ms, on a Drive with 5 ms added to each round trip.",
+  "metrics": [
+    {
+      "name": "ListObjectsV2, 1,000 keys in 200 folders, Drive",
+      "unit": "ms",
+      "before": 92.5,
+      "after": 48.0,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a real metadata service with a memory store; 0 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "ListObjectsV2, 1,000 keys in 200 folders, Drive",
+      "unit": "ms",
+      "before": 285.4,
+      "after": 61.5,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a real metadata service with a memory store; 1 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "ListObjectsV2, 1,000 keys in 200 folders, Drive",
+      "unit": "ms",
+      "before": 1579.2,
+      "after": 197.6,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a real metadata service with a memory store; 5 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "ListObjectsV2, 1,000 keys in 200 folders, Drive",
+      "unit": "ms",
+      "before": 7995.7,
+      "after": 612.9,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a real metadata service with a memory store; 20 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "ListObjectsV2, 1,000 keys in 200 folders, Disk",
+      "unit": "ms",
+      "before": 102.7,
+      "after": 68.5,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a stand-in volume gateway that answers at once; 0 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "ListObjectsV2, 1,000 keys in 200 folders, Disk",
+      "unit": "ms",
+      "before": 3473.2,
+      "after": 446.7,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a stand-in volume gateway that answers at once; 5 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "ListObjectsV2, 1,000 keys in 310 folders 3 deep, Drive",
+      "unit": "ms",
+      "before": 2893.3,
+      "after": 702.0,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a real metadata service with a memory store; 5 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "ListObjectsV2, 1,000 keys in 310 folders 3 deep, Disk",
+      "unit": "ms",
+      "before": 5409.4,
+      "after": 1920.8,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a stand-in volume gateway that answers at once; 5 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/s3Listing.test.ts::folders are read ahead side by side, nested ones too, within the cap, and a one-key page reads little for nothing",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/s3Listing.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main there is no read-ahead to import: the walk lists 1 folder at a time."
+    },
+    {
+      "id": "apps/api/src/vol/s3Listing.test.ts::reading folders ahead gives the same pages, in the same order, at every prefix, page size and cap",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/s3Listing.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_s3.py::volume.s3.list_tree",
+      "kind": "giga",
+      "command": "local runner calling the check's own body over HTTP against a local control plane, with a volume made for it in place of the sandbox fleet's",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "load",
+      "commit": "da5dad2255d6c9e897c373a4a00fd8ae79fde288",
+      "result": "pass",
+      "detail": "262 files, all pass, 6 of them only on a database of their own (as CI gives each file) after failing on one shared by the whole run. tsc is clean.",
+      "source": "bun test, one process a file: src/vol, src/vol/source, src/api/volume*, src/audit*, src/sigv4* on bun 1.4.2 and Postgres 16, plus tsc --noEmit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "The extra load of up to 8 listings at once from many clients",
+      "why": "Each listing runs as many folder reads as before in less time; a fleet of listing clients was not simulated."
+    },
+    {
+      "what": "A deployed control plane, and the release check on the load lane",
+      "why": "The change is not deployed from a PR; the release gate runs the check on the lane."
+    }
+  ],
+  "rollback": "Revert the PR and deploy the control plane. No stored state depends on it, and continuation tokens are the same."
+}

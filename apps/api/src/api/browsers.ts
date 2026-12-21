@@ -19,6 +19,7 @@ import { audit } from '../audit';
 import { browserEventsRoute } from './browserEvents';
 import { browserRegionFor, browsersEnabled, orgMayUseRegion } from '../config';
 import { regionalCreate } from '../regionalCreate';
+import { trackCreateCommit } from '../createCommit';
 import type { AuthCtx } from '../auth';
 import { handoffField } from '../browsers/live';
 import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
@@ -164,6 +165,9 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', async (c) => {
     const auth = c.get('auth');
+    // Where this create's point of no return is (createCommit.ts): createBrowser sets it once a pool claim
+    // or the browser's row may have reached the database; a database failure before answers 503 retryable.
+    const createCommit = trackCreateCommit(c as any);
     const idemKey = c.req.header('idempotency-key')?.trim() || null;
     if (idemKey && idemKeyInvalid(idemKey)) {
       return c.json({ error: `Idempotency-Key must be ${IDEM_KEY_MIN}-${IDEM_KEY_MAX} characters`, code: 'idempotency_key_invalid' }, 400);
@@ -187,6 +191,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // the landing on the other side agree. A default the org may no longer use is no default. Not for an
     // in-process create (the vendor compat layers, internalAuth): its body carries pt.compat.* metadata the
     // other region refuses from outside, and the compat layer forwards a region it is asked for itself.
+    // GET /v1/me's browser_create_region (createRegion.ts) answers this default for the SDK: change both together.
     if (!parsed.data.region && !internalAuth(c.req.raw)) {
       const preset = browserRegionFor(auth?.orgId);
       if (preset && orgMayUseRegion(auth?.orgId, preset)) parsed.data.region = preset;
@@ -260,7 +265,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...input, web_bot_auth: !!web_bot_auth, web_bot_auth_key: wbaKey, profileId: profile_id, profilePin: loaded?.pin,
         prepare: loaded?.prepare, extensions, credentialIds, sealed: loaded?.sealed, exclusive, captcha: captcha === undefined ? undefined : captchaSettingsFrom(captcha),
         loadProfile: holds ? loadProfile : undefined,
-      }, idemKey, c.req.raw.signal));
+      }, idemKey, c.req.raw.signal, createCommit));
       await audit(c, 'browser.create', { ...on(out.body.id, true), ...(input.solve_captchas ? { metadata: { solve_captchas: true } } : {}) });
       return c.json(out.body, out.status);
     } catch (e) {

@@ -14,6 +14,7 @@ const src = (f: string) => readFileSync(join(import.meta.dir, f), 'utf8');
 const NOT_IN_KEY: Record<string, string> = {
   wantsFloorFill: 'picks the HOST a fill is placed on (browsers.prefer_hosts, preferHosts.ts), never what the browser is: the same pooled browser on either host serves the same creates',
   browserWarmPoolEnabled: 'the grant itself: whether a create may claim at all',
+  browserFastClaimEnabled: 'how a claim is made (one round trip, flags.browser_fast_claim), never what the claimed browser is: the same pooled browser is taken and handed out the same way',
   poolAdmits: 'admission (credit, region, residential, room), as the sandbox create\'s: whether a create may claim, not what the browser is',
   browserAnswerAtRestoreOn: 'when the create answers, not what the browser is; a fill never answers early',
   liveTemplateFor: 'a fill never takes a live image',
@@ -24,14 +25,18 @@ const NOT_IN_KEY: Record<string, string> = {
   checkCaptchaCreate: 'CAPTCHA settings only, which are never pooled',
   blockRecoveryEnabled: 'read where the CAPTCHA agent goes in, which for a pooled browser is at its claim (claimFromPool reads it again there): nothing of it is in a pooled browser before then',
   blockRecoveryLadderEnabled: 'read with blockRecoveryEnabled where the CAPTCHA agent goes in, which for a pooled browser is at its claim (its config is written there): nothing of it is in a pooled browser before then',
+  blockRecoveryCloudflareEnabled: 'read with blockRecoveryEnabled where the CAPTCHA agent goes in, which for a pooled browser is at its claim (its config is written there): nothing of it is in a pooled browser before then',
+  blockRecoveryPerimeterXEnabled: 'read with blockRecoveryEnabled where the CAPTCHA agent goes in, which for a pooled browser is at its claim (its config is written there): nothing of it is in a pooled browser before then',
   captchaClickEnabled: 'CAPTCHA settings only (the click rung), which are never pooled',
   captchaSlideEnabled: 'CAPTCHA settings only (the slide rung), which are never pooled',
+  captchaCarryEnabled: 'CAPTCHA settings only (the agent\'s carry), which are never pooled',
   browserPlatformAutoEnabled: 'CAPTCHA settings only (the platform rung), which are never pooled: its config goes in at the claim (claimPlatformAuto)',
   platformAutoConfig: 'the platform rung\'s agent config (identities drawn from the machine, the org\'s remembered hosts), written where the CAPTCHA agent goes in: at a claim for a pooled browser (claimPlatformAuto)',
   takeLease: 'a held profile only, which is never pooled',
   notePlace: 'notes the place a create of the org named, for its pool\'s keys and fills (the place is in the key itself, poolClass)',
   noteViewport: 'notes the viewport a create of the org asked for, for its pool\'s fills to draw their screens for (claims check each browser\'s screen); changes no browser',
   sealedExtensionRefusal: 'extensions and sealed profiles only, which are never pooled',
+  browserUnlockedFor: 'a pool fill is never unlocked (browsers/unlocked.ts refuses input.pool), so no pooled browser carries it',
 };
 
 describe('the warm pool key covers every org setting a create reads', () => {
@@ -56,6 +61,13 @@ describe('the warm pool key covers every org setting a create reads', () => {
     const missing = [...orgReads].filter((f) => !NOT_IN_KEY[f] && !new RegExp(`\\b${f}\\(`).test(key));
     expect(missing, `org settings the create path reads that the warm pool key does not hash: ${missing.join(', ')}. `
       + 'Add each to poolClass (warmPool.ts) or, if it cannot change a pooled browser, to NOT_IN_KEY here with why.').toEqual([]);
+  });
+
+  // Read by the sandbox create route, not by createBrowser, so the scan above never sees it: a fill restores the
+  // browser template's burst capture under the org's grant (api/sandboxes.ts burstVcpusForTemplate).
+  test('the key hashes the org\'s browser burst vCPUs, which the sandbox route reads for a fill', () => {
+    expect(key).toMatch(/\bbrowserBurstVcpusFor\(orgId\)/);
+    expect(src('../seedBaker.ts')).toMatch(/isPlatformBrowserTemplate\(tpl\) \? browserBurstVcpusFor\(orgId\)/);
   });
 
   test('NOT_IN_KEY names only reads that still exist', () => {

@@ -412,7 +412,7 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
   if (sole.length) {
     locks.push(send(tx.execute(sql`SELECT 1 FROM volumes WHERE id IN (${sql.join(sole.map((id) => sql`${id}`), sql`, `)}) ORDER BY id FOR NO KEY UPDATE`)));
   }
-  const live = prepared.map((p) => send(tx.execute(sql`SELECT deleted_at FROM volumes WHERE id = ${p.vol.id}`) as Promise<Array<{ deleted_at: Date | null }>>));
+  const live = prepared.map((p) => send(tx.execute(sql`SELECT deleted_at, sync_mode FROM volumes WHERE id = ${p.vol.id}`) as Promise<Array<{ deleted_at: Date | null; sync_mode: string }>>));
   // Whether the volume has a live root or exclusive mount, and whether it has more than one live
   // mount: the two facts the checks below use, not every live row. A shared Kortix drive carries
   // 1,245 live mounts of 17,157 rows (prod 2026-11-04): reading them all was 15.5 ms and 782
@@ -464,6 +464,7 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
     if (!row || row.deleted_at) {
       throw new VolConflict(404, 'volume_not_found', `volume ${prepared[i].vol.name} was deleted`, { volume: prepared[i].vol.name });
     }
+    if (prepared[i].vol.syncMode !== undefined && row.sync_mode !== prepared[i].vol.syncMode) throw syncModeChanged(prepared[i].vol.name);
   }
   for (let i = 0; i < prepared.length; i++) {
     const p = prepared[i];
@@ -498,6 +499,12 @@ async function releaseOwnership(tx: Tx, volumeId: string): Promise<void> {
   await releaseOwnershipQuery(tx, volumeId);
 }
 
+// Preparation predates the rootvol lock. Never send a stale host policy
+// when the drain (or rollback) won the lock first.
+function syncModeChanged(name: string): VolConflict {
+  return new VolConflict(409, 'base_changed', `volume ${name} changed sync mode while the mount was prepared; retry`, { retryable: true, retry_after: 1 });
+}
+
 /**
  * The attach of a mount to a running sandbox, inside its insert transaction,
  * under the lock a create takes: refused while the volume has an exclusive
@@ -506,7 +513,7 @@ async function releaseOwnership(tx: Tx, volumeId: string): Promise<void> {
  * sandbox boots from keeps today's rules (prepareMounts; a pinned read-only
  * mount of it is allowed).
  */
-export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string; deleteWithSandbox?: boolean }): Promise<void> {
+export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string; syncMode?: string; deleteWithSandbox?: boolean }): Promise<void> {
   const c = attachBesideChecks(vol);
   c.check(await Promise.all(inOrder(tx, c.queries)));
   if (vol.deleteWithSandbox !== false) await releaseOwnership(tx, vol.id);
@@ -519,7 +526,7 @@ export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string
  * lock is taken before the reads run on the server, as when each was awaited.
  * The ownership release (releaseOwnership) is the caller's, after the check.
  */
-export function attachBesideChecks(vol: { id: string; name: string }, opts: { refuseInSql?: boolean } = {}): { queries: SQL[]; check(rows: unknown[][], failed?: unknown): void } {
+export function attachBesideChecks(vol: { id: string; name: string; syncMode?: string }, opts: { refuseInSql?: boolean } = {}): { queries: SQL[]; check(rows: unknown[][], failed?: unknown): void } {
   const deleted = () => new VolConflict(404, 'volume_not_found', `volume ${vol.name} was deleted`, { volume: vol.name });
   const exclusiveHeld = () => new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted exclusively by a sandbox; it has one writer`);
   return {
@@ -533,9 +540,11 @@ export function attachBesideChecks(vol: { id: string; name: string }, opts: { re
       // COMMIT behind these in the same batch. The rows and the refusals are
       // the same as without it.
       opts.refuseInSql
-        ? sql`SELECT v.deleted_at, ${refuseWhen(sql`v.id IS NULL OR v.deleted_at IS NOT NULL`, sql`coalesce(v.id, '-')`)} AS refused
+        ? sql`SELECT v.deleted_at, v.sync_mode,
+                 ${refuseWhen(sql`v.id IS NULL OR v.deleted_at IS NOT NULL ${vol.syncMode === undefined ? sql`` : sql`OR v.sync_mode IS DISTINCT FROM ${vol.syncMode}`}`,
+                   sql`CASE WHEN v.id IS NULL OR v.deleted_at IS NOT NULL THEN 'deleted' ELSE 'mode' END`)} AS refused
                 FROM (SELECT 1) one LEFT JOIN volumes v ON v.id = ${vol.id}`
-        : sql`SELECT deleted_at FROM volumes WHERE id = ${vol.id}`,
+        : sql`SELECT deleted_at, sync_mode FROM volumes WHERE id = ${vol.id}`,
       opts.refuseInSql
         ? sql`SELECT ${refuseWhen(sql`true`, sql`id`)} AS refused FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND exclusive LIMIT 1`
         : sql`SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND exclusive LIMIT 1`,
@@ -545,7 +554,7 @@ export function attachBesideChecks(vol: { id: string; name: string }, opts: { re
         // A read that refused by failing (refuseInSql): the refusal its
         // answer would have given. Any other failure is not judged.
         if (refusalDetail(failed) === null) return;
-        if (rows.length === 1) throw deleted();
+        if (rows.length === 1) throw refusalDetail(failed) === 'mode' ? syncModeChanged(vol.name) : deleted();
         if (rows.length === 2) throw exclusiveHeld();
         return;
       }
@@ -555,8 +564,9 @@ export function attachBesideChecks(vol: { id: string; name: string }, opts: { re
       // this transaction may have been deleted since. Refused, so the create
       // or attach rolls back instead of handing a host a mount whose commits
       // the CP answers with volume_not_found forever.
-      const row = live?.[0] as { deleted_at: Date | null } | undefined;
+      const row = live?.[0] as { deleted_at: Date | null; sync_mode: string } | undefined;
       if (!row || row.deleted_at) throw deleted();
+      if (vol.syncMode !== undefined && row.sync_mode !== vol.syncMode) throw syncModeChanged(vol.name);
       if (exclusive?.length) throw exclusiveHeld();
     },
   };

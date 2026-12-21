@@ -12,7 +12,7 @@ import {
   poolPlacementOf, poolTiers,
 } from './hostPools';
 import { migrationCompatReason } from './migration';
-import { grantedPoolsFrom } from './config';
+import { defaultPoolFrom, grantedPoolsFrom } from './config';
 
 describe('pool request rules', () => {
   test("'general', '', null and undefined all mean the general fleet", () => {
@@ -35,6 +35,12 @@ describe('pool request rules', () => {
     expect(poolPlacementOf({ pool: 'fast', poolFallback: null })).toEqual({ pool: 'fast', poolFallback: 'any' });
     expect(poolPlacementOf({ pool: null })).toEqual({ pool: null, poolFallback: 'any' });
     expect(poolPlacementOf(undefined)).toEqual({ pool: null, poolFallback: 'any' });
+  });
+
+  test('a sandbox still in a warm pool is re-placed off GPU hosts; a claimed or ordinary one is not', () => {
+    expect(poolPlacementOf({ pool: null, metadata: { pool: true, pool_key: 'k' } })).toEqual({ pool: null, poolFallback: 'any', excludeGpuHosts: true });
+    expect(poolPlacementOf({ pool: null, metadata: { keep: 1 } })).toEqual({ pool: null, poolFallback: 'any' });
+    expect(poolPlacementOf({ pool: null, metadata: { pool: 'true' } })).toEqual({ pool: null, poolFallback: 'any' });
   });
 
   test('every pool but general is dedicated', () => {
@@ -64,6 +70,21 @@ describe('per-org pool grant (limits.org_overrides[org].pools)', () => {
     expect(grantedPoolsFrom(map, 'org_x')).toEqual([]);
     expect(grantedPoolsFrom(null, 'org_a')).toEqual([]);
     expect(grantedPoolsFrom(map, null)).toEqual([]);
+  });
+
+  test("an org's default pool counts only when it is also granted; 'general' or absent is none", () => {
+    const map = {
+      org_a: { pools: ['fast'], defaultPool: 'FAST' },
+      org_b: { defaultPool: 'fast' },                       // no grant: ignored
+      org_c: { pools: ['fast'], defaultPool: 'gpu' },       // another pool than the grant
+      org_d: { pools: ['fast'], defaultPool: 'general' },
+      org_e: { pools: ['fast'], defaultPool: 7 },
+      org_f: { pools: ['fast'] },
+    };
+    expect(defaultPoolFrom(map, 'org_a')).toBe('fast');
+    for (const o of ['org_b', 'org_c', 'org_d', 'org_e', 'org_f', 'org_x']) expect(defaultPoolFrom(map, o), o).toBeNull();
+    expect(defaultPoolFrom(null, 'org_a')).toBeNull();
+    expect(defaultPoolFrom(map, null)).toBeNull();
   });
 });
 

@@ -114,7 +114,15 @@ export const GUEST_CONTRACT = 6;
  *  in name lookup). It reaches a guest, but it trims a rare tail, not a fix
  *  worth rebuilding every org's default template: named templates get it on
  *  their next build, default templates with the next real GUEST_CONTRACT bump. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '17563052160d685e7859447763700dfbd8af217b8d071eb03e3aa9765ce32aa5';
+/* 2026-12-21 (digest only): pt-init's GPU hook says in /dev/pt-gpu whether the
+ *  driver is ready. Only a guest with an NVIDIA GPU runs it, and no default
+ *  template carries a driver. */
+/* 2026-12-21 (digest only, #4758): the build writes the image's WORKDIR to
+ *  /etc/pt-app-workdir, when it names one. Only an app's release command reads
+ *  it (apps/releaseCmd.ts), and an image without the file is read by its
+ *  /sbin/pt-app, which has always named the same folder. Nothing at boot
+ *  changes, and no default template runs a release command. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = '9936857341b2b4cd8767babe74ba32b1cfbb4f56f6d0515a44b4a74b91b0abfc';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

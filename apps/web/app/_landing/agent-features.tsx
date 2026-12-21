@@ -92,7 +92,7 @@ export default function AgentFeatures() {
       <Cell wide title="A microVM per sandbox" ui={<IsolateUi />}>
         Every sandbox has <b>its own kernel, disk and network</b>. Untrusted, AI-written code stays inside it.
       </Cell>
-      <Cell title="Running in 0.6 s" ui={<BootUi />}>
+      <Cell title="Running in under a second" ui={<BootUi />}>
         From the create call to <b>running code</b>, the p50 in production.
       </Cell>
       <Cell title="Stop and resume" ui={<PauseUi />}>

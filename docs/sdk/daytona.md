@@ -17,6 +17,8 @@ export DAYTONA_API_KEY=pt_live_...
 export DAYTONA_API_URL=https://api.platinum.dev/api/daytona
 ```
 
+Use the 0.x SDK: `npm install @daytona/sdk@0` (tested with 0.199.0 and 0.240.0). Do not use SDK 2.x (released 2026-11-13): it works only with Daytona Cloud. It refuses a custom `apiUrl`, and with the environment variables above it ignores `DAYTONA_API_URL` and sends `DAYTONA_API_KEY`, your Platinum key, to `app.daytona.io` (checked with 2.12.0).
+
 Then use the Daytona SDK as before. Daytona's `snapshot` parameter selects a Platinum [template](../templates.md).
 
 ```ts

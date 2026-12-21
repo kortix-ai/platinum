@@ -23,7 +23,7 @@ import { getTableColumns } from 'drizzle-orm/utils';
 import { ulid } from 'ulid';
 import { z } from 'zod';
 import type { AuthCtx } from '../auth';
-import { captureStatefulTemplate } from '../seedBaker';
+import { captureStatefulTemplate, snapshotDropNames } from '../seedBaker';
 import { cachedOpLatencySeries } from '../adminMetrics';
 import { isPublicRegion, listRegions, publicRegionForDatacenter, regionKeys, bucketForRegion } from '../regions';
 import { replicateTemplate } from '../templateResidency';
@@ -34,7 +34,7 @@ import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapac
 import { loadCapacityPlans } from '../capacitySampler';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatioFor, ramAllocRatioSql, cpuAllocRatio } from '../scheduler';
-import { cellRuntimeEnabled, effectiveConfig, isSecretKey, redactConfigValue, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
+import { cellRuntimeEnabled, effectiveConfig, isSecretKey, redactConfigValue, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, orgGrantedPools, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
@@ -60,11 +60,13 @@ import { ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS, dropArchivedMemory, restoreDroppedArc
 import { REAPERS as LEAK_REAPERS, MODE_KEY as LEAK_MODE_KEY, reapMode, type LeakReaper } from '../storageLeakReap';
 import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
+import { hostGpus } from '../gpuModels';
 import { adminUserAgentsRoute } from './adminUserAgents';
 import { adminGrowthRoute } from './adminGrowth';
 import { adminRunnersRoute } from './adminRunners';
 import { adminBrowsersRoute } from './adminBrowsers';
 import { sandboxEventRows } from '../sandboxTimeline';
+import { setOrgPlatformKey } from '../orgMetadata';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
 // billing.trial_credit_usd) plus the egress, template build and snapshot
@@ -526,7 +528,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // edge-proxy timeout makes a synchronous response unreliable, so fire in the
     // background and return 202 immediately. Observe completion via the build
     // host's metadata.snapshotTemplates (name `stateful-<id>`) or CP logs.
-    void captureStatefulTemplate(id, host).then(
+    // Once it lands, the template's burst captures on that host are dropped and
+    // baked again from the current code (seedBaker.ts dropBurstCapturesOn): each
+    // is its own image, which this capture does not refresh.
+    void captureStatefulTemplate(id, host, { dropBurstCaptures: true }).then(
       (ok) => console.log(`[stateful-capture] ${id}: ${ok ? 'snapshot built' : 'failed / not eligible'}`),
       (e: any) => console.warn(`[stateful-capture] ${id}: ${e?.message ?? e}`),
     );
@@ -1673,7 +1678,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       db.execute(sql`
         SELECT h.id, h.region, h.zone, h.family, h.pool, h.state, h.public_ip, h.last_heartbeat, h.agent_version,
                h.cpu_total, h.cpu_allocated, h.ram_total_mb, h.ram_allocated_mb,
-                h.disk_total_gb, h.disk_allocated_gb,
+                h.disk_total_gb, h.disk_allocated_gb, h.gpu_total,
                 (h.state = 'ready' AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
                   AND (${hostHealthGate()})) AS placement_healthy,
                (h.metadata->>'cpu_used_pct')::float AS cpu_used_pct,
@@ -1738,7 +1743,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // group (e.g. intel-haswell-fr-par) now selected by the query above.
     const std_ram_mb = parseInt(process.env.PT_STD_SANDBOX_RAM_MB ?? '256');
     const std_cpu = parseInt(process.env.PT_STD_SANDBOX_CPU ?? '1');
-    const allowance = allocationHeadroom(hostRows as any[], (h: any) => ramAllocRatioFor(h.pool), cpuAllocRatio(), std_ram_mb, std_cpu, Math.max(0, Math.floor(cfgNumber(K.WARM_SPARE_HOSTS) || 0)));
+    const allowance = allocationHeadroom(hostRows as any[], (h: any) => ramAllocRatioFor(h.pool, Number(h.gpu_total ?? 0)), cpuAllocRatio(), std_ram_mb, std_cpu, Math.max(0, Math.floor(cfgNumber(K.WARM_SPARE_HOSTS) || 0)));
     const hosts = allowance.hosts.map((h: any) => ({ ...h, publicRegion: publicRegionForDatacenter(h.region) }));
     const cpu_total          = hosts.reduce((a, h) => a + (h.cpu_total ?? 0), 0);
     const cpu_allocated      = hosts.reduce((a, h) => a + (h.cpu_allocated ?? 0), 0);
@@ -1998,6 +2003,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const overview = mergeRegionalOverview({
       hosts:     camelizeAll(hostRows as any[]).map(h => ({
         ...h,
+        gpus: hostGpus(h.metadata),
         publicRegion: publicRegionForDatacenter(h.region),
         controlPlaneSourceVersion: process.env.PT_SOURCE_VERSION ?? '',
         hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '').split(',').map(x => x.trim()).filter(Boolean),
@@ -2100,7 +2106,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   // GPU feature toggle. Stored in bauth_organization.metadata.gpuEnabled
-  // (jsonb merge so other future flags can coexist).
+  // beside the org's other keys (orgMetadata.ts).
   //   POST /internal/admin/orgs/:id/gpu-enabled  {"enabled": true|false}
   .post('/orgs/:id/gpu-enabled', async (c) => {
     const id = c.req.param('id');
@@ -2110,14 +2116,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (typeof body?.enabled !== 'boolean') {
       return c.json({ error: 'body must be {"enabled": true|false}' }, 400);
     }
-    const r = await db.execute(sql`
-      UPDATE bauth_organization
-         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('gpuEnabled', ${body.enabled}::boolean)
-       WHERE id = ${id}
-   RETURNING id, name,
-             COALESCE((metadata->>'gpuEnabled')::boolean, false) AS gpu_enabled
-    `);
-    const row = (r as any[])[0];
+    const row = await setOrgPlatformKey(id, 'gpuEnabled', body.enabled);
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
     // Audit so we can trace who flipped it and when.
     const auth = c.get('auth');
@@ -2127,7 +2126,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
-    return c.json({ ok: true, org: camelize(row) });
+    return c.json({ ok: true, org: { ...row, gpuEnabled: body.enabled } });
   })
 
   // Mark an org's usage as INTERNAL spend (Kortix's own orgs, demos, etc.) — its
@@ -2143,14 +2142,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (typeof body?.enabled !== 'boolean') {
       return c.json({ error: 'body must be {"enabled": true|false}' }, 400);
     }
-    const r = await db.execute(sql`
-      UPDATE bauth_organization
-         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('internal', ${body.enabled}::boolean)
-       WHERE id = ${id}
-   RETURNING id, name,
-             COALESCE((metadata->>'internal')::boolean, false) AS internal
-    `);
-    const row = (r as any[])[0];
+    const row = await setOrgPlatformKey(id, 'internal', body.enabled);
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
     const auth = c.get('auth');
     await auditRaw({
@@ -2159,7 +2151,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
-    return c.json({ ok: true, org: camelize(row) });
+    return c.json({ ok: true, org: { ...row, internal: body.enabled } });
   })
 
   // Mark an org POSTPAID: it is billed like any customer (every meter debits its
@@ -2178,14 +2170,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (typeof body?.enabled !== 'boolean') {
       return c.json({ error: 'body must be {"enabled": true|false}' }, 400);
     }
-    const r = await db.execute(sql`
-      UPDATE bauth_organization
-         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('postpaid', ${body.enabled}::boolean)
-       WHERE id = ${id}
-   RETURNING id, name,
-             COALESCE((metadata->>'postpaid')::boolean, false) AS postpaid
-    `);
-    const row = (r as any[])[0];
+    const row = await setOrgPlatformKey(id, 'postpaid', body.enabled);
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
     // The credit gate's admit cache reads postpaid too (creditGateCache.ts).
     forgetCreditGate(id);
@@ -2195,7 +2180,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
-    return c.json({ ok: true, org: camelize(row) });
+    return c.json({ ok: true, org: { ...row, postpaid: body.enabled } });
   })
 
   // ── Org suspension ──────────────────────────────────────────────────────────
@@ -2428,7 +2413,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // their rootfs sits on whichever host last spawned them; we enqueue the evict
     // on every ready host so the dir is dropped wherever it landed.
     const readyHostRows = await db.execute(sql`
-      SELECT id FROM hosts WHERE state = 'ready'`) as any[];
+      SELECT id, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps FROM hosts WHERE state = 'ready'`) as any[];
     const readyHostIds = readyHostRows.map((h: any) => h.id as string);
     const perHost: Record<string, { templates: number; sandboxes: number }> = {};
     const bump = (hid: string | null, k: 'templates' | 'sandboxes') => {
@@ -2496,10 +2481,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         commandsEnqueued++;
       }
       // Stateful captures also carry a warm snapshot dir on every host.
+      // With every burst capture of it the host reports (seedBaker.ts snapshotDropNames).
       if (t.capture === 'stateful') {
-        for (const hid of readyHostIds) {
-          await enqueueHostCommand({ hostId: hid, sandboxId: null, op: 'template.drop_snapshot', payload: { name: `stateful-${t.id}` } });
-          commandsEnqueued++;
+        for (const h of readyHostRows) {
+          for (const name of snapshotDropNames(`stateful-${t.id}`, h.snaps)) {
+            await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'template.drop_snapshot', payload: { name } });
+            commandsEnqueued++;
+          }
         }
       }
     }
@@ -3112,6 +3100,25 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       (!Array.isArray(body.set.pools) || body.set.pools.some((p: unknown) => typeof p !== 'string' || !POOL_NAME_RE.test(p)))) {
       return c.json({ error: `pools must be an array of pool names (${POOL_NAME_MSG})` }, 400);
     }
+    // Default pool (orgDefaultPool): one granted dedicated pool. A default outside the grant would be ignored
+    // at every create and come back on its own the day the pool is granted again, so the grant this patch
+    // leaves behind must hold the default it leaves behind: setting one, or changing pools under one.
+    if (body.set && Object.hasOwn(body.set, 'defaultPool')) {
+      const p = body.set.defaultPool;
+      if (typeof p !== 'string' || !POOL_NAME_RE.test(p) || p === 'general') {
+        return c.json({ error: `defaultPool must be one dedicated pool name (${POOL_NAME_MSG}), not 'general'; unset it for the general fleet` }, 400);
+      }
+    }
+    if (body.set && (Object.hasOwn(body.set, 'defaultPool') || Object.hasOwn(body.set, 'pools')) || (body.unset ?? []).includes('pools')) {
+      const unset: string[] = body.unset ?? [];
+      const stored = (cfgJson<Record<string, { defaultPool?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.defaultPool;
+      const dflt = body.set && Object.hasOwn(body.set, 'defaultPool') ? body.set.defaultPool
+        : unset.includes('defaultPool') ? null : (typeof stored === 'string' && stored ? stored : null);
+      const pools = unset.includes('pools') ? [] : body.set && Object.hasOwn(body.set, 'pools') ? body.set.pools : orgGrantedPools(orgId);
+      if (dflt && !(Array.isArray(pools) && pools.includes(dflt))) {
+        return c.json({ error: `defaultPool '${dflt}' would be outside this organization's pools grant; grant it ({"set":{"pools":["${dflt}"],"defaultPool":"${dflt}"}}) or unset defaultPool in the same patch`, code: 'pool_not_granted' }, 400);
+      }
+    }
     const auth = c.get('auth');
     try {
       const result = await patchOrgOverride(orgId, { set: body.set, unset: body.unset }, auth?.apiKeyId ?? auth?.role ?? 'admin');
@@ -3676,9 +3683,25 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // GET /internal/admin/org-erasure/:orgId
+  // Where the DPA erasure of one org stands in THIS region (orgErasure.ts): the
+  // switch, whether the org is eligible and why not, its grace and deadline,
+  // its org_erasures row and what is left of it, counted now. Read-only.
+  .get('/org-erasure/:orgId', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const orgId = c.req.param('orgId');
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(orgId)) return c.json({ error: 'invalid org id' }, 400);
+    const [org] = await db.execute(sql`SELECT 1 FROM bauth_organization WHERE id = ${orgId} LIMIT 1`) as any[];
+    if (!org) return c.json({ error: `org ${orgId} not found`, org_id: orgId }, 404);
+    const { orgErasurePlan } = await import('../orgErasure');
+    return c.json(await orgErasurePlan(orgId));
+  })
+
   // POST /internal/admin/orphan-backups/reap  body: { dryRun?: true, limit?: 100 }
-  // dryRun defaults TRUE. Nothing else in the CP deletes these objects, and
-  // nothing automatic ever will — an operator has to ask, twice.
+  // dryRun defaults TRUE. Nothing else in the CP deletes these objects unless an
+  // operator turns storage.org_erasure on, which runs the same reap daily
+  // (orgErasure.ts orphanBackupSweep) — an operator has to ask either way.
   .post('/orphan-backups/reap', async (c) => {
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
@@ -3817,7 +3840,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgId: res.orgId, apiKeyId: auth?.apiKeyId ?? null,
       action: 'admin.orphan_backup_adopted', resourceType: 'sandbox', resourceId: sandboxId,
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-      metadata: { s3_key: res.s3Key, template_id: body.templateId, cpu: res.cpu, ram_mb: res.ramMb, disk_gb: res.diskGb },
+      metadata: { s3_key: res.s3Key, template_id: body.templateId, cpu: res.cpu, ram_mb: res.ramMb, disk_gb: res.diskGb, gpus: res.gpus },
     }, { sync: true });
     return c.json({ ...res, next: `POST /v1/sandboxes/${sandboxId}/restore-from-backup` });
   });

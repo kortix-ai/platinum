@@ -113,6 +113,18 @@ func TestDecoderHasMoreThanOneSlot(t *testing.T) {
 	}
 }
 
+// Uploads compress on several cores, and leave half of them to the sandboxes.
+func TestEncoderSlots(t *testing.T) {
+	prev := runtime.GOMAXPROCS(0)
+	defer runtime.GOMAXPROCS(prev)
+	for procs, want := range map[int]int{1: 1, 2: 1, 6: 3, 24: 12, 48: 16} {
+		runtime.GOMAXPROCS(procs)
+		if got := zstdEncodeConcurrency(); got != want {
+			t.Errorf("%d procs: %d encoder slots, want %d", procs, got, want)
+		}
+	}
+}
+
 // parallelRatio: (wall time of `workers` goroutines each doing work(n)) over (one goroutine doing
 // work(workers*n)). Near 1/workers where the cores exist, near 1 where they do not.
 func parallelRatio(workers int, work func(n int), n int) float64 {

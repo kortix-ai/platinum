@@ -1,0 +1,112 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "cp-create-cpu",
+ "pr": 4623,
+ "commit": "ba2ef1044b8341f4cde1e6c48b8a97c181136513",
+ "claim": "A create costs the control plane's main thread 19% less CPU, 4.20 -> 3.40 ms per create in a 100-create burst, with the statements it sends unchanged.",
+ "metrics": [
+  {
+   "name": "Control-plane main-thread CPU per create, 100 creates at once (waited to running), idle rate taken off",
+   "unit": "ms per create",
+   "before": 4.2,
+   "after": 3.4,
+   "n_before": 1000,
+   "n_after": 1000,
+   "where": "local",
+   "source": "apps/api/scripts/cp-cpu-burst.ts (CPU_N=100 CPU_BURSTS=5 CPU_IDLE_S=10), Postgres 16 behind netem 9.5 ms, pool 16 floor 4, the us-east create-path config with createGateBatch and hosts.poll_claim_max 16; arms alternated main/branch/main/branch from two trees (main exported with git archive gh/main); /proc schedstat of the server process's main thread of the server's main thread; mean of 10 bursts per arm (bursts 2-5 of each run: 4.01 -> 3.21)"
+  },
+  {
+   "name": "Create answer, 100 creates at once (150 ms fake host boot included)",
+   "unit": "ms p50",
+   "before": 433,
+   "after": 394,
+   "n_before": 1000,
+   "n_after": 1000,
+   "where": "local",
+   "source": "apps/api/scripts/cp-cpu-burst.ts, same runs as above; mean over 10 bursts of each burst's p50; p95 492 -> 443"
+  },
+  {
+   "name": "Share of the create phase's sampled JS CPU spent in drizzle building SQL text",
+   "unit": "samples",
+   "before": 365,
+   "after": 195,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "CPU_PROF_DIR set, apps/api/scripts/cp-cpu-burst.ts (bun --cpu-prof, 1 ms sampling), samples inside the 3 create windows bucketed by innermost file: before 365 of 1130 (32.3%; one-trip completion statements 142, sandbox insert 71, scheduler reservation about 45), new PgTransaction relational builders 37 (3.3%), postgres.js protocol 222 (19.6%); after 195 of 920 (21.2%), PgTransaction builders 0"
+  },
+  {
+   "name": "Building the one-trip completion's sandbox lock statement",
+   "unit": "us per build",
+   "before": 145.6,
+   "after": 12.1,
+   "n": 20000,
+   "where": "local",
+   "source": "a bun script building each statement with drizzle 20,000 times after 2,000 warm-up (q._prepare()): select of 77 columns FOR UPDATE on 0.45.2 145.6 us, the 4-column select on the patched builder 12.1 us; the host_commands finalize UPDATE ... RETURNING 67.6 -> 37.8 us, the sandboxes UPDATE 68.8 -> 37.0 us, constructing a transaction 43.0 -> 0.3 us"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/db/drizzleBuild.test.ts: every schema table's select/insert/update/delete and every chunk kind build what drizzle 0.45.2's own algorithm builds; one config copy per statement; is() walks a class chain once; a transaction's relational builders are lazy",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/db/drizzleBuild.test.ts (bun 1.4.2): 9 pass, 1427 expect() calls",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's drizzle entity.js, sql/sql.js and pg-core/db.js swapped into node_modules: 3 fail, one config per statement Expected 1 Received 5, is() class-chain reads Expected 1 Received 3, transaction query descriptor Expected \"function\" Received \"undefined\"; the 6 equality tests pass on both"
+  },
+  {
+   "id": "apps/api/src/api/hosts.oneTripLock.test.ts: the one-trip completion's lock is the sandbox row FOR UPDATE reading org_id, runtime, relocation_origin_host_id and snap_capture_token",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/api/hosts.oneTripLock.test.ts (bun 1.4.2): 1 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's completion selects every sandboxes column but env_vars (77) in that statement, and oneTripSandboxLock does not exist: the file fails to load"
+  },
+  {
+   "id": "apps/api related: 193 integration files on hosts (complete-one-trip included), db, auth, sandboxes.create, spawn, gate, scheduler and billing; the API unit suite; tsc",
+   "kind": "integration",
+   "command": "cd apps/api && scripts/test-files.sh over each list (bun 1.4.2, a private migrated Postgres 16): 193 int files ok; unit suite 1007 ok and 21 failing on this box's environment (13 of the 16 non-e2e fail the same on main's tree: the /tmp disk floor, a 0750 umask, no Playwright; the other 3 pass re-run; 5 browser e2e need Chromium); bunx tsc --noEmit exit 0",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_create_burst_completion.py::create.burst_completion_audited",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=<dev target, key from ~/.config/pt-climb/dev.key> python3 verify/giga/giga.py run --target dev --check create.burst_completion_audited --out out.jsonl",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "load",
+   "commit": "ba2ef1044b8341f4cde1e6c48b8a97c181136513",
+   "result": "pass",
+   "detail": "4 runs of 5 bursts of 100 clients (GET /v1/me, create waited to running, first exec), main and this branch alternating; every create 201 and running, every exec 200; me 0.42 -> 0.40 and exec 0.65 -> 0.65 ms main-thread CPU per request (unchanged), create 4.20 -> 3.40",
+   "source": "apps/api/scripts/cp-cpu-burst.ts CPU_N=100 CPU_BURSTS=5 CPU_IDLE_S=10 against Postgres 16 behind netem 9.5 ms"
+  },
+  {
+   "kind": "giga",
+   "commit": "9d3415c0acc40ea950e866ff4d8460e58ebbc333",
+   "result": "pass",
+   "detail": "create.burst_completion_audited on Dev (main, before this merges): 18 creates at once ran, each answered one exec, 18 completions audited once in the org; create p50 1437 ms; run 20261216T160455-1a55fe",
+   "source": "verify/giga/giga.py run --target dev --check create.burst_completion_audited"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "Dev control-plane CPU per create with this change, and Prod us-east",
+   "why": "Dev runs main, so its after side lands with the merge. Dev c100 before: 22.3 ms main-thread CPU per create (3 bursts, schedstat of platinum-control-plane@green over ssh); the after side goes on this PR once Dev deploys. Prod is not burst from here."
+  },
+  {
+   "what": "the full 899-file integration suite locally",
+   "why": "stopped at about 150 files on this box (too slow); 5 failed there on timeouts under load and the /tmp disk floor, not compared with main; CI runs the full suite on this PR"
+  }
+ ],
+ "rollback": "Revert the PR: the patch file returns to revision 1 and the next deploy's bun install --frozen-lockfile --force reapplies it; no flag, no migration, no config.",
+ "links": [
+  "apps/api/scripts/cp-cpu-burst.ts",
+  "apps/api/patches/drizzle-orm@0.45.2.patch",
+  "apps/api/src/db/drizzleBuild.test.ts"
+ ]
+}

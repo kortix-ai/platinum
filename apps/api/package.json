@@ -37,6 +37,8 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
+    "@aws-sdk/client-s3": "3.1133.0",
+    "@aws-sdk/s3-request-presigner": "3.1133.0",
     "@browserbasehq/sdk": "2.30.0",
     "@dotenvx/dotenvx": "^2.18.0",
     "@hyperbrowser/sdk": "1.6.0",
@@ -52,7 +54,8 @@
   },
   "patchedDependencies": {
     "postgres@3.4.9": "patches/postgres@3.4.9.patch",
-    "drizzle-orm@0.45.2": "patches/drizzle-orm@0.45.2.patch"
+    "drizzle-orm@0.45.2": "patches/drizzle-orm@0.45.2.patch",
+    "ulid@2.4.0": "patches/ulid@2.4.0.patch"
   },
   "overrides": {
     "tldts-core": "7.5.4"

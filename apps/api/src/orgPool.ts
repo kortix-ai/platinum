@@ -32,13 +32,35 @@ type Exec = { execute: (q: any) => Promise<any> };
 const SUPPLY_TTL_MS = 30_000;
 let supplyCache: { at: number; value: Supply | null } | null = null;
 
-/** Placeable supply of this region: ready, uncordoned, heartbeating hosts × the allocation ratios. */
-export async function regionSupply(ex: Exec = db, now = Date.now()): Promise<Supply | null> {
-  if (supplyCache && now - supplyCache.at < SUPPLY_TTL_MS) return supplyCache.value;
+/** A background read of the supply (regionSupply `ahead`) in flight. */
+let supplyAhead: Promise<unknown> | null = null;
+
+/** Placeable supply of this region: ready, uncordoned, heartbeating hosts × the allocation ratios.
+ *  `ahead` (a fast warm-pool claim, browsers/warmPool.ts; a create, api/sandboxes.ts createSupply): an entry at least half its TTL old is
+ *  answered as it is and read again in the background, so steady callers never wait for the read; no
+ *  entry is ever served past the TTL. */
+export async function regionSupply(ex: Exec = db, now = Date.now(), ahead = false): Promise<Supply | null> {
+  if (supplyCache && now - supplyCache.at < SUPPLY_TTL_MS) {
+    if (ahead && !supplyAhead && now - supplyCache.at >= SUPPLY_TTL_MS / 2) {
+      const sent = Date.now();
+      // A background read that failed keeps the entry it was refreshing: storing its null
+      // would drop the share ceiling for a whole TTL on one dropped connection. The entry
+      // still expires at its own TTL, and the next foreground read answers then.
+      supplyAhead = readSupply(ex).then((value) => { if (value) supplyCache = { at: sent, value }; }).finally(() => { supplyAhead = null; });
+    }
+    return supplyCache.value;
+  }
+  const value = await readSupply(ex);
+  supplyCache = { at: now, value };
+  return value;
+}
+
+/** One read of the region's supply; null when it fails (logged). */
+async function readSupply(ex: Exec): Promise<Supply | null> {
   let value: Supply | null = null;
   try {
     const rows = await ex.execute(sql`
-      SELECT COALESCE(pool, 'general') AS pool, cpu_total, ram_total_mb, disk_total_gb FROM hosts
+      SELECT COALESCE(pool, 'general') AS pool, cpu_total, ram_total_mb, disk_total_gb, gpu_total FROM hosts
        WHERE state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'
          AND last_heartbeat > now() - interval '2 minutes'`) as any;
     const list: any[] = Array.isArray(rows) ? rows : (rows?.rows ?? []);
@@ -46,7 +68,8 @@ export async function regionSupply(ex: Exec = db, now = Date.now()): Promise<Sup
     value = { cpu: 0, ramMb: 0, diskGb: 0, maxHost: { cpu: 0, ramMb: 0, diskGb: 0 }, hosts: list.length };
     for (const h of list) {
       const cpu = Math.floor(Number(h.cpu_total) * cpuRatio);
-      const ramMb = Math.floor(Number(h.ram_total_mb) * ramAllocRatioFor(h.pool));
+      // At most 1 on a GPU host (scheduler.ts, NO RAM OVERCOMMIT ON A GPU HOST): its supply is what placement sells.
+      const ramMb = Math.floor(Number(h.ram_total_mb) * ramAllocRatioFor(h.pool, Number(h.gpu_total ?? 0)));
       const diskGb = Number(h.disk_total_gb);
       value.cpu += cpu; value.ramMb += ramMb; value.diskGb += diskGb;
       value.maxHost = { cpu: Math.max(value.maxHost.cpu, cpu), ramMb: Math.max(value.maxHost.ramMb, ramMb), diskGb: Math.max(value.maxHost.diskGb, diskGb) };
@@ -56,7 +79,6 @@ export async function regionSupply(ex: Exec = db, now = Date.now()): Promise<Sup
     console.warn(`[org-pool] region supply unavailable, share ceiling not applied: ${e?.message ?? e}`);
     value = null;
   }
-  supplyCache = { at: now, value };
   return value;
 }
 
@@ -110,7 +132,15 @@ export async function orgPoolUsage(ex: Exec, orgId: string, excludeId?: string):
 /** orgPoolUsage's statement, for a caller that sends it in a pipelined batch. */
 export function orgPoolUsageStatement(orgId: string, excludeId?: string) {
   return sql`
-    SELECT COALESCE(SUM(cpu), 0)::int AS cpu, COALESCE(SUM(ram_mb), 0)::bigint AS ram_mb, COALESCE(SUM(disk_gb), 0)::int AS disk_gb
+    SELECT COALESCE(SUM(cpu), 0)::int AS cpu,
+           -- The guests' RAM: a burst RAM sandbox's burst_ram_mb above its ram_mb, from the partial index of such
+           -- rows (sandbox_spawn_check_pool, migration 0262, reads the same), so the main sum stays as it was.
+           (COALESCE(SUM(ram_mb), 0) + (SELECT COALESCE(SUM(GREATEST(b.burst_ram_mb - b.ram_mb, 0)), 0) FROM sandboxes b
+              WHERE b.org_id = ${orgId} AND b.burst_ram_mb IS NOT NULL AND b.deleted_at IS NULL
+                AND b.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+                AND (b.metadata->>'pool') IS DISTINCT FROM 'true'
+                AND b.id <> COALESCE(${excludeId ?? null}, '__none__')))::bigint AS ram_mb,
+           COALESCE(SUM(disk_gb), 0)::int AS disk_gb
       FROM sandboxes
      WHERE org_id = ${orgId}
        AND deleted_at IS NULL

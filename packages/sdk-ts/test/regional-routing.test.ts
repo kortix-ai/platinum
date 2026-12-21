@@ -96,7 +96,10 @@ describe('creates', () => {
     const c = hosted(r.fetch);
     await c.sandboxes.create({ template: 't' });
     await c.browsers.create({});
-    expect(r.seen()).toEqual([`POST ${HOME}/v1/sandboxes`, `POST ${HOME}/v1/browsers`]);
+    // The browser create reads GET /v1/me first, on every host of the region map
+    // at once (regional.ts CREATE REGION LOOKUP); answers without
+    // browser_create_region change nothing.
+    expect(r.seen()).toEqual([`POST ${HOME}/v1/sandboxes`, `GET ${HOME}/v1/me`, `GET ${US}/v1/me`, `POST ${HOME}/v1/browsers`]);
   });
 
   test('a create naming eu-west stays on the default host, which serves eu-west', async () => {

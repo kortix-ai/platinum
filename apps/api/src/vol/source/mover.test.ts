@@ -2,6 +2,8 @@
 // conflicts, deletes never copied, restarts, a head that moves, the caps.
 import { describe, expect, test } from 'bun:test';
 import { GONE_REASON, PAGE_KEYS, runExport, runImport, runVerify, RUN_MAX_OBJECTS, type Checkpoint, type MoverDeps, type Progress } from './mover';
+import { mappedName } from '../s3MappedKeys';
+import { keyMapping } from './sync';
 import { MemBucket, MemRecords, MemVolume } from './testDoubles';
 
 function rig(prefix = 'data/') {
@@ -39,6 +41,61 @@ describe('import', () => {
     await runImport(r.deps);
     expect(r.volume.writes).toBe(1);
     expect(r.total).toMatchObject({ copied: 0, unchanged: 2, conflicts: 0 });
+  });
+
+  test('mapped keys round-trip under a source prefix without exposing the backing files', async () => {
+    const r = rig();
+    const slash = 'images/';
+    const long = slash + 'é'.repeat(127) + '.jpg';
+    r.deps.mapped = keyMapping([slash, long]);
+    r.bucket.pageSize = 1;
+    r.bucket.set('data/' + slash, 'png');
+    r.bucket.set('data/' + long, 'jpeg');
+    r.bucket.set('data/images/x', 'normal');
+    r.bucket.set('data/' + mappedName(slash), 'collision');
+    r.bucket.set('data/' + mappedName(long) + '/child', 'shadow');
+    await runImport(r.deps);
+    expect(r.volume.text(mappedName(slash))).toBe('png');
+    expect(r.volume.text(mappedName(long))).toBe('jpeg');
+    expect(r.volume.text('images/x')).toBe('normal');
+    expect(r.total).toMatchObject({ copied: 3, skipped: 2 });
+    r.reset();
+    await runVerify(r.deps);
+    expect(r.total).toMatchObject({ unchanged: 3, skipped: 2, failed: 0 });
+    r.volume.edit(mappedName(slash), 'PNG', r.volume.file(mappedName(slash))!.mtime);
+    r.volume.edit(mappedName(long), 'JPEG', r.volume.file(mappedName(long))!.mtime);
+    await runExport(r.deps);
+    expect(r.bucket.text('data/' + slash)).toBe('PNG');
+    expect(r.bucket.text('data/' + long)).toBe('JPEG');
+    expect(r.bucket.text('data/' + mappedName(slash))).toBe('collision');
+    expect(r.bucket.text('data/' + mappedName(long))).toBeUndefined();
+    r.reset();
+    await runImport(r.deps);
+    expect(r.total).toMatchObject({ copied: 0, unchanged: 3, skipped: 2 });
+  });
+
+  test('reserved storage names never leak on export, including before registration', async () => {
+    const r = rig('source/');
+    const key = 'picture/';
+    const backing = mappedName(key);
+    const ordinary = mappedName('another/');
+    r.deps.mapped = keyMapping([key]);
+    r.volume.edit(backing, 'png');
+    r.volume.edit(ordinary, 'file');
+    r.volume.edit('nested/' + ordinary, 'nested');
+    await runExport(r.deps);
+    expect(r.bucket.text('source/' + key)).toBe('png');
+    expect(r.bucket.text('source/' + ordinary)).toBeUndefined();
+    expect(r.bucket.text('source/nested/' + ordinary)).toBe('nested');
+    expect(r.total.skipped).toBe(1);
+    expect(r.bucket.text('source/' + backing)).toBeUndefined();
+
+    const plain = rig('source/');
+    plain.volume.edit(backing, 'literal');
+    await runExport(plain.deps);
+    expect(plain.bucket.text('source/' + backing)).toBeUndefined();
+    expect(plain.total.skipped).toBe(1);
+    expect(plain.bucket.text('source/' + key)).toBeUndefined();
   });
 
   test('refuses unsafe keys instead of rewriting them', async () => {
@@ -156,6 +213,33 @@ describe('import', () => {
     r.bucket.set('data/big.bin', big);
     await runImport(r.deps);
     expect(Buffer.compare(Buffer.from(r.volume.file('big.bin')!.bytes), Buffer.from(big))).toBe(0);
+  });
+
+  test('a source that ignores Range is cut off at the block: its whole-object 200 is never buffered', async () => {
+    const r = rig();
+    const big = new Uint8Array(6 * 1024 * 1024).map((_, i) => (i * 13) & 255);
+    r.bucket.set('data/big.bin', big);
+    let pulled = 0;
+    const get = r.bucket.get.bind(r.bucket);
+    r.bucket.get = async (key, opts = {}) => {
+      if (!opts.range) return get(key, opts);
+      // A hostile endpoint: 200 and an endless body, whatever the range.
+      return new Response(new ReadableStream<Uint8Array>({ pull(c) { pulled += 1 << 20; c.enqueue(new Uint8Array(1 << 20)); if (pulled >= 256 << 20) c.close(); } }));
+    };
+    const err = await runImport(r.deps).then(() => null, (e) => e);
+    expect(err?.code).toBe('source_unreachable');
+    expect(pulled).toBeLessThanOrEqual(8 << 20);
+  });
+
+  test('a ranged read must be the range asked: wrong Content-Range, long Content-Length and long bodies are refused', async () => {
+    const { readRange } = await import('./mover');
+    const body = (n: number) => new Uint8Array(n);
+    const code = (p: Promise<unknown>) => p.then(() => null, (e) => e.code);
+    expect(await code(readRange(new Response(body(10), { status: 206, headers: { 'content-range': 'bytes 0-9/100' } }), 10, 19, 100))).toBe('source_unreachable');
+    expect(await code(readRange(new Response(body(10), { status: 200 }), 10, 19, 100))).toBe('source_unreachable');
+    expect(await code(readRange(new Response(body(20), { status: 206, headers: { 'content-range': 'bytes 10-19/100' } }), 10, 19, 100))).toBe('source_unreachable');
+    expect((await readRange(new Response(body(10), { status: 206, headers: { 'content-range': 'bytes 10-19/100' } }), 10, 19, 100)).byteLength).toBe(10);
+    expect((await readRange(new Response(body(100), { status: 200 }), 0, 99, 100)).byteLength).toBe(100);
   });
 
   test('a large bucket is imported page by page: records and volume state are read per page, never whole', async () => {

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- App tools, in a new `apps` toolset that registers only when named (hosted: `?toolsets=apps` or `?toolsets=all`):
+  `app_list`, `app_get`, `app_status`, `app_logs` (read); `app_exec` (exec); `app_env`, `app_rollback`,
+  `app_lifecycle` (write); `app_deploy`, `app_delete` (manage). An env edit sends only the keys it changes, with
+  `env_mode: 'merge'`. `app_deploy` with only a name, sleep, access or deploy-on-push setting saves it and deploys
+  nothing. No tool shows an env value, the access secret, the push webhook's secret, credentials in a git URL (refused
+  on input, taken out of stored URLs) or the API's free text: errors and failed releases are described by their code.
+  Taking credentials out of URLs in logs and command output is best effort: both may contain sensitive output. Each
+  channel of an answer is at most 50,000 bytes as sent. A waited release that did not go live is an error. None
+  register under `--confine-sandbox`. A server built without toolsets registers every area but `apps`; the hosted
+  endpoint's 401 challenge asks for `apps:read` (and `apps:write` with an exec, write or manage group) when the URL
+  names the apps toolset.
+- Custom domains of an app: `app_domains_list` (read), `app_domain_add`, `app_domain_verify` and `app_domain_remove`
+  (manage). One that is pending, suspended or failing shows the DNS records it needs.
+- `app_deploy` takes `volumes`, and `app_get` shows an app's.
 - `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
   saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
   loads a profile into a running browser, replacing what it stores. Neither starts or loads a sealed profile:

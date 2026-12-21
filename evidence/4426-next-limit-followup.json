@@ -1,0 +1,108 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "next-limit-followup",
+  "pr": 4426,
+  "commit": "402bec0d0074",
+  "claim": "Organization page: the Tiers group drops its duplicate next-step row (1 to 0 rows), and a viewer who is not an owner gets no Verify email action (1 to 0).",
+  "metrics": [
+    {
+      "name": "rows in the Plan panel's Tiers group after the rung list (the Next / Still needed row that repeated the Usage row)",
+      "unit": "rows",
+      "before": 1,
+      "after": 0,
+      "n_before": 4,
+      "n_after": 5,
+      "where": "local",
+      "source": "node media.mjs output/pr before|after (Playwright 1.65.1 Chromium) on a local next dev of the worktree against https://api-dev.platinum.dev, only /v1/billing/tier (synthetic ladder) and the role in /v1/auth/me stubbed; before = gh/main PlanPanel.tsx + OrganizationTab.tsx (tiersRows=5, hasNextRow=true on all 4 page loads), after = 402bec0d0 (tiersRows=4, hasNextRow=false on all 5 page loads)"
+    },
+    {
+      "name": "Verify email actions in the Usage next-limit row for a viewer who is not an owner, org owner unverified, pay met",
+      "unit": "buttons",
+      "before": 1,
+      "after": 0,
+      "n_before": 1,
+      "n_after": 2,
+      "where": "local",
+      "source": "the same media.mjs runs: before, org admin: desc 'Verify your email.' buttons ['Verify email']; after, org admin and platform admin with no org role: desc 'The owner needs to verify their email.' buttons []. The owner of the same org still gets ['Verify email'], and an admin with pay missing still gets ['Add credits']"
+    },
+    {
+      "name": "/dashboard bundle checks run by giga web.usage_next_limit when GET /v1/billing/tier answers 403",
+      "unit": "checks",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets-403.json python3 -I giga.py run --target proxy403 --check web.usage_next_limit (api = a local forwarding proxy to https://api-dev.platinum.dev that answers 403 for GET /v1/billing/tier only; the check builds and serves this checkout's web app). Before, gh/main's check: run 20261211T013426-95bd7d skip, metrics {}. After, 402bec0d0: run 20261211T013406-e3209e pass, usage_next_limit_markers=1"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/web/test/usage-next-limit.test.tsx (11 tests; new: a non-owner gets no action and 'The owner needs to verify their email', Add credits kept, only the exact server string reworded, owner unchanged, the owner prop is required, Tiers lists rungs only)",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/usage-next-limit.test.tsx (bun 1.3.14): 11 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web/app/dashboard/PlanPanel.tsx alone restored from gh/main: 8 pass, 3 fail. The admin got { label: 'Verify email' } where null was expected; missing read ['Verify your email', 'Pay $15.00 more'] where ['The owner needs to verify their email', 'Pay $15.00 more'] was expected; the Tiers group rendered 'Next: Tier 2 / Still needed: Pay $15.00 more / Email verified, no card, $10.00 paid'"
+    },
+    {
+      "id": "verify/giga/checks_web_usage_next_limit.py::web.usage_next_limit",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets-pass.json python3 -I giga.py run --target proxypass --check web.usage_next_limit: PASS (run 20261211T013317-4232f0, 46.2 s with the local web build, GET /v1/billing/tier 200); the same with targets-403.json --target proxy403: PASS (run 20261211T013406-e3209e, GET /v1/billing/tier 403, note 'API contract half skipped', usage_next_limit_markers=1)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the proxy403 run with gh/main's checks_web_usage_next_limit.py (run 20261211T013426-95bd7d): skip, 'the target key cannot read /v1/billing/tier (owner/admin only); the row is owner/admin only too', no bundle metric"
+    },
+    {
+      "id": "verify/giga/test_web_usage_next_limit.py (15 tests; new WholeCheck: a 403 runs the bundle half, a 403 with a rolled-back bundle fails, an owner key checks both halves, an org with no next step still has its bundle checked, 401/500 fail)",
+      "kind": "unit",
+      "command": "python3 -m pytest -q verify/giga/test_web_usage_next_limit.py: 15 passed",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with verify/giga/checks_web_usage_next_limit.py restored from gh/main: Ran 15 tests, FAILED (errors=2), both core.Skip: the target key cannot read /v1/billing/tier"
+    },
+    {
+      "id": "apps/web full unit suite, typecheck and lint",
+      "kind": "unit",
+      "command": "cd apps/web && bun test, 127 files at 5 per process: 775 pass, 0 fail; bun run typecheck: exit 0 (with viewerIsOwner made optional: TS2578 Unused '@ts-expect-error' directive, exit 2); bun run lint: exit 0, 0 errors",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "402bec0d0074",
+      "detail": "local next dev of the commit against https://api-dev.platinum.dev, synthetic /v1/billing/tier: Tiers group 4 rows with no Next row; org admin and platform admin see 'The owner needs to verify their email.' with no button; the owner sees 'Verify your email.' with Verify email; an admin with pay missing sees Add credits",
+      "source": "node media.mjs output/pr after (Playwright 1.65.1 Chromium), results-after.json",
+      "result": "pass"
+    },
+    {
+      "kind": "giga",
+      "commit": "402bec0d0074",
+      "detail": "web.usage_next_limit PASS twice against the live Dev API through a local proxy: owner key (tier contract held, no row for the Dev org, marker in the built bundle) and a 403 on the tier read (contract half skipped with a note, marker in the built bundle)",
+      "source": "giga runs 20261211T013317-4232f0 and 20261211T013406-e3209e",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the 403 path with a real non-owner key on a giga target",
+      "why": "every giga target key (verify/giga/deploy/targets.json: bench, lane, dev, prod) is an owner key, so no target answers 403; the 403 came from a local proxy in front of the live Dev API, and the module's unit tests cover it"
+    },
+    {
+      "what": "the row-present branch against a live org below its next rung",
+      "why": "the Dev org runs a hand-set plan with automatic tiers off (enabled=false, managed=false), so the browser cases stub /v1/billing/tier with a body in the API's shape"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "web and giga-check change only, no apps/api, host, edge or guest code; the gate runs web.usage_next_limit from the release's own verify/giga"
+    }
+  ],
+  "rollback": "Revert the squash commit on main and promote the revert. No flag, no API or schema change.",
+  "links": [
+    "apps/web/app/dashboard/PlanPanel.tsx",
+    "apps/web/app/dashboard/OrganizationTab.tsx",
+    "verify/giga/checks_web_usage_next_limit.py",
+    "https://github.com/kortix-ai/platinum/pull/4423"
+  ]
+}

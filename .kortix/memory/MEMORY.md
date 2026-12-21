@@ -161,3 +161,26 @@ build_spec made one refresh receive 1,002,516 bytes. Select only the eight
 statefulCfgFor input columns. seedBaker.retention.int.test.ts checks measured
 driver bytes and preserved capture settings; dbEgress.guard.test.ts freezes the
 remaining full-template reads at three. Deployed 24-hour quietness is unverified.
+
+- **A Git clone's exit 128 is not a diagnosis** (KRTX-3840, 2026-12-14): two Dev
+  events had no breadcrumbs/extra/build output. Do not suppress that wrapper.
+  `flags.git_clone_failure_reason` (default off) adds only a fixed reason tag to
+  its existing page; no repo, ref, credential or raw output. Command-boundary
+  test: `TestGitFailureReasonAtCommandBoundary`; giga isolated-handler replay:
+  `template.git_failure_reason_candidate`. Neither proves the old incident fixed.
+
+### 2026-12-14 — guest heartbeat alerts need probe-time evidence (KRTX-4390)
+
+The `guest_unreachable` event had a count and a SQL instruction, but no affected
+probe. The org-scoped Dev sandbox list did not include the fleet-wide affected
+guest, and the original Better Stack hash stopped while a newer hash continued
+(130 events in seven days). Search the message across all states, not one hash.
+`flags.guest_unreachable_evidence` (off by default) attaches at most three
+sandbox/host IDs, misses and timestamps, from the same SQL snapshot as the count.
+It exports no names, runtime reason or arbitrary metadata and changes no recovery
+or paging. Regression: `src/alert-cron-guest-unreachable.int.test.ts` (real
+Postgres); transport: `scripts/alert-cron.evidence.test.ts`; lane:
+`ops.guest_unreachable_evidence`. The original guest wedge is not yet diagnosed.
+## CH death investigations: preserve the grouped event's wait status (KRTX-3466, 2026-12-14)
+
+`watchCHExit` knows the child wait status; `watchCHByPid` can only say recovered/unknown. The synthetic `/commands/complete` used to discard both: `ch_died` had only `synthetic=true`. A seven-day Dev read found 45 grouped CP events and only 11 detailed host messages, all `exit status 0`; that does not prove a tracked guest's disappearance is expected. Do not mute the page or change lifecycle on that evidence. `flags.ch_exit_evidence` (default off) carries the bounded status, not guest-controlled ch.log, into the durable grouped event. Enforced by `TestCHDeathCompletionEvidence` and `hosts.ch-exit-evidence.int.test.ts`; live crash/root-cause and quiet-window proof remain unverified.

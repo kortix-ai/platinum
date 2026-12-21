@@ -1,9 +1,10 @@
 import { reserveRequest } from './requestMeter';
 import type { RequestReservation } from './requestBuffer';
 import { createBackpressuredWriter } from './socketWrite';
-import { acquireProxyResponse, acquireProxyWebSocket, ProxyAdmissionRefused } from './proxyAdmission';
+import { acquireProxyResponse, acquireProxyWebSocket, acquireStaticStream, ProxyAdmissionRefused } from './proxyAdmission';
 import { prepareGuestWebSocket, PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES, type PreparedGuestWebSocket } from '../../edge/src/guestWebSocket';
 import { createWsBudget, rateLimitedBudgetLog, WS_BUDGET_CEILING_BYTES, type WsBudget } from '../../edge/src/wsBudget';
+import { appAuthority, appsDomain } from './appDomain';
 import { appsEnabled, cfgBool, K } from './config';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
 // forwarded HTTP call to whichever sandbox host currently owns the sandbox.
@@ -22,6 +23,9 @@ import { appsEnabled, cfgBool, K } from './config';
 // Wire:
 //   client → Caddy (:443, `*.sbx.<dom>`) → Bun CP → host.public_ip:80 → VM
 //                                                   ^ private edge-proxy
+// The CP → host leg crosses the public internet (the CP and its hosts are at
+// different providers). With flags.edge_tls it goes to the edge's TLS port
+// instead, pinned to the certificate that host published (edgeTls.ts).
 //
 // We forward to the same edge-proxy that single-box deploys already use, so
 // HMAC token check (?t=…), public/private gating, exposed-port table, and
@@ -37,14 +41,20 @@ import { appsEnabled, cfgBool, K } from './config';
 // we open the TCP socket ourselves and speak HTTP/1.1 directly.
 
 import { sql } from './db/client';
+import * as dbClient from './db/client';
 import { db } from './db/client';
 import { sandboxes as sandboxesT } from './db/schema';
 import { sql as sqlExpr } from 'drizzle-orm';
 import { connect as bunConnect } from 'bun';
-import { previewRevocationDenial } from './previewRevocation';
-import { extractPreviewToken, verifyPreviewToken } from '../../edge/src/previewToken';
+import { previewRevocationDenial, type EarlyRevocation } from './previewRevocation';
+import { extractPreviewToken, previewTokenSignedFor, verifyPreviewToken } from '../../edge/src/previewToken';
 import { parseSandboxHost } from '../../edge/src/sandboxHost';
-import { matchEnvdHost } from './compat/e2b/host';
+import { isPublicRegion } from './regions';
+import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHost } from './compat/e2b/host';
+import { normalizeCustomDomain } from './apps/domains';
+import { forgetTlsRefusal, tlsOrgOf } from './apps/domainTls';
+import { readDomains } from './apps/domainReads';
+import { makeTurnstile } from './turnstile';
 import { resolveRouteHintSecret } from '../../edge/src/routeHint';
 import { classifyEdgeResponse, makeEdgeFailureWatch, EDGE_FAILURE_WINDOW_MS } from './edgeFailureWatch';
 import { recordHostEvent } from './hostEvents';
@@ -53,8 +63,12 @@ import { hosts as hostsT } from './db/schema';
 import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
 import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
-import { cacheRoute, forgetPreviewRoute, forgottenSince, routeCache, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
+import { APP_ACCESS_CHANGED, APP_DELETED, APP_TOKEN_HEADER, accessRule, appAccessOf, checkAppAccess, stripAccessCookies, type AppAccess } from './apps/access';
+import { appRouteKey, cacheRoute, forgetAppRoute, forgetPreviewRoute, forgetRouteKey, forgottenSince, routeCache, routeQueries, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
+import { edgeLeg, noteEdgeTlsFailure, parseEdgeTlsPin, type EdgeTlsPin } from './edgeTls';
+import { serveStaticSite, type StaticSiteRoute } from './apps/siteServe';
+import { EDGE_TLS_HANDSHAKE_TIMEOUT_MS, EdgeTlsUnverified, handshakeFailure, pinnedTlsOptions, type EdgeLegTls } from '../../edge/src/guestWebSocket';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
 // Anything not ending with this suffix falls through to the normal API.
@@ -122,24 +136,22 @@ export function matchSandboxHost(hostHeader: string): { port: number; shortId: s
 }
 
 // ── EXPERIMENTAL on-demand apps (flags.apps_enabled) ────────────────────────
-// An app has a STABLE URL `<slug>.apps.<SBX_DOMAIN>` that resolves to whichever
+// An app has a STABLE URL `<slug>.<apps domain>` (appDomain.ts) that resolves to whichever
 // sandbox is currently live for the app (apps.current_sandbox_id) — so a
 // blue-green redeploy flips the VM without changing the URL. This is the ONLY
 // net-new routing piece: we resolve slug → current sandbox, then reuse the
 // exact same buildRouteHint + forward/WS path below. The edge is UNCHANGED (it
-// just receives a valid signed hint). Fires only for the `.apps.` suffix, so no
+// just receives a valid signed hint). Fires only under the apps domain, so no
 // sandbox URL ever matches here. Delete this block + the matchAppHost calls in
 // the two entry points to remove.
-export function matchAppHost(hostHeader: string): { slug: string; port: number } | null {
-  if (!sbxDomainValue()) return null;
-  const appsSuffix = '.apps.' + sbxDomainValue();
-  const host = hostHeader.toLowerCase().split(':')[0];
-  if (!host.endsWith(appsSuffix)) return null;
-  const slug = host.slice(0, host.length - appsSuffix.length);
-  // Single DNS label — no further dots (a `<port>-<id>` style prefix is a
-  // sandbox URL, not an app; those never carry the `.apps.` infix anyway).
-  if (!slug || slug.includes('.') || !/^[a-z0-9][a-z0-9-]*$/.test(slug)) return null;
-  return { slug, port: -1 };  // port comes from apps.port in lookupAppRoute
+export function matchAppHost(hostHeader: string): { slug: string } | null {
+  const domain = appsDomain();
+  if (!domain) return null;
+  const host = hostHeader.toLowerCase().split(':')[0]!;
+  if (!host.endsWith(`.${domain}`)) return null;
+  const slug = host.slice(0, -(domain.length + 1));
+  // Single DNS label: no further dots.
+  return /^[a-z0-9][a-z0-9-]*$/.test(slug) ? { slug } : null;
 }
 
 // Edge-facing Host for an app route. The host edge's parseHost ONLY accepts the
@@ -152,72 +164,100 @@ export function matchAppHost(hostHeader: string): { slug: string; port: number }
 // the right port; the CP-signed hint still supplies internalIp/exposures. Only
 // used for app routes; sandbox routes keep their original Host verbatim.
 function edgeHostForApp(route: RouteRow): string {
-  const port = route.exposedPorts[0];
+  const port = route.exposedPorts[0] ?? 1;
   const shortId = route.sbxId.replace(/^sbx_/, '').toLowerCase();
-  return `${port}-${shortId}.${sbxDomainValue()}`;
+  // The edge reads the first label only. With app URLs on and previews off there is no preview domain.
+  return `${port}-${shortId}.${sbxDomainValue() || 'aec.local'}`;
 }
 
 // Resolve <slug> → the app's CURRENT live sandbox as a RouteRow. One JOIN,
 // same 1 s cache as sandbox routes; the app's fixed port overrides exposedPorts
 // so the edge forwards to the right in-guest port regardless of what the VM
 // registered. Returns null when the app/slug is unknown or has no live VM yet.
+// A static release has no VM: its route carries `staticSite` and is served here
+// (apps/siteServe.ts), never sent to an edge.
 async function lookupAppRoute(slug: string, missKey?: string): Promise<RouteRow | null> {
-  // flags.apps_enabled (and the org's apps override) gate routing too, not
+  // flags.apps_enabled (and the org's grant) gate routing too, not
   // only the /v1/apps API: an app created while the feature was on kept
   // serving its slug after it was turned off (review 2026-11-16). Off, an app
   // host is a 404 without a database read.
   if (!cfgBool(K.APPS_ENABLED)) return null;
-  const key = 'app:' + slug;
+  const key = appRouteKey(slug);
   const c = routeCache.get(key);
   const row = c && c.until > Date.now() ? c.row : await budgetedRouteQuery(key, missKey, () => queryAppRoute(slug, key, c));
-  return row && !appsEnabled(row.orgId, row.internalOrg) ? null : row;
+  return row && !appsEnabled(row.orgId) ? null : row;
 }
 
 async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | undefined): Promise<RouteQueryResult> {
   const now = Date.now();
   const readSeq = routeReadSeq();
   // LIMIT 2, not 1, so an ambiguous slug is DETECTABLE rather than silently
-  // resolved. `apps` is unique on (org_id, slug) — per-org, not global (see
-  // apps/schema.ts `apps_org_slug_uniq`) — but this hostname carries no org, so
-  // two orgs can both own `myapp` and `myapp.apps.<domain>` has to pick one.
+  // resolved. `apps` used to be unique only on (org_id, slug) — per-org, not
+  // global (see apps/schema.ts `apps_org_slug_uniq`) — but this hostname carries
+  // no org, so two orgs could both own `myapp` and `myapp.apps.<domain>` had to
+  // pick one.
   //
   // It was not picking at random, which would at least have been noisy: with
   // LIMIT 1 the planner served the row straight out of that index, and the index
   // is ordered by (org_id, slug), so the LOWEST org_id won every time. Org ids
   // are time-ordered ULIDs, so the OLDER org deterministically and permanently
   // captured a newer org's slug (measured 20/20). Slugs are caller-chosen and
-  // the create path only rejects duplicates within an org, so this is squattable
+  // the create path only rejected duplicates within an org, so this was squattable
   // rather than accidental. App routes are forced public:true below, so the
   // hijacker's VM would serve the victim's hostname with no token at all, and
   // receive the victim's visitors' cookies.
   //
-  // Refusing to route an ambiguous slug is the fail-closed answer and needs no
-  // migration: the victim gets a clean 404 instead of a silent MITM, and the
-  // create path (api/apps.ts) now rejects cross-org duplicates so no new
-  // collision can form. Making `slug` globally unique is the real fix, but that
-  // is an index change that has to be reconciled against any rows already
-  // colliding, so it belongs in its own expand-only migration.
+  // Refusing to route an ambiguous slug is the fail-closed answer: the victim
+  // gets a clean 404 instead of a silent MITM. The database now holds one live
+  // app per slug across orgs (apps_live_slug_uniq, migrations/2026-12-21), so
+  // this is the backstop, not the rule.
   let rows: any;
   try {
     // No s.metadata: an app route's exposure is fixed below, so nothing reads it.
+    // The sandbox is a LEFT JOIN only so that a static release (no VM) is a row; the
+    // WHERE keeps the inner join's rule for every other app: a claimant counts only
+    // with a live sandbox.
     rows = await sql`
       SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
-             s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
+             s.internal_ip AS internal_ip, COALESCE(s.org_id, a.org_id) AS org_id, s.created_by AS user_id,
              s.exposed_ports AS exposed_ports,
              (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
-             s.deleted_at AS deleted_at, s.auto_resume AS auto_resume,
-             a.port AS app_port, a.org_id AS app_org_id
+             s.deleted_at AS deleted_at,
+             -- The live release's own port: an edited app.port is the next release's.
+             COALESCE((d.config->>'port')::int, a.port) AS app_port,
+             (a.stopped_at IS NOT NULL) AS app_stopped, a.sleep_after_minutes AS app_sleep,
+             a.id AS app_id, a.access_mode AS access_mode, a.access_secret_enc AS access_secret_enc,
+             a.org_id AS app_org_id, h.metadata->'edgeTls' AS edge_tls,
+             CASE WHEN s.id IS NULL THEN d.site_id END AS site_id,
+             COALESCE((d.source->>'spa')::boolean, false) AS spa
         FROM apps a
-        JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
+        LEFT JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
+        LEFT JOIN app_deployments d ON d.id = a.current_deployment_id
         LEFT JOIN hosts h ON h.id = s.host_id
-        LEFT JOIN bauth_organization o ON o.id = s.org_id
-       WHERE a.slug = lower(${slug}) AND a.deleted_at IS NULL
+        LEFT JOIN bauth_organization o ON o.id = COALESCE(s.org_id, a.org_id)
+       WHERE lower(a.slug) = lower(${slug}) AND a.deleted_at IS NULL
+         AND (s.id IS NOT NULL OR (a.current_sandbox_id IS NULL AND d.site_id IS NOT NULL
+              -- A VM stops when its org is archived; files have nothing to stop, so the route does.
+              AND NOT EXISTS (SELECT 1 FROM org_tombstones ot WHERE ot.org_id = a.org_id)))
        LIMIT 2
     `;
   } catch (e) {
-    // Same last-known-good fallback as sandbox routes: an app URL is the
-    // public face of a customer's deployment, and a DB stall must not 500 it.
-    return { row: serveStaleRoute(key, c, e), miss: false };
+    // An app last known to be public keeps serving, as a sandbox route does: it is
+    // the public face of a customer's deployment, and a DB stall must not take it
+    // down. A protected one answers 503 instead: a stale rule would let in whoever
+    // the owner has since shut out.
+    //
+    // A route forgotten before or during this read is never served stale, so a
+    // change made on this process, or announced to it (apps/accessChange.ts), wins
+    // over the fallback. What is left, and accepted: an app made private elsewhere
+    // just before the database stopped answering, on a process that missed the
+    // notification, stays open there until the database answers, and for at most
+    // ROUTE_STALE_MAX_MS after that process last read it as public.
+    const last = c?.row;
+    if (last?.appAccess?.mode === 'public' && !forgottenSince(last.appAccess.appId, readSeq) && !forgottenSince(routeShortId(last.sbxId), readSeq)) {
+      return { row: serveStaleRoute(key, c, e), miss: false };
+    }
+    throw new RouteUnavailableError(`${key}: ${(e as any)?.message ?? e}`);
   }
   // `s.deleted_at IS NULL` is part of the JOIN, not an afterthought: only a
   // claimant that can actually SERVE counts as a claimant. Without it, an org
@@ -233,21 +273,270 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
     return { row: null, miss: false };
   }
   const r = rows[0] as any;
-  const row: RouteRow | null = r ? {
+  const row = r ? visitorRouteOf(r, appAuthority(slug)) : null;
+  cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
+  return { row, miss: !r };
+}
+
+/**
+ * An app's route for a visitor at `host`. The app's own gate is in it (appAccess), or it would not run on that
+ * hostname; appRouteOf leaves it out, as probeAppVm's health check is not a visitor.
+ */
+function visitorRouteOf(r: any, host: string): RouteRow {
+  return {
+    ...appRouteOf(r, Number(r.app_port)), stopped: r.app_stopped === true, publicHost: host, appAccess: appAccessOf(r),
+    ...(r.site_id ? { sbxId: '', staticSite: { siteId: r.site_id, orgId: r.app_org_id, spa: r.spa === true } } : {}),
+  };
+}
+
+// A VM as an app serves from it: one fixed port, public (apps are public by
+// default). A visitor wakes it only while the app sleeps when idle and its owner
+// has not stopped it; /resume asks the app again (apps/sleep.ts), and its credit.
+function appRouteOf(r: any, port: number): RouteRow {
+  return {
     sbxId: r.sbx_id,
     publicIp: r.public_ip,
     state: r.state,
     internalIp: r.internal_ip,
     orgId: r.org_id, userId: r.user_id ?? null, internalOrg: r.internal_org === true,
-    // Force the app's fixed port + mark it public (apps are public by default).
-    exposedPorts: [Number(r.app_port)],
-    exposures: { [String(r.app_port)]: { public: true, has_token: false } },
+    exposedPorts: [port],
+    exposures: { [String(port)]: { public: true, has_token: false } },
     deleted: !!r.deleted_at,
-    autoResume: r.auto_resume !== false,
-  } : null;
-  cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
-  return { row, miss: !r };
+    autoResume: r.app_sleep > 0 && r.app_stopped !== true,
+    edgeTls: parseEdgeTlsPin(r.edge_tls),
+  };
 }
+
+// ── custom domains for apps (apps/domains.ts) ───────────────────────────
+// A verified hostname of the customer's own resolves to its app's live release the
+// way <slug>.<apps domain> does, through the same cache, hint and edge. Only a
+// Host that is none of ours is a candidate: the API's own names, previews, app
+// hosts, e2b hosts, IPs and names no one owns never reach this lookup.
+//
+// HOW LONG A DOMAIN OUTLIVES ITS DELETION (or suspension, or its app's). On the
+// process that made the change: not at all. On any other: a request is never
+// routed on a read that began more than ROUTE_CACHE_TTL_MS (1 s) ago, whether or
+// not the database answers, and usually for milliseconds (apps/accessChange.ts
+// tells it). An open WebSocket is closed when it is told, else by the next
+// APP_ACCESS_SWEEP (5 s); while the database does not answer nobody can say the
+// domain is gone, and open sockets stay. A response already streaming is not cut.
+// Each is measured from when the change is in the database this process reads:
+// a region reading a copy adds its replication lag. Two processes prove it:
+// apps/customDomainIngress.int.test.ts.
+
+/** The canonical custom-domain hostname a Host header names, or null when it cannot be one. */
+export function customDomainOf(hostHeader: string): string | null {
+  const raw = hostHeader.trim();
+  if (!raw || raw.startsWith('[')) return null;
+  const host = raw.replace(/:\d*$/, '');
+  if (!host || host.includes(':')) return null;
+  if (matchProxyHost(host) || matchEnvdHost(host) || matchE2bApiHost(host) || matchE2bServiceHost(host)) return null;
+  const n = normalizeCustomDomain(host);
+  return n.ok ? n.hostname : null;
+}
+
+const customKey = (hostname: string) => 'custom:' + hostname;
+
+/**
+ * What custom domains may take of the database. Their hostnames come from
+ * strangers and their reads run on the API's own pool, so a slow table must not
+ * hold more of it than this many connections, each for DOMAIN_READ_MS at most.
+ * Whoever gets no turn, or no answer, in time gets a 503.
+ */
+const domainReads = makeTurnstile({ atOnce: 2, waiting: 64, waitMs: 1000 });
+
+async function lookupCustomDomainRoute(hostname: string, missKey?: string): Promise<RouteRow | null> {
+  if (!cfgBool(K.APPS_ENABLED)) return null;
+  const key = customKey(hostname);
+  const c = routeCache.get(key);
+  const row = c && c.until > Date.now() ? c.row : await budgetedRouteQuery(key, missKey, () => queryCustomDomainRoute(hostname, key));
+  return row && !appsEnabled(row.orgId) ? null : row;
+}
+
+/**
+ * Unlike a sandbox's or a slug's, a custom domain's route has no last-known-good
+ * fallback: the hostname belongs to someone else, who may have deleted it here
+ * or on another control plane since. When the database cannot say who holds it
+ * now, nobody is served it (503, retry).
+ */
+async function queryCustomDomainRoute(hostname: string, key: string): Promise<RouteQueryResult> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // Both from when the read begins, not from when it queued.
+    let now = 0, readSeq = 0;
+    let row: RouteRow | null;
+    try { row = await domainReads.run(() => { now = Date.now(); readSeq = routeReadSeq(); return readCustomDomainRoute(hostname); }); }
+    catch (e) { throw new RouteUnavailableError(String((e as any)?.message ?? e)); }
+    // As old as a cached one may get before it even arrived: it may be from before a delete.
+    if (Date.now() - now >= ROUTE_CACHE_TTL_MS) break;
+    // The hostname, its VM or who may open the app changed while this was being read: read again.
+    if (forgottenSince(key, readSeq) || (row && (forgottenSince(routeShortId(row.sbxId), readSeq) || forgottenSince(row.appAccess!.appId, readSeq)))) continue;
+    cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
+    return { row, miss: !row };
+  }
+  throw new RouteUnavailableError(`${hostname} kept changing while its route was read, or the database took too long to answer`);
+}
+
+async function readCustomDomainRoute(hostname: string): Promise<RouteRow | null> {
+  // At most one verified or active row per hostname (app_custom_domains_verified_hostname_uniq).
+  const [r] = await readDomains((tx) => tx`
+    SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
+           s.internal_ip AS internal_ip, COALESCE(s.org_id, a.org_id) AS org_id, s.created_by AS user_id,
+           (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
+           s.deleted_at AS deleted_at,
+           COALESCE((d.config->>'port')::int, a.port) AS app_port,
+           (a.stopped_at IS NOT NULL) AS app_stopped, a.sleep_after_minutes AS app_sleep,
+           a.id AS app_id, a.access_mode AS access_mode, a.access_secret_enc AS access_secret_enc,
+           a.org_id AS app_org_id, h.metadata->'edgeTls' AS edge_tls,
+           CASE WHEN s.id IS NULL THEN d.site_id END AS site_id,
+           COALESCE((d.source->>'spa')::boolean, false) AS spa
+      FROM app_custom_domains cd
+      JOIN apps a ON a.id = cd.app_id AND a.org_id = cd.org_id AND a.deleted_at IS NULL
+      LEFT JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
+      LEFT JOIN app_deployments d ON d.id = a.current_deployment_id
+      LEFT JOIN hosts h ON h.id = s.host_id
+      LEFT JOIN bauth_organization o ON o.id = COALESCE(s.org_id, a.org_id)
+     WHERE cd.hostname = ${hostname} AND cd.status IN ('verified', 'active')
+       -- A live VM or a static site, as in queryAppRoute.
+       AND (s.id IS NOT NULL OR (a.current_sandbox_id IS NULL AND d.site_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM org_tombstones ot WHERE ot.org_id = a.org_id)))
+     LIMIT 1
+  `);
+  return r ? { ...visitorRouteOf(r, hostname), customHost: hostname } : null;
+}
+
+/**
+ * A request that came by the front proxy's site for customers' hostnames
+ * (server.ts, x-pt-custom-site): null when its Host is a custom domain that
+ * routes, to be proxied; else the answer. 404 for any other name, pending and
+ * suspended ones and Apps off included; 503 when it could not be looked up in
+ * time. Never the API: whoever asks here is a visitor of somebody's site.
+ */
+export async function customSiteRefusal(hostHeader: string, headers: Headers): Promise<Response | null> {
+  const hostname = customDomainOf(hostHeader);
+  try {
+    const route = hostname && await lookupCustomDomainRoute(hostname, previewMissKey(previewClientKey(headers)));
+    return route ? null : notFound('no-such-app', 404, 'Nothing is served at this address.');
+  } catch (e) {
+    if (e instanceof RouteUnavailableError) return routeUnavailable(e);
+    throw e;
+  }
+}
+
+/**
+ * Whether the on-demand TLS edge may get a certificate for this name: a
+ * verified or active custom domain of a live app in an org with apps on.
+ */
+export async function customDomainTlsAllowed(domain: string): Promise<boolean> {
+  const hostname = cfgBool(K.APPS_ENABLED) ? customDomainOf(domain) : null;
+  const org = hostname ? await tlsOrgOf(hostname) : null;
+  return org !== null && appsEnabled(org);
+}
+
+/**
+ * `appId`'s custom domain changed here, and it has committed: the next request
+ * reads the hostname again, and that app's open WebSockets on it are closed.
+ * Only that app's: another may hold the hostname by now, and what is deleted may
+ * be a claim that never served. This process only: a write goes through
+ * apps/accessChange.ts, which tells the others.
+ */
+export function evictCustomDomainRoute(hostname: string, appId: string): void {
+  forgetCustomDomain(hostname);
+  for (const ws of socketsOn(hostname)) if (ws.data.appId === appId) closeForGrant(ws, DOMAIN_GONE);
+}
+/** Another control plane changed this custom domain: read it again, and close the sockets here it no longer lets in. */
+export async function refreshCustomDomain(hostname: string): Promise<number> {
+  forgetCustomDomain(hostname);
+  return rejudgeAppSockets([...new Set(socketsOn(hostname).map((ws) => ws.data.appId!))]);
+}
+function forgetCustomDomain(hostname: string): void {
+  forgetRouteKey(customKey(hostname));
+  forgetTlsRefusal(hostname);
+}
+
+/** The app a proxied Host names: by its slug, or by a custom domain of its own. */
+type AppTarget = { slug: string; custom?: undefined } | { custom: string; slug?: undefined };
+function appTargetOf(hostHeader: string): AppTarget | null {
+  const bySlug = matchAppHost(hostHeader);
+  if (bySlug) return bySlug;
+  if (matchSandboxHost(hostHeader)) return null;
+  const custom = customDomainOf(hostHeader);
+  return custom ? { custom } : null;
+}
+const lookupAppTarget = (t: AppTarget, missKey?: string): Promise<RouteRow | null> =>
+  t.custom !== undefined ? lookupCustomDomainRoute(t.custom, missKey) : lookupAppRoute(t.slug, missKey);
+
+export type AppProbe =
+  /** The app answered with this HTTP status. */
+  | { kind: 'answered'; status: number }
+  /** The host edge reached the VM and nothing there answered on the port. */
+  | { kind: 'no_answer'; detail: string }
+  /** This control plane could not reach the VM's host: says nothing about the app. */
+  | { kind: 'unreachable'; detail: string };
+
+/**
+ * One GET to the app in VM `sbxId`, along the path a visitor's request takes:
+ * this control plane to the host edge with a signed hint, then into the guest
+ * on its own address. An app that listens on loopback only answers a check run
+ * inside its guest and no visitor at all. The VM need not be the live one, and
+ * the request is neither metered nor counted as activity: it never wakes a
+ * sleeping app, nor keeps one awake.
+ */
+export async function probeAppVm(sbxId: string, o: { port: number; path: string; host: string; timeoutMs?: number }): Promise<AppProbe> {
+  const rows = await sql`
+    SELECT s.id AS sbx_id, h.public_ip, s.state, s.internal_ip, s.org_id, s.created_by AS user_id,
+           s.deleted_at, h.metadata->'edgeTls' AS edge_tls
+      FROM sandboxes s LEFT JOIN hosts h ON h.id = s.host_id WHERE s.id = ${sbxId}` as any[];
+  const route = rows[0] ? { ...appRouteOf(rows[0], o.port), publicHost: o.host } : null;
+  if (!route || route.deleted) return { kind: 'no_answer', detail: 'the VM no longer exists' };
+  if (!route.publicIp) return { kind: 'unreachable', detail: 'the VM has no host yet' };
+  const path = encodeURI(decodeURISafe(o.path.startsWith('/') ? o.path : `/${o.path}`));
+  const r = await askEdge(route, o.host, path, o.timeoutMs ?? 8000);
+  if (r.kind !== 'timeout') return r;
+  // Nothing came back in time: a hung app, or a hung edge? A port it does not
+  // expose is refused by the edge itself, without dialling the guest.
+  const edge = await askEdge({ ...route, exposedPorts: [], exposures: {} }, o.host, '/', 3000);
+  return edge.kind === 'no_answer'
+    ? { kind: 'no_answer', detail: `no response within ${Math.round((o.timeoutMs ?? 8000) / 1000)} s` }
+    : { kind: 'unreachable', detail: 'the VM\'s host did not answer' };
+}
+
+/** One GET through `route`'s host edge, told apart by who answered it. */
+async function askEdge(route: RouteRow, publicHost: string, path: string, timeoutMs: number): Promise<AppProbe | { kind: 'timeout' }> {
+  const leg = edgeLeg(route, EDGE_PORT);
+  if (leg.scheme === 'refused') return { kind: 'unreachable', detail: leg.reason };
+  const headers: Record<string, string> = {
+    host: edgeHostForApp(route),
+    'user-agent': 'platinum-health-check', accept: '*/*',
+    'x-forwarded-host': publicHost, 'x-forwarded-proto': 'https', connection: 'close',
+    [NOT_ACTIVITY_HEADER]: 'none',
+  };
+  const hint = await buildRouteHint({ ...route, autoResume: false });
+  if (hint) { headers['x-pt-route'] = hint.payload; headers['x-pt-route-sig'] = hint.sig; }
+  const timing: { connectedAt?: number } = {};
+  const signal = AbortSignal.timeout(timeoutMs);
+  let guestAnswered = false;
+  try {
+    const res = await forwardOverTcp({
+      hostname: route.publicIp!, port: leg.port, ...(leg.scheme === 'tls' ? { tls: leg.tls } : {}),
+      requestMethod: 'GET',
+      reqBytes: new TextEncoder().encode(`GET ${path} HTTP/1.1\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join('')}\r\n`),
+      reqBodyBytes: null, signal, timing,
+      onServed: () => { guestAnswered = true; },
+      // Called for any answer the edge did not mark as its own: an edge too old to mark a guest's.
+      onActivity: () => { guestAnswered = true; },
+    });
+    void res.body?.cancel().catch(() => {});
+    if (guestAnswered) return { kind: 'answered', status: res.status };
+    const verdict = res.headers.get(EDGE_VERDICT_HEADER);
+    if (verdict && verdict !== 'route-lookup-unavailable') return { kind: 'no_answer', detail: verdict };
+    if (signal.aborted && timing.connectedAt !== undefined) return { kind: 'timeout' };
+    return { kind: 'unreachable', detail: verdict ?? `the host answered ${res.status}` };
+  } catch (e: any) {
+    if (signal.aborted && timing.connectedAt !== undefined) return { kind: 'timeout' };
+    return { kind: 'unreachable', detail: String(e?.message ?? e).slice(0, 200) };
+  }
+}
+const decodeURISafe = (s: string): string => { try { return decodeURI(s); } catch { return s; } };
 
 // True when the Host header is a proxied host — either a sandbox preview URL
 // (<port>-<shortid>.<domain>) OR an app URL (<slug>.apps.<domain>). server.ts
@@ -269,6 +558,18 @@ type RouteRow = {
   // May the host edge wake this sandbox for an inbound request when it is
   // stopped? Forwarded in the route hint; the CP's /resume enforces it too.
   autoResume: boolean;
+  /** App routes: its owner stopped the app. */
+  stopped?: boolean;
+  /** App routes: the hostname its visitors use, which the app is told is its own. */
+  publicHost?: string;
+  /** App routes: who may open it (apps/access.ts), judged before anything is forwarded. */
+  appAccess?: AppAccess;
+  /** Custom-domain routes: the hostname. Its sockets are held to it as well as to the app's rule. */
+  customHost?: string;
+  /** App routes: the live release is a static site, served by this process (no VM, no edge). */
+  staticSite?: StaticSiteRoute;
+  // The host edge's published certificate for this CP's TLS leg (edgeTls.ts), if any.
+  edgeTls?: EdgeTlsPin | null;
 };
 // The cache, and how a lifecycle write drops a sandbox from it: previewRouteCache.ts.
 type RouteCacheEntry = CacheEntry<RouteRow>;
@@ -315,16 +616,38 @@ const edgeFailureWatch = makeEdgeFailureWatch({
  */
 export function forgetRoute(sbxId: string): void {
   forgetPreviewRoute(sbxId);
-  // A lookup already running answers its own waiters only: a request arriving now
-  // starts a new one instead of joining a read that may predate the write.
-  routeQueries.delete(routeShortId(sbxId));
   // And the sockets this process already upgraded are judged again against what
   // the write left: the grant above was checked only at their upgrade.
   rejudgeProxySockets(sbxId);
 }
 
 /**
- * How long a route stays usable AFTER its TTL when the database cannot answer.
+ * Apply a change to who may open an app, once it has committed: the next request
+ * reads the app again (never a cached route, nor the answer of a lookup that
+ * began before the change), and every open WebSocket to it is closed, since it
+ * was let in under the old rule. How many were open.
+ *
+ * This process only. A write goes through apps/accessChange.ts, which tells the others.
+ */
+export function evictAppRoute(app: { id: string; slug: string }, reason: string): number {
+  forgetAppRoute(app);
+  const sockets = [...liveAppSockets.get(app.id) ?? []];
+  for (const ws of sockets) closeForGrant(ws, reason);
+  return sockets.length;
+}
+
+/**
+ * Another control plane changed who may open this app: read it again, and close
+ * the sockets here that its rule no longer lets in. How many were closed.
+ */
+export function refreshAppAccess(app: { id: string; slug: string }): Promise<number> {
+  forgetAppRoute(app);
+  return rejudgeAppSockets([app.id]);
+}
+
+/**
+ * How long a sandbox route stays usable AFTER its TTL when the database cannot
+ * answer. An app route only while its last known rule is public (queryAppRoute).
  *
  * 2026-08-08: the CP's DB pool starved, and this lookup — which stands in front
  * of every byte of proxied sandbox traffic — threw the raw driver error:
@@ -379,6 +702,12 @@ export function serveStaleRoute(
  * that means "this sandbox does not exist". Conflating them is what told users
  * their working sandbox was gone.
  */
+function overloaded(e: ProxyAdmissionRefused): Response {
+  const r = notFound('proxy-overloaded', 503);
+  r.headers.set('retry-after', String(e.retryAfterS));
+  return r;
+}
+
 function routeUnavailable(err: unknown): Response {
   if (!(err instanceof PreviewLookupBusy)) console.error(`[proxy] route lookup unavailable: ${(err as any)?.message ?? err}`);
   return new Response(`<!doctype html><meta charset=utf-8><title>503</title>
@@ -435,8 +764,6 @@ export function previewMissKey(clientKey: string): string {
 class PreviewLookupBusy extends RouteUnavailableError {}
 
 type RouteQueryResult = { row: RouteRow | null; miss: boolean };
-/** The route query running for a cache key: concurrent requests for one id share it. */
-const routeQueries = new Map<string, Promise<RouteRow | null>>();
 /** Budget tokens held by queries still running, per budget key. */
 const missTokensHeld = new Map<string, number>();
 
@@ -510,7 +837,8 @@ async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Prom
              s.internal_ip AS internal_ip, s.org_id AS org_id, s.created_by AS user_id,
              s.exposed_ports AS exposed_ports, jsonb_build_object('exposures', s.metadata->'exposures') AS metadata,
              (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
-             s.deleted_at AS deleted_at, s.auto_resume AS auto_resume
+             s.deleted_at AS deleted_at, s.auto_resume AS auto_resume,
+             h.metadata->'edgeTls' AS edge_tls
         FROM sandboxes s
         LEFT JOIN hosts h ON h.id = s.host_id
         LEFT JOIN bauth_organization o ON o.id = s.org_id
@@ -534,6 +862,7 @@ async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Prom
     exposures: r.metadata?.exposures ?? {},
     deleted: !!r.deleted_at,
     autoResume: r.auto_resume !== false,
+    edgeTls: parseEdgeTlsPin(r.edge_tls),
   } : null;
   // A stop, expose or unexpose that committed while this read ran has already
   // forgotten the sandbox (previewRouteCache.ts): this answer must not undo that.
@@ -615,6 +944,9 @@ async function buildRouteHint(row: RouteRow): Promise<{ payload: string; sig: st
     id: row.sbxId, internalIp: row.internalIp, ports: row.exposedPorts,
     orgId: row.orgId, state: row.state, deleted: row.deleted, exposures: row.exposures,
     autoResume: row.autoResume,
+    // Signed, so the host edge can tell the app its own name: the Host this CP has
+    // to send names the VM. An older edge ignores it.
+    ...(row.publicHost ? { publicHost: row.publicHost } : {}),
     // Issue time (seconds). The host edge refuses a hint older than its
     // EDGE_HINT_MAX_AGE_MS, which bounds how long a captured hint can be
     // replayed. An older edge ignores the field; a request is consumed in ms.
@@ -636,6 +968,20 @@ function notFound(reason: string, status = 404, message = 'This sandbox URL is n
     status,
     headers: { 'content-type': 'text/html; charset=utf-8' },
   });
+}
+
+/**
+ * A host's edge says that the VM of an app is not there: it stopped or went and this visit did not wake it, or nothing
+ * in it answers on the app's port. The monitor looks for that every few seconds and brings it back (apps/monitor.ts),
+ * or its owner has to act, for one who is out of credit. Either way the address is right and the app is down: no 404,
+ * which clients and search engines would take for the last word.
+ */
+const APP_VM_GONE: ReadonlySet<string> = new Set(['auto-resume-disabled', 'not-running', 'no-such-sandbox', 'upstream-unreachable']);
+function appVmGone(verdict: string): Response {
+  const r = notFound(verdict, 503, 'This app is not available right now. Try again in a moment.');
+  r.headers.set('retry-after', '5');
+  r.headers.set(EDGE_VERDICT_HEADER, verdict);
+  return r;
 }
 
 // Headers we strip before forwarding to the sandbox host's edge-proxy.
@@ -668,7 +1014,9 @@ const WS_PREVIEW_CREDENTIALS = new Set(['x-pt-token', 'x-pt-preview-token']);
  */
 export type SandboxProxyWSData = {
   kind: 'sandbox-proxy';
-  upstreamUrl: string;          // ws://<host-public-ip>:<edge-port>/<path>
+  upstreamUrl: string;          // ws://<host-public-ip>:<edge-port>/<path>, wss:// to a pinned TLS port
+  /** The edge's pinned certificate for a wss:// upstream (edgeTls.ts). */
+  upstreamTls?: EdgeLegTls;
   sbxId: string;                // metered once the edge accepts the upgrade (src/requestMeter.ts)
   orgId: string;
   userId: string | null;
@@ -705,6 +1053,11 @@ export type SandboxProxyWSData = {
   previewPort?: number;
   previewToken?: string | null;
   judgedSeq?: number;
+  /** App hosts: the app, and the rule (accessRule) that let this socket in. A change to the rule closes it (evictAppRoute, rejudgeAppSockets). */
+  appId?: string;
+  appRule?: string;
+  /** The custom domain it came in by, if it did. Closed too once that no longer serves this app (evictCustomDomainRoute, rejudgeAppSockets). */
+  customHost?: string;
   /**
    * The upgrade said it is plumbing (isPlumbing: the ptxp link's /link, /ports
    * and /mux), so neither it nor any frame on it resets the idle clock
@@ -820,15 +1173,38 @@ async function privatePortVerdict(req: Request, url: URL, route: RouteRow, port:
   return null;
 }
 
-export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
+/**
+ * The preview token of an upgrade toward a sandbox host, when this control plane signed it for the sandbox
+ * the Host names (any port) and it has not expired: the sandbox id it names (the stored spelling), the
+ * Host's port, the token. CPU only (its HMAC). Null for anything else: no token, an app host, a token for
+ * another sandbox, a forged or expired one. What flags.browser_fast_cdp_connect starts reads for before the
+ * route is read (browsers/liveRelay.ts earlyCdpReads): nobody without a token of ours can start one.
+ */
+export async function signedPreviewGrant(req: Request): Promise<{ sbxId: string; port: number; token: string } | null> {
+  const parsed = matchSandboxHost(req.headers.get('host') ?? '');
+  if (!parsed) return null;
+  const token = extractPreviewToken(req.headers, new URL(req.url));
+  if (!token || token.length > 8192) return null;
+  const secret = previewTokenSecret();
+  if (!secret) return null;
+  let named: unknown;
+  try { named = JSON.parse(Buffer.from(token.split('.')[0] ?? '', 'base64url').toString('utf8'))?.s; } catch { return null; }
+  if (typeof named !== 'string' || named.toLowerCase() !== `sbx_${parsed.shortId}`.toLowerCase()) return null;
+  if (!(await previewTokenSignedFor(token, secret, named))) return null;
+  return { sbxId: named, port: parsed.port, token };
+}
+
+/** `early`: this request's revocation read, started before its route was read (previewRevocation.ts
+ *  startRevocationRead); judged at its usual place, after the route. */
+export async function resolveSandboxWebSocketUpgrade(req: Request, early?: EarlyRevocation): Promise<
   | { kind: 'response'; response: Response }
   | { kind: 'upgrade'; data: SandboxProxyWSData }
 > {
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
-  // App-slug host (<slug>.apps.<domain>) resolves to the app's current VM; else
-  // the normal <port>-<shortid> sandbox host.
-  const appHost = matchAppHost(incomingHost);
+  // App-slug host (<slug>.apps.<domain>) or a custom domain resolves to the
+  // app's current VM; else the normal <port>-<shortid> sandbox host.
+  const appHost = appTargetOf(incomingHost);
   const parsed = appHost ? null : matchSandboxHost(incomingHost);
   if (!appHost && !parsed) return { kind: 'response', response: notFound('host-format') };
 
@@ -836,15 +1212,20 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   const judgedSeq = routeReadSeq();
   try {
     const missKey = previewMissKey(previewClientKey(req.headers));
-    route = appHost ? await lookupAppRoute(appHost.slug, missKey) : await lookupRoute(parsed!.shortId, { missKey });
+    route = appHost ? await lookupAppTarget(appHost, missKey) : await lookupRoute(parsed!.shortId, { missKey });
   } catch (e) {
     if (!(e instanceof RouteUnavailableError)) throw e;
     return { kind: 'response', response: routeUnavailable(e) };
   }
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
+  // An app's own gate, before anything counts this as activity or reaches its host.
+  const access = await checkAppAccess(req, route.appAccess, url);
+  if (access.kind === 'respond') return { kind: 'response', response: access.response };
+  if (route.stopped)   return { kind: 'response', response: notFound('app-stopped', 503, 'This app is stopped.') };
+  if (route.staticSite) return { kind: 'response', response: notFound('static-site-no-websocket', 400, 'This app serves static files only.') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
-  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
+  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId, early);
   if (denial) return { kind: 'response', response: denial };
 
   // Judge a private port's token BEFORE the 101. The edge judges it too, but by
@@ -890,10 +1271,12 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
     const lk = k.toLowerCase();
     if (HOP_BY_HOP.has(lk) || WS_HANDSHAKE.has(lk)) continue;
     if (lk.startsWith('x-pt-') && !WS_PREVIEW_CREDENTIALS.has(lk)) continue;
+    if (lk === 'authorization' && access.dropAuthorization) continue;
     if (lk === 'cookie') {
       // The platform's own session cookies never leave this hop (platformCookies.ts,
       // C1 2026-10-22): the browser sends them to every *.platinum.dev preview.
-      const kept = stripPlatformCookies(v);
+      // Nor does an app's access cookie (apps/access.ts).
+      const kept = route.appAccess ? stripAccessCookies(stripPlatformCookies(v)) : stripPlatformCookies(v);
       if (kept !== null) fwd[lk] = kept;
       continue;
     }
@@ -903,7 +1286,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   // the .apps. host would 404 'host-format' at the edge before the hint is read.
   fwd['host'] = appHost ? edgeHostForApp(route) : incomingHost;
   fwd['x-forwarded-for']   = req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for') ?? '';
-  fwd['x-forwarded-host']  = incomingHost;
+  fwd['x-forwarded-host']  = route.publicHost ?? incomingHost;
   // Honour the scheme the CLIENT used, which is NOT this hop's scheme.
   // Caddy terminates TLS and forwards plain HTTP to the CP, so url.protocol here
   // is always 'http' — stamping it told every guest app that an HTTPS request
@@ -924,11 +1307,14 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
     fwd['x-pt-route-sig'] = hint.sig;
   }
 
-  // Upstream URL: ws://<host-public-ip>:<edge-port><path-with-query>. We
-  // re-emit the path so the host edge sees the original request line; its
-  // matchSandboxHost regex keys on Host, so it doesn't care that the
-  // upstream URL's hostname is an IP rather than the sbx-domain pattern.
-  const upstreamUrl = `ws://${route.publicIp}:${EDGE_PORT}${url.pathname}${url.search}`;
+  // Upstream URL: ws://<host-public-ip>:<edge-port><path-with-query>, or
+  // wss:// to the edge's pinned TLS port (edgeTls.ts). We re-emit the path so
+  // the host edge sees the original request line; its matchSandboxHost regex
+  // keys on Host, so it doesn't care that the upstream URL's hostname is an IP
+  // rather than the sbx-domain pattern.
+  const leg = edgeLeg(route, EDGE_PORT);
+  if (leg.scheme === 'refused') return { kind: 'response', response: notFound(leg.reason, 502, 'The sandbox host cannot be reached over an encrypted connection.') };
+  const upstreamUrl = `${leg.scheme === 'tls' ? 'wss' : 'ws'}://${route.publicIp}:${leg.port}${url.pathname}${url.search}`;
 
   // One slot per open preview WebSocket (proxyAdmission.ts), taken before the
   // 101 and released by closeSandboxProxyUpstream, or by the caller when the
@@ -945,8 +1331,9 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
 
   // What the socket was let in on, so a later unexpose, rotate or revoke can end
   // it (rejudgeProxySockets). A private port's token passed privatePortVerdict above.
-  let grant: Pick<SandboxProxyWSData, 'previewPort' | 'previewToken' | 'judgedSeq'> = {};
-  if (!appHost) {
+  let grant: Pick<SandboxProxyWSData, 'previewPort' | 'previewToken' | 'judgedSeq' | 'appId' | 'appRule' | 'customHost'> = {};
+  if (route.appAccess) grant = { appId: route.appAccess.appId, appRule: accessRule(route.appAccess), customHost: route.customHost, judgedSeq };
+  else if (!appHost) {
     const isPublic = route.exposures[String(parsed!.port)]?.public === true;
     const token = isPublic ? null : extractPreviewToken(req.headers, url);
     grant = { previewPort: parsed!.port, previewToken: token, judgedSeq };
@@ -958,6 +1345,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
       kind: 'sandbox-proxy',
       release,
       upstreamUrl,
+      ...(leg.scheme === 'tls' ? { upstreamTls: leg.tls } : {}),
       sbxId: route.sbxId,
       orgId: route.orgId,
       userId: route.userId,
@@ -994,6 +1382,59 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
 // (apps/edge/src/wsProxy.ts).
 type ProxySocket = import('bun').ServerWebSocket<SandboxProxyWSData>;
 const liveProxySockets = new Map<string, Set<ProxySocket>>();
+/** Every open socket to an app host, by app: closed when the app's access changes (evictAppRoute, rejudgeAppSockets). */
+const liveAppSockets = new Map<string, Set<ProxySocket>>();
+const DOMAIN_GONE = 'this domain no longer serves this app';
+const socketsOn = (hostname: string): ProxySocket[] => [...liveAppSockets.values()].flatMap((set) => [...set].filter((ws) => ws.data.customHost === hostname));
+
+/**
+ * How often this process judges its open app sockets again, so a change made by
+ * another control plane closes them even when nothing told this one. One query
+ * by primary key for all of them, and none while no app socket is open.
+ */
+export const APP_ACCESS_SWEEP = { everyMs: 5_000 };
+let appSweep: ReturnType<typeof setTimeout> | null = null;
+let appSweepWarnedAt = 0;
+
+function scheduleAppSweep(): void {
+  if (appSweep || liveAppSockets.size === 0) return;
+  appSweep = setTimeout(async () => {
+    try { await rejudgeAppSockets([...liveAppSockets.keys()]); }
+    catch (e: any) {
+      // As for preview sockets: closing every open one on a database hiccup would be an outage. The next sweep asks again.
+      if (Date.now() - appSweepWarnedAt > 60_000) {
+        appSweepWarnedAt = Date.now();
+        console.warn(`[app-access] open sockets not re-judged, the apps could not be read: ${e?.message ?? e}`);
+      }
+    } finally { appSweep = null; scheduleAppSweep(); }
+  }, APP_ACCESS_SWEEP.everyMs);
+  appSweep.unref?.();
+}
+
+/** Close this process's open sockets to these apps whose rule is no longer the app's, or whose custom domain is not. How many were closed. */
+async function rejudgeAppSockets(appIds: string[]): Promise<number> {
+  // Those open now: one that opens while the apps are read may know a newer rule than the read.
+  const sockets = appIds.flatMap((id) => [...liveAppSockets.get(id) ?? []]);
+  if (sockets.length === 0) return 0;
+  // The control pool, which a request flood cannot starve. Some suites stub db/client without it.
+  const q = (dbClient as { sqlControl?: typeof sql }).sqlControl ?? sql;
+  const rows = await q`
+    SELECT a.id AS app_id, a.access_mode, a.access_secret_enc,
+           ARRAY(SELECT cd.hostname FROM app_custom_domains cd WHERE cd.app_id = a.id AND cd.status IN ('verified', 'active')) AS domains
+      FROM apps a WHERE a.id = ANY(${appIds}::text[]) AND a.deleted_at IS NULL` as any[];
+  const now = new Map(rows.map((r) => [r.app_id as string, { rule: accessRule(appAccessOf(r)), domains: r.domains as string[] }]));
+  let n = 0;
+  for (const ws of sockets) {
+    const { appId, appRule, customHost } = ws.data;
+    if (!liveAppSockets.get(appId!)?.has(ws)) continue;
+    const app = now.get(appId!);
+    const gone = !app ? APP_DELETED : app.rule !== appRule ? APP_ACCESS_CHANGED : customHost !== undefined && (!app.domains.includes(customHost) || !customDomainOf(customHost)) ? DOMAIN_GONE : null; // or it became a name of ours
+    if (gone === null) continue;
+    closeForGrant(ws, gone);
+    n++;
+  }
+  return n;
+}
 
 /** How many open preview sockets this process holds to their grant (tests, diagnostics). */
 export function trackedProxySocketCount(sbxId?: string): number {
@@ -1005,12 +1446,27 @@ export function trackedProxySocketCount(sbxId?: string): number {
 
 function closeForGrant(ws: ProxySocket, reason: string, code = 1008): void {
   untrackProxySocket(ws);
-  console.log(`[sbx-proxy-ws] ${ws.data.sbxId}:${ws.data.previewPort}: closing an open preview socket ${code}: ${reason}`);
+  console.log(`[sbx-proxy-ws] ${ws.data.sbxId}:${ws.data.customHost ?? ws.data.appId ?? ws.data.previewPort}: closing an open preview socket ${code}: ${reason}`);
   try { ws.close(code, reason); } catch {}
 }
 
 function trackProxySocket(ws: ProxySocket): void {
   const d = ws.data;
+  if (d.appId !== undefined) {
+    let open = liveAppSockets.get(d.appId);
+    if (!open) liveAppSockets.set(d.appId, open = new Set());
+    open.add(ws);
+    scheduleAppSweep();
+    // The access changed after this socket was judged and before it opened: close
+    // it as the open ones were, once this open has attached its edge leg.
+    if (d.judgedSeq !== undefined && forgottenSince(d.appId, d.judgedSeq)) {
+      queueMicrotask(() => { if (liveAppSockets.get(d.appId!)?.has(ws)) closeForGrant(ws, APP_ACCESS_CHANGED); });
+    } else if (d.judgedSeq !== undefined && d.customHost !== undefined && forgottenSince(customKey(d.customHost), d.judgedSeq)) {
+      // Its hostname changed, which may have been about another app's claim: judge it. If that fails the sweep does.
+      rejudgeAppSockets([d.appId]).catch(() => {});
+    }
+    return;
+  }
   if (d.previewPort === undefined) return;
   let set = liveProxySockets.get(d.sbxId);
   if (!set) liveProxySockets.set(d.sbxId, set = new Set());
@@ -1026,10 +1482,11 @@ function trackProxySocket(ws: ProxySocket): void {
 
 function untrackProxySocket(ws: ProxySocket): void {
   const d = ws.data;
-  const set = liveProxySockets.get(d.sbxId);
+  const [index, id] = d.appId !== undefined ? [liveAppSockets, d.appId] as const : [liveProxySockets, d.sbxId] as const;
+  const set = index.get(id);
   if (!set) return;
   set.delete(ws);
-  if (set.size === 0) liveProxySockets.delete(d.sbxId);
+  if (set.size === 0) index.delete(id);
 }
 
 /** Why an open socket's grant is gone under `route`, or null while it holds. The upgrade's rules (privatePortVerdict). */
@@ -1142,7 +1599,7 @@ export function closeRevokedPreviewToken(sbxId: string, token: string): number {
  * has not reconciled yet never serves a port that moved to another sandbox.
  */
 export async function resolveSandboxTcpUpstream(sbxId: string, port: number, publicPort: number, clientIp: string): Promise<
-  | { ok: true; url: string; headers: Record<string, string>; sbxId: string; orgId: string; userId: string | null; internalOrg: boolean }
+  | { ok: true; url: string; tls?: EdgeLegTls; headers: Record<string, string>; sbxId: string; orgId: string; userId: string | null; internalOrg: boolean }
   | { ok: false; reason: string }
 > {
   const shortId = sbxId.replace(/^sbx_/, '').toLowerCase();
@@ -1157,12 +1614,16 @@ export async function resolveSandboxTcpUpstream(sbxId: string, port: number, pub
   if (exposure?.protocol !== 'tcp') return { ok: false, reason: 'port-not-tcp' };
   if (exposure.public_port !== publicPort) return { ok: false, reason: 'public-port-moved' };
   if (!route.publicIp) return { ok: false, reason: 'sandbox-not-placed-on-a-host-yet' };
+  // Clear or TLS to the host edge (edgeTls.ts); a host that must be TLS and cannot be opens nothing.
+  const leg = edgeLeg(route, EDGE_PORT);
+  if (leg.scheme === 'refused') return { ok: false, reason: leg.reason };
   // No hint secret (single-box dev): the edge reads the route from its own DB.
   const hint = await buildRouteHint(route);
   touchActivity(route.sbxId);
   return {
     ok: true,
-    url: `ws://${route.publicIp}:${EDGE_PORT}/`,
+    url: `${leg.scheme === 'tls' ? 'wss' : 'ws'}://${route.publicIp}:${leg.port}/`,
+    ...(leg.scheme === 'tls' ? { tls: leg.tls } : {}),
     headers: {
       host: `${port}-${shortId}.${sbxDomainValue() || 'sbx.invalid'}`,
       'x-pt-tcp': '1',
@@ -1176,9 +1637,19 @@ export async function resolveSandboxTcpUpstream(sbxId: string, port: number, pub
 function edgeTarget(data: SandboxProxyWSData) {
   const u = new URL(data.upstreamUrl);
   return {
-    hostname: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || 80), pathAndQs: (u.pathname || '/') + u.search,
+    hostname: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || (u.protocol === 'wss:' ? 443 : 80)), pathAndQs: (u.pathname || '/') + u.search,
     headers: data.upstreamHeaders, host: data.upstreamHeaders.host,
+    ...(data.upstreamTls ? { tls: data.upstreamTls } : {}),
   };
+}
+
+/** A WebSocket leg to an edge failed before it was accepted: a TLS leg's failure is counted and logged (edgeTls.ts). */
+function noteWsLegFailure(data: SandboxProxyWSData, e: any): void {
+  if (!data.upstreamTls) return;
+  let where = '?', port = 0;
+  try { const u = new URL(data.upstreamUrl); where = u.hostname; port = Number(u.port || 443); } catch {}
+  if (e instanceof EdgeTlsUnverified) noteEdgeTlsFailure(where, port, 'unverified', e.code);
+  else if (e?.status === undefined) noteEdgeTlsFailure(where, port, 'failed', String(e?.message ?? e));
 }
 const edgeLegOpts = (data: SandboxProxyWSData) => ({
   budget: cpWsBudget, sandboxKey: data.sbxId, relayClose: (code: number, reason: string) => relayedClose(code, reason),
@@ -1219,10 +1690,13 @@ export async function prepareSandboxProxyUpstream(data: SandboxProxyWSData, sign
     return { ok: true, protocol: prepared.protocol };
   } catch (e: any) {
     finish(false);
+    noteWsLegFailure(data, e);
     const status: number | undefined = e?.status;
     console.log(`[sbx-proxy-ws] ${data.sbxId}: edge refused the upgrade before the 101: ${e?.message ?? e}`);
     // A refusal the edge decided is relayed as itself; anything else is the edge being unreachable.
     const relay = status === 403 || status === 404 || status === 410 || status === 429 || status === 503;
+    // (A 502 here is also how the edge tells of an app that refused the socket, so it stays one.)
+    if (data.appId !== undefined && status === 404) return { ok: false, response: appVmGone('edge-refused-upgrade') };
     return { ok: false, response: notFound(relay ? 'edge-refused-upgrade' : 'upstream-websocket-unavailable', relay ? status : 502) };
   }
 }
@@ -1302,6 +1776,7 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     data.pendingBytes = 0;
   }, (e: any) => {
     finish(false);
+    noteWsLegFailure(data, e);
     data.pendingFromClient = [];
     data.pendingBytes = 0;
     console.log(`[sbx-proxy-ws] ${data.sbxId}: edge refused the upgrade: ${e?.message ?? e}`);
@@ -1457,7 +1932,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   const marks: { start: number; route?: number; denial?: number; hint?: number; dial?: number; connected?: number; headers?: number } = { start: performance.now() };
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
-  const appHost = matchAppHost(incomingHost);
+  const appHost = appTargetOf(incomingHost);
   const parsed = appHost ? null : matchSandboxHost(incomingHost);
   if (!appHost && !parsed) return notFound('host-format');
 
@@ -1465,13 +1940,23 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   let route: RouteRow | null;
   try {
     const missKey = previewMissKey(clientKey);
-    route = appHost ? await lookupAppRoute(appHost.slug, missKey) : await lookupRoute(parsed!.shortId, { missKey });
+    route = appHost ? await lookupAppTarget(appHost, missKey) : await lookupRoute(parsed!.shortId, { missKey });
   } catch (e) {
     if (!(e instanceof RouteUnavailableError)) throw e;
     return routeUnavailable(e);
   }
   marks.route = performance.now();
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
+  // An app's own gate (apps/access.ts), before the route is signed or the host
+  // dialled: a visitor turned away here never reaches, wakes or bills the app.
+  const access = await checkAppAccess(req, route.appAccess, url);
+  if (access.kind === 'respond') return access.response;
+  if (route.stopped)      return notFound('app-stopped', 503, 'This app is stopped.');
+  if (route.staticSite) {
+    const { appId, mode } = route.appAccess!, { orgId } = route.staticSite;
+    return serveStaticSite(req, route.staticSite, mode === 'public', { signal, suspendIdle: suspendIdleTimeout, admit: () => acquireStaticStream(appId, orgId) })
+      .catch((e) => (e instanceof ProxyAdmissionRefused ? overloaded(e) : routeUnavailable(e)));
+  }
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
   const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
   marks.denial = performance.now();
@@ -1483,6 +1968,12 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   if (signal?.aborted) {
     void req.body?.cancel(new Error('client aborted before proxy admission')).catch(() => {});
     return notFound('client-aborted', 499);
+  }
+  // Clear or TLS to the host edge (edgeTls.ts). A host that must be TLS and cannot be gets nothing.
+  const leg = edgeLeg(route, EDGE_PORT);
+  if (leg.scheme === 'refused') {
+    void req.body?.cancel(new Error('edge TLS unavailable')).catch(() => {});
+    return notFound(leg.reason, 502, 'The sandbox host cannot be reached over an encrypted connection.');
   }
   // NOT counted here. The meter moves once the edge has answered and only when
   // the edge did not turn the request away itself — see EDGE_VERDICT_HEADER
@@ -1513,13 +2004,16 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     // is allowed. (Today buildRouteHint always overwrites these, but stripping
     // here keeps it safe even if EDGE_HINT_SECRET were ever unset.)
     if (lk === 'x-pt-route' || lk === 'x-pt-route-sig') continue;
+    // An app's gate credentials are for this hop, not for the app.
+    if (lk === APP_TOKEN_HEADER || (lk === 'authorization' && access.dropAuthorization)) continue;
     // The dashboard session is Domain=.platinum.dev, so a signed-in browser sends
     // it to every preview, and the guest is whoever owns the sandbox: forwarding
     // it handed any tenant the session of anyone who opened their link (C1,
     // measured on Dev 2026-10-22). Ours are dropped here AND at the host edge
-    // (platformCookies.ts); the app's own cookies pass byte-for-byte.
+    // (platformCookies.ts); the app's own cookies pass byte-for-byte. An app's
+    // access cookie stops here too (apps/access.ts).
     if (lk === 'cookie') {
-      const kept = stripPlatformCookies(v);
+      const kept = route.appAccess ? stripAccessCookies(stripPlatformCookies(v)) : stripPlatformCookies(v);
       if (kept !== null) fwdHeaders.set(k, kept);
       continue;
     }
@@ -1531,7 +2025,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   const edgeHost = appHost ? edgeHostForApp(route) : incomingHost;
   fwdHeaders.set('host', edgeHost);
   fwdHeaders.set('x-forwarded-for', req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for') ?? '');
-  fwdHeaders.set('x-forwarded-host', incomingHost);
+  fwdHeaders.set('x-forwarded-host', route.publicHost ?? incomingHost);
   // Honour the scheme the CLIENT used, which is NOT this hop's scheme.
   // Caddy terminates TLS and forwards plain HTTP to the CP, so url.protocol here
   // is always 'http' — stamping it told every guest app that an HTTPS request
@@ -1599,9 +2093,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   } catch (e) {
     if (!(e instanceof ProxyAdmissionRefused)) throw e;
     void reqBodyStream?.cancel(e).catch(() => {});
-    const r = notFound('proxy-overloaded', 503);
-    r.headers.set('retry-after', String(e.retryAfterS));
-    return r;
+    return overloaded(e);
   }
 
   let reservation: RequestReservation;
@@ -1624,7 +2116,8 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   try {
     const res = await forwardOverTcp({
       hostname: route.publicIp!,
-      port: EDGE_PORT,
+      port: leg.port,
+      ...(leg.scheme === 'tls' ? { tls: leg.tls } : {}),
       onServed: () => reservation.served(),
       // Debounced (see touchActivity) so a busy preview doesn't hammer the hot
       // sandboxes table; fire-and-forget, never blocks the proxy hot path.
@@ -1643,6 +2136,8 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     marks.connected = timing.connectedAt;
     if (marks.headers - marks.start > PROXY_SLOW_LOG_MS) console.warn(proxySlowLine(route.sbxId, route.publicIp!, marks, `status=${res.status}`));
     edgeFailureWatch.note(route.publicIp!, route.sbxId, classifyEdgeResponse(res.status, res.headers, marks.headers - marks.dial));
+    const verdict = res.headers.get(EDGE_VERDICT_HEADER) ?? '';
+    if (route.appAccess && APP_VM_GONE.has(verdict)) { void res.body?.cancel().catch(() => {}); return appVmGone(verdict); }
     return res;
   } catch (e) {
     marks.connected = timing.connectedAt;
@@ -1735,8 +2230,13 @@ export function forwardOverTcp(opts: {
   signal?: AbortSignal;
   /** Replace the server idle timeout with body-level limits while the body is open. */
   idle?: ProxyIdleControl;
-  /** Stamped with performance.now() when the TCP connect to the edge completes. */
+  /** Stamped with performance.now() when the connection to the edge is ready to write (TLS: verified). */
   timing?: { connectedAt?: number };
+  /**
+   * TLS to the edge's pinned certificate (edgeTls.ts). Nothing is written until the handshake
+   * verified it; one that does not verify is a 502 `edge-tls-unverified`, never a retry in clear.
+   */
+  tls?: EdgeLegTls;
 }): Promise<Response> {
   const { hostname, port, reqBytes, reqBodyBytes, signal, onServed } = opts;
   let requestBytesReleased = false;
@@ -2121,12 +2621,26 @@ export function forwardOverTcp(opts: {
     // Socket, at runtime it's a Promise. Catching synchronous-reject
     // failures here protects us regardless of whether Bun.connect returns
     // a sync Socket or an async Promise in any given build.
+    // A TLS leg that is not verified EDGE_TLS_HANDSHAKE_TIMEOUT_MS after the dial (a dropped SYN,
+    // a peer that never answers the ClientHello) fails, counted, rather than holding the request.
+    let tlsDone = false;
+    const tlsTimer: ReturnType<typeof setTimeout> | undefined = opts.tls ? setTimeout(() => {
+      if (dead || tlsDone) return;
+      noteEdgeTlsFailure(hostname, port, 'failed', `no verified handshake ${EDGE_TLS_HANDSHAKE_TIMEOUT_MS} ms after the dial`);
+      fail('edge-tls-handshake-timeout', 504);
+    }, EDGE_TLS_HANDSHAKE_TIMEOUT_MS) : undefined;
     const connectPromise = Promise.resolve(bunConnect({
       hostname,
       port,
+      ...(opts.tls ? { tls: pinnedTlsOptions(opts.tls) } : {}),
       socket: {
         open(s) {
           sock = s;
+          // Over TLS a write before the handshake is dropped (Bun writes 0): handshake() starts the upload.
+          if (opts.tls) {
+            if (dead) { try { s.end(); } catch {} }
+            return;
+          }
           if (opts.timing) opts.timing.connectedAt = performance.now();
           // Aborted while the SYN was still outstanding: Bun.connect can't be
           // cancelled, so the socket arrives after we are already dead.
@@ -2137,6 +2651,21 @@ export function forwardOverTcp(opts: {
           // upstream hung on the missing Content-Length bytes and the request
           // 502'd at the proxy budget — every file upload above that size. Drain
           // the request across `drain` events instead. See socketWrite.ts.
+          void pumpUpload(s);
+        },
+        handshake(s, ok, err) {
+          tlsDone = true;
+          clearTimeout(tlsTimer);
+          if (!opts.tls || dead) return;
+          if (!ok || err) {
+            // Only a certificate that is not the pin is "unverified"; a reset or close mid-handshake
+            // (an edge restarting) is a failed connection. Neither is retried in clear.
+            const e = handshakeFailure(err);
+            const unverified = e instanceof EdgeTlsUnverified;
+            noteEdgeTlsFailure(hostname, port, unverified ? 'unverified' : 'failed', unverified ? (e as EdgeTlsUnverified).code : e.message);
+            return fail(unverified ? 'edge-tls-unverified' : 'edge-tls-handshake-failed', 502, e);
+          }
+          if (opts.timing) opts.timing.connectedAt = performance.now();
           void pumpUpload(s);
         },
         drain(s) {
@@ -2171,6 +2700,7 @@ export function forwardOverTcp(opts: {
           }
         },
         close() {
+          clearTimeout(tlsTimer);
           cleanup();
           cancelRequestUpload(new Error('upstream socket closed'));
           if (body === 'open') {
@@ -2209,6 +2739,7 @@ export function forwardOverTcp(opts: {
       const msg = e?.message ?? String(e);
       const code = e?.code ? ` (${e.code})` : '';
       console.error(`[sbx-proxy] connect failed ${hostname}:${port} ${msg}${code}`);
+      if (opts.tls) noteEdgeTlsFailure(hostname, port, 'failed', `${msg}${code}`);
       fail('upstream-connect-failed', 502, e);
     });
 
@@ -2261,6 +2792,19 @@ export async function sandboxHostServable(hostHeader: string): Promise<boolean> 
   // sandbox deleted seconds earlier keep earning certificates (measured on dev).
   const row = await lookupRoute(m.shortId, { fresh: true });
   return !!row && !row.deleted && tlsPortServable(row.exposedPorts, m.port, !!matchEnvdHost(hostHeader));
+}
+
+/**
+ * Whether a preview hostname has a shape we hand out (previewHost.ts
+ * previewHostname): flat, under a region of ours, or under the compatibility
+ * domain. Routing takes any labels between, which behind a site that takes any
+ * name would be one more certificate for each word anyone thinks of.
+ */
+export function issuedPreviewName(host: string): boolean {
+  const domain = sbxDomainValue(), name = host.toLowerCase();
+  if (!domain || !name.endsWith(`.${domain}`)) return false;
+  const under = name.slice(0, -(domain.length + 1)).split('.').slice(1).join('.');
+  return !under || isPublicRegion(under) || `${under}.${domain}` === e2bDomainConfigured();
 }
 
 /**

@@ -1,0 +1,59 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-deploy-tables",
+  "pr": 4674,
+  "commit": "e1eabb8d753eba0ae4f11ece747925413b3beca9",
+  "claim": "Adds the 2 tables and the columns the Apps deploy queue, release logs and live health need; today's deploy path keeps working on the migrated database.",
+  "metrics": [
+    {
+      "name": "Apps queue tables in a migrated database",
+      "unit": "tables",
+      "before": 0,
+      "after": 2,
+      "where": "local",
+      "source": "select count(*) from information_schema.tables where table_name in ('app_deployment_logs','app_runtime'), before and after bun run db:migrate",
+      "n": 1
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.deploys",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.deploys",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/apps.edit.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/apps.edit.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "this code on a database without migration 0263: 2 of 3 tests fail, column health_allow_auth of relation apps does not exist"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "e1eabb8d753eba0ae4f11ece747925413b3beca9",
+      "result": "pass",
+      "detail": "apps.deploys passed on a local stack of this repository with a real host agent in a KVM VM with this migration applied and the deploy code from before the queue.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "lock time of the migration on production",
+      "why": "it adds nullable or constant-default columns, which change the catalog only; production has not run it yet"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. The tables and columns can stay: they are nullable or have defaults and earlier code ignores them."
+}

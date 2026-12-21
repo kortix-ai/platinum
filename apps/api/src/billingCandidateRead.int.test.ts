@@ -145,7 +145,7 @@ dbTest('the open segments come back positional and decode to the stored rows', a
       SELECT sandbox_id, id::text AS id, bill_state AS kind, cpu, ram_mb, disk_gb,
              cpu_price_micros, ram_price_micros, storage_price_micros,
              floor(extract(epoch FROM period_start) * 1000)::float8 AS period_start_ms,
-             floor(extract(epoch FROM settled_through) * 1000)::float8 AS settled_through_ms
+             floor(extract(epoch FROM settled_through) * 1000)::float8 AS settled_through_ms, gpus
         FROM billing_usage_segments
        WHERE sandbox_id = ANY(${IDS}) AND ended_at IS NULL
        ORDER BY id` as any[];
@@ -161,6 +161,7 @@ dbTest('the open segments come back positional and decode to the stored rows', a
       cpuPriceMicros: n(s.cpu_price_micros), ramPriceMicros: n(s.ram_price_micros),
       storagePriceMicros: n(s.storage_price_micros),
       periodStartMs: Number(s.period_start_ms), settledThroughMs: Number(s.settled_through_ms),
+      gpus: Number(s.gpus),
     }));
     const got = parse!(r.open_segs).sort(byId);
     expect(want.length).toBeGreaterThan(0);

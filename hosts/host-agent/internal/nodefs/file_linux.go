@@ -244,6 +244,9 @@ func (f *file) Write(ctx context.Context, data []byte, off int64) (uint32, sysca
 		return 0, errno
 	}
 	w, errno := h.lf.Write(ctx, data, off)
+	if errno != 0 || int(w) < len(data) {
+		f.n.cache.spoiled()
+	}
 	if errno == 0 && w > 0 && f.pending.CompareAndSwap(false, true) {
 		f.n.s.changedInode(f.n.volPath(), &f.pending)
 	}

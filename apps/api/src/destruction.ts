@@ -205,6 +205,20 @@ export const DESTROY_SITES = {
   // In-process calls into DELETE /v1/sandboxes/:id: the route's tombstone above,
   // reached from code that is not the route. Each caller is its own entry, because
   // 'user-delete-sandbox' is only honest for a request the owner sent to the route.
+  // Managed PI (agents/): a session's own sandboxes. The volumes (state and
+  // workspace) are the session; its sandbox holds nothing they do not.
+  'agents-sandbox-delete': {
+    file: 'agents/provisioner.ts', sites: 1, safety: 'user-requested',
+    why: 'PlatinumProvisioner.deleteSandbox, through DELETE /v1/sandboxes/:id in-process as the session\'s caller: '
+       + 'DELETE /v1/sessions/:id (the owner deletes the session), or a sandbox replaced on the same volumes '
+       + '(gone, broken, would not start, or out of date while stopped: ensureWorker), or a sandbox a failed create '
+       + 'just made. The session\'s state and workspace live on its volumes, so no replaced sandbox holds data.',
+  },
+  'agents-session-delete': {
+    file: 'agents/service.ts', sites: 1, safety: 'user-requested',
+    why: 'DELETE /v1/sessions/:id: the owner deletes the session row (deleted_at), then its sandbox, volumes and '
+       + 'journaled history.',
+  },
   'api-runner-finish': {
     file: 'runners/apiRunner.ts', sites: 1, safety: 'user-requested',
     why: 'POST /v1/sandboxes/:id/runner/finish: the owner ends the runner VM it names (metadata runner=api); its cache forks '
@@ -250,15 +264,11 @@ export const DESTROY_SITES = {
        + 'its CDP URL out only after ready_at is set. The sandbox is the one the row records, else the one tagged '
        + 'with its browser_id, which only the browsers service can set.',
   },
-  'app-delete-vm': {
-    file: 'api/apps.ts', sites: 1, safety: 'user-requested',
-    why: 'DELETE /v1/apps/:id tears down the app\'s live VM through the sandbox route; the owner asked.',
-  },
   'app-retire-vm': {
-    file: 'apps/rollout.ts', sites: 1, safety: 'user-requested',
-    why: 'retireVm, inside the owner\'s deploy of their app: blue-green replaces the VM by design, the new one when '
-       + 'its health check fails and the old one after the flip. An app VM boots from its deployment\'s template; '
-       + 'the deploy keeps nothing written inside one (apps/rollout.ts).',
+    file: 'apps/platform.ts', sites: 1, safety: 'user-requested',
+    why: 'deleteVm, called by the deploy worker for a release that is over: replaced by the owner\'s newer deploy (after '
+       + 'the drain), failed or cancelled before it served, or its app deleted by the owner. Never the VM the app\'s URL '
+       + 'points at (apps/worker.ts giveBack). An app VM boots from its release\'s template; a deploy replaces its disk by design.',
   },
   'compat-delete-sandbox': {
     file: 'compat/core/sandboxService.ts', sites: 1, safety: 'user-requested',
@@ -316,6 +326,14 @@ export const DESTROY_SITES = {
        + 'deleteBrowser, exactly as DELETE /v1/browsers/:id (the sandbox through DELETE /v1/sandboxes/:id first; a live child refuses it, the '
        + 'mark goes back and the browser is retried after 10 minutes).',
   },
+  'org-erasure': {
+    file: 'orgErasure.ts', sites: 2, safety: 'user-requested',
+    why: 'the DPA Section 6 erasure of an org its owner deleted (org_tombstones), at least 30 days after the delete (the '
+       + 'return window, a constant), only while storage.org_erasure is on (default off; dry_run reports and writes nothing '
+       + 'else). The owner asked for the org to go and the contract says what then happens to its data: every sandbox of the '
+       + 'org is tombstoned with sandbox.delete, its objects deleted, and its row purged once its host and bill are done. '
+       + 'The tombstone is re-read before every step, so an org restored meanwhile is left alone; the builder org is never picked.',
+  },
   'admin-purge-org-storage': {
     file: 'api/admin.ts', sites: 2, safety: 'user-requested',
     why: 'POST /admin/orgs/:orgId/purge-storage, dryRun-first + audited: an operator explicitly asking to reclaim ONE named org.',
@@ -347,6 +365,14 @@ export const DESTROY_SITES = {
   'scratch-disk-row-deleted': {
     file: 'scratchDisk.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'marks sandbox_scratch_disks rows of sandboxes already deleted as deleted (billing bookkeeping); touches no sandbox row, and a scratch disk is never saved or backed up (ptxp-v2: rebuildable data).',
+  },
+  'sandbox-pool-retire': {
+    file: 'sandboxPool.ts', sites: 1, safety: 'never-handed-out',
+    why: 'routeDeps().retire, from the region leader\'s sandbox warm-pool keeper (keepSandboxPoolsOnce): deletes a sandbox its '
+       + 'org\'s pool made ahead and no create claimed (it waited past POOL_TTL_MS, its bucket or org is no longer wanted, or it '
+       + 'failed or never came up). First retirePooled, one UPDATE that marks it pool_retiring only while metadata.pool is still '
+       + 'true, under its row lock: the claim takes the mark off in the transaction that hands it to a caller and skips a '
+       + 'retiring row, so a sandbox a create claimed is never deleted here and a retired one was never anyone\'s.',
   },
   'browser-pool-retire': {
     file: 'browsers/service.ts', sites: 1, safety: 'never-handed-out',
@@ -387,6 +413,10 @@ export const DESTROY_SITES = {
     file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'DELETE of an app / a git connection; the backing sandbox is released, not tombstoned, here.',
   },
+  'apps-test-rig': {
+    file: 'apps/testRig.ts', sites: 1, safety: 'never-customer-data',
+    why: 'the integration tests\' stand-in for a host: it reports as ended a VM the test\'s own app already deleted (deleted_at is set). Nothing outside tests imports it.',
+  },
   'volume-delete': {
     file: 'vol/service.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'DELETE /v1/volumes/:v soft-deletes a volumes row the owner named, and refuses while any mount pins it. '
@@ -400,6 +430,11 @@ export const DESTROY_SITES = {
        + 'catalogue lives elsewhere cannot erase inside the regional transaction. One site is '
        + 'the single-database path, the other the global-database half that follows the '
        + 'regional revoke.',
+  },
+  'agent-profile-delete': {
+    file: 'agentProfiles/service.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE /v1/secrets/profiles/:ref soft-deletes an agent_profiles row the org owner/admin named. '
+       + 'The secrets it points at stay, and so do the sandboxes created with it.',
   },
   'oidc-trust-delete': {
     file: 'oidc/service.ts', sites: 1, safety: 'not-a-sandbox',

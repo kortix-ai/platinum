@@ -117,5 +117,52 @@ class AlertCronCheck(unittest.TestCase):
             self.run_check("", code=255)
 
 
+class GuestEvidenceCheck(unittest.TestCase):
+    def test_registered_and_runs_the_deployed_adapter(self):
+        ctx = Ctx()
+        ctx.t.meta['lane'] = True
+        ctx.req = lambda *a: (200, {}, 1)
+        seen = []
+        def shell(ctx, script, timeout=300):
+            seen.append(script)
+            return 0, 'GUEST_EVIDENCE_PASS\n', ''
+        with patch.object(c, '_cp_shell', shell):
+            c.guest_unreachable_evidence(ctx)
+        self.assertEqual(ctx.metrics, {'evidence_probe_pass': 1})
+        self.assertIn('pg.begin', seen[0])
+        self.assertIn('throw rollback', seen[0])
+        self.assertIn('-u PT_SENTRY_DSN', seen[0])
+        self.assertEqual(REGISTRY['ops.guest_unreachable_evidence'].kind, 'correctness')
+
+    def test_the_script_survives_systemd_run_variable_expansion(self):
+        # systemd-run turns ${x} in its arguments into the (unset) environment variable x; the script's own template
+        # literals must reach bun as written, so every `$` goes in as `$$` (systemd's literal dollar).
+        ctx = Ctx()
+        ctx.t.meta['lane'] = True
+        ctx.req = lambda *a: (200, {}, 1)
+        seen = []
+        def shell(ctx, script, timeout=300):
+            seen.append(script)
+            return 0, 'GUEST_EVIDENCE_PASS\n', ''
+        with patch.object(c, '_cp_shell', shell):
+            c.guest_unreachable_evidence(ctx)
+        ts = seen[0][seen[0].index(' -e ') + 4:]
+        self.assertIn('$${sandboxId}', ts)
+        self.assertIn('$${sql.json(value)}', ts)
+        self.assertNotRegex(ts.replace('$$', ''), r'\$\{')
+
+    def test_no_pass_marker_is_failure_and_shared_targets_are_refused(self):
+        ctx = Ctx()
+        ctx.t.meta['lane'] = True
+        ctx.req = lambda *a: (200, {}, 1)
+        with patch.object(c, '_cp_shell', return_value=(1, '', '')):
+            with self.assertRaises(Fail):
+                c.guest_unreachable_evidence(ctx)
+        for api in ('https://api-dev.platinum.dev', 'https://api.platinum.dev'):
+            ctx.t.api = api
+            with self.assertRaises(Skip):
+                c.guest_unreachable_evidence(ctx)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,330 @@
+// The Apps pages under answers that arrive late or out of order (apps-rig.tsx). node:test like the other web tests.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { act } from 'react';
+import { AppPage } from '../app/dashboard/_apps/app-page';
+import { NewApp } from '../app/dashboard/_apps/new-app';
+import type { App, AppCustomDomain, AppTab, OrgVolume } from '../lib/apps';
+import { held, mount } from './apps-rig';
+
+const APP: App = { id: 'app_1', slug: 'shop', state: 'running', port: 80, healthPath: '/', url: 'https://shop.apps.test/', source: { kind: 'image', image: 'nginx:1.27' }, sleep_after_minutes: null, runtime_env: { MODE: { value: 'a' } }, deployments: [] };
+const page = (tab: AppTab) => <AppPage key="app_1" route={{ page: 'app', id: 'app_1', tab }} />;
+const picked = (node: any) => [...node.querySelectorAll('.ap-presets button')].filter((b: any) => b.getAttribute('aria-pressed') === 'true').map((b: any) => b.textContent);
+/** The app's reads, answered by `app`; everything else reads empty. */
+const reads = (app: () => Promise<any> | any, more: (p: string) => any = () => undefined) => async (p: string) => more(p) ?? (p === '/v1/apps/app_1' ? app() : p.includes('/v1/volumes') ? { volumes: [], next_cursor: null } : p.includes('/metrics') ? { points: [] } : []);
+
+test('a new app takes no edits while it is being created, and takes them again when that failed', async () => {
+  const create = held(), sent: any[] = [];
+  await mount({ get: async () => [], post: (_: string, body: any) => { sent.push(body); return create.promise; } }, <NewApp />, async ({ node, press, type }) => {
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27'); await press(/^5 min$/);
+    await act(async () => node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })));
+    assert.equal(sent[0].sleep_after_minutes, 5);
+    await press(/^15 min$/);
+    assert.deepEqual(picked(node), ['5 min']);
+    await create.fail({ body: { error: 'no' } });
+    await press(/^15 min$/);
+    assert.deepEqual(picked(node), ['15 min']);
+  });
+});
+
+test('a save on its way locks its form after leaving the tab and coming back', async () => {
+  const save = held(); let now = APP;
+  await mount({ get: reads(() => now), patch: () => save.promise }, page('settings'), async ({ node, press, show }) => {
+    await press(/^5 min$/); await press(/^Save$/);
+    await show(page('deployments')); await show(page('settings'));
+    await press(/^Always on$/);
+    assert.deepEqual(picked(node), ['5 min'], 'locked');
+    now = { ...APP, sleep_after_minutes: 5 };
+    await save.answer({ ...now, redeploy_queued: false });
+    await press(/^Always on$/);
+    assert.deepEqual(picked(node), ['Always on']); assert.match(node.textContent, /without a redeploy/);
+  });
+});
+
+test('a read that started before a save never undoes it; one that started after it is believed', async () => {
+  const before = held(), after = held(), queue: any[] = [APP, before.promise, after.promise];
+  const answer = { ...APP, sleep_after_minutes: 5 };
+  await mount({ get: reads(() => queue.shift() ?? answer), patch: async () => answer }, page('settings'), async ({ node, press }) => {
+    await act(async () => { document.dispatchEvent(new (globalThis as any).window.Event('visibilitychange')); });
+    await press(/^5 min$/); await press(/^Save$/);
+    assert.deepEqual(picked(node), ['5 min']);
+    await before.answer(APP);
+    assert.deepEqual(picked(node), ['5 min'], 'the older read is dropped');
+    await after.answer({ ...APP, sleep_after_minutes: 60 });
+    assert.deepEqual(picked(node), ['1 h'], 'changed elsewhere since');
+  });
+});
+
+test('variables are locked while they are saved, and start from the answer after it', async () => {
+  const save = held(), sent: any[] = []; let now = APP;
+  await mount({ get: reads(() => now), patch: (_: string, body: any) => { sent.push(body.runtime_env); return save.promise; } }, page('variables'), async ({ type, press, field }) => {
+    await type('Value of MODE', 'b'); await press(/^Save and redeploy$|^Save$/); await type('Value of MODE', 'c');
+    assert.equal(field('Value of MODE').value, 'b');
+    now = { ...APP, runtime_env: { MODE: { value: 'b' } } };
+    await save.answer(now);
+    await type('Value of MODE', 'a');
+    await press(/^Save and redeploy$|^Save$/);
+    assert.deepEqual(sent, [{ MODE: { value: 'b' } }, { MODE: { value: 'a' } }], 'back to what it was first is a change again');
+  });
+});
+
+test('a failed deployment and paused auto-deploy are said before sleep; the badge says sleep all the same', async () => {
+  const show = async (app: Partial<App>, says: RegExp, not: RegExp) => {
+    const full = { ...APP, state: 'sleeping', health: 'sleeping', currentDeploymentId: 'dpl_1', ...app };
+    await mount({ get: async (p: string) => (p === '/v1/apps/app_1' ? full : p.includes('/metrics') ? { points: [] } : []) }, <AppPage route={{ page: 'app', id: 'app_1', tab: 'overview' }} />, async ({ text }) => {
+      assert.match(text(), /Sleeping/); assert.match(text(), says); assert.doesNotMatch(text(), not);
+    });
+  };
+  const live = { id: 'dpl_1', seq: 1, status: 'live' };
+  await show({ deployments: [{ id: 'dpl_2', seq: 2, status: 'failed', errorMessage: 'boom' }, live] }, /The previous release is still live/, /This app is asleep/);
+  await show({ deployments: [live], source: { kind: 'git', repo: 'https://github.com/a/b' }, auto_deploy: false }, /Auto-deploy is off/, /This app is asleep/);
+  await show({ deployments: [live] }, /This app is asleep/, /failed|Auto-deploy is off/);
+});
+test('a password is typed once, applies without a redeploy, and only its dots come back', async () => {
+  const sent: any[] = []; let now: App = { ...APP, access_mode: 'public', has_access_secret: false };
+  const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, access_mode: body.access_mode ?? now.access_mode, has_access_secret: true }; return { ...now, redeploy_queued: false }; };
+  await mount({ get: reads(() => now), patch }, page('settings'), async ({ node, press, type, text, field, settle, button }) => {
+    assert.doesNotMatch(text(), /Needs a/);
+    await press(/^Password$/); await press(/^Save$/);
+    assert.match(text(), /Enter a password/); assert.deepEqual(sent, []);
+    await type('Password', 'open sesame'); await press(/^Save$/);
+    assert.deepEqual(sent.pop(), { access_mode: 'password', access_secret: 'open sesame' });
+    assert.match(text(), /Needs a password: shop\.apps\.test/, 'the lock on its address');
+    assert.ok(node.querySelector('[aria-label="Stored password"]')); assert.doesNotMatch(node.innerHTML, /open sesame/);
+    await press(/^Replace the password$/); await settle();
+    assert.equal(field('Password').value, ''); assert.doesNotMatch(text(), /Discard/, 'nothing to save yet');
+    await type('Password', 'open says me'); await press(/^Save$/);
+    assert.deepEqual(sent.pop(), { access_secret: 'open says me' });
+    assert.doesNotMatch(text(), /x-pt-app-token/);
+    await press(/^Token$/); assert.match(text(), /x-pt-app-token: YOUR_TOKEN/); button(/^Copy header$/);
+  });
+});
+
+const dom = (status: AppCustomDomain['status'], more: Partial<AppCustomDomain> = {}): AppCustomDomain => ({
+  id: 'dom_1', hostname: 'www.shop.dev', status, verified_at: null, created_at: '2026-12-01T00:00:00Z', failing_since: null, reason: null,
+  dns_instructions: { txt: { type: 'TXT', host: '_platinum-verify.www.shop.dev', value: 'pt-verify=abc' }, cname: { type: 'CNAME', host: 'www.shop.dev', target: 'shop.apps.test' }, is_apex: false, apex_note: null }, ...more,
+});
+const link = (node: any) => !!node.querySelector('a[href="https://www.shop.dev"]');
+const domains = (listed: () => any) => reads(() => APP, (p) => (p.endsWith('/domains') ? listed() : undefined));
+
+test('an added domain shows its records at once, and is asked about until it is verified', async () => {
+  let listed: AppCustomDomain[] = [];
+  await mount({ get: domains(() => listed), post: async () => (listed = [dom('pending')])[0] }, page('overview'), async ({ node, text, polls, type, press }) => {
+    assert.equal(polls.length, 0, 'nothing is waiting yet');
+    await type('Domain', 'www.shop.dev'); await press(/^Add domain$/);
+    assert.match(text(), /pt-verify=abc/); assert.equal(polls.length, 1);
+    listed = [dom('verified')];
+    await act(async () => polls.at(-1)!());
+    assert.match(text(), /Verified/); assert.ok(link(node)); assert.equal(polls.length, 1, 'nothing left to wait for');
+  });
+});
+
+test('the name being added is locked while it is sent, kept when it is refused, and there after a look at another tab', async () => {
+  const add = held();
+  await mount({ get: domains(() => []), post: () => add.promise }, page('overview'), async ({ field, type, press, show, text }) => {
+    await type('Domain', 'www.shop.dev'); await press(/^Add domain$/);
+    await show(page('settings')); await show(page('overview'));
+    assert.equal(field('Domain').readOnly, true);
+    await type('Domain', 'two.shop.dev');
+    assert.equal(field('Domain').value, 'www.shop.dev');
+    await add.fail({ body: { error: 'www.shop.dev is already verified for another app' } });
+    assert.match(text(), /already verified for another app/); assert.deepEqual([field('Domain').value, field('Domain').readOnly], ['www.shop.dev', false]);
+  });
+});
+
+test('a check that passes after its domain was removed does not bring it back', async () => {
+  let listed = [dom('pending')];
+  const check = held();
+  await mount({ get: domains(() => listed), post: () => check.promise }, page('overview'), async ({ node, text, button, press, polls, toasts, show }) => {
+    await press(/^Verify$/);
+    await show(page('deployments')); await show(page('overview'));
+    assert.equal(button(/^Remove www/).disabled, true, 'one thing at a time, on every visit');
+    listed = [];   // removed from another window
+    await act(async () => polls.at(-1)!());
+    assert.doesNotMatch(text(), /www\.shop\.dev/);
+    await check.answer(dom('verified'));
+    assert.doesNotMatch(text(), /www\.shop\.dev/); assert.equal(link(node), false); assert.deepEqual(toasts, []);
+  });
+});
+
+test('a domain that every read after its check leaves out is gone, and nothing keeps asking', async () => {
+  let listed = [dom('pending')]; const check = held();
+  await mount({ get: domains(() => listed), post: () => check.promise }, page('overview'), async ({ press, text, polls, settle }) => {
+    await press(/^Verify$/);
+    listed = []; const asked = polls.length;
+    await check.answer(dom('verified')); await settle();
+    assert.doesNotMatch(text(), /www\.shop\.dev/); assert.equal(polls.length, asked);
+  });
+});
+
+test('a check that fails after a refresh saw the domain verified leaves no error beside it', async () => {
+  let listed = [dom('pending')];
+  const check = held();
+  await mount({ get: domains(() => listed), post: () => check.promise }, page('overview'), async ({ text, press, polls }) => {
+    await press(/^Verify$/);
+    listed = [dom('verified')];
+    await act(async () => polls.at(-1)!());
+    await check.fail({ body: { error: 'no TXT record yet' } });
+    assert.match(text(), /Verified/); assert.doesNotMatch(text(), /no TXT record/);
+  });
+});
+
+test('a domain whose DNS went wrong says how, and can be checked again; it links while it still serves', async () => {
+  const reason = { code: 'dns_not_pointed', message: 'www.shop.dev is a CNAME to old.example.net' };
+  await mount({ get: domains(() => [dom('verified', { failing_since: '2026-12-20T00:00:00Z', reason })]) }, page('overview'), async ({ node, text }) => {
+    assert.match(text(), /DNS failing/); assert.match(text(), /a CNAME to old\.example\.net/); assert.ok(link(node));
+  });
+  let listed = [dom('suspended', { reason })];
+  await mount({ get: domains(() => listed), post: async () => (listed = [dom('verified')])[0] }, page('overview'), async ({ node, text, press }) => {
+    assert.match(text(), /Suspended/); assert.match(text(), /a CNAME to old\.example\.net/); assert.equal(link(node), false);
+    assert.match(text(), /pt-verify=abc/, 'the records that fix it are open'); assert.match(text(), /shop\.apps\.test/);
+    await press(/^Verify$/);
+    assert.match(text(), /Verified/); assert.doesNotMatch(text(), /old\.example\.net/); assert.ok(link(node));
+  });
+});
+
+test('of several domains, the records are open for the newest one waiting and for one that broke', async () => {
+  const listed = [dom('pending'), dom('suspended', { id: 'dom_2', hostname: 'two.shop.dev' }), dom('verified', { id: 'dom_3', hostname: 'three.shop.dev' }), dom('pending', { id: 'dom_4', hostname: 'four.shop.dev' })];
+  await mount({ get: domains(() => listed) }, page('overview'), async ({ node }) => {
+    assert.deepEqual([...node.querySelectorAll('.ap-domain-item')].map((r: any) => !!r.querySelector('.ap-dns')), [false, true, false, true]);
+  });
+});
+
+test('an app with ten domains is not offered an eleventh until one is removed', async () => {
+  let listed = Array.from({ length: 10 }, (_, i) => dom('verified', { id: `dom_${i}`, hostname: `w${i}.shop.dev` }));
+  await mount({ get: domains(() => listed), del: async (p: string) => { listed = listed.filter((d) => !p.endsWith(d.id)); return { deleted: true }; } }, page('overview'), async ({ node, text, press }) => {
+    assert.match(text(), /An app can have 10 domains/); assert.equal(node.querySelector('input[aria-label="Domain"]'), null);
+    await press(/^Remove w3\.shop\.dev$/);
+    assert.doesNotMatch(text(), /An app can have 10 domains/); assert.ok(node.querySelector('input[aria-label="Domain"]'));
+  });
+});
+
+test('a removed domain is not listed again by a read that started before its removal', async () => {
+  const slow = held<any>(); let n = 0;
+  await mount({ get: domains(() => (n++ === 1 ? slow.promise : n > 2 ? [] : [dom('verified')])), del: async () => ({ id: 'dom_1', deleted: true }) }, page('overview'), async ({ press, text }) => {
+    await act(async () => { document.dispatchEvent(new (globalThis as any).window.Event('visibilitychange')); });
+    await press(/^Remove www/);
+    assert.doesNotMatch(text(), /www\.shop\.dev/);
+    await slow.answer([dom('verified')]);
+    assert.doesNotMatch(text(), /www\.shop\.dev/); assert.equal(n, 3);
+  });
+});
+
+test('an app that was never deployed can have its domains set up', async () => {
+  await mount({ get: reads(() => ({ ...APP, state: 'created' })) }, page('overview'), async ({ text, button }) => {
+    assert.match(text(), /Nothing deployed yet/); assert.ok(button(/^Add domain$/));
+  });
+});
+
+test('copying where the page has no clipboard says so', async () => {
+  await mount({ get: reads(() => APP) }, page('overview'), async ({ press, toasts }) => {
+    Object.defineProperty(globalThis.navigator, 'clipboard', { value: undefined, configurable: true });
+    await press(/^Copy address$/);
+    assert.deepEqual(toasts, ['error: Could not copy the address. Select it and copy it yourself.']);
+  });
+});
+
+const id = (n: number) => `vol_01TEST00000000000000000${String(n).padStart(3, '0')}`;
+const vol = (n: number, type = 'sharedfs'): OrgVolume => ({ id: id(n), name: `data-${n}`, type });
+
+test('a second save starts from what the first one saved: a removed mount stays removed', async () => {
+  const mounts = { '/data': { volume: id(1) }, '/cache': { volume: id(2) } }, app = { ...APP, state: 'stopped', volumes: mounts };
+  const slow = held(), sent: any[] = []; let first = true;
+  const get = reads(() => { if (first) { first = false; return app; } return slow.promise; });
+  await mount({ get, patch: async (_: string, body: any) => { sent.push(body.volumes); return { ...app, ...body, deployments: undefined, redeploy_queued: false }; } }, page('settings'), async ({ press, type }) => {
+    await press(new RegExp(`^Remove ${id(1)}$`)); await press(/^Save$/);
+    await type(`Where ${id(2)} is mounted`, '/second'); await press(/^Save$/);
+    assert.deepEqual(sent, [{ '/cache': { volume: id(2) } }, { '/second': { volume: id(2) } }]);
+  });
+});
+
+test('volumes that could not be listed are not called none, and Try again lists them', async () => {
+  let answer = async (): Promise<any> => { throw { body: { error: 'the database is away' } }; };
+  await mount({ get: reads(() => ({ ...APP, volumes: {} }), (p) => (p.startsWith('/v1/volumes') ? answer() : undefined)) }, page('settings'), async ({ text, press, button }) => {
+    assert.match(text(), /Could not list the volumes: the database is away/); assert.doesNotMatch(text(), /no volumes yet/i);
+    answer = async () => ({ volumes: [vol(1)], next_cursor: null });
+    await press(/^Try again$/);
+    assert.doesNotMatch(text(), /Could not list|no volumes yet/i); assert.equal(button(/^Add volume$/).disabled, false);
+  });
+  await mount({ get: reads(() => ({ ...APP, volumes: {} })) }, page('settings'), async ({ text }) => assert.match(text(), /no volumes yet/i));
+});
+
+test('a volume past the first page is found: the one mounted by itself, another by typing its name', async () => {
+  const asked: string[] = [], all = [vol(1), vol(301, 'block'), vol(302)];
+  const search = async (p: string) => {
+    const q = new URL(p, 'http://x').searchParams.get('q'); asked.push(q ?? '');
+    return q ? { volumes: all.filter((v) => v.id === q || v.name.includes(q)), next_cursor: null } : { volumes: [all[0]], next_cursor: id(1) };
+  };
+  await mount({ get: reads(() => ({ ...APP, volumes: { '/models': { volume: id(301), read_only: true } } }), (p) => (p.startsWith('/v1/volumes') ? search(p) : undefined)) }, page('settings'), async ({ node, type, press, settle }) => {
+    await settle();
+    assert.ok(node.querySelector('input[aria-label="Where data-301 is mounted"]'), 'the mounted volume has its name'); assert.deepEqual(asked, ['', id(301)]);
+    await press(/^Add volume$/);
+    await type('Volume of mount 2', '302');
+    await act(async () => { await new Promise((r) => setTimeout(r, 350)); });
+    assert.deepEqual(asked, ['', id(301), '302']);
+  });
+});
+
+test('Try again repeats the search that failed', async () => {
+  const asked: Array<string | null> = []; let down = true;
+  const more = (p: string) => {
+    if (!p.startsWith('/v1/volumes')) return undefined;
+    const q = new URL(p, 'http://x').searchParams.get('q'); asked.push(q);
+    if (q && down) throw { body: { error: 'away' } };
+    return q ? { volumes: [{ id: id(302), name: 'data-302', type: 'sharedfs' }], next_cursor: null } : { volumes: [{ id: id(1), name: 'data-1', type: 'sharedfs' }], next_cursor: id(1) };
+  };
+  await mount({ get: reads(() => ({ ...APP, volumes: {} }), more) }, page('settings'), async ({ press, type, text }) => {
+    await press(/^Add volume$/); await type('Volume of mount 1', '302');
+    await act(async () => { await new Promise((r) => setTimeout(r, 350)); });
+    assert.match(text(), /away/); down = false;
+    await press(/^Try again$/);
+    assert.deepEqual(asked, [null, '302', '302']); assert.doesNotMatch(text(), /away/);
+  });
+});
+
+test('a volume row left blank is nothing to save', async () => {
+  await mount({ get: reads(() => ({ ...APP, volumes: {} }), (p) => (p.startsWith('/v1/volumes') ? { volumes: [{ id: id(1), name: 'data-1' }], next_cursor: null } : undefined)) }, page('settings'), async ({ press, node }) => {
+    await press(/^Add volume$/);
+    assert.equal(!!node.querySelector('.ap-save'), false);
+  });
+});
+
+test('an app deployed from a folder says so, and its Settings ask for no repository', async () => {
+  const source = { kind: 'source', context_s3_key: 'k' };
+  const get = reads(() => ({ ...APP, source, deployments: [{ id: 'dpl_1', seq: 1, status: 'failed', source, steps: [] }] }));
+  await mount({ get }, page('settings'), async ({ node, text }) => {
+    assert.match(text(), /Deployed from a folder with pt app deploy/);
+    assert.equal([...node.querySelectorAll('button')].some((b: any) => /^(Repository|Docker image)$/.test(b.textContent)), false);
+  });
+  await mount({ get }, page('overview'), async ({ text }) => { assert.match(text(), /Uploaded folder/); assert.doesNotMatch(text(), /build context/i); });
+});
+
+/** The memory chart over `samples` of [used, limit, VMs], a minute apart: its axis, its line, and its caption at each sample, the latest first. */
+async function memoryChart(samples: number[][], now: number) {
+  const live = { id: 'dpl_1', seq: 1, status: 'live' }, t0 = Math.floor(Date.now() / 1000) - 60 * samples.length;
+  const points = samples.map(([mem_mb, mem_limit_mb, vms], i) => ({ t: t0 + 60 * i, cpu_pct: 5, mem_mb, ...(vms ? { mem_limit_mb, vms } : {}) }));
+  const seen = { axis: '', line: '', captions: [] as string[] };
+  await mount({ get: reads(() => ({ ...APP, ramMb: 1024, health: 'healthy', currentDeploymentId: 'dpl_1', deployments: [live] }), (p) => (p.includes('/metrics') ? { points, mem_limit_mb: now } : undefined)) }, page('overview'), async ({ node }) => {
+    const chart = node.querySelectorAll('.ap-chart')[1], plot = chart.querySelector('.ap-plot');
+    seen.axis = chart.querySelector('.ap-max').textContent; seen.line = chart.querySelector('path').getAttribute('d');
+    for (const _ of samples) {
+      seen.captions.push(chart.querySelector('.ap-chart-v').textContent);
+      await act(async () => plot.dispatchEvent(new (globalThis as any).window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })));
+    }
+  });
+  return { ...seen, heights: [...seen.line.matchAll(/ ([\d.]+)/g)].map((m) => Number(m[1])) };
+}
+
+test('memory is read against what the app had then: one VM, three, and one again', async () => {
+  const c = await memoryChart([[512, 1024, 1], [2048, 3072, 3], [512, 1024, 1]], 1024);
+  assert.equal(c.axis, '3 GiB');
+  assert.deepEqual(c.captions, ['512 MiB of 1 GiB', '2 GiB of 3 GiB', '512 MiB of 1 GiB']);
+  assert.deepEqual(c.heights, [82.7, 33.7, 82.7]);
+});
+
+test('with one VM throughout, and with an API that gives no limit with a sample, memory reads as it did', async () => {
+  const one = await memoryChart([[512, 1024, 1], [768, 1024, 1]], 1024), older = await memoryChart([[512], [768]], 1024);
+  for (const c of [one, older]) { assert.equal(c.axis, '1 GiB'); assert.deepEqual(c.captions, ['768 MiB of 1 GiB', '512 MiB of 1 GiB']); assert.deepEqual(c.heights, [50, 25.5]); }
+  // Kept from before the API gave limits, next to newer ones: against today's limit.
+  assert.deepEqual((await memoryChart([[512], [2048, 3072, 3]], 3072)).captions, ['2 GiB of 3 GiB', '512 MiB of 3 GiB']);
+});

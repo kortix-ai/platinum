@@ -31,6 +31,7 @@ let caDir = '';
 /** What the stand-in host agent answers the next request with. */
 let answer: (res: import('node:http').ServerResponse) => void = () => {};
 const ops: string[] = [];
+let request: any;
 
 beforeAll(async () => {
   const tmp = createServer();
@@ -48,7 +49,8 @@ beforeAll(async () => {
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       const raw = Buffer.concat(chunks);
-      ops.push(JSON.parse(raw.subarray(4).toString('utf8')).op);
+      request = JSON.parse(raw.subarray(4).toString('utf8'));
+      ops.push(request.op);
       answer(res);
     });
   });
@@ -106,6 +108,25 @@ test('an exec whose output is over the cap is RpcReplyTooLarge too, so the route
   expect(ops.at(-1)).toBe('exec');
   expect(caught).toBeInstanceOf(agent.RpcReplyTooLarge);
   expect(caught.bytes).toBe(17_825_814);
+});
+
+// execcap.go: a guest given max_output_bytes keeps no more than that, and past it answers with the size alone.
+test('every exec sends the guest the cap, and the guest\'s own refusal is RpcReplyTooLarge', async () => {
+  const reply = (body: unknown) => (res: import('node:http').ServerResponse) => {
+    const json = Buffer.from(JSON.stringify(body)), hdr = Buffer.alloc(4);
+    hdr.writeUInt32BE(json.length, 0);
+    res.writeHead(200, { 'content-type': 'application/octet-stream', connection: 'close' });
+    res.end(Buffer.concat([hdr, json]));
+  };
+  const id = 'sbx_01KZXGKYQDPMXXYCYV8ESH2MCR';
+  answer = reply({ ok: false, exit_code: 0, error: 'output_too_large', output_too_large: true, output_bytes: 40_000_000 });
+  const caught = await agent.execInvm(id, ['yes'], 5_000).then(() => null, (e) => e);
+  expect(request).toEqual({ op: 'exec', cmd: ['yes'], timeout_ms: 5_000, max_output_bytes: 16 * MiB });
+  expect(caught).toBeInstanceOf(agent.RpcReplyTooLarge);
+  expect([caught.bytes, caught.maxBytes]).toEqual([40_000_000, 16 * MiB]);
+  // Within the cap it is any other reply.
+  answer = reply({ ok: true, exit_code: 0, stdout: 'y\n' });
+  expect(await agent.execInvm(id, ['yes'], 5_000)).toEqual({ ok: true, exit_code: 0, stdout: 'y\n' });
 });
 
 // A download is not a framed RPC reply, but the same kind of answer: the guest

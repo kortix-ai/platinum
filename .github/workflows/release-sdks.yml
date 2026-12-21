@@ -181,6 +181,30 @@ jobs:
           want="$WANT_VERSION"
           [ "$have" = "$want" ] || { echo "::error::package.json version $have != tag version $want"; exit 1; }
 
+      - name: Bundle verified ptfs binaries for public installs
+        if: needs.resolve.outputs.dir == 'packages/cli'
+        working-directory: packages/cli
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n "s/^export const PTFS_VERSION = '\([0-9.]*\)';$/\1/p" src/commands/volumeMount.ts)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir ptfs-bin
+          cp "ptfs-v$version.sha256" ptfs-bin/SHA256SUMS
+          for asset in ptfs-{linux,darwin}-{amd64,arm64}; do
+            gh release download "ptfs-v$version" --pattern "$asset" --dir ptfs-bin
+          done
+          (cd ptfs-bin && sha256sum ptfs-* | diff -u SHA256SUMS -)
+          chmod +x ptfs-bin/ptfs-linux-amd64
+          test "$(ptfs-bin/ptfs-linux-amd64 version)" = "$version"
+          npm pack --dry-run --json | node -e '
+            const files = JSON.parse(require("fs").readFileSync(0))[0].files.map(f => f.path);
+            for (const file of require("fs").readdirSync("ptfs-bin")) {
+              if (!files.includes("ptfs-bin/" + file)) throw Error("missing " + file);
+            }
+          '
+
       - name: Guard — README is in the tarball
         working-directory: ${{ needs.resolve.outputs.dir }}
         run: |

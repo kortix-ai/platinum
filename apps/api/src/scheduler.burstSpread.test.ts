@@ -20,12 +20,14 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import {
   lastSpreadHost, newBurstSpread, pickSpread, reserveHost, reserveHostStatements, settleBurstSpread, uncommittedSpawns,
   SPAWN_NOTE_MAX_MS, type BurstSpread, type SpreadCandidate,
+  noteCreateArrival, __resetCreateArrivalsForTest, __createArrivalsSizeForTest, BURST_INFLIGHT_MAX_MS,
 } from './scheduler';
 import { __setConfigValueForTest, ORG_OVERRIDE_PATCH_FIELDS, schedBurstSpreadEnabled, validateOrgOverrides } from './config';
 import { waitForWork } from './commandWake';
+import { inOrder } from './db/pipeline';
 
 const dialect = new PgDialect();
-const REQ = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0 };
+const REQ = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0, gpuType: null };
 const spreadOn = (s: BurstSpread) => ({ burstSpread: s });
 
 /** mulberry32: the same seed, the same draws. */
@@ -55,16 +57,38 @@ type FakeHost = { id: string; weight: number; room: number; depth: number; kSnap
  */
 class FakeFleet {
   readonly sent: string[] = [];
-  private queue: Array<{ q: any; resolve: (rows: any[]) => void }> = [];
+  private queue: Array<{ q: { sql: string; params: unknown[] }; resolve: (rows: any[]) => void }> = [];
   private scheduled = false;
   private readonly rnd: () => number;
+  // A reservation's two statements (scheduler.ts Reservation) reach the fake the way
+  // they reach Postgres, pipelined on one transaction (db/pipeline.ts inOrder): `pick`
+  // chooses and holds the host, `apply` answers what its own `pick` chose. inOrder
+  // builds a reservation's statements in one synchronous loop, so an `apply` is
+  // linked to the `pick` built just before it.
+  private lastPick: Promise<any[]> | null = null;
+  readonly dialect = dialect;
+  readonly session = {
+    client: {
+      unsafe: (text: string, params: unknown[]) => ({ execute: () => this.run({ sql: text, params }) }),
+    },
+  };
   constructor(seed: number, readonly hosts: FakeHost[]) { this.rnd = seeded(seed); }
 
-  execute(q: any): Promise<any[]> {
-    return new Promise((resolve) => {
+  execute(q: any): Promise<any[]> { return this.run(dialect.sqlToQuery(q)); }
+
+  private run(q: { sql: string; params: unknown[] }): Promise<any[]> {
+    if (q.sql.includes("current_setting('pt.reserve_pick'")) {
+      this.sent.push(JSON.stringify([q.sql, q.params]));
+      const pick = this.lastPick; this.lastPick = null;
+      if (!pick) throw new Error('FakeFleet: an apply without its pick');
+      return pick.then((rows) => (rows[0]?.pick ? [{ id: rows[0].pick }] : []));
+    }
+    const answered = new Promise<any[]>((resolve) => {
       this.queue.push({ q, resolve });
       if (!this.scheduled) { this.scheduled = true; setImmediate(() => this.flush()); }
     });
+    if (q.sql.includes("'pt.reserve_pick'")) this.lastPick = answered;
+    return answered;
   }
 
   private flush(): void {
@@ -77,13 +101,13 @@ class FakeFleet {
     for (const { q, resolve } of batch) resolve(this.answer(q));
   }
 
-  private answer(q: any): any[] {
-    const { sql, params } = dialect.sqlToQuery(q);
+  private answer(q: { sql: string; params: unknown[] }): any[] {
+    const { sql, params } = q;
     this.sent.push(JSON.stringify([sql, params]));
     const open = this.hosts.filter((h) => h.room > 0);
     if (sql.includes(' AS k_snapshot,')) {
       return open.map((h) => ({
-        id: h.id, k_snapshot: h.kSnapshot ?? 0, k_template: 0, k_prefer: 0, k_polling: 0,
+        id: h.id, k_no_gpu: 1, k_snapshot: h.kSnapshot ?? 0, k_template: 0, k_prefer: 0, k_polling: 0,
         depth: h.depth, score: h.weight * this.rnd(),
       }));
     }
@@ -100,9 +124,9 @@ class FakeFleet {
         if (d < bestDepth || (d === bestDepth && draw > bestDraw)) { chosen = h; bestDepth = d; bestDraw = draw; }
       }
     }
-    if (!chosen) return [];
+    if (!chosen) return [{ pick: '' }];
     chosen.room--;
-    return [{ id: chosen.id }];
+    return [{ pick: chosen.id }];
   }
 }
 
@@ -191,8 +215,13 @@ describe('M1: creates sent together spread, though none of their host commands h
 
 describe('pickSpread ranks as allocationStatement does', () => {
   const c = (id: string, o: Partial<SpreadCandidate> = {}): SpreadCandidate =>
-    ({ id, kSnapshot: 0, kTemplate: 0, kPrefer: 0, kPolling: 0, depth: 0, score: 1, ...o });
+    ({ id, kNoGpu: 1, kSnapshot: 0, kTemplate: 0, kPrefer: 0, kPolling: 0, depth: 0, score: 1, ...o });
   const none = new Map<string, number>();
+
+  test('no GPU above every other key: a GPU host is picked only when no host without one is a candidate', () => {
+    expect(pickSpread([c('gpu', { kNoGpu: 0, kSnapshot: 1, kTemplate: 1, kPrefer: 1, kPolling: 1 }), c('cpu', { depth: 99, score: 0 })], none)!.id).toBe('cpu');
+    expect(pickSpread([c('gpu', { kNoGpu: 0 })], none)!.id).toBe('gpu');
+  });
 
   test('snapshot, then rootfs, then volume affinity, then polling, each above any depth', () => {
     expect(pickSpread([c('a', { depth: 0 }), c('b', { kSnapshot: 1, depth: 99 })], none)!.id).toBe('b');
@@ -245,15 +274,16 @@ describe('a note lives until its create settles', () => {
   });
 });
 
-// gh/main df4edce6d reserveHost, verbatim but for its name and types: the path
-// every create took before this change. reserveHostStatements is main's builder
-// (rendered byte for byte against gh/main's scheduler.ts for this change: 7,894
-// statements, 0 differences).
+// main's reserveHost (the path every create takes with the setting off), but for its
+// name and types: each pool tier's reservation (scheduler.ts Reservation), its two
+// statements pipelined on the caller's transaction. reserveHostStatements is main's
+// builder.
 async function mainReserveHost(req: any, tx?: any): Promise<{ id: string; pool: string } | null> {
   const dbOrTx = tx;
   const tryTiers = async (): Promise<{ id: string; pool: string } | undefined> => {
-    for (const { pool, statement } of reserveHostStatements(req)) {
-      const [r] = await dbOrTx.execute(statement) as any[];
+    for (const { pool, reservation } of reserveHostStatements(req)) {
+      const [, rows] = await Promise.all(inOrder(dbOrTx, reservation.statements)) as [unknown, any[]];
+      const r = rows[0];
       if (r) return { id: r.id, pool };
     }
     return undefined;
@@ -269,7 +299,7 @@ function seededRequests(seed: number, n: number): any[] {
   const pick = <T,>(xs: T[]): T => xs[Math.floor(r() * xs.length)]!;
   const maybe = <T,>(v: T): T | undefined => (r() < 0.4 ? v : undefined);
   return Array.from({ length: n }, () => ({
-    cpu: pick([1, 2, 4]), ramMb: pick([512, 4096]), diskGb: pick([5, 20]), gpus: maybe(1),
+    cpu: pick([1, 2, 4]), ramMb: pick([512, 4096]), diskGb: pick([5, 20]), gpus: maybe(1), gpuType: null,
     region: maybe(pick(['eu-west', 'ams'])), preferTemplateDir: maybe('kortix-computer'), preferTemplateId: maybe('tpl_1'),
     excludeHostIds: maybe(['ams-9']), family: maybe('zen4'), preferSnapshotName: maybe('snap-a'),
     requireS3Configured: maybe(true), minSecretPolicyV: maybe(3), minVolV: maybe(1), volFingerprint: maybe('fp'),
@@ -345,7 +375,7 @@ describe('the ranking read and allocationStatement rank by the same keys', () =>
         ...REQ, preferSnapshotName: 'snap-a', preferTemplateDir: 'kortix-computer', preferTemplateId: 'tpl_1',
         preferHostIds: ['ams-1'], preferYieldsAtRamLine: true,
       };
-      const alloc = uncomment(dialect.sqlToQuery(reserveHostStatements(req)[0]!.statement));
+      const alloc = uncomment(dialect.sqlToQuery(reserveHostStatements(req)[0]!.reservation.pick));
       const seen: Array<{ sql: string; params: unknown[] }> = [];
       const s = newBurstSpread();
       await reserveHost({ ...req, ...spreadOn(s) }, { execute: async (q: any) => { seen.push(dialect.sqlToQuery(q)); return []; } });
@@ -360,7 +390,8 @@ describe('the ranking read and allocationStatement rank by the same keys', () =>
         .map((k) => k.replace(/\sAS \w+\s*$/, '').trim())
         .filter((k) => k !== '0')
         .map((k) => norm(k.replace(/::(int|float8)$/, ''), rank.params));
-      expect(fromOrder.length).toBe(6);  // snapshot, rootfs, volume affinity, polling, depth, lottery
+      expect(fromOrder.length).toBe(7);  // no GPU, snapshot, rootfs, volume affinity, polling, depth, lottery
+      expect(fromOrder[0]!.text).toBe('(gpu_total = 0)');
       expect(fromRank).toEqual(fromOrder);
       // ...and the same candidates: the read's WHERE is the statement's.
       const after = (q: { sql: string; params: unknown[] }, from: string, to?: string) => {
@@ -368,7 +399,8 @@ describe('the ranking read and allocationStatement rank by the same keys', () =>
         return norm(q.sql.slice(i, to ? q.sql.indexOf(to, i) : undefined), q.params);
       };
       const rankWhere = after(rank, 'FROM "hosts"');
-      expect(rankWhere.text.startsWith('WHERE ')).toBe(true);
+      // Each host's metadata unpacked once (scheduler.ts placementMetadata), then the candidate WHERE over it.
+      expect(rankWhere.text).toMatch(/^CROSS JOIN LATERAL \(SELECT "hosts"\."metadata" - 'templatePresence' AS md, .* OFFSET 0\) u WHERE /);
       expect(rankWhere).toEqual(after(alloc, 'SELECT id FROM "hosts"', 'ORDER BY'));
     } finally {
       ac.abort();
@@ -399,6 +431,25 @@ describe('the org setting', () => {
     __setConfigValueForTest('limits.org_overrides', {});
   });
 
+  test('the adaptive flag spreads only a create that arrived in a burst', () => {
+    __setConfigValueForTest('limits.org_overrides', { off: { schedBurstSpread: false } });
+    __setConfigValueForTest('flags.sched_burst_spread', undefined);
+    __setConfigValueForTest('flags.sched_burst_spread_adaptive', undefined);
+    expect(schedBurstSpreadEnabled('org_x', true)).toBe(false);
+    __setConfigValueForTest('flags.sched_burst_spread_adaptive', true);
+    expect(schedBurstSpreadEnabled('org_x', true)).toBe(true);
+    expect(schedBurstSpreadEnabled('org_x', false)).toBe(false);
+    expect(schedBurstSpreadEnabled('org_x')).toBe(false);
+    expect(schedBurstSpreadEnabled('off', true)).toBe(false);
+    expect(schedBurstSpreadEnabled(null, true)).toBe(false);
+    // the always-on flag still spreads a lone create
+    __setConfigValueForTest('flags.sched_burst_spread', true);
+    expect(schedBurstSpreadEnabled('org_x', false)).toBe(true);
+    __setConfigValueForTest('flags.sched_burst_spread', undefined);
+    __setConfigValueForTest('flags.sched_burst_spread_adaptive', undefined);
+    __setConfigValueForTest('limits.org_overrides', {});
+  });
+
   test('a boolean, patchable on one org', () => {
     expect(validateOrgOverrides({ org_x: { schedBurstSpread: true } })).toBeNull();
     expect(validateOrgOverrides({ org_x: { schedBurstSpread: 1 } })).toContain('schedBurstSpread');
@@ -411,7 +462,10 @@ describe('the org setting', () => {
 // decisions are pinned (scheduler.materialize-locality.test.ts).
 test('the create path asks the org setting, passes the spread to both placements, and settles it', () => {
   const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
-  expect(src).toContain('const burstSpread = schedBurstSpreadEnabled(auth.orgId) ? newBurstSpread() : null;');
+  expect(src).toContain('const arrival = noteCreateArrival(auth.orgId);\n    const burstSpread = schedBurstSpreadEnabled(auth.orgId, arrival.inBurst) ? newBurstSpread() : null;');
+  // in flight until the spawn transaction's finally, on every exit after the decision
+  const fin = src.slice(src.indexOf('settleBurstSpread(burstSpread, !spawnTxBegan'), src.indexOf('settleBurstSpread(burstSpread, !spawnTxBegan') + 400);
+  expect(fin).toContain('arrival.end();');
   const builder = src.slice(src.indexOf('const unpinnedPlacement = ('), src.indexOf('const reserveEarly ='));
   expect(builder).toContain('      burstSpread,\n');
   // The terminal path books its host inside its own transaction, in SQL: an org with the pick takes the ordinary path.
@@ -426,4 +480,80 @@ test('the create path asks the org setting, passes the spread to both placements
     .filter((f) => !/\.test\.ts$|^test\//.test(f))
     .filter((f) => readFileSync(join(import.meta.dir, f), 'utf8').includes('burstSpread'));
   expect(callers.sort()).toEqual(['api/sandboxes.ts', 'scheduler.ts']);
+});
+
+describe('burst detection (noteCreateArrival)', () => {
+  test('a create is a burst only while another create of its org is in flight', () => {
+    __resetCreateArrivalsForTest();
+    const a = noteCreateArrival('org_a', 1_000);
+    expect(a.inBurst).toBe(false);
+    const b = noteCreateArrival('org_a', 1_002);
+    expect(b.inBurst).toBe(true);
+    // another org's creates are its own
+    expect(noteCreateArrival('org_b', 1_004).inBurst).toBe(false);
+    a.end(); b.end();
+    // both over: the next is not a burst, however soon it comes
+    expect(noteCreateArrival('org_a', 1_005).inBurst).toBe(false);
+  });
+
+  test('creates one at a time are never a burst, even 1 ms apart', () => {
+    __resetCreateArrivalsForTest();
+    let t = 5_000;
+    for (let i = 0; i < 50; i++) { const c = noteCreateArrival('org_a', t); expect(c.inBurst).toBe(false); c.end(); t += 1; }
+    expect(__createArrivalsSizeForTest()).toBe(0);
+  });
+
+  test('a 100-create burst: the first keeps the one-statement pick, the other 99 spread', () => {
+    __resetCreateArrivalsForTest();
+    const arrivals = Array.from({ length: 100 }, (_, i) => noteCreateArrival('org_burst', 10_000 + i * 0.5));
+    expect(arrivals.filter((x) => x.inBurst).length).toBe(99);
+    expect(arrivals[0]!.inBurst).toBe(false);
+    for (const x of arrivals) x.end();
+    expect(__createArrivalsSizeForTest()).toBe(0);
+  });
+
+  test('end() is idempotent and only ends its own create', () => {
+    __resetCreateArrivalsForTest();
+    const a = noteCreateArrival('org_a', 1);
+    const b = noteCreateArrival('org_a', 2);
+    a.end(); a.end();
+    expect(noteCreateArrival('org_a', 3).inBurst).toBe(true); // b is still in flight
+    b.end();
+  });
+
+  test('a create that never ends stops counting after BURST_INFLIGHT_MAX_MS', () => {
+    __resetCreateArrivalsForTest();
+    noteCreateArrival('org_leak', 100);                       // never ended (a throw before the try)
+    expect(noteCreateArrival('org_leak', 100 + BURST_INFLIGHT_MAX_MS - 1).inBurst).toBe(true);
+    __resetCreateArrivalsForTest();
+    noteCreateArrival('org_leak', 100);
+    expect(noteCreateArrival('org_leak', 100 + BURST_INFLIGHT_MAX_MS).inBurst).toBe(false);
+  });
+
+  test('no org, no burst, nothing kept', () => {
+    __resetCreateArrivalsForTest();
+    expect(noteCreateArrival(null).inBurst).toBe(false);
+    expect(noteCreateArrival(undefined).inBurst).toBe(false);
+    noteCreateArrival(null).end();
+    expect(__createArrivalsSizeForTest()).toBe(0);
+  });
+
+  test('the map stays bounded: orgs with only expired creates are dropped, one in flight keeps its burst', () => {
+    __resetCreateArrivalsForTest();
+    for (let i = 0; i < 9_999; i++) noteCreateArrival(`stale_${i}`, 0);   // leaked, never ended
+    noteCreateArrival('fresh', 200_000);
+    expect(__createArrivalsSizeForTest()).toBe(10_000);
+    expect(noteCreateArrival('next', 200_001).inBurst).toBe(false);
+    expect(__createArrivalsSizeForTest()).toBe(2);
+    expect(noteCreateArrival('fresh', 200_002).inBurst).toBe(true);
+  });
+
+  test('the map stays bounded when every org has a create in flight: it is cleared, never grows', () => {
+    __resetCreateArrivalsForTest();
+    for (let i = 0; i < 10_000; i++) noteCreateArrival(`busy_${i}`, 300_000 + i * 0.001);
+    expect(__createArrivalsSizeForTest()).toBe(10_000);
+    noteCreateArrival('one_more', 300_011);
+    expect(__createArrivalsSizeForTest()).toBe(1);
+    __resetCreateArrivalsForTest();
+  });
 });

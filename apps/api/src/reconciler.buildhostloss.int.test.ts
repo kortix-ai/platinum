@@ -101,6 +101,21 @@ dbTest('re-enqueues onto a fresh healthy host and moves the template host pin', 
   expect(evs.length).toBeGreaterThanOrEqual(1);
 });
 
+dbTest('a build that carried variables fails instead of running elsewhere without them, and they are scrubbed', async () => {
+  const deadHost = await host({ state: 'lost', lastHeartbeat: agoDate(20 * MIN_MS) });
+  await host({ state: 'ready', lastHeartbeat: new Date(), region: 'fr-par' });
+  const t = await tpl({ state: 'building', hostId: deadHost, region: 'fr-par' });
+  const cmd = await makeHostCommand(pg!, { hostId: deadHost, templateId: t }, { op: 'template.build_from_git' });
+  await pg!`UPDATE host_commands SET payload = payload || ${pg!.json({ buildEnv: { NPM_TOKEN: 's3cret' } })} WHERE id = ${cmd}`;
+
+  await reconcileWedgedTemplateBuilds();
+
+  expect((await pg!`SELECT state FROM templates WHERE id = ${t}`)[0].state).toBe('failed');
+  const cmds = await pg!`SELECT id, payload FROM host_commands WHERE payload->>'templateId' = ${t}`;
+  expect(cmds.map((c: any) => c.id)).toEqual([cmd]);
+  expect(cmds[0].payload).not.toHaveProperty('buildEnv');
+});
+
 dbTest('a host lost WITHIN the grace period is left alone (false-kill safety)', async () => {
   // Just barely 'lost' — well under HOST_LOST_GRACE_MS (10 min). A healthy host
   // DOES exist too, so a wrongly-firing reaper here would have somewhere to go —
