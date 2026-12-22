@@ -28,3 +28,18 @@ It runs `platinum-cp-dns-failover.service` (`infra/scripts/cp-dns-failover.sh`),
    systemctl daemon-reload && systemctl enable --now platinum-cp-dns-failover
    ```
    Dry run first: `DRY=1 /opt/platinum/infra/scripts/cp-dns-failover.sh` logs what it would change.
+
+## Serve the region's sandbox wildcard from the standby
+
+`*.<region>.sbx.platinum.dev` (previews, browsers' CDP URLs) is a DNS-only A record too. Caddy on whichever node it points at terminates TLS (its `sbx.caddy` site holds the wildcard certificate) and that node's CP proxies each request to the sandbox's host.
+Every CDP command is one round trip through it, so the wildcard belongs on the node nearest the clients and the hosts. In us-east that is the Ashburn standby: 0.65 ms from the Ashburn clouds, 2.1 ms from the Vint Hill host and 7 ms from the New York host. The New York primary is 7 ms from Ashburn, so a browser on the Vint Hill host paid about 14 ms per command through it, against about 3 ms through Ashburn.
+
+1. Check that the standby serves the wildcard certificate: `echo | openssl s_client -connect 127.0.0.1:443 -servername x.<region>.sbx.platinum.dev` on it.
+2. Point the wildcard at the standby (TTL 60) once a browser's CDP URL works through it (`curl --resolve <cdp host>:443:<standby ip> https://<cdp host>/json/version?t=…`).
+3. Install the watchdog on the PRIMARY. It moves the wildcard back to the primary while the standby is down:
+   ```
+   printf 'NAME=*.us-east.sbx.platinum.dev\nPROBE_NAME=us-east.api.platinum.dev\nPRIMARY=<standby ip>\nSELF=<primary ip>\n' > /etc/platinum/sbx-failover.env
+   install -m0644 /opt/platinum/infra/systemd/platinum-sbx-dns-failover.service /etc/systemd/system/
+   systemctl daemon-reload && systemctl enable --now platinum-sbx-dns-failover
+   ```
+   Here PRIMARY is the node the wildcard prefers (the standby) and SELF is the fallback, the node the watchdog runs on. `PROBE_NAME` is the name whose `/health` it probes on PRIMARY's IP, since a wildcard has no name to probe.

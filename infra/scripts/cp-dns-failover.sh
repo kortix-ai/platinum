@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # cp-dns-failover.sh: runs ON a region's standby control-plane node as platinum-cp-dns-failover.service
-# (docs/internal/cp-dns-failover.md). /etc/platinum/cp-failover.env sets NAME, PRIMARY and SELF.
+# (docs/internal/cp-dns-failover.md). /etc/platinum/cp-failover.env sets NAME, PRIMARY and SELF
+# (FAILOVER_ENV names another file: platinum-sbx-dns-failover.service watches the region's sandbox
+# wildcard with it, probing the primary under PROBE_NAME, a name that serves /health there).
 # NAME is a DNS-only A record (Cloudflare). Hosts (CONTROL_PLANE_URL) and clients follow it.
 #   - Record on PRIMARY and the primary's /health failed DOWN_N probes in a row, while this
 #     node's own CP answers and this node reaches the internet: point the record here.
@@ -8,14 +10,16 @@
 # Probes every PROBE_S. The record's TTL is 60 s. Every change is logged to the journal and $LOG.
 # The Cloudflare token is read from caddy's drop-in at start and never printed or passed in argv (curl -K -).
 set -uo pipefail
-[ -f /etc/platinum/cp-failover.env ] && . /etc/platinum/cp-failover.env
-NAME=${NAME:?NAME (the region API name) in /etc/platinum/cp-failover.env}
+FAILOVER_ENV=${FAILOVER_ENV:-/etc/platinum/cp-failover.env}
+[ -f "$FAILOVER_ENV" ] && . "$FAILOVER_ENV"
+NAME=${NAME:?NAME (the DNS record: the region API name, or the sandbox wildcard) in $FAILOVER_ENV}
+PROBE_NAME=${PROBE_NAME:-$NAME}  # a wildcard record has no name to probe: the primary's API name
 PRIMARY=${PRIMARY:?PRIMARY (the primary CP public IP)}
 SELF=${SELF:?SELF (the public IP of this node)}
 PROBE_S=${PROBE_S:-10}
 DOWN_N=${DOWN_N:-6}      # 60 s of failed probes
 UP_N=${UP_N:-60}         # 10 min of passing probes
-LOG=/var/log/platinum-cp-dns-failover.log
+LOG=${LOG:-/var/log/platinum-cp-dns-failover.log}
 DRY=${DRY:-0}
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a $LOG; }
 
@@ -36,12 +40,12 @@ point() {  # point IP WHY
   local out; out=$(cf PATCH "/zones/$ZONE/dns_records/$rid" "{\"content\":\"$1\",\"ttl\":60,\"proxied\":false}")
   if [ "$(echo "$out" | jq -r .success)" = true ]; then log "POINTED $NAME at $1: $2"; else log "PATCH failed: $(echo "$out" | jq -c .errors | cut -c1-200)"; return 1; fi
 }
-primary_ok() { curl -s -m 5 -o /dev/null -w "%{http_code}" --resolve "$NAME:443:${PROBE_IP:-$PRIMARY}" "https://$NAME/health" | grep -q '^200$'; }
+primary_ok() { curl -s -m 5 -o /dev/null -w "%{http_code}" --resolve "$PROBE_NAME:443:${PROBE_IP:-$PRIMARY}" "https://$PROBE_NAME/health" | grep -q '^200$'; }
 self_ok() { curl -s -m 3 http://127.0.0.1:3000/health | grep -q '"status":"ok"'; }
 net_ok() { curl -s -m 5 -o /dev/null https://1.1.1.1/ || curl -s -m 5 -o /dev/null https://www.google.com/; }
 
 read -r _ cur ttl proxied <<<"$(record)"
-log "start: $NAME -> $cur (ttl $ttl, proxied $proxied); primary $PRIMARY, self $SELF; down after $DOWN_N x ${PROBE_S}s, back after $UP_N"
+log "start: $NAME -> $cur (ttl $ttl, proxied $proxied); primary $PRIMARY (probed as $PROBE_NAME), self $SELF; down after $DOWN_N x ${PROBE_S}s, back after $UP_N"
 down=0 up=0
 while true; do
   if primary_ok; then down=0; up=$((up+1)); else up=0; down=$((down+1)); fi
