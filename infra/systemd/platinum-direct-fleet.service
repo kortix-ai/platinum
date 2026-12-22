@@ -6,6 +6,7 @@ After=network-online.target platinum-edge-direct.service
 ConditionPathExists=/etc/systemd/system/multi-user.target.wants/platinum-edge-direct.service
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 ExecStart=/bin/bash /opt/platinum/infra/scripts/ensure-direct-fleet-set.sh
 TimeoutStartSec=60

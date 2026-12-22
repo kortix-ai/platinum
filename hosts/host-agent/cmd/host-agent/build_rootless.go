@@ -72,7 +72,7 @@ func rootlessLauncher() (string, error) {
 	if p := os.Getenv("PT_TEMPLATE_BUILDER"); p != "" {
 		dirs = append(dirs, filepath.Dir(p))
 	}
-	dirs = append(dirs, "/opt/platinum/infra/scripts", "/home/ubuntu/platinum/infra/scripts")
+	dirs = append(dirs, "/opt/platinum/infra/scripts")
 	for _, d := range dirs {
 		p := filepath.Join(d, "pt-builder-podman.sh")
 		if _, err := os.Stat(p); err == nil {
@@ -265,7 +265,7 @@ func ensureRootlessBuildDirs() {
 	}
 	for _, name := range []string{"storage", "tmp"} {
 		dir := filepath.Join(rootlessHome, name)
-		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+		if st, err := os.Lstat(dir); err == nil && st.IsDir() {
 			continue
 		}
 		if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
@@ -302,7 +302,15 @@ func chownForRootlessBuild(dir string) error {
 var rootlessPausePIDFile = "/run/pt-builder/libpod/tmp/pause.pid"
 
 func rootlessPausePID() int {
-	b, err := os.ReadFile(rootlessPausePIDFile)
+	var (
+		b   []byte
+		err error
+	)
+	if rel, ok := strings.CutPrefix(rootlessPausePIDFile, "/run/pt-builder/"); ok {
+		b, err = readFileInJailCapped("/run/pt-builder", rel, 64)
+	} else {
+		b, err = readFileInJailCapped(filepath.Dir(rootlessPausePIDFile), filepath.Base(rootlessPausePIDFile), 64)
+	}
 	if err != nil {
 		return 0
 	}

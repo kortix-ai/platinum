@@ -137,6 +137,8 @@ if [ "$dry" != 1 ]; then
   mountpoint -q "$home" || { echo "build rootless: $home is not mounted" >&2; exit 1; }
   [ "$home" -ef "$store" ] || { echo "build rootless: $home is mounted but is not $store" >&2; exit 1; }
   # The bind mount's root is the store dir itself; podman's dirs go inside it.
-  install -d -m 0700 -o "$user" -g "$user" "$home/storage" "$home/tmp"
+  # Create as $user so a symlink inside $home cannot trick root install -d.
+  setpriv --reuid="$user" --regid="$user" --clear-groups --reset-env -- \
+    sh -c 'mkdir -p -m 0700 "$1" "$2"' pt-builder-dirs "$home/storage" "$home/tmp"
 fi
 echo "build rootless: $user ($line) store $store at $home"

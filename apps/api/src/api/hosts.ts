@@ -1142,7 +1142,7 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
           status: body.status, result: body.result, errorMessage: body.errorMessage, finishedAt,
           attempts: sql`${hostCommands.attempts} + 1`,
           // Scrub transient secret fields inline on completion (0 extra DB round-trips).
-          payload: sql`${hostCommands.payload} - ARRAY['envVars','token','buildEnv','secrets','chatgptLogins']::text[]`,
+          payload: sql`${hostCommands.payload} - ARRAY['envVars','token','buildEnv','secrets','chatgptLogins','repo']::text[]`,
         }).where(and(
           eq(hostCommands.id, body.commandId),
           eq(hostCommands.hostId, hostId),
@@ -4493,7 +4493,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       finishedAt,
       attempts: attemptsAfter,
       // Scrub transient secret fields inline on finalization (0 extra DB round-trips).
-      payload: sql`${hostCommands.payload} - ARRAY['envVars','token','buildEnv','secrets','chatgptLogins']::text[]`,
+      payload: sql`${hostCommands.payload} - ARRAY['envVars','token','buildEnv','secrets','chatgptLogins','repo']::text[]`,
     }).where(and(
       eq(hostCommands.id, body.commandId),
       eq(hostCommands.hostId, hostId),

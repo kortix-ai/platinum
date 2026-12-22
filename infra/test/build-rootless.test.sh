@@ -108,6 +108,11 @@ cat > "$A/bin/install" <<'EOF'
 #!/bin/sh
 while [ $# -gt 0 ]; do case "$1" in -d) shift;; -m|-o|-g) shift 2;; *) mkdir "$1" 2>/dev/null || [ -d "$1" ] || { echo "install: cannot create directory '$1'" >&2; exit 1; }; shift;; esac; done
 EOF
+cat > "$A/bin/setpriv" <<'EOF'
+#!/bin/sh
+while [ $# -gt 0 ]; do case "$1" in --) shift; break ;; *) shift ;; esac; done
+exec "$@"
+EOF
 cat > "$A/bin/systemctl" <<EOF
 #!/bin/sh
 echo "\$*" >> "$A/log"
@@ -152,17 +157,20 @@ printf '#!/bin/sh\nexit 0\n' > "$S/install"
 printf '#!/bin/sh\nexit 0\n' > "$S/newuidmap"; printf '#!/bin/sh\nexit 0\n' > "$S/newgidmap"
 cat > "$S/setpriv" <<'EOF'
 #!/bin/sh
+if [ "${FAKE_NODIRS:-0}" = 1 ]; then
+  for a in "$@"; do [ "$a" = pt-builder-dirs ] && exit 1; done
+fi
 { echo ">>> setpriv cwd=$PWD procs=$(cat "$CG/cgroup.procs" 2>/dev/null)"; for a in "$@"; do printf '%s\n' "$a"; done; } >> "$LOG"
 EOF
 chmod +x "$S"/*
-mkdir -p "$T/l/etc/pt-builder" "$T/l/subid"
+mkdir -p "$T/l/etc/pt-builder" "$T/l/subid" "$T/l/home/storage" "$T/l/home/tmp"
 : > "$T/l/etc/pt-builder/containers.conf"; : > "$T/l/etc/pt-builder/storage.conf"
 echo "pt-builder:1:2" > "$T/l/subid/subuid"; echo "pt-builder:1:2" > "$T/l/subid/subgid"
 launch() {  # [VAR=value ...] -- <launcher args...>
   local envs=()
   while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
   shift
-  env PATH="$S:$PATH" LOG="$T/l/log" CG="$T/l/cg" PT_ROOTLESS_ETC="$T/l/etc/pt-builder" PT_SUBID_DIR="$T/l/subid" \
+  env PATH="$S:$PATH" LOG="$T/l/log" CG="$T/l/cg" PT_ROOTLESS_HOME="$T/l/home" PT_ROOTLESS_ETC="$T/l/etc/pt-builder" PT_SUBID_DIR="$T/l/subid" \
     PT_ROOTLESS_CGROUP_PARENT="$T/l/no-slice" "${envs[@]}" sh "$LAUNCH" "$@"
 }
 rm -f "$T/l/log"
@@ -178,7 +186,7 @@ want=">>> setpriv cwd=/ procs=PID
 --
 env
 XDG_RUNTIME_DIR=/run/pt-builder
-TMPDIR=/var/lib/pt-builder/tmp/s-0123456789abcdef
+TMPDIR=$T/l/home/tmp/s-0123456789abcdef
 CONTAINERS_CONF=$T/l/etc/pt-builder/containers.conf
 CONTAINERS_STORAGE_CONF=$T/l/etc/pt-builder/storage.conf
 podman
@@ -238,12 +246,10 @@ refuse "no pt-builder user" FAKE_NOUSER=1
 refuse "store not mounted (it would fill the OS root disk)" FAKE_NOMOUNT=1
 refuse "no subordinate range" PT_SUBID_DIR="$T/nowhere"
 refuse "no config" PT_ROOTLESS_ETC="$T/nowhere"
-cat > "$S/install" <<'EOF'
-#!/bin/sh
-[ "${FAKE_NOINSTALL:-0}" = 1 ] && exit 1; exit 0
-EOF
-chmod +x "$S/install"
-refuse "storage/ and tmp/ cannot be created (a stale bind mount)" FAKE_NOINSTALL=1 PT_ROOTLESS_RUNDIR="$T/l/run"
+mkdir -p "$T/l/empty-home"
+refuse "storage/ and tmp/ cannot be created (a stale bind mount)" FAKE_NODIRS=1 PT_ROOTLESS_HOME="$T/l/empty-home" PT_ROOTLESS_RUNDIR="$T/l/run"
+mkdir -p "$T/l/link-home"; ln -s /tmp "$T/l/link-home/tmp"; mkdir -p "$T/l/link-home/storage"
+refuse "symlink planted at tmp inside pt-builder home" PT_ROOTLESS_HOME="$T/l/link-home" PT_ROOTLESS_RUNDIR="$T/l/run"
 chk=$(grep -n 'command -v newuidmap >/dev/null && command -v newgidmap >/dev/null || die' "$LAUNCH" | cut -d: -f1)
 call=$(grep -n 'as_builder' "$LAUNCH" | grep -v 'as_builder() {' | head -1 | cut -d: -f1)
 [ -n "$chk" ] && [ -n "$call" ] && [ "$chk" -lt "$call" ] && pass "refuses before the drop when newuidmap/newgidmap are missing (uidmap is a podman Recommends)" || bad "no newuidmap check before the first as_builder call (check=$chk call=$call)"

@@ -893,7 +893,7 @@ func chArgsNamePath(chArgs []string, path string) bool {
 				Path string `json:"path"`
 			} `json:"disks"`
 		}
-		if b, err := os.ReadFile(filepath.Join(dir, "config.json")); err == nil && json.Unmarshal(b, &cfg) == nil {
+		if b, err := readFileInJailCapped(dir, "config.json", 4<<20); err == nil && json.Unmarshal(b, &cfg) == nil {
 			for _, d := range cfg.Disks {
 				if d.Path == path {
 					return true

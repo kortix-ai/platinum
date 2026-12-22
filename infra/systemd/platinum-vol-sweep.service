@@ -6,6 +6,7 @@ Wants=network-online.target
 OnFailure=platinum-vol-sweep-alert.service
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 # A big org's sweep runs for days, longer than the control plane stays up
 # between deploys (prod 2026-10-30: ~12 restarts a day, a 9,841-volume org's

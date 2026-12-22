@@ -684,7 +684,7 @@ async function authenticateOAuthAccessToken(token: string): Promise<AuthCtx | nu
     // reads add live authorization state: revoking the session, disabling the
     // client, or removing membership takes effect on the next request.
     const now = new Date();
-    const [[session], [client], [membership]] = await Promise.all([
+    const [[session], [client], [membership], [user], tombstoned] = await Promise.all([
       db.select({ id: bauthSession.id }).from(bauthSession).where(and(
         eq(bauthSession.id, sessionId),
         eq(bauthSession.userId, userId),
@@ -698,8 +698,13 @@ async function authenticateOAuthAccessToken(token: string): Promise<AuthCtx | nu
         eq(bauthMember.organizationId, orgId),
         eq(bauthMember.userId, userId),
       )).limit(1),
+      db.select({ banned: bauthUser.banned, banExpires: bauthUser.banExpires }).from(bauthUser).where(
+        eq(bauthUser.id, userId),
+      ).limit(1),
+      isOrgTombstoned(orgId),
     ]);
-    if (!session || !client || !membership) return null;
+    if (!session || !client || !membership || !user || tombstoned) return null;
+    if (user.banned && (!user.banExpires || user.banExpires > now)) return null;
 
     return {
       orgId,

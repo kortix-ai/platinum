@@ -104,11 +104,11 @@ async function grantIsLive(g: WorkerStorageGrant): Promise<boolean> {
   if (await getOrgSuspension(g.orgId)) return false;
   // The org lost Workers: a credential minted before that stops here, not at its expiry.
   if (!cellRuntimeEnabled(g.orgId)) return false;
-  // Minted from a session: alive while that user is still an unbanned member
-  // of the org. It is stateless, so member removal and bans (which revoke
-  // keys and sessions) never reached it, and a removed member kept deploying
-  // into the org for up to the 12 h TTL (review 2026-11-16).
-  if (!g.apiKeyId) return g.userId ? memberIsLive(g.orgId, g.userId) : true;
+  // Minted from a session or user-bound API key: alive only while that user is
+  // still an unbanned member of the org. Better Auth ban/remove-member does not
+  // revoke api_keys rows, so check memberIsLive whenever g.userId is present.
+  if (g.userId && !(await memberIsLive(g.orgId, g.userId))) return false;
+  if (!g.apiKeyId) return true;
   const hit = keyLive.get(g.apiKeyId);
   if (hit && Date.now() - hit.at < 30_000) return hit.live;
   const live = await keyStatus(g.apiKeyId).catch(() => false);

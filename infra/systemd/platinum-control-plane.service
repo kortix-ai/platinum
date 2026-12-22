@@ -4,6 +4,7 @@ After=network-online.target postgresql.service
 Wants=network-online.target
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=simple
 # User + group are created by infra/01-bootstrap.sh. Override here if you
 # installed under a different account.

@@ -1972,6 +1972,26 @@ app.use('/api/auth/organization/*', async (c: any, next: any) => {
     } catch { /* better-auth answers for itself */ }
     return next();
   }
+  if ((m === 'GET' || m === 'HEAD') && normSegs.at(-2) === 'organization' && normSegs.at(-1) === 'get-full-organization') {
+    await next();
+    if (m === 'GET' && c.res && c.res.status === 200 && c.res.headers.get('content-type')?.includes('application/json')) {
+      try {
+        const a = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
+        const body: any = await c.res.clone().json();
+        const orgId = body?.id || c.req.query('organizationId') || a?.orgId;
+        if (a?.userId && orgId && Array.isArray(body?.invitations) && body.invitations.length > 0) {
+          const rows = (await sql`SELECT role FROM bauth_member WHERE organization_id = ${orgId} AND user_id = ${a.userId} LIMIT 1`) as any[];
+          const roles = String(rows[0]?.role ?? '').split(',').map((r) => r.trim());
+          if (!rows[0] || (!roles.includes('owner') && !roles.includes('admin'))) {
+            const headers = new Headers(c.res.headers);
+            headers.delete('content-length');
+            c.res = new Response(JSON.stringify({ ...body, invitations: [] }), { status: c.res.status, headers });
+          }
+        }
+      } catch { /* leave response intact on parse errors */ }
+    }
+    return;
+  }
   if (m === 'GET' || m === 'HEAD') return next();
   const seg = new URL(c.req.url).pathname.split('/').filter(Boolean).pop() ?? '';
   if (BA_ORG_WRITE_ALLOW.has(seg)) return next();
@@ -2320,8 +2340,14 @@ app.use('/v1/*', async (c: any, next: any) => {
   // must not thereby obtain secrets:use (irreversible credential disclosure)
   // or inference spend. Non-OAuth '*' and account-level routes (resource null)
   // still fast-path, so there is no behaviour change for them.
+  if (auth.oauth && suspiciousScopePath(path)) {
+    return c.json({
+      error: 'request path must not contain percent-encoding or dot segments',
+      code: 'bad_request',
+    }, 400);
+  }
   if (auth.scopes.includes('*')) {
-    const starRes = auth.oauth ? pathToResource(path) : null;
+    const starRes = auth.oauth ? requiredScope(method, path).resource : null;
     if (!(starRes && (OAUTH_EXCLUDED_SCOPE_RESOURCES as readonly string[]).includes(starRes))) return next();
   }
   // Refuse a path this gate and Hono's router could read differently, BEFORE
@@ -4401,6 +4427,14 @@ const server = Bun.serve(scopeServe({
       // would be handed a shell.
       if (!terminalScopeAllowed(auth)) {
         return new Response('insufficient_scope: terminal requires sandboxes:write', { status: 403 });
+      }
+      if (auth.role !== 'admin') {
+        const susp = await getOrgSuspension(auth.orgId);
+        if (susp) return new Response('organization is suspended', { status: 403 });
+        if (await isOrgTombstoned(auth.orgId)) return new Response('organization has been deleted', { status: 410 });
+        if (isOverLimit(auth.orgId) || (auth.userId && isUserOverLimit(auth.orgId, auth.userId))) {
+          return new Response('usage limit reached', { status: 402 });
+        }
       }
       // Object-level confinement, for the same short-circuit reason as above: a
       // `sandbox:<id>` key passes the scope check (it IS a sandboxes:write-class

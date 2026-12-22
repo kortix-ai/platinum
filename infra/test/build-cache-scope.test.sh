@@ -23,7 +23,8 @@ bad() { echo "  FAIL $*"; fail=1; }
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 SCOPE=0123456789abcdef
-HOME_DIR=/var/lib/pt-builder
+HOME_DIR="$T/home"
+mkdir -p "$HOME_DIR/storage" "$HOME_DIR/tmp"
 
 S="$T/shims"; mkdir -p "$S"
 cat > "$S/id" <<'EOF'
@@ -44,7 +45,7 @@ mkdir -p "$T/etc" "$T/subid" "$T/cg"
 echo "pt-builder:1:2" > "$T/subid/subuid"; echo "pt-builder:1:2" > "$T/subid/subgid"
 launch() {
   rm -f "$T/log"
-  env PATH="$S:$PATH" LOG="$T/log" PT_ROOTLESS_ETC="$T/etc" PT_SUBID_DIR="$T/subid" \
+  env PATH="$S:$PATH" LOG="$T/log" PT_ROOTLESS_HOME="$HOME_DIR" PT_ROOTLESS_ETC="$T/etc" PT_SUBID_DIR="$T/subid" \
     PT_ROOTLESS_CGROUP_PARENT="$T/no-slice" PT_ROOTLESS_RUNDIR="$T/run" sh "$LAUNCH" "$@" > "$T/out" 2>&1
 }
 rec() { awk -v n="$1" '/^>>> setpriv/{k++} k==n' "$T/log" 2>/dev/null; }  # the n-th drop

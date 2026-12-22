@@ -124,7 +124,7 @@ func fileSHA256(path string) (string, error) {
 // without its disks, and no other image may stand in: the guest's page cache
 // already holds blocks of the one it booted with.
 func guestKmodDiskMissing(cfgPath string) string {
-	b, err := os.ReadFile(cfgPath)
+	b, err := readFileInJailCapped(filepath.Dir(cfgPath), filepath.Base(cfgPath), 4<<20)
 	if err != nil {
 		return ""
 	}

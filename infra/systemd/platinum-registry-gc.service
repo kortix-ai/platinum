@@ -11,6 +11,7 @@
 Description=Platinum Docker Hub mirror garbage-collect
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 Environment=REGISTRY_V2=/var/platinum/data/registry-mirror/docker/registry/v2
 Environment=REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY=/var/platinum/data/registry-mirror

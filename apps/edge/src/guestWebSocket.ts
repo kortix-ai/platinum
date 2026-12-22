@@ -296,6 +296,9 @@ export type FrameEvent =
  * resume(), so nothing past it reaches a client that is not reading (Bun.serve
  * drops sends once its buffer is full).
  */
+export const MAX_MESSAGE_FRAGMENTS = 4096;
+const MAX_EARLY_MESSAGES = 4096;
+
 export class ServerFrameReader {
   private head = new Uint8Array(10);
   private headLen = 0;
@@ -449,7 +452,15 @@ export class ServerFrameReader {
       }
       return;
     }
-    this.parts.push(this.cur!); this.partsBytes += this.cur!.byteLength; this.cur = null;
+    if (this.cur!.byteLength > 0) {
+      if (this.parts.length >= MAX_MESSAGE_FRAGMENTS) {
+        this.fail(1009, `guest message exceeded ${MAX_MESSAGE_FRAGMENTS} fragments`);
+        return;
+      }
+      this.parts.push(this.cur!);
+      this.partsBytes += this.cur!.byteLength;
+    }
+    this.cur = null;
     if (!f.fin) return;
     const data = concat(this.parts, this.partsBytes);
     const held = this.partsBytes;
@@ -594,7 +605,7 @@ export function prepareGuestWebSocket(
     // ahead of a close that was decided in the same window.
     const deliver = (text: string | undefined, data: Uint8Array, held: number, beforeClose = false): boolean => {
       if (!client) {
-        if (earlyBytes + data.byteLength > limits.pendingBufferBytes) {
+        if (early.length >= MAX_EARLY_MESSAGES || earlyBytes + data.byteLength > limits.pendingBufferBytes) {
           hold(-held);
           log('[edge-ws] guest pre-accept buffer cap reached');
           sendClose(1009, 'edge pre-accept buffer overflow');

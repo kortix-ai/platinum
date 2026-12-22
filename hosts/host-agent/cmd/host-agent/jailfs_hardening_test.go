@@ -165,6 +165,22 @@ func TestVerifyNoSymlinksInTreeAndGitSourceFlags(t *testing.T) {
 	if !strings.Contains(joined, "core.symlinks=false") {
 		t.Fatalf("git clone missing core.symlinks=false: %s", joined)
 	}
+	if !strings.Contains(joined, "http.followRedirects=false") || !strings.Contains(joined, "protocol.allow=never") {
+		t.Fatalf("git clone missing redirect/protocol restrictions: %s", joined)
+	}
+}
+
+func TestVolPauseFinishClearsForgedVolMetaWhenEmpty(t *testing.T) {
+	snapDir := t.TempDir()
+	forged := filepath.Join(snapDir, volMetaFile)
+	if err := os.WriteFile(forged, []byte(`[{"mount":{"mountId":"m1","volumeId":"v1","orgId":"victim"}}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var s *volPauseState
+	_ = s.finish(snapDir)
+	if _, err := os.Lstat(forged); !os.IsNotExist(err) {
+		t.Fatalf("expected forged vol-meta.json to be removed when no volumes attached, err=%v", err)
+	}
 }
 
 func TestValidTransferHostAndSanitizeGuestReason(t *testing.T) {

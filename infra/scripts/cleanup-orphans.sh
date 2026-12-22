@@ -42,6 +42,12 @@ LIVE_NAMES=$(echo "SELECT DISTINCT regexp_replace(rootfs_path, '^/var/platinum/d
 [ -n "$LIVE_NAMES" ] || { echo "refusing: the live-template query returned nothing (DB unreachable?)"; exit 1; }
 # Always keep _kernel; never an actual template.
 LIVE_NAMES=$(printf "%s\n_kernel" "$LIVE_NAMES" | sort -u)
+# Fail closed if any template name contains unexpected characters (prevents
+# heredoc breakout or grep flag injection on fleet hosts).
+if printf '%s\n' "$LIVE_NAMES" | grep -vqE '^[A-Za-z0-9._-]+$'; then
+  echo "refusing: live template list contains an invalid directory name"
+  exit 1
+fi
 LIVE_TMP=$(mktemp)
 trap 'rm -f "$LIVE_TMP"' EXIT
 printf '%s\n' "$LIVE_NAMES" > "$LIVE_TMP"
@@ -62,7 +68,7 @@ freed=0
 count=0
 for d in /var/platinum/data/templates/*/; do
   name=\$(basename "\$d")
-  if grep -qx "\$name" "\$KEEP_FILE"; then continue; fi
+  if grep -qxF -- "\$name" "\$KEEP_FILE"; then continue; fi
   sz=\$(du -sb "\$d" 2>/dev/null | cut -f1 || echo 0)
   count=\$((count + 1))
   freed=\$((freed + sz))

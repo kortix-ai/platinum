@@ -1728,6 +1728,17 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       if (sub) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['subdir'], message: sub });
       const df = b.dockerfile ? buildPathError(b.dockerfile, sub ? '' : b.subdir ?? '') : null;
       if (df) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['dockerfile'], message: df });
+      try {
+        const u = new URL(b.repo);
+        const h = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+        if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['repo'], message: 'repo must target a public host' });
+        } else if (/^(?:127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|::1$|fc|fd|fe80:|::ffff:)/i.test(h)) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['repo'], message: 'repo must not target a private, loopback, or metadata IP address' });
+        }
+      } catch {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['repo'], message: 'repo must be a valid http(s) URL' });
+      }
     }).parse(await c.req.json());
 
     const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c);

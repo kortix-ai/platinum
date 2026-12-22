@@ -191,12 +191,16 @@ type handoffProc struct {
 // a stale one from another agent — and because an orphan is then obviously
 // attributable.
 func handoffStatePath() string {
-	name := fmt.Sprintf("pt-agent-handoff-%d.json", os.Getpid())
-	if f, err := os.OpenFile(filepath.Join("/run", name), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
-		_ = f.Close()
-		return filepath.Join("/run", name)
+	pattern := fmt.Sprintf("pt-agent-handoff-%d-*.json", os.Getpid())
+	for _, dir := range []string{"/run", "/tmp"} {
+		if f, err := os.CreateTemp(dir, pattern); err == nil {
+			p := f.Name()
+			_ = f.Chmod(0o600)
+			_ = f.Close()
+			return p
+		}
 	}
-	return filepath.Join("/tmp", name)
+	return filepath.Join("/tmp", fmt.Sprintf("pt-agent-handoff-%d.json", os.Getpid()))
 }
 
 // captureHandoffState freezes the registry. Called with the execve imminent:
@@ -656,7 +660,7 @@ func stageIntoInstallDir(staged, installPath, wantSHA string) (renameFrom string
 		return fail(fmt.Errorf("copy into %s: %w", dir, err))
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, wantSHA) {
-		return fail(fmt.Errorf("staged file changed during install: copied %s, verified %s", got, strings.ToLower(wantSHA)))
+		return fail(fmt.Errorf("staged file changed during install (sha256 mismatch): copied %s, expected %s", got, strings.ToLower(wantSHA)))
 	}
 	// fsync before the rename, not after. rename(2) is atomic with respect to
 	// the directory entry, NOT to the file's contents: without this, a host
@@ -784,13 +788,21 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 	if why := upgradeFreezeBlock(); why != "" {
 		return resp{OK: false, Error: why + "; retry the upgrade after it thaws"}, nil, nil
 	}
-	newVersion, err := verifyStagedAgent(r.Path, r.SHA256)
-	if err != nil {
-		return resp{OK: false, Error: err.Error()}, nil, nil
-	}
 	self, err := agentInstallPath()
 	if err != nil {
 		return resp{OK: false, Error: "cannot resolve own path: " + err.Error()}, nil, nil
+	}
+	// Copy and hash into the root-owned install dir BEFORE running the
+	// --version probe so a local non-root user cannot race-swap a binary staged
+	// in /tmp between digest verification and exec.
+	renameFrom, dropTemp, err := stageIntoInstallDir(r.Path, self, r.SHA256)
+	if err != nil {
+		return resp{OK: false, Error: err.Error()}, nil, nil
+	}
+	newVersion, err := verifyStagedAgent(renameFrom, r.SHA256)
+	if err != nil {
+		dropTemp()
+		return resp{OK: false, Error: err.Error()}, nil, nil
 	}
 
 	listenerFD, err := findVsockListenerFD()
@@ -834,22 +846,14 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 	}
 	blob, err := json.Marshal(preflight)
 	if err != nil {
+		dropTemp()
 		undo()
 		return resp{OK: false, Error: "serialize state: " + err.Error()}, nil, nil
 	}
 	if err := os.WriteFile(statePath, blob, 0o600); err != nil {
+		dropTemp()
 		undo()
 		return resp{OK: false, Error: "write state: " + err.Error()}, nil, nil
-	}
-	// Materialize the rename source. This is the FIRST thing written next to the
-	// live binary, and it happens only now, after verification, after the state
-	// capture and after the state file: a failure to serialize state must leave
-	// the install directory untouched, and a rejected upgrade must never have
-	// put a file there at all.
-	renameFrom, dropTemp, err := stageIntoInstallDir(r.Path, self, r.SHA256)
-	if err != nil {
-		undo()
-		return resp{OK: false, Error: "install: " + err.Error()}, nil, nil
 	}
 	// rename(2): atomic, and the only way to replace a RUNNING binary. Writing
 	// over it in place returns ETXTBSY.

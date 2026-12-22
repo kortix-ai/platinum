@@ -6,6 +6,7 @@ StartLimitIntervalSec=300
 StartLimitBurst=10
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=simple
 User=platinum
 Group=platinum

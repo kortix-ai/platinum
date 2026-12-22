@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -33,6 +34,7 @@ import (
 	"unicode"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
@@ -811,20 +813,52 @@ var gitCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 // commit it is exactly that commit, whatever the branch holds by now; without
 // one, the tip of ref, or of the default branch when ref is empty.
 func gitSourceCommands(repo, ref, commit, dir string) [][]string {
+	httpFlags := []string{"-c", "core.symlinks=false"}
+	if strings.HasPrefix(repo, "http://") || strings.HasPrefix(repo, "https://") {
+		httpFlags = append(httpFlags,
+			"-c", "http.followRedirects=false",
+			"-c", "protocol.allow=never",
+			"-c", "protocol.https.allow=always",
+			"-c", "protocol.http.allow=always",
+		)
+	}
 	if !gitCommit.MatchString(commit) {
-		clone := []string{"git", "-c", "core.symlinks=false", "clone", "--depth", "1", "--single-branch"}
+		clone := append([]string{"git"}, httpFlags...)
+		clone = append(clone, "clone", "--depth", "1", "--single-branch")
 		if ref != "" {
 			clone = append(clone, "--branch", ref)
 		}
 		return [][]string{append(clone, "--", repo, dir)}
 	}
+	fetch := append([]string{"git", "-C", dir}, httpFlags...)
+	fetch = append(fetch, "fetch", "--depth", "1", "origin", commit)
 	return [][]string{
 		{"git", "init", "--quiet", "--", dir},
 		{"git", "-C", dir, "config", "core.symlinks", "false"},
 		{"git", "-C", dir, "remote", "add", "--", "origin", repo},
-		{"git", "-C", dir, "fetch", "--depth", "1", "origin", commit},
+		fetch,
 		{"git", "-C", dir, "-c", "core.symlinks=false", "checkout", "--quiet", "--detach", commit},
 	}
+}
+
+func validatePublicGitRepo(ctx context.Context, repo string) error {
+	u, err := url.Parse(repo)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return fmt.Errorf("%s: git repository URL must use http:// or https://", containerfileRefusedPrefix)
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(rctx, "ip", u.Hostname())
+	if err != nil || len(ips) == 0 {
+		return fmt.Errorf("%s: git host %q could not be resolved", containerfileRefusedPrefix, u.Hostname())
+	}
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if err := egresspolicy.CheckDialable(ip); err != nil || !egresspolicy.IsPublicAddr(ip) {
+			return fmt.Errorf("%s: git host %q resolves to a non-public address", containerfileRefusedPrefix, u.Hostname())
+		}
+	}
+	return nil
 }
 
 // verifyNoSymlinksInTree refuses any symlink inside a cloned repository before
@@ -858,8 +892,10 @@ func missingDockerfile(dfPath, name, where string) error {
 // podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
 func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile, token string, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
-	if !testing.Testing() && !strings.HasPrefix(repo, "https://") && !strings.HasPrefix(repo, "http://") {
-		return "", fmt.Errorf("%s: git repository URL must use http:// or https://", containerfileRefusedPrefix)
+	if !testing.Testing() {
+		if err := validatePublicGitRepo(ctx, repo); err != nil {
+			return "", err
+		}
 	}
 	// Prune after our own slot release (LIFO) — see buildTemplateFromContext.
 	defer prunePodmanImages()

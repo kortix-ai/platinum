@@ -1939,6 +1939,10 @@ async function writableVolume(ctx: Ctx, opening = false) {
   // remember read the same one, not one more each.
   const vol = await ctx.volume();
   if (!vol) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
+  const confined = scopedVolumeIds(a.scopes);
+  if (confined.length && !confined.includes(vol.id)) {
+    throw new S3Err(403, 'AccessDenied', 'this API key is not scoped to this volume');
+  }
   return vol;
 }
 

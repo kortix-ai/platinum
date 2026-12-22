@@ -8,6 +8,7 @@ After=network-online.target postgresql.service
 Wants=network-online.target
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=simple
 EnvironmentFile=/etc/platinum.env
 # Per-NODE overrides. /etc/platinum.env is rendered from ONE encrypted lane

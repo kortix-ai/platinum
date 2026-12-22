@@ -10,6 +10,7 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=simple
 User=platinum
 Group=platinum

@@ -4,6 +4,7 @@ After=foundationdb.service
 OnFailure=platinum-fdb-backup-expire-alert.service
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 # The bucket and its keys come from /etc/platinum/fdb-backup.env (root, 0600),
 # which the script reads itself.

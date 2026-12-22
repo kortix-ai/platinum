@@ -6,6 +6,7 @@ Wants=network-online.target
 OnFailure=platinum-cas-gc-alert.service
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 # The sweep used to run inside the control plane and, at prod size, pinned the
 # API's event loop (2026-09-29: API p50 38 ms -> 3 s). Here it has its own

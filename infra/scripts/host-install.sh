@@ -254,11 +254,13 @@ cd "$REPO_DIR"
 # Ubuntu 24.04's libext2fs (1.47.0) lacks ext2fs_set_dtime, so the host's own
 # toolchain cannot build it; fall back to the Debian trixie container CI and
 # build-host-binaries.sh use (libext2fs 1.47.2), on the podman installed above.
+_pt_volfs_tmp=$(mktemp -d)
+chmod 0700 "$_pt_volfs_tmp"
 pt_volfs_build() {
-  make -s -C hosts/host-agent/cmd/pt-volfs OUT=/tmp/pt-volfs 2>/dev/null && return 0
+  make -s -C hosts/host-agent/cmd/pt-volfs OUT="$_pt_volfs_tmp/pt-volfs" 2>/dev/null && return 0
   _img=mirror.gcr.io/library/debian:trixie-slim
   PULL_WITH=podman bash infra/scripts/pull-public-image.sh "$_img" || return 1
-  podman run --rm -v "$REPO_DIR/hosts/host-agent/cmd/pt-volfs":/src:ro -v /tmp:/out "$_img" sh -ec '
+  podman run --rm -v "$REPO_DIR/hosts/host-agent/cmd/pt-volfs":/src:ro -v "$_pt_volfs_tmp":/out "$_img" sh -ec '
     apt-get update -qq >/dev/null
     apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev >/dev/null
     cp /src/main.c /src/Makefile /tmp/ && make -s -C /tmp OUT=/out/pt-volfs' >/dev/null 2>&1
@@ -267,13 +269,13 @@ pt_volfs_build() {
   return $_rc
 }
 if pt_volfs_build \
-    && install -m 0755 /tmp/pt-volfs /usr/local/bin/pt-volfs \
+    && install -m 0755 "$_pt_volfs_tmp/pt-volfs" /usr/local/bin/pt-volfs \
     && /usr/local/bin/pt-volfs --version >/dev/null 2>&1; then
   log "   pt-volfs: installed (volumes enabled)"
 else
   log "   WARNING: pt-volfs did not build; this host will not take sandboxes with volumes"
 fi
-rm -f /tmp/pt-volfs
+rm -rf "$_pt_volfs_tmp"
 
 # Guest kernel. The host-agent self-test refuses to go 'ready' without it, so
 # fetch it HERE (was missing → every fresh host stuck in 'verifying'). Default =

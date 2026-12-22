@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -80,7 +81,7 @@ func handleStageFiles(c net.Conn, r req) {
 		if err != nil {
 			fail(i, err)
 			if _, err := io.CopyN(io.Discard, c, sf.Size); err != nil {
-				stageAbort(written)
+				stageAbort(r.Root, written)
 				_ = writeJSON(c, resp{OK: false, Error: err.Error()})
 				return
 			}
@@ -89,14 +90,14 @@ func handleStageFiles(c net.Conn, r req) {
 		werr, connErr := stageCopy(f, c, sf)
 		if connErr != nil {
 			f.Close()
-			_ = os.Remove(sf.Path)
-			stageAbort(written)
+			stageRemove(r.Root, sf.Path)
+			stageAbort(r.Root, written)
 			_ = writeJSON(c, resp{OK: false, Error: connErr.Error()})
 			return
 		}
 		if werr != nil {
 			f.Close()
-			_ = os.Remove(sf.Path)
+			stageRemove(r.Root, sf.Path)
 			fail(i, werr)
 			continue
 		}
@@ -120,7 +121,7 @@ func handleStageFiles(c net.Conn, r req) {
 	wg.Wait()
 	for k, err := range errs {
 		if err != nil {
-			_ = os.Remove(r.Files[writtenIdx[k]].Path)
+			stageRemove(r.Root, r.Files[writtenIdx[k]].Path)
 			fail(writtenIdx[k], err)
 		}
 	}
@@ -131,7 +132,7 @@ func handleStageFiles(c net.Conn, r req) {
 		// only after that removal: nothing would ever rename or remove those.
 		for k, i := range writtenIdx {
 			if errs[k] == nil {
-				_ = os.Remove(r.Files[i].Path)
+				stageRemove(r.Root, r.Files[i].Path)
 			}
 		}
 	}
@@ -228,30 +229,37 @@ func stageFinish(f *os.File, sf stagedCopy) error {
 		if err := unix.Fchmod(fd, mode); err != nil {
 			return err
 		}
+		if sf.MtimeNs != 0 {
+			ts := [2]unix.Timespec{{Sec: 0, Nsec: unix.UTIME_OMIT}, unix.NsecToTimespec(sf.MtimeNs)}
+			if _, _, errno := unix.Syscall6(unix.SYS_UTIMENSAT, uintptr(fd), 0, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0); errno != 0 {
+				return errno
+			}
+		}
 		return f.Sync()
 	}()
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
-	if err != nil {
-		return err
+	return err
+}
+
+// stageRemove unlinks path while preserving r.Root symlink containment.
+func stageRemove(root, path string) {
+	if root == "" {
+		_ = os.Remove(path)
+		return
 	}
-	if sf.MtimeNs != 0 {
-		ts := []unix.Timespec{{Sec: 0, Nsec: unix.UTIME_OMIT}, unix.NsecToTimespec(sf.MtimeNs)}
-		if err := unix.UtimesNanoAt(unix.AT_FDCWD, sf.Path, ts, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			return err
-		}
+	if d, err := beneathDir(root, path, false); err == nil {
+		_ = d.remove(path)
+		d.close()
 	}
-	return nil
 }
 
 // stageAbort drops what a broken call already wrote.
-func stageAbort(files []*os.File) {
+func stageAbort(root string, files []*os.File) {
 	for _, f := range files {
 		name := f.Name()
 		f.Close()
-		if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-			continue
-		}
+		stageRemove(root, name)
 	}
 }

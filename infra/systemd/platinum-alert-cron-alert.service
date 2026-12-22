@@ -6,6 +6,7 @@ Description=Platinum alert-cron failure alert
 # broken" (bad DATABASE_URL, missing bun, an unhandled throw).
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 # PT_ONFAILURE_URL comes from the lane profile, /etc/platinum.env, rendered
 # onto every control plane. Without it this unit had no URL on any control
