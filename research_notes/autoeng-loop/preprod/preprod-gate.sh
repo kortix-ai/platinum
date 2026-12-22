@@ -137,6 +137,20 @@ if [ -z "${GIGA_DIR:-}" ]; then
   # ~35 MB; a tree staged before this (apps/web present, apps/api absent) is staged again.
   API=""
   git -C "$REPO" cat-file -e "$GIGA_TREE:apps/api/src" 2>/dev/null && API=" apps/api/src"
+  # ...and what `bun install --frozen-lockfile` in apps/api reads (its patchedDependencies included), for checks
+  # that bundle a candidate test file (checks_db_zombie_evidence.py, checks_metadata_evidence.py: #4785, #4808).
+  # 2026-12-21: without them the gates on 2108641a6, 658544128 and 2c67446ba failed Tests and Features with
+  # "candidate dependencies did not install: Bun could not find a package.json file". A tree staged before this
+  # (apps/api/src present, apps/api/package.json absent) is staged again.
+  APIPKG=""
+  if [ -n "$API" ]; then
+    # apps/api's postinstall installs and builds ../../packages/sdk-ts and installs ../../packages/mcp, which needs
+    # file:../captcha-turnstile: without them the install exits 1 after the dependencies are in ("failed to change
+    # directory to .../packages/sdk-ts", then 'Could not find folder "file:../captcha-turnstile"').
+    for f in apps/api/package.json apps/api/bun.lock apps/api/patches apps/api/tsconfig.json packages/sdk-ts packages/mcp packages/captcha-turnstile; do
+      git -C "$REPO" cat-file -e "$GIGA_TREE:$f" 2>/dev/null && APIPKG="$APIPKG $f"
+    done
+  fi
   # Sources a light check runs (pr-dynamic.py CHECK_SOURCES: checks_ptxp_housekeeping.py runs ptxp's pace.sh,
   # rebuildable.sh and cleanup.sh). 2026-12-11: without them the gate on 24b6b1ce7 failed ptxp.housekeeping.*.
   PTXP=""
@@ -146,9 +160,9 @@ if [ -z "${GIGA_DIR:-}" ]; then
   # FileNotFoundError (hosts/host-agent) and failed Tests and Features. ~15 MB; an older tree is staged again.
   HA=""
   git -C "$REPO" cat-file -e "$GIGA_TREE:hosts/host-agent" 2>/dev/null && HA=" hosts/host-agent"
-  GIGA_PATHS="$GIGA_PATHS$WEB$API$PTXP$HA"
+  GIGA_PATHS="$GIGA_PATHS$WEB$API$APIPKG$PTXP$HA"
   git -C "$REPO" archive --format=tar "$GIGA_TREE" $GIGA_PATHS | bench "set -e; T=$GIGA_ROOT; G=$GIGA_DIR
-    if [ ! -f \$G/giga.py ] || { [ -n '$WEB' ] && [ ! -d \$T/apps/web ]; } || { [ -n '$API' ] && [ ! -d \$T/apps/api/src ]; } || { [ -n '$PTXP' ] && [ ! -d \$T/ptxp/crates/ptxp/src ]; } || { [ -n '$HA' ] && [ ! -d \$T/hosts/host-agent ]; }; then rm -rf \$T.stage && mkdir -p \$T.stage && tar -x -C \$T.stage
+    if [ ! -f \$G/giga.py ] || { [ -n '$WEB' ] && [ ! -d \$T/apps/web ]; } || { [ -n '$API' ] && [ ! -d \$T/apps/api/src ]; } || { [ -n '$APIPKG' ] && [ ! -f \$T/apps/api/package.json ]; } || { [ -n '$PTXP' ] && [ ! -d \$T/ptxp/crates/ptxp/src ]; } || { [ -n '$HA' ] && [ ! -d \$T/hosts/host-agent ]; }; then rm -rf \$T.stage && mkdir -p \$T.stage && tar -x -C \$T.stage
       rm -rf \$T && mkdir -p \$T/verify && mv \$T.stage/verify/giga \$G && mv \$T.stage/verify/compat \$G/compat
       [ ! -d \$T.stage/packages ] || mv \$T.stage/packages \$T/packages
       for d in apps docs skills ptxp reports hosts; do [ ! -e \$T.stage/\$d ] || mv \$T.stage/\$d \$T/\$d; done
