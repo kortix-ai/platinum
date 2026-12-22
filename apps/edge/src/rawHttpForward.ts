@@ -29,6 +29,7 @@ export const MAX_RESPONSE_HEADER_NAMES = 256;
 // Header lines in all, set-cookie aside: one name repeated is quadratic too (Bun
 // joins the values into one growing string), 200,000 "x: v" lines took 1.3 s.
 export const MAX_RESPONSE_HEADER_LINES = 1024;
+export const MAX_SET_COOKIE_HEADERS = 2048;
 /**
  * Guest responses are pull-coupled to the client: once this many bytes are
  * queued for a client that is not reading, the guest socket is paused until
@@ -473,11 +474,16 @@ export function forwardViaRawSocketInner(opts: {
       let upstreamLength = -1;
       const names = new Set<string>();
       let headerLines = 0;
+      let setCookieLines = 0;
       for (let i = 1; i < lines.length; i++) {
         const colon = lines[i].indexOf(':');
         if (colon < 0) continue;
         const key = lines[i].slice(0, colon).trim().toLowerCase();
-        if (key !== 'set-cookie' && (names.add(key).size > MAX_RESPONSE_HEADER_NAMES || ++headerLines > MAX_RESPONSE_HEADER_LINES)) {
+        if (key === 'set-cookie') {
+          if (++setCookieLines > MAX_SET_COOKIE_HEADERS) {
+            return fail('upstream-too-many-headers'), true;
+          }
+        } else if (names.add(key).size > MAX_RESPONSE_HEADER_NAMES || ++headerLines > MAX_RESPONSE_HEADER_LINES) {
           return fail('upstream-too-many-headers'), true;
         }
         const value = lines[i].slice(colon + 1).trim();

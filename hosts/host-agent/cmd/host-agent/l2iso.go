@@ -307,16 +307,26 @@ func addTapBindings(tap string, binds ...l2iso.Binding) {
 	var adds []tapBindingAdd
 	for _, b := range binds {
 		if b.IP != "" {
+			if err := l2iso.ValidateElem(l2iso.SetTapIP, l2iso.Elem{Tap: tap, Val: b.IP}); err != nil {
+				log.Printf("[host-agent] WARN l2iso: refusing invalid tap_ip binding: %v", err)
+				continue
+			}
 			adds = append(adds, tapBindingAdd{l2iso.SetTapIP, b.IP})
 		}
 		if b.MAC != "" {
+			if err := l2iso.ValidateElem(l2iso.SetTapMAC, l2iso.Elem{Tap: tap, Val: b.MAC}); err != nil {
+				log.Printf("[host-agent] WARN l2iso: refusing invalid tap_mac binding: %v", err)
+				continue
+			}
 			adds = append(adds, tapBindingAdd{l2iso.SetTapMAC, b.MAC})
 		}
 		// The IPv6 address is derived, never allocated, so it is bound for every
 		// TAP whether or not this guest was given IPv6: an unused binding permits
 		// nothing the guest could not already do with its IPv4 one.
 		if v6, ok := l2iso.GuestIP6(b.IP); ok {
-			adds = append(adds, tapBindingAdd{l2iso.SetTapIP6, v6})
+			if err := l2iso.ValidateElem(l2iso.SetTapIP6, l2iso.Elem{Tap: tap, Val: v6}); err == nil {
+				adds = append(adds, tapBindingAdd{l2iso.SetTapIP6, v6})
+			}
 		}
 	}
 	if len(adds) == 0 {
@@ -359,6 +369,34 @@ func stageTapBindings(tap string, binds ...l2iso.Binding) {
 	// The new TAP's address is pinned now: the flood guard can drop for it
 	// without waiting for its next self-heal.
 	wakeFloodPin()
+}
+
+// removeTapBindings deletes specific temporary bindings (such as a template's
+// baked IP/MAC after a warm clone has moved onto its new IP) in one nft batch
+// so the baked address cannot bypass newIP's egress/metering rules until the
+// next 60 s reconcile tick.
+func removeTapBindings(tap string, binds ...l2iso.Binding) {
+	if tap == "" || len(binds) == 0 {
+		return
+	}
+	var dels []nftDelete
+	for _, b := range binds {
+		if b.IP != "" && l2iso.ValidateElem(l2iso.SetTapIP, l2iso.Elem{Tap: tap, Val: b.IP}) == nil {
+			dels = append(dels, nftDelete{argv: l2iso.DelElementArgs(l2iso.SetTapIP, l2iso.Elem{Tap: tap, Val: b.IP})})
+		}
+		if b.MAC != "" && l2iso.ValidateElem(l2iso.SetTapMAC, l2iso.Elem{Tap: tap, Val: b.MAC}) == nil {
+			dels = append(dels, nftDelete{argv: l2iso.DelElementArgs(l2iso.SetTapMAC, l2iso.Elem{Tap: tap, Val: b.MAC})})
+		}
+		if v6, ok := l2iso.GuestIP6(b.IP); ok && l2iso.ValidateElem(l2iso.SetTapIP6, l2iso.Elem{Tap: tap, Val: v6}) == nil {
+			dels = append(dels, nftDelete{argv: l2iso.DelElementArgs(l2iso.SetTapIP6, l2iso.Elem{Tap: tap, Val: v6})})
+		}
+	}
+	if len(dels) == 0 {
+		return
+	}
+	l2Mu.LockBehindStarts()
+	defer l2Mu.Unlock()
+	applyNftDeletes(dels)
 }
 
 // releaseTapBindings removes the TAP declaration and nft elements atomically

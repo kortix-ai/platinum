@@ -13050,32 +13050,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }, 409);
     }
     {
-      const sig = String((snapRow as any).manifestSignature ?? '');
-      const { verify: sigVerify, isRequired } = await import('../snapshotSig');
-      const required = isRequired();
-      if (sig === 'unsigned-v1') {
-        if (required) return c.json({ error: 'snapshot is unsigned and PT_SIG_REQUIRED=1', snapshot_id: snapId }, 409);
-        console.warn(`[restore] snapshot ${snapId} has no signature (PT_SIG_REQUIRED=0); booting anyway`);
-      } else {
-        try {
-          const env = JSON.parse(sig) as any;
-          // Reconstruct the canonical signed payload from envelope.{ts,
-          // manifest_hash} + the row's sandbox_id/snapshot_id/size — these
-          // are the fields sign() hashed. Drift in any of them flips the
-          // verify to false, which is the whole point.
-          const v = sigVerify({
-            v: 1, sandbox_id: id, snapshot_id: snapId,
-            manifest_hash: env.manifest_hash, size_bytes: snapRow.sizeBytes ?? 0,
-            ts: env.ts,
-          }, env);
-          if (!v.ok) {
-            if (required) return c.json({ error: 'snapshot signature invalid', detail: v.reason, snapshot_id: snapId }, 409);
-            console.warn(`[restore] snapshot ${snapId} signature invalid (${v.reason}); booting anyway`);
-          }
-        } catch (e: any) {
-          if (required) return c.json({ error: 'snapshot signature unparseable', detail: e.message }, 409);
-          console.warn(`[restore] snapshot ${snapId} signature unparseable: ${e.message}`);
-        }
+      const { verifySnapshotRow } = await import('../snapshotSig');
+      const v = verifySnapshotRow(snapRow as any, id, 'restore');
+      if (!v.ok) {
+        return c.json({ error: v.error, ...(v.detail ? { detail: v.detail } : {}), snapshot_id: snapId }, 409);
       }
     }
 
@@ -13158,16 +13136,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be cloned from memory; detach its volumes first', { mounts: blocking });
     }
     let snapId = body.snapshot_id;
+    let snapRowForSig: any;
     if (!snapId) {
       const [latest] = await (ahead ? ahead.snapshot! : db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt)).limit(1));
       if (!latest) return c.json({ error: 'no snapshot to clone from' }, 404);
       snapId = latest.id;
+      snapRowForSig = latest;
     } else {
       // A caller-supplied snapshot_id must belong to THIS sandbox (snapshots
       // have no orgId — ownership is via the parent sandbox). Reject foreign ids.
       const [own] = await (ahead ? ahead.snapshot! : db.select().from(snapshots)
         .where(and(eq(snapshots.id, snapId), eq(snapshots.sandboxId, id))).limit(1));
       if (!own) return c.json({ error: 'snapshot not found for this sandbox' }, 404);
+      snapRowForSig = own;
+    }
+    {
+      const { verifySnapshotRow } = await import('../snapshotSig');
+      const v = verifySnapshotRow(snapRowForSig, id, 'clone');
+      if (!v.ok) return c.json({ error: v.error, ...(v.detail ? { detail: v.detail } : {}), snapshot_id: snapId }, 409);
     }
 
     const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, sbx.hostId!, { clonedFrom: id, snapshotId: snapId }, { ahead });
@@ -13246,6 +13232,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     if (host.state !== 'ready') {
       return err(c, 503, 'snapshot_host_unavailable', 'the host that holds this snapshot is not available right now; retry later', { retryable: true });
+    }
+    {
+      const { verifySnapshotRow } = await import('../snapshotSig');
+      const v = verifySnapshotRow(snap as any, sbx.id, 'from-snapshot');
+      if (!v.ok) return c.json({ error: v.error, ...(v.detail ? { detail: v.detail } : {}), snapshot_id: snapId }, 409);
     }
     // Unlike clone, no volume_busy refusal: a user snapshot is a disk image only,
     // and a sandbox booted from it carries none of the source's mounts.

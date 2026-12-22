@@ -507,6 +507,13 @@ func AntispoofRules(mode Mode) []string {
 		fmt.Sprintf("iifname %q ether type ip6 ip6 saddr != { ::, fe80::/10 } meta iifname . ip6 saddr != @%s counter name %s%s",
 			TapPrefix, SetTapIP6, CounterSpoofIP6, verdict),
 		// The IPv6 ARP reply. Without it a guest can advertise another guest's
+		// RFC 6980 / 7113: valid Neighbor Discovery never uses IPv6 extension
+		// headers. On the bridge hook `icmpv6` matches only the immediate
+		// ip6 nexthdr, so drop guest packets carrying extension headers (0 Hop-by-Hop,
+		// 43 Routing, 44 Fragment, 60 Destination Options) toward link-local,
+		// multicast, or the gateway before ND inspection.
+		fmt.Sprintf("iifname %q ether type ip6 ip6 nexthdr { 0, 43, 44, 60 } ip6 daddr { ff02::/16, fe80::/10, %s } counter name %s%s",
+			TapPrefix, GatewayIP6, CounterSpoofND, verdict),
 		// address with its own MAC and the host sends that guest's replies to it.
 		fmt.Sprintf("iifname %q icmpv6 type nd-neighbor-advert icmpv6 taddr != fe80::/10 meta iifname . icmpv6 taddr != @%s counter name %s%s",
 			TapPrefix, SetTapIP6, CounterSpoofND, verdict),
@@ -588,6 +595,57 @@ type Binding struct {
 type Elem struct {
 	Tap string
 	Val string
+}
+
+// ValidateTapName reports whether tap is a safe Linux ifname for nft/ip rules.
+func ValidateTapName(tap string) error {
+	if len(tap) == 0 || len(tap) > 15 {
+		return fmt.Errorf("l2iso: invalid tap name length %q", tap)
+	}
+	for i := 0; i < len(tap); i++ {
+		c := tap[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			return fmt.Errorf("l2iso: invalid tap name character in %q", tap)
+		}
+	}
+	return nil
+}
+
+// ValidateElem verifies that an nft bridge set element cannot inject syntax
+// into `nft -f -` scripts.
+func ValidateElem(set string, e Elem) error {
+	if err := ValidateTapName(e.Tap); err != nil {
+		return err
+	}
+	switch set {
+	case SetTapIP:
+		a, err := netip.ParseAddr(e.Val)
+		if err != nil || !a.Is4() {
+			return fmt.Errorf("l2iso: invalid ipv4 %q", e.Val)
+		}
+	case SetTapIP6:
+		a, err := netip.ParseAddr(e.Val)
+		if err != nil || !a.Is6() {
+			return fmt.Errorf("l2iso: invalid ipv6 %q", e.Val)
+		}
+	case SetTapMAC:
+		if len(e.Val) != 17 {
+			return fmt.Errorf("l2iso: invalid mac %q", e.Val)
+		}
+		for i := 0; i < 17; i++ {
+			c := e.Val[i]
+			if i%3 == 2 {
+				if c != ':' {
+					return fmt.Errorf("l2iso: invalid mac %q", e.Val)
+				}
+			} else if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return fmt.Errorf("l2iso: invalid mac %q", e.Val)
+			}
+		}
+	default:
+		return fmt.Errorf("l2iso: unsupported set %q", set)
+	}
+	return nil
 }
 
 // AddElementArgs returns the `nft` argv (without the leading "nft") that adds

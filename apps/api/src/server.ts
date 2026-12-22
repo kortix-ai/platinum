@@ -1954,7 +1954,11 @@ app.use('/api/auth/organization/*', async (c: any, next: any) => {
   // An invitation's id is its accept code, so the list of an org's invitations
   // is for its owners and admins only (as GET /v1/auth/orgs/invites): to any
   // member it handed out the code of a pending admin invite.
-  if ((m === 'GET' || m === 'HEAD') && new URL(c.req.url).pathname.endsWith('/organization/list-invitations')) {
+  const normSegs = (() => {
+    try { return decodeURIComponent(new URL(c.req.url).pathname).split('/').filter(Boolean); }
+    catch { return new URL(c.req.url).pathname.split('/').filter(Boolean); }
+  })();
+  if ((m === 'GET' || m === 'HEAD') && normSegs.at(-2) === 'organization' && normSegs.at(-1) === 'list-invitations') {
     try {
       const a = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
       const orgId = c.req.query('organizationId') || a?.orgId;
@@ -2541,15 +2545,16 @@ app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 // 401 rather than being told anything about the org.
 const compatTombstoneGate = (vendor: 'e2b' | 'daytona') => async (c: any, next: any) => {
   const m = c.req.method;
-  if (m === 'GET' || m === 'HEAD' || m === 'DELETE') return next();
+  if (m === 'GET' || m === 'HEAD') return next();
   let auth: AuthCtx | null = null;
   try { auth = await authenticateCompat(c.req.raw, vendor); } catch { return next(); }
-  if (auth && auth.role !== 'admin' && await isOrgTombstoned(auth.orgId)) {
+  if (m !== 'DELETE' && auth && auth.role !== 'admin' && await isOrgTombstoned(auth.orgId)) {
     return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
   }
   // Suspension rides along for the same reason the tombstone does: this plane
   // routes around the /v1 middleware entirely, so a freeze that only lived there
-  // would be a freeze any tenant could step around by switching SDKs.
+  // would be a freeze any tenant could step around by switching SDKs. DELETE is
+  // blocked for suspended orgs too (matching /v1/* forensic preservation).
   if (auth && auth.role !== 'admin') {
     const susp = await getOrgSuspension(auth.orgId);
     if (susp) {
@@ -3552,19 +3557,15 @@ app.get('/metrics', async (c) => {
 // every manifest for backward compatibility; pinLocal is false for snapshots
 // the authenticated requesting host neither owns nor holds as a current replica.
 app.post('/internal/gc/chunk-manifests', async (c) => {
-  // liveManifestKeys() is already region-scoped to THIS control plane's
-  // datacenters (casGC.ts), which is what a host in this region needs: its
-  // local sweep is fail-closed, so handing it a manifest it cannot fetch —
-  // another region's template key, resolved against its own regional bucket —
-  // would abort that host's sweep every cycle and it would never reclaim disk
-  // again. Inert in a single-region fleet.
-  // Host identity comes only from the authenticated key binding populated by
-  // authMiddleware. Never accept it from a header/body/query parameter. If the
-  // credential is an admin, bootstrap token, or legacy unbound host key,
-  // localGcHostId returns null and liveManifestKeys retains the previous
-  // conservative all-non-archived pin set.
-  const hostId = localGcHostId(c.get('auth') as AuthCtx | undefined);
-  return c.json({ manifests: await liveManifestKeysForHost(hostId) });
+  const auth = c.get('auth') as AuthCtx | undefined;
+  const hostId = localGcHostId(auth);
+  if (auth?.role === 'host' && !hostId) {
+    return c.json({ error: 'bound host credential required for chunk-manifests' }, 403);
+  }
+  const manifests = await liveManifestKeysForHost(hostId);
+  // A host credential only needs the manifests it pins locally; withholding
+  // other hosts' snapshot manifest keys limits cross-tenant enumeration.
+  return c.json({ manifests: hostId ? manifests.filter((m) => m.pinLocal !== false) : manifests });
 });
 // Manual trigger for the S3 CAS chunk sweep (the global counterpart to the
 // host-agent local cas-gc). dryRun=1 classifies orphans without deleting — run

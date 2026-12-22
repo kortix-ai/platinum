@@ -1141,6 +1141,8 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
         tx.update(hostCommands).set({
           status: body.status, result: body.result, errorMessage: body.errorMessage, finishedAt,
           attempts: sql`${hostCommands.attempts} + 1`,
+          // Scrub transient secret fields inline on completion (0 extra DB round-trips).
+          payload: sql`${hostCommands.payload} - ARRAY['envVars','token','buildEnv','secrets','chatgptLogins']::text[]`,
         }).where(and(
           eq(hostCommands.id, body.commandId),
           eq(hostCommands.hostId, hostId),
@@ -1623,7 +1625,7 @@ async function bootstrapClaimDenied(id: string): Promise<{ status: 409 | 400; er
   // still consulted for keys minted before that column existed, but only when
   // the key actually carries a host scope, so an ordinary org key that happens
   // to be NAMED "host:…" cannot be used to block a real install.
-  const [liveKey] = await db.select({ id: apiKeys.id }).from(apiKeys).where(and(
+  const [liveKey] = await dbGlobal.select({ id: apiKeys.id }).from(apiKeys).where(and(
     isNull(apiKeys.revokedAt),
     or(
       eq(apiKeys.hostId, id),
@@ -1967,6 +1969,25 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!bs && auth?.role === 'host' && auth.hostId !== id) {
       console.warn(`[host-auth] ${auth.hostId ?? 'unbound'} tried to register host id ${id} — 403`);
       return c.json({ error: 'host credential not authorized for this host id' }, 403);
+    }
+    // Reject non-routable/loopback/metadata publicIp and prevent a host from
+    // claiming another active host's publicIp (which would allow vsock-cert SAN
+    // hijacking or CP SSRF via edge-tls / vsock-rpc).
+    if (auth?.role === 'host' && body.publicIp) {
+      const { isDisallowedHostIp } = await import('../net/publicEgress');
+      if (isDisallowedHostIp(body.publicIp)) {
+        console.warn(`[host-auth] ${id} tried to register disallowed publicIp ${body.publicIp} — 400`);
+        return c.json({ error: 'host publicIp must be a valid non-loopback/non-metadata IP address' }, 400);
+      }
+      const [collision] = await db.select({ id: hosts.id }).from(hosts).where(and(
+        eq(hosts.publicIp, body.publicIp),
+        ne(hosts.id, id),
+        ne(hosts.state, 'gone'),
+      )).limit(1);
+      if (collision) {
+        console.warn(`[host-auth] ${id} tried to claim publicIp ${body.publicIp} owned by active host ${collision.id} — 409`);
+        return c.json({ error: `publicIp ${body.publicIp} is already registered to another active host` }, 409);
+      }
     }
     // …and the other half: the guard above was skipped ENTIRELY when a
     // bootstrap token was presented, which left `bs` as the one credential that
@@ -4460,6 +4481,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       errorMessage: body.errorMessage,
       finishedAt,
       attempts: attemptsAfter,
+      // Scrub transient secret fields inline on finalization (0 extra DB round-trips).
+      payload: sql`${hostCommands.payload} - ARRAY['envVars','token','buildEnv','secrets','chatgptLogins']::text[]`,
     }).where(and(
       eq(hostCommands.id, body.commandId),
       eq(hostCommands.hostId, hostId),
@@ -5509,20 +5532,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (r.templateId && ratifiesTemplate) {
       const { templates } = await import('../db/schema');
       const isDone = body.status === 'done';
-      // Best-effort SHA-256 of the produced rootfs so the template's content_hash
-      // field is populated even when the build came in via the host-agent path.
-      let contentHash: string | undefined;
-      if (isDone && r.rootfsPath) {
-        // The rootfs file is created by the template-from-docker.sh script running
-        // as root, so the control-plane user usually can't open() it directly.
-        // Shell out to `sha256sum` via sudo (passwordless in our deploy) — that
-        // works regardless of file ownership.
-        try {
-          const out = Bun.spawnSync(['sudo', '-n', 'sha256sum', r.rootfsPath]).stdout.toString();
-          const m = out.match(/^([0-9a-f]{64})/);
-          if (m) contentHash = m[1];
-        } catch {}
-      }
+      // Accept only a hex-validated digest reported by the builder; never shell out
+      // via `sudo sha256sum` on an untrusted host-reported path (blocks the CP
+      // event loop and exposes a root file hash oracle).
+      const rawDigest = typeof r.rootfsSha256 === 'string' ? r.rootfsSha256
+        : typeof r.manifestSha256 === 'string' ? r.manifestSha256 : '';
+      const contentHash = isDone && /^[0-9a-f]{64}$/i.test(rawDigest) ? rawDigest.toLowerCase() : undefined;
       // Chunked-CAS manifest fields: host-agent uploads the rootfs to S3
       // as content-addressed 1 MiB chunks after a successful build, then
       // hands back the manifest key + size metadata here. We persist them
@@ -5537,7 +5552,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         buildLogs: buildLogsForCompletion(isDone, r.buildLogs, body.errorMessage),
         contentHash: contentHash ?? null,
       };
-      if (isDone && typeof r.manifestS3Key === 'string' && r.manifestS3Key.length > 0) {
+      const validManifestKey = typeof r.manifestS3Key === 'string'
+        && r.manifestS3Key.length > 0
+        && !r.manifestS3Key.includes('..')
+        && !r.manifestS3Key.startsWith('/')
+        && /(?:^|\/)templates\//.test(r.manifestS3Key);
+      if (isDone && validManifestKey) {
         updateSet.manifestS3Key  = r.manifestS3Key;
         // Record WHICH BUCKET the builder actually wrote to, rather than
         // leaving it NULL and letting every future reader resolve it against

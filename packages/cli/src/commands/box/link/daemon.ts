@@ -82,7 +82,9 @@ export async function answer(policy: LinkPolicy, q: LinkRequest, portMap: Map<nu
     case 'fs.write': {
       const p = allowedPath(policy, a.path, true);
       mkdirSync(dirname(p), { recursive: true });
-      writeFileSync(p, Buffer.from(String(a.b64 ?? ''), 'base64'), { mode: a.mode ?? 0o644 });
+      // Strip special mode bits (setuid/setgid/sticky); keep only rwx perms.
+      const rawMode = typeof a.mode === 'number' && Number.isFinite(a.mode) ? (a.mode & 0o777) : 0o644;
+      writeFileSync(p, Buffer.from(String(a.b64 ?? ''), 'base64'), { mode: rawMode || 0o644 });
       return { path: p };
     }
     case 'fs.mkdir': {
@@ -130,7 +132,12 @@ export function notify(title: string, body: string): void {
 
 // ── the daemon ───────────────────────────────────────────────────────────────
 
-export function pidFile(name: string): string { return join(cfgDir(), `link-${name}.pid`); }
+export function pidFile(name: string): string {
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(name) || name === '.' || name === '..') {
+    throw new Error(`invalid box name: ${name}`);
+  }
+  return join(cfgDir(), `link-${name}.pid`);
+}
 export function linkRunning(name: string): boolean {
   try { process.kill(Number(readFileSync(pidFile(name), 'utf8')), 0); return true; } catch { return false; }
 }
@@ -174,8 +181,10 @@ export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
   let t: Transport | null = null;
   const headers = () => ({ 'x-pt-preview-token': t!.token, 'x-pt-link-secret': t!.secret });
 
+  const MAX_FORWARDED_PORTS = 64;
   const forward = (boxPort: number) => {
-    if (listeners.has(boxPort)) return;
+    if (!Number.isInteger(boxPort) || boxPort < 1024 || boxPort > 65535 || boxPort === AGENT_PORT) return;
+    if (listeners.has(boxPort) || listeners.size >= MAX_FORWARDED_PORTS) return;
     const onConn = (sock: Socket) => {
       sock.setNoDelay(true);
       sock.pause();

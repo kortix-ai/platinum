@@ -28,6 +28,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 	"unicode"
 
@@ -303,7 +304,6 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	defer prunePodmanImages()
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
-		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
 		"/opt/platinum/infra/scripts/template-from-docker.sh",
 	}
 	var script string
@@ -601,7 +601,6 @@ func finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint,
 	// inject invm-agent, mkfs.ext4, install at rootfsPath.
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
-		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
 		"/opt/platinum/infra/scripts/template-from-docker.sh",
 	}
 	var script string
@@ -753,7 +752,6 @@ func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name,
 	//    extract + inject invm-agent + mkfs.ext4 path as from-image/from-spec.
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
-		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
 		"/opt/platinum/infra/scripts/template-from-docker.sh",
 	}
 	var script string
@@ -814,7 +812,7 @@ var gitCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 // one, the tip of ref, or of the default branch when ref is empty.
 func gitSourceCommands(repo, ref, commit, dir string) [][]string {
 	if !gitCommit.MatchString(commit) {
-		clone := []string{"git", "clone", "--depth", "1", "--single-branch"}
+		clone := []string{"git", "-c", "core.symlinks=false", "clone", "--depth", "1", "--single-branch"}
 		if ref != "" {
 			clone = append(clone, "--branch", ref)
 		}
@@ -822,10 +820,25 @@ func gitSourceCommands(repo, ref, commit, dir string) [][]string {
 	}
 	return [][]string{
 		{"git", "init", "--quiet", "--", dir},
+		{"git", "-C", dir, "config", "core.symlinks", "false"},
 		{"git", "-C", dir, "remote", "add", "--", "origin", repo},
 		{"git", "-C", dir, "fetch", "--depth", "1", "origin", commit},
-		{"git", "-C", dir, "checkout", "--quiet", "--detach", commit},
+		{"git", "-C", dir, "-c", "core.symlinks=false", "checkout", "--quiet", "--detach", commit},
 	}
+}
+
+// verifyNoSymlinksInTree refuses any symlink inside a cloned repository before
+// root nixpacks inspects it, preventing symlink-based host file disclosure.
+func verifyNoSymlinksInTree(root string) error {
+	return filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s: repository contains symlink %q which is not permitted in nixpacks auto-detection", containerfileRefusedPrefix, strings.TrimPrefix(p, root+string(filepath.Separator)))
+		}
+		return nil
+	})
 }
 
 // missingDockerfile refuses a Dockerfile that is not where the caller said. The
@@ -845,6 +858,9 @@ func missingDockerfile(dfPath, name, where string) error {
 // podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
 func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile, token string, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	if !testing.Testing() && !strings.HasPrefix(repo, "https://") && !strings.HasPrefix(repo, "http://") {
+		return "", fmt.Errorf("%s: git repository URL must use http:// or https://", containerfileRefusedPrefix)
+	}
 	// Prune after our own slot release (LIFO) — see buildTemplateFromContext.
 	defer prunePodmanImages()
 	acquireBuildSlot(templateID)
@@ -932,6 +948,9 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 		}
 	}
 	if _, serr := os.Stat(dfPath); serr != nil {
+		if symErr := verifyNoSymlinksInTree(repoDir); symErr != nil {
+			return logs, symErr
+		}
 		nixpacks, nerr := exec.LookPath("nixpacks")
 		if nerr != nil {
 			return logs, fmt.Errorf("no %s found in the repo and nixpacks is not installed on this host", df)
@@ -1017,7 +1036,6 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 	// 4. Hand the built image to template-from-docker.sh (--skip-pull).
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
-		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
 		"/opt/platinum/infra/scripts/template-from-docker.sh",
 	}
 	var script string

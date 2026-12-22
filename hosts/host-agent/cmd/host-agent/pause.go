@@ -2151,12 +2151,15 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 	}()
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	snapDir := filepath.Join(jailDir, "stop-snap")
-	mb, err := os.ReadFile(filepath.Join(snapDir, "stop-meta.json"))
+	mb, err := readFileInJailCapped(snapDir, "stop-meta.json", 1<<20)
 	if err != nil {
 		return "", fmt.Errorf("read stop-meta: %w", err)
 	}
 	var meta stopSnapMeta
 	if err := json.Unmarshal(mb, &meta); err != nil {
+		return "", err
+	}
+	if err := validateStopSnapMetaNetwork(meta); err != nil {
 		return "", err
 	}
 	// Volume mounts of a memory image reopen at the same node paths before CH
@@ -2550,6 +2553,9 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 	// early is the conservative direction — a marker on a dead VM is
 	// harmless, a missing marker on a live ondemand VM is the bug. The
 	// in-memory resumedOndemand field below covers the no-restart case.
+	if fi, lerr := os.Lstat(ondemandMarkerPath(jailDir)); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		_ = os.Remove(ondemandMarkerPath(jailDir))
+	}
 	if werr := os.WriteFile(ondemandMarkerPath(jailDir), nil, 0644); werr != nil {
 		log.Printf("[host-agent] resume %s: could not persist resumed-ondemand marker (gate still covered in-memory until agent restart): %v", sandboxID, werr)
 	}

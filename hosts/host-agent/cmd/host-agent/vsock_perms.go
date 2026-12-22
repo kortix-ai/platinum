@@ -1,8 +1,8 @@
 package main
 
 import (
-	"os"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"sync"
 )
@@ -22,6 +22,10 @@ var (
 // group only, never to every local user. With no platinum group (a split host,
 // where the control plane comes in through the root vsock-rpc proxy) the
 // socket stays root-only.
+//
+// Operates strictly on a non-symlink S_IFSOCK inside the jail directory via
+// openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) so a compromised VMM cannot
+// redirect chown/chmod onto an arbitrary host file.
 func openVsockSock(sock string) {
 	vsockGIDOnce.Do(func() {
 		if g, err := user.LookupGroup(vsockGroup); err == nil {
@@ -33,8 +37,5 @@ func openVsockSock(sock string) {
 	if vsockGID < 0 {
 		return
 	}
-	if err := os.Chown(sock, -1, vsockGID); err != nil {
-		return
-	}
-	_ = os.Chmod(sock, 0o660)
+	_ = fchownChmodSocketInJail(filepath.Dir(sock), filepath.Base(sock), vsockGID, 0o660)
 }

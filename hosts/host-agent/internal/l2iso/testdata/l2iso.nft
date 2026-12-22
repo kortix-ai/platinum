@@ -25,6 +25,7 @@ add rule bridge pt_l2_v1 antispoof iifname "pt-*" ether type ip meta iifname . i
 add rule bridge pt_l2_v1 antispoof iifname "pt-*" ether type arp meta iifname . arp saddr ip != @tap_ip counter name c_spoof_arp drop
 add rule bridge pt_l2_v1 antispoof iifname "pt-*" meta iifname . ether saddr != @tap_mac counter name c_spoof_mac drop
 add rule bridge pt_l2_v1 antispoof iifname "pt-*" ether type ip6 ip6 saddr != { ::, fe80::/10 } meta iifname . ip6 saddr != @tap_ip6 counter name c_spoof_ip6 drop
+add rule bridge pt_l2_v1 antispoof iifname "pt-*" ether type ip6 ip6 nexthdr { 0, 43, 44, 60 } ip6 daddr { ff02::/16, fe80::/10, fd11:17ec:184c::1 } counter name c_spoof_nd drop
 add rule bridge pt_l2_v1 antispoof iifname "pt-*" icmpv6 type nd-neighbor-advert icmpv6 taddr != fe80::/10 meta iifname . icmpv6 taddr != @tap_ip6 counter name c_spoof_nd drop
 add table inet platinum_filter
 add set inet platinum_filter peer_ips { type ipv4_addr . ipv4_addr ; }

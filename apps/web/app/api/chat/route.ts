@@ -67,9 +67,18 @@ const RATE_WINDOW_MS = Number(process.env.PT_AI_RATE_WINDOW_MS ?? 60_000); // â€
 const ipBuckets = new Map<string, { count: number; resetAt: number }>();
 
 function clientIp(req: Request): string {
+  // Prefer proxy-stamped headers (Vercel / immediate hop) over client-spoofable
+  // leftmost X-Forwarded-For entries.
+  const vercelIp = req.headers.get('x-vercel-forwarded-for');
+  if (vercelIp) return vercelIp.split(',')[0].trim();
+  const realIp = req.headers.get('x-real-ip');
+  if (realIp) return realIp.trim();
   const xff = req.headers.get('x-forwarded-for');
-  if (xff) return xff.split(',')[0].trim();
-  return req.headers.get('x-real-ip') ?? 'local';
+  if (xff) {
+    const hops = xff.split(',').map((s) => s.trim()).filter(Boolean);
+    if (hops.length) return hops[hops.length - 1];
+  }
+  return 'local';
 }
 
 function rateLimit(ip: string): { ok: boolean; retryAfter: number } {
@@ -170,16 +179,37 @@ export async function POST(req: Request) {
     );
   }
 
-  const { messages } = await req.json();
-  const last = [...(messages ?? [])].reverse().find((m: any) => m.role === 'user');
-  const question =
-    typeof last?.content === 'string'
-      ? last.content
-      : (last?.parts ?? []).map((p: any) => p.text ?? '').join(' ');
+  let body: any;
+  try { body = await req.json(); } catch { return Response.json({ error: 'invalid_json' }, { status: 400 }); }
+  const rawMessages = Array.isArray(body?.messages) ? body.messages : [];
+  if (rawMessages.length === 0 || rawMessages.length > 20) {
+    return Response.json({ error: 'invalid_messages', detail: 'messages must contain between 1 and 20 turns' }, { status: 400 });
+  }
+  const MAX_MSG_CHARS = 4000;
+  const MAX_TOTAL_CHARS = 16000;
+  let totalChars = 0;
+  const safeMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  for (const m of rawMessages) {
+    if (m?.role !== 'user' && m?.role !== 'assistant') {
+      return Response.json({ error: 'invalid_role', detail: 'only user and assistant roles are allowed' }, { status: 400 });
+    }
+    const content =
+      typeof m.content === 'string'
+        ? m.content
+        : Array.isArray(m.parts)
+          ? m.parts.map((p: any) => (typeof p?.text === 'string' ? p.text : '')).join('')
+          : '';
+    if (content.length > MAX_MSG_CHARS || (totalChars += content.length) > MAX_TOTAL_CHARS) {
+      return Response.json({ error: 'message_too_long' }, { status: 413 });
+    }
+    safeMessages.push({ role: m.role, content });
+  }
+  const userMessages = safeMessages.filter((m) => m.role === 'user');
+  const question = userMessages.at(-1)?.content ?? '';
 
   // Firm deny on "how is it built / what's the stack / internals / source"
-  // before we retrieve or call the model, so it can't improvise an architecture.
-  if (isSensitive(question ?? '')) return textStream(SENSITIVE_REFUSAL);
+  // across ALL user turns so earlier turns cannot smuggle sensitive prompts.
+  if (userMessages.some((m) => isSensitive(m.content))) return textStream(SENSITIVE_REFUSAL);
 
   const { hits, topScore, qTerms } = retrieve(question ?? '', await corpus());
 
@@ -209,13 +239,7 @@ export async function POST(req: Request) {
   const result = streamText({
     model: provider(MODEL),
     system,
-    messages: (messages ?? []).map((m: any) => ({
-      role: m.role,
-      content:
-        typeof m.content === 'string'
-          ? m.content
-          : (m.parts ?? []).map((p: any) => p.text ?? '').join(''),
-    })),
+    messages: safeMessages,
     // The SDK surfaces backend failures as an `error` part on fullStream (the
     // textStream iterator just ends quietly). onError keeps that from also being
     // thrown in the background; we handle it explicitly below.

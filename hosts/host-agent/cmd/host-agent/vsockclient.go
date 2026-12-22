@@ -159,6 +159,14 @@ func dialGuestVsockWithPause(jailDir string, port int, timeout, retryPause time.
 		tries++
 		// Reset per-iteration error so a stale EOF from the previous attempt
 		// doesn't poison the success check on a later attempt — caught us once.
+		// Verify vsock.sock inside jailDir is a real non-symlink socket before
+		// dialing so a compromised VMM cannot redirect host-agent's exec/files/pty
+		// connections to a co-resident victim's vsock.sock.
+		if err := verifySocketInJail(jailDir, "vsock.sock"); err != nil {
+			lastErr = err
+			sleepUntil(deadline, retryPause)
+			continue
+		}
 		var iterErr error
 		conn, err := net.DialTimeout("unix", sockPath, shorter(time.Second, left))
 		if err != nil {
@@ -170,6 +178,12 @@ func dialGuestVsockWithPause(jailDir string, port int, timeout, retryPause time.
 			}
 			sleepUntil(deadline, pause)
 			continue
+		}
+		if uid := expectedCHUIDForJail(jailDir); uid >= 0 {
+			if err := verifyUnixPeerUID(conn, uid); err != nil {
+				conn.Close()
+				return nil, fmt.Errorf("vsock peer verification failed: %w", err)
+			}
 		}
 		conn.SetDeadline(time.Now().Add(shorter(2*time.Second, time.Until(deadline))))
 		if _, err := fmt.Fprintf(conn, "CONNECT %d\n", port); err != nil {

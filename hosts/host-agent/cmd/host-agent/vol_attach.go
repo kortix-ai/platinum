@@ -654,15 +654,21 @@ func volEnsureNode(d vold.Device) error {
 		chownForRunningCH(apiSock, filepath.Dir(d.NodePath))
 		chownForRunningCH(apiSock, d.NodePath)
 	}()
+	volDir := filepath.Dir(d.NodePath)
+	if fi, err := os.Lstat(volDir); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return fmt.Errorf("vol dir %s is not a real directory", volDir)
+		}
+	}
 	want := unix.Mkdev(d.Major, d.Minor)
 	var st unix.Stat_t
-	if err := unix.Stat(d.NodePath, &st); err == nil {
+	if err := unix.Lstat(d.NodePath, &st); err == nil {
 		if st.Mode&unix.S_IFMT == unix.S_IFBLK && uint64(st.Rdev) == want {
 			return nil
 		}
 		_ = os.Remove(d.NodePath)
 	}
-	if err := os.MkdirAll(filepath.Dir(d.NodePath), 0o700); err != nil {
+	if err := os.MkdirAll(volDir, 0o700); err != nil {
 		return err
 	}
 	return unix.Mknod(d.NodePath, unix.S_IFBLK|0o600, int(want))

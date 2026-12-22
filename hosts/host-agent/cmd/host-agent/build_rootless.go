@@ -72,7 +72,7 @@ func rootlessLauncher() (string, error) {
 	if p := os.Getenv("PT_TEMPLATE_BUILDER"); p != "" {
 		dirs = append(dirs, filepath.Dir(p))
 	}
-	dirs = append(dirs, "/home/ubuntu/platinum/infra/scripts", "/opt/platinum/infra/scripts")
+	dirs = append(dirs, "/opt/platinum/infra/scripts", "/home/ubuntu/platinum/infra/scripts")
 	for _, d := range dirs {
 		p := filepath.Join(d, "pt-builder-podman.sh")
 		if _, err := os.Stat(p); err == nil {

@@ -76,6 +76,7 @@ export function maxAgeMsFromEnv(raw: string | undefined, dflt: number): number {
 export type HintPayload = {
   id: string;
   internalIp: string;
+  hostId?: string | null;
   ports?: number[];
   orgId?: string;
   state?: string;

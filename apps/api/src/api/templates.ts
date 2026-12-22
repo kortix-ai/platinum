@@ -2314,6 +2314,11 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
     if ('deny' in scope) return scope.deny;
     const [snap] = await db.select().from(snapshots).where(eq(snapshots.id, body.snapshot_id)).limit(1);
     if (!snap) return c.json({ error: 'snapshot not found' }, 404);
+    {
+      const { verifySnapshotRow } = await import('../snapshotSig');
+      const v = verifySnapshotRow(snap as any, snap.sandboxId ?? undefined, 'template-from-snapshot');
+      if (!v.ok) return c.json({ error: v.error, ...(v.detail ? { detail: v.detail } : {}), snapshot_id: snap.id }, 409);
+    }
     // A snapshot of a sealed browser's sandbox holds that profile's state (browsers/sealedSandbox.ts).
     const { browserSandboxSealed, sealedRefusal } = await import('../browsers/sealedSandbox');
     if (snap.sandboxId && await browserSandboxSealed(snap.sandboxId)) {

@@ -219,6 +219,13 @@ export async function recordEdgeTls(hostId: string, body: unknown, plainPort: nu
   const [h] = rowsOf(await db.execute(sql`SELECT public_ip FROM hosts WHERE id = ${hostId}`)) as Array<{ public_ip: string | null }>;
   if (!h) return { status: 404, body: { error: 'unknown host' } };
   if (!h.public_ip) return { status: 409, body: { error: 'this host has no public address to dial' } };
+  if (!deps.reach) {
+    const { isDisallowedHostIp } = await import('./net/publicEgress');
+    if (isDisallowedHostIp(h.public_ip)) {
+      console.warn(`[edge-tls] ${hostId}: refusing to dial disallowed host address ${h.public_ip}`);
+      return { status: 400, body: { error: 'host public_ip is not a valid dialable host address' } };
+    }
+  }
   const why = await (deps.reach ?? verifyEdgeTlsReachable)(h.public_ip, v.record.port, { ca: v.record.cert, serverName: CP_TLS_NAME });
   if (why) {
     // The detail stays in this log: answered to the host it would tell, from this CP's network

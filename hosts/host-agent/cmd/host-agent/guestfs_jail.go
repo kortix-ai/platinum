@@ -238,10 +238,10 @@ func (e *guestFSJailError) Unwrap() error { return e.err }
 // Seams for the tests.
 var (
 	guestFSAsRoot = func() bool { return os.Geteuid() == 0 }
-	// guestFSOwnerOf is the owner of the file path names (following a link), and
-	// whether it is a regular file; ok false when it cannot be read.
+	// guestFSOwnerOf is the owner of the file path names (without following a
+	// symlink), and whether it is a regular file; ok false when it cannot be read.
 	guestFSOwnerOf = func(path string) (uid, gid int, regular, ok bool) {
-		fi, err := os.Stat(path)
+		fi, err := os.Lstat(path)
 		if err != nil {
 			return 0, 0, false, false
 		}
@@ -251,7 +251,7 @@ var (
 		}
 		return int(st.Uid), int(st.Gid), fi.Mode().IsRegular(), true
 	}
-	guestFSChown     = os.Chown
+	guestFSChown     = os.Lchown
 	guestFSRunJailed = func(t guestFSTool, bin string) ([]byte, error) { return t.jailed(bin) }
 	// guestFSRunHook, when set, runs every e2fsprogs tool in its place.
 	guestFSRunHook func(t guestFSTool) ([]byte, error)
@@ -574,9 +574,11 @@ func guestFSJailEnter(s guestFSJailSpec) error {
 		}
 	}
 	// The image and the script's files, each at its own path and nothing
-	// beside it. Regular files only: a directory would expose its siblings.
+	// beside it. Regular non-symlink files only: a symlink planted in a CH-owned
+	// jail must never cause host root to bind-mount and run e2fsprogs on an
+	// arbitrary host file.
 	for _, b := range s.Binds {
-		if st, err := os.Stat(b.Path); err != nil || !st.Mode().IsRegular() {
+		if st, err := os.Lstat(b.Path); err != nil || !st.Mode().IsRegular() {
 			return fmt.Errorf("%s: not a regular file (%v)", b.Path, err)
 		}
 		dst, err := mountpoint(b.Path)

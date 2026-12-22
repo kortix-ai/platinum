@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -34,6 +35,9 @@ func chAPIRequestBody(apiSock string, timeout time.Duration, method, endpoint st
 	tr := &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if err := verifySocketInJail(filepath.Dir(apiSock), filepath.Base(apiSock)); err != nil {
+				return nil, err
+			}
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", apiSock)
 		},

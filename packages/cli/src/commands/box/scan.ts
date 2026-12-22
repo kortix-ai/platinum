@@ -43,7 +43,7 @@ function run(cmd: string, args: string[]): string | null {
   return r.status === 0 ? r.stdout : null;
 }
 export function have(cmd: string): boolean {
-  return spawnSync('sh', ['-c', `command -v ${cmd}`], { stdio: 'ignore' }).status === 0;
+  return spawnSync('sh', ['-c', 'command -v -- "$1"', '_', cmd], { stdio: 'ignore' }).status === 0;
 }
 
 function macKeychain(service: string): Buffer | null {

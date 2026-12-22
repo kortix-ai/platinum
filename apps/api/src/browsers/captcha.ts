@@ -557,6 +557,10 @@ export async function askSolve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode
     return { id: null, status: 'failed', type: ch.type, code, error };
   };
   if (!captchaSolvingEnabled(b.orgId) || !solverConfigured()) return refuse('solver_unavailable', 'CAPTCHA solving is not enabled for this organization');
+  const { isOrgTombstoned } = await import('../orgTombstone');
+  if (await isOrgTombstoned(b.orgId)) return refuse('organization_deleted', 'this organization has been deleted');
+  const { getOrgSuspension } = await import('../orgSuspension');
+  if (await getOrgSuspension(b.orgId)) return refuse('organization_suspended', 'this organization is suspended');
   const price = captchaPrice(ch);
   if (!price) return refuse('captcha_unsupported', `${ch.type} is not solved on this installation`);
   let proxy: string | null = null;
