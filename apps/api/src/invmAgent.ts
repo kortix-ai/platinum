@@ -2202,25 +2202,40 @@ type VsockProxyTLS = { ca?: Buffer; cert?: Buffer; key?: Buffer } | undefined;
 let _vsockProxyTLS: VsockProxyTLS;
 let _vsockProxyTLSLoaded = false;
 let _vsockProxyTLSGen = 0;
+// The last value cached, kept across a reload (reloadVsockProxyTLS clears _vsockProxyTLS) for the empty-read
+// and unreadable cert/key fallbacks below.
+let _vsockProxyTLSLast: VsockProxyTLS;
 // The bundle also reloads when its file changed on disk (vsockCaWatch.ts): a cert the region's other
 // control-plane node accepted, synced into this node's file. One stat per 10 s window, never per RPC.
 const VSOCK_CA_WATCH = VSOCK_PROXY_CA ? caChangeWatch(VSOCK_PROXY_CA, 10_000) : null;
 export async function vsockProxyTLSOpts(): Promise<VsockProxyTLS> {
   if (_vsockProxyTLSLoaded) {
-    if (!VSOCK_CA_WATCH || !(await VSOCK_CA_WATCH.changed())) return _vsockProxyTLS;
+    // The cached value as of now: a reload landing during the stat below must not leave this call with nothing.
+    const cached = _vsockProxyTLS;
+    if (!VSOCK_CA_WATCH || !(await VSOCK_CA_WATCH.changed())) return cached;
     reloadVsockProxyTLS();
   }
   const gen = _vsockProxyTLSGen;
+  const previous = _vsockProxyTLSLast;
   const fs = await import('node:fs/promises');
   const opts: { ca?: Buffer; cert?: Buffer; key?: Buffer } = {};
+  const stamp = VSOCK_CA_WATCH ? await VSOCK_CA_WATCH.stamp() : null;
   if (VSOCK_PROXY_CA) {
-    if (VSOCK_CA_WATCH) await VSOCK_CA_WATCH.loaded();
-    // An empty or missing bundle is "no host trusted yet", not an error.
+    // An empty or missing bundle is "no host trusted yet", not an error...
     const ca = await fs.readFile(VSOCK_PROXY_CA).catch(() => Buffer.alloc(0));
     if (ca.length > 0) opts.ca = ca;
+    // ...unless this process already had one: an empty read of a bundle that had certs is a file caught
+    // mid-write (a sync, vsockCaWatch.ts), so keep what we had and look again next window.
+    else if (previous?.ca) {
+      // Cached without its stamp: the next window sees the mtime still differs and reads again.
+      if (gen === _vsockProxyTLSGen) { _vsockProxyTLS = previous; _vsockProxyTLSLoaded = true; }
+      return previous;
+    }
   }
-  if (VSOCK_PROXY_CLIENT_CERT) opts.cert = await fs.readFile(VSOCK_PROXY_CLIENT_CERT);
-  if (VSOCK_PROXY_CLIENT_KEY)  opts.key  = await fs.readFile(VSOCK_PROXY_CLIENT_KEY);
+  // A cert or key that cannot be read right now (mid-rotation) keeps the previous one rather than failing
+  // every dial; the first load still throws as before.
+  if (VSOCK_PROXY_CLIENT_CERT) opts.cert = await fs.readFile(VSOCK_PROXY_CLIENT_CERT).catch((e) => { if (previous?.cert) return previous.cert; throw e; });
+  if (VSOCK_PROXY_CLIENT_KEY)  opts.key  = await fs.readFile(VSOCK_PROXY_CLIENT_KEY).catch((e) => { if (previous?.key) return previous.key; throw e; });
   const val: VsockProxyTLS = Object.keys(opts).length ? opts : undefined;
   // Lost-update guard: if reloadVsockProxyTLS() fired while we were reading (a
   // /vsock-cert append landed mid-read), do NOT cache this possibly-stale snapshot
@@ -2229,7 +2244,9 @@ export async function vsockProxyTLSOpts(): Promise<VsockProxyTLS> {
   // OLD CA and leave the new host permanently unschedulable until the next reload.
   if (gen !== _vsockProxyTLSGen) return val;
   _vsockProxyTLS = val;
+  _vsockProxyTLSLast = val;
   _vsockProxyTLSLoaded = true;
+  if (VSOCK_CA_WATCH && stamp !== null) VSOCK_CA_WATCH.record(stamp);
   return _vsockProxyTLS;
 }
 
