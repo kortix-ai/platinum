@@ -73,24 +73,32 @@ afterAll(async () => {
 const isPick = (s: SQL) => dialect.sqlToQuery(s).sql.includes(`set_config('pt.reserve_pick'`);
 const isApply = (s: SQL) => dialect.sqlToQuery(s).sql.includes(`current_setting('pt.reserve_pick'`);
 
-/** Every reservation transaction sent while `fn` runs: its picks and applies, in order. */
-async function watchReservations<T>(fn: () => Promise<T>): Promise<{ out: T; txs: Array<{ picks: number; applies: number }> }> {
+type Tx = { picks: number; applies: number; reserved: number };
+
+/** Every reservation transaction sent while `fn` runs: its picks, its applies and how many of them reserved. */
+async function watchReservations<T>(fn: () => Promise<T>): Promise<{ out: T; txs: Tx[] }> {
   const real = pipeline.pipelinedTransaction;
-  const txs: Array<{ picks: number; applies: number }> = [];
+  const txs: Tx[] = [];
   const spy = spyOn(pipeline, 'pipelinedTransaction').mockImplementation(((d: any, run: any, opts: any) => real(d, async (tx: any) => {
     const send = tx.send;
-    tx.send = (qs: SQL[], o: any) => {
-      const applies = qs.filter(isApply).length;
-      if (applies) txs.push({ picks: qs.filter(isPick).length, applies });
-      return send(qs, o);
+    tx.send = async (qs: SQL[], o: any) => {
+      const at = qs.map((s, i) => (isApply(s) ? i : -1)).filter((i) => i >= 0);
+      const t = at.length ? { picks: qs.filter(isPick).length, applies: at.length, reserved: 0 } : null;
+      if (t) txs.push(t);
+      const rows = await send(qs, o);
+      if (t) t.reserved = at.filter((i) => rows[i]?.[0]).length;
+      return rows;
     };
     return run(tx);
   }, opts)) as any);
   try { return { out: await fn(), txs }; } finally { spy.mockRestore(); }
 }
 
-/** `n` burst reservations of HOST sent while another connection holds its row: they batch, certainly. */
-async function burstBehindRowLock(n: number, req: (i: number) => Record<string, unknown>) {
+/**
+ * `n` burst reservations of HOST sent while another connection holds its row: they batch, certainly.
+ * `beforeCommit` runs in that connection's transaction once they have queued.
+ */
+async function burstBehindRowLock(n: number, req: (i: number) => Record<string, unknown>, beforeCommit?: (held: any) => Promise<unknown>) {
   const held = await pg!.reserve();
   let open = false;
   try {
@@ -99,6 +107,7 @@ async function burstBehindRowLock(n: number, req: (i: number) => Record<string, 
     await held`SELECT id FROM hosts WHERE id = ${HOST} FOR NO KEY UPDATE`;
     const sent = Promise.allSettled(Array.from({ length: n }, (_, i) => reserveHost(burstReq(req(i)) as any)));
     await Bun.sleep(800);
+    await beforeCommit?.(held);
     await held`COMMIT`;
     open = false;
     return await sent;
@@ -109,7 +118,7 @@ async function burstBehindRowLock(n: number, req: (i: number) => Record<string, 
 }
 
 const ids = (rs: PromiseSettledResult<any>[]) => rs.map((r) => (r.status === 'fulfilled' ? r.value?.id ?? null : `error ${r.reason?.code ?? r.reason}`));
-const batched = (txs: Array<{ picks: number; applies: number }>) => txs.filter((t) => t.applies > 1);
+const batched = (txs: Tx[]) => txs.filter((t) => t.applies > 1);
 
 describe('a batch of one host\'s burst reservations', () => {
   dbTest('flag off (today): every reservation of a batch sends its own pick', async () => {
@@ -162,6 +171,33 @@ describe('a batch of one host\'s burst reservations', () => {
       expect(await allocatedCpu()).toBe(fits * BOX.cpu);
       for (const t of batched(txs)) expect(t.picks).toBe(1);
     } finally { await resetHost(); }
+  }, 30_000);
+
+  // The batch's one pick names no host (the host was cordoned while the reservations queued, after
+  // their rank reads chose it): pt.reserve_pick stays '' and every apply behind it reserves nothing.
+  dbTest('flag on: a host cordoned while its batch queued takes none of it, and the batch still sends one pick', async () => {
+    await resetHost();
+    __setConfigValueForTest(FLAG, true);
+    try {
+      const { out, txs } = await watchReservations(() => burstBehindRowLock(18, () => ({}), (held) =>
+        held`UPDATE hosts SET metadata = metadata || '{"cordoned": "true"}'::jsonb WHERE id = ${HOST}`));
+      const multi = batched(txs);
+      expect(multi.length).toBeGreaterThan(0);
+      for (const t of multi) { expect(t.picks).toBe(1); expect(t.reserved).toBe(0); }
+      // The two that went out alone were already waiting on the row when the cordon committed, and a
+      // locking read re-checks the metadata gates as of its own snapshot (placementMetadata): they may
+      // land, as they do without the flag. Nothing else does.
+      const lone = txs.filter((t) => t.applies === 1).reduce((s, t) => s + t.reserved, 0);
+      const placed = ids(out).filter((x) => x === HOST).length;
+      expect(ids(out).filter((x) => x !== HOST && x !== null)).toEqual([]);
+      expect(placed).toBe(lone);
+      expect(placed).toBeLessThanOrEqual(2);
+      expect(await allocatedCpu()).toBe(placed * BOX.cpu);
+      const [{ n }] = await pg!`SELECT count(*)::int AS n FROM host_recent_reservations WHERE host_id = ${HOST}`;
+      expect(n).toBe(placed);
+    } finally {
+      await pg!`UPDATE hosts SET metadata = metadata - 'cordoned' WHERE id = ${HOST}`;
+    }
   }, 30_000);
 
   dbTest('flag on: requests that differ each send their pick, and each reserves its own size', async () => {

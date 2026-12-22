@@ -1845,21 +1845,24 @@ const statementKey = (s: SQL): string => {
  *
  * WHY THE APPLY ALONE ANSWERS WHAT THE PICK AND APPLY WOULD.
  *  - Between that pick and this apply only applies of this batch ran. They change the
- *    host row's *_allocated counters and add host_recent_reservations rows, which no pick
- *    reads; and no other transaction can change the row while the first pick holds it FOR
- *    NO KEY UPDATE.
+ *    host row's *_allocated counters (and add host_recent_reservations rows, which no
+ *    pick reads); and no other transaction can change the row while the first pick holds
+ *    it FOR NO KEY UPDATE.
  *  - The pick's capacity terms read those counters, and the apply re-checks every one of
  *    them on the row as the applies ahead of it left it (its WHERE mirrors the pick's).
  *    When the room ran out ahead of it, the apply matches no row and reserves nothing,
  *    as it would after a pick that named no host.
  *  - A pick that named no host locked nothing, and pt.reserve_pick stays '', so every
- *    apply behind it reserves nothing.
+ *    apply behind it reserves nothing: as if the batch had run before any commit (a
+ *    release, a heartbeat) that would have let a repeated pick name the host. Each of
+ *    those creates moves on as after any refused reservation.
  *  - The pick's other terms (the disk-overcommit sum and the CID owner read sandboxes)
  *    are read at the first pick's snapshot instead of one taken milliseconds later: as if
  *    the reservations had run back to back with no commit in between.
- * LOCKS. The left-out pick only re-entered a row lock this transaction holds. The applies
- * update the version it locked, as they did; nothing new is locked or waited on, so the
- * deadlock analysis of Reservation is unchanged.
+ * LOCKS. When the first pick named the host, a left-out pick would only have re-entered
+ * the row lock this transaction holds; when it named none, it would have tried to take
+ * one. The applies update the newest version of the row, as they did; nothing new is
+ * locked or waited on, so the deadlock analysis of Reservation is unchanged.
  */
 export function reservationBatchStatements(items: readonly Reservation[], pickOnce: boolean): { statements: SQL[]; applyAt: number[] } {
   const statements: SQL[] = [];

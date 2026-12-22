@@ -7,14 +7,17 @@ planned and run with the host row locked); with placement.reserve_pick_once a pi
 pick sent just before it is left out and each apply still re-checks the host's room. The exactness (every reservation
 counts, a full host refuses the ones past its room, no deadlock with an open create) is proven by
 apps/api/src/scheduler.reservePickOnce.int.test.ts against a real database; this check is the live smoke test: a
-burst through the deployed API still runs whole with both settings on.
+burst through the deployed API still runs whole with the settings on.
 
-With the operator key (meta.admin_key_file) the check turns flags.create_gate_batch and placement.reserve_pick_once
-on, waits 45 s for every control-plane node's config refresh, sends 18 creates at once in the smallest shape, waits
-for each to run and runs one exec in each, then puts both settings back, pass or fail. It fails when a create fails or
+The setting only acts on a burst create's reservation (the burst-spread pick: flags.sched_burst_spread_adaptive picks
+it for a create of an org that has another in flight) once three or more queue on one host of one control-plane node.
+With the operator key (meta.admin_key_file) the check turns flags.create_gate_batch, flags.sched_burst_spread_adaptive
+and placement.reserve_pick_once on, waits 45 s for every control-plane node's config refresh, sends 18 creates at once in the smallest shape, waits
+for each to run and runs one exec in each, then puts the settings back, pass or fail. It fails when a create fails or
 does not run, when two creates answer one id, or when an exec does not answer. It records how many reservations the
 batches carried (platinum_create_gate_batched_total{gate="reserve"} over platinum_create_gate_batches_total, from
-/metrics of the node that answers it). On production it never changes a setting: it runs as-is. Without the operator
+/metrics of the node that answers it, with a note when they did not move: the burst went to another node or formed
+no batch). On production it never changes a setting: it runs as-is. Without the operator
 key, or on an API that has no such setting yet, it runs AS-IS: the same burst, settings untouched, which must still
 run whole. Every sandbox is deleted.
 """
@@ -26,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from core import Fail, check, request_pause
 
-KEYS = ("flags.create_gate_batch", "placement.reserve_pick_once")
+KEYS = ("flags.create_gate_batch", "flags.sched_burst_spread_adaptive", "placement.reserve_pick_once")
 BURST = 18           # under the per-IP spawn burst of 20
 SETTLE_S = 45        # app_config refreshes every 20 s on every control-plane node
 
@@ -116,6 +119,9 @@ def _burst(ctx, n, admin):
     if before is not None and after is not None:
         ctx.metric("reserve_batches", after[0] - before[0])
         ctx.metric("reservations_batched", after[1] - before[1])
+        if after[1] <= before[1]:
+            ctx.note("the answering node's reservation batch counters did not move: the burst went to another node, "
+                     "or no reservations queued together on one host")
     ms = sorted(m for _, _, m in made)
     ctx.metric("burst_creates", n)
     ctx.metric("create_ms_p50", round(ms[len(ms) // 2]))
@@ -137,8 +143,8 @@ def _as_is(ctx, why, admin=None):
 
 @check("placement.reserve_pick_once_burst", "placement", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
 def reserve_pick_once_burst(ctx):
-    """With placement.reserve_pick_once and flags.create_gate_batch on, 18 creates sent at once all run, each answers
-    one exec, and both settings go back."""
+    """With placement.reserve_pick_once, flags.create_gate_batch and the adaptive burst spread on, 18 creates sent at
+    once all run, each answers one exec, and the settings go back."""
     admin = _admin(ctx)
     if not admin:
         return _as_is(ctx, "no operator key (meta.admin_key_file): the settings cannot be read or set")
