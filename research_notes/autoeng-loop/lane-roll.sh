@@ -681,6 +681,29 @@ if [ "$PROOF" = 1 ]; then
   fi
   ( cd "$GIGA" && python3 giga.py run --target lane --only correctness --cost light "${EXC[@]}" --parallel "${PT_PROOF_PARALLEL:-4}" \
       --out "$GOUT/lane-roll-$SHA12.jsonl" --label "lane-roll-$SHA12" ) > "$D/giga.log" 2>&1 || gr=$?
+  # ONE RE-RUN of what failed, as giga.py devwatch does and api-int does for a failed file: a light check that
+  # fails and then passes at once is a flake, not the candidate. 2026-12-22: apps.release_cmd failed 4 of the last
+  # 11 gates (issue #4823) and journey.user_path once on a guest egress blip ('000' from example.com), each holding
+  # the release. At most PT_PROOF_RETRY_MAX (4) checks: more failures than that are not flakes. The re-run's rows
+  # follow the first ones in the same file, so report.py (last row per check) judges the re-run; giga.log keeps both.
+  if [ "$gr" -ne 0 ]; then
+    redo=$(awk '$1=="FAIL"||$1=="ERROR"{print $2}' "$D/giga.log" | sort -u | paste -sd, -)
+    nredo=$(printf '%s' "$redo" | tr ',' '\n' | grep -c . || true)
+    if [ -n "$redo" ] && [ "$nredo" -le "${PT_PROOF_RETRY_MAX:-4}" ] && ( cd "$GIGA" && python3 giga.py run --help 2>/dev/null | grep -q -- '--check' ); then
+      log "proof: $nredo check(s) failed; re-running them once: $redo"
+      rr=0
+      ( cd "$GIGA" && python3 giga.py run --target lane --only correctness --cost light --check "$redo" --parallel 1 \
+          --out "$GOUT/lane-roll-$SHA12.jsonl" --label "lane-roll-$SHA12-retry" ) > "$D/giga-retry.log" 2>&1 || rr=$?
+      grep -E '^(FAIL|ERROR)' "$D/giga-retry.log" | cut -c1-220 | sed 's/^/    re-run: /' || true
+      if [ "$rr" -eq 0 ]; then
+        log "proof: every failed check passed on its re-run (a flake, recorded in giga.log): $redo"
+        gr=0
+      else
+        log "proof: the re-run failed too (exit $rr)"
+      fi
+      sed 's/^/re-run: /' "$D/giga-retry.log" >> "$D/giga.log"
+    fi
+  fi
   if [ "${#EXC[@]}" -gt 0 ]; then
     # Same file (giga --out appends), so the proof's light results are the whole suite. "No valid run"
     # means none of them is light: nothing to prove here, not a failure.
