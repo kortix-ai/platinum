@@ -18,7 +18,10 @@
 // arm sets before its burst, CPB_IDLE_S (35): the pause before each burst, long
 // enough for the pool's idle connections to close as on a quiet control plane,
 // CPB_APP_CONFIG ('{"k":v}'): more app_config, CPB_LINES (path): every
-// [create-timing] line, per arm. stdout is the summary only.
+// [create-timing] line, per arm, CPB_PRESENCE (0): template presence entries
+// in each host's metadata (a prod general host has ~1,300: ~150 KB raw, stored
+// compressed out of line, which every reservation unpacks). stdout is the
+// summary only.
 
 import { join } from 'node:path';
 import { mkdtempSync, writeFileSync, appendFileSync } from 'node:fs';
@@ -135,14 +138,22 @@ for (const [i, h] of HOSTS.entries()) {
   await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, unarchive_refs_v)
            VALUES (${h}, ${HOST_DC}, 'tz', ${`198.51.100.${41 + i}`}, 'ready', 0, 0, 0, now(), now(), 0)`;
 }
+const PRESENCE = Math.max(0, Number(process.env.CPB_PRESENCE ?? 0));
 const resetHosts = () => pg`
   UPDATE hosts SET state = 'ready', cpu_total = 256, ram_total_mb = 1048576, disk_total_gb = 20000, gpu_total = 0,
     cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
     family = ${`cpb-${RUN}`}, region = ${HOST_DC}, secret_policy_v = 0, proxy_reachable = true, last_heartbeat = now(),
-    metadata = jsonb_build_object('cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true, 'dataRoot', '/var/platinum/data'),
+    metadata = jsonb_build_object('cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true, 'dataRoot', '/var/platinum/data')
+      || CASE WHEN ${PRESENCE}::int > 0 THEN jsonb_build_object('templatePresence', jsonb_build_object('templates',
+           (SELECT jsonb_agg(jsonb_build_object('name', 'org_' || md5(random()::text) || '__t' || g, 'hasRootfs', true, 'bytes', 1000000 + g))
+              FROM generate_series(1, ${PRESENCE}::int) g))) ELSE '{}'::jsonb END,
     vol_v = 3, internal_ip = '127.0.0.1'
   WHERE id IN ${pg(HOSTS)}`;
 await resetHosts();
+if (PRESENCE > 0) {
+  const [m] = await pg`SELECT min(octet_length(metadata::text))::int AS raw, min(pg_column_size(metadata))::int AS stored FROM hosts WHERE id IN ${pg(HOSTS)}` as any[];
+  log(`host metadata: ${PRESENCE} template presence entries, ${m.raw} B raw, ${m.stored} B stored`);
+}
 const TPL = `tpl_cpb_${RUN}`;
 await pg`INSERT INTO templates (id, name, version, kernel_path, rootfs_path, default_cpu, default_ram_mb, default_disk_gb, state, region, manifest_s3_key, created_at)
          VALUES (${TPL}, ${`cpb-template-${RUN}`}, 'v1', '/x/vmlinux', '/x/rootfs.ext4', 1, 1024, 2, 'ready', ${HOST_DC}, ${`templates/${TPL}/manifest.json`}, now())`;

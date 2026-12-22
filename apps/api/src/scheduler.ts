@@ -6,6 +6,7 @@ import { db } from './db/client';
 import { inOrder, pipelinedTransaction } from './db/pipeline';
 import { fulfilled, KeyedBatcher, logBatchFailure, provenRolledBack, rejected, RESERVE_BATCH_MAX } from './gateBatch';
 import { PostgresJsTransaction } from 'drizzle-orm/postgres-js';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { hostCommands, hostRecentReservations, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { cfgNumber, cfgBool, cfgJson, K, ORG_RAM_OVERCOMMIT_MAX, POOL_RAM_RATIO_MAX, POOL_RAM_RATIO_MIN } from './config';
@@ -1779,7 +1780,9 @@ async function runReservation(r: Reservation, tx?: DBOrTx): Promise<any | undefi
  * The burst-spread pick's reservations outside a transaction (ScheduleRequest.gateBatch,
  * flags.create_gate_batch, gateBatch.ts). One that queues behind two of its host's in
  * flight goes out with the others queued meanwhile as ONE transaction: each reservation's two statements in
- * turn (its pick sets pt.reserve_pick, its own apply reads it), one COMMIT, one round
+ * turn (its pick sets pt.reserve_pick, its own apply reads it; with
+ * placement.reserve_pick_once a pick that repeats the one before it is left out,
+ * reservationBatchStatements), one COMMIT, one round
  * trip, instead of a transaction and a pooled connection each. A pick sees the
  * allocations applied ahead of it in the batch (the transaction's own writes), so every
  * capacity re-check is the one a reservation run after them would make, and a host row
@@ -1801,18 +1804,89 @@ async function runReservation(r: Reservation, tx?: DBOrTx): Promise<any | undefi
  */
 const reservationBatcher = new KeyedBatcher<Reservation, any | undefined>(async (_host, items) => {
   if (items.length === 1) return Promise.allSettled([runReservation(items[0]!)]);
+  const { statements, applyAt } = reservationBatchStatements(items, cfgBool(K.RESERVE_PICK_ONCE));
   let rows: any[][];
   try {
-    rows = await pipelinedTransaction(db, (t) => t.send(items.flatMap((r) => r.statements), { commit: true })) as any[][];
+    rows = await pipelinedTransaction(db, (t) => t.send(statements, { commit: true })) as any[][];
   } catch (e) {
     reservationBatcher.noteFailure();
     const rerun = provenRolledBack(e);
     logBatchFailure('reservation', items.length, e, rerun);
     return rerun ? Promise.allSettled(items.map((r) => runReservation(r))) : rejected(items.length, e);
   }
-  // Each reservation answers its apply: the second of its two statements.
-  return fulfilled(items.map((_, i) => rows[2 * i + 1]?.[0]));
+  // Each reservation answers its apply.
+  return fulfilled(applyAt.map((at) => rows[at]?.[0]));
 }, RESERVE_BATCH_MAX);
+
+const pickDialect = new PgDialect();
+const statementKey = (s: SQL): string => {
+  const q = pickDialect.sqlToQuery(s);
+  return `${q.sql}\u0000${JSON.stringify(q.params)}`;
+};
+
+/**
+ * ONE PICK FOR A RUN OF THE SAME PICK (placement.reserve_pick_once, off by default).
+ *
+ * WHY. A batch is up to 16 reservations of one host, and its transaction holds that host's
+ * row from its first pick to its COMMIT, so a host's batches run one after another on the
+ * database. Each pick of a batch names the same host (pinned: allocationStatement's
+ * onlyHostId), and each one is parsed, planned and run again: local PG16, host metadata
+ * shaped as prod's (1,300 template entries, 111 KB), one 16-reservation batch took 22-25 ms
+ * of server time with its statements prepared and 59-63 ms on a connection that had not
+ * prepared them, against 1.5 ms for a lone reservation; per pick 0.7 ms prepared, 2.4 ms
+ * not. Prod us-east 2026-12-22, 100 creates at once on 2 hosts: the reservation (resv~)
+ * p50 220-288 ms.
+ *
+ * WHAT. Each reservation's apply goes out behind its pick, as before, unless that pick is
+ * the same statement, text and parameters, as the pick sent last in the batch: then the
+ * apply goes out alone. A burst's picks of one host are that statement whenever their
+ * requests ask for the same shape and gates: with the flag the pinned pick carries nothing
+ * that only ranks (pinnedPickArgs).
+ *
+ * WHY THE APPLY ALONE ANSWERS WHAT THE PICK AND APPLY WOULD.
+ *  - Between that pick and this apply only applies of this batch ran. They change the
+ *    host row's *_allocated counters and add host_recent_reservations rows, which no pick
+ *    reads; and no other transaction can change the row while the first pick holds it FOR
+ *    NO KEY UPDATE.
+ *  - The pick's capacity terms read those counters, and the apply re-checks every one of
+ *    them on the row as the applies ahead of it left it (its WHERE mirrors the pick's).
+ *    When the room ran out ahead of it, the apply matches no row and reserves nothing,
+ *    as it would after a pick that named no host.
+ *  - A pick that named no host locked nothing, and pt.reserve_pick stays '', so every
+ *    apply behind it reserves nothing.
+ *  - The pick's other terms (the disk-overcommit sum and the CID owner read sandboxes)
+ *    are read at the first pick's snapshot instead of one taken milliseconds later: as if
+ *    the reservations had run back to back with no commit in between.
+ * LOCKS. The left-out pick only re-entered a row lock this transaction holds. The applies
+ * update the version it locked, as they did; nothing new is locked or waited on, so the
+ * deadlock analysis of Reservation is unchanged.
+ */
+export function reservationBatchStatements(items: readonly Reservation[], pickOnce: boolean): { statements: SQL[]; applyAt: number[] } {
+  const statements: SQL[] = [];
+  const applyAt: number[] = [];
+  let last: string | null = null;
+  for (const r of items) {
+    const key = pickOnce ? statementKey(r.pick) : null;
+    if (key === null || key !== last) statements.push(r.pick);
+    last = key;
+    applyAt.push(statements.length);
+    statements.push(r.apply);
+  }
+  return { statements, applyAt };
+}
+
+/**
+ * A pick pinned to one host (onlyHostId: id = that host, the primary key) has one
+ * candidate at most, so its ORDER BY compares nothing: built for it, a request's inputs
+ * that only rank (template, snapshot and volume locality, the polling hosts, the
+ * locality RAM line) are left out. Its WHERE, its lock and its apply are the same. Two
+ * creates' picks of one host are then one statement whatever their template or the
+ * polling hosts when each was built (reservationBatchStatements), and the pick no longer
+ * unpacks the host's template presence for a rank nothing is compared by.
+ */
+const pinnedPickArgs = (a: PlacementArgs): PlacementArgs => ({
+  ...a, preferTpl: null, preferTplId: null, preferSnap: null, preferHosts: [], pollingHostIds: null, preferRamLine: null,
+});
 
 /** For /metrics and tests: the reservation batches sent so far. */
 export const reservationBatchCounters = () => reservationBatcher.counters();
@@ -2028,6 +2102,9 @@ export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: Reado
  */
 async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: DBOrTx, inTx: boolean): Promise<{ id: string; pool: string; facts?: ReservedHostFacts } | undefined> {
   const a = placementArgs(req);
+  // The reservation of the chosen host ranks nothing (pinnedPickArgs): with
+  // placement.reserve_pick_once a batch of that host's reservations picks once.
+  const pinned = cfgBool(K.RESERVE_PICK_ONCE) ? pinnedPickArgs(a) : a;
   for (const pool of poolTiers(req)) {
     const sentAt = performance.now();
     const left = (await dbOrTx.execute(spreadRankStatement(req, a, pool)) as any[]).map(spreadCandidate);
@@ -2037,7 +2114,7 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
       const note = noteSpawn(spread, pick.id);
       let r: any;
       try {
-        const reservation = allocationFor(req, a, pool, undefined, false, pick.id, !inTx);
+        const reservation = allocationFor(req, pinned, pool, undefined, false, pick.id, !inTx);
         r = req.gateBatch && !inTx && dbOrTx === db
           ? await reservationBatcher.submit(pick.id, reservation)
           : await runReservation(reservation, inTx ? dbOrTx : undefined);
