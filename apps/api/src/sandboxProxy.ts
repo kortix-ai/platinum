@@ -2216,9 +2216,6 @@ type ProxyIdleControl = {
 /** A forward given `connectMs` never got a connection it could write to. `message` and `status`: what it would have answered without that. */
 export class NotConnected extends Error { constructor(reason: string, readonly status: number) { super(reason); } }
 
-let dial: typeof bunConnect = bunConnect;
-export function __setProxyDialForTests(f: typeof bunConnect | null): void { dial = f ?? bunConnect; }
-
 /**
  * Forward one already-serialized HTTP/1.1 request over a raw TCP socket to the
  * host edge and stream the response back.
@@ -2698,7 +2695,7 @@ export function forwardOverTcp(opts: {
       noteEdgeTlsFailure(hostname, port, 'failed', `no verified handshake ${EDGE_TLS_HANDSHAKE_TIMEOUT_MS} ms after the dial`);
       fail('edge-tls-handshake-timeout', 504);
     }, EDGE_TLS_HANDSHAKE_TIMEOUT_MS) : undefined;
-    const connectPromise = Promise.resolve(dial({
+    const connectPromise = Promise.resolve(bunConnect({
       hostname,
       port,
       ...(opts.tls ? { tls: pinnedTlsOptions(opts.tls) } : {}),
