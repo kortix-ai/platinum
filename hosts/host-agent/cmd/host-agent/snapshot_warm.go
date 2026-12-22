@@ -51,10 +51,16 @@ package main
 //
 // ADDRESS. Every builder boots on the same pool address, the last one in this
 // host's window, claimed like a template's baked address (template_ip_claims.go)
-// while the flag is on, so allocIP never hands it to a sandbox. Every warm
-// restore wakes holding it until its reconfigure_net; restoreCloneFrom keeps the
-// clone's TAP off the bridge until then, and binds only the clone's own new
-// pair on it (bindBaked=false), so a clone can never answer for that address.
+// while the flag is on, so allocIP never hands it to a sandbox. A builder takes
+// it only when nothing else has it reserved (reserveWarmBuilderIP), and a
+// restore only when nothing but a builder does (warmBakedAddressFree). Every
+// warm restore wakes holding it until its reconfigure_net; restoreCloneFrom
+// keeps the clone's TAP off the bridge until then, and binds only the clone's
+// own new pair on it (bindBaked=false), so a clone can never answer for it.
+//
+// NOT UNDER PT_CH_UID_PER_VM: snapshotVM locks a snapshot dir to its source's
+// CH uid, which a builder's or a clone's uid cannot write into or traverse. Such
+// a host captures nothing and restores nothing warm.
 //
 // ROLLBACK. Flag off: no capture starts and no create reads warm/ (the next
 // heartbeat). An agent without this file ignores warm/ (a cold boot reads only
@@ -92,13 +98,13 @@ const (
 	warmCaptureMemHeadroomMb = 2048
 	// warmCaptureMaxPending: captures waiting for the slot, past which a new one is skipped.
 	warmCaptureMaxPending = 8
-	// warmQuiesceWait bounds how long a delete waits for a capture it cancelled
-	// and for restores still reading the image.
-	warmQuiesceWait = 30 * time.Second
 )
 
 // Vars for tests.
 var (
+	// warmQuiesceWait bounds how long a delete waits for a capture it cancelled
+	// and for restores still reading the image.
+	warmQuiesceWait = 30 * time.Second
 	// warmRestoreWait: how long a create waits for a capture whose image is written.
 	warmRestoreWait = 250 * time.Millisecond
 	// warmCaptureBudget: one capture, from taking the slot to the builder's kill.
@@ -308,20 +314,41 @@ func quiesceWarm(prefix string) (done func()) {
 		}
 	}
 	warmMu.Unlock()
+	var stuck []*warmRun // captures still running at the deadline
 	done = func() {
 		warmMu.Lock()
 		if warmClosing[prefix]--; warmClosing[prefix] <= 0 {
 			delete(warmClosing, prefix)
 		}
 		warmMu.Unlock()
+		if len(stuck) == 0 {
+			return
+		}
+		// A capture that outlived the wait may still have been writing while the
+		// caller removed the dir (a CH snapshot runs up to 120 s), leaving part of
+		// it behind. Remove it again once those captures are over.
+		go func() {
+			defer guard("snapshot-warm-requiesce")
+			for _, r := range stuck {
+				select {
+				case <-r.done:
+				case <-time.After(10 * time.Minute):
+				}
+			}
+			if err := os.RemoveAll(prefix); err != nil {
+				log.Printf("[snapshot-warm] %s: second removal after its capture ended: %v", prefix, err)
+			}
+		}()
 	}
 	deadline := time.Now().Add(warmQuiesceWait)
 	for {
 		warmMu.Lock()
 		busy := ""
-		for dir := range warmRuns {
+		var running []*warmRun
+		for dir, r := range warmRuns {
 			if warmUnder(prefix, dir) {
 				busy = dir
+				running = append(running, r)
 			}
 		}
 		for dir, n := range warmUsers {
@@ -334,7 +361,8 @@ func quiesceWarm(prefix string) (done func()) {
 			return done
 		}
 		if time.Now().After(deadline) {
-			log.Printf("[snapshot-warm] %s: still busy after %s (%s); removing anyway", prefix, warmQuiesceWait, busy)
+			log.Printf("[snapshot-warm] %s: still busy after %s (%s); removing anyway, and again once its capture ends", prefix, warmQuiesceWait, busy)
+			stuck = running
 			return done
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -522,6 +550,17 @@ func runWarmCapture(ctx context.Context, snapDir, kernel string) (string, error)
 	}
 	defer func() { <-warmCaptureSlot }()
 	queued := time.Since(tQueue)
+	// Again with the slot: the flag may have gone off (and the builder
+	// address's claim with it) while this capture queued.
+	if !snapshotWarmCapture.Load() {
+		return "", fmt.Errorf("%w: flags.snapshot_warm_capture went off while it queued", errWarmSkip)
+	}
+	if chPerVMEnabled() {
+		// snapshotVM locks the snapshot dir to its source's CH uid: a builder
+		// running as another uid can neither write the image there nor can a
+		// clone's uid traverse to it. Not on such a host, for now.
+		return "", fmt.Errorf("%w: PT_CH_UID_PER_VM (the snapshot dir is its source's uid's)", errWarmSkip)
+	}
 	ctx, cancel := context.WithTimeout(ctx, warmCaptureBudget)
 	defer cancel()
 	need := int64(sm.RamMb+warmCaptureMemHeadroomMb) << 20
@@ -535,33 +574,42 @@ func runWarmCapture(ctx context.Context, snapDir, kernel string) (string, error)
 	return fmt.Sprintf("queue=%dms %s", queued.Milliseconds(), res), nil
 }
 
-// reserveWarmBuilderIP takes the builder address for one builder. It refuses
-// when a sandbox holds it (one placed there before the claim existed) or a
-// stopped sandbox's stop-snap claims it. With no VM holding it, a reservation
-// left by a builder that a restarted agent killed is taken over; while any VM
-// still waits for re-adoption, whose address is not known yet, it is not.
+// warmBuilderHolds: the builder address's usedIPs entry is a builder's, taken by
+// reserveWarmBuilderIP and given back with it (releaseWarmBuilderIP, or the
+// builder's teardown). Guarded by ipMu.
+var warmBuilderHolds bool
+
+// reserveWarmBuilderIP takes the builder address for one builder, and refuses
+// whenever anything else may hold it: a reservation in usedIPs (a sandbox
+// placed there before the claim existed, one whose create or restore has not
+// reached vms[] yet, or a VM whose kill did not land) or a stopped sandbox's
+// stop-snap claim. A reservation a builder left when the agent restarted under
+// it is given back at startup (sweepWarmLeftovers).
 func reserveWarmBuilderIP() (int, error) {
 	idx := warmBuilderIPIdx()
 	ip := encodeIP(idx)
-	vmsMu.Lock()
-	for id, v := range vms {
-		if v != nil && v.ip == ip {
-			vmsMu.Unlock()
-			return 0, fmt.Errorf("the builder address %s is held by %s", ip, id)
-		}
-	}
-	vmsMu.Unlock()
-	pending := len(pendingIDs()) > 0
 	ipMu.Lock()
 	defer ipMu.Unlock()
 	if len(stopClaims[idx]) > 0 {
 		return 0, fmt.Errorf("the builder address %s is claimed by a stopped sandbox", ip)
 	}
-	if usedIPs[idx] && pending {
-		return 0, fmt.Errorf("the builder address %s is reserved while VMs await re-adoption", ip)
+	if usedIPs[idx] {
+		return 0, fmt.Errorf("the builder address %s is in use", ip)
 	}
 	usedIPs[idx] = true
+	warmBuilderHolds = true
 	return idx, nil
+}
+
+// releaseWarmBuilderIP ends a builder's hold. give: the address goes back to the
+// pool too (a builder that never reached vms[]; a tracked one's teardown frees it).
+func releaseWarmBuilderIP(idx int, give bool) {
+	ipMu.Lock()
+	defer ipMu.Unlock()
+	warmBuilderHolds = false
+	if give {
+		delete(usedIPs, idx)
+	}
 }
 
 // captureWarmImage is the capture itself, with the slot held. Everything it
@@ -591,11 +639,13 @@ func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kern
 		switch {
 		case stopped:
 		case live:
+			// A builder whose CH died is already out of vms[] (releaseDeadVM gave
+			// its address back), and stopVM then leaves its jail: removed below.
 			warmOps.stop(builderID)
-		default:
-			releaseIP(idx) // startVMAt leaves the caller's address to the caller on failure
-			_ = os.RemoveAll(filepath.Join(dataRoot, "vms", builderID))
 		}
+		// startVMAt leaves the caller's address to the caller on failure.
+		releaseWarmBuilderIP(idx, !live && !stopped)
+		_ = os.RemoveAll(filepath.Join(dataRoot, "vms", builderID))
 		noteLiveResizeOptOut(builderID, false)
 	}()
 	// A memory image never carries live-resize headroom or the free page
@@ -700,6 +750,7 @@ func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kern
 	tStop := time.Now()
 	warmOps.stop(builderID)
 	stopped = true
+	releaseWarmBuilderIP(idx, false) // its teardown gave the address back
 	msStop := time.Since(tStop).Milliseconds()
 	// Durable after visible, not before: until the durable mark exists, only a
 	// create on this host boot uses the image (warmImageDurable), and a crash
@@ -781,6 +832,9 @@ func warmBakedAddressFree(bakedIP string) bool {
 	vmsMu.Unlock()
 	ipMu.Lock()
 	defer ipMu.Unlock()
+	if usedIPs[idx] && !(warmBuilderHolds && idx == warmBuilderIPIdx()) {
+		return false // reserved by a VM not in vms[] yet, or one whose kill did not land
+	}
 	return len(stopClaims[idx]) == 0
 }
 
@@ -814,6 +868,9 @@ func warmSnapshotClone(childID, sourceID, snapshotID, kernel string, wantRamMb i
 	}
 	if validateIdentifier("sourceSandboxId", sourceID) != nil || validateIdentifier("snapshotId", snapshotID) != nil {
 		return "", false, "invalid snapshot path", nil
+	}
+	if chPerVMEnabled() {
+		return "", false, "PT_CH_UID_PER_VM: no warm images on this host", nil
 	}
 	t0 := time.Now()
 	snapDir := filepath.Join(dataRoot, "snapshots", sourceID, snapshotID)
@@ -882,15 +939,28 @@ func warmSnapshotClone(childID, sourceID, snapshotID, kernel string, wantRamMb i
 
 // ── leftovers ──────────────────────────────────────────────────────────────
 
-// sweepWarmLeftovers removes what a capture cut short by an agent restart left:
-// builder jails (their CH was killed by the sweepOrphanCH before this; no
-// control plane knows them) and warm.partial/ dirs. At startup, before any
-// capture can run.
+// sweepWarmLeftovers removes, at startup before any capture can run, what a
+// capture cut short by an agent restart left (builder jails, whose CH the
+// sweepOrphanCH before this killed, no control plane knowing them, and
+// warm.partial/ dirs), and every warm image a host reboot retired: one of an
+// earlier host boot never marked durable (warmImageDurable), which no create
+// would use and no capture would replace. A builder that was running gives the
+// builder address back, unless a VM holds it or one still awaits re-adoption.
 func sweepWarmLeftovers() {
 	jails, _ := filepath.Glob(filepath.Join(dataRoot, "vms", warmBuilderPrefix+"*"))
 	partials, _ := filepath.Glob(filepath.Join(dataRoot, "snapshots", "*", "*", warmPartialName))
-	n := 0
-	for _, p := range append(jails, partials...) {
+	stale := []string{}
+	images, _ := filepath.Glob(filepath.Join(dataRoot, "snapshots", "*", "*", warmDirName))
+	for _, d := range images {
+		var m warmMeta
+		b, err := os.ReadFile(filepath.Join(d, warmMetaName))
+		if err == nil && json.Unmarshal(b, &m) == nil && warmImageDurable(d, m) {
+			continue
+		}
+		stale = append(stale, d)
+	}
+	n, builders := 0, 0
+	for _, p := range append(append(jails, partials...), stale...) {
 		vmsMu.Lock()
 		_, tracked := vms[filepath.Base(p)]
 		vmsMu.Unlock()
@@ -902,8 +972,28 @@ func sweepWarmLeftovers() {
 			continue
 		}
 		n++
+		if strings.HasPrefix(filepath.Base(p), warmBuilderPrefix) {
+			builders++
+		}
 	}
 	if n > 0 {
-		log.Printf("[snapshot-warm] removed %d leftover(s) of captures a restart cut short", n)
+		log.Printf("[snapshot-warm] removed %d leftover(s): %d builder jail(s), %d partial and %d retired image(s)",
+			n, builders, len(partials), len(stale))
 	}
+	if builders == 0 {
+		return
+	}
+	idx := warmBuilderIPIdx()
+	ip := encodeIP(idx)
+	vmsMu.Lock()
+	held := false
+	for _, v := range vms {
+		held = held || (v != nil && v.ip == ip)
+	}
+	vmsMu.Unlock()
+	if held || len(pendingIDs()) > 0 {
+		log.Printf("[snapshot-warm] builder address %s kept reserved (a VM holds it or awaits re-adoption): captures wait for the next start", ip)
+		return
+	}
+	releaseIP(idx)
 }

@@ -6831,6 +6831,21 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	// authoritative final result after its remaining attempts, so this child
 	// exit is not yet a terminal failed-start alert.
 	retrying := isBootRetrying(sandboxID)
+	// A warm-capture builder (snapshot_warm.go) is no sandbox of the control
+	// plane's: nothing to publish and nothing to page. Its TAP and address go
+	// back as below; its capture fails and removes its jail.
+	if isWarmBuilder(sandboxID) {
+		log.Printf("[snapshot-warm] builder %s: CH died (%s); its capture fails", sandboxID, who)
+		if v != nil {
+			if v.tapName != "" {
+				teardownTAPBehindStarts(v.tapName)
+			}
+			if idx, ok := ipIndexOf(v.ip); ok {
+				releaseIP(idx)
+			}
+		}
+		return
+	}
 	// The VMM's last words (a panic message before an abort) are in ch.log,
 	// and the stop/delete that follows removes the jail. Read them now.
 	tail := "(no ch.log output)"
@@ -8523,6 +8538,9 @@ func markBootReady(sandboxID string) {
 // generic 0-rows-finalized guard SILENTLY DROPS the state update and the row
 // only converges later via the slow reconciler — the ~30-60s lag we observed.
 func publishSandboxFailed(sandboxID, errMsg string) {
+	if isWarmBuilder(sandboxID) { // snapshot_warm.go: no control plane knows it
+		return
+	}
 	body := map[string]any{
 		"commandId":    fmt.Sprintf("synthetic-death-%s", sandboxID),
 		"status":       "failed",

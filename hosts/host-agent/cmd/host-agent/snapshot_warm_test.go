@@ -43,17 +43,21 @@ func newWarmRig(t *testing.T) *warmRig {
 	oldUsed, oldClaims, oldStop := usedIPs, templateIPClaims, stopClaims
 	usedIPs, templateIPClaims, stopClaims = map[int]bool{}, map[int]bool{}, map[int]map[string]struct{}{}
 	ipMu.Unlock()
+	oldQuiesce := warmQuiesceWait
 	t.Cleanup(func() {
 		dataRoot, warmOps = oldRoot, oldOps
 		snapshotWarmCapture.Store(oldFlag)
-		warmRestoreWait, warmRestoreFn = oldWait, oldRestore
+		warmRestoreWait, warmRestoreFn, warmQuiesceWait = oldWait, oldRestore, oldQuiesce
 		vmsMu.Lock()
 		vms = oldVMs
 		vmsMu.Unlock()
 		ipMu.Lock()
 		usedIPs, templateIPClaims, stopClaims = oldUsed, oldClaims, oldStop
+		warmBuilderHolds = false
 		ipMu.Unlock()
 	})
+	// On, as a capture finds it once it has the slot; a test of the flag sets it.
+	snapshotWarmCapture.Store(true)
 	r := &warmRig{t: t, src: "sbx_WARMSRC", snap: "snap_WARM1"}
 	r.snapDir = filepath.Join(dataRoot, "snapshots", r.src, r.snap)
 	if err := os.MkdirAll(r.snapDir, 0o755); err != nil {
@@ -68,6 +72,20 @@ func newWarmRig(t *testing.T) *warmRig {
 		r.call("ready")
 		if r.ready != nil {
 			<-r.ready
+		}
+		if r.fail == "died" {
+			// The builder's CH died while booting: releaseDeadVM untracked it and
+			// gave its address back; its jail is still on disk.
+			vmsMu.Lock()
+			v := vms[id]
+			delete(vms, id)
+			vmsMu.Unlock()
+			if v != nil {
+				if idx, ok := ipIndexOf(v.ip); ok {
+					releaseIP(idx)
+				}
+			}
+			return false
 		}
 		return r.fail != "ready"
 	}
@@ -246,7 +264,7 @@ func TestWarmCaptureBootsTheSnapshotsDiskFreezesPausesSnapshotsAndPublishes(t *t
 		t.Fatalf("the snapshot's own disk changed: %q", b)
 	}
 	ipMu.Lock()
-	held := usedIPs[warmBuilderIPIdx()]
+	held := usedIPs[warmBuilderIPIdx()] || warmBuilderHolds
 	ipMu.Unlock()
 	if held {
 		t.Fatal("the builder's address is still reserved after its kill")
@@ -260,7 +278,7 @@ func TestWarmCaptureBootsTheSnapshotsDiskFreezesPausesSnapshotsAndPublishes(t *t
 }
 
 func TestWarmCaptureFailureLeavesTheSnapshotAsItWas(t *testing.T) {
-	for _, step := range []string{"boot", "ready", "freeze", "freeze-unsupported", "pause", "snapshot", "reflink"} {
+	for _, step := range []string{"boot", "ready", "died", "freeze", "freeze-unsupported", "pause", "snapshot", "reflink"} {
 		t.Run(step, func(t *testing.T) {
 			r := newWarmRig(t)
 			r.fail = step
@@ -289,7 +307,7 @@ func TestWarmCaptureFailureLeavesTheSnapshotAsItWas(t *testing.T) {
 				t.Fatalf("builder jail left: %v", jails)
 			}
 			ipMu.Lock()
-			held := usedIPs[warmBuilderIPIdx()]
+			held := usedIPs[warmBuilderIPIdx()] || warmBuilderHolds
 			ipMu.Unlock()
 			if held {
 				t.Fatal("the builder's address stayed reserved")
@@ -333,16 +351,16 @@ func TestWarmBuilderAddressIsReservedOnlyWhenNothingHoldsIt(t *testing.T) {
 	if lo := idx & 0xff; lo == 0 || lo == 255 || idx < ipSliceMin || idx > ipSliceMax {
 		t.Fatalf("builder index %d outside the window or on a .0/.255", idx)
 	}
-	vmsMu.Lock()
-	vms["sbx_OLD"] = &vmEntry{ip: encodeIP(idx)}
-	vmsMu.Unlock()
-	if _, err := reserveWarmBuilderIP(); err == nil {
-		t.Fatal("reserved an address a sandbox holds")
-	}
-	vmsMu.Lock()
-	delete(vms, "sbx_OLD")
-	vmsMu.Unlock()
+	// Anything else's reservation: a sandbox placed there before the claim, one
+	// whose create has not reached vms[] yet, a VM whose kill did not land.
 	ipMu.Lock()
+	usedIPs[idx] = true
+	ipMu.Unlock()
+	if _, err := reserveWarmBuilderIP(); err == nil {
+		t.Fatal("took an address something else has reserved")
+	}
+	ipMu.Lock()
+	delete(usedIPs, idx)
 	stopClaims[idx] = map[string]struct{}{"sbx_STOPPED": {}}
 	ipMu.Unlock()
 	if _, err := reserveWarmBuilderIP(); err == nil {
@@ -350,10 +368,136 @@ func TestWarmBuilderAddressIsReservedOnlyWhenNothingHoldsIt(t *testing.T) {
 	}
 	ipMu.Lock()
 	delete(stopClaims, idx)
-	usedIPs[idx] = true // a builder a restarted agent killed
 	ipMu.Unlock()
+	got, err := reserveWarmBuilderIP()
+	if err != nil || got != idx || !warmBuilderHolds {
+		t.Fatalf("a free address: %d %v holds=%v", got, err, warmBuilderHolds)
+	}
+	if !warmBakedAddressFree(encodeIP(idx)) {
+		t.Fatal("a warm restore refused an address only a builder holds")
+	}
+	releaseWarmBuilderIP(idx, true)
+	// A builder a restarted agent killed: its reservation (reserveIPsFromLiveCH
+	// saw its CH) is given back by the startup sweep, unless a VM holds it.
+	ipMu.Lock()
+	usedIPs[idx] = true
+	ipMu.Unlock()
+	if warmBakedAddressFree(encodeIP(idx)) {
+		t.Fatal("a warm restore would wake on an address something else has reserved")
+	}
+	_ = os.MkdirAll(filepath.Join(dataRoot, "vms", warmBuilderPrefix+"0000dead"), 0o755)
+	vmsMu.Lock()
+	vms["sbx_HOLDER"] = &vmEntry{ip: encodeIP(idx)}
+	vmsMu.Unlock()
+	sweepWarmLeftovers()
+	if _, err := reserveWarmBuilderIP(); err == nil {
+		t.Fatal("the sweep gave back an address a sandbox holds")
+	}
+	vmsMu.Lock()
+	delete(vms, "sbx_HOLDER")
+	vmsMu.Unlock()
+	_ = os.MkdirAll(filepath.Join(dataRoot, "vms", warmBuilderPrefix+"0000dead"), 0o755)
+	sweepWarmLeftovers()
 	if got, err := reserveWarmBuilderIP(); err != nil || got != idx {
-		t.Fatalf("a stale reservation nothing holds: %d %v", got, err)
+		t.Fatalf("after the sweep of a dead builder: %d %v", got, err)
+	}
+}
+
+func TestWarmCaptureRechecksTheFlagAndPerVMUIDsWithTheSlot(t *testing.T) {
+	r := newWarmRig(t)
+	snapshotWarmCapture.Store(false)
+	if _, err := r.capture(); !errors.Is(err, errWarmSkip) {
+		t.Fatalf("a capture whose flag went off while it queued: %v", err)
+	}
+	snapshotWarmCapture.Store(true)
+	t.Setenv(chUIDPerVMEnv, "1")
+	if _, err := r.capture(); !errors.Is(err, errWarmSkip) {
+		t.Fatalf("a capture on a per-VM uid host: %v", err)
+	}
+	r.publishWarm(warmMeta{V: warmMetaVersion, Cpu: 1, RamMb: 512, Kernel: "/k/vmlinux", FsFrozen: true,
+		GuestIP: encodeIP(warmBuilderIPIdx()), GuestMac: guestMAC(warmBuilderIPIdx())})
+	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); used || !strings.Contains(why, "PT_CH_UID_PER_VM") {
+		t.Fatalf("a warm restore on a per-VM uid host: used=%v why=%q", used, why)
+	}
+	if r.steps() != "" {
+		t.Fatalf("a skipped capture booted: %s", r.steps())
+	}
+}
+
+func TestSweepWarmLeftoversRetiresUnsyncedImagesOfAnEarlierHostBoot(t *testing.T) {
+	r := newWarmRig(t)
+	if hostBootID() == "" {
+		t.Skip("no /proc/sys/kernel/random/boot_id here")
+	}
+	mk := func(snap, boot string, durable bool) string {
+		dir := filepath.Join(dataRoot, "snapshots", r.src, snap, warmDirName)
+		_ = os.MkdirAll(dir, 0o755)
+		b, _ := json.Marshal(warmMeta{V: warmMetaVersion, HostBoot: boot})
+		r.write(filepath.Join(dir, warmMetaName), string(b))
+		if durable {
+			r.write(filepath.Join(dir, warmDurableName), "")
+		}
+		return dir
+	}
+	retired := mk("snap_A", "an-earlier-boot", false)
+	durable := mk("snap_B", "an-earlier-boot", true)
+	current := mk("snap_C", hostBootID(), false)
+	sweepWarmLeftovers()
+	if exists(retired) {
+		t.Fatal("an unsynced image of an earlier host boot stayed: no create would use it, no capture replace it")
+	}
+	if !exists(durable) || !exists(current) {
+		t.Fatal("the sweep removed an image a create may use")
+	}
+}
+
+func TestQuiesceRemovesAgainWhatACaptureWroteAfterItsWait(t *testing.T) {
+	r := newWarmRig(t)
+	warmQuiesceWait = 50 * time.Millisecond
+	_, cancel := context.WithCancel(context.Background())
+	run := newWarmRun(cancel)
+	warmMu.Lock()
+	warmRuns[r.snapDir] = run
+	warmMu.Unlock()
+	done := quiesceWarm(r.snapDir) // the capture ignores its cancel past the wait
+	if err := os.RemoveAll(r.snapDir); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.MkdirAll(filepath.Join(r.snapDir, warmPartialName), 0o755) // what it still wrote
+	done()
+	warmMu.Lock()
+	delete(warmRuns, r.snapDir)
+	warmMu.Unlock()
+	close(run.done)
+	deadline := time.Now().Add(5 * time.Second)
+	for exists(r.snapDir) {
+		if time.Now().After(deadline) {
+			t.Fatal("what a capture wrote after the delete's wait stayed behind")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestWarmBuilderDeathIsNoSandboxFailure(t *testing.T) {
+	b, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	body := func(name string) string {
+		i := strings.Index(src, "\nfunc "+name+"(")
+		if i < 0 {
+			t.Fatalf("%s is gone", name)
+		}
+		return src[i : i+strings.Index(src[i+1:], "\n}\n")]
+	}
+	rel := body("releaseDeadVM")
+	g, c, p := strings.Index(rel, "isWarmBuilder(sandboxID)"), strings.Index(rel, "captureErr("), strings.Index(rel, "postJSON(")
+	if g < 0 || c < 0 || p < 0 || g > c || g > p {
+		t.Fatal("releaseDeadVM must return for a warm-capture builder before it pages or publishes a failed-start")
+	}
+	if !strings.Contains(body("publishSandboxFailed"), "isWarmBuilder(sandboxID)") {
+		t.Fatal("publishSandboxFailed must never publish a warm-capture builder")
 	}
 }
 
@@ -509,6 +653,7 @@ func TestWarmCloneMissesColdBoot(t *testing.T) {
 	m := warmMeta{V: warmMetaVersion, Cpu: 1, RamMb: 512, Kernel: "/k/vmlinux", GuestIP: ip, GuestMac: guestMAC(warmBuilderIPIdx()), FsFrozen: true}
 	r.publishWarm(m)
 	// Flag off: nothing read, nothing said.
+	snapshotWarmCapture.Store(false)
 	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); used || why != "" {
 		t.Fatalf("flag off: used=%v why=%q", used, why)
 	}
