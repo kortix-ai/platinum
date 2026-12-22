@@ -130,8 +130,8 @@ def ptka_is_current(ctx, sid):
     if len(guest) != 64:
         return None
     try:
-        host = (g.host_ssh(f"sha256sum {PTKA_HOST} 2>/dev/null | cut -c1-64 || sudo -n sha256sum {PTKA_HOST} | cut -c1-64",
-                           timeout=60, ctx=ctx, sid=sid) or "").strip()
+        # Root's: the builds directory is not readable by the hosts' ssh user (the lane's ubuntu).
+        host = (g.host_ssh(f"sudo -n sha256sum {PTKA_HOST} | cut -c1-64", timeout=60, ctx=ctx, sid=sid) or "").strip()
     except Exception:  # no host access here (Skip), or the read failed: judge pt-ka as before
         return None
     if len(host) != 64:
