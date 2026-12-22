@@ -1,9 +1,8 @@
 # Regional create fence foundation (KRTX-5890)
 
-This is an **internal, unused protocol primitive**, not completed object-create
-idempotency. No HTTP, runner, compat, secret or webhook writer calls it. There
-is no enable switch: the existing public behavior is unchanged. Do not enable
-org-wide regional creates from this build or claim Production acceptance.
+The protocol now has a **restricted off-default public native canary** (KRTX-5898)
+outlined below. It is not completed all-create idempotency. Runner and compat
+creates do not use the fence. Do not claim all-create or Production acceptance.
 
 ## Regional transaction contract
 
@@ -61,16 +60,16 @@ is not a simulated wire-level dropped reply. No production host is involved.
 
 ## Global coordinator foundation (KRTX-5895 first slice)
 
-`globalRegionalCreate.ts` is also an **internal, unused** protocol. No HTTP,
-runner or compat create route calls it. This is not the public regional-create
-integration and does not complete KRTX-5895, KRTX-5890 or KRTX-5887 all-create
-acceptance. There is still no public enable switch.
+`globalRegionalCreate.ts` admits the restricted native canary below. Runner
+and compat creates still do not call it. This does not complete KRTX-5895,
+KRTX-5890 or KRTX-5887 all-create acceptance.
 
 It reserves the existing GLOBAL `webhook_create_receipts` org/key namespace
 under the deployed webhook org lock. Each admission retains the supplied
 operation and raw-adapter fingerprint, an opaque operation identity, a positive
-generation and immutable owner region. Callers must resolve placement and hash
-the original adapter input before calling; neither is implemented here. Empty
+generation and immutable owner region. The restricted native caller resolves
+placement and hashes its original adapter input before admission; other writers
+still need their own integration. Empty
 legacy resource/response columns denote unfinished work, never an outward answer.
 Existing secret/webhook lookups refuse these reservations even after 24 hours;
 legacy global-only receipts retain their original atomic create and expiry rules.
@@ -99,8 +98,8 @@ implemented here.
 The existing hourly home-region sweep now expires coordinator response payloads
 without deleting their identities. It still deletes ordinary global receipts.
 An expired coordinator is never replayed; reconciliation is required. Org erasure
-still deletes global receipts as before; public integration must add its in-flight
-barrier before any route uses these primitives. Regional tombstones are permanent.
+now closes the restricted native generations before deleting global receipts,
+as described below. Regional tombstones are permanent.
 
 `globalRegionalCreate.int.test.ts` uses a migrated global PostgreSQL database and
 two independent regional databases, one per prepared-statement mode. Its caller
@@ -114,7 +113,7 @@ fault-injection proofs. No Staging/Production activity or acceptance is claimed.
 
 ## Remaining integration (not implemented)
 
-- Wire the unused global admission into all writers, including expiry closure and
+- Extend the restricted native admission to all writers, including expiry closure and
   committed/preparation reconciliation before reuse; capture raw-adapter identity
   and resolve immutable owner placement at the real route. Preserve the KRTX-4610
   authorized webhook signing-secret replay decision; never make another plaintext
@@ -131,13 +130,103 @@ fault-injection proofs. No Staging/Production activity or acceptance is claimed.
 - Close/reconcile the old region before 24-hour key reuse, and enforce monotone
   generation advancement in the global coordinator. Existing old writers must be
   drained before rollout. New public behavior must ship off by default.
-- Real-route multi-database HTTP regressions, registered dynamic check, Dev proof
-  and media/evidence. This foundation has no HTTP surface to demonstrate and does
-  not satisfy those all-create acceptance criteria.
+- Extend the native real-route multi-database HTTP regressions and registered
+  dynamic check to the remaining writers, and obtain broad Dev proof/media.
+  Restricted native proof below does not satisfy all-create acceptance.
 
 Alternate callers inspected: native collection create and API runner wrapper,
 compat shared `sandboxService`/dispatch, Daytona/E2B, apps deployment's keyed loopback,
-agent provisioning, browser service and GitHub runner controller. None imports
-these primitives in this build. The existing actor-scoped sandbox receipt contract
-and the global secret/webhook namespace remain unchanged. All compatible global receipt writers and janitors must be
-rolled out and old writers drained fleet-wide before a public route is enabled.
+agent provisioning, browser service and GitHub runner controller. Trusted loopbacks
+retain their actor-local contract; HTTP callers cannot set the in-process binding.
+All compatible global receipt writers and janitors must be rolled out and old
+writers drained fleet-wide before a public route is enabled.
+
+## Restricted native canary (KRTX-5898 first route slice)
+
+`flags.regional_create_idempotency` defaults false. The per-org
+`regionalCreateIdempotency` override is independent of the existing global-only
+flag. Fresh supported requests are public keyed `POST /v1/sandboxes` with an
+explicit ready template ID, optional name/size/region, microvm runtime and no
+wait. A positive raw field allowlist excludes runner/image/default-template,
+mount/root/profile/env/secrets/exposure/scratch inputs and query variants. Under
+the grant, unsupported keyed requests and keyed Daytona/E2B creates are refused
+before preparation. Both E2B aliases/direct-host handler share that refusal;
+there is no vendor token replay or cleanup change. Headerless requests and
+trusted in-process callers retain their existing contract.
+
+The original adapter JSON is fingerprinted before normalization. Explicit or
+template-inferred placement routes the original request to its owner. Global
+admission records that owner; pending retries use the stored owner even if the
+template moves. Local legacy actor receipts refuse fresh admission, never become
+another generation. The canary forces capacity/admission inside the native
+resource transaction, does not claim a warm pool, request template replication,
+bump template recency, evict pooled browsers or prepare persistent resources.
+It awaits the regional generation lock before native scheduling/writes. Its
+resource pointer and safe original 201 response commit before terminal command
+COMMIT. The original safe response uses the existing regional sandbox receipt
+under an operation/generation actor identity; no new credential copy or schema
+is needed. Recovery rechecks org-wide sandbox authority and object ownership,
+returns the original status/body, and never reconstructs from mutable state.
+Deleted originals return 409; no corpse-key recreation. Global finalization
+failure returns an already-committed regional result only after an authoritative
+read confirms the same unexpired active/complete identity. Closing, closed,
+expired or unreadable identities fail closed. A retry can finish finalization
+later. This is application-return acknowledgement-loss coverage, not a claim
+of wire-level fault injection.
+
+Expired or closing/closed identities return 409 reconciliation-required. This
+slice deliberately does **not** recycle committed or empty public keys after
+24 hours. The existing regional/global payload sweep remains 24 hours; fence
+identities remain permanent. Late global finalization cannot repopulate an
+expired response. Disable stops fresh admission but native/compat/global writers
+still refuse or recover existing reservations instead of falling back.
+
+Erasure first checks authoritative archived admission under the shared global
+org lock, then closes local owned generations on their resource lock before
+any deletion step. Home waits for every stored owner to acknowledge closure;
+an unavailable owner leaves erasure failed/retryable, not authorized to delete
+the reservation. No global transaction spans the regional closure. The barrier
+only retires this preparation-free sandbox operation; future adapter protocols
+must implement their own durable preparation retirement.
+
+### Cutover and rollback (not performed by this PR)
+
+Do not enable on an active tenant/fleet merely because its new build is present.
+Deploy compatible writers/janitors everywhere, drain all older processes and
+pause **all legacy keyed sandbox writers** for a full 24-hour receipt window,
+including internal legacy writers that could share public keys. Verify each
+region's writer/drain state and no resumable older process; the local legacy
+receipt check is defense in depth, not a cross-region cutover proof. Start only
+with a fresh synthetic org or an org with that documented barrier. This is an
+operator prerequisite, not a claim that the source can infer fleet drain.
+
+After that barrier, the exact grant call for each selected Kortix org is:
+`PATCH /internal/admin/org-overrides/<org-id>` with
+`{"set":{"regionalCreateIdempotency":true}}`. A person performs Production
+enablement. Disable with the same call setting false; keep compatible builds,
+keyring keys and coordinator/fence tables in place. Never roll back past a build
+that understands permanent reservations while any can resume. A code revert is
+not permission to erase fences. No Staging/Production activity was performed.
+
+### Route proof
+
+- `api/sandboxes.fenced-create.int.test.ts`: real native handler/PostgreSQL,
+  distinct actors/orgs, concurrency, immutable response, changed ignored raw
+  field, disabled recovery, deleted originals, ambiguous regional/global return,
+  expiry refusal, archived admission, actual erasure lock contention,
+  legacy-enable cutover refusal, Apps loopback preservation and body cap.
+- `api/sandboxes.fenced-regions.int.test.ts`: authenticated real HTTP through two
+  CP processes, a global DB and two independently migrated regional DBs; explicit
+  and template-inferred owner, different actors/ingresses, one command/object per
+  key, zero objects in the wrong region. Synthetic hosts do not execute VMs.
+- `verify/giga/checks_regional_create_idempotency.py` registers
+  `lifecycle.regional_create_idempotency`. It never enables a target, requires
+  explicit template ID and `meta.regional_create_idempotency_enabled` after the
+  cutover barrier, and deletes only its created sandbox. Local HTTP run proves
+  original 201/body replay, changed raw field 422 and one object per key.
+
+Still unfinished: durable runner/cache/build/root preparations; native volume
+inference; Daytona/E2B outward result/token recovery; public expiry/reuse and
+committed-pointer reconciliation; autonomous remote owner closure RPC; broad
+all-create dynamic/Dev acceptance. These remain follow-up scope, not completed
+by this restricted canary.

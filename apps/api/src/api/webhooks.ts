@@ -22,7 +22,7 @@ import { orgScope, refuseOAuth } from './_helpers';
 import { assertDeliverableUrl, deliverToHook, invalidateWebhookSubs, MANUAL_RETRY_TAG, WEBHOOK_EVENTS } from '../webhookEmitter';
 import { openWebhookSecret, sealWebhookSecret } from '../webhookSecret';
 import { canonicalJson, idemKeyInvalid, sha256hex } from '../idempotency';
-import { cfgBool, K, globalCreateIdempotencyEnabled, webhookCreateIdempotencyEnabled } from '../config';
+import { cfgBool, K, globalCreateIdempotencyEnabled, webhookCreateIdempotencyEnabled, regionalCreateIdempotencyEnabled } from '../config';
 import { createKeyReused, globalCreateReceipt, lockGlobalCreate } from '../globalCreateReceipt';
 import type { AuthCtx } from '../auth';
 import { rateCheck } from '../rateLimit';
@@ -105,8 +105,11 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // decides where it goes (a member repointing one hands the stream to anyone).
     if (auth.orgRole === 'member') return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
     const raw: unknown = await c.req.json();
-    const enabled = globalCreateIdempotencyEnabled(auth.orgId) || webhookCreateIdempotencyEnabled(auth.orgId);
-    const key = enabled ? c.req.header('idempotency-key') : undefined;
+    const enabled = globalCreateIdempotencyEnabled(auth.orgId) || webhookCreateIdempotencyEnabled(auth.orgId) || regionalCreateIdempotencyEnabled(auth.orgId);
+    const suppliedKey = c.req.header('idempotency-key');
+    if (!enabled && suppliedKey !== undefined && !idemKeyInvalid(suppliedKey)
+      && (await globalCreateReceipt(dbGlobal, auth.orgId, suppliedKey))?.operationId) return c.json(createKeyReused.response, createKeyReused.status);
+    const key = enabled ? suppliedKey : undefined;
     if (key !== undefined && idemKeyInvalid(key)) {
       return c.json({ error: 'Idempotency-Key must have 8-255 characters', code: 'idempotency_key_invalid' }, 400);
     }
