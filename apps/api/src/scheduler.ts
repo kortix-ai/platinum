@@ -17,6 +17,7 @@ import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
 import { gpuTypeGate, type GpuAsk } from './gpuModels';
 import { GENERAL_POOL, poolTiers, type PoolFallback } from './hostPools';
 import { guestKernelGate } from './guestKernel';
+import { templatePresenceSql } from './hostTemplatePresence';
 
 /**
  * A list as ONE text[] parameter. The placement statement used to expand each
@@ -893,7 +894,10 @@ function volGate(v: VolRequirement, md: SQL = sql`${hosts.metadata}`) {
  * (for its re-check after a lock wait), and the presence itself would carry ~146 KB a
  * host through the sort. OFFSET 0 keeps the planner from folding the subquery into the
  * scan, which would put every read back on the stored value. Every key a gate or the
- * ranking reads is in `md`: `-` removes only the top-level templatePresence.
+ * ranking reads is in `md`: `-` removes only the top-level templatePresence. The
+ * presence is read where the last presence beat put it (hostTemplatePresence.ts): with
+ * flags.host_template_presence_column that is hosts.template_presence, and `md` is
+ * small.
  *
  * A ROW UPDATED SINCE THE SNAPSHOT (allocationStatement's FOR NO KEY UPDATE OF hosts, whether
  * it waited for the lock or not): its re-check reads the row's new columns but this
@@ -910,7 +914,7 @@ function placementMetadata(preferTemplateDir: string | null): SQL {
   return sql`CROSS JOIN LATERAL (SELECT ${hosts.metadata} - 'templatePresence' AS md, ${preferTemplateDir
     ? sql`EXISTS (
         SELECT 1 FROM jsonb_array_elements(
-                 COALESCE(${hosts.metadata}->'templatePresence'->'templates', '[]'::jsonb)
+                 COALESCE(${templatePresenceSql(sql`${hosts.metadata}`, sql`${hosts.templatePresence}`)}->'templates', '[]'::jsonb)
                ) p
          WHERE p->>'name' = ${preferTemplateDir}
            AND COALESCE((p->>'hasRootfs')::boolean, false)

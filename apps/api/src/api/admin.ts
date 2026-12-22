@@ -15,6 +15,7 @@ import { hostCommands, hosts, sandboxes, snapshots, templates } from '../db/sche
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw, audit } from '../audit';
 import { sql, eq } from 'drizzle-orm';
+import { metadataWithPresence, templatePresenceOf } from '../hostTemplatePresence';
 // Subpath, not the 'drizzle-orm' root: the root only reaches getTableColumns via
 // `export * from './utils.js'`, and bun cannot resolve that star chain in a test
 // file that mock.module()s a sibling — admin.invites/purge-storage both died on
@@ -469,7 +470,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .route('/', adminRunnersRoute)
   .route('/', adminBrowsersRoute)
 
-  .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
+  // metadata.templatePresence as before, wherever the host's last presence beat put it (hostTemplatePresence.ts).
+  .get('/hosts.json', async (c) => c.json((await db.select().from(hosts).orderBy(hosts.region, hosts.zone))
+    .map(({ templatePresence, ...h }) => ({ ...h, metadata: metadataWithPresence(h.metadata, templatePresence) }))))
 
   // POST /internal/admin/heap-snapshot — take one NOW, on this colour.
   //
@@ -3186,7 +3189,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       SELECT id, region, zone, public_ip, internal_ip, state,
              cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
              disk_total_gb, disk_allocated_gb, gpu_total, gpu_allocated,
-             agent_version, last_heartbeat, metadata,
+             agent_version, last_heartbeat, metadata, template_presence,
              EXTRACT(EPOCH FROM (now() - last_heartbeat))::int AS hb_age_s,
              (SELECT count(*)::int FROM sandboxes
                 WHERE host_id = hosts.id
@@ -3215,7 +3218,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `);
 
     return c.json({
-      hosts:     camelizeAll(hostRows as any[]).map((h) => ({ ...h, metadata: topologyHostMetadata(h.metadata) })),
+      // The presence wherever the host's last presence beat put it (hostTemplatePresence.ts), inside metadata as before.
+      hosts:     camelizeAll(hostRows as any[]).map(({ templatePresence, ...h }: any) => ({ ...h, metadata: topologyHostMetadata(metadataWithPresence(h.metadata, templatePresence)) })),
       templates: camelizeAll(tplRows  as any[]),
       activity:  camelizeAll(actRows  as any[]),
       // S3 storage-layer summary: chunk count and bytes are aggregated from
@@ -3316,12 +3320,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const dirName = (tpl.rootfsPath || '').split('/').slice(-2, -1)[0] || '';
       if (!dirName) return c.json({ error: 'could not derive template dir from rootfsPath' }, 400);
       const hostList = await db.execute(sql`
-        SELECT id, metadata FROM hosts
+        SELECT id, metadata, template_presence FROM hosts
          WHERE state = 'ready'
            AND last_heartbeat > now() - INTERVAL '60 seconds'
       `) as any[];
       for (const h of hostList) {
-        const presence = (h.metadata as any)?.templatePresence;
+        const presence = templatePresenceOf(h.metadata, h.template_presence) as any;
         const entries = (presence?.templates as any[]) ?? [];
         if (entries.some(e => e.name === dirName && e.hasRootfs)) {
           targetHostId = h.id;

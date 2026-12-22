@@ -1884,6 +1884,13 @@
       "when": 1797895246994,
       "tag": "0280_global_regional_create_coordinator",
       "breakpoints": true
+    },
+    {
+      "idx": 281,
+      "version": "7",
+      "when": 1797966325274,
+      "tag": "0281_host_template_presence",
+      "breakpoints": true
     }
   ]
 }

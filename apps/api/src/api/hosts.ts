@@ -75,6 +75,7 @@ import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
 import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled, completePipelinedEnabled, completePipelinedCloneEnabled, completePipelinedOrgs } from '../config';
+import { templatePresenceSql } from '../hostTemplatePresence';
 import { takeBootHint } from '../bootOrgHint';
 import type { ExecRoutePrime } from './sandboxes';
 import { importOnce } from '../importOnce';
@@ -1499,11 +1500,12 @@ async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
 async function materializedTemplateDirs(hostId: string, dirs: string[]): Promise<Set<string>> {
   const unique = [...new Set(dirs)];
   if (!unique.length) return new Set();
+  const presence = templatePresenceSql(sql`h.metadata`, sql`h.template_presence`);
   const rows = await db.execute<{ name: string }>(sql`
     SELECT p->>'name' AS name
       FROM ${hosts} h,
-           jsonb_array_elements(CASE WHEN jsonb_typeof(h.metadata->'templatePresence'->'templates') = 'array'
-                                     THEN h.metadata->'templatePresence'->'templates' ELSE '[]'::jsonb END) p
+           jsonb_array_elements(CASE WHEN jsonb_typeof(${presence}->'templates') = 'array'
+                                     THEN ${presence}->'templates' ELSE '[]'::jsonb END) p
      WHERE h.id = ${hostId}
        AND p->'hasRootfs' = 'true'::jsonb
        AND p->>'name' IN (${sql.join(unique.map((d) => sql`${d}`), sql`, `)})`);
@@ -2547,6 +2549,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const [cur] = await db.select({ md: sql<Record<string, unknown> | null>`${hosts.metadata} - 'templatePresence'` })
         .from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
+      let presenceToColumn = false;
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
       if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
       // Heartbeat-owned and able to go down: a rolled-back agent omits it.
@@ -2708,8 +2711,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.ioPressurePct !== undefined) md.io_pressure_pct = Math.round(body.ioPressurePct * 100) / 100;
       // Template-presence snapshot. Stamped with its own timestamp so the
       // dashboard can dim stale entries (e.g. if host stopped reporting).
+      // With flags.host_template_presence_column it goes to its own column and
+      // leaves metadata in this same UPDATE; without, into metadata, clearing the
+      // column, so one of the two holds it (hostTemplatePresence.ts).
       if (body.templatePresence !== undefined) {
-        md.templatePresence    = body.templatePresence;
+        if (cfgBool(K.HOST_TEMPLATE_PRESENCE_COLUMN)) {
+          upd.templatePresence = body.templatePresence;
+          presenceToColumn = true;
+        } else {
+          md.templatePresence = body.templatePresence;
+          upd.templatePresence = null;
+        }
         md.templatePresenceAt  = new Date().toISOString();
       }
       // Snapshot-template inventory (warm-pool readiness). Drives
@@ -2768,6 +2780,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Keys this beat deliberately REMOVED (the cgroup-isolation uncordon path
       // above strips its own keys). Those must be subtracted, not merged.
       const removed = Object.keys(before).filter((k) => !(k in md));
+      // `before` never holds templatePresence (read without it): a beat that moved it to its column removes it here.
+      if (presenceToColumn) removed.push('templatePresence');
       if (removed.length || Object.keys(changed).length) {
         let expr = sql`COALESCE(metadata, '{}'::jsonb)`;
         for (const k of removed) expr = sql`${expr} - ${k}::text`;
