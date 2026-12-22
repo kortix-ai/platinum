@@ -35,13 +35,19 @@ def regional_create_idempotency(ctx):
         if code != 201 or not isinstance(first, dict):
             raise Fail(f"regional initial create returned {code}")
         code, replay, _ = call(ctx, "POST", "/v1/sandboxes", body, headers={"Idempotency-Key": key}, retry=False)
+        if isinstance(replay, dict) and replay.get("id"):
+            made.add(replay["id"])
+            ctx.adopt(replay["id"])
         if code != 201 or replay != first:
             raise Fail("regional retry did not return identical original 201/body")
         code, refused, _ = call(ctx, "POST", "/v1/sandboxes", {**body, "ignored_vendor_field": True},
                                 headers={"Idempotency-Key": key}, retry=False)
+        if isinstance(refused, dict) and refused.get("id"):
+            made.add(refused["id"])
+            ctx.adopt(refused["id"])
         if code != 422 or not isinstance(refused, dict) or refused.get("code") != "idempotency_key_reused":
             raise Fail(f"changed raw field returned {code}, expected 422")
-        ctx.metrics["regional_objects_per_replayed_key"] = len(made)
+        ctx.metrics["regional_distinct_returned_sandbox_ids"] = len(made)
     finally:
         for sid in made:
             code, _, _ = call(ctx, "DELETE", "/v1/sandboxes/" + g.q(sid), retry=False)

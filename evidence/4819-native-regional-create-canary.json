@@ -16,12 +16,12 @@
       "source": "Bun 1.4.2: bun --no-env-file test src/api/sandboxes.fenced-create.int.test.ts before integration; final isolated runner bash scripts/test-files.sh /workspace/5898-delivery-native 1 with migrated PostgreSQL16. Logs /workspace/5898-red.log and /workspace/5898-delivery-native.log."
     },
     {
-      "name": "regional_objects_per_replayed_key",
-      "unit": "objects",
+      "name": "regional_distinct_returned_sandbox_ids",
+      "unit": "returned IDs",
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "python3 /workspace/5898-dynamic-run.py -> /workspace/5898-commit-dynamic.log; registered lifecycle.regional_create_idempotency against local real native HTTP handler plus PostgreSQL16; POST 201, retry 201, changed raw field 422, owned DELETE 200."
+      "source": "python3 /workspace/5898-dynamic-run.py; registered check observes distinct IDs in create/retry/conflict responses, not inventory count. Local HTTP and synthetic PostgreSQL fixtures."
     }
   ],
   "tests": [
