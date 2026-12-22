@@ -243,6 +243,32 @@ if [ "$SUITE" = full ]; then
   rc2=0; \$G --cost destructive --parallel 1 --max-sandboxes 60 \$EXC >> $RUN/giga-full.log 2>&1 || rc2=\$?
   if [ -n "\$EXC" ]; then \$GB --cost destructive --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1 || rc2=\$?; fi
   [ "\$rc" != 0 ] || rc=\$rc2
+  # A heavy or destructive check that failed runs once more on its own (at most 4 of them: more is a broken run,
+  # not a flake). Its re-run's row lands after the first in giga-full.jsonl, and report.py judges each check by its
+  # last row: a flake that passes on its re-run no longer fails Tests, one that fails twice still does. The light
+  # proof's re-run (lane-roll.sh) works the same way. 2026-12-22: agents.session_roundtrip (a model session that
+  # errored, session.error) failed gate c7d95a6c1 alone and held the release ~2 h.
+  RF=\$(python3 -I - $RUN/giga-full.jsonl <<'RPY' 2>/dev/null
+import json, sys
+last = {}
+for line in open(sys.argv[1]):
+    try:
+        r = json.loads(line)
+    except ValueError:
+        continue
+    if r.get("header") or not r.get("check"):
+        continue
+    last[r["check"]] = r.get("status")
+bad = sorted(c for c, s in last.items() if s in ("fail", "error"))
+print(",".join(bad) if 0 < len(bad) <= 4 else "")
+RPY
+)
+  if [ -n "\$RF" ]; then
+    echo "[\$(date -u +%T)] heavy/destructive: re-running once: \$RF"
+    rr=0; \$G --check "\$RF" --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1 || rr=\$?
+    if [ "\$rr" = 0 ]; then echo "[\$(date -u +%T)] every failed check passed on its re-run (a flake, recorded in giga-full.log)"; rc=0
+    else echo "[\$(date -u +%T)] the re-run failed too (exit \$rr)"; fi
+  fi
   echo "\$rc" > $RUN/full_rc
   grep -E '^(FAIL|ERROR)' $RUN/giga-full.log | cut -c1-200
   grep -E ' run [0-9T]+-[0-9a-f]+ .*pass' $RUN/giga-full.log
