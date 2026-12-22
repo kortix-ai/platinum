@@ -1,0 +1,800 @@
+package main
+
+// Warm restores for user snapshots (flags.snapshot_warm_capture, off).
+//
+// A user snapshot is disk-only (snapshotVM): pause, reflink the rootfs, resume.
+// The user's VM is never CH-snapshotted, for the two CH v52 bugs snapshot.go
+// describes. A create from it (sandbox.clone) therefore cold-boots that disk:
+// prod us-east, guest ready in 164-340 ms and ~525 ms at the client, where a
+// restore of a memory image (restoreCloneFrom) takes ~110-150 ms.
+//
+// With the flag on, after a user snapshot is done, the host builds a memory
+// image of the snapshot's DISK in the background, never touching the user's VM:
+//
+//  1. A hidden builder VM (id warmcap-…) cold-boots a reflink of the snapshot's
+//     rootfs through startVMAt, the path the cold create takes, at the
+//     snapshot's cpu and RAM, with all egress denied, on this host's one
+//     builder address (warmBuilderIPIdx).
+//  2. When its agent first answers (the moment the cold path reports the clone
+//     running), its root filesystem is frozen (fs_freeze: no disk request in
+//     flight, the dead-disk capture snapshotTemplate's freeze exists for), the
+//     VM is paused and CH-snapshotted into snapshots/<sbx>/<snap>/warm.partial/,
+//     its rootfs is reflinked beside the image, and the image's all-zero page
+//     runs are punched to holes (template_zero_holes.go).
+//  3. The builder is killed and warm.partial/ renamed to warm/.
+//
+// A capture that fails or is cancelled leaves the snapshot exactly as snapshotVM
+// wrote it: everything it makes lives in warm.partial/ and the builder's jail,
+// and both go with it.
+//
+// A create from the snapshot then restores warm/ the way a template fork is
+// restored (restoreCloneFrom: a new IP, MAC and TAP, the root fs thawed, the
+// CRNG reseeded, a new machine-id and host keys), when warm/ is complete and
+// was captured at the cpu, RAM and kernel its cold boot would use. Otherwise,
+// or when the warm restore fails, it cold-boots as before. A create that
+// arrives while the capture is still running waits warmRestoreWait for it.
+//
+// What the restored sandbox sees is what the cold boot gives it: the
+// snapshot's disk, booted fresh (no process of the source survives, as
+// before), as it stood when its agent first answered. The source's later writes
+// never reach it: the builder boots a copy of the snapshot's rootfs, not the
+// source's live one.
+//
+// CAPACITY. A builder is not a sandbox: the control plane never reserved its
+// cpu or RAM. It is bounded here instead: one at a time per host
+// (warmCaptureSlot), at most warmCaptureMaxRamMb of guest RAM, started only when
+// MemAvailable covers that RAM plus warmCaptureMemHeadroomMb, and killed within
+// warmCaptureBudget. Its RAM is a memfd the guest touches only as it boots.
+//
+// ADDRESS. Every builder boots on the same pool address, the last one in this
+// host's window, claimed like a template's baked address (template_ip_claims.go)
+// while the flag is on, so allocIP never hands it to a sandbox. Every warm
+// restore wakes holding it until its reconfigure_net; restoreCloneFrom keeps the
+// clone's TAP off the bridge until then, and binds only the clone's own new
+// pair on it (bindBaked=false), so a clone can never answer for that address.
+//
+// ROLLBACK. Flag off: no capture starts and no create reads warm/ (the next
+// heartbeat). An agent without this file ignores warm/ (a cold boot reads only
+// snap-meta.json and rootfs.ext4) and removes it with its snapshot.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
+)
+
+const (
+	warmDirName       = "warm"
+	warmPartialName   = "warm.partial"
+	warmMetaName      = "warm-meta.json"
+	warmBuilderPrefix = "warmcap-"
+	warmMetaVersion   = 1
+
+	// warmCaptureMaxRamMb: a snapshot of a bigger guest is not captured.
+	warmCaptureMaxRamMb = 4096
+	// warmCaptureMemHeadroomMb: MemAvailable must exceed the builder's RAM by this much.
+	warmCaptureMemHeadroomMb = 2048
+	// warmCaptureMaxPending: captures waiting for the slot, past which a new one is skipped.
+	warmCaptureMaxPending = 8
+	// warmQuiesceWait bounds how long a delete waits for a capture it cancelled
+	// and for restores still reading the image.
+	warmQuiesceWait = 30 * time.Second
+)
+
+// Vars for tests.
+var (
+	// warmRestoreWait: how long a create waits for a capture still running.
+	warmRestoreWait = 250 * time.Millisecond
+	// warmCaptureBudget: one capture, from taking the slot to the builder's kill.
+	warmCaptureBudget = 120 * time.Second
+	// warmBuilderReadyTimeout: the builder's agent must answer within this.
+	warmBuilderReadyTimeout = 45 * time.Second
+)
+
+// snapshotWarmCapture is the CP's flags.snapshot_warm_capture, as the last
+// heartbeat answer carried it. Off until a CP says otherwise, and off from a
+// CP that predates the field.
+var snapshotWarmCapture atomic.Bool
+
+// PT_SNAPSHOT_WARM_CAPTURE=1 in host.env starts the agent with it on, for a
+// host whose control plane predates the field (a proof before the control
+// plane ships it). The first heartbeat answer that carries the field decides
+// from then on, as for every other agent.
+func init() {
+	if envFlagOn("PT_SNAPSHOT_WARM_CAPTURE") {
+		snapshotWarmCapture.Store(true)
+	}
+}
+
+// noteSnapshotWarmCapture applies the heartbeat's field. nil: the CP did not
+// send it, and the setting stays as it was.
+func noteSnapshotWarmCapture(v *bool) {
+	if v == nil {
+		return
+	}
+	if *v {
+		// Before the first capture can run: from here allocIP skips the builder's address.
+		claimTemplateIP(encodeIP(warmBuilderIPIdx()))
+	}
+	if old := snapshotWarmCapture.Swap(*v); old != *v {
+		log.Printf("[host-agent] snapshot warm capture = %v (flags.snapshot_warm_capture; builder address %s)", *v, encodeIP(warmBuilderIPIdx()))
+	}
+}
+
+// isWarmBuilder: id names a warm-capture builder VM, which no control plane knows.
+func isWarmBuilder(id string) bool { return strings.HasPrefix(id, warmBuilderPrefix) }
+
+// warmBuilderIPIdx is the pool index every builder on this host boots on: the
+// last address of this host's window that allocIP could hand out.
+func warmBuilderIPIdx() int {
+	n := ipSliceMax
+	for n > ipSliceMin && (n&0xff == 0 || n&0xff == 255) {
+		n--
+	}
+	return n
+}
+
+// warmBuilderEgress denies the builder every destination: what it boots into
+// becomes every warm clone's starting state, and a guest of nobody's has no
+// business on the network. A default-deny policy also gives it no IPv6
+// (egressRefusesIP6); each clone's reconfigure_net sets its own.
+func warmBuilderEgress() *egresspolicy.Wire {
+	return &egresspolicy.Wire{V: 2, Mode: "deny", Deny: []string{egresspolicy.AllTraffic}}
+}
+
+// warmMeta is warm/warm-meta.json: what the image was captured with.
+type warmMeta struct {
+	V        int    `json:"v"`
+	Cpu      int    `json:"cpu"`
+	RamMb    int    `json:"ramMb"`
+	Kernel   string `json:"kernel"`
+	GuestIP  string `json:"guestIp"`
+	GuestMac string `json:"guestMac"`
+	// FsFrozen: the builder's root fs was frozen across the capture, so every
+	// restore thaws it. A capture is only published frozen.
+	FsFrozen bool   `json:"fsFrozen"`
+	BuiltAt  string `json:"builtAt"`
+	BootMs   int64  `json:"bootMs"`
+}
+
+// snapDiskMeta is the part of a snapshot's snap-meta.json a warm capture and a
+// warm restore read.
+type snapDiskMeta struct {
+	DiskOnly bool `json:"diskOnly"`
+	Cpu      int  `json:"cpu"`
+	RamMb    int  `json:"ramMb"`
+}
+
+func readSnapDiskMeta(snapDir string) (snapDiskMeta, error) {
+	var m snapDiskMeta
+	b, err := os.ReadFile(filepath.Join(snapDir, "snap-meta.json"))
+	if err != nil {
+		return m, err
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return m, fmt.Errorf("snap-meta.json: %w", err)
+	}
+	return m, nil
+}
+
+// ── in-flight captures, restores reading warm/, and deletes ────────────────
+
+type warmRun struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+var (
+	warmMu      sync.Mutex
+	warmRuns    = map[string]*warmRun{} // snapshot dir -> its capture, queued or running
+	warmUsers   = map[string]int{}      // snapshot dir -> warm restores reading its warm/
+	warmClosing = map[string]int{}      // dir prefix -> deletes in progress under it
+	// warmCaptureSlot: one builder at a time on this host.
+	warmCaptureSlot = make(chan struct{}, 1)
+)
+
+func warmUnder(prefix, dir string) bool {
+	return dir == prefix || strings.HasPrefix(dir, prefix+string(filepath.Separator))
+}
+
+// warmClosingLocked: a delete is removing dir or a parent of it. warmMu held.
+func warmClosingLocked(dir string) bool {
+	for p := range warmClosing {
+		if warmUnder(p, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+// quiesceWarm is what every path that removes snapshot dirs calls first, with
+// the dir it is about to remove (one snapshot, or a sandbox's snapshots/<id>).
+// It cancels every capture under it, refuses new captures and warm restores
+// there, and waits up to warmQuiesceWait for the cancelled captures to clean up
+// and for restores still reading a warm image there to have it open. The
+// returned func ends the refusal; call it after the removal.
+func quiesceWarm(prefix string) (done func()) {
+	prefix = filepath.Clean(prefix)
+	warmMu.Lock()
+	warmClosing[prefix]++
+	for dir, r := range warmRuns {
+		if warmUnder(prefix, dir) {
+			r.cancel()
+		}
+	}
+	warmMu.Unlock()
+	done = func() {
+		warmMu.Lock()
+		if warmClosing[prefix]--; warmClosing[prefix] <= 0 {
+			delete(warmClosing, prefix)
+		}
+		warmMu.Unlock()
+	}
+	deadline := time.Now().Add(warmQuiesceWait)
+	for {
+		warmMu.Lock()
+		busy := ""
+		for dir := range warmRuns {
+			if warmUnder(prefix, dir) {
+				busy = dir
+			}
+		}
+		for dir, n := range warmUsers {
+			if n > 0 && warmUnder(prefix, dir) {
+				busy = dir
+			}
+		}
+		warmMu.Unlock()
+		if busy == "" {
+			return done
+		}
+		if time.Now().After(deadline) {
+			log.Printf("[snapshot-warm] %s: still busy after %s (%s); removing anyway", prefix, warmQuiesceWait, busy)
+			return done
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// awaitWarmCapture waits up to max for a capture of snapDir that is queued or
+// running. running=false when there was none to wait for.
+func awaitWarmCapture(snapDir string, max time.Duration) (waited time.Duration, running bool) {
+	warmMu.Lock()
+	r := warmRuns[snapDir]
+	warmMu.Unlock()
+	if r == nil {
+		return 0, false
+	}
+	t0 := time.Now()
+	select {
+	case <-r.done:
+	case <-time.After(max):
+	}
+	return time.Since(t0), true
+}
+
+// ── the capture ────────────────────────────────────────────────────────────
+
+// warmOps is what a capture does to the rest of the host: vars so tests drive
+// every step and its failures without a hypervisor.
+var warmOps = struct {
+	sourceKernel func(sandboxID string) (string, error)
+	memAvailable func() int64
+	boot         func(id string, cpu, ramMb int, kernel, rootfs string, cid uint32, ipIdx int, egress *egresspolicy.Wire) (string, error)
+	ready        func(id string, timeout time.Duration) bool
+	freeze       func(id string) (stopQuiesce, error)
+	thaw         func(id string) error
+	ch           func(apiSock string, timeout time.Duration, args ...string) ([]byte, error)
+	reflink      func(what, src, dst string) error
+	punch        func(name, dir string)
+	stop         func(id string)
+}{
+	sourceKernel: chSourceKernel,
+	memAvailable: memAvailableBytes,
+	boot: func(id string, cpu, ramMb int, kernel, rootfs string, cid uint32, ipIdx int, egress *egresspolicy.Wire) (string, error) {
+		return startVMAt(id, cpu, ramMb, 0, 0, kernel, rootfs, cid, ipIdx, egress)
+	},
+	ready:  waitForGuestReady,
+	freeze: freezeGuestForStopSnapshot,
+	thaw:   thawGuestFS,
+	ch:     chRemoteCtx,
+	reflink: func(what, src, dst string) error {
+		// Background class: nobody waits on a capture. auto, as snapshotVM's own
+		// copy of this disk: every data root is XFS reflink=1.
+		if out, _, _, err := runReflink(what, true, "cp", "--reflink=auto", src, dst); err != nil {
+			return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	},
+	punch: punchTemplateZeroHoles,
+	stop:  stopVM,
+}
+
+// chSourceKernel is the kernel the running sandbox booted with, from its CH's
+// own config: a builder boots the snapshot's disk with the same one.
+func chSourceKernel(sandboxID string) (string, error) {
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	vmsMu.Unlock()
+	if !ok || v == nil {
+		return "", fmt.Errorf("sandbox %s is not running here", sandboxID)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ch-remote", "--api-socket", v.apiSock, "info").Output()
+	if err != nil {
+		return "", fmt.Errorf("ch-remote info: %w", err)
+	}
+	return chInfoKernel(out)
+}
+
+// chInfoKernel reads config.payload.kernel out of `ch-remote info`.
+func chInfoKernel(out []byte) (string, error) {
+	var info struct {
+		Config struct {
+			Payload struct {
+				Kernel string `json:"kernel"`
+			} `json:"payload"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(out, &info); err != nil {
+		return "", fmt.Errorf("ch-remote info: %w", err)
+	}
+	if info.Config.Payload.Kernel == "" {
+		return "", errors.New("ch-remote info names no kernel")
+	}
+	return info.Config.Payload.Kernel, nil
+}
+
+// startWarmCapture starts a capture of a user snapshot that was just taken,
+// in the background. A no-op with the flag off, while a delete is removing
+// the snapshot, or when one is already queued or running for it.
+func startWarmCapture(sandboxID, snapshotID string) {
+	if !snapshotWarmCapture.Load() {
+		return
+	}
+	if validateIdentifier("sandboxId", sandboxID) != nil || validateIdentifier("snapshotId", snapshotID) != nil {
+		return
+	}
+	snapDir := filepath.Join(dataRoot, "snapshots", sandboxID, snapshotID)
+	warmMu.Lock()
+	if warmClosingLocked(snapDir) || warmRuns[snapDir] != nil {
+		warmMu.Unlock()
+		return
+	}
+	if len(warmRuns) >= warmCaptureMaxPending {
+		warmMu.Unlock()
+		log.Printf("[snapshot-warm] %s/%s: not captured, %d captures already pending (its creates cold-boot)", sandboxID, snapshotID, warmCaptureMaxPending)
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &warmRun{cancel: cancel, done: make(chan struct{})}
+	warmRuns[snapDir] = r
+	warmMu.Unlock()
+	go func() {
+		defer guard("snapshot-warm")
+		defer func() {
+			warmMu.Lock()
+			delete(warmRuns, snapDir)
+			warmMu.Unlock()
+			cancel()
+			close(r.done)
+		}()
+		t0 := time.Now()
+		// First, before any wait (the source may stop while the capture waits
+		// for the slot), and off the snapshot command's own path.
+		kernel, kerr := warmOps.sourceKernel(sandboxID)
+		if kerr != nil {
+			log.Printf("[snapshot-warm] %s/%s: not captured: source kernel: %v", sandboxID, snapshotID, kerr)
+			return
+		}
+		res, err := runWarmCapture(ctx, snapDir, kernel)
+		switch {
+		case err != nil:
+			log.Printf("[snapshot-warm] %s/%s: not captured (%dms): %v; its creates cold-boot", sandboxID, snapshotID, time.Since(t0).Milliseconds(), err)
+		case res != "":
+			log.Printf("[perf] snapshot-warm capture %s/%s TOTAL=%dms %s", sandboxID, snapshotID, time.Since(t0).Milliseconds(), res)
+		}
+	}()
+}
+
+// errWarmSkip: the snapshot is not one a capture is for; nothing went wrong.
+var errWarmSkip = errors.New("skipped")
+
+// runWarmCapture waits for the host's capture slot and captures snapDir's warm
+// image. Returns the capture's timing line.
+func runWarmCapture(ctx context.Context, snapDir, kernel string) (string, error) {
+	sm, err := readSnapDiskMeta(snapDir)
+	if err != nil {
+		return "", fmt.Errorf("read snapshot meta: %w", err)
+	}
+	if !sm.DiskOnly {
+		return "", fmt.Errorf("%w: not a disk-only snapshot", errWarmSkip)
+	}
+	if sm.Cpu <= 0 || sm.RamMb <= 0 {
+		return "", fmt.Errorf("%w: snapshot meta has no cpu/RAM (cpu=%d ram=%d)", errWarmSkip, sm.Cpu, sm.RamMb)
+	}
+	if sm.RamMb > warmCaptureMaxRamMb {
+		return "", fmt.Errorf("%w: %d MiB of guest RAM, above the %d MiB a builder may take", errWarmSkip, sm.RamMb, warmCaptureMaxRamMb)
+	}
+	if _, err := os.Stat(filepath.Join(snapDir, warmDirName)); err == nil {
+		return "", nil // captured already
+	}
+	tQueue := time.Now()
+	select {
+	case warmCaptureSlot <- struct{}{}:
+	case <-ctx.Done():
+		return "", fmt.Errorf("cancelled while queued: %w", ctx.Err())
+	}
+	defer func() { <-warmCaptureSlot }()
+	queued := time.Since(tQueue)
+	ctx, cancel := context.WithTimeout(ctx, warmCaptureBudget)
+	defer cancel()
+	need := int64(sm.RamMb+warmCaptureMemHeadroomMb) << 20
+	if avail := warmOps.memAvailable(); avail > 0 && avail < need {
+		return "", fmt.Errorf("%w: MemAvailable %d MiB, a builder of %d MiB needs %d", errWarmSkip, avail>>20, sm.RamMb, need>>20)
+	}
+	res, err := captureWarmImage(ctx, snapDir, sm, kernel)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("queue=%dms %s", queued.Milliseconds(), res), nil
+}
+
+// reserveWarmBuilderIP takes the builder address for one builder. It refuses
+// when a sandbox holds it (one placed there before the claim existed) or a
+// stopped sandbox's stop-snap claims it. With no VM holding it, a reservation
+// left by a builder that a restarted agent killed is taken over; while any VM
+// still waits for re-adoption, whose address is not known yet, it is not.
+func reserveWarmBuilderIP() (int, error) {
+	idx := warmBuilderIPIdx()
+	ip := encodeIP(idx)
+	vmsMu.Lock()
+	for id, v := range vms {
+		if v != nil && v.ip == ip {
+			vmsMu.Unlock()
+			return 0, fmt.Errorf("the builder address %s is held by %s", ip, id)
+		}
+	}
+	vmsMu.Unlock()
+	pending := len(pendingIDs()) > 0
+	ipMu.Lock()
+	defer ipMu.Unlock()
+	if len(stopClaims[idx]) > 0 {
+		return 0, fmt.Errorf("the builder address %s is claimed by a stopped sandbox", ip)
+	}
+	if usedIPs[idx] && pending {
+		return 0, fmt.Errorf("the builder address %s is reserved while VMs await re-adoption", ip)
+	}
+	usedIPs[idx] = true
+	return idx, nil
+}
+
+// captureWarmImage is the capture itself, with the slot held. Everything it
+// writes goes to warm.partial/, which only a complete capture renames to warm/.
+func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kernel string) (_ string, retErr error) {
+	partial := filepath.Join(snapDir, warmPartialName)
+	_ = os.RemoveAll(partial)
+	// Mkdir, never MkdirAll: a snapshot deleted meanwhile must stay deleted.
+	if err := os.Mkdir(partial, 0o755); err != nil {
+		return "", fmt.Errorf("make %s: %w", warmPartialName, err)
+	}
+	published := false
+	defer func() {
+		if !published {
+			_ = os.RemoveAll(partial)
+		}
+	}()
+	idx, err := reserveWarmBuilderIP()
+	if err != nil {
+		return "", err
+	}
+	builderID := fmt.Sprintf("%s%08x", warmBuilderPrefix, rand.Uint32())
+	// live: the builder is tracked in vms[], and stopVM releases its jail, TAP
+	// and address. Before that, the address and any jail are this function's.
+	live, stopped := false, false
+	defer func() {
+		switch {
+		case stopped:
+		case live:
+			warmOps.stop(builderID)
+		default:
+			releaseIP(idx) // startVMAt leaves the caller's address to the caller on failure
+			_ = os.RemoveAll(filepath.Join(dataRoot, "vms", builderID))
+		}
+		noteLiveResizeOptOut(builderID, false)
+	}()
+	// A memory image never carries live-resize headroom or the free page
+	// reporting balloon (snapshotTemplate's fence; freePageReportingArgs).
+	noteLiveResizeOptOut(builderID, true)
+
+	t0 := time.Now()
+	if _, err := warmOps.boot(builderID, sm.Cpu, sm.RamMb, kernel, filepath.Join(snapDir, "rootfs.ext4"), allocBootTestCid(), idx, warmBuilderEgress()); err != nil {
+		vmsMu.Lock()
+		_, live = vms[builderID]
+		vmsMu.Unlock()
+		return "", fmt.Errorf("builder boot: %w", err)
+	}
+	live = true
+	// A delete does not wait out the boot: on cancel the builder is stopped (the
+	// defer) and the abandoned wait ends at its next dial.
+	readyCh := make(chan bool, 1)
+	go func() { readyCh <- warmOps.ready(builderID, warmBuilderReadyTimeout) }()
+	select {
+	case ok := <-readyCh:
+		if !ok {
+			return "", fmt.Errorf("builder's guest did not answer within %s", warmBuilderReadyTimeout)
+		}
+	case <-ctx.Done():
+		return "", fmt.Errorf("cancelled while the builder booted: %w", ctx.Err())
+	}
+	bootMs := time.Since(t0).Milliseconds()
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("cancelled after boot: %w", err)
+	}
+	vmsMu.Lock()
+	v := vms[builderID]
+	vmsMu.Unlock()
+	if v == nil {
+		return "", errors.New("builder vanished after boot")
+	}
+
+	// Freeze, then pause: CH v52 drops a disk request in flight at the snapshot,
+	// and every restore of such an image has a dead disk (snapshotTemplate). A
+	// template captures unfrozen when its guest refuses; a warm image is not
+	// captured at all then: the cold boot it would replace has no such risk.
+	tFreeze := time.Now()
+	if q, qerr := warmOps.freeze(builderID); q != stopQuiesceFrozen {
+		if q == stopQuiesceRefused {
+			_ = warmOps.thaw(builderID)
+		}
+		return "", fmt.Errorf("builder fs freeze %s: %v", q, qerr)
+	}
+	if out, err := warmOps.ch(v.apiSock, 30*time.Second, "pause"); err != nil {
+		return "", fmt.Errorf("builder pause: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	msFreeze := time.Since(tFreeze).Milliseconds()
+	// The builder's CH writes the image: under PT_CH_UID_PER_VM only it reaches
+	// the dir while it is written (snapshotTemplate does the same).
+	chPerVMLockNewSnapshotDir(partial)
+	chownForRunningCH(v.apiSock, partial)
+	tSnap := time.Now()
+	if out, err := warmOps.ch(v.apiSock, 120*time.Second, "snapshot", "file://"+partial); err != nil {
+		return "", fmt.Errorf("builder snapshot: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	msSnap := time.Since(tSnap).Milliseconds()
+	// Each restore decides its own root disk mode (root_disk_direct.go).
+	if err := bufferRootDiskInSnapshot(filepath.Join(partial, "config.json")); err != nil {
+		log.Printf("[snapshot-warm] %s: config root disk mode: %v", snapDir, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("cancelled after the snapshot: %w", err)
+	}
+	// The disk the image belongs to, taken while the guest is paused and frozen.
+	tCopy := time.Now()
+	if err := warmOps.reflink("warm-capture "+builderID, filepath.Join(v.jailDir, "rootfs.ext4"), filepath.Join(partial, "rootfs.ext4")); err != nil {
+		return "", fmt.Errorf("builder rootfs copy: %w", err)
+	}
+	msCopy := time.Since(tCopy).Milliseconds()
+	meta := warmMeta{
+		V: warmMetaVersion, Cpu: sm.Cpu, RamMb: sm.RamMb, Kernel: kernel,
+		GuestIP: v.ip, GuestMac: v.mac, FsFrozen: true,
+		BuiltAt: time.Now().UTC().Format(time.RFC3339), BootMs: bootMs,
+	}
+	// The builder goes before the image is published: nothing reads it after this.
+	warmOps.stop(builderID)
+	stopped = true
+	tPunch := time.Now()
+	warmOps.punch("warm "+filepath.Base(snapDir), partial)
+	msPunch := time.Since(tPunch).Milliseconds()
+	mb, _ := json.Marshal(meta)
+	if err := os.WriteFile(filepath.Join(partial, warmMetaName), mb, 0o644); err != nil {
+		return "", fmt.Errorf("write %s: %w", warmMetaName, err)
+	}
+	// Durable before visible: a host that crashes after the rename must not
+	// restore from an image whose pages never reached the disk.
+	for _, f := range []string{"config.json", "state.json", "memory-ranges", "rootfs.ext4", warmMetaName, ""} {
+		if err := fsyncPath(filepath.Join(partial, f)); err != nil {
+			return "", fmt.Errorf("fsync %s: %w", f, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("cancelled before publishing: %w", err)
+	}
+	warmDir := filepath.Join(snapDir, warmDirName)
+	if err := os.Rename(partial, warmDir); err != nil {
+		return "", fmt.Errorf("publish: %w", err)
+	}
+	published = true
+	_ = fsyncPath(snapDir)
+	// The first restore faults its memory from the page cache, not the disk.
+	go warmOneSnapshot(warmDir)
+	var memMiB int64
+	if fi, err := os.Stat(filepath.Join(warmDir, "memory-ranges")); err == nil {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			memMiB = st.Blocks * 512 >> 20
+		}
+	}
+	return fmt.Sprintf("boot=%dms freeze+pause=%dms snap=%dms rootfs=%dms punch=%dms mem=%dMiB cpu=%d ram=%dMiB",
+		bootMs, msFreeze, msSnap, msCopy, msPunch, memMiB, sm.Cpu, sm.RamMb), nil
+}
+
+// ── the restore ────────────────────────────────────────────────────────────
+
+// warmImageFits says why a warm image cannot stand in for the cold boot a
+// create from its snapshot would get, or "" when it can. wantRamMb is the RAM
+// the create names (sandbox.clone ramMb), 0 for the snapshot's own; kernel is
+// the kernel its cold boot would use; srso: its cold boot would ask for the
+// guest SRSO mode (guest_srso.go), which a builder never boots with.
+func warmImageFits(m warmMeta, sm snapDiskMeta, wantRamMb int, kernel string, srso bool) string {
+	ram := sm.RamMb
+	if wantRamMb > 0 {
+		ram = wantRamMb
+	}
+	switch {
+	case m.V != warmMetaVersion:
+		return fmt.Sprintf("warm image version %d, this agent reads %d", m.V, warmMetaVersion)
+	case !m.FsFrozen:
+		return "warm image captured unfrozen"
+	case m.Cpu != sm.Cpu:
+		return fmt.Sprintf("warm image has %d vCPU, the cold boot %d", m.Cpu, sm.Cpu)
+	case m.RamMb != ram:
+		return fmt.Sprintf("warm image has %d MiB, the create asks %d", m.RamMb, ram)
+	case kernel != "" && m.Kernel != kernel:
+		return fmt.Sprintf("warm image booted %s, the cold boot would boot %s", m.Kernel, kernel)
+	case srso:
+		return "the create's cold boot asks for the guest SRSO mode"
+	}
+	return ""
+}
+
+// warmBakedAddressFree: no VM and no stopped sandbox but a builder holds the
+// address a warm image wakes up with.
+func warmBakedAddressFree(bakedIP string) bool {
+	idx, ok := ipIndexOf(bakedIP)
+	if !ok {
+		return false
+	}
+	vmsMu.Lock()
+	for id, v := range vms {
+		if v != nil && v.ip == bakedIP && !isWarmBuilder(id) {
+			vmsMu.Unlock()
+			return false
+		}
+	}
+	vmsMu.Unlock()
+	ipMu.Lock()
+	defer ipMu.Unlock()
+	return len(stopClaims[idx]) == 0
+}
+
+func ipIndexOf(ip string) (int, bool) {
+	var hi, lo int
+	if n, _ := fmt.Sscanf(ip, "10.42.%d.%d", &hi, &lo); n != 2 || hi < 0 || hi > 255 || lo < 0 || lo > 255 {
+		return 0, false
+	}
+	return hi<<8 | lo, true
+}
+
+// warmRestoreFn is the restore a fitting warm image gets (a test seam).
+var warmRestoreFn = restoreCloneFrom
+
+// guestSRSOAsked: the control plane asked for this sandbox's cold boot to use
+// the guest SRSO mode.
+func guestSRSOAsked(id string) bool {
+	guestSRSOMu.Lock()
+	defer guestSRSOMu.Unlock()
+	return guestSRSOWanted[id]
+}
+
+// warmSnapshotClone starts childID from the warm image of sourceID's snapshot
+// when it has one that fits (sandbox.clone, a disk copy). used=false: nothing
+// was started and why says why (empty with the flag off); the caller
+// cold-boots. used=true with err: the warm restore failed and cleaned up after
+// itself; the caller cold-boots.
+func warmSnapshotClone(childID, sourceID, snapshotID, kernel string, wantRamMb int, egress *egresspolicy.Wire) (ip string, used bool, why string, err error) {
+	if !snapshotWarmCapture.Load() {
+		return "", false, "", nil
+	}
+	if validateIdentifier("sourceSandboxId", sourceID) != nil || validateIdentifier("snapshotId", snapshotID) != nil {
+		return "", false, "invalid snapshot path", nil
+	}
+	t0 := time.Now()
+	snapDir := filepath.Join(dataRoot, "snapshots", sourceID, snapshotID)
+	sm, err := readSnapDiskMeta(snapDir)
+	if err != nil || !sm.DiskOnly {
+		return "", false, "not a disk-only snapshot", nil
+	}
+	waited, running := awaitWarmCapture(snapDir, warmRestoreWait)
+	warmDir := filepath.Join(snapDir, warmDirName)
+	mb, err := os.ReadFile(filepath.Join(warmDir, warmMetaName))
+	if err != nil {
+		if running {
+			return "", false, fmt.Sprintf("capture still running after %dms", waited.Milliseconds()), nil
+		}
+		return "", false, "no warm image", nil
+	}
+	var m warmMeta
+	if err := json.Unmarshal(mb, &m); err != nil {
+		return "", false, "unreadable " + warmMetaName, nil
+	}
+	if reason := warmImageFits(m, sm, wantRamMb, kernel, guestSRSOAsked(childID)); reason != "" {
+		return "", false, reason, nil
+	}
+	for _, f := range []string{"config.json", "state.json", "memory-ranges", "rootfs.ext4"} {
+		if _, err := os.Stat(filepath.Join(warmDir, f)); err != nil {
+			return "", false, "warm image missing " + f, nil
+		}
+	}
+	if !warmBakedAddressFree(m.GuestIP) {
+		return "", false, fmt.Sprintf("its baked address %s is held", m.GuestIP), nil
+	}
+	warmMu.Lock()
+	if warmClosingLocked(snapDir) {
+		warmMu.Unlock()
+		return "", false, "the snapshot is being deleted", nil
+	}
+	warmUsers[snapDir]++
+	warmMu.Unlock()
+	defer func() {
+		warmMu.Lock()
+		if warmUsers[snapDir]--; warmUsers[snapDir] <= 0 {
+			delete(warmUsers, snapDir)
+		}
+		warmMu.Unlock()
+	}()
+	ip, err = warmRestoreFn(childID, cloneImage{
+		snapDir: warmDir, rootfs: filepath.Join(warmDir, "rootfs.ext4"),
+		bakedMac: m.GuestMac, bakedIP: m.GuestIP,
+		// The builder address is every warm image's: a clone never answers for it.
+		bindBaked: false,
+		thawFS:    m.FsFrozen,
+	}, m.Cpu, m.RamMb, nil, egress)
+	if err != nil {
+		return "", true, "", err
+	}
+	log.Printf("[perf] %s snapshot-warm restore from %s/%s TOTAL=%dms waited=%dms (cpu=%d ram=%dMiB)",
+		childID, sourceID, snapshotID, time.Since(t0).Milliseconds(), waited.Milliseconds(), m.Cpu, m.RamMb)
+	return ip, true, "", nil
+}
+
+// ── leftovers ──────────────────────────────────────────────────────────────
+
+// sweepWarmLeftovers removes what a capture cut short by an agent restart left:
+// builder jails (their CH was killed by the sweepOrphanCH before this; no
+// control plane knows them) and warm.partial/ dirs. At startup, before any
+// capture can run.
+func sweepWarmLeftovers() {
+	jails, _ := filepath.Glob(filepath.Join(dataRoot, "vms", warmBuilderPrefix+"*"))
+	partials, _ := filepath.Glob(filepath.Join(dataRoot, "snapshots", "*", "*", warmPartialName))
+	n := 0
+	for _, p := range append(jails, partials...) {
+		vmsMu.Lock()
+		_, tracked := vms[filepath.Base(p)]
+		vmsMu.Unlock()
+		if tracked {
+			continue
+		}
+		if err := os.RemoveAll(p); err != nil {
+			log.Printf("[snapshot-warm] leftover %s: %v", p, err)
+			continue
+		}
+		n++
+	}
+	if n > 0 {
+		log.Printf("[snapshot-warm] removed %d leftover(s) of captures a restart cut short", n)
+	}
+}

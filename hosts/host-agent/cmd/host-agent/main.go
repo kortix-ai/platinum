@@ -1176,6 +1176,9 @@ func main() {
 	// OOM the host. Run at startup AND every 60 s so a slow leak doesn't pile
 	// up between restarts.
 	sweepOrphanCH()
+	// A warm capture a restart cut short: its builder's CH was just killed as
+	// untracked; its jail and its warm.partial/ go now (snapshot_warm.go).
+	sweepWarmLeftovers()
 	go func() {
 		defer guard("sweepOrphanCH")
 		t := time.NewTicker(60 * time.Second)
@@ -2241,6 +2244,10 @@ func heartbeatLoop(ctx context.Context) {
 			// flags.guest_kvm (guest_kvm.go). Absent from a CP that predates
 			// it: guests' kvm module stays as it is.
 			GuestKVM *bool `json:"guestKvm"`
+			// flags.snapshot_warm_capture (snapshot_warm.go). Absent from a CP
+			// that predates it: user snapshots stay disk-only, creates from
+			// them cold-boot.
+			SnapshotWarmCapture *bool `json:"snapshotWarmCapture"`
 			// Scratch files this host should delete (scratch_disk.go); absent
 			// from a control plane that predates them, or when it had no opinion.
 			ScratchDrop []string `json:"scratchDrop"`
@@ -2345,6 +2352,7 @@ func heartbeatLoop(ctx context.Context) {
 		noteGuestTmpNoFlush(resp.GuestTmpNoFlush)
 		noteRestoreNetFastVerify(resp.RestoreNetFastVerify)
 		noteGuestKVM(resp.GuestKVM)
+		noteSnapshotWarmCapture(resp.SnapshotWarmCapture)
 		chExitEvidence.Store(resp.ChExitEvidence)
 		takeL2Probe(resp.L2Probe)
 		noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
@@ -2451,6 +2459,12 @@ func ownedSandboxSnapshot() (owned []string, inMap map[string]struct{}) {
 	owned = make([]string, 0, len(vms))
 	inMap = make(map[string]struct{}, len(vms))
 	for id := range vms {
+		// A warm-capture builder is no sandbox of the control plane's, and the
+		// beat's per-sandbox guest probes must not reach it while it is frozen
+		// and paused for its capture (snapshot_warm.go).
+		if isWarmBuilder(id) {
+			continue
+		}
 		owned = append(owned, id)
 		inMap[id] = struct{}{}
 	}
@@ -3460,6 +3474,9 @@ func handle(ctx context.Context, c hostCommand) {
 			// A durable snapshot (CP snapshotsDurable.ts) outlives its sandbox:
 			// recorded in its snap-meta.json, so sandbox.delete keeps its dir.
 			Durable bool `json:"durable,omitempty"`
+			// "user" for POST /:id/snapshot; absent for a fork's own snapshot,
+			// whose clone follows at once and is never warm-captured.
+			SnapshotKind string `json:"snapshotKind,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Per-source mutex: parallel /fork calls each post their own
@@ -3476,6 +3493,12 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = err.Error()
 		} else {
 			result = res
+			// With flags.snapshot_warm_capture, a memory image of this
+			// snapshot's disk, built in the background by a VM of its own
+			// (snapshot_warm.go). The user's VM is not touched again.
+			if p.SnapshotKind == "user" {
+				startWarmCapture(p.SandboxID, p.SnapshotID)
+			}
 		}
 
 	case "sandbox.restore":
@@ -3605,6 +3628,19 @@ func handle(ctx context.Context, c hostCommand) {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 			}
 			break
+		}
+		// With flags.snapshot_warm_capture: the snapshot's warm image, when it has
+		// one captured at the cpu, RAM and kernel of the cold boot below
+		// (snapshot_warm.go). restoreCloneFrom returns with the guest answering on
+		// its new address and the clone hygiene done. A miss, or a warm restore
+		// that failed (it cleans up after itself), cold-boots as before.
+		if wip, used, why, werr := warmSnapshotClone(p.SandboxID, p.SourceSandboxID, p.SnapshotID, p.KernelPath, p.RamMb, p.Egress); used && werr == nil {
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": wip}
+			break
+		} else if werr != nil {
+			log.Printf("[snapshot-warm] %s: warm restore from %s/%s failed (%v); cold-booting the snapshot's disk", p.SandboxID, p.SourceSandboxID, p.SnapshotID, werr)
+		} else if why != "" {
+			log.Printf("[snapshot-warm] %s: cold boot of %s/%s: %s", p.SandboxID, p.SourceSandboxID, p.SnapshotID, why)
 		}
 		// RamMb on a disk copy: the RAM it boots at (restoreVM diskRamMb), named only
 		// to an agent that advertises diskCloneRamV.
@@ -4818,7 +4854,11 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "invalid sandboxId/snapshotId: " + err.Error()
 		} else {
 			snapPath := filepath.Join(dataRoot, "snapshots", p.SandboxID, p.SnapshotID)
+			// Its warm capture is cancelled and waited out first: a builder still
+			// writing warm.partial/ would leave the dir half-removed (snapshot_warm.go).
+			warmDone := quiesceWarm(snapPath)
 			_ = os.RemoveAll(snapPath)
+			warmDone()
 			result = map[string]any{"ok": true, "removed": snapPath}
 		}
 
