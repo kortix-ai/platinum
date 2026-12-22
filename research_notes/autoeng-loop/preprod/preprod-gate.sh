@@ -147,7 +147,10 @@ if [ -z "${GIGA_DIR:-}" ]; then
     # apps/api's postinstall installs and builds ../../packages/sdk-ts and installs ../../packages/mcp, which needs
     # file:../captcha-turnstile: without them the install exits 1 after the dependencies are in ("failed to change
     # directory to .../packages/sdk-ts", then 'Could not find folder "file:../captcha-turnstile"').
-    for f in apps/api/package.json apps/api/bun.lock apps/api/patches apps/api/tsconfig.json packages/sdk-ts packages/mcp packages/captcha-turnstile; do
+    # 2026-12-22: apps/api/src imports outside apps/api: apps/edge/src (directUrl.ts and 32 more),
+    # packages/pi-worker/src and tests/socket-receive-buffer.fixture.ts. Without apps/edge/src the gate on d03c7211f
+    # failed vol.metadata_evidence_candidate ('did not bundle: .../apps/api/src/directUrl.ts:28:34').
+    for f in apps/api/package.json apps/api/bun.lock apps/api/patches apps/api/tsconfig.json packages/sdk-ts packages/mcp packages/captcha-turnstile apps/edge/src packages/pi-worker tests/socket-receive-buffer.fixture.ts; do
       git -C "$REPO" cat-file -e "$GIGA_TREE:$f" 2>/dev/null && APIPKG="$APIPKG $f"
     done
   fi
@@ -160,12 +163,13 @@ if [ -z "${GIGA_DIR:-}" ]; then
   # FileNotFoundError (hosts/host-agent) and failed Tests and Features. ~15 MB; an older tree is staged again.
   HA=""
   git -C "$REPO" cat-file -e "$GIGA_TREE:hosts/host-agent" 2>/dev/null && HA=" hosts/host-agent"
+  EDGE=""; case "$APIPKG" in *apps/edge/src*) EDGE=1;; esac  # a tree staged without it is staged again
   GIGA_PATHS="$GIGA_PATHS$WEB$API$APIPKG$PTXP$HA"
   git -C "$REPO" archive --format=tar "$GIGA_TREE" $GIGA_PATHS | bench "set -e; T=$GIGA_ROOT; G=$GIGA_DIR
-    if [ ! -f \$G/giga.py ] || { [ -n '$WEB' ] && [ ! -d \$T/apps/web ]; } || { [ -n '$API' ] && [ ! -d \$T/apps/api/src ]; } || { [ -n '$APIPKG' ] && [ ! -f \$T/apps/api/package.json ]; } || { [ -n '$PTXP' ] && [ ! -d \$T/ptxp/crates/ptxp/src ]; } || { [ -n '$HA' ] && [ ! -d \$T/hosts/host-agent ]; }; then rm -rf \$T.stage && mkdir -p \$T.stage && tar -x -C \$T.stage
+    if [ ! -f \$G/giga.py ] || { [ -n '$WEB' ] && [ ! -d \$T/apps/web ]; } || { [ -n '$API' ] && [ ! -d \$T/apps/api/src ]; } || { [ -n '$APIPKG' ] && [ ! -f \$T/apps/api/package.json ]; } || { [ -n '$EDGE' ] && [ ! -d \$T/apps/edge/src ]; } || { [ -n '$PTXP' ] && [ ! -d \$T/ptxp/crates/ptxp/src ]; } || { [ -n '$HA' ] && [ ! -d \$T/hosts/host-agent ]; }; then rm -rf \$T.stage && mkdir -p \$T.stage && tar -x -C \$T.stage
       rm -rf \$T && mkdir -p \$T/verify && mv \$T.stage/verify/giga \$G && mv \$T.stage/verify/compat \$G/compat
       [ ! -d \$T.stage/packages ] || mv \$T.stage/packages \$T/packages
-      for d in apps docs skills ptxp reports hosts; do [ ! -e \$T.stage/\$d ] || mv \$T.stage/\$d \$T/\$d; done
+      for d in apps docs skills ptxp reports hosts tests; do [ ! -e \$T.stage/\$d ] || mv \$T.stage/\$d \$T/\$d; done
       # The SDK's one runtime dependency (packages/sdk-py pyproject: httpx), for checks that drive it.
       [ ! -d \$T/packages/sdk-py ] || python3 -I -c 'import httpx' 2>/dev/null || apt-get install -y -qq python3-httpx >/dev/null 2>&1 || pip3 install -q --break-system-packages httpx >/dev/null 2>&1 || true
       rm -rf \$T.stage; else cat > /dev/null; fi
