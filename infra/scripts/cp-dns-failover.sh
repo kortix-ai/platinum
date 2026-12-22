@@ -23,6 +23,7 @@ LOG=${LOG:-/var/log/platinum-cp-dns-failover.log}
 DRY=${DRY:-0}
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a $LOG; }
 
+command -v jq >/dev/null || { log "jq is missing (apt-get install -y jq): not running"; exit 1; }
 TOKEN=$(sed -n 's/^Environment="\{0,1\}CLOUDFLARE_API_TOKEN=\([^"]*\)"\{0,1\}$/\1/p' /etc/systemd/system/caddy.service.d/cf-token.conf | head -1)
 [ -n "$TOKEN" ] || { log "no Cloudflare token in caddy's drop-in: not running"; exit 1; }
 cf() {  # cf METHOD PATH [JSON]: the token goes in on stdin, never in argv
