@@ -79,12 +79,22 @@ class PhoneHeader(unittest.TestCase):
         other = PRICING.replace('href="/pricing"', 'href="/docs"')
         self.assertEqual(h.phone_header_problems(HOME, other), ["the phone header's star, buttons and Menu sheet differ from /pricing's"])
 
-    def test_a_build_with_the_switch_off_is_skipped(self):
+    def test_a_build_with_the_switch_off_is_judged_as_shipped(self):
+        """Off (the default) is what that build serves: it passes with the switch recorded, it does not skip (a Skip
+        fails the release gate's Features verdict)."""
+        ctx = Mock()
         pages = {"/": OLD_HOME, "/pricing": PRICING}
         with patch.object(h.brand, "_follow", side_effect=lambda url: (url, 200, {}, pages[url.split("platinum.dev", 1)[1]], [200])):
-            with self.assertRaises(Skip) as e:
+            h._assert_phone_header(ctx, "https://www.platinum.dev")
+        ctx.metric.assert_called_once_with("home_phone_nav_switch", "off")
+        self.assertIn("NEXT_PUBLIC_SITE_PHONE_NAV", ctx.note.call_args[0][0])
+
+    def test_a_build_with_the_switch_off_still_needs_the_pricing_site_header(self):
+        pages = {"/": OLD_HOME, "/pricing": "<main>no header</main>"}
+        with patch.object(h.brand, "_follow", side_effect=lambda url: (url, 200, {}, pages[url.split("platinum.dev", 1)[1]], [200])):
+            with self.assertRaises(Fail) as e:
                 h._assert_phone_header(Mock(), "https://www.platinum.dev")
-        self.assertIn("NEXT_PUBLIC_SITE_PHONE_NAV", str(e.exception))
+        self.assertIn("/pricing has no site header", str(e.exception))
 
     def test_the_check_reads_both_pages(self):
         ctx = Mock()

@@ -28,6 +28,8 @@
 #   PT_INTERNAL_IP      (optional) private-net IP, added to the SAN when set (CP may dial it)
 #   PT_CP_PRIVATE_IPS   (optional) space-separated CP private IPv4s; each one on-link on
 #                       PT_INTERNAL_IP's interface is allowed to :18048 too
+#   PT_CP_EXTRA_IPS     (optional) space-separated public IPv4s of the region's OTHER control
+#                       planes (a second CP node beside PT_CP_IP's), allowed to :18048 too
 #   PT_EDGE_PORT        (optional) the edge proxy's port, default 80. :80 stays open to
 #                       everyone (base ruleset). Any other port, used when :80 is taken
 #                       on this machine, is the control plane's alone: it is firewalled
@@ -141,6 +143,20 @@ fi
 # private network registered ready and was never schedulable
 # (proxy_reachable=false) until an operator added the rule by hand (node-7, 2026-11-04).
 CP_ALLOW=("$PT_CP_IP")
+# A region with two control-plane nodes (us-east 2026-12-22: Orangeburg NY + Ashburn VA): a
+# request answered by either may relay to any host, so each host admits both. Public IPv4s,
+# deduplicated; anything else is skipped with a note.
+is_ipv4() {
+  local o; [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  for o in ${1//./ }; do [ "$((10#$o))" -le 255 ] || return 1; done
+}
+CP_EXTRA_LIST="${PT_CP_EXTRA_IPS:-}"
+for cp_extra in ${CP_EXTRA_LIST//,/ }; do
+  if ! is_ipv4 "$cp_extra"; then
+    echo "setup-vsock-rpc: not allowing PT_CP_EXTRA_IPS entry '$cp_extra' (not an IPv4 address)"; continue
+  fi
+  [[ " ${CP_ALLOW[*]} " == *" $cp_extra "* ]] || CP_ALLOW+=("$cp_extra")
+done
 INT_DEV=""
 if [ -n "${PT_INTERNAL_IP:-}" ] && [ "${PT_INTERNAL_IP:-}" != "${PUBIP:-}" ]; then
   INT_DEV=$(ip -o -4 addr show 2>/dev/null | awk -v ip="$PT_INTERNAL_IP" '{ split($4, a, "/"); if (a[1] == ip) { print $2; exit } }')

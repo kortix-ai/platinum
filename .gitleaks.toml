@@ -115,3 +115,10 @@ regexes = [
   '''^wait-hidden-key-0001$''',
   '''^secret-regional-0001$''',
 ]
+
+[[allowlists]]
+description = "KRTX-5895 public synthetic Idempotency-Key selects only a disposable PostgreSQL test receipt, not authentication. Pin the historical false positive to its immutable introducing commit, exact test path and exact public value; no neighboring or future credential is exempted."
+condition = "AND"
+commits = ["d5052595616f7cb7eb535db2599c046dae07441f"]
+paths = ['''^apps/api/src/api/globalCreates\.idempotency\.int\.test\.ts$''']
+regexes = ['''^regional-reservation-0001$''']

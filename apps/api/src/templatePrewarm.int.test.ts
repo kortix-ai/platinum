@@ -41,8 +41,8 @@ const hostLacksRootfs = (p: any, dir: string) => p`
      AND NOT EXISTS (
        SELECT 1
          FROM jsonb_array_elements(
-                CASE WHEN jsonb_typeof(h.metadata->'templatePresence'->'templates') = 'array'
-                     THEN h.metadata->'templatePresence'->'templates'
+                CASE WHEN jsonb_typeof(COALESCE(h.metadata->'templatePresence', h.template_presence)->'templates') = 'array'
+                     THEN COALESCE(h.metadata->'templatePresence', h.template_presence)->'templates'
                      ELSE '[]'::jsonb END) e
         WHERE e.value->>'name' = ${dir}
           AND COALESCE((e.value->>'hasRootfs')::boolean, false)

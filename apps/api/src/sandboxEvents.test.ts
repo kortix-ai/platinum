@@ -12,6 +12,7 @@ import { test, expect, describe, afterEach, mock } from 'bun:test';
 import {
   notifySandbox, notifyCommand, waitForSandboxEvent, waitForCommandEvent,
   eventWaiterCount, resetSandboxEventsForTests, COMMAND_BACKSTOP_MS, sandboxNotifiedSince,
+  setCrossProcessEventHook, notifyFromPeer, waitForSandboxState, commandNotifiedSince,
 } from './sandboxEvents';
 
 afterEach(() => resetSandboxEventsForTests());
@@ -175,5 +176,47 @@ describe('the event carries the committed state', () => {
     const p = waitForSandboxEvent('sbx_s', 5_000);
     notifySandbox('sbx_s', { state: 'stopped' });
     expect(await p).toBe(true);
+  });
+});
+
+describe('other processes (flags.sandbox_events_db_wake)', () => {
+  test('each committed sandbox or command event is handed to the hook, by key', () => {
+    const handed: string[] = [];
+    setCrossProcessEventHook((k) => handed.push(k));
+    notifySandbox('sbx_a', { state: 'running' });
+    notifyCommand('cmd_b');
+    expect(handed).toEqual(['sbx:sbx_a', 'cmd:cmd_b']);
+  });
+
+  test("another process's event wakes this process's waiter at once, stamps it, and is not handed on", async () => {
+    const handed: string[] = [];
+    setCrossProcessEventHook((k) => handed.push(k));
+    const since = Date.now();
+    const sbx = waitForSandboxState('sbx_peer', 5_000);
+    const cmd = waitForCommandEvent('cmd_peer', 5_000);
+    const t0 = Date.now();
+    notifyFromPeer('sbx:sbx_peer');
+    notifyFromPeer('cmd:cmd_peer');
+    const got = await sbx;
+    expect(got.woken).toBe(true);
+    expect(got.payload).toBeUndefined(); // nothing crosses: the waiter re-reads its row
+    expect(await cmd).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(100);
+    expect(sandboxNotifiedSince('sbx_peer', since)).toBe(true);
+    expect(commandNotifiedSince('cmd_peer', since)).toBe(true);
+    expect(handed).toEqual([]);
+  });
+
+  test('a key of another kind, or an empty id, wakes nobody', async () => {
+    const w = waitForSandboxEvent('sbx_x', 150);
+    notifyFromPeer('host:sbx_x');
+    notifyFromPeer('sbx:');
+    notifyFromPeer('sbx_x');
+    expect(await w).toBe(false);
+  });
+
+  test('a hook that throws does not fail the write that notified', () => {
+    setCrossProcessEventHook(() => { throw new Error('down'); });
+    expect(() => notifySandbox('sbx_t', { state: 'running' })).not.toThrow();
   });
 });

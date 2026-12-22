@@ -1,7 +1,8 @@
 // The two GLOBAL create routes share the existing webhook receipt namespace.
-// This is not a lease for regional work: resource + receipt must COMMIT together.
+// Their resource + receipt must COMMIT together. An internal, unused regional
+// coordinator reserves this same namespace, but never wraps regional work.
 import { createHmac } from 'node:crypto';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, or, sql } from 'drizzle-orm';
 import { dbGlobal, type DbTx } from './db/global';
 import { webhookCreateReceipts } from './db/schema';
 import { canonicalJson } from './idempotency';
@@ -19,9 +20,29 @@ export async function globalCreateReceipt(tx: GlobalDb, orgId: string, key: stri
   const [receipt] = await tx.select().from(webhookCreateReceipts).where(and(
     eq(webhookCreateReceipts.orgId, orgId), eq(webhookCreateReceipts.key, key),
     // now() is transaction START time: a lock waiter must use current DB time.
-    sql`${webhookCreateReceipts.createdAt} > clock_timestamp() - interval '24 hours'`,
+    // A coordinator identity is not a TTL receipt. Existing secret/webhook
+    // writers must refuse it until a coordinated replacement has committed.
+    or(sql`${webhookCreateReceipts.operationId} IS NOT NULL`,
+      sql`${webhookCreateReceipts.createdAt} > clock_timestamp() - interval '24 hours'`),
   ));
   return receipt;
+}
+
+/** Response retention and coordinator identity retention are separate. */
+export async function purgeGlobalCreateResponses(globalDb: typeof dbGlobal): Promise<void> {
+  await globalDb.execute(sql`
+    DELETE FROM webhook_create_receipts WHERE ctid IN (
+      SELECT ctid FROM webhook_create_receipts
+       WHERE operation_id IS NULL AND created_at <= now() - interval '24 hours' LIMIT 5000
+    )
+  `);
+  await globalDb.execute(sql`
+    UPDATE webhook_create_receipts SET response = '{}'::jsonb WHERE ctid IN (
+      SELECT ctid FROM webhook_create_receipts
+       WHERE operation_id IS NOT NULL AND response <> '{}'::jsonb
+         AND created_at <= now() - interval '24 hours' LIMIT 5000
+    )
+  `);
 }
 
 // Never persist an unkeyed digest of a low-entropy credential. The existing

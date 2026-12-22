@@ -7024,6 +7024,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       })()
       : null;
     const placeRamMb = ramBurst?.ramMb ?? body.ram_mb;
+    // Whether the capture is what this create boots from where a host has it (the spawn's useRestore below,
+    // less the per-host facts): a create with mounts, skipWarmPool or GPUs cold-boots the template rootfs
+    // instead, so only a restoring create counts a host holding the capture as template-local
+    // (scheduler.ts templateLocalityRank).
+    const preferSnapshotRestores = statefulMatch && !body.skipWarmPool && preparedMounts.length === 0
+      && heldMounts.length === 0 && !body.gpus;
     const preferSnapshotName = statefulMatch
       // A burst RAM create wants the capture taken at its RAM: the hosts that have it first, then those with the
       // capture at its burst vCPUs alone, then those with the plain one: what restores it at its ask where its burst
@@ -7080,7 +7086,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // with (guestKernel.ts). Null for templates from before it was
       // recorded: no constraint.
       guestKernel: tpl.guestKernel,
-      preferSnapshotName, minSecretPolicyV, runtime,
+      preferSnapshotName, preferSnapshotRestores, minSecretPolicyV, runtime,
       ...mountNeeds,
       ...(browserPrefer ? { preferHostIds: browserPrefer } : sandboxPrefer ? { preferHostIds: sandboxPrefer } : {}),
       pool: reqPool, poolFallback: reqPoolFallback,

@@ -189,6 +189,8 @@ beforeAll(async () => {
   B = await seedOrg({});
   C = await seedOrg({ archivedDaysAgo: 10 });
   I = await seedOrg({ archivedDaysAgo: 31, internal: true });
+  await pg`INSERT INTO regional_create_generations (org_id, operation_id, generation, closed_at, resource_id)
+    VALUES (${A.orgId}, 'erasure-retained-fence', 1, now(), 'erased-resource')`;
   for (const s of [A, B, C, I]) before[s.orgId] = await orgErasureInventory(s.orgId, { home: true });
 });
 
@@ -216,6 +218,8 @@ afterAll(async () => {
       await pg`DELETE FROM bauth_invitation WHERE organization_id = ${s.orgId}`;
       await pg`DELETE FROM bauth_member WHERE organization_id = ${s.orgId}`;
       await pg`DELETE FROM bauth_user WHERE id = ${s.userId}`;
+      // Test participants have stopped; fixture-only removal is not a production cleanup.
+      await pg`DELETE FROM regional_create_generations WHERE org_id = ${s.orgId}`;
       await cleanupOrg(pg, s.orgId);
     }
     for (const t of extraTemplates) await pg`DELETE FROM templates WHERE id = ${t}`;
@@ -289,6 +293,13 @@ describe('org erasure (DPA Section 6)', () => {
     const ops = (await pg`SELECT op FROM host_commands WHERE sandbox_id = ANY(${A.sandboxes})`).map((r: any) => r.op).sort();
     expect(ops).toContain('sandbox.delete');
     expect(ops).toContain('snapshot.delete');
+
+    // A paused old generation must remain fenced after org erasure, even though
+    // its original resource has disappeared and public receipt retention ended.
+    const [fence] = await pg`SELECT closed_at, resource_id FROM regional_create_generations
+      WHERE org_id = ${A.orgId} AND operation_id = 'erasure-retained-fence' AND generation = 1`;
+    expect(fence.closed_at).not.toBeNull();
+    expect(fence.resource_id).toBe('erased-resource');
 
     // Kept: the ledger, billing events, the tombstone, the audit trail, and the evidence row.
     for (const t of ['credit_ledger', 'billing_events', 'org_tombstones', 'audit_events']) {

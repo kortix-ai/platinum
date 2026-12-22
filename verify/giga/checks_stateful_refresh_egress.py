@@ -52,9 +52,7 @@ def candidate_api(bun):
 @check("db.stateful_refresh_egress_candidate", "lifecycle", kind="correctness", cost="heavy")
 def candidate_egress(ctx):
     """The candidate's real refresh preserves configs and receives under 100 kB, not a 1 MB build spec."""
-    bun = g.find_tool("bun")
-    if not bun:
-        raise Fail("Bun is required to bundle the candidate regression")
+    bun = g.pinned_bun("1.4.2")
     with candidate_api(bun) as api, tempfile.TemporaryDirectory(prefix="pdev-stateful-egress-") as directory:
         root = Path(directory)
         for source, output in [("src/seedBaker.retention.int.test.ts", "retention.test.js"),
@@ -76,7 +74,8 @@ def candidate_egress(ctx):
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w:gz") as tar:
             tar.add(root, arcname=".")
-        sid, _ = ctx.create(name=f"pdev-krtx-5534-{ctx.run_id[-12:]}", shape=(1, 512, 4))
+        # pt-base: its PostgreSQL runs the migrations, which need 14 or later; a lane's default image can be older.
+        sid, _ = ctx.create(template="pt-base", name=f"pdev-krtx-5534-{ctx.run_id[-12:]}", shape=(1, 512, 4))
         g.put_file(ctx, sid, "/tmp/pdev-stateful-egress.tar.gz", archive.getvalue())
     command = r"""set -eu
 exec 2>&1

@@ -15,7 +15,8 @@
   names the apps toolset.
 - Custom domains of an app: `app_domains_list` (read), `app_domain_add`, `app_domain_verify` and `app_domain_remove`
   (manage). One that is pending, suspended or failing shows the DNS records it needs.
-- `app_deploy` takes `volumes`, and `app_get` shows an app's.
+- `app_deploy` takes `volumes` and `release_cmd`, and `app_get` shows an app's. An answer that ended a release, and a
+  release that failed, say when its release command may have run.
 - `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
   saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
   loads a profile into a running browser, replacing what it stores. Neither starts or loads a sealed profile:
