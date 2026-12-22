@@ -12,6 +12,7 @@ import RightPane from './_landing_classic/right-pane';
 import Products from './_landing_classic/products';
 import { CopyPromptButton, CopyPromptHotkey } from './_landing_classic/copy-prompt';
 import Platform from './_landing_classic/platform';
+import Figure from './_landing_classic/art/figure';
 import ProductSection from './_landing_classic/product-section';
 import { WORKLOADS } from './_landing_classic/workloads-data';
 import WheelForwarder from './_landing_classic/wheel-forwarder';
@@ -176,6 +177,7 @@ export default function Home() {
           <div className="mx-rows mt-14" style={{ maxWidth: 900 }}>
             {WORKLOADS.map((w) => (
               <a key={w.id} href={w.href} className="mx-row">
+                <Figure id={w.id} />
                 <span className="mx-row-name">{w.name}</span>
                 <span className="mx-row-line">{w.title}</span>
                 <span className="mx-row-arrow" aria-hidden>→</span>
