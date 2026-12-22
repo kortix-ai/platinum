@@ -7,6 +7,7 @@
 import { test, expect, describe, beforeEach } from 'bun:test';
 import {
   probeProxyAddresses, primeReadinessProxy, vsockProxyHostFor, __resetPublicPathForTest, proxyDialAddress,
+  hostDialIp, privatePathDown, dialsPublic,
 } from './invmAgent';
 
 const PUB = '203.0.113.10';
@@ -101,5 +102,42 @@ describe('a CP node that dials public', () => {
   });
   test('a host with only a public address is dialled there either way', () => {
     expect(proxyDialAddress({ public_ip: '40.160.19.203', internal_ip: null }, true, () => false)).toEqual({ hostIp: '40.160.19.203', viaPublic: false });
+  });
+});
+
+// The setting as the node reads it (PT_VSOCK_DIAL_PUBLIC, per call), through the paths that dial: RPC (vsockProxyHostFor),
+// the volume gateway (hostDialIp), and what the probe records about the private path.
+describe('PT_VSOCK_DIAL_PUBLIC reaches every dial', () => {
+  let n = 0;
+  const sbx = () => `sbx_DIALPUBLICTEST${n++}`;
+  const row = { public_ip: PUB, internal_ip: PRIV, region: null, host_alive: true, proxy_via: null };
+  const withEnv = async (v: string | undefined, fn: () => Promise<void> | void) => {
+    const old = process.env.PT_VSOCK_DIAL_PUBLIC;
+    if (v === undefined) delete process.env.PT_VSOCK_DIAL_PUBLIC; else process.env.PT_VSOCK_DIAL_PUBLIC = v;
+    try { await fn(); } finally { if (old === undefined) delete process.env.PT_VSOCK_DIAL_PUBLIC; else process.env.PT_VSOCK_DIAL_PUBLIC = old; }
+  };
+  beforeEach(() => __resetPublicPathForTest());
+
+  test('RPC: set, a sandbox on a host with a private address is dialled on the public one; unset, on the private one', async () => {
+    await withEnv('1', async () => { const id = sbx(); primeReadinessProxy(id, row); expect(dialsPublic()).toBe(true); expect(await vsockProxyHostFor(id)).toBe(PUB); });
+    await withEnv(undefined, async () => { const id = sbx(); primeReadinessProxy(id, row); expect(dialsPublic()).toBe(false); expect(await vsockProxyHostFor(id)).toBe(PRIV); });
+  });
+
+  test('volume gateway: the same address as RPC, including proxy_via', async () => {
+    await withEnv('1', () => { expect(hostDialIp(row)).toBe(PUB); });
+    await withEnv(undefined, () => {
+      expect(hostDialIp(row)).toBe(PRIV);
+      expect(hostDialIp({ ...row, proxy_via: 'public' })).toBe(PUB);
+      expect(hostDialIp({ public_ip: PUB, internal_ip: null })).toBe(PUB);
+      expect(hostDialIp(undefined)).toBeUndefined();
+    });
+  });
+
+  test("a node that dials public never says the private path is down (it never tried it)", () => {
+    expect(privatePathDown(true, 'public', PUB, PRIV)).toBe(false);
+    expect(privatePathDown(false, 'public', PUB, PRIV)).toBe(true);
+    expect(privatePathDown(false, 'internal', PUB, PRIV)).toBe(false);
+    expect(privatePathDown(false, 'public', PUB, PUB)).toBe(false);
+    expect(privatePathDown(false, 'public', PUB, null)).toBe(false);
   });
 });
