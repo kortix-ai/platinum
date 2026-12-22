@@ -21,7 +21,7 @@ package main
 //     VM is paused and CH-snapshotted into snapshots/<sbx>/<snap>/warm.partial/,
 //     its rootfs is reflinked beside the image, and the image's all-zero page
 //     runs are punched to holes (template_zero_holes.go).
-//  3. The builder is killed and warm.partial/ renamed to warm/.
+//  3. warm.partial/ is fsynced and renamed to warm/, and the builder killed.
 //
 // A capture that fails or is cancelled leaves the snapshot exactly as snapshotVM
 // wrote it: everything it makes lives in warm.partial/ and the builder's jail,
@@ -32,7 +32,8 @@ package main
 // CRNG reseeded, a new machine-id and host keys), when warm/ is complete and
 // was captured at the cpu, RAM and kernel its cold boot would use. Otherwise,
 // or when the warm restore fails, it cold-boots as before. A create that
-// arrives while the capture is still running waits warmRestoreWait for it.
+// arrives while the capture is still running waits for it, at most
+// warmRestoreWait, and only once CH has written the image (awaitWarmCapture).
 //
 // What the restored sandbox sees is what the cold boot gives it: the
 // snapshot's disk, booted fresh (no process of the source survives, as
@@ -96,7 +97,7 @@ const (
 
 // Vars for tests.
 var (
-	// warmRestoreWait: how long a create waits for a capture still running.
+	// warmRestoreWait: how long a create waits for a capture whose image is written.
 	warmRestoreWait = 250 * time.Millisecond
 	// warmCaptureBudget: one capture, from taking the slot to the builder's kill.
 	warmCaptureBudget = 120 * time.Second
@@ -195,6 +196,23 @@ func readSnapDiskMeta(snapDir string) (snapDiskMeta, error) {
 type warmRun struct {
 	cancel context.CancelFunc
 	done   chan struct{}
+	// phase: how far the capture got (warmPhase*), for a create deciding
+	// whether to wait for it.
+	phase atomic.Int32
+}
+
+const (
+	warmPhaseQueued   int32 = iota // waiting for the slot, or booting its builder
+	warmPhaseImageOut              // CH wrote the image: only the disk copy, the punch and the publish remain
+)
+
+// markWarmPhase records a capture's progress for creates that may wait on it.
+func markWarmPhase(snapDir string, phase int32) {
+	warmMu.Lock()
+	if r := warmRuns[snapDir]; r != nil {
+		r.phase.Store(phase)
+	}
+	warmMu.Unlock()
 }
 
 var (
@@ -269,14 +287,22 @@ func quiesceWarm(prefix string) (done func()) {
 	}
 }
 
-// awaitWarmCapture waits up to max for a capture of snapDir that is queued or
-// running. running=false when there was none to wait for.
+// awaitWarmCapture waits up to max for a capture of snapDir, only once CH has
+// written its image (warmPhaseImageOut): what is left then is a disk copy, the
+// zero-page punch and the publish, ~0.2 s on Dev. A capture still queued or
+// booting its builder has ~1-2 s to go, so a create does not wait on it at all
+// and cold-boots at once, as it would have without the capture (Dev: a create
+// issued right after its snapshot waited the whole 250 ms and still missed).
+// running=false when there was no capture.
 func awaitWarmCapture(snapDir string, max time.Duration) (waited time.Duration, running bool) {
 	warmMu.Lock()
 	r := warmRuns[snapDir]
 	warmMu.Unlock()
 	if r == nil {
 		return 0, false
+	}
+	if r.phase.Load() < warmPhaseImageOut {
+		return 0, true
 	}
 	t0 := time.Now()
 	select {
@@ -576,6 +602,8 @@ func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kern
 		return "", fmt.Errorf("builder snapshot: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	msSnap := time.Since(tSnap).Milliseconds()
+	// From here a create may wait for the capture (awaitWarmCapture).
+	markWarmPhase(snapDir, warmPhaseImageOut)
 	// Each restore decides its own root disk mode (root_disk_direct.go).
 	if err := bufferRootDiskInSnapshot(filepath.Join(partial, "config.json")); err != nil {
 		log.Printf("[snapshot-warm] %s: config root disk mode: %v", snapDir, err)
@@ -594,9 +622,10 @@ func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kern
 		GuestIP: v.ip, GuestMac: v.mac, FsFrozen: true,
 		BuiltAt: time.Now().UTC().Format(time.RFC3339), BootMs: bootMs,
 	}
-	// The builder goes before the image is published: nothing reads it after this.
-	warmOps.stop(builderID)
-	stopped = true
+	// The builder stays paused until the image is published (nothing in the
+	// image reads it, and it never runs again), so a create waiting on this
+	// capture does not wait for its kill too. It is stopped right after, and in
+	// every failure by the defer, before the slot goes to the next capture.
 	tPunch := time.Now()
 	warmOps.punch("warm "+filepath.Base(snapDir), partial)
 	msPunch := time.Since(tPunch).Milliseconds()
@@ -606,11 +635,13 @@ func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kern
 	}
 	// Durable before visible: a host that crashes after the rename must not
 	// restore from an image whose pages never reached the disk.
+	tSync := time.Now()
 	for _, f := range []string{"config.json", "state.json", "memory-ranges", "rootfs.ext4", warmMetaName, ""} {
 		if err := fsyncPath(filepath.Join(partial, f)); err != nil {
 			return "", fmt.Errorf("fsync %s: %w", f, err)
 		}
 	}
+	msSync := time.Since(tSync).Milliseconds()
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("cancelled before publishing: %w", err)
 	}
@@ -620,6 +651,10 @@ func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kern
 	}
 	published = true
 	_ = fsyncPath(snapDir)
+	tStop := time.Now()
+	warmOps.stop(builderID)
+	stopped = true
+	msStop := time.Since(tStop).Milliseconds()
 	// The first restore faults its memory from the page cache, not the disk.
 	go warmOneSnapshot(warmDir)
 	var memMiB int64
@@ -628,8 +663,8 @@ func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kern
 			memMiB = st.Blocks * 512 >> 20
 		}
 	}
-	return fmt.Sprintf("boot=%dms freeze+pause=%dms snap=%dms rootfs=%dms punch=%dms mem=%dMiB cpu=%d ram=%dMiB",
-		bootMs, msFreeze, msSnap, msCopy, msPunch, memMiB, sm.Cpu, sm.RamMb), nil
+	return fmt.Sprintf("boot=%dms freeze+pause=%dms snap=%dms rootfs=%dms punch=%dms fsync=%dms stop=%dms mem=%dMiB cpu=%d ram=%dMiB",
+		bootMs, msFreeze, msSnap, msCopy, msPunch, msSync, msStop, memMiB, sm.Cpu, sm.RamMb), nil
 }
 
 // ── the restore ────────────────────────────────────────────────────────────
@@ -722,7 +757,10 @@ func warmSnapshotClone(childID, sourceID, snapshotID, kernel string, wantRamMb i
 	warmDir := filepath.Join(snapDir, warmDirName)
 	mb, err := os.ReadFile(filepath.Join(warmDir, warmMetaName))
 	if err != nil {
-		if running {
+		switch {
+		case running && waited == 0:
+			return "", false, "capture still booting its builder (not waited for)", nil
+		case running:
 			return "", false, fmt.Sprintf("capture still running after %dms", waited.Milliseconds()), nil
 		}
 		return "", false, "no warm image", nil

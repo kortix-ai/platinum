@@ -207,7 +207,7 @@ func TestWarmCaptureBootsTheSnapshotsDiskFreezesPausesSnapshotsAndPublishes(t *t
 	if err != nil {
 		t.Fatalf("capture: %v", err)
 	}
-	if got, want := r.steps(), "boot,ready,freeze,pause,snapshot,reflink,stop,punch"; got != want {
+	if got, want := r.steps(), "boot,ready,freeze,pause,snapshot,reflink,punch,stop"; got != want {
 		t.Fatalf("capture steps %q, want %q", got, want)
 	}
 	if r.booted != filepath.Join(r.snapDir, "rootfs.ext4") {
@@ -529,8 +529,16 @@ func TestWarmCloneWaitsBrieflyForARunningCaptureThenColdBoots(t *testing.T) {
 		delete(warmRuns, r.snapDir)
 		warmMu.Unlock()
 	})
+	// Still booting its builder (~1-2 s to go): not waited for at all.
 	t0 := time.Now()
 	_, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil)
+	if took := time.Since(t0); used || !strings.Contains(why, "not waited for") || took > warmRestoreWait/2 {
+		t.Fatalf("a capture still booting: used=%v why=%q took=%s", used, why, took)
+	}
+	// Its image written: waited for, at most warmRestoreWait.
+	markWarmPhase(r.snapDir, warmPhaseImageOut)
+	t0 = time.Now()
+	_, used, why, _ = warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil)
 	took := time.Since(t0)
 	if used || !strings.Contains(why, "still running") {
 		t.Fatalf("used=%v why=%q", used, why)
