@@ -2012,8 +2012,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const stats: Record<string, number> = {};
     for (const r of statsRows as any[]) stats[r.state] = r.n;
     const overview = mergeRegionalOverview({
-      hosts:     camelizeAll(hostRows as any[]).map(h => ({
+      // metadata.templatePresence as before, wherever the host's last presence beat put it (hostTemplatePresence.ts).
+      hosts:     camelizeAll(hostRows as any[]).map(({ templatePresence, ...h }: any) => ({
         ...h,
+        metadata: metadataWithPresence(h.metadata, templatePresence),
         gpus: hostGpus(h.metadata),
         publicRegion: publicRegionForDatacenter(h.region),
         controlPlaneSourceVersion: process.env.PT_SOURCE_VERSION ?? '',

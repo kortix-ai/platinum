@@ -17,7 +17,8 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeTemplate, makeHost, makeOrg, makeSandbox, cleanupOrg } from './test/factories';
 import { __setConfigValueForTest, cfgBool, K } from './config';
 import { metadataWithPresence, templatePresenceOf, templatePresenceSql } from './hostTemplatePresence';
-import { topologyHostMetadata } from './api/admin';
+import { adminRoute, topologyHostMetadata } from './api/admin';
+import { clusterRoute } from './api/cluster';
 
 process.env.PT_S3_BUCKET ||= 'host-presence-it';
 const { hostsRoute } = await import('./api/hosts');
@@ -181,8 +182,35 @@ describe('the readers answer the same with the presence in either place', () => 
     expect(placed).toEqual(Array(8).fill(hostId));
     // The same with the presence in metadata (today's form) instead.
     await pg!`UPDATE hosts SET template_presence = NULL, metadata = metadata || ${pg!.json({ templatePresence: presence(dir) } as any)}::jsonb WHERE id = ${hostId}`;
-    const again = await reserveHost({ cpu: 1, ramMb: 512, diskGb: 1, pool: POOL, poolFallback: 'none', preferTemplateDir: dir } as any);
-    expect(again?.id).toBe(hostId);
+    const again: string[] = [];
+    for (let i = 0; i < 8; i++) {
+      const r = await reserveHost({ cpu: 1, ramMb: 512, diskGb: 1, pool: POOL, poolFallback: 'none', preferTemplateDir: dir } as any);
+      again.push(r?.id ?? 'none');
+    }
+    expect(again).toEqual(Array(8).fill(hostId));
+  });
+
+  // The admin views read whole host rows and show metadata.templatePresence (the web panel reads it there).
+  dbTest('/hosts.json, overview.json and /v1/admin/hosts show the presence inside metadata, from the column too, and no raw column', async () => {
+    await pg!`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) - 'templatePresence',
+                template_presence = ${pg!.json(presence('admin-col') as any)}::jsonb WHERE id = ${hostId}`;
+    const admin = new Hono<{ Variables: { auth: any } }>();
+    admin.use('*', async (c, next) => { c.set('auth', { role: 'admin', orgId: 'org_admin', apiKeyId: null }); await next(); });
+    admin.route('/a', adminRoute);
+    admin.route('/c', clusterRoute);
+    const read = async (path: string) => {
+      const res = await admin.request(path);
+      expect(res.status, path).toBe(200);
+      return await res.json() as any;
+    };
+    const rowsOf = (b: any) => (Array.isArray(b) ? b : b.hosts ?? b.rows ?? []) as any[];
+    for (const path of ['/a/hosts.json', '/a/overview.json?include_lost=true', '/c/hosts?regions=all']) {
+      const row = rowsOf(await read(path)).find((h) => h.id === hostId);
+      expect(row, path).toBeTruthy();
+      expect(row.metadata.templatePresence, path).toEqual(presence('admin-col'));
+      expect(row, path).not.toHaveProperty('templatePresence');
+      expect(row, path).not.toHaveProperty('template_presence');
+    }
   });
 });
 

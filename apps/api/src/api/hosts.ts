@@ -2042,6 +2042,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           diskTotalGb:     sql`GREATEST(EXCLUDED.disk_total_gb, COALESCE(${hosts.dataDiskTotalGb}, 0))`,
           lastHeartbeat:   new Date(),
           metadata:        md as any,
+          // The re-install replaces metadata, presence included; so too the presence a flag-on
+          // beat kept in its own column (hostTemplatePresence.ts). The first beat reports it again.
+          templatePresence: null,
         },
       });
       return c.json({ id });
