@@ -133,14 +133,20 @@ def phone_header_problems(home: str, pricing: str) -> list[str]:
     return probs
 
 
+# The switch the phone header ships behind (apps/web: NEXT_PUBLIC_SITE_PHONE_NAV), on for a build this check serves.
+PHONE_NAV_ON = {"NEXT_PUBLIC_SITE_PHONE_NAV": "1"}
+
+
 @check("web.home_phone_header", "web", kind="correctness", cost="light")
 def web_home_phone_header(ctx):
     """With the phone navigation switch on, the home page serves the site header's phone bar (logo, Star on GitHub,
     Menu sheet), the same as /pricing's."""
     origin = web.web_origin(ctx.t.api)
     if not origin:
-        with web._local_origin(ctx.note) as local:
-            ctx.note("home page served by this checkout: local next start (no public web on this target)")
+        # The lane serves this checkout itself, with the switch on: built with its default (off) the page has no phone
+        # bar, and the check skipped on every release gate (183b4aaf4..a80745587, 2026-12-22), failing Features.
+        with web._local_origin(ctx.note, build_env=PHONE_NAV_ON) as local:
+            ctx.note("home page served by this checkout: local next start with NEXT_PUBLIC_SITE_PHONE_NAV=1 (no public web on this target)")
             return _assert_phone_header(ctx, local)
     return _assert_phone_header(ctx, origin)
 

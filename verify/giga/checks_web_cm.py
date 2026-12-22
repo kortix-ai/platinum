@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import json
 import os
 import pathlib
 import random
@@ -212,13 +213,20 @@ def _prune_builds(root: pathlib.Path, top: pathlib.Path):
         shutil.rmtree(old, ignore_errors=True)
 
 
-def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
+def _env_key(build_env: dict | None) -> str:
+    """The part of a build's cache key its extra environment adds: '' for none, so the default build keeps its key."""
+    if not build_env:
+        return ""
+    return "-" + hashlib.sha256(json.dumps(sorted(build_env.items())).encode()).hexdigest()[:8]
+
+
+def _built(repo: pathlib.Path, note=lambda msg: None, build_env: dict | None = None) -> pathlib.Path:
     """A built copy of apps/web in the cache, in the repo's layout (one kept); installs and builds on a miss.
     A failed build is tried once more from a fresh copy: 2026-11-14 (gate on 3d4bf8355) web.cm_qr_link's build
     died at module-not-found and the next check rebuilt the same tree and passed. The failure's whole output stays
     in BUILD_LOG; a retry that builds is reported through note(), a second failure fails with the error lines."""
     root = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache") / "giga-web"
-    top = root / _web_key(repo)
+    top = root / (_web_key(repo) + _env_key(build_env))
     web = top / "apps" / "web"
     if (top / BUILT_MARK).exists():
         os.utime(top)                                # used now: the last to be dropped
@@ -243,7 +251,7 @@ def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
                 elif s.exists():
                     shutil.copytree(s, top / d, ignore=shutil.ignore_patterns(*SKIP_DIRS))
             # The copy has no .git: the docs' last-modified dates (apps/web/scripts/docs-lastmod.mjs) come from the checkout's.
-            failed = _install_and_build(web, {**_node_env(top), "PT_LASTMOD_GIT_DIR": str(repo)})
+            failed = _install_and_build(web, {**_node_env(top), "PT_LASTMOD_GIT_DIR": str(repo), **(build_env or {})})
             if not failed:
                 break
             step, out = failed
@@ -306,17 +314,18 @@ def _stop(proc, log) -> str:
 
 
 @contextlib.contextmanager
-def _local_origin(note=lambda msg: None):
-    """This checkout's web app on 127.0.0.1 (the lane has no public web). note: the check's ctx.note."""
+def _local_origin(note=lambda msg: None, build_env: dict | None = None):
+    """This checkout's web app on 127.0.0.1 (the lane has no public web). note: the check's ctx.note. build_env: extra
+    environment for its build and `next start` (a NEXT_PUBLIC_ switch a check needs on), built and cached apart."""
     if not (WEB_SRC / "package.json").exists():
         raise Skip(f"no apps/web in this checkout ({WEB_SRC})")
-    dst = _built(REPO, note)
+    dst = _built(REPO, note, build_env)
     proc, origin, why = None, None, []
     for attempt in range(1, START_TRIES + 1):
         port = _free_low_port()
         log = tempfile.TemporaryFile()
         proc = subprocess.Popen([_bun(), "--bun", "node_modules/.bin/next", "start", "-p", str(port), "-H", "127.0.0.1"],
-                                cwd=dst, env=_node_env(dst.parent.parent),
+                                cwd=dst, env={**_node_env(dst.parent.parent), **(build_env or {})},
                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         origin = f"http://127.0.0.1:{port}"
         if _answers(proc, f"{origin}/cm/{CARD_ID}"):
