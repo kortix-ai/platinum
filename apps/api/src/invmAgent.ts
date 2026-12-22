@@ -10,6 +10,7 @@
 // For read_file/write_file the body bytes follow the JSON header inline.
 
 import { connect, type Socket } from "node:net";
+import { caChangeWatch } from './vsockCaWatch';
 import { vsockCaPath } from './vsockCa';
 import { existsSync } from "node:fs";
 import { networkInterfaces } from "node:os";
@@ -2201,12 +2202,19 @@ type VsockProxyTLS = { ca?: Buffer; cert?: Buffer; key?: Buffer } | undefined;
 let _vsockProxyTLS: VsockProxyTLS;
 let _vsockProxyTLSLoaded = false;
 let _vsockProxyTLSGen = 0;
+// The bundle also reloads when its file changed on disk (vsockCaWatch.ts): a cert the region's other
+// control-plane node accepted, synced into this node's file. One stat per 10 s window, never per RPC.
+const VSOCK_CA_WATCH = VSOCK_PROXY_CA ? caChangeWatch(VSOCK_PROXY_CA, 10_000) : null;
 export async function vsockProxyTLSOpts(): Promise<VsockProxyTLS> {
-  if (_vsockProxyTLSLoaded) return _vsockProxyTLS;
+  if (_vsockProxyTLSLoaded) {
+    if (!VSOCK_CA_WATCH || !(await VSOCK_CA_WATCH.changed())) return _vsockProxyTLS;
+    reloadVsockProxyTLS();
+  }
   const gen = _vsockProxyTLSGen;
   const fs = await import('node:fs/promises');
   const opts: { ca?: Buffer; cert?: Buffer; key?: Buffer } = {};
   if (VSOCK_PROXY_CA) {
+    if (VSOCK_CA_WATCH) await VSOCK_CA_WATCH.loaded();
     // An empty or missing bundle is "no host trusted yet", not an error.
     const ca = await fs.readFile(VSOCK_PROXY_CA).catch(() => Buffer.alloc(0));
     if (ca.length > 0) opts.ca = ca;
