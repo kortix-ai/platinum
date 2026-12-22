@@ -23,6 +23,8 @@ const commit = (text: string) => { git('commit', '-q', '--allow-empty', '-m', te
 let server: ReturnType<typeof Bun.serve>;
 let repo = '';
 const TOKEN = 'tok3n';
+/** The credentials the repositories' server was sent. */
+const sent: string[] = [];
 /** What /slow waits for before it answers, and who to tell that it was asked. */
 let slow = Promise.resolve(), slowAsked = () => {};
 /** /slow does not answer until `answer`; `asked` is when it has been asked. */
@@ -40,7 +42,8 @@ beforeAll(async () => {
   git('tag', '-a', 'v1', '-m', 'annotated'); git('tag', 'light');
   commit('after the tags'); git('checkout', '-q', 'trunk');
   server = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
-    const u = new URL(req.url);
+    const u = new URL(req.url), auth = req.headers.get('authorization');
+    if (auth) sent.push(auth);
     if (u.pathname === '/old/info/refs') return Response.redirect(`${u.origin}/repo/info/refs${u.search}`, 301);
     if (u.pathname === '/private/info/refs' && req.headers.get('authorization') !== `Basic ${btoa(`x-access-token:${TOKEN}`)}`) return new Response('', { status: 401 });
     if (u.pathname === '/broken/info/refs') return new Response('', { status: 503 });
@@ -82,6 +85,20 @@ describe('reading a ref', () => {
       expect(r.body.error).toContain(says);
     }
     expect(await pg`SELECT 1 FROM apps WHERE org_id = ${rig.org}`).toHaveLength(0);
+  });
+
+  dbTest('a GitHub connection\'s token goes to GitHub alone, whatever address the app names', async () => {
+    const { encryptJson } = await import('../secrets');
+    const id = `gc_${rig.org}`;
+    await pg`INSERT INTO git_connections (id, org_id, provider, kind, token_enc) VALUES (${id}, ${rig.org}, 'github', 'pat', ${pg.json(encryptJson({ pat: TOKEN }) as any)})`;
+    try {
+      sent.length = 0;
+      for (const at of [`${repo}/private`, 'http://github.com/acme/web', 'https://github.com.example.net/acme/web']) {
+        const r = await rig.call('POST', '/', { slug: rig.slug(), port: 80, source: { kind: 'git', repo: at, connection_id: id } });
+        expect([at, r.status, r.body.code, r.body.hint]).toEqual([at, 400, 'bad_source', expect.stringContaining('source.token')]);
+      }
+      expect(sent).toEqual([]);
+    } finally { await pg`DELETE FROM git_connections WHERE id = ${id}`; }
   });
 
   dbTest('a stored token is kept for its own repository and never goes to another', async () => {
