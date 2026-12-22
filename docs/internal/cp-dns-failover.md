@@ -17,8 +17,11 @@ It runs `platinum-cp-dns-failover.service` (`infra/scripts/cp-dns-failover.sh`),
    A node off the hosts' private network sets `PT_VSOCK_DIAL_PUBLIC=1` in `/etc/platinum/node.env` (#4820).
 2. Add `alias=root@<ip>` to `CP_HOSTS` and its host key to `CP_KNOWN_HOSTS`, then dispatch `deploy-cp.yml` on the lane's branch with `cp_alias=<alias>`.
    Two preflights must pass first: netplan pinned by MAC (`verify-nic-pinned.sh`), and the CI deploy key authorized.
-3. Turn on `flags.sandbox_events_db_wake` (#4822). Otherwise a create served by the node the hosts do not report to waits up to 500 ms after its sandbox is running.
-4. Install the watchdog:
+3. Fit both nodes in the database's connections. Each node's startup line `[db] pool budget ok: N of M usable` counts only itself.
+   us-cp alone budgets 53 of us-east's 97 (16 request + 33 fixed lanes + 4 global), and a second node at the same size would pass 100 under load.
+   The standby sets `PT_DB_POOL_MIN=0` (it holds no floor) and a small `PT_DB_POOL_MAX` in its `node.env`. After a failover, the primary's connections are gone.
+4. Turn on `flags.sandbox_events_db_wake` (#4822). Otherwise a create served by the node the hosts do not report to waits up to 500 ms after its sandbox is running.
+5. Install the watchdog:
    ```
    printf 'NAME=us-east.api.platinum.dev\nPRIMARY=<primary ip>\nSELF=<this ip>\n' > /etc/platinum/cp-failover.env
    install -m0644 /opt/platinum/infra/systemd/platinum-cp-dns-failover.service /etc/systemd/system/
