@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "native-regional-create-canary",
   "pr": 4819,
-  "commit": "2ffcb5e1d5b1b477f03620e2b7548fb3352eb0a5",
+  "commit": "1b7f695cd9184050cf0ba7ac5ca2c6c8bc4ae3fb",
   "claim": "Off-default plain native creates replay 1 original sandbox across actors; changed raw input returns 422.",
   "metrics": [
     {
@@ -21,7 +21,7 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "python3 /workspace/5898-dynamic-run.py; registered check observes distinct IDs in create/retry/conflict responses, not inventory count. Local HTTP and synthetic PostgreSQL fixtures."
+      "source": "python3 /workspace/5898-dynamic-run.py -> /workspace/5898-oracle-final-live.log; registered check observes distinct IDs in create/retry/conflict responses, not inventory count. Local HTTP and synthetic PostgreSQL fixtures."
     }
   ],
   "tests": [
@@ -51,9 +51,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "2ffcb5e1d5b1b477f03620e2b7548fb3352eb0a5",
+      "commit": "1b7f695cd9184050cf0ba7ac5ca2c6c8bc4ae3fb",
       "detail": "Local real HTTP native handler and PostgreSQL16: initial201, identical replay201, raw-field conflict422, owned cleanup200; synthetic host does not execute VM commands. Not shared Dev or pre-prod proof.",
-      "source": "python3 /workspace/5898-dynamic-run.py; /workspace/5898-commit-dynamic.log, recorded after git commit 2ffcb5e1d5b1b477f03620e2b7548fb3352eb0a5",
+      "source": "python3 /workspace/5898-dynamic-run.py; /workspace/5898-oracle-final-live.log recorded at git commit 1b7f695cd9184050cf0ba7ac5ca2c6c8bc4ae3fb",
       "result": "pass"
     }
   ],
