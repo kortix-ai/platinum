@@ -243,6 +243,30 @@ describe('the hot pause and its end', () => {
     expect(await hostRam()).toBe(0);
   });
 
+  dbTest('a report that comes after the hold ran out gives nothing back twice', async () => {
+    const id = await runningBox();
+    const { cmd } = await pause(id, 30);
+    // The window and the stop's grace are over and a recompute took the hold back.
+    await pg!`UPDATE host_recent_reservations SET at = now() - interval '16 seconds' WHERE host_id = ${hostId}`;
+    await pg!`UPDATE sandboxes SET hot_paused_until = now() - interval '16 seconds' WHERE id = ${id}`;
+    await reconcileHostCapacity();
+    expect(await hostRam()).toBe(0);
+    // Another box lands on the host meanwhile.
+    await runningBox();
+    expect(await hostRam()).toBe(512);
+    expect(await (await ended(id, { captureToken: cmd.id, memorySaved: true })).json()).toMatchObject({ ended: true, released: false });
+    expect(await hostRam()).toBe(512);
+    expect((await row(id)).hot_paused_until).toBeNull();
+  });
+
+  dbTest('a delete after the hold ran out gives nothing back twice', async () => {
+    const id = await runningBox();
+    await pause(id, 30);
+    await pg!`UPDATE sandboxes SET hot_paused_until = now() - interval '16 seconds' WHERE id = ${id}`;
+    await userApp.request(`/v1/sandboxes/${id}`, { method: 'DELETE' });
+    expect((await claim(id, 'sandbox.delete')).payload).toMatchObject({ capacityFreed: true });
+  });
+
   dbTest('a host report needs the pause\'s own capture token', async () => {
     const id = await runningBox();
     await pause(id, 30);

@@ -118,7 +118,7 @@ import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_M
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
 import { agentProfilesEnabled, agentRunsEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate, hotPauseSecondsFor } from '../config';
-import { hotPauseHeld } from '../hotPause';
+import { HOT_PAUSE_STOP_GRACE_S, hotPauseHeld } from '../hotPause';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -14981,9 +14981,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
              -- A row with no host goes straight to 'deleted': see below.
              -- set_config notes, for the command below, that this row holds no capacity any more. It reads
              -- the state in the SET, so it is the row this UPDATE locked and not an earlier snapshot of it.
-             -- A hot-paused box (hot_paused_until, hotPause.ts) still holds its room: its delete gives it back.
+             -- A hot-paused box whose hold still counts (hot_paused_until, hotPause.ts HOT_PAUSE_STOP_GRACE_S) still
+             -- holds its room: its delete gives it back.
              SET state = CASE WHEN host_id IS NULL THEN 'deleted'
-                              WHEN set_config('pt.delete_capacity_freed', CASE WHEN state IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted') AND hot_paused_until IS NULL THEN id ELSE '' END, true) IS NOT NULL
+                              WHEN set_config('pt.delete_capacity_freed', CASE WHEN state IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+                                AND (hot_paused_until IS NULL OR hot_paused_until <= NOW() - make_interval(secs => ${HOT_PAUSE_STOP_GRACE_S})) THEN id ELSE '' END, true) IS NOT NULL
                               THEN 'stopping' END, deleted_at = now(),
                  secrets_epoch = secrets_epoch + CASE WHEN EXISTS (SELECT 1 FROM revoked) THEN 1 ELSE 0 END
            WHERE id = ${id} AND current_setting('pt.delete_admitted', true) = ${id}

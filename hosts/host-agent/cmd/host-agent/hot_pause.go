@@ -55,6 +55,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
 )
 
 // hotPauseMaxWindow bounds every hot pause, whatever the control plane asks.
@@ -148,8 +150,25 @@ var (
 		return vms[sandboxID]
 	}
 	hotApplyEgress = applyEgressPolicy
-	hotSyncClock   = guestSyncClock
+	// hotSyncClock resyncs a resumed guest's clock; nil is guestSyncClock (a test sets a no-op).
+	hotSyncClock func(string)
 )
+
+// hotCHResume lets a paused VM run again (ch-remote resume) and, once it runs,
+// resyncs its clock, which stood still while it was paused. An already-running
+// VM counts as resumed.
+func hotCHResume(sandboxID, apiSock string) ([]byte, error) {
+	out, err := hotCHRemote(apiSock, 10*time.Second, "resume")
+	if err != nil && !resumeAlreadyRunning(out) {
+		return out, err
+	}
+	sync := hotSyncClock
+	if sync == nil {
+		sync = guestSyncClock
+	}
+	go sync(sandboxID)
+	return out, nil
+}
 
 func hotLock(sandboxID string) func() {
 	m, _ := hotLocks.LoadOrStore(sandboxID, &sync.Mutex{})
@@ -267,7 +286,7 @@ func hotPauseVM(sandboxID, token string, window time.Duration, keepFork bool, re
 	}
 	if err := writeHotMarker(v.jailDir, m); err != nil {
 		// No marker, no restart can find it: let it run and stop as before.
-		if out, rerr := hotCHRemote(v.apiSock, 10*time.Second, "resume"); rerr != nil && !resumeAlreadyRunning(out) {
+		if _, rerr := hotCHResume(sandboxID, v.apiSock); rerr != nil {
 			log.Printf("[hot-pause] %s: marker write failed (%v) and the resume failed too (%v); the stop that follows tears it down", sandboxID, err, rerr)
 		}
 		return fmt.Errorf("%w: marker: %v", errHotPauseRefused, err)
@@ -305,6 +324,11 @@ func armHotEntry(sandboxID string, m hotMarker) {
 // guest runs. A VM that will not resume is spilled first, so the start that
 // follows finds today's stopped sandbox.
 func hotResume(sandboxID string, egress func() error) (string, bool) {
+	// Every start of every sandbox asks: one that was never hot-paused here
+	// takes no lock (and leaves none behind).
+	if !isHotPaused(sandboxID) {
+		return "", false
+	}
 	unlock := hotLock(sandboxID)
 	defer unlock()
 	e := takeHotEntry(sandboxID)
@@ -324,13 +348,12 @@ func hotResume(sandboxID string, egress func() error) (string, bool) {
 		}
 	}
 	t0 := hotNow()
-	if out, err := hotCHRemote(v.apiSock, 10*time.Second, "resume"); err != nil && !resumeAlreadyRunning(out) {
+	if out, err := hotCHResume(sandboxID, v.apiSock); err != nil {
 		log.Printf("[hot-pause] %s: ch-remote resume failed (%v: %s); spilling so the start finds a stopped sandbox", sandboxID, err, strings.TrimSpace(string(out)))
 		hotSpillEntry(sandboxID, e, "the in-place resume failed")
 		return "", false
 	}
 	removeHotMarker(v.jailDir)
-	go hotSyncClock(sandboxID) // its clock stood still while it was paused
 	log.Printf("[hot-pause] %s resumed in place in %dms after %dms paused", sandboxID, hotNow().Sub(t0).Milliseconds(), t0.UnixMilli()-e.marker.PausedAtMs)
 	return v.ip, true
 }
@@ -363,7 +386,7 @@ func hotSpillEntry(sandboxID string, e *hotEntry, why string) {
 	}
 	// The stop's own gates talk to the guest (liveness, sync, freeze): it runs
 	// again for them, as it ran when today's stop began.
-	if out, err := hotCHRemote(v.apiSock, 10*time.Second, "resume"); err != nil && !resumeAlreadyRunning(out) {
+	if out, err := hotCHResume(sandboxID, v.apiSock); err != nil {
 		log.Printf("[hot-pause] %s: ch-remote resume before the spill failed (%v: %s); the stop's own pause decides", sandboxID, err, strings.TrimSpace(string(out)))
 	}
 	err := hotStop(sandboxID, e.marker.Token, e.marker.KeepForkMemory)
@@ -429,7 +452,7 @@ func hotUnpause(sandboxID, why string) {
 		removeHotMarker(jailDirFor(sandboxID))
 		return
 	}
-	if out, err := hotCHRemote(v.apiSock, 10*time.Second, "resume"); err != nil && !resumeAlreadyRunning(out) {
+	if out, err := hotCHResume(sandboxID, v.apiSock); err != nil {
 		log.Printf("[hot-pause] %s: resume for %s failed (%v: %s)", sandboxID, why, err, strings.TrimSpace(string(out)))
 	}
 	removeHotMarker(v.jailDir)
@@ -507,8 +530,10 @@ func hotRelievePressure() int {
 // hotPauseAdoptAtStartup takes back the hot pauses an earlier agent left
 // (their markers), after recoverRunningVMs: a VM recovery adopted keeps what is
 // left of its window, one that is gone becomes a disk-only stop. A VM recovery
-// still holds (its probe not answered yet) is decided once it is adopted, or
-// as gone after a minute.
+// still holds (its probe not answered yet) is decided once recovery has: it is
+// adopted, or recovery gives it up (recovery.PendingMaxHeld). Calling a held
+// VM gone earlier would write a disk-only stop-meta that makes recovery kill a
+// live, paused VM as the leftover of a stop.
 func hotPauseAdoptAtStartup() {
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 	if err != nil {
@@ -525,7 +550,7 @@ func hotPauseAdoptAtStartup() {
 		}
 		if hotVM(id) == nil && isPendingRecovery(id) {
 			go func() {
-				for i := 0; i < 30 && hotVM(id) == nil && isPendingRecovery(id); i++ {
+				for end := time.Now().Add(recovery.PendingMaxHeld + time.Minute); time.Now().Before(end) && hotVM(id) == nil && isPendingRecovery(id); {
 					time.Sleep(2 * time.Second)
 				}
 				hotAdoptOne(id, m)

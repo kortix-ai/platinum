@@ -45,9 +45,17 @@
 // live + recent reservations, and count a row as recent until RESERVATION_GRACE_S
 // after its date, so the hold survives every recompute until window + 15 s and
 // then ends on its own, report or no report. hot_paused_until is the window's
-// end; the box counts as hot-paused until 15 s after it (hotPauseHeld). When the host reports the stop ran, the booking is given back at
-// once; a resume before that inherits it (the box is live again, and a resident
-// resume books nothing).
+// end; the box counts as hot-paused until 15 s after it (hotPauseHeld). When the
+// host reports the stop ran, the booking is given back at once while the hold
+// still counts (one that ran out was taken back by a recompute already); a
+// resume before that inherits it (the box is live again, and a resident resume
+// books nothing). A delete of a hot-paused box gives it back the same way. The
+// hold is at the guest's RAM (GUEST_RAM_SQL), as the recomputes count a live box.
+//
+// Exits other than a resume or the end report (an archive, a migration, a
+// resize or a restore of the stopped box) book their own capacity while the hold
+// still counts: counted twice for at most the window + 15 s, then the recompute
+// takes the hold back.
 //
 // ── billing ────────────────────────────────────────────────────────────────
 //
@@ -59,7 +67,7 @@
 import { and, eq, isNotNull, sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostRecentReservations, sandboxes } from './db/schema';
-import { RESERVATION_GRACE_S, releaseCapacity } from './scheduler';
+import { RESERVATION_GRACE_S, guestRamMb, releaseCapacity } from './scheduler';
 import { HOT_PAUSE_MAX_S } from './config';
 import { LAST_STOP_KEY, lastStopRecord } from './startRestore';
 
@@ -87,15 +95,15 @@ export function hotPausedUntilSql(windowS: number) {
 
 /**
  * Keep a hot-paused box's capacity booked on its host in place of the release every other stop does: a
- * reservation the recomputes keep until the hold ends (see the capacity note above). Same amounts the release
- * would have given back.
+ * reservation the recomputes keep until the hold ends (see the capacity note above), at the guest's RAM, as
+ * the recomputes count a live box (scheduler.ts GUEST_RAM_SQL).
  */
 export async function holdHotPauseCapacity(
-  tx: any, hostId: string, box: { cpu: number; ramMb: number; diskGb: number; gpus?: number | null }, windowS: number,
+  tx: any, hostId: string, box: { cpu: number; ramMb: number; burstRamMb: number | null; diskGb: number; gpus?: number | null }, windowS: number,
 ): Promise<void> {
   const at = Math.min(windowS, HOT_PAUSE_MAX_S);
   await tx.insert(hostRecentReservations).values({
-    hostId, cpu: box.cpu, ramMb: box.ramMb, diskGb: box.diskGb, gpus: box.gpus ?? 0,
+    hostId, cpu: box.cpu, ramMb: guestRamMb(box), diskGb: box.diskGb, gpus: box.gpus ?? 0,
     at: sql`clock_timestamp() + make_interval(secs => ${at})`,
   });
 }
@@ -133,10 +141,18 @@ export async function endHotPause(
       eq(sandboxes.id, sandboxId), eq(sandboxes.hostId, hostId), isNotNull(sandboxes.hotPausedUntil),
       eq(sandboxes.snapCaptureToken, captureToken), sql`${sandboxes.deletedAt} IS NULL`,
     ))
-    .returning({ state: sandboxes.state, cpu: sandboxes.cpu, ramMb: sandboxes.ramMb, diskGb: sandboxes.diskGb, gpus: sandboxes.gpus });
+    .returning({
+      state: sandboxes.state, cpu: sandboxes.cpu, ramMb: sandboxes.ramMb, burstRamMb: sandboxes.burstRamMb,
+      diskGb: sandboxes.diskGb, gpus: sandboxes.gpus,
+      // Whether the hold still counts (the statement's snapshot: the mark before this UPDATE cleared it). One
+      // that ran out has been taken back by a recompute already; giving it back again would book the host
+      // below what it runs.
+      held: sql<boolean>`(SELECT p.hot_paused_until > NOW() - make_interval(secs => ${HOT_PAUSE_STOP_GRACE_S})
+                            FROM ${sandboxes} p WHERE p.id = ${sandboxId})`,
+    });
   const row = rows[0];
   if (!row) return { ended: false, released: false };
-  if (row.state !== 'stopped') return { ended: true, released: false };
-  await releaseCapacity(hostId, row.cpu, row.ramMb, row.diskGb, row.gpus ?? 0);
+  if (row.state !== 'stopped' || row.held !== true) return { ended: true, released: false };
+  await releaseCapacity(hostId, row.cpu, guestRamMb(row), row.diskGb, row.gpus ?? 0);
   return { ended: true, released: true };
 }
