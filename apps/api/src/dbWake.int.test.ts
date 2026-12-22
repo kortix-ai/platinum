@@ -162,12 +162,13 @@ dbTest("this process's events go out gathered, one NOTIFY for a burst; with the 
 dbTest('a burst whose events arrive a few ms apart: one NOTIFY in flight at a time, the rest ride the next', async () => {
   const batches: string[][] = [];
   let inFlight = 0, maxInFlight = 0;
-  // A 10 ms round trip, as from a CP node to its database.
+  // A 10 ms round trip, as from a CP node to its database. Only the events channel counts: the listener's own
+  // ping (500 ms after the start, then every 10 s) goes out beside it, as it does in production.
   await resetDbWakeForTests(url, async (channel, text) => {
-    inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+    const events = channel === SANDBOX_EVENT_CHANNEL;
+    if (events) { inFlight++; maxInFlight = Math.max(maxInFlight, inFlight); }
     await Bun.sleep(10);
-    if (channel === SANDBOX_EVENT_CHANNEL) batches.push(JSON.parse(text).d as string[]);
-    inFlight--;
+    if (events) { batches.push(JSON.parse(text).d as string[]); inFlight--; }
   });
   installSandboxEventsDbWake(() => true);
   startDbWake();
