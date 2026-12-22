@@ -146,8 +146,13 @@ CP_ALLOW=("$PT_CP_IP")
 # A region with two control-plane nodes (us-east 2026-12-22: Orangeburg NY + Ashburn VA): a
 # request answered by either may relay to any host, so each host admits both. Public IPv4s,
 # deduplicated; anything else is skipped with a note.
-for cp_extra in ${PT_CP_EXTRA_IPS:-}; do
-  if ! [[ "$cp_extra" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+is_ipv4() {
+  local o; [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  for o in ${1//./ }; do [ "$((10#$o))" -le 255 ] || return 1; done
+}
+CP_EXTRA_LIST="${PT_CP_EXTRA_IPS:-}"
+for cp_extra in ${CP_EXTRA_LIST//,/ }; do
+  if ! is_ipv4 "$cp_extra"; then
     echo "setup-vsock-rpc: not allowing PT_CP_EXTRA_IPS entry '$cp_extra' (not an IPv4 address)"; continue
   fi
   [[ " ${CP_ALLOW[*]} " == *" $cp_extra "* ]] || CP_ALLOW+=("$cp_extra")

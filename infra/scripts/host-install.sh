@@ -309,10 +309,15 @@ fi
 # by the host-agent's self-heal republish on first register — no manual hand-off.
 VSOCK_CERT=/etc/platinum/tls/host-vsock.crt
 VSOCK_KEY=/etc/platinum/tls/host-vsock.key
+# PT_CP_EXTRA_IPS: the region's other control-plane nodes, admitted on :18048 too (setup-vsock-rpc.sh).
+# ONE value, the environment's when set (even empty, to clear it), else host.env's: the firewall and
+# host.env (CP_EXTRA_CARRY below) are written from it alike.
+if [ "${PT_CP_EXTRA_IPS+set}" != set ] && [ -r /etc/platinum/host.env ]; then
+  PT_CP_EXTRA_IPS=$(sed -n 's/^PT_CP_EXTRA_IPS=//p' /etc/platinum/host.env | tail -1 | tr -d '"\r')
+fi
+PT_CP_EXTRA_IPS=$(printf %s "${PT_CP_EXTRA_IPS:-}" | tr ',\n' '  ' | xargs echo -n 2>/dev/null || true)
 if [ "$PT_VSOCK_RPC" = "1" ]; then
   log "4.5/7 vsock-rpc :18048 (cert + firewall) via shared setup-vsock-rpc.sh"
-  # PT_CP_EXTRA_IPS: the region's other control-plane nodes (setup-vsock-rpc.sh); kept in host.env.
-  [ -n "${PT_CP_EXTRA_IPS:-}" ] || { [ -r /etc/platinum/host.env ] && PT_CP_EXTRA_IPS=$(sed -n 's/^PT_CP_EXTRA_IPS=//p' /etc/platinum/host.env | tail -1 | tr -d '"'); } || true
   PT_VSOCK_RPC_TOKEN="$PT_VSOCK_RPC_TOKEN" PT_CP_IP="$PT_CP_IP" PT_CP_EXTRA_IPS="${PT_CP_EXTRA_IPS:-}" PT_API_URL="$PT_API_URL" \
     PUBLIC_IP="${PUBLIC_IP:-}" PT_INTERNAL_IP="${PT_INTERNAL_IP:-}" \
     bash "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/setup-vsock-rpc.sh"
@@ -388,7 +393,7 @@ fleet_default() {  # $1=key → the fleet's value, or nothing
     PT_RESUME_READAHEAD_AFTER_READY) echo 1 ;;
   esac
 }
-HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CP_EXTRA_IPS PT_CH_PRIVDROP PT_CH_UID PT_CH_UID_PER_VM PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS \
+HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_CH_UID_PER_VM PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS \
   PT_GUEST_RAM_THP PT_GUEST_CMDLINE_EXTRA PT_TEMPLATE_COMPACTION PT_RESTORE_PRELAUNCH PT_RESUME_SYNC_WARM_HOT PT_RESUME_READAHEAD_AFTER_READY PT_DATA_CRYPT PT_CPU_GOVERNOR)
 # Every other PT_VM_* and PT_NET_* key the host or this installer's environment
 # has is carried too, by pattern: a per-sandbox limit added later must not need
@@ -428,6 +433,7 @@ PT_L2_ISOLATION=enforce
 HOSTENV
 [ -z "$HOST_CARRY" ] || printf '%s\n' "$HOST_CARRY" >> /etc/platinum/host.env
 [ -z "$S3_CARRY" ] || printf '%s\n' "$S3_CARRY" >> /etc/platinum/host.env
+[ -z "${PT_CP_EXTRA_IPS:-}" ] || printf 'PT_CP_EXTRA_IPS=%s\n' "$PT_CP_EXTRA_IPS" >> /etc/platinum/host.env
 grep -q '^PT_S3_BUCKET=' <<<"$S3_CARRY" || echo "  [!] no PT_S3_* given: this host runs with object storage off (no volumes, no CAS templates, no backups)"
 
 # Private-network IP (optional). Reported on register; the CP prefers it for the
