@@ -224,7 +224,7 @@ func TestWarmCaptureBootsTheSnapshotsDiskFreezesPausesSnapshotsAndPublishes(t *t
 	if string(disk) != "marker-before\njournal-replayed-at-boot\n" {
 		t.Fatalf("warm disk %q: must be the builder's disk as its frozen memory knows it", disk)
 	}
-	for _, f := range []string{"config.json", "state.json", "memory-ranges", "rootfs.ext4", warmMetaName} {
+	for _, f := range []string{"config.json", "state.json", "memory-ranges", "rootfs.ext4", warmMetaName, warmDurableName} {
 		if !exists(filepath.Join(warm, f)) {
 			t.Fatalf("warm/%s missing", f)
 		}
@@ -238,7 +238,7 @@ func TestWarmCaptureBootsTheSnapshotsDiskFreezesPausesSnapshotsAndPublishes(t *t
 		t.Fatal(err)
 	}
 	if m.V != warmMetaVersion || !m.FsFrozen || m.Cpu != 1 || m.RamMb != 512 || m.Kernel != "/k/vmlinux" ||
-		m.GuestIP != encodeIP(warmBuilderIPIdx()) || m.GuestMac != guestMAC(warmBuilderIPIdx()) {
+		m.GuestIP != encodeIP(warmBuilderIPIdx()) || m.GuestMac != guestMAC(warmBuilderIPIdx()) || m.HostBoot != hostBootID() {
 		t.Fatalf("warm meta %+v", m)
 	}
 	// The snapshot itself is untouched.
@@ -421,7 +421,39 @@ func (r *warmRig) publishWarm(m warmMeta) string {
 	}
 	b, _ := json.Marshal(m)
 	r.write(filepath.Join(warm, warmMetaName), string(b))
+	r.write(filepath.Join(warm, warmDurableName), "")
 	return warm
+}
+
+func TestWarmImageIsUsedAfterAHostRebootOnlyOnceDurable(t *testing.T) {
+	r := newWarmRig(t)
+	snapshotWarmCapture.Store(true)
+	warmRestoreFn = func(string, cloneImage, int, int, map[string]string, *egresspolicy.Wire) (string, error) {
+		return "10.42.3.3", nil
+	}
+	m := warmMeta{V: warmMetaVersion, Cpu: 1, RamMb: 512, Kernel: "/k/vmlinux", FsFrozen: true,
+		GuestIP: encodeIP(warmBuilderIPIdx()), GuestMac: guestMAC(warmBuilderIPIdx()), HostBoot: "an-earlier-boot"}
+	warm := r.publishWarm(m)
+	_ = os.Remove(filepath.Join(warm, warmDurableName))
+	if _, used, why, _ := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); used || !strings.Contains(why, "durable") {
+		t.Fatalf("an unsynced image from an earlier host boot: used=%v why=%q", used, why)
+	}
+	if hostBootID() == "" {
+		t.Skip("no /proc/sys/kernel/random/boot_id here")
+	}
+	m.HostBoot = hostBootID() // captured on this boot: its pages are in the page cache or on disk
+	b, _ := json.Marshal(m)
+	r.write(filepath.Join(warm, warmMetaName), string(b))
+	if _, used, why, err := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); !used || err != nil {
+		t.Fatalf("an image of this host boot: used=%v why=%q err=%v", used, why, err)
+	}
+	m.HostBoot = "an-earlier-boot"
+	b, _ = json.Marshal(m)
+	r.write(filepath.Join(warm, warmMetaName), string(b))
+	r.write(filepath.Join(warm, warmDurableName), "")
+	if _, used, why, err := warmSnapshotClone("sbx_C", r.src, r.snap, "/k/vmlinux", 0, nil); !used || err != nil {
+		t.Fatalf("a durable image from an earlier host boot: used=%v why=%q err=%v", used, why, err)
+	}
 }
 
 func TestWarmCloneRestoresAFittingImageLikeATemplateFork(t *testing.T) {
@@ -520,7 +552,7 @@ func TestWarmCloneWaitsBrieflyForARunningCaptureThenColdBoots(t *testing.T) {
 	warmRestoreWait = 120 * time.Millisecond
 	_, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	run := &warmRun{cancel: cancel, done: make(chan struct{})}
+	run := newWarmRun(cancel)
 	warmMu.Lock()
 	warmRuns[r.snapDir] = run
 	warmMu.Unlock()
@@ -619,7 +651,7 @@ func TestSandboxDeleteKeepsADurableSnapshotsWarmImageAndCancelsTheRest(t *testin
 	r.write(filepath.Join(durable, warmDirName, "memory-ranges"), "kept")
 	_ = os.MkdirAll(filepath.Join(r.snapDir, warmPartialName), 0o755)
 	ctx, cancel := context.WithCancel(context.Background())
-	run := &warmRun{cancel: cancel, done: make(chan struct{})}
+	run := newWarmRun(cancel)
 	warmMu.Lock()
 	warmRuns[r.snapDir] = run
 	warmMu.Unlock()

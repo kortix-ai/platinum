@@ -21,7 +21,9 @@ package main
 //     VM is paused and CH-snapshotted into snapshots/<sbx>/<snap>/warm.partial/,
 //     its rootfs is reflinked beside the image, and the image's all-zero page
 //     runs are punched to holes (template_zero_holes.go).
-//  3. warm.partial/ is fsynced and renamed to warm/, and the builder killed.
+//  3. warm.partial/ is renamed to warm/ (creates may restore it from here, on
+//     this host boot), the builder is killed, and the image is fsynced and
+//     marked durable (warm/durable: it may be restored after a reboot too).
 //
 // A capture that fails or is cancelled leaves the snapshot exactly as snapshotVM
 // wrote it: everything it makes lives in warm.partial/ and the builder's jail,
@@ -169,6 +171,40 @@ type warmMeta struct {
 	FsFrozen bool   `json:"fsFrozen"`
 	BuiltAt  string `json:"builtAt"`
 	BootMs   int64  `json:"bootMs"`
+	// HostBoot is this host's kernel boot id at the capture. The image is
+	// published before it is fsynced (the fsync was ~0.5 s on Dev, past the
+	// wait a create gives a capture), so it is used only on that same host
+	// boot, where the page cache holds whatever has not reached the disk, or
+	// once warmDurableName says the fsync completed.
+	HostBoot string `json:"hostBoot"`
+}
+
+// warmDurableName, in warm/, is written once every file of the image is
+// fsynced: the image survives a host crash.
+const warmDurableName = "durable"
+
+// hostBootID is the host kernel's boot id (empty when unreadable, and then no
+// image counts as same-boot). A var for tests.
+var hostBootID = func() func() string {
+	var once sync.Once
+	var id string
+	return func() string {
+		once.Do(func() {
+			b, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+			id = strings.TrimSpace(string(b))
+		})
+		return id
+	}
+}()
+
+// warmImageDurable: the image may be restored on this host boot: captured on
+// it, or fsynced since.
+func warmImageDurable(warmDir string, m warmMeta) bool {
+	if boot := hostBootID(); boot != "" && m.HostBoot == boot {
+		return true
+	}
+	_, err := os.Stat(filepath.Join(warmDir, warmDurableName))
+	return err == nil
 }
 
 // snapDiskMeta is the part of a snapshot's snap-meta.json a warm capture and a
@@ -195,10 +231,18 @@ func readSnapDiskMeta(snapDir string) (snapDiskMeta, error) {
 
 type warmRun struct {
 	cancel context.CancelFunc
-	done   chan struct{}
+	done   chan struct{} // the capture is over, its builder stopped and its image synced (or it failed)
+	// published is closed when warm/ appears; a create waiting on the capture
+	// needs no more than that.
+	published   chan struct{}
+	publishOnce sync.Once
 	// phase: how far the capture got (warmPhase*), for a create deciding
 	// whether to wait for it.
 	phase atomic.Int32
+}
+
+func newWarmRun(cancel context.CancelFunc) *warmRun {
+	return &warmRun{cancel: cancel, done: make(chan struct{}), published: make(chan struct{})}
 }
 
 const (
@@ -213,6 +257,16 @@ func markWarmPhase(snapDir string, phase int32) {
 		r.phase.Store(phase)
 	}
 	warmMu.Unlock()
+}
+
+// markWarmPublished wakes the creates waiting on snapDir's capture.
+func markWarmPublished(snapDir string) {
+	warmMu.Lock()
+	r := warmRuns[snapDir]
+	warmMu.Unlock()
+	if r != nil {
+		r.publishOnce.Do(func() { close(r.published) })
+	}
 }
 
 var (
@@ -306,6 +360,7 @@ func awaitWarmCapture(snapDir string, max time.Duration) (waited time.Duration, 
 	}
 	t0 := time.Now()
 	select {
+	case <-r.published:
 	case <-r.done:
 	case <-time.After(max):
 	}
@@ -407,7 +462,7 @@ func startWarmCapture(sandboxID, snapshotID string) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &warmRun{cancel: cancel, done: make(chan struct{})}
+	r := newWarmRun(cancel)
 	warmRuns[snapDir] = r
 	warmMu.Unlock()
 	go func() {
@@ -620,7 +675,7 @@ func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kern
 	meta := warmMeta{
 		V: warmMetaVersion, Cpu: sm.Cpu, RamMb: sm.RamMb, Kernel: kernel,
 		GuestIP: v.ip, GuestMac: v.mac, FsFrozen: true,
-		BuiltAt: time.Now().UTC().Format(time.RFC3339), BootMs: bootMs,
+		BuiltAt: time.Now().UTC().Format(time.RFC3339), BootMs: bootMs, HostBoot: hostBootID(),
 	}
 	// The builder stays paused until the image is published (nothing in the
 	// image reads it, and it never runs again), so a create waiting on this
@@ -633,15 +688,6 @@ func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kern
 	if err := os.WriteFile(filepath.Join(partial, warmMetaName), mb, 0o644); err != nil {
 		return "", fmt.Errorf("write %s: %w", warmMetaName, err)
 	}
-	// Durable before visible: a host that crashes after the rename must not
-	// restore from an image whose pages never reached the disk.
-	tSync := time.Now()
-	for _, f := range []string{"config.json", "state.json", "memory-ranges", "rootfs.ext4", warmMetaName, ""} {
-		if err := fsyncPath(filepath.Join(partial, f)); err != nil {
-			return "", fmt.Errorf("fsync %s: %w", f, err)
-		}
-	}
-	msSync := time.Since(tSync).Milliseconds()
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("cancelled before publishing: %w", err)
 	}
@@ -650,11 +696,33 @@ func captureWarmImage(ctx context.Context, snapDir string, sm snapDiskMeta, kern
 		return "", fmt.Errorf("publish: %w", err)
 	}
 	published = true
-	_ = fsyncPath(snapDir)
+	markWarmPublished(snapDir)
 	tStop := time.Now()
 	warmOps.stop(builderID)
 	stopped = true
 	msStop := time.Since(tStop).Milliseconds()
+	// Durable after visible, not before: until the durable mark exists, only a
+	// create on this host boot uses the image (warmImageDurable), and a crash
+	// that loses its unwritten pages reboots the host, which retires it.
+	tSync := time.Now()
+	syncErr := error(nil)
+	for _, f := range []string{"config.json", "state.json", "memory-ranges", "rootfs.ext4", warmMetaName, ""} {
+		if err := fsyncPath(filepath.Join(warmDir, f)); err != nil {
+			syncErr = fmt.Errorf("fsync %s: %w", f, err)
+			break
+		}
+	}
+	if syncErr == nil {
+		syncErr = os.WriteFile(filepath.Join(warmDir, warmDurableName), nil, 0o644)
+	}
+	if syncErr == nil {
+		syncErr = fsyncPath(warmDir)
+	}
+	_ = fsyncPath(snapDir)
+	msSync := time.Since(tSync).Milliseconds()
+	if syncErr != nil {
+		log.Printf("[snapshot-warm] %s: image not marked durable (%v): used until this host reboots", snapDir, syncErr)
+	}
 	// The first restore faults its memory from the page cache, not the disk.
 	go warmOneSnapshot(warmDir)
 	var memMiB int64
@@ -771,6 +839,9 @@ func warmSnapshotClone(childID, sourceID, snapshotID, kernel string, wantRamMb i
 	}
 	if reason := warmImageFits(m, sm, wantRamMb, kernel, guestSRSOAsked(childID)); reason != "" {
 		return "", false, reason, nil
+	}
+	if !warmImageDurable(warmDir, m) {
+		return "", false, "warm image from an earlier host boot, never marked durable", nil
 	}
 	for _, f := range []string{"config.json", "state.json", "memory-ranges", "rootfs.ext4"} {
 		if _, err := os.Stat(filepath.Join(warmDir, f)); err != nil {
