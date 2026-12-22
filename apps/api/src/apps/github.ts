@@ -81,15 +81,22 @@ function mapRepo(x: any): RepoRef {
   return { full_name: x.full_name, private: !!x.private, default_branch: x.default_branch, clone_url: x.clone_url };
 }
 
+const REPOS_PER_PAGE = 100;
+/** At most 1000 repositories: each page is a call the picker waits for. */
+const MAX_REPO_PAGES = 10;
 // List the repositories a connection can reach (for the repo picker).
 export async function connectionRepos(conn: Conn): Promise<RepoRef[]> {
   const token = await connectionToken(conn);
-  if (conn.kind === 'github_app_installation') {
-    const r = await callGitHub('/installation/repositories?per_page=100', token);
-    return (r?.repositories ?? []).map(mapRepo);
+  const app = conn.kind === 'github_app_installation';
+  const path = app ? '/installation/repositories?' : '/user/repos?sort=updated&visibility=all&';
+  const out: RepoRef[] = [];
+  for (let page = 1; page <= MAX_REPO_PAGES; page++) {
+    const r = await callGitHub(`${path}per_page=${REPOS_PER_PAGE}&page=${page}`, token);
+    const some: any[] = (app ? r?.repositories : Array.isArray(r) ? r : null) ?? [];
+    out.push(...some.map(mapRepo));
+    if (some.length < REPOS_PER_PAGE) break;
   }
-  const r = await callGitHub('/user/repos?per_page=100&sort=updated&visibility=all', token);
-  return (Array.isArray(r) ? r : []).map(mapRepo);
+  return out;
 }
 
 // Verify a PAT works + return the account login (for display + a fast fail on
