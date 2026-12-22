@@ -1073,6 +1073,11 @@ func main() {
 	if err := ensureL2Isolation(); err != nil {
 		log.Printf("[host-agent] WARN l2iso after egress recovery: %v", err)
 	}
+	// 1.52. The hot pauses an earlier agent left (hot_pause.go): adopted with
+	// what is left of their window, or stopped. After recovery, the volume
+	// daemon and the egress policies (a spill is a stop), before pollLoop, so
+	// a start of one resumes it in place.
+	hotPauseAdoptAtStartup()
 	// Fair guest network sharing (vm_fairshare.go, PT_NET_FAIR_LINK_MBPS; off
 	// by default): host qdiscs, then every recovered guest's TAP. AFTER
 	// recoverRunningVMs (it reads vms[]) and BEFORE the poll loop boots any VM.
@@ -2147,6 +2152,12 @@ func heartbeatLoop(ctx context.Context) {
 				go func(id string) {
 					defer wg.Done()
 					defer func() { <-sem }()
+					// A hot-paused guest cannot answer, and a miss recorded now
+					// would make the stop that ends its pause read it as hung
+					// (guest_liveness.go). Not probed, not reported.
+					if isHotPaused(id) {
+						return
+					}
 					// Liveness via ping (universal across agent versions); disk via
 					// disk_stats (best-effort — older baked agents lack the op).
 					alive, d, runtimeReady, runtimeReason := guestProbe(id)
@@ -2933,6 +2944,10 @@ func handle(ctx context.Context, c hostCommand) {
 		if vmLifecycleOps[c.Op] || vmTeardownOps[c.Op] {
 			defer holdBootAgainstStaleReap(sbxLabel, bootHoldUntil(c))()
 		}
+		// A hot-paused VM (hot_pause.go) is settled before any command for it
+		// runs: a start resumes it in place, a delete unpauses it, every other
+		// command finds the stopped sandbox today's stop would have left.
+		hotBeforeCommand(c.Op, sbxLabel, c.ID)
 	}
 	// The org's own disk limits for the VM this command brings up, or none:
 	// recorded before the command runs, so every disk the boot or restore
@@ -4904,9 +4919,25 @@ func handle(ctx context.Context, c hostCommand) {
 			// KeepForkMemory: a warm fork stops with a memory image too
 			// (stop_discard_memory.go). An older control plane never sends it.
 			KeepForkMemory bool `json:"keepForkMemory,omitempty"`
+			// HotPauseSec: a granted org's /pause (hot_pause.go). The VM is
+			// paused in place for this many seconds (at most 60) and stopped
+			// as below when they end. An older control plane never sends it.
+			HotPauseSec int `json:"hotPauseSec,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		noteStopRuntime(p.SandboxID, p.Runtime)
+		// HOT PAUSE: before every hint below and before zeroize, because nothing
+		// is saved or torn down now. A refusal (no window, a GPU, a volume, a
+		// cell, memory pressure...) stops as before.
+		if w := hotPauseWindow(p.HotPauseSec); w > 0 && !p.GuestHung && !p.DiscardMemory {
+			herr := hotPauseVM(p.SandboxID, c.ID, w, p.KeepForkMemory, hotPauseRefusal)
+			if herr == nil {
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped", "snapCaptureToken": c.ID}
+				result = hotPauseCompletionResult(w)
+				break
+			}
+			log.Printf("[hot-pause] %s: %v; stopping as before", p.SandboxID, herr)
+		}
 		noteStopGuestHung(p.SandboxID, p.GuestHung)
 		noteStopDiscardMemory(p.SandboxID, p.DiscardMemory)
 		noteStopKeepForkMemory(p.SandboxID, p.KeepForkMemory && !p.DiscardMemory)
@@ -5026,6 +5057,19 @@ func handle(ctx context.Context, c hostCommand) {
 			IP string `json:"ip,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// A hot-paused VM (hot_pause.go) runs again where it is: no restore, no
+		// fresh TAP. The policy this start replays goes onto the TAP it kept
+		// before the guest runs. A VM that is not hot-paused here (any more)
+		// starts as below.
+		var hotEgress func() error
+		if p.Egress != nil {
+			hotEgress = func() error { return hotApplyEgress(p.SandboxID, *p.Egress) }
+		}
+		if ip, ok := hotResume(p.SandboxID, hotEgress); ok {
+			result = map[string]any{"restore": "memory", "ramRestored": true, "hotPause": true}
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+			break
+		}
 		if p.VolReportsInDone {
 			volCarryTake = volCarryReports(p.SandboxID)
 		}

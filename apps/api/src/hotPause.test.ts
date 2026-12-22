@@ -1,0 +1,85 @@
+// The hot pause grant and what the control plane reads from a host (hotPause.ts). Against a real
+// database (the stop claim's payload, the completion's capacity hold, the end report, the resume
+// and the delete): api/sandboxes.hot-pause.int.test.ts.
+//
+// Run: cd apps/api && bun test ./src/hotPause.test.ts
+import { afterEach, expect, test } from 'bun:test';
+import {
+  __setConfigValueForTest, hotPauseSecondsFor, patchOrgOverride, validateOrgOverrides,
+  HOT_PAUSE_MAX_S, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY,
+} from './config';
+import { HOT_PAUSE_STOP_GRACE_S, hotPauseFromResult, hotPauseHeld } from './hotPause';
+import { lastStartRecord, restoreFieldsFromRecord, startRestoreFromResult } from './startRestore';
+
+afterEach(() => {
+  __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+  __setConfigValueForTest(K.HOT_PAUSE, undefined);
+});
+
+test('off for every org unless granted; the flag is a kill switch that defaults on', () => {
+  expect(REGISTRY[K.HOT_PAUSE]?.default).toBe(true);
+  expect(hotPauseSecondsFor('org_a')).toBe(0);
+  expect(hotPauseSecondsFor(null)).toBe(0);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { hotPause: 30 }, org_b: { inflight: 5 } });
+  expect(hotPauseSecondsFor('org_a')).toBe(30);
+  expect(hotPauseSecondsFor('org_b')).toBe(0);
+  __setConfigValueForTest(K.HOT_PAUSE, false);
+  expect(hotPauseSecondsFor('org_a')).toBe(0);
+});
+
+test('a stored window is read bounded: 0 is off, above the maximum is the maximum', () => {
+  expect(HOT_PAUSE_MAX_S).toBe(60);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { z: { hotPause: 0 }, big: { hotPause: 3600 }, one: { hotPause: 1 } });
+  expect(hotPauseSecondsFor('z')).toBe(0);
+  expect(hotPauseSecondsFor('big')).toBe(60);
+  expect(hotPauseSecondsFor('one')).toBe(1);
+  // A tier never grants it.
+  __setConfigValueForTest(K.ORG_OVERRIDES, { t: { tier: 'pro' } });
+  __setConfigValueForTest('limits.tiers', { pro: { hotPause: 30 } as any });
+  expect(hotPauseSecondsFor('t')).toBe(0);
+  __setConfigValueForTest('limits.tiers', undefined);
+});
+
+test('the grant is an org override: stored as whole seconds, patched from 1 to 60', async () => {
+  expect(ORG_OVERRIDE_PATCH_FIELDS.has('hotPause')).toBe(true);
+  expect(validateOrgOverrides({ o: { hotPause: 30 } })).toBeNull();
+  expect(validateOrgOverrides({ o: { hotPause: 600 } })).toBeNull(); // stored, read as 60
+  for (const bad of ['30', true, 1.5, -1, null]) {
+    expect(validateOrgOverrides({ o: { hotPause: bad } })).toContain('hotPause');
+  }
+  for (const v of [0, 61, 2.5, '10']) {
+    await expect(patchOrgOverride('org_x', { set: { hotPause: v } }, 'test')).rejects.toThrow('set.hotPause must be a whole number of seconds from 1 to 60');
+  }
+});
+
+test('only a host that hot-paused says so; any other stop result is an ordinary stop', () => {
+  expect(hotPauseFromResult({ memorySaved: true, hotPause: { v: 1, windowS: 30 } })).toEqual({ windowS: 30 });
+  expect(hotPauseFromResult({ hotPause: { v: 1, windowS: 600 } })).toEqual({ windowS: 60 });
+  for (const r of [null, undefined, {}, { memorySaved: true }, { hotPause: true }, { hotPause: { windowS: 0 } },
+    { hotPause: { windowS: '30' } }, { hotPause: { windowS: 1.5 } }]) {
+    expect(hotPauseFromResult(r)).toBeNull();
+  }
+});
+
+test('a row is held while stopped, until the stop that ends the window has had its time', () => {
+  const now = Date.parse('2026-12-22T12:00:00Z');
+  const until = new Date(now + 5_000);
+  expect(hotPauseHeld({ state: 'stopped', hotPausedUntil: until }, now)).toBe(true);
+  expect(hotPauseHeld({ state: 'stopped', hotPausedUntil: until }, now + 5_000 + HOT_PAUSE_STOP_GRACE_S * 1000 - 1)).toBe(true);
+  expect(hotPauseHeld({ state: 'stopped', hotPausedUntil: until }, now + 5_000 + HOT_PAUSE_STOP_GRACE_S * 1000)).toBe(false);
+  expect(hotPauseHeld({ state: 'starting', hotPausedUntil: until }, now)).toBe(false);
+  expect(hotPauseHeld({ state: 'stopped', hotPausedUntil: null }, now)).toBe(false);
+});
+
+test('a hot resume is a memory restore marked hot_resume; no other start says so', () => {
+  const hot = startRestoreFromResult({ restore: 'memory', ramRestored: true, hotPause: true });
+  expect(hot).toEqual({ restore: 'memory', ramRestored: true, hot: true });
+  const rec = lastStartRecord(hot!, 'cmd_s', new Date(2000));
+  expect(rec).toMatchObject({ restore: 'memory', ram_restored: true, hot: true, command_id: 'cmd_s' });
+  expect(restoreFieldsFromRecord(rec, 1000)).toEqual({ restore: 'memory', ram_restored: true, hot_resume: true });
+  const plain = startRestoreFromResult({ restore: 'memory', ramRestored: true });
+  expect(plain).toEqual({ restore: 'memory', ramRestored: true });
+  expect(restoreFieldsFromRecord(lastStartRecord(plain!, 'cmd_t', new Date(2000)), 1000)).toEqual({ restore: 'memory', ram_restored: true });
+  // A disk-only start never claims to be hot, whatever it says.
+  expect(startRestoreFromResult({ restore: 'disk_only', hotPause: true })).toEqual({ restore: 'disk_only', ramRestored: false });
+});

@@ -47,7 +47,8 @@ describe("the create path's lazy imports go through importOnce", () => {
     expect(count(hosts, "import('./sandboxes')")).toBe(1);
     expect(count(hosts, '(await sandboxesModule()).armExecRoutePrime(')).toBe(2);
     expect(count(hosts, '(await sandboxesModule()).dropExecRoute(')).toBe(1);
-    expect(count(hosts, '(await sandboxesModule()).invalidateSbx(')).toBe(1);
+    // A completion's, and a hot pause's end (hot-pause-ended, hotPause.ts).
+    expect(count(hosts, '(await sandboxesModule()).invalidateSbx(')).toBe(2);
     // sandbox.state_updated (one-trip and ordinary completion) and template.state_updated.
     expect(hosts).toContain("const webhookEmitterModule = importOnce(() => import('../webhookEmitter'));");
     expect(count(hosts, "import('../webhookEmitter')")).toBe(1);

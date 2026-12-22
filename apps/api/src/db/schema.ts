@@ -1169,6 +1169,12 @@ export const sandboxes = pgTable('sandboxes', {
   // reported none): placement then reads the stop host's current report.
   stopCpuFeatures: jsonb('stop_cpu_features').$type<Record<string, number>>(),
   stopKernelRelease: text('stop_kernel_release'),
+  // A HOT PAUSE (hotPause.ts): the stopped box's VM is still paused in place on
+  // its host until about this time, holding that host's capacity, and a
+  // resume before then runs it again without a restore. Written only by the
+  // host's completion of the pause; cleared when the host reports the pause
+  // ended (its stop ran) or the box runs again. Null for every other box.
+  hotPausedUntil: timestamp('hot_paused_until', { withTimezone: true }),
   // Cross-host fast-resume — S3 refs for this sandbox's pause-time state.
   // Set by the source host-agent's async upload after pauseAndSave. When
   // present, the migration path enqueues sandbox.fetch_snap on the target

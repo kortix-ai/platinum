@@ -1891,6 +1891,13 @@
       "when": 1797966325274,
       "tag": "0281_host_template_presence",
       "breakpoints": true
+    },
+    {
+      "idx": 282,
+      "version": "7",
+      "when": 1797981695798,
+      "tag": "0282_sandbox_hot_pause",
+      "breakpoints": true
     }
   ]
 }

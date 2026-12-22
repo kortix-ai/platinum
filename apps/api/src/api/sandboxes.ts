@@ -117,7 +117,8 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { agentProfilesEnabled, agentRunsEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { agentProfilesEnabled, agentRunsEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate, hotPauseSecondsFor } from '../config';
+import { hotPauseHeld } from '../hotPause';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -3666,6 +3667,13 @@ async function startRestoreFields(id: string, state: string, since: number, seen
   if (seen?.state === state && 'lastStart' in seen) return restoreFieldsFromRecord(seen.lastStart, since);
   const [r] = await db.select({ record: sqlExpr<unknown>`${sandboxes.metadata} -> ${LAST_START_KEY}` }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
   return restoreFieldsFromRecord(r?.record, since);
+}
+
+// The end of a hot pause's window (hotPause.ts), ISO, or null when the box is not
+// hot-paused: its host ran an ordinary stop, or ended the pause already.
+async function hotPauseUntilOf(id: string): Promise<string | null> {
+  const [r] = await db.select({ until: sandboxes.hotPausedUntil }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+  return r?.until ? new Date(r.until).toISOString() : null;
 }
 
 // memory_saved of this request's stop once the box is stopped (startRestore.ts):
@@ -11434,6 +11442,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
       timing.mark('stopping_settle');
     }
+    // A hot-paused box (hotPause.ts) still has its room booked on its host, and
+    // the booking below would count it twice: it goes /resume's resident way,
+    // which books nothing and keeps it on its host. Never a GPU's (no hot pause),
+    // so /resume never hands it back here.
+    if (hotPauseHeld(sbx)) {
+      const { search } = new URL(c.req.url);
+      return asCaller(auth).request(`/v1/sandboxes/${id}/resume${search}`, { method: 'POST' });
+    }
     if (sbx.state !== 'running') { const refused = await restrictedStartRefusal(c, sbx); if (refused) return refused; }
     // failed-start is retryable IF the sandbox has previously run (startedAt
     // set): that's a stopped sandbox whose RESUME failed transiently — its
@@ -13663,7 +13679,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Same claim+enqueue invariant as /stop above.  /pause is an alias that
     // emits the identical host operation, so leaving it split would preserve
     // the same reconciler race through a second public route.
-    const pauseCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId!, hints: { discardMemory: memory === 'discard' } });
+    // A granted org's pause keeps the VM paused in place for its window
+    // (hotPause.ts, limits.org_overrides[org].hotPause): 0 for every other org.
+    const hotPauseS = memory === 'keep' ? hotPauseSecondsFor(sbx.orgId) : 0;
+    const pauseCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId!, hints: { discardMemory: memory === 'discard', hotPauseS } });
     if (!pauseCommandId) return c.json({ error: 'pause already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id);
     await audit(auth, 'sandbox.pause', id, c);
@@ -13671,7 +13690,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // once the host confirms. A paused sandbox IS a stopped one.
     const seen: WaitSeen = {};
     const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince, seen });
-    return waitedLifecycleResponse(c, { id, state: finalState, ...(await stopMemoryFields(id, finalState, pauseCommandId, seen)) }, ['stopping']);
+    // hot_pause_until: the host paused it in place; a resume before then runs it again without a restore.
+    const hot = hotPauseS > 0 && finalState === 'stopped' ? await hotPauseUntilOf(id) : null;
+    return waitedLifecycleResponse(c, { id, state: finalState, ...(await stopMemoryFields(id, finalState, pauseCommandId, seen)), ...(hot ? { hot_pause_until: hot } : {}) }, ['stopping']);
   })
 
   // POST /:id/resume — alias for /start. E2B SDK calls this.
@@ -14040,6 +14061,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Bounded by the same host-hop cap as /start's (resume_flap_host_cap).
       const cpuIncompatibleHere = cannotRestoreOn(srcCpuFeatures, srcHost?.metadata)
         && (await resumeHostHops(db, id)) < resumeFlapHostCap();
+      // A hot-paused box (hotPause.ts) is still on its host, paused, with its
+      // room there still booked: neither that room nor the host's CPU load is a
+      // reason to move it. Its memory is nowhere else yet.
+      const hotHere = hotPauseHeld(sbx);
       const cantStartHere = ipConflict || sourceUnavailable
         || cpuIncompatibleHere
         // The admission rule reserveCapacity() applies to a resident /start, not
@@ -14047,8 +14072,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // can still take its own box back, and must not push it across hosts.
         // At the guest's RAM: a burst RAM sandbox resumes its image at its burst_ram_mb (scheduler.ts guestRamMb),
         // and this resident path books nothing more before the start is queued.
-        || !residentStartFits(srcHost, { cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb })
-        || (cpuPct != null && Number(cpuPct) >= hostCpuRefusePct())
+        || (!hotHere && !residentStartFits(srcHost, { cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb }))
+        || (!hotHere && cpuPct != null && Number(cpuPct) >= hostCpuRefusePct())
         // CP can't reach this host's data plane → resuming here is a black hole
         // (exec/files would fail). Force a migrate to a reachable host instead.
         || srcHost.proxyReachable === false
@@ -14956,8 +14981,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
              -- A row with no host goes straight to 'deleted': see below.
              -- set_config notes, for the command below, that this row holds no capacity any more. It reads
              -- the state in the SET, so it is the row this UPDATE locked and not an earlier snapshot of it.
+             -- A hot-paused box (hot_paused_until, hotPause.ts) still holds its room: its delete gives it back.
              SET state = CASE WHEN host_id IS NULL THEN 'deleted'
-                              WHEN set_config('pt.delete_capacity_freed', CASE WHEN state IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted') THEN id ELSE '' END, true) IS NOT NULL
+                              WHEN set_config('pt.delete_capacity_freed', CASE WHEN state IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted') AND hot_paused_until IS NULL THEN id ELSE '' END, true) IS NOT NULL
                               THEN 'stopping' END, deleted_at = now(),
                  secrets_epoch = secrets_epoch + CASE WHEN EXISTS (SELECT 1 FROM revoked) THEN 1 ELSE 0 END
            WHERE id = ${id} AND current_setting('pt.delete_admitted', true) = ${id}

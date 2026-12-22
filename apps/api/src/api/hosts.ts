@@ -16,6 +16,7 @@ import { eq, and, or, sql, ne, isNull, inArray, notInArray, gt, lt, getTableColu
 import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
 import { GUEST_RAM_SQL, releaseCapacity } from '../scheduler';
+import { endHotPause, holdHotPauseCapacity, hotPauseFromResult, hotPausedUntilSql } from '../hotPause';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
@@ -1117,6 +1118,8 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
     stopKernelRelease: null,
     relocationOriginHostId: null,
     errorMessage: null,
+    // Running again ends a hot pause's mark (hotPause.ts), as on the ordinary path.
+    hotPausedUntil: null,
   };
   const auditId = `aud_${ulid()}`;
   const auditToken = crypto.randomUUID();
@@ -4789,6 +4792,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const upd: any = { state: u.state };
         committedLastStart = undefined;
         committedLastStop = undefined;
+        // A hot pause (hotPause.ts): the host paused the VM in place for this
+        // window. It marks the row and keeps the host booked below; every other
+        // transition ends any such mark (a resume, the stop of a resumed box).
+        const hot = u.state === 'stopped' && origCmd?.op === 'sandbox.stop' ? hotPauseFromResult(body.result) : null;
+        upd.hotPausedUntil = hot ? hotPausedUntilSql(hot.windowS) : null;
         if (u.internalIp) upd.internalIp = u.internalIp;
         if (u.errorMessage) upd.errorMessage = u.errorMessage;
         // Recoverable resize failure. A failed sandbox.resize_boot would otherwise
@@ -5024,7 +5032,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           }
           // Not twice: a sandbox deleted after its stop gave its room back at the stop, and it can be another's by now.
           const freed = (origCmd?.payload as any)?.capacityFreed === true;
-          if (sbx?.hostId && !freed) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
+          // A hot-paused VM still holds its RAM: its room stays booked until the
+          // host reports its stop ran (hotPause.ts endHotPause), and a hold keeps
+          // the recomputes from taking it back before then.
+          if (sbx?.hostId && !freed && hot) await holdHotPauseCapacity(tx, sbx.hostId, sbx, hot.windowS);
+          else if (sbx?.hostId && !freed) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
         // state='deleted' becomes a tombstone here, with no RESTORABLE check. It
@@ -5941,6 +5953,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       context: { cause, ramMb, budgetS, waitedS },
     });
     return c.json({ ok: true, recorded: true });
+  })
+
+  // A hot pause ended with the box stopped (hotPause.ts; host hot_pause.go): its
+  // window ran out, or the host needed the memory, restarted its agent, or got
+  // another command for it, and it ran the stop the pause would have been (or
+  // its VM was gone and it left a disk-only stop). The mark is cleared, the stop's
+  // memory_saved recorded, and the capacity the pause kept booked given back
+  // while the row is still stopped under the pause's capture.
+  .post('/:id/sandboxes/:sbxId/hot-pause-ended', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const sbxId = c.req.param('sbxId');
+    const body = (await c.req.json().catch(() => null)) as null | { captureToken?: unknown; memorySaved?: unknown };
+    const token = body?.captureToken;
+    if (typeof token !== 'string' || !/^cmd_[A-Za-z0-9_]{1,80}$/.test(token)) {
+      return c.json({ error: 'captureToken (the pause\'s sandbox.stop command id) is required' }, 400);
+    }
+    const saved = typeof body?.memorySaved === 'boolean' ? body.memorySaved : null;
+    // Scoped to THIS host's own sandbox (endHotPause matches host_id too).
+    const r = await endHotPause(hostId, sbxId, token, saved);
+    if (r.ended) (await sandboxesModule()).invalidateSbx(sbxId);
+    return c.json({ ok: true, ...r });
   })
 
   // The guest addresses claimed on this host by any resumable row, including
