@@ -158,3 +158,27 @@ dbTest("this process's events go out gathered, one NOTIFY for a burst; with the 
   expect(heard).toEqual([]);
   await l.unlisten();
 });
+
+dbTest('a burst whose events arrive a few ms apart: one NOTIFY in flight at a time, the rest ride the next', async () => {
+  const batches: string[][] = [];
+  let inFlight = 0, maxInFlight = 0;
+  // A 10 ms round trip, as from a CP node to its database.
+  await resetDbWakeForTests(url, async (channel, text) => {
+    inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+    await Bun.sleep(10);
+    if (channel === SANDBOX_EVENT_CHANNEL) batches.push(JSON.parse(text).d as string[]);
+    inFlight--;
+  });
+  installSandboxEventsDbWake(() => true);
+  startDbWake();
+  // Each host report is its own request: 200 events, 2.5 ms apart (~0.5 s).
+  for (let i = 0; i < 200; i++) { notifySandbox(`sbx_spaced_${i}`, { state: 'running' }); await Bun.sleep(2.5); }
+  expect(await until(() => batches.flat().length >= 200)).toBe(true);
+  await Bun.sleep(50);
+  const keys = batches.flat();
+  expect(keys.length).toBe(200);
+  expect(new Set(keys).size).toBe(200);
+  expect(maxInFlight).toBe(1);
+  expect(batches.length).toBeLessThan(80); // one per event would be 200
+  expect(dbWakeSnapshot().sandboxEvents.notifies).toBe(batches.length);
+});

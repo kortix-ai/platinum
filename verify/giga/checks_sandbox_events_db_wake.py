@@ -39,13 +39,27 @@ def _snap(ctx, key):
     return b
 
 
-def _flag_back(ctx, key, tries=3):
+def _flag_was(ctx, key):
+    """The flag's value before the check (True or False), as GET /internal/admin/config.json reports it."""
+    code, b, _ = ctx.req("GET", "/internal/admin/config.json", timeout=30, retry_503=False, headers=_as(key))
+    rows = (b or {}).get("config") if isinstance(b, dict) else None
+    if code != 200 or not isinstance(rows, list):
+        raise Fail(f"GET /internal/admin/config.json -> {code}: {str(b)[:160]}")
+    return {r.get("key"): r.get("value") for r in rows if isinstance(r, dict)}.get(FLAG) is True
+
+
+def _flag_back(ctx, key, was, tries=3):
+    """The flag as it was: on again where it was on (a target that runs with it), else its default (off, no stored
+    row). None, or the last error after `tries` tries."""
     last = None
     for i in range(tries):
-        code, b, _ = ctx.req("DELETE", f"/internal/admin/config/{FLAG}", None, retry_503=False, headers=_as(key))
+        if was:
+            code, b, _ = ctx.req("PUT", f"/internal/admin/config/{FLAG}", {"value": True}, retry_503=False, headers=_as(key))
+        else:
+            code, b, _ = ctx.req("DELETE", f"/internal/admin/config/{FLAG}", None, retry_503=False, headers=_as(key))
         if code in (200, 204):
             return None
-        last = f"DELETE /internal/admin/config/{FLAG} -> {code}: {str(b)[:160]}"
+        last = f"{'PUT' if was else 'DELETE'} /internal/admin/config/{FLAG} -> {code}: {str(b)[:160]}"
         time.sleep(2 * (i + 1))
     return last
 
@@ -53,11 +67,12 @@ def _flag_back(ctx, key, tries=3):
 @check("ops.sandbox_events_db_wake", "lifecycle", kind="correctness", cost="light", serial=True)
 def sandbox_events_db_wake(ctx):
     """Flag on: CREATES sandboxes come up and run a command, and their events leave the process as NOTIFYs (keys sent
-    grow, no send fails). The flag goes back to its default (off) after."""
+    grow, no send fails). The flag goes back to what it was after."""
     key = _admin(ctx)
     if not key:
         raise Skip("turning a flag on needs the target's operator credential (meta.admin_key_file)")
     before = _snap(ctx, key)
+    was = _flag_was(ctx, key)
     if not before.get("on"):
         raise Skip("this control plane has no cross-process listener (a transaction pooler without PT_DB_LISTEN_URL)")
     code, b, _ = ctx.req("PUT", f"/internal/admin/config/{FLAG}", {"value": True}, retry_503=False, headers=_as(key))
@@ -91,6 +106,9 @@ def sandbox_events_db_wake(ctx):
                            f"(keys sent {sent0} -> {now['sandboxEvents']['keysSent']})")
             if made >= CREATES + 20:
                 break
+        if not sending:
+            raise Fail(f"{made} creates with {FLAG} on, and no sandbox event went out "
+                       f"(keys sent {sent0} -> {now['sandboxEvents']['keysSent']})")
         keys = now["sandboxEvents"]["keysSent"] - sent0
         failed = now["stats"].get("sendFailed", 0) - failed0
         if failed > 0:
@@ -102,6 +120,6 @@ def sandbox_events_db_wake(ctx):
         ctx.metric("events_db_wake_notifies", now["sandboxEvents"]["notifies"] - before["sandboxEvents"]["notifies"])
         ctx.metric("events_db_wake_create_ms_last", create_ms[-1])
     finally:
-        err = _flag_back(ctx, key)
+        err = _flag_back(ctx, key, was)
         if err:
             ctx.note(f"{FLAG} not put back: {err}")

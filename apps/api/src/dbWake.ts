@@ -58,8 +58,8 @@ let send: (channel: string, text: string) => Promise<unknown> = (channel, text) 
 
 /** Counters for /metrics and tests. */
 export const dbWakeStats = { sent: 0, sendFailed: 0, received: 0, ownSkipped: 0, badPayload: 0 };
-/** The sandbox and command events (installSandboxEventsDbWake): keys handed to NOTIFYs, the NOTIFYs, keys heard from other processes. */
-export const sandboxEventStats = { keysSent: 0, notifies: 0, keysHeard: 0 };
+/** The sandbox and command events (installSandboxEventsDbWake): keys handed to NOTIFYs, the NOTIFYs, keys heard from other processes, keys dropped past SANDBOX_EVENT_PENDING_MAX. */
+export const sandboxEventStats = { keysSent: 0, notifies: 0, keysHeard: 0, keysDropped: 0 };
 
 /** For GET /internal/admin/db-wake: whether this process takes part, whether its own pings come back, and the counters. */
 export function dbWakeSnapshot(): { on: boolean; healthy: boolean; stats: typeof dbWakeStats; sandboxEvents: typeof sandboxEventStats } {
@@ -124,12 +124,18 @@ export function onDbWake(channel: string, fn: Handler): () => void {
  * blocks the caller; a no-op when this process does not take part.
  */
 export function publishDbWake(channel: string, payload: unknown): void {
-  if (!dbWakeOn()) return;
+  void sendDbWake(channel, payload);
+}
+
+/** publishDbWake, answering once the NOTIFY went out (true) or did not (false). Never rejects. */
+function sendDbWake(channel: string, payload: unknown): Promise<boolean> {
+  if (!dbWakeOn()) return Promise.resolve(false);
   const text = JSON.stringify({ from: SELF, d: payload });
-  if (text.length > PAYLOAD_MAX) { dbWakeStats.sendFailed++; return; }
-  send(channel, text).then(() => { dbWakeStats.sent++; }, (e: any) => {
+  if (text.length > PAYLOAD_MAX) { dbWakeStats.sendFailed++; return Promise.resolve(false); }
+  return send(channel, text).then(() => { dbWakeStats.sent++; return true; }, (e: any) => {
     dbWakeStats.sendFailed++;
     warn(`NOTIFY ${channel} failed: ${e?.message ?? e}`);
+    return false;
   });
 }
 
@@ -178,31 +184,53 @@ export function installHostDbWake(): void {
 
 /** The channel sandbox and command events go to other processes on (sandboxEvents.ts). */
 export const SANDBOX_EVENT_CHANNEL = 'pt_sbx_event';
-/** How long event keys gather before they go out together: a burst's ~4 events per create share a NOTIFY. */
+/** How long the first key of a quiet spell waits for others before it goes out. */
 export const SANDBOX_EVENT_GATHER_MS = 2;
+/** Keys held while sends cannot keep up (a stalled database): past it a key is dropped, and its waits keep their backstop. */
+export const SANDBOX_EVENT_PENDING_MAX = 20_000;
 
-let eventKeys: string[] = [];
+let eventKeys = new Set<string>();
 let eventTimer: ReturnType<typeof setTimeout> | null = null;
+let eventSending = false;
 
-/** Send the gathered keys: as few NOTIFYs as fit under PAYLOAD_MAX, each a JSON array of keys. */
-function flushEventKeys(): void {
+/**
+ * At most one NOTIFY of events in flight per process. A burst's events arrive a
+ * few ms apart (each host report is its own request), so a fixed gather alone
+ * would send one NOTIFY per event, each a pool connection and a transaction:
+ * the keys that arrive while one is out go together in the next, and a batch
+ * grows with the round trip instead of the pool's share. One payload (under
+ * PAYLOAD_MAX) per send; the rest follow at once.
+ */
+async function flushEventKeys(): Promise<void> {
   eventTimer = null;
-  const keys = [...new Set(eventKeys)];
-  eventKeys = [];
-  let batch: string[] = [];
-  let size = 0;
-  const out = (b: string[]) => {
-    sandboxEventStats.notifies++;
-    sandboxEventStats.keysSent += b.length;
-    publishDbWake(SANDBOX_EVENT_CHANNEL, b);
-  };
-  for (const k of keys) {
-    if (k.length > 200) continue; // no key of ours is this long
-    if (batch.length && size + k.length + 3 > PAYLOAD_MAX - 100) { out(batch); batch = []; size = 0; }
-    batch.push(k);
-    size += k.length + 3;
+  if (eventSending) return;
+  eventSending = true;
+  try {
+    while (eventKeys.size > 0) {
+      const batch: string[] = [];
+      let size = 0;
+      for (const k of eventKeys) {
+        if (batch.length && size + k.length + 3 > PAYLOAD_MAX - 100) break;
+        batch.push(k);
+        size += k.length + 3;
+      }
+      for (const k of batch) eventKeys.delete(k);
+      sandboxEventStats.notifies++;
+      sandboxEventStats.keysSent += batch.length;
+      await sendDbWake(SANDBOX_EVENT_CHANNEL, batch);
+    }
+  } finally {
+    eventSending = false;
   }
-  if (batch.length) out(batch);
+}
+
+function queueEventKey(key: string): void {
+  if (key.length > 200) return; // no key of ours is this long
+  if (eventKeys.size >= SANDBOX_EVENT_PENDING_MAX && !eventKeys.has(key)) { sandboxEventStats.keysDropped++; return; }
+  eventKeys.add(key);
+  if (eventSending || eventTimer) return; // the send in flight takes it with the next batch
+  eventTimer = setTimeout(() => { void flushEventKeys(); }, SANDBOX_EVENT_GATHER_MS);
+  eventTimer.unref?.();
 }
 
 /**
@@ -211,8 +239,8 @@ function flushEventKeys(): void {
  * at once, instead of at their backstop (sandboxEvents.ts SANDBOX_STATE_BACKSTOP_MS,
  * COMMAND_BACKSTOP_MS). Every process listens; one publishes only while
  * `publishing()` says so (flags.sandbox_events_db_wake, read per event), so the
- * flag turns the sending on and off within a config refresh. Keys gather for
- * SANDBOX_EVENT_GATHER_MS and go out as one NOTIFY.
+ * flag turns the sending on and off within a config refresh. One NOTIFY of
+ * keys at a time (flushEventKeys).
  */
 export function installSandboxEventsDbWake(publishing: () => boolean): void {
   if (!configured()) return;
@@ -220,11 +248,7 @@ export function installSandboxEventsDbWake(publishing: () => boolean): void {
     let on = false;
     try { on = publishing() && dbWakeOn(); } catch { on = false; }
     if (!on) return;
-    eventKeys.push(key);
-    if (!eventTimer) {
-      eventTimer = setTimeout(flushEventKeys, SANDBOX_EVENT_GATHER_MS);
-      eventTimer.unref?.();
-    }
+    queueEventKey(key);
   });
   onDbWake(SANDBOX_EVENT_CHANNEL, (keys) => {
     if (!Array.isArray(keys)) return;
@@ -235,7 +259,7 @@ export function installSandboxEventsDbWake(publishing: () => boolean): void {
 /** Drain: stop listening (SIGTERM path). */
 export async function stopDbWake(): Promise<void> {
   if (eventTimer) { clearTimeout(eventTimer); eventTimer = null; }
-  eventKeys = [];
+  eventKeys = new Set();
   if (pingTimer) clearInterval(pingTimer);
   pingTimer = null;
   const c = client;
