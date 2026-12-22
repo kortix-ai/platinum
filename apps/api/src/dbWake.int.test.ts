@@ -10,10 +10,13 @@ import postgres from 'postgres';
 import { dbTest, DB_READY } from './test/integration';
 import { url } from './db/client';
 import {
-  HOST_WAKE_CHANNEL, dbWakeHealthy, dbWakeOn, dbWakeStats, installHostDbWake, listenUrl, onDbWake, publishDbWake,
-  resetDbWakeForTests, selfForTests, startDbWake,
+  HOST_WAKE_CHANNEL, SANDBOX_EVENT_CHANNEL, dbWakeHealthy, dbWakeOn, dbWakeStats, installHostDbWake, installSandboxEventsDbWake,
+  dbWakeSnapshot, listenUrl, onDbWake, publishDbWake, resetDbWakeForTests, selfForTests, startDbWake,
 } from './dbWake';
 import { armWork, setCrossProcessWakeHook, wakeHost } from './commandWake';
+import {
+  SANDBOX_STATE_BACKSTOP_MS, notifyCommand, notifySandbox, resetSandboxEventsForTests, waitForCommandEvent, waitForSandboxState,
+} from './sandboxEvents';
 
 const raw = DB_READY ? postgres(url, { max: 2, idle_timeout: 1 }) : null;
 const notifyAs = (from: string, channel: string, d: unknown) => raw!`SELECT pg_notify(${channel}::text, ${JSON.stringify({ from, d })}::text)`;
@@ -21,7 +24,7 @@ const notifyAs = (from: string, channel: string, d: unknown) => raw!`SELECT pg_n
 const fire = (from: string, channel: string, d: unknown) => { notifyAs(from, channel, d).catch(() => {}); };
 const until = async (ok: () => boolean, ms = 3_000) => { const t0 = Date.now(); while (!ok() && Date.now() - t0 < ms) await Bun.sleep(10); return ok(); };
 
-afterEach(async () => { setCrossProcessWakeHook(null); await resetDbWakeForTests(null); });
+afterEach(async () => { setCrossProcessWakeHook(null); resetSandboxEventsForTests(); await resetDbWakeForTests(null); });
 afterAll(async () => { await raw?.end({ timeout: 2 }); });
 
 dbTest('where the listener connects: PT_DB_LISTEN_URL, else Postgres itself, never a transaction pooler', () => {
@@ -105,4 +108,53 @@ dbTest('with no listener nothing is sent and nothing is healthy: every wait keep
   await Bun.sleep(50);
   expect(dbWakeStats.sent).toBe(0);
   expect(dbWakeHealthy()).toBe(false);
+});
+
+dbTest("a create held here is woken by another process's sandbox event at once, not at its 500 ms backstop", async () => {
+  await resetDbWakeForTests(url);
+  installSandboxEventsDbWake(() => true);
+  startDbWake();
+  const sid = `sbx_dbwake_${Date.now()}`;
+  // Held here (maybeWait behind ?wait_for_state=); the host reported the state to another process.
+  let done = false;
+  const held = waitForSandboxState(sid, 8_000).then((o) => { done = true; return o; });
+  // The LISTEN goes out asynchronously: send until it is up.
+  expect(await until(() => { if (!done) fire('another-process', SANDBOX_EVENT_CHANNEL, [`sbx:${sid}`]); return done; })).toBe(true);
+  expect((await held).woken).toBe(true);
+  // Up: one more wait, woken in about a database round trip.
+  const again = waitForSandboxState(sid, 5_000);
+  const cmd = waitForCommandEvent(`cmd_${sid}`, 5_000);
+  const t0 = Date.now();
+  fire('another-process', SANDBOX_EVENT_CHANNEL, [`sbx:${sid}`, `cmd:cmd_${sid}`]);
+  expect((await again).woken).toBe(true);
+  expect(await cmd).toBe(true);
+  expect(Date.now() - t0).toBeLessThan(SANDBOX_STATE_BACKSTOP_MS);
+});
+
+dbTest("this process's events go out gathered, one NOTIFY for a burst; with the flag off none do", async () => {
+  const heard: string[] = [];
+  const l = await raw!.listen(SANDBOX_EVENT_CHANNEL, (x) => heard.push(x));
+  let on = true;
+  await resetDbWakeForTests(url);
+  installSandboxEventsDbWake(() => on);
+  startDbWake();
+  for (let i = 0; i < 300; i++) { notifySandbox(`sbx_burst_${i}`, { state: 'running' }); notifyCommand(`cmd_burst_${i}`); }
+  notifySandbox('sbx_burst_0', { state: 'running' }); // twice in one gather: sent once
+  expect(await until(() => heard.reduce((n, x) => n + (JSON.parse(x).d as string[]).length, 0) >= 600)).toBe(true);
+  await Bun.sleep(100);
+  const keys = heard.flatMap((x) => JSON.parse(x).d as string[]);
+  expect(keys.length).toBe(600);
+  expect(new Set(keys).size).toBe(600);
+  expect(heard.length).toBeLessThanOrEqual(3); // 600 keys of ~30 bytes under the 7.5 KB payload cap
+  expect(heard.every((x) => JSON.parse(x).from === selfForTests)).toBe(true);
+  const snap = dbWakeSnapshot();
+  expect(snap.sandboxEvents.keysSent).toBe(600);
+  expect(snap.sandboxEvents.notifies).toBe(heard.length);
+  heard.length = 0;
+  on = false;
+  notifySandbox('sbx_off', { state: 'running' });
+  notifyCommand('cmd_off');
+  await Bun.sleep(300);
+  expect(heard).toEqual([]);
+  await l.unlisten();
 });

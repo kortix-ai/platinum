@@ -29,6 +29,7 @@ import { randomBytes } from 'crypto';
 import postgres from 'postgres';
 import { isTransactionPooler, url as dbUrl, sql as pool } from './db/client';
 import { setCrossProcessWakeHook, wakeLocal } from './commandWake';
+import { notifyFromPeer, setCrossProcessEventHook } from './sandboxEvents';
 
 /** This process, so it can skip what it sent itself. */
 const SELF = `${process.pid}-${randomBytes(4).toString('hex')}`;
@@ -57,6 +58,13 @@ let send: (channel: string, text: string) => Promise<unknown> = (channel, text) 
 
 /** Counters for /metrics and tests. */
 export const dbWakeStats = { sent: 0, sendFailed: 0, received: 0, ownSkipped: 0, badPayload: 0 };
+/** The sandbox and command events (installSandboxEventsDbWake): keys handed to NOTIFYs, the NOTIFYs, keys heard from other processes. */
+export const sandboxEventStats = { keysSent: 0, notifies: 0, keysHeard: 0 };
+
+/** For GET /internal/admin/db-wake: whether this process takes part, whether its own pings come back, and the counters. */
+export function dbWakeSnapshot(): { on: boolean; healthy: boolean; stats: typeof dbWakeStats; sandboxEvents: typeof sandboxEventStats } {
+  return { on: dbWakeOn(), healthy: dbWakeHealthy(), stats: { ...dbWakeStats }, sandboxEvents: { ...sandboxEventStats } };
+}
 
 function configured(): string | null {
   if (target === undefined) target = listenUrl();
@@ -168,8 +176,66 @@ export function installHostDbWake(): void {
   onDbWake(HOST_WAKE_CHANNEL, (hostId) => { if (typeof hostId === 'string' && hostId) wakeLocal(hostId); });
 }
 
+/** The channel sandbox and command events go to other processes on (sandboxEvents.ts). */
+export const SANDBOX_EVENT_CHANNEL = 'pt_sbx_event';
+/** How long event keys gather before they go out together: a burst's ~4 events per create share a NOTIFY. */
+export const SANDBOX_EVENT_GATHER_MS = 2;
+
+let eventKeys: string[] = [];
+let eventTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Send the gathered keys: as few NOTIFYs as fit under PAYLOAD_MAX, each a JSON array of keys. */
+function flushEventKeys(): void {
+  eventTimer = null;
+  const keys = [...new Set(eventKeys)];
+  eventKeys = [];
+  let batch: string[] = [];
+  let size = 0;
+  const out = (b: string[]) => {
+    sandboxEventStats.notifies++;
+    sandboxEventStats.keysSent += b.length;
+    publishDbWake(SANDBOX_EVENT_CHANNEL, b);
+  };
+  for (const k of keys) {
+    if (k.length > 200) continue; // no key of ours is this long
+    if (batch.length && size + k.length + 3 > PAYLOAD_MAX - 100) { out(batch); batch = []; size = 0; }
+    batch.push(k);
+    size += k.length + 3;
+  }
+  if (batch.length) out(batch);
+}
+
+/**
+ * Sandbox and command events: a completion a host reported to another process
+ * of this region wakes the creates, starts, stops and command waits held here
+ * at once, instead of at their backstop (sandboxEvents.ts SANDBOX_STATE_BACKSTOP_MS,
+ * COMMAND_BACKSTOP_MS). Every process listens; one publishes only while
+ * `publishing()` says so (flags.sandbox_events_db_wake, read per event), so the
+ * flag turns the sending on and off within a config refresh. Keys gather for
+ * SANDBOX_EVENT_GATHER_MS and go out as one NOTIFY.
+ */
+export function installSandboxEventsDbWake(publishing: () => boolean): void {
+  if (!configured()) return;
+  setCrossProcessEventHook((key) => {
+    let on = false;
+    try { on = publishing() && dbWakeOn(); } catch { on = false; }
+    if (!on) return;
+    eventKeys.push(key);
+    if (!eventTimer) {
+      eventTimer = setTimeout(flushEventKeys, SANDBOX_EVENT_GATHER_MS);
+      eventTimer.unref?.();
+    }
+  });
+  onDbWake(SANDBOX_EVENT_CHANNEL, (keys) => {
+    if (!Array.isArray(keys)) return;
+    for (const k of keys) if (typeof k === 'string') { sandboxEventStats.keysHeard++; notifyFromPeer(k); }
+  });
+}
+
 /** Drain: stop listening (SIGTERM path). */
 export async function stopDbWake(): Promise<void> {
+  if (eventTimer) { clearTimeout(eventTimer); eventTimer = null; }
+  eventKeys = [];
   if (pingTimer) clearInterval(pingTimer);
   pingTimer = null;
   const c = client;
@@ -184,6 +250,7 @@ export async function resetDbWakeForTests(u: string | null, fakeSend?: (channel:
   await stopDbWake();
   handlers.clear();
   for (const k of Object.keys(dbWakeStats) as Array<keyof typeof dbWakeStats>) dbWakeStats[k] = 0;
+  for (const k of Object.keys(sandboxEventStats) as Array<keyof typeof sandboxEventStats>) sandboxEventStats[k] = 0;
   target = u;
   send = fakeSend ?? ((channel, text) => pool`SELECT pg_notify(${channel}::text, ${text}::text)`);
 }

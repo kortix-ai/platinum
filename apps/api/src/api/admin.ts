@@ -656,6 +656,14 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ pid: process.pid, keep: CREATE_TIMING_KEEP, rows });
   })
 
+  // GET /internal/admin/db-wake — this colour's cross-process wake listener and
+  // what it sent and heard (dbWake.ts), including the sandbox and command events
+  // of flags.sandbox_events_db_wake. Counters only: no key, no payload.
+  .get('/db-wake', async (c) => {
+    const { dbWakeSnapshot } = await import('../dbWake');
+    return c.json({ pid: process.pid, ...dbWakeSnapshot() });
+  })
+
   .get('/commands.json', async (c) => {
     const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 500);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
