@@ -56,7 +56,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32862/platinum_test bun test ./src/api/sandboxes.hot-pause.int.test.ts (postgres:16, migrated as tests.yml api-int does)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With apps/api/src reverted to main all 10 failed: the pause's sandbox.stop carried no hotPauseSec, its answer had no hot_pause_until (NaN), the host's 512 MB were released at the pause (0 booked), and a delete carried capacityFreed true."
+      "without_change": "With apps/api/src reverted to main, all 10 tests of the first version failed: the pause's sandbox.stop carried no hotPauseSec, its answer had no hot_pause_until (NaN), the host's 512 MB were released at the pause (0 booked), and a delete carried capacityFreed true."
     },
     {
       "id": "hosts/host-agent/cmd/host-agent/hot_pause_test.go TestHotPause*",
