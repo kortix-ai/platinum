@@ -1,0 +1,97 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "railpack-trial-builds",
+  "pr": 4844,
+  "commit": "42f182f3963ea82e81dcdada07383a98d67cb638",
+  "claim": "An app enrolled in the trial has its plain Node or Python repository built by Railpack in 1 BuildKit of its own; every other build is unchanged.",
+  "metrics": [
+    {
+      "name": "Railpack builds whose VM answered HTTP 200 (Node 22.23.5, and Flask on Python 3.13.18 in a subdirectory)",
+      "unit": "apps",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v, then its two rootfs.ext4 booted in Cloud Hypervisor v48.0 with the 6.8.0-88 guest kernel and asked with curl on port 8080"
+    },
+    {
+      "name": "two builds at once, repository to rootfs.ext4, no layer cache",
+      "unit": "s",
+      "after": 81.5,
+      "n": 1,
+      "where": "local",
+      "source": "PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v, first subtest, 8 vCPU VM"
+    },
+    {
+      "name": "containers, volumes, cgroups and work directories left after a build, a failed step, a cancel and a dead agent",
+      "unit": "objects",
+      "after": 0,
+      "n": 4,
+      "where": "local",
+      "source": "PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v, left() after each"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestGitBuildPicksItsBuilder",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run GitBuildPicks",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the branch in buildTemplateFromGit disabled: enrolled: nixpacks, want railpack: nixpacks generate: exit status 9"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestRailpackE2E",
+      "kind": "e2e",
+      "command": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent Railpack, Rootless and Orphan unit tests",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run 'Railpack|Rootless|Orphan'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api log, buildRetry and templates.cachescope tests",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/log.test.ts src/buildRetry.test.ts src/api/templates.cachescope.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "42f182f3963ea82e81dcdada07383a98d67cb638",
+      "result": "pass",
+      "detail": "TestRailpackE2E passed 5 of 5 subtests on this commit in a KVM VM with rootless podman 4.9.3, two builds at once among them; both images booted and answered HTTP 200.",
+      "source": "the commands in tests[] and metrics[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of an enrolled app through the API",
+      "why": "enrolment is an environment variable of the control plane and no lane has an enrolled app; the payload is covered by a unit test and the host side by TestRailpackE2E"
+    },
+    {
+      "what": "a host with systemd and AppArmor",
+      "why": "the VM has neither: systemd-run was a stub that execs its command, and the slice was a plain cgroup without its CPU and IO limits"
+    },
+    {
+      "what": "the build egress guard on BuildKit's traffic",
+      "why": "its nftables rules were not installed in the VM; steps were seen in the build's own cgroup, which is what the rules match"
+    },
+    {
+      "what": "production hosts, a host roll and the pre-prod gate",
+      "why": "nothing is enrolled and nothing was deployed"
+    },
+    {
+      "what": "pausing a build while a VM boots",
+      "why": "the pause reaches podman and not BuildKit, which keeps running in the build's cgroup"
+    }
+  ],
+  "rollback": "Empty PT_RAILPACK_TRIAL_APPS, and every app builds with nixpacks again. Or revert the commit; no migration."
+}
