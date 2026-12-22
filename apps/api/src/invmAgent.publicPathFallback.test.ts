@@ -6,7 +6,7 @@
 // Run: `bun test src/invmAgent.publicPathFallback.test.ts`
 import { test, expect, describe, beforeEach } from 'bun:test';
 import {
-  probeProxyAddresses, primeReadinessProxy, vsockProxyHostFor, __resetPublicPathForTest,
+  probeProxyAddresses, primeReadinessProxy, vsockProxyHostFor, __resetPublicPathForTest, proxyDialAddress,
 } from './invmAgent';
 
 const PUB = '203.0.113.10';
@@ -83,5 +83,23 @@ describe('RPC follows the probe', () => {
     const id = sbx();
     primeReadinessProxy(id, { public_ip: PUB, internal_ip: null, region: null, host_alive: true, proxy_via: 'public' });
     expect(await vsockProxyHostFor(id)).toBe(PUB);
+  });
+});
+
+// us-east 2026-12-22: a second CP node (Ashburn) off the hosts' private VLAN. PT_VSOCK_DIAL_PUBLIC=1 on that node.
+describe('a CP node that dials public', () => {
+  const row = { public_ip: '23.29.127.142', internal_ip: '172.16.8.10', proxy_via: null };
+  test('dials a host with a private address on its public one', () => {
+    expect(proxyDialAddress(row, true, () => false)).toEqual({ hostIp: '23.29.127.142', viaPublic: true });
+  });
+  test('a node on the private network still dials private, as before', () => {
+    expect(proxyDialAddress(row, false, () => false)).toEqual({ hostIp: '172.16.8.10', viaPublic: false });
+  });
+  test('the probe and proxy_via fallbacks are unchanged', () => {
+    expect(proxyDialAddress(row, false, () => true).hostIp).toBe('23.29.127.142');
+    expect(proxyDialAddress({ ...row, proxy_via: 'public' }, false, () => false).hostIp).toBe('23.29.127.142');
+  });
+  test('a host with only a public address is dialled there either way', () => {
+    expect(proxyDialAddress({ public_ip: '40.160.19.203', internal_ip: null }, true, () => false)).toEqual({ hostIp: '40.160.19.203', viaPublic: false });
   });
 });

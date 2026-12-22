@@ -370,6 +370,26 @@ export function proxyRouteCached(sandboxId: string): boolean {
   return VSOCK_PROXY_URL !== '' || (_proxyCache.get(sandboxId)?.until ?? 0) > Date.now();
 }
 
+/**
+ * PT_VSOCK_DIAL_PUBLIC=1: this control-plane node is not on the hosts' private network, so it dials every host's
+ * public :18048 (TLS pinned to our CA, bearer-token gated, the address hosts admit per CP: setup-vsock-rpc.sh
+ * PT_CP_EXTRA_IPS). us-east 2026-12-22: the second CP node in Ashburn cannot reach us-node1's 172.16.8.10 on the
+ * Orangeburg VLAN; without this every exec relayed through it to that host waited 32 s for a 504. Unset = today.
+ */
+const DIAL_PUBLIC = process.env.PT_VSOCK_DIAL_PUBLIC === '1';
+
+/** Which address this CP dials a host's :18048 on: its private one unless this node dials public, the host's
+ *  probe moved RPC to public (proxy_via), or this process's probe found only the public path answering. */
+export function proxyDialAddress(
+  row: { public_ip: string; internal_ip: string | null; proxy_via?: string | null } | undefined,
+  dialPublic: boolean,
+  onPublicPath: (publicIp: string) => boolean,
+): { hostIp: string | undefined; viaPublic: boolean } {
+  const viaPublic = !!row?.internal_ip && !!row?.public_ip && row.internal_ip !== row.public_ip
+    && (dialPublic || row.proxy_via === 'public' || onPublicPath(row.public_ip));
+  return { hostIp: viaPublic ? row!.public_ip : (row?.internal_ip || row?.public_ip), viaPublic };
+}
+
 function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number, store = true): string {
   // A CP dials ONLY hosts in its own region. Refuse loudly rather than build a
   // URL we should never open.
@@ -398,9 +418,7 @@ function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, no
   // when no private network is configured, so non-PN deployments are unchanged.
   // ...unless the private path is down and the public one answers (see
   // publicPathHosts below): then RPC follows the probe onto the public address.
-  const viaPublic = !!row?.internal_ip && !!row?.public_ip && row.internal_ip !== row.public_ip
-    && (row.proxy_via === 'public' || publicPathHosts.has(row.public_ip));
-  const hostIp = viaPublic ? row!.public_ip : (row?.internal_ip || row?.public_ip);
+  const { hostIp, viaPublic } = proxyDialAddress(row, DIAL_PUBLIC, (ip) => publicPathHosts.has(ip));
   if (!row || !hostIp) {
     // Fall back to the legacy single-host env. Useful before the sandbox row
     // exists (rare race) or in single-host dev setups.
@@ -2640,7 +2658,8 @@ export async function probeHostProxy(publicIp: string, timeoutMs = 4000, interna
   // private network is configured, the public IP may not even carry :18048. If
   // the private path is down, the public address is tried before the host is
   // called unreachable (publicPathHosts above).
-  const verdict = await probeProxyAddresses(publicIp || null, internalIp ?? null, (a) => dialProxyProbe(a, timeoutMs));
+  // A node that dials public (PT_VSOCK_DIAL_PUBLIC) probes the address its RPC uses, not a private one it cannot reach.
+  const verdict = await probeProxyAddresses(publicIp || null, DIAL_PUBLIC ? null : (internalIp ?? null), (a) => dialProxyProbe(a, timeoutMs));
   if (verdict.ok) {
     lastHostProbeError.delete(publicIp);
     notePath(publicIp, internalIp ?? null, verdict.via === 'public' && !!internalIp && internalIp !== publicIp, verdict.reason);
