@@ -324,7 +324,7 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 			}
 			if werr := writeJSON(conn, guestReq{Op: "ping"}); werr == nil {
 				var r guestResp
-				rerr := readJSON(conn, &r, 3*time.Second)
+				rerr := readJSONMax(conn, &r, 3*time.Second, guestProbeReplyMax)
 				conn.Close()
 				if rerr == nil && r.OK {
 					// A volume root gets its env and CA now, before anyone

@@ -459,15 +459,33 @@ jobs:
             [ -z "$v" ] || database_url=$v
           done
           [ -n "$database_url" ] || { echo 'DATABASE_URL is unavailable'; exit 1; }
-          # A verify-* URL (PlanetScale) needs a root: ~/.postgresql/root.crt if
-          # there is one, else the system roots (us-cp has none). Only then:
-          # sslrootcert=system makes libpq 16+ verify the host name, which the
-          # Dev CP's local Postgres on 127.0.0.1 fails.
-          case "$database_url" in
-            *sslmode=verify-*)
+          # Export connection parameters via libpq env vars so credentials never
+          # appear in psql's /proc/<pid>/cmdline argv.
+          eval "$(DATABASE_URL="$database_url" python3 - <<'PY'
+          import os, shlex
+          from urllib.parse import urlparse, parse_qs, unquote
+          u = urlparse(os.environ['DATABASE_URL'])
+          q = parse_qs(u.query)
+          pairs = {
+              'PGHOST': u.hostname or '',
+              'PGPORT': str(u.port or ''),
+              'PGUSER': unquote(u.username or ''),
+              'PGPASSWORD': unquote(u.password or ''),
+              'PGDATABASE': unquote((u.path or '').lstrip('/')),
+              'PGSSLMODE': (q.get('sslmode') or [''])[0],
+              'PGSSLROOTCERT': (q.get('sslrootcert') or [''])[0],
+          }
+          for k, v in pairs.items():
+              if v:
+                  print(f'export {k}={shlex.quote(v)}')
+          PY
+          )"
+          unset database_url
+          case "${PGSSLMODE:-}" in
+            verify-*)
               [ -n "${PGSSLROOTCERT:-}" ] || [ -f ~/.postgresql/root.crt ] || export PGSSLROOTCERT=system ;;
           esac
-          psql "$database_url" -X -v ON_ERROR_STOP=1 -P pager=off -c \
+          psql -X -v ON_ERROR_STOP=1 -P pager=off -c \
             "select id, public_ip, region, zone, state, secret_policy_v, last_heartbeat, agent_version, proxy_reachable,
                     cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
                     disk_total_gb, disk_allocated_gb,
@@ -480,7 +498,7 @@ jobs:
           # minute) in the since/until window (UTC), else the last 24 h: the
           # minute a day bar on /status turned yellow or red, read without
           # anyone's laptop. The rows are kept for 95 days.
-          psql "$database_url" -X -q -v ON_ERROR_STOP=1 -P pager=off -v since="${1:-}" -v until="${2:-}" <<'SQL'
+          psql -X -q -v ON_ERROR_STOP=1 -P pager=off -v since="${1:-}" -v until="${2:-}" <<'SQL'
           set default_transaction_read_only = on;
           set time zone 'UTC';
           \echo non-operational status samples (UTC)

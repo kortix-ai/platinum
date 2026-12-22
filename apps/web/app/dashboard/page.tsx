@@ -3861,22 +3861,16 @@ function TerminalPane({ sandbox }) {
 
     (async () => {
       try {
-        // Load xterm from CDN on demand (keep first-render cheap). The fit addon
-        // used to be loaded alongside it; it is gone because the grid is pinned to
-        // the guest PTY's fixed 80×24 (see fitFixedGrid) and must never be fitted
-        // to the container.
+        // Load xterm from the local bundle on demand (keeps first-render cheap
+        // and avoids unverified third-party CDN scripts on the authenticated
+        // origin). The fit addon is not used because the grid is pinned to the
+        // guest PTY's fixed 80×24 (see fitFixedGrid).
         if (!window.Terminal) {
-          await new Promise((res, rej) => {
-            const css = document.createElement('link');
-            css.rel = 'stylesheet';
-            css.href = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css';
-            document.head.appendChild(css);
-            const s1 = document.createElement('script');
-            s1.src = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js';
-            s1.onload = res;
-            s1.onerror = rej;
-            document.head.appendChild(s1);
-          });
+          const [{ Terminal }] = await Promise.all([
+            import('xterm'),
+            import('xterm/css/xterm.css'),
+          ]);
+          window.Terminal = Terminal;
         }
         if (cancelled) return;
 

@@ -94,9 +94,12 @@ jobs:
           # container reach the localhost shadow service.
           # hand_migrations_applied is the hand-lane runner's own ledger, not
           # schema: the fresh build above applies the files with plain psql.
-          dump() { docker run --rm --network host mirror.gcr.io/library/postgres:16 \
-            pg_dump -s --no-owner --no-privileges --no-comments \
-              --exclude-table=public.hand_migrations_applied "$1"; }
+          dump() {
+            # Pass DB URI via env (never argv) so credentials do not appear in
+            # docker or pg_dump /proc/<pid>/cmdline.
+            DUMP_URI="$1" docker run --rm --network host -e DUMP_URI mirror.gcr.io/library/postgres:16 \
+              sh -c 'exec pg_dump -s --no-owner --no-privileges --no-comments --exclude-table=public.hand_migrations_applied -d "$DUMP_URI"'
+          }
           # Strip volatile/environmental lines that aren't real schema:
           # comments, SET/set_config, blank lines, and pg_dump's \restrict /
           # \unrestrict psql meta-commands (they carry a random per-run token).

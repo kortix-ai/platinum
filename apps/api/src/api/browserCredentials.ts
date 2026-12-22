@@ -19,7 +19,7 @@ import {
   listCredentials, loginBrowser, MAX_FIELD_CHARS, MAX_ORIGINS, MAX_PER_BROWSER, updateCredential,
 } from '../browsers/credentials';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
-import { canManageSecrets, hasSecretsUse } from './secrets';
+import { hasSecretsUse } from './secrets';
 import { credentialsEnabled } from '../config';
 
 const Totp = z.union([
@@ -85,8 +85,18 @@ export const NOT_ENABLED = { error: 'saved logins are not enabled for this organ
 export const credentialsOn = (auth: AuthCtx) => credentialsEnabled(auth.orgId, auth.role === 'admin');
 const gate = (c: any, next: () => Promise<void>) => (credentialsOn(c.get('auth')) ? next() : c.json(NOT_ENABLED, 404));
 
+export function canManageBrowserCredentials(auth: AuthCtx): boolean {
+  if (auth.role === 'admin') return true;
+  if (auth.role === 'host' || auth.role === 'cache') return false;
+  if ((auth.orgRole || auth.userId) && auth.orgRole !== 'owner' && auth.orgRole !== 'admin') {
+    return false;
+  }
+  return true;
+}
+
 const requireSecretsManager = (c: any) => {
-  if (!canManageSecrets(c.get('auth'))) {
+  const auth = c.get('auth') as AuthCtx;
+  if (!canManageBrowserCredentials(auth)) {
     return c.json({ error: 'owner or admin role required to manage saved logins', code: 'forbidden' }, 403);
   }
   return null;

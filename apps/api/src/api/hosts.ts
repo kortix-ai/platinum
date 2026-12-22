@@ -1934,7 +1934,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The certificate the CP pins for this host's previews is written only by POST /:id/edge-tls,
     // which validates it and dials it (edgeTls.ts): no registration body (installing or final)
     // sets or replaces it.
-    if (body.metadata && typeof body.metadata === 'object') delete (body.metadata as Record<string, unknown>).edgeTls;
+    if (body.metadata && typeof body.metadata === 'object') {
+      delete (body.metadata as Record<string, unknown>).edgeTls;
+      delete (body.metadata as Record<string, unknown>).vsockCert;
+    }
     // The CP owns the observed-at timestamp. A heartbeat can refresh liveness
     // but cannot manufacture a post-roll registration generation for the
     // acceptance verifier.
@@ -1970,6 +1973,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       console.warn(`[host-auth] ${auth.hostId ?? 'unbound'} tried to register host id ${id} — 403`);
       return c.json({ error: 'host credential not authorized for this host id' }, 403);
     }
+    // …and the other half: the guard above was skipped ENTIRELY when a
+    // bootstrap token was presented, which left `bs` as the one credential that
+    // could name any id at all. See bootstrapClaimDenied for the full chain and
+    // for why a real re-install never lands here.
+    if (bs) {
+      const denied = await bootstrapClaimDenied(id);
+      if (denied) {
+        console.warn(`[host-auth] bootstrap token ${bs} refused for host id ${id} — ${denied.status}`);
+        return c.json({ error: denied.error }, denied.status);
+      }
+    }
     // Reject non-routable/loopback/metadata publicIp and prevent a host from
     // claiming another active host's publicIp (which would allow vsock-cert SAN
     // hijacking or CP SSRF via edge-tls / vsock-rpc).
@@ -1984,20 +1998,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ne(hosts.id, id),
         ne(hosts.state, 'gone'),
       )).limit(1);
-      if (collision) {
+      if (collision?.id && collision.id !== id) {
         console.warn(`[host-auth] ${id} tried to claim publicIp ${body.publicIp} owned by active host ${collision.id} — 409`);
         return c.json({ error: `publicIp ${body.publicIp} is already registered to another active host` }, 409);
-      }
-    }
-    // …and the other half: the guard above was skipped ENTIRELY when a
-    // bootstrap token was presented, which left `bs` as the one credential that
-    // could name any id at all. See bootstrapClaimDenied for the full chain and
-    // for why a real re-install never lands here.
-    if (bs) {
-      const denied = await bootstrapClaimDenied(id);
-      if (denied) {
-        console.warn(`[host-auth] bootstrap token ${bs} refused for host id ${id} — ${denied.status}`);
-        return c.json({ error: denied.error }, denied.status);
       }
     }
     // The host pool this enrollment joins (src/hostPools.ts) — read from the
@@ -2334,6 +2337,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!existing.includes(block)) {
       await fs.appendFile(caPath, (existing && !existing.endsWith('\n') ? '\n' : '') + block + '\n');
     }
+    // Pin this validated cert directly on THIS host's row so sealing-key
+    // verification binds strictly to this host's own anchor rather than
+    // scanning the fleet-wide vsock-ca.pem bundle.
+    await db.execute(sql`
+      UPDATE hosts
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('vsockCert', ${block}::text)
+       WHERE id = ${id}
+    `);
     const { reloadVsockProxyTLS } = await import('../invmAgent');
     reloadVsockProxyTLS(); // running CP re-reads the CA on next dial → host trusted live
     return c.json({ id, trusted: true });
@@ -6382,6 +6393,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const [host] = await db.select({
       publicIp: hosts.publicIp, internalIp: hosts.internalIp,
+      metadata: hosts.metadata,
       sealingPubkey: hosts.sealingPubkey, sealingSeq: hosts.sealingSeq,
       sealingTrustedAt: hosts.sealingTrustedAt,
     }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
@@ -6394,10 +6406,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'seq must strictly exceed the stored sealing_seq' }, 409);
     }
 
-    const caPath = vsockCaPath();
-    if (!caPath) return c.json({ error: 'CP has no PT_VSOCK_PROXY_CA configured' }, 503);
-    const fsp = await import('node:fs/promises');
-    const bundlePem = await fsp.readFile(caPath, 'utf8').catch(() => '');
+    // Prefer this host's own pinned cert stored on its row (immune to fleet-wide
+    // bundle poisoning). Fall back to vsock-ca.pem only for legacy hosts that
+    // have not re-published via /vsock-cert yet.
+    const pinnedCert = typeof (host.metadata as any)?.vsockCert === 'string'
+      ? String((host.metadata as any).vsockCert)
+      : '';
+    let bundlePem = pinnedCert;
+    if (!bundlePem) {
+      const caPath = vsockCaPath();
+      if (!caPath) return c.json({ error: 'CP has no PT_VSOCK_PROXY_CA configured' }, 503);
+      const fsp = await import('node:fs/promises');
+      bundlePem = await fsp.readFile(caPath, 'utf8').catch(() => '');
+    }
     const anchors = anchorsForHost(
       bundlePem,
       [host.publicIp, host.internalIp, '127.0.0.1'].filter(Boolean) as string[],

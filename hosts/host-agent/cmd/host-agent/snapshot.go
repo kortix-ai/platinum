@@ -149,6 +149,9 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	//
 	// 1. Pause (crash-consistency window for the reflink; the pre-pause
 	//    guest sync above already flushed page cache).
+	if err := verifySocketInJail(v.jailDir, "api.sock"); err != nil {
+		return nil, fmt.Errorf("snapshot api socket check: %w", err)
+	}
 	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("pause: %w: %s", err, out)
 	}
@@ -898,6 +901,9 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, co
 		func() error { return thawGuestFS(sandboxID) })
 
 	start := time.Now()
+	if err := verifySocketInJail(v.jailDir, "api.sock"); err != nil {
+		return nil, fmt.Errorf("template snapshot api socket check: %w", err)
+	}
 	if out, perr := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); perr != nil {
 		return nil, fmt.Errorf("pause: %w: %s", perr, out)
 	}
@@ -1966,7 +1972,8 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 // failure as an explicit failed snapshot and resumes the guest instead of
 // publishing it.
 func stripSnapshotFSDevices(cfgPath string) (bool, error) {
-	b, err := os.ReadFile(cfgPath)
+	dir, base := filepath.Dir(cfgPath), filepath.Base(cfgPath)
+	b, err := readFileInJailCapped(dir, base, 4<<20)
 	if err != nil {
 		return false, fmt.Errorf("read snapshot config: %w", err)
 	}
@@ -1982,11 +1989,14 @@ func stripSnapshotFSDevices(cfgPath string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("encode snapshot config: %w", err)
 	}
-	tmp := cfgPath + ".fs-strip.new"
-	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+	tmpName := base + ".fs-strip.new"
+	tmp := filepath.Join(dir, tmpName)
+	_ = os.Remove(tmp)
+	if err := writeFileInJail(dir, tmpName, out, 0o600); err != nil {
 		return false, fmt.Errorf("write sanitized snapshot config: %w", err)
 	}
 	if err := os.Rename(tmp, cfgPath); err != nil {
+		_ = os.Remove(tmp)
 		return false, fmt.Errorf("install sanitized snapshot config: %w", err)
 	}
 	return true, nil

@@ -2,11 +2,14 @@ package main
 
 import (
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 )
 
 func TestOpenInJailRefusesSymlinksAndTraversal(t *testing.T) {
@@ -216,6 +219,97 @@ func TestEgressDNSTCPCapsConnectionsAndQueryLen(t *testing.T) {
 	buf := make([]byte, 1)
 	if n, err := c.Read(buf); err == nil || n != 0 {
 		t.Fatalf("expected immediate close on oversized DNS query, got n=%d err=%v", n, err)
+	}
+}
+
+func TestDialUpstreamForPolicyRejectsPrivateOnExplicitDeny(t *testing.T) {
+	pol, err := egresspolicy.Parse(egresspolicy.Wire{
+		V:    2,
+		Deny: []string{"1.2.3.4/32"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Also verify bootTestTemplate's deny-all policy parses cleanly and denies egress.
+	bootPol, err := egresspolicy.Parse(egresspolicy.Wire{V: 2, Deny: []string{"0.0.0.0/0"}})
+	if err != nil {
+		t.Fatalf("bootTest deny-all policy failed Parse: %v", err)
+	}
+	if !bootPol.DefaultDeny() {
+		t.Fatal("bootTest deny-all policy should be DefaultDeny")
+	}
+	prevLookup := lookupUpstreamIPsFn
+	prevDial := dialUpstreamFn
+	t.Cleanup(func() {
+		lookupUpstreamIPsFn = prevLookup
+		dialUpstreamFn = prevDial
+	})
+
+	lookupUpstreamIPsFn = func(host string) ([]netip.Addr, error) {
+		return []netip.Addr{
+			netip.MustParseAddr("10.0.0.5"),
+			netip.MustParseAddr("192.168.1.2"),
+		}, nil
+	}
+	dialed := 0
+	dialUpstreamFn = func(v egresspolicy.Verdict, host string, dst netip.AddrPort, port int) (net.Conn, error) {
+		dialed++
+		a, b := net.Pipe()
+		_ = b.Close()
+		return a, nil
+	}
+
+	_, err = dialUpstreamForPolicy(pol, egresspolicy.VerdictAllowByDomain, "rebind.example.com", netip.MustParseAddrPort("93.184.216.34:443"), 443)
+	if err == nil {
+		t.Fatal("dialUpstreamForPolicy dialed private IP under explicit-deny policy")
+	}
+	if dialed != 0 {
+		t.Fatalf("expected 0 dial attempts for private IPs, got %d", dialed)
+	}
+}
+
+func TestSnapshotConfigHelpersRefuseSymlinks(t *testing.T) {
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "host.env")
+	if err := os.WriteFile(secret, []byte("SECRET=stay\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	snapDir := t.TempDir()
+	// 1. Symlink at config.json itself must be rejected by both helpers.
+	cfgPath := filepath.Join(snapDir, "config.json")
+	if err := os.Symlink(secret, cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := bufferRootDiskInSnapshot(cfgPath); err == nil {
+		t.Fatal("bufferRootDiskInSnapshot followed symlink at config.json")
+	}
+	if _, err := stripSnapshotFSDevices(cfgPath); err == nil {
+		t.Fatal("stripSnapshotFSDevices followed symlink at config.json")
+	}
+
+	// 2. Real config.json + pre-planted symlink at .rootdisk.new / .fs-strip.new
+	// must NEVER write through the symlink to secret.
+	_ = os.Remove(cfgPath)
+	rawCfg := `{"disks":[{"path":"/var/platinum/data/vms/s1/rootfs.ext4","direct":true}],"fs":[{"tag":"x"}]}`
+	if err := os.WriteFile(cfgPath, []byte(rawCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, cfgPath+".rootdisk.new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, cfgPath+".fs-strip.new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := bufferRootDiskInSnapshot(cfgPath); err != nil {
+		t.Fatalf("bufferRootDiskInSnapshot failed with staged symlink removed: %v", err)
+	}
+	if _, err := stripSnapshotFSDevices(cfgPath); err != nil {
+		t.Fatalf("stripSnapshotFSDevices failed with staged symlink removed: %v", err)
+	}
+	got, err := os.ReadFile(secret)
+	if err != nil || string(got) != "SECRET=stay\n" {
+		t.Fatalf("outside host file modified through staged symlink: %q err=%v", string(got), err)
 	}
 }
 

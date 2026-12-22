@@ -1819,7 +1819,7 @@ func dialUpstreamForPolicy(p *egresspolicy.Policy, v egresspolicy.Verdict, host 
 	ips = egresspolicy.FilterDialable(ips)
 	var lastErr error
 	for _, ip := range ips {
-		if !p.DomainAddressOK(ip) {
+		if !p.DomainAddressOK(ip) || (!p.DefaultDeny() && !egresspolicy.IsPublicAddr(ip)) {
 			continue
 		}
 		candidate := netip.AddrPortFrom(ip, uint16(port))
