@@ -492,6 +492,31 @@ func sharedfsIsClientExe(exe string) bool {
 func sharedfsStop(volumeID string) {
 	sharedfsMu.Lock()
 	defer sharedfsMu.Unlock()
+	sharedfsStopLocked(volumeID)
+}
+
+// sharedfsStopIfUnwanted stops the volume's client unless an attachment names
+// it by the time the stop holds sharedfsMu, and reports whether it stopped.
+// The reconcile reads what is wanted before it stops anything. An attachment
+// registered in between (a sandbox created on this host just as the volume's
+// last one was deleted) found the client still mounted, mounted its share on
+// it, and then had its session ended and its client killed under it: its
+// /data answered "Transport endpoint is not connected" (prod us-east
+// 2026-12-22, issue #4823: 4 of 20 write-delete-read trials). An attachment
+// that registers after this check waits for sharedfsMu in sharedfsStart, and
+// starts a client of its own once the stop is done.
+func sharedfsStopIfUnwanted(volumeID string) bool {
+	sharedfsMu.Lock()
+	defer sharedfsMu.Unlock()
+	if sharedfsWanted()[volumeID] {
+		return false
+	}
+	sharedfsStopLocked(volumeID)
+	return true
+}
+
+// sharedfsStopLocked is sharedfsStop's body; the caller holds sharedfsMu.
+func sharedfsStopLocked(volumeID string) {
 	volShareEnd(vold.ShareCloseReq{Root: sharedfsRoot(volumeID)})
 	for _, slot := range []string{sharedfsSlotA, sharedfsSlotB} {
 		root := sharedfsSlotRoot(volumeID, slot)
@@ -577,9 +602,10 @@ func sharedfsReconcile() {
 	volSharePruneGone()
 	want := sharedfsWanted()
 	now := time.Now()
+	sharedfsReconcileGap()
 	for _, v := range sharedfsRunning() {
 		if !want[v] && !sharedfsKeeps(v, now) {
-			sharedfsStop(v)
+			sharedfsStopIfUnwanted(v) // wanted again since `want` was read: left running
 		}
 	}
 	for v := range want {
@@ -617,6 +643,10 @@ func sharedfsReconcile() {
 	}
 	sharedfsMeasure(want)
 }
+
+// sharedfsReconcileGap runs between the reconcile's read of what is wanted
+// and its stops; tests put an attachment there.
+var sharedfsReconcileGap = func() {}
 
 // sharedfsKick asks the supervisor to reconcile soon (a registry change).
 func sharedfsKick() {
