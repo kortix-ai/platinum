@@ -501,8 +501,10 @@ func sharedfsStop(volumeID string) {
 // registered in between (a sandbox created on this host just as the volume's
 // last one was deleted) found the client still mounted, mounted its share on
 // it, and then had its session ended and its client killed under it: its
-// /data answered "Transport endpoint is not connected" (prod us-east
-// 2026-12-22, issue #4823: 4 of 20 write-delete-read trials). An attachment
+// /data answered "Transport endpoint is not connected", so a reader saw a
+// dead share and a writer's write went nowhere (prod us-east 2026-12-22,
+// issue #4823: 9 of 20 write-delete-read trials, every one with a stop
+// 90-150 ms after a sandbox mounted, while it ran). An attachment
 // that registers after this check waits for sharedfsMu in sharedfsStart, and
 // starts a client of its own once the stop is done.
 func sharedfsStopIfUnwanted(volumeID string) bool {

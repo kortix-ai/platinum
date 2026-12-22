@@ -14,7 +14,8 @@ import (
 // the stop re-checks under sharedfsMu (sharedfsStopIfUnwanted). Before, the
 // client was stopped under the new attachment's share, which then answered
 // ENOTCONN (prod us-east 2026-12-22, issue #4823: a sandbox created on the
-// host just as the volume's last one there was deleted).
+// host just as the volume's last one there was deleted lost its write, or
+// read a dead share).
 func TestSharedfsReconcileKeepsAClientAnAttachmentNamedAfterItsRead(t *testing.T) {
 	const vol, first, next = "vol_race", "sbx_RACEA", "sbx_RACEB"
 	sharedfsLoopRig(t, true, "sleep")
