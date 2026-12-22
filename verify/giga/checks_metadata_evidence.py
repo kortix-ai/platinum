@@ -18,18 +18,12 @@ def candidate_evidence(ctx):
     """Default off, refusal classification, privacy, suppression, failover and HTTP error mapping."""
     if urlparse(ctx.t.api).hostname != "api-dev.platinum.dev" and not ctx.t.meta.get("lane"):
         raise Skip("candidate diagnostic execution is limited to Dev or the dedicated lane")
-    bun = g.find_tool("bun")
-    if not bun:
-        raise Fail("candidate bundling needs Bun 1.4.2")
-    version = subprocess.run([bun, "--version"], capture_output=True, text=True, timeout=10)
-    if version.returncode or version.stdout.strip() != "1.4.2":
-        raise Fail("candidate bundling needs the API CI pin Bun 1.4.2")
+    bun = g.pinned_bun("1.4.2")
     source = g.find_in_repo("apps/api/src/vol/sharedfsEvidence.test.ts", extra=lane_trees(ctx))
     if not source:
         raise Fail("candidate source missing: set GIGA_REPO/PT_REPO to the candidate checkout")
     api = source.parents[2]
-    installed = subprocess.run([bun, "install", "--frozen-lockfile"], cwd=api,
-                               capture_output=True, text=True, timeout=180)
+    installed = g.install_candidate(api, bun)
     if installed.returncode:
         raise Fail("candidate dependencies did not install: " + installed.stderr[-300:])
     with tempfile.TemporaryDirectory(prefix="pdev-metadata-evidence-") as directory:
@@ -42,7 +36,7 @@ def candidate_evidence(ctx):
             raise Fail("candidate diagnostic did not bundle: " + built.stderr[-300:])
         sid, _ = ctx.create(name=f"pdev-krtx-5758-{ctx.run_id[-12:]}", shape=(1, 512, 4))
         g.put_file(ctx, sid, "/tmp/pdev-metadata-evidence.test.js", bundle.read_bytes())
-    ctx.exec(sid, "apt-get update -qq && DEBIAN_FRONTEND=noninteractive "
+    ctx.exec(sid, g.APT_UPDATE + " && DEBIAN_FRONTEND=noninteractive "
                   "apt-get install -y -qq curl unzip ca-certificates && "
                   "curl -fsSL https://bun.sh/install -o /tmp/pdev-bun-install.sh && "
                   "bash /tmp/pdev-bun-install.sh bun-v1.4.2", timeout_ms=180000)

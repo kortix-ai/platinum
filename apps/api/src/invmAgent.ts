@@ -10,6 +10,7 @@
 // For read_file/write_file the body bytes follow the JSON header inline.
 
 import { connect, type Socket } from "node:net";
+import { caChangeWatch } from './vsockCaWatch';
 import { vsockCaPath } from './vsockCa';
 import { existsSync } from "node:fs";
 import { networkInterfaces } from "node:os";
@@ -369,6 +370,32 @@ export function proxyRouteCached(sandboxId: string): boolean {
   return VSOCK_PROXY_URL !== '' || (_proxyCache.get(sandboxId)?.until ?? 0) > Date.now();
 }
 
+/**
+ * PT_VSOCK_DIAL_PUBLIC=1: this control-plane node is not on the hosts' private network, so it dials every host's
+ * public :18048 (TLS pinned to our CA, bearer-token gated, the address hosts admit per CP: setup-vsock-rpc.sh
+ * PT_CP_EXTRA_IPS). us-east 2026-12-22: the second CP node in Ashburn cannot reach us-node1's 172.16.8.10 on the
+ * Orangeburg VLAN; without this every exec relayed through it to that host waited 32 s for a 504. Unset = today.
+ */
+export function dialsPublic(): boolean { return process.env.PT_VSOCK_DIAL_PUBLIC === '1'; }
+
+/** Which address this CP dials a host's :18048 on: its private one unless this node dials public, the host's
+ *  probe moved RPC to public (proxy_via), or this process's probe found only the public path answering. */
+export function proxyDialAddress(
+  row: { public_ip: string; internal_ip: string | null; proxy_via?: string | null } | undefined,
+  dialPublic: boolean,
+  onPublicPath: (publicIp: string) => boolean,
+): { hostIp: string | undefined; viaPublic: boolean } {
+  const viaPublic = !!row?.internal_ip && !!row?.public_ip && row.internal_ip !== row.public_ip
+    && (dialPublic || row.proxy_via === 'public' || onPublicPath(row.public_ip));
+  return { hostIp: viaPublic ? row!.public_ip : (row?.internal_ip || row?.public_ip), viaPublic };
+}
+
+/** The address this process dials a host's :18048 on (proxyDialAddress with this node's setting and probe): for
+ *  callers that build their own URL from a hosts row, such as the volume gateway (vol/gateway.ts). */
+export function hostDialIp(row: { public_ip: string; internal_ip: string | null; proxy_via?: string | null } | undefined): string | undefined {
+  return proxyDialAddress(row, dialsPublic(), (ip) => publicPathHosts.has(ip)).hostIp;
+}
+
 function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number, store = true): string {
   // A CP dials ONLY hosts in its own region. Refuse loudly rather than build a
   // URL we should never open.
@@ -397,9 +424,7 @@ function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, no
   // when no private network is configured, so non-PN deployments are unchanged.
   // ...unless the private path is down and the public one answers (see
   // publicPathHosts below): then RPC follows the probe onto the public address.
-  const viaPublic = !!row?.internal_ip && !!row?.public_ip && row.internal_ip !== row.public_ip
-    && (row.proxy_via === 'public' || publicPathHosts.has(row.public_ip));
-  const hostIp = viaPublic ? row!.public_ip : (row?.internal_ip || row?.public_ip);
+  const { hostIp, viaPublic } = proxyDialAddress(row, dialsPublic(), (ip) => publicPathHosts.has(ip));
   if (!row || !hostIp) {
     // Fall back to the legacy single-host env. Useful before the sandbox row
     // exists (rare race) or in single-host dev setups.
@@ -2201,18 +2226,40 @@ type VsockProxyTLS = { ca?: Buffer; cert?: Buffer; key?: Buffer } | undefined;
 let _vsockProxyTLS: VsockProxyTLS;
 let _vsockProxyTLSLoaded = false;
 let _vsockProxyTLSGen = 0;
+// The last value cached, kept across a reload (reloadVsockProxyTLS clears _vsockProxyTLS) for the empty-read
+// and unreadable cert/key fallbacks below.
+let _vsockProxyTLSLast: VsockProxyTLS;
+// The bundle also reloads when its file changed on disk (vsockCaWatch.ts): a cert the region's other
+// control-plane node accepted, synced into this node's file. One stat per 10 s window, never per RPC.
+const VSOCK_CA_WATCH = VSOCK_PROXY_CA ? caChangeWatch(VSOCK_PROXY_CA, 10_000) : null;
 export async function vsockProxyTLSOpts(): Promise<VsockProxyTLS> {
-  if (_vsockProxyTLSLoaded) return _vsockProxyTLS;
+  if (_vsockProxyTLSLoaded) {
+    // The cached value as of now: a reload landing during the stat below must not leave this call with nothing.
+    const cached = _vsockProxyTLS;
+    if (!VSOCK_CA_WATCH || !(await VSOCK_CA_WATCH.changed())) return cached;
+    reloadVsockProxyTLS();
+  }
   const gen = _vsockProxyTLSGen;
+  const previous = _vsockProxyTLSLast;
   const fs = await import('node:fs/promises');
   const opts: { ca?: Buffer; cert?: Buffer; key?: Buffer } = {};
+  const stamp = VSOCK_CA_WATCH ? await VSOCK_CA_WATCH.stamp() : null;
   if (VSOCK_PROXY_CA) {
-    // An empty or missing bundle is "no host trusted yet", not an error.
+    // An empty or missing bundle is "no host trusted yet", not an error...
     const ca = await fs.readFile(VSOCK_PROXY_CA).catch(() => Buffer.alloc(0));
     if (ca.length > 0) opts.ca = ca;
+    // ...unless this process already had one: an empty read of a bundle that had certs is a file caught
+    // mid-write (a sync, vsockCaWatch.ts), so keep what we had and look again next window.
+    else if (previous?.ca) {
+      // Cached without its stamp: the next window sees the mtime still differs and reads again.
+      if (gen === _vsockProxyTLSGen) { _vsockProxyTLS = previous; _vsockProxyTLSLoaded = true; }
+      return previous;
+    }
   }
-  if (VSOCK_PROXY_CLIENT_CERT) opts.cert = await fs.readFile(VSOCK_PROXY_CLIENT_CERT);
-  if (VSOCK_PROXY_CLIENT_KEY)  opts.key  = await fs.readFile(VSOCK_PROXY_CLIENT_KEY);
+  // A cert or key that cannot be read right now (mid-rotation) keeps the previous one rather than failing
+  // every dial; the first load still throws as before.
+  if (VSOCK_PROXY_CLIENT_CERT) opts.cert = await fs.readFile(VSOCK_PROXY_CLIENT_CERT).catch((e) => { if (previous?.cert) return previous.cert; throw e; });
+  if (VSOCK_PROXY_CLIENT_KEY)  opts.key  = await fs.readFile(VSOCK_PROXY_CLIENT_KEY).catch((e) => { if (previous?.key) return previous.key; throw e; });
   const val: VsockProxyTLS = Object.keys(opts).length ? opts : undefined;
   // Lost-update guard: if reloadVsockProxyTLS() fired while we were reading (a
   // /vsock-cert append landed mid-read), do NOT cache this possibly-stale snapshot
@@ -2221,7 +2268,9 @@ export async function vsockProxyTLSOpts(): Promise<VsockProxyTLS> {
   // OLD CA and leave the new host permanently unschedulable until the next reload.
   if (gen !== _vsockProxyTLSGen) return val;
   _vsockProxyTLS = val;
+  _vsockProxyTLSLast = val;
   _vsockProxyTLSLoaded = true;
+  if (VSOCK_CA_WATCH && stamp !== null) VSOCK_CA_WATCH.record(stamp);
   return _vsockProxyTLS;
 }
 
@@ -2602,6 +2651,12 @@ function notePath(publicIp: string, internalIp: string | null, viaPublic: boolea
   }
 }
 
+/** Whether a probe that answered on `via` says the host's private path is down: only from a node that tried it
+ *  (not one that dials public), for a host whose private address differs from its public one. */
+export function privatePathDown(dialPublic: boolean, via: string | null | undefined, publicIp: string, internalIp: string | null): boolean {
+  return !dialPublic && via === 'public' && !!internalIp && internalIp !== publicIp;
+}
+
 export async function probeHostProxy(publicIp: string, timeoutMs = 4000, internalIp?: string | null): Promise<boolean> {
   // With PT_VSOCK_PROXY_URL set (legacy forced-proxy mode) every RPC travels
   // the network even same-box, so the network path is always the one to probe.
@@ -2615,10 +2670,15 @@ export async function probeHostProxy(publicIp: string, timeoutMs = 4000, interna
   // private network is configured, the public IP may not even carry :18048. If
   // the private path is down, the public address is tried before the host is
   // called unreachable (publicPathHosts above).
-  const verdict = await probeProxyAddresses(publicIp || null, internalIp ?? null, (a) => dialProxyProbe(a, timeoutMs));
+  // A node that dials public (PT_VSOCK_DIAL_PUBLIC) probes the address its RPC uses, not a private one it cannot
+  // reach. It never tried the private path, so it says nothing about it: no publicPathHosts entry, no
+  // private_path_down warning, and (hostHealth.ts) no hosts.proxy_via write that would move the region's other
+  // nodes, which are on the private network, onto public addresses.
+  const pub = dialsPublic();
+  const verdict = await probeProxyAddresses(publicIp || null, pub ? null : (internalIp ?? null), (a) => dialProxyProbe(a, timeoutMs));
   if (verdict.ok) {
     lastHostProbeError.delete(publicIp);
-    notePath(publicIp, internalIp ?? null, verdict.via === 'public' && !!internalIp && internalIp !== publicIp, verdict.reason);
+    notePath(publicIp, internalIp ?? null, privatePathDown(pub, verdict.via, publicIp, internalIp ?? null), verdict.reason);
     return true;
   }
   const reason = verdict.reason ?? 'unreachable';

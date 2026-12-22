@@ -457,6 +457,9 @@ export const hosts = pgTable('hosts', {
   lastHeartbeat: timestamp('last_heartbeat', { withTimezone: true }).notNull(),
   agentVersion: text('agent_version'),
   metadata: jsonb('metadata').$type<{ dataRoot?: string; gpuTotal?: number; agentInstanceId?: string; agentInstanceRegisteredAt?: string }>().default({}),
+  // The heartbeat's templatePresence, out of metadata (hostTemplatePresence.ts,
+  // flags.host_template_presence_column). NULL until a beat writes it with the flag on.
+  templatePresence: jsonb('template_presence'),
   gpuTotal: integer('gpu_total').notNull().default(0),
   gpuAllocated: integer('gpu_allocated').notNull().default(0),
   // Provider provenance — populated by host-agent at /register time from its
@@ -906,14 +909,31 @@ export const webhooks = pgTable('webhooks', {
 export const webhookCreateReceipts = pgTable('webhook_create_receipts', {
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   key: text('key').notNull(),
-  operation: text('operation').$type<'webhook' | 'secret'>().notNull().default('webhook'),
+  operation: text('operation').$type<'webhook' | 'secret' | 'sandbox' | 'daytona' | 'e2b'>().notNull().default('webhook'),
   requestHash: text('request_hash').notNull(),
   webhookId: text('webhook_id').notNull(),
   response: jsonb('response').$type<Record<string, unknown>>().notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  // Unused regional coordinator foundation. Retain its identity after response
+  // expiry until an acknowledged regional closure, never a time-based takeover.
+  operationId: text('operation_id'),
+  generation: bigint('generation', { mode: 'bigint' }),
+  ownerRegion: text('owner_region'),
+  phase: text('phase').$type<'active' | 'complete' | 'closing' | 'closed'>(),
+  responseStatus: integer('response_status'),
 }, (t) => ({
   pk: primaryKey({ columns: [t.orgId, t.key] }),
   expiry: index('webhook_create_receipts_created_idx').on(t.createdAt),
+  coordinatorCk: check('webhook_create_receipts_coordinator_ck', sql`(
+    ${t.operationId} IS NULL AND ${t.generation} IS NULL AND ${t.ownerRegion} IS NULL AND ${t.phase} IS NULL AND ${t.responseStatus} IS NULL
+  ) OR (
+    ${t.operationId} IS NOT NULL AND ${t.operationId} <> '' AND ${t.generation} IS NOT NULL AND ${t.generation} > 0
+    AND ${t.operation} IN ('sandbox', 'daytona', 'e2b')
+    AND ${t.ownerRegion} IS NOT NULL AND ${t.ownerRegion} <> '' AND ${t.phase} IS NOT NULL
+    AND ${t.phase} IN ('active', 'complete', 'closing', 'closed')
+    AND (${t.responseStatus} IS NULL OR ${t.responseStatus} BETWEEN 200 AND 599)
+    AND (${t.phase} <> 'complete' OR (${t.responseStatus} IS NOT NULL AND ${t.webhookId} <> ''))
+  )`),
 }));
 
 // One row per delivery attempt cycle. The emitter writes a 'pending' row
@@ -1348,6 +1368,21 @@ export const sandboxProcessIdempotencyKeys = pgTable('sandbox_process_idempotenc
 }, (t) => ({
   pk:           primaryKey({ name: 'sandbox_process_idempotency_keys_pkey', columns: [t.sandboxId, t.actorKey, t.key] }),
   createdAtIdx:    index('sbx_proc_idem_created_at_idx').on(t.createdAt),
+}));
+
+// Internal regional fencing foundation; no public create writer uses it yet.
+// A closed generation is permanent. No FK/TTL/cascade: deleting an object or
+// erasing an org must not let a paused old initializer reopen its generation.
+// Only opaque operation/resource identities are retained; never request bodies.
+export const regionalCreateGenerations = pgTable('regional_create_generations', {
+  orgId: text('org_id').notNull(),
+  operationId: text('operation_id').notNull(),
+  generation: bigint('generation', { mode: 'bigint' }).notNull(),
+  closedAt: timestamp('closed_at', { withTimezone: true }),
+  resourceId: text('resource_id'),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.operationId, t.generation] }),
+  generationCk: check('regional_create_generations_positive_ck', sql`${t.generation} > 0`),
 }));
 
 // In-flight admissions for POST /v1/sandboxes when the create skips the

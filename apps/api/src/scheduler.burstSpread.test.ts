@@ -372,7 +372,7 @@ describe('the ranking read and allocationStatement rank by the same keys', () =>
     waitForWork('ams-2', 60_000, ac.signal).catch(() => {});
     try {
       const req = {
-        ...REQ, preferSnapshotName: 'snap-a', preferTemplateDir: 'kortix-computer', preferTemplateId: 'tpl_1',
+        ...REQ, preferSnapshotName: 'snap-a', preferSnapshotRestores: true, preferTemplateDir: 'kortix-computer', preferTemplateId: 'tpl_1',
         preferHostIds: ['ams-1'], preferYieldsAtRamLine: true,
       };
       const alloc = uncomment(dialect.sqlToQuery(reserveHostStatements(req)[0]!.reservation.pick));
@@ -382,6 +382,8 @@ describe('the ranking read and allocationStatement rank by the same keys', () =>
       settleBurstSpread(s, null);
       const rank = uncomment(seen[0]!);
       expect(rank.sql).toContain(' AS k_snapshot,');
+      // The template key counts a host holding the snapshot (templateLocalityRank), in both statements alike.
+      expect(rank.sql).toMatch(/snapshotTemplates[\s\S]*AS k_snapshot,[\s\S]*snapshotTemplates[\s\S]*AS k_template,/);
 
       const order = alloc.sql.slice(alloc.sql.indexOf('ORDER BY') + 'ORDER BY'.length, alloc.sql.indexOf('LIMIT 1'));
       const fromOrder = topLevel(order).map((k) => norm(k.replace(/\s(DESC|ASC)\s*$/, ''), alloc.params));

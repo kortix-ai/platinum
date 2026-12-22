@@ -1,0 +1,139 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "reserve-pick-once",
+ "pr": 4834,
+ "commit": "3768c952640c02cc197fa7e72db08a2f6be316d5",
+ "claim": "With placement.reserve_pick_once a host's batched burst reservations pick the host once: c100 at 9.5 ms RTT, reservation p50 164 -> 120 ms, p95 217 -> 139 ms.",
+ "metrics": [
+  {
+   "name": "Prod us-east c100 from one benchmark org on 2 hosts, the host reservation (resv~), createGateBatch on, flag absent",
+   "unit": "ms p50",
+   "before": 217,
+   "n": 400,
+   "where": "prod",
+   "window": "2026-12-22T17:50Z/PT11M, 4 bursts of 100 creates",
+   "source": "GET /internal/admin/create-timing on the us-east control plane (read-only dump taken at 18:01Z, 400 rows of the org), percentiles of resv~ in python; p90 342, reserve p50 228, admit~ p50 151, total p50 354"
+  },
+  {
+   "name": "Server time of one 16-reservation batch of one host, statements prepared on the connection",
+   "unit": "ms p50",
+   "before": 22.2,
+   "after": 12.2,
+   "n": 20,
+   "where": "local",
+   "source": "scratch probe: 16 real reserveHost burst reservations captured, sent through pipelinedTransaction exactly as reservationBatcher sends them (32 statements off, 17 on), with a clock_timestamp() read before the first and after the last; PG16 in Docker, host metadata of 1,300 template presence entries (111 KB raw, 45 KB stored)"
+  },
+  {
+   "name": "Server time of one 16-reservation batch on a connection that had not prepared its statements",
+   "unit": "ms p50",
+   "before": 60.1,
+   "after": 24.9,
+   "n": 5,
+   "where": "local",
+   "source": "the same probe, each batch on a new connection of a client that had described the statements before (as the request pool has); per statement, a pick cost 2.4 ms unprepared and 0.7 ms prepared, an apply 1.5 and 0.8 ms"
+  },
+  {
+   "name": "c100 through the create route, 2 hosts, 9.5 ms RTT, pool 16: the host reservation (resv~)",
+   "unit": "ms p50",
+   "before": 164,
+   "after": 120,
+   "n_before": 700,
+   "n_after": 700,
+   "where": "local",
+   "source": "apps/api/scripts/cp-burst.sh with CPB_PRESENCE=1300 CPB_N=100 CPB_APP_CONFIG='{\"flags.create_gate_batch\":true}' and CPB_ARM_CONFIG toggling placement.reserve_pick_once, arms off,on x3 then on,off x4 (two runs); median of the 7 per-burst p50s per arm (off 222 164 177 203 109 98 161, on 178 127 112 140 75 120 75)"
+  },
+  {
+   "name": "The same bursts: resv~ p95",
+   "unit": "ms",
+   "before": 217,
+   "after": 139,
+   "n_before": 700,
+   "n_after": 700,
+   "where": "local",
+   "source": "the same runs, median of the 7 per-burst p95s per arm (off 258 217 225 274 173 175 176, on 213 139 139 155 133 188 93)"
+  },
+  {
+   "name": "The same bursts: control-plane time before commit ([create-timing] total)",
+   "unit": "ms p50",
+   "before": 209,
+   "after": 193,
+   "n_before": 700,
+   "n_after": 700,
+   "where": "local",
+   "source": "the same runs, median of per-burst p50s (p95 262 -> 246); the time the reservation saves partly moves to the spawn-slot queue: slot_wait p50 10 -> 33 ms"
+  },
+  {
+   "name": "100 reservations at once on 2 hosts through the real batcher alone, new pool connections, 9.5 ms RTT",
+   "unit": "ms p50",
+   "before": 175,
+   "after": 117,
+   "n": 100,
+   "where": "local",
+   "source": "scratch probe: 100 concurrent reserveHost({burstSpread, gateBatch}) on the real request pool after its 16 connections were reopened, netem 9.5 ms on the Postgres container; a second round gave 188 -> 115; the rank read before each pick was p50 47-51 ms of it either way"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/scheduler.reservePickOnce.int.test.ts: flag on, one pick per batch across templates and polling hosts, room for 10 takes 10 of 18, a cordoned host takes none, differing requests each pick, no deadlock; flag off unchanged",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32852/platinum_test bun test ./src/scheduler.reservePickOnce.int.test.ts (bun 1.4.2, PG16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "scheduler.ts reverted to main with a pass-through reservationBatchStatements export (config key kept): 5 of 9 fail; every batched transaction sent 16 picks (Expected: 1, Received: 16) in the flag-on burst, full-host, cordoned-host and open-create cases, and the statement-list case"
+  },
+  {
+   "id": "53 related files: scheduler*, sandboxes create, gate batch, burst spread, admission-reservation, terminal and identity suites, gateBatch and createGateBatchFlag units",
+   "kind": "integration",
+   "command": "cd apps/api && cat related.txt | TEST_DATABASE_TEMPLATE_URL=(migrated PG16) TEST_SLOT_DATABASE_URL=(its platinum_test_w{slot} clones) bash scripts/test-files.sh out 4, flag off, then again with the default flipped to true",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_reserve_pick_once.py::placement.reserve_pick_once_burst",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=verify/giga/targets.example.json GIGA_DEV_KEY=(Dev key from file) python3 verify/giga/giga.py run --target dev --check placement.reserve_pick_once_burst --cost heavy (as-is on Dev main)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "load",
+   "commit": "3768c952640c02cc197fa7e72db08a2f6be316d5",
+   "result": "pass",
+   "detail": "cp-burst.sh, 14 bursts of 100 creates alternating flag off and on (7 each), every create 201, hosts split 48-52; 10-15 reservation transactions per burst for 99 reservations either way, the largest 16",
+   "source": "apps/api/scripts/cp-burst.sh with CPB_PRESENCE=1300 CPB_N=100, CPB_APP_CONFIG flags.create_gate_batch true, CPB_ARM_CONFIG toggling placement.reserve_pick_once (Postgres 16 behind netem 9.5 ms, pool 16 floor 4, the us-east create-path config)"
+  },
+  {
+   "kind": "giga",
+   "commit": "ebc8a3990921039a8c10cab3523f7f5f8fdd0254",
+   "result": "pass",
+   "detail": "placement.reserve_pick_once_burst on Development main, as-is mode (Dev has no such setting before this merges, and the Dev target has no operator key): 18 creates at once all ran and each answered one exec; run 20261222T185821-0a2e8f, 6.5 s",
+   "source": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check placement.reserve_pick_once_burst --cost heavy"
+  },
+  {
+   "kind": "ci",
+   "commit": "ebc8a3990921039a8c10cab3523f7f5f8fdd0254",
+   "result": "pass",
+   "detail": "local, bun 1.4.2: the new file 9/9; 53 related files 552 pass 0 fail with the flag off; with the default flipped on all pass but the new off-by-default case and sandboxes.mounted-identity, whose created_at tie order fails as often with the flag off (3 of 6 runs); API unit lane 1056 files, the 12 failures environmental (10 vol sweep files below their /tmp disk floor pass serially, 2 browser e2e need this box's absent fonts); tsc exit 0; infra/ci 144 pass",
+   "source": "cd apps/api && bash scripts/test-files.sh over the 53 files and over every *.test.ts; NODE_OPTIONS=--max-old-space-size=4096 bunx tsc --noEmit -p .; bun test infra/ci (bun 1.3.14); giga module tests test_giga_cli, test_serial_pool, test_benchmark_catalog"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "Dev and Prod after numbers with the flag on",
+   "why": "the flag is off by default and exists on Dev only after merge; Prod config is the owner's to change. Measure after the release with placement.reserve_pick_once on: the same [create-timing] resv~ and slot_wait percentiles of a c100 burst"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "no workflow dispatches from this change's agent; the release gate runs on staging's head with every merged change and runs placement.reserve_pick_once_burst there with the operator key"
+  }
+ ],
+ "rollback": "PUT /internal/admin/config/placement.reserve_pick_once {\"value\": false} (or DELETE the row): every batched reservation sends its own pick again, read per batch; or git revert the PR; no migration",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4834",
+  "apps/api/src/scheduler.ts",
+  "apps/api/src/scheduler.reservePickOnce.int.test.ts",
+  "verify/giga/checks_reserve_pick_once.py"
+ ]
+}

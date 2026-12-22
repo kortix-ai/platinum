@@ -680,7 +680,7 @@ describe('a VM whose host cannot be reached', () => {
 
   /** Every dial of the proxy, by address; one to `hangs` never ends. The VM a visitor is sent to is `first` for as long as it may be chosen. */
   const dialling = async <T>(slug: string, o: { hangs: string; first: string; at?: (nth: number) => Promise<void> }, work: (dials: string[]) => Promise<T>): Promise<T> => {
-    const { __setProxyDialForTests } = await import('../sandboxProxy');
+    const { __setTcpConnectForTests } = await import('../sandboxProxy');
     const { routeCache } = await import('../previewRouteCache');
     const dials: string[] = [], real = Math.random;
     let half = 0;
@@ -689,12 +689,12 @@ describe('a VM whose host cannot be reached', () => {
       const vms = (routeCache.get(`app:${slug}`)?.row?.vms ?? []) as { sbxId: string }[], i = vms.findIndex((v) => v.sbxId === o.first);
       return i >= 0 && new Error().stack!.includes('spread.ts') ? (half++ % 2 ? 0 : (i + 0.5) / vms.length) : real();
     };
-    __setProxyDialForTests(((c: any) => {
+    __setTcpConnectForTests(((c: any) => {
       dials.push(c.hostname);
       void o.at?.(dials.length);
       return c.hostname === o.hangs ? new Promise(() => {}) : Bun.connect(c);
     }) as any);
-    try { return await work(dials); } finally { Math.random = real; __setProxyDialForTests(null); }
+    try { return await work(dials); } finally { Math.random = real; __setTcpConnectForTests(null); }
   };
   const SILENT = '192.0.2.1', HERE = '127.0.0.1';
 

@@ -4,7 +4,7 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
 import { ADMIN_READ_DB_MAX, BACKGROUND_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, LIVE_POLL_DB_MAX, PREWARM_READ_DB_MAX, RETENTION_DB_MAX, publishRequestPoolMax, requestLifetimeS, SPEND_GUARD_DB_MAX, STATUS_DB_MAX, SWEEP_DB_MAX, USAGE_READ_DB_MAX, VOL_LOOP_DB_MAX } from './poolSize';
-import { laneRouted, setBackgroundLane, withStatementDeadline } from './lane';
+import { laneRouted, setBackgroundLane, warmRequestPool, withStatementDeadline } from './lane';
 import { withAcquireDeadline } from './acquireDeadline';
 import { withReadOnlyRetry } from './readOnlyRetry';
 import { inRequestScope, withBackgroundWatch } from './backgroundStatements';
@@ -375,7 +375,8 @@ export function syncBackgroundPool(on: boolean): void {
 // is never idle long enough to matter; a regional CP with one host is.
 const poolMin = Math.min(poolMax, Math.max(0, parseInt(process.env.PT_DB_POOL_MIN ?? '0') || 0));
 if (poolMin > 0) {
-  const warm = () => Promise.all(Array.from({ length: poolMin }, () => sql`select 1`)).catch(() => {});
+  // On the REQUEST pool: from outside a request the lane router would send the pings to the background lane.
+  const warm = () => warmRequestPool(sql, poolMin);
   void warm();
   setInterval(warm, (baseOpts.idle_timeout * 1000) / 2).unref();
   console.log(`[db] pool floor ${poolMin} (PT_DB_POOL_MIN) — warmed every ${baseOpts.idle_timeout / 2}s`);

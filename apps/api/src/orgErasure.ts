@@ -103,6 +103,10 @@
 //     (metering only, no prompt or output, its own 90-day retention).
 //   audit_events and audit_outbox: the audit log keeps its own per-org
 //     retention (limits.audit_max_age_days), and this job's own events are in it.
+//   regional_create_generations: permanent opaque fencing identities (org,
+//     operation, generation, resource id, closure time; no request/response or
+//     credentials). Removing one could reopen a paused old generation. This
+//     internal protocol has no public create callers yet.
 //   sandbox_deletions: the trigger-written ledger of every tombstone (ids,
 //     states, keys; no content), the record of what this job destroyed.
 //   capacity_samples, admin_*_hourly: aggregate operational counters (no

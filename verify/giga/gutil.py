@@ -43,6 +43,45 @@ def find_tool(name: str) -> str | None:
                                        if os.path.isfile(p) and os.access(p, os.X_OK)), None)
 
 
+def pinned_bun(version: str) -> str:
+    """A bun of exactly `version`. The lane's control plane runs a pinned one beside the PATH's, which moves on its own
+    (/opt/bun-<version>/bun, infra: bun-pin.conf)."""
+    for path in (f"/opt/bun-{version}/bun", find_tool("bun")):
+        if path and os.path.isfile(path):
+            r = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and r.stdout.strip() == version:
+                return path
+    raise Fail(f"no Bun {version}: neither /opt/bun-{version}/bun nor the one on PATH")
+
+
+def install_candidate(api, bun, timeout=180):
+    """`bun install --frozen-lockfile` in a candidate's apps/api, one at a time per tree: the CompletedProcess.
+
+    Checks run in parallel (giga --parallel), and every install in apps/api runs its postinstall, which rebuilds
+    packages/sdk-ts/dist and installs packages/mcp: two at once in the same tree wrote the same files (lane gate
+    183b4aaf4, 2026-12-22: 'failed copying files from cache to destination for package ansi-colors' in one check,
+    'build:types' in the other, while one install alone passed). The lock is held for the install only.
+
+    The lock is a file in the temp directory named for the tree's real path, so two trees install side by side
+    and a checkout gets no stray file."""
+    import fcntl
+    import hashlib
+    import tempfile
+    key = hashlib.sha1(os.path.realpath(str(api)).encode()).hexdigest()[:16]
+    lock_path = os.path.join(tempfile.gettempdir(), f"giga-install-{key}.lock")
+    with open(lock_path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return subprocess.run([bun, "install", "--frozen-lockfile"], cwd=api,
+                                  capture_output=True, text=True, timeout=timeout)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+# A lane's guest image can carry package sources of tools it ships, whose keys expire: apt-get update then fails for all.
+APT_UPDATE = "rm -f /etc/apt/sources.list.d/yarn*; apt-get update -qq"
+
+
 def find_in_repo(rel, extra=()) -> pathlib.Path | None:
     """A checkout file. The lane runs a copy of verify/giga that may sit outside a full checkout, so look beside
     it, under GIGA_REPO / PT_REPO, in `extra`, and above the working directory; None when none of them has it."""

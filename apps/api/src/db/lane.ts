@@ -78,6 +78,18 @@ export function onRequestPool<T>(fn: () => PromiseLike<T>): Promise<T> {
   return lane.exit(() => requestPoolHere.run(true, async () => await fn()));
 }
 
+/**
+ * The pool floor's ping (PT_DB_POOL_MIN, db/client.ts): `n` statements at once on the REQUEST pool, so n of its
+ * connections stay open and warm. It runs on a timer, outside any request, and the lane router sends such
+ * statements to the background lane: from db.background_pool on (Production 2026-12-09) the floor warmed the
+ * background lane's 4 connections instead, and the request pool fell back to the few its traffic kept
+ * (us-east 2026-12-22: 4 open against a floor of 16). A create needing one more opened it on its own path: TCP,
+ * TLS and SCRAM to a database 11 ms away, ~130-150 ms of a lone create's org admission on prod.
+ */
+export function warmRequestPool(sql: (strings: TemplateStringsArray) => PromiseLike<unknown>, n: number): Promise<void> {
+  return onRequestPool(() => Promise.all(Array.from({ length: n }, () => sql`select 1`))).then(() => {}, () => {});
+}
+
 const backgroundHere = (): object | null =>
   (background && !requestHere() && requestPoolHere.getStore() !== true ? background : null);
 
