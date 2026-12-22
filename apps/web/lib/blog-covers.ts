@@ -17,6 +17,7 @@ export const BLOG_COVERS: Record<string, CoverChoice> = {
   'claude-code-remote': { art: 'coding-agents', label: 'Claude Code' },
   'cloudflare-sandbox-alternatives': { art: 'pause', label: 'Idle agent previews' },
   'code-execution-sandbox-ai-agents': { art: 'code-interpreter', label: 'Code execution' },
+  'code-interpreter-state': { art: 'code-interpreter', label: 'Code interpreter' },
   'coding-agent-start-times': { art: 'coding-agents', label: 'Coding agents' },
   'docker-sandboxes-alternative': { art: 'boot', label: 'Docker' },
   'e2b-compatible-sandbox': { art: 'code-interpreter', label: 'E2B compatibility' },
