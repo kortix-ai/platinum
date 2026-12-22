@@ -311,7 +311,9 @@ VSOCK_CERT=/etc/platinum/tls/host-vsock.crt
 VSOCK_KEY=/etc/platinum/tls/host-vsock.key
 if [ "$PT_VSOCK_RPC" = "1" ]; then
   log "4.5/7 vsock-rpc :18048 (cert + firewall) via shared setup-vsock-rpc.sh"
-  PT_VSOCK_RPC_TOKEN="$PT_VSOCK_RPC_TOKEN" PT_CP_IP="$PT_CP_IP" PT_API_URL="$PT_API_URL" \
+  # PT_CP_EXTRA_IPS: the region's other control-plane nodes (setup-vsock-rpc.sh); kept in host.env.
+  [ -n "${PT_CP_EXTRA_IPS:-}" ] || { [ -r /etc/platinum/host.env ] && PT_CP_EXTRA_IPS=$(sed -n 's/^PT_CP_EXTRA_IPS=//p' /etc/platinum/host.env | tail -1 | tr -d '"'); } || true
+  PT_VSOCK_RPC_TOKEN="$PT_VSOCK_RPC_TOKEN" PT_CP_IP="$PT_CP_IP" PT_CP_EXTRA_IPS="${PT_CP_EXTRA_IPS:-}" PT_API_URL="$PT_API_URL" \
     PUBLIC_IP="${PUBLIC_IP:-}" PT_INTERNAL_IP="${PT_INTERNAL_IP:-}" \
     bash "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/setup-vsock-rpc.sh"
 fi
@@ -386,7 +388,7 @@ fleet_default() {  # $1=key → the fleet's value, or nothing
     PT_RESUME_READAHEAD_AFTER_READY) echo 1 ;;
   esac
 }
-HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CH_PRIVDROP PT_CH_UID PT_CH_UID_PER_VM PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS \
+HOST_CARRY=$(carry_keys /etc/platinum/host.env PT_CP_EXTRA_IPS PT_CH_PRIVDROP PT_CH_UID PT_CH_UID_PER_VM PT_VM_NET_MBPS PT_VM_DISK_MBPS PT_VM_DISK_IOPS PT_BUILD_USERNS PT_BUILD_ROOTLESS \
   PT_GUEST_RAM_THP PT_GUEST_CMDLINE_EXTRA PT_TEMPLATE_COMPACTION PT_RESTORE_PRELAUNCH PT_RESUME_SYNC_WARM_HOT PT_RESUME_READAHEAD_AFTER_READY PT_DATA_CRYPT PT_CPU_GOVERNOR)
 # Every other PT_VM_* and PT_NET_* key the host or this installer's environment
 # has is carried too, by pattern: a per-sandbox limit added later must not need
