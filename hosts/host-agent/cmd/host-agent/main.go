@@ -5443,9 +5443,11 @@ func handle(ctx context.Context, c hostCommand) {
 			// The build's variables and their fingerprint (build_env.go).
 			BuildEnv    map[string]string `json:"buildEnv"`
 			BuildEnvKey string            `json:"buildEnvKey"`
+			// "railpack" for an app in the trial (build_railpack.go).
+			Builder string `json:"builder"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		res, err := buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, p.Token, buildEnv{p.BuildEnv, p.BuildEnvKey}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		res, err := buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, p.Token, p.Builder, buildEnv{p.BuildEnv, p.BuildEnvKey}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 		if err != nil {
 			errMsg = err.Error()
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}

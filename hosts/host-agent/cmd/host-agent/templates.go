@@ -841,10 +841,11 @@ func missingDockerfile(dfPath, name, where string) error {
 // buildTemplateFromGit clones a PUBLIC git repo and builds it into a template.
 // It mirrors buildTemplateFromContext, but the build context is a shallow clone
 // instead of an S3 tarball, and when the repo has no Dockerfile it falls back to
-// nixpacks (framework auto-detect → generated Dockerfile). Everything from the
+// nixpacks (framework auto-detect → generated Dockerfile), or to Railpack for an
+// app in its trial (build_railpack.go). Everything from the
 // podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
-func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile, token string, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile, token, builder string, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	// Prune after our own slot release (LIFO) — see buildTemplateFromContext.
 	defer prunePodmanImages()
 	acquireBuildSlot(templateID)
@@ -932,6 +933,24 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 		}
 	}
 	if _, serr := os.Stat(dfPath); serr != nil {
+		// An app enrolled in the Railpack trial, and a source it is for
+		// (build_railpack.go). No way back to nixpacks from here on.
+		if builder == railpackBuilder {
+			if why := railpackSuits(appDir, env); why != "" {
+				log.Printf("[host-agent] git-build: %s is enrolled for railpack but builds with nixpacks: %s", templateID, why)
+			} else {
+				tag := localBuildTag(name)
+				rlogs, rerr := buildWithRailpack(templateID, work, repoDir, subdir, tag, sink)
+				logs += rlogs
+				if rerr != nil {
+					if len(logs) > 32*1024 {
+						logs = logs[len(logs)-32*1024:]
+					}
+					return logs, rerr
+				}
+				return bakeGitImage(templateID, tag, name, sizeMb, maxSizeMb, rootfsPath, logs, sink)
+			}
+		}
 		nixpacks, nerr := exec.LookPath("nixpacks")
 		if nerr != nil {
 			return logs, fmt.Errorf("no %s found in the repo and nixpacks is not installed on this host", df)
@@ -1014,7 +1033,12 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 		return logs, fmt.Errorf("podman build: %w", berr)
 	}
 
-	// 4. Hand the built image to template-from-docker.sh (--skip-pull).
+	return bakeGitImage(templateID, localTag, name, sizeMb, maxSizeMb, rootfsPath, logs, sink)
+}
+
+// bakeGitImage hands the image a git build made to template-from-docker.sh
+// (--skip-pull). logs is the build's log so far.
+func bakeGitImage(templateID, localTag, name string, sizeMb, maxSizeMb int, rootfsPath, logs string, sink func([]byte)) (string, error) {
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
 		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",

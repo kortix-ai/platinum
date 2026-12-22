@@ -398,8 +398,12 @@ func sampleBuildTreeResources(templateID string) buildResSample {
 	buildPGMu.Unlock()
 	var s buildResSample
 	seen := map[int]bool{}
+	trees := [][]int{railpackPIDs(templateID)}
 	for _, root := range roots {
-		for _, pid := range descendantPIDs(root) {
+		trees = append(trees, descendantPIDs(root))
+	}
+	for _, tree := range trees {
+		for _, pid := range tree {
 			if seen[pid] {
 				continue
 			}

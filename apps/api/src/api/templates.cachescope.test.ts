@@ -37,7 +37,7 @@ mock.module('../hostCommandPolicy', () => ({
   policyFor: () => ({}),
 }));
 
-const { templatesRoute, resolveImageSpecToTemplate } = await import('./templates');
+const { templatesRoute, resolveImageSpecToTemplate, railpackTrial } = await import('./templates');
 const { buildCacheScope } = await import('../buildCacheScope');
 
 let currentAuth: any;
@@ -97,4 +97,16 @@ test('inline image build (POST /v1/sandboxes with image) carries the org\'s cach
   expect(enqueued).toHaveLength(1);
   expect(enqueued[0].op).toBe('template.build_from_spec');
   expect(enqueued[0].payload.cacheScope).toBe(buildCacheScope('org_test'));
+});
+
+test('only an app enrolled in the Railpack trial is built with it, never a plain git build', async () => {
+  const app = (appId: string) => ({ appId, commit: 'c', env: {}, envKey: '' }) as any;
+  expect(railpackTrial(app('app_a'), 'app_b, app_a')).toEqual({ builder: 'railpack' });
+  for (const [b, apps] of [[app('app_a'), 'app_b'], [app('app_a'), ''], [app('app_a'), undefined], [app('app'), 'app_a'], [app(''), ','], [undefined, 'app_a']] as const)
+    expect(railpackTrial(b, apps)).toEqual({});
+  process.env.PT_RAILPACK_TRIAL_APPS = 'app_a';
+  try {
+    const { cmd } = await post(ORG, '/from-git', { name: 'rp-git', repo: 'https://github.com/example/repo', size_mb: 256, builder: 'railpack' });
+    expect(cmd.payload).not.toHaveProperty('builder');
+  } finally { delete process.env.PT_RAILPACK_TRIAL_APPS; }
 });
