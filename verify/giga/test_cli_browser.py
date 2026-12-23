@@ -15,12 +15,13 @@ EXTENSIONS, LOGINS = "/v1/browsers/extensions", "/v1/browsers/credentials"
 
 class Target:
     """An organization with things of its own, two to a page of every list, and a pt that adds to them.
-    `lost`: the command whose answer never arrives. `stuck`: a list that says there is more and gives none."""
+    `lost`: the command whose answer never arrives; `cut`: it says so
+    at once, as pt does when the connection drops. `stuck`: a list that says there is more and gives none."""
 
-    def __init__(self, lost=None, stuck=None, refuses=(), taken=False):
-        self.lost, self.stuck, self.refuses, self.taken = lost, stuck, refuses, taken
+    def __init__(self, lost=None, cut=False, stuck=None, refuses=(), taken=False):
+        self.lost, self.cut, self.stuck, self.refuses, self.taken = lost, cut, stuck, refuses, taken
         self.lists = {EXTENSIONS: [{"id": f"bex_own{i}", "name": f"own {i}", "sha256": "0"} for i in range(5)],
-                      LOGINS: [{"id": f"bcr_own{i}", "name": f"own-{i}", "has_totp": True} for i in range(3)]}
+                      LOGINS: [{"id": f"bcr_own{i}", "name": f"own-{i}", "login_url": None, "has_totp": True} for i in range(3)]}
         self.own = json.dumps(self.lists)
         self.lines, self.deleted = [], []
 
@@ -61,14 +62,18 @@ class Target:
         self.lines.append(args)
         out = self.run(args)
         if self.lost == args[:len(self.lost or ())]:
+            if self.cut:
+                return 1, "", "read ECONNRESET"
             raise subprocess.TimeoutExpired("pt", 300)
         return out
 
     def run(self, args):
         if args[:2] == ("credential", "create"):
-            if self.taken:
+            if self.taken:   # a login that was there before
+                self.lists[LOGINS].append({"id": "bcr_before", "name": args[2], "login_url": "https://example.com/", "has_totp": True})
+                self.own = json.dumps(self.lists)
                 return 1, "", "(409) a browser credential of that name already exists"
-            self.lists[LOGINS].append({"id": "bcr_made", "name": args[2], "has_totp": True})
+            self.lists[LOGINS].append({"id": "bcr_made", "name": args[2], "login_url": args[args.index("--login-url") + 1] if "--login-url" in args else None, "has_totp": True})
             return 0, json.dumps(self.lists[LOGINS][-1]), ""
         if args[:2] == ("credential", "get"):
             return 0, json.dumps(next(r for r in self.lists[LOGINS] if r["name"] == args[2])), ""
@@ -87,7 +92,7 @@ class Target:
             self.lists[EXTENSIONS] += [row]
             return 0, json.dumps(row), ""
         if "--forse" in args:
-            return 1, "", "unknown flag --forse"
+            return 1, "", "unknown flag"
         if args[:2] == ("extension", "list"):
             return 0, json.dumps({"rows": self.lists[EXTENSIONS]}), ""
         if args[:2] == ("extension", "get"):
@@ -133,17 +138,18 @@ class Login(unittest.TestCase):
         run(t, c.cli_credential)
         self.assertEqual(json.dumps(t.lists), t.own)
 
-    def test_a_login_that_was_not_made_is_not_looked_for(self):
+    def test_a_login_of_that_name_that_was_there_before_is_not_deleted(self):
         t = Target(taken=True)
         with self.assertRaises(Fail):
             run(t, c.cli_credential)
         self.assertEqual((json.dumps(t.lists), t.deleted), (t.own, []))
 
     def test_a_login_whose_answer_was_lost_is_deleted(self):
-        t = Target(lost=("credential", "create"))
-        with self.assertRaises(subprocess.TimeoutExpired):
-            run(t, c.cli_credential)
-        self.assertEqual((json.dumps(t.lists), t.deleted), (t.own, [f"{LOGINS}/bcr_made"]))
+        for cut, fails in ((False, subprocess.TimeoutExpired), (True, Fail)):
+            t = Target(lost=("credential", "create"), cut=cut)
+            with self.subTest(cut=cut), self.assertRaises(fails):
+                run(t, c.cli_credential)
+            self.assertEqual((json.dumps(t.lists), t.deleted), (t.own, [f"{LOGINS}/bcr_made"]))
 
 
 if __name__ == "__main__":

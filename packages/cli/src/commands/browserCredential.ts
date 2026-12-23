@@ -68,7 +68,7 @@ const create = defineCommand({
     origin: { type: 'string', repeatable: true, required: true, description: ORIGIN },
     username: { type: 'string', description: 'The username or email (never shown again). Leave it out for a site that asks only for a password' },
     'login-url': { type: 'string', description: LOGIN_URL },
-    totp: { type: 'boolean', description: 'Also ask for the TOTP secret of its 2FA codes. A pipe then holds two lines: the password, then the TOTP secret' },
+    totp: { type: 'boolean', asks: true, description: 'Also ask for the TOTP secret of its 2FA codes. A pipe then holds two lines: the password, then the TOTP secret' },
   },
   run: handler(async (ctx, args) => {
     checkName(args.name);
@@ -102,8 +102,8 @@ const update = defineCommand({
     'clear-login-url': { type: 'boolean', description: 'Remove the login URL' },
     username: { type: 'string', description: 'A new username' },
     'clear-username': { type: 'boolean', description: 'Remove the username, for a site that asks only for a password' },
-    password: { type: 'boolean', description: 'Ask for a new password, or read it from a pipe' },
-    totp: { type: 'boolean', description: 'Ask for a new TOTP secret, or read it from a pipe. With --password a pipe holds two lines: the password, then the TOTP secret' },
+    password: { type: 'boolean', asks: true, description: 'Ask for a new password, or read it from a pipe' },
+    totp: { type: 'boolean', asks: true, description: 'Ask for a new TOTP secret, or read it from a pipe. With --password a pipe holds two lines: the password, then the TOTP secret' },
     'clear-totp': { type: 'boolean', description: 'Remove the TOTP secret' },
   },
   run: handler(async (ctx, args) => {
