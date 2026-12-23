@@ -293,6 +293,7 @@ A key acts in one organization. To use another, log in with `pt login --org <org
 | --- | --- |
 | `pt org list` | Lists the organizations you belong to, with your role. `*` marks the one the key acts in. The key needs the `*` scope |
 | `pt org current` | Shows the organization the key acts in, and your role there |
+| `pt org create "<name>" [--save-profile p]` | Creates an organization you own. `--save-profile` also gets a full-access key for it and saves that as profile `p`, without printing it. The key expires when the key you used does |
 | `pt org rename "<name>"` | Renames the organization the key acts in. Owners and admins only. The key needs the `*` scope. The slug does not change |
 
 ## Manage keys, webhooks, billing and audit
