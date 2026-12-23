@@ -10,8 +10,9 @@ Each integration gives your framework's agent a Platinum sandbox to work in. The
 | [Google ADK](adk.md) | `pip install 'platinum-sdk[adk]'` |
 | [browser-use](browser-use.md) | `pip install 'platinum-sdk[browser-use]'` |
 | [LangChain Deep Agents](deepagents.md) | `pip install 'platinum-sdk[deepagents]'` |
+| [Hermes Agent](hermes-agent.md) | `hermes plugins install https://github.com/kortix-ai/hermes-platinum --enable` |
 | [Mastra](mastra.md) | `npm install @platinum-dev/mastra @mastra/core` |
 | [OpenAI Agents SDK](openai-agents.md) | `pip install 'platinum-sdk[openai-agents]'` |
 | [Pydantic AI](pydantic-ai.md) | `pip install 'platinum-sdk[pydantic-ai]' pydantic-ai-harness` |
 
-Every integration reads `PT_TOKEN` and `PT_API_URL` from the environment. Get a key on [API keys](../api-keys.md).
+Every integration reads `PT_TOKEN` and `PT_API_URL` from the environment, except Hermes Agent, which reads `PLATINUM_API_KEY` from its profile's `.env`. Get a key on [API keys](../api-keys.md).
