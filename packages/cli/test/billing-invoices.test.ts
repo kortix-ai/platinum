@@ -24,6 +24,11 @@ beforeAll(() => {
     const id = p.slice('/doc/'.length);
     if (id === 'in_1abc' || id === LONG) return new Response(PDF);
     if (id === 'in_zipped') return new Response(Bun.gzipSync(PDF), { headers: { 'content-encoding': 'gzip' } });
+    // No length is announced for these: one ends as it should, one is a whole PDF with the start of an update after it.
+    if (id === 'in_padded' || id === 'in_update') return new Response(new ReadableStream({ async start(c) {
+      c.enqueue(PDF); await Bun.sleep(20); c.enqueue(Buffer.from(id === 'in_padded' ? '\r\n\0\0' : '\n7 0 obj\n<< /Length 4')); c.close();
+    } }));
+    if (id === 'in_trailer') return new Response(Buffer.concat([PDF, Buffer.from('\n% made by x')]));
     if (id === 'in_page') return new Response('<!doctype html>');
     if (id === 'in_part') return new Response(PDF, { status: 206 });
     if (id === 'in_cut') return new Response(PDF.subarray(0, 12));
@@ -108,6 +113,38 @@ test('the file is private, is new, and nothing is followed or replaced to write 
   expect(readdirSync(at).sort()).toEqual(['dangling.pdf', 'folder', 'in_1abc.pdf', 'new.pdf', 'target']);
 }, 30_000);
 
+test('a PDF with padding after its end is saved, and so is one of the announced length with more after it', async () => {
+  for (const id of ['in_padded', 'in_trailer']) expect([id, (await pt('invoice-pdf', id)).code, existsSync(join(dir, `${id}.pdf`))]).toEqual([id, 0, true]);
+}, 30_000);
+
+/** Runs `invoice-pdf` in `cwd` with the name of its temporary file known, and `then` run right after that file is written. */
+async function patched(cwd: string, then: string) {
+  const preload = join(dir, 'patch.cjs');
+  writeFileSync(preload, `const fs = require('node:fs'), { writeFileSync, writeFile } = fs, then = () => { ${then} };
+    require('node:crypto').randomUUID = () => 'taken';
+    fs.writeFileSync = (...a) => { writeFileSync(...a); then(); };
+    fs.writeFile = (...a) => { const done = a.pop(); writeFile(...a, (e) => { then(); setTimeout(() => done(e), 500); }); };`);
+  const p = Bun.spawn([process.execPath, '--preload', preload, MAIN, 'billing', 'invoice-pdf', 'in_1abc', '--api-url', `http://127.0.0.1:${api.port}`], {
+    cwd, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1' },
+  });
+  const err = await new Response(p.stderr).text();
+  return { err, code: await p.exited, signal: p.signalCode };
+}
+
+test('stopped during the save, it leaves no file and says so in the exit code', async () => {
+  const at = join(dir, 'stopped'); mkdirSync(at);
+  for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
+    const r = await patched(at, `process.kill(process.pid, '${signal}')`);
+    expect([signal, r.code, r.signal, readdirSync(at)]).toEqual([signal, code, null, []]);
+  }
+}, 30_000);
+
+test('a temporary file that another run made is left alone', async () => {
+  const at = join(dir, 'taken'); mkdirSync(at); writeFileSync(join(at, '.pt-taken.part'), 'theirs');
+  expect((await patched(at, '')).code).toBe(1);
+  expect([readdirSync(at), readFileSync(join(at, '.pt-taken.part'), 'utf8')]).toEqual([['.pt-taken.part'], 'theirs']);
+}, 30_000);
+
 test('an id as long as the API takes is asked for', async () => {
   expect((await pt('invoice-pdf', LONG, '--out', 'long.pdf')).code).toBe(0);
   expect(asked).toEqual([`GET /v1/billing/invoices/${LONG}/pdf`]);
@@ -117,7 +154,7 @@ test('invoice-pdf writes no file when there is no PDF to write', async () => {
   const before = readdirSync(dir);
   for (const [args, says] of [
     [['in_other'], '(404) invoice not found [not_found]'], [['in_page'], 'in_page has no PDF, so nothing was written'],
-    [['in_part'], 'did not arrive whole'], [['in_cut'], 'did not arrive whole'], [['in_1abc', '--out', '-'], 'not to stdout'], [['in_1abc', '--out=-'], 'not to stdout'],
+    [['in_part'], 'did not arrive whole'], [['in_cut'], 'did not arrive whole'], [['in_update'], 'did not arrive whole'], [['in_1abc', '--out', '-'], 'not to stdout'], [['in_1abc', '--out=-'], 'not to stdout'],
     [['in_gone'], '(410)'], [['in_1abc', '--out', ''], '--out needs a value'], [['in_1abc', 'dec.pdf'], 'too many words'], [['in_1abc', '-out', 'x.pdf'], 'write -o on its own'], [['../account'], 'an invoice id is in_'], [['in_a-b'], 'an invoice id is in_'],
   ] as const) {
     const r = await pt('invoice-pdf', ...args);

@@ -1,6 +1,6 @@
 import { defineCommand } from 'citty';
 import { randomUUID } from 'node:crypto';
-import { linkSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, linkSync, openSync, rmSync, writeFile } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { GLOBAL_ARGS, handler, note } from '../util';
 import { CliError } from '../context';
@@ -135,22 +135,31 @@ const invoices = defineCommand({
   }),
 });
 
-/** Writes a new file that only its owner can read, all of it or nothing. link() is what refuses a name that is taken,
- *  a symlink too, so nothing is followed or replaced even when the name appears meanwhile. */
-function writeNew(file: string, data: Buffer): void {
+/** Writes a new file that only its owner can read, all of it or nothing, also when it is stopped halfway. link() is what
+ *  refuses a name that is taken, a symlink too, so nothing is followed or replaced even when the name appears meanwhile. */
+async function writeNew(file: string, data: Buffer): Promise<void> {
   const part = join(dirname(file), `.pt-${randomUUID()}.part`);
+  let fd: number | undefined;   // set once `part` is this run's own file, which is all that may be removed
+  const clean = () => { if (fd !== undefined) { closeSync(fd); rmSync(part, { force: true }); fd = undefined; } };
+  const onInt = () => { clean(); process.exit(130); }, onTerm = () => { clean(); process.exit(143); };
+  process.on('SIGINT', onInt).on('SIGTERM', onTerm);
   try {
-    writeFileSync(part, data, { flag: 'wx', mode: 0o600 });
+    fd = openSync(part, 'wx', 0o600);
+    // Not the Sync one: a signal is only heard while this waits.
+    await new Promise<void>((res, rej) => writeFile(fd!, data, (e) => (e ? rej(e) : res())));
     linkSync(part, file);
   } catch (e: any) {
     if (e.code === 'EEXIST') throw new CliError(`${termSafe(file)} exists already, so nothing was written`, 'choose another file with --out');
     throw new CliError(`${termSafe(file)} could not be written: ${e.code ?? e.message}`, 'choose another file with --out');
   } finally {
-    rmSync(part, { force: true });
+    clean();
+    process.off('SIGINT', onInt).off('SIGTERM', onTerm);
   }
 }
 
-/** The body, if all of it came. A cut-off PDF still starts like one, so its end is checked too. */
+/** The body, if all of it came. A cut-off PDF still starts like one, so its end is checked too. The announced length is the
+ *  better proof: with it, an end marker near the end is enough, as readers of PDFs allow, so a good invoice is not refused
+ *  for what follows its marker. Without it, the marker has to be the end. */
 async function wholePdf(res: Response, id: string, page: string): Promise<Buffer> {
   const pdf = await res.arrayBuffer().then((b) => Buffer.from(b), () => null);   // the connection broke
   // An invoice with no PDF redirects to its web page instead.
@@ -159,7 +168,9 @@ async function wholePdf(res: Response, id: string, page: string): Promise<Buffer
   }
   // The length is that of what was sent, so it says nothing about a body that came compressed.
   const length = res.headers.get('content-encoding') ? null : res.headers.get('content-length');
-  if (!pdf || res.status !== 200 || (length !== null && Number(length) !== pdf.length) || !pdf.subarray(-1024).includes('%%EOF')) {
+  const end = pdf?.toString('latin1', Math.max(pdf.length - 1024, 0)) ?? '';
+  const whole = length === null ? /%%EOF[\s\0]*$/.test(end) : Number(length) === pdf?.length && end.includes('%%EOF');
+  if (!pdf || res.status !== 200 || !whole) {
     throw new CliError(`the PDF of ${id} did not arrive whole, so nothing was written`, 'run it again');
   }
   return pdf;
@@ -182,7 +193,7 @@ const invoicePdf = defineCommand({
     const res = await ctx.client.getResponse(`/v1/billing/invoices/${id}/pdf`);
     const pdf = await wholePdf(res, id, `${ctx.webUrl}/dashboard#billing`);
     const file: string = args.out ?? `${id}.pdf`;
-    writeNew(file, pdf);
+    await writeNew(file, pdf);
     if (ctx.output !== 'table') return render({ id, file, bytes: pdf.length }, ctx.output);
     note(ctx, paint.green('✓') + ` wrote ${termSafe(file)}`);
   }),
