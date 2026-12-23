@@ -21,6 +21,7 @@ import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../d
 import type { AuthCtx } from '../auth';
 import { RpcReplyTooLarge, execInvm } from '../invmAgent';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
+import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
 import { heldAs } from './deploys';
 import { decryptEnv } from './env';
@@ -107,7 +108,14 @@ export async function sourceToken(orgId: string, source: AppRow['source']): Prom
   const [conn] = await db.select().from(gitConnections)
     .where(and(eq(gitConnections.id, source.connection_id), eq(gitConnections.orgId, orgId), isNull(gitConnections.deletedAt))).limit(1);
   if (!conn) throw new Refused('build_failed', 'the GitHub connection this app uses was removed', 'Choose a connection under Settings, then deploy again.');
-  return connectionToken(conn);
+  try { return await connectionToken(conn); }
+  catch (e) {
+    // Its installation ended on GitHub's side: asking again does not bring it back.
+    if (e instanceof GitHubError && (e.status === 404 || (e.status === 403 && /suspended/i.test(e.message)))) {
+      throw new Refused('build_failed', 'GitHub no longer accepts this connection: the app was uninstalled or suspended there', 'Connect GitHub again, choose the new connection under Settings, then deploy again.');
+    }
+    throw e;
+  }
 }
 
 /** What a release's VM is created with: the POST /v1/sandboxes body. */

@@ -35,6 +35,7 @@ import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVe
 import { SERVING, announceSuspended, checkDns, holderOf, isServing, proven, recordCheck, suspended, type DomainRow } from '../apps/domainChecks';
 import { redact } from '../apps/redact';
 import { GitSourceError, resolveCommit } from '../apps/git';
+import { GitHubError } from '../github/client';
 import { carryOut, markLive, markRestarting, markUnknown, metricPoints, replace, serving, type Vm } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
@@ -685,6 +686,7 @@ async function refusals(c: any, work: () => Promise<Response>): Promise<Response
   catch (e) {
     if (e instanceof GitSourceError) return c.json({ error: e.message, code: e.code }, e.status);
     if (e instanceof Refused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
+    if (e instanceof GitHubError) return c.json({ error: `could not read the repository: ${e.message}`, code: 'git_unreachable' }, 502);
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
     if (e instanceof AppStopped) return c.json({ error: e.message, code: 'app_stopped' }, 409);
     if (e instanceof SourceMoving) return c.json({ error: e.message, code: 'source_changed' }, 409);
