@@ -8905,6 +8905,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   //
   // Supports:
   //   ?state=running                — filter by lifecycle state
+  //   ?name=web                     — sandboxes of exactly that name, case and all: at most one per region
   //   ?limit=N  (default 50, max 200)
   //   ?offset=N (default 0)
   //   ?paginated=true               — opt-in wrapped response shape:
@@ -8924,6 +8925,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({ error: `unknown runtime '${runtimeFilter}'`, known: Object.keys(RUNTIMES) }, 400);
     }
     const workerFilter = c.req.query('worker');
+    // Exact, on the stored name. A blank or overlong one can name no sandbox (sbxNameSchema): refused,
+    // because a caller whose variable came out empty would get the whole list for one sandbox.
+    const names = c.req.queries('name') ?? [];
+    const nameFilter: string | undefined = names[0];
+    if (names.length > 1 || (nameFilter !== undefined && (!nameFilter.trim() || nameFilter.length > SBX_NAME_MAX))) {
+      return c.json({ error: `name must be given once, with 1-${SBX_NAME_MAX} characters`, code: 'invalid_name' }, 400);
+    }
     const limit  = Math.min(Math.max(Number.parseInt(c.req.query('limit')  ?? '50') || 50, 1), 200);
     const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0') || 0, 0);
     const paginated = c.req.query('paginated') === 'true';
@@ -8932,7 +8940,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Bound global offset scans instead of turning a large offset into an
     // unbounded cross-region fetch. Local-only pagination retains its contract.
     if (peers.length && prefix > 10_000) return c.json({ error: 'regional listing offset exceeds 10000 rows', code: 'pagination_limit' }, 400);
-    const regionalPages = peers.length ? regionalSandboxPages(c, peers, prefix) : Promise.resolve([]);
+    const regionalPages = peers.length ? regionalSandboxPages(c, peers, prefix, nameFilter) : Promise.resolve([]);
     // Org scoping. Default for everyone (admin or not) is the active org so
     // the dashboard's org switcher actually changes the visible list. Admins
     // can ask for cross-org explicitly via ?org_id=<id> (specific org) or
@@ -8963,7 +8971,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const ms = performance.now() - listT0;
       if (ms < LIST_SLOW_MS) return;
       const tok = (v: string | undefined) => (v === undefined ? '-' : /^[A-Za-z0-9_.:-]{1,64}$/.test(v) ? v : '?');
-      console.warn(`[list-slow] org=${tok(orgId)} ${Math.round(ms)}ms state=${tok(stateFilter)} runtime=${tok(runtimeFilter)} `
+      console.warn(`[list-slow] org=${tok(orgId)} ${Math.round(ms)}ms state=${tok(stateFilter)} runtime=${tok(runtimeFilter)} name=${nameFilter === undefined ? '-' : 'set'} `
         + `worker=${tok(workerFilter)} parent=${tok(parentQ)} limit=${limit} offset=${offset} paginated=${paginated} peers=${peers.length}`);
     };
     // A `sandbox:<id>` key sees ONLY its own sandbox and that sandbox's
@@ -8983,6 +8991,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       stateFilter ? eq(sandboxes.state, stateFilter as any) : sqlExpr`true`,
       runtimeFilter ? eq(sandboxes.runtime, runtimeFilter) : sqlExpr`true`,
       workerFilter ? eq(sandboxes.worker, workerFilter) : sqlExpr`true`,
+      nameFilter ? eq(sandboxes.name, nameFilter) : sqlExpr`true`,   // sandboxes_org_name_uniq: one row per org
       // Hide pool VMs from normal callers — they're internal. Admin sees
       // them only when explicitly asking for cross-org. So is an org's own
       // warm-pool browser (metadata.pool, browsers/warmPool.ts) until a create

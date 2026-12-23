@@ -11416,6 +11416,14 @@
         "responses": {
           "200": {
             "description": "OK",
+            "headers": {
+              "x-pt-unavailable-regions": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The regions missing from this list, comma-separated. Absent when every region asked gave a usable answer."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -11435,7 +11443,7 @@
                     },
                     "regions": {
                       "type": "object",
-                      "description": "Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its browsers are missing from this page; the x-pt-unavailable-regions header names the same regions.",
+                      "description": "Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` gave no usable answer, so its browsers are missing from this page; the x-pt-unavailable-regions header names the same regions.",
                       "properties": {
                         "asked": {
                           "type": "array",
@@ -13465,6 +13473,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63,
+              "description": "Only sandboxes of exactly this name (case-sensitive): at most one per region. Deleted sandboxes are not listed. Blank, longer or given twice: 400 invalid_name."
+            }
           }
         ],
         "security": [
@@ -13475,34 +13494,99 @@
         "responses": {
           "200": {
             "description": "OK",
+            "headers": {
+              "x-pt-unavailable-regions": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The regions missing from this list, comma-separated. Absent when every region asked gave a usable answer."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "rows": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "description": "With `paginated=true`.",
+                      "properties": {
+                        "rows": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/SandboxState"
+                          }
+                        },
+                        "total": {
+                          "type": "integer"
+                        },
+                        "offset": {
+                          "type": "integer"
+                        },
+                        "limit": {
+                          "type": "integer"
+                        },
+                        "has_more": {
+                          "type": "boolean"
+                        },
+                        "regions": {
+                          "type": "object",
+                          "description": "Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` gave no usable answer, so its sandboxes are missing from this page; the x-pt-unavailable-regions header names the same regions.",
+                          "properties": {
+                            "asked": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              },
+                              "description": "The other regions asked, besides the one that served the request."
+                            },
+                            "unavailable": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "region": {
+                                    "type": "string"
+                                  },
+                                  "error": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "region",
+                                  "error"
+                                ]
+                              }
+                            }
+                          },
+                          "required": [
+                            "asked",
+                            "unavailable"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "rows",
+                        "total"
+                      ]
+                    },
+                    {
                       "type": "array",
+                      "description": "Without `paginated`: the rows alone. Only the x-pt-unavailable-regions header says that a region is missing.",
                       "items": {
                         "$ref": "#/components/schemas/SandboxState"
                       }
-                    },
-                    "total": {
-                      "type": "integer"
-                    },
-                    "offset": {
-                      "type": "integer"
-                    },
-                    "limit": {
-                      "type": "integer"
-                    },
-                    "has_more": {
-                      "type": "boolean"
                     }
-                  },
-                  "required": [
-                    "rows",
-                    "total"
                   ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }

@@ -169,7 +169,9 @@ def snapshot_warm_restore(ctx):
     try:
         request_pause(ctx, SETTLE_S)
         since = time.time() - 2
-        sid, _ = ctx.create()
+        # 2 vCPU / 2 GiB: the lane's default shape has 8 GiB of RAM, above the 4096 MiB a warm builder may take
+        # (snapshot_warm.go warmCaptureMaxRamMb), so the host skips the capture and the check proves nothing.
+        sid, _ = ctx.create(shape=(2, 2048, 10))
         marker = f"warm-{ctx.run_id}-{int(time.time())}"
         ctx.exec(sid, f"echo {marker} > {FILE} && sync")
         ctx.exec(sid, f"setsid sleep {SLEEPER} </dev/null >/dev/null 2>&1 & echo started")
