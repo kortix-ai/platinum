@@ -55,7 +55,7 @@ test('ps says how each process stands, cuts a long command, and prints no contro
 }, 30_000);
 
 test('ps takes a name, and passes on why the API refused', async () => {
-  answers['/v1/sandboxes'] = { body: { rows: [{ id: SBX, name: 'web' }] } };
+  answers['/v1/sandboxes'] = { body: { rows: [{ id: SBX, name: 'web' }], total: 1, has_more: false } };
   answers[`/v1/sandboxes/${SBX}/processes`] = { status: 409, body: { error: 'sandbox not running', code: 'sandbox_not_running', state: 'stopped' } };
   const r = await pt('ps', 'web');
   expect([r.code, r.out]).toEqual([1, '']);
