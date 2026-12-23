@@ -46,6 +46,9 @@
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
 - `pt browser extension upload FILE [--name] [--allow-permissions]`, `list`, `get` and `rm` manage the Chrome extensions of your
   organization. `rm` asks first (`--yes` in a script).
+- `pt browser credential create NAME --origin URL --username U [--login-url] [--totp]`, `list`, `get`, `update` and `rm` manage
+  the saved logins your browsers sign in with. The password and the TOTP secret are asked for, or read from a pipe. `rm` asks
+  first (`--yes` in a script).
 - `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
   one, counted from now.
 - `pt billing auto-topup` shows auto top-up. `--threshold USD --target USD` turns it on after saying what the saved card can be
@@ -98,6 +101,11 @@
   value is taken once; two different values are refused. A group of short flags goes in front of the command too
   (`pt -qo=json billing limits`).
 - An empty argument (`pt app get ""`) is refused as empty by the commands that read their line strictly.
+- `pt browser` refuses a flag or word it does not know, and does not repeat it: it can be a password
+  in the wrong place. `pt browser list --limt 5` used to drop it and carry on. An empty value is refused too, except where a
+  script can have nothing to pass, as in `--cursor "$next"` on a first page: there it counts as not given.
+- `pt browser save-profile --require-origins` and `live-url --allowed-origins` refuse an empty place in their list, which was
+  dropped, and `signing-key rotate --overlap` takes decimal digits only: a blank value was 0, which retires the old key at once.
 - A global flag typed before the command (`pt --profile p runner run ID -- make`) is no longer moved after `--`, where it
   became part of the command.
 - `pt login` returns as soon as you are logged in. It used to keep running until two minutes after it had started.

@@ -250,6 +250,10 @@ pt vol log data                              # history, newest first
 | `pt browser extension upload <file> [--name n] [--allow-permissions p1,p2]` | Uploads a [Chrome extension](browsers-extensions.md#upload-an-extension): a CRX, or a zip of its folder. `--allow-permissions` allows a dangerous permission by name, such as `debugger`. The file is at most 10 MiB, and not a symbolic link |
 | `pt browser extension list [--limit n] [--offset n]` / `get <id>` | Lists (`--limit` 1 to 200) or shows extensions. `get` says why a [restricted browser](browsers-extensions.md#restricted-cdp-and-sealed-profiles) would refuse one |
 | `pt browser extension rm <id> [--yes]` | Deletes an extension. Asks first; without a terminal it needs `--yes`. Browsers created with it keep their copy, but can no longer load a sealed profile or save into one, and one that persists into a sealed profile stops without saving |
+| `pt browser credential create <name> --origin https://example.com [--username u] [--login-url url] [--totp]` | Saves a login your browsers sign in with. Asks for the password without showing it, or reads it from a pipe. `--totp` also asks for the TOTP secret of its 2FA codes; a pipe then holds two lines, the password first. Saved logins are turned on per organization |
+| `pt browser credential list [--limit n] [--offset n]` / `get <name>` | Lists (`--limit` 1 to 200) or shows saved logins, by name or id. The username, the password and the TOTP secret are never shown |
+| `pt browser credential update <name> [--name n] [--origin url] [--username u\|--clear-username] [--login-url url\|--clear-login-url] [--password] [--totp\|--clear-totp]` | Changes only what you name. `--password` and `--totp` take no value: each is asked for, or read from a pipe |
+| `pt browser credential rm <name> [--yes]` | Deletes a saved login. Asks first; without a terminal it needs `--yes`. No browser can sign in with it any more, including those created with it. Browsers it already signed in are not signed out |
 
 ## Run CI work on runner VMs
 
