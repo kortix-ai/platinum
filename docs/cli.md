@@ -285,6 +285,15 @@ pt sandbox create -t pt-base --secret search-api
 
 A change to `--allow`, `--header` or `--on-echo` needs the `secrets:use` scope as well as `secrets:write`.
 
+## Manage your team
+
+| Command | What it does |
+| --- | --- |
+| `pt member list` | Lists the members of your organization with their role and user id |
+| `pt member invites list` | Lists the invitations it sent, and whether each is pending, accepted or expired. Owners and admins only. It never prints an invitation's id, because the id is the code that accepts it |
+
+An API key needs the `*` scope for these commands.
+
 ## Manage keys, webhooks, billing and audit
 
 | Command | What it does |
