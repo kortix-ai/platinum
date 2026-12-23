@@ -7,8 +7,7 @@ import { render, paint, termSafe, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { ApiError } from '../client';
-import type { Typed } from '../flags';
-import { readStrict } from '../strict';
+import { readStrict, type Typed } from '../flags';
 import { resolveSandboxId } from '../resolve';
 import { mountHandle, repeated, reportCommit, volumeFlagsToMap } from './volume';
 
@@ -1105,7 +1104,7 @@ async function followProcess(ctx: Ctx, id: string, handle: string, tail: number 
   });
 }
 
-/** Read strictly (../strict.ts): citty drops a flag it does not know, so `ps ID --process H` listed them all, and `logs ID --proces H` printed another log. */
+/** Read strictly (flags.ts): citty drops a flag it does not know, so `ps ID --process H` listed them all, and `logs ID --proces H` printed another log. */
 const strict = { ps, logs };
 
 // The state each lifecycle verb settles in. The API waits for it server-side
@@ -1494,6 +1493,6 @@ export const sandboxCommand = defineCommand({
 /** The strict `pt sandbox` command a line names, ready to run; null when citty is to read the line. */
 export function readSandbox(words: string[], others: string[]): Typed | null {
   if (!words.some((w) => Object.hasOwn(strict, w))) return null;
-  const t = readStrict('sandbox', { meta: sandboxCommand.meta, subCommands: strict }, words, others);
+  const t = readStrict(words, 'sandbox', { meta: sandboxCommand.meta, subCommands: strict }, others);
   return t && t.path.length > 2 ? t : null;
 }

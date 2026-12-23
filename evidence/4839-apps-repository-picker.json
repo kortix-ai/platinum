@@ -1,0 +1,88 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-repository-picker",
+  "pr": 4839,
+  "commit": "300b1732cd914c4d666627ae1e16021b9b053d65",
+  "claim": "A connection to an account of 2,400 repositories answers with 100 for one GitHub call, its pages reach all 2,400 where main reaches 100, and a search finds number 2,351.",
+  "metrics": [
+    {
+      "name": "repositories of a 2,400-repository account that the connection's pages reach",
+      "unit": "repositories",
+      "before": 100,
+      "after": 2400,
+      "n": 1,
+      "where": "local",
+      "source": "repos_reached of apps.repository_picker, the same check on two local control planes: main a18107223e90 (run 20261223T104237-2e65cf) and 300b1732cd91 (run 20261223T104237-479f78)"
+    },
+    {
+      "name": "repository number 2,351 found by a search for its name",
+      "unit": "repositories",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "search_found of the same two runs; main ignores the search text and answers with its first 100"
+    },
+    {
+      "name": "GitHub calls for the first page",
+      "unit": "calls",
+      "before": 1,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "first_page_github_calls of the same two runs, counted by the stand-in for GitHub"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_repos.py::apps.repository_picker",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.repository_picker",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on a control plane of main a18107223e90: the pages reach 100 of 2400 repositories: [100]"
+    },
+    {
+      "id": "apps/api/src/apps/githubRepos.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/githubRepos.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web/test/repo-picker.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/repo-picker.test.tsx",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "300b1732cd914c4d666627ae1e16021b9b053d65",
+      "result": "pass",
+      "detail": "apps.repository_picker passed in 49.4 s against a local control plane on Postgres: over HTTP it connected a token, read all 2,400 repositories page by page without a repeat, found giga/Hidden-Needle and not the stranger's repository of that name, got 400 for a bad cursor and 404 once the connection was removed.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.repository_picker, run 20261223T104237-479f78"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the listing against github.com itself",
+      "why": "no credential with 2,400 repositories exists for tests; a stand-in inside the control plane answers for one made-up token, so its times say nothing about GitHub's"
+    },
+    {
+      "what": "a connection made by installing the GitHub App",
+      "why": "the live check connects a token; the App's own listing is covered by githubRepos.test.ts"
+    },
+    {
+      "what": "the list in the browser as part of this check",
+      "why": "the check stops at the API; repo-picker.test.tsx covers loading, search, cancelling and the kept choice, and the drawn rows and the keyboard were checked by hand in Chromium"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. There is no migration or setting; the picker goes back to the first 100 repositories, and apps keep the ones they have."
+}
