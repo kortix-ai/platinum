@@ -17,6 +17,7 @@ import {
   REQUEST_MEDIA_TYPES,
   RESPONSE_MEDIA_TYPES,
   RESPONSES,
+  RESPONSE_HEADERS,
   QUERY_PARAMS,
   HEADER_PARAMS,
   WILDCARD_OPERATIONS,
@@ -432,7 +433,8 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
     if (registered) {
       for (const [status, schema] of Object.entries(registered)) {
         const mediaType = RESPONSE_MEDIA_TYPES[key]?.[status] ?? 'application/json';
-        responses[status] = { description: 'OK', content: { [mediaType]: { schema } } };
+        const headers = RESPONSE_HEADERS[key]?.[status];
+        responses[status] = { description: 'OK', ...(headers ? { headers } : {}), content: { [mediaType]: { schema } } };
       }
     } else {
       responses['200'] = { description: 'OK' };

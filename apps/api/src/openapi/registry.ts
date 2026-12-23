@@ -3258,6 +3258,32 @@ export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
   'GET /v1/browsers/profiles/{id}/archive': { '200': 'application/zstd' },
 };
 
+/** A list over several regions (regionFanout.ts mergeRows) names those missing from it, in its body and in a header. */
+const mergedRegions = (what: string): JSON => ({
+  type: 'object',
+  description: 'Present when other regions were asked (an organization enabled for several regions, or ?regions=all): '
+    + 'rows, total and has_more then cover every region that answered. A region in `unavailable` gave no usable answer, so its '
+    + `${what} are missing from this page; the x-pt-unavailable-regions header names the same regions.`,
+  properties: {
+    asked: { type: 'array', items: { type: 'string' }, description: 'The other regions asked, besides the one that served the request.' },
+    unavailable: {
+      type: 'array',
+      items: { type: 'object', properties: { region: { type: 'string' }, error: { type: 'string' } }, required: ['region', 'error'] },
+    },
+  },
+  required: ['asked', 'unavailable'],
+});
+const UNAVAILABLE_REGIONS: JSON = { 'x-pt-unavailable-regions': {
+  schema: { type: 'string' },
+  description: 'The regions missing from this list, comma-separated. Absent when every region asked answered.',
+} };
+
+// ── response headers: "METHOD path" -> { status -> { header -> OpenAPI header object } } ──
+export const RESPONSE_HEADERS: Record<string, Record<string, JSON>> = {
+  'GET /v1/browsers': { '200': UNAVAILABLE_REGIONS },
+  'GET /v1/sandboxes': { '200': UNAVAILABLE_REGIONS },
+};
+
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/browsers': {
@@ -3269,20 +3295,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       type: 'object',
       properties: {
         rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' },
-        regions: {
-          type: 'object',
-          description: 'Present when other regions were asked (an organization enabled for several regions, or ?regions=all): '
-            + 'rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its '
-            + 'browsers are missing from this page; the x-pt-unavailable-regions header names the same regions.',
-          properties: {
-            asked: { type: 'array', items: { type: 'string' }, description: 'The other regions asked, besides the one that served the request.' },
-            unavailable: {
-              type: 'array',
-              items: { type: 'object', properties: { region: { type: 'string' }, error: { type: 'string' } }, required: ['region', 'error'] },
-            },
-          },
-          required: ['asked', 'unavailable'],
-        },
+        regions: mergedRegions('browsers'),
       },
       required: ['rows', 'total', 'has_more'],
     },
@@ -3550,9 +3563,10 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
           offset: { type: 'integer' },
           limit: { type: 'integer' },
           has_more: { type: 'boolean' },
+          regions: mergedRegions('sandboxes'),
         },
         required: ['rows', 'total'],
-      }, { type: 'array', description: 'Without `paginated`: the rows alone.', items: ref('SandboxState') }],
+      }, { type: 'array', description: 'Without `paginated`: the rows alone. Only the x-pt-unavailable-regions header says that a region is missing.', items: ref('SandboxState') }],
     },
     '400': ref('ApiError'),
   },
