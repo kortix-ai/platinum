@@ -54,6 +54,7 @@ test('buy asks for one checkout page, prints its link alone on stdout, and opens
   const pack = await pt('buy', '--pack', 'starter');
   expect([pack.code, pack.out]).toEqual([0, LINK + '\n']);
   expect(pack.err).toContain('nothing is charged until someone pays');
+  expect(pack.err).not.toMatch(/seconds|arrive/);
   expect(JSON.parse((await pt('buy', '--amount', '25.50', '-o', 'json')).out)).toEqual({ url: LINK, order_id: 'ord_1' });
   expect(seen).toEqual([['POST', '/v1/billing/checkout', { pack_id: 'starter' }], ['POST', '/v1/billing/checkout', { amount_usd: 25.5 }]]);
   expect(existsSync(join(dir, 'piped'))).toBe(false);
@@ -75,7 +76,7 @@ test('on a terminal buy opens the page, unless --no-browser, --no-input or CI sa
 
 test('a link that is not a checkout page is printed, safe for a terminal, and never opened', async () => {
   const links = ['https://pay.test/c/pay/cs_test_a1B2c3D4', 'http://checkout.stripe.com/c/pay/x', 'https://checkout.stripe.com.evil.test/c', 'https://checkout.stripe.com@evil.test/c',
-    'https://user:pw@checkout.stripe.com/c', 'https://checkout.stripe.com:8443/c', 'https://checkout.stripe.com/c\u001b]0;x\u0007', 'https://checkout.stripe.com/\nc', 'file:///etc/passwd', '-a', ''];
+    'https://user:pw@checkout.stripe.com/c', 'https://checkout.stripe.com:8443/c', 'https://checkout.stripe.com/c\u001b]0;x\u0007', 'https://checkout.stripe.com/\nc', 'file:///etc/passwd', 'blob:https://checkout.stripe.com/c', '-a', ''];
   for (const [i, l] of links.entries()) {
     link = l;
     const said = await onTerminal(`other-${i}`, []);
@@ -96,6 +97,7 @@ test('a purchase that is not clear, or a line with anything extra, asks for no p
     ['--pack', 'starter', '--dry-run'], ['--pack', 'starter', '-n'], ['--amount', '25', '50'], ['-amount', '25'], ['--pack', 'starter', '--no-browser=maybe'], ['--pack', 'starter', '-o', 'jsn']];
   const codes = await Promise.all(wrong.map(async (flags) => (await pt('buy', ...flags)).code));
   expect([codes, seen]).toEqual([wrong.map(() => 1), []]);
+  expect((await pt('buy', '--amount', '1e2')).err).toBe('✗ --amount must be US dollars above 0 in plain digits, with at most 2 decimals, e.g. 50 or 12.50\n  → `pt billing packs` shows how much it can be\n');
   const r = await pt('buy', '--pack', 'nope');
   expect([r.code, r.err.includes("(400) unknown credit pack 'nope' [bad_request]")]).toEqual([1, true]);
 }, 30_000);

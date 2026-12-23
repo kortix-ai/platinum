@@ -61,9 +61,9 @@ function usdAmount(flag: 'limit' | 'alert', raw: string): number {
 
 /** Dollars typed for a charge: plain digits and at most two decimals, so what is sent is what was typed. The limits also
  *  take `1e3` and `+5`; here a slip would cost money. How much is allowed is the API's to say. */
-function chargeUsd(flag: string, typed: string): number {
+function chargeUsd(flag: string, typed: string, hint = `e.g. --${flag} 50 or --${flag} 12.50`): number {
   const n = /^\d{1,9}(\.\d{1,2})?$/.test(typed) ? Number(typed) : 0;
-  if (n <= 0) throw new CliError(`--${flag} must be US dollars in plain digits, from 0.01 to 999999999.99, with at most 2 decimals`, `e.g. --${flag} 50 or --${flag} 12.50`);
+  if (n <= 0) throw new CliError(`--${flag} must be US dollars above 0 in plain digits, with at most 2 decimals, e.g. 50 or 12.50`, hint);
   return n;
 }
 
@@ -144,15 +144,16 @@ const packs = defineCommand({
 /** What to buy: one of the two, sent as typed. */
 function purchase(args: { amount?: string; pack?: string }): { amount_usd: number } | { pack_id: string } {
   if ((args.amount === undefined) === (args.pack === undefined)) throw new CliError('give --amount or --pack, one of them', '`pt billing packs` lists the packs');
-  return args.pack !== undefined ? { pack_id: args.pack } : { amount_usd: chargeUsd('amount', args.amount!) };
+  return args.pack !== undefined ? { pack_id: args.pack } : { amount_usd: chargeUsd('amount', args.amount!, '`pt billing packs` shows how much it can be') };
 }
 
-/** Whether a link is a checkout page that is safe to hand to the browser. Any other one is only printed. */
+/** Whether a link is a checkout page that is safe to hand to the browser. Any other one is only printed. The origin alone
+ *  is not enough: that of a `blob:` link is the one inside it. */
 function isCheckoutPage(link: unknown): link is string {
   if (typeof link !== 'string' || /[\s\p{Cc}\p{Cf}]/u.test(link)) return false;
   try {
     const u = new URL(link);
-    return u.origin === 'https://checkout.stripe.com' && !u.username && !u.password;
+    return u.protocol === 'https:' && u.origin === 'https://checkout.stripe.com' && !u.username && !u.password;
   } catch { return false; }
 }
 
@@ -176,7 +177,7 @@ const buy = defineCommand({
     const r = await ctx.client.post('/v1/billing/checkout', purchase(args));
     if (ctx.output !== 'table') render(r, ctx.output);
     else process.stdout.write(termSafe(r.url) + '\n');
-    note(ctx, 'nothing is charged until someone pays on that page; the credits arrive seconds after');
+    note(ctx, 'nothing is charged until someone pays on that page. A payment can be held for a check before its credit is added; `pt billing account` shows the balance');
     const person = process.stdin.isTTY && process.stdout.isTTY && !ctx.noInput && !process.env.CI && !process.env.SSH_CONNECTION;
     if (person && !noFlag(args, 'browser') && isCheckoutPage(r.url)) openQuietly(r.url);
   }),
