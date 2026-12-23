@@ -114,7 +114,7 @@ curl -X POST "$PT_API_URL/v1/billing/auto-topup" -H "Authorization: Bearer $PT_T
 | Threshold | More than $0 |
 | Target | At least $10 above the threshold |
 | One charge | $5 to $2,000 |
-| Any 24 hours | At most 6 attempts and $2,000 charged |
+| Charges started in the last 24 hours | At most 6 attempts and $2,000, checked before a new one starts. A delayed charge can be taken later |
 | Between attempts | At least 15 minutes |
 
 Auto top-up needs a saved card under **Payment methods**. Send `{"enabled": false}`, or run `pt billing auto-topup --off`, to turn auto top-up off.

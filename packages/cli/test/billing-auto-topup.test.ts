@@ -9,7 +9,7 @@ const off = {
   available: true, daily_cap_usd: 2000, charged_24h_usd: 0, paused_until: null, min_usd: 5, max_usd: 2000, min_gap_usd: 10,
 };
 let server: ReturnType<typeof Bun.serve>;
-let posts: unknown[] = [], account: any, cards: any[], refuse = 0, answer: any;
+let posts: unknown[] = [], account: any, cards: any[], refuse = 0, code = '', answer: any;
 
 beforeAll(() => {
   server = Bun.serve({ port: 0, async fetch(req) {
@@ -19,13 +19,13 @@ beforeAll(() => {
     if (p !== '/v1/billing/auto-topup' || req.method !== 'POST') return new Response(null, { status: 404 });
     const body = await req.json();
     posts.push(body);
-    if (refuse) return Response.json({ error: 'the target balance must be at least $10 above the threshold', code: 'bad_request' }, { status: refuse });
+    if (refuse) return Response.json({ error: 'the target balance must be at least $10 above the threshold', code }, { status: refuse });
     return Response.json({ ok: true, auto_topup: { ...off, ...body, payment_method: visa, ...answer } });
   } });
 });
 afterAll(() => server?.stop(true));
 beforeEach(() => {
-  posts = []; refuse = 0; answer = {};
+  posts = []; refuse = 0; code = 'bad_request'; answer = {};
   account = { balance_usd: 80, auto_topup: off };
   cards = [{ id: 'pm_1', ...visa, last4: '1111', is_default: false }, { id: 'pm_2', ...visa, is_default: true }];
 });
@@ -68,7 +68,7 @@ test('without a terminal, turning it on needs --yes, and the refusal says what i
   const r = await pt(...ON, '--yes');
   expect(r.err).toBe(`When a check finds the balance below $10, it may charge a saved card, without asking, to bring the balance back to $50.
 The card is the one set for auto top-up at the time of the charge, which can differ from your default card. For now that is visa ending 4242.
-One charge is $5 to $2000. In any 24 hours at most $2000 is charged, and $2000 of that is left now.
+One charge is $5 to $2000. A new charge has to fit a limit of $2000 for charges started in the last 24 hours ($2000 left now), and a delayed one can be taken later.
 The monthly usage limit does not limit these charges.
 `);
   expect([r.code, JSON.parse(r.out).enabled, posts]).toEqual([0, true, [{ enabled: true, threshold_usd: 10, target_usd: 50 }]]);
@@ -84,13 +84,14 @@ test('on a terminal it asks, and only a yes turns it on', async () => {
 
 test('below the threshold it says what the next check may charge, as the API counts it, and never that a charge is certain', async () => {
   const cases = [
-    [3.2, {}, 'The balance is $3.20 now. As things are now, the next check may charge about $46.80. That is an estimate: the balance and the last 24 hours change, and the limit is $2000 in any 24 hours.'],
+    [3.2, {}, 'The balance is $3.20 now. As things are now, the next check may charge about $46.80. That is an estimate: the balance and the last 24 hours change.'],
     [3.201999, {}, 'may charge about $46.80.'],                                               // the API rounds up to a cent
     [-5000, {}, 'The balance is -$5000 now. As things are now, the next check may charge about $2000. That'],
-    [3.2, { charged_24h_usd: 1980 }, '$20 of that is left now.'], [3.2, { charged_24h_usd: 1980 }, 'may charge about $20. That is an estimate'],
+    [3.2, { charged_24h_usd: 1980 }, '($20 left now)'], [3.2, { charged_24h_usd: 1980 }, 'may charge about $20. That is an estimate'],
     [3.2, { charged_24h_usd: 1996 }, 'Too little of the 24-hour limit is left for a charge'],
     [3.2, { daily_cap_usd: null }, 'There is no limit for 24 hours.'],
-    [3.2, { charged_24h_usd: undefined }, 'at most $2000 is charged.'],
+    [3.2, { daily_cap_usd: undefined, charged_24h_usd: undefined, available: undefined }, 'The limit for 24 hours, and what is left of it, could not be checked.'],
+    [3.2, { charged_24h_usd: undefined }, '(what is left could not be checked)'],
     [3.2, { available: false }, 'switched off on this server: the settings are saved, and nothing is charged while that is so.'],
   ] as const;
   for (const [balance, status, says] of cases) {
@@ -118,7 +119,12 @@ test('an answer that is not all of what was asked for is an error, on and off', 
   }
   refuse = 502;   // the API can fail after it saved
   const r = await pt(...on);
-  expect([r.code, r.err.includes('automatic charging may already be on')]).toEqual([1, true]);
+  expect([r.code, r.err.includes('automatic charging may already be on: (502) the target'), r.err.includes('[bad_request]')]).toEqual([1, true, true]);
+  refuse = 409; code = 'auto_topup_on_hold';   // so can a hold that lands meanwhile
+  const held = await pt(...on);
+  expect([held.code, held.err.includes('✗ (409) '), held.err.includes('[auto_topup_on_hold] The settings may have been saved'), held.err.includes('`pt billing auto-topup` shows how it is, and `pt billing auto-topup --off` turns it off')]).toEqual([1, true, true, true]);
+  code = 'conflict';   // any other refusal comes before the save
+  expect((await pt(...on)).err).not.toContain('may have been saved');
 }, 60_000);
 
 test('the amounts are sent as typed, cents too', async () => {

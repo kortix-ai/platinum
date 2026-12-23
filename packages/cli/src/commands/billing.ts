@@ -142,12 +142,14 @@ async function topupCard(ctx: Ctx, chosen: any): Promise<string> {
 function topupTerms(a: any, card: string, threshold: number, target: number): string {
   const t = a.auto_topup, balance = Number(a.balance_usd), cap = t.daily_cap_usd;
   const left = typeof cap === 'number' && typeof t.charged_24h_usd === 'number' ? Math.max(cap - t.charged_24h_usd, 0) : undefined;
-  const day = typeof cap === 'number' ? ` In any 24 hours at most ${usd(cap)} is charged${left === undefined ? '' : `, and ${usd(left)} of that is left now`}.`
-    : cap === null ? ' There is no limit for 24 hours.' : '';   // absent when the API could not look it up
+  // The API adds up the charges it started in the last 24 hours before it starts one. It does not look at when money is taken.
+  const day = cap === null ? 'There is no limit for 24 hours.'
+    : typeof cap !== 'number' ? 'The limit for 24 hours, and what is left of it, could not be checked.'   // the API leaves it out when its lookup failed
+    : `A new charge has to fit a limit of ${usd(cap)} for charges started in the last 24 hours (${left === undefined ? 'what is left could not be checked' : `${usd(left)} left now`}), and a delayed one can be taken later.`;
   const lines = [
     `When a check finds the balance below ${usd(threshold)}, it may charge a saved card, without asking, to bring the balance back to ${usd(target)}.`,
     `The card is the one set for auto top-up at the time of the charge, which can differ from your default card. For now that is ${card}.`,
-    `One charge is ${usd(t.min_usd)} to ${usd(t.max_usd)}.${day}`,
+    `One charge is ${usd(t.min_usd)} to ${usd(t.max_usd)}. ${day}`,
     'The monthly usage limit does not limit these charges.',
   ];
   if (t.available === false) lines.push('Automatic charges are switched off on this server: the settings are saved, and nothing is charged while that is so.');
@@ -155,7 +157,7 @@ function topupTerms(a: any, card: string, threshold: number, target: number): st
     // As the API does it: up to a whole cent, and nothing at all when less than its smallest charge is left for the day.
     const need = Math.ceil(Math.round(Math.min(Math.max(target - balance, t.min_usd), t.max_usd) * 1e6) / 1e4) / 100;
     const next = left !== undefined && left < Math.max(t.min_usd, 0.5) ? 'Too little of the 24-hour limit is left for a charge; one may follow when more of it is free.'
-      : `As things are now, the next check may charge about ${usd(Math.min(need, left ?? need))}. That is an estimate: the balance and the last 24 hours change${typeof cap === 'number' ? `, and the limit is ${usd(cap)} in any 24 hours` : ''}.`;
+      : `As things are now, the next check may charge about ${usd(Math.min(need, left ?? need))}. That is an estimate: the balance and the last 24 hours change.`;
     lines.push(`The balance is ${usd(balance)} now. ${next}`);
   }
   return lines.join('\n');
@@ -166,8 +168,11 @@ async function saveTopup(ctx: Ctx, want: { enabled: boolean; threshold_usd?: num
   const unsure = `the saved settings could not be confirmed; automatic charging may ${want.enabled ? 'already' : 'still'} be on`;
   const hint = '`pt billing auto-topup` shows how it is, and `pt billing auto-topup --off` turns it off';
   const r = await ctx.client.post('/v1/billing/auto-topup', want).catch((e: any) => {
+    const said = termSafe(`${e?.status ? `(${e.status}) ` : ''}${e?.message ?? e}${e?.code ? ` [${e.code}]` : ''}`);
+    // A hold can land while the API saves: it refuses then, and keeps the settings for when the hold is lifted.
+    if (e?.code === 'auto_topup_on_hold') throw new CliError(`${said} The settings may have been saved, and would apply once the hold is lifted`, hint);
     if (e?.status >= 400 && e.status < 500) throw e;   // refused. Anything else can come after the settings were saved
-    throw new CliError(`${unsure} (${termSafe(e?.message ?? e)})`, hint);
+    throw new CliError(`${unsure}: ${said}`, hint);
   });
   const saved = r?.auto_topup;
   if (saved) render(saved, ctx.output);
