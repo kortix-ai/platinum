@@ -891,14 +891,18 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id: cid, deleted: true });
   })
 
-  // Repo picker: list what this connection can reach.
+  // Repo picker: what this connection can reach, a page at a time. `q` keeps the names that hold it.
   .get('/connections/:cid/repos', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     const cid = c.req.param('cid');
     const [conn] = await db.select().from(gitConnections).where(and(eq(gitConnections.id, cid), orgScope(auth, gitConnections), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
     if (!conn) return c.json({ error: 'connection not found' }, 404);
-    try { return c.json({ repos: await connectionRepos(conn) }); }
+    const ask = z.object({ q: z.string().trim().optional(), cursor: z.coerce.number().int().min(1).max(100_000).optional() }).parse(c.req.query());
+    try {
+      const { repos, next } = await connectionRepos(conn, ask);
+      return c.json({ repos, next_cursor: next && String(next) });
+    }
     catch (e: any) { return c.json({ error: `could not list repos: ${String(e?.message ?? e)}`, code: 'github_error' }, 502); }
   })
 

@@ -1055,12 +1055,21 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     { const no = refuseOAuth(c as any, 'revoking an invite'); if (no) return no; }
     const auth = c.get('auth');
     if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
-    const deleted = await dbGlobal.delete(bauthInvitation).where(and(
+    const mine = and(
       eq(bauthInvitation.id, c.req.param('id')),
       eq(bauthInvitation.organizationId, auth.orgId),
-    )).returning({ id: bauthInvitation.id });
-    // Another org's invite id reads as absent, as on PATCH below.
-    if (!deleted.length) return c.json({ error: 'invite not found', code: 'invite_not_found' }, 404);
+    );
+    // Only a pending invite, in the statement that removes it: an accept that lands first keeps its record, and one
+    // that lands second finds no invite. An expired one is still pending, and the dashboard offers to revoke it.
+    // Not moveInvitation: a revoked invite leaves the org's list, and 'cancelled' would stay in it.
+    const deleted = await dbGlobal.delete(bauthInvitation).where(and(mine, eq(bauthInvitation.status, 'pending')))
+      .returning({ id: bauthInvitation.id });
+    if (!deleted.length) {
+      const [now] = await dbGlobal.select({ status: bauthInvitation.status }).from(bauthInvitation).where(mine).limit(1);
+      // Another org's invite id reads as absent, as on PATCH below.
+      if (!now) return c.json({ error: 'invite not found', code: 'invite_not_found' }, 404);
+      return c.json({ error: `invite already ${now.status}`, code: 'invite_not_pending' }, 409);
+    }
     await audit(c, 'org.invite_revoked', { resourceType: 'invite', resourceId: c.req.param('id'), sync: true });
     return c.json({ ok: true });
   })
