@@ -1,6 +1,6 @@
 // `pt sandbox ps` and `pt sandbox logs`: what they ask for, what they print, and what a sandbox with no log file says.
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { lastLines } from '../src/commands/sandbox';
@@ -11,7 +11,8 @@ const now = Math.floor(Date.now() / 1000);
 const proc = (over: object) => ({ handle: 'p_00000000000000a1', pid: 7, cmd: ['sh', '-c', 'npm run dev'], started_at: now - 150, running: true, exit_code: 0, exited_at: 0, pty: false, timed_out: false, stdout_len: 3, stderr_len: 0, ...over });
 let server: ReturnType<typeof Bun.serve>;
 let calls: string[] = [];
-let answers: Record<string, { status?: number; body: unknown }> = {};
+type Answer = { status?: number; body: unknown };
+let answers: Record<string, Answer | ((u: URL) => Answer)> = {};
 const home = mkdtempSync(join(tmpdir(), 'pt-sandbox-process-'));
 
 beforeAll(() => {
@@ -19,7 +20,7 @@ beforeAll(() => {
     const u = new URL(req.url);
     if (!u.pathname.startsWith('/v1/')) return new Response('');
     calls.push(`${req.method} ${u.pathname}${u.search}`);
-    const a = answers[u.pathname];
+    const given = answers[u.pathname], a = typeof given === 'function' ? given(u) : given;
     return a ? Response.json(a.body, { status: a.status ?? 200 }) : Response.json({ error: 'no such route' }, { status: 404 });
   } });
 });
@@ -95,6 +96,36 @@ test('a reader of one stream that leaves does not cut the other short', async ()
     const p = Bun.spawn(['bash', '-c', `exec 4>&1; ${line}`, '-', process.execPath, MAIN, 'sandbox', 'logs', SBX, '--process', HANDLE], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: env() });
     expect((await new Response(p.stdout).text()).trim().split(/\s+/).map(Number)).toEqual([0, size]);
   }
+}, 30_000);
+
+// A sandbox set to keep more than the 4 MiB one read returns. `written` can grow between two reads.
+const MAX = 4 * 1024 * 1024, PROC = `/v1/sandboxes/${SBX}/processes/${HANDLE}`;
+function bigBuffer(written: () => Buffer, keeps = Infinity) {
+  answers[PROC] = () => ({ body: proc({ handle: HANDLE, running: false, stdout_len: written().length, stderr_len: 0 }) });
+  answers[`${PROC}/logs`] = (u) => {
+    const all = written(), asked = Number(u.searchParams.get('stdout_offset') ?? 0), from = Math.max(asked, all.length - keeps);
+    const bytes = all.subarray(from, from + MAX);
+    return output({ stdout: bytes.toString('base64'), stdout_offset: from + bytes.length, stdout_dropped: from - asked, stderr: '', stderr_offset: 0, running: false, drained: true });
+  };
+}
+const long = (size: number, end: string) => Buffer.concat([Buffer.alloc(size, 'x'.repeat(63) + '\n'), Buffer.from(end)]);
+
+test('more output than one read returns is read to its end before the last lines are cut', async () => {
+  const all = long(2 * MAX, 'before last\nlast\n');
+  bigBuffer(() => all);
+  expect((await pt('logs', SBX, '--process', HANDLE, '--tail', '2')).out).toBe('before last\nlast\n');
+  expect((await pt('logs', SBX, '--process', HANDLE)).out.length).toBe(all.length);
+  // It writes on between two reads, and the buffer rolls over: what is printed is one piece, and the rest is counted.
+  let reads = 0;
+  bigBuffer(() => (reads++ ? all : all.subarray(0, MAX + 10)), MAX + 100);
+  const r = await pt('logs', SBX, '--process', HANDLE);
+  expect([r.out.length, r.err]).toEqual([MAX + 100, `[… the first ${all.length - MAX - 100} bytes of stdout are no longer kept …]\n`]);
+}, 30_000);
+
+test.if(existsSync('/dev/full'))('logs fails when what it says cannot be written', async () => {
+  answers[`${PROC}/logs`] = output({ stdout: '', stderr: '' });
+  const p = Bun.spawn(['bash', '-c', '"$@" 2>/dev/full', '-', process.execPath, MAIN, 'sandbox', 'logs', SBX, '--process', HANDLE], { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore', env: env() });
+  expect(await p.exited).toBe(1);
 }, 30_000);
 
 test('the last lines are cut byte for byte, with or without a newline at the end', () => {
