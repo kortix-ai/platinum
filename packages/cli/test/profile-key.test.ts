@@ -236,3 +236,14 @@ test('--api-url and --apiUrl are one flag', async () => {
   for (const args of [['--apiUrl', url], ['--api-url', url, '--apiUrl', url]]) expect((await pt(['whoami', '--profile', 'side', ...args], { PLATINUM_API_URL: 'http://127.0.0.1:9' })).code).toBe(0);
   expect(keys).toEqual([SIDE, SIDE]);
 }, 30_000);
+
+test('--quiet and --debug more than once: the same thing is said once, and after --no-x the last one counts', async () => {
+  const note = 'authenticated as', table = ['whoami', '--profile', 'side', '-o', 'table'];
+  for (const [args, quiet] of [[['-q', '--quiet'], true], [['--no-quiet', '--quiet'], true], [['--quiet', '--no-quiet'], false], [['--no-quiet', '-q', '--no-quiet'], false]] as [string[], boolean][]) {
+    expect({ args, quiet: !(await pt([...table, ...args])).err.includes(note) }).toEqual({ args, quiet });
+  }
+  for (const [args, debug] of [[['--debug', '--debug'], true], [['--no-debug', '--debug'], true], [['--debug', '--no-debug'], false]] as [string[], boolean][]) {
+    expect({ args, debug: (await pt([...table, ...args])).err.includes('[debug]') }).toEqual({ args, debug });
+  }
+  expect((await pt([...table, '--quiet', '--quiet=false'])).err).toContain('--quiet was given more than once, with different values');
+}, 30_000);

@@ -6,7 +6,7 @@ import { envToken, getToken, storedToken } from './auth';
 import { makeClient, type Client } from './client';
 
 export class CliError extends Error {
-  constructor(message: string, public hint?: string) { super(message); this.name = 'CliError'; }
+  constructor(message: string, public hint?: string, public exitCode = 1) { super(message); this.name = 'CliError'; }
 }
 
 export interface GlobalArgs {
@@ -20,12 +20,14 @@ export interface GlobalArgs {
 
 /** citty reads a flag given more than once as a list, which no reader of a global flag expects: a list of profiles names
  *  no profile, and its settings were dropped. The same value again (a wrapper and its caller both pass it) is that value,
- *  put back into `a` for the commands that read the flag there; different values are refused. */
+ *  put back into `a` for the commands that read the flag there; different values are refused. After --no-x, --x is a change
+ *  of mind: the last one counts, as in flags.ts. */
 function once(a: Record<string, unknown>, name: string): unknown {
-  const v = a[name], camel = a[name.replace(/-(\w)/g, (_, c) => c.toUpperCase())];   // --apiUrl is read as --api-url
-  const given = [v, camel ?? v].flat();
+  const v = a[name], camel = name.replace(/-(\w)/g, (_, c) => c.toUpperCase());
+  const given = [v, ...(camel !== name && a[camel] !== undefined ? [a[camel]] : [])].flat();   // --apiUrl is read as --api-url
+  while (given[0] === false && given.length > 1) given.shift();
   if (given.some((x) => x !== given[0])) throw new CliError(`--${name} was given more than once, with different values`, `give --${name} once`);
-  return Array.isArray(v) ? (a[name] = v[0]) : v;
+  return Array.isArray(v) ? (a[name] = given[0]) : v;
 }
 
 // Extract the global flags out of a citty-parsed args object.

@@ -70,7 +70,7 @@ export function fail(e: unknown): never {
   } else {
     process.stderr.write(paint.red('✗ ') + ((e as any)?.message ?? String(e)) + '\n');
   }
-  process.exit(1);
+  process.exit(e instanceof CliError ? e.exitCode : 1);
 }
 
 // Wrap a command body: resolve the run context (auth optional) + funnel every
@@ -104,10 +104,19 @@ export function spinner(text: string) {
   };
 }
 
+/** One line typed by a person. No answer (Ctrl-C, Ctrl-D, the end of a pipe) ends the command as a failure: readline
+ *  alone never settles then, so the command stopped in the middle and exited 0, as if it had done what was asked. */
 export async function ask(question: string): Promise<string> {
   const rl = createInterface({ input: process.stdin, output: process.stderr });
-  try { return (await new Promise<string>((res) => rl.question(question, res))).trim(); }
-  finally { rl.close(); }
+  let closed = () => {};
+  try {
+    return (await new Promise<string>((res, rej) => {
+      const none = (exitCode: number) => { rl.off('close', closed); process.stderr.write('\n'); rej(new CliError('cancelled: there was no answer', undefined, exitCode)); };
+      closed = () => none(1);
+      rl.once('SIGINT', () => none(130)).once('close', closed);
+      rl.question(question, (line) => { rl.off('close', closed); res(line); });
+    })).trim();
+  } finally { rl.close(); }   // its own close listeners must still be there: they stop it from reading and echoing keys
 }
 
 // Prompt for a value WITHOUT echoing it. Raw-mode keypress reader rather than
