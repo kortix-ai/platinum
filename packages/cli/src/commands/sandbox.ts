@@ -1039,8 +1039,11 @@ async function processLogs(ctx: Ctx, id: string, handle: string, tail: number | 
   await writeBoth([process.stdout, stdout.data], [process.stderr, Buffer.concat([Buffer.from(ctx.quiet ? '' : before), stderr.data])]);
 }
 
-/** Resolves when the reader has taken it, so that a slow one slows the stream instead of filling memory here. A write that fails ends the command: see the 'error' listeners. */
-const send = (to: NodeJS.WriteStream, data: string | Uint8Array) => new Promise<void>((done) => to.write(data, (e) => { if (!e) done(); }));
+/** Resolves when the reader has taken it, so that a slow one slows the stream instead of filling memory here. A write that fails ends the command:
+ *  in the 'error' listeners, or here on Bun 1.3, which tells the callback alone. */
+const send = (to: NodeJS.WriteStream, data: string | Uint8Array) => new Promise<void>((done, failed) => {
+  to.write(data, (e?: NodeJS.ErrnoException | null) => (!e ? done() : e.code === 'EPIPE' ? process.exit(0) : failed(e)));
+});
 
 async function followProcess(ctx: Ctx, id: string, handle: string, tail: number | undefined): Promise<void> {
   const p = new ProcessHandle(sdk(ctx), id, handle);

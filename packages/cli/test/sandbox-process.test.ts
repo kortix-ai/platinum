@@ -1,6 +1,7 @@
 // `pt sandbox ps` and `pt sandbox logs`: what they ask for, what they print, and what a sandbox with no log file says.
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { closeSync, existsSync, mkdtempSync, openSync, rmSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { lastLines } from '../src/commands/sandbox';
@@ -21,7 +22,7 @@ beforeAll(() => {
     if (!u.pathname.startsWith('/v1/')) return new Response('');
     calls.push(`${req.method} ${u.pathname}${u.search}`);
     const given = answers[u.pathname], a = typeof given === 'function' ? given(u) : given;
-    if (typeof a?.body === 'string' || a?.body instanceof ReadableStream) return new Response(a.body, { headers: { 'content-type': 'text/event-stream' } });
+    if (typeof a?.body === 'string') return new Response(a.body, { headers: { 'content-type': 'text/event-stream' } });
     return a ? Response.json(a.body, { status: a.status ?? 200 }) : Response.json({ error: 'no such route' }, { status: 404 });
   } });
 });
@@ -293,27 +294,43 @@ test('-f -o json puts a character back together that two reads split, and only t
   ]);
 }, 30_000);
 
-// Output that never waits for the process: the CLI takes it as fast as it reads. `sent` is how far it got.
-const MIB = 1024 * 1024, WHOLE = 96 * MIB;
-let sent = 0;
-function flood(event: 'stdout' | 'stderr') {
-  sent = 0;
-  const data = Buffer.alloc(64 * 1024, 'x'.repeat(63) + '\n').toString('base64');
-  return { body: new ReadableStream({ pull(c) {
-    if (sent >= WHOLE) { c.enqueue(frame('exit', { exit_code: 0 })); c.close(); return; }
-    sent += 64 * 1024;
-    c.enqueue(frame(event, { data, offset: sent }));
-  } }, { highWaterMark: 0 }) };
-}
+// A slow reader. The CLI runs on Node here, as it does when installed: on Bun 1.3 fetch reads a whole answer at once, however slow its reader is.
+const MIB = 1024 * 1024, WHOLE = 96 * MIB, NODE = Bun.which('node')!;
+const BUILT = join(home, 'cli', 'pt.mjs');
+let sent = 0;   // how much of WHOLE the CLI took
+let onto: 'stdout' | 'stderr' = 'stdout';
+// Every request is answered with WHOLE bytes, as fast as they are read. Not Bun.serve, which on Bun 1.3 does not wait for the reader either.
+const flood = createServer((s) => {
+  let go = () => {};
+  s.on('error', () => {}); s.on('drain', () => go()); s.on('close', () => go());
+  s.once('data', async () => {
+    const data = Buffer.alloc(64 * 1024, 'x'.repeat(63) + '\n').toString('base64');
+    s.write('HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n');
+    for (sent = 0; sent < WHOLE && !s.destroyed;) {
+      sent += 64 * 1024;
+      if (!s.write(frame(onto, { data, offset: sent }))) await new Promise<void>((done) => { go = done; });
+    }
+    s.end(frame('exit', { exit_code: 0 }));
+  });
+});
+beforeAll(async () => {
+  const built = await Bun.build({ entrypoints: [MAIN], target: 'node', outdir: join(home, 'cli'), naming: 'pt.mjs' });
+  expect(built.success).toBe(true);
+  await new Promise<void>((up) => flood.listen(0, '127.0.0.1', up));
+});
+afterAll(() => { flood.close(); });
+const floodEnv = () => ({ ...env(), PLATINUM_API_URL: `http://127.0.0.1:${(flood.address() as AddressInfo).port}` });
 /** Runs `pt sandbox logs -f` with one of its outputs going into `reader`; the last line is its exit code. */
-const piped = (event: 'stdout' | 'stderr', flags: string[], reader: string) => Bun.spawn(
-  ['bash', '-c', `"$@" ${event === 'stderr' ? '2>&1 >/dev/null' : ''} | ${reader}; echo "\${PIPESTATUS[0]}"`, '-', process.execPath, MAIN, 'sandbox', 'logs', SBX, '--process', HANDLE, '-f', ...flags],
-  { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: env() });
+function piped(program: string, event: 'stdout' | 'stderr', flags: readonly string[], reader: string) {
+  onto = event; sent = 0;
+  return Bun.spawn(
+    ['bash', '-c', `"$@" ${event === 'stderr' ? '2>&1 >/dev/null' : ''} | ${reader}; echo "\${PIPESTATUS[0]}"`, '-', program, BUILT, 'sandbox', 'logs', SBX, '--process', HANDLE, '-f', ...flags],
+    { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: floodEnv() });
+}
 
 for (const [what, event, flags] of [['stdout', 'stdout', []], ['stderr', 'stderr', []], ['JSON', 'stdout', ['-o', 'json']]] as const) {
   test(`-f waits for a slow reader of ${what}, then gives it every byte`, async () => {
-    answers[`${at}/stream`] = flood(event);
-    const p = piped(event, [...flags], `{ sleep 3; tr -cd x | wc -c; }`);
+    const p = piped(NODE, event, flags, `{ sleep 3; tr -cd x | wc -c; }`);
     await Bun.sleep(2000);
     expect(sent).toBeGreaterThan(0);
     expect(sent).toBeLessThan(WHOLE / 2);   // what the pipe and the sockets hold; the rest was not asked for
@@ -322,20 +339,21 @@ for (const [what, event, flags] of [['stdout', 'stdout', []], ['stderr', 'stderr
     expect([count, code]).toEqual([WHOLE / 64 * 63 + (what === 'stdout' ? 0 : what === 'stderr' ? 1 : 2), 0]);
   }, 60_000);
 
-  test(`-f stops when the reader of ${what} leaves while it waits`, async () => {
-    answers[`${at}/stream`] = flood(event);
-    const p = piped(event, [...flags], 'sleep 2');
-    expect((await new Response(p.stdout).text()).trim()).toBe('0');
-    expect(sent).toBeLessThan(WHOLE);
+  test(`-f stops when the reader of ${what} leaves while it waits, on Node and on Bun`, async () => {
+    for (const program of [NODE, process.execPath]) {
+      const p = piped(program, event, flags, 'sleep 2');
+      expect((await new Response(p.stdout).text()).trim()).toBe('0');
+      if (program === NODE) expect(sent).toBeLessThan(WHOLE);
+    }
   }, 30_000);
 }
 
 test('Ctrl-C ends -f while it waits for its reader', async () => {
-  answers[`${at}/stream`] = flood('stdout');
+  onto = 'stdout'; sent = 0;
   const fifo = join(home, 'fifo');
   expect(Bun.spawnSync(['mkfifo', fifo]).exitCode).toBe(0);
   const fd = openSync(fifo, 'r+');   // open for reading too, and never read
-  const p = Bun.spawn([process.execPath, MAIN, 'sandbox', 'logs', SBX, '--process', HANDLE, '-f'], { stdin: 'ignore', stdout: fd, stderr: 'ignore', env: env() });
+  const p = Bun.spawn([NODE, BUILT, 'sandbox', 'logs', SBX, '--process', HANDLE, '-f'], { stdin: 'ignore', stdout: fd, stderr: 'ignore', env: floodEnv() });
   for (let last = -1; sent === 0 || sent !== last; await Bun.sleep(500)) last = sent;
   p.kill('SIGINT');
   await p.exited;
