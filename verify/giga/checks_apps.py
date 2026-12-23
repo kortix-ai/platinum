@@ -11,6 +11,7 @@ is the same listener (apps/api/src/sandboxProxy.ts). No DNS for the apps domain 
 """
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -557,12 +558,12 @@ def deploy_log(ctx):
             raise Fail("GET /metrics is not the app's CPU and memory")
 
 
-def _pt(ctx, cli, *args, **env):
+def _pt(ctx, cli, *args, stdin=None, **env):
     """`pt app ...` of this revision, signed in as this run; what it said on stderr and stdout."""
     bun = shutil.which("bun")
     if not bun:
         raise Skip("requires Bun")
-    p = subprocess.run([bun, "src/main.ts", "app", *args], cwd=cli, capture_output=True, text=True, timeout=DEPLOY_S,
+    p = subprocess.run([bun, "src/main.ts", "app", *args], cwd=cli, input=stdin, capture_output=True, text=True, timeout=DEPLOY_S,
                        env=dict(os.environ, PLATINUM_API_KEY=ctx.t.key, PLATINUM_API_URL=ctx.t.api, NO_COLOR="1", **env))
     return p.returncode, p.stderr + p.stdout
 
@@ -589,6 +590,23 @@ def cli_deploys(ctx):
         env = apps.call("GET", f"/{a['id']}")["runtime_env"]
         if code or env.get("MODE", {}).get("value") != "b" or not env.get("TOKEN", {}).get("secret"):
             raise Fail(f"pt app env --set MODE=b exited {code} and left {env}: {said[-300:]}")
+
+
+@check("apps.cli_env_secret", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_env_secret(ctx):
+    """pt app env --secret KEY reads the value from a pipe: the app gets it as it was, the other variables stay, and it is never printed."""
+    value = "giga-piped,B=2 \nline two=="
+    with _cli() as cli, apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE}, runtime_env={"MODE": {"value": "a"}})
+        apps.live(a["id"], a["deployment"]["id"])
+        code, said = _pt(ctx, cli, "env", a["id"], "--secret", "KEY", "--wait", stdin=value + "\n")
+        env = apps.call("GET", f"/{a['id']}")["runtime_env"]
+        if code or env != {"MODE": {"secret": False, "value": "a"}, "KEY": {"secret": True}} or "giga-piped" in said:
+            raise Fail(f"pt app env --secret KEY exited {code} and left {sorted(env)}: {said[-300:]}")
+        code, said = _pt(ctx, cli, "exec", a["id"], "--", "sh", "-c", 'printf %s "$KEY" | sha256sum')
+        ctx.metric("apps_cli_piped_secret_as_it_was", int(hashlib.sha256(value.encode()).hexdigest() in said))
+        if code or hashlib.sha256(value.encode()).hexdigest() not in said:
+            raise Fail(f"the app's KEY is not the piped value: exit {code}, {said[-300:]}")
 
 
 @check("apps.cli_exec", "lifecycle", kind="correctness", cost="light", serial=True)

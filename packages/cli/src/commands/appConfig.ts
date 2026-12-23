@@ -79,7 +79,7 @@ export function readAppFile(dir: string): AppFile {
   }
 
   const secret = (path: string[], what: string) => new CliError(`${where(path)}${what}`,
-    'the file is committed with the code. Set a secret on the app: `pt app env APP_ID --secret KEY=value`, or --secret on its first deploy. A variable that only looks like one goes with `pt app env APP_ID --set`');
+    'the file is committed with the code. Set a secret on the app: `pt app env APP_ID --secret KEY`, which asks for the value, or --secret on its first deploy. A variable that only looks like one goes with `pt app env APP_ID --set`');
   for (const [key, value] of Object.entries(all)) {
     if (key === 'env') {
       if (value === null || typeof value !== 'object' || Array.isArray(value) || value instanceof Date) throw new CliError(`${where([key])}env must be a table: [env]`);

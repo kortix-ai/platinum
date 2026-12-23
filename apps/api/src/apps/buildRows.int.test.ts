@@ -53,12 +53,12 @@ const events = (commandId: string) => rig.until('its event', async () => {
 });
 const done = async (id: string) => { await rig.call('DELETE', `/${id}`); await rig.settled(id, 30_000); };
 
-/** A repository deployed with the org's token. A commit named as the ref needs no answer from the git server. */
+/** A repository deployed with the org's token. A commit named as the ref needs no answer from the git server, and an address that names no repository none from GitHub's API. */
 const repository = async (pat: string) => {
   const { encryptJson } = await import('../secrets');
   const id = `gc_${rig.org}`, token = pg.json(encryptJson({ pat }) as any);
   await pg`INSERT INTO git_connections (id, org_id, provider, kind, token_enc) VALUES (${id}, ${rig.org}, 'github', 'pat', ${token}) ON CONFLICT (id) DO UPDATE SET token_enc = excluded.token_enc`;
-  return { kind: 'git', repo: 'http://127.0.0.1:9/repo', ref: 'a'.repeat(40), connection_id: id };
+  return { kind: 'git', repo: 'https://github.com/acme', ref: 'a'.repeat(40), connection_id: id };
 };
 
 const LOGS = `STEP 1\nusing ${SECRET} in plain-visible-1\nE: no package ${SECRET}\nwhile running runtime: exit status 100\n`;

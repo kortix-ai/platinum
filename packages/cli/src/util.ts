@@ -116,7 +116,7 @@ export async function ask(question: string): Promise<string> {
 // The echo goes off BEFORE the question is written, or what is typed the moment
 // it appears still shows; and it comes back on every way out.
 export async function promptHidden(question: string): Promise<string> {
-  const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };
+  const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void; isRaw?: boolean };
   const hide = (on: boolean) => { try { stdin.setRawMode?.(on); } catch { /* not a TTY, or not any more */ } };
   let buf = '';
   return await new Promise<string>((resolve, reject) => {
@@ -130,7 +130,10 @@ export async function promptHidden(question: string): Promise<string> {
     const onError = (e: Error) => finish(() => reject(e));
     const onEnd = () => finish(() => reject(new CliError('cancelled')));               // the terminal went away
     const onData = (chunk: Buffer) => {
-      for (const ch of chunk.toString('utf8')) {
+      const text = chunk.toString('utf8');
+      // The first line of a pasted key is not the key.
+      if (/[\r\n]+[^\r\n]/.test(text)) return finish(() => reject(new CliError('that is more than one line, so none of it was used', 'pipe a value of several lines instead')));
+      for (const ch of text) {
         if (ch === '\r' || ch === '\n') return finish(() => resolve(buf));
         if (ch === '\u0004') return finish(() => resolve(buf));                      // Ctrl-D
         if (ch === '\u0003') return finish(() => reject(new CliError('cancelled'))); // Ctrl-C
@@ -140,6 +143,7 @@ export async function promptHidden(question: string): Promise<string> {
       }
     };
     hide(true);
+    if (!stdin.isRaw) return reject(new CliError('this terminal cannot hide what is typed, so nothing was asked', 'pipe the value instead'));
     try {
       process.stderr.write(question);
       stdin.on('data', onData).on('error', onError).on('end', onEnd);

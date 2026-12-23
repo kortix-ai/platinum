@@ -47,3 +47,17 @@ dbTest('an installation is connected once, and who did it is on the row and in t
   expect([...await pg`SELECT action, actor_user_id, resource_id FROM audit_events WHERE org_id = ${org}`])
     .toEqual([{ action: 'git_connection.create', actor_user_id: USER, resource_id: rows[0]!.id }]);
 });
+
+dbTest('several windows finishing at once leave one connection', async () => {
+  const held = await pg.reserve();
+  try {
+    // Reads pass and writes wait, so each has looked before any has added.
+    await held`BEGIN`;
+    await held`LOCK TABLE git_connections IN EXCLUSIVE MODE`;
+    const all = Promise.all(Array.from({ length: 4 }, finish));
+    for (const by = Date.now() + 5000; Number((await pg`SELECT count(*) AS n FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE NOT l.granted AND a.datname = current_database()`)[0]!.n) < 4 && Date.now() < by;) await Bun.sleep(10);
+    await held`COMMIT`;
+    expect((await all).map((r) => r.status)).toEqual([200, 200, 200, 200]);
+    expect(await live()).toHaveLength(1);
+  } finally { await held`ROLLBACK`.catch(() => {}); held.release(); }
+});
