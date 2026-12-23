@@ -1,0 +1,72 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-runner-runs-logs",
+  "pr": 4865,
+  "commit": "8cb685ce67aa2425b2d3d0e3c04131f989baee6f",
+  "claim": "pt runner runs lists the organization's workflow runs: 6 of 6 on Dev in 7 days. pt runner logs prints a job's log, 154 lines of one Dev job.",
+  "metrics": [
+    {
+      "name": "runs of the last 7 days that pt runner runs listed",
+      "unit": "runs",
+      "before": 0,
+      "after": 6,
+      "n": 6,
+      "where": "dev",
+      "source": "cli.runner_runs, run 20261223T114320-caf00d; before is run 20261223T114320-3bcf16, with the CLI source of main at e5e683184: unknown command \"runs\""
+    },
+    {
+      "name": "lines of a finished job's log that pt runner logs printed",
+      "unit": "lines",
+      "before": 0,
+      "after": 154,
+      "n": 1,
+      "where": "dev",
+      "source": "cli.runner_runs, run 20261223T114320-caf00d; before is run 20261223T114320-3bcf16, with the CLI source of main at e5e683184: unknown command \"runs\""
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_runner_runs.py::cli.runner_runs",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_runs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run 20261223T114320-3bcf16, with the CLI source of main at e5e683184: unknown command \"runs\" for \"pt runner\""
+    },
+    {
+      "id": "packages/cli/test/runner-runs.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/runner-runs.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "8cb685ce67aa2425b2d3d0e3c04131f989baee6f",
+      "result": "pass",
+      "detail": "6 runs and one 154-line log; a URL with another run number was refused, and a search without a match exited 1",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_runs, run 20261223T114320-caf00d"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a log over 8 MiB on Dev",
+      "why": "Dev has none. The same check passed on a local server with ?tail=1 and GitHub faked (run 20261223T114326-8e0d72, 83886 lines kept), and both the new and the old answer of the API are covered by a mock"
+    },
+    {
+      "what": "an earlier attempt of a run, and the list when GitHub did not report runs",
+      "why": "tested only against a mock"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. The API and the dashboard are unchanged."
+}
