@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-browser-extension",
+  "pr": 4877,
+  "commit": "f568279cddeac32ae243b8c063d53b5d569cd408",
+  "claim": "pt browser extension uploads, lists, shows and deletes an organization's Chrome extensions: 4 of 4 commands worked on Development, where the CLI before it has none.",
+  "metrics": [
+    {
+      "name": "pt browser extension commands that worked against Development",
+      "unit": "commands",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "dev",
+      "source": "upload, list, get and rm run with bun packages/cli/src/main.ts; before is main at 24dbc80bf, which has no such command"
+    }
+  ],
+  "tests": [
+    {
+      "id": "packages/cli/test/browser-extension.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/browser-extension.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 24dbc80bf: 0 pass, 6 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "f568279cddeac32ae243b8c063d53b5d569cd408",
+      "result": "pass",
+      "detail": "With throwaway extensions, deleted after: upload with a name and with an allowed permission, list, a second page, get, rm. The API refused debugger, manifest version 2, an 11 MiB file and a deleted id, and the CLI printed its message and code.",
+      "source": "bun packages/cli/src/main.ts browser … with PLATINUM_API_URL=https://api-dev.platinum.dev, 2026-12-23"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the CLI commands",
+      "why": "browsers.extensions already covers the API routes on every release; the CLI was run by hand on Development"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    }
+  ],
+  "rollback": "Revert the commit. The API is unchanged."
+}
