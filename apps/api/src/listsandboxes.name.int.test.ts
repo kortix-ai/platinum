@@ -1,23 +1,12 @@
 // GET /v1/sandboxes?name= — the sandbox of exactly that name, in the caller's org and in every region the list covers.
-//
-// Run this file on its own (CI: xargs -n1 bun test): it mocks ./config.
-import { expect, beforeAll, afterAll, afterEach, mock } from 'bun:test';
+import { expect, beforeAll, afterAll, afterEach } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { and, eq, sql as sqlExpr } from 'drizzle-orm';
 
-process.env.PT_REGION = 'eu-west';
+process.env.PT_REGION = 'eu-west';   // read when cpRegion loads, so before any import below
 process.env.PT_REGIONAL_API = '1';
-let bothRegions = false;
-const config = await import('./config');
-mock.module('./config', () => ({ ...config,
-  orgGrantedRegions: () => (bothRegions ? ['us-east'] : []),
-  orgMayUseRegion: (_org: string, region: string) => region === 'eu-west' || bothRegions,
-  cfgJson: (key: string) => (key === config.K.REGIONS ? {
-    'eu-west': { label: 'EU', datacenters: ['eu-west'] },
-    'us-east': { label: 'US', datacenters: ['us-east'], api_origin: 'https://us.example.test' },
-  } : config.cfgJson(key)),
-}));
+const { __setConfigValueForTest, K } = await import('./config');
 const { dbTest, intPg, DB_READY } = await import('./test/integration');
 const { makeOrg, makeTemplate, makeSandbox, cleanupOrg } = await import('./test/factories');
 const { sandboxesRoute, sandboxPage } = await import('./api/sandboxes');
@@ -39,6 +28,13 @@ const app = as(() => orgId);
 const list = async (query: string, on = app) => {
   const res = await on.request(`/v1/sandboxes?${query}`);
   return { status: res.status, body: await res.json() as any };
+};
+const bothRegions = (on = true) => {
+  __setConfigValueForTest(K.REGIONS, {
+    'eu-west': { label: 'EU', datacenters: ['eu-west'] },
+    'us-east': { label: 'US', datacenters: ['us-east'], api_origin: 'https://us.example.test' },
+  });
+  __setConfigValueForTest(K.ORG_OVERRIDES, on ? { [orgId]: { regions: ['us-east'] } } : {});
 };
 const ids = (rows: any[]) => rows.map((r) => r.id);
 
@@ -63,8 +59,8 @@ beforeAll(async () => {
   await named('usWeb', us, 'web');
   await named('usOnly', us, 'us-only');
 });
-afterEach(() => { globalThis.fetch = realFetch; bothRegions = false; });
 const realFetch = globalThis.fetch;
+afterEach(() => { globalThis.fetch = realFetch; bothRegions(false); });
 afterAll(async () => {
   if (!pg) return;
   for (const org of [orgId, other, us]) {
@@ -102,7 +98,7 @@ dbTest('narrows the other filters, and a key confined to one sandbox', async () 
 });
 
 dbTest('a blank or overlong name is refused, not read as no filter, and no region is asked', async () => {
-  bothRegions = true;
+  bothRegions();
   let asked = 0;
   globalThis.fetch = (async () => { asked++; return Response.json({ rows: [], total: 0, has_more: false }); }) as any;
   for (const bad of ['', '%20%20', 'x'.repeat(64)]) {
@@ -116,7 +112,7 @@ dbTest('a blank or overlong name is refused, not read as no filter, and no regio
 });
 
 dbTest('each region filters before the merge: the forwarded request carries the name', async () => {
-  bothRegions = true;
+  bothRegions();
   const asked: string[] = [];
   const there = as(() => us);
   globalThis.fetch = (async (url: string, init: any) => {
