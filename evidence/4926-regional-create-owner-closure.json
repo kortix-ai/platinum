@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "regional-create-owner-closure",
   "pr": 4926,
-  "commit": "38ff2467511b85937a3bf441cd1f12067b073e1c",
+  "commit": "653a9e5fc099047ea39c35672e34a19f5137b971",
   "claim": "Home-region org erasure closes foreign regional create fences through the owning control plane and refuses misdirected peers with HTTP 409.",
   "metrics": [
     {
@@ -11,9 +11,9 @@
       "before": 1,
       "after": 0,
       "n_before": 2,
-      "n_after": 2,
+      "n_after": 3,
       "where": "local",
-      "source": "Bun 1.4.2: DATABASE_URL=postgres://platinum_admin:***@127.0.0.1:5432/platinum_test bun --no-env-file test src/regionalCreateClosure.int.test.ts with fencedNativeCreate.ts reverted to origin/main (1 pass, 1 fail) and at 38ff24675 (2 pass, 0 fail); logs /tmp/k5902-without-change.log and /tmp/k5902-regionalCreateClosure.int.test.ts.log."
+      "source": "Bun 1.4.2: DATABASE_URL=postgres://platinum_admin:***@127.0.0.1:5432/platinum_test bun --no-env-file test src/regionalCreateClosure.int.test.ts with fencedNativeCreate.ts reverted to origin/main (1 pass, 2 fail) and at 653a9e5fc (3 pass, 0 fail); logs /tmp/k5902-without-change3.log and /tmp/k5902-r5.log."
     },
     {
       "name": "misdirected_peer_closure_http_status",
@@ -31,7 +31,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin:***@127.0.0.1:5432/platinum_test bun 1.4.2 --no-env-file test src/regionalCreateClosure.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With fencedNativeCreate.ts reverted to origin/main, the home erasure case failed: Expected \"closing\" Received \"active\" (1 pass, 1 fail); restored: 2 pass, 0 fail."
+      "without_change": "With fencedNativeCreate.ts reverted to origin/main, the home erasure and closure-evidence cases failed (1 pass, 2 fail); restored at 653a9e5fc: 3 pass, 0 fail."
     },
     {
       "id": "apps/api/src/regionalCreateFence.int.test.ts",
@@ -58,9 +58,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "38ff2467511b85937a3bf441cd1f12067b073e1c",
-      "detail": "Local real HTTP owner closure route, PostgreSQL and two Bun server processes: wrong credential 401, misdirected peer 409 wrong_region with zero rows, resource-lock contention, repeated closure, unavailable-owner erasure retry. Local synthetic proof, not shared Dev or pre-prod.",
-      "source": "cd apps/api && DATABASE_URL=postgres://platinum_admin:***@127.0.0.1:5432/platinum_test bun 1.4.2 --no-env-file test src/regionalCreateClosure.int.test.ts; /tmp/k5902-regionalCreateClosure.int.test.ts.log at 38ff24675; python3 /tmp/k5902-dynamic-run.py",
+      "commit": "653a9e5fc099047ea39c35672e34a19f5137b971",
+      "detail": "Local real HTTP owner closure route, independent migrated regional PostgreSQL databases and two Bun server processes: wrong credential 401, misdirected peer 409 wrong_region with zero rows, bigint overflow 400, resource-lock contention, closure evidence mismatch refusal, repeated closure, unavailable-owner erasure retry. Local synthetic proof, not shared Dev or pre-prod.",
+      "source": "cd apps/api && DATABASE_URL=postgres://platinum_admin:***@127.0.0.1:5432/platinum_test bun 1.4.2 --no-env-file test src/regionalCreateClosure.int.test.ts; /tmp/k5902-r5.log at 653a9e5fc; /tmp/k5902-dynamic-run.py",
       "result": "pass"
     }
   ],
