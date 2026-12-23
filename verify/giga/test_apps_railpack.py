@@ -71,6 +71,12 @@ class NotEnrolled(unittest.TestCase):
         with self.assertRaisesRegex(Fail, "not built with nixpacks alone"):
             run({"status": "live"}, "clone ok\nsome other builder\n")
 
+    def test_an_earlier_attempt_without_nixpacks_does_not_excuse_another_final_error(self):
+        # A deploy retries: the log may hold attempt 1's "not installed" while the last attempt failed otherwise.
+        with self.assertRaisesRegex(Fail, "ended failed: .*disk full"):
+            run({"status": "failed", "error": {"code": "build_failed", "message": "disk full"}},
+                "attempt 1: " + NO_NIXPACKS_ERR["message"] + "\n")
+
     def test_any_other_failure_fails(self):
         with self.assertRaisesRegex(Fail, "ended failed: .*disk full"):
             run({"status": "failed", "error": {"code": "build_failed", "message": "disk full"}}, "clone ok\n")

@@ -130,7 +130,7 @@
   "not_measured": [
     {
       "what": "dynamic test apps.railpack_enrolled on the load lane",
-      "why": "no lane app is enrolled (PT_RAILPACK_TRIAL_APPS is a CP env list no API sets), so the check skips there; it passed on the isolated lab (giga run --target lab --check apps.railpack_enrolled), and fails there with the app taken out of the list"
+      "why": "the lane is not configured for it: it needs PT_RAILPACK_TRIAL_APPS on its control plane, meta.railpack_app, PT_BUILD_ROOTLESS=1 and the egress guard on its hosts; it passed on the isolated lab, and fails there with the app taken out of the list"
     },
     {
       "what": "production hosts, a host roll and the pre-prod gate",

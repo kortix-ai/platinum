@@ -47,9 +47,11 @@ NO_NIXPACKS = "nixpacks is not installed on this host"
 def railpack_not_enrolled(ctx):
     """An app nobody enrolled takes the nixpacks branch, as before Railpack, although its repository has a
     railpack.json: Railpack never runs for it. Where the host has nixpacks the app is built with nixpacks
-    alone and answers. Where it has none (the load lane, and prod hosts today: no installer ships it) the
-    deploy fails with the nixpacks branch's own "not installed" error, which only that branch raises,
-    exactly as it did before #4844; the check proves the branch and notes the missing binary."""
+    alone and answers. Where it has none (the load lane, and the prod host checked 2026-12-23: no installer
+    ships it) the deploy's final error is the nixpacks branch's own "not installed". An enrolled app reaches
+    that error only when railpackSuits() rejects its source, and the node fixture suits Railpack, so here it
+    proves the not-enrolled routing; a not-enrolled app sent to Railpack instead ends with Railpack's own
+    refusal (rootless build, egress guard) or Railpack in its log, and fails."""
     with apps_on(ctx) as apps:
         a = apps.create(_source("node"), port=8080)
         d = a["deployment"]["id"]
@@ -63,8 +65,10 @@ def railpack_not_enrolled(ctx):
                 raise Fail(f"an app that is not enrolled was not built with nixpacks alone: {log[:1000]!r}")
             ctx.metric("nixpacks_on_host", 1)
             return
+        # The deployment's final error only: a deploy retries (buildRetry.ts), so an earlier attempt's line in the log
+        # says nothing about how the last one ended.
         err = str(end.get("error") or end.get("errorMessage") or "")
-        if NO_NIXPACKS in err or NO_NIXPACKS in log:
+        if NO_NIXPACKS in err:
             ctx.metric("nixpacks_on_host", 0)
             ctx.note(f"this target's host has no nixpacks: deployment #{end.get('seq')} took the nixpacks branch and "
                      f"stopped at its own error ({NO_NIXPACKS!r}), never Railpack. Serving it needs nixpacks on the host.")

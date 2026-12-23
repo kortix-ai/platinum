@@ -26,10 +26,16 @@ def pt_runner(ctx):
         yield run
 
 
+def runners_off(code, body):
+    """The API's answer when this target has no Runners: 503 runners_unconfigured, or 404 not_found."""
+    body = body if isinstance(body, dict) else {}
+    return (code == 404 and body.get("code") == "not_found") or (code == 503 and body.get("code") == "runners_unconfigured")
+
+
 def api(ctx, path):
     """The API's answer to a runner read; a target without Runners has nothing to compare."""
     code, body, _ = ctx.req("GET", path)
-    if (code == 404 and body.get("code") == "not_found") or (code == 503 and body.get("code") == "runners_unconfigured"):
+    if runners_off(code, body):
         raise Skip(f"Runners is off on this target: {code} {body.get('code')}")
     if code != 200:
         raise Fail(f"GET {path} -> {code}: {str(body)[:200]}")
@@ -38,10 +44,22 @@ def api(ctx, path):
 
 @check("cli.runner_runs", "meta", kind="correctness", cost="light")
 def runner_runs(ctx):
-    """pt runner runs lists the runs of the API, runs <run> its jobs, and logs a finished job's log or the reason there is none."""
+    """pt runner runs lists the runs of the API, runs <run> its jobs, and logs a finished job's log or the reason there is none.
+    On a target without Runners (the load lane: 503 runners_unconfigured) it says so: exit 1, nothing on stdout,
+    the API's status and code on stderr, not a crash or an empty table."""
     path = "/v1/runners/runs?range=7d&limit=20"
     ids = lambda d: [r["id"] for r in d["rows"]]
     with pt_runner(ctx) as pt:
+        code, body, _ = ctx.req("GET", path)
+        if runners_off(code, body):
+            p = pt("runs", "--range", "7d", "--limit", "20", codes=(1,))
+            want = f"[{body.get('code')}]"
+            if p.stdout.strip() or want not in p.stderr or f"({code})" not in p.stderr:
+                raise Fail(f"with Runners off ({code} {body.get('code')}) pt runner runs does not say so: "
+                           f"stdout={p.stdout[:120]!r} stderr={p.stderr[:200]!r}")
+            ctx.metric("cli_runner_runs_listed", 0)
+            ctx.note(f"Runners is off on this target ({code} {body.get('code')}): pt runner runs exits 1 with {want}")
+            return
         before = api(ctx, path)
         table = pt("runs", "--range", "7d", "--limit", "20")
         shown = json.loads(pt("runs", "--range", "7d", "--limit", "20", "-o", "json").stdout)
