@@ -39,8 +39,23 @@ async function pt(...args: string[]) {
 test('resources prints the peaks and the advice', async () => {
   const r = await pt('resources', 'https://github.com/acme/app/actions/runs/111/job/222');
   expect(r.code).toBe(0);
-  for (const s of ['ci › unit', '2m12s', '0.8 of 4 vCPU', '2.0 GB of 16.0 GB', '3.0 GB', '2, one every 30s', hint.message]) expect(r.out).toContain(s);
+  for (const s of ['ci › unit', '2m12s', '0.8 of 4 vCPU', '2.0 GiB of 16.0 GiB', '3.0 GiB', '2, one every 30s', hint.message]) expect(r.out).toContain(s);
   expect(JSON.parse((await pt('resources', '222', '-o', 'json')).out).points).toHaveLength(2);
+});
+
+test('resources refuses a URL that names another repository or run', async () => {
+  for (const [url, message] of [['acme/other/actions/runs/111/job/222', 'job 222 is on record in acme/app, not in acme/other'], ['acme/app/actions/runs/110/job/222', 'in run 111, not in run 110']]) {
+    const r = await pt('resources', `https://github.com/${url}`, '-o', 'json');
+    expect([url, r.code, r.out, r.err.includes(message!)]).toEqual([url, 1, '', true]);
+  }
+});
+
+test('rightsize says when the list may be incomplete, and -o json keeps the order of the API', async () => {
+  groups = Array.from({ length: 200 }, (_, i) => group(`j${i}`, -i));
+  for (const args of [['-q'], ['-o', 'json']]) expect((await pt('rightsize', ...args)).err).toContain('may be incomplete, and bigger savings may be missing');
+  expect(JSON.parse((await pt('rightsize', '-o', 'json')).out).groups[0].name).toBe('j0');
+  groups.pop();
+  expect((await pt('rightsize')).err).toBe('');
 });
 
 test('resources of a job without samples says so', async () => {
@@ -55,14 +70,14 @@ test('rightsize lists the largest saving first, and what has no price last', asy
   expect(seen).toEqual(['/v1/runners/rightsize?days=7']);
   const rows = r.out.trim().split('\n').slice(1).map((l) => l.trim());
   expect(rows.map((l) => l.split(/\s{2,}/)[0])).toEqual(['ci › saver', 'ci › bigger', 'ci › small']);
-  expect(rows[0]).toMatch(/0\.8\/4\s+2\.0 GB\/16\.0 GB\s+platinum-2vcpu-ubuntu-2404\s+-\$12\.30/);
+  expect(rows[0]).toMatch(/0\.8\/4\s+2\.0 GiB\/16\.0 GiB\s+platinum-2vcpu-ubuntu-2404\s+-\$12\.30/);
   expect([rows[1]!.endsWith('+$4.50'), rows[2]!.includes('too few samples')]).toEqual([true, true]);
 });
 
 test('rightsize with nothing measured, and a wrong --days', async () => {
   expect((await pt('rightsize')).err).toContain('no job was measured in the last 14 days');
   seen = [];
-  for (const d of ['0', '15', 'week']) expect(await pt('rightsize', '--days', d)).toMatchObject({ code: 1, err: '✗ --days must be 1 to 14\n' });
+  for (const d of ['0', '15', 'week', '0x7', '1e1', '7.0', ' 7']) expect(await pt('rightsize', '--days', d)).toMatchObject({ code: 1, err: '✗ --days must be 1 to 14\n' });
   for (const args of [['rightsize', '--day', '7'], ['rightsize', '7'], ['resources', '222', '223']]) expect([args, (await pt(...args)).code]).toEqual([args, 1]);
   expect(seen).toEqual([]);
 });

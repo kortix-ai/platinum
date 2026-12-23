@@ -271,7 +271,7 @@ These commands read the [GitHub Actions jobs](runners.md) that ran on Platinum R
 | `pt runner runs <run>` | Shows one run and its jobs, each with its id, machine, queue time and duration. Takes a GitHub run id, or the URL of a run or of one of its jobs. Only a run's latest attempt is shown, and a URL of an earlier one is refused |
 | `pt runner logs <job> [--grep text] [-i]` | Prints a finished job's log, without colors. `--grep` keeps the lines that contain a text (not a pattern), and `-i` ignores case. Of a log over 8 MiB only the last 8 MiB are read, with a warning on stderr. `--grep` exits 1 when no line matches, and 2 when no line matches in a log that was not searched whole. `-o json` carries `truncated` and `kept` (`all`, `tail` or `head`) |
 | `pt runner resources <job>` | Shows a job's peak CPU, memory and disk, and whether its machine fits. Memory includes the page cache, so it reads high. With `-o json`, `points` has every sample, one each 30 seconds. Samples are kept for 14 days |
-| `pt runner rightsize [--days n]` | Compares the peak of every job over the last 1 to 14 days (default 14) with its machine, and suggests a label. `a month` is what the change would cost (`+`) or save (`-`) at the same number of runs |
+| `pt runner rightsize [--days n]` | Compares the peak of every job over the last 1 to 14 days (default 14) with its machine, and suggests a label. `a month` is what the change would cost (`+`) or save (`-`) at the same number of runs. The table has the largest saving first, and `-o json` keeps the API's order, the job that ran last first. The API returns at most 200 jobs, those that ran last; at 200 a warning says that bigger savings may be missing |
 
 ## Manage secrets
 
