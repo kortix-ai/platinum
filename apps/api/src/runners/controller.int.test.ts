@@ -83,6 +83,7 @@ let nextRunner = 1;
 let jitAnswer: 'whole' | 'cut' | 'lost' | 502 | 503 = 'whole';
 let lookupAnswer: 'whole' | 'cut' = 'whole';
 let jitPosts = 0;
+let deleteAnswer: (() => Response) | null = null;          // set: how GitHub answers a runner's removal instead
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const realFetch = globalThis.fetch;
 async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
@@ -114,6 +115,7 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
     return json({ runners: [...registered].filter(([, r]) => r.at === at && r.name === name).map(([id, r]) => ({ id, name: r.name, busy: busyAtGitHub.has(r.name) })) });
   }
   if (rest && method === 'DELETE') {
+    if (deleteAnswer) return deleteAnswer();
     const r = registered.get(Number(rest));
     if (!r || r.at !== at) return json({ message: 'Not Found' }, 404);
     if (busyAtGitHub.has(r.name)) return json({ message: 'Runner is busy' }, 422);
@@ -128,6 +130,7 @@ const { HEARTBEAT_KEY, passNow, spawnsSettled, resetRunnerController } = await i
 const { K, cfgJson, cfgString, loadConfig, setConfig } = await import('../config');
 const { resetRunnerTokens } = await import('./github');
 const { handleDelivery } = await import('./webhooks');
+const { regionRunnerCounts } = await import('./apiRunners');
 
 const LIMIT_KEYS = [K.ORG_MAX_CPU, K.ORG_MAX_RAM_MB, K.ORG_MAX_DISK_GB];
 async function configure(on: boolean) {
@@ -192,7 +195,7 @@ beforeEach(async () => {
   await pg`DELETE FROM runner_sticky_leases WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_sticky_disks WHERE org_id = ${org}`;
   calls.length = 0; stdin.clear(); registered.clear(); busyAtGitHub.clear(); exited.clear(); guestTrace.clear(); refuseStdin = false;
-  jitAnswer = 'whole'; lookupAnswer = 'whole'; jitPosts = 0;
+  jitAnswer = 'whole'; lookupAnswer = 'whole'; jitPosts = 0; deleteAnswer = null;
   refuseDisk = false; paceCreates = 0; volOps.length = 0;
 });
 afterAll(async () => {
@@ -292,6 +295,97 @@ dbTest('while a lookup of the runner cannot be read, its sandbox is deleted all 
   await pass();
   expect([(await vms())[0]!.state, registered.size]).toEqual(['failed', 0]);
 });
+
+/** What a leader leaves that died once the guest had its config: the row still booting, its runner registered. */
+async function cutShort() {
+  resetRunnerController();
+  const [job] = await queue();
+  await pass();
+  const vm = (await vms()).at(-1)!;
+  await pg`UPDATE runner_vms SET state = 'booting', ready_at = NULL WHERE sandbox_id = ${vm.sandbox_id}`;
+  resetRunnerController();
+  return { job: job!, id: vm.sandbox_id as string, name: vm.runner_name as string };
+}
+const vmOf = async (id: string) => (await pg`SELECT v.state, s.deleted_at IS NOT NULL AS deleted FROM runner_vms v JOIN sandboxes s ON s.id = v.sandbox_id WHERE v.sandbox_id = ${id}`)[0];
+
+dbTest('a new leader keeps a VM that may be running a job: GitHub or our jobs decide, and without either it goes after a while', async () => {
+  const down = () => json({ message: 'unavailable' }, 503);
+  // Our record of its job, while GitHub cannot answer.
+  let v = await cutShort();
+  deleteAnswer = down;
+  await setJob(v.job, 'in_progress', v.name);
+  await pass();
+  expect(await vmOf(v.id)).toEqual({ state: 'busy', deleted: false });
+  await setJob(v.job, 'completed', v.name);
+  await pass();
+  expect((await vmOf(v.id)).deleted).toBe(true);
+
+  // GitHub's word for it, the job not recorded here.
+  deleteAnswer = null;
+  v = await cutShort();
+  busyAtGitHub.add(v.name);
+  await pass();
+  expect(await vmOf(v.id)).toEqual({ state: 'busy', deleted: false });
+  busyAtGitHub.clear();
+
+  // Nobody can say: it stays, and goes past the idle limit.
+  v = await cutShort();
+  deleteAnswer = down;
+  await pass();
+  expect(await vmOf(v.id)).toEqual({ state: 'booting', deleted: false });
+  await pg`UPDATE runner_vms SET created_at = now() - interval '11 minutes' WHERE sandbox_id = ${v.id}`;
+  await pass();
+  expect(await vmOf(v.id)).toEqual({ state: 'reaping', deleted: true });
+
+  // GitHub removed it, so it had no job: at once.
+  deleteAnswer = null;
+  v = await cutShort();
+  await pass();
+  expect(await vmOf(v.id)).toEqual({ state: 'failed', deleted: true });
+}, 60_000);
+
+dbTest('a start that fails after its config was sent leaves a VM that took a job alone', async () => {
+  refuseStdin = true;
+  deleteAnswer = () => json({ message: 'Runner is busy' }, 422);
+  await queue();
+  await pass();
+  const [vm] = await vms();
+  expect(await vmOf(vm.sandbox_id)).toEqual({ state: 'busy', deleted: false });
+}, 30_000);
+
+dbTest("a registration that waits for GitHub holds none of the org's slots once its sandbox is deleted", async () => {
+  lookupAnswer = 'cut';
+  for (let i = 0; i < 20; i++) {
+    const sid = await makeSandbox(pg, { orgId: org, templateId }, { state: 'deleted' });
+    await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${sid}`;
+    await pg`INSERT INTO runner_vms (sandbox_id, org_id, repo, label, runner_name, state) VALUES (${sid}, ${org}, 'acme/api', ${LABEL}, ${`platinum-gone-${i}`}, 'reaping')`;
+  }
+  expect((await regionRunnerCounts(org)).all).toBe(0);
+  await queue();
+  await pass();
+  expect((await vms()).filter((v: any) => v.state === 'idle').length).toBe(1);
+  expect((await regionRunnerCounts(org)).all).toBe(1);
+}, 30_000);
+
+dbTest('a removal GitHub refuses for the rate limit is asked for again; any other 403 ends it', async () => {
+  for (const [body, headers, left] of [
+    [{ message: 'You have exceeded a secondary rate limit' }, {}, 1], [{}, { 'x-ratelimit-remaining': '0' }, 1], [{ message: 'Resource not accessible' }, {}, 0],
+  ] as const) {
+    resetRunnerController(); resetRunnerTokens(); registered.clear();
+    await pg`DELETE FROM runner_vms WHERE org_id = ${org}`;
+    await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
+    const [job] = await queue();
+    await pass();
+    const [vm] = await vms();
+    deleteAnswer = () => new Response(JSON.stringify(body), { status: 403, headers });
+    await setJob(job!, 'completed', vm.runner_name);
+    await pass();
+    expect([body, await vmOf(vm.sandbox_id)]).toEqual([body, { state: left ? 'reaping' : 'done', deleted: true }]);
+    deleteAnswer = null;
+    await pass();
+    expect([body, (await vmOf(vm.sandbox_id)).state, registered.size]).toEqual([body, 'done', left ? 0 : 1]);
+  }
+}, 60_000);
 
 dbTest('a VM whose sandbox vanished is reaped, and its job gets a new one', async () => {
   await queue();
