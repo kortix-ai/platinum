@@ -20,8 +20,9 @@ function parseUrl(s: string, webUrl: string): RunnerRef | null {
   }
   const job = id(u.searchParams.get('job'));
   if (u.origin !== web || !/^\/dashboard(\/|$)/.test(u.pathname) || !job) return null;
-  const run = /\/runs\/([^/]+)/.exec(u.pathname)?.[1];
-  return run && !id(run) ? null : { job, run: id(run) };
+  // An empty run id (an unset variable in a script) is a wrong one, not a URL without a run.
+  const run = /\/runs\/([^/]*)/.exec(u.pathname)?.[1];
+  return run !== undefined && !id(run) ? null : { job, run: id(run) };
 }
 
 /** A job: its id, its GitHub URL (…/actions/runs/<run>/job/<job>), or this profile's dashboard with ?job=<id>. */

@@ -320,5 +320,5 @@ export async function listCaches(orgId: string) {
 export async function deleteCache(orgId: string, tag: string): Promise<boolean> {
   const [d] = await db.select({ id: runnerStickyDisks.id }).from(runnerStickyDisks)
     .where(and(eq(runnerStickyDisks.orgId, orgId), eq(runnerStickyDisks.repo, API_CACHE_REPO), eq(runnerStickyDisks.key, tag))).limit(1);
-  return d ? deleteDisk(orgId, d.id) : false;
+  return d ? deleteDisk(orgId, d.id, { namedCache: true }) : false;
 }

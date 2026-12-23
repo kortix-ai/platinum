@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-runner-runs-logs",
   "pr": 4865,
-  "commit": "8cb685ce67aa2425b2d3d0e3c04131f989baee6f",
+  "commit": "dfe1894817d36ebee3bb9832a1283f6f94812b44",
   "claim": "pt runner runs lists the organization's workflow runs: 6 of 6 on Dev in 7 days. pt runner logs prints a job's log, 154 lines of one Dev job.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 6,
       "n": 6,
       "where": "dev",
-      "source": "cli.runner_runs, run 20261223T114320-caf00d; before is run 20261223T114320-3bcf16, with the CLI source of main at e5e683184: unknown command \"runs\""
+      "source": "cli.runner_runs, run 20261223T123957-b3452e; before is run 20261223T114320-3bcf16, with the CLI source of main at e5e683184: unknown command \"runs\""
     },
     {
       "name": "lines of a finished job's log that pt runner logs printed",
@@ -21,7 +21,7 @@
       "after": 154,
       "n": 1,
       "where": "dev",
-      "source": "cli.runner_runs, run 20261223T114320-caf00d; before is run 20261223T114320-3bcf16, with the CLI source of main at e5e683184: unknown command \"runs\""
+      "source": "cli.runner_runs, run 20261223T123957-b3452e; before is run 20261223T114320-3bcf16, with the CLI source of main at e5e683184: unknown command \"runs\""
     }
   ],
   "tests": [
@@ -44,10 +44,10 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "8cb685ce67aa2425b2d3d0e3c04131f989baee6f",
+      "commit": "dfe1894817d36ebee3bb9832a1283f6f94812b44",
       "result": "pass",
       "detail": "6 runs and one 154-line log; a URL with another run number was refused, and a search without a match exited 1",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_runs, run 20261223T114320-caf00d"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_runs, run 20261223T123957-b3452e"
     }
   ],
   "not_measured": [
