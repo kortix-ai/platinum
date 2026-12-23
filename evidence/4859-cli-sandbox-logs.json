@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-sandbox-logs",
   "pr": 4859,
-  "commit": "64d9be0f50cb994f95d32850dac3b5ec027b8fce",
+  "commit": "c3ab13655cb0adac5a96f28c5e9237f973292291",
   "claim": "pt sandbox logs prints a process's output and the boot log: 3 of 3 reads on a Dev sandbox were right, where the CLI before it has no such command.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 3,
       "n": 3,
       "where": "dev",
-      "source": "cli.sandbox_logs, run 20261223T112543-cf5141; before is run 20261223T111331-c1f2b3, with the CLI source of #4858: unknown command \"logs\" for \"pt sandbox\""
+      "source": "cli.sandbox_logs, run 20261223T114314-0687d5; before is run 20261223T111331-c1f2b3, with the CLI source of #4858: unknown command \"logs\" for \"pt sandbox\""
     }
   ],
   "tests": [
@@ -28,10 +28,10 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "64d9be0f50cb994f95d32850dac3b5ec027b8fce",
+      "commit": "c3ab13655cb0adac5a96f28c5e9237f973292291",
       "result": "pass",
       "detail": "one sandbox: stdout and stderr of a process came apart, --tail 1 gave its last line, the boot log file had the line that the check itself appends to it, and an unknown handle exited 1",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.sandbox_logs, run 20261223T112543-cf5141"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.sandbox_logs, run 20261223T114314-0687d5"
     }
   ],
   "not_measured": [
