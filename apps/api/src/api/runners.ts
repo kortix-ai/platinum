@@ -204,15 +204,19 @@ export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   // One job's log, read from GitHub on demand (runners/logs.ts). ?format=text answers the bare log.
+  // Past the size cap an answer is the log's head, or with ?tail=1 its end; `kept` (x-log-kept) says which.
   .get('/jobs/:id/logs', async (c) => {
     const id = Number(c.req.param('id'));
     if (!Number.isSafeInteger(id) || id <= 0) return c.json({ error: 'the job id is a positive integer', code: 'bad_request' }, 400);
-    if (c.req.query('format') !== 'text') return answer(c, () => jobLog(c.get('auth'), id));
+    const tail = c.req.query('tail') ?? '0';
+    if (tail !== '0' && tail !== '1') return c.json({ error: 'tail is 1 or 0', code: 'bad_request' }, 400);
+    if (c.req.query('format') !== 'text') return answer(c, () => jobLog(c.get('auth'), id, { tail: tail === '1' }));
     try {
-      const log = await jobLog(c.get('auth'), id);
+      const log = await jobLog(c.get('auth'), id, { tail: tail === '1' });
       return c.body(log.text, 200, {
         'content-type': 'text/plain; charset=utf-8',
         'content-disposition': `inline; filename="job-${log.job_id}.log"`,
+        'x-log-kept': log.kept,
         ...(log.truncated ? { 'x-log-truncated': 'true' } : {}),
       });
     } catch (e) {
