@@ -4,7 +4,7 @@ import os
 import time
 
 from checks_deep_account import hide, iso_in, mutating, show
-from checks_referrals import _delete, _req, _sign_up
+from checks_referrals import PASSWORD, _req, _sign_up
 from core import Fail, Skip, check
 
 PATH = "/v1/auth/orgs/current"
@@ -12,8 +12,8 @@ PATH = "/v1/auth/orgs/current"
 
 @contextmanager
 def own_org(ctx):
-    """An owner's key for an organization made for this run: a new account's own, deleted with it. A rename is only ever
-    tried there, so there is no name to put back and no other run to meet. Never on prod."""
+    """An owner's key for an organization made for this run: a new account's own. The account is deleted afterwards. A rename
+    is only ever tried there, so there is no name to put back and no other run to meet. Never on prod."""
     mutating(ctx)
     status, cfg, _, _ = _req(ctx, "GET", "/v1/auth/config")
     if status == 200 and isinstance(cfg, dict) and cfg.get("signupsOpen") is False:
@@ -32,7 +32,9 @@ def own_org(ctx):
         yield hide(b["token"])
     finally:
         with ctx.cleanup_phase():
-            _delete(ctx, session)
+            status, b, _, _ = _req(ctx, "POST", "/api/auth/delete-user", {"password": PASSWORD}, cookie=session)
+            if status != 200:
+                ctx.note(f"the account made for this run was not deleted -> {status}: {show(b)}")
 
 
 def org_of(ctx, key):
