@@ -54,9 +54,8 @@
 // Any failure moves the row to reaping, which deregisters the runner (by id,
 // else by name), deletes every sandbox carrying the runner's name, and ends
 // the row failed. A crash between any two steps leaves a creating or booting
-// row no spawn is working on: the next pass reaps it the same way. One with a
-// gh_runner_id may have started its runner and have a job, so GitHub is asked
-// before it is claimed, as for an idle VM (reap).
+// row no spawn is working on: past START_GRACE_MS (at once, on a new
+// leader) it is reaped the same way.
 //
 // A create the sandbox layer refuses for want of room (503, or 429) is paced,
 // not failed: the row goes, the job stays queued, and the next pass tries
@@ -73,7 +72,7 @@
 // is bounded by a timeout.
 
 import { randomBytes } from 'crypto';
-import { and, desc, eq, gt, inArray, isNull, min, notInArray, or, sql, count, type SQL } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, min, notInArray, sql, count } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
@@ -83,10 +82,10 @@ import type { AuthCtx } from '../auth';
 import { GitHubError } from '../github/client';
 import { runnerInstallations, runnerJobs, runnerRepos, runnerSpawnFailures, runnerVms, runnerWebhookDeliveries } from './schema';
 import { LABEL_PREFIX, parseLabel, unavailable, type Label } from './labels';
-import { MaybeRegisteredError, deleteRunner, generateJitConfig, getInstallation, rateLimited, runnerByName, runnerScope, scopeKey, type JitConfig, type RunnerScope } from './github';
+import { MaybeRegisteredError, deleteRunner, generateJitConfig, getInstallation, runnerByName, runnerScope, scopeKey, type JitConfig, type RunnerScope } from './github';
 import { RUN_JOB, RUNNER_NAME_KEY, WORK_FOLDER, jitStdin, readyRunnerTemplates, runJobProcess, runnerPool, sandboxSpec, warmTemplateFor } from './image';
 import {
-  IDLE_TTL_MS, LIVE_STATES, MAX_SPAWNING, ORG_MAX_RUNNERS, QUEUE_LAG_MS, QUEUE_MAX_MS, RUNNING_TIMEOUT_MS, START_GRACE_MS, UNBOUND_STATES,
+  LIVE_STATES, MAX_SPAWNING, ORG_MAX_RUNNERS, QUEUE_LAG_MS, QUEUE_MAX_MS, RUNNING_TIMEOUT_MS, START_GRACE_MS, UNBOUND_STATES,
   cooldownMs, endState, isPendingId, nextOrgOfPass, pendingId, planSpawns, runnerExit, sourcesOf, surplusOf, verdict, type Demand, type VmState,
 } from './vm';
 import { onRunnerWake, type RunnerWake } from './wake';
@@ -95,7 +94,7 @@ import { bindLease, dropLease, leaseFor, settleSticky, type Lease } from './stic
 import { stickyVolumes } from './stickyVolumes';
 import { held, holdUntil } from './debugShell';
 import { SAFETY_POLL_MS, resetSafetyPoll, safetyPoll } from './poll';
-import { regionRunnerCounts } from './apiRunners';
+import { liveApiRunners } from './apiRunners';
 import { grantSpawns, resetSpawnRate, returnSpawn, spawnRoom } from './abuseResponse';
 import { agentEnvFor } from './tests/service';
 import { cacheSwitches } from './caches';
@@ -183,9 +182,9 @@ const stillLeader = () => { if (!leading()) throw new LostLeadership(); };
 // Every change of runner_vms.state is one of these: the UPDATE only matches
 // rows in a state that may move to `to` (runners/vm.ts MOVES).
 
-async function move(key: string, to: VmState, set: Partial<typeof runnerVms.$inferInsert> = {}, only?: SQL): Promise<boolean> {
+async function move(key: string, to: VmState, set: Partial<typeof runnerVms.$inferInsert> = {}): Promise<boolean> {
   const rows = await db.update(runnerVms).set({ ...set, state: to })
-    .where(and(eq(runnerVms.sandboxId, key), inArray(runnerVms.state, sourcesOf(to)), only))
+    .where(and(eq(runnerVms.sandboxId, key), inArray(runnerVms.state, sourcesOf(to))))
     .returning({ key: runnerVms.sandboxId });
   return rows.length > 0;
 }
@@ -332,7 +331,7 @@ async function deregister(place: Repo, vm: Vm): Promise<'gone' | 'busy' | 'retry
     return 'gone';
   } catch (e) {
     if (e instanceof GitHubError && e.status === 422) return 'busy';
-    if (e instanceof GitHubError && [401, 403, 404].includes(e.status) && !rateLimited(e, installationId)) return 'gone';
+    if (e instanceof GitHubError && [401, 403, 404].includes(e.status)) return 'gone';
     console.warn(`[runners] deregister ${vm.runnerName}: ${(e as Error)?.message ?? e}`);
     return 'retry';
   }
@@ -343,37 +342,38 @@ async function deregister(place: Repo, vm: Vm): Promise<'gone' | 'busy' | 'retry
 /**
  * Take a live VM down for `reason`. An idle one is deregistered before it is
  * claimed, so GitHub cannot hand it a job while it goes; if GitHub says it
- * just took one, it stays. So is one whose start was cut short once its runner
- * was registered: the guest may have the config, and a job. While GitHub
- * cannot say, that one stays too, until IDLE_TTL_MS has passed without a job
- * of its own (bindJobs). True when the VM is gone and its row closed.
+ * just took one, it stays. True when the VM is gone and its row closed.
  */
 async function reap(vm: Vm, reason: string, repos: Map<string, Repo>): Promise<boolean> {
-  const unready = vm.state === 'booting' && vm.ghRunnerId !== null;
-  if ((vm.state === 'idle' || unready) && !reason.startsWith('sandbox ')) {
+  if (vm.state === 'idle') {
     const d = await deregister(placeOf(vm, repos), vm);
     // GitHub just gave it a job (of any repository its scope serves): it is busy, not going.
     if (d === 'busy') await markBusy(vm);
-    if (d !== 'gone' && !(d === 'retry' && unready && Date.now() - vm.createdAt.getTime() > IDLE_TTL_MS)) return false;
+    if (d !== 'gone') return false;
   }
-  // Without a gh_runner_id no config was sent, and none is once the row is reaping (spawn): only if that still holds.
-  const only = vm.state === 'booting' ? unready ? eq(runnerVms.state, 'booting') : and(eq(runnerVms.state, 'booting'), isNull(runnerVms.ghRunnerId)) : undefined;
-  if (!await move(vm.sandboxId, 'reaping', { reason }, only)) return false;
+  if (!await move(vm.sandboxId, 'reaping', { reason })) return false;
   return finishReap({ ...vm, state: 'reaping', reason }, repos);
+}
+
+/** Whether the guest of a reaping row may have its runner config: gh_runner_id is stored before the config is sent, and never once the row is reaping (spawn). Read now, as `vm` may be older than that. */
+async function gotConfig(vm: Vm): Promise<boolean> {
+  const [row] = await db.select({ id: runnerVms.ghRunnerId }).from(runnerVms).where(eq(runnerVms.sandboxId, vm.sandboxId));
+  return row?.id !== null;
 }
 
 /**
  * The reap of a row in 'reaping': deregister, delete its sandboxes, close the
  * row. Each step is safe to repeat; one that fails leaves the row reaping for
  * the next pass. A runner GitHub says is busy is not waited for: the VM goes
- * anyway, and its registration with it once the job ends.
+ * anyway, and its registration with it once the job ends. While GitHub cannot
+ * answer, only a VM that never got its runner config goes.
  */
 async function finishReap(vm: Vm, repos: Map<string, Repo>): Promise<boolean> {
   if (reapingHere.has(vm.sandboxId)) return false;
   reapingHere.add(vm.sandboxId);
   try {
-    // The sandbox goes even while GitHub cannot answer for the registration: it costs money, the registration does not.
     const registration = await deregister(placeOf(vm, repos), vm);
+    if (registration === 'retry' && await gotConfig(vm)) return false;
     if (!await deleteSandboxes(vm.orgId, await sandboxesOf(vm)) || registration === 'retry') return false;
     const reason = vm.reason ?? 'reaped';
     const closed = await move(vm.sandboxId, endState(reason), { finishedAt: new Date() });
@@ -453,8 +453,8 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
       const jit = await mintJit(repo.installationId!, repo.scope, vm, (n) => { attempts = n; });
       span(vm.traceId, 'jit.minted', Date.now(), { orgId: vm.orgId, attrs: { attempts } });
       vm = { ...vm, ghRunnerId: jit.runner.id };
-      // Known at once, so any failure after this deregisters it by id. Only while booting: a row with
-      // no id is reaped without asking GitHub, so once it is reaping its config is never sent.
+      // Known at once, so any failure after this deregisters it by id. Only while booting:
+      // the config is never sent once the row is reaping (gotConfig).
       const kept = await db.update(runnerVms).set({ ghRunnerId: jit.runner.id })
         .where(and(eq(runnerVms.sandboxId, id), eq(runnerVms.state, 'booting'))).returning({ key: runnerVms.sandboxId });
       if (!kept.length) throw new Error('the runner was reaped while it was being registered');
@@ -585,13 +585,12 @@ async function failSpawn(vm: Vm, sandboxId: string | null, attempts: number, rea
   await db.insert(runnerSpawnFailures).values({
     id: `rsf_${ulid()}`, orgId: vm.orgId, repo: vm.repo, repoId: vm.repoId, label: vm.label, sandboxId, attempts, reason,
   }).catch((e) => console.warn(`[runners] recording the spawn failure of ${vm.runnerName}: ${e?.message ?? e}`));
+  await move(vm.sandboxId, 'reaping', { reason: `spawn failed: ${reason}`.slice(0, 500) });
   const [row] = await db.select().from(runnerVms).where(and(eq(runnerVms.orgId, vm.orgId), eq(runnerVms.runnerName, vm.runnerName))).limit(1);
   const repos = new Map([[repo.fullName, repo]]);
-  if (row?.state === 'creating' || row?.state === 'booting') await reap(row, `spawn failed: ${reason}`.slice(0, 500), repos);
-  else if (row?.state === 'reaping') await finishReap(row, repos);
+  if (row?.state === 'reaping') await finishReap(row, repos);
   // Closed by someone else first (a new leader): what this spawn made after that is still its own to remove.
-  // Busy: its runner started after all and has a job, so it stays.
-  else if (sandboxId && row?.state !== 'busy') await deleteSandboxes(vm.orgId, [sandboxId]);
+  else if (sandboxId) await deleteSandboxes(vm.orgId, [sandboxId]);
 }
 
 // ── one org ────────────────────────────────────────────────────────────────
@@ -713,7 +712,6 @@ async function eachLimit<T>(items: T[], limit: number, fn: (t: T) => Promise<unk
 async function passOrg(orgId: string, templatesReady: Map<string, string>, now: number): Promise<void> {
   const repos = await orgRepos(orgId);
   await bindJobs(orgId);
-  const starting = new Set(spawning.keys());               // before the read: one that ends during it is not cut short
   const rows = await db.select({
     vm: runnerVms, sandbox: sandboxes.state, sandboxDeleted: sandboxes.deletedAt,
     job: runnerJobs.status, jobRepo: runnerJobs.repo, jobRepoId: runnerJobs.repoId, conclusion: runnerJobs.conclusion, completedAt: runnerJobs.completedAt,
@@ -773,7 +771,7 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
       state: vm.state as VmState, createdAt: vm.createdAt.getTime(), readyAt: vm.readyAt?.getTime() ?? null,
       busyAt: vm.busyAt?.getTime() ?? null, sandbox: r.sandbox && !r.sandboxDeleted ? r.sandbox : null,
       jobStatus: r.job, jobCompletedAt: r.completedAt?.getTime() ?? null, spawning: spawning.has(vm.runnerName), held: held(vm, now),
-    }, now) ?? (vm.state === 'booting' && !starting.has(vm.runnerName) && !spawning.has(vm.runnerName) ? 'spawn interrupted' : null);
+    }, now);
     if (why) doomed.set(vm.sandboxId, { vm, reason: why });
   }
   // Ready a while in a pool with jobs waiting, and still idle here: GitHub may
@@ -819,8 +817,9 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   }
 
   // 3. reap
-  await eachLimit([...doomed.values()], IO_CONCURRENCY, ({ vm, reason }) => reap(vm, reason, repos));
-  await eachLimit(leftover.filter((vm) => !reapingHere.has(vm.sandboxId)), IO_CONCURRENCY, (vm) => finishReap(vm, repos));
+  let gone = 0;
+  await eachLimit([...doomed.values()], IO_CONCURRENCY, async ({ vm, reason }) => { if (await reap(vm, reason, repos)) gone++; });
+  await eachLimit(leftover.filter((vm) => !reapingHere.has(vm.sandboxId)), IO_CONCURRENCY, async (vm) => { if (await finishReap(vm, repos)) gone++; });
 
   // 4. sweep: orphan sandboxes, and the sticky disk copies of VMs now gone
   await sweepOrphans(orgId);
@@ -852,7 +851,7 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   // these VMs (apiRunners.ts regionRunnerCounts). An API create racing this
   // pass sees the VMs it starts (their rows are written before the create) on
   // its recheck after create (apiRunner.ts overCapAfterCreate).
-  const live = (await regionRunnerCounts(orgId)).all;
+  const live = rows.length - gone + await liveApiRunners(orgId);
   const plan = planSpawns(demand, live, room, cap);
   const planned = plan.reduce((n, p) => n + p.n, 0);
   // At its cap once this pass's spawns are counted, with jobs still unserved:
@@ -885,15 +884,14 @@ async function orgsToVisit(): Promise<string[]> {
 /**
  * A new leader: whatever a previous one was spawning is assumed dead. Its
  * creating and booting rows (none of this process's own spawns) go to
- * reaping, which the pass then finishes. A booting one with a runner
- * registered is left to the pass, which asks GitHub first (reap).
+ * reaping, which the pass then finishes.
  */
 async function recover(): Promise<void> {
   const from: VmState[] = ['creating', 'booting'];
   if (!from.every((s) => sourcesOf('reaping').includes(s))) throw new Error('runner_vms: creating/booting may not move to reaping');
   const mine = [...spawning.keys()];
   const n = await db.update(runnerVms).set({ state: 'reaping', reason: 'spawn interrupted' })
-    .where(and(inArray(runnerVms.state, from), or(eq(runnerVms.state, 'creating'), isNull(runnerVms.ghRunnerId)), mine.length ? notInArray(runnerVms.runnerName, mine) : undefined))
+    .where(and(inArray(runnerVms.state, from), mine.length ? notInArray(runnerVms.runnerName, mine) : undefined))
     .returning({ key: runnerVms.sandboxId });
   if (n.length) console.log(`[runners] leader start: ${n.length} interrupted spawn(s) to reap`);
 }

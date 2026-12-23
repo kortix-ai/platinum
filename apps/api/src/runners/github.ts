@@ -53,9 +53,6 @@ export function rateExhausted(installationId: number, now = Date.now()): void {
   const r = rates.get(installationId);
   rates.set(installationId, { remaining: 0, resetAt: Math.max(r?.resetAt ?? 0, now + 60_000) });
 }
-/** A refusal that is the installation's rate limit, which passes, and not a lack of access: a 403 says which in its text or its headers. */
-export const rateLimited = (e: GitHubError, installationId: number): boolean =>
-  e.status === 429 || (e.status === 403 && (/rate limit/i.test(e.message) || rateLow(installationId, 1)));
 /** As the installation: its token, and its rate limit noted. */
 const asInst = async (installationId: number, path: string, opts: { method?: string; body?: any } = {}) =>
   callGitHub(path, await installationToken(installationId), { ...opts, userAgent: UA, onResponse: noteRate(installationId) });
