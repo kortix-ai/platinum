@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-sandbox-name-filter",
   "pr": 4893,
-  "commit": "0d09ed9bd4221b1b1917254103d2f61b62c489b5",
+  "commit": "e155d4a132bf08decd93fc050666d8c7ece2feb7",
   "claim": "pt resolves a sandbox name with 1 list request where it sent 5 for 1,000 sandboxes, and finds one of 5,001, which it refused, against a local API with the filter.",
   "metrics": [
     {
@@ -26,12 +26,12 @@
   ],
   "tests": [
     {
-      "id": "packages/cli/test/resolve-region.test.ts: an API with the filter, one without, one region of each, a region that is down, no rows, a wrapped answer without has_more",
+      "id": "packages/cli/test/resolve-region.test.ts: an API with the filter, one without, one region of each, a region that is down, a region whose grant was revoked, names the filter refuses, no rows, a wrapped answer without has_more",
       "kind": "unit",
       "command": "cd packages/cli && bun test ./test/resolve-region.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with src/resolve.ts of #4880, 6 of 14 fail: no request carries the name, and a wrapped answer without has_more is taken as complete"
+      "without_change": "with src/resolve.ts of #4880 no request carries the name (6 of the first 14 tests failed); with this PR's first version 6 of 17 fail: a region from before the filter refuses the name, one whose grant was revoked is not searched, a long name is not found"
     },
     {
       "id": "verify/giga/checks_cli_sandbox_name.py::cli.sandbox_by_name",
@@ -44,17 +44,17 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "0d09ed9bd4221b1b1917254103d2f61b62c489b5",
+      "commit": "e155d4a132bf08decd93fc050666d8c7ece2feb7",
       "result": "pass",
       "detail": "Dev does not have the name filter yet, so this is the older-API path: pt sandbox get NAME read the created sandbox after a search, and a name no sandbox has was refused",
-      "source": "python3 verify/giga/giga.py run --target dev --check cli.sandbox_by_name --cost light, run 20261223T123840-544e7f"
+      "source": "python3 verify/giga/giga.py run --target dev --check cli.sandbox_by_name --cost light, run 20261223T125533-6d2855"
     },
     {
       "kind": "giga",
-      "commit": "0d09ed9bd4221b1b1917254103d2f61b62c489b5",
+      "commit": "e155d4a132bf08decd93fc050666d8c7ece2feb7",
       "result": "pass",
       "detail": "the same check against the API of #4892 on loopback, not a deployed one, which has the filter",
-      "source": "python3 verify/giga/giga.py run --target local --check cli.sandbox_by_name --cost light, run 20261223T123840-1481f3"
+      "source": "python3 verify/giga/giga.py run --target local --check cli.sandbox_by_name --cost light, run 20261223T125532-0ddf1c"
     }
   ],
   "not_measured": [
@@ -65,6 +65,10 @@
     {
       "what": "two deployed regions, one of them without the filter",
       "why": "the unit test covers each order with a mock of the merged answer"
+    },
+    {
+      "what": "a revoked region on a deployed API",
+      "why": "no organization with a revoked region and sandboxes left in it was available to test with; the unit test covers it"
     },
     {
       "what": "the time saved for a user",
