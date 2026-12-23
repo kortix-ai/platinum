@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-safe-error-text",
   "pr": 4888,
-  "commit": "d2d5a14346d83836c520c3668b48722a0a7b3575",
+  "commit": "786c41890891dde1fa57bacabc54b1f6f9d6280f",
   "claim": "Error text from the API no longer acts in the terminal: of one hostile error, 6 control characters and 2 forged lines were printed before, and 0 of either now.",
   "metrics": [
     {
@@ -26,6 +26,14 @@
   ],
   "tests": [
     {
+      "id": "verify/giga/checks_cli_error_text.py::cli.error_text",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target dev --match cli.error_text",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 39e5afddb: the escape codes and the forged line reached the terminal as they came"
+    },
+    {
       "id": "packages/cli/test/error-text.test.ts",
       "kind": "unit",
       "command": "cd packages/cli && bun test test/error-text.test.ts",
@@ -37,20 +45,20 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "d2d5a14346d83836c520c3668b48722a0a7b3575",
+      "commit": "786c41890891dde1fa57bacabc54b1f6f9d6280f",
       "result": "pass",
-      "detail": "pt api GET /v1/templates/nosuch against api-dev.platinum.dev printed one line, (404) template not found [template_not_found], as before the change.",
-      "source": "pt api GET /v1/templates/nosuch, with PLATINUM_API_URL=https://api-dev.platinum.dev"
+      "detail": "cli.error_text passed: a refusal of api-dev.platinum.dev printed as one line, and a hostile one from a server of the check printed with no control character.",
+      "source": "cd verify/giga && python3 giga.py run --target dev --match cli.error_text, run 20261223T121222-658f29"
     }
   ],
   "not_measured": [
     {
-      "what": "dynamic test on the load lane",
-      "why": "no read on a deployed API answers with text that the caller chose, so a live check has no hostile error to show; the mock API gives one"
+      "what": "hostile error text from a deployed API",
+      "why": "no read there was found that answers with text its caller chose, so the live check takes that text from a local server of its own"
     },
     {
       "what": "pre-prod gate run on this head",
-      "why": "the release gate runs on staging's head after the merge"
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
     }
   ],
   "rollback": "Revert the commit. It changes only the CLI."
