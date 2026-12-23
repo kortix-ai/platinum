@@ -310,7 +310,7 @@ describe('pt app', () => {
     calls = [];
     // set replaces the whole map: a mount or a clear that is misread would take the others away.
     for (const [flags, says] of [
-      [['-vq', 'data:/data', '--volume', 'models:/models:ro'], 'write -v on its own'], [['--clear-volumes=false', '--clear-volumes=false'], 'more than once'],
+      [['-vq', 'data:/data', '--volume', 'models:/models:ro'], 'write -v on its own'], [['--clear-volumes', '--clear-volumes=false'], 'more than once'],
       [['--clear-volumes=false'], 'nothing to change'], [['-v', 'data:/data', '--volume', ''], '--volume needs a value'], [['-v', 'data:/data', '--clear-volumes'], 'give one'],
       [['-v', 'data:/data:subdir=/public:subdir='], 'give subdir once'], [['-v', 'data:/data:ro:rw'], 'give ro or rw once'],
     ] as const) {
@@ -505,7 +505,7 @@ describe('pt app deploy <folder>', () => {
       [['--access', 'pasword', '--access-secret', secret], '--access is public, password or token'],
       [['--access', 'password', '--access-secret', 'open'], 'the password must be 8 to 512 characters'],
       [['--access', 'token', '--access-secret', `${secret} `], 'no space at either end'],
-      [['--access', 'password', '--access-secret', secret, '--access-secret', secret], '--access-secret was given more than once'],
+      [['--access', 'password', '--access-secret', secret, '--access-secret', `${secret}2`], '--access-secret was given more than once'],
       [['--acces', 'password'], 'unknown flag --acces'],
     ] as const) {
       const r = await pt('deploy', dir, ...flags);
