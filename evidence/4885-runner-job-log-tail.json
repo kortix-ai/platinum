@@ -47,7 +47,7 @@
       "command": "cd apps/api && DATABASE_URL=$TEST_DATABASE_URL bun test src/api/runnersLogs.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the code of 8addfa5fa, before the deadline covered the token, the answer is not 504 github_timeout"
+      "without_change": "with the code of 8addfa5fa, before the deadline covered the token, the call with a 300 ms deadline ended after 10,007 ms with an AbortError, the token request's own 10 s limit, instead of a TimeoutError at the deadline"
     },
     {
       "id": "runners/logs.test.ts: the last bytes are kept from a whole line, however the log is chunked",
@@ -70,7 +70,7 @@
       "kind": "giga",
       "commit": "2c27e80eb92459d8fe663168ed5241fe041864cf",
       "result": "pass",
-      "detail": "the runners routes of this commit served over HTTP on a test database with GitHub faked at fetch, one job with a log of 10 MB: ?tail=1 ended with its last line",
+      "detail": "the runners routes of this commit served over HTTP on a test database with GitHub faked at fetch, one job with a log of 10 MB: the answers said they were truncated and kept the head, and with ?tail=1 the tail. The check does not read the last line; the integration test does",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check runners.job_log_tail, run 20261223T121628-3d9598"
     },
     {
