@@ -58,7 +58,7 @@ import {
 } from '../orgSecrets/lease';
 import { KeyEvents, recordKeyEvents } from '../orgSecrets/keyFailover';
 import { egressPayload } from './network';
-import { armWork, waitsDisabled, wakeHost } from '../commandWake';
+import { armWork, clearIdle, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
@@ -3606,6 +3606,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // in-process, so a command enqueued by the other blue-green colour never signals
           // us. The timeout IS the correctness backstop; the wakeup is only the fast path.
           const out = c.req.raw.signal?.aborted ? [] : await claim();
+          if ((out as any[]).length) clearIdle(id);
           controller.enqueue(new TextEncoder().encode(answer(out as any[], true)));
         } catch {
           // Any failure mid-wait yields an empty batch rather than a torn body: the agent

@@ -15,7 +15,7 @@
 // (blue-green swaps, dropped clients, SIGTERM mid-wait).
 
 import { test, expect, describe, afterEach } from 'bun:test';
-import { wakeHost, waitForWork, waitingHostCount, resetWaiters, drainWaiters, waitsDisabled, setCrossProcessWakeHook, setRemoteWakeHook } from './commandWake';
+import { wakeHost, waitForWork, waitingHostCount, resetWaiters, drainWaiters, waitsDisabled, setCrossProcessWakeHook, setRemoteWakeHook, armWork, waitingHostIds, clearIdle, IDLE_POLL_GRACE_MS } from './commandWake';
 
 // The module holds process-global state, so a leaked waiter would silently change the
 // next test's result. Reset between every case, and assert no leak as we go.
@@ -121,6 +121,62 @@ describe('failure modes — these are the ones that ship', () => {
   test('zero timeout resolves false without hanging', async () => {
     expect(await waitForWork('host_A', 0)).toBe(false);
     expect(waitingHostCount()).toBe(0);
+  });
+});
+
+// placement.prefer_polling_hosts ranks a host with an open poll first. A host whose poll
+// just ran out with no work re-polls within tens of ms; in that gap it must still count,
+// or a burst placed inside it all goes to the other host (prod 2026-12-23: 71 / 31).
+describe('idle between polls (waitingHostIds)', () => {
+  test('a poll that timed out with no work keeps its host listed for the grace, then drops it', async () => {
+    expect(await armWork('host_A').wait(5)).toBe(false);
+    expect(waitingHostCount()).toBe(0);                       // no live waiter
+    expect(waitingHostIds()).toEqual(['host_A']);              // but idle, so still a target
+    expect(waitingHostIds(Date.now() + IDLE_POLL_GRACE_MS + 1)).toEqual([]);
+  });
+
+  test('waitForWork marks a timed-out host idle the same way', async () => {
+    expect(await waitForWork('host_B', 5)).toBe(false);
+    expect(waitingHostIds()).toEqual(['host_B']);
+  });
+
+  test('a woken poll leaves no idle mark: the host has work', async () => {
+    expect(await armWork('host_A').wait(5)).toBe(false);       // idle first
+    const armed = armWork('host_A');
+    const p = armed.wait(5_000);
+    wakeHost('host_A');
+    expect(await p).toBe(true);
+    expect(waitingHostIds()).toEqual([]);
+  });
+
+  test('a claim that found work (cancel) clears the mark', async () => {
+    expect(await armWork('host_A').wait(5)).toBe(false);
+    armWork('host_A').cancel();
+    expect(waitingHostIds()).toEqual([]);
+  });
+
+  test('the claim after a timed-out wait that hands out work clears it (clearIdle)', async () => {
+    expect(await armWork('host_A').wait(5)).toBe(false);
+    clearIdle('host_A');
+    expect(waitingHostIds()).toEqual([]);
+  });
+
+  test('an aborted poll (agent gone) is not idle', async () => {
+    const ac = new AbortController();
+    const p = armWork('host_A').wait(5_000, ac.signal);
+    ac.abort();
+    expect(await p).toBe(false);
+    const q = waitForWork('host_B', 5_000, ac.signal);
+    expect(await q).toBe(false);
+    expect(waitingHostIds()).toEqual([]);
+  });
+
+  test('a host with a live waiter is listed once, with or without a mark', async () => {
+    expect(await armWork('host_A').wait(5)).toBe(false);
+    const p = waitForWork('host_A', 5_000);
+    expect(waitingHostIds()).toEqual(['host_A']);
+    wakeHost('host_A');
+    await p;
   });
 });
 
