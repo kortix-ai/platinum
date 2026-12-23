@@ -1471,3 +1471,33 @@ def admin_runners_images(ctx):
     status, ov2, _ = _req(ctx, "GET", f"{base}/images.json", token=admin)
     if status != 200 or len(ov2.get("requests", [])) > pending:
         raise Fail("a refused request queued a rebuild")
+
+
+@check("runners.job_log_tail", "meta", kind="correctness", cost="light")
+def runners_job_log_tail(ctx):
+    """A finished job's log says which part of it an answer holds, and ?tail=1 holds its last line."""
+    code, b, _ = ctx.req("GET", "/v1/runners/runs?view=jobs&range=7d&limit=50")
+    if _switched_off(code, b) or (code == 503 and b.get("code") == "runners_unconfigured"):
+        raise Skip(f"Runners is off on this target: {code} {b.get('code')}")
+    if code != 200:
+        raise Fail(f"GET /v1/runners/runs -> {code}: {str(b)[:200]}")
+    code, r, _ = ctx.req("GET", "/v1/runners/jobs/1/logs?tail=yes")
+    if (code, r.get("code")) != (400, "bad_request"):
+        raise Fail(f"?tail=yes is not refused: {code} {str(r)[:120]}")
+    for job in [r for r in b["rows"] if r["state"] in ("ok", "fail")][:10]:
+        path = f"/v1/runners/jobs/{job['id']}/logs"
+        code, head, _ = ctx.req("GET", path)
+        if code in (404, 409, 410):
+            continue   # GitHub has no log of this job any more, or its repository was unlinked
+        tcode, tail, _ = ctx.req("GET", path + "?tail=1")
+        if (code, tcode) != (200, 200):
+            raise Fail(f"GET {path} -> {code}, with ?tail=1 {tcode}: {str(tail)[:160]}")
+        want = ("head", "tail") if head["truncated"] else ("all", "all")
+        if (head.get("kept"), tail.get("kept")) != want or tail["truncated"] != head["truncated"]:
+            raise Fail(f"job {job['id']}: kept is {head.get('kept')} and {tail.get('kept')}, want {want}")
+        if not head["truncated"] and head["text"] != tail["text"]:
+            raise Fail(f"job {job['id']}: a whole log differs with ?tail=1")
+        ctx.metric("runner_log_kept", tail["kept"])
+        ctx.metric("runner_log_last_line", tail["text"].rstrip("\n").rsplit("\n", 1)[-1][-80:])
+        return
+    ctx.note("no finished job with a log in the last 7 days")
