@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-checkout-status",
   "pr": 4857,
-  "commit": "b0833df5234f3bc7074d31de6a7248c958feb6fc",
+  "commit": "c8efdd4a109ecc9d3d14965d05684f1cfc384ab5",
   "claim": "pt billing checkout says whether a checkout was paid: 1 of 1 read of a checkout that does not exist is not called paid, where the CLI before it has no such command.",
   "metrics": [
     {
@@ -30,16 +30,16 @@
       "command": "cd packages/cli && bun test test/billing-buy.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 9c8e91062: 5 fail, 0 pass"
+      "without_change": "with packages/cli/src of 9c8e91062: 7 fail, 0 pass"
     }
   ],
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "b0833df5234f3bc7074d31de6a7248c958feb6fc",
+      "commit": "c8efdd4a109ecc9d3d14965d05684f1cfc384ab5",
       "result": "pass",
       "detail": "billing.cli_checkout_unknown passed with this commit's CLI against api-dev.platinum.dev, one read-only run: a checkout that does not exist reads as unknown, and the text says that this tells nothing about the payment.",
-      "source": "cd verify/giga && python3 giga.py run --target dev --match billing.cli_checkout_unknown, run 20261223T105704-858fd1"
+      "source": "cd verify/giga && python3 giga.py run --target dev --match billing.cli_checkout_unknown, run 20261223T112953-ef4a2e"
     }
   ],
   "not_measured": [
