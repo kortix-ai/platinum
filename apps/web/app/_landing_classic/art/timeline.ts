@@ -1,19 +1,20 @@
-// The product pictures' clock and geometry, shared by the 3D pieces and the few DOM parts on top (the browser's cursors,
-// the gateway's logos) so they never drift apart. Each picture is a loop: `at` lists when every step starts, `total` is
+// The product pictures' clock and geometry, shared by the 3D pieces and the browser's cursors on top, so they
+// never drift apart. Each picture is a loop: `at` lists when every step starts, `total` is
 // the loop length and `still` the moment shown under prefers-reduced-motion and before the picture enters the screen.
 
 export type Beats = { at: number[]; total: number; still: number };
 
 export const BEATS = {
-  // type · fork: the copies slide out · each writes something else · they go
-  sandboxes: { at: [0, 3.6, 5, 11], total: 12, still: 9 },
+  // type · fork: the copies slide out · each writes something else · they go back in
+  sandboxes: { at: [0, 2.6, 3.9, 8.2], total: 9.6, still: 7.4 },
   // one round per agent: it throws a file in, the others get it
-  volumes: { at: [0, 3.2, 6.4, 9.6], total: 12.8, still: 2.25 },
+  volumes: { at: [0, 2.6, 5.2, 7.8], total: 10.4, still: 2.05 },
   // agent: to the menu · press · to the card · press | you: to the button · press · leave
-  browsers: { at: [0, 1.3, 2.5, 3.9, 5.1, 6.3, 7.7, 9.3], total: 12, still: 7.4 },
-  runners: { at: [0], total: 12, still: 5 },
+  browsers: { at: [0, 1.1, 2.2, 3.4, 4.5, 5.6, 6.9, 8.3], total: 10.4, still: 6.6 },
+  // every beat the jobs move up one place
+  runners: { at: [0, 2, 4], total: 6, still: 1.7 },
   // one request per model, in turn
-  'ai-gateway': { at: [0, 2.4, 4.8], total: 7.2, still: 1.1 },
+  'ai-gateway': { at: [0, 1.6, 3.2], total: 4.8, still: 1.9 },
 } satisfies Record<string, Beats>;
 
 export type ArtId = keyof typeof BEATS;
@@ -25,7 +26,7 @@ export const stepAt = (b: Beats, t: number) => {
 };
 
 // ── projection ───────────────────────────────────────────────────────────
-// True isometric. A picture is laid out in units of a 720-wide canvas; one voxel is VOX units. The world's origin sits
+// True isometric. A picture is laid out in units of a 720-wide canvas; one world unit is VOX of them. The world's origin sits
 // at the picture's `origin`, and the camera in engine.ts uses the same numbers as `project`.
 export const VOX = 6;
 export const ELEV = Math.atan(1 / Math.SQRT2);
@@ -35,8 +36,8 @@ export const STAGES: Record<ArtId, { size: [number, number]; origin: [number, nu
   sandboxes: { size: [720, 400], origin: [360, 246] },
   volumes: { size: [720, 400], origin: [360, 262] },
   browsers: { size: [720, 440], origin: [352, 318] },
-  runners: { size: [720, 400], origin: [360, 222] },
-  'ai-gateway': { size: [720, 420], origin: [352, 244] },
+  runners: { size: [720, 400], origin: [360, 226] },
+  'ai-gateway': { size: [720, 420], origin: [340, 246] },
 };
 
 /** The ground point (world x, z) under a picture coordinate, measured from the origin `c`. */
@@ -53,16 +54,14 @@ export function project(id: ArtId, x: number, y: number, z: number): [number, nu
 }
 
 // ── the browser ──────────────────────────────────────────────────────────
-/** The voxel browser: its cells, how large one is, and how far it turns towards the viewer. */
-export const WEB = { w: 34, h: 19, d: 3, scale: 2.3, turn: 0.36 };
-/** The picture point over cell (u, v) of the browser's front, counted from its bottom left. */
+/** The browser's size, and how far it turns towards the viewer. */
+export const WEB = { w: 76, h: 44, d: 5, turn: 0.36 };
+/** The picture point over (u, v) of the browser's front, counted from its bottom left. */
 export function onScreen(u: number, v: number) {
-  const x = (u - WEB.w / 2) * WEB.scale, z = (WEB.d / 2) * WEB.scale;
-  const c = Math.cos(WEB.turn), s = Math.sin(WEB.turn);
-  return project('browsers', x * c + z * s, v * WEB.scale, z * c - x * s);
+  const x = u - WEB.w / 2, z = WEB.d / 2, c = Math.cos(WEB.turn), s = Math.sin(WEB.turn);
+  return project('browsers', x * c + z * s, v, z * c - x * s);
 }
 
 // ── the gateway ──────────────────────────────────────────────────────────
-/** The three model blocks, and how tall and wide each is, in world units. */
-export const MODELS: { x: number; z: number }[] = [{ x: 32, z: 20 }, { x: 32, z: 0 }, { x: 32, z: -20 }];
-export const MODEL_TOP = 9;
+/** The three models behind it, and where each stands. */
+export const MODELS = [{ x: 32, z: 21, logo: 'deepseek' }, { x: 32, z: 0, logo: 'zai' }, { x: 32, z: -21, logo: 'amazon-bedrock' }];

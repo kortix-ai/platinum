@@ -6,29 +6,18 @@ import * as M from './models';
 
 /** Each figure: its canvas in picture units (smaller = closer) and what stands on it. */
 const FIGURES = {
-  sandboxes: { size: [104, 104], build: (s) => { s.piece(M.computer(), [50, 76], 0.88); return () => {}; } },
-  volumes: {
-    size: [104, 104],
-    build: (s) => {
-      for (let n = 0; n < 3; n++) { s.piece(M.seam(), [52, 74], 0.86).position.y = n * 3.5; s.piece(M.platter(), [52, 74], 0.86).position.y = n * 3.5 + 0.86; }
-      return () => {};
-    },
-  },
+  sandboxes: { size: [160, 160], build: (s) => { s.piece(M.computer(), [78, 122]); s.piece(M.code(0), [78, 122]); return () => {}; } },
+  volumes: { size: [150, 150], build: (s) => { for (let n = 0; n < 3; n++) s.piece(M.disk(), [75, 110], 0.8).position.y = n * 6; return () => {}; } },
   browsers: {
-    size: [104, 104],
-    build: (s) => {
-      s.piece(M.robot(), [52, 86], 0.86);
-      const e = s.piece(M.eyes(), [52, 86], 0.86);
-      e.position.y = 9.5 * 0.86; e.position.z += 2.75 * 0.86;
-      return () => {};
-    },
+    size: [116, 116],
+    build: (s) => { s.piece(M.agent(), [58, 78]); const e = s.piece(M.eyes(), [58, 78]); e.position.y = 5.1; e.position.z += 4.7; return () => {}; },
   },
-  runners: { size: [104, 104], build: (s) => { s.piece(M.container(), [52, 66]); return () => {}; } },
-  'ai-gateway': { size: [116, 116], build: (s) => { s.piece(M.gate(), [58, 84], 0.82); s.piece(M.veil(), [58, 84], 0.82).light = 0.55; return () => {}; } },
+  runners: { size: [150, 150], build: (s) => { s.piece(M.crate(), [75, 96]); s.piece(M.bar(), [75, 96]); return () => {}; } },
+  'ai-gateway': { size: [196, 196], build: (s) => { s.piece(M.posts(), [98, 158]); s.piece(M.beam(), [98, 158]).position.y = 19; return () => {}; } },
   // Vision: your machines or ours, one kernel each, one door for every client
-  machines: { size: [190, 114], build: (s) => { s.piece(M.blades(), [92, 80], 1.05); const l = s.piece(M.bladeLights(), [92, 80], 1.05); l.position.x += 2.9; l.position.z += 4.8; return () => {}; } },
-  isolated: { size: [200, 120], build: (s) => { s.piece(M.computer(), [94, 90], 0.84); return () => {}; } },
-  surfaces: { size: [235, 141], build: (s) => { s.piece(M.gate(), [116, 106], 0.84); s.piece(M.veil(), [116, 106], 0.84).light = 0.6; return () => {}; } },
+  machines: { size: [250, 150], build: (s) => { s.piece(M.machines(), [120, 108]); return () => {}; } },
+  isolated: { size: [265, 159], build: (s) => { s.piece(M.computer(), [126, 122]); s.piece(M.code(0), [126, 122]); return () => {}; } },
+  surfaces: { size: [310, 186], build: (s) => { s.piece(M.posts(), [150, 152]); s.piece(M.beam(), [150, 152]).position.y = 19; return () => {}; } },
 } satisfies Record<string, { size: [number, number]; build: Build }>;
 
 export type FigureId = keyof typeof FIGURES;
