@@ -1,5 +1,7 @@
 import { defineCommand } from 'citty';
-import { writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { linkSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { GLOBAL_ARGS, handler, note } from '../util';
 import { CliError } from '../context';
 import { paint, render, termSafe, type Column } from '../output';
@@ -62,23 +64,23 @@ function usdAmount(flag: 'limit' | 'alert', raw: string): number {
 /** One threshold field of the PUT body: an amount, or null to clear it (`--limit ""`). */
 const threshold = (flag: 'limit' | 'alert', typed: string): number | null => (typed === '' ? null : usdAmount(flag, typed));
 
-/** The row count a token spells, for `ledger` and `invoices`. Not money — a bad one cannot
+/** The row count a token spells, for `ledger`. Not money — a bad one cannot
  *  move a threshold. It still cannot do anything useful though: the API parses
  *  `?limit=` with finiteInt, which treats garbage as absent and answers with
  *  the default page, so a typo silently returns 50 rows as if the flag had
- *  worked. The API clamps the top end (`max`), so only the floor is checked. */
-function rowCount(raw: string, max: number): number {
+ *  worked. The API clamps the top end (500), so only the floor is checked. */
+function rowCount(raw: string): number {
   const n = decimal(raw);
   if (n === undefined || !Number.isInteger(n) || n < 1) {
     throw new CliError(`--limit must be a positive whole number of rows (got ${JSON.stringify(raw)})`,
-      `e.g. --limit 100 (the API caps it at ${max})`);
+      'e.g. --limit 100 (the API caps it at 500)');
   }
   return n;
 }
 
-/** Row count for `ledger` and `invoices`. `--limit ""` asks for the default page, as no flag does: there is nothing to clear here, and
+/** Row count for `ledger`. `--limit ""` asks for the default page, as no flag does: there is nothing to clear here, and
  *  `ledger --limit "$ROWS"` with ROWS unset has to keep listing. */
-const rowLimit = (typed: string | undefined, max = 500): number | undefined => (typed ? rowCount(typed, max) : undefined);
+const rowLimit = (typed: string | undefined): number | undefined => (typed ? rowCount(typed) : undefined);
 
 const account = defineCommand({
   meta: { name: 'account', description: 'Show the org billing account (plan, credits, status).' },
@@ -99,15 +101,15 @@ const ledger = defineCommand({
   }),
 });
 
-/** Rows to skip. The API reads garbage as 0, so a typo would show the first page again. */
-function rowOffset(typed: string | undefined): number | undefined {
-  if (typed === undefined) return undefined;
-  const n = decimal(typed);
-  if (n === undefined || !Number.isInteger(n) || n < 0) {
-    throw new CliError('--offset must be a whole number of rows to skip', 'e.g. --offset 10');
-  }
+/** A count of invoices, in decimal digits. The API reads anything else as if the flag were not there, and moves a
+ *  number that is too high down to its maximum, so either one would show a page nobody asked for. */
+function pageFlag(flag: 'limit' | 'offset', typed: string | undefined, min: number, max: number): number | undefined {
+  if (typed === undefined || (flag === 'limit' && typed === '')) return undefined;
+  const n = /^\d+$/.test(typed) ? Number(typed) : NaN;
+  if (!(n >= min && n <= max)) throw new CliError(`--${flag} must be a whole number from ${min} to ${max}, in digits`, `e.g. --${flag} 10`);
   return n;
 }
+const MAX_OFFSET = 100_000;
 
 const INVOICE_COLS: Column[] = [
   { key: 'id' }, { key: 'number' }, { key: 'issued', get: (r) => r.issued_at && String(r.issued_at).slice(0, 10) },
@@ -120,36 +122,68 @@ const invoices = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     limit: { type: 'string', empty: true, description: 'Max rows (default 10, max 100)' },
-    offset: { type: 'string', description: 'Rows to skip' },
+    offset: { type: 'string', description: 'Rows to skip (max 100000)' },
   },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.get('/v1/billing/invoices', { limit: rowLimit(args.limit, 100), offset: rowOffset(args.offset) });
+    const r = await ctx.client.get('/v1/billing/invoices', { limit: pageFlag('limit', args.limit, 1, 100), offset: pageFlag('offset', args.offset, 0, MAX_OFFSET) });
     // Whoever has one of these links can open the invoice, so they stay out of the output.
     const rows = r.invoices.map(({ hosted_url: _page, pdf_url: _pdf, ...row }: any) => row);
     if (ctx.output !== 'table') return render({ ...r, invoices: rows }, ctx.output);
     render(rows, ctx.output, INVOICE_COLS);
-    if (r.has_more) note(ctx, `showing ${rows.length} of ${r.total}; next page: --offset ${r.offset + rows.length}`);
+    const next = r.offset + rows.length;
+    if (r.has_more) note(ctx, `showing ${rows.length} of ${r.total}${next <= MAX_OFFSET ? `; next page: --offset ${next}` : ''}`);
   }),
 });
+
+/** Writes a new file that only its owner can read, all of it or nothing. link() is what refuses a name that is taken,
+ *  a symlink too, so nothing is followed or replaced even when the name appears meanwhile. */
+function writeNew(file: string, data: Buffer): void {
+  const part = join(dirname(file), `.pt-${randomUUID()}.part`);
+  try {
+    writeFileSync(part, data, { flag: 'wx', mode: 0o600, flush: true });
+    linkSync(part, file);
+  } catch (e: any) {
+    if (e.code === 'EEXIST') throw new CliError(`${termSafe(file)} exists already, so nothing was written`, 'choose another file with --out');
+    throw new CliError(`${termSafe(file)} could not be written: ${e.code ?? e.message}`, 'choose another file with --out');
+  } finally {
+    rmSync(part, { force: true });
+  }
+}
+
+/** The body, if all of it came. A cut-off PDF still starts like one, so its end is checked too. */
+async function wholePdf(res: Response, id: string, page: string): Promise<Buffer> {
+  const pdf = await res.arrayBuffer().then((b) => Buffer.from(b), () => null);   // the connection broke
+  // An invoice with no PDF redirects to its web page instead.
+  if (pdf && res.status === 200 && pdf.length >= 5 && pdf.toString('latin1', 0, 5) !== '%PDF-') {
+    throw new CliError(`${id} has no PDF, so nothing was written`, `its web page is in the dashboard: ${page}`);
+  }
+  // The length is that of what was sent, so it says nothing about a body that came compressed.
+  const length = res.headers.get('content-encoding') ? null : res.headers.get('content-length');
+  if (!pdf || res.status !== 200 || (length !== null && Number(length) !== pdf.length) || !pdf.subarray(-1024).includes('%%EOF')) {
+    throw new CliError(`the PDF of ${id} did not arrive whole, so nothing was written`, 'run it again');
+  }
+  return pdf;
+}
 
 // The route redirects to a link that works now; the one the API stores goes stale. The key goes to the API
 // alone: fetch drops it when a redirect leaves the origin.
 const invoicePdf = defineCommand({
-  meta: { name: 'invoice-pdf', description: 'Write an invoice\'s PDF to a file (owner/admin only).' },
+  meta: { name: 'invoice-pdf', description: 'Save an invoice\'s PDF as a new file (owner/admin only).' },
   args: {
     ...GLOBAL_ARGS,
-    id: { type: 'positional', required: true, description: 'Invoice id (in_…), from `pt billing invoices`' },
-    out: { type: 'string', description: 'File to write (default <invoice id>.pdf)' },
+    // Not `id`: that name is held to 128 characters, and the API takes longer ones here.
+    invoice: { type: 'positional', required: true, description: 'Invoice id (in_…), from `pt billing invoices`' },
+    out: { type: 'string', description: 'File to write, which must not exist yet (default <invoice id>.pdf)' },
   },
   run: handler(async (ctx, args) => {
-    const pdf = await ctx.client.getBuffer(`/v1/billing/invoices/${args.id}/pdf`);
-    // An invoice with no PDF redirects to its web page instead.
-    if (pdf.subarray(0, 5).toString('latin1') !== '%PDF-') {
-      throw new CliError(`${args.id} has no PDF, so nothing was written`, `its web page is in the dashboard: ${ctx.webUrl}/dashboard#billing`);
-    }
-    const file: string = args.out ?? `${args.id}.pdf`;
-    writeFileSync(file, pdf);
-    if (ctx.output !== 'table') return render({ id: args.id, file, bytes: pdf.length }, ctx.output);
+    const id: string = args.invoice;
+    if (!/^in_[A-Za-z0-9]{1,255}$/.test(id)) throw new CliError('an invoice id is in_ and then letters and digits', '`pt billing invoices` lists them');
+    if (args.out === '-') throw new CliError('--out writes to a file, not to stdout', 'name one, e.g. --out invoice.pdf');
+    const res = await ctx.client.getResponse(`/v1/billing/invoices/${id}/pdf`);
+    const pdf = await wholePdf(res, id, `${ctx.webUrl}/dashboard#billing`);
+    const file: string = args.out ?? `${id}.pdf`;
+    writeNew(file, pdf);
+    if (ctx.output !== 'table') return render({ id, file, bytes: pdf.length }, ctx.output);
     note(ctx, paint.green('✓') + ` wrote ${termSafe(file)}`);
   }),
 });

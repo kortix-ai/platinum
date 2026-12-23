@@ -120,7 +120,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
         + `Pass a path (pt api /v1/…), or point the CLI at that control plane with --api-url ${url.origin}.`);
     }
     for (const [k, v] of Object.entries(o.query ?? {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
-    const headers: Record<string, string> = { 'user-agent': `platinum-cli/${VERSION}`, accept: o.raw === 'buffer' ? '*/*' : 'application/json' };
+    const headers: Record<string, string> = { 'user-agent': `platinum-cli/${VERSION}`, accept: typeof o.raw === 'string' ? '*/*' : 'application/json' };
     if (opts.token) headers.authorization = `Bearer ${opts.token}`;
     Object.assign(headers, safeHeaders(o.headers));
 
