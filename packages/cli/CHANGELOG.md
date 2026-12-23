@@ -43,6 +43,8 @@
 - `pt browser` refuses a flag or word it does not know, and does not repeat it: it can be a password
   in the wrong place. `pt browser list --limt 5` used to drop it and carry on. An empty value is refused too, except where a
   script can have nothing to pass, as in `--cursor "$next"` on a first page: there it counts as not given.
+- `pt browser save-profile --require-origins` and `live-url --allowed-origins` refuse an empty place in their list, which was
+  dropped, and `signing-key rotate --overlap` takes decimal digits only: a blank value was 0, which retires the old key at once.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.

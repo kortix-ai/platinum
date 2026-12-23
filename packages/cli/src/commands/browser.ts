@@ -315,7 +315,7 @@ const liveUrl = defineCommand({
     if (mode) body.mode = mode;
     if (args.ttl) body.ttl_seconds = Number(args.ttl);
     const origins = args['allowed-origins'];
-    if (origins !== undefined) body.allowed_origins = String(origins).split(',').map((o) => o.trim()).filter(Boolean);
+    if (origins !== undefined) body.allowed_origins = listArg('allowed-origins', origins);
     if (args['allow-subdomains']) body.allow_subdomains = true;
     printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/live-url`, body), !!args.cdp, !!args.screen);
   }),
@@ -540,7 +540,7 @@ const saveProfile = defineCommand({
   run: handler(async (ctx, args) => {
     const profileId = resourceIdSegment(args['profile-id'], 'profile id');
     const body: Record<string, unknown> = { profile_id: profileId };
-    if (args['require-origins'] !== undefined) body.require_origins = String(args['require-origins']).split(',').map((o) => o.trim()).filter(Boolean);
+    if (args['require-origins'] !== undefined) body.require_origins = listArg('require-origins', args['require-origins']);
     if (args['min-cookies'] !== undefined) {
       const n = Number(args['min-cookies']);
       if (!Number.isInteger(n) || n < 1) throw new CliError('--min-cookies must be a whole number from 1');
@@ -621,7 +621,7 @@ const keyRotate = defineCommand({
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
-    if (args.overlap !== undefined) body.overlap_seconds = Number(args.overlap);
+    if (args.overlap !== undefined) body.overlap_seconds = wholeNumber('overlap', args.overlap);
     if (args['private-key-file']) body.private_key = readPrivateKey(args['private-key-file']);
     render(await ctx.client.post(`/v1/browsers/signing-keys/${resourceIdSegment(args.id, 'signing key id')}/rotate`, body), ctx.output);
   }),
