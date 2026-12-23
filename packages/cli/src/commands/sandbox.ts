@@ -991,15 +991,24 @@ const logs = defineCommand({
 /** The most one read returns of each stream; the guest keeps 256 KiB. */
 const PROCESS_READ_MAX = 4 * 1024 * 1024;
 
+/** Writes both outputs, each until its reader took it all or left. A reader that left is no failure, and does not cut the other output short. */
+async function writeBoth(...outputs: [NodeJS.WriteStream, Uint8Array][]): Promise<void> {
+  await Promise.all(outputs.map(([to, data]) => new Promise<void>((done, failed) => {
+    to.removeAllListeners('error');   // main.ts exits there when stdout is closed
+    to.on('error', (e: NodeJS.ErrnoException) => (e?.code === 'EPIPE' ? done() : failed(e)));
+    to.write(data, (e) => { if (!e) done(); });
+  })));
+}
+
 async function processLogs(ctx: Ctx, id: string, handle: string, tail: number | undefined): Promise<void> {
   const { stdout_text: _, stderr_text: __, ...r } = await viaSdk(() => new ProcessHandle(sdk(ctx), id, handle).logs({ limit: PROCESS_READ_MAX }));
   const stdout = lastLines(r.stdout, tail), stderr = lastLines(r.stderr, tail);
   if (ctx.output !== 'table') return render({ ...r, stdout: stdout.toString(), stderr: stderr.toString() }, ctx.output);
+  let lost = '';
   for (const [name, dropped, whole] of [['stdout', r.stdout_dropped, stdout.length === r.stdout.length], ['stderr', r.stderr_dropped, stderr.length === r.stderr.length]] as const) {
-    if (dropped && whole) note(ctx, paint.yellow(`[… the first ${dropped} bytes of ${name} are no longer kept …]`));
+    if (dropped && whole && !ctx.quiet) lost += paint.yellow(`[… the first ${dropped} bytes of ${name} are no longer kept …]`) + '\n';
   }
-  process.stdout.write(stdout);
-  process.stderr.write(stderr);
+  await writeBoth([process.stdout, stdout], [process.stderr, Buffer.concat([Buffer.from(lost), stderr])]);
   if (!stdout.length && !stderr.length) note(ctx, paint.dim(`no output${r.running ? ' yet' : ''}`));
 }
 
