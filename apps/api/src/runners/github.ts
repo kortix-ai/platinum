@@ -260,7 +260,7 @@ async function findGroup(installationId: number, owner: string, name: string): P
     const hit = batch.find((g) => g.name === name);
     if (hit) return hit.id;
     seen += batch.length;
-    total = Number(r.total_count) || 0;
+    total = Math.max(total, Number(r.total_count) || 0);   // a page may leave it out
     if (batch.length < PAGE) break;
   }
   if (seen < total) throw new UnreadableList(`${seen} of ${total} groups`);

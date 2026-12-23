@@ -63,7 +63,7 @@ const jobs = new Map<number, FakeJob>();
 const runMeta = new Map<number, { status: string; origin?: Record<string, unknown> }>();
 const registered = new Map<number, { name: string; at: string; group: number }>();
 let groups: Array<{ id: number; name: string }> = [];
-let groupsAnswer: (() => Response) | null = null;          // set: how GitHub answers for the groups instead
+let groupsAnswer: ((page: number) => Response) | null = null;   // set: how GitHub answers for the groups instead
 let orgLogin = 'acme';                                     // the organization's login GitHub answers to
 let rateRemaining = 5000;
 let nextRunner = 1;
@@ -95,7 +95,7 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
   }
   if ((m = /^\/orgs\/([a-z-]+)\/actions\/runner-groups$/.exec(p))) {
     if (m[1] !== orgLogin) return json({ message: 'Not Found' }, 404);
-    if (groupsAnswer) return groupsAnswer();
+    if (groupsAnswer) return groupsAnswer(page);
     return json({ total_count: groups.length, runner_groups: slice(groups) });
   }
   if (!(m = /^\/(orgs\/[a-z-]+|repos\/acme\/[a-z]+)\/actions\/runners(?:\/(generate-jitconfig|\d+))?$/.exec(p))) return json({ message: `not faked: ${method} ${p}` }, 404);
@@ -466,6 +466,8 @@ dbTest('runner group: a list that cannot be read is an error that says why, neve
     [() => new Response('{"total_count":2,"runner_gr'), 502, 'an answer without a list'],
     [() => json({ total_count: 1, runner_groups: [{ name: 'Dedicated' }] }), 502, 'an answer without a list'],
     [() => json({ total_count: 2, runner_groups: [{ id: 1, name: 'Default' }] }), 502, '1 of 2 groups'],
+    // A last page that does not say how many there are.
+    [(page: number) => json(page === 1 ? { total_count: 102, runner_groups: manyGroups.slice(0, 100) } : { runner_groups: [{ id: 101, name: 'Other' }] }), 502, '101 of 102 groups'],
     [() => json({ message: 'GitHub text' }, 403), 403, 'GitHub 403'],
     [() => json({ message: 'GitHub text' }, 503), 503, 'GitHub 503'],
     [() => { throw new TypeError('socket'); }, 502, 'no answer from GitHub'],
@@ -476,6 +478,10 @@ dbTest('runner group: a list that cannot be read is an error that says why, neve
   }
   groupsAnswer = null;
   expect(await runnerGroupId(INST, ORG_SCOPE)).toBe(12);
+  // A list that never says how many there are is taken as whole.
+  resetRunnerTokens();
+  groupsAnswer = () => json({ runner_groups: [{ id: 1, name: 'Default' }] });
+  expect(await runnerGroupId(INST, ORG_SCOPE)).toBe(1);
 });
 
 dbTest('runner group: a start that cannot read the list registers nothing, loses its sandbox, says why, and the job starts once it can', async () => {
