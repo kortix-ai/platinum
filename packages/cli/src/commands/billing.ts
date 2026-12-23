@@ -140,7 +140,7 @@ const invoices = defineCommand({
 function writeNew(file: string, data: Buffer): void {
   const part = join(dirname(file), `.pt-${randomUUID()}.part`);
   try {
-    writeFileSync(part, data, { flag: 'wx', mode: 0o600, flush: true });
+    writeFileSync(part, data, { flag: 'wx', mode: 0o600 });
     linkSync(part, file);
   } catch (e: any) {
     if (e.code === 'EEXIST') throw new CliError(`${termSafe(file)} exists already, so nothing was written`, 'choose another file with --out');
