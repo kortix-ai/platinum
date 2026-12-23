@@ -17,6 +17,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from collections.abc import Iterator
 from typing import Any, Callable, Optional
@@ -460,6 +461,39 @@ def test_exec_reports_signals_and_unexecutable_commands_as_docker_does(fake: Fak
         assert r.returncode == 127 and "definitely-not-a-command-xyz" in r.stderr  # a result, not an exception
 
     run(main)
+
+
+@pytest.mark.skipif(not os.path.exists("/usr/bin/setsid"), reason="the watcher runs only where setsid is")
+@pytest.mark.parametrize("shell", ["sh", "dash", "bash", "busybox"])
+def test_the_watcher_of_a_command_that_ends_at_once_leaves_nothing_behind(shell: str, tmp_path: Path) -> None:
+    if (path := shutil.which(shell)) is None:
+        pytest.skip(f"no {shell}")
+    # The command ends just after the watcher started its sleep, and the watcher is held there until the call returned.
+    sleeps = '/bin/sleep "$limit" &'
+    assert pia._EXEC_SCRIPT.count(sleeps) == 1
+    script = pia._EXEC_SCRIPT.replace(sleeps, sleeps + ' : >"$READY"; /bin/cat "$HOLD";')
+    ready, hold = tmp_path / "ready", tmp_path / "hold"
+    os.mkfifo(hold)
+    limit = f"60.{os.getpid()}"  # tells this run's sleep from any other's
+    command = 'until [ -e "$READY" ]; do sleep 0.01; done; kill -TERM $$'
+    argv = [path, *(["sh"] if shell == "busybox" else []), "-c", script, pia._EXEC_NAME,
+            "/", "", "", "", "", "", limit, str(tmp_path / "pid"), "/usr/bin/setsid", "sh", "-c", command]
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                            env={**os.environ, "READY": str(ready), "HOLD": str(hold)})
+    try:
+        # Returns at the end of both outputs, so a watcher or a sleep that holds one of them runs into the timeout.
+        assert (proc.communicate(timeout=10), proc.returncode) == ((b"", b""), 143)
+        for _ in range(100):
+            with contextlib.suppress(OSError):  # no reader: the watcher is not held, or no longer
+                os.close(os.open(hold, os.O_WRONLY | os.O_NONBLOCK))
+            rows = subprocess.run(["ps", "-eo", "args="], capture_output=True, text=True).stdout.splitlines()
+            if not (left := [row for row in rows if row.strip() == f"/bin/sleep {limit}"]):
+                break
+            time.sleep(0.05)
+        assert left == []
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
 
 
 def test_a_background_server_outlives_its_command_and_a_timeout_stops_the_group(

@@ -26,7 +26,7 @@ import { labelUsage, repoActivity } from './insights';
 import { LIVE_STATES, isPendingId } from './vm';
 import { renameTestHistory } from './tests/history';
 import {
-  administeredRepoIds, forgetRunnerToken, getInstallation, installationRepos, runnerAppOAuth, runnerAppSlug,
+  administeredRepoIds, forgetRunnerToken, getInstallation, installationRepos, PAGE, runnerAppOAuth, runnerAppSlug,
   userCanAccessInstallation, userTokenForCode, type GhInstallation, type GhRepo,
   AppKeyError,
 } from './github';
@@ -188,7 +188,8 @@ export async function completeInstall(auth: AuthCtx, cb: InstallCallback) {
   // (linkInstallation refuses it), so the answer is no probe of other orgs.
   if (linked?.orgId === auth.orgId) return { linked: true as const, installation_id: installationId, account: linked.accountLogin, repos: await repoCount(auth.orgId, installationId) };
 
-  const userToken = await userTokenForCode(cb.code);
+  const code = cb.code;
+  const userToken = await userSide('your authorization', () => userTokenForCode(code));
   if (!userToken) throw new RunnerError(403, 'not_verified', 'GitHub refused the authorization code: install again from Platinum');
   const { inst, granted } = await verifyInstaller(userToken, installationId);
   const repos = await linkInstallation(auth, inst, granted);
@@ -208,13 +209,22 @@ async function appSide<T>(installationId: number, f: () => Promise<T>): Promise<
   }
 }
 
+/** Asked about the installer: null when GitHub refuses them, and a failure is never taken for a refusal or an answer. */
+async function userSide<T>(what: string, f: () => Promise<T>): Promise<T | null> {
+  try { return await f(); } catch (e) {
+    if (e instanceof GitHubError && [401, 403, 404].includes(e.status)) return null;
+    if (e instanceof GitHubError) throw new RunnerError(502, 'github_error', `could not read ${what} from GitHub: ${e.message}`);
+    throw e;
+  }
+}
+
 /**
  * The installer may claim the installation: their token lists it, and they
  * administer every repository it grants (so a member of a GitHub org cannot
  * claim an install covering repositories they only read).
  */
 async function verifyInstaller(userToken: string, installationId: number): Promise<{ inst: GhInstallation; granted: GhRepo[] }> {
-  if (!(await userCanAccessInstallation(userToken, installationId))) {
+  if (!(await userSide('your installations', () => userCanAccessInstallation(userToken, installationId)))) {
     throw new RunnerError(403, 'not_verified', `your GitHub account cannot access installation ${installationId}: install the App yourself, or ask an owner of that GitHub account to`);
   }
   const inst = await appSide(installationId, () => getInstallation(installationId));
@@ -222,15 +232,8 @@ async function verifyInstaller(userToken: string, installationId: number): Promi
   if (inst.suspended_at) throw new RunnerError(409, 'installation_suspended', `installation ${installationId} is suspended on GitHub: unsuspend it, then link it`);
   const granted = await appSide(installationId, () => installationRepos(installationId));
   if (!granted.length) throw new RunnerError(403, 'not_verified', `installation ${installationId} grants no repositories yet: choose some on GitHub, then link it`);
-  let mine: Set<number>;
-  try { mine = await administeredRepoIds(userToken, installationId); }
-  catch (e) {
-    if (e instanceof GitHubError && [401, 403, 404].includes(e.status)) {
-      throw new RunnerError(403, 'not_verified', `your GitHub account cannot list installation ${installationId}'s repositories: an owner of that GitHub account must link it`);
-    }
-    if (e instanceof GitHubError) throw new RunnerError(502, 'github_error', `could not read your access to installation ${installationId}: ${e.message}`);
-    throw e;
-  }
+  const mine = await userSide(`your access to installation ${installationId}`, () => administeredRepoIds(userToken, installationId));
+  if (!mine) throw new RunnerError(403, 'not_verified', `your GitHub account cannot list installation ${installationId}'s repositories: an owner of that GitHub account must link it`);
   const others = granted.filter((r) => !mine.has(r.id)).length;
   if (others) {
     throw new RunnerError(403, 'not_verified', `your GitHub account is not an admin of ${others} of the ${granted.length} repositories installation ${installationId} grants: an owner of that GitHub account must link it`);
@@ -238,27 +241,35 @@ async function verifyInstaller(userToken: string, installationId: number): Promi
   return { inst, granted };
 }
 
-/** Claim the installation for the caller's org, then take in its repositories. Never moves one another org holds. */
+/**
+ * Claim the installation for the caller's org and take in its repositories, both or neither: one linked
+ * without them reads as done when the install is tried again. Never moves one another org holds.
+ */
 async function linkInstallation(auth: AuthCtx, inst: GhInstallation, granted: GhRepo[]): Promise<number> {
   const row = {
     installationId: inst.id, orgId: auth.orgId, accountLogin: inst.account.login, accountId: inst.account.id ?? null,
     accountType: inst.account.type || 'Organization', repositorySelection: inst.repository_selection ?? null,
     linkMethod: 'verified', linkedBy: auth.userId ?? null, linkedAt: new Date(), suspendedAt: null,
   };
-  const won = await db.insert(runnerInstallations).values(row)
-    .onConflictDoUpdate({
-      target: runnerInstallations.installationId,
-      set: {
-        accountLogin: row.accountLogin, accountId: row.accountId, accountType: row.accountType,
-        repositorySelection: row.repositorySelection, linkMethod: row.linkMethod, linkedBy: row.linkedBy,
-        linkedAt: row.linkedAt, suspendedAt: null,
-      },
-      // Another org may have linked it since the check in completeInstall.
-      setWhere: eq(runnerInstallations.orgId, auth.orgId),
-    })
-    .returning({ orgId: runnerInstallations.orgId });
-  if (!won.length) throw alreadyLinked(inst.id);
-  return applyGrant(auth.orgId, { installationId: inst.id, accountType: row.accountType, accountId: row.accountId }, granted);
+  const g: Grant = { installationId: inst.id, accountType: row.accountType, accountId: row.accountId };
+  await db.transaction(async (tx) => {
+    const won = await tx.insert(runnerInstallations).values(row)
+      .onConflictDoUpdate({
+        target: runnerInstallations.installationId,
+        set: {
+          accountLogin: row.accountLogin, accountId: row.accountId, accountType: row.accountType,
+          repositorySelection: row.repositorySelection, linkMethod: row.linkMethod, linkedBy: row.linkedBy,
+          linkedAt: row.linkedAt, suspendedAt: null,
+        },
+        // Another org may have linked it since the check in completeInstall.
+        setWhere: eq(runnerInstallations.orgId, auth.orgId),
+      })
+      .returning({ orgId: runnerInstallations.orgId });
+    if (!won.length) throw alreadyLinked(inst.id);
+    await grantRepos(tx, auth.orgId, g, granted);
+    await ungrantRepos(tx, auth.orgId, g.installationId, { except: granted.map((r) => r.full_name) });
+  });
+  return granted.length;
 }
 
 export async function listInstallations(auth: AuthCtx) {
@@ -507,19 +518,58 @@ export async function listRepos(auth: AuthCtx) {
 /**
  * Re-read one installation's repositories from GitHub and apply them. Returns
  * why it was left as it was, or null: whatever fails here is this
- * installation's alone, and the caller goes on to the next.
+ * installation's alone, and the caller goes on to the next. A list of several
+ * pages that would take a grant away is read a second time (applyRereads);
+ * without that second read nothing changes.
  */
 async function refreshInstallation(i: LinkedInstallation): Promise<string | null> {
-  let granted: GhRepo[];
-  try { granted = await installationRepos(i.installationId); }
-  catch (e) {
-    return e instanceof GitHubError || e instanceof AppKeyError ? e.message : `GitHub could not be reached (${(e as Error)?.name ?? 'error'})`;
-  }
-  try { await applyGrant(i.orgId, grantOf(i), granted); return null; }
-  catch (e: any) {
+  const read = async () => {
+    try { return await installationRepos(i.installationId); }
+    catch (e) { return e instanceof GitHubError || e instanceof AppKeyError ? e.message : `GitHub could not be reached (${(e as Error)?.name ?? 'error'})`; }
+  };
+  const granted = await read();
+  if (typeof granted === 'string') return granted;
+  try {
+    const served = granted.length > PAGE ? await reposServed(i) : [];
+    if (!served.some(notIn(granted))) { await applyGrant(i.orgId, grantOf(i), granted); return null; }
+    const again = await read();
+    if (typeof again === 'string') return again;
+    await applyRereads(i, served, granted, again);
+    return null;
+  } catch (e: any) {
     // A database error's message holds the statement and its values: only its code is told.
     return `its repositories could not be saved (${e?.cause?.code ?? e?.code ?? e?.name ?? 'error'})`;
   }
+}
+
+type Served = Pick<typeof runnerRepos.$inferSelect, 'repoId' | 'fullName'>;
+const reposServed = (i: LinkedInstallation, ex: Ex = db) =>
+  ex.select({ repoId: runnerRepos.repoId, fullName: runnerRepos.fullName }).from(runnerRepos)
+    .where(and(eq(runnerRepos.orgId, i.orgId), eq(runnerRepos.installationId, i.installationId)));
+
+const notIn = (list: GhRepo[]) => {
+  const ids = new Set(list.map((r) => r.id)), names = new Set(list.map((r) => r.full_name));
+  return (r: Served) => r.repoId === null ? !names.has(r.fullName) : !ids.has(r.repoId);
+};
+
+/**
+ * Apply a list read twice. When one repository leaves and another arrives
+ * between two pages the count stays the same, and one that moved across the
+ * pages is in neither: so only what both reads lack loses its grant. What is
+ * granted, and under which name, is the second read's alone. A repository a
+ * webhook unlinked, moved or renamed since `served` was read stays as the
+ * webhook left it, and one it added is not taken away.
+ */
+async function applyRereads(i: LinkedInstallation, served: Served[], first: GhRepo[], second: GhRepo[]): Promise<void> {
+  await db.transaction(async (tx) => {
+    const now = new Set((await reposServed(i, tx).for('update')).map((r) => `${r.repoId} ${r.fullName}`));
+    const changed = served.filter((r) => !now.has(`${r.repoId} ${r.fullName}`));
+    const ids = new Set(changed.map((r) => r.repoId)), names = new Set(changed.filter((r) => r.repoId === null).map((r) => r.fullName));
+    // Before the grants, while each row still has the name it was served under.
+    const gone = served.filter((r) => !changed.includes(r)).filter(notIn(first)).filter(notIn(second));
+    await ungrantRepos(tx, i.orgId, i.installationId, { names: gone.map((r) => r.fullName) });
+    await grantRepos(tx, i.orgId, grantOf(i), second.filter((r) => !ids.has(r.id) && !names.has(r.full_name)));
+  });
 }
 
 /**
@@ -567,12 +617,21 @@ export async function reconcileInstallations(): Promise<{ installations: number;
 /** A repository's runner settings; any left out stay as they are. */
 export type RepoSettings = { enabled?: boolean; stickyDisk?: boolean; debugHoldMinutes?: number };
 
+/**
+ * The name may differ from the stored one in case. Two rows can differ only
+ * in case (a repository deleted on GitHub, then made again as another), so
+ * the exact name wins, and with no exact name nothing is changed.
+ */
 export async function updateRepo(auth: AuthCtx, fullName: string, set: RepoSettings) {
   if (!canManageRunners(auth)) throw forbidden();
   const enabled = set.enabled === true;
-  const [r] = await db.select({ repo: runnerRepos, suspendedAt: runnerInstallations.suspendedAt }).from(runnerRepos)
+  const named = await db.select({ repo: runnerRepos, suspendedAt: runnerInstallations.suspendedAt }).from(runnerRepos)
     .leftJoin(runnerInstallations, eq(runnerInstallations.installationId, runnerRepos.installationId))
-    .where(and(eq(runnerRepos.orgId, auth.orgId), sql`lower(${runnerRepos.fullName}) = lower(${fullName})`)).limit(1);
+    .where(and(eq(runnerRepos.orgId, auth.orgId), sql`lower(${runnerRepos.fullName}) = lower(${fullName})`));
+  const r = named.length > 1 ? named.find((n) => n.repo.fullName === fullName) : named[0];
+  if (!r && named.length) {
+    throw new RunnerError(409, 'repo_ambiguous', `more than one repository has this name in another case: use the exact name, one of ${named.map((n) => n.repo.fullName).sort().join(', ')}`);
+  }
   if (!r) throw new RunnerError(404, 'not_found', 'repository not found');
   if (enabled && r.repo.installationId === null) {
     throw new RunnerError(409, 'repo_not_granted', `${r.repo.fullName} is not in a linked installation of the runner GitHub App: grant it on GitHub, then sync`);
