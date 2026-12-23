@@ -1,0 +1,59 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-runner-disks",
+  "pr": 4869,
+  "commit": "6dd4769ea498aa758a7d69a94068c1400efb5f43",
+  "claim": "pt runner disks ls lists the 2 sticky disks of a mock API, and disks rm deletes 1 after a yes and none after a no. Dev has no sticky disk.",
+  "metrics": [
+    {
+      "name": "sticky disks that pt runner disks ls listed",
+      "unit": "disks",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd packages/cli && bun test test/runner-disks.test.ts: a mock of the API; with the CLI source of main at e5e683184 the command does not exist"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_runner_disks.py::cli.runner_disks",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_disks",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run 20261223T114320-e118dd, with the CLI source of main at e5e683184: unknown command \"disks\" for \"pt runner\""
+    },
+    {
+      "id": "packages/cli/test/runner-disks.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/runner-disks.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "6dd4769ea498aa758a7d69a94068c1400efb5f43",
+      "result": "pass",
+      "detail": "Dev has 0 sticky disks: the list was empty, equal to the API's own answer",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_disks, run 20261223T114320-43096a"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a list with disks in it, and disks rm, on a live API",
+      "why": "Dev has no sticky disk and rm deletes. The evidence is from a mock; one earlier rm on Dev of an id that does not exist answered 404"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. The API and the dashboard are unchanged."
+}
