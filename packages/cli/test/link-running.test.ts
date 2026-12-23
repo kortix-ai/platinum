@@ -39,7 +39,7 @@ const api = (id: string) => Bun.serve<string>({
     const box = { id, name: `box-${boxName}`, state, cpu: 1, ram_mb: 1024, disk_gb: 10, metadata: {} };
     const path = new URL(req.url).pathname;
     if (path === '/v1/auth/me') return Response.json({ orgId: 'org_1', features: { ptxpEnabled: true } });
-    if (path === '/v1/sandboxes') return Response.json({ data: [box] });
+    if (path === '/v1/sandboxes') return Response.json({ data: [box], total: 1, has_more: false });
     if (path === `/v1/sandboxes/${id}`) { reads++; return answer?.() ?? Response.json(box); }
     if (path === `/v1/sandboxes/${id}/start` && !answer) { const no = starts.shift(); if (!no) state = 'running'; return no?.() ?? Response.json(box); }
     if (['/ports', '/link'].includes(path) && handshakes.length) return new Response('', { status: handshakes.shift() });

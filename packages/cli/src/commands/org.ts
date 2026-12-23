@@ -1,6 +1,6 @@
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note } from '../util';
-import { render, paint, type Column } from '../output';
+import { render, paint, termSafe, type Column } from '../output';
 import { listing, readStrict, type Typed } from '../flags';
 
 const list = defineCommand({
@@ -37,9 +37,19 @@ const current = defineCommand({
   }),
 });
 
+const rename = defineCommand({
+  meta: { name: 'rename', description: 'Rename the organization this key acts in. Owners and admins only.' },
+  args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true, description: 'The new name, 2 to 80 characters. One that starts with a dash goes after --: pt org rename -- "-Name"' } },
+  run: handler(async (ctx, args) => {
+    const org = await ctx.client.patch('/v1/auth/orgs/current', { name: args.name });
+    if (ctx.output !== 'table') return render(org, ctx.output);
+    note(ctx, paint.green('✓') + ` renamed "${termSafe(org.previous_name)}" to "${termSafe(org.name)}" (${termSafe(org.id)})`);
+  }),
+});
+
 const orgCommand = defineCommand({
-  meta: { name: 'org', description: 'See your organizations.' },
-  subCommands: { list, ls: list, current },
+  meta: { name: 'org', description: 'See and rename your organizations.' },
+  subCommands: { list, ls: list, current, rename },
 });
 
 /** `org` in the list of `pt`'s commands (../flags.ts). */

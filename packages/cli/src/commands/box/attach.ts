@@ -10,7 +10,7 @@
 // ends it, like a local terminal. `--keep` leaves it running for later.
 import { randomBytes } from 'node:crypto';
 import type { Ctx } from '../../context';
-import { paint } from '../../output';
+import { paint, termLines } from '../../output';
 import { terminalWsUrl } from '../sandbox';
 import { type Box, exec, getBox, rememberBox, wake } from './api';
 
@@ -126,7 +126,7 @@ export async function attach(ctx: Ctx, box0: Box, opts: AttachOpts = {}): Promis
         if (!opened && attempts === 0) {
           attempts++;
           getBox(ctx, box.id).then((b) => wake(ctx, b)).then((b) => { box = b; rememberBox(b); connect(); },
-            (e) => void finish(1, paint.red(`\r\n✗ ${box.name}: ${e?.message ?? e}\n`)));
+            (e) => void finish(1, paint.red(`\r\n✗ ${box.name}: ${termLines(e?.message ?? e)}\n`)));
           return;
         }
         // Anything else is the network or a restarting API: come back to the same session.

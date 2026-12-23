@@ -12,6 +12,7 @@ import { createServer, type Server, type Socket } from 'node:net';
 import { homedir, hostname, platform, userInfo } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { ApiError } from '../../../client';
+import { termLines } from '../../../output';
 import type { Ctx } from '../../../context';
 import { type Box, exec, getBox, wake } from '../api';
 import { BOX_PREFIX } from '../spec';
@@ -316,7 +317,7 @@ export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
       try {
         if (!t) await connect();
       } catch (e: any) {
-        log(`link: ${e?.message ?? e}`);
+        log(`link: ${termLines(e?.message ?? e)}`);
         if (boxGone(e, box.id)) return end();
         setTimeout(open, Math.min(30_000, 1000 * 2 ** Math.min(tries++, 5)));
         return;

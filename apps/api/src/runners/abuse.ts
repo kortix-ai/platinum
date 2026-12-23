@@ -64,7 +64,11 @@ function cachedRun(installationId: number, repo: string, runId: number): Promise
   const now = Date.now();
   const hit = runCache.get(key);
   if (hit && now - hit.at < RUN_TTL_MS) return hit.run;
-  const run = installationRun(installationId, repo, runId);
+  const run = installationRun(installationId, repo, runId).then((r) => {
+    // An answer that could not be read is {}: no event would pass for a push.
+    if (r?.id !== runId || typeof r.event !== 'string' || !r.event) throw new Error('GitHub answered without the run');
+    return r;
+  });
   runCache.set(key, { at: now, run });
   run.catch(() => runCache.delete(key));
   if (runCache.size > RUN_CACHE_MAX) runCache.delete(runCache.keys().next().value!);

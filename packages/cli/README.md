@@ -11,7 +11,7 @@ pt sandbox create -t pt-base  # create a sandbox, wait until it's running
 
 ## Auth
 
-`pt login` opens the dashboard so you can create an API key, then stores it in a `0600` credentials file at `~/.config/platinum/credentials` (the aws-cli / gh model). For CI, set the key in the environment — it always wins and never touches disk:
+`pt login` opens the dashboard so you can create an API key, then stores it in a `0600` credentials file at `~/.config/platinum/credentials` (the aws-cli / gh model). For CI, set the key in the environment — it wins over the stored key and never touches disk:
 
 ```sh
 export PLATINUM_API_KEY=pt_live_...
@@ -26,7 +26,9 @@ Keys are **scoped** — mint least-privilege ones with `pt key create --name ci 
 
 ## Profiles & config
 
-Non-secret settings live in `~/.config/platinum/config.toml` as named `[profile …]`s (default region, output). Select one with `--profile prod` or `PLATINUM_PROFILE`. Precedence everywhere is **flag > env > profile > default**.
+Non-secret settings live in `~/.config/platinum/config.toml` as named `[profile …]`s (default region, output). Select one with `--profile prod` or `PLATINUM_PROFILE`. Precedence for settings is **flag > env > profile > default**.
+
+The key follows its own rule: `PLATINUM_API_KEY` wins over the stored key of the profile. If you pass `--profile` and that profile has a different key of its own, the command is refused before it sends anything: unset `PLATINUM_API_KEY`, or drop `--profile`.
 
 ## Output
 
@@ -51,8 +53,9 @@ pt sandbox get <id> -o yaml     # YAML
 | `pt secret …` | org secrets the egress proxy spends on a sandbox's behalf |
 | `pt template list/get/rm` | VM templates |
 | `pt app list/get/create/deploy/env/rollback/cancel/logs/rm` | on-demand apps; `pt app deploy .` deploys a folder with a Dockerfile |
+| `pt member list/invite/role/rm` · `pt member invites list/revoke` | your organization's members and invitations |
 | `pt key list/create/rm/scopes` | API keys |
-| `pt org list/current` | your organizations, and the one the key acts in |
+| `pt org list/current/rename` | your organizations, and the one the key acts in |
 | `pt webhook list/create/test/rm` | webhooks |
 | `pt api <METHOD> <path>` | authenticated passthrough to **any** endpoint |
 | `pt completion bash\|zsh\|fish` | shell completion |
