@@ -25,7 +25,9 @@ function parseIdentity(value: unknown): OwnedRegionalCreateIdentity {
   if (typeof orgId !== 'string' || !orgId || typeof operationId !== 'string' || !operationId
     || typeof ownerRegion !== 'string' || !ownerRegion || typeof generation !== 'string'
     || !/^[1-9][0-9]{0,18}$/.test(generation)) throw new Error('invalid closure identity');
-  return { orgId, operationId, generation: BigInt(generation), ownerRegion };
+  const parsed = BigInt(generation);
+  if (parsed > 9223372036854775807n) throw new Error('invalid closure identity');
+  return { orgId, operationId, generation: parsed, ownerRegion };
 }
 
 /** Close one generation on its authoritative owner. The owner CP closes a local

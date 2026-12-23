@@ -174,8 +174,12 @@ export async function closeNativeCreatesForErasure(orgId: string, home: boolean)
     // Home resolves a foreign owner through the authenticated owner CP; a local
     // owner closes its own database. A failed/lost acknowledgement aborts the
     // pass and stays closing, never closed-empty or eligible for reuse.
-    await closeRegionalCreateAtOwner({ orgId, operationId: row.operationId,
+    const closed = await closeRegionalCreateAtOwner({ orgId, operationId: row.operationId,
       generation: row.generation, ownerRegion: row.ownerRegion });
+    // Never accept a 200 from an owner that reports no fence or another pointer
+    // for a create whose committed resource this receipt already recorded.
+    if (row.webhookId && closed.resourceId !== row.webhookId)
+      throw new Error('owner closure does not match the recorded create resource');
     await dbGlobal.update(receipts).set({ phase: 'closed' })
       .where(and(eq(receipts.orgId, orgId), eq(receipts.key, row.key),
       eq(receipts.operationId, row.operationId), eq(receipts.generation, row.generation), eq(receipts.phase, 'closing')));
