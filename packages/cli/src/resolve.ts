@@ -3,6 +3,7 @@
 // already looks like an id is passed through untouched (no extra request).
 import { CliError, type Ctx } from './context';
 import { resourceIdSegment } from './util';
+import { termSafe } from './output';
 
 const SANDBOX_ID = /^sbx_[A-Za-z0-9]+$/;
 const TEMPLATE_ID = /^tpl_[A-Za-z0-9]+$/;
@@ -18,6 +19,9 @@ export async function resolveSandboxId(ctx: Ctx, ref: unknown): Promise<string> 
   for (let page = 0; page < MAX_PAGES; page++) {
     const r = await ctx.client.get('/v1/sandboxes', { paginated: 'true', limit: String(PAGE), offset: String(page * PAGE) });
     const rows: any[] = Array.isArray(r) ? r : (r?.rows ?? []);
+    // A region that did not answer may hold the sandbox meant, or a second one of that name.
+    const missing: any[] = r?.regions?.unavailable ?? [];
+    if (missing.length) throw new CliError(`cannot tell which sandbox is "${want}": no answer from ${missing.map((m) => termSafe(m.region)).join(', ')}`, 'use its id (sbx_…), or try again');
     for (const s of rows) if (s?.name === want || s?.id === want) hits.push(s);
     if (rows.length < PAGE) break;
   }
