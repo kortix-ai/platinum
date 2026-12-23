@@ -82,6 +82,11 @@ func refreshTemplateIPClaims() {
 			set[idx] = true
 		}
 	}
+	// The address every warm-capture builder boots on and every warm image
+	// wakes up holding, while flags.snapshot_warm_capture is on (snapshot_warm.go).
+	if snapshotWarmCapture.Load() {
+		set[warmBuilderIPIdx()] = true
+	}
 	ipMu.Lock()
 	templateIPClaims = set
 	ipMu.Unlock()
