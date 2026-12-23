@@ -465,7 +465,7 @@ const open = defineCommand({
     const app = await ctx.client.get(`/v1/apps/${args.id}`);
     if (!app.url) throw new CliError('app has no URL yet', 'deploy it first, or check `pt app get`');
     note(ctx, paint.dim('opening ') + shownLink(app.url));
-    openUrl(app.url);
+    openUrl(app.url, { quiet: ctx.quiet });
   }),
 });
 const rm = defineCommand({

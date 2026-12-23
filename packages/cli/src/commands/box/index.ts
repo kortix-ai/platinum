@@ -351,7 +351,7 @@ const open = defineCommand({
   run: handler(async (ctx) => {
     const url = `${ctx.webUrl.replace(/\/+$/, '')}/experience`;
     const { openUrl, shownLink } = await import('../../browser');
-    openUrl(url);
+    openUrl(url, { quiet: ctx.quiet });
     process.stdout.write(shownLink(url) + '\n');
   }),
 });

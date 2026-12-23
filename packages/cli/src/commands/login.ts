@@ -45,8 +45,8 @@ function loopbackLogin(ctx: Ctx, dash: string, org?: string): Promise<string> {
       const cb = `http://127.0.0.1:${port}/callback`;
       const url = cliAuthUrl(dash, cb, state, hostname(), org);
       note(ctx, `Opening ${paint.cyan(shownLink(dash + '/cli-auth'))} to authorize…`);
-      note(ctx, paint.dim(`  if your browser didn't open, visit:\n  ${shownLink(url)}`));
-      openUrl(url);
+      note(ctx, paint.dim(`  if your browser didn't open, visit:\n  ${shownLink(url, true)}`));
+      openUrl(url, { quiet: ctx.quiet, whole: true });
     });
     setTimeout(() => done(() => reject(new CliError('login timed out after 2 min', 'try `pt login --no-browser` to paste a key'))), 120_000);
   });
@@ -68,7 +68,7 @@ export async function performLogin(ctx: Ctx, args: any) {
     } else {
       if (ctx.noInput) throw new CliError('no token provided', 'pass --token pt_live_…, or run in a TTY');
       const keysUrl = `${dash}/dashboard#apikeys`;
-      note(ctx, `Create an API key at ${paint.cyan(shownLink(keysUrl))}, then paste it below.`);
+      note(ctx, `Create an API key at ${paint.cyan(shownLink(keysUrl, true))}, then paste it below.`);
       if (wantedOrg) note(ctx, paint.dim(`  the key must belong to org "${wantedOrg}": switch to it in the dashboard sidebar before creating the key`));
       token = (await ask('Paste your pt_live_ key: ')).trim();
     }

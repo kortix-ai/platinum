@@ -10,7 +10,7 @@ import * as browser from '../src/browser';
 const { launch, openUrl, shownLink } = browser;
 const LINK = 'https://app.test/a?x=1&calc.exe&y=%22^|<>#z';
 /** What openUrl starts and prints, with a stand-in for spawn. */
-async function opened(url: string, platform: NodeJS.Platform, ends: 'throws' | 'error' | number = 0) {
+async function opened(url: string, platform: NodeJS.Platform, ends: 'throws' | 'error' | number = 0, more: Record<string, unknown> = {}) {
   const ran: unknown[] = [];
   const err = spyOn(process.stderr, 'write').mockImplementation(() => true);
   const run: any = (cmd: string, args: string[], opts: any) => {
@@ -21,7 +21,7 @@ async function opened(url: string, platform: NodeJS.Platform, ends: 'throws' | '
     return child;
   };
   try {
-    openUrl(url, run, platform);
+    openUrl(url, { run, platform, ...more } as any);
     await Bun.sleep(5);
     return { ran, said: err.mock.calls.map((c) => String(c[0])).join('') };
   } finally { err.mockRestore(); }
@@ -56,12 +56,31 @@ test('a link is never printed with the name or password in it, however it is wri
     const r = await opened(url, 'linux');
     expect([url, r.ran, /hunter2|bob/.test(r.said + shownLink(url)), r.said.includes('app')]).toEqual([url, [], false, true]);
   }
-  for (const url of ['https://app.test/@bob?to=a@b.test', 'mailto:bob@app.test']) expect(shownLink(url)).toBe(url);
+  for (const url of ['https://app.test/@bob', 'mailto:bob@app.test']) expect(shownLink(url)).toBe(url);
+  expect([shownLink('https://app.test/@bob?to=a@b.test'), (shownLink as any)('https://app.test/@bob?to=a@b.test', true)]).toEqual(['https://app.test/@bob', 'https://app.test/@bob?to=a@b.test']);
+});
+
+test('what follows ? or # is not printed, since a token can be in it, unless the user has to open the link by hand', async () => {
+  const rest = '  the rest of the link is not shown, because it can hold an access token';
+  for (const tail of ['?t=s3cret', '#s3cret', '?', '?a=1#s3cret', '/x?t=s3cret/#a']) {
+    for (const ends of ['throws', 'error', 3] as const) {
+      const link = `https://app.test/a${tail}`, base = tail.startsWith('/x') ? 'https://app.test/a/x' : 'https://app.test/a';
+      expect([link, (await opened(link, 'linux', ends, { hint: 'do this' })).said]).toEqual([link, `${base}\n${rest}; do this\n`]);
+      expect([link, (await opened(link, 'linux', ends, { whole: true })).said]).toEqual([link, `${link}\n`]);
+    }
+    const refused = await opened(`http://app.test/a${tail}`, 'linux');
+    expect([tail, refused.ran, refused.said.includes('s3cret'), refused.said.endsWith(`${rest}\n`)]).toEqual([tail, [], false, true]);
+  }
+});
+
+test('--quiet says nothing about an opener that fails, and still names the link when there is none', async () => {
+  expect((await opened('https://app.test/x', 'linux', 3, { quiet: true })).said).toBe('');
+  for (const ends of ['throws', 'error'] as const) expect((await opened('https://app.test/x', 'linux', ends, { quiet: true })).said).toBe('https://app.test/x\n');
 });
 
 test('an opener that keeps running is not waited for, and what it ends with later says nothing', async () => {
   const child: any = Object.assign(new EventEmitter(), { left: false, unref() { child.left = true; } });
-  expect([await launch('https://app.test/', (() => child) as any, 'linux', 20), child.left]).toEqual([true, true]);
+  expect([await launch('https://app.test/', (() => child) as any, 'linux', 20), child.left]).toEqual(['opened', true]);
   child.emit('exit', 1);
 });
 
@@ -80,6 +99,7 @@ beforeAll(() => {
     if (p === '/v1/auth/me') return Response.json({ orgId: 'org_1', features: { ptxpEnabled: true } });   // `box` asks
     if (p === '/v1/apps/app_1') return Response.json({ id: 'app_1', url: appUrl });
     if (p === '/v1/sandboxes/sbx_1/expose') return Response.json({ url: LINK });
+    if (p === '/v1/sandboxes/sbx_2/expose') return Response.json({ url: 'https://3000-2.sbx.test/?t=s3cret' });
     return new Response(null, { status: 404 });
   } });
 });
@@ -109,8 +129,10 @@ test('app open, sandbox open, box open, open and login all open their link', asy
 test('a command goes on when no browser starts or its link is refused, and says the link', async () => {
   const none = await pt('none-opened', ['open', '--quiet'], {}, join(dir, 'none'));
   expect([await new Response(none.p.stderr).text(), await none.p.exited]).toEqual(['https://web.test/\n', 0]);
-  const failed = await pt('failed', ['open', '--quiet'], {}, join(dir, 'fails'));
-  expect([await new Response(failed.p.stderr).text(), await failed.p.exited]).toEqual(['https://web.test/\n', 0]);
+  for (const [args, said] of [[['open'], 'opening https://web.test\nhttps://web.test/\n'], [['open', '--quiet'], '']] as const) {
+    const failed = await pt('failed', [...args], {}, join(dir, 'fails'));
+    expect([args, await new Response(failed.p.stderr).text(), await failed.p.exited]).toEqual([args, said, 0]);
+  }
   const from = Date.now(), stays = await pt('stays-open', ['open', '--quiet'], {}, join(dir, 'stays'));
   expect([await new Response(stays.p.stderr).text(), await stays.p.exited, Date.now() - from < 10_000]).toEqual(['', 0, true]);
   const secret = { PLATINUM_WEB_URL: 'https://bob:hunter2@web.test' };
@@ -129,6 +151,25 @@ test('a command goes on when no browser starts or its link is refused, and says 
   login.p.kill();
 }, 30_000);
 
+test('sandbox open never prints the token of a private preview, and says how to get a link that works', async () => {
+  const fallback = 'https://3000-2.sbx.test/\n  the rest of the link is not shown, because it can hold an access token; `pt sandbox expose sbx_2 3000` prints one that works\n';
+  for (const [browser, quiet, said] of [['none', false, `opening https://3000-2.sbx.test/\n${fallback}`], ['none', true, fallback], ['fails', false, `opening https://3000-2.sbx.test/\n${fallback}`], ['fails', true, '']] as const) {
+    const r = await pt('preview', ['sandbox', 'open', 'sbx_2', '3000', ...(quiet ? ['--quiet'] : [])], {}, join(dir, browser));
+    const [out, err] = await Promise.all([new Response(r.p.stdout).text(), new Response(r.p.stderr).text()]);
+    expect([browser, quiet, out, err, await r.p.exited]).toEqual([browser, quiet, '', said, 0]);
+  }
+  const works = await pt('preview-opened', ['sandbox', 'open', 'sbx_2', '3000']);
+  expect([await works.link(), (await new Response(works.p.stderr).text()).includes('s3cret')]).toEqual(['https://3000-2.sbx.test/?t=s3cret', false]);
+}, 30_000);
+
+test('the sign-in link is printed whole, since the user may have to open it by hand', async () => {
+  const r = await pt('sign-in', ['login'], {}, join(dir, 'none'));
+  let said = '';
+  for await (const b of r.p.stderr) { said += new TextDecoder().decode(b); if (/state=[0-9a-f]{32}[^\n]*\n/.test(said)) break; }
+  r.p.kill();
+  expect(said).toMatch(/https:\/\/web\.test\/cli-auth\?callback=[^\n]*&state=[0-9a-f]{32}/);
+}, 30_000);
+
 test('login only prints the link with --no-browser and over SSH', async () => {
   for (const [name, args, env] of [['flag', ['--no-browser'], {}], ['ssh', [], { SSH_CONNECTION: '1 2 3 4' }]] as const) {
     const r = await pt(`login-${name}`, ['login', ...args], env as Record<string, string>);
@@ -139,7 +180,7 @@ test('login only prints the link with --no-browser and over SSH', async () => {
   }
 }, 30_000);
 
-test('what a box asks to open passes the same check, and the box hears whether it opened', async () => {
+test('what a box asks to open passes the same check, and a link that did not open is an error with no token in it', async () => {
   const ask = async (url: string, path: string, name = 'link') => {
     const p = Bun.spawn([process.execPath, '-e', `const { answer } = await import(${JSON.stringify(join(import.meta.dir, '..', 'src', 'commands', 'box', 'link', 'daemon.ts'))});
       const policy = { open: true, files: [] }, q = { id: 1, op: 'open', args: { url: ${JSON.stringify(url)} } };
@@ -148,8 +189,9 @@ test('what a box asks to open passes the same check, and the box hears whether i
     return JSON.parse(await new Response(p.stdout).text());
   };
   expect(await Promise.all([ask('http://localhost:3000/a', 'bin'), ask('http://plain.test/', 'bin', 'link2'), ask('mailto:a@b.test', 'bin', 'link3')]))
-    .toEqual([{ url: 'http://localhost:3001/a', opened: true }, { url: 'http://plain.test/', opened: true }, { url: 'mailto:a@b.test', opened: true }]);
-  for (const path of ['none', 'fails']) expect(await ask('https://app.test/', path)).toEqual({ url: 'https://app.test/', opened: false });
+    .toEqual([{ url: 'http://localhost:3001/a' }, { url: 'http://plain.test/' }, { url: 'mailto:a@b.test' }]);
+  for (const path of ['none', 'fails']) expect(await ask('https://app.test/?t=s3cret', path)).toEqual({ refused: 'no browser on your computer opened the link: https://app.test/' });
+  expect((await ask('file:///x?t=s3cret', 'bin', 'never')).refused).not.toContain('s3cret');
   for (const url of ['file:///etc/passwd', 'https://bob:hunter2@app.test/', 'https://app.test/\u001b]0;x', 'https://app.test/\u202egpj']) {
     const r = await ask(url, 'bin', 'never');
     expect([url, r.refused?.startsWith('only http(s) and mailto links open'), /hunter2|[\u001b\u202e]/.test(r.refused)]).toEqual([url, true, false]);

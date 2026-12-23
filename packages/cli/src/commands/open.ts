@@ -10,6 +10,6 @@ export const openCommand = defineCommand({
   run: handler(async (ctx) => {
     const url = ctx.webUrl;
     note(ctx, paint.dim('opening ') + shownLink(url));
-    openUrl(url);
+    openUrl(url, { quiet: ctx.quiet });
   }, { auth: false }),
 });

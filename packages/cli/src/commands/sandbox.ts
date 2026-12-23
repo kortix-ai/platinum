@@ -529,7 +529,7 @@ const open = defineCommand({
     }
     if (!url) throw new CliError('no exposed URL on this sandbox', 'pass a port: `pt sandbox open <id> <port>`');
     note(ctx, paint.dim('opening ') + shownLink(url));
-    openUrl(url);
+    openUrl(url, { quiet: ctx.quiet, hint: `\`pt sandbox expose ${args.id} ${args.port ?? '<port>'}\` prints one that works` });
   }),
 });
 

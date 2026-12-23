@@ -101,7 +101,9 @@ export async function answer(policy: LinkPolicy, q: LinkRequest, portMap: Map<nu
         const p = Number(port || (s.toLowerCase() === 'https://' ? 443 : 80));
         return `${s}localhost:${portMap.get(p) ?? p}`;
       });
-      return { url, opened: await launch(url) };   // the box prints the link when nothing opened it
+      // An error, not a field of the answer: a box with an older CLI prints it too.
+      if (await launch(url) !== 'opened') throw new Error(`no browser on your computer opened the link: ${shownLink(url)}`);
+      return { url };
     }
     case 'clipboard.copy':
       if (!policy.clipboard) throw new Error('the clipboard is not shared');
