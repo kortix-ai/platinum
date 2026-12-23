@@ -31,7 +31,7 @@ import { browserCommand } from './commands/browser';
 import { browserEventsCommand } from './commands/browserEvents';
 import { runnerCommand } from './commands/runner';
 import { authCommand } from './commands/auth';
-import { billingCommand } from './commands/billing';
+import { billingListing, readBilling } from './commands/billing';
 import { auditCommand } from './commands/audit';
 import { apiCommand } from './commands/api';
 import { mcpCommand } from './commands/mcp';
@@ -58,7 +58,7 @@ const main = defineCommand({
     template: templateCommand,
     worker: workerCommand,
     regions: regionsCommand,
-    app: appListing,   // for the list of commands; `pt app …` is runApp's, below
+    app: appListing,   // for the list of commands; `pt app …` and `pt billing …` are runStrict's, below
     key: keyCommand,
     secret: secretCommand,
     webhook: webhookCommand,
@@ -66,7 +66,7 @@ const main = defineCommand({
     browser: { ...browserCommand, subCommands: { ...(browserCommand.subCommands as Record<string, typeof browserEventsCommand>), events: browserEventsCommand } },
     runner: runnerCommand,
     auth: authCommand,
-    billing: billingCommand,
+    billing: billingListing,
     audit: auditCommand,
     api: apiCommand,
     mcp: mcpCommand,
@@ -277,10 +277,10 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   throw e;
 });
 
-/** `pt app …` is read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
-async function runApp(): Promise<boolean> {
+/** `pt app …` and `pt billing …` are read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
+async function runStrict(): Promise<boolean> {
   try {
-    const t = readApp(argv, Object.keys(main.subCommands as object));
+    const others = Object.keys(main.subCommands as object), t = readApp(argv, others) ?? readBilling(argv, others);
     if (!t) return false;
     if (t.badToken) unknownCommand(t);
     if (t.args) await t.cmd.run!({ args: t.args as any, rawArgs: argv, cmd: t.cmd });
@@ -291,7 +291,7 @@ async function runApp(): Promise<boolean> {
 
 (async () => {
   if (rawArgs[0] === '--version' || rawArgs[0] === '-V') { process.stdout.write(VERSION + '\n'); return; }
-  if (await runApp()) return;
+  if (await runStrict()) return;
   const wantsHelp = rawArgs.includes('--help') || rawArgs.includes('-h');
   // A bare `ptxp` typed by a person is onboarding (internal.ts); scripts and
   // pipes still get the usage text.
