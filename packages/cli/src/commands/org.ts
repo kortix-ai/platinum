@@ -39,7 +39,7 @@ const current = defineCommand({
 
 const rename = defineCommand({
   meta: { name: 'rename', description: 'Rename the organization this key acts in. Owners and admins only.' },
-  args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true, description: 'The new name, 2 to 80 characters' } },
+  args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true, description: 'The new name, 2 to 80 characters. One that starts with a dash goes after --: pt org rename -- "-Name"' } },
   run: handler(async (ctx, args) => {
     const org = await ctx.client.patch('/v1/auth/orgs/current', { name: args.name });
     if (ctx.output !== 'table') return render(org, ctx.output);

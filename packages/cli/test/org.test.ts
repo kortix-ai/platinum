@@ -43,7 +43,7 @@ beforeEach(() => {
 async function pt(...args: string[]): Promise<{ code: number; out: string; err: string }> {
   const proc = Bun.spawn([process.execPath, MAIN, ...args], {
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
-    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1', PLATINUM_OUTPUT: '' },
+    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1', NODE_ENV: '', PLATINUM_OUTPUT: '' },
   });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   return { code, out, err };
@@ -122,6 +122,17 @@ test('rename sends the name alone, and says which organization was renamed: old 
   expect(seen).toEqual(['PATCH /v1/auth/orgs/current']);
   expect(bodies).toEqual([{ name: 'New Name' }]);
   expect(JSON.parse((await pt('org', 'rename', 'New Name', '-o', 'json')).out)).toEqual(renamed);
+});
+
+test('a name that starts with a dash goes after --, and the help says so', async () => {
+  answers['PATCH /v1/auth/orgs/current'] = () => Response.json({ id: 'org_A', name: '-Acme', previous_name: 'Acme', slug: 'acme-abc123', my_role: 'owner' });
+  for (const line of [['--', '-Acme'], ['-o', 'json', '--', '-Acme'], ['--', '--acme=x y']]) expect((await pt('org', 'rename', ...line)).code).toBe(0);
+  expect(bodies).toEqual([{ name: '-Acme' }, { name: '-Acme' }, { name: '--acme=x y' }]);
+  seen = [];
+  expect((await pt('org', 'rename', '-Acme')).code).toBe(1);
+  // citty prints no usage when NODE_ENV is test.
+  for (const line of [['org', '--help'], ['org', 'rename', '--help']]) expect((await pt(...line)).out).toContain('pt org rename -- "-Name"');
+  expect(seen).toEqual([]);
 });
 
 test('a rename line that is not read whole sends nothing', async () => {
