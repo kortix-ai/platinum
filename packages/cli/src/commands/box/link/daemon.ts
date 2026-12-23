@@ -163,16 +163,17 @@ const FORMS: [RegExp, 'id' | 'name' | 'ptxp'][] = [
   [/ptxp\S*(?: .*)? link (\S+)/, 'ptxp'],        // records the id of its box in link-<name>.id
 ];
 const FLAGS_WITH_VALUE = / (?:--(?:profile|api-url|apiUrl|output|allow-files|allowFiles)|-o)[ =]\S+/g;
-/** The box a command line's link is for; an empty one when it names none. */
+/** The box a command line's link is for; an empty one when it names none. A name can have spaces, which a command line does
+ *  not tell from the ones between words, so a name is all of the words up to a flag. */
 export function linkOf(cmd: string): { by: 'id' | 'name' | 'ptxp'; box: string } | undefined {
   for (const [form, by] of FORMS) {
     const m = form.exec(cmd);
-    if (m) return { by, box: by === 'name' ? m[1]!.replace(FLAGS_WITH_VALUE, '').split(' ').find((w) => w && !w.startsWith('-')) ?? '' : m[1]! };
+    if (m) return { by, box: by === 'name' ? m[1]!.replace(FLAGS_WITH_VALUE, '').replace(/^( -\S+)+/, '').replace(/ -.*/, '').trim() : m[1]! };
   }
 }
 
 /** A link that serves this box (`this`), one that an earlier version of this CLI started for a box of this name without
- *  recording which (`older`), or a live process whose command cannot be read, so that it may be no link (`unknown`). */
+ *  recording which (`older`), or a live process whose command cannot be read or does not settle it (`unknown`). */
 export interface Link { pid: number; file: string; serves: 'this' | 'older' | 'unknown' }
 
 /** The links that serve this box, or can. Earlier versions, and `ptxp`, name the file by the box's name alone. A link that
@@ -188,6 +189,8 @@ export function links(apiUrl: string, box: Linked, command = commandOf): Link[] 
     const l = linkOf(cmd);
     if (l?.by === 'id' && l.box === box.id) return [{ pid, file, serves: 'this' }];
     if (l?.by === 'name' && ['', box.name, BOX_PREFIX + box.name].includes(l.box)) return [{ pid, file, serves: file === own ? 'this' : 'older' }];
+    // Its name is among other words: a second word that was ignored, or a name with a dash. That cannot be told apart.
+    if (l?.by === 'name' && `${cmd} `.includes(` ${box.name} `, cmd.indexOf(' box link') + 9)) return [{ pid, file, serves: 'unknown' }];
     if (l?.by === 'ptxp' && file === named) {   // its own file, which it keeps
       try { if (readFileSync(join(cfgDir(), `link-${box.name}.id`), 'utf8').trim() === box.id) return [{ pid, file, serves: 'this' }]; } catch { /* not known to be this box's */ }
       return [];
@@ -196,7 +199,7 @@ export function links(apiUrl: string, box: Linked, command = commandOf): Link[] 
     return [];
   });
 }
-/** Stops a link; one that may be no link at all is left alone. */
+/** Stops a link; one that is not known to be this box's is left alone. */
 export function stopLink(l: Link): void {
   if (l.serves === 'unknown') return;
   process.kill(l.pid);
@@ -210,7 +213,7 @@ export function linkInPlace(apiUrl: string, box: Linked): Link | undefined {
   if (!stays) for (const l of all) stopLink(l);
   return stays;
 }
-export const unknownLink = (l: Link) => `cannot tell whether process ${l.pid}, named in ${l.file}, is a link; if it is not, remove that file`;
+export const unknownLink = (l: Link) => `cannot tell whether process ${l.pid}, named in ${l.file}, is this box's link; if it is not, remove that file`;
 
 /** Starts `pt box link <id>` in the background unless one runs, with the profile and API of this command. */
 export function ensureLinkDaemon(ctx: Where, box: Linked): void {
