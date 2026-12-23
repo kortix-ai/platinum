@@ -139,6 +139,24 @@ dbTest('enqueues a materialize command for a host missing a hot template', async
   expect(cmds[0].payload.rootfsPath).toBe(ROOTFS_PATH);
 });
 
+// A host whose data disk is at or above PREWARM_DISK_MAX_PCT (80%) is left alone: prod us-east 2026-12-22, this pass
+// filled the 1.7 TB host past the 90% placement cordon with one org's template generations. Below the line it still warms.
+const diskAt = (usedPct: number) => ({ fsTotalBytes: 1_000_000_000_000, fsAvailBytes: (100 - usedPct) * 10_000_000_000 });
+dbTest('skips a host whose data disk is 85% used', async () => {
+  await pg!`UPDATE hosts SET metadata = ${pg!.json({ ...presence([]), diskUsage: diskAt(85) })} WHERE id = ${HOST_ID}`;
+  await prewarmTemplates();
+  expect(await commandsForHost()).toHaveLength(0);
+});
+dbTest('still warms a host at 79% used, and one with no disk report', async () => {
+  await pg!`UPDATE hosts SET metadata = ${pg!.json({ ...presence([]), diskUsage: diskAt(79) })} WHERE id = ${HOST_ID}`;
+  await prewarmTemplates();
+  expect(await commandsForHost()).toHaveLength(1);
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST_ID}`;
+  await pg!`UPDATE hosts SET metadata = ${pg!.json(presence([]))} WHERE id = ${HOST_ID}`;
+  await prewarmTemplates();
+  expect(await commandsForHost()).toHaveLength(1);
+});
+
 // The cast must not change what the containment check MEANS. A false negative
 // here re-enqueues every cycle and fights the host's template reaper (the
 // 2026-08-06 incident), which is worse than warming nothing.

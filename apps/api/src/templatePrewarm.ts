@@ -440,6 +440,23 @@ export async function prewarmAfterResidency(
 // loads this module, and so registers.
 onResidencyArrival(prewarmAfterResidency);
 
+/**
+ * The data disk's used share at or above which the recurring prewarm leaves a host alone. The host's CAS warmer
+ * pauses at the same 80% (its disk-pressure pause), and the control plane cordons a host for placement above 90%
+ * (reconciler.ts, disk_pressure), lifting it only below 82%.
+ *
+ * Prod us-east 2026-12-22: this pass assembled one 17-26 GB generation of an org's templates after another onto the
+ * 1.7 TB host (1.4 TB of rootfs, 339 template dirs) until the disk crossed 90% at 23:50Z. The host was cordoned, and
+ * every create, including the next burst, landed on the region's other host until 190 GB of idle rootfs was evicted
+ * by hand. The 72 h idle evictor and the 85% reclaim never touch a live template, so nothing else stops the climb.
+ * A host with no disk report is not gated, as the reconciler reads it.
+ */
+export const PREWARM_DISK_MAX_PCT = 80;
+
+/** True for a host (alias `h`, with its `metadata`) whose data disk is below PREWARM_DISK_MAX_PCT used. */
+export const prewarmDiskOkSql = (h: SQL): SQL => sql`COALESCE((1 - (${h}.metadata->'diskUsage'->>'fsAvailBytes')::float8
+           / NULLIF((${h}.metadata->'diskUsage'->>'fsTotalBytes')::float8, 0)) * 100, 0) < ${PREWARM_DISK_MAX_PCT}::float8`;
+
 export async function prewarmTemplates(): Promise<void> {
   // The host reports presence as metadata.templatePresence.templates[] with
   // {name, hasRootfs, sizeBytes}, where `name` is the on-disk DIRECTORY
@@ -491,6 +508,7 @@ export async function prewarmTemplates(): Promise<void> {
        WHERE h.state = 'ready'
          AND COALESCE(h.metadata->>'cordoned', '') <> 'true'
          AND extract(epoch from now() - h.last_heartbeat) < 60
+         AND ${prewarmDiskOkSql(sql`h`)}
          AND ${regionScope(sql`h.region`)}
     ),
     -- Expanded ONCE per host. This is the fix: 3 expansions, not 1512.

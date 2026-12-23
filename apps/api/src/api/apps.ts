@@ -54,7 +54,7 @@ import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
-import { audit as writeAudit } from '../audit';
+import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
 import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
@@ -196,11 +196,13 @@ export async function handleGithubCallback(c: any): Promise<Response> {
   const [existing] = await db.select().from(gitConnections)
     .where(and(eq(gitConnections.orgId, orgId), eq(gitConnections.installationId, installationId), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
   if (!existing) {
+    const id = `gc_${ulid()}`;
     await db.insert(gitConnections).values({
-      id: `gc_${ulid()}`, orgId, provider: 'github', kind: 'github_app_installation',
+      id, orgId, provider: 'github', kind: 'github_app_installation',
       name: acct?.login ? `${acct.login} · GitHub` : 'GitHub', accountLogin: acct?.login ?? null,
-      installationId, tokenEnc: null, createdBy: null,
+      installationId, tokenEnc: null, createdBy: st.userId,
     });
+    await auditAs(caller!, c.req.raw.headers, 'git_connection.create', { resourceType: 'app', resourceId: id, sync: true });
   }
   return c.html('<p>✓ GitHub connected. You can close this window.</p><script>setTimeout(()=>window.close(),400)</script>');
 }

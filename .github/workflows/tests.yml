@@ -632,8 +632,8 @@ jobs:
           # Keep installs and pytest on the selected interpreter, outside the
           # runner's externally managed system Python.
           python -m venv "$RUNNER_TEMP/sdk-py-tests"
-          # The openai-agents, deepagents, pydantic-ai and adk extras too, so the provider tests run here instead of skipping.
-          "$RUNNER_TEMP/sdk-py-tests/bin/python" -m pip install -e '.[test,openai-agents,deepagents,pydantic-ai,adk]' 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
+          # The openai-agents, deepagents, pydantic-ai, adk, inspect-ai and smolagents extras too, so the provider tests run here instead of skipping.
+          "$RUNNER_TEMP/sdk-py-tests/bin/python" -m pip install -e '.[test,openai-agents,deepagents,pydantic-ai,adk,inspect-ai,smolagents]' 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
           "$RUNNER_TEMP/sdk-py-tests/bin/python" -m pytest 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
       - name: sdk-py browser-use adapter tests
         working-directory: packages/sdk-py
