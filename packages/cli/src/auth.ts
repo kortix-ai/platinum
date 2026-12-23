@@ -5,7 +5,9 @@
 // stable signature) re-prompts on every run, and the native module can crash the
 // process outright. A file the user owns is predictable, promptless, and works
 // the same on Linux/CI/WSL. A PLATINUM_API_KEY (or legacy PT_TOKEN) env var
-// always wins, so CI never touches disk.
+// wins over the stored key, so CI never touches disk. The one exception: a
+// profile named with --profile that has a different key of its own is refused,
+// not overruled (refuseOtherKey in context.ts).
 import { readFileSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
 import { configDir, credentialsPath } from './config';
 
@@ -27,11 +29,18 @@ function writeCredFile(map: Record<string, string>): void {
   try { chmodSync(credentialsPath(), 0o600); } catch { /* windows */ }
 }
 
-export function getToken(profile: string): string | undefined {
-  if (process.env.PLATINUM_API_KEY) return process.env.PLATINUM_API_KEY;
-  if (process.env.PT_TOKEN) return process.env.PT_TOKEN;   // legacy env, still honoured
-  return readCredFile()[profile];
+/** The key the environment holds, and the variable it is in. PT_TOKEN is the legacy one, still honoured. */
+export function envToken(): { name: string; token: string } | undefined {
+  for (const name of ['PLATINUM_API_KEY', 'PT_TOKEN']) if (process.env[name]) return { name, token: process.env[name]! };
 }
+
+/** The key saved for a profile, whatever the environment holds. */
+export const storedToken = (profile: string): string | undefined => {
+  const map = readCredFile();
+  return Object.hasOwn(map, profile) ? map[profile] : undefined;
+};
+
+export const getToken = (profile: string): string | undefined => envToken()?.token ?? storedToken(profile);
 
 // Returns the path it landed in so `pt login` can tell the user exactly where
 // the key lives (discoverable, greppable, deletable — no hidden OS store).
@@ -46,5 +55,5 @@ export function deleteToken(profile: string): void {
 }
 
 export function tokenSource(): 'env' | 'store' {
-  return (process.env.PLATINUM_API_KEY || process.env.PT_TOKEN) ? 'env' : 'store';
+  return envToken() ? 'env' : 'store';
 }

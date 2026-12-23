@@ -2,7 +2,7 @@
 // command receives. Also the home of CliError — a user-facing error carrying an
 // actionable hint (main.ts prints message + hint and exits non-zero).
 import { resolveSettings } from './config';
-import { getToken } from './auth';
+import { envToken, getToken, storedToken } from './auth';
 import { makeClient, type Client } from './client';
 
 export class CliError extends Error {
@@ -44,9 +44,19 @@ export interface Ctx {
   debug: boolean;
 }
 
+/** Refuse to act when --profile names a profile with a key of its own and the environment holds another one: the
+ *  environment's would be used, in what can be another organization. Only for the flag: PLATINUM_PROFILE is a default. */
+export function refuseOtherKey(profileFlag: string | undefined): void {
+  const env = envToken(), stored = profileFlag ? storedToken(profileFlag) : undefined;
+  if (!env || !stored || stored === env.token.trim()) return;
+  throw new CliError(`--profile ${profileFlag} has its own stored key, and ${env.name} holds a different one`,
+    `unset ${env.name} to use the profile's key, or drop --profile to use the key in ${env.name}`);
+}
+
 // requireAuth=false for commands that don't need a key (configure, completion).
 export function resolveCtx(g: GlobalArgs, requireAuth = true): Ctx {
   const s = resolveSettings({ profile: g.profile, apiUrl: g['api-url'], output: g.output });
+  if (requireAuth) refuseOtherKey(g.profile);
   const token = getToken(s.profile);
   if (requireAuth && !token) {
     throw new CliError(
