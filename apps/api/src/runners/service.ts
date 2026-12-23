@@ -188,7 +188,8 @@ export async function completeInstall(auth: AuthCtx, cb: InstallCallback) {
   // (linkInstallation refuses it), so the answer is no probe of other orgs.
   if (linked?.orgId === auth.orgId) return { linked: true as const, installation_id: installationId, account: linked.accountLogin, repos: await repoCount(auth.orgId, installationId) };
 
-  const userToken = await userTokenForCode(cb.code);
+  const code = cb.code;
+  const userToken = await userSide('your authorization', () => userTokenForCode(code));
   if (!userToken) throw new RunnerError(403, 'not_verified', 'GitHub refused the authorization code: install again from Platinum');
   const { inst, granted } = await verifyInstaller(userToken, installationId);
   const repos = await linkInstallation(auth, inst, granted);
@@ -208,13 +209,22 @@ async function appSide<T>(installationId: number, f: () => Promise<T>): Promise<
   }
 }
 
+/** Asked about the installer: null when GitHub refuses them, and a failure is never taken for a refusal or an answer. */
+async function userSide<T>(what: string, f: () => Promise<T>): Promise<T | null> {
+  try { return await f(); } catch (e) {
+    if (e instanceof GitHubError && [401, 403, 404].includes(e.status)) return null;
+    if (e instanceof GitHubError) throw new RunnerError(502, 'github_error', `could not read ${what} from GitHub: ${e.message}`);
+    throw e;
+  }
+}
+
 /**
  * The installer may claim the installation: their token lists it, and they
  * administer every repository it grants (so a member of a GitHub org cannot
  * claim an install covering repositories they only read).
  */
 async function verifyInstaller(userToken: string, installationId: number): Promise<{ inst: GhInstallation; granted: GhRepo[] }> {
-  if (!(await userCanAccessInstallation(userToken, installationId))) {
+  if (!(await userSide('your installations', () => userCanAccessInstallation(userToken, installationId)))) {
     throw new RunnerError(403, 'not_verified', `your GitHub account cannot access installation ${installationId}: install the App yourself, or ask an owner of that GitHub account to`);
   }
   const inst = await appSide(installationId, () => getInstallation(installationId));
@@ -222,15 +232,8 @@ async function verifyInstaller(userToken: string, installationId: number): Promi
   if (inst.suspended_at) throw new RunnerError(409, 'installation_suspended', `installation ${installationId} is suspended on GitHub: unsuspend it, then link it`);
   const granted = await appSide(installationId, () => installationRepos(installationId));
   if (!granted.length) throw new RunnerError(403, 'not_verified', `installation ${installationId} grants no repositories yet: choose some on GitHub, then link it`);
-  let mine: Set<number>;
-  try { mine = await administeredRepoIds(userToken, installationId); }
-  catch (e) {
-    if (e instanceof GitHubError && [401, 403, 404].includes(e.status)) {
-      throw new RunnerError(403, 'not_verified', `your GitHub account cannot list installation ${installationId}'s repositories: an owner of that GitHub account must link it`);
-    }
-    if (e instanceof GitHubError) throw new RunnerError(502, 'github_error', `could not read your access to installation ${installationId}: ${e.message}`);
-    throw e;
-  }
+  const mine = await userSide(`your access to installation ${installationId}`, () => administeredRepoIds(userToken, installationId));
+  if (!mine) throw new RunnerError(403, 'not_verified', `your GitHub account cannot list installation ${installationId}'s repositories: an owner of that GitHub account must link it`);
   const others = granted.filter((r) => !mine.has(r.id)).length;
   if (others) {
     throw new RunnerError(403, 'not_verified', `your GitHub account is not an admin of ${others} of the ${granted.length} repositories installation ${installationId} grants: an owner of that GitHub account must link it`);
