@@ -39,6 +39,15 @@ export function viewportArg(v: unknown): { width: number; height: number } {
   return { width: Number(m[1]), height: Number(m[2]) };
 }
 
+/** A flag that is a whole number, in decimal digits: Number() also reads "", 1e2 and 0x10. */
+export function wholeNumber(flag: string, v: unknown): number | undefined {
+  if (v === undefined) return undefined;
+  if (!/^\d+$/.test(String(v)) || !Number.isSafeInteger(Number(v))) throw new CliError(`--${flag} must be a whole number`, 'digits only');
+  return Number(v);
+}
+/** `--limit` and `--offset`, checked here: the API takes its default for one it cannot read. */
+export const pageQuery = (args: { limit?: unknown; offset?: unknown }) => ({ limit: wholeNumber('limit', args.limit), offset: wholeNumber('offset', args.offset) });
+
 /** Print the CDP URL alone on stdout in table mode so it pipes; it is a credential. */
 function printCdp(ctx: { output: string }, r: any): void {
   if (ctx.output !== 'table') return render(r, ctx.output);
