@@ -4,6 +4,8 @@
 
 ### Added
 - `pt sandbox ps ID` lists the background processes of a sandbox: handle, pid, how each stands and its command.
+- `pt sandbox logs ID --process HANDLE` prints what a background process wrote, and `pt sandbox logs ID` what the
+  command the sandbox starts at boot (its template's entrypoint) wrote. `--tail N` prints only the last lines.
 - `pt sandbox create --gpus N [--gpu-type h100]` asks for GPUs, and for one model of them by name or PCI id.
 - `pt app deploy .` deploys the folder you are in: it packs what git would commit, uploads it, creates the app on the first
   deploy and updates it after that. The folder needs a Dockerfile. `.env` files are never sent.

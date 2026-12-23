@@ -1,7 +1,7 @@
 import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
-import { Sandbox } from '@platinum-dev/sdk';
+import { ProcessHandle, Sandbox } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, spinner, note, noFlag, parseTtl, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, termSafe, type Column } from '../output';
 import { openUrl } from '../browser';
@@ -941,6 +941,60 @@ const ps = defineCommand({
   }, { resourceIds: false }),
 });
 
+/** The last `n` lines of some output, byte for byte: latin1 maps every byte to one character and back. */
+export function lastLines(bytes: Uint8Array, n: number | undefined): Buffer {
+  if (n === undefined) return Buffer.from(bytes);
+  return Buffer.from(Buffer.from(bytes).toString('latin1').split(/(?<=\n)/).slice(-n).join(''), 'latin1');
+}
+
+const logs = defineCommand({
+  meta: { name: 'logs', description: 'Show what the command a running sandbox starts at boot (its template\'s entrypoint) printed, or a background process (--process, handles from `pt sandbox ps`).' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'Sandbox id or name' },
+    process: { type: 'string', description: 'Handle (p_…) of a background process: show its output' },
+    source: { type: 'string', description: 'Which log file, when the sandbox has several (default: the first; a wrong name lists them)' },
+    tail: { type: 'string', description: 'Only the last N lines, of each stream with --process. Default: 200 of a log file (max 2000), all that is kept of a process' },
+  },
+  run: handler(async (ctx, args) => {
+    const tail = args.tail === undefined ? undefined : Number(args.tail);
+    if (tail !== undefined && (!Number.isSafeInteger(tail) || tail < 1)) throw new CliError('--tail must be a whole number of lines, 1 or more');
+    if (args.process !== undefined && args.source !== undefined) throw new CliError('--source is for a log file and --process for a process: pass one of them');
+    const handle = args.process === undefined ? undefined : resourceIdSegment(args.process, 'process handle');
+    const id = await resolveSandboxId(ctx, args.id);
+    if (handle !== undefined) return processLogs(ctx, id, handle, tail);
+
+    const r = await ctx.client.get(`/v1/sandboxes/${id}/logs`, { source: args.source, tail });
+    if (ctx.output !== 'table') render(r, ctx.output);
+    // `app` is the entrypoint's output, the one log file of an ordinary sandbox. Many templates' entrypoint prints nothing.
+    const instead = `for a background process: \`pt sandbox ps ${id}\`, then \`pt sandbox logs ${id} --process HANDLE\``;
+    if (!r.exists) {
+      throw r.source === 'app'
+        ? new CliError('this sandbox has no log file: its template starts no command at boot', instead)
+        : new CliError(`the ${termSafe(r.source)} log does not exist yet (${termSafe(r.path)})`, `log files of this sandbox: ${termSafe(r.sources.join(', '))}`);
+    }
+    if (ctx.output !== 'table') return;
+    if (r.lines.length) process.stdout.write(r.lines.join('\n') + '\n');
+    else note(ctx, paint.dim(r.source === 'app' ? `the command this sandbox starts at boot has printed nothing\n  → ${instead}` : `the ${termSafe(r.source)} log is empty`));
+    if (r.truncated && tail === undefined) note(ctx, paint.dim(`the last ${r.lines.length} lines; --tail N for more (max 2000)`));
+  }, { resourceIds: false }),
+});
+
+/** The most one read returns of each stream; the guest keeps 256 KiB. */
+const PROCESS_READ_MAX = 4 * 1024 * 1024;
+
+async function processLogs(ctx: Ctx, id: string, handle: string, tail: number | undefined): Promise<void> {
+  const { stdout_text: _, stderr_text: __, ...r } = await viaSdk(() => new ProcessHandle(sdk(ctx), id, handle).logs({ limit: PROCESS_READ_MAX }));
+  const stdout = lastLines(r.stdout, tail), stderr = lastLines(r.stderr, tail);
+  if (ctx.output !== 'table') return render({ ...r, stdout: stdout.toString(), stderr: stderr.toString() }, ctx.output);
+  for (const [name, dropped, whole] of [['stdout', r.stdout_dropped, stdout.length === r.stdout.length], ['stderr', r.stderr_dropped, stderr.length === r.stderr.length]] as const) {
+    if (dropped && whole) note(ctx, paint.yellow(`[… the first ${dropped} bytes of ${name} are no longer kept …]`));
+  }
+  process.stdout.write(stdout);
+  process.stderr.write(stderr);
+  if (!stdout.length && !stderr.length) note(ctx, paint.dim(`no output${r.running ? ' yet' : ''}`));
+}
+
 // The state each lifecycle verb settles in. The API waits for it server-side
 // (`wait_for_state`, as create does for running); archive has no wait.
 const LIFECYCLE_TARGET: Record<string, string> = { stop: 'stopped', pause: 'stopped', start: 'running', resume: 'running' };
@@ -1316,7 +1370,7 @@ export const sandboxCommand = defineCommand({
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
-    fork, clone, resize, metrics, events, ps, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
+    fork, clone, resize, metrics, events, ps, logs, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     archive: lifecycle('archive', 'archive', 'archived'),

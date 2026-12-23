@@ -44,6 +44,7 @@ pt sandbox get <id> -o yaml     # YAML
 |---|---|
 | `pt sandbox create/list/get/exec/wait/expose/stop/start/rm` | sandboxes (create auto-waits for `running`) |
 | `pt sandbox events <id>` | what happened to a sandbox: failed starts, retries, disk pressure |
+| `pt sandbox ps <id>` / `logs <id> --process <handle>` | background processes and their output; `logs <id>` alone is the output of the template's entrypoint |
 | `pt vol …` | volumes: named, versioned filesystems you mount into sandboxes or onto your machine (`pt vol mount`) |
 | `pt browser create/list/get/pause/resume/cdp-url/rm` | headless Chromium over CDP (the CDP URL is a credential) |
 | `pt runner create/run/ssh/finish/rm` · `pt runner caches ls/rm` | CI runner VMs with named caches and a hard lifetime |
