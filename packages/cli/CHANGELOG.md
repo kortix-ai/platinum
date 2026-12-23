@@ -35,6 +35,9 @@
   the release's SHA256SUMS.
 
 ### Fixed
+- Two profiles that each have a box called `main` each get their own `pt box link`. The second got none, while `--status` said it ran.
+  A link that an earlier version started is replaced by the next `pt box attach`; until then `--status` shows `running: null`
+  for it, and `--stop` stops it.
 - `-o yaml` writes control characters as escapes. A name with a terminal sequence in it used to reach the terminal as it was.
 - `-o yaml` quotes a string that YAML would read as something else, such as an empty one, `true` or `001`.
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.

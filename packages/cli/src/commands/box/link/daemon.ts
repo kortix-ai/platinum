@@ -6,8 +6,8 @@
 // user chose at onboarding. Transport: the box's private preview URL for its
 // link agent, plus a per-link secret.
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { homedir, hostname, platform, userInfo } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -130,17 +130,63 @@ export function notify(title: string, body: string): void {
 
 // ── the daemon ───────────────────────────────────────────────────────────────
 
-export function pidFile(name: string): string { return join(cfgDir(), `link-${name}.pid`); }
-export function linkRunning(name: string): boolean {
-  try { process.kill(Number(readFileSync(pidFile(name), 'utf8')), 0); return true; } catch { return false; }
+type Where = Pick<Ctx, 'profile' | 'apiUrl'>;
+type Linked = Pick<Box, 'id' | 'name'>;
+
+/** The pid of a box's link. Named by API address and box id: two profiles can each have a box called `main`. */
+export function pidFile(apiUrl: string, id: string): string {
+  const api = createHash('sha256').update(apiUrl.replace(/\/+$/, '')).digest('hex').slice(0, 12);
+  return join(cfgDir(), `box-link-${api}-${id}.pid`);
+}
+/** The live process a pid file names. */
+function livePid(file: string): number | undefined {
+  try {
+    const pid = Number(readFileSync(file, 'utf8'));
+    if (!Number.isInteger(pid) || pid <= 1) return undefined;
+    process.kill(pid, 0);
+    return pid;
+  } catch { return undefined; }
 }
 
-/** Starts `ptxp link <name>` in the background unless one runs. */
-export function ensureLinkDaemon(name: string): void {
-  if (linkRunning(name)) return;
+/** A running link. `older`: an earlier version of this CLI started it for a box of this name and did not record which. */
+export interface Link { pid: number; file: string; older: boolean }
+
+/** The links that serve this box, or can. Earlier versions, and `ptxp`, name the file by the box's name alone. */
+export function links(apiUrl: string, box: Linked): Link[] {
+  const out: Link[] = [];
+  const own = pidFile(apiUrl, box.id), pid = livePid(own);
+  if (pid) out.push({ pid, file: own, older: false });
+  const file = join(cfgDir(), `link-${box.name}.pid`), named = livePid(file);
+  if (!named) return out;
+  // The number can belong to an unrelated process by now, so its command has to be a link's.
+  const cmd = spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(named)], { encoding: 'utf8' }).stdout?.trim() ?? '';
+  if (/ box link( |$)/.test(cmd)) out.push({ pid: named, file, older: true });
+  else if (/ link( |$)/.test(cmd)) {
+    // ptxp records the id of the box it serves.
+    try { if (readFileSync(join(cfgDir(), `link-${box.name}.id`), 'utf8').trim() === box.id) out.push({ pid: named, file, older: false }); } catch { /* not known to be this box's */ }
+  }
+  return out;
+}
+export function stopLink(l: Link): void {
+  process.kill(l.pid);
+  // Its own file only: ptxp locks and keeps the one named by the box's name.
+  if (l.older || l.file.includes('box-link-')) rmSync(l.file, { force: true });
+}
+/** True when a link already serves this box. An older one that may serve another box is stopped, for the caller to start
+ *  this box's: two links to one box take its secret from each other. The other box's next attach starts its own. */
+export function linkedAlready(apiUrl: string, box: Linked): boolean {
+  const all = links(apiUrl, box);
+  if (all.some((l) => !l.older)) return true;
+  for (const l of all) stopLink(l);
+  return false;
+}
+
+/** Starts `pt box link <name>` in the background unless one runs, with the profile and API of this command. */
+export function ensureLinkDaemon(ctx: Where, box: Linked): void {
+  if (linkedAlready(ctx.apiUrl, box)) return;
   mkdirSync(cfgDir(), { recursive: true });
-  const child = spawn(process.execPath, [...process.execArgv, process.argv[1], 'box', 'link', name], {
-    detached: true, stdio: ['ignore', 'ignore', 'ignore'], env: { ...process.env, PT_LINK_DAEMON: '1' },
+  const child = spawn(process.execPath, [...process.execArgv, process.argv[1], 'box', 'link', box.name], {
+    detached: true, stdio: ['ignore', 'ignore', 'ignore'], env: { ...process.env, PLATINUM_PROFILE: ctx.profile, PLATINUM_API_URL: ctx.apiUrl, PT_LINK_DAEMON: '1' },
   });
   child.unref();
 }
@@ -166,7 +212,8 @@ async function prepare(ctx: Ctx, box: Box): Promise<Transport> {
 
 export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
   const { default: WebSocket } = await import('ws');
-  writeFileSync(pidFile(box0.name), String(process.pid));
+  mkdirSync(cfgDir(), { recursive: true });
+  writeFileSync(pidFile(ctx.apiUrl, box0.id), String(process.pid));
   let box = box0;
   const policy = () => readPolicy();
   const portMap = new Map<number, number>();             // box port → local port
