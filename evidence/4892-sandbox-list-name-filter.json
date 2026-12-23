@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "sandbox-list-name-filter",
   "pr": 4892,
-  "commit": "c88b7e21df81ead3fe9d6340b25e5ca64c7b6015",
+  "commit": "fc53840625807597ff8a78e7e06f71edbda46e52",
   "claim": "GET /v1/sandboxes?name= returns the one sandbox of that name: 1 request instead of 26 in an organization of 5,001 sandboxes, on a local API.",
   "metrics": [
     {
@@ -18,8 +18,8 @@
     {
       "name": "the same search, all its requests together",
       "unit": "ms p50",
-      "before": 564.7,
-      "after": 5.1,
+      "before": 629.5,
+      "after": 4.7,
       "n_before": 5,
       "n_after": 20,
       "where": "local",
@@ -28,12 +28,12 @@
   ],
   "tests": [
     {
-      "id": "apps/api/src/listsandboxes.name.int.test.ts: exact match, case, both shapes, a deleted sandbox and another organization's of the same name, the other filters, a confined key, refused names, the forwarded regional query, the query plan",
+      "id": "apps/api/src/listsandboxes.name.int.test.ts: exact match, case, both shapes, a deleted sandbox and another organization's of the same name, the other filters, a confined key, refused names, the forwarded regional query, a region that does not filter, the query plan",
       "kind": "integration",
       "command": "cd apps/api && bun test ./src/listsandboxes.name.int.test.ts (DATABASE_URL: a migrated Postgres 16)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with api/sandboxes.ts from main 5 of 6 fail: name=web returns all 5 live sandboxes of the organization, a blank name answers 200. The sixth reads the plan of the page statement and passes either way"
+      "without_change": "with api/sandboxes.ts from main 5 of the first 6 fail: name=web returns all 5 live sandboxes of the organization, a blank name answers 200. At c88b7e21df81 the later test fails: a region that ignores name adds a sandbox of another name. The query plan passes either way"
     },
     {
       "id": "verify/giga/checks_sandbox_list_name.py::sandbox.list_by_name",
@@ -47,10 +47,10 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "c88b7e21df81ead3fe9d6340b25e5ca64c7b6015",
+      "commit": "fc53840625807597ff8a78e7e06f71edbda46e52",
       "result": "pass",
       "detail": "on a local API of this commit, not a deployed one: the created sandbox came back alone in both response shapes, three near names returned nothing, a blank and a 64-character name were refused with 400 invalid_name",
-      "source": "python3 verify/giga/giga.py run --target local --check sandbox.list_by_name --cost light, run 20261223T122412-f48693; the host was a database row, so the sandbox was listed and never booted"
+      "source": "python3 verify/giga/giga.py run --target local --check sandbox.list_by_name --cost light, run 20261223T125518-d46c6c; the host was a database row, so the sandbox was listed and never booted"
     }
   ],
   "not_measured": [
