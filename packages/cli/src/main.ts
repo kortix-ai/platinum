@@ -25,6 +25,7 @@ import { workerCommand } from './commands/worker';
 import { regionsCommand } from './commands/regions';
 import { appListing, readApp } from './commands/app';
 import { keyCommand } from './commands/key';
+import { orgCommand } from './commands/org';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
 import { browserCommand } from './commands/browser';
@@ -60,6 +61,7 @@ const main = defineCommand({
     regions: regionsCommand,
     app: appListing,   // for the list of commands; `pt app …` is runApp's, below
     key: keyCommand,
+    org: orgCommand,
     secret: secretCommand,
     webhook: webhookCommand,
     // `pt browser events` (commands/browserEvents.ts) beside the commands in commands/browser.ts.
@@ -152,6 +154,10 @@ const EXAMPLES: Record<string, [string, string][]> = {
   'pt key': [
     ['pt key create --name ci --scope sandboxes:read --expires-in 30', 'mint a scoped key (shown once)'],
     ['pt key scopes', 'list available scopes + presets'],
+  ],
+  'pt org': [
+    ['pt org list', 'your organizations; * marks the one this key acts in'],
+    ['pt org current -o json', 'the id, name, slug and your role'],
   ],
   'pt secret': [
     ['printf %s "$KEY" | pt secret create search-api --allow api.example.com --header authorization', 'store a credential (value on stdin, never a flag)'],
