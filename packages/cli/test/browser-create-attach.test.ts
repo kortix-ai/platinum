@@ -20,6 +20,10 @@ test('create sends the extensions and credentials it names, comma-separated or r
     expect((await create('--extension', 'bex_1, bex_2', '--extension', 'bex_3', '--credential', 'shop', '--credential', 'bcr_1'))[0]).toBe(0);
     expect(sent).toEqual([{}, { extensions: ['bex_1'] }, { extensions: ['bex_1', 'bex_2', 'bex_3'], credentials: ['shop', 'bcr_1'] }]);
     for (const flag of ['extension', 'credential']) for (const v of [',', 'bex_1,,bex_2', 'bex_1,', ' ']) expect(await create(`--${flag}`, v)).toEqual([1, expect.stringContaining(`--${flag} has an empty place in its list`)]);
+    for (const v of ['user:DUMMY', 'shop,user:DUMMY', 'DUMMY@a.example', '-DUMMY', 'DUMMY'.repeat(13)]) {
+      const [code, said] = await create(`--credential=${v}`, '--debug');
+      expect([v, code, String(said).includes('--credential takes the name or id of a saved login'), String(said).includes('DUMMY')]).toEqual([v, 1, true, false]);
+    }
     // A line that is not read whole starts nothing.
     for (const [args, says] of [
       [['--extensions', 'bex_1'], 'unknown flag'], [['--credentials', 'shop'], 'unknown flag'], [['--extension'], '--extension needs a value'],

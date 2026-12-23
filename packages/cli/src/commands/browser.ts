@@ -134,6 +134,8 @@ const create = defineCommand({
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
     for (const flag of ['extension', 'credential'] as const) if (args[flag] !== undefined) body[`${flag}s`] = listArg(flag, args[flag]);
+    // By the API's rule for a name, which an id fits too. Its refusal repeats the word, which can be a login typed out.
+    if ([body.credentials ?? []].flat().some((c) => !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(String(c)))) throw new CliError('--credential takes the name or id of a saved login', 'see `pt browser credential list`; nothing was sent');
     if (args['start-url'] !== undefined) {
       if (!/^https?:\/\//i.test(args['start-url'])) throw new CliError('--start-url must be an http or https URL');
       body.start_url = args['start-url'];
