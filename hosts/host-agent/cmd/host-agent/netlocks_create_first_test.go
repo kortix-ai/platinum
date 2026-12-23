@@ -219,7 +219,9 @@ func TestNetLocksOnlyGoingAwayTeardownsYield(t *testing.T) {
 			t.Errorf("%s: a start, resume or sweep path tears a TAP down behind starts", file)
 		}
 	}
-	if n := strings.Count(main, "teardownTAPBehindStarts("); n != 4 {
-		t.Errorf("main.go has %d teardownTAPBehindStarts calls, want 4 (teardownVM x2, reapStaleVM, releaseDeadVM)", n)
+	// releaseDeadVM has two: a dead sandbox VM's and a dead warm-capture builder's (snapshot_warm.go),
+	// both VMs going away.
+	if n := strings.Count(main, "teardownTAPBehindStarts("); n != 5 {
+		t.Errorf("main.go has %d teardownTAPBehindStarts calls, want 5 (teardownVM x2, reapStaleVM, releaseDeadVM x2)", n)
 	}
 }

@@ -3477,6 +3477,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       restoreNetFastVerify: cfgBool(K.RESTORE_NET_FAST_VERIFY),
       // flags.guest_kvm: the guest baseline loads the CPU's kvm module, so /dev/kvm exists where svm or vmx does.
       guestKvm: cfgBool(K.GUEST_KVM),
+      // flags.snapshot_warm_capture: a user snapshot gets a memory image of its disk, and a create from it restores that.
+      snapshotWarmCapture: cfgBool(K.SNAPSHOT_WARM_CAPTURE),
       // Sandbox ids whose scratch file this host should delete; absent when it
       // did not report or the reconcile failed (absent = no opinion).
       ...(scratchDrop === undefined ? {} : { scratchDrop }),
