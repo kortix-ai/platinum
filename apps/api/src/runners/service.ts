@@ -565,10 +565,8 @@ export async function reconcileInstallations(): Promise<{ installations: number;
     const error = await refreshInstallation(i);
     if (!error) { n++; failing.delete(i.installationId); continue; }
     errors.push({ installation_id: i.installationId, error });
-    // `GitHub <status>: <what its body says>`: the log takes the status alone.
-    const reason = error.replace(/^(GitHub \d+): [^]*$/, '$1');
-    if (failing.get(i.installationId) !== reason) console.warn(`[runners] installation ${i.installationId} was not re-read from GitHub, its repositories stay as they were: ${reason}`);
-    failing.set(i.installationId, reason);
+    if (failing.get(i.installationId) !== error) console.warn(`[runners] installation ${i.installationId} was not re-read from GitHub, its repositories stay as they were: ${error}`);
+    failing.set(i.installationId, error);
   }
   for (const id of failing.keys()) if (!insts.some((i) => i.installationId === id)) failing.delete(id);
   return { installations: n, errors };
