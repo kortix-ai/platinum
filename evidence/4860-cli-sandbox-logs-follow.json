@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-sandbox-logs-follow",
   "pr": 4860,
-  "commit": "7dfd285e73228234c9a3188e9abe8cf2e541f26b",
+  "commit": "9be6e3fa9b3593ab793c412dbe86ca479bd85455",
   "claim": "pt sandbox logs --follow prints a process's output until it exits: 4 of 4 lines on a Dev sandbox, where the CLI before it has no --follow.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 4,
       "n": 4,
       "where": "dev",
-      "source": "cli.sandbox_logs_follow, run 20261223T114243-5fe08f; before is run 20261223T111334-03d8bc, with the CLI source of #4859: unknown flag --follow"
+      "source": "cli.sandbox_logs_follow, run 20261223T120026-6f30a7; before is run 20261223T111334-03d8bc, with the CLI source of #4859: unknown flag --follow"
     }
   ],
   "tests": [
@@ -28,10 +28,10 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "7dfd285e73228234c9a3188e9abe8cf2e541f26b",
+      "commit": "9be6e3fa9b3593ab793c412dbe86ca479bd85455",
       "result": "pass",
       "detail": "one sandbox: 1 line printed at the start and 3 after 8 s of silence all came, and the command ended with the process's exit status 3 on stderr; of a line of 400000 bytes --tail 1 printed the end and said, in text and in JSON, exactly how many bytes were lost",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.sandbox_logs_follow, run 20261223T114243-5fe08f"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.sandbox_logs_follow, run 20261223T120026-6f30a7"
     }
   ],
   "not_measured": [
