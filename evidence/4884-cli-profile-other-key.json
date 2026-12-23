@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-profile-other-key",
   "pr": 4884,
-  "commit": "0fbfdfbc71957d30523aacf623b5363dd0a6ccc2",
+  "commit": "9a7eea205c26cc8e13cde782ad11e70e66d24805",
   "claim": "pt --profile NAME is refused when the environment holds another key than the profile's, also with --profile given twice: 2 of 2 such lines are refused on Dev, where 0 were before.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 1,
       "n": 1,
       "where": "dev",
-      "source": "auth.cli_profile_other_key on Dev, run 20261223T142418-0ec2d6; before is packages/cli/src of 9c8e91062 with the same check, where the line exited 0"
+      "source": "auth.cli_profile_other_key on Dev, run 20261223T143215-f42a9b; before is packages/cli/src of 9c8e91062 with the same check, where the line exited 0"
     },
     {
       "name": "lines naming that profile twice that were refused",
@@ -21,7 +21,7 @@
       "after": 1,
       "n": 1,
       "where": "dev",
-      "source": "auth.cli_profile_other_key on Dev, run 20261223T142418-0ec2d6 (cli_other_key_refused counts both lines); before is packages/cli/src of f39268a2e with the same check, run 20261223T121545-ff057f, where the line exited 0"
+      "source": "auth.cli_profile_other_key on Dev, run 20261223T143215-f42a9b (cli_other_key_refused counts both lines); before is packages/cli/src of f39268a2e with the same check, run 20261223T121545-ff057f, where the line exited 0"
     }
   ],
   "tests": [
@@ -39,16 +39,16 @@
       "command": "cd packages/cli && bun test --timeout 60000 test/profile-key.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of f39268a2e: 5 pass, 3 fail (the refusal, the flag given twice, the link pt box attach starts); with that of ba2f454a1: the tests for stored keys that cannot be read, for signing in to repair them, and for --api-url beside --apiUrl fail"
+      "without_change": "with packages/cli/src of f39268a2e: 5 pass, 3 fail (the refusal, the flag given twice, the link pt box attach starts); with that of ba2f454a1: the tests for stored keys that cannot be read and for --api-url beside --apiUrl fail; with that of 16e149532: the tests for signing in beside keys that cannot be read and for --no-profile fail"
     }
   ],
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "0fbfdfbc71957d30523aacf623b5363dd0a6ccc2",
+      "commit": "9a7eea205c26cc8e13cde782ad11e70e66d24805",
       "result": "pass",
       "detail": "auth.cli_profile_other_key passed with this commit's CLI against api-dev.platinum.dev, read-only: whoami ran for a profile with the same key and was refused for one with a different key, with the profile named once and twice, and no key was printed.",
-      "source": "cd verify/giga && python3 giga.py run --target dev --check auth.cli_profile_other_key, run 20261223T142418-0ec2d6"
+      "source": "cd verify/giga && python3 giga.py run --target dev --check auth.cli_profile_other_key, run 20261223T143215-f42a9b"
     }
   ],
   "not_measured": [
