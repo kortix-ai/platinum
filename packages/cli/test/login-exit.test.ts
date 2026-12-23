@@ -7,10 +7,14 @@ import { join } from 'node:path';
 let server: ReturnType<typeof Bun.serve>, dir = '';
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'pt-login-exit-'));
-  // The browser: it goes back to the callback in the link, with a key.
+  // The browser: it goes back to the callback in the link, with a key, and keeps a connection open that it never uses.
   for (const name of ['xdg-open', 'open']) writeFileSync(join(dir, name), `#!${process.execPath}
 const u = new URL(process.argv[2]);
-await fetch(u.searchParams.get('callback') + '?token=pt_live_test&state=' + (process.env.BAD_STATE ?? u.searchParams.get('state')));
+import { connect } from 'node:net';
+const cb = new URL(u.searchParams.get('callback'));
+connect(Number(cb.port), cb.hostname).on('error', () => {});
+setTimeout(() => process.exit(), 18_000);
+await fetch(cb + '?token=pt_live_test&state=' + (process.env.BAD_STATE ?? u.searchParams.get('state')));
 `, { mode: 0o755 });
   server = Bun.serve({ port: 0, fetch: (req) => (new URL(req.url).pathname === '/v1/auth/me' ? Response.json({ userId: 'u1', orgId: 'org_1' }) : new Response(null, { status: 404 })) });
 });
