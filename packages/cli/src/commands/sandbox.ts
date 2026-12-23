@@ -955,14 +955,17 @@ const logs = defineCommand({
     process: { type: 'string', description: 'Handle (p_…) of a background process: show its output' },
     source: { type: 'string', description: 'Which log file, when the sandbox has several (default: the first; a wrong name lists them)' },
     tail: { type: 'string', description: 'Only the last N lines, of each stream with --process. Default: 200 of a log file (max 2000), all that is kept of a process' },
+    follow: { type: 'boolean', alias: 'f', description: 'With --process: keep printing until the process exits. Ctrl-C stops the reading, not the process. The sandbox counts as in use meanwhile' },
   },
   run: handler(async (ctx, args) => {
     const tail = args.tail === undefined ? undefined : Number(args.tail);
     if (tail !== undefined && (!Number.isSafeInteger(tail) || tail < 1)) throw new CliError('--tail must be a whole number of lines, 1 or more');
     if (args.process !== undefined && args.source !== undefined) throw new CliError('--source is for a log file and --process for a process: pass one of them');
+    if (args.follow && args.process === undefined) throw new CliError('--follow needs --process: a log file cannot be followed', 'handles: `pt sandbox ps ID`');
+    if (args.follow && ctx.output === 'yaml') throw new CliError('--follow prints text, or one JSON object per line with -o json');
     const handle = args.process === undefined ? undefined : resourceIdSegment(args.process, 'process handle');
     const id = await resolveSandboxId(ctx, args.id);
-    if (handle !== undefined) return processLogs(ctx, id, handle, tail);
+    if (handle !== undefined) return args.follow ? followProcess(ctx, id, handle, tail) : processLogs(ctx, id, handle, tail);
 
     const r = await ctx.client.get(`/v1/sandboxes/${id}/logs`, { source: args.source, tail });
     if (ctx.output !== 'table') render(r, ctx.output);
@@ -993,6 +996,33 @@ async function processLogs(ctx: Ctx, id: string, handle: string, tail: number | 
   process.stdout.write(stdout);
   process.stderr.write(stderr);
   if (!stdout.length && !stderr.length) note(ctx, paint.dim(`no output${r.running ? ' yet' : ''}`));
+}
+
+async function followProcess(ctx: Ctx, id: string, handle: string, tail: number | undefined): Promise<void> {
+  const p = new ProcessHandle(sdk(ctx), id, handle);
+  const json = ctx.output !== 'table';
+  const line = (o: object) => process.stdout.write(JSON.stringify(o) + '\n');
+  await viaSdk(async () => {
+    // --tail: read what there is, print its end, and go on from the byte after it. Without it the stream starts with all that is kept.
+    let from = {};
+    if (tail !== undefined) {
+      const r = await p.logs({ limit: PROCESS_READ_MAX });
+      for (const [type, bytes, offset] of [['stdout', r.stdout, r.stdout_offset], ['stderr', r.stderr, r.stderr_offset]] as const) {
+        const data = lastLines(bytes, tail);
+        if (!data.length) continue;
+        if (json) line({ type, data: data.toString(), offset });
+        else process[type].write(data);
+      }
+      from = { stdoutOffset: r.stdout_offset, stderrOffset: r.stderr_offset };
+    }
+    for await (const ev of p.stream(from)) {
+      if (ev.type === 'reconnect') continue;   // it goes on at the next byte
+      if (json) line(ev.type === 'stdout' || ev.type === 'stderr' ? { type: ev.type, data: ev.text, offset: ev.offset } : ev);
+      else if (ev.type === 'stdout' || ev.type === 'stderr') process[ev.type].write(ev.data);
+      else if (ev.type === 'gap') note(ctx, paint.yellow(`\n[… ${ev.dropped} bytes of ${ev.stream} are no longer kept …]`));
+      else if (ev.type === 'exit') note(ctx, paint.dim(`process ${processStatus(ev)}`));
+    }
+  });
 }
 
 // The state each lifecycle verb settles in. The API waits for it server-side

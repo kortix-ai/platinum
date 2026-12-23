@@ -149,14 +149,14 @@ for ev in proc.stream():
         print(ev.data, end="")
 ```
 ```bash
-# no CLI command: the stream is Server-Sent Events, so use the cURL tab
+pt sandbox logs $ID --process $HANDLE --follow
 ```
 ```curl
 curl -N "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE/stream" -H "Authorization: Bearer $PT_TOKEN"
 # event: stdout | stderr | exit | error | end
 ```
 
-One connection lasts 30 minutes at most. The SDKs then reconnect at the last offset, so no byte is lost or repeated.
+One connection lasts 30 minutes at most. The SDKs and the CLI then reconnect at the last offset, so no byte is lost or repeated.
 
 ## Wait for a process to exit
 

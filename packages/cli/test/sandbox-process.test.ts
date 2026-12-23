@@ -20,6 +20,7 @@ beforeAll(() => {
     if (!u.pathname.startsWith('/v1/')) return new Response('');
     calls.push(`${req.method} ${u.pathname}${u.search}`);
     const a = answers[u.pathname];
+    if (typeof a?.body === 'string') return new Response(a.body, { headers: { 'content-type': 'text/event-stream' } });
     return a ? Response.json(a.body, { status: a.status ?? 200 }) : Response.json({ error: 'no such route' }, { status: 404 });
   } });
 });
@@ -120,9 +121,35 @@ test('logs without --process reads a log file, and a sandbox that has none says 
 }, 30_000);
 
 test('logs refuses what it cannot read before it asks', async () => {
-  for (const [flags, why] of [[['--tail', '0'], '--tail must be'], [['--tail', 'x'], '--tail must be'], [['--process', HANDLE, '--source', 'app'], 'pass one of them'], [['--process', '../x'], 'process handle must be']] as const) {
+  for (const [flags, why] of [[['--tail', '0'], '--tail must be'], [['--tail', 'x'], '--tail must be'], [['--process', HANDLE, '--source', 'app'], 'pass one of them'], [['--process', '../x'], 'process handle must be'], [['--follow'], '--follow needs --process'], [['-f', '--process', HANDLE, '-o', 'yaml'], 'one JSON object per line']] as const) {
     const r = await pt('logs', SBX, ...flags);
     expect([r.code, r.err.includes(why)]).toEqual([1, true]);
   }
   expect(calls).toEqual([]);
+}, 30_000);
+
+test('logs --follow prints what comes until the process exits, and --tail goes on at the next byte', async () => {
+  const at = `/v1/sandboxes/${SBX}/processes/${HANDLE}`;
+  const frame = (event: string, data: object) => `event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`;
+  const exit = frame('exit', { exit_code: 143, signal: 15, stdout_offset: 19, stderr_offset: 5 });
+  answers[`${at}/stream`] = { body: frame('stdout', { data: b64('four\n'), offset: 19, dropped: 6 }) + frame('stderr', { data: b64('bad\n'), offset: 9 }) + exit };
+  const r = await pt('logs', SBX, '--process', HANDLE, '--follow');
+  expect([r.code, r.out]).toEqual([0, 'four\n']);
+  expect(r.err).toContain('6 bytes of stdout are no longer kept');
+  expect(r.err).toEndWith('bad\nprocess killed (signal 15)\n');
+  expect(calls.length).toBe(1);
+
+  calls = [];
+  answers[`${at}/logs`] = output({});
+  answers[`${at}/stream`] = { body: frame('stdout', { data: b64('four\n'), offset: 19 }) + exit };
+  const j = await pt('logs', SBX, '--process', HANDLE, '-f', '--tail', '1', '-o', 'json');
+  expect(j.out.trimEnd().split('\n').map((l) => JSON.parse(l))).toEqual([
+    { type: 'stdout', data: 'three\n', offset: 14 }, { type: 'stderr', data: 'warn\n', offset: 5 }, { type: 'stdout', data: 'four\n', offset: 19 },
+    { type: 'exit', exit_code: 143, signal: 15, stdout_offset: 19, stderr_offset: 5 },
+  ]);
+  expect(calls[1]).toContain('stdout_offset=14&stderr_offset=5');
+
+  answers[`${at}/stream`] = { status: 404, body: { error: 'no such process in this sandbox', code: 'process_not_found' } };
+  const gone = await pt('logs', SBX, '--process', HANDLE, '-f');
+  expect([gone.code, gone.err]).toEqual([1, '✗ (404) no such process in this sandbox [process_not_found]\n']);
 }, 30_000);
