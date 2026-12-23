@@ -191,16 +191,21 @@ export async function handleGithubCallback(c: any): Promise<Response> {
     return c.html('<p>That GitHub installation is not one your GitHub account can access. Connect again from Platinum.</p>', 403);
   }
   const acct = await installationAccount(installationId).catch(() => null);
-  // One connection per (org, installation) — reuse if it already exists.
-  const [existing] = await db.select().from(gitConnections)
-    .where(and(eq(gitConnections.orgId, orgId), eq(gitConnections.installationId, installationId), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
-  if (!existing) {
-    const id = `gc_${ulid()}`;
-    await db.insert(gitConnections).values({
+  // One connection per (org, installation): reused if it already exists, also when two windows finish together.
+  const id = `gc_${ulid()}`;
+  const created = await db.transaction(async (tx) => {
+    await tx.execute(sqlExpr`SELECT pg_advisory_xact_lock(hashtext(${`github-connect:${orgId}:${installationId}`}))`);
+    const [existing] = await tx.select({ id: gitConnections.id }).from(gitConnections)
+      .where(and(eq(gitConnections.orgId, orgId), eq(gitConnections.installationId, installationId), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
+    if (existing) return false;
+    await tx.insert(gitConnections).values({
       id, orgId, provider: 'github', kind: 'github_app_installation',
       name: acct?.login ? `${acct.login} · GitHub` : 'GitHub', accountLogin: acct?.login ?? null,
       installationId, tokenEnc: null, createdBy: st.userId,
     });
+    return true;
+  });
+  if (created) {
     await auditAs(caller!, c.req.raw.headers, 'git_connection.create', { resourceType: 'app', resourceId: id, sync: true });
   }
   return c.html('<p>✓ GitHub connected. You can close this window.</p><script>setTimeout(()=>window.close(),400)</script>');
