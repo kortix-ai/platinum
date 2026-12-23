@@ -340,6 +340,7 @@ export const runnerCommand = defineCommand({
 
 /** The strict `pt runner` command a line names, ready to run; null when citty is to read the line. */
 export function readRunner(words: string[], others: string[]): Typed | null {
+  if (!words.some((w) => Object.hasOwn(strict, w))) return null;
   const t = readStrict('runner', { meta, subCommands: strict }, words, others);
   return t && t.path.length > 2 ? t : null;
 }
