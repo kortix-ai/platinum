@@ -135,7 +135,8 @@ const invoices = defineCommand({
   }),
 });
 
-/** Writes a new file that only its owner can read, all of it or nothing, also when it is stopped halfway. link() is what
+/** Writes a new file, all of it or nothing, also when it is stopped halfway. On macOS and Linux only its owner can read it;
+ *  Windows ignores the mode, and the folder decides. link() is what
  *  refuses a name that is taken, a symlink too, so nothing is followed or replaced even when the name appears meanwhile. */
 async function writeNew(file: string, data: Buffer): Promise<void> {
   const part = join(dirname(file), `.pt-${randomUUID()}.part`);
@@ -157,10 +158,10 @@ async function writeNew(file: string, data: Buffer): Promise<void> {
   }
 }
 
-/** The body, if all of it came. A cut-off PDF still starts like one, so its end is checked too. The announced length is the
- *  better proof: with it, an end marker near the end is enough, as readers of PDFs allow, so a good invoice is not refused
- *  for what follows its marker. Without it, the marker has to be the end. */
-async function wholePdf(res: Response, id: string, page: string): Promise<Buffer> {
+/** The body, unless it is not a PDF or looks cut off. That catches the usual cuts and proves nothing more: a file can pass
+ *  and still be incomplete. With the announced length, an end marker near the end is enough, so that a good invoice is not
+ *  refused for what follows its marker. Without it, the marker has to be the end. */
+async function readPdf(res: Response, id: string, page: string): Promise<Buffer> {
   const pdf = await res.arrayBuffer().then((b) => Buffer.from(b), () => null);   // the connection broke
   // An invoice with no PDF redirects to its web page instead.
   if (pdf && res.status === 200 && pdf.length >= 5 && pdf.toString('latin1', 0, 5) !== '%PDF-') {
@@ -169,8 +170,8 @@ async function wholePdf(res: Response, id: string, page: string): Promise<Buffer
   // The length is that of what was sent, so it says nothing about a body that came compressed.
   const length = res.headers.get('content-encoding') ? null : res.headers.get('content-length');
   const end = pdf?.toString('latin1', Math.max(pdf.length - 1024, 0)) ?? '';
-  const whole = length === null ? /%%EOF[\s\0]*$/.test(end) : Number(length) === pdf?.length && end.includes('%%EOF');
-  if (!pdf || res.status !== 200 || !whole) {
+  const looksWhole = length === null ? /%%EOF[\s\0]*$/.test(end) : Number(length) === pdf?.length && end.includes('%%EOF');
+  if (!pdf || res.status !== 200 || !looksWhole) {
     throw new CliError(`the PDF of ${id} did not arrive whole, so nothing was written`, 'run it again');
   }
   return pdf;
@@ -191,9 +192,10 @@ const invoicePdf = defineCommand({
     if (!/^in_[A-Za-z0-9]{1,255}$/.test(id)) throw new CliError('an invoice id is in_ and then letters and digits', '`pt billing invoices` lists them');
     if (args.out === '-') throw new CliError('--out writes to a file, not to stdout', 'name one, e.g. --out invoice.pdf');
     const res = await ctx.client.getResponse(`/v1/billing/invoices/${id}/pdf`);
-    const pdf = await wholePdf(res, id, `${ctx.webUrl}/dashboard#billing`);
+    const pdf = await readPdf(res, id, `${ctx.webUrl}/dashboard#billing`);
     const file: string = args.out ?? `${id}.pdf`;
     await writeNew(file, pdf);
+    if (process.platform === 'win32') note(ctx, 'on Windows the folder decides who can read this file, so keep it in a private one');
     if (ctx.output !== 'table') return render({ id, file, bytes: pdf.length }, ctx.output);
     note(ctx, paint.green('✓') + ` wrote ${termSafe(file)}`);
   }),

@@ -33,7 +33,7 @@
   mounts read-only. The `ptfs` binary is found on PATH or downloaded from its GitHub release and checked against
   the release's SHA256SUMS.
 - `pt billing invoices` lists the organization's invoices, and `pt billing invoice-pdf ID [--out FILE]` saves one as a PDF.
-  It writes a new file that only you can read, and never replaces one.
+  It writes a new file and never replaces one. On macOS and Linux only you can read it; on Windows, save it into a private folder.
 
 ### Fixed
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.

@@ -139,6 +139,13 @@ test('stopped during the save, it leaves no file and says so in the exit code', 
   }
 }, 30_000);
 
+test('on Windows, where the mode does nothing, it says that the folder decides who can read the file', async () => {
+  const at = join(dir, 'windows'); mkdirSync(at);
+  const r = await patched(at, "Object.defineProperty(process, 'platform', { value: 'win32' })");
+  expect([r.code, r.err.includes('on Windows the folder decides who can read this file')]).toEqual([0, true]);
+  expect((await pt('invoice-pdf', 'in_1abc', '--out', 'here.pdf')).err).toBe('✓ wrote here.pdf\n');
+}, 30_000);
+
 test('a temporary file that another run made is left alone', async () => {
   const at = join(dir, 'taken'); mkdirSync(at); writeFileSync(join(at, '.pt-taken.part'), 'theirs');
   expect((await patched(at, '')).code).toBe(1);
