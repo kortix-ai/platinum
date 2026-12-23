@@ -64,7 +64,11 @@ function cachedRun(installationId: number, repo: string, runId: number): Promise
   const now = Date.now();
   const hit = runCache.get(key);
   if (hit && now - hit.at < RUN_TTL_MS) return hit.run;
-  const run = installationRun(installationId, repo, runId);
+  const run = installationRun(installationId, repo, runId).then((r) => {
+    // An answer that could not be read is {}: no event would pass for a push.
+    if (r?.id !== runId || typeof r.event !== 'string' || !r.event) throw new Error('GitHub answered without the run');
+    return r;
+  });
   runCache.set(key, { at: now, run });
   run.catch(() => runCache.delete(key));
   if (runCache.size > RUN_CACHE_MAX) runCache.delete(runCache.keys().next().value!);
@@ -74,6 +78,9 @@ function cachedRun(installationId: number, repo: string, runId: number): Promise
 export const runViaCache = (installationId: number, repo: string, runId: number) => cachedRun(installationId, repo, runId);
 /** Tests: forget the cached runs. */
 export const resetForkCache = () => runCache.clear();
+
+/** How the refusal of a job starts when GitHub would not say where it comes from: the safety poll asks again (poll.ts). */
+export const UNKNOWN_ORIGIN = 'refused: GitHub would not say';
 
 /**
  * Why a job seen for the first time must not run, or null when it may: a
@@ -95,7 +102,7 @@ export async function forkRefusal(
   let run: GhRunOrigin;
   try { run = await cachedRun(installationId, repo, runId); }
   catch (e: any) {
-    return `refused: GitHub would not say whether this job comes from a fork's pull request (${String(e?.message ?? e).slice(0, 120)}); on a public repository a job runs only once that is known`;
+    return `${UNKNOWN_ORIGIN} whether this job comes from a fork's pull request (${String(e?.message ?? e).slice(0, 120)}); on a public repository a job runs only once that is known`;
   }
   if (!PR_EVENTS.has(run.event ?? '')) return null;
   const base = run.repository?.id ?? (typeof payloadRepo?.id === 'number' ? payloadRepo.id : null);
