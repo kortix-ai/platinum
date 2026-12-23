@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-profile-other-key",
+  "pr": 4884,
+  "commit": "e1ef049db3724e9b0c353205096f88cab2ba3c1c",
+  "claim": "pt --profile NAME is refused when the environment holds another key than the profile's: 1 of 1 such line is refused on Dev, where the CLI before it ran with the environment's key.",
+  "metrics": [
+    {
+      "name": "lines naming a profile with another key that were refused",
+      "unit": "lines",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "cli_other_key_refused of auth.cli_profile_other_key; before is packages/cli/src of 9c8e91062 with the same check, where the line exited 0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_profile.py::auth.cli_profile_other_key",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target dev --check auth.cli_profile_other_key",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 9c8e91062: whoami --profile other exited 0"
+    },
+    {
+      "id": "packages/cli/test/profile-key.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test --timeout 60000 test/profile-key.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 9c8e91062: 2 pass, 1 fail; the refusal test fails"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "e1ef049db3724e9b0c353205096f88cab2ba3c1c",
+      "result": "pass",
+      "detail": "auth.cli_profile_other_key passed with this commit's CLI against api-dev.platinum.dev, read-only: whoami ran for a profile with the same key and was refused for one with a different key, and no key was printed.",
+      "source": "cd verify/giga && python3 giga.py run --target dev --check auth.cli_profile_other_key, run 20261223T113247-4dc703"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the PR. It changes only the CLI."
+}
