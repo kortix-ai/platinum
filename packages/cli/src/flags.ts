@@ -26,6 +26,10 @@ export type FlagDef = {
 export type FlagDefs = Record<string, FlagDef>;
 export type Flags = Record<string, any> & { _: string[] };
 
+/** A flag every command has and that takes a value: a wrapper and its caller can both pass it, so the same value twice is
+ *  that value (as pickGlobalFrom in context.ts has it for the other commands). */
+const mayRepeat = (def: FlagDef) => def.type === 'string' && Object.values<FlagDef>(GLOBAL_ARGS).includes(def);
+
 const isFlag = (word: string) => word.startsWith('-') && word !== '-';
 /** The flag a word names, without the value written onto it. */
 const nameOf = (word: string) => (word.startsWith('--') ? word.split('=')[0]! : word.slice(0, 2));
@@ -39,7 +43,7 @@ export function readFlags(defs: FlagDefs, words: string[]): Flags {
   const give = (key: string, typed: string, value: string | boolean) => {
     if (value === '' && !defs[key]!.empty) throw new CliError(`${typed} needs a value`);
     if (defs[key]!.repeatable) (out[key] ??= []).push(value);
-    else if (Object.hasOwn(out, key)) throw new CliError(`${typed} was given more than once`);
+    else if (Object.hasOwn(out, key) && !(mayRepeat(defs[key]!) && out[key] === value)) throw new CliError(`${typed} was given more than once`);
     else out[key] = value;
   };
   for (let i = 0; i < words.length; i++) {
@@ -155,7 +159,7 @@ export function readCommand(words: string[], name: string, top: Command, others:
   const front = readLead(lead, globals, path.join(' ')), args = readFlags(defs, line.slice(i));
   for (const key of Object.keys(front)) {
     if (key === '_') continue;
-    if (Object.hasOwn(args, key)) throw new CliError(`--${key} was given more than once`);
+    if (Object.hasOwn(args, key) && !(mayRepeat(globals[key]!) && args[key] === front[key])) throw new CliError(`--${key} was given more than once`);
     args[key] = front[key];
   }
   return { cmd, parent, path, args };

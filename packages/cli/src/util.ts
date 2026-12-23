@@ -81,8 +81,9 @@ export function handler(
 ) {
   return async (c: { args: any }) => {
     try {
+      const globals = pickGlobalFrom(c.args);   // first: it settles a flag given twice
       if (opts.resourceIds !== false) validatePorcelainResourceArgs(c.args);
-      const ctx = resolveCtx(pickGlobalFrom(c.args), opts.auth !== false);
+      const ctx = resolveCtx(globals, opts.auth !== false);
       await fn(ctx, c.args);
     } catch (e) { fail(e); }
   };

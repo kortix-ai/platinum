@@ -6,34 +6,41 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
-const SIDE = 'pt_live_side_aaaaaaaa', OTHER = 'pt_live_other_bbbbbbbb';
+const SIDE = 'pt_live_k7Qx2_Zr9Wm4Tb8Vn3', OTHER = 'pt_live_h5Jd6_Lc1Yf0Gs7Pk2';
+/** A key, or five characters in a row of what makes it one. */
+const leaks = (text: string) => [SIDE, OTHER].some((k) => Array.from({ length: k.length - 12 }, (_, i) => k.slice(i + 8, i + 13)).some((part) => text.includes(part)));
 
-let server: ReturnType<typeof Bun.serve>, home: string, keys: string[] = [];
+let server: ReturnType<typeof Bun.serve>, home: string, keys: string[] = [], bodies: any[] = [];
 
 beforeAll(() => {
   server = Bun.serve({
     port: 0,
-    fetch(req) {
+    async fetch(req) {
       if (!new URL(req.url).pathname.startsWith('/v1/')) return new Response(null, { status: 404 });
       keys.push((req.headers.get('authorization') ?? '').replace('Bearer ', ''));
+      if (req.method === 'POST') bodies.push(await req.json().catch(() => null));
+      if (req.url.endsWith('/v1/refuse/v1/auth/me')) return Response.json({ error: 'no' }, { status: 403 });
       return Response.json({ userId: 'usr_1', orgId: 'org_A', orgRole: 'owner' });
     },
   });
 });
 beforeEach(() => {
-  keys = [];
+  keys = []; bodies = [];
   if (home) rmSync(home, { recursive: true, force: true });
   home = mkdtempSync(join(tmpdir(), 'pt-profile-key-'));
   mkdirSync(join(home, 'platinum'));
   writeFileSync(join(home, 'platinum', 'credentials'), `side = ${SIDE}\n`, { mode: 0o600 });
+  writeFileSync(join(home, 'platinum', 'config.toml'), '[profile.side]\nregion = "eu-side"\noutput = "json"\n[profile.none]\nregion = "eu-none"\n');
 });
 afterAll(() => { server?.stop(true); rmSync(home, { recursive: true, force: true }); });
 
-async function pt(args: string[], extra: Record<string, string> = {}) {
-  const env: Record<string, string | undefined> = { ...process.env, XDG_CONFIG_HOME: home, PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1' };
-  for (const k of ['PLATINUM_API_KEY', 'PT_TOKEN', 'PLATINUM_PROFILE', 'PLATINUM_OUTPUT']) delete env[k];
+/** Runs pt. No key, nor part of one, may be in what it prints; `shows` is for the one command asked to print it. */
+async function pt(args: string[], extra: Record<string, string> = {}, shows = false) {
+  const env: Record<string, string | undefined> = { ...process.env, HOME: home, XDG_CONFIG_HOME: home, XDG_STATE_HOME: home, PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1' };
+  for (const k of ['PLATINUM_API_KEY', 'PT_TOKEN', 'PLATINUM_PROFILE', 'PLATINUM_OUTPUT', 'PLATINUM_REGION']) delete env[k];
   const p = Bun.spawn([process.execPath, MAIN, ...args], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: { ...env, ...extra } });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+  if (!shows) expect({ args, leaks: leaks(out + err) }).toEqual({ args, leaks: false });
   return { code, out, err };
 }
 const stored = () => readFileSync(join(home, 'platinum', 'credentials'), 'utf8');
@@ -42,42 +49,130 @@ test('a profile with a key of its own is refused beside another key in the envir
   for (const name of ['PLATINUM_API_KEY', 'PT_TOKEN']) {
     for (const args of [
       ['whoami', '--profile', 'side'], ['--profile', 'side', 'whoami', '--debug'], ['key', 'rm', 'key_1', '--profile=side'],
-      ['app', 'list', '--profile', 'side'], ['api', 'GET', '/v1/auth/me', '--profile', 'side', '-o', 'json'],
+      ['app', 'list', '--profile', 'side'], ['--profile=side', 'app', 'list'], ['--debug', '--profile', 'side', '-o', 'json', 'sandbox', 'list'],
+      ['whoami', '--profile', 'side', '--profile', 'side'], ['--profile', 'side', 'app', 'list', '--profile', 'side'],
+      ['vol', 'mount', 'data', join(home, 'mnt'), '--profile', 'side'], ['mcp', 'start', '--profile', 'side'], ['box', 'attach', '--from-hook', '--profile', 'side'], ['api', 'GET', '/v1/auth/me', '--profile', 'side', '-o', 'json'],
       ['init', '--profile', 'side', '--no-input'], ['mcp', 'config', '--with-token', '--profile', 'side'],
     ]) {
       const r = await pt(args, { [name]: OTHER });
       expect({ args, code: r.code, out: r.out }).toEqual({ args, code: 1, out: '' });
       expect(r.err).toContain(`--profile side has its own stored key, and ${name} holds a different one`);
-      expect(r.err).toContain(`unset ${name}`);
-      expect(r.err).not.toMatch(/pt_live_/);
+      if (!args.includes('--from-hook')) expect(r.err).toContain(`unset ${name}`);   // the shell hook prints one line, no hint
     }
   }
+  // Both variables: the one that would be used is named.
+  expect((await pt(['whoami', '--profile', 'side'], { PLATINUM_API_KEY: OTHER, PT_TOKEN: SIDE })).err).toContain('and PLATINUM_API_KEY holds');
   expect(keys).toEqual([]);
-}, 60_000);
+}, 120_000);
 
 test('what named no other key works as before', async () => {
   for (const [args, env, key] of [
     [['--profile', 'side'], {}, SIDE],                                        // the profile alone
     [['--profile', 'side'], { PLATINUM_API_KEY: SIDE }, SIDE],                // the same key twice
+    [['--profile', 'side', '--debug'], { PT_TOKEN: SIDE }, SIDE],
+    [['--profile', 'none'], { PT_TOKEN: OTHER }, OTHER],
     [['--profile', 'none'], { PLATINUM_API_KEY: OTHER }, OTHER],              // a profile with no stored key
     [[], { PLATINUM_API_KEY: OTHER, PLATINUM_PROFILE: 'side' }, OTHER],       // the profile from the environment
     [[], { PLATINUM_API_KEY: OTHER }, OTHER],
   ] as [string[], Record<string, string>, string][]) {
-    keys = [];
-    const r = await pt(['whoami', ...args], env);
-    expect({ args, env, code: r.code, keys }).toEqual({ args, env, code: 0, keys: [key] });
+    for (const line of [['whoami', ...args], [...args, 'whoami']]) {
+      keys = [];
+      const r = await pt(line, env);
+      expect({ line, env, code: r.code, keys }).toEqual({ line, env, code: 0, keys: [key] });
+    }
   }
+}, 60_000);
+
+test('a global flag given twice: the same value is that value, different ones are refused and nothing is sent', async () => {
+  const twice = ['--profile', 'side', '--profile', 'side'];
+  for (const line of [['config', 'get', ...twice], [...twice, 'config', 'get'], ['--profile', 'side', 'config', 'get', '--profile=side']]) {
+    const r = await pt(line);
+    expect({ line, ...JSON.parse(r.out) }).toMatchObject({ line, profile: 'side', region: 'eu-side' });
+  }
+  await pt(['sandbox', 'create', '--no-wait', '-t', 'tpl_1', ...twice]);
+  expect(bodies.map((b) => b.region)).toEqual(['eu-side']);
+  expect(new Set(keys)).toEqual(new Set([SIDE]));
+  keys = [];
+  for (const line of [['whoami', ...twice], ['app', 'list', ...twice], ['--profile', 'side', 'app', 'list', '--profile', 'side']]) await pt(line);
+  expect(new Set(keys)).toEqual(new Set([SIDE]));
+  const url = `http://127.0.0.1:${server.port}`;
+  expect((await pt(['whoami', '--profile', 'side', '--api-url', url, '--api-url', url, '-o', 'json', '-o', 'json'])).code).toBe(0);
+  expect((await pt(['whoami', '--profile', 'side', '-o', 'table', '--quiet=false', '--quiet=false'])).err).toContain('authenticated as');
+
+  keys = [];
+  for (const [name, a, b] of [['profile', 'side', 'none'], ['profile', 'none', 'side'], ['api-url', url, `${url}/x`], ['output', 'json', 'yaml']] as const) {
+    for (const line of [['whoami', `--${name}`, a, `--${name}`, b], [`--${name}`, a, 'whoami', `--${name}`, b], ['app', 'list', `--${name}`, a, `--${name}`, b], ['config', 'set', 'region', 'x', `--${name}`, a, `--${name}`, b]]) {
+      const r = await pt(line, { PLATINUM_API_KEY: SIDE });
+      expect({ line, code: r.code, out: r.out }).toEqual({ line, code: 1, out: '' });
+      expect(r.err).toContain(`--${name} was given more than once`);
+    }
+  }
+  expect(keys).toEqual([]);
+}, 90_000);
+
+test('commands that never use a key run beside another one, and send none', async () => {
+  for (const name of ['PLATINUM_API_KEY', 'PT_TOKEN']) {
+    for (const line of [
+      ['config', 'list'], ['config', 'get'], ['config', 'url', `http://127.0.0.1:${server.port}`], ['completion', 'bash'], ['mcp', 'config'], ['mcp', 'init', 'cursor'],
+      ['open'], ['box', 'hook', 'status'], ['box', 'repos', home],
+    ]) {
+      for (const args of [[...line, '--profile', 'side'], ['--profile', 'side', ...line]]) {
+        const r = await pt(args, { [name]: OTHER, PATH: '/nonexistent' });
+        expect({ args, code: r.code, err: r.err.includes('stored key') }).toEqual({ args, code: 0, err: false });
+      }
+    }
+    expect((await pt(['vol', 'unmount', join(home, 'mnt'), '--profile', 'side'], { [name]: OTHER })).err).not.toContain('stored key');
+  }
+  expect(keys).toEqual([]);
+}, 120_000);
+
+// What pt starts itself. It starts no ssh proxy and no credential helper: `pt sandbox ssh` and `pt runner ssh` hold the connection
+// in this process. Left are the mount, the link of `pt box attach`, and `pt mcp start`, which an agent starts from the written config.
+const VALID: [string[], Record<string, string>, string, string][] = [
+  [['--profile', 'side'], {}, SIDE, 'side'], [['--profile', 'side'], { PLATINUM_API_KEY: SIDE }, SIDE, 'side'], [['--profile', 'side'], { PT_TOKEN: SIDE }, SIDE, 'side'],
+  [['--profile', 'none'], { PLATINUM_API_KEY: OTHER }, OTHER, 'none'], [[], { PLATINUM_API_KEY: OTHER, PLATINUM_PROFILE: 'side' }, OTHER, 'side'],
+];
+
+test('a mount gets the key and the API of the command that started it', async () => {
+  const bin = join(home, 'ptfs'), seen = join(home, 'seen');
+  writeFileSync(bin, `#!/bin/sh\nprintf '%s %s' "$PT_API_KEY" "$*" > "${seen}"\necho "ptfs: mounted data (rw)"\nexec sleep 1\n`, { mode: 0o755 });
+  for (const [i, [args, env, key]] of VALID.entries()) {
+    const dir = join(home, `mnt${i}`), r = await pt(['vol', 'mount', 'data', dir, ...args], { ...env, PT_PTFS_BIN: bin });
+    expect({ args, env, code: r.code }).toEqual({ args, env, code: 0 });
+    expect(readFileSync(seen, 'utf8')).toBe(`${key} mount --api http://127.0.0.1:${server.port} data ${dir}`);
+  }
+}, 60_000);
+
+test('the link that attach starts has the key, profile and API of the command', async () => {
+  for (const [args, env, key, profile] of VALID) {
+    // As `pt box attach` does it. The API refuses the link's first request, so it ends there.
+    const script = `import { resolveCtx } from '${join(import.meta.dir, '../src/context.ts')}'; import { ensureLinkDaemon } from '${join(import.meta.dir, '../src/commands/box/link/daemon.ts')}';
+      process.argv[1] = '${MAIN}'; process.execArgv.length = 0; ensureLinkDaemon(resolveCtx(${JSON.stringify({ profile: args[1], 'api-url': `http://127.0.0.1:${server.port}/v1/refuse` })}), 'main');`;
+    const all: Record<string, string | undefined> = { ...process.env, HOME: home, XDG_CONFIG_HOME: home, ...env };
+    for (const k of ['PLATINUM_API_KEY', 'PT_TOKEN', 'PLATINUM_PROFILE', 'PLATINUM_API_URL']) if (!(k in env)) delete all[k];
+    keys = [];
+    const p = Bun.spawn([process.execPath, '-e', script], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: all });
+    expect((await new Response(p.stderr).text()) + (await new Response(p.stdout).text())).toBe('');
+    for (let n = 0; !keys.length && n < 200; n++) await Bun.sleep(50);
+    expect({ profile, keys }).toEqual({ profile, keys: [key] });
+  }
+}, 90_000);
+
+test('a config written with a key starts the server beside it', async () => {
+  const written = JSON.parse((await pt(['mcp', 'config', '--with-token', '--profile', 'side', '-o', 'table'], {}, true)).out).mcpServers.platinum;
+  expect(written.env.PT_TOKEN).toBe(SIDE);
+  const r = await pt(written.args, written.env);
+  expect({ code: r.code, ready: r.err.includes('[platinum-mcp] ready') }).toEqual({ code: 0, ready: true });
 }, 30_000);
 
 test('commands that set or show a profile still work on it', async () => {
-  const env = { PLATINUM_API_KEY: OTHER };
-  expect((await pt(['login', '--profile', 'side', '--token', 'pt_live_new_cccccccc'], env)).code).toBe(0);
-  expect(stored()).toContain('side = pt_live_new_cccccccc');
+  const env = { PLATINUM_API_KEY: OTHER }, NEW = 'pt_live_new_cccccccc';
+  expect((await pt(['login', '--profile', 'side', '--token', NEW], env)).code).toBe(0);
+  expect(stored()).toContain(`side = ${NEW}`);
   expect((await pt(['configure', '--profile', 'side', '--token', SIDE], env)).code).toBe(0);
-  expect(keys).toEqual(['pt_live_new_cccccccc', SIDE]);
+  expect(keys).toEqual([NEW, SIDE]);
   expect((await pt(['config', 'set', 'region', 'eu', '--profile', 'side'], env)).code).toBe(0);
-  expect((await pt(['config', 'get', '--profile', 'side'], env)).out).toMatch(/region\s+eu/);
-  expect((await pt(['mcp', 'config', '--profile', 'side'], env)).code).toBe(0);
+  expect((await pt(['config', 'get', '--profile', 'side'], env)).out).toMatch(/"region": "eu"/);
   expect((await pt(['logout', '--profile', 'side'], env)).code).toBe(0);
   expect(stored()).not.toContain('side');
 }, 30_000);

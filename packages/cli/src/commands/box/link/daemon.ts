@@ -135,12 +135,13 @@ export function linkRunning(name: string): boolean {
   try { process.kill(Number(readFileSync(pidFile(name), 'utf8')), 0); return true; } catch { return false; }
 }
 
-/** Starts `ptxp link <name>` in the background unless one runs. */
-export function ensureLinkDaemon(name: string): void {
+/** Starts `ptxp link <name>` in the background unless one runs, with the profile and API of this command. They go in
+ *  its environment, as defaults: this command's own flags were checked already. */
+export function ensureLinkDaemon(ctx: Pick<Ctx, 'profile' | 'apiUrl'>, name: string): void {
   if (linkRunning(name)) return;
   mkdirSync(cfgDir(), { recursive: true });
   const child = spawn(process.execPath, [...process.execArgv, process.argv[1], 'box', 'link', name], {
-    detached: true, stdio: ['ignore', 'ignore', 'ignore'], env: { ...process.env, PT_LINK_DAEMON: '1' },
+    detached: true, stdio: ['ignore', 'ignore', 'ignore'], env: { ...process.env, PLATINUM_PROFILE: ctx.profile, PLATINUM_API_URL: ctx.apiUrl, PT_LINK_DAEMON: '1' },
   });
   child.unref();
 }

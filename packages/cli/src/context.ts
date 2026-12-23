@@ -18,16 +18,26 @@ export interface GlobalArgs {
   debug?: boolean;
 }
 
+/** citty reads a flag given more than once as a list, which no reader of a global flag expects: a list of profiles names
+ *  no profile, and its settings were dropped. The same value again (a wrapper and its caller both pass it) is that value,
+ *  put back into `a` for the commands that read the flag there; different values are refused. */
+function once(a: Record<string, unknown>, name: string): unknown {
+  const v = a[name];
+  if (!Array.isArray(v)) return v;
+  if (v.some((x) => x !== v[0])) throw new CliError(`--${name} was given more than once, with different values`, `give --${name} once`);
+  return (a[name] = v[0]);
+}
+
 // Extract the global flags out of a citty-parsed args object.
 export function pickGlobalFrom(a: Record<string, unknown>): GlobalArgs {
   return {
-    profile: a.profile as string | undefined,
-    'api-url': a['api-url'] as string | undefined,
-    output: a.output as string | undefined,
-    quiet: a.quiet as boolean | undefined,
+    profile: once(a, 'profile') as string | undefined,
+    'api-url': once(a, 'api-url') as string | undefined,
+    output: once(a, 'output') as string | undefined,
+    quiet: once(a, 'quiet') as boolean | undefined,
     // citty reads --no-input as input: false and never sets 'no-input' (see util.ts noFlag).
     'no-input': (a['no-input'] === true || a.input === false) || undefined,
-    debug: a.debug as boolean | undefined,
+    debug: once(a, 'debug') as boolean | undefined,
   };
 }
 
