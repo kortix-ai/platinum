@@ -180,15 +180,16 @@ async function refusedJobs(runId: number, ...ids: number[]) {
 const poll = async (now?: number) => { runReads = 0; await safetyPoll(now); };
 /** The job's status here, else why it is refused. */
 const settled = async (id: number) => (await jobRow(id))?.status ?? (await refusals(id))[0]?.reason;
-/** Each test starts without refusals, jobs or a rate limit, and leaves none. */
+/** Each test starts without jobs, a rate limit or refusals of its own, and leaves none. The refusals of the tests above are too old to be asked about while it runs. */
 const originTest = (name: string, f: () => Promise<void>) => dbTest(name, async () => {
-  const clean = async () => {
+  const clean = async (age: string) => {
     resetSafetyPoll(); resetRunnerTokens(); ghJobs.clear(); jobsAnswer = null;
     for (const t of ['runner_jobs', 'runner_runs', 'runner_vms']) await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [org]);
-    await pg`DELETE FROM runner_spawn_failures WHERE org_id = ${org} AND (job_id >= 5100 OR reason LIKE ${`${UNKNOWN}%`})`;
+    await pg`DELETE FROM runner_spawn_failures WHERE org_id = ${org} AND job_id >= 5100`;
+    await pg`UPDATE runner_spawn_failures SET failed_at = now() - ${age}::interval WHERE org_id = ${org}`;
   };
-  await clean();
-  try { await f(); } finally { await clean(); }
+  await clean('25 hours');
+  try { await f(); } finally { await clean('0'); }
 }, 30_000);
 
 originTest("jobs refused while GitHub was down run once it says their run is the repository's own; a fork's, or an ended one, stay refused", async () => {
