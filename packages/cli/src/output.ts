@@ -87,14 +87,29 @@ function toYaml(data: unknown, indent = 0): string {
     const entries = Object.entries(data as object);
     if (!entries.length) return pre + '{}';
     return entries.map(([k, v]) => {
-      if (v && typeof v === 'object') return `${pre}${k}:\n${toYaml(v, indent + 1)}`;
-      return `${pre}${k}: ${scalar(v)}`;
+      if (v && typeof v === 'object') return `${pre}${scalar(k)}:\n${toYaml(v, indent + 1)}`;
+      return `${pre}${scalar(k)}: ${scalar(v)}`;
     }).join('\n');
   }
   return pre + scalar(data);
 }
 function scalar(v: unknown): string {
   if (v === null || v === undefined) return 'null';
-  if (typeof v === 'string') return /[:#\n]|^\s|\s$/.test(v) ? JSON.stringify(v) : v;
+  if (typeof v === 'string') return plain(v) ? v : JSON.stringify(v).replace(UNSAFE, yamlEscape);
   return String(v);
+}
+// Not written as they are: control and format characters act in the terminal (termSafe), and to YAML the others end a
+// line or are not text. JSON.stringify leaves all but C0 as they are.
+const UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\uFFFE\uFFFF]/gu;
+const YAML_WORD = /^(null|true|false|yes|no|on|off|y|n)$/i;
+// Every number and date of YAML 1.1 and 1.2 is made of these: 001, 1_000, 1.5e3, 0x1f, 0o17, 2026-01-02.
+const YAML_NUMBER = /^\.?\d[\d_.,a-foxz+-]*$/i;
+/** Whether a string reads back as itself without quotes, in YAML 1.1 too. In doubt it is quoted. */
+function plain(s: string): boolean {
+  return /^(\.?[\p{L}_]|[\p{N}/])/u.test(s) && !/[:#]|\s$/.test(s) && s.search(UNSAFE) < 0
+    && !YAML_WORD.test(s) && !YAML_NUMBER.test(s) && !/^\.(inf|nan)$/i.test(s);
+}
+function yamlEscape(ch: string): string {
+  const hex = ch.codePointAt(0)!.toString(16);
+  return hex.length > 4 ? `\\U${hex.padStart(8, '0')}` : `\\u${hex.padStart(4, '0')}`;
 }

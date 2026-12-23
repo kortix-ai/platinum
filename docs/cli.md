@@ -285,6 +285,15 @@ pt sandbox create -t pt-base --secret search-api
 
 A change to `--allow`, `--header` or `--on-echo` needs the `secrets:use` scope as well as `secrets:write`.
 
+## Manage organizations
+
+A key acts in one organization. To use another, log in with `pt login --org <org> --profile <name>`.
+
+| Command | What it does |
+| --- | --- |
+| `pt org list` | Lists the organizations you belong to, with your role. `*` marks the one the key acts in. The key needs the `*` scope |
+| `pt org current` | Shows the organization the key acts in, and your role there |
+
 ## Manage keys, webhooks, billing and audit
 
 | Command | What it does |
