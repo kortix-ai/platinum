@@ -5,13 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
-const LINK = 'https://pay.test/c/pay/cs_test_a1B2c3D4#fidkdWxOYHwnPyd1blpx%2Fx';
+const LINK = 'https://checkout.stripe.com/c/pay/cs_test_a1B2c3D4#fidkdWxOYHwnPyd1blpx%2Fx';
 const PACKS = {
   packs: [{ id: 'starter', usd: 10, bonus_pct: 0, credit_usd: 10 }, { id: 'scale', usd: 200, bonus_pct: 5, credit_usd: 210 }],
   custom: { enabled: true, min_usd: 5, max_usd: 1000 },
 };
 let server: ReturnType<typeof Bun.serve>;
-let seen: unknown[] = [], dir = '';
+let seen: unknown[] = [], dir = '', link = LINK;
 
 beforeAll(() => {
   // A browser that writes down what it was asked to open.
@@ -27,11 +27,11 @@ beforeAll(() => {
     seen.push([req.method, p, ...(body ? [body] : [])]);
     if (p === '/v1/billing/credit-packs') return Response.json(PACKS);
     if (body?.pack_id === 'nope') return Response.json({ error: "unknown credit pack 'nope'", code: 'bad_request' }, { status: 400 });
-    return Response.json({ url: LINK, order_id: 'ord_1' });
+    return Response.json({ url: link, order_id: 'ord_1' });
   } });
 });
 afterAll(() => { server?.stop(true); rmSync(dir, { recursive: true, force: true }); });
-beforeEach(() => { seen = []; });
+beforeEach(() => { seen = []; link = LINK; });
 
 const env = (opened: string) => {
   const { CI: _, SSH_CONNECTION: __, ...rest } = process.env;
@@ -59,20 +59,40 @@ test('buy asks for one checkout page, prints its link alone on stdout, and opens
   expect(existsSync(join(dir, 'piped'))).toBe(false);
 }, 30_000);
 
+/** `buy` on a terminal, with what it opens written to the file `opened`. */
+async function onTerminal(opened: string, more: string[], extra: Record<string, string> = {}, python = 'python3') {
+  const p = Bun.spawn([python, '-c', 'import pty,sys; pty.spawn(sys.argv[1:])', process.execPath, MAIN, 'billing', 'buy', '--pack', 'starter', ...more], { stdin: 'ignore', stdout: 'pipe', env: { ...env(opened), ...extra } });
+  return new Response(p.stdout).text();
+}
+
 test('on a terminal buy opens the page, unless --no-browser, --no-input or CI says there is nobody', async () => {
-  const run = async (opened: string, more: string[], extra: Record<string, string> = {}) => {
-    const p = Bun.spawn(['python3', '-c', 'import pty,sys; pty.spawn(sys.argv[1:])', process.execPath, MAIN, 'billing', 'buy', '--pack', 'starter', ...more], { stdin: 'ignore', stdout: 'pipe', env: { ...env(opened), ...extra } });
-    expect(await new Response(p.stdout).text()).toContain(LINK);
-  };
+  const run = async (...a: Parameters<typeof onTerminal>) => expect(await onTerminal(...a)).toContain(LINK);
   await Promise.all([run('person', []), run('no-browser', ['--no-browser']), run('no-input', ['--no-input']), run('ci', [], { CI: 'true' })]);
   for (let i = 0; i < 100 && !existsSync(join(dir, 'person')); i++) await Bun.sleep(50);
   expect(readFileSync(join(dir, 'person'), 'utf8')).toBe(LINK);
   expect(['no-browser', 'no-input', 'ci'].filter((f) => existsSync(join(dir, f)))).toEqual([]);
 }, 30_000);
 
+test('a link that is not a checkout page is printed, safe for a terminal, and never opened', async () => {
+  const links = ['https://pay.test/c/pay/cs_test_a1B2c3D4', 'http://checkout.stripe.com/c/pay/x', 'https://checkout.stripe.com.evil.test/c', 'https://checkout.stripe.com@evil.test/c',
+    'https://user:pw@checkout.stripe.com/c', 'https://checkout.stripe.com:8443/c', 'https://checkout.stripe.com/c\u001b]0;x\u0007', 'https://checkout.stripe.com/\nc', 'file:///etc/passwd', '-a', ''];
+  for (const [i, l] of links.entries()) {
+    link = l;
+    const said = await onTerminal(`other-${i}`, []);
+    expect([l, said.includes(l.replace(/[\u0000-\u001f]/g, '?')), said.includes('\u001b]0')]).toEqual([l, true, false]);
+  }
+  await Bun.sleep(300);
+  expect(links.map((_, i) => existsSync(join(dir, `other-${i}`)))).toEqual(links.map(() => false));
+}, 60_000);
+
+test('when no browser starts, the link is on stdout once and nothing else is said about it', async () => {
+  const said = await onTerminal('none', [], { PATH: '/nonexistent' }, Bun.which('python3')!);
+  expect([said.split(LINK).length - 1, said.includes('ENOENT')]).toEqual([1, false]);
+}, 30_000);
+
 test('a purchase that is not clear, or a line with anything extra, asks for no page, and the API\'s refusal is shown', async () => {
   const wrong = [[], ['--amount', '25', '--pack', 'starter'], ['--pack', ''], ['--amount', ''], ['--amount', '$25'], ['--amount', '1,000'], ['--amount', '0'], ['--amount', '-5'],
-    ['--amount', '10.005'], ['--amount', '1e400'], ['--amount', '5', '--amount', '6'], ['--pack', 'a', '--pack', 'b'],
+    ['--amount', '10.005'], ['--amount', '1e400'], ['--amount', '1e2'], ['--amount', '+25'], ['--amount', '25.'], ['--amount', '.5'], ['--amount', ' 25'], ['--amount', '0x19'], ['--amount', '0.00'], ['--amount', '5', '--amount', '6'], ['--pack', 'a', '--pack', 'b'],
     ['--pack', 'starter', '--dry-run'], ['--pack', 'starter', '-n'], ['--amount', '25', '50'], ['-amount', '25'], ['--pack', 'starter', '--no-browser=maybe'], ['--pack', 'starter', '-o', 'jsn']];
   const codes = await Promise.all(wrong.map(async (flags) => (await pt('buy', ...flags)).code));
   expect([codes, seen]).toEqual([wrong.map(() => 1), []]);

@@ -1,8 +1,8 @@
 import { defineCommand } from 'citty';
+import { spawn } from 'node:child_process';
 import { GLOBAL_ARGS, handler, noFlag, note } from '../util';
 import { CliError } from '../context';
 import { render, termSafe, type Column } from '../output';
-import { openUrl } from '../browser';
 import { listing, readStrict, type Typed } from '../flags';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
@@ -56,6 +56,14 @@ function usdAmount(flag: 'limit' | 'alert', raw: string): number {
   if (flag === 'alert' && n < 0) {
     throw new CliError(`--alert cannot be negative (got ${n})`, 'use --alert "" to remove the alert threshold');
   }
+  return n;
+}
+
+/** Dollars typed for a charge: plain digits and at most two decimals, so what is sent is what was typed. The limits also
+ *  take `1e3` and `+5`; here a slip would cost money. How much is allowed is the API's to say. */
+function chargeUsd(flag: string, typed: string): number {
+  const n = /^\d{1,9}(\.\d{1,2})?$/.test(typed) ? Number(typed) : 0;
+  if (n <= 0) throw new CliError(`--${flag} must be US dollars in plain digits, from 0.01 to 999999999.99, with at most 2 decimals`, `e.g. --${flag} 50 or --${flag} 12.50`);
   return n;
 }
 
@@ -133,23 +141,36 @@ const packs = defineCommand({
   }),
 });
 
-/** What to buy. The checkout charges whole cents, so a finer amount would not be the one that was typed. */
+/** What to buy: one of the two, sent as typed. */
 function purchase(args: { amount?: string; pack?: string }): { amount_usd: number } | { pack_id: string } {
   if ((args.amount === undefined) === (args.pack === undefined)) throw new CliError('give --amount or --pack, one of them', '`pt billing packs` lists the packs');
-  if (args.pack !== undefined) return { pack_id: args.pack };
-  const n = decimal(args.amount!);
-  if (n === undefined || n <= 0 || Number(n.toFixed(2)) !== n) throw new CliError('--amount must be a number of US dollars above 0, with at most 2 decimals', 'digits only, e.g. --amount 25');
-  return { amount_usd: n };
+  return args.pack !== undefined ? { pack_id: args.pack } : { amount_usd: chargeUsd('amount', args.amount!) };
+}
+
+/** Whether a link is a checkout page that is safe to hand to the browser. Any other one is only printed. */
+function isCheckoutPage(link: unknown): link is string {
+  if (typeof link !== 'string' || /[\s\p{Cc}\p{Cf}]/u.test(link)) return false;
+  try {
+    const u = new URL(link);
+    return u.origin === 'https://checkout.stripe.com' && !u.username && !u.password;
+  } catch { return false; }
+}
+
+/** Opens the page and says nothing when it cannot: stdout has the link already, and it is all anyone needs to pay on it.
+ *  Not on Windows, where opening a link goes through a shell. */
+function openQuietly(link: string): void {
+  if (process.platform === 'win32') return;
+  spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [link], { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
 }
 
 // Makes a checkout page and stops there: a person pays on it. No saved card is charged.
 const buy = defineCommand({
-  meta: { name: 'buy', description: 'Print a link to a checkout page where a person pays for credits (owner/admin only). Charges nothing itself.' },
+  meta: { name: 'buy', description: 'Print a link to a checkout page where a person pays for credits (owner/admin only). Charges nothing itself. Each run makes another link, and only the links that are paid are charged.' },
   args: {
     ...GLOBAL_ARGS,
     amount: { type: 'string', description: 'Credits to buy, in USD' },
     pack: { type: 'string', description: 'A credit pack, from `pt billing packs`' },
-    'no-browser': { type: 'boolean', description: 'Only print the link, also on a terminal' },
+    'no-browser': { type: 'boolean', description: 'Only print the link. Without this, a terminal also opens it, except on Windows' },
   },
   run: handler(async (ctx, args) => {
     const r = await ctx.client.post('/v1/billing/checkout', purchase(args));
@@ -157,7 +178,7 @@ const buy = defineCommand({
     else process.stdout.write(termSafe(r.url) + '\n');
     note(ctx, 'nothing is charged until someone pays on that page; the credits arrive seconds after');
     const person = process.stdin.isTTY && process.stdout.isTTY && !ctx.noInput && !process.env.CI && !process.env.SSH_CONNECTION;
-    if (person && !noFlag(args, 'browser') && /^https:\/\//.test(r.url)) openUrl(r.url);
+    if (person && !noFlag(args, 'browser') && isCheckoutPage(r.url)) openQuietly(r.url);
   }),
 });
 
