@@ -263,13 +263,13 @@ if pt runner run "$id" -- 'cd /src && npm ci && npm test'; then pt runner finish
 
 ### See what GitHub Actions jobs did
 
-These commands read the [GitHub Actions jobs](runners.md) that ran on Platinum Runners. `<job>` is a GitHub job id or a job URL.
+These commands read the [GitHub Actions jobs](runners.md) that ran on Platinum Runners. `<job>` is a GitHub job id or its `https://github.com/…/actions/runs/<run>/job/<job>` URL. A URL is checked: a job or run that is on record in another repository or run is refused.
 
 | Command | What it does |
 | --- | --- |
-| `pt runner runs [--status ok\|fail\|cancelled\|running\|queued] [--repo owner/name] [--branch b] [--workflow w] [--label l] [--search text] [--range 1h\|2h\|4h\|12h\|1d\|2d\|7d] [--jobs] [--limit n] [--cursor c]` | Lists workflow runs, newest first, from the last day unless `--range` says otherwise. `--jobs` lists single jobs. `--status`, `--repo`, `--branch`, `--workflow` and `--label` repeat. With `-o json`, `next` is the `--cursor` of the next page |
-| `pt runner runs <run>` | Shows one run and its jobs, each with its id, machine, queue time and duration. Takes a GitHub run id, or the URL of a run or of one of its jobs |
-| `pt runner logs <job> [--grep pattern] [-i]` | Prints a finished job's log, without colors. `--grep` keeps the lines that match a regular expression and exits 1 when none does; `-i` ignores case. Only the first 8 MiB of a log are read, with a warning when there is more |
+| `pt runner runs [--status ok\|fail\|cancelled\|running\|queued] [--repo owner/name] [--branch b] [--workflow w] [--label l] [--search text] [--range 1h\|2h\|4h\|12h\|1d\|2d\|7d] [--jobs] [--limit n] [--cursor c]` | Lists workflow runs, newest first, from the last day unless `--range` says otherwise. `--jobs` lists single jobs. `--status`, `--repo`, `--branch`, `--workflow` and `--label` repeat. With `-o json`, `next` is the `--cursor` of the next page. When GitHub did not report the runs of enough jobs of the last 7 days, the API lists single jobs instead, and a warning says so (`view` is `jobs`) |
+| `pt runner runs <run>` | Shows one run and its jobs, each with its id, machine, queue time and duration. Takes a GitHub run id, or the URL of a run or of one of its jobs. Only a run's latest attempt is shown, and a URL of an earlier one is refused |
+| `pt runner logs <job> [--grep text] [-i]` | Prints a finished job's log, without colors. `--grep` keeps the lines that contain a text (not a pattern), and `-i` ignores case. Of a log over 8 MiB only the last 8 MiB are read, with a warning on stderr. `--grep` exits 1 when no line matches, and 2 when no line matches in a log that was not searched whole. `-o json` carries `truncated` and `kept` (`all`, `tail` or `head`) |
 | `pt runner resources <job>` | Shows a job's peak CPU, memory and disk, and whether its machine fits. Memory includes the page cache, so it reads high. With `-o json`, `points` has every sample, one each 30 seconds. Samples are kept for 14 days |
 | `pt runner rightsize [--days n]` | Compares the peak of every job over the last 1 to 14 days (default 14) with its machine, and suggests a label. `a month` is what the change would cost (`+`) or save (`-`) at the same number of runs |
 

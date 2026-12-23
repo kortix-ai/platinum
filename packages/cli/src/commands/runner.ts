@@ -28,7 +28,8 @@ import type { Typed } from '../flags';
 import { readStrict } from '../strict';
 import { openTerminal, execCommand } from './sandbox';
 import { repeated } from './volume';
-import { logs, parseJobRef, runs } from './runnerRuns';
+import { checkRef, jobRef } from './runnerRef';
+import { logs, runs } from './runnerRuns';
 import { resources, rightsize } from './runnerSize';
 
 export type RunnerVm = { sandbox_id: string | null; job_id: number | string | null; state: string; repo: string; label: string };
@@ -211,16 +212,17 @@ const run = defineCommand({
 });
 
 async function runnerSsh(ctx: Ctx, ref: string) {
-  const jobId = parseJobRef(ref);
-  if (jobId === null) {
-    // Not a job: a runner VM's own sandbox id.
-    const id = resourceIdSegment(ref.trim(), 'runner id');
+  const text = ref.trim();
+  // Only digits or a URL can be a job: anything else is a runner VM's own sandbox id.
+  if (!/^\d+$/.test(text) && !text.includes('/')) {
+    const id = resourceIdSegment(text, 'runner id');
     const sb = await ctx.client.get(`/v1/sandboxes/${id}`) as { state: string; api_url?: string };
     if (sb.state !== 'running') throw new CliError(`runner ${id} is ${termSafe(sb.state)}, not running`);
     await openTerminal(ctx, id, sb);
     return;
   }
 
+  const job = jobRef(text, ctx.webUrl), jobId = job.job;
   const { vms } = await ctx.client.get('/v1/runners/vms') as { vms: RunnerVm[] };
   const vm = vmForJob(vms ?? [], jobId);
   if (!vm) {
@@ -229,6 +231,7 @@ async function runnerSsh(ctx: Ctx, ref: string) {
       'a queued job has no VM yet; a finished job\'s VM is reaped at once unless the repository sets debug_hold_minutes and the job failed',
     );
   }
+  checkRef(job, { repo: vm.repo });   // the VM list does not say which run
   const t = await ctx.client.get(`/v1/runners/vms/${encodeURIComponent(vm.sandbox_id!)}/shell`) as ShellTarget;
   const hold = t.hold_until ? `, held until ${new Date(t.hold_until).toLocaleTimeString()}` : '';
   process.stderr.write(paint.dim(`${termSafe(t.repo)} · ${termSafe(t.label)} · job ${jobId}${hold} · sandbox ${t.sandbox_id} · exit or Ctrl-D to leave`) + '\n');

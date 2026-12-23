@@ -25,7 +25,8 @@
   `pt runner caches ls|rm <tag>`. `pt runner ssh` also takes a runner's own id.
 - `pt runner runs` lists the GitHub Actions runs on Platinum Runners, by `--status`, `--repo`, `--branch`, `--workflow`,
   `--label`, `--search` and `--range`; `--jobs` lists single jobs and `pt runner runs <run>` shows one run and its jobs.
-  `pt runner logs <job>` prints a finished job's log, and `--grep` only the lines that match.
+  `pt runner logs <job>` prints a finished job's log (the last 8 MiB of a longer one), and `--grep` only the lines that contain a text.
+- `pt runner ssh` takes a job URL only from github.com or your own dashboard, and refuses one that names another repository.
 - `pt runner resources <job>` shows the CPU and memory a job used, and `pt runner rightsize [--days n]` the size each job
   should ask for, with what the change costs or saves a month.
 - `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
