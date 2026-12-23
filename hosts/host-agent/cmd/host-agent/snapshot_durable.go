@@ -62,12 +62,15 @@ func removeSnapshotsKeepingDurable(sandboxID string) {
 	for _, e := range entries {
 		p := filepath.Join(base, e.Name())
 		if e.IsDir() && snapshotIsDurable(p) {
-			kept++
+			kept++ // with its warm/ (snapshot_warm.go), which belongs to it
 			continue
 		}
+		// A warm capture of it is cancelled and waited out first (snapshot_warm.go).
+		warmDone := quiesceWarm(p)
 		if err := os.RemoveAll(p); err != nil {
 			log.Printf("[host-agent] sandbox.delete %s: remove snapshots/%s failed: %v", sandboxID, e.Name(), err)
 		}
+		warmDone()
 	}
 	if kept == 0 {
 		if err := os.Remove(base); err != nil && !os.IsNotExist(err) {
