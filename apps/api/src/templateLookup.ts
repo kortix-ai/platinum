@@ -4,6 +4,7 @@ import { db } from './db/client';
 import { templates } from './db/schema';
 import type { AuthCtx } from './auth';
 import { isCrossOrgActor } from './api/_helpers';
+import { cfgBool, K } from './config';
 
 // Template lookup cache — templates change rarely. 5 s TTL on the lookup-by-key cuts
 // ~2 ms off each /v1/sandboxes create. Keyed by (org, user-supplied template name OR id).
@@ -100,6 +101,30 @@ async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean,
     }
     return hit.row;
   }
+  if (!freshCaps && !refresh && cfgBool(K.TEMPLATE_LOOKUP_SINGLE_FLIGHT)) {
+    const pending = inflight.get(cacheKey);
+    if (pending) return pending;
+    const read = readTemplateRow(k, auth, crossOrg, cacheKey, false, asked);
+    inflight.set(cacheKey, read);
+    read.then(() => {}, () => {}).finally(() => { if (inflight.get(cacheKey) === read) inflight.delete(cacheKey); });
+    return read;
+  }
+  return readTemplateRow(k, auth, crossOrg, cacheKey, freshCaps, asked);
+}
+
+// SINGLE-FLIGHT (flags.template_lookup_single_flight, off by default). A burst of
+// creates that starts with this cache cold sent one read per create: all of them
+// missed in the same few ms, before the first answer landed. Prod us-east
+// 2026-12-23: in a 100-create burst 92 of 100 creates waited 21-110 ms
+// (p_template p50 44) for 100 identical reads, each needing one of the request
+// pool's 16 connections that the burst's admission and reservations wait for.
+// With the flag, a miss whose (org, key) already has a read in flight waits for
+// that read: the same row, the same scope (the key holds the org), one read.
+// A failed read fails its waiters as each would have failed alone; nothing is
+// cached from it. freshCaps reads and the refresh-ahead read never join one.
+const inflight = new Map<string, Promise<any>>();
+
+async function readTemplateRow(k: string, auth: AuthCtx, crossOrg: boolean, cacheKey: string, freshCaps: boolean, asked: number) {
   // ORG SCOPE. A by-name lookup must resolve to a template the CALLER can use:
   // its own-org row, or a global/admin row (org_id IS NULL). It must NEVER pick a
   // different org's same-named row — names are per-org unique, so ordering by
