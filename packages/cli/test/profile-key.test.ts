@@ -1,7 +1,7 @@
 // --profile against a key in the environment (../src/context.ts, refuseOtherKey), with the real CLI, a throwaway config
 // folder and a server that records which key each request carries.
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -175,4 +175,64 @@ test('commands that set or show a profile still work on it', async () => {
   expect((await pt(['config', 'get', '--profile', 'side'], env)).out).toMatch(/"region": "eu"/);
   expect((await pt(['logout', '--profile', 'side'], env)).code).toBe(0);
   expect(stored()).not.toContain('side');
+}, 30_000);
+
+/** Two ways a credentials file is there and cannot be read. A mode stops nobody who is root. */
+const BROKEN: [string, () => void][] = [
+  ['EISDIR', () => { const f = join(home, 'platinum', 'credentials'); renameSync(f, `${f}.old`); mkdirSync(f); renameSync(`${f}.old`, join(f, 'keys')); }],
+  ...(process.getuid?.() === 0 ? [] : [['EACCES', () => chmodSync(join(home, 'platinum', 'credentials'), 0)] as [string, () => void]]),
+];
+const fresh = () => {
+  rmSync(join(home, 'platinum'), { recursive: true, force: true }); mkdirSync(join(home, 'platinum'));
+  writeFileSync(join(home, 'platinum', 'credentials'), `side = ${SIDE}\n`, { mode: 0o600 });
+};
+
+test('stored keys that cannot be read are an error, not a profile without a key', async () => {
+  for (const [code, spoil] of BROKEN) {
+    fresh(); spoil();
+    for (const [args, env] of [
+      [['whoami', '--profile', 'side'], { PLATINUM_API_KEY: OTHER }], [['app', 'list', '--profile', 'side'], { PT_TOKEN: OTHER }],
+      [['whoami', '--profile', 'side'], {}], [['app', 'list'], {}], [['init', '--no-input'], {}], [['logout', '--profile', 'side'], {}],
+      [['mcp', 'config', '--with-token'], {}],
+    ] as [string[], Record<string, string>][]) {
+      const r = await pt(args, env);
+      expect({ args, code: r.code, out: r.out }).toEqual({ args, code: 1, out: '' });
+      expect(r.err).toContain('the stored keys could not be read: ');
+      expect(r.err).toContain(`(${code})`);
+    }
+  }
+  expect(keys).toEqual([]);
+}, 60_000);
+
+test('beside stored keys that cannot be read, a key in the environment and commands without one still work', async () => {
+  for (const [, spoil] of BROKEN) {
+    fresh(); spoil(); keys = [];
+    expect((await pt(['whoami'], { PLATINUM_API_KEY: OTHER })).code).toBe(0);
+    expect(keys).toEqual([OTHER]);
+    for (const args of [['config', 'get'], ['mcp', 'config'], ['--version']]) expect({ args, code: (await pt(args)).code }).toEqual({ args, code: 0 });
+  }
+}, 60_000);
+
+test('signing in repairs stored keys that cannot be read, and keeps the old ones', async () => {
+  for (const [, spoil] of BROKEN) for (const command of ['login', 'configure']) {
+    fresh(); spoil();
+    const r = await pt([command, '--token', OTHER]);
+    expect({ command, code: r.code }).toEqual({ command, code: 0 });
+    expect(stored()).toBe(`default = ${OTHER}\n`);
+    const kept = join(home, 'platinum', readdirSync(join(home, 'platinum')).find((f) => f.startsWith('credentials.unreadable-'))!);
+    expect(r.err).toContain(kept);
+    chmodSync(kept, 0o700);
+    expect(readFileSync(statSync(kept).isDirectory() ? join(kept, 'keys') : kept, 'utf8')).toBe(`side = ${SIDE}\n`);
+    expect((await pt(['whoami'])).code).toBe(0);
+  }
+}, 60_000);
+
+test('--api-url and --apiUrl are one flag', async () => {
+  const url = `http://127.0.0.1:${server.port}`;
+  for (const args of [['--api-url', url, '--apiUrl', 'http://127.0.0.1:9'], ['--apiUrl', 'http://127.0.0.1:9', '--api-url', url]]) {
+    expect((await pt(['whoami', '--profile', 'side', ...args])).err).toContain('--api-url was given more than once, with different values');
+  }
+  expect(keys).toEqual([]);
+  for (const args of [['--apiUrl', url], ['--api-url', url, '--apiUrl', url]]) expect((await pt(['whoami', '--profile', 'side', ...args], { PLATINUM_API_URL: 'http://127.0.0.1:9' })).code).toBe(0);
+  expect(keys).toEqual([SIDE, SIDE]);
 }, 30_000);

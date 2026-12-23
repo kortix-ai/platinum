@@ -34,6 +34,9 @@
   the release's SHA256SUMS.
 
 ### Fixed
+- Stored keys that exist but cannot be read are an error. They used to count as no key, so another one could be used without a word.
+  `pt login` and `pt configure` move such a file aside and start a new one.
+- `--api-url` and `--apiUrl` with different values are refused, as one flag given twice.
 - `--profile NAME` no longer acts with the key in `PLATINUM_API_KEY` or `PT_TOKEN` when the profile has a different key of its
   own. The command is refused before it sends anything, and says how to choose.
 - `--profile`, `--api-url` or `--output` given twice with the same value is read as that value. The profile's region and other

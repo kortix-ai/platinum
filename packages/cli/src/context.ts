@@ -22,10 +22,10 @@ export interface GlobalArgs {
  *  no profile, and its settings were dropped. The same value again (a wrapper and its caller both pass it) is that value,
  *  put back into `a` for the commands that read the flag there; different values are refused. */
 function once(a: Record<string, unknown>, name: string): unknown {
-  const v = a[name];
-  if (!Array.isArray(v)) return v;
-  if (v.some((x) => x !== v[0])) throw new CliError(`--${name} was given more than once, with different values`, `give --${name} once`);
-  return (a[name] = v[0]);
+  const v = a[name], camel = a[name.replace(/-(\w)/g, (_, c) => c.toUpperCase())];   // --apiUrl is read as --api-url
+  const given = [v, camel ?? v].flat();
+  if (given.some((x) => x !== given[0])) throw new CliError(`--${name} was given more than once, with different values`, `give --${name} once`);
+  return Array.isArray(v) ? (a[name] = v[0]) : v;
 }
 
 // Extract the global flags out of a citty-parsed args object.
@@ -67,7 +67,8 @@ export function refuseOtherKey(profileFlag: string | undefined): void {
 export function resolveCtx(g: GlobalArgs, requireAuth = true): Ctx {
   const s = resolveSettings({ profile: g.profile, apiUrl: g['api-url'], output: g.output });
   if (requireAuth) refuseOtherKey(g.profile);
-  const token = getToken(s.profile);
+  let token: string | undefined;
+  try { token = getToken(s.profile); } catch (e) { if (requireAuth) throw e; }   // no key needed: unreadable ones are no obstacle
   if (requireAuth && !token) {
     throw new CliError(
       `not authenticated${s.profile !== 'default' ? ` for profile "${s.profile}"` : ''}`,

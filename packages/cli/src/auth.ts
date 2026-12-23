@@ -8,18 +8,25 @@
 // wins over the stored key, so CI never touches disk. The one exception: a
 // profile named with --profile that has a different key of its own is refused,
 // not overruled (refuseOtherKey in context.ts).
-import { readFileSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
 import { configDir, credentialsPath } from './config';
+import { CliError } from './context';
 
 // credentials file: `profile = token` lines, 0600. One file, one key per profile.
+// Only a missing file means no keys. One that cannot be read may hold a key, so it is an error, never "no key".
 function readCredFile(): Record<string, string> {
   const out: Record<string, string> = {};
-  try {
-    for (const line of readFileSync(credentialsPath(), 'utf8').split('\n')) {
-      const m = /^([\w.-]+)\s*=\s*(.+)$/.exec(line.trim());
-      if (m) out[m[1]] = m[2];
-    }
-  } catch { /* no file yet */ }
+  let text: string;
+  try { text = readFileSync(credentialsPath(), 'utf8'); } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return out;
+    throw new CliError(`the stored keys could not be read: ${credentialsPath()} (${code ?? 'unknown error'})`,
+      'make the file readable, or run `pt login` to start a new one');
+  }
+  for (const line of text.split('\n')) {
+    const m = /^([\w.-]+)\s*=\s*(.+)$/.exec(line.trim());
+    if (m) out[m[1]] = m[2];
+  }
   return out;
 }
 function writeCredFile(map: Record<string, string>): void {
@@ -45,8 +52,16 @@ export const getToken = (profile: string): string | undefined => envToken()?.tok
 // Returns the path it landed in so `pt login` can tell the user exactly where
 // the key lives (discoverable, greppable, deletable — no hidden OS store).
 export function setToken(profile: string, token: string): string {
-  const map = readCredFile(); map[profile] = token; writeCredFile(map);
-  return credentialsPath();
+  const path = credentialsPath();
+  let map: Record<string, string> = {};
+  try { map = readCredFile(); } catch (e) {
+    // Signing in repairs a file that cannot be read. It is kept beside the new one: it can hold other profiles' keys.
+    const kept = `${path}.unreadable-${Date.now()}`;
+    try { renameSync(path, kept); } catch { throw e; }
+    process.stderr.write(`! ${path} could not be read, so it was moved to ${kept}; keys of other profiles are still in it\n`);
+  }
+  map[profile] = token; writeCredFile(map);
+  return path;
 }
 
 export function deleteToken(profile: string): void {
