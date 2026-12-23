@@ -1,0 +1,63 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-runner-tests",
+  "pr": 4868,
+  "commit": "8bd9dfe4f0eb66753f75140d4212368a8802f3f0",
+  "claim": "pt runner tests lists 1 flaky and 1 quarantined test of a mock API and marks a test by its id. Dev has recorded no test result.",
+  "metrics": [
+    {
+      "name": "tests that pt runner tests flaky and quarantined listed",
+      "unit": "tests",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd packages/cli && bun test test/runner-tests.test.ts: a mock of the API; with the CLI source of main at e5e683184 the command does not exist"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_runner_tests.py::cli.runner_tests",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_tests",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run 20261223T114320-471e97, with the CLI source of main at e5e683184: unknown command \"tests\" for \"pt runner\""
+    },
+    {
+      "id": "packages/cli/test/runner-tests.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/runner-tests.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "8bd9dfe4f0eb66753f75140d4212368a8802f3f0",
+      "result": "pass",
+      "detail": "Dev has 0 recorded tests: the counts and both lists were empty, equal to the API's own answers",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_tests, run 20261223T114320-38018a"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "lists with tests in them, on a live API",
+      "why": "Dev has no test result, so these ran only against a mock"
+    },
+    {
+      "what": "quarantine and unquarantine on a live API",
+      "why": "they write, and Dev has no test to mark. The evidence is from a mock; one earlier call on Dev with an id that does not exist answered 404"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. The API and the dashboard are unchanged."
+}
