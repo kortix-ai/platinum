@@ -1,21 +1,21 @@
 // A question that gets no answer is a "no", and a failure: nothing is done, the exit code says so, the terminal is as it was.
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts'), UTIL = JSON.stringify(join(import.meta.dir, '..', 'src', 'util.ts'));
-/** Runs argv on a terminal, types stdin when a question is there, and reports what showed, how it ended and whether the terminal still echoes. */
-const TERMINAL = `import json,os,pty,select,sys,termios
-keys=sys.stdin.buffer.read(); pid,fd=pty.fork()
-if pid==0: os.execvp(sys.argv[1],sys.argv[1:])
-slave=os.open(os.ptsname(fd),os.O_RDWR|os.O_NOCTTY); out=b''; status=None
-while status is None:
-    if select.select([fd],[],[],0.1)[0]:
-        try: out+=os.read(fd,4096)
-        except OSError: pass
-    if keys and (b'[y/N]' in out or b'[Y/n]' in out): os.write(fd,keys); keys=b''
-    p,s=os.waitpid(pid,os.WNOHANG)
-    if p: status=os.waitstatus_to_exitcode(s)
-print(json.dumps({'shown':out.decode(),'code':status,'echo':bool(termios.tcgetattr(slave)[3]&termios.ECHO)}))`;
+/** Runs argv on a terminal and types each of the given [text to wait for, keys], in order. Reports what showed, how it ended and
+ *  whether the terminal still echoes. */
+const TERMINAL = `import json,os,pty,select,subprocess,sys,termios
+steps=json.load(sys.stdin); fd,tty=pty.openpty(); out=b''; seen=0
+p=subprocess.Popen(sys.argv[1:],stdin=tty,stdout=tty,stderr=tty,start_new_session=True)
+while True:
+    ended=p.poll() is not None
+    if select.select([fd],[],[],0 if ended else 0.1)[0]: out+=os.read(fd,4096)
+    elif ended: break
+    if steps and steps[0][0].encode() in out[seen:]: seen=len(out); os.write(fd,steps.pop(0)[1].encode())
+print(json.dumps({'shown':out.decode(),'code':p.returncode,'echo':bool(termios.tcgetattr(tty)[3]&termios.ECHO)}))`;
 let server: ReturnType<typeof Bun.serve>, writes: string[] = [];
 beforeAll(() => {
   const box = { id: 'sbx_1', name: 'work', state: 'running', metadata: { 'pt.experience': 'box', 'pt.box': 'work' }, labels: {}, tags: {} };
@@ -29,8 +29,9 @@ beforeAll(() => {
 afterAll(() => server?.stop(true));
 beforeEach(() => { writes = []; });
 const env = () => ({ ...process.env, NO_COLOR: '1', PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}` });
-async function typed(keys: string, argv: string[]) {
-  const p = Bun.spawn(['python3', '-c', TERMINAL, process.execPath, ...argv], { stdin: new TextEncoder().encode(keys), stdout: 'pipe', env: env() });
+async function typed(keys: string | [string, string][], argv: string[], program = process.execPath) {
+  const steps = typeof keys === 'string' ? [['/', keys]] : keys;   // the / of [y/N]
+  const p = Bun.spawn(['python3', '-c', TERMINAL, program, ...argv], { stdin: new TextEncoder().encode(JSON.stringify(steps)), stdout: 'pipe', env: env() });
   return JSON.parse(await new Response(p.stdout).text()) as { shown: string; code: number; echo: boolean };
 }
 const asks = (def: boolean) => ['-e', `const { confirm, fail } = await import(${UTIL});
@@ -62,3 +63,25 @@ test('pt box rm: no answer deletes nothing and fails, a typed no deletes nothing
     expect([r.shown.includes('delete work'), r.code, r.echo, writes]).toEqual([true, code, true, [...sent]]);
   }
 }, 30_000);
+
+test('an answered question leaves nothing behind that reads or echoes keys, on Node and on Bun', async () => {
+  const at = mkdtempSync(join(tmpdir(), 'pt-ask-'));
+  try {
+    // Two questions, and then the terminal goes to something that turns the echo off, as an attached box does for a password.
+    await Bun.write(join(at, 'two.ts'), `import { ask } from ${UTIL};
+      const first = await ask('One? '), second = await ask('Two? '), left = process.stdin.listenerCount('keypress');
+      process.stdin.setRawMode(true); process.stdin.resume();
+      process.stdin.once('data', (d) => { process.stdin.setRawMode(false); console.log('[' + [first.length, second.length, left, d.toString().trim().length].join(' ') + ']'); process.exit(0); });
+      process.stderr.write('Password: ');`);
+    const built = await Bun.build({ entrypoints: [join(at, 'two.ts')], target: 'node', outdir: at, naming: 'two.mjs' });
+    expect(built.success).toBe(true);
+    const seen = await Promise.all([Bun.which('node')!, process.execPath].map(async (program) => {
+      const r = await typed([['One? ', 'abc\r'], ['Two? ', 'defgh\r'], ['Password: ', 'hunter2\r']], [join(at, 'two.mjs')], program);
+      // Each key shows once: a listener that stayed would double those of the second answer, and show the password.
+      const said = r.shown.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '');
+      return { code: r.code, second: /Two\? ([a-z]*)/.exec(said.slice(said.lastIndexOf('Two? ')))?.[1], password: /Password: ([a-z0-9]*)/.exec(said)?.[1], left: /\[3 5 (\d+) 7\]/.exec(said)?.[1] };
+    }));
+    const clean = { code: 0, second: 'defgh', password: '', left: '0' };
+    expect(seen).toEqual([clean, clean]);
+  } finally { rmSync(at, { recursive: true, force: true }); }
+}, 60_000);
