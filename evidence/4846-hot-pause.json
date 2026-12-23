@@ -100,7 +100,7 @@
       "why": "The gate runs on staging's head at release; this PR is not merged."
     }
   ],
-  "rollback": "Unset limits.org_overrides[org].hotPause or turn flags.hot_pause off: new pauses stop as before, hot pauses end at their window (60 s at most). Then revert. Migration 0282 is one nullable column. Wait one window after the flag before rolling host agents back.",
+  "rollback": "Unset limits.org_overrides[org].hotPause or turn flags.hot_pause off: new pauses stop as before, hot pauses end at their window (60 s at most). Then revert. Migrations 0282 and 0283 add one nullable column each. Wait one window after the flag before rolling host agents back.",
   "links": [
     "apps/api/src/hotPause.ts",
     "hosts/host-agent/cmd/host-agent/hot_pause.go",

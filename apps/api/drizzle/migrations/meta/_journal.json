@@ -1895,8 +1895,15 @@
     {
       "idx": 282,
       "version": "7",
-      "when": 1797987595131,
+      "when": 1797989442400,
       "tag": "0282_sandbox_hot_pause",
+      "breakpoints": true
+    },
+    {
+      "idx": 283,
+      "version": "7",
+      "when": 1797989448295,
+      "tag": "0283_hot_pause_reservation_sandbox",
       "breakpoints": true
     }
   ]

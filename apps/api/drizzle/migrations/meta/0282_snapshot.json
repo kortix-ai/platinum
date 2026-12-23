@@ -1,5 +1,5 @@
 {
-  "id": "acfeba81-4a9e-40d8-9290-87db3f116b9a",
+  "id": "8b915ae4-ab73-4c6d-8eb8-b28452830a9a",
   "prevId": "90b7459f-d7de-4a47-b026-0cd37b2a3d80",
   "version": "7",
   "dialect": "postgresql",
@@ -10337,12 +10337,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "clock_timestamp()"
-        },
-        "sandbox_id": {
-          "name": "sandbox_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
