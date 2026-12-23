@@ -3534,6 +3534,13 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/sandboxes': { '201': ref('SandboxCreated') },
   'POST /v1/sandboxes/{id}/runner/finish': { '200': ref('RunnerFinished'), '502': ref('RunnerFinished') },
   'GET /v1/runners/live': { '200': ref('RunnerLive') },
+  'GET /v1/runners/jobs/{id}/logs': { '200': { type: 'object', properties: {
+    job_id: { type: 'integer' }, run_id: { type: 'integer' }, repo: { type: 'string' }, name: { type: 'string' },
+    conclusion: { type: ['string', 'null'] }, html_url: { type: ['string', 'null'] }, completed_at: { type: ['string', 'null'], format: 'date-time' },
+    bytes: { type: 'integer' }, truncated: { type: 'boolean', description: 'True when the log is longer than the answer holds.' },
+    kept: { type: 'string', enum: ['all', 'head', 'tail'], description: 'The part of the log `text` holds.' },
+    fetched_at: { type: 'string', format: 'date-time' }, text: { type: 'string' },
+  }, required: ['job_id', 'run_id', 'repo', 'name', 'bytes', 'truncated', 'kept', 'fetched_at', 'text'] }, '404': ref('ApiError'), '409': ref('ApiError'), '410': ref('ApiError'), '503': ref('ApiError'), '504': ref('ApiError') },
   'GET /v1/runners/caches': { '200': { type: 'object', properties: { caches: { type: 'array', items: ref('RunnerCacheEntry') } }, required: ['caches'] } },
   'DELETE /v1/runners/caches/{tag}': { '200': { type: 'object', properties: { ok: { type: 'boolean' }, tag: { type: 'string' } }, required: ['ok', 'tag'] } },
   'GET /v1/sandboxes/{id}': { '200': ref('SandboxState') },
@@ -4109,6 +4116,10 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/apps/{id}/metrics': [q('range', 'string')],
   'GET /v1/runners/live': [
     q('regions', 'string', false, { description: '`all` counts every region the organization may use; without it, this region only.' }),
+  ],
+  'GET /v1/runners/jobs/{id}/logs': [
+    q('format', 'string', false, { enum: ['text'], description: '`text` answers the bare log; without it, JSON.' }),
+    q('tail', 'integer', false, { enum: [0, 1], description: 'A log is at most 8 MiB in an answer. `1` keeps the end of a longer one, where a failure usually is; without it, the start. `kept` in JSON and the `x-log-kept` header say what the answer holds: `all`, `head` or `tail`.' }),
   ],
   'GET /v1/browsers': [
     q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),

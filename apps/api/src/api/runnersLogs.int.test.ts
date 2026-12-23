@@ -19,6 +19,8 @@ const BLOB = 'https://results-receiver.actions.githubusercontent.com';
 
 // What GitHub holds: each (installation, repo, job) log, and the requests it saw.
 const logs = new Map<string, { status: number; text?: string }>();
+// Set: every log download waits on it.
+let hold: (() => Promise<void>) | null = null;
 const seen: Array<{ url: string; auth: string | null }> = [];
 const logKey = (inst: number, repo: string, job: number) => `${inst} ${repo} ${job}`;
 // GitHub's repository ids and the names GitHub gives them.
@@ -32,6 +34,7 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
   seen.push({ url: url.toString(), auth });
   let m: RegExpExecArray | null;
   if (url.origin === BLOB) {
+    await hold?.();
     const hit = logs.get(decodeURIComponent(url.searchParams.get('k') ?? ''));
     return hit?.text != null ? new Response(hit.text, { status: 200, headers: { 'content-type': 'text/plain' } }) : new Response('gone', { status: 404 });
   }
@@ -213,7 +216,75 @@ dbTest('a log past the cap is its head, cut at a line, and marked truncated', as
   expect(r.body.text.length).toBeLessThanOrEqual(MAX_LOG_BYTES);
   expect(r.body.text.length).toBeGreaterThan(MAX_LOG_BYTES - 100);
   expect(r.body.text.endsWith('\n')).toBe(true);
-  expect((await get('/v1/runners/jobs/506/logs?format=text')).headers.get('x-log-truncated')).toBe('true');
+  expect(r.body.kept).toBe('head');
+  const text = await get('/v1/runners/jobs/506/logs?format=text');
+  expect([text.headers.get('x-log-truncated'), text.headers.get('x-log-kept')]).toEqual(['true', 'head']);
+}, 30_000);
+
+dbTest('?tail=1 keeps the end of a log past the cap, from a whole line, and is cached apart from the head', async () => {
+  clearJobLogCache();
+  const start = 'the first line\n', end = '##[error]Process completed with exit code 1.\n';
+  await job(orgA, 509, 'acme/api', 'completed', 'failure');
+  logs.set(logKey(INST_A, 'acme/api', 509), { status: 200, text: start + `${'é'.repeat(50)}\n`.repeat(100_000) + end });
+  // Asked at once: neither answer is the other's.
+  const [head, tail] = await Promise.all([get('/v1/runners/jobs/509/logs'), get('/v1/runners/jobs/509/logs?tail=1')]);
+  expect([head!.body.kept, head!.body.truncated, head!.body.text.startsWith(start), head!.body.text.endsWith(end)]).toEqual(['head', true, true, false]);
+  expect([tail!.body.kept, tail!.body.truncated, tail!.body.text.startsWith(start), tail!.body.text.endsWith(end)]).toEqual(['tail', true, false, true]);
+  expect(tail!.body.text.split('\n', 1)[0]).toBe('é'.repeat(50));
+  expect(Buffer.byteLength(tail!.body.text)).toBeLessThanOrEqual(MAX_LOG_BYTES);
+  expect(Buffer.byteLength(tail!.body.text)).toBeGreaterThan(MAX_LOG_BYTES - 102);
+  // Both cached now.
+  seen.length = 0;
+  expect((await get('/v1/runners/jobs/509/logs')).body.kept).toBe('head');
+  const text = await get('/v1/runners/jobs/509/logs?tail=1&format=text');
+  expect([text.headers.get('x-log-kept'), text.headers.get('x-log-truncated')]).toEqual(['tail', 'true']);
+  expect(seen).toEqual([]);
+  // A log within the cap is whole either way.
+  const whole = await get('/v1/runners/jobs/501/logs?tail=1');
+  expect(whole.body).toMatchObject({ text: LOG_A, truncated: false, kept: 'all' });
+  expect((await get('/v1/runners/jobs/501/logs?tail=yes')).status).toBe(400);
+}, 30_000);
+
+dbTest('the cache is bounded by the memory its logs hold, not by their characters', async () => {
+  clearJobLogCache();
+  // Nine logs of 8 MiB in memory each (4 Mi two-byte characters): the ninth pushes the first out of 64 MiB.
+  for (let i = 0; i < 9; i++) {
+    await job(orgA, 520 + i, 'acme/api', 'completed', 'success');
+    logs.set(logKey(INST_A, 'acme/api', 520 + i), { status: 200, text: `${'é'.repeat(127)}\n`.repeat(32_000) });
+    expect((await get(`/v1/runners/jobs/${520 + i}/logs?format=text`)).status).toBe(200);
+  }
+  seen.length = 0;
+  await get('/v1/runners/jobs/528/logs?format=text');
+  expect(seen.length).toBe(0);
+  await get('/v1/runners/jobs/520/logs?format=text');
+  expect(seen.length).toBeGreaterThan(0);
+  clearJobLogCache();
+}, 60_000);
+
+dbTest('an org reads at most 4 logs from GitHub at once and the process 8; the rest wait and are answered', async () => {
+  clearJobLogCache();
+  const ids = Array.from({ length: 6 }, (_, i) => 540 + i);
+  for (const id of ids) {
+    await job(orgA, id, 'acme/api', 'completed', 'success');
+    logs.set(logKey(INST_A, 'acme/api', id), { status: 200, text: `log ${id}\n` });
+  }
+  let open = 0, most = 0, release = () => {};
+  const held = new Promise<void>((r) => { release = r; });
+  hold = async () => { most = Math.max(most, ++open); await held; open--; };
+  try {
+    const mine = ids.map((id) => get(`/v1/runners/jobs/${id}/logs`));
+    while (open < 4) await Bun.sleep(5);
+    // Another org is not behind them.
+    const other = get('/v1/runners/jobs/601/logs', orgB);
+    logs.set(logKey(INST_B, 'beta/svc', 601), { status: 200, text: 'beta 601\n' });
+    while (open < 5) await Bun.sleep(5);
+    await Bun.sleep(50);
+    expect(open).toBe(5);
+    release();
+    expect((await Promise.all(mine)).map((r) => r.body.text)).toEqual(ids.map((id) => `log ${id}\n`));
+    expect((await other).body.text).toBe('beta 601\n');
+    expect(most).toBe(5);
+  } finally { hold = null; release(); }
 }, 30_000);
 
 dbTest('a job recorded under a name its repository no longer has is read by GitHub\'s repository id, with its repository\'s installation', async () => {
