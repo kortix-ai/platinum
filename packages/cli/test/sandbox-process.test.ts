@@ -31,9 +31,9 @@ beforeEach(() => { calls = []; answers = {}; });
 
 // bun test's NODE_ENV=test silences the usage text.
 const { NODE_ENV: _, PLATINUM_OUTPUT: __, ...inherited } = process.env;
+const env = () => ({ ...inherited, HOME: home, XDG_CONFIG_HOME: home, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1' });
 async function pt(...args: string[]) {
-  const p = Bun.spawn([process.execPath, MAIN, 'sandbox', ...args], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
-    env: { ...inherited, HOME: home, XDG_CONFIG_HOME: home, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1' } });
+  const p = Bun.spawn([process.execPath, MAIN, 'sandbox', ...args], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: env() });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { code, out, err };
 }
@@ -84,6 +84,17 @@ test('logs --process prints each stream where it belongs, --tail cuts both, and 
   answers[path] = { status: 404, body: { error: 'no such process in this sandbox', code: 'process_not_found' } };
   const gone = await pt('logs', SBX, '--process', HANDLE);
   expect([gone.code, gone.err]).toEqual([1, '✗ (404) no such process in this sandbox [process_not_found]\n']);
+}, 30_000);
+
+test('a reader of one stream that leaves does not cut the other short', async () => {
+  const size = 256 * 1024, whole = b64('x'.repeat(size));
+  answers[`/v1/sandboxes/${SBX}/processes/${HANDLE}/logs`] = output({ stdout: whole, stderr: whole });
+  // The one stream goes to a reader that takes 8 bytes and leaves, the other to one that starts late and counts.
+  const left = 'head -c 8 >/dev/null', stays = '{ sleep 1; wc -c; }';
+  for (const line of [`{ "$@" 2>&1 >&3 3>&- | ${left}; echo "\${PIPESTATUS[0]}" >&4; } 3>&1 | ${stays}`, `{ "$@" 3>&- | ${left}; echo "\${PIPESTATUS[0]}" >&4; } 2>&1 | ${stays}`]) {
+    const p = Bun.spawn(['bash', '-c', `exec 4>&1; ${line}`, '-', process.execPath, MAIN, 'sandbox', 'logs', SBX, '--process', HANDLE], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: env() });
+    expect((await new Response(p.stdout).text()).trim().split(/\s+/).map(Number)).toEqual([0, size]);
+  }
 }, 30_000);
 
 test('the last lines are cut byte for byte, with or without a newline at the end', () => {
