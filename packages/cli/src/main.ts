@@ -169,6 +169,8 @@ const EXAMPLES: Record<string, [string, string][]> = {
   'pt org': [
     ['pt org list', 'your organizations; * marks the one this key acts in'],
     ['pt org current -o json', 'the id, name, slug and your role'],
+    ['pt org rename "New Name"', 'rename the one this key acts in (owners and admins)'],
+    ['pt org rename -- "-Name"', 'a name that starts with a dash goes after --'],
   ],
   'pt secret': [
     ['printf %s "$KEY" | pt secret create search-api --allow api.example.com --header authorization', 'store a credential (value on stdin, never a flag)'],

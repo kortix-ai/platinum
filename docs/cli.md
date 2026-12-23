@@ -293,6 +293,7 @@ A key acts in one organization. To use another, log in with `pt login --org <org
 | --- | --- |
 | `pt org list` | Lists the organizations you belong to, with your role. `*` marks the one the key acts in. The key needs the `*` scope |
 | `pt org current` | Shows the organization the key acts in, and your role there |
+| `pt org rename "<name>"` | Renames the organization the key acts in. Owners and admins only. The key needs the `*` scope. The slug does not change. A name that starts with a dash goes after `--`: `pt org rename -- "-Name"` |
 
 ## Manage keys, webhooks, billing and audit
 
@@ -306,6 +307,7 @@ A key acts in one organization. To use another, log in with `pt login --org <org
 | `pt webhook list` / `pt webhook rm <id>` | Lists / deletes webhooks |
 | `pt billing account` / `usage` / `ledger [--limit n]` | Shows the account, the usage of this period, or the credit ledger |
 | `pt billing limits [--limit USD] [--alert USD]` | Shows the limits, or sets the monthly limit and the alert. An empty value clears one |
+| `pt billing packs` / `pt billing buy --pack <id>` / `pt billing buy --amount USD` | Lists credit packs / prints a link to a checkout page where a person pays. Charges nothing itself. Each run makes another link, and only the links that are paid are charged |
 | `pt audit list [--action prefix] [--actor id] [--status s] [--limit n]` | Lists audit-log events. Owners and admins only |
 | `pt regions` | Lists the regions you can pass to `--region` |
 
