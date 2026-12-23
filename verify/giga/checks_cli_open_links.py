@@ -8,6 +8,7 @@ import time
 
 from checks_cli_volume_labels import _cli
 from core import Fail, Skip, check
+from checks_cli_login import web_stand_in
 
 
 @check("cli.open_links", "surface", kind="correctness", cost="light")
@@ -26,7 +27,7 @@ def cli_open_links(ctx):
         def run(wait, **more):
             got.unlink(missing_ok=True)
             env = dict(os.environ, PLATINUM_API_KEY=ctx.t.key, PLATINUM_API_URL=ctx.t.api, NO_COLOR="1", GOT=str(got),
-                       PATH=f"{tmp}:{os.environ['PATH']}", **more)
+                       PATH=f"{tmp}:{os.environ['PATH']}", **{**web_stand_in(ctx), **more})
             p = subprocess.run([bun, str(cli / "src/main.ts"), "open"], cwd=cli, env=env, stdin=subprocess.DEVNULL,
                                capture_output=True, text=True, timeout=60)
             if p.returncode:
