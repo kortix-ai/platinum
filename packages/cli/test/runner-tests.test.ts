@@ -63,7 +63,7 @@ test('quarantine and unquarantine mark that one test', async () => {
 });
 
 test('a wrong value is refused and nothing is sent', async () => {
-  for (const [args, message] of [...['91', '0', '0x7', '1e1'].map((d) => [['summary', '--days', d], '--days must be 1 to 90'] as const), [['flaky', '--repo', ''], '--repo needs a value'], [['quarantine', 'logs in'], 'not a test id']] as const) {
+  for (const [args, message] of [...['91', '0', '0x7', '1e1'].map((d) => [['summary', '--days', d], '--days must be 1 to 90'] as const), [['flaky', '--repo', ''], '--repo needs a value'], ...['summary', 'flaky', 'quarantined'].map((c) => [[c, '--repo', ' '], '--repo needs a value'] as const), [['quarantine', 'logs in'], 'not a test id']] as const) {
     const r = await pt(...args);
     expect([args, r.code, r.err.includes(message)]).toEqual([args, 1, true]);
   }

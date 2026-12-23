@@ -9,7 +9,7 @@ import { duration, when } from './runnerRuns';
 
 const REPO = { repo: { type: 'string', description: 'Only this repository, owner/name' } } as const;
 const repoQuery = (args: any) => {
-  if (args.repo === '') throw new CliError('--repo needs a value');
+  if (args.repo !== undefined && !String(args.repo).trim()) throw new CliError('--repo needs a value');
   return { repo: args.repo };
 };
 /** The API's times here are epoch milliseconds. */
