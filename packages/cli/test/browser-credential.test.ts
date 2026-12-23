@@ -13,7 +13,7 @@ const VIEW = {
 const PASSWORD = ' DUMMY,pw== ', TOTP = 'DUMMYSEEDDUMMYSEED', USERNAME = 'dummy-user@a.example';
 const ROOT = '/v1/browsers/credentials';
 
-let server: ReturnType<typeof Bun.serve>, off = false, busy = 0, rows: any[] = [];
+let server: ReturnType<typeof Bun.serve>, off = false, stuck = false, busy = 0, rows: any[] = [];
 const seen: { method: string; path: string; body?: any }[] = [];
 beforeAll(() => {
   server = Bun.serve({
@@ -28,13 +28,13 @@ beforeAll(() => {
         return Response.json({ error: 'try again', code: 'overloaded' }, { status: 503, headers: { 'retry-after': '0' } });
       }
       if (req.method === 'DELETE') return Response.json({ id: BCR, deleted: true });
-      if (u.pathname === ROOT && req.method === 'GET') { const at = Number(u.searchParams.get('offset') ?? 0); return Response.json({ rows: rows.slice(at, at + 1), total: rows.length, has_more: at + 1 < rows.length }); }
+      if (u.pathname === ROOT && req.method === 'GET') { const at = Number(u.searchParams.get('offset') ?? 0); return Response.json({ rows: rows.slice(at, at + 1), total: rows.length + (stuck ? 1 : 0), has_more: stuck || at + 1 < rows.length }); }
       return Response.json(VIEW, { status: req.method === 'POST' ? 201 : 200 });
     },
   });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { seen.length = 0; off = false; busy = 0; rows = [{ ...VIEW, id: OTHER, name: 'blog' }, VIEW]; });
+beforeEach(() => { seen.length = 0; off = false; stuck = false; busy = 0; rows = [{ ...VIEW, id: OTHER, name: 'blog' }, VIEW]; });
 
 const line = (args: string[]) => [process.execPath, MAIN, 'browser', 'credential', ...args, '--api-url', `http://127.0.0.1:${server.port}`];
 const env = { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'table' };
@@ -42,6 +42,12 @@ async function pt(args: string[], stdin = ''): Promise<{ code: number; out: stri
   const p = Bun.spawn(line(args), { stdin: new TextEncoder().encode(stdin), stdout: 'pipe', stderr: 'pipe', env });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { code, out, err };
+}
+/** Any line of pt, as typed. */
+async function any(words: string[]): Promise<{ code: number; all: string }> {
+  const p = Bun.spawn([process.execPath, MAIN, ...words], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: { ...env, NODE_ENV: '', PLATINUM_API_URL: `http://127.0.0.1:${server.port}` } });
+  const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+  return { code, all: out + err };
 }
 /** The command on a real terminal: each answer is typed once its question is there. Everything the terminal showed. */
 const TERMINAL = `import json,os,pty,select,sys
@@ -101,7 +107,7 @@ describe('pt browser credential', () => {
       [['update', '--password', 'DUMMY'], '', 'never typed on the command line'], [['create', 'shop', 'DUMMY', '--origin', 'https://a.example'], 'DUMMY', 'too many words'],
       [['create', 'shop'], 'DUMMY', '--origin is missing'], [[...create, '--user', 'DUMMY'], 'DUMMY', 'unknown flag --user'], [[...create, '--username', 'a', '--username', 'DUMMY'], 'DUMMY', 'more than once'],
       [['rm', 'shop', '-dry-run'], '', 'unknown flag -d'], [['rm', 'shop', '--dry-run'], '', 'unknown flag --dry-run'], [['rm', 'shop', 'shop2'], '', 'too many words'], [['rm', 'shop', '-o', 'xml'], '', 'not table, json or yaml'],
-      [['update', 'shop', '--clear-totp=maybe'], '', '--clear-totp is on or off'], [['update', 'shop', '--clear-login'], '', 'unknown flag --clear-login'],
+      [['update', 'shop', '--clear-totp=maybe'], '', 'never typed on the command line'], [['update', 'shop', '--clear-login'], '', 'unknown flag --clear-login'],
       [['list', '--limit', '0x10'], '', '--limit must be a whole number'], [['list', '--limt', '5'], '', 'unknown flag --limt'],
       [['update', 'shop'], 'DUMMY', 'nothing to update'], [['update', 'shop', '--totp', '--clear-totp'], 'DUMMY', 'cannot be used together'],
     ];
@@ -159,19 +165,47 @@ describe('pt browser credential', () => {
     expect(seen.at(-1)).toEqual({ method: 'DELETE', path: `${ROOT}/${BCR}` });
   }, 30_000);
 
-  test('only a line of pt browser credential is looked at for a typed secret, and only up to a --', async () => {
-    const run = async (words: string[]) => {
-      const p = Bun.spawn([process.execPath, MAIN, ...words, '--api-url', `http://127.0.0.1:${server.port}`], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env });
-      return (await new Response(p.stderr).text()) + (await new Response(p.stdout).text());
-    };
-    const other = [['browser', 'extension', 'get', 'credential', '--password', 'DUMMY'], ['browser', 'extension', 'upload', 'browser', '--name', 'credential', '--secret=DUMMY'], ['browser', 'credential', 'get', '--', '--password=DUMMY']];
-    for (const words of other) expect(await run(words)).not.toContain('never typed');
-    for (const words of [['--quiet', 'browser', 'credential', 'update', '--password', 'DUMMY'], ['browser', 'credential', '--password', 'DUMMY', 'create', 'shop']]) {
-      const r = await run(words);
-      expect(r).toContain('never typed on the command line');
-      expect(r).not.toContain('DUMMY');
+  test('a secret typed anywhere on a pt browser line is refused with one message, and is not repeated', async () => {
+    const said = 'a password or a TOTP secret is never typed on the command line';
+    const flags = ['--password', '-password', '--PASSWORD', '--passwd', '--pass', '--pas', '--pwd', '--pswd', '--pasword', '--passowrd', '--psswrd', '--no-password', '--new-password', '--totp', '-totp', '--topt', '--totpp', '--totp-secret', '--totpSecret', '--otp', '--secret', '--value', '--clear-totp', '-p', '-t'];
+    const lines = [
+      ...flags.flatMap((f) => [
+        ['browser', f, 'DUMMY', 'credential', 'update', 'shop', '--help'], ['browser', 'credential', f, 'DUMMY', 'update', 'shop', '--help'], ['browser', 'credential', 'update', 'shop', f, 'DUMMY'],
+        ['browser', 'credential', 'update', 'shop', f, '--DUMMY'], ['browser', 'credential', 'update', 'shop', `${f}=DUMMY`, '--help'], [f, 'DUMMY', 'browser', 'credential', 'update', 'shop'],
+      ]),
+      ...['--password', '--totp'].flatMap((f) => [
+        ['browser', 'credential', 'update', 'shop', f, '--no-DUMMY'], ['browser', 'credential', 'update', 'shop', f, '-DUMMY'], ['browser', 'credential', 'update', 'shop', f, '--no-username'], ['browser', 'credential', 'update', 'shop', '--name', 'x', f, 'DUMMY', '--help'],
+        ['browser', 'credential', 'DUMMY', f, 'x', '--help'], ['browser', 'extension', 'rm', 'x', f, 'DUMMY'], ['browser', 'get', 'x', f, 'DUMMY'], ['browser', 'list', `${f}=DUMMY`], ['browser', f, 'DUMMY', 'list', '--help'], ['--debug', 'browser', f, 'DUMMY', 'create'],
+        ['browser', 'credential', 'rm', 'shop', f, 'DUMMY', '--yes'], ['browser', 'credential', 'list', f, '--limit', 'DUMMY'],
+      ]),
+      ['browser', 'credential', 'update', 'shop', '-pDUMMY'], ['browser', 'credential', 'update', 'shop', '-qp', 'DUMMY'],
+    ];
+    const got: unknown[] = [];
+    for (let i = 0; i < lines.length; i += 12) got.push(...await Promise.all(lines.slice(i, i + 12).map(async (words) => { const r = await any([...words, ...(words.includes('--debug') ? [] : ['--debug'])]); return [words, r.code, r.all.includes(said), r.all.includes('DUMMY')]; })));
+    expect(got).toEqual(lines.map((words) => [words, 1, true, false]));
+    // A flag that is nothing like one of these: its value is not taken for a command, and so is not repeated either.
+    for (const words of [['browser', '--zzz', 'DUMMY', 'credential', 'update', 'shop'], ['browser', 'credential', '--zzz', 'DUMMY', 'update', 'shop'], ['browser', 'credential', 'update', 'shop', '--zzz', 'DUMMY']]) {
+      for (const help of [[], ['--help']]) expect((await any([...words, ...help])).all).not.toContain('DUMMY');
     }
+    expect(seen).toEqual([]);
+  }, 60_000);
+
+  test('no flag of pt browser, and no other command, is taken for a secret', async () => {
+    const said = 'never typed on the command line';
+    const lines = [
+      ['browser', 'credential', 'get', '--', '--password=DUMMY'], ['browser', 'create', '--name', 'password', '--help'], ['browser', 'list', '--metadata', 'password=x'], ['browser', 'profile', 'list', '--limit', '2'],
+      ['browser', 'credential', 'update', 'shop', '--password', '--totp', '--help'], ['browser', 'credential', 'update', 'shop', '--password', '-o', 'json', '--help'], ['browser', 'credential', 'update', 'shop', '--clear-totp=false', '--clear-login-url'],
+      ['browser', 'profile', 'create', 'x', '--persist', '--help'], ['browser', 'signing-key', 'create', '--private-key-file', 'x', '--help'], ['app', 'create', 'browser', '--password', 'x', '--help'], ['secret', 'create', 'browser', '--value', 'x'], ['key', 'list', '--password', 'x', '--help'],
+    ];
+    const got = await Promise.all(lines.map(async (words) => [words, (await any(words)).all.includes(said)]));
+    expect(got).toEqual(lines.map((words) => [words, false]));
   }, 30_000);
+
+  test('a list that says there is more and gives none stops a write', async () => {
+    stuck = true;
+    for (const args of [['update', 'shop', '--clear-totp'], ['rm', 'shop', '--yes']]) expect(await pt(args)).toMatchObject({ code: 1, err: expect.stringContaining('came back incomplete') });
+    expect(seen.filter((s) => s.method !== 'GET')).toEqual([]);
+  });
 
   test('a refusal of the API has no secret in it, with --debug too', async () => {
     off = true;

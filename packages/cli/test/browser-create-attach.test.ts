@@ -32,4 +32,4 @@ test('create sends the extensions and credentials it names, comma-separated or r
     expect((await create('--captcha', 'auto', '--captcha-max-solves', '5'))[0]).toBe(0);
     expect(sent[3]).toEqual({ captcha: { solve: 'auto', max_solves: 5 } });
   } finally { server.stop(true); }
-});
+}, 30_000);

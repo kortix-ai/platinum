@@ -24,24 +24,6 @@ const REF = { type: 'positional', required: true, description: 'Credential name 
 const ORIGIN = 'Exact https origins it may be typed on, comma-separated or repeated: https://example.com (no wildcard, no path)';
 const LOGIN_URL = 'The page a login starts on, on one of the origins (default: the first origin)';
 
-/** A secret typed on the command line is in the shell's history already: say so, and do not repeat it. A word after
- *  --password or --totp is taken for one, unless it is a flag of the command, so a name goes before them. `line`: the
- *  words typed, up to a `--`. `flags`: what the command declares. */
-export function refuseTypedSecret(line: string[], flags: string[]): void {
-  const declared = (w: string) => {
-    const name = /^--?([^=]+)/.exec(w)?.[1]!.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
-    return name !== undefined && ['help', 'h', ...flags].some((f) => f === name || `no-${f}` === name);
-  };
-  const typed = line.some((w, i) => {
-    const flag = /^--?(password|passwd|pass|totp|totp-?secret|secret|value)(=|$)/i.exec(w), next = line[i + 1];
-    return flag && (flag[2] === '=' || (next !== undefined && !declared(next)));
-  });
-  if (typed) {
-    throw new CliError('a password or a TOTP secret is never typed on the command line: --password and --totp take no value',
-      'it is asked for, or read from a pipe; a name goes before the flags. If you just typed one, take it out of your shell history and change it');
-  }
-}
-
 /** The secrets a command asks for. A pipe holds one line for each, the password first, and nothing else: a line too many
  *  would be saved in the password, and typed into a site. */
 async function readSecrets(ctx: Ctx, command: string, asks: { password: boolean; totp: boolean }): Promise<{ password?: string; totp_secret?: string }> {
@@ -69,7 +51,8 @@ async function named(ctx: Ctx, ref: string): Promise<{ id: string; name: string 
     const r = await viaSdk(() => sdk(ctx).browsers.credentials.list({ limit: 200, offset }));
     for (const c of r.rows) if (c.id === ref || c.name === ref) found.set(c.id, c);
     offset += r.rows.length;
-    more = r.has_more && r.rows.length > 0;
+    more = r.has_more;
+    if (more && !r.rows.length) throw new CliError('the list of saved logins came back incomplete, so it is not certain which one that is', 'nothing changed; try again, or see `pt browser credential list`');
   }
   if (found.size > 1) throw new CliError('that is the id of one saved login and the name of another', 'nothing changed; give the second by its own id, see `pt browser credential list`');
   const [one] = found.values();
