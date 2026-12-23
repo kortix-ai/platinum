@@ -36,7 +36,7 @@
 ### Fixed
 - A sandbox name is refused while a region does not answer, because the sandbox meant may be there. It could resolve to
   another sandbox of the same name. The same goes for an organization with more than 5,000 sandboxes, where the search
-  stops before the end. Ids work as before.
+  stops before the end, and for a list that keeps changing during the search. Ids work as before.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.

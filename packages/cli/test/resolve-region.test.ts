@@ -45,3 +45,35 @@ test('has_more says where the list ends, and a bare array ends at its first shor
   const old = ctx(full, [row('other')]);
   expect([await resolveSandboxId(old, 'web'), old.calls()]).toEqual([SBX, 2]);
 });
+
+/** An API that honours limit and offset over `list(call)`, and returns `size(offset)` rows at most. */
+function api(list: (call: number) => any[], size = (_offset: number) => 200) {
+  const offsets: number[] = [];
+  return { offsets, client: { get: async (_path: string, q: any) => {
+    const all = list(offsets.length), offset = Number(q.offset);
+    offsets.push(offset);
+    const rows = all.slice(offset, offset + Math.min(Number(q.limit), size(offset)));
+    return { rows, total: all.length, offset, limit: 200, has_more: offset + rows.length < all.length };
+  } } } as any;
+}
+const listOf = (n: number, ...webs: number[]) => Array.from({ length: n }, (_, i) => ({ id: `sbx_${i}`, name: webs.includes(i) ? 'web' : `other-${i}` }));
+
+test('the search goes on after the rows it got, and is refused when a page brings none', async () => {
+  const short = api(() => listOf(201, 0, 199), (offset) => (offset ? 200 : 199));
+  await expect(resolveSandboxId(short, 'web')).rejects.toThrow('2 sandboxes are named "web"');
+  expect(short.offsets).toEqual([0, 199]);
+  const stuck = api(() => listOf(300, 0), (offset) => (offset ? 0 : 200));
+  await expect(resolveSandboxId(stuck, 'web')).rejects.toThrow('only the first 200 sandboxes were searched');
+  expect(stuck.offsets).toEqual([0, 200]);
+});
+
+test('a list that changed during the search is read once more, and a name in one that changes again is refused', async () => {
+  // The first row is deleted between two pages: the second web moves onto the page already read.
+  const before = listOf(300, 5, 200), after = before.slice(1);
+  const once = api((call) => (call ? after : before));
+  await expect(resolveSandboxId(once, 'web')).rejects.toThrow('2 sandboxes are named "web"');
+  expect(once.offsets).toEqual([0, 200, 0, 200]);
+  const always = api((call) => before.slice(call));
+  await expect(resolveSandboxId(always, 'web')).rejects.toThrow('made or deleted during the search');
+  expect(always.offsets).toEqual([0, 200, 0, 200]);
+});
