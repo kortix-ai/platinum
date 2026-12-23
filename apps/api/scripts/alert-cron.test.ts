@@ -2,11 +2,12 @@ import { test, expect, describe } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
+  readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run, dbConnLeakThreshold,
   alertRegion, alertFingerprint,
   markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, cpRootDiskAlerts, VOL_FENCED_CRIT_MIN, guestDiskReason,
   type Metrics, type Config,
 } from './alert-cron';
+import { controlPlaneDbConnections } from '../src/db/poolSize';
 
 const cfg: Config = {
   stuckProvisioningMin: 3, stuckStoppingMin: 2, hostSilentMin: 3, queueBacklogMin: 2,
@@ -1301,37 +1302,45 @@ describe('the connection-leak threshold tracks the connection ARCHITECTURE', () 
   const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
     fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
     userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
-  const leakAt = (n: number) => evaluate({ ...zero, ourDbConns: n }, cfg, Number.MAX_SAFE_INTEGER)
-    .filter((a) => a.key === 'db_conn_leak');
+  const leakAt = (n: number, threshold = dbConnLeakThreshold({})) =>
+    evaluate({ ...zero, ourDbConns: n }, { ...cfg, dbConnLeakAt: threshold }, Number.MAX_SAFE_INTEGER)
+      .filter((a) => a.key === 'db_conn_leak');
 
-  test('THE FALSE POSITIVE: a healthy direct pool (16) does not page', () => {
-    expect(leakAt(16).length).toBe(0);
+  test('THE 2026-12 FALSE POSITIVE: a healthy control plane at its full pool budget (46) does not page', () => {
+    // Dev paged at 34-46 in December 2026: request pool 8 + control pool 8 +
+    // the dedicated clients (sweep 4, status 2, billing 2, catalog 6, live 2,
+    // background 4, …) total 46 for ONE colour. The old 4×pool+2 threshold
+    // knew only about request + control (16 per colour) and fired at 34.
+    expect(controlPlaneDbConnections({})).toBe(46);
+    expect(dbConnLeakThreshold({})).toBe(94);
+    expect(leakAt(40).length).toBe(0);
+    expect(leakAt(46).length).toBe(0);
   });
 
-  test('a blue-green swap (~32) does not page', () => {
-    expect(leakAt(32).length).toBe(0);
+  test('a blue-green swap (two full colours) does not page', () => {
+    expect(leakAt(2 * controlPlaneDbConnections({})).length).toBe(0);
   });
 
   test('a genuinely leaked colour still pages', () => {
-    expect(leakAt(34).length).toBe(1);
-    expect(leakAt(60).length).toBe(1);
+    expect(leakAt(dbConnLeakThreshold({})).length).toBe(1);
+    expect(leakAt(120).length).toBe(1);
   });
 
   test('THE 2026-09-17 FALSE POSITIVE: the threshold follows PT_DB_POOL_MAX', () => {
     // The request pool went 8 → 16 and a fixed 34 paged on the next swap: 35
     // held, every one of them a healthy pool member. Same architecture, twice
     // the pool, so twice the number.
-    const wide = { ...cfg, dbConnLeakAt: 4 * 16 + 2 };
-    const at = (n: number) => evaluate({ ...zero, ourDbConns: n }, wide, Number.MAX_SAFE_INTEGER)
-      .filter((a) => a.key === 'db_conn_leak');
-    expect(at(35).length).toBe(0);
-    expect(at(54).length).toBe(0);
-    expect(at(66).length).toBe(1);
-    expect(at(66)[0].message).toContain('normal is ~32, ~64 mid-deploy');
+    const threshold = dbConnLeakThreshold({ PT_DB_POOL_MAX: '16' });
+    expect(threshold).toBe(110);
+    expect(leakAt(35, threshold).length).toBe(0);
+    expect(leakAt(54, threshold).length).toBe(0);
+    expect(leakAt(108, threshold).length).toBe(0);
+    expect(leakAt(110, threshold).length).toBe(1);
+    expect(leakAt(110, threshold)[0].message).toContain('normal is ~54, ~108 mid-deploy');
   });
 
-  test('it stays critical, and fires well before the server is exhausted at 100', () => {
-    expect(leakAt(34)[0].severity).toBe('critical');
+  test('it stays critical', () => {
+    expect(leakAt(dbConnLeakThreshold({}))[0].severity).toBe('critical');
   });
 });
 

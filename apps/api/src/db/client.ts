@@ -3,7 +3,7 @@ import { armWarm, warmOptsFor } from './warmOnOpen';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
-import { ADMIN_READ_DB_MAX, BACKGROUND_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, LIVE_POLL_DB_MAX, PREWARM_READ_DB_MAX, RETENTION_DB_MAX, publishRequestPoolMax, requestLifetimeS, SPEND_GUARD_DB_MAX, STATUS_DB_MAX, SWEEP_DB_MAX, USAGE_READ_DB_MAX, VOL_LOOP_DB_MAX } from './poolSize';
+import { ADMIN_READ_DB_MAX, BACKGROUND_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, LIVE_POLL_DB_MAX, PREWARM_READ_DB_MAX, RETENTION_DB_MAX, publishRequestPoolMax, requestLifetimeS, SPEND_GUARD_DB_MAX, STATUS_DB_MAX, SWEEP_DB_MAX, USAGE_READ_DB_MAX, VOL_LOOP_DB_MAX, controlPlaneFixedDbMax } from './poolSize';
 import { laneRouted, setBackgroundLane, warmRequestPool, withStatementDeadline } from './lane';
 import { withAcquireDeadline } from './acquireDeadline';
 import { withReadOnlyRetry } from './readOnlyRetry';
@@ -157,7 +157,7 @@ const controlMaxRequested = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
 // (browsers/liveRelay.ts pollDb)
 // without changing the configured capacity of other
 // control loops.
-const controlBudget = controlMaxRequested + 1 + SWEEP_DB_MAX + STATUS_DB_MAX + BILLING_READ_DB_MAX + ADMIN_READ_DB_MAX + PREWARM_READ_DB_MAX + CATALOG_DB_MAX + USAGE_READ_DB_MAX + SPEND_GUARD_DB_MAX + RETENTION_DB_MAX + VOL_LOOP_DB_MAX + LIVE_POLL_DB_MAX + BACKGROUND_DB_MAX;
+const controlBudget = controlMaxRequested + controlPlaneFixedDbMax();
 let poolMax = poolRequested;
 if (_limit) {
   // Size from what is ACTUALLY free, not a percentage of the theoretical total.
