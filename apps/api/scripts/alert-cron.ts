@@ -32,6 +32,7 @@ import { inferenceVendorCheck } from '../src/inferenceVendorHealth';
 import { sharedfsHealthCheck } from '../src/sharedfsHealth';
 import { volApiHealthCheck, type VolApiLimits } from '../src/vol/volApiStats';
 import { globalReplicationCheck } from '../src/replicationAlert';
+import { controlPlaneDbConnections } from '../src/db/poolSize';
 
 export type Severity = 'critical' | 'warning';
 
@@ -93,12 +94,16 @@ export interface Config {
   billingCeilingCritPct: number;
   /** Seconds of unsettled watermark age at which to warn / page. */
   billingUnsettledWarnSec: number;
-  // Connections held by our processes at which db_conn_leak pages. Derived from
-  // the CP's pool size, because the number is an architecture fact, not a
-  // constant: 2026-09-17 PT_DB_POOL_MAX went 8 → 16 and a fixed 34 paged on the
-  // very next blue-green swap (35 held, all healthy). Healthy steady state is
-  // ~2×pool per colour, a swap doubles it, and one leaked colour on top of that
-  // is what a leak looks like — so 4×pool + 2 (8 → 34, the measured original).
+  // Control-plane connections (its own pools, not alert-cron, the wake listener
+  // or the edges) at which db_conn_leak pages. Derived from the CP's full pool
+  // budget, because the number is an architecture fact, not a constant:
+  // 2026-09-17 PT_DB_POOL_MAX went 8 → 16 and a fixed 34 paged on the very next
+  // blue-green swap (35 held, all healthy). It happened again by 2026-12 when
+  // thirteen dedicated clients (sweep, status, billing, catalog, live relay, …)
+  // grew one colour from 16 to 46 connections while the threshold still counted
+  // request + control only. Healthy steady state is up to one colour's full
+  // budget, a swap doubles it, and one leaked colour on top is a third — so
+  // 2×controlPlaneDbConnections() + 2.
   dbConnLeakAt: number;
   billingUnsettledCritSec: number;
   /** Seconds since the spend-limit evaluator last swept, at which to page. */
@@ -149,6 +154,17 @@ export interface Config {
   sharedfsKvCommitMs: number;
   sharedfsKvGrvMs: number;
   webhookUrl: string;
+}
+
+
+/**
+ * Connections at which db_conn_leak pages: two full control-plane colours (a
+ * blue-green swap, both maxed out) plus 2. Derived from the real per-colour
+ * pool budget in db/poolSize.ts so a new dedicated pool cannot leave the alert
+ * behind again.
+ */
+export function dbConnLeakThreshold(env: Record<string, string | undefined> = process.env): number {
+  return 2 * controlPlaneDbConnections(env) + 2;
 }
 
 export function readConfig(env: Record<string, string | undefined> = process.env): Config {
@@ -251,7 +267,7 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // 3600 means it has been compounding for an hour and the drain rate (~15x
     // wall-clock) is no longer keeping up — or nothing is sampling at all.
     billingUnsettledWarnSec: num('PT_ALERT_BILLING_UNSETTLED_WARN_SEC', 900),
-    dbConnLeakAt: 4 * num('PT_DB_POOL_MAX', 8) + 2,
+    dbConnLeakAt: dbConnLeakThreshold(env),
     billingUnsettledCritSec: num('PT_ALERT_BILLING_UNSETTLED_CRIT_SEC', 3600),
     // GATE_MAX_AGE_MS is 10 minutes: past it every cached verdict is discarded
     // and the gate answers "not over limit" for everyone. 15 minutes is one
@@ -1309,15 +1325,19 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // ~84% IS the baseline, and NO percentage threshold works: near it, it fires
     // forever; above it, there is no warning left to give.
     //
-    // What we can actually act on is OUR share. It is normally 5 (a clamped
-    // request pool, a control pool, one edge proxy per host). It climbs only when
-    // something of ours leaks — a colour that failed to close its pools on
+    // What we can actually act on is the control plane's colour share. It is
+    // bounded by its pool budget (controlPlaneDbConnections: request pool,
+    // control pool and every dedicated client) and climbs past two colours only
+    // when something leaked — a colour that failed to close its pools on
     // shutdown, which is exactly the bug that caused the 2026-08-04 read-only
-    // incident and is now fixed. That is a real, actionable signal; the
-    // provider's 16 is a constant we cannot do anything about.
+    // incident. Only platinum-cp-* pools are counted: alert-cron's own client,
+    // the wake listener and the edge proxies share the database but are not CP
+    // colours, and counting them made the fixed threshold page during a healthy
+    // swap. That is a real, actionable signal; the provider's 16 is a constant
+    // we cannot do anything about.
     ['ourDbConns', sql`
       SELECT count(*)::int AS n FROM pg_stat_activity
-       WHERE application_name LIKE 'platinum%'`],
+       WHERE application_name LIKE 'platinum-cp-%'`],
     // RUNNING sandboxes with no recent off-host copy. The one check here that
     // measures an OUTCOME instead of a mechanism — see BACKUP_STALE_MIN for the
     // threshold and its arithmetic.
