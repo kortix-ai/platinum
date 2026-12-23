@@ -7,14 +7,14 @@ function ctx(...pages: unknown[]) {
   let calls = 0;
   return { calls: () => calls, client: { get: async () => pages[calls++] } } as any;
 }
-const row = (name: string) => ({ id: SBX, name });
+const row = (name: string, id = SBX) => ({ id, name });
 const regions = (...missing: string[]) => ({ asked: ['us-east'], unavailable: missing.map((region) => ({ region, error: '503' })) });
 
 test('a name is refused while a region does not answer, found or not, on any page', async () => {
   for (const rows of [[row('web')], []]) {
     await expect(resolveSandboxId(ctx({ rows, regions: regions('us-east') }), 'web')).rejects.toThrow('no answer from us-east');
   }
-  const full = Array.from({ length: 200 }, (_, i) => row(i ? `other-${i}` : 'web'));
+  const full = Array.from({ length: 200 }, (_, i) => (i ? row(`other-${i}`, `sbx_${i}`) : row('web')));
   await expect(resolveSandboxId(ctx({ rows: full, regions: regions() }, { rows: [], regions: regions('us-east') }), 'web')).rejects.toThrow('no answer from us-east');
 });
 
@@ -37,12 +37,12 @@ test('a name is refused when the search stops before the last sandbox, whatever 
 });
 
 test('has_more says where the list ends, and a bare array ends at its first short page', async () => {
-  const full = Array.from({ length: 200 }, (_, i) => row(i ? `other-${i}` : 'web'));
+  const full = Array.from({ length: 200 }, (_, i) => (i ? row(`other-${i}`, `sbx_${i}`) : row('web')));
   const last = ctx({ rows: full, has_more: false });
   expect([await resolveSandboxId(last, 'web'), last.calls()]).toEqual([SBX, 1]);
-  const short = ctx({ rows: [row('other')], has_more: true }, { rows: [row('web')], has_more: false });
+  const short = ctx({ rows: [row('other', 'sbx_other')], has_more: true }, { rows: [row('web')], has_more: false });
   expect([await resolveSandboxId(short, 'web'), short.calls()]).toEqual([SBX, 2]);
-  const old = ctx(full, [row('other')]);
+  const old = ctx(full, [row('other', 'sbx_other')]);
   expect([await resolveSandboxId(old, 'web'), old.calls()]).toEqual([SBX, 2]);
 });
 
@@ -74,6 +74,39 @@ test('a list that changed during the search is read once more, and a name in one
   await expect(resolveSandboxId(once, 'web')).rejects.toThrow('2 sandboxes are named "web"');
   expect(once.offsets).toEqual([0, 200, 0, 200]);
   const always = api((call) => before.slice(call));
-  await expect(resolveSandboxId(always, 'web')).rejects.toThrow('made or deleted during the search');
+  await expect(resolveSandboxId(always, 'web')).rejects.toThrow('changed during the search');
   expect(always.offsets).toEqual([0, 200, 0, 200]);
+});
+
+/** Two regions as the API merges them: totals added up, the newest first, a sandbox that both list once. */
+type Row = { id: string; name: string; at: number };
+function regional(lists: (call: number) => [Row[], Row[]]) {
+  const offsets: number[] = [];
+  return { offsets, client: { get: async (_path: string, q: any) => {
+    const offset = Number(q.offset), end = offset + Number(q.limit), both = lists(offsets.length);
+    offsets.push(offset);
+    const newest = (rows: Row[]) => [...rows].sort((a, b) => b.at - a.at);
+    const merged = newest([...new Map(both.flatMap((l) => newest(l).slice(0, end)).reverse().map((r) => [r.id, r])).values()]);
+    const rows = merged.slice(offset, end), total = both[0].length + both[1].length;
+    return { rows, total, has_more: offset + rows.length < total, regions: { asked: ['us-east'], unavailable: [] } };
+  } } } as any;
+}
+const euRows = (n: number): Row[] => Array.from({ length: n }, (_, i) => ({ id: `sbx_eu${i}`, name: i ? `other-${i}` : 'web', at: 1000 - i }));
+const eu = euRows(200);
+
+test('a sandbox replaced during the search leaves the total as it was, and its row is not missed', async () => {
+  const old = { id: 'sbx_us1', name: 'web', at: 1 }, again = { id: 'sbx_us2', name: 'web', at: 2000 };
+  const once = regional((call) => [eu, [call ? again : old]]);
+  await expect(resolveSandboxId(once, 'web')).rejects.toThrow('2 sandboxes are named "web"');
+  expect(once.offsets).toEqual([0, 200, 0, 200]);
+  const always = regional((call) => [eu, [call % 2 ? { ...again, at: 2000 + call } : old]]);
+  await expect(resolveSandboxId(always, 'web')).rejects.toThrow('changed during the search');
+});
+
+test('a sandbox that two regions list does not stop the search', async () => {
+  const twice = regional(() => [eu, [eu[7]!]]);
+  expect([await resolveSandboxId(twice, 'web'), twice.offsets]).toEqual(['sbx_eu0', [0, 200]]);
+  // Unless they disagree on its age: then it is on two pages, and the list cannot be read to its end.
+  const more = euRows(300);
+  await expect(resolveSandboxId(regional(() => [more, [{ ...more[250]!, at: 3000 }]]), 'web')).rejects.toThrow('or two regions list the same one');
 });
