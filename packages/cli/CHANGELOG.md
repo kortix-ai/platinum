@@ -50,6 +50,16 @@
   a checkout was paid.
 
 ### Fixed
+- Stored keys that exist but cannot be read are an error. They used to count as no key, so another one could be used without a word.
+  Commands that store a key, such as `pt login`, say so before they make one.
+- `--no-profile`, `--no-api-url` and `--no-output` are refused as unknown flags by the commands that use the profile's settings or key.
+- A key stored under a name such as `alice@example.com` or `my team` is found again. It was written but never read, and the next
+  `pt login` for any profile dropped it. `pt login` refuses a name it could not read back, such as one with `=` in it.
+- `--api-url` and `--apiUrl` with different values are refused, as one flag given twice.
+- `--profile NAME` no longer acts with the key in `PLATINUM_API_KEY` or `PT_TOKEN` when the profile has a different key of its
+  own. The command is refused before it sends anything, and says how to choose.
+- `--profile`, `--api-url` or `--output` given twice with the same value is read as that value. The profile's region and other
+  settings used to be dropped. Different values are refused.
 - A sandbox name is refused while a region does not answer, because the sandbox meant may be there. It could resolve to
   another sandbox of the same name. The same goes for an organization with more than 5,000 sandboxes, where the search
   stops before the end, and for a list that keeps changing during the search or that

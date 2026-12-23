@@ -148,7 +148,7 @@ const attachCmd = defineCommand({
     const go = handler(async (ctx, args) => {
       if (!process.stdin.isTTY) throw new CliError('attach needs a terminal');
       const box = await mustBox(ctx, args.name);
-      if (process.env.PT_LINK !== '0') ensureLinkDaemon(box.name);
+      if (process.env.PT_LINK !== '0') ensureLinkDaemon(ctx, box.name);
       process.exit(await attach(ctx, box, { tab: args.tab, keep: !!args.keep, quietBanner: fromHook }));
     });
     if (!fromHook) return go(c);
@@ -158,7 +158,7 @@ const attachCmd = defineCommand({
       // The fast path: connect to the remembered box; attach looks it up only if that fails.
       const box = cachedBox(c.args.name) ?? await findBox(ctx, c.args.name);
       if (!box) process.exit(1);
-      if (process.env.PT_LINK !== '0') ensureLinkDaemon(box.name);
+      if (process.env.PT_LINK !== '0') ensureLinkDaemon(ctx, box.name);
       process.exit(await attach(ctx, box, { quietBanner: true }));
     } catch (e: any) {
       process.stderr.write(paint.dim(`platinum: ${e?.message ?? e}\n`));

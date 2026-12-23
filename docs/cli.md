@@ -70,6 +70,8 @@ Every command takes these flags.
 
 A flag wins over a variable, a variable wins over the profile, and the profile wins over the default.
 
+The key in the environment wins over the stored one. When you pass `--profile` for a profile that has a different key of its own, the command is refused before it sends anything. Unset `PLATINUM_API_KEY` to use the profile's key, or drop `--profile` to use the key in the environment. `pt login`, `pt logout`, `pt configure` and `pt config` are not affected.
+
 A profile keeps its own key, API URL, dashboard URL, region and output format. Use one profile for each organization.
 
 | Command | What it does |
