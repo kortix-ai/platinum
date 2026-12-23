@@ -30,8 +30,13 @@ const HANDLE = 'p_00000000000000a1';
 const output = (over: object) => ({ body: { handle: HANDLE, stdout: b64('one\ntwo\nthree\n'), stderr: b64('warn\n'), encoding: 'base64', stdout_offset: 14, stderr_offset: 5, stdout_dropped: 0, stderr_dropped: 0, running: true, exit_code: 0, ...over } });
 beforeEach(() => { calls = []; answers = {}; });
 
+<<<<<<< HEAD
 const { PLATINUM_OUTPUT: _, ...inherited } = process.env;
 const env = () => ({ ...inherited, HOME: home, XDG_CONFIG_HOME: home, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1' });
+=======
+// bun test's NODE_ENV=test silences the usage text.
+const { NODE_ENV: _, PLATINUM_OUTPUT: __, ...inherited } = process.env;
+>>>>>>> cli-sandbox-logs
 async function pt(...args: string[]) {
   const p = Bun.spawn([process.execPath, MAIN, 'sandbox', ...args], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: env() });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
@@ -198,13 +203,13 @@ test('-f -o json puts a character back together that two reads split, and only t
   answers[`${at}/stream`] = { body: frame('stdout', { data: bytes(0x98), offset: 4 }) + frame('stderr', { data: bytes(0xef, 0xbb, 0xbf, 0x62), offset: 4 }) + frame('stdout', { data: bytes(0x80, 0xc3), offset: 6 }) + frame('exit', { exit_code: 0 }) };
   expect(events(await pt(...follow))).toEqual([
     { type: 'stdout', data: 'a', offset: 3 }, { type: 'stderr', data: '\ufeffb', offset: 4 }, { type: 'stdout', data: '😀', offset: 6 },
-    { type: 'stdout', data: '\ufffd', offset: 6 }, { type: 'exit', exit_code: 0 },
+    { type: 'stdout', data: '\ufffd', offset: 6 }, { type: 'exit', exit_code: 0, stdout_offset: 6, stderr_offset: 4 },
   ]);
   // The byte after a gap does not finish the character before it.
   answers[`${at}/stream`] = { body: frame('stdout', { data: bytes(0x98, 0x80, 0x7a), offset: 13, dropped: 7 }) + frame('exit', { exit_code: 0 }) };
   expect(events(await pt(...follow)).slice(1)).toEqual([
     { type: 'stdout', data: '\ufffd', offset: 3 }, { type: 'gap', stream: 'stdout', dropped: 7, offset: 3 },
-    { type: 'stdout', data: '\ufffd\ufffdz', offset: 13 }, { type: 'exit', exit_code: 0 },
+    { type: 'stdout', data: '\ufffd\ufffdz', offset: 13 }, { type: 'exit', exit_code: 0, stdout_offset: 13, stderr_offset: 0 },
   ]);
 }, 30_000);
 
@@ -228,8 +233,8 @@ const piped = (event: 'stdout' | 'stderr', flags: string[], reader: string) => B
 for (const [what, event, flags] of [['stdout', 'stdout', []], ['stderr', 'stderr', []], ['JSON', 'stdout', ['-o', 'json']]] as const) {
   test(`-f waits for a slow reader of ${what}, then gives it every byte`, async () => {
     answers[`${at}/stream`] = flood(event);
-    const p = piped(event, [...flags], `{ sleep 4; tr -cd x | wc -c; }`);
-    await Bun.sleep(3500);
+    const p = piped(event, [...flags], `{ sleep 3; tr -cd x | wc -c; }`);
+    await Bun.sleep(2000);
     expect(sent).toBeGreaterThan(0);
     expect(sent).toBeLessThan(WHOLE / 2);   // what the pipe and the sockets hold; the rest was not asked for
     const [count, code] = (await new Response(p.stdout).text()).trim().split(/\s+/).map(Number);
