@@ -1,7 +1,7 @@
 // `pt browser extension …` against a stub API: the routes, the bytes and options an upload sends, what is
 // printed, and that a file that cannot be read sends nothing.
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
-import { mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -12,7 +12,11 @@ const EXT = {
   permissions: ['storage', 'debugger'], host_permissions: [], allowed_permissions: ['debugger'],
   restricted_blockers: ['permission debugger'], size_bytes: 2048, unpacked_bytes: 4096, files: 2, sha256: 'ab', created_at: '2026-12-23T00:00:00.000Z',
 };
-const ZIP = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff, 0x0a]);
+/** The outline of a zip: an entry at the start, `size` bytes in all, and the directory's end record last. */
+const zipOf = (size: number) => { const b = Buffer.alloc(size); b.writeUInt32LE(0x04034b50, 0); b[5] = 0xff; b.writeUInt32LE(0x06054b50, size - 22); return b; };
+/** A CRX header: its version and the lengths in it, then `rest`. */
+const crxOf = (version: number, lens: number[], rest: Uint8Array) => { const b = Buffer.alloc(8 + 4 * lens.length); b.write('Cr24'); b.writeUInt32LE(version, 4); lens.forEach((n, i) => b.writeUInt32LE(n, 8 + 4 * i)); return Buffer.concat([b, rest]); };
+const ZIP = zipOf(40);
 
 let server: ReturnType<typeof Bun.serve>, dir = '', zip = '', refuse = false;
 const seen: { method: string; path: string; bytes?: number[] }[] = [];
@@ -81,26 +85,35 @@ describe('pt browser extension', () => {
     expect([r.code, r.out]).toEqual([1, '']);
     expect(r.err).toContain('(400) extension: it asks for debugger. Upload it again with allow_permissions=debugger,proxy if you mean it [extension_permission_refused]');
     expect(r.err).toContain('to allow it: --allow-permissions debugger,proxy\n');
-    expect((await pt(['upload', zip, '--allow-permissions', 'privacy'])).err).toContain('--allow-permissions privacy,debugger,proxy\n');
-  });
+    seen.length = 0;
+    expect((await pt(['upload', zip, '--allow-permissions', ' privacy , proxy'])).err).toContain('to allow it: --allow-permissions privacy,proxy,debugger\n');
+    expect(seen.map((s) => s.path)).toEqual(['/v1/browsers/extensions?allow_permissions=privacy%2Cproxy']);
+    for (const v of ['privacy,,proxy', 'privacy,', ' ', 'a b', '$(id)', 'proxy;id']) expect(await pt(['upload', zip, '--allow-permissions', v])).toMatchObject({ code: 1, err: expect.stringContaining('takes permission names') });
+    expect(seen).toHaveLength(1);
+  }, 30_000);
 
   test('only a CRX or a zip of at most 10 MiB is read, and nothing else is waited for', async () => {
     const at = (name: string) => join(dir, name);
     symlinkSync(zip, at('link.zip'));
     expect(Bun.spawnSync(['mkfifo', at('pipe.zip')]).exitCode).toBe(0);
     writeFileSync(at('text.zip'), 'hello'); writeFileSync(at('empty.zip'), '');
-    writeFileSync(at('big.zip'), ZIP); truncateSync(at('big.zip'), 10 * 1024 * 1024 + 1);
-    writeFileSync(at('most.zip'), ZIP); truncateSync(at('most.zip'), 10 * 1024 * 1024);
-    writeFileSync(at('ext.crx'), 'Cr24abc');
+    writeFileSync(at('big.zip'), zipOf(10 * 1024 * 1024 + 1)); writeFileSync(at('most.zip'), zipOf(10 * 1024 * 1024));
+    const taken: [string, Uint8Array][] = [['v3.crx', crxOf(3, [5], Buffer.concat([Buffer.alloc(5), ZIP]))], ['v2.crx', crxOf(2, [3, 4], Buffer.concat([Buffer.alloc(7), ZIP]))]];
+    const shapeless: [string, Uint8Array | string][] = [
+      ['pkg.zip', 'PKG_CONFIG_PATH=/usr/lib/pkgconfig and more text'], ['cut.zip', zipOf(400).subarray(0, 300)], ['end.zip', zipOf(40).subarray(18)], ['four.crx', 'Cr24'],
+      ['v4.crx', crxOf(4, [0], ZIP)], ['long.crx', crxOf(3, [0xffffffff], ZIP)], ['nozip.crx', crxOf(3, [5], Buffer.alloc(60))], ['wide.crx', crxOf(3, [524289], Buffer.concat([Buffer.alloc(524289), ZIP]))],
+    ];
+    for (const [name, data] of [...taken, ...shapeless]) writeFileSync(at(name), data);
     const refused: [string, string][] = [
       [at('none.zip'), 'no such file'], [dir, 'zip the folder'], [at('link.zip'), 'symbolic link'], [at('pipe.zip'), 'it is not a file'], ['/dev/zero', 'it is not a file'],
       [at('big.zip'), 'over 10 MiB'], [at('text.zip'), 'not a CRX or a zip'], [at('empty.zip'), 'not a CRX or a zip'],
+      ...shapeless.map(([name]): [string, string] => [at(name), 'not a CRX or a zip']),
     ];
     const got = await Promise.all(refused.map(async ([path, says]) => { const r = await pt(['upload', path]); return [path, r.code, r.err.includes(says) ? says : r.err]; }));
     expect(got).toEqual(refused.map(([path, says]) => [path, 1, says]));
     expect(seen).toEqual([]);
-    expect([(await pt(['upload', at('most.zip')])).code, (await pt(['upload', at('ext.crx')])).code]).toEqual([0, 0]);
-    expect(seen.map((s) => s.bytes?.length)).toEqual([10 * 1024 * 1024, 7]);
+    for (const name of ['most.zip', 'v3.crx', 'v2.crx']) expect((await pt(['upload', at(name)])).code).toBe(0);
+    expect(seen.map((s) => s.bytes?.length)).toEqual([10 * 1024 * 1024, ...taken.map(([, data]) => data.length)]);
   }, 30_000);
 
   test('rm says what the delete does and asks; without a terminal it needs --yes', async () => {

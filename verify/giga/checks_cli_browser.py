@@ -1,4 +1,6 @@
 """pt browser's extension and saved-login commands, run from this revision's source against the live API."""
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -31,33 +33,71 @@ def _json(ctx, cli, *args, stdin=""):
     return json.loads(out)
 
 
-def _uploaded(ctx, cli, name):
-    with tempfile.TemporaryDirectory(prefix="giga-ext-") as tmp:
-        f = Path(tmp) / "probe.zip"
-        f.write_bytes(_zip({"manifest_version": 3, "name": "giga-cli-probe", "version": "1.0.0", "permissions": ["storage"]}))
-        return _json(ctx, cli, "extension", "upload", str(f), "--name", name)["id"]
+def _all(ctx, path, query=""):
+    """Every row of a list, or a Fail: a part of it would pass for the whole."""
+    rows = []
+    while True:
+        code, b, _ = ctx.req("GET", f"{path}?limit=200&offset={len(rows)}{query}", timeout=60)
+        if code != 200 or (b.get("regions") or {}).get("unavailable"):
+            raise Fail(f"the list {path} is not complete: {code} {str(b)[:120]}")
+        rows += b["rows"]
+        if not b["has_more"]:
+            return rows
+        if not b["rows"]:
+            raise Fail(f"the list {path} is not complete: it says there is more after {len(rows)}, and gives none")
+
+
+def _delete(ctx, find, known=()):
+    """Deletes what find() lists and the paths in `known`, and fails when something may be left."""
+    paths, left = list(known), []
+    try:
+        paths += find()
+    except Exception as e:  # noqa: BLE001 — what is known is still deleted
+        left.append(str(e) or type(e).__name__)
+    for path in dict.fromkeys(paths):
+        try:
+            code = ctx.req("DELETE", path, timeout=120)[0]
+        except Exception as e:  # noqa: BLE001 — the next one is still deleted
+            code = type(e).__name__
+        if code not in (200, 202, 204, 404):
+            left.append(f"{path} -> {code}")
+    if left:
+        raise Fail(f"not cleaned up: {'; '.join(left)}")
+
+
+@contextmanager
+def _extension(ctx, cli):
+    """An extension pt uploaded: its id and name. It is deleted after, found by its name and digest, which no other
+    has, so also when the answer to its upload was lost."""
+    name = f"giga-cli-{os.urandom(8).hex()}"
+    data = _zip({"manifest_version": 3, "name": "giga-cli-probe", "version": "1.0.0", "description": name, "permissions": ["storage"]})
+    digest = hashlib.sha256(data).hexdigest()
+    try:
+        with tempfile.TemporaryDirectory(prefix="giga-ext-") as tmp:
+            f = Path(tmp) / "probe.zip"
+            f.write_bytes(data)
+            eid = _json(ctx, cli, "extension", "upload", str(f), "--name", name)["id"]
+        yield eid, name
+    finally:
+        _delete(ctx, lambda: [f"/v1/browsers/extensions/{r['id']}" for r in _all(ctx, "/v1/browsers/extensions")
+                              if (r["name"], r["sha256"]) == (name, digest)])
 
 
 @check("browsers.cli_extension", "browsers", kind="correctness", cost="light", serial=True)
 def cli_extension(ctx):
     """pt browser extension uploads, lists, shows and deletes an extension, and a mistyped line deletes nothing."""
-    with _cli() as cli, browsers_on(ctx, template=False):
-        name = f"giga-cli-{os.urandom(4).hex()}"
-        eid = _uploaded(ctx, cli, name)
-        try:
-            if eid not in [r["id"] for r in _json(ctx, cli, "extension", "list", "--limit", "200")["rows"]]:
-                raise Fail(f"the list has no {eid} after its upload")
-            code, _, err = _pt(ctx, cli, "extension", "rm", eid, "--yes", "--forse")
-            if not code or "unknown flag --forse" not in err:
-                raise Fail(f"rm with an unknown flag exited {code}: {err[:200]}")
-            if _json(ctx, cli, "extension", "get", eid).get("name") != name:
-                raise Fail(f"get does not show the name {name}")
-            _json(ctx, cli, "extension", "rm", eid, "--yes")
-            if ctx.req("GET", f"/v1/browsers/extensions/{eid}")[0] != 404:
-                raise Fail(f"{eid} is still there after rm")
-            ctx.metric("cli_extension_commands_worked", 4)
-        finally:
-            ctx.req("DELETE", f"/v1/browsers/extensions/{eid}", timeout=60)
+    with _cli() as cli, browsers_on(ctx, template=False), _extension(ctx, cli) as (eid, name):
+        if eid not in [r["id"] for r in _json(ctx, cli, "extension", "list", "--limit", "200")["rows"]]:
+            raise Fail(f"the list has no {eid} after its upload")
+        code, _, err = _pt(ctx, cli, "extension", "rm", eid, "--yes", "--forse")
+        if not code or "unknown flag --forse" not in err:
+            raise Fail(f"rm with an unknown flag exited {code}: {err[:200]}")
+        if _json(ctx, cli, "extension", "get", eid).get("name") != name:
+            raise Fail(f"get does not show the name {name}")
+        _json(ctx, cli, "extension", "rm", eid, "--yes")
+        if ctx.req("GET", f"/v1/browsers/extensions/{eid}")[0] != 404:
+            raise Fail(f"{eid} is still there after rm")
+        ctx.metric("cli_extension_commands_worked", 4)
 
 
 @check("browsers.cli_credential_typed_secret", "browsers", kind="correctness", cost="light")
@@ -85,22 +125,26 @@ def cli_credential(ctx):
         code, b, _ = ctx.req("GET", "/v1/browsers/credentials?limit=1", retry_503=False)
         if code == 404 and isinstance(b, dict) and b.get("code") == "credentials_not_enabled":
             raise Skip("saved logins are not enabled for this target's organization (limits.org_overrides[org].credentials)")
-        name, cid = f["name"], None
+        name, cid, lost = f["name"], None, False
         try:
-            made = _json(ctx, cli, "credential", "create", name, "--origin", SITE, "--username", f["username"], "--totp",
-                         stdin=f"{f['password']}\n{f['totp_secret']}")
+            try:
+                made = _json(ctx, cli, "credential", "create", name, "--origin", SITE, "--username", f["username"], "--totp",
+                             stdin=f"{f['password']}\n{f['totp_secret']}")
+            except subprocess.TimeoutExpired:
+                lost = True   # it may have been made: only then is it looked for by its random name
+                raise
             cid = made["id"]
             read = _json(ctx, cli, "credential", "get", name)
-            changed = _json(ctx, cli, "credential", "update", name, "--clear-totp", "--clear-username")
+            changed = _json(ctx, cli, "credential", "update", cid, "--clear-totp", "--clear-username")
             rows = _json(ctx, cli, "credential", "list", "--limit", "200")["rows"]
             if any(v in json.dumps([made, read, changed, rows]) for v in _values(f)):
                 raise Fail("pt browser credential printed a saved value")
             if (read.get("has_totp"), changed.get("has_totp")) != (True, False) or cid not in [r["id"] for r in rows]:
                 raise Fail(f"has_totp read {read.get('has_totp')} then {changed.get('has_totp')} after --clear-totp, or the list has no {cid}")
-            _json(ctx, cli, "credential", "rm", name, "--yes")
+            _json(ctx, cli, "credential", "rm", cid, "--yes")
             if ctx.req("GET", f"/v1/browsers/credentials/{cid}", retry_503=False)[0] != 404:
                 raise Fail(f"{cid} is still there after rm")
             ctx.metric("cli_credential_commands_worked", 5)
         finally:
-            if cid:
-                ctx.req("DELETE", f"/v1/browsers/credentials/{cid}", retry_503=False)
+            _delete(ctx, lambda: [f"/v1/browsers/credentials/{r['id']}" for r in _all(ctx, "/v1/browsers/credentials") if r["name"] == name] if lost else [],
+                    [f"/v1/browsers/credentials/{cid}"] if cid else [])

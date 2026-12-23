@@ -12,6 +12,7 @@ import { VERSION } from './version';
 import { updateCheck } from './update';
 import { fail } from './util';
 import { CliError } from './context';
+import { levenshtein } from './distance';
 import { paint } from './output';
 import { initCommand } from './commands/init';
 import { loginCommand, logoutCommand } from './commands/login';
@@ -211,16 +212,6 @@ function walk(rawArgs: string[]): Walked {
     early ??= rest.slice(0, i).find((t) => t.startsWith('-'));
     parent = cmd; cmd = subs[name]; path.push(name); rest = rest.slice(i + 1);
   }
-}
-
-function levenshtein(a: string, b: string): number {
-  const m = a.length, n = b.length;
-  const d = Array.from({ length: m + 1 }, (_, i) => [i, ...Array(n).fill(0)]);
-  for (let j = 1; j <= n; j++) d[0][j] = j;
-  for (let i = 1; i <= m; i++) for (let j = 1; j <= n; j++) {
-    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-  }
-  return d[m][n];
 }
 
 function unknownCommand(w: Walked): never {
