@@ -1,14 +1,11 @@
 import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
+import { GLOBAL_ARGS, handler, listingOf, note, promptHidden, readStrict, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
-import { getToken } from '../auth';
-import { resolveSettings } from '../config';
-import { readCommand, type Typed } from '../flags';
 import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
@@ -580,20 +577,6 @@ export const appCommand = defineCommand({
   },
 });
 
-/** `app` in the list of `pt`'s commands, and no more than that. citty reads the other commands' lines, and must never
- *  run one of these: a line that readApp did not take to be ours is refused here, whatever it says. */
-export const appListing = defineCommand({
-  meta: appCommand.meta,
-  run() { throw new CliError('this pt app line could not be read', 'write it as pt app COMMAND …; see pt app --help'); },
-});
-
-const FORMATS = ['table', 'json', 'yaml'];
-/** The `pt app` command a line names, ready to run; null when the line is for another command (../flags.ts). */
-export function readApp(words: string[], others: string[]): Typed | null {
-  const t = readCommand(words, 'app', appCommand, others, GLOBAL_ARGS);
-  if (!t?.args) return t;
-  const { profile, output } = resolveSettings({ profile: t.args.profile, output: t.args.output });
-  if (!FORMATS.includes(output)) throw new CliError(`${t.args.output ? '--output' : 'the default output'} is not table, json or yaml`, t.args.output ? undefined : 'it comes from PLATINUM_OUTPUT or the profile');
-  if (!getToken(profile)) throw new CliError(`not authenticated${t.args.profile ? ' for the profile given with --profile' : ''}`, 'run `pt login` to sign in, or set PLATINUM_API_KEY');
-  return t;
-}
+export const appListing = listingOf('app', appCommand);
+/** The `pt app` command a line names, ready to run; null when the line is for another command. */
+export const readApp = (words: string[], others: string[]) => readStrict(words, 'app', appCommand, others);

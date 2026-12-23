@@ -94,3 +94,17 @@ describe('pt member invites list', () => {
     expect(r.err).toContain('(403) owner/admin only [forbidden]');
   });
 });
+
+test('a line it cannot read exactly is refused before any request', async () => {
+  for (const args of [['list', '--al'], ['list', '-json'], ['list', 'extra'], ['list', '-o', 'xml'], ['invites', '-q', 'list'], ['invites', 'list', '--no-input=maybe']]) {
+    const r = await pt(...args);
+    expect(r.code, args.join(' ')).toBe(1);
+    expect(r.err, args.join(' ')).toContain('✗');
+  }
+  expect(seen).toEqual([]);
+});
+
+test('-o json and yaml keep the status the API gave an invitation past its end', async () => {
+  const r = await pt('invites', 'list', '-o', 'json');
+  expect(JSON.parse(r.out).find((i: any) => i.email === 'late@example.com').status).toBe('pending');
+});
