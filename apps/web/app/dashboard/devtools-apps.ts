@@ -331,12 +331,16 @@ function metrics(a: MockApp, range: string, now: number) {
 const connections = (now: number) => [
   { id: 'gc_dev1', provider: 'github', kind: 'github_app_installation', name: 'acme · GitHub', account_login: 'acme', installation_id: 51_204_118, created_at: iso(now - 45 * DAY) },
   { id: 'gc_dev2', provider: 'github', kind: 'pat', name: 'ada-lovelace', account_login: 'ada-lovelace', installation_id: null, created_at: iso(now - 12 * DAY) },
+  { id: 'gc_dev3', provider: 'github', kind: 'github_app_installation', name: 'globex · GitHub', account_login: 'globex', installation_id: 51_204_119, created_at: iso(now - 9 * DAY) },
 ];
 const REPOS: Record<string, Array<{ full_name: string; private: boolean; default_branch: string; clone_url: string }>> = {
   gc_dev1: ['docs', 'web', 'admin', 'relay', 'api-gateway', 'marketing-site', 'infra'].map((r, k) =>
     ({ full_name: `acme/${r}`, private: k !== 0 && k !== 5, default_branch: r === 'infra' ? 'trunk' : 'main', clone_url: `https://github.com/acme/${r}.git` })),
   gc_dev2: ['dotfiles', 'notebook-server', 'side-project'].map((r) =>
     ({ full_name: `ada-lovelace/${r}`, private: r !== 'dotfiles', default_branch: 'main', clone_url: `https://github.com/ada-lovelace/${r}.git` })),
+  // An account of thousands: the list comes in pages, and a search looks through all of it.
+  gc_dev3: Array.from({ length: 2400 }, (_, k) => `${['billing', 'search', 'ingest', 'mobile', 'docs', 'infra'][k % 6]}-${['api', 'worker', 'web', 'tools'][k % 4]}-${k + 1}`).map((r) =>
+    ({ full_name: `globex/${r}`, private: true, default_branch: 'main', clone_url: `https://github.com/globex/${r}.git` })),
 };
 
 /* ── reads ────────────────────────────────────────────────────────────────── */
@@ -397,7 +401,11 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
   if (p === '/v1/apps/deployments') return list.flatMap((a) => a.dpls.map((d) => ({ ...view(a, d, now), app: (({ id, slug, name, state }) => ({ id, slug, name, state }))(appView(a, now)) })))
     .sort((x: any, y: any) => Date.parse(y.createdAt) - Date.parse(x.createdAt)).slice(0, 100);
   const repos = p.match(/^\/v1\/apps\/connections\/([^/]+)\/repos$/);
-  if (repos) return { repos: REPOS[repos[1]] ?? [] };
+  if (repos) {
+    const q = (url.searchParams.get('q') ?? '').toLowerCase(), size = q ? 1000 : 100, from = (Number(url.searchParams.get('cursor') ?? 1) - 1) * 100;
+    const all = REPOS[repos[1]] ?? [], to = from + size;
+    return { repos: all.slice(from, to).filter((r) => r.full_name.includes(q)), next_cursor: to < all.length ? String(to / 100 + 1) : null };
+  }
 
   const dom = p.match(/^\/v1\/apps\/([^/]+)\/domains$/);
   if (dom) { const a = store().find((x) => x.id === dom[1]); return a ? (a.domains ?? []).map((d) => domainView(a, d)) : refuse(404, 'not_found', 'app not found'); }
