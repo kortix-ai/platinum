@@ -229,7 +229,8 @@ async function runnerSsh(ctx: Ctx, ref: string) {
       'a queued job has no VM yet; a finished job\'s VM is reaped at once unless the repository sets debug_hold_minutes and the job failed',
     );
   }
-  checkRef(job, { repo: vm.repo });   // the VM list does not say which run
+  // The job's own record: a VM started for one repository of an organization may take another's job.
+  if (job.repo || job.run) checkRef(job, (await ctx.client.get(`/v1/runners/jobs/${jobId}/resources`)).job ?? {});
   const t = await ctx.client.get(`/v1/runners/vms/${encodeURIComponent(vm.sandbox_id!)}/shell`) as ShellTarget;
   const hold = t.hold_until ? `, held until ${new Date(t.hold_until).toLocaleTimeString()}` : '';
   process.stderr.write(paint.dim(`${termSafe(t.repo)} · ${termSafe(t.label)} · job ${jobId}${hold} · sandbox ${t.sandbox_id} · exit or Ctrl-D to leave`) + '\n');
