@@ -147,6 +147,11 @@ function purchase(args: { amount?: string; pack?: string }): { amount_usd: numbe
   return args.pack !== undefined ? { pack_id: args.pack } : { amount_usd: chargeUsd('amount', args.amount!, '`pt billing packs` shows how much it can be') };
 }
 
+/** Whether a person can pay on this link at all. What is opened for them is held to more, below. */
+function isHttps(link: unknown): link is string {
+  try { return typeof link === 'string' && new URL(link).protocol === 'https:'; } catch { return false; }   // Node 18.0 has no URL.canParse
+}
+
 /** Whether a link is a checkout page that is safe to hand to the browser. Any other one is only printed. The origin alone
  *  is not enough: that of a `blob:` link is the one inside it. */
 function isCheckoutPage(link: unknown): link is string {
@@ -175,7 +180,7 @@ const buy = defineCommand({
   },
   run: handler(async (ctx, args) => {
     const r = await ctx.client.post('/v1/billing/checkout', purchase(args));
-    if (typeof r?.url !== 'string' || !URL.canParse(r.url)) throw new CliError('the API answered without a link to a checkout page, so there is nothing to pay on', 'run it again');
+    if (!isHttps(r?.url)) throw new CliError('the API answered without a link to a checkout page, so there is nothing to pay on', 'run it again');
     if (ctx.output !== 'table') render(r, ctx.output);
     else process.stdout.write(termSafe(r.url) + '\n');
     note(ctx, 'nothing is charged until someone pays on that page. A payment can be held for a check before its credit is added; `pt billing account` shows the balance');

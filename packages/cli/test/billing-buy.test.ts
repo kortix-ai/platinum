@@ -79,8 +79,8 @@ test('on a terminal buy opens the page, unless --no-browser, --no-input or CI sa
 }, 30_000);
 
 test('a link that is not a checkout page is printed, safe for a terminal, and never opened', async () => {
-  const links = ['https://pay.test/c/pay/cs_test_a1B2c3D4', 'http://checkout.stripe.com/c/pay/x', 'https://checkout.stripe.com.evil.test/c', 'https://checkout.stripe.com@evil.test/c',
-    'https://user:pw@checkout.stripe.com/c', 'https://checkout.stripe.com:8443/c', 'https://checkout.stripe.com/c\u001b]0;x\u0007', 'https://checkout.stripe.com/\nc', 'file:///etc/passwd', 'blob:https://checkout.stripe.com/c'];
+  const links = ['https://pay.test/c/pay/cs_test_a1B2c3D4', 'https://checkout.stripe.com.evil.test/c', 'https://checkout.stripe.com@evil.test/c',
+    'https://user:pw@checkout.stripe.com/c', 'https://checkout.stripe.com:8443/c', 'https://checkout.stripe.com/c\u001b]0;x\u0007', 'https://checkout.stripe.com/\nc'];
   for (const [i, l] of links.entries()) {
     link = l;
     const said = await onTerminal(`other-${i}`, []);
@@ -90,8 +90,15 @@ test('a link that is not a checkout page is printed, safe for a terminal, and ne
   expect(links.map((_, i) => existsSync(join(dir, `other-${i}`)))).toEqual(links.map(() => false));
 }, 60_000);
 
+test('buy keeps the link on a Node that has no URL.canParse, as 18.0 has not', async () => {
+  const preload = join(dir, 'old-node.cjs');
+  writeFileSync(preload, 'delete URL.canParse; if (URL.canParse) throw new Error("still there");');
+  const p = Bun.spawn([process.execPath, '--preload', preload, MAIN, 'billing', 'buy', '--pack', 'starter'], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: env('old-node') });
+  expect([await new Response(p.stdout).text(), await p.exited]).toEqual([LINK + '\n', 0]);
+}, 30_000);
+
 test('an answer without a link is an error, not a link to print', async () => {
-  for (const l of [undefined, null, '', '-a', 7]) for (const format of ['table', 'json']) {
+  for (const l of [undefined, null, '', '-a', 7, 'http://checkout.stripe.com/c/pay/x', 'file:///etc/passwd', 'blob:https://checkout.stripe.com/c']) for (const format of ['table', 'json']) {
     link = l;
     const r = await pt('buy', '--pack', 'starter', '-o', format);
     expect([l, r.code, r.out, r.err.includes('without a link to a checkout page')]).toEqual([l, 1, '', true]);
