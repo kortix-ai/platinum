@@ -1,0 +1,30 @@
+// `pt browser create --extension … --credential …` against a stub API: the lists the create sends.
+import { expect, test } from 'bun:test';
+import { join } from 'node:path';
+
+const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
+
+test('create sends the extensions and credentials it names, comma-separated or repeated, and refuses a flag that names none', async () => {
+  const sent: unknown[] = [];
+  const server = Bun.serve({ port: 0, async fetch(req) { sent.push(await req.json()); return Response.json({ id: 'brw_1', cdp_url: 'wss://cdp.example/x' }, { status: 201 }); } });
+  const create = async (...args: string[]) => {
+    const p = Bun.spawn([process.execPath, MAIN, 'browser', 'create', ...args, '--api-url', `http://127.0.0.1:${server.port}`], {
+      stdin: new TextEncoder().encode(''), stdout: 'pipe', stderr: 'pipe', env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'table' },
+    });
+    const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+    return [code, out + err];
+  };
+  try {
+    expect(await create()).toEqual([0, 'wss://cdp.example/x\n']);
+    expect((await create('--extension', 'bex_1'))[0]).toBe(0);
+    expect((await create('--extension', 'bex_1, bex_2', '--extension', 'bex_3', '--credential', 'shop', '--credential', 'bcr_1'))[0]).toBe(0);
+    expect(sent).toEqual([{}, { extensions: ['bex_1'] }, { extensions: ['bex_1', 'bex_2', 'bex_3'], credentials: ['shop', 'bcr_1'] }]);
+    for (const flag of ['extension', 'credential']) expect(await create(`--${flag}`, ',')).toEqual([1, expect.stringContaining(`--${flag} needs a value`)]);
+    // A line that is not read whole starts nothing.
+    for (const [args, says] of [
+      [['--extensions', 'bex_1'], 'unknown flag --extensions'], [['--credentials', 'shop'], 'unknown flag --credentials'], [['--extension'], '--extension needs a value'],
+      [['shop'], 'too many words'], [['--record=maybe'], '--record is on or off'], [['--name', 'a', '--name', 'b'], 'more than once'], [['-dry-run'], 'unknown flag -d'],
+    ] as const) expect([args, await create(...args)]).toEqual([args, [1, expect.stringContaining(says)]]);
+    expect(sent).toHaveLength(3);
+  } finally { server.stop(true); }
+});

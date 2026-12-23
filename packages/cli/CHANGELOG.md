@@ -29,6 +29,7 @@
   organization.
 - `pt browser credential create NAME --origin URL --username U [--login-url] [--totp]`, `list`, `get`, `update` and `rm` manage
   the saved logins your browsers sign in with. The password and the TOTP secret are asked for, or read from a pipe.
+- `pt browser create --extension bex_…` loads extensions, and `--credential NAME` lets the browser sign in with saved logins.
 - `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
   one, counted from now.
 - `pt vol mount NAME DIR` mounts a volume as a folder on this machine (Linux: FUSE; macOS: the built-in NFS

@@ -12,7 +12,7 @@ const COLS: Column[] = [
 ];
 
 const ID = { type: 'positional', required: true, description: 'Browser id (brw_…)' } as const;
-const METADATA = { type: 'string', description: 'A tag key=value. Repeatable' } as const;
+const METADATA = { type: 'string', repeatable: true, description: 'A tag key=value. Repeatable' } as const;
 const METADATA_FILTER = { type: 'string', description: 'Only rows tagged key=value. Repeatable (all must match)' } as const;
 
 /** `--metadata k=v`, repeatable: citty gives a string for one and an array for several. */
@@ -85,7 +85,8 @@ export function listArg(flag: string, v: unknown): string[] {
   if (!items.length) throw new CliError(`--${flag} needs a value`);
   return items;
 }
-const create = defineCommand({
+/** Its line is read strictly (browserStrict.ts): a mistyped flag would start a browser without what it asks for. */
+export const create = defineCommand({
   meta: { name: 'create', description: 'Create a browser and print its CDP URL (a credential).' },
   args: {
     ...GLOBAL_ARGS,
@@ -109,10 +110,13 @@ const create = defineCommand({
     'captcha-max-spend': { type: 'string', description: 'With --captcha: at most this many USD spent on solves in the browser\'s life' },
     record: { type: 'boolean', description: 'Record every running period as an H.264 MP4 (pt browser recording list)' },
     viewport: { type: 'string', description: 'The page viewport of a headless browser, WIDTHxHEIGHT (e.g. 1280x720)' },
+    extension: { type: 'string', repeatable: true, description: 'Load an extension (bex_…, see `pt browser extension list`). Comma-separated or repeated, at most 5' },
+    credential: { type: 'string', repeatable: true, description: 'Let it sign in with a saved login, by name or id. Comma-separated or repeated. Its CDP is then restricted' },
     metadata: METADATA,
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
+    for (const flag of ['extension', 'credential'] as const) if (args[flag] !== undefined) body[`${flag}s`] = listArg(flag, args[flag]);
     if (args['start-url'] !== undefined) {
       if (!/^https?:\/\//i.test(args['start-url'])) throw new CliError('--start-url must be an http or https URL');
       body.start_url = args['start-url'];
