@@ -4,11 +4,11 @@
 // plumbing is github/client.ts, shared with the apps feature's own App.
 
 import { cfgString, K } from '../config';
-import { GitHubError, appJwt, callGitHub, exchangeOAuthCode, userHasInstallation } from '../github/client';
+import { GitHubError, appJwt, callGitHub, findUserInstallation, redeemOAuthCode } from '../github/client';
 import type { GhJob } from './jobs';
 
 const UA = 'Platinum-Runners';
-const PAGE = 100;
+export const PAGE = 100;
 // 50 pages of 100: a repository list longer than 5,000 is refused, never cut.
 const MAX_PAGES = 50;
 
@@ -137,7 +137,12 @@ export type GhRepo = {
 
 /** The installation as the App sees it. Throws GitHubError (404: not an installation of this App). */
 export const getInstallation = (installationId: number): Promise<GhInstallation> =>
-  inOurWords(async () => gh(`/app/installations/${installationId}`, jwt()));
+  inOurWords(async () => {
+    const inst = await gh(`/app/installations/${installationId}`, jwt());
+    // An answer that was cut off reads as {}.
+    if (inst?.id !== installationId || typeof inst.account?.login !== 'string' || !inst.account.login) throw new GitHubError(502, "GitHub's answer does not describe the installation");
+    return inst;
+  });
 
 /**
  * Every repository of a paged list, or a GitHubError: what is not in this list
@@ -369,14 +374,15 @@ export async function deleteRunner(installationId: number, scope: RunnerScope, r
   await asInst(installationId, `${runnersPath(scope)}/${runnerId}`, { method: 'DELETE' });
 }
 
-/** The installer's user token for an OAuth code (used once, never stored), or null. */
+/** The installer's user token for an OAuth code (used once, never stored), or null when GitHub refuses the code. Throws GitHubError. */
 export async function userTokenForCode(code: string): Promise<string | null> {
   const oauth = runnerAppOAuth();
-  return oauth ? exchangeOAuthCode(oauth.clientId, oauth.clientSecret, code, UA) : null;
+  return oauth ? inOurWords(() => redeemOAuthCode(oauth.clientId, oauth.clientSecret, code, UA)) : null;
 }
 
+/** Whether GitHub lists the installation for the token's user. Throws GitHubError. */
 export const userCanAccessInstallation = (userToken: string, installationId: number): Promise<boolean> =>
-  userHasInstallation(userToken, installationId, UA);
+  inOurWords(() => findUserInstallation(userToken, installationId, UA));
 
 /** Ids of the installation's repositories the token's user administers. */
 export async function administeredRepoIds(userToken: string, installationId: number): Promise<Set<number>> {

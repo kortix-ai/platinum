@@ -103,7 +103,7 @@ procs = sbx.process.list()
 again = sbx.process.get("p_5dd6d23f457f1cef")
 ```
 ```bash
-pt api /v1/sandboxes/$ID/processes
+pt sandbox ps $ID
 ```
 ```curl
 curl "$PT_API_URL/v1/sandboxes/$ID/processes" -H "Authorization: Bearer $PT_TOKEN"

@@ -129,6 +129,9 @@ export class Rig {
         if (at === undefined) {
           this.buildsStarted.set(c.id, Date.now());
           this.built.set(p.templateId, { op: c.op, ...p });
+          // One organization makes every build of a test file, and past 30 the API starts one every 20 s
+          // (api/templates.ts BUILD_START_PACE; templates.buildpace.test.ts holds it): each is given back here.
+          (await import('../rateLimit')).rateRefund(`build-start:${this.org}`, 30);
           await pg`UPDATE templates SET build_logs = ${plan.log ?? `pulling ${p.image ?? p.repo}\n`} WHERE id = ${p.templateId} AND state = 'building'`;
           continue;
         }

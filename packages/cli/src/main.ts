@@ -19,7 +19,7 @@ import { loginCommand, logoutCommand } from './commands/login';
 import { configureCommand } from './commands/configure';
 import { configCommand } from './commands/config';
 import { whoamiCommand } from './commands/whoami';
-import { sandboxCommand, shellCommand } from './commands/sandbox';
+import { readSandbox, sandboxCommand, shellCommand } from './commands/sandbox';
 import { volumeCommand, STDIO_OPERAND } from './commands/volume';
 import { templateCommand } from './commands/template';
 import { workerCommand } from './commands/worker';
@@ -31,6 +31,7 @@ import { orgListing, readOrg } from './commands/org';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
 import { browserCommand } from './commands/browser';
+import { readBrowser, strictListings } from './commands/browserStrict';
 import { browserEventsCommand } from './commands/browserEvents';
 import { runnerCommand } from './commands/runner';
 import { authCommand } from './commands/auth';
@@ -67,8 +68,8 @@ const main = defineCommand({
     org: orgListing,
     secret: secretCommand,
     webhook: webhookCommand,
-    // `pt browser events` (commands/browserEvents.ts) beside the commands in commands/browser.ts.
-    browser: { ...browserCommand, subCommands: { ...(browserCommand.subCommands as Record<string, typeof browserEventsCommand>), events: browserEventsCommand } },
+    // `pt browser events` (commands/browserEvents.ts) and those runStrict reads (commands/browserStrict.ts) beside the commands in commands/browser.ts.
+    browser: { ...browserCommand, subCommands: { ...(browserCommand.subCommands as Record<string, CommandDef<any>>), events: browserEventsCommand, ...strictListings } },
     runner: runnerCommand,
     auth: authCommand,
     billing: billingListing,
@@ -156,7 +157,11 @@ const EXAMPLES: Record<string, [string, string][]> = {
   ],
   'pt member': [
     ['pt member list', 'who is in your organization, and their role'],
+    ['pt member invite sam@example.com --role admin', 'email an invitation (the default role is member)'],
+    ['pt member role sam@example.com member', "change a member's role (owners only)"],
+    ['pt member rm sam@example.com', 'remove a member and revoke their API keys (--yes in a script)'],
     ['pt member invites list', 'the invitations it sent'],
+    ['pt member invites revoke sam@example.com', 'take back a pending invitation'],
   ],
   'pt key': [
     ['pt key create --name ci --scope sandboxes:read --expires-in 30', 'mint a scoped key (shown once)'],
@@ -294,8 +299,10 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
 
 /** The commands read strictly, from the words as typed (flags.ts), each by its own reader. Every other command goes through citty, below. */
 const STRICT = [
+  readSandbox,
   readApp,
   readBilling,
+  readBrowser,
   readMember,
   readOrg,
 ];

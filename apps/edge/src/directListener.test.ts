@@ -470,8 +470,16 @@ test('its own process: :80 relays the CP\'s close over the unix socket, and pass
     // A forged claim is refused by the listener's process (its 403 is signed too).
     expect((await proxyProc.forwardControl(req({ 'x-pt-direct-close': 'a.b' }), new URL('http://edge/close'))).status).toBe(403);
     // The watchdog's probe.
-    expect(await (await fetch(`http://direct-control.pt.invalid/health`, { unix: sock } as any)).text()).toBe('ok 0\n');
+    const probe = () => fetch(`http://direct-control.pt.invalid/health`, { unix: sock } as any);
+    expect(await (await probe()).text()).toBe('ok 0\n');
     directProc.stop();
+    // fetch keeps its connection to the socket, and its own thread learns a moment later that it was closed. A
+    // request sent before that is reset, which is a 503 as it must be, and not yet the case below. So wait until a
+    // request finds no connection to reuse and has to open one.
+    for (let i = 0, reset = true; i < 200 && reset; i++) {
+      reset = await probe().then(() => true, (e) => e?.code === 'ECONNRESET');
+      if (reset) await Bun.sleep(25);
+    }
     // Nobody on the socket: a process that holds no direct socket.
     const nobody = await proxyProc.forwardControl(req({ 'x-pt-direct-close': claim }), new URL('http://edge/close'));
     expect(nobody.status).toBe(200);
