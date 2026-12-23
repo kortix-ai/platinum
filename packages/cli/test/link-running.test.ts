@@ -1,26 +1,39 @@
 // Which link serves which box: two profiles can each have a box called `main`, and links of earlier versions are known
 // by that name only.
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ensureLinkDaemon } from '../src/commands/box/link/daemon';
+import { connect, createServer } from 'node:net';
+import { ApiError } from '../src/client';
+import { boxGone, ensureLinkDaemon, links, pidFile, stopLink } from '../src/commands/box/link/daemon';
 
 const MAIN = join(import.meta.dir, '../src/main.ts');
 let home: string, cfg: string, a: ReturnType<typeof api>, b: ReturnType<typeof api>;
 const started: ChildProcess[] = [];
 let background: number | undefined;
 
-/** An API with one box called main. Its link gets as far as preparing the box, which never answers. */
-const api = (id: string) => Bun.serve({
+/** What the API answers to a read of the box instead of the box, and how often it was read. */
+let answer: (() => Response) | undefined, reads = 0;
+/** The port the box listens on. Without one, the link never gets further than preparing the box. */
+let boxPort: number | undefined;
+
+/** An API with one box called main, and the box's link agent. */
+const api = (id: string) => Bun.serve<string>({
   port: 0,
-  fetch: (req) => {
+  websocket: { open: (ws) => { if (ws.data === '/ports') ws.send(JSON.stringify([boxPort])); }, message() {} },
+  fetch: (req, server): Response | undefined => {
     const box = { id, name: 'box-main', state: 'running', cpu: 1, ram_mb: 1024, disk_gb: 10, metadata: {} };
     const path = new URL(req.url).pathname;
     if (path === '/v1/auth/me') return Response.json({ orgId: 'org_1', features: { ptxpEnabled: true } });
     if (path === '/v1/sandboxes') return Response.json({ data: [box] });
-    if (path === `/v1/sandboxes/${id}`) return Response.json(box);
+    if (path === `/v1/sandboxes/${id}`) { reads++; return answer?.() ?? Response.json(box); }
+    if (boxPort && !answer) {
+      if (path === `/v1/sandboxes/${id}/exec`) return Response.json({ exit_code: 0, stdout: '', stderr: '' });
+      if (path === `/v1/sandboxes/${id}/expose`) return Response.json({ url: `http://127.0.0.1:${server.port}`, token: 't' });
+      if (['/ports', '/link'].includes(path) && server.upgrade(req, { data: path })) return undefined;
+    }
     return Response.json({ error: 'not here', code: 'not_found' }, { status: 404 });
   },
 });
@@ -29,6 +42,7 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'pt-link-running-'));
   cfg = join(home, '.config', 'platinum');
   mkdirSync(cfg, { recursive: true });
+  answer = undefined; boxPort = undefined; reads = 0;
   a = api('sbx_a'); b = api('sbx_b');
 });
 afterEach(() => {
@@ -59,13 +73,14 @@ async function start(s: { port?: number }): Promise<ChildProcess> {
   expect(pids()).toContain(p.pid!);
   return p;
 }
-/** A process with this command line, under the file name that earlier versions and ptxp use. */
-function named(...args: string[]): ChildProcess {
-  const script = join(home, 'wait.js');
+/** A process with this command line, in the file that earlier versions and ptxp use. */
+const named = (...args: string[]) => recorded('link-main.pid', ...args);
+function recorded(file: string, ...args: string[]): ChildProcess {
+  const script = join(home, args[0] === 'link' ? 'ptxp' : 'wait.js');
   writeFileSync(script, 'setInterval(() => {}, 1000)');
   const p = spawn(process.execPath, [script, ...args], { stdio: 'ignore' });
   started.push(p);
-  writeFileSync(join(cfg, 'link-main.pid'), String(p.pid));
+  writeFileSync(join(cfg, file), String(p.pid));
   return p;
 }
 
@@ -88,6 +103,8 @@ test('the link that attach starts in the background is for the box and API of at
   finally { process.argv[1] = script; for (const k of Object.keys(process.env)) if (!(k in was)) delete process.env[k]; Object.assign(process.env, was); }
   for (let i = 0; i < 200 && !(background = pids()[0]); i++) await Bun.sleep(50);
   expect([await running(a), await running(b)]).toEqual([false, true]);
+  // By id, so that it does not look the name up again.
+  expect(spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(background)], { encoding: 'utf8' }).stdout).toContain('box link sbx_b');
 }, 60_000);
 
 test('a link of an earlier version is reported as unknown, and stop ends it', async () => {
@@ -122,3 +139,65 @@ test('a process that took over the number is not a link and is left alone', asyn
   expect((await link(a, '--stop')).err).toContain('no link running');
   expect(other.exitCode).toBeNull();
 }, 60_000);
+
+test('a process that took over the number of a link of this version is not one either', async () => {
+  const file = pidFile(`http://127.0.0.1:${a.port}`, 'sbx_a').split('/').pop()!;
+  for (const args of [['something', 'else'], ['box', 'link', 'sbx_other']]) {
+    const other = recorded(file, ...args);
+    expect({ args, running: await running(a) }).toEqual({ args, running: false });
+    expect((await link(a, '--stop')).err).toContain('no link running');
+    expect(await Promise.race([gone(other), Bun.sleep(300)])).toBeUndefined();
+  }
+  await start(a);   // and it keeps no link from starting
+}, 60_000);
+
+test('a process whose command cannot be read is not stopped', async () => {
+  const was = process.env.HOME, url = `http://127.0.0.1:${a.port}`;
+  const other = recorded(pidFile(url, 'sbx_a').split('/').pop()!, 'something', 'else');
+  process.env.HOME = home;
+  try {
+    const found = links(url, { id: 'sbx_a', name: 'main' }, () => undefined);
+    expect(found.map((l) => [l.pid, l.serves])).toEqual([[other.pid!, 'unknown']]);
+    stopLink(found[0]!);
+  } finally { process.env.HOME = was; }
+  expect(await Promise.race([gone(other), Bun.sleep(300)])).toBeUndefined();
+}, 60_000);
+
+const refuse = (status: number, code: string) => () => Response.json({ error: 'refused', code }, { status });
+const freePort = () => new Promise<number>((done) => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address() as { port: number }; s.close(() => done(port)); }); });
+const open = (port: number) => new Promise<boolean>((done) => { const c = connect(port, '127.0.0.1', () => { c.destroy(); done(true); }).on('error', () => done(false)); });
+
+test('a link ends when its box is deleted, and frees its ports and its record', async () => {
+  boxPort = await freePort();
+  const p = await start(a);
+  for (let i = 0; i < 200 && !(await open(boxPort)); i++) await Bun.sleep(50);
+  expect(await open(boxPort)).toBe(true);
+  answer = refuse(404, 'sandbox_not_found');
+  const port = a.port; a.stop(true); a = Bun.serve({ port, fetch: () => refuse(404, 'sandbox_not_found')() }) as typeof a;   // drops the open sockets
+  // Its ports are used meanwhile, which must not end it early.
+  for (let i = 0; i < 600 && p.exitCode === null; i++) { await open(boxPort); await Bun.sleep(50); }
+  expect(p.exitCode).toBe(0);
+  expect(await open(boxPort)).toBe(false);
+  expect(pids()).toEqual([]);
+}, 60_000);
+
+test('a link outlives an outage and a refused key', async () => {
+  const p = await start(a);
+  for (const [status, code] of [[500, 'internal'], [401, 'unauthorized'], [404, 'not_found']] as const) {
+    answer = refuse(status, code);
+    const before = reads;
+    for (let i = 0; i < 400 && reads < before + 1; i++) await Bun.sleep(50);
+    expect(reads).toBeGreaterThan(before);
+  }
+  await Bun.sleep(200);
+  expect(p.exitCode).toBeNull();
+}, 60_000);
+
+test('only the API saying that this box is gone counts as deleted', () => {
+  const path = '/v1/sandboxes/sbx_a';
+  expect(boxGone(new ApiError(404, 'x', 'sandbox_not_found', undefined, path), 'sbx_a')).toBe(true);
+  for (const e of [
+    new ApiError(404, 'x', 'sandbox_not_found', undefined, '/v1/sandboxes/sbx_b'), new ApiError(404, 'x', 'not_found', undefined, path), new ApiError(404, 'x', undefined, undefined, path),
+    new ApiError(401, 'x', 'unauthorized', undefined, path), new ApiError(403, 'x', 'forbidden', undefined, path), new ApiError(503, 'x', 'sandbox_not_found', undefined, path), new ApiError(0, 'x', 'network'), new Error('sandbox_not_found'),
+  ]) expect(boxGone(e, 'sbx_a')).toBe(false);
+});

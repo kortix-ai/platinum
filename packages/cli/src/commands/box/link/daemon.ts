@@ -11,6 +11,7 @@ import { mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, w
 import { createServer, type Server, type Socket } from 'node:net';
 import { homedir, hostname, platform, userInfo } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
+import { ApiError } from '../../../client';
 import type { Ctx } from '../../../context';
 import { type Box, exec, getBox, wake } from '../api';
 import { AGENT_PORT, DEFAULT_POLICY, SECRET_PATH, type LinkPolicy, type LinkRequest } from './protocol';
@@ -148,44 +149,57 @@ function livePid(file: string): number | undefined {
   } catch { return undefined; }
 }
 
-/** A running link. `older`: an earlier version of this CLI started it for a box of this name and did not record which. */
-export interface Link { pid: number; file: string; older: boolean }
+/** The command line of a process, or undefined when this computer does not show it. */
+function commandOf(pid: number): string | undefined {
+  try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ').trim() || undefined; } catch { /* no /proc here */ }
+  return spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout?.trim() || undefined;
+}
+
+/** A link that serves this box (`this`), one that an earlier version of this CLI started for a box of this name without
+ *  recording which (`older`), or a live process whose command cannot be read, so that it may be no link (`unknown`). */
+export interface Link { pid: number; file: string; serves: 'this' | 'older' | 'unknown' }
 
 /** The links that serve this box, or can. Earlier versions, and `ptxp`, name the file by the box's name alone. */
-export function links(apiUrl: string, box: Linked): Link[] {
-  const out: Link[] = [];
-  const own = pidFile(apiUrl, box.id), pid = livePid(own);
-  if (pid) out.push({ pid, file: own, older: false });
-  const file = join(cfgDir(), `link-${box.name}.pid`), named = livePid(file);
-  if (!named) return out;
-  // The number can belong to an unrelated process by now, so its command has to be a link's.
-  const cmd = spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(named)], { encoding: 'utf8' }).stdout?.trim() ?? '';
-  if (/ box link( |$)/.test(cmd)) out.push({ pid: named, file, older: true });
-  else if (/ link( |$)/.test(cmd)) {
+export function links(apiUrl: string, box: Linked, command = commandOf): Link[] {
+  const own = pidFile(apiUrl, box.id), named = join(cfgDir(), `link-${box.name}.pid`);
+  return [own, named].flatMap((file): Link[] => {
+    const pid = livePid(file);
+    if (!pid) return [];
+    // A link that ended leaves its file, and its number can belong to any process by now: its command has to be a link's.
+    const cmd = command(pid);
+    if (cmd === undefined) return livePid(file) ? [{ pid, file, serves: 'unknown' }] : [];
+    const id = / link (sbx_\S+)/.exec(cmd)?.[1];
+    if (id && id !== box.id) return [];
+    if (/ box link( |$)/.test(cmd)) return [{ pid, file, serves: file === own || id ? 'this' : 'older' }];
+    if (!/ptxp\S*( .*)? link( |$)/.test(cmd)) return [];
+    if (file === own) return [{ pid, file, serves: 'this' }];
     // ptxp records the id of the box it serves.
-    try { if (readFileSync(join(cfgDir(), `link-${box.name}.id`), 'utf8').trim() === box.id) out.push({ pid: named, file, older: false }); } catch { /* not known to be this box's */ }
-  }
-  return out;
+    try { return readFileSync(join(cfgDir(), `link-${box.name}.id`), 'utf8').trim() === box.id ? [{ pid, file, serves: 'this' }] : []; } catch { return []; }
+  });
 }
+/** Stops a link; one that may be no link at all is left alone. */
 export function stopLink(l: Link): void {
+  if (l.serves === 'unknown') return;
   process.kill(l.pid);
   // Its own file only: ptxp locks and keeps the one named by the box's name.
-  if (l.older || l.file.includes('box-link-')) rmSync(l.file, { force: true });
+  if (l.serves === 'older' || l.file.includes('box-link-')) rmSync(l.file, { force: true });
 }
-/** True when a link already serves this box. An older one that may serve another box is stopped, for the caller to start
- *  this box's: two links to one box take its secret from each other. The other box's next attach starts its own. */
-export function linkedAlready(apiUrl: string, box: Linked): boolean {
-  const all = links(apiUrl, box);
-  if (all.some((l) => !l.older)) return true;
-  for (const l of all) stopLink(l);
-  return false;
+/** The link that keeps another from starting for this box. An older one that may serve another box is stopped instead:
+ *  two links to one box take its secret from each other. The other box's next attach starts its own. */
+export function linkInPlace(apiUrl: string, box: Linked): Link | undefined {
+  const all = links(apiUrl, box), stays = all.find((l) => l.serves === 'this') ?? all.find((l) => l.serves === 'unknown');
+  if (!stays) for (const l of all) stopLink(l);
+  return stays;
 }
+export const unknownLink = (l: Link) => `cannot tell whether process ${l.pid}, named in ${l.file}, is a link; if it is not, remove that file`;
 
-/** Starts `pt box link <name>` in the background unless one runs, with the profile and API of this command. */
+/** Starts `pt box link <id>` in the background unless one runs, with the profile and API of this command. */
 export function ensureLinkDaemon(ctx: Where, box: Linked): void {
-  if (linkedAlready(ctx.apiUrl, box)) return;
+  const stays = linkInPlace(ctx.apiUrl, box);
+  if (stays?.serves === 'unknown') process.stderr.write(`${unknownLink(stays)}. No link was started\n`);
+  if (stays) return;
   mkdirSync(cfgDir(), { recursive: true });
-  const child = spawn(process.execPath, [...process.execArgv, process.argv[1], 'box', 'link', box.name], {
+  const child = spawn(process.execPath, [...process.execArgv, process.argv[1], 'box', 'link', box.id], {
     detached: true, stdio: ['ignore', 'ignore', 'ignore'], env: { ...process.env, PLATINUM_PROFILE: ctx.profile, PLATINUM_API_URL: ctx.apiUrl, PT_LINK_DAEMON: '1' },
   });
   child.unref();
@@ -210,11 +224,21 @@ async function prepare(ctx: Ctx, box: Box): Promise<Transport> {
   return { base: String(e.url).replace(/\?.*$/, '').replace(/\/+$/, '').replace(/^http/, 'ws'), token: String(e.token), secret };
 }
 
+/** The API's own answer that this box is deleted, to a read of the box. Not another 404, a refused key, an outage or a
+ *  network error: the box can be there behind those. */
+export function boxGone(e: unknown, id: string): boolean {
+  return e instanceof ApiError && e.status === 404 && e.code === 'sandbox_not_found' && !!e.path?.endsWith(`/v1/sandboxes/${id}`);
+}
+
 export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
   const { default: WebSocket } = await import('ws');
   mkdirSync(cfgDir(), { recursive: true });
-  writeFileSync(pidFile(ctx.apiUrl, box0.id), String(process.pid));
-  let box = box0;
+  // Recorded before the box is woken, which can take minutes: a second terminal then finds this link.
+  const record = pidFile(ctx.apiUrl, box0.id);
+  writeFileSync(record, String(process.pid));
+  let box = await wake(ctx, box0);
+  let end!: () => void;
+  const deleted = new Promise<void>((r) => { end = r; });
   const policy = () => readPolicy();
   const portMap = new Map<number, number>();             // box port → local port
   const listeners = new Map<number, Server[]>();          // box port → servers
@@ -224,9 +248,10 @@ export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
   const forward = (boxPort: number) => {
     if (listeners.has(boxPort)) return;
     const onConn = (sock: Socket) => {
+      if (!t) { sock.destroy(); return; }   // between two connections to the box
       sock.setNoDelay(true);
       sock.pause();
-      const ws = new WebSocket(`${t!.base}/tcp?port=${boxPort}`, { headers: headers(), perMessageDeflate: false });
+      const ws = new WebSocket(`${t.base}/tcp?port=${boxPort}`, { headers: headers(), perMessageDeflate: false });
       ws.on('open', () => { sock.resume(); });
       sock.on('data', (d) => { if (ws.readyState === WebSocket.OPEN) ws.send(d); else ws.once('open', () => ws.send(d)); });
       ws.on('message', (d: Buffer) => sock.write(d));
@@ -266,6 +291,7 @@ export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
         if (!t) { box = await wake(ctx, await getBox(ctx, box.id)); t = await prepare(ctx, box); }
       } catch (e: any) {
         log(`link: ${e?.message ?? e}`);
+        if (boxGone(e, box.id)) return end();
         setTimeout(open, Math.min(30_000, 1000 * 2 ** Math.min(tries++, 5)));
         return;
       }
@@ -300,6 +326,9 @@ export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
   });
 
   log(`link to ${box.name} (${box.id})`);
-  await new Promise(() => {});
+  await deleted;
+  if (livePid(record) === process.pid) rmSync(record, { force: true });
+  log(`${box.name} was deleted: the link has ended`);
+  process.exit(0);   // frees the forwarded ports, and the other channel's retry
 }
 

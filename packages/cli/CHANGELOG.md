@@ -37,12 +37,15 @@
   on a terminal (not on Windows). It charges nothing itself. `pt billing packs` lists the packs.
 
 ### Fixed
-- Two profiles that each have a box called `main` each get their own `pt box link`. The second got none, while `--status` said it ran.
-  A link that an earlier version started is replaced by the next `pt box attach`; until then `--status` shows `running: null`
-  for it, and `--stop` stops it.
 - `-o yaml` writes control characters as escapes. A name with a terminal sequence in it used to reach the terminal as it was.
 - `-o yaml` quotes a string that YAML would read as something else, such as an empty one, `true` or `001`.
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
+- Ctrl-C, Ctrl-D or a closed pipe at a question ends the command there, with exit code 130 for Ctrl-C and 1 otherwise. It used
+  to exit 0, so a script took it as done.
+- Two profiles that each have a box called `main` each get their own `pt box link`. The second got none, while `--status` said it ran.
+  A link that an earlier version started is replaced by the next `pt box attach`; until then `--status` shows `running: null`
+  for it, and `--stop` stops it.
+- `pt box link` ends when its box is deleted. It used to ask for the box forever, and nothing could stop it.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.
