@@ -1,9 +1,12 @@
 import { defineCommand } from 'citty';
+import { randomUUID } from 'node:crypto';
+import { closeSync, linkSync, openSync, rmSync, writeFile } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { confirm, GLOBAL_ARGS, handler, noFlag, note } from '../util';
 import type { Ctx } from '../context';
 import { CliError } from '../context';
-import { render, termSafe, type Column } from '../output';
+import { paint, render, termSafe, type Column } from '../output';
 import { listing, readStrict, type Typed } from '../flags';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
@@ -105,6 +108,106 @@ const ledger = defineCommand({
   run: handler(async (ctx, args) => {
     const limit = rowLimit(args.limit);
     render(await ctx.client.get('/v1/billing/ledger', limit === undefined ? undefined : { limit }), ctx.output);
+  }),
+});
+
+/** A count of invoices, in decimal digits. The API reads anything else as if the flag were not there, and moves a
+ *  number that is too high down to its maximum, so either one would show a page nobody asked for. */
+function pageFlag(flag: 'limit' | 'offset', typed: string | undefined, min: number, max: number): number | undefined {
+  if (typed === undefined || (flag === 'limit' && typed === '')) return undefined;
+  const n = /^\d+$/.test(typed) ? Number(typed) : NaN;
+  if (!(n >= min && n <= max)) throw new CliError(`--${flag} must be a whole number from ${min} to ${max}, in digits`, `e.g. --${flag} 10`);
+  return n;
+}
+const MAX_OFFSET = 100_000;
+
+const INVOICE_COLS: Column[] = [
+  { key: 'id' }, { key: 'number' }, { key: 'issued', get: (r) => r.issued_at && String(r.issued_at).slice(0, 10) },
+  { key: 'type' }, { key: 'status' },
+  { key: 'due', get: (r) => money(r.amount_due_usd, r.currency) }, { key: 'paid', get: (r) => money(r.amount_paid_usd, r.currency) },
+];
+const money = (n: unknown, currency: unknown) => `${Number(n).toFixed(2)} ${String(currency ?? 'usd').toUpperCase()}`;
+const invoices = defineCommand({
+  meta: { name: 'invoices', description: 'List invoices, newest first (owner/admin only).' },
+  args: {
+    ...GLOBAL_ARGS,
+    limit: { type: 'string', empty: true, description: 'Max rows (default 10, max 100)' },
+    offset: { type: 'string', description: 'Rows to skip (max 100000)' },
+  },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get('/v1/billing/invoices', { limit: pageFlag('limit', args.limit, 1, 100), offset: pageFlag('offset', args.offset, 0, MAX_OFFSET) });
+    // Whoever has one of these links can open the invoice, so they stay out of the output.
+    const rows = r.invoices.map(({ hosted_url: _page, pdf_url: _pdf, ...row }: any) => row);
+    if (ctx.output !== 'table') return render({ ...r, invoices: rows }, ctx.output);
+    render(rows, ctx.output, INVOICE_COLS);
+    const next = r.offset + rows.length;
+    if (r.has_more) note(ctx, `showing ${rows.length} of ${r.total}${next <= MAX_OFFSET ? `; next page: --offset ${next}` : ''}`);
+  }),
+});
+
+/** Writes a new file, all of it or nothing, also when it is stopped halfway. On macOS and Linux only its owner can read it;
+ *  Windows ignores the mode, and the folder decides. link() is what
+ *  refuses a name that is taken, a symlink too, so nothing is followed or replaced even when the name appears meanwhile. */
+async function writeNew(file: string, data: Buffer): Promise<void> {
+  const part = join(dirname(file), `.pt-${randomUUID()}.part`);
+  let fd: number | undefined;   // set once `part` is this run's own file, which is all that may be removed
+  const clean = () => { if (fd !== undefined) { closeSync(fd); rmSync(part, { force: true }); fd = undefined; } };
+  const onInt = () => { clean(); process.exit(130); }, onTerm = () => { clean(); process.exit(143); };
+  process.on('SIGINT', onInt).on('SIGTERM', onTerm);
+  try {
+    fd = openSync(part, 'wx', 0o600);
+    // Not the Sync one: a signal is only heard while this waits.
+    await new Promise<void>((res, rej) => writeFile(fd!, data, (e) => (e ? rej(e) : res())));
+    linkSync(part, file);
+  } catch (e: any) {
+    if (e.code === 'EEXIST') throw new CliError(`${termSafe(file)} exists already, so nothing was written`, 'choose another file with --out');
+    throw new CliError(`${termSafe(file)} could not be written: ${e.code ?? e.message}`, 'choose another file with --out');
+  } finally {
+    clean();
+    process.off('SIGINT', onInt).off('SIGTERM', onTerm);
+  }
+}
+
+/** The body, unless it is not a PDF or looks cut off. That catches the usual cuts and proves nothing more: a file can pass
+ *  and still be incomplete. With the announced length, an end marker near the end is enough, so that a good invoice is not
+ *  refused for what follows its marker. Without it, the marker has to be the end. */
+async function readPdf(res: Response, id: string, page: string): Promise<Buffer> {
+  const pdf = await res.arrayBuffer().then((b) => Buffer.from(b), () => null);   // the connection broke
+  // An invoice with no PDF redirects to its web page instead.
+  if (pdf && res.status === 200 && pdf.length >= 5 && pdf.toString('latin1', 0, 5) !== '%PDF-') {
+    throw new CliError(`${id} has no PDF, so nothing was written`, `its web page is in the dashboard: ${page}`);
+  }
+  // The length is that of what was sent, so it says nothing about a body that came compressed.
+  const length = res.headers.get('content-encoding') ? null : res.headers.get('content-length');
+  const end = pdf?.toString('latin1', Math.max(pdf.length - 1024, 0)) ?? '';
+  const looksWhole = length === null ? /%%EOF[\s\0]*$/.test(end) : Number(length) === pdf?.length && end.includes('%%EOF');
+  if (!pdf || res.status !== 200 || !looksWhole) {
+    throw new CliError(`the PDF of ${id} did not arrive whole, so nothing was written`, 'run it again');
+  }
+  return pdf;
+}
+
+// The route redirects to a link that works now; the one the API stores goes stale. The key goes to the API
+// alone: fetch drops it when a redirect leaves the origin.
+const invoicePdf = defineCommand({
+  meta: { name: 'invoice-pdf', description: 'Save an invoice\'s PDF as a new file (owner/admin only).' },
+  args: {
+    ...GLOBAL_ARGS,
+    // Not `id`: that name is held to 128 characters, and the API takes longer ones here.
+    invoice: { type: 'positional', required: true, description: 'Invoice id (in_…), from `pt billing invoices`' },
+    out: { type: 'string', description: 'File to write, which must not exist yet (default <invoice id>.pdf). On Windows it takes the permissions of its folder' },
+  },
+  run: handler(async (ctx, args) => {
+    const id: string = args.invoice;
+    if (!/^in_[A-Za-z0-9]{1,255}$/.test(id)) throw new CliError('an invoice id is in_ and then letters and digits', '`pt billing invoices` lists them');
+    if (args.out === '-') throw new CliError('--out writes to a file, not to stdout', 'name one, e.g. --out invoice.pdf');
+    const res = await ctx.client.getResponse(`/v1/billing/invoices/${id}/pdf`);
+    const pdf = await readPdf(res, id, `${ctx.webUrl}/dashboard#billing`);
+    const file: string = args.out ?? `${id}.pdf`;
+    await writeNew(file, pdf);
+    if (process.platform === 'win32') note(ctx, 'on Windows the folder decides who can read this file, so keep it in a private one');
+    if (ctx.output !== 'table') return render({ id, file, bytes: pdf.length }, ctx.output);
+    note(ctx, paint.green('✓') + ` wrote ${termSafe(file)}`);
   }),
 });
 
@@ -272,8 +375,8 @@ const buy = defineCommand({
 });
 
 const billingCommand = defineCommand({
-  meta: { name: 'billing', description: 'View billing account, usage, ledger, and limits, and buy credits.' },
-  subCommands: { account, usage, ledger, limits, packs, buy },
+  meta: { name: 'billing', description: 'View billing account, usage, ledger, invoices, and limits, and buy credits.' },
+  subCommands: { account, usage, ledger, invoices, 'invoice-pdf': invoicePdf, limits, packs, buy },
 });
 
 /** `billing` in the list of `pt`'s commands (../flags.ts). */
