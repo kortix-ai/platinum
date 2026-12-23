@@ -23,6 +23,9 @@
   `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
   (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and
   `pt runner caches ls|rm <tag>`. `pt runner ssh` also takes a runner's own id.
+- `pt runner runs` lists the GitHub Actions runs on Platinum Runners, by `--status`, `--repo`, `--branch`, `--workflow`,
+  `--label`, `--search` and `--range`; `--jobs` lists single jobs and `pt runner runs <run>` shows one run and its jobs.
+  `pt runner logs <job>` prints a finished job's log, and `--grep` only the lines that match.
 - `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
 - `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new

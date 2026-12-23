@@ -13,6 +13,8 @@
 // /v1/runners/vms/:sandboxId/shell, runners/debugShell.ts: org owner or admin,
 // sandboxes:write, VM running) and says which region's API serves its
 // terminal. The attach is the sandbox terminal itself.
+//
+// What GitHub Actions jobs did is in runnerRuns.ts.
 import { defineCommand } from 'citty';
 import { readFileSync } from 'node:fs';
 import {
@@ -24,19 +26,7 @@ import { paint, render, termSafe, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
 import { openTerminal, execCommand } from './sandbox';
 import { repeated } from './volume';
-
-/** A GitHub job id from a plain id, a GitHub job URL (…/actions/runs/<run>/job/<job>) or a URL with ?job=<id>. */
-export function parseJobRef(arg: string): number | null {
-  const s = arg.trim();
-  if (/^\d+$/.test(s)) return Number(s);
-  const gh = /\/actions\/runs\/\d+\/job\/(\d+)(?:[/?#]|$)/.exec(s);
-  if (gh) return Number(gh[1]);
-  try {
-    const q = new URL(s).searchParams.get('job');
-    if (q && /^\d+$/.test(q)) return Number(q);
-  } catch { /* not a URL */ }
-  return null;
-}
+import { logs, parseJobRef, runs } from './runnerRuns';
 
 export type RunnerVm = { sandbox_id: string | null; job_id: number | string | null; state: string; repo: string; label: string };
 
@@ -331,6 +321,15 @@ const caches = defineCommand({
 });
 
 export const runnerCommand = defineCommand({
-  meta: { name: 'runner', description: 'Platinum Runners: CI runner VMs on demand, and shells into GitHub Actions jobs.' },
-  subCommands: { create, run, ssh, finish, rm, delete: rm, caches },
+  meta: { name: 'runner', description: 'Platinum Runners: CI runner VMs on demand, and the GitHub Actions jobs that ran on them.' },
+  subCommands: {
+    create,
+    run,
+    ssh,
+    finish,
+    rm, delete: rm,
+    caches,
+    runs,
+    logs,
+  },
 });

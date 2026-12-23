@@ -1,6 +1,7 @@
 // pt runner ssh: which job a reference names, and which VM took it.
 import { describe, expect, test } from 'bun:test';
-import { parseJobRef, vmForJob, type RunnerVm } from '../src/commands/runner';
+import { vmForJob, type RunnerVm } from '../src/commands/runner';
+import { parseJobRef } from '../src/commands/runnerRuns';
 
 describe('parseJobRef', () => {
   test('a plain id', () => expect(parseJobRef(' 61234567890 ')).toBe(61234567890));

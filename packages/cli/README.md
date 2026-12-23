@@ -47,6 +47,7 @@ pt sandbox get <id> -o yaml     # YAML
 | `pt vol …` | volumes: named, versioned filesystems you mount into sandboxes or onto your machine (`pt vol mount`) |
 | `pt browser create/list/get/pause/resume/cdp-url/rm` | headless Chromium over CDP (the CDP URL is a credential) |
 | `pt runner create/run/ssh/finish/rm` · `pt runner caches ls/rm` | CI runner VMs with named caches and a hard lifetime |
+| `pt runner runs` · `pt runner logs <job>` | the GitHub Actions runs on Platinum Runners, and a job's log |
 | `pt auth oidc exchange` · `pt auth oidc trusts …` | log in from CI with the job's OIDC token |
 | `pt secret …` | org secrets the egress proxy spends on a sandbox's behalf |
 | `pt template list/get/rm` | VM templates |
