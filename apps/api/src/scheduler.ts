@@ -1732,7 +1732,7 @@ function placementArgs(req: ScheduleRequest) {
   // Snapshot once per placement (read before the query; a stale ms is harmless —
   // placement only reorders on it). Flag default off → null → inert. See the
   // ORDER BY key and placement.prefer_polling_hosts in config.ts.
-  const pollingHostIds = cfgBool(K.PREFER_POLLING_HOSTS) ? waitingHostIds() : null;
+  const pollingHostIds = cfgBool(K.PREFER_POLLING_HOSTS) ? waitingHostIds(cfgNumber(K.REPOLL_GRACE_MS)) : null;
   const preferRamLine = req.preferYieldsAtRamLine ? cfgNumber(K.VOLUME_AFFINITY_RAM_LINE_PCT) / 100 : null;
   return {
     gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured,
