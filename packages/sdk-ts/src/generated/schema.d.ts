@@ -496,6 +496,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdMetrics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/vms/{vm}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdVmsVmLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/oidc/trusts": {
         parameters: {
             query?: never;
@@ -856,6 +904,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1RunnersCaches"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/runners/jobs/{id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1RunnersJobsIdLogs"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1520,6 +1584,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/auth/orgs/current": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["patchV1AuthOrgsCurrent"];
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/env": {
         parameters: {
             query?: never;
@@ -1550,6 +1630,38 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["patchV1TemplatesId"];
+        trace?: never;
+    };
+    "/v1/apps/{id}/exec": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsIdExec"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/vms/{vm}/exec": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsIdVmsVmExec"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/auth/oidc/exchange": {
@@ -7159,6 +7271,131 @@ export interface operations {
             };
         };
     };
+    getV1AppsIdLogs: {
+        parameters: {
+            query?: {
+                lines?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        logs: string;
+                        exit_code?: number;
+                        /** @description The VM this is of. */
+                        vm: string;
+                        /** @description How many more VMs serve the app. */
+                        other_vms: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1AppsIdMetrics: {
+        parameters: {
+            query?: {
+                range?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        points: {
+                            /** @description Epoch seconds. */
+                            t: number;
+                            /** @description Percent of a VM's CPU, averaged over the VMs that ran. */
+                            cpu_pct: number | null;
+                            /** @description Memory in use, added up over the VMs that ran. */
+                            mem_mb: number | null;
+                            /** @description How many VMs the memory is of; absent on points from before this was kept. */
+                            vms?: number;
+                            /** @description What those VMs could hold together. Read this point's mem_mb against it; absent on points from before this was kept. */
+                            mem_limit_mb?: number | null;
+                        }[];
+                        /** @description What the VMs that run now can hold together. */
+                        mem_limit_mb: number | null;
+                        /** @description How many VMs run now. */
+                        vms: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1AppsIdVmsVmLogs: {
+        parameters: {
+            query?: {
+                lines?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        logs: string;
+                        exit_code?: number;
+                        /** @description The VM this is of. */
+                        vm: string;
+                        /** @description How many more VMs serve the app. */
+                        other_vms: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1AuthOidcTrusts: {
         parameters: {
             query?: never;
@@ -7321,6 +7558,8 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /** @description The regions missing from this list, comma-separated. Absent when every region asked gave a usable answer. */
+                    "x-pt-unavailable-regions"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -7328,7 +7567,7 @@ export interface operations {
                         rows: components["schemas"]["Browser"][];
                         total: number;
                         has_more: boolean;
-                        /** @description Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its browsers are missing from this page; the x-pt-unavailable-regions header names the same regions. */
+                        /** @description Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` gave no usable answer, so its browsers are missing from this page; the x-pt-unavailable-regions header names the same regions. */
                         regions?: {
                             /** @description The other regions asked, besides the one that served the request. */
                             asked: string[];
@@ -8399,6 +8638,110 @@ export interface operations {
             };
         };
     };
+    getV1RunnersJobsIdLogs: {
+        parameters: {
+            query?: {
+                format?: "text";
+                tail?: 0 | 1;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    /** @description With `format=text`: the part of the log the answer holds. */
+                    "x-log-kept"?: "all" | "head" | "tail";
+                    /** @description With `format=text`: `true` when the log is longer than the answer; absent when it is whole. */
+                    "x-log-truncated"?: "true";
+                    /** @description With `format=text`: a file name for the log, shown inline. */
+                    "content-disposition"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        job_id: number;
+                        run_id: number;
+                        repo: string;
+                        name: string;
+                        conclusion?: string | null;
+                        html_url?: string | null;
+                        /** Format: date-time */
+                        completed_at?: string | null;
+                        bytes: number;
+                        /** @description True when the log is longer than the answer holds. */
+                        truncated: boolean;
+                        /**
+                         * @description The part of the log `text` holds.
+                         * @enum {string}
+                         */
+                        kept: "all" | "head" | "tail";
+                        /** Format: date-time */
+                        fetched_at: string;
+                        text: string;
+                    };
+                    "text/plain": string;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     getV1RunnersLive: {
         parameters: {
             query?: {
@@ -8437,6 +8780,7 @@ export interface operations {
                 state?: string;
                 runtime?: string;
                 worker?: string;
+                name?: string;
             };
             header?: never;
             path?: never;
@@ -8447,6 +8791,8 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /** @description The regions missing from this list, comma-separated. Absent when every region asked gave a usable answer. */
+                    "x-pt-unavailable-regions"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -8456,7 +8802,25 @@ export interface operations {
                         offset?: number;
                         limit?: number;
                         has_more?: boolean;
-                    };
+                        /** @description Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` gave no usable answer, so its sandboxes are missing from this page; the x-pt-unavailable-regions header names the same regions. */
+                        regions?: {
+                            /** @description The other regions asked, besides the one that served the request. */
+                            asked: string[];
+                            unavailable: {
+                                region: string;
+                                error: string;
+                            }[];
+                        };
+                    } | components["schemas"]["SandboxState"][];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -10739,6 +11103,84 @@ export interface operations {
             };
         };
     };
+    patchV1AuthOrgsCurrent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The new name. The slug does not change. */
+                    name: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        name: string;
+                        slug: string;
+                        /** @description The name this call replaced. */
+                        previous_name: string;
+                        /** @description Your role: `owner` or `admin`. A member with several roles has them separated by commas, such as `owner,admin`. */
+                        my_role: string;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     patchV1SandboxesIdEnv: {
         parameters: {
             query?: never;
@@ -10803,6 +11245,117 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1AppsIdExec: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The program and its arguments. Not a shell line: for one, ["sh", "-c", line]. */
+                    cmd: string[];
+                    cwd?: string;
+                    env?: {
+                        [key: string]: string;
+                    };
+                    /** @default 30000 */
+                    timeout_ms?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description -1 when it has none. */
+                        exit_code: number;
+                        stdout: string;
+                        stderr: string;
+                        duration_ms: number;
+                        truncated: boolean;
+                        timed_out?: boolean;
+                        error?: string;
+                        /** @description The VM this is of. */
+                        vm: string;
+                        /** @description How many more VMs serve the app. */
+                        other_vms: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1AppsIdVmsVmExec: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                vm: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The program and its arguments. Not a shell line: for one, ["sh", "-c", line]. */
+                    cmd: string[];
+                    cwd?: string;
+                    env?: {
+                        [key: string]: string;
+                    };
+                    /** @default 30000 */
+                    timeout_ms?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description -1 when it has none. */
+                        exit_code: number;
+                        stdout: string;
+                        stderr: string;
+                        duration_ms: number;
+                        truncated: boolean;
+                        timed_out?: boolean;
+                        error?: string;
+                        /** @description The VM this is of. */
+                        vm: string;
+                        /** @description How many more VMs serve the app. */
+                        other_vms: number;
+                    };
+                };
             };
             /** @description Unauthorized */
             401: {

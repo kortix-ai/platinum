@@ -21,9 +21,11 @@
 // (db/lostBackends.ts). This pass is the backstop, and it covers what no client
 // saw: a process that died, a socket that stayed open with nothing on it.
 //
-// Only backends whose application_name starts with platinum-cp (every pool in
-// db/client.ts names itself so): never a migration, an operator's psql, or
-// another service.
+// Only backends whose application_name starts with platinum-cp: every pool in
+// db/client.ts names itself so and closes a connection after 30 s idle. A
+// connection that legitimately stays idle by design must not carry that prefix
+// (the db-wake LISTEN session in dbWake.ts is platinum-listen). Never a
+// migration, an operator's psql, or another service.
 //
 // Two live switches, read on every pass so neither needs a restart:
 //   db.zombie_reaper_enabled (default on): the whole reaper.
@@ -115,7 +117,7 @@ export async function reapZombieBackends(
         backends: rows.slice(0, 20).map((r) => ({
           pid: r.pid,
           pool: /^platinum-cp-\d+$/.test(r.app) ? 'req'
-            : r.app.match(/^platinum-cp-(ctl|bg|admin|billing|blockers|catalog|global|live|prewarm|requests|retention|spendguard|status|sweep|usage|vol-loops)-\d+$/)?.[1] ?? 'other',
+            : r.app.match(/^platinum-cp-(ctl|ctl-vms|bg|admin|billing|blockers|catalog|global|live|prewarm|requests|retention|spendguard|status|sweep|usage|vol-loops)-\d+$/)?.[1] ?? 'other',
           state: r.state, wait_event: r.wait_event, age_s: r.age_s, connection_s: r.connection_s,
           wrote: r.wrote, terminated: r.terminated,
         })),

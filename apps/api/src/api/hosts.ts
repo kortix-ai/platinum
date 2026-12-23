@@ -58,7 +58,7 @@ import {
 } from '../orgSecrets/lease';
 import { KeyEvents, recordKeyEvents } from '../orgSecrets/keyFailover';
 import { egressPayload } from './network';
-import { armWork, waitsDisabled, wakeHost } from '../commandWake';
+import { armWork, markAnswered, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
@@ -75,6 +75,7 @@ import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
 import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled, completePipelinedEnabled, completePipelinedCloneEnabled, completePipelinedOrgs } from '../config';
+import { templatePresenceSql } from '../hostTemplatePresence';
 import { takeBootHint } from '../bootOrgHint';
 import type { ExecRoutePrime } from './sandboxes';
 import { importOnce } from '../importOnce';
@@ -1501,11 +1502,12 @@ async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
 async function materializedTemplateDirs(hostId: string, dirs: string[]): Promise<Set<string>> {
   const unique = [...new Set(dirs)];
   if (!unique.length) return new Set();
+  const presence = templatePresenceSql(sql`h.metadata`, sql`h.template_presence`);
   const rows = await db.execute<{ name: string }>(sql`
     SELECT p->>'name' AS name
       FROM ${hosts} h,
-           jsonb_array_elements(CASE WHEN jsonb_typeof(h.metadata->'templatePresence'->'templates') = 'array'
-                                     THEN h.metadata->'templatePresence'->'templates' ELSE '[]'::jsonb END) p
+           jsonb_array_elements(CASE WHEN jsonb_typeof(${presence}->'templates') = 'array'
+                                     THEN ${presence}->'templates' ELSE '[]'::jsonb END) p
      WHERE h.id = ${hostId}
        AND p->'hasRootfs' = 'true'::jsonb
        AND p->>'name' IN (${sql.join(unique.map((d) => sql`${d}`), sql`, `)})`);
@@ -2064,6 +2066,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           diskTotalGb:     sql`GREATEST(EXCLUDED.disk_total_gb, COALESCE(${hosts.dataDiskTotalGb}, 0))`,
           lastHeartbeat:   new Date(),
           metadata:        md as any,
+          // The re-install replaces metadata, presence included; so too the presence a flag-on
+          // beat kept in its own column (hostTemplatePresence.ts). The first beat reports it again.
+          templatePresence: null,
         },
       });
       return c.json({ id });
@@ -2579,6 +2584,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const [cur] = await db.select({ md: sql<Record<string, unknown> | null>`${hosts.metadata} - 'templatePresence'` })
         .from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
+      let presenceToColumn = false;
       if (body.agentInstanceId !== undefined) md.agentInstanceId = body.agentInstanceId;
       if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
       // Heartbeat-owned and able to go down: a rolled-back agent omits it.
@@ -2740,8 +2746,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.ioPressurePct !== undefined) md.io_pressure_pct = Math.round(body.ioPressurePct * 100) / 100;
       // Template-presence snapshot. Stamped with its own timestamp so the
       // dashboard can dim stale entries (e.g. if host stopped reporting).
+      // With flags.host_template_presence_column it goes to its own column and
+      // leaves metadata in this same UPDATE; without, into metadata, clearing the
+      // column, so one of the two holds it (hostTemplatePresence.ts).
       if (body.templatePresence !== undefined) {
-        md.templatePresence    = body.templatePresence;
+        if (cfgBool(K.HOST_TEMPLATE_PRESENCE_COLUMN)) {
+          upd.templatePresence = body.templatePresence;
+          presenceToColumn = true;
+        } else {
+          md.templatePresence = body.templatePresence;
+          upd.templatePresence = null;
+        }
         md.templatePresenceAt  = new Date().toISOString();
       }
       // Snapshot-template inventory (warm-pool readiness). Drives
@@ -2800,6 +2815,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Keys this beat deliberately REMOVED (the cgroup-isolation uncordon path
       // above strips its own keys). Those must be subtracted, not merged.
       const removed = Object.keys(before).filter((k) => !(k in md));
+      // `before` never holds templatePresence (read without it): a beat that moved it to its column removes it here.
+      if (presenceToColumn) removed.push('templatePresence');
       if (removed.length || Object.keys(changed).length) {
         let expr = sql`COALESCE(metadata, '{}'::jsonb)`;
         for (const k of removed) expr = sql`${expr} - ${k}::text`;
@@ -3492,6 +3509,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       restoreNetFastVerify: cfgBool(K.RESTORE_NET_FAST_VERIFY),
       // flags.guest_kvm: the guest baseline loads the CPU's kvm module, so /dev/kvm exists where svm or vmx does.
       guestKvm: cfgBool(K.GUEST_KVM),
+      // flags.snapshot_warm_capture: a user snapshot gets a memory image of its disk, and a create from it restores that.
+      snapshotWarmCapture: cfgBool(K.SNAPSHOT_WARM_CAPTURE),
       // Sandbox ids whose scratch file this host should delete; absent when it
       // did not report or the reconcile failed (absent = no opinion).
       ...(scratchDrop === undefined ? {} : { scratchDrop }),
@@ -3619,6 +3638,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // in-process, so a command enqueued by the other blue-green colour never signals
           // us. The timeout IS the correctness backstop; the wakeup is only the fast path.
           const out = c.req.raw.signal?.aborted ? [] : await claim();
+          // The agent asks again the moment this answer lands: count it as polling
+          // from now (the claim above can take a while), not from when the wait ended.
+          if (!c.req.raw.signal?.aborted) markAnswered(id);
           controller.enqueue(new TextEncoder().encode(answer(out as any[], true)));
         } catch {
           // Any failure mid-wait yields an empty batch rather than a torn body: the agent

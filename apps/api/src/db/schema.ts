@@ -457,6 +457,9 @@ export const hosts = pgTable('hosts', {
   lastHeartbeat: timestamp('last_heartbeat', { withTimezone: true }).notNull(),
   agentVersion: text('agent_version'),
   metadata: jsonb('metadata').$type<{ dataRoot?: string; gpuTotal?: number; agentInstanceId?: string; agentInstanceRegisteredAt?: string }>().default({}),
+  // The heartbeat's templatePresence, out of metadata (hostTemplatePresence.ts,
+  // flags.host_template_presence_column). NULL until a beat writes it with the flag on.
+  templatePresence: jsonb('template_presence'),
   gpuTotal: integer('gpu_total').notNull().default(0),
   gpuAllocated: integer('gpu_allocated').notNull().default(0),
   // Provider provenance — populated by host-agent at /register time from its

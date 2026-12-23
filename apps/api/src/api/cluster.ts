@@ -16,6 +16,7 @@ import { db } from '../db/client';
 import { inGlobalHalf, type DbTx } from '../db/global';
 import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
 import { hosts, hostBootstrapTokens, sandboxes, apiKeys } from '../db/schema';
+import { metadataWithPresence } from '../hostTemplatePresence';
 import { sha256Hex } from '../crypto';
 import { migrationCompatReason } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -372,7 +373,10 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              extract(epoch from now() - h.last_heartbeat)::int AS hb_age_s
         FROM ${hosts} h
        ORDER BY h.region, h.zone, h.created_at
-    `) as any[]).map((h) => ({ ...h, gpus: hostGpus(h.metadata) }));
+    `) as any[]).map(({ template_presence, ...h }) => ({
+      // metadata.templatePresence as before, wherever the host's last presence beat put it (hostTemplatePresence.ts).
+      ...h, metadata: metadataWithPresence(h.metadata, template_presence), gpus: hostGpus(h.metadata),
+    }));
     // ?regions=all — the whole fleet, not just this region's hosts. `hosts` is
     // a regional table, so without this an operator on one control plane is
     // looking at part of the fleet and cannot tell (regionFanout.ts). Regions

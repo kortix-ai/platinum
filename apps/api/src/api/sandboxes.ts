@@ -148,6 +148,9 @@ import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResi
 const TEMPLATE_COPY_RETRY_AFTER_S = 15;
 import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFanout';
 import { regionalCreate } from '../regionalCreate';
+import { withFencedNativeCreate, fencedNativeIdentity, fencedNativeActor } from '../fencedNativeCreate';
+import { lockRegionalCreate, recordRegionalCreate } from '../regionalCreateFence';
+import type { DbTx } from '../db/global';
 import { trackCreateCommit } from '../createCommit';
 import type { ServiceMetadata } from '../compat/core/dispatch';
 import { browserPreferHostIds } from '../browsers/preferHosts';
@@ -5465,8 +5468,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   })
 
   // A `runner` body is the wrapper's (runners/apiRunner.ts): it becomes an ordinary create body, and the create below is unchanged.
-  .post('/', (c) => withRunnerCreate(c, async () => {
+  .post('/', (c) => withFencedNativeCreate(c, () => withRunnerCreate(c, async () => {
     const auth = c.get('auth');
+    const fencedCreate = fencedNativeIdentity(c.req.raw);
     // Where this create's point of no return is (createCommit.ts): a database
     // failure before it answers 503 `retryable: true`, one after it does not.
     // The sandbox row is written only in the spawn transaction below, or taken
@@ -5499,7 +5503,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // apiKeyId ?? userId ?? 'org': keys are per-ACTOR, never org-wide. See the
     // sandboxIdempotencyKeys comment in db/schema.ts.
-    const actorKey = idemActorKey(auth);
+    const actorKey = fencedCreate ? fencedNativeActor(fencedCreate) : idemActorKey(auth);
     // Reject an oversized body before parsing it, so a single 100 MiB JSON
     // payload can never be turned into a JS object for the GC to walk. The
     // global Bun cap is the outer safety net; this is the inner one.
@@ -5557,6 +5561,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The caller's reserved keys are gone (stripReservedMetadata); a service's go back on.
     const serviceMeta = serviceMetadataOf(c);
     if (serviceMeta) raw.metadata = { ...raw.metadata, ...serviceMeta };
+    // The winning coordinator's placement is immutable across template moves.
+    if (fencedCreate && fencedCreate.ownerRegion !== 'single') raw.region = fencedCreate.ownerRegion;
     // A browser's maximum run time (browsers/lifetimeKey.ts): kept only on the browsers service's create.
     const lifetime = serviceMeta ? serviceLifetime(createJson) : null;
     // A starting browser's billing hold rides on its watermark (billingHold.ts), not its metadata.
@@ -6350,7 +6356,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Mark this gen as in-use so the seed-baker keeps its warm snapshot baked
     // (use-driven resolution; see seedBaker DYNAMIC_*). Fire-and-forget — never
     // gate the spawn on it. Throttled twice: see bumpTemplateLastUsed.
-    bumpTemplateLastUsed(tpl.id);
+    if (!fencedCreate) bumpTemplateLastUsed(tpl.id);
 
     // Spec defaulting: if the caller didn't send cpu/ram_mb/disk_gb, prefer
     // the WARM-POOL spec for this template name above the template's own
@@ -6589,7 +6595,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // still a 409 — `replicating` with a retry hint — and the same request
       // succeeds once the copy lands. Only a control plane that cannot copy
       // (legacy template, or it lacks one of the buckets) keeps the old answer.
-      const auto = requestResidency(
+      const auto = fencedCreate ? 'unavailable' : requestResidency(
         { id: tpl.id, manifestS3Key: tpl.manifestS3Key ?? null, manifestS3Bucket: tpl.manifestS3Bucket ?? null, region: tpl.region ?? null },
         residency,
       );
@@ -6943,7 +6949,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // is its own outage.
     let reconcileRetriesLeft = 1;
     // One more admission after pooled browsers made room (browsers/service.ts evictPooledFor), below.
-    let poolEvictionsLeft = 1;
+    let poolEvictionsLeft = fencedCreate ? 0 : 1;
 
     const inflightExceeded = (inflight: number, cap: number) =>
       c.json({ error: `too many starts in flight (${inflight}/${cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight, cap }, 429);
@@ -6957,7 +6963,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
     // Decided once per request, so the in-flight admission below and the lock
     // decision inside the transaction (and its retries) always agree.
-    const skipSpawnLock = auth.role !== 'admin' && shouldSkipSpawnLock(auth.orgId);
+    const skipSpawnLock = !fencedCreate && auth.role !== 'admin' && shouldSkipSpawnLock(auth.orgId);
 
     // THE IN-FLIGHT CAP WHEN THE SPAWN LOCK IS SKIPPED. The in-transaction count
     // below is only race-free under the per-org lock: without it, concurrent
@@ -7117,7 +7123,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A create that does not commit gives the reservation back (below and in
     // the finally); one a crash strands is reclaimed by the reconciler, which
     // recomputes every host's allocation from its live sandboxes each cycle.
-    const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !tpl.hostId;
+    const reserveEarly = !fencedCreate && cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !tpl.hostId;
     // Plain required block mounts and optional share "node" requests on block
     // volumes (they run private) skip consulting the placed host. The
     // unchanged pass still owns its child scope, timeout probes, writer locks
@@ -7285,6 +7291,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       return pipelinedTransaction(db, spawnBody(async (tx: any) => {
       timing.mark('slot_begin');
+      if (fencedCreate) {
+        const fence = await lockRegionalCreate({
+          select: tx.select.bind(tx), insert: tx.insert.bind(tx), update: tx.update.bind(tx),
+        } satisfies Pick<DbTx, 'select' | 'insert' | 'update'>, fencedCreate);
+        if (fence.resourceId) {
+          outcome = { kind: 'replay', sandboxId: fence.resourceId, stored: null };
+          return;
+        }
+      }
       const firstSpawnAttempt = ++spawnAttempts === 1;
       let openingKey: any[] | undefined;
       if (overlapKeyGates && !terminalGates) {
@@ -8252,6 +8267,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           read.catch(() => {}); // create failure/retry may never consume it
         }
       };
+      if (fencedCreate) {
+        // Both pointer and immutable original outward body precede the enqueue
+        // that dispatches terminal COMMIT. Never move this into its commit tail.
+        const region = effectiveRegion ?? publicRegionForDatacenter(hostRow?.region ?? null);
+        const response = { id: sbxId, name: body.name ?? null, state: 'provisioning', host_id: placement.hostId,
+          via: useRestore ? 'restore' : 'cold-boot', region, api_url: apiOriginForRegion(region),
+          pool: reqPool, pool_fallback: reqPoolFallback, placed_pool: hostRow?.pool ?? placement.pool ?? null };
+        await tx.update(sandboxIdempotencyKeys).set({ response }).where(and(
+          eq(sandboxIdempotencyKeys.orgId, auth.orgId), eq(sandboxIdempotencyKeys.actorKey, actorKey), eq(sandboxIdempotencyKeys.key, fencedCreate.key)));
+        await recordRegionalCreate({ select: tx.select.bind(tx), insert: tx.insert.bind(tx), update: tx.update.bind(tx) } satisfies Pick<DbTx, 'select' | 'insert' | 'update'>, fencedCreate, sbxId);
+      }
       const enqueueBoot = pendingSpawnWrites
         ? (args: Parameters<typeof enqueueSpawnAndCommit>[0], t: typeof tx) =>
           enqueueHostCommand(args, t, dispatchingCommit)
@@ -8873,7 +8899,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // preview tokens are not persisted a second time, so a replay never returns
     // URLs (re-call POST /:id/expose, which is idempotent). Fire-and-forget —
     // if it never lands, the replay reconstructs the minimal body instead.
-    if (idemKey) {
+    if (idemKey && !fencedCreate) {
       fireForget('idem.response', db.update(sandboxIdempotencyKeys).set({ response: created }).where(and(
         eq(sandboxIdempotencyKeys.orgId, auth.orgId),
         eq(sandboxIdempotencyKeys.actorKey, actorKey),
@@ -8899,12 +8925,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // without letting an unused read's failure replace the original answer.
       await Promise.allSettled([createOpening?.drainSecrets?.(), tplEarly, earlyMountCaps, openingAffinity?.read, ...resolvedVolumes.values()]);
     }
-  }))
+  })))
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
   //
   // Supports:
   //   ?state=running                — filter by lifecycle state
+  //   ?name=web                     — sandboxes of exactly that name, case and all: at most one per region
   //   ?limit=N  (default 50, max 200)
   //   ?offset=N (default 0)
   //   ?paginated=true               — opt-in wrapped response shape:
@@ -8924,6 +8951,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({ error: `unknown runtime '${runtimeFilter}'`, known: Object.keys(RUNTIMES) }, 400);
     }
     const workerFilter = c.req.query('worker');
+    // Exact, on the stored name. A blank or overlong one can name no sandbox (sbxNameSchema): refused,
+    // because a caller whose variable came out empty would get the whole list for one sandbox.
+    const names = c.req.queries('name') ?? [];
+    const nameFilter: string | undefined = names[0];
+    if (names.length > 1 || (nameFilter !== undefined && (!nameFilter.trim() || nameFilter.length > SBX_NAME_MAX))) {
+      return c.json({ error: `name must be given once, with 1-${SBX_NAME_MAX} characters`, code: 'invalid_name' }, 400);
+    }
     const limit  = Math.min(Math.max(Number.parseInt(c.req.query('limit')  ?? '50') || 50, 1), 200);
     const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0') || 0, 0);
     const paginated = c.req.query('paginated') === 'true';
@@ -8932,7 +8966,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Bound global offset scans instead of turning a large offset into an
     // unbounded cross-region fetch. Local-only pagination retains its contract.
     if (peers.length && prefix > 10_000) return c.json({ error: 'regional listing offset exceeds 10000 rows', code: 'pagination_limit' }, 400);
-    const regionalPages = peers.length ? regionalSandboxPages(c, peers, prefix) : Promise.resolve([]);
+    const regionalPages = peers.length ? regionalSandboxPages(c, peers, prefix, nameFilter) : Promise.resolve([]);
     // Org scoping. Default for everyone (admin or not) is the active org so
     // the dashboard's org switcher actually changes the visible list. Admins
     // can ask for cross-org explicitly via ?org_id=<id> (specific org) or
@@ -8963,7 +8997,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const ms = performance.now() - listT0;
       if (ms < LIST_SLOW_MS) return;
       const tok = (v: string | undefined) => (v === undefined ? '-' : /^[A-Za-z0-9_.:-]{1,64}$/.test(v) ? v : '?');
-      console.warn(`[list-slow] org=${tok(orgId)} ${Math.round(ms)}ms state=${tok(stateFilter)} runtime=${tok(runtimeFilter)} `
+      console.warn(`[list-slow] org=${tok(orgId)} ${Math.round(ms)}ms state=${tok(stateFilter)} runtime=${tok(runtimeFilter)} name=${nameFilter === undefined ? '-' : 'set'} `
         + `worker=${tok(workerFilter)} parent=${tok(parentQ)} limit=${limit} offset=${offset} paginated=${paginated} peers=${peers.length}`);
     };
     // A `sandbox:<id>` key sees ONLY its own sandbox and that sandbox's
@@ -8983,6 +9017,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       stateFilter ? eq(sandboxes.state, stateFilter as any) : sqlExpr`true`,
       runtimeFilter ? eq(sandboxes.runtime, runtimeFilter) : sqlExpr`true`,
       workerFilter ? eq(sandboxes.worker, workerFilter) : sqlExpr`true`,
+      nameFilter ? eq(sandboxes.name, nameFilter) : sqlExpr`true`,   // sandboxes_org_name_uniq: one row per org
       // Hide pool VMs from normal callers — they're internal. Admin sees
       // them only when explicitly asking for cross-org. So is an org's own
       // warm-pool browser (metadata.pool, browsers/warmPool.ts) until a create

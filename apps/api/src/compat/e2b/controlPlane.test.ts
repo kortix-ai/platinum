@@ -67,11 +67,11 @@ mock.module('../../orgSuspension', () => ({ getOrgSuspension: async () => suspen
 const { e2bControlPlane } = await import('./controlPlane');
 
 const savedSecret = process.env.PT_COMPAT_TOKEN_SECRET;
-const post = (path: string, body?: unknown) =>
+const post = (path: string, body?: unknown, headers: Record<string, string> = {}) =>
   e2bControlPlane.request(path, {
     method: 'POST',
     body: body === undefined ? undefined : JSON.stringify(body),
-    headers: { 'content-type': 'application/json', authorization: 'Bearer pt_live_test' },
+    headers: { 'content-type': 'application/json', authorization: 'Bearer pt_live_test', ...headers },
   });
 
 beforeEach(() => {
@@ -213,4 +213,19 @@ describe('a suspended org on the vendor host', () => {
       expect(((await r.json()) as any).message).toContain('suspended');
     } finally { suspended = null; }
   });
+});
+
+describe('regional canary excludes unfenced adapter creates', () => {
+  for (const path of ['/sandboxes', '/v2/sandboxes']) {
+    it(`${path} refuses before native create, token mint and cleanup`, async () => {
+      const config = await import('../../config');
+      config.__setConfigValueForTest('flags.regional_create_idempotency', true);
+      try {
+        const res = await post(path, { templateID: 'pt-base' }, { 'idempotency-key': 'e2b-fenced-canary' });
+        expect(res.status).toBe(409);
+        expect(createSpecs).toHaveLength(0);
+        expect(deleted).toHaveLength(0);
+      } finally { config.__setConfigValueForTest('flags.regional_create_idempotency', undefined); }
+    });
+  }
 });

@@ -29,6 +29,7 @@ import { randomBytes } from 'crypto';
 import postgres from 'postgres';
 import { isTransactionPooler, url as dbUrl, sql as pool } from './db/client';
 import { setCrossProcessWakeHook, wakeLocal } from './commandWake';
+import { notifyFromPeer, setCrossProcessEventHook } from './sandboxEvents';
 
 /** This process, so it can skip what it sent itself. */
 const SELF = `${process.pid}-${randomBytes(4).toString('hex')}`;
@@ -57,6 +58,13 @@ let send: (channel: string, text: string) => Promise<unknown> = (channel, text) 
 
 /** Counters for /metrics and tests. */
 export const dbWakeStats = { sent: 0, sendFailed: 0, received: 0, ownSkipped: 0, badPayload: 0 };
+/** The sandbox and command events (installSandboxEventsDbWake): keys handed to NOTIFYs, the NOTIFYs, keys heard from other processes, keys dropped past SANDBOX_EVENT_PENDING_MAX. */
+export const sandboxEventStats = { keysSent: 0, notifies: 0, keysHeard: 0, keysDropped: 0 };
+
+/** For GET /internal/admin/db-wake: whether this process takes part, whether its own pings come back, and the counters. */
+export function dbWakeSnapshot(): { on: boolean; healthy: boolean; stats: typeof dbWakeStats; sandboxEvents: typeof sandboxEventStats } {
+  return { on: dbWakeOn(), healthy: dbWakeHealthy(), stats: { ...dbWakeStats }, sandboxEvents: { ...sandboxEventStats } };
+}
 
 function configured(): string | null {
   if (target === undefined) target = listenUrl();
@@ -116,12 +124,18 @@ export function onDbWake(channel: string, fn: Handler): () => void {
  * blocks the caller; a no-op when this process does not take part.
  */
 export function publishDbWake(channel: string, payload: unknown): void {
-  if (!dbWakeOn()) return;
+  void sendDbWake(channel, payload);
+}
+
+/** publishDbWake, answering once the NOTIFY went out (true) or did not (false). Never rejects. */
+function sendDbWake(channel: string, payload: unknown): Promise<boolean> {
+  if (!dbWakeOn()) return Promise.resolve(false);
   const text = JSON.stringify({ from: SELF, d: payload });
-  if (text.length > PAYLOAD_MAX) { dbWakeStats.sendFailed++; return; }
-  send(channel, text).then(() => { dbWakeStats.sent++; }, (e: any) => {
+  if (text.length > PAYLOAD_MAX) { dbWakeStats.sendFailed++; return Promise.resolve(false); }
+  return send(channel, text).then(() => { dbWakeStats.sent++; return true; }, (e: any) => {
     dbWakeStats.sendFailed++;
     warn(`NOTIFY ${channel} failed: ${e?.message ?? e}`);
+    return false;
   });
 }
 
@@ -133,6 +147,16 @@ function warn(msg: string): void {
 }
 
 /**
+ * The listener's application_name. Deliberately NOT under `platinum-cp-*`:
+ * that prefix is reserved for the pool connections in db/client.ts, which
+ * close after 30 s idle and are watched by the zombie reaper (db/zombieBackends.ts).
+ * This connection is one dedicated session that stays idle between NOTIFYs for
+ * the life of the process by design; the reaper must not see it as wedged.
+ * `platinum-` keeps it counted among the control plane's own connections.
+ */
+export const LISTEN_APP_NAME = 'platinum-listen';
+
+/**
  * Open the listener and LISTEN on every channel registered so far. Once per
  * process, at startup; a no-op when listenUrl() says none.
  */
@@ -141,7 +165,7 @@ export function startDbWake(): void {
   if (!u || client) return;
   client = postgres(u, {
     max: 1, connect_timeout: 5, prepare: false,
-    connection: { application_name: 'platinum-cp-listen' } as any,
+    connection: { application_name: LISTEN_APP_NAME } as any,
   });
   listenOn(PING_CHANNEL);
   for (const ch of handlers.keys()) listenOn(ch);
@@ -168,8 +192,84 @@ export function installHostDbWake(): void {
   onDbWake(HOST_WAKE_CHANNEL, (hostId) => { if (typeof hostId === 'string' && hostId) wakeLocal(hostId); });
 }
 
+/** The channel sandbox and command events go to other processes on (sandboxEvents.ts). */
+export const SANDBOX_EVENT_CHANNEL = 'pt_sbx_event';
+/** How long the first key of a quiet spell waits for others before it goes out. */
+export const SANDBOX_EVENT_GATHER_MS = 2;
+/** Keys held while sends cannot keep up (a stalled database): past it a key is dropped, and its waits keep their backstop. */
+export const SANDBOX_EVENT_PENDING_MAX = 20_000;
+
+let eventKeys = new Set<string>();
+let eventTimer: ReturnType<typeof setTimeout> | null = null;
+let eventSending = false;
+
+/**
+ * At most one NOTIFY of events in flight per process. A burst's events arrive a
+ * few ms apart (each host report is its own request), so a fixed gather alone
+ * would send one NOTIFY per event, each a pool connection and a transaction:
+ * the keys that arrive while one is out go together in the next, and a batch
+ * grows with the round trip instead of the pool's share. One payload (under
+ * PAYLOAD_MAX) per send; the rest follow at once.
+ */
+async function flushEventKeys(): Promise<void> {
+  eventTimer = null;
+  if (eventSending) return;
+  eventSending = true;
+  try {
+    while (eventKeys.size > 0) {
+      const batch: string[] = [];
+      let size = 0;
+      for (const k of eventKeys) {
+        if (batch.length && size + k.length + 3 > PAYLOAD_MAX - 100) break;
+        batch.push(k);
+        size += k.length + 3;
+      }
+      for (const k of batch) eventKeys.delete(k);
+      sandboxEventStats.notifies++;
+      sandboxEventStats.keysSent += batch.length;
+      await sendDbWake(SANDBOX_EVENT_CHANNEL, batch);
+    }
+  } finally {
+    eventSending = false;
+  }
+}
+
+function queueEventKey(key: string): void {
+  if (key.length > 200) return; // no key of ours is this long
+  if (eventKeys.size >= SANDBOX_EVENT_PENDING_MAX && !eventKeys.has(key)) { sandboxEventStats.keysDropped++; return; }
+  eventKeys.add(key);
+  if (eventSending || eventTimer) return; // the send in flight takes it with the next batch
+  eventTimer = setTimeout(() => { void flushEventKeys(); }, SANDBOX_EVENT_GATHER_MS);
+  eventTimer.unref?.();
+}
+
+/**
+ * Sandbox and command events: a completion a host reported to another process
+ * of this region wakes the creates, starts, stops and command waits held here
+ * at once, instead of at their backstop (sandboxEvents.ts SANDBOX_STATE_BACKSTOP_MS,
+ * COMMAND_BACKSTOP_MS). Every process listens; one publishes only while
+ * `publishing()` says so (flags.sandbox_events_db_wake, read per event), so the
+ * flag turns the sending on and off within a config refresh. One NOTIFY of
+ * keys at a time (flushEventKeys).
+ */
+export function installSandboxEventsDbWake(publishing: () => boolean): void {
+  if (!configured()) return;
+  setCrossProcessEventHook((key) => {
+    let on = false;
+    try { on = publishing() && dbWakeOn(); } catch { on = false; }
+    if (!on) return;
+    queueEventKey(key);
+  });
+  onDbWake(SANDBOX_EVENT_CHANNEL, (keys) => {
+    if (!Array.isArray(keys)) return;
+    for (const k of keys) if (typeof k === 'string') { sandboxEventStats.keysHeard++; notifyFromPeer(k); }
+  });
+}
+
 /** Drain: stop listening (SIGTERM path). */
 export async function stopDbWake(): Promise<void> {
+  if (eventTimer) { clearTimeout(eventTimer); eventTimer = null; }
+  eventKeys = new Set();
   if (pingTimer) clearInterval(pingTimer);
   pingTimer = null;
   const c = client;
@@ -184,6 +284,7 @@ export async function resetDbWakeForTests(u: string | null, fakeSend?: (channel:
   await stopDbWake();
   handlers.clear();
   for (const k of Object.keys(dbWakeStats) as Array<keyof typeof dbWakeStats>) dbWakeStats[k] = 0;
+  for (const k of Object.keys(sandboxEventStats) as Array<keyof typeof sandboxEventStats>) sandboxEventStats[k] = 0;
   target = u;
   send = fakeSend ?? ((channel, text) => pool`SELECT pg_notify(${channel}::text, ${text}::text)`);
 }

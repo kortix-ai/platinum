@@ -114,8 +114,35 @@ open("/dev/shm/hog", "w").write(str(left())); time.sleep(30)
 WAKES = "for p in /proc/[0-9]*; do [ \"$(cat $p/comm 2>/dev/null)\" = pt-ka ] && awk '/^voluntary/{print $2}' $p/status; done; true"
 
 
-def stalled(ctx, sid, when, fill=False):
-    """Stall pt-control's disk (and fill the memory), then ten execs and the keepalive must go on as if nothing was wrong."""
+PTKA_GUEST = "/usr/local/bin/pt-ka"
+PTKA_HOST = "/var/platinum/data/builds/pt-ka"
+
+
+def ptka_is_current(ctx, sid):
+    """Whether the guest runs the pt-ka its host builds templates with now: True, False, or None when either side
+    cannot be read (then the check judges pt-ka as before).
+
+    A guest's pt-ka is the one baked into its template when the template was built (template-from-docker.sh), and a
+    host roll does not change it. A lane whose default template predates hosts/pt-ka/mlock_linux.go runs a pt-ka that
+    never locks its memory: lane gates 183b4aaf4 and ca296af26 (2026-12-22) failed 'pt-ka was not locked' on it,
+    which says nothing about the release under test."""
+    guest = ctx.exec(sid, f"sha256sum {PTKA_GUEST} 2>/dev/null | cut -c1-64", check_rc=False)[0].strip()
+    if len(guest) != 64:
+        return None
+    try:
+        # Root's: the builds directory is not readable by the hosts' ssh user (the lane's ubuntu).
+        host = (g.host_ssh(f"sudo -n sha256sum {PTKA_HOST} | cut -c1-64", timeout=60, ctx=ctx, sid=sid) or "").strip()
+    except Exception:  # no host access here (Skip), or the read failed: judge pt-ka as before
+        return None
+    if len(host) != 64:
+        return None
+    return guest == host
+
+
+def stalled(ctx, sid, when, fill=False, judge_ptka=True):
+    """Stall pt-control's disk (and fill the memory), then ten execs and the keepalive must go on as if nothing was wrong.
+    judge_ptka False (the guest's pt-ka is an older template build than its host's): pt-ka's pages and pings are
+    recorded, not judged."""
     try:
         said, rc, _ = ctx.exec(sid, f"python3 -c {shlex.quote(STALL)} 2>&1", timeout_ms=15000, check_rc=False)
         if rc and rc > 0:
@@ -136,13 +163,21 @@ def stalled(ctx, sid, when, fill=False):
     if "invm-agent" not in got or not got["invm-agent"]["disks"]:
         raise Fail(f"{when}: nothing was stalled: {got}")
     for name, r in got.items():
+        if r["pushed_out"] and name == "pt-ka" and not judge_ptka:
+            ctx.note(f"{when}: pt-ka (an older template build than its host's) not locked, {r['pushed_out']} bytes "
+                     "pushed out: not judged")
+            ctx.metric(f"{when}_pt_ka_template_pushed_out_bytes", r["pushed_out"])
+            continue
         if r["pushed_out"]:
             raise Fail(f"{when}: {name} was not locked, {r['pushed_out']} bytes of it were pushed out")
         for k in ("VmRSS", "RssAnon", "RssFile"):
             ctx.metric(f"{when}_{name.replace('-', '_')}_{k.lower()}_kib", r[k])
     ctx.metric(f"{when}_slowest_exec_ms", slowest)
     if "pt-ka" in got and wakes[-1] <= wakes[0]:
-        raise Fail(f"{when}: the network keepalive stopped: {wakes}")
+        if not judge_ptka:
+            ctx.note(f"{when}: the keepalive of an older template pt-ka paused under the stall: {wakes}: not judged")
+        else:
+            raise Fail(f"{when}: the network keepalive stopped: {wakes}")
     if g.state_of(ctx, sid) != "running":
         raise Fail(f"{when}: the sandbox is {g.state_of(ctx, sid)}")
     return got["invm-agent"]["pid"]
@@ -156,13 +191,16 @@ def control_answers_on_a_stalled_disk(ctx):
     g.need(ctx, sid, "python3")
     ctx.exec(sid, "for i in $(seq 1 60); do [ -e /sys/fs/cgroup/pt-control/io.max ] && [ -s /run/pt/guard.pid ] && exit 0; sleep 1; done; exit 1",
              timeout_ms=70000)
-    pid = stalled(ctx, sid, "idle")
+    current = ptka_is_current(ctx, sid)
+    ctx.metric("pt_ka_is_hosts_build", "unread" if current is None else int(current))
+    judge = current is not False
+    pid = stalled(ctx, sid, "idle", judge_ptka=judge)
     time.sleep(45)  # until the limit has lifted
-    after = stalled(ctx, sid, "full", fill=True)
+    after = stalled(ctx, sid, "full", fill=True, judge_ptka=judge)
     time.sleep(45)
     g.stop(ctx, sid)
     g.hold_stopped()
     g.start(ctx, sid)
-    last = stalled(ctx, sid, "resumed")
+    last = stalled(ctx, sid, "resumed", judge_ptka=judge)
     if not pid == after == last:
         raise Fail(f"the agent was started again: pid {pid}, {after}, {last}")

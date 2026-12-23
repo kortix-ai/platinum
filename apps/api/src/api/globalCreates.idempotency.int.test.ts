@@ -293,3 +293,16 @@ dbTest('legacy webhook receipts retain their namespace under the shared flag', a
     body: { ...response, secret_returned_once: returnedSecret } });
   expect((await create('secrets', 'legacy-shared-key-0001', secret('legacy_key_loser'))).status).toBe(422);
 });
+
+dbTest('retained native reservations block both global writers after all create flags are disabled', async () => {
+  const { admitGlobalRegionalCreate } = await import('../globalRegionalCreate');
+  const key = 'disabled-regional-reservation';
+  expect((await admitGlobalRegionalCreate(dbGlobal, { orgId: org, key, operation: 'sandbox', requestHash: 'synthetic-native', ownerRegion: 'single' })).kind).toBe('admitted');
+  await flag(false);
+  try {
+    for (const [surface, body] of [['secrets', secret('disabled_loser')], ['webhooks', hook]] as const) {
+      const result = await create(surface, key, body);
+      expect(result.status).toBe(422); expect(result.body.code).toBe('idempotency_key_reused');
+    }
+  } finally { await flag(true); }
+});

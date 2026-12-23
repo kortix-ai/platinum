@@ -1,7 +1,7 @@
 """An app on several VMs. Beside checks_apps.py, whose rules hold here too.
 
-No route sets how many VMs an app has yet, so each check writes it to its own app's row in the control plane's
-database, and is skipped where there is no shell to it. An app has two VMs of 512 MB here, and four for as long as a
+Each check sets how many VMs its own app runs on through the API, and reads which VMs there are from the control
+plane's database: it is skipped where there is no shell to it. An app has two VMs of 512 MB here, and four for as long as a
 deploy takes: 2 GB at most.
 """
 import re
@@ -22,12 +22,11 @@ def _sql(ctx, q):
     return [line.split("|") for line in out.splitlines() if line.strip()]
 
 
-def _wants(ctx, app, n):
-    """Have this check's own app want `n` VMs."""
-    if not re.fullmatch(r"app_[a-zA-Z0-9]+", app):
-        raise Fail("unexpected app id")
-    if _sql(ctx, f"UPDATE apps SET replicas = {int(n)} WHERE id = '{app}' AND slug LIKE 'giga-%' AND deleted_at IS NULL RETURNING id") != [[app]]:
-        raise Fail("could not say how many VMs the test app wants")
+def _wants(apps, app, n):
+    """Have this check's own app run on `n` VMs: an edit, which deploys nothing."""
+    b = apps.call("PATCH", f"/{app}", {"replicas": n})
+    if (b.get("replicas"), b.get("redeploy_queued")) != (n, False):
+        raise Fail(f"PATCH replicas={n} answered replicas={b.get('replicas')}, redeploy_queued={b.get('redeploy_queued')}")
 
 
 def _rows(ctx, app):
@@ -49,7 +48,7 @@ def _two(ctx, apps):
     """An app on two VMs, live."""
     a = apps.create({"kind": "image", "image": IMAGE}, ram_mb=512)
     apps.live(a["id"], a["deployment"]["id"])
-    _wants(ctx, a["id"], 2)
+    _wants(apps, a["id"], 2)
     return a, _serving(ctx, a["id"], 2)
 
 
@@ -104,7 +103,7 @@ def several_vms(ctx):
         apps.live(a["id"], d)
         new = _until("the deploy's two VMs to be all there are", lambda: (lambda now: now if not set(now) & set(again) else None)(_serving(ctx, a["id"], 2)), VMS_S, 2)
         visitor.done("a VM was lost, and a deploy replaced both")
-        _wants(ctx, a["id"], 1)
+        _wants(apps, a["id"], 1)
         left = _serving(ctx, a["id"], 1)
         if left[0] not in new:
             raise Fail(f"wanting one VM again left {left}, none of {new}")
@@ -136,3 +135,30 @@ def vms_share_visitors(ctx):
         time.sleep(2)
         if vms[0] in answers(20):
             raise Fail(f"a visitor was sent to {vms[0]} after it was deleted")
+
+
+@check("apps.choose_vm", "lifecycle", kind="correctness", cost="light", serial=True)
+def choose_vm(ctx):
+    """On an app with two VMs a command runs in the one it names, or in the same healthy one each time, and says which; so does a log, and a VM that is not the app's is refused."""
+    with apps_on(ctx) as apps:
+        a, vms = _two(ctx, apps)
+        listed = apps.call("GET", f"/{a['id']}")["vms"]
+        if sorted(v["id"] for v in listed) != vms:
+            raise Fail(f"GET /v1/apps/:id lists {listed}, and {vms} serve")
+        at = lambda vm=None: f"/{a['id']}" + (f"/vms/{vm}" if vm else "")
+        run = lambda line, vm=None: apps.call("POST", f"{at(vm)}/exec", {"cmd": ["sh", "-c", line]})
+        for vm in vms:
+            r = run(f"echo {vm} > /tmp/giga-vm; cat /tmp/giga-vm", vm=vm)
+            if (r["exit_code"], r["stdout"].strip(), r["vm"], r["other_vms"]) != (0, vm, vm, 1):
+                raise Fail(f"exec in {vm} answered {str(r)[:300]}")
+        chosen = [(r["vm"], r["stdout"].strip()) for r in (run("cat /tmp/giga-vm") for _ in range(4))]
+        if len(set(chosen)) != 1 or chosen[0][0] != chosen[0][1]:
+            raise Fail(f"exec with no VM named ran in {chosen}")
+        for vm in vms:
+            r = apps.call("GET", f"{at(vm)}/logs?lines=5")
+            if (r["vm"], r["other_vms"]) != (vm, 1):
+                raise Fail(f"the log of {vm} says it is of {r.get('vm')}, beside {r.get('other_vms')} other(s)")
+        for how, code, b in (("exec", *ctx.req("POST", f"/v1/apps{at('sbx_none')}/exec", {"cmd": ["true"]}, retry_503=False)[:2]),
+                             ("logs", *ctx.req("GET", f"/v1/apps{at('sbx_none')}/logs", retry_503=False)[:2])):
+            if (code, b.get("code"), sorted(b.get("vms") or [])) != (404, "vm_not_found", vms):
+                raise Fail(f"{how} on a VM that is not the app's -> HTTP {code}: {str(b)[:200]}")

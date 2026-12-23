@@ -1035,6 +1035,23 @@ const appBuildPayload = (b: AppBuild | undefined) => (b
   ? { appId: b.appId, ...(Object.keys(b.env).length ? { buildEnv: b.env, buildEnvKey: b.envKey } : {}) } : {});
 
 /**
+ * Apps whose git builds are planned by Railpack instead of nixpacks, where the
+ * host finds the source is one for it (host-agent build_railpack.go). A trial:
+ * app ids in PT_RAILPACK_TRIAL_APPS, none by default. Said here and not by the
+ * host, so an app gets the same builder wherever its build is placed.
+ *
+ * `dockerfile` is RAILPACK_FENCE, a path outside the clone from any subdir. A
+ * host agent that knows `builder` ignores it. An older one refuses the path
+ * before it looks for a framework, so an enrolled app is never built with
+ * nixpacks by a host that was not rolled: not at first, nor when the build is
+ * retried on or moved to one. An app that names its own Dockerfile has nothing to
+ * plan and is not in the trial.
+ */
+export const RAILPACK_FENCE = `${'../'.repeat(101)}this-host-agent-cannot-build-with-railpack`;
+export const railpackTrial = (b: AppBuild | undefined, dockerfile: string | undefined, apps = process.env.PT_RAILPACK_TRIAL_APPS): { builder?: 'railpack'; dockerfile?: string } =>
+  (b?.appId && !dockerfile && (apps ?? '').split(',').some((id) => id.trim() === b.appId) ? { builder: 'railpack', dockerfile: RAILPACK_FENCE } : {});
+
+/**
  * End every build of a template that is queued or runs, and have its host kill
  * it. Returns how many. Found by the template, in the statement that ends it: a
  * retry gives the command a new id (hosts.ts /commands/complete), and a pending
@@ -1787,6 +1804,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
         cacheScope: buildCacheScope(scope.orgId),
         commit: c.get('appBuild')?.commit ?? '',
         ...appBuildPayload(c.get('appBuild')),
+        ...railpackTrial(c.get('appBuild'), body.dockerfile),
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,

@@ -92,7 +92,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/processes" \
 
 ### Find a process again
 
-List every process, or get one by its handle. The list includes processes that exited in the last 10 minutes.
+List every process, or get one by its handle. Exited processes stay in the list, normally for 10 minutes, less when many are started.
 
 ```ts
 const all = await sbx.process.list();
@@ -103,7 +103,7 @@ procs = sbx.process.list()
 again = sbx.process.get("p_5dd6d23f457f1cef")
 ```
 ```bash
-pt api /v1/sandboxes/$ID/processes
+pt sandbox ps $ID
 ```
 ```curl
 curl "$PT_API_URL/v1/sandboxes/$ID/processes" -H "Authorization: Bearer $PT_TOKEN"
@@ -125,7 +125,7 @@ out = proc.logs(stdout_offset=0)
 # stdout="line 1\nline 2\nline 3\n", stdout_offset=21, stdout_dropped=0, running=False
 ```
 ```bash
-pt api /v1/sandboxes/$ID/processes/$HANDLE/logs --query "stdout_offset=0"
+pt sandbox logs $ID --process $HANDLE   # all that is kept; --tail 50 for the last lines
 ```
 ```curl
 curl "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE/logs?stdout_offset=0&stderr_offset=0" \
@@ -149,14 +149,14 @@ for ev in proc.stream():
         print(ev.data, end="")
 ```
 ```bash
-# no CLI command: the stream is Server-Sent Events, so use the cURL tab
+pt sandbox logs $ID --process $HANDLE --follow
 ```
 ```curl
 curl -N "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE/stream" -H "Authorization: Bearer $PT_TOKEN"
 # event: stdout | stderr | exit | error | end
 ```
 
-One connection lasts 30 minutes at most. The SDKs then reconnect at the last offset, so no byte is lost or repeated.
+One connection lasts 30 minutes at most. The SDKs and the CLI then reconnect at the last offset, so no byte is repeated. Output can be lost when the process writes more than the 256 KiB buffer holds while you are disconnected, or read slower than it writes: the TypeScript SDK then yields a `gap` event, the Python SDK and the API set `dropped` on the next `stdout` or `stderr` event, and the CLI prints a note on stderr (a `gap` line with `-o json`). Each says how many bytes. If the process exited and its record expired in the meantime, the stream ends with an error.
 
 ## Wait for a process to exit
 
@@ -258,7 +258,7 @@ Deleting the sandbox ends all its processes.
 | Running processes per sandbox | 64 |
 | Output kept per stream | 256 KiB |
 | One `logs` read | Default 64 KiB, max 4 MiB per stream |
-| Exited process kept | 10 minutes |
+| Exited process kept | Normally 10 minutes, less when many are started |
 | One REST wait (`wait_ms`) | 55000 ms |
 | One stream connection | 5 to 1800 s (`max_seconds`, default 1800) |
 | One `stdin` write | 1 MiB |
@@ -270,7 +270,7 @@ Deleting the sandbox ends all its processes.
 | Status | `code` | Cause |
 | --- | --- | --- |
 | `400` | `process_start_failed` | The command could not start. |
-| `404` | `process_not_found` | No such process, or it exited more than 10 minutes ago. |
+| `404` | `process_not_found` | No such process, or it exited and is no longer kept. |
 | `409` | `sandbox_not_running` | The sandbox is not `running`. |
 | `409` | `managed_procs_unsupported` | The template predates managed processes. Rebuild it. |
 | `409` | `process_not_running` | The process has exited. |

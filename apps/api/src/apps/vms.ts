@@ -16,9 +16,10 @@
 // app_runtime.per_vm, written in the one transaction in which the app gets a
 // second row, or finds its last one alone, with none of the others left to be
 // deleted (rowsDecide). No control plane from before this table may run while an
-// app has it. Should one put a release live all the same, that release has no
-// row, and the columns are right about it: for what is served at once (state.ts
-// byRows), for everything else once the app is looked at (vmsOf).
+// app has it, so none is given its second VM while one does (olderRuns). Should
+// one come later and put a release live, that release has no row, and the
+// columns are right about it: for what is served at once (state.ts byRows), for
+// everything else once the app is looked at (vmsOf).
 //
 // Rows are added, and change who serves, only under the app's lock (withVms)
 // and in no transaction that calls a VM. The VMs themselves are made, checked
@@ -122,6 +123,22 @@ export function agree(rows: VmRow[], app: AppRow): boolean {
   if (serving.some((r) => r.deploymentId !== app.currentDeploymentId)) return false;
   if (app.currentSandboxId && !rows.some((r) => r.deploymentId === app.currentDeploymentId)) return false;
   return !!rows[0]?.perVm || (app.currentSandboxId ? serving.length === 1 && serving[0]!.sandboxId === app.currentSandboxId : !serving.length);
+}
+
+/**
+ * Whether a control plane that knows an app's one VM only works on this database, or null: it cannot be told. Every one
+ * of them holds a connection of this name, all the time (db/client.ts CONTROL_POOL). app_vms and the releases are here
+ * and not where apps are written, so one that works on them is seen here, whichever region it is in.
+ *
+ * It cannot be told behind a transaction pooler, where a backend has the name of whoever used it last, nor where this
+ * control plane does not see its own name. No app is given its second VM unless the answer is no.
+ */
+export async function olderRuns(ex: Tx | typeof db = db, dbUrl?: string): Promise<boolean | null> {
+  const client: Partial<typeof import('../db/client')> = await import('../db/client');
+  if (client.isTransactionPooler?.(dbUrl ?? client.url ?? '')) return null;
+  const [r] = await ex.execute(sql`SELECT bool_or(application_name ~ '^platinum-cp-ctl-[0-9]+$') AS older, bool_or(pid = pg_backend_pid() AND application_name LIKE 'platinum-cp%') AS seen
+    FROM pg_stat_activity WHERE datname = current_database()`) as any[];
+  return r?.older ? true : r?.seen ? false : null;
 }
 
 /** The states a row passes through before it drains, in order. */
@@ -230,13 +247,16 @@ const stuckIn = (rows: VmRow[]): number => rows.filter((r) => r.deleteFailures >
  * More are added; of too many, those that are not healthy go first, then the
  * newest. Only the live release is given fewer: one on its way gives them up
  * once it is live. The live release's second VM changes who decides (above),
- * and so does being down to one with no other row left. `d` as the caller holds it. Returns the
- * release's rows.
+ * and so does being down to one with no other row left; it waits for as long as a
+ * control plane that cannot tell still runs. `d` as the caller holds it. Returns
+ * the release's rows.
  */
 export async function layOut(tx: Tx, app: AppRow, d: DeploymentRow, drainMs: number): Promise<VmRow[]> {
   const all = await vmsOf(tx, app, drainMs);
   const mine = all.filter((r) => r.deploymentId === d.id && r.state !== 'draining');
-  const want = replicasOf(app, d), live = d.id === app.currentDeploymentId;
+  let want = replicasOf(app, d);
+  const live = d.id === app.currentDeploymentId;
+  if (want > 1 && mine.length < want && !all[0]?.perVm && await olderRuns(tx) !== false) want = Math.max(1, mine.length);
   const now = async () => (await rowsOf(tx, app.id)).filter((r) => r.deploymentId === d.id && r.state !== 'draining');
   if (mine.length < want) {
     const stuck = stuckIn(all);

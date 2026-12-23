@@ -328,15 +328,18 @@ func rootlessPausePID() int {
 // pt-builder-podman.sh starts it in pt.slice/pt-builds.slice/rootless, and it
 // double-forks to init: exactly what orphanedBuildPids looks for. Killing it
 // while a build runs makes the next podman (the wrapper's export) start a
-// second namespace whose mount table the in-flight build cannot see. Only the pid podman recorded, and only while it is
-// still catatonit, is spared.
+// second namespace whose mount table the in-flight build cannot see, and with a
+// container running (build_railpack.go) fails every podman after it. Only the
+// pid podman recorded, and only while it is still that process, is spared:
+// catatonit, or podman itself on a host that has none (podman only recommends
+// the package).
 func spareRootlessPause(pids []int, ps []procInfo, pause int) []int {
 	if pause <= 0 {
 		return pids
 	}
 	spare := false
 	for _, p := range ps {
-		if p.pid == pause && p.cmd == "catatonit" {
+		if p.pid == pause && (p.cmd == "catatonit" || p.cmd == "podman pause") {
 			spare = true
 			break
 		}
