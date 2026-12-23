@@ -59,16 +59,20 @@ const RUN_CACHE_MAX = 5_000;
 // A run's jobs (a matrix) arrive together: one GitHub read answers them all.
 const runCache = new Map<string, { at: number; run: Promise<GhRunOrigin> }>();
 
+/** The run as GitHub has it now. Throws when the answer does not say which run it is and what started it. */
+export async function readRun(installationId: number, repo: string, runId: number): Promise<GhRunOrigin> {
+  const r = await installationRun(installationId, repo, runId);
+  // An answer that could not be read is {}: no event would pass for a push.
+  if (r?.id !== runId || typeof r.event !== 'string' || !r.event) throw new Error('GitHub answered without the run');
+  return r;
+}
+
 function cachedRun(installationId: number, repo: string, runId: number): Promise<GhRunOrigin> {
   const key = `${installationId}|${runId}`;
   const now = Date.now();
   const hit = runCache.get(key);
   if (hit && now - hit.at < RUN_TTL_MS) return hit.run;
-  const run = installationRun(installationId, repo, runId).then((r) => {
-    // An answer that could not be read is {}: no event would pass for a push.
-    if (r?.id !== runId || typeof r.event !== 'string' || !r.event) throw new Error('GitHub answered without the run');
-    return r;
-  });
+  const run = readRun(installationId, repo, runId);
   runCache.set(key, { at: now, run });
   run.catch(() => runCache.delete(key));
   if (runCache.size > RUN_CACHE_MAX) runCache.delete(runCache.keys().next().value!);
@@ -79,8 +83,8 @@ export const runViaCache = (installationId: number, repo: string, runId: number)
 /** Tests: forget the cached runs. */
 export const resetForkCache = () => runCache.clear();
 
-/** How the refusal of a job starts when GitHub would not say where it comes from: the safety poll asks again (poll.ts). */
-export const UNKNOWN_ORIGIN = 'refused: GitHub would not say';
+/** How the refusal of a job starts when GitHub would not say where its run comes from. The safety poll reads the run's id back out of it and asks again (poll.ts). */
+export const UNKNOWN_ORIGIN = 'refused: GitHub would not say whether run ';
 
 /**
  * Why a job seen for the first time must not run, or null when it may: a
@@ -99,16 +103,17 @@ export async function forkRefusal(
     isPrivate = r?.private ?? true;
   }
   if (isPrivate) return null;
-  try { return await originRefusal(installationId, repo, typeof payloadRepo?.id === 'number' ? payloadRepo.id : null, runId); }
+  let run: GhRunOrigin;
+  try { run = await cachedRun(installationId, repo, runId); }
   catch (e: any) {
-    return `${UNKNOWN_ORIGIN} whether this job comes from a fork's pull request (${String(e?.message ?? e).slice(0, 120)}); on a public repository a job runs only once that is known`;
+    return `${UNKNOWN_ORIGIN}${runId} comes from a fork's pull request (${String(e?.message ?? e).slice(0, 120)}); on a public repository a job runs only once that is known`;
   }
+  return forkRunRefusal(orgId, run, typeof payloadRepo?.id === 'number' ? payloadRepo.id : null);
 }
 
-/** forkRefusal for a job of a public repository. Throws when GitHub does not say where the run comes from. */
-export async function originRefusal(installationId: number, repo: string, repoId: number | null, runId: number): Promise<string | null> {
-  const run = await cachedRun(installationId, repo, runId);
-  if (!PR_EVENTS.has(run.event ?? '')) return null;
+/** Why the jobs of this run of a public repository (`repoId`) must not run, or null when they may. */
+export function forkRunRefusal(orgId: string, run: GhRunOrigin, repoId: number | null): string | null {
+  if (runnerForkPrsAllowed(orgId) || !PR_EVENTS.has(run.event ?? '')) return null;
   const base = run.repository?.id ?? repoId;
   const head = run.head_repository;
   if (head?.id != null && base != null && head.id === base) return null;

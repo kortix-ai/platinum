@@ -179,9 +179,10 @@ export async function runJobs(installationId: number, repo: string, runId: numbe
   const out: GhJob[] = [];
   for (let page = 1; page <= MAX_JOB_PAGES; page++) {
     const r = await asInst(installationId, `/repos/${repo}/actions/runs/${runId}/jobs?filter=latest&per_page=${PAGE}&page=${page}`);
-    const batch: GhJob[] = Array.isArray(r?.jobs) ? r.jobs : [];
-    out.push(...batch);
-    if (batch.length < PAGE) break;
+    // An answer that was cut off reads as {}: a job missing from this list is taken for gone.
+    if (!Array.isArray(r?.jobs)) throw new GitHubError(502, "GitHub answered without the run's jobs");
+    out.push(...r.jobs);
+    if (r.jobs.length < PAGE) break;
   }
   return out;
 }
