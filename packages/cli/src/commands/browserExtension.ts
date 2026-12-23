@@ -18,6 +18,22 @@ const COLS: Column[] = [
 ];
 const EXTENSION_ID = { type: 'positional', required: true, description: 'Extension id (bex_…)' } as const;
 const MAX_BYTES = 10 * 1024 * 1024;   // the API's EXTENSION_MAX_BYTES
+const CRX_HEADER_MAX = 64 * 1024;
+
+/** Whether these bytes have the outline of a zip: its first entry at the start, and a directory's end record where the
+ *  API looks for one. The API reads the rest. */
+function zipShaped(b: Buffer): boolean {
+  if (b.length < 26 || b.readUInt32LE(0) !== 0x04034b50) return false;
+  for (let i = b.length - 22; i >= Math.max(4, b.length - 22 - 0xffff); i--) if (b.readUInt32LE(i) === 0x06054b50) return true;
+  return false;
+}
+/** A CRX is a header (version 2: a key and a signature, 3: one block of at most 64 KiB) with a zip after it. */
+function extensionShaped(b: Buffer): boolean {
+  if (b.length < 16 || b.toString('latin1', 0, 4) !== 'Cr24') return zipShaped(b);
+  const version = b.readUInt32LE(4), len = b.readUInt32LE(8);
+  const at = version === 2 ? 16 + len + b.readUInt32LE(12) : version === 3 && len <= CRX_HEADER_MAX ? 12 + len : b.length;
+  return zipShaped(b.subarray(at));
+}
 
 /** The extension's bytes. The path is checked before it is opened (opening a pipe would wait for its writer), and the
  *  file again once it is: only a file is read, and never more of it than the API takes. */
@@ -38,20 +54,27 @@ function readExtension(path: string): Uint8Array {
     let n = 0;
     for (let got; n < buf.length && (got = readSync(fd, buf, n, buf.length - n, null)); ) n += got;
     if (n > MAX_BYTES) throw no('it is over 10 MiB, the most an extension may be');
-    const start = buf.toString('latin1', 0, 4);
-    if (start !== 'Cr24' && !start.startsWith('PK')) throw no('it is not a CRX or a zip');
-    return buf.subarray(0, n);
+    const file = buf.subarray(0, n);
+    if (!extensionShaped(file)) throw no('it is not a CRX or a zip');
+    return file;
   } catch (e) {
     throw e instanceof CliError ? e : no((e as Error).message);
   } finally { if (fd !== undefined) closeSync(fd); }
 }
 
+/** `--allow-permissions` as plain names, so that a hint made of them can be pasted. */
+function permissions(v: unknown): string[] {
+  const names = v === undefined ? [] : String(v).split(',').map((p) => p.trim());
+  if (names.some((p) => !/^[A-Za-z][A-Za-z.]*$/.test(p))) throw new CliError('--allow-permissions takes permission names with a comma between them', 'for example: --allow-permissions debugger,proxy');
+  return [...new Set(names)];
+}
+
 /** The API's refusal of a permission, with the flag that allows it: what it refused, and what was allowed already. */
-function withFlag(e: unknown, allowed: unknown): unknown {
+function withFlag(e: unknown, allowed: string[]): unknown {
   const refused = e instanceof ApiError && e.code === 'extension_permission_refused' ? /allow_permissions=([A-Za-z,]+)/.exec(e.message)?.[1] : undefined;
   if (!refused) return e;
   const { status, message, code } = e as ApiError;
-  return new CliError(`(${status}) ${termSafe(message)} [${code}]`, `to allow it: --allow-permissions ${[allowed, refused].filter(Boolean).map((p) => termSafe(p)).join(',')}`);
+  return new CliError(`(${status}) ${termSafe(message)} [${code}]`, `to allow it: --allow-permissions ${[...new Set([...allowed, ...refused.split(',').filter(Boolean)])].join(',')}`);
 }
 
 const upload = defineCommand({
@@ -63,8 +86,9 @@ const upload = defineCommand({
     'allow-permissions': { type: 'string', description: 'Comma-separated dangerous permissions you allow it: debugger, nativeMessaging, proxy, privacy. It is refused when it asks for one you do not name' },
   },
   run: handler(async (ctx, args) => {
-    const query = { name: args.name, allow_permissions: args['allow-permissions'] };
-    render(await ctx.client.post('/v1/browsers/extensions', readExtension(String(args.file)), query).catch((e) => { throw withFlag(e, args['allow-permissions']); }), ctx.output);
+    const allowed = permissions(args['allow-permissions']);
+    const query = { name: args.name, allow_permissions: allowed.length ? allowed.join(',') : undefined };
+    render(await ctx.client.post('/v1/browsers/extensions', readExtension(String(args.file)), query).catch((e) => { throw withFlag(e, allowed); }), ctx.output);
   }),
 });
 const list = defineCommand({
