@@ -36,6 +36,10 @@ beforeAll(() => {
     if (url.pathname === '/v1/runners/jobs/222/logs') {
       return Response.json({ job_id: 222, run_id: 111, repo: 'acme/app', html_url: `${run.html_url}/job/222`, bytes: 8 * 1024 * 1024, text: TEXT, truncated: kept !== 'all', ...(kept === 'old' ? {} : { kept }) });
     }
+    // A VM started for acme/api that took acme/app's job.
+    if (url.pathname === '/v1/runners/vms') return Response.json({ vms: [{ sandbox_id: 'sbx_1', job_id: 222, state: 'busy', repo: 'acme/api', label: job.label }] });
+    if (url.pathname === '/v1/runners/jobs/222/resources') return Response.json({ job: { id: 222, run_id: 111, repo: 'acme/app' } });
+    if (url.pathname === '/v1/runners/vms/sbx_1/shell') return Response.json({ error: 'no shell in this test', code: 'conflict' }, { status: 409 });
     if (url.pathname === '/v1/runners/jobs/333/logs') return Response.json({ error: "GitHub publishes a job's log once the job finishes", code: 'log_not_ready' }, { status: 409 });
     return Response.json({ error: 'run not found', code: 'not_found' }, { status: 404 });
   } });
@@ -96,6 +100,27 @@ test('a URL is checked against the answer: another repository, run, attempt or j
     expect([args, r.code, r.out, r.err.includes(message)]).toEqual([args, 1, '', true]);
   }
   expect((await pt('runs', `${gh}/111/attempts/2`)).code).toBe(0);
+});
+
+test("ssh compares a URL with the job's own repository and run, not with the repository its VM was started for", async () => {
+  const gh = 'https://github.com/acme', shell = 'GET /v1/runners/vms/sbx_1/shell';
+  for (const [url, message] of [
+    [`${gh}/api/actions/runs/111/job/222`, 'job 222 is on record in acme/app, not in acme/api'],
+    [`${gh}/app/actions/runs/110/job/222`, 'job 222 is on record in run 111, not in run 110'],
+  ] as const) {
+    const r = await pt('ssh', url);
+    expect([url, r.code, r.err.includes(message), seen.includes(shell)]).toEqual([url, 1, true, false]);
+  }
+  for (const ref of [`${gh}/app/actions/runs/111/job/222`, '222']) {
+    seen = [];
+    expect([ref, (await pt('ssh', ref)).err.includes('no shell in this test'), seen.at(-1)]).toEqual([ref, true, shell]);
+  }
+});
+
+test('an empty id is refused by every command, and nothing is sent', async () => {
+  for (const args of [['runs', ''], ['runs', '', '--range', '7d'], ['runs', ' '], ['logs', ''], ['ssh', ''], ['rm', ''], ['finish', '', '--success'], ['run', '', '--', 'ls'], ['caches', 'rm', '']]) {
+    expect([args, (await pt(...args)).code, seen]).toEqual([args, 1, []]);
+  }
 });
 
 test('a wrong value is refused and nothing is sent', async () => {

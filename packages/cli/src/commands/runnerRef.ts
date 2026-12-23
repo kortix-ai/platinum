@@ -20,7 +20,8 @@ function parseUrl(s: string, webUrl: string): RunnerRef | null {
   }
   const job = id(u.searchParams.get('job'));
   if (u.origin !== web || !/^\/dashboard(\/|$)/.test(u.pathname) || !job) return null;
-  return { job, run: id(/\/runs\/(\d+)\/?$/.exec(u.pathname)?.[1]) };
+  const run = /\/runs\/([^/]+)/.exec(u.pathname)?.[1];
+  return run && !id(run) ? null : { job, run: id(run) };
 }
 
 /** A job: its id, its GitHub URL (…/actions/runs/<run>/job/<job>), or this profile's dashboard with ?job=<id>. */
