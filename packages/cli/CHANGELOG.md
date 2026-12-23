@@ -33,11 +33,19 @@
   mounts read-write and shows other machines' changes within seconds; a block volume, `--at REF` or a read-only key
   mounts read-only. The `ptfs` binary is found on PATH or downloaded from its GitHub release and checked against
   the release's SHA256SUMS.
+- `pt billing buy --pack ID` or `--amount USD` prints a link to a checkout page where a person pays for credits, and opens it
+  on a terminal (not on Windows). It charges nothing itself. `pt billing packs` lists the packs.
 
 ### Fixed
+- A sandbox name is refused while a region does not answer, because the sandbox meant may be there. It could resolve to
+  another sandbox of the same name. The same goes for an organization with more than 5,000 sandboxes, where the search
+  stops before the end, and for a list that keeps changing during the search or that
+  the API does not give to its end. Ids work as before.
 - `-o yaml` writes control characters as escapes. A name with a terminal sequence in it used to reach the terminal as it was.
 - `-o yaml` quotes a string that YAML would read as something else, such as an empty one, `true` or `001`.
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
+- Ctrl-C, Ctrl-D or a closed pipe at a question ends the command there, with exit code 130 for Ctrl-C and 1 otherwise. It used
+  to exit 0, so a script took it as done.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.

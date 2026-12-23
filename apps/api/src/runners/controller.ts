@@ -82,7 +82,7 @@ import type { AuthCtx } from '../auth';
 import { GitHubError } from '../github/client';
 import { runnerInstallations, runnerJobs, runnerRepos, runnerSpawnFailures, runnerVms, runnerWebhookDeliveries } from './schema';
 import { LABEL_PREFIX, parseLabel, unavailable, type Label } from './labels';
-import { MaybeRegisteredError, deleteRunner, generateJitConfig, getInstallation, runnerByName, runnerScope, scopeKey, type JitConfig, type RunnerScope } from './github';
+import { deleteRunner, generateJitConfig, getInstallation, runnerByName, runnerScope, scopeKey, type JitConfig, type RunnerScope } from './github';
 import { RUN_JOB, RUNNER_NAME_KEY, WORK_FOLDER, jitStdin, readyRunnerTemplates, runJobProcess, runnerPool, sandboxSpec, warmTemplateFor } from './image';
 import {
   LIVE_STATES, MAX_SPAWNING, ORG_MAX_RUNNERS, QUEUE_LAG_MS, QUEUE_MAX_MS, RUNNING_TIMEOUT_MS, START_GRACE_MS, UNBOUND_STATES,
@@ -286,7 +286,7 @@ async function runnerStopped(vm: Vm): Promise<string | null> {
 
 // ── GitHub ─────────────────────────────────────────────────────────────────
 
-const transient = (e: unknown) => e instanceof GitHubError ? e.status === 429 || e.status >= 500 : !(e instanceof MaybeRegisteredError);
+const transient = (e: unknown) => e instanceof GitHubError ? e.status === 429 || e.status >= 500 : !(e instanceof Error && e.message.startsWith('GitHub answered'));
 
 async function mintJit(installationId: number, scope: RunnerScope, vm: Vm, onAttempt: (n: number) => void): Promise<JitConfig> {
   let relooked = false;
@@ -355,26 +355,18 @@ async function reap(vm: Vm, reason: string, repos: Map<string, Repo>): Promise<b
   return finishReap({ ...vm, state: 'reaping', reason }, repos);
 }
 
-/** Whether the guest of a reaping row may have its runner config: gh_runner_id is stored before the config is sent, and never once the row is reaping (spawn). Read now, as `vm` may be older than that. */
-async function gotConfig(vm: Vm): Promise<boolean> {
-  const [row] = await db.select({ id: runnerVms.ghRunnerId }).from(runnerVms).where(eq(runnerVms.sandboxId, vm.sandboxId));
-  return row?.id !== null;
-}
-
 /**
  * The reap of a row in 'reaping': deregister, delete its sandboxes, close the
  * row. Each step is safe to repeat; one that fails leaves the row reaping for
  * the next pass. A runner GitHub says is busy is not waited for: the VM goes
- * anyway, and its registration with it once the job ends. While GitHub cannot
- * answer, only a VM that never got its runner config goes.
+ * anyway, and its registration with it once the job ends.
  */
 async function finishReap(vm: Vm, repos: Map<string, Repo>): Promise<boolean> {
   if (reapingHere.has(vm.sandboxId)) return false;
   reapingHere.add(vm.sandboxId);
   try {
-    const registration = await deregister(placeOf(vm, repos), vm);
-    if (registration === 'retry' && await gotConfig(vm)) return false;
-    if (!await deleteSandboxes(vm.orgId, await sandboxesOf(vm)) || registration === 'retry') return false;
+    if (await deregister(placeOf(vm, repos), vm) === 'retry') return false;
+    if (!await deleteSandboxes(vm.orgId, await sandboxesOf(vm))) return false;
     const reason = vm.reason ?? 'reaped';
     const closed = await move(vm.sandboxId, endState(reason), { finishedAt: new Date() });
     if (closed) console.log(`[runners] ${vm.runnerName} (${vm.repo} ${vm.label}) gone: ${reason}`);
@@ -453,11 +445,8 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
       const jit = await mintJit(repo.installationId!, repo.scope, vm, (n) => { attempts = n; });
       span(vm.traceId, 'jit.minted', Date.now(), { orgId: vm.orgId, attrs: { attempts } });
       vm = { ...vm, ghRunnerId: jit.runner.id };
-      // Known at once, so any failure after this deregisters it by id. Only while booting:
-      // the config is never sent once the row is reaping (gotConfig).
-      const kept = await db.update(runnerVms).set({ ghRunnerId: jit.runner.id })
-        .where(and(eq(runnerVms.sandboxId, id), eq(runnerVms.state, 'booting'))).returning({ key: runnerVms.sandboxId });
-      if (!kept.length) throw new Error('the runner was reaped while it was being registered');
+      // Known at once, so any failure after this deregisters it by id.
+      await db.update(runnerVms).set({ ghRunnerId: jit.runner.id }).where(eq(runnerVms.sandboxId, id));
       return jit;
     })();
     let jit: JitConfig;

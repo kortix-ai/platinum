@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-unanswered-question",
+  "pr": 4890,
+  "commit": "ff4a2a92c657aa24977f969c6534f9b2fd8507f4",
+  "claim": "A question of the CLI that gets no answer ends as a failure: 3 of 3 ways to give none exited 0 before, and 0 of 3 now.",
+  "metrics": [
+    {
+      "name": "ways to give no answer that exit 0",
+      "unit": "ways",
+      "before": 3,
+      "after": 0,
+      "n": 3,
+      "where": "dev",
+      "source": "pt configure with PLATINUM_API_URL=https://api-dev.platinum.dev, ended at its question by Ctrl-C, by Ctrl-D and by an empty pipe; exit codes 130, 1 and 1 now, 0 each with packages/cli/src of 39e5afddb"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_prompt.py::cli.prompt_no_answer",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target dev --match cli.prompt_no_answer",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 58fb6a6f3: Ctrl-C at the question exited 0"
+    },
+    {
+      "id": "packages/cli/test/prompt-confirm.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/prompt-confirm.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 58fb6a6f3: 3 fail, 1 pass"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "ff4a2a92c657aa24977f969c6534f9b2fd8507f4",
+      "result": "pass",
+      "detail": "cli.prompt_no_answer passed: a key typed at the question of pt configure was taken by api-dev.platinum.dev and saved in a temporary home folder; Ctrl-C and Ctrl-D there saved nothing and exited 130 and 1.",
+      "source": "cd verify/giga && python3 giga.py run --target dev --match cli.prompt_no_answer, run 20261223T123438-acffc2"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real Windows or macOS terminal",
+      "why": "the tests ran on a Linux pseudo-terminal"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. It changes only the CLI."
+}

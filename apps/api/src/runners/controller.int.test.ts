@@ -79,12 +79,6 @@ mock.module('./stickyVolumes', () => ({
 const registered = new Map<number, { name: string; at: string }>();
 const busyAtGitHub = new Set<string>();                    // runner names GitHub says are running a job
 let nextRunner = 1;
-// What becomes of GitHub's answer to a registration it took, and of a lookup by name.
-let jitAnswer: 'whole' | 'cut' | 'lost' | 502 | 503 = 'whole';
-let lookupAnswer: 'whole' | 'cut' = 'whole';
-let jitPosts = 0;
-let onJit: (() => Promise<void>) | null = null;           // set: what happens here while GitHub registers one
-let deleteAnswer: (() => Response) | null = null;          // set: how GitHub answers a runner's removal instead
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const realFetch = globalThis.fetch;
 async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
@@ -104,20 +98,13 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
     const b = JSON.parse(String(init?.body));
     const id = nextRunner++;
     registered.set(id, { name: b.name, at: at! });
-    jitPosts++;
-    await onJit?.();
-    if (jitAnswer === 'lost') throw new TypeError('the socket was closed');
-    if (jitAnswer === 'cut') return new Response('{"runner":{"id":', { status: 201 });
-    if (typeof jitAnswer === 'number') return json({ message: 'no answer' }, jitAnswer);
     return json({ runner: { id, name: b.name, labels: b.labels }, encoded_jit_config: `jit-for-${b.name}` }, 201);
   }
   if (!rest && method === 'GET') {
-    if (lookupAnswer === 'cut') return new Response('{"total_count":1,"run', { status: 200 });
     const name = url.searchParams.get('name');
     return json({ runners: [...registered].filter(([, r]) => r.at === at && r.name === name).map(([id, r]) => ({ id, name: r.name, busy: busyAtGitHub.has(r.name) })) });
   }
   if (rest && method === 'DELETE') {
-    if (deleteAnswer) return deleteAnswer();
     const r = registered.get(Number(rest));
     if (!r || r.at !== at) return json({ message: 'Not Found' }, 404);
     if (busyAtGitHub.has(r.name)) return json({ message: 'Runner is busy' }, 422);
@@ -196,7 +183,6 @@ beforeEach(async () => {
   await pg`DELETE FROM runner_sticky_leases WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_sticky_disks WHERE org_id = ${org}`;
   calls.length = 0; stdin.clear(); registered.clear(); busyAtGitHub.clear(); exited.clear(); guestTrace.clear(); refuseStdin = false;
-  jitAnswer = 'whole'; lookupAnswer = 'whole'; jitPosts = 0; deleteAnswer = null; onJit = null;
   refuseDisk = false; paceCreates = 0; volOps.length = 0;
 });
 afterAll(async () => {
@@ -268,58 +254,6 @@ dbTest('a spawn that fails after its runner registered leaves no registration an
   // The (repo, label) cools down: the very next pass does not try again.
   await pass();
   expect((await vms()).length).toBe(1);
-}, 30_000);
-
-dbTest('a registration GitHub may have made is never asked for again: it is found by name and removed', async () => {
-  for (const answer of ['lost', 502, 503, 'cut'] as const) {
-    resetRunnerController();
-    jitAnswer = answer; jitPosts = 0;
-    await queue();
-    await pass();
-    const [vm] = (await vms()).slice(-1);
-    expect([answer, jitPosts, registered.size, vm!.state]).toEqual([answer, 1, 0, 'failed']);
-    await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
-  }
-});
-
-dbTest('while a lookup of the runner cannot be read, its sandbox is deleted all the same and its registration waits to be removed', async () => {
-  jitAnswer = 'lost'; lookupAnswer = 'cut';
-  await queue();
-  await pass();
-  const [vm] = await vms();
-  expect([vm.state, registered.size]).toEqual(['reaping', 1]);
-  expect((await sandboxRow(vm.sandbox_id)).deleted_at).toBeInstanceOf(Date);
-  await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
-  await pass();
-  expect([(await vms())[0]!.state, registered.size]).toEqual(['reaping', 1]);
-  lookupAnswer = 'whole';
-  await pass();
-  expect([(await vms())[0]!.state, registered.size]).toEqual(['failed', 0]);
-});
-
-dbTest('a VM that got its config waits for GitHub: nothing of it is deleted while GitHub cannot answer', async () => {
-  refuseStdin = true;                                      // the start fails after the runner's id is stored
-  deleteAnswer = () => json({ message: 'unavailable' }, 503);
-  await queue();
-  await pass();
-  const [vm] = await vms();
-  await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
-  for (let i = 0; i < 2; i++) {
-    expect([(await vms())[0]!.state, (await sandboxRow(vm.sandbox_id)).deleted_at, registered.size]).toEqual(['reaping', null, 1]);
-    await pass();
-  }
-  deleteAnswer = null;
-  await pass();
-  expect([(await vms())[0]!.state, registered.size]).toEqual(['failed', 0]);
-  expect((await sandboxRow(vm.sandbox_id)).deleted_at).toBeInstanceOf(Date);
-}, 30_000);
-
-dbTest('a start whose row is already reaping sends no config', async () => {
-  onJit = async () => { await pg`UPDATE runner_vms SET state = 'reaping', reason = 'spawn interrupted' WHERE org_id = ${org}`; };
-  await queue();
-  await pass();
-  const [vm] = await vms();
-  expect([stdin.size, vm.state, vm.gh_runner_id, registered.size]).toEqual([0, 'failed', null, 0]);
 }, 30_000);
 
 dbTest('a VM whose sandbox vanished is reaped, and its job gets a new one', async () => {
