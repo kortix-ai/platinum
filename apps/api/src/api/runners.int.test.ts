@@ -369,6 +369,27 @@ dbTest('the audit entry of a sync says how many installations failed', async () 
   } finally { brokenList = null; }
 }, 30_000);
 
+dbTest('a sync says why GitHub refused in our words, never in what GitHub wrote', async () => {
+  await configure(true);
+  granted = [repo(1, 'api')];
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
+  const why: Record<string, [status: number, wrote: string]> = {
+    'GitHub 401: the App has no access, it may be suspended': [401, 'Bad credentials ghs_secret'],
+    'GitHub 403: the App has no access, it may be suspended': [403, 'Resource not accessible ghs_secret'],
+    'GitHub 403: too many requests for now, try again later': [403, 'API rate limit exceeded for ghs_secret'],
+    'GitHub 404: the installation is gone': [404, 'Not Found ghs_secret'],
+    'GitHub 422: GitHub refused the request': [422, 'ghs_secret'],
+    'GitHub 429: too many requests for now, try again later': [429, 'ghs_secret'],
+    'GitHub 502: GitHub had a problem, try again later': [502, 'ghs_secret'],
+  };
+  try {
+    for (const [error, [status, message]] of Object.entries(why)) {
+      brokenList = () => json({ message }, status);
+      expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).body.errors).toEqual([{ installation_id: INST, error }]);
+    }
+  } finally { brokenList = null; }
+}, 30_000);
+
 dbTest('the background pass logs why an installation failed once while the reason stays, without what GitHub said', async () => {
   await configure(true);
   const warned: string[] = [], warn = console.warn;
@@ -381,6 +402,6 @@ dbTest('the background pass logs why an installation failed once while the reaso
     const down = () => json({ message: 'a body with ghs_secret' }, 500);
     expect([await pass(down), await pass(down), await pass(() => json({})), await pass(null), await pass(down)]).toEqual([1, 1, 2, 2, 3]);
     expect(warned.join()).not.toContain('ghs_');
-    expect(warned[0]).toEndWith(': GitHub 500');
+    expect(warned[0]).toEndWith(': GitHub 500: GitHub had a problem, try again later');
   } finally { console.warn = warn; brokenList = null; }
 }, 60_000);

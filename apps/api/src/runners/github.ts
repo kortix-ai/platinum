@@ -178,9 +178,24 @@ async function paged(path: string, token: string): Promise<GhRepo[]> {
 export const repoPath = (name: string, id?: number | string | null): string =>
   id != null && id !== '' ? `/repositories/${id}` : `/repos/${name}`;
 
-/** Every repository the installation grants, as the installation sees them. Throws GitHubError when that is not the whole list. */
+/**
+ * Every repository the installation grants, as the installation sees them. Throws GitHubError when that is not
+ * the whole list. The message is always ours: a sync's answer, the audit log and the background log carry it.
+ */
 export async function installationRepos(installationId: number): Promise<GhRepo[]> {
-  return paged('/installation/repositories', await installationToken(installationId));
+  try { return await paged('/installation/repositories', await installationToken(installationId)); }
+  catch (e) {
+    // callGitHub's message ends with what GitHub wrote.
+    if (e instanceof GitHubError && e.message.startsWith(`GitHub ${e.status}: `)) throw new GitHubError(e.status, `GitHub ${e.status}: ${whyRefused(e)}`);
+    throw e;
+  }
+}
+
+function whyRefused({ status, message }: GitHubError): string {
+  if (status === 429 || (status === 403 && /rate limit/i.test(message))) return 'too many requests for now, try again later';
+  if (status === 401 || status === 403) return 'the App has no access, it may be suspended';
+  if (status === 404) return 'the installation is gone';
+  return status >= 500 ? 'GitHub had a problem, try again later' : 'GitHub refused the request';
 }
 
 /** One workflow job as GitHub reports it now (GET /repos/{repo}/actions/jobs/{id}), read as the installation. Throws GitHubError. */
