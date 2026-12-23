@@ -26,33 +26,9 @@ const FIGURES = {
   runners: { size: [104, 104], build: (s) => { s.piece(M.container(), [52, 66]); return () => {}; } },
   'ai-gateway': { size: [116, 116], build: (s) => { s.piece(M.gate(), [58, 84], 0.82); s.piece(M.veil(), [58, 84], 0.82).light = 0.55; return () => {}; } },
   // Vision: your machines or ours, one kernel each, one door for every client
-  machines: {
-    size: [250, 150],
-    build: (s) => {
-      ([[62, 82], [125, 118], [188, 82]] as const).forEach((p, i) => {
-        s.piece(M.blades(), p, 1.05);
-        const l = s.piece(M.bladeLights(), p, 1.05);
-        l.position.x += 2.9; l.position.z += 4.8; l.light = i === 1 ? 1 : 0.55;
-      });
-      return () => {};
-    },
-  },
-  isolated: {
-    size: [180, 108],
-    build: (s) => {
-      ([[36, 66], [90, 66], [144, 66]] as const).forEach((p) => { s.piece(M.pad(), p, 0.62); s.piece(M.terminal(), p, 0.66).position.y = 0.6; });
-      return () => {};
-    },
-  },
-  surfaces: {
-    size: [250, 150],
-    build: (s) => {
-      s.track([34, 80], [125, 100], 'x').light = 0.6;
-      s.track([125, 100], [216, 80], 'z').light = 0.6;
-      s.piece(M.phone(), [36, 86], 0.85); s.piece(M.gate(), [125, 100], 0.72); s.piece(M.veil(), [125, 100], 0.72).light = 0.6; s.piece(M.terminal(), [214, 84], 0.95);
-      return () => {};
-    },
-  },
+  machines: { size: [150, 90], build: (s) => { s.piece(M.blades(), [75, 62], 1.05); const l = s.piece(M.bladeLights(), [75, 62], 1.05); l.position.x += 2.9; l.position.z += 4.8; return () => {}; } },
+  isolated: { size: [165, 99], build: (s) => { s.piece(M.computer(), [76, 74], 0.84); return () => {}; } },
+  surfaces: { size: [200, 120], build: (s) => { s.piece(M.gate(), [100, 88], 0.84); s.piece(M.veil(), [100, 88], 0.84).light = 0.6; return () => {}; } },
 } satisfies Record<string, { size: [number, number]; build: Build }>;
 
 export type FigureId = keyof typeof FIGURES;

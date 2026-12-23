@@ -1,8 +1,10 @@
 // The voxel pieces. A piece is a list of filled boxes on an integer grid, standing on y = 0 and centred on x/z.
-// `g` cells glow in the violet accent (engine.ts draws them unlit); everything else is lit platinum in one of the tones.
+// `g` cells glow in the violet accent (engine.ts draws them unlit); `v` is
+// the same violet as a solid, lit surface; everything else is lit platinum in one of the tones.
 
-export type Tone = 'hi' | 'mid' | 'low' | 'ink' | 'g' | 'w';
-export type Voxel = { x: number; y: number; z: number; c: Tone };
+export type Tone = 'hi' | 'mid' | 'low' | 'ink' | 'v' | 'g' | 'w';
+/** `o` (0..1) gives a cell its own turn when the piece is built: it pops up in place instead of dropping in. */
+export type Voxel = { x: number; y: number; z: number; c: Tone; o?: number };
 
 class Grid {
   private m = new Map<string, Voxel>();
@@ -37,8 +39,8 @@ class Grid {
   }
 }
 
-/** An agent's computer: a monitor on a foot, with a keyboard in front. The screen's code lines are the glow. */
-export function computer(): Voxel[] {
+/** An agent's computer: a monitor on a foot, with a keyboard in front. */
+export function computer(lines = true): Voxel[] {
   const g = new Grid();
   g.box(0, 0, 5, 13, 1, 10, 'mid');                                        // keyboard
   for (let x = 1; x < 12; x++) for (let z = 6; z < 9; z++) g.set(x, 1, z, (x + z) % 2 ? 'hi' : 'mid');
@@ -46,20 +48,21 @@ export function computer(): Voxel[] {
   g.box(3, 0, 0, 10, 1, 4, 'low').box(5, 1, 1, 8, 3, 3, 'low');            // foot
   g.box(0, 3, 0, 13, 13, 4, 'hi').box(2, 4, -2, 11, 11, 0, 'mid');         // shell and its back
   g.box(1, 5, 3, 12, 12, 4, 'ink');                                        // screen
-  g.box(2, 10, 3, 6, 11, 4, 'g').box(7, 10, 3, 9, 11, 4, 'w');
-  g.box(2, 8, 3, 9, 9, 4, 'w');
-  g.box(2, 6, 3, 4, 7, 4, 'g').box(5, 6, 3, 10, 7, 4, 'w');
   g.set(11, 3, 3, 'g');                                                    // power light
-  return g.done();
+  const v = g.done();
+  return lines ? [...v, ...code(0)] : v;
 }
-
-/** The same computer, small enough to stand in a group. */
-export function terminal(): Voxel[] {
-  const g = new Grid();
-  g.box(0, 0, 0, 8, 1, 6, 'low').box(1, 1, 3, 7, 2, 5, 'mid');
-  g.box(0, 1, 0, 8, 8, 3, 'hi').box(1, 2, 2, 7, 7, 3, 'ink');
-  g.box(2, 5, 2, 5, 6, 3, 'g').box(2, 3, 2, 6, 4, 3, 'w');
-  return g.done();
+// what each computer writes: per row, runs of [from, to, tone]
+const CODE: [number, number, Tone][][][] = [
+  [[[2, 6, 'g'], [7, 9, 'w']], [[2, 9, 'w']], [[2, 4, 'g'], [5, 10, 'w']]],
+  [[[2, 6, 'g'], [7, 9, 'w']], [[3, 6, 'w'], [7, 11, 'g']], [[3, 8, 'w']]],
+  [[[2, 6, 'g'], [7, 9, 'w']], [[2, 5, 'g']], [[2, 11, 'w']]],
+  [[[2, 6, 'g'], [7, 9, 'w']], [[4, 11, 'w']], [[4, 7, 'g'], [8, 10, 'w']]],
+];
+/** The glowing lines on a computer's screen, in typing order. */
+export function code(n: number): Voxel[] {
+  const v = CODE[n].flatMap((row, r) => row.flatMap(([a, b, c]) => Array.from({ length: b - a }, (_, i) => ({ x: a + i - 6, y: 10.5 - r * 2, z: -0.38, c }))));
+  return v.map((c, i) => ({ ...c, o: i / v.length }));
 }
 
 export const DISKS = 4;
@@ -70,12 +73,6 @@ export const platter = (): Voxel[] =>
 export const seam = (): Voxel[] => new Grid().disc(6.9, 0, 1, 'g', 5.4).done();
 export const driveCap = (): Voxel[] => new Grid().disc(5, 0, 1, 'mid', 3.6).disc(1.5, 0, 1, 'g').done();
 export const driveFoot = (): Voxel[] => new Grid().disc(8.3, 0, 1, 'low').done();
-
-export function bucket(): Voxel[] {
-  const g = new Grid();
-  g.disc(3.6, 0, 2, 'mid').disc(4.5, 2, 6, 'mid', 3.3).disc(4.5, 6, 7, 'hi', 3.3).disc(3.2, 5, 6, 'g');
-  return g.done();
-}
 
 /** The agent itself, for the browser it drives. Its eyes are a separate piece so they can blink. */
 export function robot(): Voxel[] {
@@ -97,9 +94,11 @@ export function container(): Voxel[] {
   for (let x = 0; x < 12; x += 2) g.box(x, 1, 6, x + 1, 6, 7, 'hi');
   g.box(0, 6, 0, 12, 7, 7, 'hi').box(0, 0, 0, 12, 1, 7, 'low');
   g.box(11, 1, 1, 12, 6, 6, 'low').box(11, 2, 3, 12, 5, 4, 'hi');
-  for (let x = 2; x < 10; x += 3) g.box(x, 6, 2, x + 2, 7, 5, 'mid');
+  g.box(1, 6, 2, 11, 7, 5, 'ink');                                         // roof display
   return g.done();
 }
+/** The job's progress, filling up on the container's roof. */
+export const progress = (): Voxel[] => Array.from({ length: 8 }, (_, i) => ({ x: i - 3.5, y: 6.65, z: 0, c: 'g' as const, o: i / 8 }));
 /** The slot a container stands in. */
 export function pad(): Voxel[] {
   return new Grid().box(0, 0, 0, 16, 1, 11, 'low').cut(1, 0, 1, 15, 1, 10).box(1, 0, 1, 15, 1, 10, 'ink').done();
@@ -130,9 +129,22 @@ export function blades(): Voxel[] {
 }
 export const bladeLights = (): Voxel[] =>
   new Grid().box(0, 0, 0, 2, 1, 1, 'g').box(0, 3, 0, 2, 4, 1, 'g').box(0, 6, 0, 2, 7, 1, 'g').done();
-export function phone(): Voxel[] {
+
+/** The browser: a slab with a title bar and a dark page. Everything on the page is a separate piece. */
+export function web(w: number, h: number, d: number): Voxel[] {
   const g = new Grid();
-  g.box(0, 0, 0, 8, 1, 5, 'low').box(1, 1, 1, 7, 13, 3, 'hi').box(2, 3, 2, 6, 12, 3, 'ink');
-  g.box(2, 9, 2, 5, 11, 3, 'g').box(2, 7, 2, 6, 8, 3, 'w').box(2, 5, 2, 5, 6, 3, 'w');
+  g.box(0, 0, 0, w, h, d, 'mid').box(0, h - 3, 0, w, h, d, 'hi').box(1, 1, d - 1, w - 1, h - 3, d, 'ink');
+  g.box(9, h - 2, d - 1, w - 2, h - 1, d, 'ink');
+  g.set(2, h - 2, d - 1, 'g').set(4, h - 2, d - 1, 'low').set(6, h - 2, d - 1, 'low');
   return g.done();
 }
+/** A flat w × h block of cells standing upright; `along` counts them up or across as it is built. */
+export function slab(w: number, h: number, c: Tone, along?: 'x' | 'y'): Voxel[] {
+  const v: Voxel[] = [];
+  for (let x = 0; x < w; x++) for (let y = 0; y < h; y++) v.push({ x: x + 0.5, y: y + 0.5, z: 0, c, ...(along && { o: along === 'x' ? x / w : y / h }) });
+  return v;
+}
+
+/** A model: a block with a dark top for its logo and a light all round. */
+export const block = (): Voxel[] => new Grid().box(0, 0, 0, 11, 7, 11, 'hi').box(0, 0, 0, 11, 2, 11, 'mid').box(1, 6, 1, 10, 7, 10, 'ink').done();
+export const blockLight = (): Voxel[] => new Grid().box(0, 0, 0, 11, 1, 11, 'g').done();
