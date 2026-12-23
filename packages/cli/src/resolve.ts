@@ -16,6 +16,7 @@ export async function resolveSandboxId(ctx: Ctx, ref: unknown): Promise<string> 
   if (!want) throw new CliError('sandbox id or name is required');
   if (SANDBOX_ID.test(want)) return want;
   const hits: any[] = [];
+  let complete = false;
   for (let page = 0; page < MAX_PAGES; page++) {
     const r = await ctx.client.get('/v1/sandboxes', { paginated: 'true', limit: String(PAGE), offset: String(page * PAGE) });
     const rows: any[] = Array.isArray(r) ? r : (r?.rows ?? []);
@@ -23,8 +24,11 @@ export async function resolveSandboxId(ctx: Ctx, ref: unknown): Promise<string> 
     const missing: any[] = r?.regions?.unavailable ?? [];
     if (missing.length) throw new CliError(`cannot tell which sandbox is "${want}": no answer from ${missing.map((m) => termSafe(m.region)).join(', ')}`, 'use its id (sbx_…), or try again');
     for (const s of rows) if (s?.name === want || s?.id === want) hits.push(s);
-    if (rows.length < PAGE) break;
+    // An API from before has_more answers with a bare array: there a short page is the last one.
+    complete = !(r?.has_more ?? rows.length === PAGE);
+    if (complete) break;
   }
+  if (!complete) throw new CliError(`cannot tell which sandbox is "${want}": only the first ${MAX_PAGES * PAGE} sandboxes were searched`, 'use its id (sbx_…)');
   if (hits.length === 1) return resourceIdSegment(hits[0].id, 'sandbox id');
   if (!hits.length) throw new CliError(`no sandbox named "${want}"`, 'see `pt sandbox list`');
   throw new CliError(`${hits.length} sandboxes are named "${want}"`, `use an id: ${hits.map((s) => s.id).join(', ')}`);
