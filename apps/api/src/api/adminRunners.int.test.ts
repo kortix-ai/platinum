@@ -211,3 +211,14 @@ dbTest('resync: a job GitHub finished is settled; one still queued wakes the con
     expect((await call('admin', 'POST', `/runners/jobs/${orgA}/1001/resync`)).status).toBe(502);
   } finally { off(); }
 });
+
+dbTest("maintenance: the audit entry of a reconcile says why an installation failed, without GitHub's text", async () => {
+  await configure(true);
+  const r = await call('admin', 'POST', '/runners/maintenance/reconcile');
+  expect(r.status).toBe(200);
+  const [row] = await pg`SELECT metadata FROM audit_events WHERE action = 'admin.runner.maintenance' AND resource_id = 'reconcile' ORDER BY created_at DESC LIMIT 1`;
+  for (const result of [r.body.result, row!.metadata.result]) {
+    expect(result.errors.find((e: any) => e.installation_id === INST)?.error).toBe('GitHub 404: the installation is gone');
+  }
+  expect(JSON.stringify(row!.metadata)).not.toContain('not faked');
+});
