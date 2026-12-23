@@ -1,6 +1,6 @@
 import { defineCommand } from 'citty';
 import { spawn } from 'node:child_process';
-import { GLOBAL_ARGS, handler, noFlag, note } from '../util';
+import { GLOBAL_ARGS, handler, noFlag, note, resourceIdSegment } from '../util';
 import { CliError } from '../context';
 import { render, termSafe, type Column } from '../output';
 import { listing, readStrict, type Typed } from '../flags';
@@ -178,14 +178,37 @@ const buy = defineCommand({
     if (ctx.output !== 'table') render(r, ctx.output);
     else process.stdout.write(termSafe(r.url) + '\n');
     note(ctx, 'nothing is charged until someone pays on that page. A payment can be held for a check before its credit is added; `pt billing account` shows the balance');
+    const session = /\/(cs_\w+)/.exec(String(r.url))?.[1];   // the API gives the id only inside the link
+    if (session) note(ctx, `to see if it was paid: pt billing checkout ${session}`);
     const person = process.stdin.isTTY && process.stdout.isTTY && !ctx.noInput && !process.env.CI && !process.env.SSH_CONNECTION;
     if (person && !noFlag(args, 'browser') && isCheckoutPage(r.url)) openQuietly(r.url);
   }),
 });
 
+const CHECKOUT_SAYS: Record<string, string> = {
+  granted: 'paid, and the credits are on the balance',
+  processing: 'paid, and the credits are on their way. A purchase older than 7 days always reads so: see `pt billing ledger`',
+  pending_async: 'the payment has not settled yet',
+  open: 'not paid yet; the link from `pt billing buy` still works',
+  expired: 'the link ran out before anyone paid, so nothing was charged',
+  unknown: 'the payment provider did not answer, so this says nothing about the payment; ask again',
+};
+const checkout = defineCommand({
+  meta: { name: 'checkout', description: 'Show whether a checkout from `pt billing buy` was paid.' },
+  args: { ...GLOBAL_ARGS, session: { type: 'positional', required: true, description: 'Checkout session id (cs_…), printed by `pt billing buy`' } },
+  run: handler(async (ctx, args) => {
+    const id = resourceIdSegment(args.session, 'checkout session id');
+    if (!id.startsWith('cs_')) throw new CliError('a checkout session id starts with cs_', '`pt billing buy` prints it, and it is in the link');
+    // resume_url lets anyone who has it open the checkout, so it stays out of the output.
+    const { resume_url: _link, ...r } = await ctx.client.get(`/v1/billing/checkout-session/${id}`);
+    render(r, ctx.output);
+    if (Object.hasOwn(CHECKOUT_SAYS, r.state)) note(ctx, CHECKOUT_SAYS[r.state]);
+  }),
+});
+
 const billingCommand = defineCommand({
   meta: { name: 'billing', description: 'View billing account, usage, ledger, and limits, and buy credits.' },
-  subCommands: { account, usage, ledger, limits, packs, buy },
+  subCommands: { account, usage, ledger, limits, packs, buy, checkout },
 });
 
 /** `billing` in the list of `pt`'s commands (../flags.ts). */
