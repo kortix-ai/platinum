@@ -631,7 +631,11 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   const revokeInvite = useCallback(async (id: string) => {
     if (!await confirm({ title: 'Revoke invite?', body: 'The invitee can no longer accept this code.', confirmLabel: 'Revoke', danger: true })) return;
     try { await api.del('/v1/auth/orgs/invites/' + id); refreshInvites(); }
-    catch (e: any) { toast.error(String(e?.message || e)); }
+    catch (e: any) {
+      toast.error(String(e?.message || e));
+      // It was accepted or declined since the list was read, so the row is out of date.
+      if (e?.body?.code === 'invite_not_pending') refreshInvites();
+    }
   }, [api, confirm, refreshInvites, toast]);
 
   // Editing a pending invite in place, rather than revoke-and-resend: the accept
