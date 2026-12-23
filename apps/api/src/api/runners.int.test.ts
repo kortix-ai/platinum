@@ -11,15 +11,19 @@ import { makeOrg, cleanupOrg } from '../test/factories';
 import { runnersRoute } from './runners';
 import { K, loadConfig, setConfig } from '../config';
 import { resetRunnerTokens } from '../runners/github';
+import { reconcileInstallations } from '../runners/service';
 
 const pg = intPg();
-const INST = 7001;
+const INST = 7001, OTHER = 7002;
 
 type Repo = { id: number; full_name: string; private: boolean; default_branch: string; owner: { id: number; type: string } };
 const repo = (id: number, name: string): Repo => ({ id, full_name: `acme/${name}`, private: true, default_branch: 'main', owner: { id: 900, type: 'Organization' } });
 // What GitHub says: the repositories INST grants, and which user tokens may see
 // the installation and administer its repositories.
 let granted: Repo[] = [];
+// The other installation's repositories, and how GitHub answers INST's list when not as it should.
+let grantedOther: Repo[] = [];
+let brokenList: ((page: number) => Response | Promise<Response>) | null = null;
 const access: Record<string, { installations: number[]; admin: boolean }> = {
   ghu_owner: { installations: [INST], admin: true },
   ghu_outsider: { installations: [], admin: false },
@@ -45,6 +49,9 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
     return json({ id: INST, account: { login: 'acme', id: 900, type: 'Organization' }, repository_selection: 'selected', suspended_at: null });
   }
   if (p === '/installation/repositories') {
+    const page = Number(url.searchParams.get('page'));
+    if (auth === `ghs_${OTHER}`) return json({ total_count: grantedOther.length, repositories: grantedOther });
+    if (auth === `ghs_${INST}` && brokenList) return brokenList(page);
     if (auth !== `ghs_${INST}`) return json({ message: 'Bad credentials' }, 401);
     return json({ total_count: granted.length, repositories: url.searchParams.get('page') === '1' ? granted : [] });
   }
@@ -258,3 +265,60 @@ dbTest('an installation counts only its own repositories, whatever other install
   await pg`DELETE FROM runner_repos WHERE installation_id IN (7003, 7004)`;
   await pg`DELETE FROM runner_installations WHERE installation_id IN (7003, 7004)`;
 }, 30_000);
+
+// A page of 100 repositories GitHub would call full.
+const fullPage = (page: number) => Array.from({ length: 100 }, (_, i) => repo(10_000 + page * 100 + i, `bulk-${page}-${i}`));
+const LISTS: Record<string, (page: number) => Response | Promise<Response>> = {
+  'no repositories array': () => json({}),
+  'repositories of the wrong type': () => json({ total_count: 2, repositories: { 0: 'acme/api' } }),
+  'an entry that is no repository': () => json({ total_count: 2, repositories: [repo(1, 'api'), null] }),
+  'a body cut off': () => new Response(JSON.stringify({ total_count: 2, repositories: [repo(1, 'api')] }).slice(0, -20), { status: 200 }),
+  'a body that is not JSON': () => new Response('<html>try again</html>', { status: 200 }),
+  'an empty body': () => new Response('', { status: 200 }),
+  'a body that fails while it is read': () => new Response(new ReadableStream({ pull(c) { c.error(new Error('connection reset')); } }), { status: 200 }),
+  'fewer than it counts': () => json({ total_count: 2, repositories: [repo(1, 'api')] }),
+  'a failed second page': (page) => page === 1 ? json({ total_count: 150, repositories: fullPage(1) }) : json({ message: 'Server Error' }, 500),
+  'an unreadable second page': (page) => page === 1 ? json({ total_count: 150, repositories: fullPage(1) }) : new Response('{"repositor', { status: 200 }),
+  'no connection': () => Promise.reject(new TypeError('Unable to connect')),
+  'more than 5,000 repositories': (page) => json({ total_count: 6_000, repositories: fullPage(page) }),
+};
+
+dbTest('a repository list that is not whole changes no grant, and the other installations still sync', async () => {
+  await configure(true);
+  await pg`DELETE FROM runner_repos WHERE org_id IN (${orgA}, ${orgB})`;
+  granted = [repo(1, 'api'), repo(2, 'web')];
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
+  expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).status).toBe(200);
+  expect((await call(ownerA(), 'PATCH', '/v1/runners/repos/acme/web', { enabled: false })).status).toBe(200);
+  await pg`INSERT INTO runner_installations (installation_id, org_id, account_login, link_method) VALUES (${OTHER}, ${orgB}, 'other', 'verified')`;
+  const rows = async (org: string) => (await pg`SELECT full_name, enabled, installation_id::int AS inst FROM runner_repos WHERE org_id = ${org} ORDER BY full_name`)
+    .map((r: any) => `${r.full_name}:${r.enabled ? 'on' : 'off'}:${r.inst ?? '-'}`);
+  const before = [`acme/api:on:${INST}`, `acme/web:off:${INST}`];
+  expect(await rows(orgA)).toEqual(before);
+  try {
+    let n = 0;
+    for (const [what, answer] of Object.entries(LISTS)) {
+      brokenList = answer;
+      const synced = await call(ownerA(), 'POST', '/v1/runners/repos/sync');
+      expect({ what, status: synced.status, errors: synced.body.errors?.map((e: any) => e.installation_id), rows: await rows(orgA) })
+        .toEqual({ what, status: 200, errors: [INST], rows: before });
+      // The background pass: the same, and the other org's installation is applied.
+      grantedOther = [{ ...repo(50 + ++n, `new-${n}`), full_name: `other/new-${n}` }];
+      const pass = await reconcileInstallations();
+      expect({ what, errors: pass.errors.map((e) => e.installation_id).filter((i) => i === INST || i === OTHER), rows: await rows(orgA) })
+        .toEqual({ what, errors: [INST], rows: before });
+      expect(await rows(orgB)).toContain(`other/new-${n}:on:${OTHER}`);
+    }
+    // The next whole list applies as ever: the switched-off one stays off, and an empty one is a real answer.
+    brokenList = null;
+    expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).body.errors).toEqual([]);
+    expect(await rows(orgA)).toEqual(before);
+    granted = [];
+    expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).body.errors).toEqual([]);
+    expect(await rows(orgA)).toEqual(['acme/api:off:-', 'acme/web:off:-']);
+  } finally {
+    brokenList = null;
+    await pg`DELETE FROM runner_repos WHERE org_id = ${orgB}`;
+    await pg`DELETE FROM runner_installations WHERE installation_id = ${OTHER}`;
+  }
+}, 60_000);

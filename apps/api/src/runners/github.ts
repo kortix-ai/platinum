@@ -9,7 +9,7 @@ import type { GhJob } from './jobs';
 
 const UA = 'Platinum-Runners';
 const PAGE = 100;
-// 50 pages of 100: an installation granting more than 5,000 repositories is cut there.
+// 50 pages of 100: a repository list longer than 5,000 is refused, never cut.
 const MAX_PAGES = 50;
 
 /** The App can sign as itself: without these every /v1/runners route but the label catalog answers 503. */
@@ -139,15 +139,26 @@ export type GhRepo = {
 export const getInstallation = (installationId: number): Promise<GhInstallation> =>
   gh(`/app/installations/${installationId}`, jwt());
 
+/**
+ * Every repository of a paged list, or a GitHubError: what is not in this list
+ * loses its grant (service.ts applyGrant), so part of one is never returned.
+ */
 async function paged(path: string, token: string): Promise<GhRepo[]> {
   const out: GhRepo[] = [];
   for (let page = 1; page <= MAX_PAGES; page++) {
     const r = await gh(`${path}${path.includes('?') ? '&' : '?'}per_page=${PAGE}&page=${page}`, token);
-    const batch: GhRepo[] = Array.isArray(r?.repositories) ? r.repositories : [];
+    const batch: GhRepo[] = r?.repositories;
+    if (!Array.isArray(batch) || !batch.every((x) => typeof x?.id === 'number' && typeof x.full_name === 'string')) {
+      throw new GitHubError(502, `GitHub answered page ${page} of the repositories without a valid list`);
+    }
     out.push(...batch);
-    if (batch.length < PAGE) break;
+    const total = typeof r.total_count === 'number' ? r.total_count : null;
+    if (batch.length < PAGE || out.length === total) {
+      if (total !== null && out.length !== total) throw new GitHubError(502, `GitHub listed ${out.length} of ${total} repositories`);
+      return out;
+    }
   }
-  return out;
+  throw new GitHubError(502, `GitHub lists more than ${MAX_PAGES * PAGE} repositories, the most Platinum reads`);
 }
 
 /**
@@ -158,9 +169,17 @@ async function paged(path: string, token: string): Promise<GhRepo[]> {
 export const repoPath = (name: string, id?: number | string | null): string =>
   id != null && id !== '' ? `/repositories/${id}` : `/repos/${name}`;
 
-/** Every repository the installation grants, as the installation sees them. */
+/**
+ * Every repository the installation grants, as the installation sees them.
+ * Throws GitHubError when the whole list could not be read, GitHub out of
+ * reach included, so a caller going through installations goes on to the next.
+ */
 export async function installationRepos(installationId: number): Promise<GhRepo[]> {
-  return paged('/installation/repositories', await installationToken(installationId));
+  try { return await paged('/installation/repositories', await installationToken(installationId)); }
+  catch (e) {
+    if (e instanceof GitHubError || e instanceof AppKeyError || !runnerAppConfigured()) throw e;
+    throw new GitHubError(502, `GitHub could not be reached: ${(e as Error)?.message ?? e}`);
+  }
 }
 
 /** One workflow job as GitHub reports it now (GET /repos/{repo}/actions/jobs/{id}), read as the installation. Throws GitHubError. */
