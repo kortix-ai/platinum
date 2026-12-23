@@ -406,12 +406,12 @@ dbTest('a grant is taken away only when two reads of a list of several pages agr
 dbTest('what a webhook changed while the list was read a second time stays as the webhook left it', async () => {
   await configure(true);
   await pg`DELETE FROM runner_repos WHERE org_id = ${orgA}`;
-  await pg`INSERT INTO runner_installations (installation_id, org_id, account_login, link_method) VALUES (7003, ${orgA}, 'labs', 'verified')`;
   const all = Array.from({ length: 102 }, (_, i) => repo(i + 1, `r${i + 1}`));
   granted = all.slice(0, 100);
   expect((await link(ownerA(), 'owner')).status).toBe(200);
   granted = all;
   expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).body.errors).toEqual([]);
+  await pg`INSERT INTO runner_installations (installation_id, org_id, account_login, link_method) VALUES (7003, ${orgA}, 'labs', 'verified')`;
   const news = async (event: string, installation: number, payload: object) =>
     expect(await handleDelivery({ id: `reread-${event}-${installation}-${Math.random()}`, event, payload: { ...payload, installation: { id: installation } } })).toMatchObject({ ok: true, event });
   // r102 is in neither read. r1 and r2 leave after the first; r3, r4 and r105 change after the second has listed them.
