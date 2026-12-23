@@ -184,7 +184,8 @@ const settled = async (id: number) => (await jobRow(id))?.status ?? (await refus
 const originTest = (name: string, f: () => Promise<void>) => dbTest(name, async () => {
   const clean = async () => {
     resetSafetyPoll(); resetRunnerTokens(); ghJobs.clear(); jobsAnswer = null;
-    for (const t of ['runner_jobs', 'runner_runs', 'runner_spawn_failures', 'runner_vms']) await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [org]);
+    for (const t of ['runner_jobs', 'runner_runs', 'runner_vms']) await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [org]);
+    await pg`DELETE FROM runner_spawn_failures WHERE org_id = ${org} AND (job_id >= 5100 OR reason LIKE ${`${UNKNOWN}%`})`;
   };
   await clean();
   try { await f(); } finally { await clean(); }
