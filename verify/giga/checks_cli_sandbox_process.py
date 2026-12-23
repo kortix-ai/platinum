@@ -63,3 +63,18 @@ def sandbox_logs(ctx):
     if "from-boot" not in boot.stdout.splitlines():
         raise Fail(f"pt sandbox logs lacks the line in the boot log: {boot.stdout[-200:]!r}")
     ctx.metric("cli_logs_read", 3)
+
+
+@check("cli.sandbox_logs_follow", "exec", kind="correctness", cost="light")
+def sandbox_logs_follow(ctx):
+    """pt sandbox logs --follow prints what a process writes after the command began, and ends when it exits."""
+    sid = _box(ctx)
+    # 8 s of silence: the CLI is reading before the first late line.
+    h = _pstart(ctx, sid, {"cmd": ["sh", "-c", "echo first; sleep 8; for i in 1 2 3; do echo late$i; sleep 0.5; done; exit 3"]})
+    with _pt(ctx) as pt:
+        r = pt("logs", sid, "--process", h, "--follow")
+    if r.stdout != "first\nlate1\nlate2\nlate3\n":
+        raise Fail(f"--follow printed {r.stdout!r}")
+    if "process exited 3" not in r.stderr:
+        raise Fail(f"--follow did not say how the process ended: {r.stderr!r}")
+    ctx.metric("cli_followed_lines", len(r.stdout.splitlines()))
