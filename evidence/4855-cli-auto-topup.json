@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-auto-topup",
   "pr": 4855,
-  "commit": "a8ac2d48c23b458f1f31c04574361982121bddcf",
+  "commit": "31a6f194a67f5591708fcb74a266fee4bca00085",
   "claim": "pt billing auto-topup shows the settings, asks before it turns charging on, and turns it off: 1 of 1 read from Dev equals the API's, where the CLI before it has no such command.",
   "metrics": [
     {
@@ -30,16 +30,16 @@
       "command": "cd packages/cli && bun test test/billing-auto-topup.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 9c8e91062: 7 fail, 1 pass"
+      "without_change": "with packages/cli/src of 9c8e91062: 9 fail, 1 pass"
     }
   ],
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "a8ac2d48c23b458f1f31c04574361982121bddcf",
+      "commit": "31a6f194a67f5591708fcb74a266fee4bca00085",
       "result": "pass",
       "detail": "billing.cli_auto_topup_show passed with this commit's CLI against api-dev.platinum.dev, one read-only run: the enabled flag, threshold and target equal those of GET /v1/billing/account.",
-      "source": "cd verify/giga && python3 giga.py run --target dev --match billing.cli_auto_topup_show, run 20261223T105703-389d5e"
+      "source": "cd verify/giga && python3 giga.py run --target dev --match billing.cli_auto_topup_show, run 20261223T112918-57b296"
     }
   ],
   "not_measured": [
