@@ -1,6 +1,7 @@
 // Thin, spec-aware HTTP client. Every command (porcelain + `pt api`) goes
 // through this one authed fetch wrapper, so retries/errors/debug-logging live in
 // one place. Errors surface as ApiError with the server's { error, code }.
+import { termSafe } from './output';
 import { VERSION } from './version';
 
 export class ApiError extends Error {
@@ -143,7 +144,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
         if (debug) bodyLog = debugBody(o.body);
       }
     }
-    if (debug) process.stderr.write(`\x1b[2m[debug] → ${method} ${url}  auth=${redact(opts.token)}${bodyLog ? `  body=${bodyLog}` : ''}\x1b[0m\n`);
+    if (debug) process.stderr.write(`\x1b[2m[debug] → ${termSafe(`${method} ${url}  auth=${redact(opts.token)}${bodyLog ? `  body=${bodyLog}` : ''}`)}\x1b[0m\n`);
     const t0 = Date.now();
     let res: Response;
     const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -159,7 +160,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
       if (debug) process.stderr.write(`\x1b[2m[debug] ← 429, retry ${attempt + 1}/${RATE_LIMIT_RETRIES} in ${wait}ms\x1b[0m\n`);
       await sleep(wait);
     }
-    if (debug) process.stderr.write(`\x1b[2m[debug] ← ${res.status} ${res.statusText} (${Date.now() - t0}ms)\x1b[0m\n`);
+    if (debug) process.stderr.write(`\x1b[2m[debug] ← ${res.status} ${termSafe(res.statusText)} (${Date.now() - t0}ms)\x1b[0m\n`);
 
     if (o.raw === 'response') {
       if (!res.ok) {

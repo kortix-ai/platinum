@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 import { Platinum, PlatinumError } from '@platinum-dev/sdk';
 import { CliError, resolveCtx, pickGlobalFrom, type Ctx } from './context';
 import { ApiError } from './client';
-import { paint } from './output';
+import { paint, termLines, termSafe } from './output';
 import { VERSION } from './version';
 
 // citty arg definitions shared by all commands (spread with ...GLOBAL_ARGS).
@@ -52,11 +52,12 @@ export function validatePorcelainResourceArgs(args: Record<string, unknown>): vo
   }
 }
 
+// Messages, codes and hints can hold text from the server, or from another member by way of it, so all are cleaned here.
 export function fail(e: unknown): never {
   if ((e as NodeJS.ErrnoException)?.code === 'EPIPE') process.exit(0);   // the pipe reader left; nothing to report
   if (e instanceof CliError) {
-    process.stderr.write(paint.red('✗ ') + e.message + '\n');
-    if (e.hint) process.stderr.write('  ' + paint.dim('→ ' + e.hint) + '\n');
+    process.stderr.write(paint.red('✗ ') + termLines(e.message) + '\n');
+    if (e.hint) process.stderr.write('  ' + paint.dim('→ ' + termLines(e.hint)) + '\n');
   } else if (e instanceof ApiError) {
     // A feature-gated namespace 404s wholesale when the feature is off — turn
     // that into a clear message instead of a bare "no such route".
@@ -66,9 +67,9 @@ export function fail(e: unknown): never {
       process.stderr.write('  ' + paint.dim('→ it is turned on per organization: ask for it to be turned on for yours') + '\n');
       process.exit(1);
     }
-    process.stderr.write(paint.red(`✗ (${e.status}) `) + e.message + (e.code ? ' ' + paint.dim(`[${e.code}]`) : '') + '\n');
+    process.stderr.write(paint.red(`✗ (${e.status}) `) + termLines(e.message) + (e.code ? ' ' + paint.dim(`[${termSafe(e.code)}]`) : '') + '\n');
   } else {
-    process.stderr.write(paint.red('✗ ') + ((e as any)?.message ?? String(e)) + '\n');
+    process.stderr.write(paint.red('✗ ') + termLines((e as any)?.message ?? e) + '\n');
   }
   process.exit(1);
 }

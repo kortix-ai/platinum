@@ -4,7 +4,7 @@ import { defineCommand } from 'citty';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { CliError, type Ctx } from '../../context';
-import { paint, render } from '../../output';
+import { paint, render, termLines } from '../../output';
 import { GLOBAL_ARGS, confirm, note, spinner } from '../../util';
 import { boxHandler as handler } from './gate';
 import { type Box, cachedBox, deleteBox, ensureTemplate, exec, findBox, forkBox, getBox, listBoxes, resizeBox, runLong, wake, createBox, bootstrap } from './api';
@@ -161,7 +161,7 @@ const attachCmd = defineCommand({
       if (process.env.PT_LINK !== '0') ensureLinkDaemon(box.name);
       process.exit(await attach(ctx, box, { quietBanner: true }));
     } catch (e: any) {
-      process.stderr.write(paint.dim(`platinum: ${e?.message ?? e}\n`));
+      process.stderr.write(paint.dim(`platinum: ${termLines(e?.message ?? e)}\n`));
       process.exit(1);
     }
   },

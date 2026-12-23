@@ -35,6 +35,8 @@
 
 ### Fixed
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
+- Error text from the API is made safe for the terminal, for every command: messages, codes, hints and `--debug` lines. Control
+  characters print as `?`, and each further line of a message starts with `  | `, so it cannot look like one of the CLI's own.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.

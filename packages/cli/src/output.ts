@@ -40,6 +40,16 @@ export function termSafe(v: unknown): string {
   return String(v).replace(/[\p{Cc}\p{Cf}]/gu, '?');
 }
 
+/**
+ * The same for text that may honestly have several lines: an error message, a build log in one. Tabs stay, and every
+ * line after the first starts with `  | `, which no line of the CLI's own does. So a message that contains
+ * "\n✓ deleted" or a question cannot pass for a line that the CLI wrote.
+ */
+export function termLines(v: unknown): string {
+  const lines = String(v).replace(/\r\n|[\u2028\u2029]/g, '\n').trimEnd().split('\n');
+  return lines.map((l) => l.split('\t').map(termSafe).join('\t')).join('\n  | ');
+}
+
 function cell(v: unknown): string {
   if (v === null || v === undefined) return c.dim('-');
   if (typeof v === 'object') return termSafe(JSON.stringify(v));

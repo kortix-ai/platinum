@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
-import { render, paint, type Column } from '../output';
+import { render, paint, termLines, type Column } from '../output';
 import { openUrl } from '../browser';
 import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
@@ -453,7 +453,7 @@ const exec = defineCommand({
     if (r.stderr) process.stderr.write(r.stderr);
     if (r.truncated) process.stderr.write(paint.yellow('•') + ' output cut at 1 MiB per stream; write it to a file to read it all\n');
     if (r.timed_out) process.stderr.write(paint.red('✗ ') + `command timed out after ${Number(args.timeout ?? EXEC_TIMEOUT_S)}s\n`);
-    else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + r.error + '\n');
+    else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + termLines(r.error) + '\n');
     sayWhichVm(ctx, args, r);
   }, { resourceIds: false })(c),
 });
