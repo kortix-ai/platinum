@@ -16,10 +16,6 @@
 //     limit, is closed here as cancelled, so it stops counting as demand. A
 //     job past the limit is closed without asking GitHub; a run's status is
 //     read only for a job queued GHOST_CHECK_AFTER_MS or more, once per run.
-//   - a job refused because GitHub would not say whether it comes from a
-//     fork's pull request (abuse.ts) is asked about again until GitHub says:
-//     then it is recorded, or its refusal says why. At first every poll, then
-//     at growing gaps up to ORIGIN_RETRY_MAX_MS, until GitHub's queue limit.
 //
 // Rate-limit aware: every call made as an installation notes what GitHub says
 // is left of its hour (runners/github.ts rateLow), and the poll leaves an
@@ -28,14 +24,13 @@
 // or 429 rests the installation for a minute. At most RUNS_PER_POLL runs are
 // read per poll, the ones read longest ago first.
 
-import { and, asc, eq, inArray, lt, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, lt } from 'drizzle-orm';
 import { db } from '../db/client';
 import { runnersOn } from '../config';
 import { GitHubError } from '../github/client';
 import { installationJob, installationRun, rateExhausted, rateLow, runJobs } from './github';
 import { recordJob, runnerLabelOf, sameRepo, wakesController, type GhJob } from './jobs';
-import { UNKNOWN_ORIGIN, forkRefusal } from './abuse';
-import { runnerInstallations, runnerJobs, runnerRepos, runnerRuns, runnerSpawnFailures } from './schema';
+import { runnerInstallations, runnerJobs, runnerRepos, runnerRuns } from './schema';
 import { wakeRunners } from './wake';
 
 /** How often the leader polls. */
@@ -56,15 +51,10 @@ export const RUNS_PER_POLL = 200;
 const ROWS_PER_POLL = 5_000;
 /** Jobs of one run read on their own (held here, not in the run's latest attempt) per poll. */
 const SINGLE_READS_PER_RUN = 20;
-/** The longest a job of unknown origin waits to be asked about again, and how many are asked about per poll. */
-const ORIGIN_RETRY_MAX_MS = 10 * 60_000;
-const ORIGINS_PER_POLL = 50;
 
 const runStatus = new Map<string, { status: string | null; at: number }>();
 /** When each run was last read, so a poll that cannot read them all reads the others next. */
 const lastPolled = new Map<string, number>();
-/** When each job of unknown origin was last asked about, by its refusal's id. */
-const originTried = new Map<string, number>();
 
 export type PollSummary = { runs: number; recorded: number; closed: number; skipped: number; errors: number };
 
@@ -74,7 +64,7 @@ type Row = {
 };
 
 /** Forget the poll's in-process memory, as a fresh process would. */
-export function resetSafetyPoll(): void { runStatus.clear(); lastPolled.clear(); originTried.clear(); }
+export function resetSafetyPoll(): void { runStatus.clear(); lastPolled.clear(); }
 
 /** One poll. `leading` is checked before each run is read: a process that lost the lead stops. */
 export async function safetyPoll(now = Date.now(), leading: () => boolean = () => true): Promise<PollSummary> {
@@ -116,71 +106,9 @@ export async function safetyPoll(now = Date.now(), leading: () => boolean = () =
       console.warn(`[runners] safety poll of ${held[0]!.repo} run ${held[0]!.runId}: ${(e as Error)?.message ?? e}`);
     }
   }
-  await retryOrigins(now, leading, sum);
   for (const [k, at] of lastPolled) if (now - at > 10 * SAFETY_POLL_MS) lastPolled.delete(k);
   for (const [k, v] of runStatus) if (now - v.at > RUN_STATUS_TTL_MS) runStatus.delete(k);
   return sum;
-}
-
-type Unknown = { id: string; org_id: string; job_id: string; failed_at: string; repo: string; repo_id: string | null; private: boolean; installation_id: string };
-
-/** Ask again about the jobs refused because GitHub would not say where they come from. */
-async function retryOrigins(now: number, leading: () => boolean, sum: PollSummary): Promise<void> {
-  if (!runnersOn()) return;
-  // From the installations, so each org's refusals are read through their index.
-  const rows = (await db.execute(sql`
-    SELECT f.id, f.org_id, f.job_id, f.failed_at, r.full_name AS repo, COALESCE(r.repo_id, f.repo_id) AS repo_id, r.private, r.installation_id
-    FROM ${runnerInstallations} i
-    JOIN ${runnerSpawnFailures} f ON f.org_id = i.org_id AND f.failed_at > ${new Date(now - GH_QUEUE_LIMIT_MS).toISOString()}::timestamptz
-    JOIN ${runnerRepos} r ON r.org_id = f.org_id AND r.installation_id = i.installation_id AND r.enabled
-      AND (r.repo_id = f.repo_id OR (r.full_name = f.repo AND (r.repo_id IS NULL OR f.repo_id IS NULL)))
-    WHERE i.suspended_at IS NULL AND f.job_id IS NOT NULL AND f.reason LIKE ${`${UNKNOWN_ORIGIN}%`}
-      AND NOT EXISTS (SELECT 1 FROM ${runnerJobs} j WHERE j.org_id = f.org_id AND j.id = f.job_id)
-    ORDER BY f.failed_at DESC LIMIT ${ROWS_PER_POLL}`)) as unknown as Unknown[];
-  const due = rows.filter((r) => {
-    const last = originTried.get(r.id);
-    return last === undefined || now - last >= Math.min(last - Date.parse(r.failed_at), ORIGIN_RETRY_MAX_MS);
-  }).slice(0, ORIGINS_PER_POLL);
-  for (const r of due) {
-    if (!leading()) break;
-    const inst = Number(r.installation_id);
-    if (rateLow(inst, RATE_RESERVE, now)) { sum.skipped++; continue; }
-    originTried.set(r.id, now);
-    try { await retryOrigin(inst, r, sum); }
-    catch (e) {
-      if (e instanceof GitHubError && (e.status === 429 || e.status === 403)) rateExhausted(inst, now);
-      sum.errors++;
-      console.warn(`[runners] origin of job ${r.job_id} of ${r.repo}: ${(e as Error)?.message ?? e}`);
-    }
-  }
-  for (const [id, at] of originTried) if (now - at > 2 * ORIGIN_RETRY_MAX_MS) originTried.delete(id);
-}
-
-async function retryOrigin(inst: number, r: Unknown, sum: PollSummary): Promise<void> {
-  const id = Number(r.job_id), repoId = r.repo_id === null ? null : Number(r.repo_id);
-  const say = (tx: Pick<typeof db, 'update'>, reason: string) => tx.update(runnerSpawnFailures).set({ reason: reason.slice(0, 500) }).where(eq(runnerSpawnFailures.id, r.id));
-  let j: GhJob | null;
-  try { j = await installationJob(inst, r.repo, id, repoId); }
-  catch (e) {
-    if (!(e instanceof GitHubError && e.status === 404)) throw e;
-    j = null;
-  }
-  if (j && (j.id !== id || typeof j.run_id !== 'number' || typeof j.status !== 'string' || !Array.isArray(j.labels))) throw new Error('GitHub answered without the job');
-  if (!j || j.status === 'completed') {
-    await say(db, "refused: the job ended before GitHub said whether it comes from a fork's pull request");
-    return;
-  }
-  const refusal = await forkRefusal(r.org_id, inst, r.repo, { id: repoId, private: r.private }, j.run_id);
-  if (refusal?.startsWith(UNKNOWN_ORIGIN)) return;
-  if (refusal) { await say(db, refusal); return; }
-  const job = j;
-  const change = await db.transaction(async (tx) => {
-    await tx.delete(runnerSpawnFailures).where(eq(runnerSpawnFailures.id, r.id));
-    return recordJob(tx, { orgId: r.org_id, fullName: r.repo, repoId }, job, 'poll');
-  });
-  if (!change) return;
-  sum.recorded++;
-  if (wakesController(change)) wakeRunners({ orgId: r.org_id, repo: r.repo, label: change.label, jobId: change.id, status: change.status });
 }
 
 const runKey = (orgId: string, repo: string, runId: number) => `${orgId}|${repo}|${runId}`;
