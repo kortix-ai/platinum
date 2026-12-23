@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
 import { render, paint, termSafe, type Column } from '../output';
-import { openUrl } from '../browser';
+import { openUrl, shownLink } from '../browser';
 import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
 import { listing, readStrict, type Typed } from '../flags';
@@ -464,7 +464,7 @@ const open = defineCommand({
   run: handler(async (ctx, args) => {
     const app = await ctx.client.get(`/v1/apps/${args.id}`);
     if (!app.url) throw new CliError('app has no URL yet', 'deploy it first, or check `pt app get`');
-    note(ctx, paint.dim('opening ') + termSafe(app.url));
+    note(ctx, paint.dim('opening ') + shownLink(app.url));
     openUrl(app.url);
   }),
 });

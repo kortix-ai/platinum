@@ -4,56 +4,76 @@ import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openUrl } from '../src/browser';
+import { EventEmitter } from 'node:events';
+import * as browser from '../src/browser';
 
+const { launch, openUrl, shownLink } = browser;
 const LINK = 'https://app.test/a?x=1&calc.exe&y=%22^|<>#z';
 /** What openUrl starts and prints, with a stand-in for spawn. */
-function opened(url: string, platform: NodeJS.Platform, missing?: 'throws' | 'errors') {
+async function opened(url: string, platform: NodeJS.Platform, ends: 'throws' | 'error' | number = 0) {
   const ran: unknown[] = [];
   const err = spyOn(process.stderr, 'write').mockImplementation(() => true);
   const run: any = (cmd: string, args: string[], opts: any) => {
     ran.push([cmd, args, !!opts.shell]);
-    if (missing === 'throws') throw new Error('ENOENT');
-    const child = { on: (_: string, f: () => void) => { if (missing) f(); return child; }, unref() {} };
+    if (ends === 'throws') throw new Error('ENOENT');
+    const child: any = Object.assign(new EventEmitter(), { unref() {} });
+    queueMicrotask(() => (ends === 'error' ? child.emit('error', new Error('ENOENT')) : child.emit('exit', ends)));
     return child;
   };
   try {
     openUrl(url, run, platform);
+    await Bun.sleep(5);
     return { ran, said: err.mock.calls.map((c) => String(c[0])).join('') };
   } finally { err.mockRestore(); }
 }
 
-test('the link is one argument on every system, and no shell reads it', () => {
+test('the link is one argument on every system, and no shell reads it', async () => {
   const link = new URL(LINK).href;   // a quote, < and > are escaped there
-  expect(opened(LINK, 'darwin')).toEqual({ ran: [['open', [link], false]], said: '' });
-  expect(opened(LINK, 'linux')).toEqual({ ran: [['xdg-open', [link], false]], said: '' });
-  const [[cmd, args, shell]] = opened(LINK, 'win32').ran as any;
+  expect(await opened(LINK, 'darwin')).toEqual({ ran: [['open', [link], false]], said: '' });
+  expect(await opened(LINK, 'linux')).toEqual({ ran: [['xdg-open', [link], false]], said: '' });
+  const [[cmd, args, shell]] = (await opened(LINK, 'win32')).ran as any;
   expect([cmd.endsWith('\\System32\\rundll32.exe'), args, shell]).toEqual([true, ['url.dll,FileProtocolHandler', link], false]);
   expect(link).not.toMatch(/["\s]/);
 });
 
-test('with no opener the link is printed, on every system', () => {
+test('with no opener, or one that fails, the link is printed, on every system', async () => {
   for (const platform of ['darwin', 'linux', 'win32'] as const) {
-    for (const missing of ['throws', 'errors'] as const) expect(opened('https://app.test/x', platform, missing).said).toBe('https://app.test/x\n');
+    for (const ends of ['throws', 'error', 1, 3] as const) expect((await opened('https://app.test/x', platform, ends)).said).toBe('https://app.test/x\n');
   }
 });
 
-test('only https opens, and http on this computer; anything else is printed, safe for a terminal', () => {
-  for (const url of ['http://localhost:3000/a', 'http://3000-x.sbx.localhost:8080/', 'http://127.0.0.1:3000/', 'http://[::1]:3000/']) expect([url, opened(url, 'linux').ran.length]).toEqual([url, 1]);
+test('only https opens, and http on this computer; anything else is printed, safe for a terminal', async () => {
+  for (const url of ['http://localhost:3000/a', 'http://3000-x.sbx.localhost:8080/', 'http://127.0.0.1:3000/', 'http://[::1]:3000/']) expect([url, (await opened(url, 'linux')).ran.length]).toEqual([url, 1]);
   for (const url of ['http://app.test/', 'http://localhost.evil.test/', 'http://127.0.0.1.evil.test/', 'file:///etc/passwd', 'javascript:alert(1)', 'blob:https://app.test/x', '-a', 'calc.exe', '', 'https://user:pw@app.test/', 'https://good.test@evil.test/',
     'https://app.test/\u001b]0;x\u0007', 'https://app.test/\na', 'https://app.test/a b', 'https://app.test/\u202egpj', undefined as any]) {
-    const r = opened(url, 'win32');
+    const r = await opened(url, 'win32');
     expect([url, r.ran, r.said.startsWith('not opened, because'), /[\u001b\u0007\u202e]|\n./.test(r.said)]).toEqual([url, [], true, false]);
   }
+});
+
+test('a link is never printed with the name or password in it, however it is written', async () => {
+  for (const url of ['https://bob:hunter2@app.test/a?b=1', 'http://bob:hunter2@app.test/', 'HTTPS:\\\\bob:hunter2@app.test/', 'https:bob:hunter2@app.test/', 'https://bob:hun/hunter2@app.test/', 'https://bob:hunter2@app test/', 'blob:https://bob:hunter2@app.test/', 'ftp://bob:hunter2@app.test/', 'bob:hunter2@app.test', '//bob:hunter2@app.test/']) {
+    const r = await opened(url, 'linux');
+    expect([url, r.ran, /hunter2|bob/.test(r.said + shownLink(url)), r.said.includes('app')]).toEqual([url, [], false, true]);
+  }
+  for (const url of ['https://app.test/@bob?to=a@b.test', 'mailto:bob@app.test']) expect(shownLink(url)).toBe(url);
+});
+
+test('an opener that keeps running is not waited for, and what it ends with later says nothing', async () => {
+  const child: any = Object.assign(new EventEmitter(), { left: false, unref() { child.left = true; } });
+  expect([await launch('https://app.test/', (() => child) as any, 'linux', 20), child.left]).toEqual([true, true]);
+  child.emit('exit', 1);
 });
 
 let server: ReturnType<typeof Bun.serve>, dir = '', appUrl = '';
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'pt-open-'));
-  mkdirSync(join(dir, 'bin')); mkdirSync(join(dir, 'none'));
+  mkdirSync(join(dir, 'bin')); mkdirSync(join(dir, 'none')); mkdirSync(join(dir, 'fails')); mkdirSync(join(dir, 'stays'));
   for (const name of ['xdg-open', 'open']) {
     writeFileSync(join(dir, 'bin', name), '#!/bin/sh\nprintf %s "$1" > "$OPENED.part" && /bin/mv "$OPENED.part" "$OPENED"\n');
     chmodSync(join(dir, 'bin', name), 0o755);
+    writeFileSync(join(dir, 'fails', name), '#!/bin/sh\nexit 3\n', { mode: 0o755 });
+    writeFileSync(join(dir, 'stays', name), '#!/bin/sh\nexec /bin/sleep 20\n', { mode: 0o755 });
   }
   server = Bun.serve({ port: 0, fetch(req) {
     const p = new URL(req.url).pathname;
@@ -89,6 +109,16 @@ test('app open, sandbox open, box open, open and login all open their link', asy
 test('a command goes on when no browser starts or its link is refused, and says the link', async () => {
   const none = await pt('none-opened', ['open', '--quiet'], {}, join(dir, 'none'));
   expect([await new Response(none.p.stderr).text(), await none.p.exited]).toEqual(['https://web.test/\n', 0]);
+  const failed = await pt('failed', ['open', '--quiet'], {}, join(dir, 'fails'));
+  expect([await new Response(failed.p.stderr).text(), await failed.p.exited]).toEqual(['https://web.test/\n', 0]);
+  const from = Date.now(), stays = await pt('stays-open', ['open', '--quiet'], {}, join(dir, 'stays'));
+  expect([await new Response(stays.p.stderr).text(), await stays.p.exited, Date.now() - from < 10_000]).toEqual(['', 0, true]);
+  const secret = { PLATINUM_WEB_URL: 'https://bob:hunter2@web.test' };
+  for (const args of [['open'], ['open', '--quiet'], ['box', 'open'], ['login', '--no-browser']]) {
+    const r = await pt('secret', args, secret);
+    const [out, err] = await Promise.all([new Response(r.p.stdout).text(), new Response(r.p.stderr).text()]);
+    expect([args, /hunter2|bob/.test(out + err), (out + err).includes('https://web.test')]).toEqual([args, false, true]);
+  }
   appUrl = 'https://app.test/\u001b]0;x\u0007\n✓ deleted';
   const bad = await pt('bad', ['app', 'open', 'app_1']);
   expect([await new Response(bad.p.stderr).text(), await bad.p.exited]).toEqual(['opening https://app.test/?]0;x??✓ deleted\nnot opened, because it is not a plain https link: https://app.test/?]0;x??✓ deleted\n', 0]);
@@ -97,4 +127,32 @@ test('a command goes on when no browser starts or its link is refused, and says 
   await Bun.sleep(1500);
   expect(login.p.exitCode).toBeNull();
   login.p.kill();
+}, 30_000);
+
+test('login only prints the link with --no-browser and over SSH', async () => {
+  for (const [name, args, env] of [['flag', ['--no-browser'], {}], ['ssh', [], { SSH_CONNECTION: '1 2 3 4' }]] as const) {
+    const r = await pt(`login-${name}`, ['login', ...args], env as Record<string, string>);
+    expect(await new Response(r.p.stderr).text()).toContain('https://web.test/dashboard#apikeys');
+    await r.p.exited;
+    await Bun.sleep(300);
+    expect([name, existsSync(r.OPENED)]).toEqual([name, false]);
+  }
+}, 30_000);
+
+test('what a box asks to open passes the same check, and the box hears whether it opened', async () => {
+  const ask = async (url: string, path: string, name = 'link') => {
+    const p = Bun.spawn([process.execPath, '-e', `const { answer } = await import(${JSON.stringify(join(import.meta.dir, '..', 'src', 'commands', 'box', 'link', 'daemon.ts'))});
+      const policy = { open: true, files: [] }, q = { id: 1, op: 'open', args: { url: ${JSON.stringify(url)} } };
+      console.log(JSON.stringify(await answer(policy, q, new Map([[3000, 3001]])).catch((e) => ({ refused: e.message }))));`],
+    { stdout: 'pipe', stderr: 'ignore', env: { ...process.env, PATH: join(dir, path), OPENED: join(dir, name) } });
+    return JSON.parse(await new Response(p.stdout).text());
+  };
+  expect(await Promise.all([ask('http://localhost:3000/a', 'bin'), ask('http://plain.test/', 'bin', 'link2'), ask('mailto:a@b.test', 'bin', 'link3')]))
+    .toEqual([{ url: 'http://localhost:3001/a', opened: true }, { url: 'http://plain.test/', opened: true }, { url: 'mailto:a@b.test', opened: true }]);
+  for (const path of ['none', 'fails']) expect(await ask('https://app.test/', path)).toEqual({ url: 'https://app.test/', opened: false });
+  for (const url of ['file:///etc/passwd', 'https://bob:hunter2@app.test/', 'https://app.test/\u001b]0;x', 'https://app.test/\u202egpj']) {
+    const r = await ask(url, 'bin', 'never');
+    expect([url, r.refused?.startsWith('only http(s) and mailto links open'), /hunter2|[\u001b\u202e]/.test(r.refused)]).toEqual([url, true, false]);
+  }
+  expect(existsSync(join(dir, 'never'))).toBe(false);
 }, 30_000);

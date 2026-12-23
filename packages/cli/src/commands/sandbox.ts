@@ -4,7 +4,7 @@ import { basename, join, posix } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, spinner, note, noFlag, parseTtl, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, termSafe, type Column } from '../output';
-import { openUrl } from '../browser';
+import { openUrl, shownLink } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { ApiError } from '../client';
 import { resolveSandboxId } from '../resolve';
@@ -528,7 +528,7 @@ const open = defineCommand({
       url = previewUrlOf(await ctx.client.get(`/v1/sandboxes/${args.id}`));
     }
     if (!url) throw new CliError('no exposed URL on this sandbox', 'pass a port: `pt sandbox open <id> <port>`');
-    note(ctx, paint.dim('opening ') + termSafe(url));
+    note(ctx, paint.dim('opening ') + shownLink(url));
     openUrl(url);
   }),
 });

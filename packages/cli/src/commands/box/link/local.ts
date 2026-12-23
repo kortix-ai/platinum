@@ -8,6 +8,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { CliError } from '../../../context';
 import { paint, render } from '../../../output';
 import { GLOBAL_ARGS } from '../../../util';
+import { shownLink } from '../../../browser';
 import { boxHandler as handler } from '../gate';
 import { SOCKET_PATH, type LinkOp } from './protocol';
 
@@ -86,7 +87,10 @@ const cp = defineCommand({
 const open = defineCommand({
   meta: { name: 'open', description: 'Open a link in your computer\'s browser (localhost links reach this box).' },
   args: { ...GLOBAL_ARGS, url: { type: 'positional', required: true } },
-  run: handler(async (_ctx, args) => { await call('open', { url: String(args.url) }); }, noAuth),
+  run: handler(async (_ctx, args) => {
+    const r = await call('open', { url: String(args.url) });
+    if (r?.opened === false) process.stderr.write(`your computer did not open it: ${shownLink(r.url)}\n`);
+  }, noAuth),
 });
 
 const copy = defineCommand({

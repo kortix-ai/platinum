@@ -12,7 +12,7 @@ import { createServer, type Server, type Socket } from 'node:net';
 import { homedir, hostname, platform, userInfo } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import type { Ctx } from '../../../context';
-import { launch } from '../../../browser';
+import { browserLink, launch, shownLink } from '../../../browser';
 import { type Box, exec, getBox, wake } from '../api';
 import { AGENT_PORT, DEFAULT_POLICY, SECRET_PATH, type LinkPolicy, type LinkRequest } from './protocol';
 
@@ -93,15 +93,15 @@ export async function answer(policy: LinkPolicy, q: LinkRequest, portMap: Map<nu
     }
     case 'open': {
       if (!policy.open) throw new Error('opening links on this computer is not allowed');
-      let url = String(a.url ?? '');
-      if (!/^(https?|mailto):/i.test(url)) throw new Error('only http(s) and mailto links open');
+      // What a box may open here, on purpose: any web page, also over http, which a dev server on the box speaks, and a mail.
+      let url = browserLink(a.url, ['http:', 'mailto:']);
+      if (!url) throw new Error(`only http(s) and mailto links open, without a name or password in them: ${shownLink(a.url)}`);
       // A box's localhost:N is this computer's forwarded port.
       url = url.replace(/^(https?:\/\/)(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])(?::(\d+))?/i, (_m, s, _h, port) => {
         const p = Number(port || (s.toLowerCase() === 'https://' ? 443 : 80));
         return `${s}localhost:${portMap.get(p) ?? p}`;
       });
-      launch(url, () => {});   // with no browser here there is nothing to do, and the link must not stop over it
-      return { url };
+      return { url, opened: await launch(url) };   // the box prints the link when nothing opened it
     }
     case 'clipboard.copy':
       if (!policy.clipboard) throw new Error('the clipboard is not shared');
