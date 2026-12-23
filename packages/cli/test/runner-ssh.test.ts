@@ -23,6 +23,7 @@ describe('which job or run', () => {
     expect(parseJobRef('https://platinum.dev/dashboard/runners/runs/1?job=333', WEB)).toEqual({ job: 333, run: 1 });
     expect(parseJobRef('https://platinum.dev/dashboard?job=333', WEB)).toEqual({ job: 333 });
     expect(parseJobRef('https://dev.platinum.dev/dashboard?job=333', WEB)).toBeNull();
+    for (const run of ['abc', '1x', '0', '-1', '99999999999999999999']) expect([run, parseJobRef(`https://platinum.dev/dashboard/runners/runs/${run}?job=333`, WEB)]).toEqual([run, null]);
   });
   test('any other address', () => {
     for (const s of ['http://github.com/acme/app/actions/runs/111/job/222', 'https://github.com.example.com/acme/app/actions/runs/111/job/222', 'https://example.com/?job=3',

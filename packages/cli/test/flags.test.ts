@@ -51,6 +51,7 @@ test('whatever is not declared is refused', () => {
     [['other'], 'only ID is expected'], [['--', 'other'], 'only ID is expected'],
   ] as const) expect(() => read(...words)).toThrow(says);
   expect(() => readFlags(DEFS, [])).toThrow('ID is missing');
+  expect(() => readFlags({ run: { type: 'positional', required: false } }, [''])).toThrow('RUN is missing');
   expect(() => readFlags({ port: { type: 'string', required: true } }, [])).toThrow('--port is missing');
 });
 
