@@ -47,12 +47,12 @@ def cli_extension(ctx):
         try:
             if eid not in [r["id"] for r in _json(ctx, cli, "extension", "list", "--limit", "200")["rows"]]:
                 raise Fail(f"the list has no {eid} after its upload")
-            code, _, err = _pt(ctx, cli, "extension", "rm", eid, "--forse")
+            code, _, err = _pt(ctx, cli, "extension", "rm", eid, "--yes", "--forse")
             if not code or "unknown flag --forse" not in err:
                 raise Fail(f"rm with an unknown flag exited {code}: {err[:200]}")
             if _json(ctx, cli, "extension", "get", eid).get("name") != name:
                 raise Fail(f"get does not show the name {name}")
-            _json(ctx, cli, "extension", "rm", eid)
+            _json(ctx, cli, "extension", "rm", eid, "--yes")
             if ctx.req("GET", f"/v1/browsers/extensions/{eid}")[0] != 404:
                 raise Fail(f"{eid} is still there after rm")
             ctx.metric("cli_extension_commands_worked", 4)
@@ -85,18 +85,22 @@ def cli_credential(ctx):
         code, b, _ = ctx.req("GET", "/v1/browsers/credentials?limit=1", retry_503=False)
         if code == 404 and isinstance(b, dict) and b.get("code") == "credentials_not_enabled":
             raise Skip("saved logins are not enabled for this target's organization (limits.org_overrides[org].credentials)")
-        name, shown = f["name"], []
+        name, cid = f["name"], None
         try:
-            for args, stdin in ((("create", name, "--origin", SITE, "--username", f["username"], "--totp"), f"{f['password']}\n{f['totp_secret']}"),
-                                (("get", name), ""), (("update", name, "--clear-totp"), ""), (("list", "--limit", "200"), "")):
-                shown.append(_json(ctx, cli, "credential", *args, stdin=stdin))
-            if any(v in json.dumps(shown) for v in _values(f)):
+            made = _json(ctx, cli, "credential", "create", name, "--origin", SITE, "--username", f["username"], "--totp",
+                         stdin=f"{f['password']}\n{f['totp_secret']}")
+            cid = made["id"]
+            read = _json(ctx, cli, "credential", "get", name)
+            changed = _json(ctx, cli, "credential", "update", name, "--clear-totp", "--clear-username")
+            rows = _json(ctx, cli, "credential", "list", "--limit", "200")["rows"]
+            if any(v in json.dumps([made, read, changed, rows]) for v in _values(f)):
                 raise Fail("pt browser credential printed a saved value")
-            if (shown[1].get("has_totp"), shown[2].get("has_totp")) != (True, False) or name not in [r["name"] for r in shown[3]["rows"]]:
-                raise Fail(f"has_totp read {shown[1].get('has_totp')} then {shown[2].get('has_totp')} after --clear-totp, or the list has no {name}")
-            _json(ctx, cli, "credential", "rm", name)
-            if ctx.req("GET", f"/v1/browsers/credentials/{name}", retry_503=False)[0] != 404:
-                raise Fail(f"{name} is still there after rm")
+            if (read.get("has_totp"), changed.get("has_totp")) != (True, False) or cid not in [r["id"] for r in rows]:
+                raise Fail(f"has_totp read {read.get('has_totp')} then {changed.get('has_totp')} after --clear-totp, or the list has no {cid}")
+            _json(ctx, cli, "credential", "rm", name, "--yes")
+            if ctx.req("GET", f"/v1/browsers/credentials/{cid}", retry_503=False)[0] != 404:
+                raise Fail(f"{cid} is still there after rm")
             ctx.metric("cli_credential_commands_worked", 5)
         finally:
-            ctx.req("DELETE", f"/v1/browsers/credentials/{name}", retry_503=False)
+            if cid:
+                ctx.req("DELETE", f"/v1/browsers/credentials/{cid}", retry_503=False)

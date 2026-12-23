@@ -1,6 +1,6 @@
 import { defineCommand } from 'citty';
 import { readFileSync, openSync, fchmodSync, writeSync, closeSync } from 'node:fs';
-import { GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
+import { GLOBAL_ARGS, confirm, handler, note, resourceIdSegment } from '../util';
 import { CliError, type Ctx } from '../context';
 import { render, paint, termSafe, type Column } from '../output';
 
@@ -40,13 +40,21 @@ export function viewportArg(v: unknown): { width: number; height: number } {
 }
 
 /** A flag that is a whole number, in decimal digits: Number() also reads "", 1e2 and 0x10. */
-export function wholeNumber(flag: string, v: unknown): number | undefined {
+export function wholeNumber(flag: string, v: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): number | undefined {
   if (v === undefined) return undefined;
-  if (!/^\d+$/.test(String(v)) || !Number.isSafeInteger(Number(v))) throw new CliError(`--${flag} must be a whole number`, 'digits only');
-  return Number(v);
+  const n = /^\d+$/.test(String(v)) ? Number(v) : NaN;
+  if (!(n >= min && n <= max)) throw new CliError(`--${flag} must be a whole number${max < Number.MAX_SAFE_INTEGER ? ` from ${min} to ${max}` : ''}`, 'digits only');
+  return n;
 }
-/** `--limit` and `--offset`, checked here: the API takes its default for one it cannot read. */
-export const pageQuery = (args: { limit?: unknown; offset?: unknown }) => ({ limit: wholeNumber('limit', args.limit), offset: wholeNumber('offset', args.offset) });
+/** Before a command that asks: without a terminal to ask on, only --yes goes on. */
+export function canAsk(ctx: Ctx, yes: unknown): void {
+  if (!yes && (ctx.noInput || !process.stdin.isTTY)) throw new CliError('this asks first; pass --yes to confirm without a terminal', 'nothing changed');
+}
+export async function sure(yes: unknown, question: string): Promise<void> {
+  if (!yes && !(await confirm(question))) throw new CliError('cancelled; nothing changed');
+}
+/** `--limit` and `--offset`, checked here: the API changes one it does not take, and does not say so. */
+export const pageQuery = (args: { limit?: unknown; offset?: unknown }) => ({ limit: wholeNumber('limit', args.limit, 1, 200), offset: wholeNumber('offset', args.offset) });
 
 /** Print the CDP URL alone on stdout in table mode so it pipes; it is a credential. */
 function printCdp(ctx: { output: string }, r: any): void {
