@@ -5,14 +5,14 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { appListing, readApp } from '../src/commands/app';
 
 const OTHERS = ['sandbox', 'app', 'api', 'vol'];
-/** `key`: the flag it gives, when it is a valid spelling. `after`: valid only there. */
-const SPELLINGS: { words: string[]; key?: string; after?: true }[] = [
+/** `key`: the flag it gives, when it is a valid spelling. `value`: what it says, for one that may be said twice. `after`: valid only there. */
+const SPELLINGS: { words: string[]; key?: string; value?: string; after?: true }[] = [
   { words: [] },
-  ...[['--profile', 'deploy'], ['--profile=deploy'], ['--profile', 'app']].map((words) => ({ words, key: 'profile' })),
-  ...[['--api-url', 'http://x.test'], ['--api-url=http://x.test']].map((words) => ({ words, key: 'api-url' })),
-  ...[['-o', 'json'], ['-o=json'], ['--output', 'json'], ['--output=yaml']].map((words) => ({ words, key: 'output' })),
+  ...[['--profile', 'deploy'], ['--profile=deploy'], ['--profile', 'app']].map((words) => ({ words, key: 'profile', value: words.join('=').split('=')[1] })),
+  ...[['--api-url', 'http://x.test'], ['--api-url=http://x.test']].map((words) => ({ words, key: 'api-url', value: 'http://x.test' })),
+  ...[['-o', 'json'], ['-o=json'], ['--output', 'json'], ['--output=yaml']].map((words) => ({ words, key: 'output', value: words.join('=').split('=')[1] })),
   ...[['-q'], ['--quiet'], ['--quiet=true'], ['--quiet=false']].map((words) => ({ words, key: 'quiet' })),
-  { words: ['-q', 'true'], key: 'quiet', after: true }, { words: ['--apiUrl', 'http://x.test'], key: 'api-url', after: true },
+  { words: ['-q', 'true'], key: 'quiet', after: true }, { words: ['--apiUrl', 'http://x.test'], key: 'api-url', value: 'http://x.test', after: true },
   { words: ['--no-input'], key: 'no-input' }, { words: ['--'], key: '--', after: true },
   ...[['-ojson'], ['-qo', 'json'], ['--o', 'json'], ['--o=json'], ['--output', 'xml'], ['-o'], ['--profile'], ['--quiet=maybe'], ['--no-q'], ['--json'], ['--bogus'], ['--wait', 'list']].map((words) => ({ words })),
 ];
@@ -43,7 +43,7 @@ test('a request is sent only by a valid line, and it is the one the line names',
   try {
     for (const command of COMMANDS) for (const front of SPELLINGS) for (const mid of SPELLINGS) for (const end of SPELLINGS) {
       const words = [...front.words, 'app', ...mid.words, ...command.words, ...end.words];
-      const good = !mid.words.length && [front, end].every((s) => !s.words.length || s.key) && !front.after && (!front.key || front.key !== end.key);
+      const good = !mid.words.length && [front, end].every((s) => !s.words.length || s.key) && !front.after && (!front.key || front.key !== end.key || (!!front.value && front.value === end.value));
       sent = []; lines++;
       let ran = false;
       try { const t = readApp(words, OTHERS); if (t?.args) { ran = true; await t.cmd.run!({ args: t.args as any, rawArgs: words, cmd: t.cmd }); } } catch { /* refused */ }
