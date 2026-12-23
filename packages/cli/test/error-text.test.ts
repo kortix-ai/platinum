@@ -26,6 +26,10 @@ beforeAll(() => {
     if (!p.startsWith('/v1/')) return new Response(null, { status: 404 });
     if (p === '/v1/auth/me') return Response.json({ orgId: 'org_1', features: { ptxpEnabled: true } });   // `box` asks
     if (p === '/v1/sandboxes') return Response.json([{ id: 'sbx_1', name: 'box-work', state: 'running', metadata: { 'pt.experience': 'box', 'pt.box': 'work' } }]);
+    if (p === '/v1/templates') return Response.json([]);
+    if (p === '/v1/templates/from-spec') return Response.json({ id: 'tpl_1', state: BAD });   // progress shows the state
+    if (p === '/v1/templates/tpl_1') return Response.json({ id: 'tpl_1', state: 'ready' });
+    if (req.method === 'PUT' && /^\/v1\/volumes\/[^/]+$/.test(p)) return Response.json({ id: 'vol_1', name: 'home', state: 'ready' });
     if (p === '/v1/separator') return Response.json({ error: 'no', code: 'bad\u2028✓ code' }, { status: 400 });
     if (p.endsWith('/exec')) return Response.json({ stdout: '', stderr: '', exit_code: 1, error: BAD });
     return Response.json({ error: BAD, code: 'bad\u001b[31m\n✓ code' }, { status: 400 });
@@ -102,3 +106,18 @@ test('a hint, and a word typed on the line, print safely', async () => {
   const typed = await pt('billing', 'account', '--x\u001b[31m\n✓ ok');
   expect([typed.code, UNSAFE.test(typed.err), typed.err.includes('\n✓')]).toEqual([1, false, false]);
 }, 30_000);
+
+test('progress prints safely, on a terminal and as lines', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'pt-progress-'));
+  const { NO_COLOR: _, ...env } = { ...process.env, ...pt.env(), HOME: home, XDG_CONFIG_HOME: home, TERM: 'xterm' } as Record<string, string | undefined>;
+  const shown = async (argv: string[]) => {
+    const p = Bun.spawn(argv, { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env });
+    return (await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()])).join('');
+  };
+  try {
+    // The animated line, then the lines of a run whose output is JSON. The second goes on until the mock API refuses something.
+    const [line, lines] = await Promise.all([shown(['python3', '-c', TERMINAL, process.execPath, MAIN, 'box', 'image']),
+      shown([process.execPath, MAIN, 'box', 'onboard', '--yes', '--only', 'none', '-o', 'json'])]);
+    for (const said of [line, lines]) expect([said.includes(`building the box image (${termSafe(BAD)}, 0s)`), /\u001b\]0;|\u001b\[2K|\u009b|\u202e|\n✓/.test(said)]).toEqual([true, false]);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+}, 60_000);

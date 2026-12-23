@@ -104,7 +104,7 @@ const onboard = defineCommand({
     const res = await runOnboarding(ctx, {
       only: args.only ? String(args.only).split(',').map((s) => s.trim()).filter(Boolean) : undefined,
       repos: args.repos, worktrees: !!args.worktrees, history: historyArg(args.history), box: args.box, hook: !!args.hook, cpu: num(args.cpu), ramMb: num(args.ram), diskGb: num(args.disk),
-    }, (s) => (sp ? sp.update(s) : process.stderr.write(paint.dim(s) + '\n'))).finally(() => sp?.stop());
+    }, (s) => (sp ? sp.update(s) : process.stderr.write(paint.dim(termSafe(s)) + '\n'))).finally(() => sp?.stop());
     if (ctx.output !== 'table') return render(res, ctx.output);
     printResult(res);
   }),

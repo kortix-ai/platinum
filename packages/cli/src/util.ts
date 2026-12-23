@@ -89,17 +89,18 @@ export function handler(
   };
 }
 
-// Minimal spinner (no dep). No-ops when stderr isn't a TTY so CI logs stay clean.
+// Minimal spinner (no dep). No-ops when stderr isn't a TTY so CI logs stay clean. Its text is made safe for a terminal here,
+// since callers put in what an API or a program on a box said.
 export function spinner(text: string) {
   if (!process.stderr.isTTY || process.env.NO_COLOR) {
-    process.stderr.write(text + '…\n');
+    process.stderr.write(termSafe(text) + '…\n');
     return { update() {}, stop(_final?: string) {} };
   }
   const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-  let i = 0, label = text;
+  let i = 0, label = termSafe(text);
   const iv = setInterval(() => process.stderr.write(`\r${paint.cyan(frames[i = (i + 1) % frames.length])} ${label} `), 80);
   return {
-    update(s: string) { label = s; },
+    update(s: string) { label = termSafe(s); },
     stop(final?: string) { clearInterval(iv); process.stderr.write('\r\x1b[K' + (final ? final + '\n' : '')); },
   };
 }
