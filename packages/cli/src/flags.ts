@@ -42,8 +42,9 @@ export function readFlags(defs: FlagDefs, words: string[]): Flags {
   const give = (key: string, typed: string, value: string | boolean, off = false) => {
     if (value === '' && !defs[key]!.empty) throw new CliError(`${typed} needs a value`);
     if (defs[key]!.repeatable) (out[key] ??= []).push(value);
-    // --x and then --no-x is a change of mind: the last one counts. The same one twice is a slip.
-    else if (Object.hasOwn(out, key) && turned.get(key) === off) throw new CliError(`${typed} was given more than once`);
+    // --x and then --no-x is a change of mind: the last one counts. The same thing said twice is harmless (a wrapper and
+    // its caller can both say it). Two different values are a slip.
+    else if (Object.hasOwn(out, key) && turned.get(key) === off && out[key] !== value) throw new CliError(`${typed} was given more than once`);
     else { out[key] = value; turned.set(key, off); }
   };
   for (let i = 0; i < words.length; i++) {

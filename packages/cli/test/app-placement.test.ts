@@ -5,16 +5,16 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { appListing, readApp } from '../src/commands/app';
 
 const OTHERS = ['sandbox', 'app', 'api', 'vol'];
-/** `key`: the flags it gives, when it is a valid spelling. `after`: valid only there. `off`: it is a --no-. */
-const SPELLINGS: { words: string[]; key?: string; after?: true; off?: true }[] = [
+/** `gives`: the flags it gives, when it is a valid spelling. `after`: valid only there. `off`: it is a --no-. */
+const SPELLINGS: { words: string[]; gives?: Record<string, string>; after?: true; off?: true }[] = [
   { words: [] },
-  ...[['--profile', 'deploy'], ['--profile=deploy'], ['--profile', 'app']].map((words) => ({ words, key: 'profile' })),
-  ...[['--api-url', 'http://x.test'], ['--api-url=http://x.test']].map((words) => ({ words, key: 'api-url' })),
-  ...[['-o', 'json'], ['-o=json'], ['--output', 'json'], ['--output=yaml']].map((words) => ({ words, key: 'output' })),
-  ...[['-q'], ['--quiet'], ['--quiet=true'], ['--quiet=false']].map((words) => ({ words, key: 'quiet' })),
-  { words: ['-q', 'true'], key: 'quiet', after: true }, { words: ['--apiUrl', 'http://x.test'], key: 'api-url', after: true },
-  { words: ['--apiUrl=http://x.test'], key: 'api-url' }, { words: ['-qo', 'json'], key: 'quiet output', after: true }, { words: ['--no-quiet'], key: 'quiet', off: true },
-  { words: ['--no-input'], key: 'no-input' }, { words: ['--'], key: '--', after: true },
+  ...[['--profile', 'deploy'], ['--profile=deploy']].map((words) => ({ words, gives: { profile: 'deploy' } })), { words: ['--profile', 'app'], gives: { profile: 'app' } },
+  ...[['--api-url', 'http://x.test'], ['--api-url=http://x.test'], ['--apiUrl=http://x.test']].map((words) => ({ words, gives: { 'api-url': 'x' } })),
+  ...[['-o', 'json'], ['-o=json'], ['--output', 'json']].map((words) => ({ words, gives: { output: 'json' } })), { words: ['--output=yaml'], gives: { output: 'yaml' } },
+  ...[['-q'], ['--quiet'], ['--quiet=true']].map((words) => ({ words, gives: { quiet: 'true' } })), { words: ['--quiet=false'], gives: { quiet: 'false' } },
+  { words: ['-q', 'true'], gives: { quiet: 'true' }, after: true }, { words: ['--apiUrl', 'http://x.test'], gives: { 'api-url': 'x' }, after: true },
+  { words: ['-qo', 'json'], gives: { quiet: 'true', output: 'json' }, after: true }, { words: ['--no-quiet'], gives: { quiet: 'false' }, off: true },
+  { words: ['--no-input'], gives: { 'no-input': 'true' } }, { words: ['--'], gives: {}, after: true },
   ...[['-ojson'], ['-oq', 'json'], ['--o', 'json'], ['--o=json'], ['--output', 'xml'], ['-o'], ['--profile'], ['--quiet=maybe'], ['--no-q'], ['--json'], ['--bogus'], ['--wait', 'list']].map((words) => ({ words })),
 ];
 /** Names that are also words of the command line: a misread line acts on the wrong one. */
@@ -44,7 +44,7 @@ test('a request is sent only by a valid line, and it is the one the line names',
   try {
     for (const command of COMMANDS) for (const front of SPELLINGS) for (const mid of SPELLINGS) for (const end of SPELLINGS) {
       const words = [...front.words, 'app', ...mid.words, ...command.words, ...end.words];
-      const good = !mid.words.length && [front, end].every((s) => !s.words.length || s.key) && !front.after && !(front.key && end.key?.split(' ').includes(front.key) && front.off === end.off);
+      const good = !mid.words.length && [front, end].every((s) => !s.words.length || s.gives) && !front.after && !Object.entries(front.gives ?? {}).some(([k, v]) => front.off === end.off && end.gives?.[k] !== undefined && end.gives[k] !== v);
       sent = []; lines++;
       let ran = false;
       try { const t = readApp(words, OTHERS); if (t?.args) { ran = true; await t.cmd.run!({ args: t.args as any, rawArgs: words, cmd: t.cmd }); } } catch { /* refused */ }

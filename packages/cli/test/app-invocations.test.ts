@@ -18,7 +18,7 @@ const LINES: [string[], string, string?][] = [
   [d('--unknown'), DEPLOYS, 'unknown flag --unknown'],
   [['app', 'deploy', '--bogus', 'app_1'], '1 | Missing required positional argument: ID', 'unknown flag --bogus'],
   [d('--wait'), FOLLOWS],
-  [d('--wait=false', '--wait=false'), FOLLOWS, '--wait was given more than once'],
+  [d('--wait=false', '--wait=true'), FOLLOWS, '--wait was given more than once'],
   [d('--wait=maybe'), FOLLOWS, '--wait is on or off'],
   [d('--wait', 'false'), DEPLOYS],
   [['app', 'deploy', '--wait', 'true', 'app_1'], FOLLOWS],
