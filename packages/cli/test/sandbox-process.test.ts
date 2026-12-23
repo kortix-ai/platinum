@@ -314,8 +314,9 @@ const flood = createServer((s) => {
   });
 });
 beforeAll(async () => {
-  const built = await Bun.build({ entrypoints: [MAIN], target: 'node', outdir: join(home, 'cli'), naming: 'pt.mjs' });
-  expect(built.success).toBe(true);
+  // In a process of its own: after other test files, Bun.build in this one can fail with "Unseekable reading file: socket:[…]".
+  const built = Bun.spawn([process.execPath, 'build', MAIN, '--target=node', `--outfile=${BUILT}`], { stdin: 'ignore', stdout: 'ignore', stderr: 'pipe' });
+  expect([await built.exited, await new Response(built.stderr).text()]).toEqual([0, '']);
   await new Promise<void>((up) => flood.listen(0, '127.0.0.1', up));
 });
 afterAll(() => { flood.close(); });
