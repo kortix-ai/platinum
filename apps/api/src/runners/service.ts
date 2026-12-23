@@ -26,7 +26,7 @@ import { labelUsage, repoActivity } from './insights';
 import { LIVE_STATES, isPendingId } from './vm';
 import { renameTestHistory } from './tests/history';
 import {
-  administeredRepoIds, forgetRunnerToken, getInstallation, installationRepos, runnerAppOAuth, runnerAppSlug,
+  administeredRepoIds, forgetRunnerToken, getInstallation, installationRepos, PAGE, runnerAppOAuth, runnerAppSlug,
   userCanAccessInstallation, userTokenForCode, type GhInstallation, type GhRepo,
   AppKeyError,
 } from './github';
@@ -507,19 +507,58 @@ export async function listRepos(auth: AuthCtx) {
 /**
  * Re-read one installation's repositories from GitHub and apply them. Returns
  * why it was left as it was, or null: whatever fails here is this
- * installation's alone, and the caller goes on to the next.
+ * installation's alone, and the caller goes on to the next. A list of several
+ * pages that would take a grant away is read a second time (applyRereads);
+ * without that second read nothing changes.
  */
 async function refreshInstallation(i: LinkedInstallation): Promise<string | null> {
-  let granted: GhRepo[];
-  try { granted = await installationRepos(i.installationId); }
-  catch (e) {
-    return e instanceof GitHubError || e instanceof AppKeyError ? e.message : `GitHub could not be reached (${(e as Error)?.name ?? 'error'})`;
-  }
-  try { await applyGrant(i.orgId, grantOf(i), granted); return null; }
-  catch (e: any) {
+  const read = async () => {
+    try { return await installationRepos(i.installationId); }
+    catch (e) { return e instanceof GitHubError || e instanceof AppKeyError ? e.message : `GitHub could not be reached (${(e as Error)?.name ?? 'error'})`; }
+  };
+  const granted = await read();
+  if (typeof granted === 'string') return granted;
+  try {
+    const served = granted.length > PAGE ? await reposServed(i) : [];
+    if (!served.some(notIn(granted))) { await applyGrant(i.orgId, grantOf(i), granted); return null; }
+    const again = await read();
+    if (typeof again === 'string') return again;
+    await applyRereads(i, served, granted, again);
+    return null;
+  } catch (e: any) {
     // A database error's message holds the statement and its values: only its code is told.
     return `its repositories could not be saved (${e?.cause?.code ?? e?.code ?? e?.name ?? 'error'})`;
   }
+}
+
+type Served = Pick<typeof runnerRepos.$inferSelect, 'repoId' | 'fullName'>;
+const reposServed = (i: LinkedInstallation, ex: Ex = db) =>
+  ex.select({ repoId: runnerRepos.repoId, fullName: runnerRepos.fullName }).from(runnerRepos)
+    .where(and(eq(runnerRepos.orgId, i.orgId), eq(runnerRepos.installationId, i.installationId)));
+
+const notIn = (list: GhRepo[]) => {
+  const ids = new Set(list.map((r) => r.id)), names = new Set(list.map((r) => r.full_name));
+  return (r: Served) => r.repoId === null ? !names.has(r.fullName) : !ids.has(r.repoId);
+};
+
+/**
+ * Apply a list read twice. When one repository leaves and another arrives
+ * between two pages the count stays the same, and one that moved across the
+ * pages is in neither: so only what both reads lack loses its grant. What is
+ * granted, and under which name, is the second read's alone. A repository a
+ * webhook unlinked, moved or renamed since `served` was read stays as the
+ * webhook left it, and one it added is not taken away.
+ */
+async function applyRereads(i: LinkedInstallation, served: Served[], first: GhRepo[], second: GhRepo[]): Promise<void> {
+  await db.transaction(async (tx) => {
+    const now = new Set((await reposServed(i, tx).for('update')).map((r) => `${r.repoId} ${r.fullName}`));
+    const changed = served.filter((r) => !now.has(`${r.repoId} ${r.fullName}`));
+    const ids = new Set(changed.map((r) => r.repoId)), names = new Set(changed.filter((r) => r.repoId === null).map((r) => r.fullName));
+    // Before the grants, while each row still has the name it was served under.
+    const gone = served.filter((r) => !changed.includes(r)).filter(notIn(first)).filter(notIn(second));
+    await ungrantRepos(tx, i.orgId, i.installationId, { names: gone.map((r) => r.fullName) });
+    await grantRepos(tx, i.orgId, grantOf(i), second.filter((r) => !ids.has(r.id) && !names.has(r.full_name)));
+  });
 }
 
 /**
@@ -567,12 +606,21 @@ export async function reconcileInstallations(): Promise<{ installations: number;
 /** A repository's runner settings; any left out stay as they are. */
 export type RepoSettings = { enabled?: boolean; stickyDisk?: boolean; debugHoldMinutes?: number };
 
+/**
+ * The name may differ from the stored one in case. Two rows can differ only
+ * in case (a repository deleted on GitHub, then made again as another), so
+ * the exact name wins, and with no exact name nothing is changed.
+ */
 export async function updateRepo(auth: AuthCtx, fullName: string, set: RepoSettings) {
   if (!canManageRunners(auth)) throw forbidden();
   const enabled = set.enabled === true;
-  const [r] = await db.select({ repo: runnerRepos, suspendedAt: runnerInstallations.suspendedAt }).from(runnerRepos)
+  const named = await db.select({ repo: runnerRepos, suspendedAt: runnerInstallations.suspendedAt }).from(runnerRepos)
     .leftJoin(runnerInstallations, eq(runnerInstallations.installationId, runnerRepos.installationId))
-    .where(and(eq(runnerRepos.orgId, auth.orgId), sql`lower(${runnerRepos.fullName}) = lower(${fullName})`)).limit(1);
+    .where(and(eq(runnerRepos.orgId, auth.orgId), sql`lower(${runnerRepos.fullName}) = lower(${fullName})`));
+  const r = named.length > 1 ? named.find((n) => n.repo.fullName === fullName) : named[0];
+  if (!r && named.length) {
+    throw new RunnerError(409, 'repo_ambiguous', `more than one repository has this name in another case: use the exact name, one of ${named.map((n) => n.repo.fullName).sort().join(', ')}`);
+  }
   if (!r) throw new RunnerError(404, 'not_found', 'repository not found');
   if (enabled && r.repo.installationId === null) {
     throw new RunnerError(409, 'repo_not_granted', `${r.repo.fullName} is not in a linked installation of the runner GitHub App: grant it on GitHub, then sync`);

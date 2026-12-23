@@ -52,3 +52,34 @@ def member_list(ctx):
                 raise Fail("pt member invites list -o json lacks an invitation")
         pt("list", "--al", code=1)
     ctx.metric("cli_members_listed", shown)
+
+
+@check("cli.member_refusals", "auth", kind="correctness", cost="light")
+def member_refusals(ctx):
+    """The writes of pt member refuse a line they cannot read and a person who is not there, and change nothing."""
+    def state():
+        out = []
+        for path in ("/v1/auth/orgs/members", "/v1/auth/orgs/invites"):
+            code, body, _ = call(ctx, "GET", path)
+            if code == 403:
+                raise Skip("the target's key is neither owner nor admin of its organization")
+            out.append(expect(code, body, 200, f"GET {path}"))
+        return out
+
+    nobody = f"giga-nobody-{ctx.run_id.lower()}@example.com"   # never invited: each line stops before a write
+    refused = [
+        (("rm", nobody, "-dry-run"), "unknown flag"), (("rm", nobody, "--yes=no"), "--yes is on or off"),
+        (("role", nobody, "member", "--dry-run"), "unknown flag --dry-run"), (("invite", nobody, "--dry-run"), "unknown flag --dry-run"),
+        (("invites", "revoke", nobody, "extra", "--yes"), "too many words"),
+        (("rm", nobody, "--yes"), "is not a member"), (("role", nobody, "member"), "is not a member"),
+        (("invites", "revoke", nobody, "--yes"), "has no pending invitation"),
+    ]
+    before = state()
+    with _pt(ctx) as pt:
+        for args, says in refused:
+            err = pt(*args, code=1).stderr
+            if says not in err:
+                raise Fail(f"pt member {' '.join(args)} did not say {says!r}: {err[:200]}")
+    if state() != before:
+        raise Fail("the members or invitations of the organization changed")
+    ctx.metric("cli_member_refusals", len(refused))

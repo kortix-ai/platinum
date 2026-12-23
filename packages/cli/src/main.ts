@@ -156,7 +156,11 @@ const EXAMPLES: Record<string, [string, string][]> = {
   ],
   'pt member': [
     ['pt member list', 'who is in your organization, and their role'],
+    ['pt member invite sam@example.com --role admin', 'email an invitation (the default role is member)'],
+    ['pt member role sam@example.com member', "change a member's role (owners only)"],
+    ['pt member rm sam@example.com', 'remove a member and revoke their API keys (--yes in a script)'],
     ['pt member invites list', 'the invitations it sent'],
+    ['pt member invites revoke sam@example.com', 'take back a pending invitation'],
   ],
   'pt key': [
     ['pt key create --name ci --scope sandboxes:read --expires-in 30', 'mint a scoped key (shown once)'],
