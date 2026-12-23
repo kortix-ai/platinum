@@ -6,7 +6,7 @@ import { getToken } from './auth';
 import { makeClient, type Client } from './client';
 
 export class CliError extends Error {
-  constructor(message: string, public hint?: string) { super(message); this.name = 'CliError'; }
+  constructor(message: string, public hint?: string, public exitCode = 1) { super(message); this.name = 'CliError'; }
 }
 
 export interface GlobalArgs {
