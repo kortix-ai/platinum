@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-org-reads",
+  "pr": 4864,
+  "commit": "f1ae2b47fa9b7077594bcb415eff5a10f5579c67",
+  "claim": "pt org list and pt org current show the caller's organizations: 2 of 2 commands agreed with the API on Dev, where the CLI before it has no pt org.",
+  "metrics": [
+    {
+      "name": "pt org commands that agreed with the API",
+      "unit": "commands",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "dev",
+      "source": "cli_org_reads_worked of auth.cli_org_reads; before is packages/cli/src of fb74b84a0 with the same check, which stops at current: unknown command \"org\""
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_org.py::auth.cli_org_reads",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target dev --check auth.cli_org_reads",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of fb74b84a0: pt org current exited 1, unknown command \"org\""
+    },
+    {
+      "id": "packages/cli/test/org.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test --timeout 60000 test/org.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of fb74b84a0: 1 pass, 6 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "f1ae2b47fa9b7077594bcb415eff5a10f5579c67",
+      "result": "pass",
+      "detail": "auth.cli_org_reads passed with this commit's CLI against api-dev.platinum.dev, read-only: current and list agree with GET /v1/auth/me on the key's organization and role, and an unknown flag and an extra word are refused.",
+      "source": "cd verify/giga && python3 giga.py run --target dev --check auth.cli_org_reads, run 20261223T113301-e25e61"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the PR. The API is unchanged."
+}
