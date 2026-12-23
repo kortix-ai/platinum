@@ -1,0 +1,87 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "native-regional-create-canary",
+  "pr": 4819,
+  "commit": "1b7f695cd9184050cf0ba7ac5ca2c6c8bc4ae3fb",
+  "claim": "Off-default plain native creates replay 1 original sandbox across actors; changed raw input returns 422.",
+  "metrics": [
+    {
+      "name": "native_route_regression_failures",
+      "unit": "tests",
+      "before": 6,
+      "after": 0,
+      "n_before": 6,
+      "n_after": 14,
+      "where": "local",
+      "source": "Bun 1.4.2: bun --no-env-file test src/api/sandboxes.fenced-create.int.test.ts before integration; final isolated runner bash scripts/test-files.sh /workspace/5898-delivery-native 1 with migrated PostgreSQL16. Logs /workspace/5898-red.log and /workspace/5898-delivery-native.log."
+    },
+    {
+      "name": "regional_distinct_returned_sandbox_ids",
+      "unit": "returned IDs",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "python3 /workspace/5898-dynamic-run.py -> /workspace/5898-oracle-final-live.log; registered check observes distinct IDs in create/retry/conflict responses, not inventory count. Local HTTP and synthetic PostgreSQL fixtures."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.fenced-create.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api; printf '%s\\n' src/api/sandboxes.fenced-create.int.test.ts | bash scripts/test-files.sh /workspace/5898-delivery-native 1; Bun1.4.2, isolated migrated PostgreSQL16 slot",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The first six real-route cases failed on unchanged main: actor replay, concurrent identity, disable/deletion, original response and expiry assertions (0 pass, 6 fail); final suite 14 pass, 0 fail."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.fenced-regions.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api; printf '%s\\n' src/api/sandboxes.fenced-regions.int.test.ts | bash scripts/test-files.sh /workspace/5898-truly-final 1; local authenticated HTTP, global DB plus two independent migrated regional DBs",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_regional_create_idempotency.py::lifecycle.regional_create_idempotency",
+      "kind": "giga",
+      "command": "python3 /workspace/5898-dynamic-run.py; target local HTTP with explicit ready template ID and meta.regional_create_idempotency_enabled=true",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "1b7f695cd9184050cf0ba7ac5ca2c6c8bc4ae3fb",
+      "detail": "Local real HTTP native handler and PostgreSQL16: initial201, identical replay201, raw-field conflict422, owned cleanup200; synthetic host does not execute VM commands. Not shared Dev or pre-prod proof.",
+      "source": "python3 /workspace/5898-dynamic-run.py; /workspace/5898-oracle-final-live.log recorded at git commit 1b7f695cd9184050cf0ba7ac5ca2c6c8bc4ae3fb",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "New behavior on shared Development or the pre-prod lane",
+      "why": "Runtime feature is not deployed or enabled yet. Public Dev health was healthy at base9930394d0c28, not this change. Local HTTP proof is not relabeled as live-dev; no release workflow dispatched."
+    },
+    {
+      "what": "Full all-create acceptance, runner/vendor preparation and public expired-key reuse",
+      "why": "This is the restricted native first slice. KRTX-5902 tracks remaining runner/cache/build/root/compat/token/closure/reuse boundaries; no all-create completion claimed."
+    },
+    {
+      "what": "Dynamic test on a release lane with the grant enabled",
+      "why": "The registered check requires explicit target metadata after fleet-wide writer cutover and never activates the grant itself; no lane or fleet cutover was performed."
+    },
+    {
+      "what": "Latency/throughput and real VM execution",
+      "why": "Local tests measure receipt correctness and committed resource/command rows using synthetic hosts, not host execution or performance; grant remains off."
+    },
+    {
+      "what": "Wire-level lost COMMIT replies and Staging/Production",
+      "why": "Acknowledgement-loss coverage is application-return fault injection after actual database COMMIT; no network packet fault injection or Staging/Production operation was performed."
+    }
+  ],
+  "rollback": "Set regionalCreateIdempotency=false for the selected org. Keep compatible writers/janitors and permanent coordinator/fence identities. Revert only while that compatibility barrier remains; never erase fences or restore an unaware writer that can resume old work.",
+  "links": [
+    "docs/internal/regional-create-fencing.md",
+    "https://kortix.com/workspaces/fda4e35e-046d-4659-9a33-4bf99ff50592/sessions/2bf77728-b2e6-4c00-9255-9d95ea1050d3"
+  ]
+}
