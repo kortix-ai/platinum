@@ -4,16 +4,18 @@ Enrolment is the control plane's PT_RAILPACK_TRIAL_APPS, a list of app ids. No A
 an app it makes. apps.railpack_not_enrolled runs wherever Apps can be turned on. apps.railpack_enrolled needs an app
 of this org that is in the list, named by meta.railpack_app, and Skips on a target that names none.
 """
+import os
+
 from checks_apps import DEPLOY_S, _until, apps_on
 from core import Fail, Skip, check
 
-# verify/giga/fixtures/railpack at a commit, so that what is built never changes.
-REPO, COMMIT = "https://github.com/kortix-ai/platinum", "e9d7b5d0dee15ee587876108ba94d03de015a539"
+# The apps are verify/giga/fixtures/railpack of this repository. A branch that changes them names itself here.
+REPO, REF = "https://github.com/kortix-ai/platinum", os.environ.get("GIGA_RAILPACK_REF") or "main"
 PLAN, BUILD, NIXPACKS = "---- railpack (plan) ----", "---- railpack (build) ----", "---- nixpacks (framework detect) ----"
 
 
 def _source(name):
-    return {"kind": "git", "repo": REPO, "ref": COMMIT, "subdir": f"verify/giga/fixtures/railpack/{name}"}
+    return {"kind": "git", "repo": REPO, "ref": REF, "subdir": f"verify/giga/fixtures/railpack/{name}"}
 
 
 def _log(apps, app, deployment):

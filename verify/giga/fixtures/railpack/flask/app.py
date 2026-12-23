@@ -1,4 +1,4 @@
-# Read by verify/giga/checks_apps_railpack.py at a pinned commit.
+# Deployed by verify/giga/checks_apps_railpack.py.
 import platform
 
 from flask import Flask
