@@ -19,6 +19,7 @@
 - `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…` runs a command in the app's live VM, with `--cwd`, `--env` and
   `--timeout`, and exits with the command's status (124 at the deadline).
 - Of an app on several VMs, `pt app exec` and `pt app logs` are of one, a healthy one unless `--vm ID` names another, and say which.
+- `pt org list` shows the organizations you belong to and marks the one the key acts in. `pt org current` shows that one.
 - `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
   `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
   (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and
@@ -27,16 +28,22 @@
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
 - `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
   one, counted from now.
+- `pt billing auto-topup` shows auto top-up. `--threshold USD --target USD` turns it on after saying what the saved card can be
+  charged and asking (`--yes` in a script), and `--off` turns it off.
 - `pt vol mount NAME DIR` mounts a volume as a folder on this machine (Linux: FUSE; macOS: the built-in NFS
   client, no kernel extension), and `pt vol unmount DIR` unmounts it once pending writes are saved. A shared volume
   mounts read-write and shows other machines' changes within seconds; a block volume, `--at REF` or a read-only key
   mounts read-only. The `ptfs` binary is found on PATH or downloaded from its GitHub release and checked against
   the release's SHA256SUMS.
-- `pt billing auto-topup` shows auto top-up. `--threshold USD --target USD` turns it on after saying what the saved card can be
-  charged and asking (`--yes` in a script), and `--off` turns it off.
+- `pt billing buy --pack ID` or `--amount USD` prints a link to a checkout page where a person pays for credits, and opens it
+  on a terminal (not on Windows). It charges nothing itself. `pt billing packs` lists the packs.
 
 ### Fixed
+- `-o yaml` writes control characters as escapes. A name with a terminal sequence in it used to reach the terminal as it was.
+- `-o yaml` quotes a string that YAML would read as something else, such as an empty one, `true` or `001`.
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
+- Ctrl-C, Ctrl-D or a closed pipe at a question ends the command there, with exit code 130 for Ctrl-C and 1 otherwise. It used
+  to exit 0, so a script took it as done.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.

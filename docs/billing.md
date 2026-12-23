@@ -83,6 +83,8 @@ Only owners and admins can buy credits.
 2. Pick a credit pack of $10, $50, or $200, or enter a custom amount from $5 to $1,000.
 3. Complete the checkout.
 
+Or run `pt billing buy --pack starter` or `pt billing buy --amount 25`, and pay on the page it links to. Each run makes another link, and only the links that are paid are charged.
+
 The balance updates when the payment clears, usually seconds after checkout.
 
 Promotion credit lasts as long as its campaign says, counted from the claim. Usage spends it first. When it ends, Platinum removes what is left of it within 20 minutes. Credit you paid for is never removed.

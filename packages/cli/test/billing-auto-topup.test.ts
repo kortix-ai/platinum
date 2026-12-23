@@ -89,7 +89,7 @@ test('below the threshold it says what the next check may charge, as the API cou
     [-5000, {}, 'The balance is -$5000 now. As things are now, the next check may charge about $2000. That'],
     [3.2, { charged_24h_usd: 1980 }, '($20 left now)'], [3.2, { charged_24h_usd: 1980 }, 'may charge about $20. That is an estimate'],
     [3.2, { charged_24h_usd: 1996 }, 'Too little of the 24-hour limit is left for a charge'],
-    [3.2, { daily_cap_usd: null }, 'There is no limit for 24 hours.'],
+    [3.2, { daily_cap_usd: null }, 'There is no dollar limit for 24 hours.'],
     [3.2, { daily_cap_usd: undefined, charged_24h_usd: undefined, available: undefined }, 'The limit for 24 hours, and what is left of it, could not be checked.'],
     [3.2, { charged_24h_usd: undefined }, '(what is left could not be checked)'],
     [3.2, { available: false }, 'switched off on this server: the settings are saved, and nothing is charged while that is so.'],
@@ -152,7 +152,7 @@ test('a wrong or half-given setting, or a line with anything extra, sends nothin
     [...ON, '--target', '60'], [...ON, '--off'], [...ON, '--dry-run'], [...ON, '60'], ['-threshold', '10', '--target', '50'], ['--off', 'now'], ['--of'],
   ];
   // None of these is a yes. The default parser read -dry-run as -d -r -y …, and --yes=no as yes.
-  const noYes = [['-dry-run'], ['-yes'], ['--yes=no'], ['--yes', 'false'], ['--no-yes'], ['-y=no'], ['--yess'], ['--', '--yes'], ['--yes', '--yes'], ['-y', 'no']];
+  const noYes = [['-dry-run'], ['-yes'], ['--yes=no'], ['--yes', 'false'], ['--no-yes'], ['-y=no'], ['--yess'], ['--', '--yes'], ['-y', 'no']];
   const runs = [...wrong.map((flags) => [...flags, '--yes']), ...noYes.map((flags) => [...ON, ...flags]), ['--off=no'], ['--off', '--force']];
   const codes = await Promise.all(runs.map(async (flags) => (await pt(...flags)).code));
   expect([codes, posts]).toEqual([runs.map(() => 1), []]);

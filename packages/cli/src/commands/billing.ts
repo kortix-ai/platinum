@@ -1,7 +1,9 @@
 import { defineCommand } from 'citty';
-import { confirm, GLOBAL_ARGS, handler, note } from '../util';
-import { CliError, type Ctx } from '../context';
-import { render, termSafe } from '../output';
+import { spawn } from 'node:child_process';
+import { confirm, GLOBAL_ARGS, handler, noFlag, note } from '../util';
+import type { Ctx } from '../context';
+import { CliError } from '../context';
+import { render, termSafe, type Column } from '../output';
 import { listing, readStrict, type Typed } from '../flags';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
@@ -143,7 +145,7 @@ function topupTerms(a: any, card: string, threshold: number, target: number): st
   const t = a.auto_topup, balance = Number(a.balance_usd), cap = t.daily_cap_usd;
   const left = typeof cap === 'number' && typeof t.charged_24h_usd === 'number' ? Math.max(cap - t.charged_24h_usd, 0) : undefined;
   // The API adds up the charges it started in the last 24 hours before it starts one. It does not look at when money is taken.
-  const day = cap === null ? 'There is no limit for 24 hours.'
+  const day = cap === null ? 'There is no dollar limit for 24 hours.'
     : typeof cap !== 'number' ? 'The limit for 24 hours, and what is left of it, could not be checked.'   // the API leaves it out when its lookup failed
     : `A new charge has to fit a limit of ${usd(cap)} for charges started in the last 24 hours (${left === undefined ? 'what is left could not be checked' : `${usd(left)} left now`}), and a delayed one can be taken later.`;
   const lines = [
@@ -213,12 +215,69 @@ const autoTopup = defineCommand({
   }),
 });
 
+const PACK_COLS: Column[] = [
+  { key: 'id' }, { key: 'price', get: (p) => `$${p.usd}` }, { key: 'bonus', get: (p) => `${p.bonus_pct}%` }, { key: 'credit', get: (p) => `$${p.credit_usd}` },
+];
+const packs = defineCommand({
+  meta: { name: 'packs', description: 'List the credit packs `pt billing buy --pack` takes.' },
+  args: { ...GLOBAL_ARGS },
+  run: handler(async (ctx) => {
+    const r = await ctx.client.get('/v1/billing/credit-packs');
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    render(r.packs, ctx.output, PACK_COLS);
+    if (r.custom?.enabled) note(ctx, `or any amount from $${r.custom.min_usd} to $${r.custom.max_usd}: pt billing buy --amount USD`);
+  }),
+});
+
+/** What to buy: one of the two, sent as typed. */
+function purchase(args: { amount?: string; pack?: string }): { amount_usd: number } | { pack_id: string } {
+  if ((args.amount === undefined) === (args.pack === undefined)) throw new CliError('give --amount or --pack, one of them', '`pt billing packs` lists the packs');
+  return args.pack !== undefined ? { pack_id: args.pack } : { amount_usd: chargeUsd('amount', args.amount!, '`pt billing packs` shows how much it can be') };
+}
+
+/** Whether a link is a checkout page that is safe to hand to the browser. Any other one is only printed. The origin alone
+ *  is not enough: that of a `blob:` link is the one inside it. */
+function isCheckoutPage(link: unknown): link is string {
+  if (typeof link !== 'string' || /[\s\p{Cc}\p{Cf}]/u.test(link)) return false;
+  try {
+    const u = new URL(link);
+    return u.protocol === 'https:' && u.origin === 'https://checkout.stripe.com' && !u.username && !u.password;
+  } catch { return false; }
+}
+
+/** Opens the page and says nothing when it cannot: stdout has the link already, and it is all anyone needs to pay on it.
+ *  Not on Windows, where opening a link goes through a shell. */
+function openQuietly(link: string): void {
+  if (process.platform === 'win32') return;
+  spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [link], { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
+}
+
+// Makes a checkout page and stops there: a person pays on it. No saved card is charged.
+const buy = defineCommand({
+  meta: { name: 'buy', description: 'Print a link to a checkout page where a person pays for credits (owner/admin only). Charges nothing itself. Each run makes another link, and only the links that are paid are charged.' },
+  args: {
+    ...GLOBAL_ARGS,
+    amount: { type: 'string', description: 'Credits to buy, in USD' },
+    pack: { type: 'string', description: 'A credit pack, from `pt billing packs`' },
+    'no-browser': { type: 'boolean', description: 'Only print the link. Without this, a terminal also opens it, except on Windows' },
+  },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.post('/v1/billing/checkout', purchase(args));
+    if (ctx.output !== 'table') render(r, ctx.output);
+    else process.stdout.write(termSafe(r.url) + '\n');
+    note(ctx, 'nothing is charged until someone pays on that page. A payment can be held for a check before its credit is added; `pt billing account` shows the balance');
+    const person = process.stdin.isTTY && process.stdout.isTTY && !ctx.noInput && !process.env.CI && !process.env.SSH_CONNECTION;
+    if (person && !noFlag(args, 'browser') && isCheckoutPage(r.url)) openQuietly(r.url);
+  }),
+});
+
 const billingCommand = defineCommand({
-  meta: { name: 'billing', description: 'View billing account, usage, ledger, limits, and auto top-up.' },
-  subCommands: { account, usage, ledger, limits, 'auto-topup': autoTopup },
+  meta: { name: 'billing', description: 'View billing account, usage, ledger, and limits, and buy credits.' },
+  subCommands: { account, usage, ledger, limits, packs, buy },
 });
 
 /** `billing` in the list of `pt`'s commands (../flags.ts). */
 export const billingListing = listing('billing', billingCommand);
+Object.assign(billingCommand.subCommands!, { 'auto-topup': autoTopup });
 /** The `pt billing` command a line names, ready to run; null when the line is for another command. */
 export const readBilling = (words: string[], others: string[]): Typed | null => readStrict(words, 'billing', billingCommand, others);
