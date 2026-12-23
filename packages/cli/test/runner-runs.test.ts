@@ -16,6 +16,8 @@ const TEXT = '\uFEFF2026-12-21T15:18:00Z \u001b[36;1mmake\u001b[0m\ttest\r\n2026
 // What of a long log the API kept; 'old' is an API from before ?tail=1.
 let kept: 'all' | 'tail' | 'old' = 'all';
 let covered = true;
+// The shell of the job's VM opens (its terminal then fails: nothing listens there); its record cannot be read.
+let shellOpens = false, noRecord = false;
 const CURSOR = Buffer.from('k|2026-12-21T15:17:33.000000Z|111').toString('base64url');
 let seen: string[] = [];
 let server: ReturnType<typeof Bun.serve>;
@@ -38,14 +40,15 @@ beforeAll(() => {
     }
     // A VM started for acme/api that took acme/app's job.
     if (url.pathname === '/v1/runners/vms') return Response.json({ vms: [{ sandbox_id: 'sbx_1', job_id: 222, state: 'busy', repo: 'acme/api', label: job.label }] });
-    if (url.pathname === '/v1/runners/jobs/222/resources') return Response.json({ job: { id: 222, run_id: 111, repo: 'acme/app' } });
+    if (url.pathname === '/v1/runners/jobs/222/resources') return noRecord ? Response.json({ error: 'down', code: 'internal' }, { status: 500 }) : Response.json({ job: { id: 222, run_id: 111, repo: 'acme/app' } });
+    if (url.pathname === '/v1/runners/vms/sbx_1/shell' && shellOpens) return Response.json({ sandbox_id: 'sbx_1', repo: 'acme/api', label: 'l1', hold_until: null, api_url: 'http://127.0.0.1:1' });
     if (url.pathname === '/v1/runners/vms/sbx_1/shell') return Response.json({ error: 'no shell in this test', code: 'conflict' }, { status: 409 });
     if (url.pathname === '/v1/runners/jobs/333/logs') return Response.json({ error: "GitHub publishes a job's log once the job finishes", code: 'log_not_ready' }, { status: 409 });
     return Response.json({ error: 'run not found', code: 'not_found' }, { status: 404 });
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { seen = []; kept = 'all'; covered = true; });
+beforeEach(() => { seen = []; kept = 'all'; covered = true; shellOpens = noRecord = false; });
 
 async function pt(...args: string[]) {
   const { PLATINUM_OUTPUT: _, ...env } = process.env;
@@ -115,6 +118,14 @@ test("ssh compares a URL with the job's own repository and run, not with the rep
     seen = [];
     expect([ref, (await pt('ssh', ref)).err.includes('no shell in this test'), seen.at(-1)]).toEqual([ref, true, shell]);
   }
+});
+
+test("ssh names the job's repository, not its VM's; with a plain id it connects without the job's record too", async () => {
+  shellOpens = true;
+  for (const ref of ['222', 'https://github.com/acme/app/actions/runs/111/job/222']) expect((await pt('ssh', ref)).err).toContain('acme/app · l1 · job 222');
+  noRecord = true;
+  const { err } = await pt('ssh', '222');
+  expect([err.includes('l1 · job 222'), err.includes('acme/')]).toEqual([true, false]);
 });
 
 test('an empty id is refused by every command, and nothing is sent', async () => {
