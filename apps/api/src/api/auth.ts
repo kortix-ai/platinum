@@ -29,13 +29,13 @@ import { eq, and, desc, isNull, sql, getTableColumns } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
-import { refuseOAuth } from './_helpers';
+import { refuseOAuth, refuseScopedKey } from './_helpers';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { resolveVolumeScopes } from '../volumeScope';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
-import { getOrgSuspension } from '../orgSuspension';
+import { getOrgSuspension, suspendedResponse } from '../orgSuspension';
 import { runnerAppConfigured } from '../runners/github';
 import { agentProfilesEnabled, orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, browserProxySaver, browserProxySaverAds, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
 import { COUNTS_IN_TEMPLATE_LIMIT } from '../contractRebuild';
@@ -522,6 +522,46 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: { name: body.name, ...(a.impersonatedBy ? { impersonated_by: a.impersonatedBy } : {}) },
     }, { sync: true });
     return c.json({ id, name: body.name, slug, my_role: 'owner' });
+  })
+
+  // Rename the caller's own org. The dashboard renames through better-auth's
+  // /organization/update, which takes a session only; this is the same rule for
+  // an API key: an owner or an admin of the org (`organization:update`, which
+  // better-auth's member role lacks). Only the name: slug, logo and metadata,
+  // with its reserved keys (auth/index.ts), are never read from the body.
+  //
+  // Not PATCH /orgs: TOMBSTONE_WRITE_ALLOW (writeGatePolicy.ts) opens that exact
+  // path to deleted and suspended orgs, whatever the method.
+  //
+  // Nothing to evict: no cache holds an org's name (authCache.ts keeps keys,
+  // members, sessions and bans), so the next read has the new one.
+  .patch('/orgs/current', async (c) => {
+    { const no = refuseOAuth(c as any, 'renaming an organization') ?? refuseScopedKey(c as any, 'renaming an organization'); if (no) return no; }
+    const auth = c.get('auth');
+    if (!hasRole(auth.orgRole, 'owner') && !hasRole(auth.orgRole, 'admin')) {
+      return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
+    }
+    const body = z.object({ name: z.string().trim().min(2).max(80) }).parse(await c.req.json());
+    // The /v1 write gate refuses both for everyone but a platform admin, and
+    // better-auth's route refuses them for an admin too.
+    if (await getOrgSuspension(auth.orgId)) return suspendedResponse(c, auth.orgId);
+    if (await isOrgTombstoned(auth.orgId)) {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    // Read and written under one row lock, so the audit row's old name is the
+    // one this rename replaced.
+    const was = await dbGlobal.transaction(async (tx) => {
+      const [org] = await tx.select({ name: bauthOrganization.name, slug: bauthOrganization.slug })
+        .from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).for('update');
+      if (org) await tx.update(bauthOrganization).set({ name: body.name }).where(eq(bauthOrganization.id, auth.orgId));
+      return org;
+    });
+    if (!was) return c.json({ error: 'organization not found', code: 'org_not_found' }, 404);
+    await audit(c, 'org.renamed', {
+      resourceType: 'org', resourceId: auth.orgId, sync: true,
+      metadata: { from: was.name, to: body.name },
+    });
+    return c.json({ id: auth.orgId, name: body.name, slug: was.slug, my_role: auth.orgRole });
   })
 
   // Switch the session's active organization. Direct DB UPDATE on

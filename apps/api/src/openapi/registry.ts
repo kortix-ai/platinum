@@ -4274,3 +4274,20 @@ RESPONSES['POST /v1/auth/oidc/exchange'] = {
     required: ['api_key', 'key_id', 'expires_at', 'org_id', 'scopes', 'trust_id'],
   },
 };
+
+// ── The caller's own organization (api/auth.ts) ─────────────────────────────
+REQUEST_BODIES['PATCH /v1/auth/orgs/current'] = {
+  type: 'object', required: ['name'],
+  properties: { name: { type: 'string', minLength: 2, maxLength: 80, description: 'The new name. The slug does not change.' } },
+};
+RESPONSES['PATCH /v1/auth/orgs/current'] = {
+  '200': {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, name: { type: 'string' }, slug: { type: 'string' },
+      my_role: { type: 'string', enum: ['owner', 'admin'] },
+    },
+    required: ['id', 'name', 'slug', 'my_role'],
+  },
+  '403': ref('ApiError'), '410': ref('ApiError'),
+};
