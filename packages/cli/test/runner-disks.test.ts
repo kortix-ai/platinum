@@ -62,7 +62,7 @@ test('rm asks first on a terminal, naming the disk and what happens to running j
 test('rm with a flag or a word it does not know deletes nothing', async () => {
   for (const args of [
     ...['rm', 'delete'].flatMap((c) => [['-dry-run'], ['--dry-run', '--yes'], ['--yes=no'], ['--yes=false'], ['--no-yes'], ['-yes'], ['-yn'], ['--yes', 'rsd_2'], ['--yes', '--', 'rsd_2'], ['--yes', '-o', 'jsn'], ['-y', '--yes']].map((more) => [c, 'rsd_1', ...more])),
-    ['--yes', 'rm', 'rsd_1'], ['rm', '--yes'],
+    ['--yes', 'rm', 'rsd_1'], ['rm', '--yes'], ['rm', '', '--yes'], ['rm', 'sbx_1', '--yes'], ['rm', 'rsd_', '--yes'], ['rm', 'RSD_1', '--yes'],
   ]) expect([args, (await pt(...args)).code]).toEqual([args, 1]);
   expect(seen).toEqual([]);
 });

@@ -29,6 +29,7 @@ const rm = defineCommand({
   },
   run: handler(async (ctx, args) => {
     const id = resourceIdSegment(args.id, 'disk id');
+    if (!/^rsd_./.test(id)) throw new CliError('that is not a sticky disk id (rsd_…)', '`pt runner disks ls` prints the ids');
     if (!args.yes) {
       if (ctx.noInput || !process.stdin.isTTY) throw new CliError('deleting a sticky disk asks first; pass --yes to confirm without a terminal', 'nothing was deleted');
       const d = (await ctx.client.get('/v1/runners/sticky')).disks.find((x: any) => x.id === id);
