@@ -181,6 +181,7 @@ func cancelTemplateBuild(templateID string) int {
 	if templateID == "" {
 		return 0
 	}
+	cancelRailpack(templateID)
 	buildPGMu.Lock()
 	roots := make([]int, 0, len(buildTplPGs[templateID]))
 	for pgid := range buildTplPGs[templateID] {
@@ -398,8 +399,12 @@ func sampleBuildTreeResources(templateID string) buildResSample {
 	buildPGMu.Unlock()
 	var s buildResSample
 	seen := map[int]bool{}
+	trees := [][]int{railpackPIDs(templateID)}
 	for _, root := range roots {
-		for _, pid := range descendantPIDs(root) {
+		trees = append(trees, descendantPIDs(root))
+	}
+	for _, tree := range trees {
+		for _, pid := range tree {
 			if seen[pid] {
 				continue
 			}
@@ -1025,6 +1030,9 @@ func lowPrioBuildCommand(argv ...string) *exec.Cmd {
 // tail of combined stdout+stderr, cut on LINE boundaries (except the final flush) so
 // per-chunk redaction + phase-detection never split a secret or a marker mid-token.
 func runLowPrioBuildTemplate(templateID string, sink func([]byte), cmd *exec.Cmd) ([]byte, error) {
+	if railpackCancelled(templateID) {
+		return nil, errBuildCancelled
+	}
 	buf := &syncBuffer{cap: buildOutputRingBytes}
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -1035,6 +1043,10 @@ func runLowPrioBuildTemplate(templateID string, sink func([]byte), cmd *exec.Cmd
 	pgid := cmd.Process.Pid
 	registerBuildPG(pgid, templateID)
 	defer unregisterBuildPG(pgid, templateID)
+	// A cancel between the check above and registering did not see this one.
+	if railpackCancelled(templateID) {
+		cancelTemplateBuild(templateID)
+	}
 
 	start := time.Now()
 	done := make(chan struct{})
