@@ -81,3 +81,11 @@ test('a wrong value is refused and nothing is sent', async () => {
   }
   expect(seen).toEqual([]);
 });
+
+test('a write with a flag or a word it does not know sends nothing', async () => {
+  for (const args of [
+    ['repos', 'sync', '--dry-run'], ['repos', 'sync', '-n'], ['repos', 'sync', 'acme/app'], ['repos', 'sync', '-o', 'jsn'], ['repos', '--dry-run', 'sync'],
+    ...['enable', 'disable'].flatMap((c) => [['--dry-run'], ['-dry-run'], ['acme/two'], ['--quiet=no'], ['--', 'acme/two'], ['-ojson']].map((more) => ['repos', c, 'acme/app', ...more])),
+  ]) expect([args, (await pt(...args)).code]).toEqual([args, 1]);
+  expect(seen).toEqual([]);
+});
