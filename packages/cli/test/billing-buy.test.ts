@@ -108,15 +108,18 @@ test('a purchase that is not clear, or a line with anything extra, asks for no p
 test('buy names the session, and checkout says what its state means for the money', async () => {
   expect((await pt('buy', '--pack', 'starter')).err).toContain('pt billing checkout cs_test_a1B2c3D4\n');
   seen = [];
-  for (const [state, says] of [['granted', 'credits are on the balance'], ['processing', 'on their way'], ['open', 'not paid yet'], ['expired', 'nothing was charged'], ['unknown', 'says nothing about the payment'], ['constructor', '']] as const) {
+  for (const [state, says] of [['granted', 'credits were added'], ['processing', 'Payment confirmed. Credit not confirmed yet. If it stays like this, contact support'], ['pending_async', 'has not settled yet'], ['open', 'not paid yet'], ['expired', 'nothing was charged'], ['unknown', 'says nothing about the payment'], ['constructor', '']] as const) {
     const r = await pt('checkout', `cs_test_${state}`, '-o', 'json');
     expect([r.code, JSON.parse(r.out).state, r.err.includes(says), r.err === '']).toEqual([0, state, true, says === '']);
     expect(r.out + r.err).not.toContain(LINK);
   }
   expect(seen[0]).toEqual(['GET', '/v1/billing/checkout-session/cs_test_granted']);
+  const long = 'cs_live_' + 'a1'.repeat(122);   // 252 characters; other ids stop at 128
+  expect((await pt('checkout', long)).code).toBe(0);
+  expect(seen.at(-1)).toEqual(['GET', `/v1/billing/checkout-session/${long}`]);
   const other = await pt('checkout', 'cs_test_other');
   expect([other.code, other.err.includes('(404) unknown checkout session [not_found]')]).toEqual([1, true]);
   seen = [];
-  for (const line of [['ord_1'], ['cs_test/../../account'], [], ['cs_test_open', 'cs_test_granted'], ['cs_test_open', '--wait']]) expect((await pt('checkout', ...line)).code).toBe(1);
+  for (const line of [['ord_1'], ['cs_test/../../account'], ['cs_test-open'], ['cs_short'], [`cs_${'a'.repeat(251)}`], [], ['cs_test_open', 'cs_test_granted'], ['cs_test_open', '--wait']]) expect((await pt('checkout', ...line)).code).toBe(1);
   expect(seen).toEqual([]);
 }, 30_000);
