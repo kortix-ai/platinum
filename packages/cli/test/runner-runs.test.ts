@@ -1,7 +1,7 @@
 // pt runner runs | logs: what each asks the API, what it prints, and wrong values refused before any request.
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { join } from 'node:path';
-import { duration, logLine, parseRunRef } from '../src/commands/runnerRuns';
+import { duration, logLine } from '../src/commands/runnerRuns';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
 const run = {
@@ -13,7 +13,10 @@ const job = {
   created_at: '2026-12-21T15:17:34.000Z', queue_ms: 52000, duration_ms: null, waiting: 'Next free machine',
 };
 const TEXT = '\uFEFF2026-12-21T15:18:00Z \u001b[36;1mmake\u001b[0m\ttest\r\n2026-12-21T15:18:01Z ##[error]Boom \u001b]0;title\u0007\n2026-12-21T15:18:02Z done\n';
-let truncated = false;
+// What of a long log the API kept; 'old' is an API from before ?tail=1.
+let kept: 'all' | 'tail' | 'old' = 'all';
+let covered = true;
+const CURSOR = Buffer.from('k|2026-12-21T15:17:33.000000Z|111').toString('base64url');
 let seen: string[] = [];
 let server: ReturnType<typeof Bun.serve>;
 
@@ -25,18 +28,20 @@ beforeAll(() => {
     if (url.pathname === '/v1/runners/runs') {
       const q = url.searchParams;
       if (q.get('repo') === 'acme/none') return Response.json({ view: 'workflows', rows: [], next: null, empty: 'filters' });
-      return Response.json(q.get('view') === 'jobs' ? { view: 'jobs', rows: [job], next: null, empty: null } : { view: 'workflows', rows: [run], next: 'abc', empty: null });
+      return Response.json(q.get('view') === 'jobs' || !covered ? { view: 'jobs', rows: [job], next: null, empty: null } : { view: 'workflows', rows: [run], next: CURSOR, empty: null });
     }
-    if (url.pathname === '/v1/runners/runs/111') return Response.json({ run, repo: run.repo, workflow: 'ci', branch: 'main', sha: run.sha, html_url: run.html_url, jobs: [{ ...job, machine: '4 vCPU · 16 GB · Ubuntu 24.04', waiting: null }] });
+    if (url.pathname === '/v1/runners/runs/111') return Response.json({ run: { ...run, attempt: 2 }, repo: run.repo, workflow: 'ci', branch: 'main', sha: run.sha, html_url: run.html_url, jobs: [{ ...job, machine: '4 vCPU · 16 GB · Ubuntu 24.04', waiting: null }] });
     // Only its jobs are on record: there is no run.
     if (url.pathname === '/v1/runners/runs/112') return Response.json({ run: null, repo: 'acme/app', workflow: null, branch: null, sha: null, html_url: null, jobs: [job] });
-    if (url.pathname === '/v1/runners/jobs/222/logs') return Response.json({ job_id: 222, html_url: `${run.html_url}/job/222`, bytes: 8 * 1024 * 1024, truncated, text: TEXT });
+    if (url.pathname === '/v1/runners/jobs/222/logs') {
+      return Response.json({ job_id: 222, run_id: 111, repo: 'acme/app', html_url: `${run.html_url}/job/222`, bytes: 8 * 1024 * 1024, text: TEXT, truncated: kept !== 'all', ...(kept === 'old' ? {} : { kept }) });
+    }
     if (url.pathname === '/v1/runners/jobs/333/logs') return Response.json({ error: "GitHub publishes a job's log once the job finishes", code: 'log_not_ready' }, { status: 409 });
     return Response.json({ error: 'run not found', code: 'not_found' }, { status: 404 });
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { seen = []; truncated = false; });
+beforeEach(() => { seen = []; kept = 'all'; covered = true; });
 
 async function pt(...args: string[]) {
   const { PLATINUM_OUTPUT: _, ...env } = process.env;
@@ -48,9 +53,9 @@ async function pt(...args: string[]) {
 }
 
 test('runs sends every filter, and prints the runs with the way to the next page', async () => {
-  const r = await pt('runs', '--status', 'fail', '--status', 'running', '--repo', 'acme/app', '--branch', 'main', '--workflow', 'ci', '--label', 'l1', '--search', '#7', '--range', '7d', '--limit', '5', '--cursor', 'c0');
-  expect([r.code, r.err]).toEqual([0, 'more: the same command with --cursor abc\n']);
-  expect(seen).toEqual(['GET /v1/runners/runs?repo=acme/app&branch=main&workflow=ci&label=l1&status=fail,running&range=7d&limit=5&q=#7&cursor=c0']);
+  const r = await pt('runs', '--status', 'fail', '--status', 'running', '--repo', 'acme/app', '--branch', 'main', '--workflow', 'ci', '--label', 'l1', '--search', '#7', '--range', '7d', '--limit', '5', '--cursor', CURSOR);
+  expect([r.code, r.err]).toEqual([0, `more: the same command with --cursor ${CURSOR}\n`]);
+  expect(seen).toEqual([`GET /v1/runners/runs?repo=acme/app&branch=main&workflow=ci&label=l1&status=fail,running&range=7d&limit=5&q=#7&cursor=${CURSOR}`]);
   for (const s of ['111', 'fail', 'acme/app', '2m12s', '2026-12-21 15:17:33', 'failed: unit', 'fix ?[31mit']) expect(r.out).toContain(s);
 });
 
@@ -59,7 +64,7 @@ test('runs --jobs lists jobs; an empty list says why; -o json is the whole answe
   expect(seen).toEqual(['GET /v1/runners/runs?view=jobs']);
   for (const s of ['222', 'ci › unit', '52s', 'Next free machine']) expect(jobs.out).toContain(s);
   expect((await pt('runs', '--repo', 'acme/none')).err).toContain('nothing matches these filters');
-  expect(JSON.parse((await pt('runs', '-o', 'json')).out).next).toBe('abc');
+  expect(JSON.parse((await pt('runs', '-o', 'json')).out).next).toBe(CURSOR);
 });
 
 test('runs <run> takes an id or a URL and prints the run and its jobs', async () => {
@@ -72,15 +77,47 @@ test('runs <run> takes an id or a URL and prints the run and its jobs', async ()
   expect((await pt('runs', '999')).err).toContain('(404) run not found [not_found]');
 });
 
+test('runs says when the API lists jobs because the runs are not on record', async () => {
+  covered = false;
+  for (const args of [['runs', '-q'], ['runs', '-o', 'json']]) expect((await pt(...args)).err).toContain('these are single jobs, not runs');
+  expect((await pt('runs', '--jobs')).err).toBe('');
+});
+
+test('a URL is checked against the answer: another repository, run, attempt or job is refused', async () => {
+  const gh = 'https://github.com/acme/app/actions/runs';
+  for (const [args, message] of [
+    [['runs', 'https://github.com/acme/other/actions/runs/111'], 'run 111 is on record in acme/app, not in acme/other'],
+    [['runs', `${gh}/111/attempts/1`], 'the URL names attempt 1, which is not in what the API shows of run 111 (attempt 2)'],
+    [['runs', `${gh}/111/job/221`], 'the URL names job 221, which is not in what the API shows of run 111 (attempt 2)'],
+    [['logs', 'https://github.com/acme/other/actions/runs/111/job/222'], 'job 222 is on record in acme/app, not in acme/other'],
+    [['logs', `${gh}/110/job/222`], 'job 222 is on record in run 111, not in run 110'],
+  ] as const) {
+    const r = await pt(...args, '-o', 'json');
+    expect([args, r.code, r.out, r.err.includes(message)]).toEqual([args, 1, '', true]);
+  }
+  expect((await pt('runs', `${gh}/111/attempts/2`)).code).toBe(0);
+});
+
 test('a wrong value is refused and nothing is sent', async () => {
   for (const [args, message] of [
     [['runs', '--status', 'failed'], '--status failed: expected ok, fail'], [['runs', '--range', '30d'], '--range must be one of'], [['runs', '--limit', '0'], '--limit must be 1 to 200'],
     [['runs', '--repo', ''], '--repo needs a value'], [['runs', 'latest'], 'not a GitHub run id'], [['runs', '111', '--status', 'fail'], 'leave them out with a run id'],
     [['runs', '--stauts', 'fail'], 'unknown flag --stauts'], [['runs', '111', '112'], 'too many words'], [['runs', '-o', 'jsn'], '--output is not table'], [['logs', '222', 'error'], 'too many words'],
-    [['logs', 'https://github.com/acme/app/actions/runs/111'], 'not a GitHub job id'], [['logs', '222', '--grep', '('], '--grep: '],
+    [['logs', 'https://github.com/acme/app/actions/runs/111'], 'not a GitHub job id'], [['logs', '222', '--grep', ''], '--grep needs a text'],
+    [['runs', '--limit', '0x10'], '--limit must be 1 to 200'], [['runs', '--limit', '1e1'], '--limit must be 1 to 200'], [['runs', '--limit', '-1'], '--limit'],
+    [['runs', '--repo', Array(51).fill('a/b').join(',')], '--repo takes at most 50 values, not 51'], [['runs', '--search', 'x'.repeat(201)], '--search takes at most 200 characters'],
+    [['runs', '--cursor', 'abc'], '--cursor is not one this list gave'], [['runs', '--cursor', CURSOR.slice(0, 20)], '--cursor is not'], [['runs', '--cursor', ''], '--cursor is not'],
+    [['logs', '222', '-i'], '-i is for --grep'], [['logs', 'https://example.com/acme/app/actions/runs/111/job/222'], 'not a GitHub job id'],
   ] as const) {
     const r = await pt(...args);
     expect([args, r.code, r.err.includes(message)]).toEqual([args, 1, true]);
+  }
+  // What a URL's query, fragment or user name holds is never printed.
+  for (const url of ['https://github.com/acme/app?token=hush', 'https://hush:hush@github.com/acme/app/actions/runs/111/job/222', 'https://example.com/x#hush']) {
+    for (const cmd of ['logs', 'runs', 'ssh']) {
+      const r = await pt(cmd, url);
+      expect([cmd, url, r.code, r.err.includes('is not a GitHub'), r.err.includes('hush')]).toEqual([cmd, url, 1, true, false]);
+    }
   }
   expect(seen).toEqual([]);
 });
@@ -88,15 +125,30 @@ test('a wrong value is refused and nothing is sent', async () => {
 test('logs prints text a terminal can be given, and --grep only the lines that match', async () => {
   const all = await pt('logs', 'https://github.com/acme/app/actions/runs/111/job/222');
   expect([all.code, all.out, all.err]).toEqual([0, '2026-12-21T15:18:00Z make\ttest\n2026-12-21T15:18:01Z ##[error]Boom ?]0;title?\n2026-12-21T15:18:02Z done\n', '']);
-  expect((await pt('logs', '222', '--grep', 'BOOM|done$', '-i')).out.split('\n')).toHaveLength(3);
-  expect((await pt('logs', '222', '--grep', 'make\\ttest')).out).toBe('2026-12-21T15:18:00Z make\ttest\n');
-  expect(await pt('logs', '222', '--grep', 'BOOM')).toMatchObject({ code: 1, out: '' });
+  expect(seen).toEqual(['GET /v1/runners/jobs/222/logs?tail=1']);
+  expect((await pt('logs', '222', '--grep', '##[ERROR]boom', '-i')).out.split('\n')).toHaveLength(2);
+  expect((await pt('logs', '222', '--grep', 'make\ttest')).out).toBe('2026-12-21T15:18:00Z make\ttest\n');
+  // Text, not a pattern: one that would run for ages as a regular expression just does not match.
+  for (const text of ['BOOM', 'done$', '(.*)*(.*)*(.*)*x']) expect(await pt('logs', '222', '--grep', text)).toMatchObject({ code: 1, out: '', err: "✗ no line of job 222's log has this text\n" });
   expect(JSON.parse((await pt('logs', '222', '--grep', 'done', '-o', 'json')).out).text).toBe('2026-12-21T15:18:02Z done\n');
 });
 
-test('logs says when the log was cut, and passes on why there is none', async () => {
-  truncated = true;
-  expect((await pt('logs', '222')).err).toContain('only its first 8 MiB are here');
+test('logs says which end of a long log is missing, and a search of part of it that finds nothing exits 2', async () => {
+  const says = { tail: 'earlier lines are left out, only its last 8 MiB', old: 'its END is missing, only its first 8 MiB' };
+  for (const k of ['tail', 'old'] as const) {
+    kept = k;
+    const all = await pt('logs', '222', '-q');
+    expect([all.code, all.err]).toEqual([0, `! this log is longer than the API returns: ${says[k]} are here. All of it: ${run.html_url}/job/222\n`]);
+    const hit = await pt('logs', '222', '--grep', 'done');
+    expect([hit.code, hit.out, hit.err.includes(`${says[k]} were searched`)]).toEqual([0, '2026-12-21T15:18:02Z done\n', true]);
+    const miss = await pt('logs', '222', '--grep', 'nope', '-o', 'json');
+    expect([miss.code, miss.err.includes('the search was incomplete')]).toEqual([2, true]);
+    expect(JSON.parse(miss.out)).toMatchObject({ truncated: true, kept: k === 'old' ? 'head' : 'tail', text: '' });
+    expect((await pt('logs', '222', '-o', 'yaml')).out).toContain('truncated: true');
+  }
+});
+
+test('logs passes on why there is no log', async () => {
   expect(await pt('logs', '333')).toMatchObject({ code: 1, err: "✗ (409) GitHub publishes a job's log once the job finishes [log_not_ready]\n" });
 });
 
@@ -117,7 +169,6 @@ test('help is shown for each command, and the runner VM commands are read as bef
 });
 
 test('the small readers', () => {
-  expect(['https://github.com/a/b/actions/runs/5/attempts/2', 'https://platinum.dev/dashboard/runners/runs/6?job=7', '/runs/x', ''].map(parseRunRef)).toEqual([5, 6, null, null]);
   expect([null, 0, 850, 59_600, 132_000, 3_900_000].map(duration)).toEqual(['-', '0 ms', '850 ms', '1m00s', '2m12s', '1h05m']);
   expect(logLine('\u001b[1;31mred\u001b[0m\u202e')).toBe('red?');
 });

@@ -7,36 +7,7 @@ import { GLOBAL_ARGS, handler, note } from '../util';
 import { paint, render, termSafe, type Column } from '../output';
 import { CliError } from '../context';
 import { repeated } from './volume';
-
-/** A GitHub job id from a plain id, a GitHub job URL (…/actions/runs/<run>/job/<job>) or a URL with ?job=<id>. */
-export function parseJobRef(arg: string): number | null {
-  const s = arg.trim();
-  if (/^\d+$/.test(s)) return Number(s);
-  const gh = /\/actions\/runs\/\d+\/job\/(\d+)(?:[/?#]|$)/.exec(s);
-  if (gh) return Number(gh[1]);
-  try {
-    const q = new URL(s).searchParams.get('job');
-    if (q && /^\d+$/.test(q)) return Number(q);
-  } catch { /* not a URL */ }
-  return null;
-}
-
-/** A GitHub run id from a plain id, or from the URL of a run or of one of its jobs. */
-export function parseRunRef(arg: string): number | null {
-  const s = arg.trim();
-  if (/^\d+$/.test(s)) return Number(s);
-  const m = /\/runs\/(\d+)(?:[/?#]|$)/.exec(s);
-  return m ? Number(m[1]) : null;
-}
-
-/** parseJobRef for a command that needs a job: anything else is refused before a request. */
-export function jobIdArg(v: unknown): number {
-  const id = parseJobRef(String(v));
-  if (id === null || !Number.isSafeInteger(id) || id < 1) {
-    throw new CliError(`${termSafe(v)} is not a GitHub job id or job URL (…/actions/runs/<run>/job/<job>)`, '`pt runner runs <run>` lists the jobs of a run');
-  }
-  return id;
-}
+import { checkRef, jobRef, runRef, wholeNumber } from './runnerRef';
 
 /** 850 ms, 42s, 2m12s, 1h05m. */
 export function duration(ms: unknown): string {
@@ -53,6 +24,16 @@ const cut = (s: unknown) => (typeof s === 'string' && s.length > 60 ? `${s.slice
 const STATES = ['ok', 'fail', 'cancelled', 'running', 'queued'];
 const RANGES = ['1h', '2h', '4h', '12h', '1d', '2d', '7d'];
 const FILTERS = ['repo', 'branch', 'workflow', 'label', 'status'] as const;
+// It also cuts a longer list or search text, and starts over at a cursor it cannot read.
+const MAX_VALUES = 50;
+const MAX_SEARCH = 200;
+
+/** A cursor as the list gives it: base64url of k|<time>|<id>. */
+function isCursor(s: string): boolean {
+  if (!/^[\w-]+$/.test(s)) return false;
+  const [k, at, id, ...rest] = Buffer.from(s, 'base64url').toString().split('|');
+  return k === 'k' && Number.isFinite(Date.parse(at ?? '')) && /^\d+$/.test(id ?? '') && !rest.length;
+}
 
 const stateColor = (r: any) => ({ ok: paint.green, fail: paint.red, running: paint.cyan, queued: paint.yellow } as Record<string, (s: string) => string>)[r.state];
 const STATE: Column = { key: 'state', color: stateColor };
@@ -81,6 +62,7 @@ export function runsQuery(args: Record<string, unknown>): Record<string, string>
     if (args[k] === undefined) continue;
     const values = repeated(args[k]).flatMap((v) => v.split(',')).map((v) => v.trim()).filter(Boolean);
     if (!values.length) throw new CliError(`--${k} needs a value`);
+    if (values.length > MAX_VALUES) throw new CliError(`--${k} takes at most ${MAX_VALUES} values, not ${values.length}`);
     const wrong = k === 'status' && values.find((v) => !STATES.includes(v));
     if (wrong) throw new CliError(`--status ${termSafe(wrong)}: expected ${STATES.join(', ')}`);
     q[k] = values.join(',');
@@ -89,16 +71,23 @@ export function runsQuery(args: Record<string, unknown>): Record<string, string>
     if (!RANGES.includes(String(args.range))) throw new CliError(`--range must be one of ${RANGES.join(', ')}`);
     q.range = String(args.range);
   }
-  if (args.limit !== undefined) {
-    const n = Number(args.limit);
-    if (!Number.isInteger(n) || n < 1 || n > 200) throw new CliError('--limit must be 1 to 200');
-    q.limit = String(n);
+  if (args.limit !== undefined) q.limit = String(wholeNumber('--limit', args.limit, 1, 200));
+  if (args.search !== undefined) {
+    const text = String(args.search);
+    if (!text.trim()) throw new CliError('--search needs a value');
+    if (text.length > MAX_SEARCH) throw new CliError(`--search takes at most ${MAX_SEARCH} characters, not ${text.length}`);
+    q.q = text;
   }
-  if (args.search) q.q = String(args.search);
-  if (args.cursor) q.cursor = String(args.cursor);
+  if (args.cursor !== undefined) {
+    if (!isCursor(String(args.cursor))) throw new CliError('--cursor is not one this list gave', 'copy it whole from the last page, or leave it out to start at the newest');
+    q.cursor = String(args.cursor);
+  }
   if (args.jobs) q.view = 'jobs';
   return q;
 }
+
+/** Something the reader must know about the answer: on stderr, with --quiet too. */
+export const warn = (message: string) => process.stderr.write(`${paint.yellow('!')} ${message}\n`);
 
 const EMPTY: Record<string, string> = {
   never: 'no job has run on Platinum Runners in this organization yet',
@@ -110,7 +99,7 @@ export const runs = defineCommand({
   meta: { name: 'runs', description: 'List the GitHub Actions runs that used Platinum Runners, or show one run and its jobs.' },
   args: {
     ...GLOBAL_ARGS,
-    run: { type: 'positional', required: false, description: 'GitHub run id, or the URL of a run or of one of its jobs. Without it: the list' },
+    run: { type: 'positional', required: false, description: 'GitHub run id, or the github.com URL of a run or of one of its jobs. Without it: the list' },
     status: { type: 'string', repeatable: true, description: `${STATES.join(' | ')}. Repeatable` },
     repo: { type: 'string', repeatable: true, description: 'Repository, owner/name. Repeatable' },
     branch: { type: 'string', repeatable: true, description: 'Branch. Repeatable' },
@@ -125,10 +114,16 @@ export const runs = defineCommand({
   run: handler(async (ctx, args) => {
     const query = runsQuery(args);
     if (args.run !== undefined) {
-      const id = parseRunRef(String(args.run));
-      if (id === null || !Number.isSafeInteger(id) || id < 1) throw new CliError(`${termSafe(args.run)} is not a GitHub run id or run URL (…/actions/runs/<run>)`);
+      const ref = runRef(args.run, ctx.webUrl);
       if (Object.keys(query).length) throw new CliError('the filters are for the list: leave them out with a run id');
-      const d = await ctx.client.get(`/v1/runners/runs/${id}`);
+      const d = await ctx.client.get(`/v1/runners/runs/${ref.run}`);
+      checkRef({ repo: ref.repo, run: ref.run }, d);
+      // The API shows a run's latest attempt only.
+      const other = ref.attempt ? d.run?.attempt !== ref.attempt : ref.job && !d.jobs?.some((j: any) => Number(j.id) === ref.job);
+      if (other) {
+        throw new CliError(`the URL names ${ref.attempt ? `attempt ${ref.attempt}` : `job ${ref.job}`}, which is not in what the API shows of run ${ref.run}${d.run?.attempt ? ` (attempt ${d.run.attempt})` : ''}`,
+          `\`pt runner runs ${ref.run}\` shows ${d.run?.attempt > 1 ? 'the latest attempt' : 'what is on record'}`);
+      }
       if (ctx.output !== 'table') return render(d, ctx.output);
       const r = d.run;
       const head = [d.repo, `${d.workflow ?? '-'}${r?.run_number ? ` #${r.run_number}` : ''}`, d.branch, String(d.sha ?? '').slice(0, 7), r?.title, r?.actor].filter(Boolean).map(termSafe);
@@ -138,6 +133,7 @@ export const runs = defineCommand({
       return render(d.jobs, 'table', RUN_JOB_COLUMNS);
     }
     const r = await ctx.client.get('/v1/runners/runs', query);
+    if (r.view === 'jobs' && !args.jobs) warn('these are single jobs, not runs: GitHub did not report the run of enough of this organization\'s jobs of the last 7 days');
     if (ctx.output !== 'table') return render(r, ctx.output);
     render(r.rows, 'table', r.view === 'jobs' ? JOB_COLUMNS : RUN_COLUMNS);
     if (r.empty) note(ctx, paint.dim(EMPTY[r.empty] ?? termSafe(r.empty)));
@@ -156,24 +152,31 @@ export const logs = defineCommand({
   meta: { name: 'logs', description: "Print a finished GitHub Actions job's log." },
   args: {
     ...GLOBAL_ARGS,
-    job: { type: 'positional', required: true, description: 'GitHub job id, or a job URL (…/actions/runs/<run>/job/<job>)' },
-    grep: { type: 'string', description: 'Only the lines that match this regular expression; exits 1 when none does' },
+    job: { type: 'positional', required: true, description: 'GitHub job id, or a github.com job URL (…/actions/runs/<run>/job/<job>)' },
+    grep: { type: 'string', description: 'Only the lines that contain this text. Exits 1 when none does, or 2 when none does in a log too long to be searched whole' },
     'ignore-case': { type: 'boolean', alias: 'i', description: 'With --grep: upper and lower case are the same' },
   },
   run: handler(async (ctx, args) => {
-    const id = jobIdArg(args.job);
-    let match: RegExp | undefined;
-    if (args.grep !== undefined) {
-      if (!args.grep) throw new CliError('--grep needs a pattern');
-      try { match = new RegExp(String(args.grep), args['ignore-case'] ? 'i' : ''); } catch (e) { throw new CliError(`--grep: ${(e as Error).message}`); }
-    }
-    const log = await ctx.client.get(`/v1/runners/jobs/${id}/logs`);
+    const ref = jobRef(args.job, ctx.webUrl);
+    if (args.grep === '') throw new CliError('--grep needs a text');
+    if (args.grep === undefined && args['ignore-case']) throw new CliError('-i is for --grep: give both, or neither');
+    const fold = (s: string) => (args['ignore-case'] ? s.toLowerCase() : s);
+    const needle = args.grep === undefined ? undefined : fold(String(args.grep));
+    const log = await ctx.client.get(`/v1/runners/jobs/${ref.job}/logs`, { tail: '1' });
+    checkRef(ref, log);
+    // An API from before ?tail=1 sends the start of a long log, and does not say which part it kept.
+    const kept: string = log.kept ?? (log.truncated ? 'head' : 'all');
     let lines = String(log.text ?? '').split('\n');
     if (lines.at(-1) === '') lines.pop();
-    if (match) lines = lines.filter((l) => match.test(logLine(l)));
-    if (log.truncated) process.stderr.write(paint.yellow('! ') + `this log is longer than the API returns: only its first ${(log.bytes / 1024 ** 2).toFixed(0)} MiB ${match ? 'were searched' : 'are here'}. All of it: ${termSafe(log.html_url ?? 'on GitHub')}\n`);
-    if (match && !lines.length) throw new CliError(`no line of job ${id}'s log matches`);
-    if (ctx.output !== 'table') return render(match ? { ...log, text: lines.map((l) => `${l}\n`).join('') } : log, ctx.output);
-    if (lines.length) process.stdout.write(lines.map(logLine).join('\n') + '\n');
+    if (needle !== undefined) lines = lines.filter((l) => fold(logLine(l)).includes(needle));
+    if (kept !== 'all') {
+      const part = `its ${kept === 'tail' ? 'last' : 'first'} ${(log.bytes / 1024 ** 2).toFixed(0)} MiB ${needle === undefined ? 'are here' : 'were searched'}`;
+      warn(`this log is longer than the API returns: ${kept === 'tail' ? `earlier lines are left out, only ${part}` : `its END is missing, only ${part}`}. All of it: ${termSafe(log.html_url ?? 'on GitHub')}`);
+    }
+    if (ctx.output !== 'table') render({ ...log, kept, ...(needle === undefined ? {} : { text: lines.map((l) => `${l}\n`).join('') }) }, ctx.output);
+    else if (lines.length) process.stdout.write(lines.map(logLine).join('\n') + '\n');
+    if (needle === undefined || lines.length) return;
+    process.stderr.write(paint.red('✗ ') + (kept === 'all' ? `no line of job ${ref.job}'s log has this text\n` : 'no line that was searched has this text, but the search was incomplete\n'));
+    process.exitCode = kept === 'all' ? 1 : 2;
   }),
 });
