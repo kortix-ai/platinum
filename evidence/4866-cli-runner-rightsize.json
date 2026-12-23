@@ -1,0 +1,59 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-runner-rightsize",
+  "pr": 4866,
+  "commit": "cf53c08df89438ab11590e4f7c5e2bc4b7721d39",
+  "claim": "pt runner rightsize lists the 3 jobs of a mock API with the largest saving first, and pt runner resources shows the peaks of 1. Dev has no measured job.",
+  "metrics": [
+    {
+      "name": "jobs that pt runner rightsize listed, largest saving first",
+      "unit": "jobs",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "cd packages/cli && bun test test/runner-size.test.ts: a mock of the API; with the CLI source of main at e5e683184 the command does not exist"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_runner_size.py::cli.runner_rightsize",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_rightsize",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run 20261223T114320-e994c5, with the CLI source of main at e5e683184: unknown command \"rightsize\" for \"pt runner\""
+    },
+    {
+      "id": "packages/cli/test/runner-size.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/runner-size.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "cf53c08df89438ab11590e4f7c5e2bc4b7721d39",
+      "result": "pass",
+      "detail": "Dev has 0 measured jobs: the list was empty with its reason, and resources of 1 job said it has no samples",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_rightsize, run 20261223T114320-485d7a"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "advice, peaks and the 200-job warning on a live API",
+      "why": "Dev has no job with samples, so these ran only against a mock"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. The API and the dashboard are unchanged."
+}
