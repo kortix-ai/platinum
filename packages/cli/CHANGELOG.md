@@ -30,7 +30,8 @@
 - `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
 - `pt runner usage` shows the minutes and cost of GitHub Actions jobs by repository, label or workflow, for a range or a month.
-  `pt runner repos ls|sync|enable|disable` lists the repositories, reads them from GitHub again and turns one on or off.
+  `pt runner repos ls|sync|enable|disable` lists the repositories, reads them from GitHub again
+  (which turns on what is newly granted and off what no longer is) and turns one on or off. `disable` asks first; `--yes` does not.
 - `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
   one, counted from now.
 - `pt vol mount NAME DIR` mounts a volume as a folder on this machine (Linux: FUSE; macOS: the built-in NFS

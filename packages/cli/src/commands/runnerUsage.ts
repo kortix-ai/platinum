@@ -1,9 +1,9 @@
 // `pt runner usage` and `pt runner repos`: the minutes and cost of the GitHub Actions jobs, and the repositories whose
 // jobs run here (GET /v1/runners/usage, /v1/runners/repos; POST /repos/sync; PATCH /repos/:owner/:repo).
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler, note } from '../util';
+import { confirm, GLOBAL_ARGS, handler, note } from '../util';
 import { paint, render, termSafe, type Column } from '../output';
-import { CliError } from '../context';
+import { CliError, type Ctx } from '../context';
 import { when } from './runnerRuns';
 
 const RANGES = ['1d', '7d', '30d'];
@@ -53,7 +53,7 @@ const reposLs = defineCommand({
 });
 
 const reposSync = defineCommand({
-  meta: { name: 'sync', description: 'Read the list of repositories from GitHub again (owner or admin).' },
+  meta: { name: 'sync', description: 'Read the repositories from GitHub again and apply the changes (owner or admin): a newly granted one is turned on, and one no longer granted is turned off.' },
   args: { ...GLOBAL_ARGS },
   run: handler(async (ctx) => {
     const r = await ctx.client.post('/v1/runners/repos/sync');
@@ -70,17 +70,34 @@ export function repoPath(v: unknown): string {
   return parts.join('/');
 }
 
-const turn = (enabled: boolean) => defineCommand({
-  meta: { name: enabled ? 'enable' : 'disable', description: enabled ? "Run a repository's jobs that ask for a Platinum label (owner or admin)." : "Stop taking a repository's jobs (owner or admin). Jobs that ask for a Platinum label then stay queued." },
-  args: { ...GLOBAL_ARGS, repo: { type: 'positional', required: true, description: 'Repository, owner/name' } },
+const REPO = { repo: { type: 'positional', required: true, description: 'Repository, owner/name' } } as const;
+async function turn(ctx: Ctx, repo: string, enabled: boolean): Promise<void> {
+  const r = await ctx.client.patch(`/v1/runners/repos/${repo}`, { enabled });
+  if (ctx.output !== 'table') return render(r, ctx.output);
+  note(ctx, `${paint.green('✓')} ${termSafe(r.full_name)} ${r.enabled ? 'enabled' : 'disabled'}`);
+}
+
+const reposEnable = defineCommand({
+  meta: { name: 'enable', description: "Start runners for a repository's jobs that ask for a Platinum label (owner or admin)." },
+  args: { ...GLOBAL_ARGS, ...REPO },
+  run: handler((ctx, args) => turn(ctx, repoPath(args.repo), true)),
+});
+
+const reposDisable = defineCommand({
+  meta: { name: 'disable', description: "Start no new runners for a repository's jobs (owner or admin). Running jobs continue, and the organization's other runners may still take its jobs." },
+  args: { ...GLOBAL_ARGS, ...REPO, yes: { type: 'boolean', alias: 'y', description: 'Do not ask first' } },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.patch(`/v1/runners/repos/${repoPath(args.repo)}`, { enabled });
-    if (ctx.output !== 'table') return render(r, ctx.output);
-    note(ctx, `${paint.green('✓')} ${termSafe(r.full_name)} ${r.enabled ? 'enabled' : 'disabled'}`);
+    const repo = repoPath(args.repo);
+    if (!args.yes) {
+      if (ctx.noInput || !process.stdin.isTTY) throw new CliError('turning a repository off asks first; pass --yes to confirm without a terminal', 'nothing was changed');
+      process.stderr.write("No new runners are started for this repository. Running jobs continue, and runners of the organization's other repositories may still take its jobs.\n");
+      if (!(await confirm(`Turn ${repo} off?`))) throw new CliError('cancelled; nothing was changed');
+    }
+    await turn(ctx, repo, false);
   }),
 });
 
 export const repos = defineCommand({
   meta: { name: 'repos', description: 'The GitHub repositories whose jobs run on Platinum Runners.' },
-  subCommands: { ls: reposLs, list: reposLs, sync: reposSync, enable: turn(true), disable: turn(false) },
+  subCommands: { ls: reposLs, list: reposLs, sync: reposSync, enable: reposEnable, disable: reposDisable },
 });
