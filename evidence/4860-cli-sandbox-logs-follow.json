@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-sandbox-logs-follow",
+  "pr": 4860,
+  "commit": "af61875d737ba70665ca458b91f90f85c726c84d",
+  "claim": "pt sandbox logs --follow prints a process's output until it exits: 4 of 4 lines on a Dev sandbox, where the CLI before it stopped after 1.",
+  "metrics": [
+    {
+      "name": "lines of a process that prints over 9.5 s that the command printed",
+      "unit": "lines",
+      "before": 1,
+      "after": 4,
+      "n": 4,
+      "where": "dev",
+      "source": "cli.sandbox_logs_follow, run 20261223T105208-fec483; before is run 20261223T105225-c5c675, with the CLI source of #4859: --follow printed 'first\\n' and ended while the process ran"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_sandbox_process.py::cli.sandbox_logs_follow",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.sandbox_logs_follow",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the CLI source of #4859: --follow printed 'first\\n' and ended while the process ran"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "af61875d737ba70665ca458b91f90f85c726c84d",
+      "result": "pass",
+      "detail": "one sandbox: 1 line printed at the start and 3 after 8 s of silence all came, and the command ended with the process's exit status 3 on stderr",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.sandbox_logs_follow, run 20261223T105208-fec483"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a follow longer than one 30-minute connection",
+      "why": "the SDK does the reconnect and has its own tests; the check follows for about 10 s"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. pt sandbox logs --process prints what is kept, once."
+}
