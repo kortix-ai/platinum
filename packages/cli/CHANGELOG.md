@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- `pt member list` lists the members of your organization, and `pt member invites list` the invitations it sent.
 - `pt sandbox create --gpus N [--gpu-type h100]` asks for GPUs, and for one model of them by name or PCI id.
 - `pt app deploy .` deploys the folder you are in: it packs what git would commit, uploads it, creates the app on the first
   deploy and updates it after that. The folder needs a Dockerfile. `.env` files are never sent.
@@ -19,16 +20,18 @@
 - `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…` runs a command in the app's live VM, with `--cwd`, `--env` and
   `--timeout`, and exits with the command's status (124 at the deadline).
 - Of an app on several VMs, `pt app exec` and `pt app logs` are of one, a healthy one unless `--vm ID` names another, and say which.
-- `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
-  `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
-  (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and
-  `pt runner caches ls|rm <tag>`. `pt runner ssh` also takes a runner's own id.
+- `pt org list` shows the organizations you belong to and marks the one the key acts in. `pt org current` shows that one.
+- `pt org rename "New Name"` renames the organization the key acts in. Owners and admins only.
 - `pt runner runs` lists the GitHub Actions runs on Platinum Runners, by `--status`, `--repo`, `--branch`, `--workflow`,
   `--label`, `--search` and `--range`; `--jobs` lists single jobs and `pt runner runs <run>` shows one run and its jobs.
   `pt runner logs <job>` prints a finished job's log (the last 8 MiB of a longer one), and `--grep` only the lines that contain a text.
 - `pt runner ssh` takes a job URL only from github.com or your own dashboard, and refuses one that names another repository.
 - `pt runner resources <job>` shows the CPU and memory a job used, and `pt runner rightsize [--days n]` the size each job
   should ask for, with what the change costs or saves a month.
+- `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
+  `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
+  (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and
+  `pt runner caches ls|rm <tag>`. `pt runner ssh` also takes a runner's own id.
 - `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
 - `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
@@ -38,9 +41,19 @@
   mounts read-write and shows other machines' changes within seconds; a block volume, `--at REF` or a read-only key
   mounts read-only. The `ptfs` binary is found on PATH or downloaded from its GitHub release and checked against
   the release's SHA256SUMS.
+- `pt billing buy --pack ID` or `--amount USD` prints a link to a checkout page where a person pays for credits, and opens it
+  on a terminal (not on Windows). It charges nothing itself. `pt billing packs` lists the packs.
 
 ### Fixed
+- A sandbox name is refused while a region does not answer, because the sandbox meant may be there. It could resolve to
+  another sandbox of the same name. The same goes for an organization with more than 5,000 sandboxes, where the search
+  stops before the end, and for a list that keeps changing during the search or that
+  the API does not give to its end. Ids work as before.
+- `-o yaml` writes control characters as escapes. A name with a terminal sequence in it used to reach the terminal as it was.
+- `-o yaml` quotes a string that YAML would read as something else, such as an empty one, `true` or `001`.
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
+- Ctrl-C, Ctrl-D or a closed pipe at a question ends the command there, with exit code 130 for Ctrl-C and 1 otherwise. It used
+  to exit 0, so a script took it as done.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.
