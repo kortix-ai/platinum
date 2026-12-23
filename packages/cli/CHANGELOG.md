@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- `pt member invite EMAIL [--role admin]`, `pt member role MEMBER ROLE`, `pt member rm MEMBER` and `pt member invites revoke EMAIL`
+  manage who is in your organization. A member is an email or a user id. `rm`, `revoke` and making an owner ask
+  first; pass `--yes` in a script.
+- `pt member list` lists the members of your organization, and `pt member invites list` the invitations it sent.
 - `pt sandbox create --gpus N [--gpu-type h100]` asks for GPUs, and for one model of them by name or PCI id.
 - `pt app deploy .` deploys the folder you are in: it packs what git would commit, uploads it, creates the app on the first
   deploy and updates it after that. The folder needs a Dockerfile. `.env` files are never sent.
@@ -21,21 +25,27 @@
 - Of an app on several VMs, `pt app exec` and `pt app logs` are of one, a healthy one unless `--vm ID` names another, and say which.
 - `pt org list` shows the organizations you belong to and marks the one the key acts in. `pt org current` shows that one.
 - `pt org rename "New Name"` renames the organization the key acts in. Owners and admins only.
+- `pt sandbox ps ID` lists the background processes of a sandbox: handle, pid, how each stands and its command.
 - `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
   `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
   (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and
   `pt runner caches ls|rm <tag>`. `pt runner ssh` also takes a runner's own id.
+- `pt billing invoices` lists the organization's invoices, and `pt billing invoice-pdf ID [--out FILE]` saves one as a PDF.
+  It writes a new file and never replaces one. On macOS and Linux only you can read it; on Windows, save it into a private folder.
 - `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
 - `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
   one, counted from now.
+- `pt billing auto-topup` shows auto top-up. `--threshold USD --target USD` turns it on after saying what the saved card can be
+  charged and asking (`--yes` in a script), and `--off` turns it off.
 - `pt vol mount NAME DIR` mounts a volume as a folder on this machine (Linux: FUSE; macOS: the built-in NFS
   client, no kernel extension), and `pt vol unmount DIR` unmounts it once pending writes are saved. A shared volume
   mounts read-write and shows other machines' changes within seconds; a block volume, `--at REF` or a read-only key
   mounts read-only. The `ptfs` binary is found on PATH or downloaded from its GitHub release and checked against
   the release's SHA256SUMS.
 - `pt billing buy --pack ID` or `--amount USD` prints a link to a checkout page where a person pays for credits, and opens it
-  on a terminal (not on Windows). It charges nothing itself. `pt billing packs` lists the packs.
+  on a terminal (not on Windows). It charges nothing itself. `pt billing packs` lists the packs, and `pt billing checkout ID` says whether
+  a checkout was paid.
 
 ### Changed
 - A sandbox name is looked up with one request, in an organization of any size, when the API can filter by name. With an
@@ -51,13 +61,21 @@
 - `-o yaml` writes control characters as escapes. A name with a terminal sequence in it used to reach the terminal as it was.
 - `-o yaml` quotes a string that YAML would read as something else, such as an empty one, `true` or `001`.
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
+  Also refused now: shortened flags (`--o json`), and a flag given twice with different values.
 - Ctrl-C, Ctrl-D or a closed pipe at a question ends the command there, with exit code 130 for Ctrl-C and 1 otherwise. It used
   to exit 0, so a script took it as done.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
+- `pt box rm` asks with the box's id beside its name, since two names can look the same.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.
+- `pt app` and `pt billing` take these spellings again: a value after the last letter of a group (`-qo json`), `--no-debug` and
+  `--apiUrl=URL` in front of the command, and a flag with its `--no-` form on one line, where the last one counts. The same flag twice with the same
+  value is taken once; two different values are refused. A group of short flags goes in front of the command too
+  (`pt -qo=json billing limits`).
+- An empty argument (`pt app get ""`) is refused as empty by the commands that read their line strictly.
 - A global flag typed before the command (`pt --profile p runner run ID -- make`) is no longer moved after `--`, where it
   became part of the command.
+- `pt login` returns as soon as you are logged in. It used to keep running until two minutes after it had started.
 
 ## 0.10.0
 
