@@ -142,23 +142,32 @@ export const getInstallation = (installationId: number): Promise<GhInstallation>
 /**
  * Every repository of a paged list, or a GitHubError: what is not in this list
  * loses its grant (service.ts applyGrant), so part of one is never returned.
+ * Every page must count the same total: a repository added or removed while
+ * the pages are read moves others across them, and the list is read once more.
  */
 async function paged(path: string, token: string): Promise<GhRepo[]> {
-  const out: GhRepo[] = [];
-  for (let page = 1; page <= MAX_PAGES; page++) {
-    const r = await gh(`${path}${path.includes('?') ? '&' : '?'}per_page=${PAGE}&page=${page}`, token);
-    const batch: GhRepo[] = r?.repositories;
-    if (!Array.isArray(batch) || !batch.every((x) => typeof x?.id === 'number' && typeof x.full_name === 'string')) {
-      throw new GitHubError(502, `GitHub answered page ${page} of the repositories without a valid list`);
-    }
-    out.push(...batch);
-    const total = typeof r.total_count === 'number' ? r.total_count : null;
-    if (batch.length < PAGE || out.length === total) {
-      if (total !== null && out.length !== total) throw new GitHubError(502, `GitHub listed ${out.length} of ${total} repositories`);
+  const incomplete = (why: string) => new GitHubError(502, `GitHub's list of repositories could not be used: ${why}`);
+  read: for (let again = false; ; again = true) {
+    const out: GhRepo[] = [];
+    let total: number | null = null;
+    for (let page = 1; ; page++) {
+      const r = await gh(`${path}${path.includes('?') ? '&' : '?'}per_page=${PAGE}&page=${page}`, token);
+      const batch: GhRepo[] = r?.repositories;
+      if (!Array.isArray(batch) || !batch.every((x) => Number.isSafeInteger(x?.id) && typeof x.full_name === 'string')) throw incomplete(`page ${page} has no valid list`);
+      if (!Number.isSafeInteger(r.total_count) || r.total_count < 0) throw incomplete(`page ${page} does not say how many there are`);
+      if (total !== null && r.total_count !== total) {
+        if (again) throw incomplete('it kept changing while it was read');
+        continue read;
+      }
+      total = r.total_count as number;
+      if (total > MAX_PAGES * PAGE) throw incomplete(`it has ${total}, and at most ${MAX_PAGES * PAGE} are read`);
+      out.push(...batch);
+      if (batch.length === PAGE && out.length < total) continue;
+      if (out.length !== total) throw incomplete(`it has ${out.length} of ${total}`);
+      if (new Set(out.map((x) => x.id)).size !== total || new Set(out.map((x) => x.full_name.toLowerCase())).size !== total) throw incomplete('it names one twice');
       return out;
     }
   }
-  throw new GitHubError(502, `GitHub lists more than ${MAX_PAGES * PAGE} repositories, the most Platinum reads`);
 }
 
 /**
@@ -169,17 +178,9 @@ async function paged(path: string, token: string): Promise<GhRepo[]> {
 export const repoPath = (name: string, id?: number | string | null): string =>
   id != null && id !== '' ? `/repositories/${id}` : `/repos/${name}`;
 
-/**
- * Every repository the installation grants, as the installation sees them.
- * Throws GitHubError when the whole list could not be read, GitHub out of
- * reach included, so a caller going through installations goes on to the next.
- */
+/** Every repository the installation grants, as the installation sees them. Throws GitHubError when that is not the whole list. */
 export async function installationRepos(installationId: number): Promise<GhRepo[]> {
-  try { return await paged('/installation/repositories', await installationToken(installationId)); }
-  catch (e) {
-    if (e instanceof GitHubError || e instanceof AppKeyError || !runnerAppConfigured()) throw e;
-    throw new GitHubError(502, `GitHub could not be reached: ${(e as Error)?.message ?? e}`);
-  }
+  return paged('/installation/repositories', await installationToken(installationId));
 }
 
 /** One workflow job as GitHub reports it now (GET /repos/{repo}/actions/jobs/{id}), read as the installation. Throws GitHubError. */

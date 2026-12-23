@@ -7,7 +7,7 @@ import { createHmac, createPrivateKey, createSign, timingSafeEqual } from 'crypt
 
 const GH_API = 'https://api.github.com';
 
-/** A non-2xx answer from GitHub, or (502) one that could not be read. The message is the one callers already show. */
+/** A non-2xx answer from GitHub. The message is the one callers already show. */
 export class GitHubError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
@@ -15,7 +15,6 @@ export class GitHubError extends Error {
 // Thin fetch wrapper for api.github.com with a 10s timeout. `token` is a JWT
 // (App auth) or an access token — both go in the Bearer header. `onResponse`
 // sees every answer's headers, 2xx or not (a caller tracking its rate limit).
-// A 2xx body that is cut off or is not JSON throws: it is never an empty answer.
 export async function callGitHub(
   path: string, token: string, opts: { method?: string; body?: any; userAgent?: string; onResponse?: (h: Headers) => void } = {},
 ): Promise<any> {
@@ -34,12 +33,8 @@ export async function callGitHub(
       signal: ctrl.signal,
     });
     try { opts.onResponse?.(res.headers); } catch { /* the caller's bookkeeping never fails the call */ }
-    const text = await res.text().catch(() => null);
-    // A write may answer with no body (204); a read never does.
-    let data: any = text === '' && (opts.method ?? 'GET') !== 'GET' ? {} : undefined;
-    if (text) try { data = JSON.parse(text); } catch { /* unreadable: data stays undefined */ }
+    const data: any = await res.json().catch(() => ({}));
     if (!res.ok) throw new GitHubError(res.status, `GitHub ${res.status}: ${data?.message ?? 'request failed'}`);
-    if (data === undefined) throw new GitHubError(502, `GitHub ${res.status}: the answer could not be read`);
     return data;
   } finally { clearTimeout(timer); }
 }
