@@ -154,7 +154,10 @@ export function readCommand(words: string[], name: string, top: Command, others:
     while (help && i < own.length && isFlag(own[i]!)) { over ||= !helps(own[i]!); i += takesNext(globals, own[i]!) ? 2 : 1; }
     const w = line[i];
     if (w === undefined || (help && i >= own.length)) return { cmd, parent, path };
-    if (isFlag(w)) throw new Unexpected(`${w === '--' ? w : nameOf(w)} is in the wrong place`, `flags go after the command: ${path.join(' ')} COMMAND …`, 'a flag is in the wrong place');
+    if (isFlag(w)) {
+      const flag = nameOf(w), declared = w === '--' || [...names(globals).keys()].some((n) => flag === (n.length === 1 ? `-${n}` : `--${n}`));
+      throw new Unexpected(`${flag} is in the wrong place`, `flags go after the command: ${path.join(' ')} COMMAND …`, declared ? undefined : 'a flag is in the wrong place');
+    }
     if (!Object.hasOwn(subs, w)) return over ? { cmd, parent, path } : { cmd, parent, path, badToken: w };
     parent = cmd; cmd = subs[w]!; path.push(w);
   }
