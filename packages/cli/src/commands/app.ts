@@ -299,10 +299,9 @@ const env = defineCommand({
     // Read before the API is asked: what is mistyped changes nothing.
     const set = parseEnv(args.set, 'set'), secret = parseEnv(args.secret, 'secret', true);
     const gone = Object.fromEntries(entriesOf(args.unset, 'unset').map((k) => [k, null]));
-    const app = await ctx.client.get(`/v1/apps/${args.id}`);
-    if (!args.set && !args.secret && !args.unset) return render(app.runtime_env, ctx.output);
-    const kept = Object.fromEntries(Object.keys(app.runtime_env ?? {}).map((k) => [k, { keep: true }]));
-    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { runtime_env: { ...kept, ...set, ...secret, ...gone } });
+    if (!args.set && !args.secret && !args.unset) return render((await ctx.client.get(`/v1/apps/${args.id}`)).runtime_env, ctx.output);
+    // Only what is named is sent, and the API keeps the rest: a list read here first would remove what someone else adds meanwhile.
+    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { env_mode: 'merge', runtime_env: { ...set, ...secret, ...gone } });
     await queued(ctx, args, args.id, r.deployment, 'saved, deploying');
   }),
 });

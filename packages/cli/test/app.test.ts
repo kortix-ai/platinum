@@ -129,9 +129,13 @@ describe('pt app', () => {
     expect(bad.err).toContain('look at the app log');
   });
 
-  test('env changes only what it names', async () => {
-    await pt('env', 'app_1', '--set', 'NEW=1', '--unset', 'MODE');
-    expect(calls.at(-1)).toEqual({ method: 'PATCH', path: '/v1/apps/app_1', body: { runtime_env: { TOKEN: { keep: true }, MODE: null, NEW: { value: '1' } } } });
+  test('env sends only what it names, without reading the rest first; alone it lists', async () => {
+    await pt('env', 'app_1', '--set', 'NEW=1,B=2', '--secret', 'KEY=x=y', '--unset', 'MODE');
+    expect(calls.filter((c) => c.path.startsWith('/v1/apps'))).toEqual([{ method: 'PATCH', path: '/v1/apps/app_1', body: {
+      env_mode: 'merge', runtime_env: { NEW: { value: '1' }, B: { value: '2' }, KEY: { value: 'x=y', secret: true }, MODE: null } } }]);
+    calls = [];
+    expect(JSON.parse((await pt('env', 'app_1')).out)).toEqual({ TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } });
+    expect(calls.filter((c) => c.path.startsWith('/v1/apps')).map((c) => c.method)).toEqual(['GET']);
   });
 
   test('a rollback is queued, not done, and says auto-deploy is paused', async () => {
