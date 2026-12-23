@@ -1014,12 +1014,14 @@ async function readKept(p: ProcessHandle, tail: number | undefined) {
   return { last, stdout, stderr };
 }
 
-/** Writes both outputs, each until its reader took it all or left. A reader that left is no failure, and does not cut the other output short. */
+/** Writes both outputs, each until its reader took it all or left. A reader that left is no failure, and does not cut the other output short.
+ *  A failed write is told to its callback and to the 'error' listeners, by Bun 1.3 to the callback alone. */
 async function writeBoth(...outputs: [NodeJS.WriteStream, Uint8Array][]): Promise<void> {
   await Promise.all(outputs.map(([to, data]) => new Promise<void>((done, failed) => {
     to.removeAllListeners('error');   // main.ts exits there when stdout is closed
-    to.on('error', (e: NodeJS.ErrnoException) => (e?.code === 'EPIPE' ? done() : failed(e)));
-    to.write(data, (e) => { if (!e) done(); });
+    const ended = (e?: NodeJS.ErrnoException | null) => (!e || e.code === 'EPIPE' ? done() : failed(e));
+    to.on('error', ended);
+    to.write(data, ended);
   })));
 }
 
