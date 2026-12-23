@@ -53,6 +53,12 @@ async function spawnEdge(extra: Record<string, string>): Promise<Edge> {
   return { port, proc, logs: () => out };
 }
 
+/** The edge logs a line before it answers, but the line comes through a pipe of its own, and can come later. */
+async function expectLogged(edge: Edge, line: string): Promise<void> {
+  for (let i = 0; i < 200 && !edge.logs().includes(line); i++) await Bun.sleep(25);
+  expect(edge.logs()).toContain(line);
+}
+
 beforeAll(async () => {
   cp = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(req) {
     const p = new URL(req.url).pathname;
@@ -135,9 +141,9 @@ test('a stale claim, or one under another key, opens nothing', async () => {
 
 test('ROLLOUT: without EDGE_TCP_REQUIRE_CLAIM an unsigned tunnel is served as before, and logged', async () => {
   expect(await send(lenient.port, await tunnel(false))).toEqual({ status: 404, verdict: 'auto-resume-disabled' });
-  expect(lenient.logs()).toContain(`[edge-tcp] ${HOST} claim missing (served: EDGE_TCP_REQUIRE_CLAIM is off)`);
-  expect(lenient.logs()).toContain('[edge-tcp] tunnel claim logged, not required');
-  expect(strict.logs()).toContain('[edge-tcp] tunnel claim REQUIRED, window 30000 ms');
+  await expectLogged(lenient, `[edge-tcp] ${HOST} claim missing (served: EDGE_TCP_REQUIRE_CLAIM is off)`);
+  await expectLogged(lenient, '[edge-tcp] tunnel claim logged, not required');
+  await expectLogged(strict, '[edge-tcp] tunnel claim REQUIRED, window 30000 ms');
 });
 
 test('previews are not tunnels: a WebSocket or HTTP request with no claim is judged as before', async () => {
