@@ -19,14 +19,16 @@ const ME = {
 let server: ReturnType<typeof Bun.serve>;
 let answers: Record<string, () => Response>;
 let seen: string[] = [];
+let bodies: unknown[] = [];
 
 beforeAll(() => {
   server = Bun.serve({
     port: 0,
-    fetch(req) {
+    async fetch(req) {
       const route = `${req.method} ${new URL(req.url).pathname}`;
       if (!route.includes(' /v1/')) return new Response(null, { status: 404 });
       seen.push(route);
+      if (req.method !== 'GET') bodies.push(await req.json());
       return answers[route]?.() ?? Response.json({ error: 'no such route' }, { status: 404 });
     },
   });
@@ -34,13 +36,14 @@ beforeAll(() => {
 afterAll(() => server?.stop(true));
 beforeEach(() => {
   seen = [];
+  bodies = [];
   answers = { 'GET /v1/auth/orgs': () => Response.json(ORGS), 'GET /v1/auth/me': () => Response.json(ME) };
 });
 
 async function pt(...args: string[]): Promise<{ code: number; out: string; err: string }> {
   const proc = Bun.spawn([process.execPath, MAIN, ...args], {
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
-    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1', PLATINUM_OUTPUT: '' },
+    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1', NODE_ENV: '', PLATINUM_OUTPUT: '' },
   });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   return { code, out, err };
@@ -108,4 +111,45 @@ test('a flag every command has may stand in front, and --help sends nothing', as
   seen = [];
   expect((await pt('org', 'list', '--help')).code).toBe(0);
   expect(seen).toEqual([]);
+});
+
+test('rename sends the name alone, and says which organization was renamed: old name, new name and id', async () => {
+  const renamed = { id: 'org_A', name: 'New\u001b Name', previous_name: 'Acme\u0007', slug: 'acme-abc123', my_role: 'owner' };
+  answers['PATCH /v1/auth/orgs/current'] = () => Response.json(renamed);
+  const r = await pt('org', 'rename', 'New Name');
+  expect(r.code).toBe(0);
+  expect(r.err).toContain('renamed "Acme?" to "New? Name" (org_A)');
+  expect(seen).toEqual(['PATCH /v1/auth/orgs/current']);
+  expect(bodies).toEqual([{ name: 'New Name' }]);
+  expect(JSON.parse((await pt('org', 'rename', 'New Name', '-o', 'json')).out)).toEqual(renamed);
+});
+
+test('a name that starts with a dash goes after --, and the help says so', async () => {
+  answers['PATCH /v1/auth/orgs/current'] = () => Response.json({ id: 'org_A', name: '-Acme', previous_name: 'Acme', slug: 'acme-abc123', my_role: 'owner' });
+  for (const line of [['--', '-Acme'], ['-o', 'json', '--', '-Acme'], ['--', '--acme=x y']]) expect((await pt('org', 'rename', ...line)).code).toBe(0);
+  expect(bodies).toEqual([{ name: '-Acme' }, { name: '-Acme' }, { name: '--acme=x y' }]);
+  seen = [];
+  expect((await pt('org', 'rename', '-Acme')).code).toBe(1);
+  // citty prints no usage when NODE_ENV is test.
+  for (const line of [['org', '--help'], ['org', 'rename', '--help']]) expect((await pt(...line)).out).toContain('pt org rename -- "-Name"');
+  expect(seen).toEqual([]);
+});
+
+test('a rename line that is not read whole sends nothing', async () => {
+  for (const line of [
+    ['rename'], ['rename', ''], ['rename', 'New', 'Name'], ['rename', 'New Name', '-dry-run'], ['rename', 'New Name', '--dry-run'],
+    ['rename', 'New Name', '--name', 'Other'], ['rename', 'New Name', '--quiet=no'], ['rename', 'New Name', '-o', 'jsn'],
+    ['rename', 'New Name', '--profile'], ['rename', 'New Name', '-o', 'json', '-o', 'yaml'], ['--force', 'rename', 'New Name'],
+  ]) {
+    const r = await pt('org', ...line);
+    expect({ line, code: r.code }).toEqual({ line, code: 1 });
+  }
+  expect(seen).toEqual([]);
+});
+
+test('rename shows the API refusal and its code', async () => {
+  answers['PATCH /v1/auth/orgs/current'] = () => Response.json({ error: 'owner/admin only', code: 'forbidden' }, { status: 403 });
+  const r = await pt('org', 'rename', 'New Name');
+  expect(r.code).toBe(1);
+  expect(r.err).toContain('(403) owner/admin only [forbidden]');
 });

@@ -26,7 +26,7 @@ export function runnerAppOAuth(): { clientId: string; clientSecret: string } | n
   return clientId && clientSecret ? { clientId, clientSecret } : null;
 }
 
-const gh = (path: string, token: string, opts: { method?: string; body?: any } = {}) =>
+const gh = (path: string, token: string, opts: { method?: string; body?: any; signal?: AbortSignal } = {}) =>
   callGitHub(path, token, { ...opts, userAgent: UA });
 
 // ── rate limit ─────────────────────────────────────────────────────────────
@@ -72,10 +72,10 @@ function jwt(): string {
 
 // Installation tokens live an hour; reuse one until a minute before it expires.
 const tokenCache = new Map<number, { token: string; exp: number }>();
-async function installationToken(installationId: number): Promise<string> {
+async function installationToken(installationId: number, signal?: AbortSignal): Promise<string> {
   const hit = tokenCache.get(installationId);
   if (hit && hit.exp > Date.now() + 60_000) return hit.token;
-  const r = await gh(`/app/installations/${installationId}/access_tokens`, jwt(), { method: 'POST' });
+  const r = await gh(`/app/installations/${installationId}/access_tokens`, jwt(), { method: 'POST', signal });
   tokenCache.set(installationId, { token: r.token, exp: new Date(r.expires_at).getTime() });
   return r.token;
 }
@@ -380,9 +380,10 @@ export async function administeredRepoIds(userToken: string, installationId: num
  * installation token never goes to the blob host. The caller reads (or
  * cancels) the body. Throws GitHubError: 404 when GitHub has no log (not
  * assembled yet, or the job never ran), 410 past the repository's retention.
+ * `signal` ends all of it, getting the token included.
  */
 export async function jobLogResponse(installationId: number, repo: string, jobId: number, signal?: AbortSignal, repoId?: number | null): Promise<Response> {
-  const token = await installationToken(installationId);
+  const token = await installationToken(installationId, signal);
   const res = await fetch(`https://api.github.com${repoPath(repo, repoId)}/actions/jobs/${jobId}/logs`, {
     redirect: 'manual', signal,
     headers: {
