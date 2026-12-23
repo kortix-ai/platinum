@@ -36,6 +36,8 @@
 ### Changed
 - A sandbox name is looked up with one request, in an organization of any size, when the API can filter by name. With an
   older API, or an older region, the whole list is searched as before.
+- A sandbox name that is not found is looked for once more in every region, including one the organization may no longer
+  create in. If a region does not answer, the error says that the search was incomplete and names the region.
 
 ### Fixed
 - A sandbox name is refused while a region does not answer, because the sandbox meant may be there. It could resolve to
