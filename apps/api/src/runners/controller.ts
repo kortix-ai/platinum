@@ -82,7 +82,7 @@ import type { AuthCtx } from '../auth';
 import { GitHubError } from '../github/client';
 import { runnerInstallations, runnerJobs, runnerRepos, runnerSpawnFailures, runnerVms, runnerWebhookDeliveries } from './schema';
 import { LABEL_PREFIX, parseLabel, unavailable, type Label } from './labels';
-import { deleteRunner, generateJitConfig, getInstallation, runnerByName, runnerScope, scopeKey, type JitConfig, type RunnerScope } from './github';
+import { MaybeRegisteredError, deleteRunner, generateJitConfig, getInstallation, runnerByName, runnerScope, scopeKey, type JitConfig, type RunnerScope } from './github';
 import { RUN_JOB, RUNNER_NAME_KEY, WORK_FOLDER, jitStdin, readyRunnerTemplates, runJobProcess, runnerPool, sandboxSpec, warmTemplateFor } from './image';
 import {
   LIVE_STATES, MAX_SPAWNING, ORG_MAX_RUNNERS, QUEUE_LAG_MS, QUEUE_MAX_MS, RUNNING_TIMEOUT_MS, START_GRACE_MS, UNBOUND_STATES,
@@ -286,7 +286,7 @@ async function runnerStopped(vm: Vm): Promise<string | null> {
 
 // ── GitHub ─────────────────────────────────────────────────────────────────
 
-const transient = (e: unknown) => e instanceof GitHubError ? e.status === 429 || e.status >= 500 : !(e instanceof Error && e.message.startsWith('GitHub answered'));
+const transient = (e: unknown) => e instanceof GitHubError ? e.status === 429 || e.status >= 500 : !(e instanceof MaybeRegisteredError);
 
 async function mintJit(installationId: number, scope: RunnerScope, vm: Vm, onAttempt: (n: number) => void): Promise<JitConfig> {
   let relooked = false;
@@ -365,8 +365,9 @@ async function finishReap(vm: Vm, repos: Map<string, Repo>): Promise<boolean> {
   if (reapingHere.has(vm.sandboxId)) return false;
   reapingHere.add(vm.sandboxId);
   try {
-    if (await deregister(placeOf(vm, repos), vm) === 'retry') return false;
-    if (!await deleteSandboxes(vm.orgId, await sandboxesOf(vm))) return false;
+    // The sandbox goes even while GitHub cannot answer for the registration: it costs money, the registration does not.
+    const registration = await deregister(placeOf(vm, repos), vm);
+    if (!await deleteSandboxes(vm.orgId, await sandboxesOf(vm)) || registration === 'retry') return false;
     const reason = vm.reason ?? 'reaped';
     const closed = await move(vm.sandboxId, endState(reason), { finishedAt: new Date() });
     if (closed) console.log(`[runners] ${vm.runnerName} (${vm.repo} ${vm.label}) gone: ${reason}`);

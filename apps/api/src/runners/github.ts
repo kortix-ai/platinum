@@ -277,6 +277,9 @@ export async function runnerGroupId(installationId: number, scope: RunnerScope, 
   return id;
 }
 
+/** The runner may be registered though GitHub's answer does not say so: never asked for again, but looked up by name and removed. */
+export class MaybeRegisteredError extends Error {}
+
 export type JitConfig = { encoded_jit_config: string; runner: { id: number } };
 
 /**
@@ -285,21 +288,30 @@ export type JitConfig = { encoded_jit_config: string; runner: { id: number } };
  */
 export async function generateJitConfig(installationId: number, scope: RunnerScope, name: string, label: string, workFolder: string): Promise<JitConfig> {
   const group = await runnerGroupId(installationId, scope);
-  const r = await asInst(installationId, `${runnersPath(scope)}/generate-jitconfig`, {
-    method: 'POST', body: { name, runner_group_id: group, labels: [label], work_folder: workFolder },
-  });
+  await installationToken(installationId);   // so that what fails below is the registration itself
+  let r: any;
+  try {
+    r = await asInst(installationId, `${runnersPath(scope)}/generate-jitconfig`, {
+      method: 'POST', body: { name, runner_group_id: group, labels: [label], work_folder: workFolder },
+    });
+  } catch (e) {
+    // GitHub refused it (4xx). Anything else, no answer included, may have registered it.
+    if (e instanceof GitHubError && e.status < 500) throw e;
+    throw new MaybeRegisteredError(`GitHub did not confirm the registration: ${(e as Error)?.message ?? e}`);
+  }
   if (typeof r?.encoded_jit_config !== 'string' || typeof r?.runner?.id !== 'number') {
-    throw new Error('GitHub answered generate-jitconfig without a config or runner id');
+    throw new MaybeRegisteredError('GitHub answered generate-jitconfig without a config or runner id');
   }
   return r;
 }
 
 export type GhRunner = { id: number; name: string; status?: string; busy?: boolean };
 
-/** The scope's runner named `name`, or null when there is none. */
+/** The scope's runner named `name`, or null when GitHub lists none. Throws GitHubError when it answers without a list. */
 export async function runnerByName(installationId: number, scope: RunnerScope, name: string): Promise<GhRunner | null> {
   const r = await asInst(installationId, `${runnersPath(scope)}?name=${encodeURIComponent(name)}`);
-  const hit = (Array.isArray(r?.runners) ? r.runners : []).find((x: any) => x?.name === name && typeof x.id === 'number');
+  if (!Array.isArray(r?.runners)) throw new GitHubError(502, 'GitHub answered without a list of runners');
+  const hit = r.runners.find((x: any) => x?.name === name && typeof x.id === 'number');
   return hit ?? null;
 }
 
