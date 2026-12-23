@@ -98,6 +98,9 @@ test('registry overlay: request bodies, typed responses, query params, component
   // a client from this spec gets the same surface the hand-written ones have.
   const listQ = s.paths['/v1/sandboxes'].get.parameters.filter((p: any) => p.in === 'query').map((p: any) => p.name);
   expect(listQ).toEqual(expect.arrayContaining(['state', 'runtime', 'name']));
+  const listed = s.paths['/v1/sandboxes'].get.responses;
+  expect(listed['200'].content['application/json'].schema.oneOf.map((o: any) => o.type)).toEqual(['object', 'array']);
+  expect(listed['400'].content['application/json'].schema.$ref).toBe('#/components/schemas/ApiError');
   expect(s.components.schemas.SandboxState?.properties?.runtime ?? s.components.schemas.Sandbox?.properties?.runtime).toBeTruthy();
 
   // request body from the registry (curated create)

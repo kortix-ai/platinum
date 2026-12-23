@@ -97,11 +97,11 @@ dbTest('narrows the other filters, and a key confined to one sandbox', async () 
   expect((await list('name=web', as(() => orgId, [`sandbox:${id.Web}`]))).body).toEqual([]);
 });
 
-dbTest('a blank or overlong name is refused, not read as no filter, and no region is asked', async () => {
+dbTest('a blank, overlong or repeated name is refused, not read as no filter, and no region is asked', async () => {
   bothRegions();
   let asked = 0;
   globalThis.fetch = (async () => { asked++; return Response.json({ rows: [], total: 0, has_more: false }); }) as any;
-  for (const bad of ['', '%20%20', 'x'.repeat(64)]) {
+  for (const bad of ['', '%20%20', 'x'.repeat(64), 'web&name=', 'web&name=Web', '&name=web']) {
     for (const shape of ['', 'paginated=true&']) {
       const { status, body } = await list(`${shape}name=${bad}`);
       expect([status, body.code], `${shape}name=${bad}`).toEqual([400, 'invalid_name']);
@@ -125,6 +125,29 @@ dbTest('each region filters before the merge: the forwarded request carries the 
   expect(both.body).toMatchObject({ total: 2, has_more: false, regions: { asked: ['us-east'], unavailable: [] } });
   expect(ids((await list('name=us-only')).body)).toEqual([id.usOnly!]);
   expect(asked).toEqual(['https://us.example.test web', 'https://us.example.test us-only']);
+});
+
+dbTest('a region that lists other names did not filter: its rows are dropped, it is named as missing, and it is asked once', async () => {
+  bothRegions();
+  const asked: string[] = [];
+  const there = as(() => us);
+  // A release from before the filter: it does not read `name`.
+  globalThis.fetch = (async (url: string, init: any) => {
+    const target = new URL(url);
+    asked.push(target.searchParams.get('limit')!);
+    target.searchParams.delete('name');
+    return there.request(target.pathname + target.search, { headers: init.headers });
+  }) as any;
+  const missing = [{ region: 'us-east', error: 'this region does not filter by name yet' }];
+  for (const limit of [1, 200]) {
+    // Its newest sandbox is `us-only`, then `web`.
+    expect((await list(`paginated=true&limit=${limit}&name=web`)).body, `${limit}`).toMatchObject({ rows: [{ id: id.web }], total: 1, has_more: false, regions: { unavailable: missing } });
+    // Now the newest is the one asked for, and only the row under it shows that the region did not filter.
+    expect((await list(`paginated=true&limit=${limit}&name=us-only`)).body, `${limit}`).toMatchObject({ rows: [], total: 0, has_more: false, regions: { unavailable: missing } });
+  }
+  expect(asked).toEqual(['2', '2', '200', '200']);
+  const bare = await app.request('/v1/sandboxes?limit=1&name=web');
+  expect([ids(await bare.json() as any[]), bare.headers.get('x-pt-unavailable-regions')]).toEqual([[id.web!], 'us-east']);
 });
 
 dbTest('reads the row through sandboxes_org_name_uniq, in an org of 20,000 sandboxes', async () => {
