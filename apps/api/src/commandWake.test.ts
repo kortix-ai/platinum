@@ -15,7 +15,7 @@
 // (blue-green swaps, dropped clients, SIGTERM mid-wait).
 
 import { test, expect, describe, afterEach } from 'bun:test';
-import { wakeHost, waitForWork, waitingHostCount, resetWaiters, drainWaiters, waitsDisabled, setCrossProcessWakeHook, setRemoteWakeHook, armWork, waitingHostIds, clearIdle, IDLE_POLL_GRACE_MS } from './commandWake';
+import { wakeHost, waitForWork, waitingHostCount, resetWaiters, drainWaiters, waitsDisabled, setCrossProcessWakeHook, setRemoteWakeHook, armWork, waitingHostIds } from './commandWake';
 
 // The module holds process-global state, so a leaked waiter would silently change the
 // next test's result. Reset between every case, and assert no leak as we go.
@@ -124,57 +124,66 @@ describe('failure modes — these are the ones that ship', () => {
   });
 });
 
-// placement.prefer_polling_hosts ranks a host with an open poll first. A host whose poll
-// just ran out with no work re-polls within tens of ms; in that gap it must still count,
-// or a burst placed inside it all goes to the other host (prod 2026-12-23: 71 / 31).
-describe('idle between polls (waitingHostIds)', () => {
-  test('a poll that timed out with no work keeps its host listed for the grace, then drops it', async () => {
+// placement.prefer_polling_hosts ranks a host with an open poll first. After ANY answer
+// the agent asks again within tens of ms; in that gap it must still count, or a burst
+// placed inside it all goes to the other host (prod 2026-12-23: 71 / 31).
+describe('between two polls (waitingHostIds)', () => {
+  const G = 1000;   // placement.repoll_grace_ms, as the scheduler passes it
+
+  test('off (grace 0, the default): only a live waiter counts, as before', async () => {
+    expect(await armWork('host_A').wait(5)).toBe(false);
+    expect(waitingHostIds()).toEqual([]);
+    expect(waitingHostIds(0)).toEqual([]);
+  });
+
+  test('a poll that timed out keeps its host listed for the grace, then drops it', async () => {
     expect(await armWork('host_A').wait(5)).toBe(false);
     expect(waitingHostCount()).toBe(0);                       // no live waiter
-    expect(waitingHostIds()).toEqual(['host_A']);              // but idle, so still a target
-    expect(waitingHostIds(Date.now() + IDLE_POLL_GRACE_MS + 1)).toEqual([]);
+    expect(waitingHostIds(G)).toEqual(['host_A']);             // but re-polling now
+    expect(waitingHostIds(G, Date.now() + G + 1)).toEqual([]);
   });
 
-  test('waitForWork marks a timed-out host idle the same way', async () => {
+  test('waitForWork marks the same way, on a timeout and on a wake', async () => {
     expect(await waitForWork('host_B', 5)).toBe(false);
-    expect(waitingHostIds()).toEqual(['host_B']);
+    const p = waitForWork('host_C', 5_000);
+    wakeHost('host_C');
+    expect(await p).toBe(true);
+    expect(waitingHostIds(G).sort()).toEqual(['host_B', 'host_C']);
   });
 
-  test('a woken poll leaves no idle mark: the host has work', async () => {
-    expect(await armWork('host_A').wait(5)).toBe(false);       // idle first
-    const armed = armWork('host_A');
-    const p = armed.wait(5_000);
+  test('a woken poll is marked too: the agent runs the work in goroutines and asks again', async () => {
+    const p = armWork('host_A').wait(5_000);
     wakeHost('host_A');
     expect(await p).toBe(true);
-    expect(waitingHostIds()).toEqual([]);
+    expect(waitingHostIds(G)).toEqual(['host_A']);
   });
 
-  test('a claim that found work (cancel) clears the mark', async () => {
-    expect(await armWork('host_A').wait(5)).toBe(false);
+  test('a poll answered without waiting (cancel: the claim found work) is marked', () => {
     armWork('host_A').cancel();
-    expect(waitingHostIds()).toEqual([]);
+    expect(waitingHostIds(G)).toEqual(['host_A']);
   });
 
-  test('the claim after a timed-out wait that hands out work clears it (clearIdle)', async () => {
-    expect(await armWork('host_A').wait(5)).toBe(false);
-    clearIdle('host_A');
-    expect(waitingHostIds()).toEqual([]);
-  });
-
-  test('an aborted poll (agent gone) is not idle', async () => {
+  test('an aborted poll (agent gone) leaves no mark', async () => {
     const ac = new AbortController();
     const p = armWork('host_A').wait(5_000, ac.signal);
+    const q = waitForWork('host_B', 5_000, ac.signal);
     ac.abort();
     expect(await p).toBe(false);
-    const q = waitForWork('host_B', 5_000, ac.signal);
     expect(await q).toBe(false);
-    expect(waitingHostIds()).toEqual([]);
+    expect(waitingHostIds(G)).toEqual([]);
   });
 
-  test('a host with a live waiter is listed once, with or without a mark', async () => {
+  test('a host that stops polling drops out once the grace has passed since its last answer', async () => {
+    expect(await armWork('host_A').wait(1)).toBe(false);
+    expect(waitingHostIds(20)).toEqual(['host_A']);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(waitingHostIds(20)).toEqual([]);
+  });
+
+  test('a host with a live waiter and a mark is listed once', async () => {
     expect(await armWork('host_A').wait(5)).toBe(false);
     const p = waitForWork('host_A', 5_000);
-    expect(waitingHostIds()).toEqual(['host_A']);
+    expect(waitingHostIds(G)).toEqual(['host_A']);
     wakeHost('host_A');
     await p;
   });

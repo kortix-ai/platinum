@@ -94,31 +94,29 @@ export function setCrossProcessWakeHook(fn: ((hostId: string) => void) | null): 
   crossProcessHook = fn;
 }
 
-// ── IDLE BETWEEN POLLS ────────────────────────────────────────────────────────
+// ── BETWEEN TWO POLLS ─────────────────────────────────────────────────────────
 //
-// A host whose long-poll ran out with no work is idle: the server runs one claim,
-// answers, and the agent asks again, so it holds no waiter for tens of ms (20-40 on
-// us-east prod) every wait window. waitingHostIds() counts such a host as waiting
-// for IDLE_POLL_GRACE_MS, or placement (placement.prefer_polling_hosts) would rank it
-// below the other hosts for every create that lands in that gap. On prod 2026-12-23
-// 15:21Z a 100-create burst built its placement inside one host's gap and sent 71
-// creates to the other host, until its RAM booking was full; its restores slowed
-// from 721 to 977 ms p50 while the idle host took 31.
+// A host's agent answers every poll by asking again at once: it runs the commands
+// it got in goroutines (host-agent pollLoop / dispatchHostCommand) and re-polls,
+// so after ANY answer (a timeout with no work, a wake, a claim that found work) it
+// holds no waiter for tens of ms (20-40 on us-east prod). waitingHostIds() counts a
+// host as waiting for `graceMs` after its last answer, or placement
+// (placement.prefer_polling_hosts) ranks it below the other hosts for every create
+// built in that gap. On prod 2026-12-23 15:21Z a 100-create burst built its
+// placement inside one host's gap and sent 71 creates to the other host, until its
+// RAM booking was full; its restores slowed from 721 to 977 ms p50.
 //
-// Only a timed-out wait marks a host idle. A woken wait, an aborted one (agent gone,
-// drain) or a claim that hands out work leaves no mark, so a host that stopped
-// polling because it is busy still ranks below one that is polling: the reason the
-// preference exists (d4c8bd4ba).
-export const IDLE_POLL_GRACE_MS = 1000;
-const idleUntil = new Map<string, number>();
+// An aborted poll (agent gone, drain) leaves no mark. A host that stops polling,
+// the case the preference exists for (d4c8bd4ba: a poll loop stalled behind heavy
+// work), drops out `graceMs` after its last answer.
+//
+// The grace is the caller's (scheduler.ts reads placement.repoll_grace_ms, default 0 =
+// off: only hosts with a live waiter count, as before), so this module stays a leaf.
+const answeredAt = new Map<string, number>();
 
-function markIdle(hostId: string): void {
-  if (!draining) idleUntil.set(hostId, Date.now() + IDLE_POLL_GRACE_MS);
-}
-
-/** The poll that timed out handed `hostId` work after all: it is busy, not idle. */
-export function clearIdle(hostId: string): void {
-  idleUntil.delete(hostId);
+/** `hostId`'s poll is being answered now: it asks again within tens of ms. */
+export function markAnswered(hostId: string): void {
+  if (!draining) answeredAt.set(hostId, Date.now());
 }
 
 /**
@@ -146,9 +144,9 @@ export function waitForWork(hostId: string, timeoutMs: number, signal?: AbortSig
       signal?.removeEventListener('abort', onAbort);
       resolve(woken);
     };
-    const fire = () => { clearIdle(hostId); finish(true); };
+    const fire = () => { markAnswered(hostId); finish(true); };
     const onAbort = () => finish(false);
-    const timer = setTimeout(() => { if (!done) markIdle(hostId); finish(false); }, timeoutMs);
+    const timer = setTimeout(() => { markAnswered(hostId); finish(false); }, timeoutMs);
 
     set.add(fire);
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -176,14 +174,15 @@ export function armWork(hostId: string): { wait(timeoutMs: number, signal?: Abor
   };
   const fire = () => {
     fired = true;
-    clearIdle(hostId);
+    markAnswered(hostId);
     remove();
     resolveWait?.(true);
   };
   set.add(fire);
   return {
-    // The claim found work (or the poll answers without waiting): the host is not idle.
-    cancel: () => { clearIdle(hostId); remove(); },
+    // The poll answers without waiting (its claim found work, or no wait was asked):
+    // the agent asks again at once.
+    cancel: () => { markAnswered(hostId); remove(); },
     wait(timeoutMs: number, signal?: AbortSignal) {
       if (fired) return Promise.resolve(true);
       if (signal?.aborted) { remove(); return Promise.resolve(false); }
@@ -198,7 +197,7 @@ export function armWork(hostId: string): { wait(timeoutMs: number, signal?: Abor
           resolve(woken);
         };
         const onAbort = () => finish(false);
-        const timer = setTimeout(() => { if (!done) markIdle(hostId); finish(false); }, timeoutMs);
+        const timer = setTimeout(() => { markAnswered(hostId); finish(false); }, timeoutMs);
         resolveWait = finish;
         signal?.addEventListener('abort', onAbort, { once: true });
       });
@@ -213,8 +212,8 @@ export function waitingHostCount(): number {
 
 /**
  * The host ids that THIS process is currently long-polling for (each has at
- * least one armed waiter). A map entry is deleted the moment its Set empties
- * (see finish()/remove()), so every key here is a live waiter.
+ * least one armed waiter), plus, when `graceMs` > 0, those whose poll it answered
+ * within the last `graceMs`: their agent is asking again (see BETWEEN TWO POLLS).
  *
  * Read by the scheduler (placement.prefer_polling_hosts): a host in this set is
  * holding an open /commands/poll, so a create's post-commit wakeHost() lands
@@ -224,12 +223,12 @@ export function waitingHostCount(): number {
  * placement only REORDERS on it, never filters — so a stale read costs at most
  * the pre-existing wait, never a correctness problem.
  */
-export function waitingHostIds(now = Date.now()): string[] {
-  if (idleUntil.size === 0) return [...waiters.keys()];
+export function waitingHostIds(graceMs = 0, now = Date.now()): string[] {
+  if (!(graceMs > 0) || answeredAt.size === 0) return [...waiters.keys()];
   const ids = new Set(waiters.keys());
-  for (const [hostId, until] of idleUntil) {
-    if (until > now) ids.add(hostId);
-    else idleUntil.delete(hostId);
+  for (const [hostId, at] of answeredAt) {
+    if (now - at < graceMs) ids.add(hostId);
+    else answeredAt.delete(hostId);
   }
   return [...ids];
 }
@@ -249,7 +248,7 @@ let draining = false;
 export function drainWaiters(): void {
   draining = true;
   resetWaiters();
-  idleUntil.clear();
+  answeredAt.clear();
 }
 
 /** True once SIGTERM has been seen: new waits return immediately. */
@@ -261,5 +260,5 @@ export function waitsDisabled(): boolean {
 export function resetWaiters(): void {
   for (const set of waiters.values()) for (const resolve of [...set]) { try { resolve(); } catch {} }
   waiters.clear();
-  idleUntil.clear();
+  answeredAt.clear();
 }

@@ -53,6 +53,14 @@ async function reset() {
   resetWaiters();
 }
 
+async function setGrace(ms: number | null) {
+  if (ms === null) await db.execute(sql`DELETE FROM app_config WHERE key = 'placement.repoll_grace_ms'`);
+  else await db.execute(sql`
+    INSERT INTO app_config (key, value) VALUES ('placement.repoll_grace_ms', ${String(ms)}::jsonb)
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`);
+  await loadConfig();
+}
+
 async function setFlag(on: boolean) {
   await db.execute(sql`
     INSERT INTO app_config (key, value) VALUES ('placement.prefer_polling_hosts', ${on ? 'true' : 'false'}::jsonb)
@@ -90,6 +98,7 @@ afterAll(async () => {
   if (!pg) return;
   for (const id of hostIds) await pg`DELETE FROM hosts WHERE id = ${id}`;
   await db.execute(sql`DELETE FROM app_config WHERE key = 'placement.prefer_polling_hosts'`);
+  await db.execute(sql`DELETE FROM app_config WHERE key = 'placement.repoll_grace_ms'`);
   await loadConfig();
   await pg.end();
 });
@@ -129,31 +138,54 @@ dbTest('flag ON, BOTH polling: tie falls through to the lottery (no herding)', a
   expect(won[B] ?? 0).toBeGreaterThan(120 * 0.2);
 });
 
-dbTest('flag ON: a host between polls after an idle timeout still counts as polling (no herding onto the other)', async () => {
-  // Prod 2026-12-23 15:21Z: a 100-create burst built its placement while one idle host was
-  // between polls (its 8 s wait had just timed out; it re-polls within tens of ms) and all
-  // creates went to the other host until its RAM booking was full (71 / 31).
+dbTest('flag ON + repoll grace: a host between two polls still counts as polling (no herding onto the other)', async () => {
+  // Prod 2026-12-23 15:21Z: a 100-create burst built its placement while one host was
+  // between polls (its answer had just gone out; it asks again within tens of ms) and
+  // all creates went to the other host until its RAM booking was full (71 / 31).
   await reset();
   const A = await host();
   const B = await host();
   await setFlag(true);
-  armWork(A);                           // A is polling
-  expect(await armWork(B).wait(5)).toBe(false);   // B's poll just timed out: idle, about to re-poll
-  const won = await lottery(120);
-  expect(won[A] ?? 0).toBeGreaterThan(120 * 0.2);
-  expect(won[B] ?? 0).toBeGreaterThan(120 * 0.2);
+  await setGrace(10_000);               // the key's max; the lottery (~360 DB round trips) takes well under it
+  try {
+    armWork(A);                         // A is polling
+    expect(await armWork(B).wait(1)).toBe(false);   // B's poll was just answered
+    const won = await lottery(120);
+    expect(won[A] ?? 0).toBeGreaterThan(120 * 0.2);
+    expect(won[B] ?? 0).toBeGreaterThan(120 * 0.2);
+  } finally {
+    await setGrace(null);
+  }
 });
 
-dbTest('flag ON: a host that stopped polling without an idle timeout (busy) still loses to a polling one', async () => {
+dbTest('flag ON, grace off (default): the host between polls loses every draw, as before', async () => {
   await reset();
   const A = await host();
   const B = await host();
   await setFlag(true);
   armWork(A);
-  armWork(B).cancel();                  // B's claim handed it work: busy, not idle
+  expect(await armWork(B).wait(1)).toBe(false);
   const won = await lottery(40);
   expect(won[A] ?? 0).toBe(40);
   expect(won[B] ?? 0).toBe(0);
+});
+
+dbTest('flag ON + repoll grace: a host whose last answer is older than the grace (stalled) loses to a polling one', async () => {
+  await reset();
+  const A = await host();
+  const B = await host();
+  await setFlag(true);
+  await setGrace(20);
+  try {
+    armWork(A);
+    expect(await armWork(B).wait(1)).toBe(false);
+    await new Promise((r) => setTimeout(r, 50));   // B did not ask again
+    const won = await lottery(40);
+    expect(won[A] ?? 0).toBe(40);
+    expect(won[B] ?? 0).toBe(0);
+  } finally {
+    await setGrace(null);
+  }
 });
 
 dbTest('flag OFF: a polling host gets NO preference (default behaviour unchanged)', async () => {
