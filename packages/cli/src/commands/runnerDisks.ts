@@ -2,7 +2,7 @@
 // (GET /v1/runners/sticky, DELETE /v1/runners/sticky/disks/:id).
 import { defineCommand } from 'citty';
 import { confirm, GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
-import { paint, render, type Column } from '../output';
+import { paint, render, termSafe, type Column } from '../output';
 import { CliError } from '../context';
 import { when } from './runnerRuns';
 
@@ -31,7 +31,10 @@ const rm = defineCommand({
     const id = resourceIdSegment(args.id, 'disk id');
     if (!args.yes) {
       if (ctx.noInput || !process.stdin.isTTY) throw new CliError('deleting a sticky disk asks first; pass --yes to confirm without a terminal', 'nothing was deleted');
-      if (!(await confirm(`Delete sticky disk ${id} and the build caches on it?`))) throw new CliError('cancelled; nothing was deleted');
+      const d = (await ctx.client.get('/v1/runners/sticky')).disks.find((x: any) => x.id === id);
+      if (!d) throw new CliError(`this organization has no sticky disk ${id}`, '`pt runner disks ls` prints the ids');
+      process.stderr.write('The next job that uses it starts with an empty disk. Jobs running now keep their copy, but its changes will not be saved.\n');
+      if (!(await confirm(`Delete sticky disk ${id} (${termSafe(d.repo)}, key ${termSafe(d.key)})?`))) throw new CliError('cancelled; nothing was deleted');
     }
     const r = await ctx.client.del(`/v1/runners/sticky/disks/${id}`);
     if (ctx.output !== 'table') return render(r, ctx.output);
