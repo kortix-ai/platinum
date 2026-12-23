@@ -253,7 +253,7 @@ describe('pt member invites revoke', () => {
     const more = [invite('inv_old2', 'new@example.com', 'pending', -3), invite('inv_done2', 'new@example.com', 'accepted', 3)];
     answers['GET /v1/auth/orgs/invites'] = () => Response.json([...INVITES, ...more]);
     const r = await pt('invites', 'revoke', 'new@example.com', '--yes', '-o', 'json');
-    expect(JSON.parse(r.out)).toEqual({ ok: true, revoked: 1, failed: [] });
+    expect(JSON.parse(r.out)).toEqual({ ok: true, revoked: 1, alreadyGone: 0, failed: [] });
     expect((await pt('invites', 'revoke', 'late@example.com', '--yes')).code).toBe(1);
     expect(writes()).toEqual(['DELETE /v1/auth/orgs/invites/inv_live']);
   });
@@ -279,8 +279,33 @@ describe('pt member invites revoke', () => {
       expect(writes()).toEqual(all);
       const json = await pt('invites', 'revoke', 'new@example.com', '--yes', '-o', 'json');
       expect(json.code).toBe(1);
-      expect(JSON.parse(json.out)).toEqual({ ok: false, revoked: 2, failed: [{ role: 'member', error: '(409) invite already accepted [invite_not_pending]' }] });
+      expect(JSON.parse(json.out)).toEqual({ ok: false, revoked: 2, alreadyGone: 0, failed: [{ role: 'member', error: '(409) invite already accepted [invite_not_pending]' }] });
       expect(r.out + r.err + json.out + json.err).not.toContain('inv_');
+    });
+
+    test('one that is no longer there is already gone, not a failure; any other 404 is one', async () => {
+      answers[all[0]!] = () => Response.json({ error: 'invite not found', code: 'invite_not_found' }, { status: 404 });
+      const r = await pt('invites', 'revoke', 'new@example.com', '--yes');
+      expect(r.code).toBe(0);
+      expect(r.err).toContain('revoked 2 of 3 pending invitations of new@example.com, 1 already gone');
+      const json = await pt('invites', 'revoke', 'new@example.com', '--yes', '-o', 'json');
+      expect(json.code).toBe(0);
+      expect(JSON.parse(json.out)).toEqual({ ok: true, revoked: 2, alreadyGone: 1, failed: [] });
+      answers[all[1]!] = gone;
+      answers[all[2]!] = () => Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
+      const mixed = await pt('invites', 'revoke', 'new@example.com', '--yes');
+      expect(mixed.code).toBe(1);
+      expect(mixed.err).toContain('revoked 0 of 3 pending invitations of new@example.com, 1 already gone; not revoked: member: (409) invite already accepted [invite_not_pending]; member: (404) no such route [not_found]');
+    });
+
+    test("an id in a refusal's text or code is not shown", async () => {
+      answers[all[0]!] = () => Response.json({ error: 'cannot remove inv_live or inv_live2', code: 'locked_inv_live' }, { status: 423 });
+      for (const format of ['table', 'json', 'yaml']) {
+        const r = await pt('invites', 'revoke', 'new@example.com', '--yes', '-o', format);
+        expect(r.code, format).toBe(1);
+        expect(r.err, format).toContain('(423) cannot remove [redacted] or [redacted]');
+        expect(r.out + r.err, format).not.toContain('inv_live');
+      }
     });
 
     test('asks once on a terminal, with how many and the role of each', async () => {
@@ -365,6 +390,10 @@ describe("an invitation's id in what the client prints", () => {
       const r = await calls('https://api.test/gateway', '/v1/auth/orgs/invites/accept', Response.json({}), body);
       expect(r.log).toContain('/gateway/v1/auth/orgs/invites/accept  auth=');
       expect(r.log).toContain('body={"code":"[redacted]","note":"x"}');
+    }
+    for (const route of ['/v1/auth/orgs', '/v1/orgs']) for (const slash of ['/', '%2F', '%2f', '%252F', '%2F%2F']) {
+      const r = await calls('https://api.test', `${route}/invites/accept${slash}`, Response.json({}), { code: 'inv_live' });
+      expect(r.log, route + slash).toContain('body={"code":"[redacted]"}');
     }
     expect((await calls('https://api.test', '/v1/sandboxes/sbx_1/run-code', Response.json({}), { code: 'print(1)' })).log).toContain('"code":"print(1)"');
   });

@@ -53,7 +53,7 @@ const inPath = (text: string) => [...text].map((c) => `(?:${c}|%(?:25)*${c.charC
 const INVITES = `${inPath('/v1')}(?:${inPath('/auth')})?${inPath('/orgs/invites')}(?:${inPath('/')})+`;
 // What follows is one segment: up to a plain delimiter, or an encoded / ? # " ' or space when it is not the first.
 const INVITE_ID = new RegExp(`(${INVITES})(?!(?:${inPath('received')}|${inPath('accept')})(?![\\w-]))[^/?#\\s"'\`<>()[\\],;](?:(?!%(?:25)*(?:2f|3f|23|22|27|20))[^/?#\\s"'\`<>()[\\],;])*`, 'gi');
-const ACCEPTS_INVITE = new RegExp(`${INVITES}${inPath('accept')}/*$`, 'i');
+const ACCEPTS_INVITE = new RegExp(`${INVITES}${inPath('accept')}(?:${inPath('/')})*$`, 'i');
 
 /** Takes the id of an invitation out of any path in `s`: the id is the code that accepts the invitation, and what a
  *  server, a proxy or fetch says can repeat the path. */

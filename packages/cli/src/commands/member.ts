@@ -134,20 +134,26 @@ const invitesRevoke = defineCommand({
     const count = `${live.length} pending invitation${live.length > 1 ? 's' : ''}`;
     await sure(ctx, args, `revoke ${count} of ${email} (${live.map((i) => i.role).join(', ')})?`);
     const failed: Array<{ role: string; error: string }> = [];
+    let alreadyGone = 0;
+    // An answer can hold an id outside of a path, where the client does not look for it.
+    const ids = live.map((i) => i.id).sort().reverse();   // one that starts with another goes first
+    const said = (s: string) => termSafe(ids.reduce((t, id) => t.replaceAll(id, '[redacted]'), s));
     for (const { id, role } of live) {
       // Each is its own: one that was accepted in the meantime does not keep the others.
       try { await ctx.client.del(`/v1/auth/orgs/invites/${id}`); }
       catch (e) {
-        const said = e instanceof ApiError ? `${e.status ? `(${e.status}) ` : ''}${termSafe(e.message)}${e.code ? ` [${termSafe(e.code)}]` : ''}` : 'its answer could not be read';
-        failed.push({ role, error: said });
+        // It was in the list just now: someone else took it back, or this request did and was sent again after its answer was lost.
+        if (e instanceof ApiError && e.status === 404 && e.code === 'invite_not_found') { alreadyGone++; continue; }
+        failed.push({ role, error: e instanceof ApiError ? `${e.status ? `(${e.status}) ` : ''}${said(e.message)}${e.code ? ` [${said(String(e.code))}]` : ''}` : 'its answer could not be read' });
       }
     }
-    const revoked = live.length - failed.length;
-    if (ctx.output !== 'table') render({ ok: !failed.length, revoked, failed }, ctx.output);
+    const revoked = live.length - failed.length - alreadyGone;
+    const done = `revoked ${revoked === live.length ? '' : `${revoked} of `}${count} of ${email}${alreadyGone ? `, ${alreadyGone} already gone` : ''}`;
+    if (ctx.output !== 'table') render({ ok: !failed.length, revoked, alreadyGone, failed }, ctx.output);
     if (failed.length) {
-      throw new CliError(`revoked ${revoked} of ${count} of ${email}; not revoked: ${failed.map((f) => `${f.role}: ${f.error}`).join('; ')}`, 'see `pt member invites list`');
+      throw new CliError(`${done}; not revoked: ${failed.map((f) => `${f.role}: ${f.error}`).join('; ')}`, 'see `pt member invites list`');
     }
-    if (ctx.output === 'table') note(ctx, paint.green('✓') + ` revoked ${count} of ${email}`);
+    if (ctx.output === 'table') note(ctx, paint.green('✓') + ` ${done}`);
   }),
 });
 
