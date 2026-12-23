@@ -30,13 +30,9 @@ const HANDLE = 'p_00000000000000a1';
 const output = (over: object) => ({ body: { handle: HANDLE, stdout: b64('one\ntwo\nthree\n'), stderr: b64('warn\n'), encoding: 'base64', stdout_offset: 14, stderr_offset: 5, stdout_dropped: 0, stderr_dropped: 0, running: true, exit_code: 0, ...over } });
 beforeEach(() => { calls = []; answers = {}; });
 
-<<<<<<< HEAD
-const { PLATINUM_OUTPUT: _, ...inherited } = process.env;
-const env = () => ({ ...inherited, HOME: home, XDG_CONFIG_HOME: home, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1' });
-=======
 // bun test's NODE_ENV=test silences the usage text.
 const { NODE_ENV: _, PLATINUM_OUTPUT: __, ...inherited } = process.env;
->>>>>>> cli-sandbox-logs
+const env = () => ({ ...inherited, HOME: home, XDG_CONFIG_HOME: home, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1' });
 async function pt(...args: string[]) {
   const p = Bun.spawn([process.execPath, MAIN, 'sandbox', ...args], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: env() });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
