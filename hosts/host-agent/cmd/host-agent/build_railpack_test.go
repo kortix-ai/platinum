@@ -297,6 +297,10 @@ func TestRailpackKillIsConfirmed(t *testing.T) {
 	t.Cleanup(func() { railpackKillWait = old })
 	leaf := t.TempDir()
 	b := &railpackBuild{leaf: leaf}
+	// In a real cgroup the file is there. Left to kill, it is created with no permissions, and the next kill cannot open it.
+	if err := os.WriteFile(filepath.Join(leaf, "cgroup.kill"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for events, ok := range map[string]bool{"populated 1\nfrozen 0\n": false, "populated 0\nfrozen 0\n": true, "": false} {
 		if err := os.WriteFile(filepath.Join(leaf, "cgroup.events"), []byte(events), 0o644); err != nil {
 			t.Fatal(err)
