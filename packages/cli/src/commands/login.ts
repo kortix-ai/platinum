@@ -5,7 +5,6 @@
 // there's no browser (--no-browser / no TTY / --token). `--org` picks which of
 // your organizations the key belongs to (see login-org.ts).
 import { defineCommand } from 'citty';
-import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
@@ -15,16 +14,8 @@ import { setProfileSettings, resolveSettings } from '../config';
 import { makeClient } from '../client';
 import { CliError, type Ctx } from '../context';
 import { paint, termSafe } from '../output';
+import { openUrl } from '../browser';
 import { cliAuthUrl, orgLabel, orgMatches } from '../login-org';
-
-function openBrowser(url: string): void {
-  const [cmd, args] = process.platform === 'darwin'
-    ? ['open', [url]]
-    : process.platform === 'win32'
-      ? ['cmd', ['/c', 'start', '', url]]
-      : ['xdg-open', [url]];
-  try { spawn(cmd, args as string[], { stdio: 'ignore', detached: true }).unref(); } catch { /* headless */ }
-}
 
 // Spin a localhost server, open /cli-auth, resolve when the token comes back.
 function loopbackLogin(ctx: Ctx, dash: string, org?: string): Promise<string> {
@@ -55,7 +46,7 @@ function loopbackLogin(ctx: Ctx, dash: string, org?: string): Promise<string> {
       const url = cliAuthUrl(dash, cb, state, hostname(), org);
       note(ctx, `Opening ${paint.cyan(dash + '/cli-auth')} to authorize…`);
       note(ctx, paint.dim(`  if your browser didn't open, visit:\n  ${url}`));
-      openBrowser(url);
+      openUrl(url);
     });
     setTimeout(() => done(() => reject(new CliError('login timed out after 2 min', 'try `pt login --no-browser` to paste a key'))), 120_000);
   });
@@ -79,7 +70,7 @@ export async function performLogin(ctx: Ctx, args: any) {
       const keysUrl = `${dash}/dashboard#apikeys`;
       note(ctx, `Create an API key at ${paint.cyan(keysUrl)}, then paste it below.`);
       if (wantedOrg) note(ctx, paint.dim(`  the key must belong to org "${wantedOrg}": switch to it in the dashboard sidebar before creating the key`));
-      openBrowser(keysUrl);
+      openUrl(keysUrl);
       token = (await ask('Paste your pt_live_ key: ')).trim();
     }
   }

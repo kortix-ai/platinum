@@ -528,7 +528,7 @@ const open = defineCommand({
       url = previewUrlOf(await ctx.client.get(`/v1/sandboxes/${args.id}`));
     }
     if (!url) throw new CliError('no exposed URL on this sandbox', 'pass a port: `pt sandbox open <id> <port>`');
-    note(ctx, paint.dim('opening ') + url);
+    note(ctx, paint.dim('opening ') + termSafe(url));
     openUrl(url);
   }),
 });

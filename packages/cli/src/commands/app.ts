@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
-import { render, paint, type Column } from '../output';
+import { render, paint, termSafe, type Column } from '../output';
 import { openUrl } from '../browser';
 import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
@@ -464,7 +464,7 @@ const open = defineCommand({
   run: handler(async (ctx, args) => {
     const app = await ctx.client.get(`/v1/apps/${args.id}`);
     if (!app.url) throw new CliError('app has no URL yet', 'deploy it first, or check `pt app get`');
-    note(ctx, paint.dim('opening ') + app.url);
+    note(ctx, paint.dim('opening ') + termSafe(app.url));
     openUrl(app.url);
   }),
 });

@@ -12,6 +12,7 @@ import { createServer, type Server, type Socket } from 'node:net';
 import { homedir, hostname, platform, userInfo } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import type { Ctx } from '../../../context';
+import { launch } from '../../../browser';
 import { type Box, exec, getBox, wake } from '../api';
 import { AGENT_PORT, DEFAULT_POLICY, SECRET_PATH, type LinkPolicy, type LinkRequest } from './protocol';
 
@@ -99,7 +100,7 @@ export async function answer(policy: LinkPolicy, q: LinkRequest, portMap: Map<nu
         const p = Number(port || (s.toLowerCase() === 'https://' ? 443 : 80));
         return `${s}localhost:${portMap.get(p) ?? p}`;
       });
-      spawn(platform() === 'darwin' ? 'open' : 'xdg-open', [url], { stdio: 'ignore', detached: true }).unref();
+      launch(url, () => {});   // with no browser here there is nothing to do, and the link must not stop over it
       return { url };
     }
     case 'clipboard.copy':
