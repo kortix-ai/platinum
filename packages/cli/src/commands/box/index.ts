@@ -246,7 +246,7 @@ const rm = defineCommand({
   args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true }, yes: { type: 'boolean', alias: 'y' } },
   run: handler(async (ctx, args) => {
     const box = await mustBox(ctx, args.name);
-    if (!args.yes && !(await confirm(`delete ${box.name} and everything under /work on it?`, false))) return;
+    if (!args.yes && !(await confirm(`delete ${box.name} (${box.id}) and everything under /work on it?`, false))) return;
     await deleteBox(ctx, box);
     note(ctx, `${paint.green('✓')} deleted ${box.name}`);
   }),
