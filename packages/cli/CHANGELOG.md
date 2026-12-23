@@ -41,7 +41,8 @@
 ### Fixed
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
 - `pt browser` refuses a flag or word it does not know, and does not repeat it: it can be a password
-  in the wrong place. `pt browser list --limt 5` used to drop it and carry on.
+  in the wrong place. `pt browser list --limt 5` used to drop it and carry on. An empty value is refused too, except where a
+  script can have nothing to pass, as in `--cursor "$next"` on a first page: there it counts as not given.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.

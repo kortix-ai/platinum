@@ -17,7 +17,8 @@ export type FlagDef = {
   type?: string; alias?: string | string[]; required?: boolean;
   /** May be given more than once: always read as a list, in the order typed. */
   repeatable?: boolean;
-  /** `--x ""` says something (it clears the field) instead of being a value that went missing. */
+  /** `--x ""` is taken instead of being a value that went missing: the command clears the field with it, or reads it as
+   *  not given (`--cursor "$next"` on a first page). */
   empty?: boolean;
   /** The last positional, when it is a command line to pass on: takes every word that is left (they are in `_`), and
    *  after `--` even `--help` is that command's. */
