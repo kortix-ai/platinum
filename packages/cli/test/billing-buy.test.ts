@@ -11,7 +11,7 @@ const PACKS = {
   custom: { enabled: true, min_usd: 5, max_usd: 1000 },
 };
 let server: ReturnType<typeof Bun.serve>;
-let seen: unknown[] = [], dir = '', link = LINK;
+let seen: unknown[] = [], dir = '', link: unknown = LINK, state: unknown;
 
 beforeAll(() => {
   // A browser that writes down what it was asked to open.
@@ -27,6 +27,7 @@ beforeAll(() => {
     seen.push([req.method, p, ...(body ? [body] : [])]);
     if (p === '/v1/billing/credit-packs') return Response.json(PACKS);
     const session = p.split('/checkout-session/')[1];
+    if (session === 'cs_test_stateless') return Response.json(state);
     if (session === 'cs_test_other') return Response.json({ error: 'unknown checkout session', code: 'not_found' }, { status: 404 });
     if (session) return Response.json({ state: session.slice('cs_test_'.length), ...(session.endsWith('open') ? { resume_url: LINK } : {}) });
     if (body?.pack_id === 'nope') return Response.json({ error: "unknown credit pack 'nope'", code: 'bad_request' }, { status: 400 });
@@ -38,7 +39,7 @@ beforeEach(() => { seen = []; link = LINK; });
 
 const env = (opened: string) => {
   const { CI: _, SSH_CONNECTION: __, ...rest } = process.env;
-  return { ...rest, PATH: `${dir}:${process.env.PATH}`, OPENED: join(dir, opened), PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_API_URL: `http://127.0.0.1:${server.port}` };
+  return { ...rest, PATH: `${dir}:${process.env.PATH}`, OPENED: join(dir, opened), PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', NODE_ENV: 'production', PLATINUM_API_URL: `http://127.0.0.1:${server.port}` };
 };
 async function pt(...args: string[]) {
   const p = Bun.spawn([process.execPath, MAIN, 'billing', ...args], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: env('piped') });
@@ -79,7 +80,7 @@ test('on a terminal buy opens the page, unless --no-browser, --no-input or CI sa
 
 test('a link that is not a checkout page is printed, safe for a terminal, and never opened', async () => {
   const links = ['https://pay.test/c/pay/cs_test_a1B2c3D4', 'http://checkout.stripe.com/c/pay/x', 'https://checkout.stripe.com.evil.test/c', 'https://checkout.stripe.com@evil.test/c',
-    'https://user:pw@checkout.stripe.com/c', 'https://checkout.stripe.com:8443/c', 'https://checkout.stripe.com/c\u001b]0;x\u0007', 'https://checkout.stripe.com/\nc', 'file:///etc/passwd', 'blob:https://checkout.stripe.com/c', '-a', ''];
+    'https://user:pw@checkout.stripe.com/c', 'https://checkout.stripe.com:8443/c', 'https://checkout.stripe.com/c\u001b]0;x\u0007', 'https://checkout.stripe.com/\nc', 'file:///etc/passwd', 'blob:https://checkout.stripe.com/c'];
   for (const [i, l] of links.entries()) {
     link = l;
     const said = await onTerminal(`other-${i}`, []);
@@ -88,6 +89,14 @@ test('a link that is not a checkout page is printed, safe for a terminal, and ne
   await Bun.sleep(300);
   expect(links.map((_, i) => existsSync(join(dir, `other-${i}`)))).toEqual(links.map(() => false));
 }, 60_000);
+
+test('an answer without a link is an error, not a link to print', async () => {
+  for (const l of [undefined, null, '', '-a', 7]) for (const format of ['table', 'json']) {
+    link = l;
+    const r = await pt('buy', '--pack', 'starter', '-o', format);
+    expect([l, r.code, r.out, r.err.includes('without a link to a checkout page')]).toEqual([l, 1, '', true]);
+  }
+}, 30_000);
 
 test('when no browser starts, the link is on stdout once and nothing else is said about it', async () => {
   const said = await onTerminal('none', [], { PATH: '/nonexistent' }, Bun.which('python3')!);
@@ -114,6 +123,13 @@ test('buy names the session, and checkout says what its state means for the mone
     expect(r.out + r.err).not.toContain(LINK);
   }
   expect(seen[0]).toEqual(['GET', '/v1/billing/checkout-session/cs_test_granted']);
+  expect((await pt('checkout', 'cs_test_open')).err).toMatch(/try the original link/);
+  for (state of [{}, { state: null }, { state: '' }, null]) {
+    const r = await pt('checkout', 'cs_test_stateless');
+    expect([state, r.code, r.out, r.err.includes('without a state')]).toEqual([state, 1, '', true]);
+  }
+  const help = await pt('checkout', '--help');
+  expect(help.out + help.err).toContain('state granted');
   const long = 'cs_live_' + 'a1'.repeat(122);   // 252 characters; other ids stop at 128
   expect((await pt('checkout', long)).code).toBe(0);
   expect(seen.at(-1)).toEqual(['GET', `/v1/billing/checkout-session/${long}`]);
