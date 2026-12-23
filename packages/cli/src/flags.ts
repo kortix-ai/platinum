@@ -139,8 +139,9 @@ function readLead(lead: string[], globals: FlagDefs, path: string): string[] {
     if (!isGroup(w)) return w;
     const flags = ungroup(globals, w);
     if (!(flags instanceof CliError)) return flags;
-    if ([...w.split('=')[0]!.slice(1)].every((l) => known.has(l))) throw flags;
-    return w;   // it has a letter that is not one of them: in the wrong place, below
+    const bad = [...w.split('=')[0]!.slice(1)].find((l) => globals[known.get(l)!]?.type !== 'boolean');
+    if (bad === undefined || known.has(bad)) throw flags;
+    return w;   // a flag that is not one of them: in the wrong place, below
   });
   for (let i = 0; i < lead.length; i++) {
     const w = lead[i]!;
