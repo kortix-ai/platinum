@@ -72,5 +72,5 @@ test('ps refuses a flag or a word it does not know, before it asks', async () =>
 test('a sandbox command that only has ps among its words is still the command it names', async () => {
   answers[`/v1/sandboxes/${SBX}/exec`] = { body: { result: { ok: true, stdout: 'ran\n', stderr: '', exit_code: 0 } } };
   for (const line of [['ps'], ['--', 'ps', '-aux', '--help-me']]) expect((await pt('exec', SBX, ...line)).out).toBe('ran\n');
-  expect((await pt('ps', '--help')).out).toContain('pt sandbox ps');
+  expect((await pt('ps', '--help')).out).toContain('USAGE sandbox ps');
 }, 30_000);
