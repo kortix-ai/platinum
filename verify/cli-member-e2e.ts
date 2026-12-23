@@ -52,11 +52,15 @@ assert.match(other.err, /already has an invitation as member/);
 assert.ok(![again, other].some((r) => (r.out + r.err).includes(code1)));
 ok('a second invite shows no link, and with another role it fails');
 
+// Two invites at once can each make one: a copy of the row stands in for that.
+const code2 = `${code1}2`;
+await db`INSERT INTO bauth_invitation SELECT (jsonb_populate_record(i, jsonb_build_object('id', ${code2}::text))).* FROM bauth_invitation i WHERE id = ${code1}`;
 const revoked = await pt(0, 'invites', 'revoke', kim.email.toUpperCase(), '--yes', '--debug');
+assert.match(revoked.err, /revoked 2 pending invitations/);
 assert.ok(!(revoked.out + revoked.err).includes(code1));
-assert.equal((await accept(code1)).status, 404);
+for (const code of [code1, code2]) assert.equal((await accept(code)).status, 404);
 assert.deepEqual((await pt(0, 'invites', 'list', '-o', 'json')).json(), []);
-ok('revoke takes it back: its link no longer lets anyone in, and no output has its id');
+ok('revoke takes back both invitations of the address: neither link lets anyone in, and no output has an id');
 
 const link = (await pt(0, 'invite', kim.email, '--role', 'admin')).out.trim();
 assert.equal((await accept(codeOf(link))).status, 200);
