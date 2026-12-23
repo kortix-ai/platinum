@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-browser-extension",
   "pr": 4877,
-  "commit": "66372e8cd798e23ae9ce4b90c247794b4c0be43a",
+  "commit": "d0fc642b8ee8b964e908309d664643c31da35de5",
   "claim": "pt browser extension uploads, lists, shows and deletes an organization's Chrome extensions: 4 of 4 commands worked on Dev, where the CLI before it has none.",
   "metrics": [
     {
@@ -37,10 +37,10 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "66372e8cd798e23ae9ce4b90c247794b4c0be43a",
+      "commit": "d0fc642b8ee8b964e908309d664643c31da35de5",
       "result": "pass",
       "detail": "browsers.cli_extension passed with this commit's CLI against api-dev.platinum.dev: an extension was uploaded, listed, shown and deleted, and rm with an unknown flag left it in place.",
-      "source": "cd verify/giga && python3 giga.py run --target dev --match browsers.cli_extension, run 20261223T115923-7d6a0f"
+      "source": "cd verify/giga && python3 giga.py run --target dev --match browsers.cli_extension, run 20261223T142226-a75975"
     }
   ],
   "not_measured": [
