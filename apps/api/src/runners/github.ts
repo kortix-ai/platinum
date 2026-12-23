@@ -239,34 +239,50 @@ export const DEFAULT_GROUP = 1;
 // it, empty is Default (id 1). The name resolves to an id per installation
 // (not per login, so an organization renamed on GitHub keeps its group) and
 // is cached for GROUP_TTL_MS; a name the organization has no group of falls
-// back to Default, with one warning per installation. Repository runners take
+// back to Default, with one warning per installation. A list that cannot be
+// read registers no runner: the start fails and is tried again. Repository runners take
 // Default: GitHub's repository runners have no other group.
 const GROUP_TTL_MS = 10 * 60_000;
 const groupIds = new Map<string, { id: number; until: number }>();
 const groupWarned = new Set<string>();
 
-type RunnerGroup = { id: number; name: string };
-/** Every runner group of the scope's organization. */
-async function listGroups(installationId: number, owner: string): Promise<RunnerGroup[]> {
-  const out: RunnerGroup[] = [];
+class UnreadableList extends Error {}
+/** The id of the organization's runner group `name`, or null when a whole list has no such group. Throws when the list is not whole. */
+async function findGroup(installationId: number, owner: string, name: string): Promise<number | null> {
+  let seen = 0, total = 0;
   for (let page = 1; page <= MAX_PAGES; page++) {
     const r = await asInst(installationId, `/orgs/${owner}/actions/runner-groups?per_page=${PAGE}&page=${page}`);
-    const batch: RunnerGroup[] = Array.isArray(r?.runner_groups) ? r.runner_groups : [];
-    out.push(...batch);
+    const batch = r?.runner_groups;
+    if (!Array.isArray(batch) || !batch.every((g) => typeof g?.id === 'number' && typeof g.name === 'string')) throw new UnreadableList('an answer without a list');
+    const hit = batch.find((g) => g.name === name);
+    if (hit) return hit.id;
+    seen += batch.length;
+    total = Number(r.total_count) || 0;
     if (batch.length < PAGE) break;
   }
-  return out;
+  if (seen < total) throw new UnreadableList(`${seen} of ${total} groups`);
+  return null;
 }
 
-/** The runner group id a runner of this scope registers in (runners.runner_group). Throws GitHubError when the list cannot be read. */
+/**
+ * The runner group id a runner of this scope registers in (runners.runner_group). Throws GitHubError, and remembers
+ * nothing, when the list cannot be read: Default may be open to repositories the named group is closed to.
+ */
 export async function runnerGroupId(installationId: number, scope: RunnerScope, now = Date.now()): Promise<number> {
   const name = cfgString(K.RUNNERS_RUNNER_GROUP).trim();
   if (!name || scope.kind !== 'org') return DEFAULT_GROUP;
   const key = `${installationId}/${name}`;
   const hit = groupIds.get(key);
   if (hit && hit.until > now) return hit.id;
-  let id = (await listGroups(installationId, scope.owner)).find((g) => g.name === name)?.id;
-  if (typeof id !== 'number') {
+  let id: number | null;
+  try { id = await findGroup(installationId, scope.owner, name); }
+  catch (e) {
+    // The status stays: it decides whether the start is tried again, and a 404 may be a renamed organization.
+    const status = e instanceof GitHubError ? e.status : 502;
+    const why = e instanceof UnreadableList ? e.message : e instanceof GitHubError ? `GitHub ${status}` : 'no answer from GitHub';
+    throw new GitHubError(status, `the runner groups of ${scope.owner} could not be read (${why}), so no runner was registered: runners.runner_group names a group, and Default is not used in its place`);
+  }
+  if (id === null) {
     if (!groupWarned.has(key)) {
       groupWarned.add(key);
       console.warn(`[runners] runner group ${JSON.stringify(name)} not found in ${scope.owner} (installation ${installationId}): using the Default group`);
