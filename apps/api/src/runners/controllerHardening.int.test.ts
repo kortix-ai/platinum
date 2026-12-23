@@ -64,6 +64,7 @@ const runMeta = new Map<number, { status: string; origin?: Record<string, unknow
 const registered = new Map<number, { name: string; at: string; group: number }>();
 let groups: Array<{ id: number; name: string }> = [];
 let groupsAnswer: ((page: number) => Response) | null = null;   // set: how GitHub answers for the groups instead
+let lookupDown = false;                                    // set: GitHub answers a runner lookup without a list
 let orgLogin = 'acme';                                     // the organization's login GitHub answers to
 let rateRemaining = 5000;
 let nextRunner = 1;
@@ -108,6 +109,7 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
     return json({ runner: { id, name: b.name }, encoded_jit_config: `jit-for-${b.name}` }, 201);
   }
   if (!rest && method === 'GET') {
+    if (lookupDown) return json({});
     const name = url.searchParams.get('name');
     return json({ runners: [...registered].filter(([, r]) => r.at === at && r.name === name).map(([id, r]) => ({ id, name: r.name, busy: false })) });
   }
@@ -196,7 +198,7 @@ beforeEach(async () => {
   await seedRepos();
   await runnerGroup('');
   calls.length = 0; gh.length = 0; exited.clear(); jobs.clear(); runMeta.clear(); registered.clear();
-  groups = []; groupsAnswer = null; orgLogin = 'acme'; rateRemaining = 5000; noRoom = 0;
+  groups = []; groupsAnswer = null; lookupDown = false; orgLogin = 'acme'; rateRemaining = 5000; noRoom = 0;
 });
 afterAll(async () => {
   globalThis.fetch = realFetch;
@@ -488,13 +490,13 @@ dbTest('runner group: a start that cannot read the list registers nothing, loses
   await seedRepos('Organization');
   await runnerGroup('Dedicated');
   groups = manyGroups;
-  groupsAnswer = () => json({});
+  groupsAnswer = () => json({}); lookupDown = true;         // nor can it be asked about the runner
   await heldQueued(1, 1, 0);
   await pass();
-  expect([registered.size, (await vms()).map((v) => v.state)]).toEqual([0, ['failed']]);
+  expect([registered.size, (await vms()).map((v) => v.state)]).toEqual([0, ['reaping']]);
   expect(await pg`SELECT id FROM sandboxes WHERE org_id = ${org} AND deleted_at IS NULL`).toHaveLength(0);
   expect((await pg`SELECT reason FROM runner_spawn_failures WHERE org_id = ${org}`).map((r) => r.reason)).toEqual([`register: ${unread('an answer without a list')}`]);
-  groupsAnswer = null;
+  groupsAnswer = null; lookupDown = false;
   resetRunnerController();                                 // the pause after a failed start is over
   await pass();
   expect([...registered.values()].map((r) => r.group)).toEqual([12]);
