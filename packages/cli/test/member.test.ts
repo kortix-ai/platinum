@@ -107,4 +107,6 @@ test('a line it cannot read exactly is refused before any request', async () => 
 test('-o json and yaml keep the status the API gave an invitation past its end', async () => {
   const r = await pt('invites', 'list', '-o', 'json');
   expect(JSON.parse(r.out).find((i: any) => i.email === 'late@example.com').status).toBe('pending');
+  const yaml = await pt('invites', 'list', '-o', 'yaml');
+  expect((Bun.YAML.parse(yaml.out) as any[]).map((i) => [i.email, i.status])).toEqual(INVITES.map((i) => [i.email, i.status]));
 });
