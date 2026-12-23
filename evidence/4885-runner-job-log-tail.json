@@ -1,0 +1,83 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runner-job-log-tail",
+  "pr": 4885,
+  "commit": "8c3a8b2f5a51f69b0c92fa7145117d2e39fe3482",
+  "claim": "GET /v1/runners/jobs/:id/logs?tail=1 keeps the last 8 MiB of a longer job log, where the error usually is, and says which end was kept.",
+  "metrics": [
+    {
+      "name": "logs over 8 MiB whose last line is in the answer when the end is asked for",
+      "unit": "logs",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=$TEST_DATABASE_URL bun test src/api/runnersLogs.int.test.ts; before: the same test with runners/logs.ts and api/runners.ts of main at 9c8e91062"
+    },
+    {
+      "name": "8 MiB two-byte logs the 64 MiB cache holds at once, of 9 read in turn",
+      "unit": "logs",
+      "before": 9,
+      "after": 8,
+      "n": 9,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=$TEST_DATABASE_URL bun test src/api/runnersLogs.int.test.ts, test 'the cache is bounded by the memory its logs hold': the first log is read from GitHub again; before, it was still cached"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_runners.py::runners.job_log_tail",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check runners.job_log_tail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run 20261223T114256-d4f81d, with runners/logs.ts and api/runners.ts of main at e5e683184: ?tail=yes is not refused (404), so the parameter is not read"
+    },
+    {
+      "id": "api/runnersLogs.int.test.ts: ?tail=1 keeps the end of a log past the cap",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=$TEST_DATABASE_URL bun test src/api/runnersLogs.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of main at 9c8e91062, 4 of 9 tests fail: the answer has no kept field and holds the start of the log"
+    },
+    {
+      "id": "runners/logs.test.ts: the last bytes are kept from a whole line, however the log is chunked",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/runners/logs.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "8c3a8b2f5a51f69b0c92fa7145117d2e39fe3482",
+      "result": "pass",
+      "detail": "the runners routes of this commit served over HTTP on a test database with GitHub faked at fetch, one job with a log of 10 MB: ?tail=1 ended with its last line",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check runners.job_log_tail, run 20261223T114255-96bdd4"
+    },
+    {
+      "kind": "ci",
+      "commit": "8c3a8b2f5a51f69b0c92fa7145117d2e39fe3482",
+      "result": "pass",
+      "detail": "9 integration tests against Postgres 16 with GitHub faked at fetch, and 3 unit tests of the ring; run by hand, not by the CI service",
+      "source": "cd apps/api && DATABASE_URL=$TEST_DATABASE_URL bun test src/api/runnersLogs.int.test.ts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a log over 8 MiB from GitHub itself, and the check on Dev",
+      "why": "Dev runs main, so it has no tail before the merge; the check ran on a local server with GitHub faked. The load lane has no GitHub App, so the check skips there"
+    },
+    {
+      "what": "process memory with 8 logs read at once",
+      "why": "the bound of 4 downloads for one organization is tested; the memory of the process was not measured"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    }
+  ],
+  "rollback": "Revert the commits. Callers that send tail=1 get the start of the log, as before."
+}
