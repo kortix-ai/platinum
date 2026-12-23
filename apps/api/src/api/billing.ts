@@ -1007,15 +1007,17 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return err(c, 429, 'rate_limited', 'too many status checks — slow down');
     }
 
-    // 1) Ledger first — no Stripe call once granted. Time-bounded so the scan
-    // rides the org/created_at index (a pending checkout is never older than
-    // Stripe's 24h session + 72h retry ladder; 7d is generous).
+    // 1) Ledger first — no Stripe call once granted. However old the grant is:
+    // a paid session never stops being paid, so a time bound here made an old
+    // purchase read 'processing' for good and raise a false grant_delayed below.
+    // The partial index on metadata->>'checkout_session' finds the row
+    // (migrations/2026-09-09-credit-ledger-purchase-session-index.sql). No LIMIT:
+    // with one, the planner may walk all purchases by date instead of using it.
     const [row] = await db.execute(sql`
       SELECT amount_micros, created_at FROM credit_ledger
        WHERE org_id = ${auth.orgId} AND type = 'purchase'
          AND metadata->>'checkout_session' = ${id}
-         AND created_at > now() - interval '7 days'
-       ORDER BY created_at DESC LIMIT 1
+       ORDER BY created_at DESC
     `) as any[];
     if (row) {
       return c.json({

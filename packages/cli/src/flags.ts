@@ -1,5 +1,5 @@
-// Strict reading of a command line, for `pt app` and `pt billing`, where a flag that is dropped does harm: an app is
-// created open to anyone, a mount goes away, a list becomes a deployment, a card is charged.
+// Strict reading of a command line, for `pt app`, `pt billing` and `pt org`, where a flag that is dropped does harm: an app
+// is created open to anyone, a mount goes away, a list becomes a deployment, a card is charged, another organization answers.
 //
 // The words are read once, as they were typed, by the definitions the commands declare: which command it is, then its
 // flags. Whatever those do not declare is refused before the command runs. The command gets this reading and no other:

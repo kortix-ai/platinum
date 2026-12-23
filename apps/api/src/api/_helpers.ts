@@ -157,3 +157,15 @@ export function refuseOAuth(c: { get(k: 'auth'): AuthCtx | undefined; json(b: un
   if (!auth?.oauth) return null;
   return c.json({ error: `${what} needs an API key or a dashboard session, not an OAuth app's token`, code: 'oauth_forbidden' }, 403);
 }
+
+/**
+ * A 403 for an API key without '*' on an account-control route, else null. The
+ * /v1 scope gate (server.ts) already refuses such a key every account-level
+ * route; this holds the rule in the handler too, as trustManagerRefusal does
+ * (oidc/service.ts), so a change to the gate cannot open the route.
+ */
+export function refuseScopedKey(c: { get(k: 'auth'): AuthCtx | undefined; json(b: unknown, s: 403): Response }, what: string): Response | null {
+  const scopes = c.get('auth')?.scopes;
+  if (!Array.isArray(scopes) || scopes.includes('*')) return null;
+  return c.json({ error: `${what} needs an API key with the '*' scope`, code: 'insufficient_scope', required: '*' }, 403);
+}
