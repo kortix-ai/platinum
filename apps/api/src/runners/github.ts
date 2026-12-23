@@ -26,7 +26,7 @@ export function runnerAppOAuth(): { clientId: string; clientSecret: string } | n
   return clientId && clientSecret ? { clientId, clientSecret } : null;
 }
 
-const gh = (path: string, token: string, opts: { method?: string; body?: any } = {}) =>
+const gh = (path: string, token: string, opts: { method?: string; body?: any; signal?: AbortSignal } = {}) =>
   callGitHub(path, token, { ...opts, userAgent: UA });
 
 // ── rate limit ─────────────────────────────────────────────────────────────
@@ -72,10 +72,10 @@ function jwt(): string {
 
 // Installation tokens live an hour; reuse one until a minute before it expires.
 const tokenCache = new Map<number, { token: string; exp: number }>();
-async function installationToken(installationId: number): Promise<string> {
+async function installationToken(installationId: number, signal?: AbortSignal): Promise<string> {
   const hit = tokenCache.get(installationId);
   if (hit && hit.exp > Date.now() + 60_000) return hit.token;
-  const r = await gh(`/app/installations/${installationId}/access_tokens`, jwt(), { method: 'POST' });
+  const r = await gh(`/app/installations/${installationId}/access_tokens`, jwt(), { method: 'POST', signal });
   tokenCache.set(installationId, { token: r.token, exp: new Date(r.expires_at).getTime() });
   return r.token;
 }
@@ -137,7 +137,7 @@ export type GhRepo = {
 
 /** The installation as the App sees it. Throws GitHubError (404: not an installation of this App). */
 export const getInstallation = (installationId: number): Promise<GhInstallation> =>
-  gh(`/app/installations/${installationId}`, jwt());
+  inOurWords(async () => gh(`/app/installations/${installationId}`, jwt()));
 
 /**
  * Every repository of a paged list, or a GitHubError: what is not in this list
@@ -178,9 +178,34 @@ async function paged(path: string, token: string): Promise<GhRepo[]> {
 export const repoPath = (name: string, id?: number | string | null): string =>
   id != null && id !== '' ? `/repositories/${id}` : `/repos/${name}`;
 
-/** Every repository the installation grants, as the installation sees them. Throws GitHubError when that is not the whole list. */
-export async function installationRepos(installationId: number): Promise<GhRepo[]> {
-  return paged('/installation/repositories', await installationToken(installationId));
+/**
+ * Every repository the installation grants, as the installation sees them. Throws GitHubError when that is not
+ * the whole list.
+ */
+export const installationRepos = (installationId: number): Promise<GhRepo[]> =>
+  inOurWords(async () => paged('/installation/repositories', await installationToken(installationId)));
+
+/**
+ * A read whose failure is told to people (a link's or a sync's answer, the audit log, the background log): a
+ * GitHubError with a message of ours, never what GitHub or the connection wrote. An AppKeyError stays one.
+ */
+async function inOurWords<T>(read: () => Promise<T>): Promise<T> {
+  try { return await read(); }
+  catch (e) {
+    if (e instanceof AppKeyError) throw e;
+    if (!(e instanceof GitHubError)) throw new GitHubError(502, `GitHub could not be reached (${(e as Error)?.name ?? 'error'})`);
+    // callGitHub's message ends with what GitHub wrote.
+    if (e.message.startsWith(`GitHub ${e.status}: `)) throw new GitHubError(e.status, `GitHub ${e.status}: ${whyRefused(e)}`);
+    throw e;
+  }
+}
+
+function whyRefused({ status, message }: GitHubError): string {
+  if (status === 429 || (status === 403 && /rate limit/i.test(message))) return 'too many requests for now, try again later';
+  if (status === 401) return "the App's credentials were not accepted";
+  if (status === 403) return 'the App has no access, it may be suspended';
+  if (status === 404) return 'the installation is gone';
+  return status >= 500 ? 'GitHub had a problem, try again later' : 'GitHub refused the request';
 }
 
 /** One workflow job as GitHub reports it now (GET /repos/{repo}/actions/jobs/{id}), read as the installation. Throws GitHubError. */
@@ -259,34 +284,50 @@ export const DEFAULT_GROUP = 1;
 // it, empty is Default (id 1). The name resolves to an id per installation
 // (not per login, so an organization renamed on GitHub keeps its group) and
 // is cached for GROUP_TTL_MS; a name the organization has no group of falls
-// back to Default, with one warning per installation. Repository runners take
+// back to Default, with one warning per installation. A list that cannot be
+// read registers no runner: the start fails and is tried again. Repository runners take
 // Default: GitHub's repository runners have no other group.
 const GROUP_TTL_MS = 10 * 60_000;
 const groupIds = new Map<string, { id: number; until: number }>();
 const groupWarned = new Set<string>();
 
-type RunnerGroup = { id: number; name: string };
-/** Every runner group of the scope's organization. */
-async function listGroups(installationId: number, owner: string): Promise<RunnerGroup[]> {
-  const out: RunnerGroup[] = [];
+class UnreadableList extends Error {}
+/** The id of the organization's runner group `name`, or null when a whole list has no such group. Throws when the list is not whole. */
+async function findGroup(installationId: number, owner: string, name: string): Promise<number | null> {
+  let seen = 0, total = 0;
   for (let page = 1; page <= MAX_PAGES; page++) {
     const r = await asInst(installationId, `/orgs/${owner}/actions/runner-groups?per_page=${PAGE}&page=${page}`);
-    const batch: RunnerGroup[] = Array.isArray(r?.runner_groups) ? r.runner_groups : [];
-    out.push(...batch);
+    const batch = r?.runner_groups;
+    if (!Array.isArray(batch) || !batch.every((g) => typeof g?.id === 'number' && typeof g.name === 'string')) throw new UnreadableList('an answer without a list');
+    const hit = batch.find((g) => g.name === name);
+    if (hit) return hit.id;
+    seen += batch.length;
+    total = Math.max(total, Number(r.total_count) || 0);   // a page may leave it out
     if (batch.length < PAGE) break;
   }
-  return out;
+  if (seen < total) throw new UnreadableList(`${seen} of ${total} groups`);
+  return null;
 }
 
-/** The runner group id a runner of this scope registers in (runners.runner_group). Throws GitHubError when the list cannot be read. */
+/**
+ * The runner group id a runner of this scope registers in (runners.runner_group). Throws GitHubError, and remembers
+ * nothing, when the list cannot be read: Default may be open to repositories the named group is closed to.
+ */
 export async function runnerGroupId(installationId: number, scope: RunnerScope, now = Date.now()): Promise<number> {
   const name = cfgString(K.RUNNERS_RUNNER_GROUP).trim();
   if (!name || scope.kind !== 'org') return DEFAULT_GROUP;
   const key = `${installationId}/${name}`;
   const hit = groupIds.get(key);
   if (hit && hit.until > now) return hit.id;
-  let id = (await listGroups(installationId, scope.owner)).find((g) => g.name === name)?.id;
-  if (typeof id !== 'number') {
+  let id: number | null;
+  try { id = await findGroup(installationId, scope.owner, name); }
+  catch (e) {
+    // The status stays: it decides whether the start is tried again, and a 404 may be a renamed organization.
+    const status = e instanceof GitHubError ? e.status : 502;
+    const why = e instanceof UnreadableList ? e.message : e instanceof GitHubError ? `GitHub ${status}` : 'no answer from GitHub';
+    throw new GitHubError(status, `the runner groups of ${scope.owner} could not be read (${why}), so no runner was registered: runners.runner_group names a group, and Default is not used in its place`);
+  }
+  if (id === null) {
     if (!groupWarned.has(key)) {
       groupWarned.add(key);
       console.warn(`[runners] runner group ${JSON.stringify(name)} not found in ${scope.owner} (installation ${installationId}): using the Default group`);
@@ -339,7 +380,7 @@ export const userCanAccessInstallation = (userToken: string, installationId: num
 
 /** Ids of the installation's repositories the token's user administers. */
 export async function administeredRepoIds(userToken: string, installationId: number): Promise<Set<number>> {
-  const repos = await paged(`/user/installations/${installationId}/repositories`, userToken);
+  const repos = await inOurWords(() => paged(`/user/installations/${installationId}/repositories`, userToken));
   return new Set(repos.filter((r) => r.permissions?.admin).map((r) => r.id));
 }
 
@@ -349,9 +390,10 @@ export async function administeredRepoIds(userToken: string, installationId: num
  * installation token never goes to the blob host. The caller reads (or
  * cancels) the body. Throws GitHubError: 404 when GitHub has no log (not
  * assembled yet, or the job never ran), 410 past the repository's retention.
+ * `signal` ends all of it, getting the token included.
  */
 export async function jobLogResponse(installationId: number, repo: string, jobId: number, signal?: AbortSignal, repoId?: number | null): Promise<Response> {
-  const token = await installationToken(installationId);
+  const token = await installationToken(installationId, signal);
   const res = await fetch(`https://api.github.com${repoPath(repo, repoId)}/actions/jobs/${jobId}/logs`, {
     redirect: 'manual', signal,
     headers: {

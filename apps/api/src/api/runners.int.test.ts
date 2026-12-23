@@ -24,6 +24,8 @@ const repo = (id: number, name: string): Repo => ({ id, full_name: `acme/${name}
 let granted: Repo[] = [];
 // The other installation's repositories, and how GitHub answers INST's list when not as it should.
 let grantedOther: Repo[] = [];
+// How GitHub answers one path when not as it should.
+let brokenPath: { path: string; answer: () => Response } | null = null;
 let brokenList: ((page: number) => Response | Promise<Response>) | null = null;
 const access: Record<string, { installations: number[]; admin: boolean }> = {
   ghu_owner: { installations: [INST], admin: true },
@@ -41,6 +43,7 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
     return json({ access_token: `ghu_${JSON.parse(String(init?.body)).code}` });
   }
   if (url.host !== 'api.github.com') return realFetch(input, init);
+  if (brokenPath?.path === p) return brokenPath.answer();
   let m: RegExpExecArray | null;
   if ((m = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(p))) {
     return json({ token: `ghs_${m[1]}`, expires_at: new Date(Date.now() + 3600_000).toISOString() }, 201);
@@ -369,6 +372,51 @@ dbTest('the audit entry of a sync says how many installations failed', async () 
   } finally { brokenList = null; }
 }, 30_000);
 
+dbTest('a sync says why GitHub refused in our words, never in what GitHub wrote', async () => {
+  await configure(true);
+  granted = [repo(1, 'api')];
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
+  const why: Record<string, [status: number, wrote: string]> = {
+    "GitHub 401: the App's credentials were not accepted": [401, 'Bad credentials ghs_secret'],
+    'GitHub 403: the App has no access, it may be suspended': [403, 'Resource not accessible ghs_secret'],
+    'GitHub 403: too many requests for now, try again later': [403, 'API rate limit exceeded for ghs_secret'],
+    'GitHub 404: the installation is gone': [404, 'Not Found ghs_secret'],
+    'GitHub 422: GitHub refused the request': [422, 'ghs_secret'],
+    'GitHub 429: too many requests for now, try again later': [429, 'ghs_secret'],
+    'GitHub 502: GitHub had a problem, try again later': [502, 'ghs_secret'],
+  };
+  try {
+    for (const [error, [status, message]] of Object.entries(why)) {
+      brokenList = () => json({ message }, status);
+      expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).body.errors).toEqual([{ installation_id: INST, error }]);
+    }
+  } finally { brokenList = null; }
+}, 30_000);
+
+dbTest('a link that GitHub does not answer says so in our words, whichever read failed', async () => {
+  await configure(true);
+  await pg`DELETE FROM runner_repos WHERE org_id = ${orgA}`;
+  await pg`DELETE FROM runner_installations WHERE org_id = ${orgA}`;
+  granted = [repo(1, 'api')];
+  const down = () => json({ message: 'a body with ghs_secret' }, 500);
+  const cut = (): Response => { throw new TypeError('no route to ghs_secret'); };
+  try {
+    for (const path of [`/app/installations/${INST}`, `/app/installations/${INST}/access_tokens`, '/installation/repositories', `/user/installations/${INST}/repositories`]) {
+      for (const [answer, why] of [[down, 'GitHub 500: GitHub had a problem, try again later'], [cut, 'GitHub could not be reached (TypeError)']] as const) {
+        resetRunnerTokens();
+        brokenPath = { path, answer };
+        const r = await link(ownerA(), 'owner').catch((e) => ({ status: 0, body: { error: String(e), code: null } }));
+        expect({ path, status: r.status, code: r.body.code, error: r.body.error }).toEqual({ path, status: 502, code: 'github_error', error: expect.stringMatching(/^could not read /) });
+        expect(r.body.error).toEndWith(`: ${why}`);
+      }
+    }
+    brokenPath = { path: '/user/installations', answer: down };
+    const r = await link(ownerA(), 'owner');
+    expect([r.status, r.body.code, r.body.error.includes('ghs_')]).toEqual([403, 'not_verified', false]);
+  } finally { brokenPath = null; }
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
+}, 30_000);
+
 dbTest('the background pass logs why an installation failed once while the reason stays, without what GitHub said', async () => {
   await configure(true);
   const warned: string[] = [], warn = console.warn;
@@ -381,6 +429,6 @@ dbTest('the background pass logs why an installation failed once while the reaso
     const down = () => json({ message: 'a body with ghs_secret' }, 500);
     expect([await pass(down), await pass(down), await pass(() => json({})), await pass(null), await pass(down)]).toEqual([1, 1, 2, 2, 3]);
     expect(warned.join()).not.toContain('ghs_');
-    expect(warned[0]).toEndWith(': GitHub 500');
+    expect(warned[0]).toEndWith(': GitHub 500: GitHub had a problem, try again later');
   } finally { console.warn = warn; brokenList = null; }
 }, 60_000);

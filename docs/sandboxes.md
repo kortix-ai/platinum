@@ -131,10 +131,11 @@ pt sandbox get sbx_01K…
 ```curl
 curl -sS "$PT_API_URL/v1/sandboxes?state=running&limit=100&paginated=true" \
   -H "Authorization: Bearer $PT_TOKEN"
+curl -sS "$PT_API_URL/v1/sandboxes?name=agent-1&paginated=true" -H "Authorization: Bearer $PT_TOKEN"
 curl -sS "$PT_API_URL/v1/sandboxes/sbx_01K…" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-The list is newest first. `connect` returns a handle to call methods on.
+The list is newest first. In the API, `name` returns only sandboxes with exactly that name, and upper and lower case differ. A name is unique in one region, so an organization that uses two regions can get two. `connect` returns a handle to call methods on.
 
 ## Rename a sandbox
 
