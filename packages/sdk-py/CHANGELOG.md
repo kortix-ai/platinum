@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.12.0
+
+Framework integrations for Inspect AI, smolagents and the Deep Agents CLI (#4849), plus the API models of the releases since 0.11.1 (GPU types, coding agents in a sandbox, the public volume API). Every server feature this release calls is in Production at c5eb5e300.
+
 ### Added
 - `platinum.inspect_ai`: the `platinum` sandbox environment for Inspect AI (extra `inspect-ai`), registered through
   Inspect's `inspect_ai` entry point. One sandbox per sample, from `pt-base`, a template, an inline image or a
