@@ -6,11 +6,11 @@
 #   grep -hoE '(ok|FAIL) +[^ ]+ \([0-9]+s\)' api-unit.log api-int.log |
 #     sed -E 's/^(ok|FAIL) +([^ ]+) \(([0-9]+)s\)/\3 \2/' | sort -k1,1nr -k2
 248 src/vol/sweepIncremental.test.ts
+127 src/apps/vms.int.test.ts
 124 src/vol/sharedfsFork.int.test.ts
 111 src/apps/releaseCmd.int.test.ts
 107 src/apps/deploy.int.test.ts
 99 src/runners/images/run-job.sticky.test.ts
-85 src/apps/vms.int.test.ts
 73 src/vol/sweepChunkedReach.test.ts
 68 src/runners/images/run-job.test.ts
 65 src/vol/sweepBillMeter.int.test.ts
