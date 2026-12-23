@@ -39,7 +39,7 @@
       "command": "cd packages/cli && bun test --timeout 60000 test/profile-key.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of f39268a2e: 5 pass, 3 fail (the refusal, the flag given twice, the link pt box attach starts); with that of ba2f454a1: the tests for stored keys that cannot be read and for --api-url beside --apiUrl fail; with that of 16e149532: the tests for signing in beside keys that cannot be read and for --no-profile fail; with that of 26e43dc70: 14 pass, 3 fail (a key stored under a name such as alice@example.com, lines kept when another profile signs in or out, names refused)"
+      "without_change": "with packages/cli/src of 26e43dc70: 14 pass, 3 fail (a key stored as alice@example.com, lines kept when another profile signs in or out, names refused); of 16e149532: signing in beside unreadable keys and --no-profile fail; of ba2f454a1: unreadable keys and --api-url beside --apiUrl fail; of f39268a2e: the refusal, the flag given twice and the attach link fail"
     }
   ],
   "eval": [
