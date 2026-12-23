@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-open-links",
   "pr": 4889,
-  "commit": "2dc7ffc9ee60cb4d6e3aab37f42e0227d1df6be8",
+  "commit": "eabef6b5f52cdb8e02116e54ed0777ecf2dfac61",
   "claim": "Links reach the browser as one argument and without a shell, and 0 of 6 links that are not plain https are opened, where all 6 were before.",
   "metrics": [
     {
@@ -22,7 +22,7 @@
       "command": "cd verify/giga && python3 giga.py run --target dev --match cli.open_links",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 39e5afddb: the plain http link was handed to the browser"
+      "without_change": "with packages/cli/src of 58fb6a6f3: the plain http link was handed to the browser"
     },
     {
       "id": "packages/cli/test/open-link.test.ts",
@@ -30,16 +30,16 @@
       "command": "cd packages/cli && bun test test/open-link.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of ffec800c9: 0 pass, 5 fail; on Windows the stand-in saw cmd /c start"
+      "without_change": "with packages/cli/src of 58fb6a6f3: 0 pass, 9 fail; on Windows the stand-in saw cmd /c start"
     }
   ],
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "2dc7ffc9ee60cb4d6e3aab37f42e0227d1df6be8",
+      "commit": "eabef6b5f52cdb8e02116e54ed0777ecf2dfac61",
       "result": "pass",
       "detail": "cli.open_links passed: pt open for api-dev.platinum.dev handed its https dashboard link to a stand-in browser as one argument, and a plain http link was printed only.",
-      "source": "cd verify/giga && python3 giga.py run --target dev --match cli.open_links, run 20261223T121225-6298dd"
+      "source": "cd verify/giga && python3 giga.py run --target dev --match cli.open_links, run 20261223T123620-6205e6"
     }
   ],
   "not_measured": [
