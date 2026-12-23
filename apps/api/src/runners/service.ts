@@ -26,7 +26,7 @@ import { labelUsage, repoActivity } from './insights';
 import { LIVE_STATES, isPendingId } from './vm';
 import { renameTestHistory } from './tests/history';
 import {
-  administeredRepoIds, forgetRunnerToken, getInstallation, installationRepos, runnerAppOAuth, runnerAppSlug,
+  administeredRepoIds, forgetRunnerToken, getInstallation, installationRepos, PAGE, runnerAppOAuth, runnerAppSlug,
   userCanAccessInstallation, userTokenForCode, type GhInstallation, type GhRepo,
   AppKeyError,
 } from './github';
@@ -417,12 +417,13 @@ async function absorbRepo(ex: Ex, orgId: string, name: string, into: string | nu
  * `granted`. A repository new to the installation starts enabled; one it
  * already served keeps its switch, under whatever name GitHub now gives it
  * (carryRenames). One it no longer
- * grants is disabled and loses the installation, and stays for its history.
+ * grants is disabled and loses the installation, and stays for its history;
+ * not so when `granted` may lack some (`whole` false).
  */
-async function applyGrant(orgId: string, g: Grant, granted: GhRepo[]): Promise<number> {
+async function applyGrant(orgId: string, g: Grant, granted: GhRepo[], whole = true): Promise<number> {
   await db.transaction(async (tx) => {
     await grantRepos(tx, orgId, g, granted);
-    await ungrantRepos(tx, orgId, g.installationId, { except: granted.map((r) => r.full_name) });
+    if (whole) await ungrantRepos(tx, orgId, g.installationId, { except: granted.map((r) => r.full_name) });
   });
   return granted.length;
 }
@@ -507,19 +508,44 @@ export async function listRepos(auth: AuthCtx) {
 /**
  * Re-read one installation's repositories from GitHub and apply them. Returns
  * why it was left as it was, or null: whatever fails here is this
- * installation's alone, and the caller goes on to the next.
+ * installation's alone, and the caller goes on to the next. A list of several
+ * pages that would take a grant away is read a second time, and only what
+ * neither read has loses its grant; without that second read nothing does.
  */
 async function refreshInstallation(i: LinkedInstallation): Promise<string | null> {
-  let granted: GhRepo[];
-  try { granted = await installationRepos(i.installationId); }
-  catch (e) {
-    return e instanceof GitHubError || e instanceof AppKeyError ? e.message : `GitHub could not be reached (${(e as Error)?.name ?? 'error'})`;
-  }
-  try { await applyGrant(i.orgId, grantOf(i), granted); return null; }
-  catch (e: any) {
+  const unread = (e: unknown) =>
+    e instanceof GitHubError || e instanceof AppKeyError ? e.message : `GitHub could not be reached (${(e as Error)?.name ?? 'error'})`;
+  let granted: GhRepo[], unsure: string | null = null;
+  try { granted = await installationRepos(i.installationId); } catch (e) { return unread(e); }
+  try {
+    if (granted.length > PAGE && await dropsAny(i, granted)) {
+      try { granted = inEither(granted, await installationRepos(i.installationId)); } catch (e) { unsure = unread(e); }
+    }
+    await applyGrant(i.orgId, grantOf(i), granted, unsure === null);
+    return unsure;
+  } catch (e: any) {
     // A database error's message holds the statement and its values: only its code is told.
     return `its repositories could not be saved (${e?.cause?.code ?? e?.code ?? e?.name ?? 'error'})`;
   }
+}
+
+/** The installation serves a repository that is not in `granted`. */
+async function dropsAny(i: LinkedInstallation, granted: GhRepo[]): Promise<boolean> {
+  const ids = new Set(granted.map((r) => r.id)), names = new Set(granted.map((r) => r.full_name));
+  const rows = await db.select({ repoId: runnerRepos.repoId, fullName: runnerRepos.fullName }).from(runnerRepos)
+    .where(and(eq(runnerRepos.orgId, i.orgId), eq(runnerRepos.installationId, i.installationId)));
+  return rows.some((r) => r.repoId === null ? !names.has(r.fullName) : !ids.has(r.repoId));
+}
+
+/**
+ * What two reads of one list hold between them. When one repository leaves and
+ * another arrives between two pages the count stays the same, and a repository
+ * that moved across the pages is in neither: a second read has it. The later
+ * read wins on a repository's name, and on whose a name is.
+ */
+function inEither(first: GhRepo[], second: GhRepo[]): GhRepo[] {
+  const ids = new Set(second.map((r) => r.id)), names = new Set(second.map((r) => r.full_name.toLowerCase()));
+  return [...second, ...first.filter((r) => !ids.has(r.id) && !names.has(r.full_name.toLowerCase()))];
 }
 
 /**

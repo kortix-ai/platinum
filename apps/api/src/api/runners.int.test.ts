@@ -352,6 +352,57 @@ dbTest('a repository that leaves while the pages are read moves no other: the li
   } finally { brokenList = null; }
 }, 60_000);
 
+dbTest('a grant is taken away only when two reads of a list of several pages agree; nothing else is read twice', async () => {
+  await configure(true);
+  await pg`DELETE FROM runner_repos WHERE org_id = ${orgA}`;
+  const before = Array.from({ length: 101 }, (_, i) => repo(i + 1, `r${i + 1}`));
+  // r1 leaves and r102 arrives: still 101 of them, and r101 is on page 1 now.
+  const after = [...before.slice(1), repo(102, 'r102')];
+  let asked = 0, now = before, onAsk = () => {};
+  const serve = (page: number) => {
+    onAsk();
+    const from = now;
+    return json({ total_count: from.length, repositories: from.slice((page - 1) * 100, page * 100) });
+  };
+  const sync = async () => { asked = 0; return (await call(ownerA(), 'POST', '/v1/runners/repos/sync')).body.errors.length; };
+  const rows = async () => (await pg`SELECT full_name, enabled, installation_id::int AS inst FROM runner_repos
+    WHERE org_id = ${orgA} AND full_name IN ('acme/r1', 'acme/r2', 'acme/r101', 'acme/r102') ORDER BY repo_id`)
+    .map((r: any) => `${r.full_name.slice(5)}:${r.enabled ? 'on' : 'off'}:${r.inst ? 'linked' : '-'}`);
+  granted = before.slice(0, 100);
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
+  brokenList = serve;
+  try {
+    onAsk = () => { asked++; };
+    expect([await sync(), asked]).toEqual([0, 2]);
+    expect((await call(ownerA(), 'PATCH', '/v1/runners/repos/acme/r101', { enabled: false })).status).toBe(200);
+    const kept = ['r1:on:linked', 'r2:on:linked', 'r101:off:linked', 'r102:on:linked'];
+
+    // They swap after page 1, and the second read fails: nothing is taken away, and the sync says why.
+    onAsk = () => { if (++asked === 2) now = after; };
+    brokenList = (page) => asked < 2 ? serve(page) : (asked++, json({ message: 'Server Error' }, 500));
+    expect([await sync(), asked]).toEqual([1, 3]);
+    expect(await rows()).toEqual(kept);
+
+    // The same with a second read that answers.
+    await pg`DELETE FROM runner_repos WHERE org_id = ${orgA} AND repo_id = 102`;
+    now = before; brokenList = serve;
+    expect([await sync(), asked]).toEqual([0, 4]);
+    expect(await rows()).toEqual(kept);
+
+    // r1 is in neither read of the next sync. After it, nothing is to be taken away and the list is read once.
+    expect([await sync(), asked]).toEqual([0, 4]);
+    const settled = ['r1:off:-', ...kept.slice(1)];
+    expect(await rows()).toEqual(settled);
+    expect([await sync(), asked]).toEqual([0, 2]);
+    expect(await rows()).toEqual(settled);
+
+    // A list of one page is never read twice.
+    now = after.slice(0, 100);
+    expect([await sync(), asked]).toEqual([0, 1]);
+    expect(await rows()).toEqual([...settled.slice(0, 3), 'r102:off:-']);
+  } finally { brokenList = null; }
+}, 60_000);
+
 dbTest('the audit entry of a sync says how many installations failed', async () => {
   await configure(true);
   granted = [repo(1, 'api')];

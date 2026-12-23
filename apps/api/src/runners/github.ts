@@ -8,7 +8,7 @@ import { GitHubError, appJwt, callGitHub, exchangeOAuthCode, userHasInstallation
 import type { GhJob } from './jobs';
 
 const UA = 'Platinum-Runners';
-const PAGE = 100;
+export const PAGE = 100;
 // 50 pages of 100: a repository list longer than 5,000 is refused, never cut.
 const MAX_PAGES = 50;
 
