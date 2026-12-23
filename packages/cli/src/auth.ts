@@ -8,7 +8,7 @@
 // wins over the stored key, so CI never touches disk. The one exception: a
 // profile named with --profile that has a different key of its own is refused,
 // not overruled (refuseOtherKey in context.ts).
-import { readFileSync, renameSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
 import { configDir, credentialsPath } from './config';
 import { CliError } from './context';
 
@@ -21,7 +21,7 @@ function readCredFile(): Record<string, string> {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return out;
     throw new CliError(`the stored keys could not be read: ${credentialsPath()} (${code ?? 'unknown error'})`,
-      'make the file readable, or run `pt login` to start a new one');
+      'make the file readable, or move it away yourself; every profile then has to sign in again');
   }
   for (const line of text.split('\n')) {
     const m = /^([\w.-]+)\s*=\s*(.+)$/.exec(line.trim());
@@ -29,6 +29,9 @@ function readCredFile(): Record<string, string> {
   }
   return out;
 }
+/** Fails when the stored keys cannot be read. For a command that makes or asks for a key, before it does: the key could not be
+ *  stored beside the others. */
+export const checkStoredKeys = (): void => { readCredFile(); };
 function writeCredFile(map: Record<string, string>): void {
   mkdirSync(configDir(), { recursive: true });
   const body = Object.entries(map).map(([k, v]) => `${k} = ${v}`).join('\n') + '\n';
@@ -52,16 +55,8 @@ export const getToken = (profile: string): string | undefined => envToken()?.tok
 // Returns the path it landed in so `pt login` can tell the user exactly where
 // the key lives (discoverable, greppable, deletable — no hidden OS store).
 export function setToken(profile: string, token: string): string {
-  const path = credentialsPath();
-  let map: Record<string, string> = {};
-  try { map = readCredFile(); } catch (e) {
-    // Signing in repairs a file that cannot be read. It is kept beside the new one: it can hold other profiles' keys.
-    const kept = `${path}.unreadable-${Date.now()}`;
-    try { renameSync(path, kept); } catch { throw e; }
-    process.stderr.write(`! ${path} could not be read, so it was moved to ${kept}; keys of other profiles are still in it\n`);
-  }
-  map[profile] = token; writeCredFile(map);
-  return path;
+  const map = readCredFile(); map[profile] = token; writeCredFile(map);
+  return credentialsPath();
 }
 
 export function deleteToken(profile: string): void {

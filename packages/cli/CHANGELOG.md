@@ -40,7 +40,8 @@
 
 ### Fixed
 - Stored keys that exist but cannot be read are an error. They used to count as no key, so another one could be used without a word.
-  `pt login` and `pt configure` move such a file aside and start a new one.
+  Commands that store a key, such as `pt login`, say so before they make one.
+- `--no-profile`, `--no-api-url` and `--no-output` are refused as unknown flags by every command.
 - `--api-url` and `--apiUrl` with different values are refused, as one flag given twice.
 - `--profile NAME` no longer acts with the key in `PLATINUM_API_KEY` or `PT_TOKEN` when the profile has a different key of its
   own. The command is refused before it sends anything, and says how to choose.

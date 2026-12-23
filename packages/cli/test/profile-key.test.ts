@@ -1,7 +1,7 @@
 // --profile against a key in the environment (../src/context.ts, refuseOtherKey), with the real CLI, a throwaway config
 // folder and a server that records which key each request carries.
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -213,18 +213,37 @@ test('beside stored keys that cannot be read, a key in the environment and comma
   }
 }, 60_000);
 
-test('signing in repairs stored keys that cannot be read, and keeps the old ones', async () => {
-  for (const [, spoil] of BROKEN) for (const command of ['login', 'configure']) {
+test('signing in beside stored keys that cannot be read makes no key and changes nothing', async () => {
+  const bin = join(home, 'bin'), opened = join(home, 'opened'), dir = join(home, 'platinum');
+  mkdirSync(bin);
+  for (const name of ['open', 'xdg-open']) writeFileSync(join(bin, name), `#!/bin/sh\ntouch "${opened}"\n`, { mode: 0o755 });
+  const env = { PATH: `${bin}:${process.env.PATH}`, SSH_CONNECTION: '' };
+  for (const [code, spoil] of BROKEN) for (const args of [['login'], ['login', '--token', OTHER], ['login', '--profile', 'new', '--token', OTHER], ['init', '--token', OTHER], ['configure', '--token', OTHER], ['auth', 'oidc', 'exchange', '--token', 'a.b.c']]) {
     fresh(); spoil();
-    const r = await pt([command, '--token', OTHER]);
-    expect({ command, code: r.code }).toEqual({ command, code: 0 });
-    expect(stored()).toBe(`default = ${OTHER}\n`);
-    const kept = join(home, 'platinum', readdirSync(join(home, 'platinum')).find((f) => f.startsWith('credentials.unreadable-'))!);
-    expect(r.err).toContain(kept);
-    chmodSync(kept, 0o700);
-    expect(readFileSync(statSync(kept).isDirectory() ? join(kept, 'keys') : kept, 'utf8')).toBe(`side = ${SIDE}\n`);
-    expect((await pt(['whoami'])).code).toBe(0);
+    const before = readdirSync(dir, { recursive: true }).sort();
+    const r = await pt(args, env);
+    expect({ args, code: r.code, out: r.out }).toEqual({ args, code: 1, out: '' });
+    expect(r.err).toContain(`(${code})`);
+    expect(r.err).toContain('make the file readable, or move it away yourself; every profile then has to sign in again');
+    expect(readdirSync(dir, { recursive: true }).sort()).toEqual(before);
+    const file = join(dir, 'credentials');
+    if (code === 'EACCES') chmodSync(file, 0o600);
+    expect(readFileSync(code === 'EACCES' ? file : join(file, 'keys'), 'utf8')).toBe(`side = ${SIDE}\n`);
   }
+  expect({ keys, bodies, opened: existsSync(opened) }).toEqual({ keys: [], bodies: [], opened: false });
+}, 60_000);
+
+test('only an on/off flag has a --no- form', async () => {
+  const env = { PLATINUM_API_KEY: OTHER };
+  for (const [args, flag] of [
+    [['--profile', 'side', '--no-profile', '--profile', 'none'], 'profile'], [['--no-profile'], 'profile'],
+    [['--no-api-url'], 'api-url'], [['--no-apiUrl'], 'api-url'], [['--no-output'], 'output'],
+  ] as [string[], string][]) for (const line of [['whoami', ...args], [...args, 'whoami']]) {
+    const r = await pt(line, env);
+    expect({ line, code: r.code, out: r.out }).toEqual({ line, code: 1, out: '' });
+    expect(r.err).toContain(`unknown flag --no-${flag}`);
+  }
+  expect(keys).toEqual([]);
 }, 60_000);
 
 test('--api-url and --apiUrl are one flag', async () => {

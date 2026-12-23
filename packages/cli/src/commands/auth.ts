@@ -9,7 +9,7 @@
 import { defineCommand } from 'citty';
 import { readFileSync } from 'node:fs';
 import { GLOBAL_ARGS, handler, note, parseTtl, resourceIdSegment, sdk, viaSdk } from '../util';
-import { setToken } from '../auth';
+import { checkStoredKeys, setToken } from '../auth';
 import { paint, render, termSafe, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
 import { repeated } from './volume';
@@ -49,6 +49,7 @@ async function githubToken(audience: string | undefined): Promise<string> {
 }
 
 async function exchange(ctx: Ctx, args: Record<string, any>) {
+  if (!args['print-key']) checkStoredKeys();
   let jwt: string;
   if (args.token !== undefined && args.github) throw new CliError('pass --token or --github, not both');
   if (args.token !== undefined) jwt = readTokenArg(String(args.token));
