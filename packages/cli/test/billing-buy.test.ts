@@ -108,7 +108,7 @@ test('a purchase that is not clear, or a line with anything extra, asks for no p
 test('buy names the session, and checkout says what its state means for the money', async () => {
   expect((await pt('buy', '--pack', 'starter')).err).toContain('pt billing checkout cs_test_a1B2c3D4\n');
   seen = [];
-  for (const [state, says] of [['granted', 'credits were added'], ['processing', 'Payment confirmed. Credit not confirmed yet. If it stays like this, contact support'], ['pending_async', 'has not settled yet'], ['open', 'not paid yet'], ['expired', 'nothing was charged'], ['unknown', 'says nothing about the payment'], ['constructor', '']] as const) {
+  for (const [state, says] of [['granted', 'credits were added'], ['processing', 'Payment confirmed. Credit not confirmed yet. If it stays like this, contact support'], ['pending_async', 'has not settled yet'], ['open', 'If you just paid, ask again'], ['expired', 'nothing was charged'], ['unknown', 'says nothing about the payment'], ['constructor', '']] as const) {
     const r = await pt('checkout', `cs_test_${state}`, '-o', 'json');
     expect([r.code, JSON.parse(r.out).state, r.err.includes(says), r.err === '']).toEqual([0, state, true, says === '']);
     expect(r.out + r.err).not.toContain(LINK);

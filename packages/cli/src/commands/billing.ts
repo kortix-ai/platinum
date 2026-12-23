@@ -179,7 +179,7 @@ const buy = defineCommand({
     else process.stdout.write(termSafe(r.url) + '\n');
     note(ctx, 'nothing is charged until someone pays on that page. A payment can be held for a check before its credit is added; `pt billing account` shows the balance');
     const session = /\/(cs_\w+)/.exec(String(r.url))?.[1];   // the API gives the id only inside the link
-    if (session) note(ctx, `to see if it was paid: pt billing checkout ${session}`);
+    if (session) note(ctx, `to see if it was paid and credited: pt billing checkout ${session}`);
     const person = process.stdin.isTTY && process.stdout.isTTY && !ctx.noInput && !process.env.CI && !process.env.SSH_CONNECTION;
     if (person && !noFlag(args, 'browser') && isCheckoutPage(r.url)) openQuietly(r.url);
   }),
@@ -189,7 +189,7 @@ const CHECKOUT_SAYS: Record<string, string> = {
   granted: 'paid, and the credits were added to the balance',
   processing: 'Payment confirmed. Credit not confirmed yet. If it stays like this, contact support',
   pending_async: 'the payment has not settled yet',
-  open: 'not paid yet; the link from `pt billing buy` still works',
+  open: 'no payment was seen when this was last looked up, which can be a few seconds ago. If you just paid, ask again; if not, the link from `pt billing buy` still works',
   expired: 'the link ran out before anyone paid, so nothing was charged',
   unknown: 'the payment provider did not answer, so this says nothing about the payment; ask again',
 };
