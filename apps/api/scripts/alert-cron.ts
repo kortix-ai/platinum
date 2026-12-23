@@ -148,6 +148,8 @@ export interface Config {
   runnerQueueP90Sec: number;
   runnerQueueP90WindowMin: number;
   runnerWebhookMinDeliveries: number;
+  /** Production only like the fleet and inference checks: dev/staging runner traffic is test bursts that stop for days. */
+  runnerWebhookSilentCheckEnabled: boolean;
   /** Volume S3 API and shared volume file API, as the control planes count them (src/vol/volApiStats.ts). */
   volApi: VolApiLimits;
   /** sharedfs_kv_slow: metad commit latency EWMA and median read-version wait (ms) that warn. */
@@ -334,6 +336,11 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // gap in the last 14 days, and never below this floor.
     runnerWebhookSilentMin: num('PT_ALERT_RUNNER_WEBHOOK_SILENT_MIN', 60),
     runnerWebhookMinDeliveries: num('PT_ALERT_RUNNER_WEBHOOK_MIN_DELIVERIES', 20),
+    // Production only: dev and staging have enabled repos from test runs but
+    // no steady CI traffic, so any quiet day looks like the outage this catches.
+    runnerWebhookSilentCheckEnabled:
+      (env.PT_SENTRY_ENV || env.PT_ENV || env.NODE_ENV || 'dev') === 'production'
+      || env.PT_ALERT_RUNNER_WEBHOOK_SILENT_FORCE === '1',
     // runner_queue_stuck sees a label nothing serves; this sees every job
     // waiting too long while some still start (a slow pool, a cold image).
     // A healthy start is well inside a minute; five is a queue customers feel.
@@ -3263,7 +3270,7 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `${m.runnerVmsLeaked} runner VM(s) still live over ${cfg.runnerVmMaxHours}h after creation, or over ${cfg.runnerVmAfterJobMin}m `
         + `after their job completed: each holds a sandbox and a slot under its org's runner cap. SELECT sandbox_id, org_id, state, created_at, reason `
         + `FROM runner_vms WHERE state IN ('creating', 'booting', 'idle', 'busy', 'reaping') ORDER BY created_at` });
-  if (m.runnerWebhookSilentSec >= cfg.runnerWebhookSilentMin * 60)
+  if (cfg.runnerWebhookSilentCheckEnabled && m.runnerWebhookSilentSec >= cfg.runnerWebhookSilentMin * 60)
     alerts.push({ key: 'runner_webhooks_silent', severity: 'critical', count: ageHours(m.runnerWebhookSilentSec),
       message: `no runner webhook delivery for ${Math.floor(m.runnerWebhookSilentSec / 60)}m, longer than any gap in the last 14 days, `
         + `with repositories enabled: queued jobs are not reaching the controller, so runner_queue_stuck cannot see them. `

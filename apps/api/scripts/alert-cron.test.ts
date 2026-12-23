@@ -27,7 +27,7 @@ const cfg: Config = {
   volRpoTargetS: 60, volRpoPageX: 5,
   inferenceCheckEnabled: true, inferenceWindowMin: 10, inferenceUnservedMin: 3,
   runnerQueueStuckMin: 15, runnerSpawnWindowMin: 15, runnerSpawnFailCount: 5, runnerVmMaxHours: 13, runnerVmAfterJobMin: 30,
-  runnerWebhookSilentMin: 60, runnerWebhookMinDeliveries: 20, runnerQueueP90Sec: 300, runnerQueueP90WindowMin: 15,
+  runnerWebhookSilentCheckEnabled: true, runnerWebhookSilentMin: 60, runnerWebhookMinDeliveries: 20, runnerQueueP90Sec: 300, runnerQueueP90WindowMin: 15,
 };
 const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, unreachableReadyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
@@ -1701,6 +1701,26 @@ describe('runner controller alert', () => {
     // The age grows every tick while the controller stays down: counted in hours,
     // so the gate re-pages once per hour of growth, not on every 2-minute run.
     expect(run(2 * 3600 + 900)).toMatchObject({ count: 2 });
+  });
+});
+
+describe('runner webhook silence alert', () => {
+  const run = (sec: number, c = cfg) => evaluate({ ...zero, runnerWebhookSilentSec: sec } as Metrics, c, 0, '', '', '', '', '', '', '', '')
+    .find((x) => x.key === 'runner_webhooks_silent');
+  test('production pages on a silence past the floor', () => {
+    expect(run(60 * 60 - 1)).toBeUndefined();
+    expect(run(60 * 60)).toMatchObject({ severity: 'critical', count: 1 });
+    expect(run(3 * 3600)).toMatchObject({ severity: 'critical', count: 3 });
+  });
+  test('dev/staging (runnerWebhookSilentCheckEnabled=false) never pages idle runner traffic', () => {
+    expect(run(3 * 3600, { ...cfg, runnerWebhookSilentCheckEnabled: false })).toBeUndefined();
+  });
+  test('readConfig enables the runner webhook silence check only for production env', () => {
+    expect(readConfig({ PT_ENV: 'production' }).runnerWebhookSilentCheckEnabled).toBe(true);
+    expect(readConfig({ PT_SENTRY_ENV: 'production' }).runnerWebhookSilentCheckEnabled).toBe(true);
+    expect(readConfig({ PT_ENV: 'staging' }).runnerWebhookSilentCheckEnabled).toBe(false);
+    expect(readConfig({}).runnerWebhookSilentCheckEnabled).toBe(false);
+    expect(readConfig({ PT_ALERT_RUNNER_WEBHOOK_SILENT_FORCE: '1' }).runnerWebhookSilentCheckEnabled).toBe(true);
   });
 });
 
