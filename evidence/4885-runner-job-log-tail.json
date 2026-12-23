@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "runner-job-log-tail",
   "pr": 4885,
-  "commit": "8c3a8b2f5a51f69b0c92fa7145117d2e39fe3482",
+  "commit": "2c27e80eb92459d8fe663168ed5241fe041864cf",
   "claim": "GET /v1/runners/jobs/:id/logs?tail=1 keeps the last 8 MiB of a longer job log, where the error usually is, and says which end was kept.",
   "metrics": [
     {
@@ -31,7 +31,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check runners.job_log_tail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "run 20261223T114256-d4f81d, with runners/logs.ts and api/runners.ts of main at e5e683184: ?tail=yes is not refused (404), so the parameter is not read"
+      "without_change": "run 20261223T121630-d91a85, with runners/logs.ts and api/runners.ts of main: ?tail=yes is not refused, so the parameter is not read"
     },
     {
       "id": "api/runnersLogs.int.test.ts: ?tail=1 keeps the end of a log past the cap",
@@ -39,7 +39,15 @@
       "command": "cd apps/api && DATABASE_URL=$TEST_DATABASE_URL bun test src/api/runnersLogs.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the code of main at 9c8e91062, 4 of 9 tests fail: the answer has no kept field and holds the start of the log"
+      "without_change": "with the code of main at 9c8e91062, 4 of the 9 tests it had then fail: the answer has no kept field and holds the start of the log"
+    },
+    {
+      "id": "api/runnersLogs.int.test.ts: the deadline of a log covers getting the installation token",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=$TEST_DATABASE_URL bun test src/api/runnersLogs.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of 8addfa5fa, before the deadline covered the token, the answer is not 504 github_timeout"
     },
     {
       "id": "runners/logs.test.ts: the last bytes are kept from a whole line, however the log is chunked",
@@ -47,21 +55,29 @@
       "command": "cd apps/api && bun test src/runners/logs.test.ts",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "runners/logs.test.ts: a kept part that starts exactly at a line keeps that line",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/runners/logs.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of 8addfa5fa the first whole line is dropped"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "8c3a8b2f5a51f69b0c92fa7145117d2e39fe3482",
+      "commit": "2c27e80eb92459d8fe663168ed5241fe041864cf",
       "result": "pass",
       "detail": "the runners routes of this commit served over HTTP on a test database with GitHub faked at fetch, one job with a log of 10 MB: ?tail=1 ended with its last line",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check runners.job_log_tail, run 20261223T114255-96bdd4"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check runners.job_log_tail, run 20261223T121628-3d9598"
     },
     {
       "kind": "ci",
-      "commit": "8c3a8b2f5a51f69b0c92fa7145117d2e39fe3482",
+      "commit": "2c27e80eb92459d8fe663168ed5241fe041864cf",
       "result": "pass",
-      "detail": "9 integration tests against Postgres 16 with GitHub faked at fetch, and 3 unit tests of the ring; run by hand, not by the CI service",
+      "detail": "10 integration tests against Postgres 16 with GitHub faked at fetch, and 4 unit tests of the ring; run by hand, not by the CI service",
       "source": "cd apps/api && DATABASE_URL=$TEST_DATABASE_URL bun test src/api/runnersLogs.int.test.ts"
     }
   ],
