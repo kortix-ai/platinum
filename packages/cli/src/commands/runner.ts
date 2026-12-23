@@ -24,6 +24,7 @@ import {
 import { GLOBAL_ARGS, handler, note, parseTtl, resourceIdSegment, sdk, spinner, viaSdk } from '../util';
 import { paint, render, termSafe, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
+import { repos, usage } from './runnerUsage';
 import { openTerminal, execCommand } from './sandbox';
 import { repeated } from './volume';
 import { logs, parseJobRef, runs } from './runnerRuns';
@@ -329,6 +330,7 @@ export const runnerCommand = defineCommand({
     finish,
     rm, delete: rm,
     caches,
+    repos, usage,
     runs,
     logs,
   },
