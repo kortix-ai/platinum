@@ -40,11 +40,11 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
   const url = new URL(typeof input === 'string' ? input : input.url);
   const auth = new Headers(init?.headers).get('authorization')?.replace(/^Bearer /, '') ?? '';
   const p = url.pathname;
+  if (brokenPath?.path === p) return brokenPath.answer();
   if (url.host === 'github.com' && p === '/login/oauth/access_token') {
     return json({ access_token: `ghu_${JSON.parse(String(init?.body)).code}` });
   }
   if (url.host !== 'api.github.com') return realFetch(input, init);
-  if (brokenPath?.path === p) return brokenPath.answer();
   let m: RegExpExecArray | null;
   if ((m = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(p))) {
     return json({ token: `ghs_${m[1]}`, expires_at: new Date(Date.now() + 3600_000).toISOString() }, 201);
@@ -518,7 +518,7 @@ dbTest('a link that GitHub does not answer says so in our words, whichever read 
   const down = () => json({ message: 'a body with ghs_secret' }, 500);
   const cut = (): Response => { throw new TypeError('no route to ghs_secret'); };
   try {
-    for (const path of [`/app/installations/${INST}`, `/app/installations/${INST}/access_tokens`, '/installation/repositories', `/user/installations/${INST}/repositories`]) {
+    for (const path of ['/login/oauth/access_token', '/user/installations', `/app/installations/${INST}`, `/app/installations/${INST}/access_tokens`, '/installation/repositories', `/user/installations/${INST}/repositories`]) {
       for (const [answer, why] of [[down, 'GitHub 500: GitHub had a problem, try again later'], [cut, 'GitHub could not be reached (TypeError)']] as const) {
         resetRunnerTokens();
         brokenPath = { path, answer };
@@ -527,9 +527,22 @@ dbTest('a link that GitHub does not answer says so in our words, whichever read 
         expect(r.body.error).toEndWith(`: ${why}`);
       }
     }
-    brokenPath = { path: '/user/installations', answer: down };
-    const r = await link(ownerA(), 'owner');
-    expect([r.status, r.body.code, r.body.error.includes('ghs_')]).toEqual([403, 'not_verified', false]);
+    // Connections lost inside the body, whose start says nothing yet.
+    for (const [path, why] of [['/login/oauth/access_token', 'has no token'], ['/user/installations', 'has no list of installations'], [`/app/installations/${INST}`, 'does not describe the installation']] as const) {
+      brokenPath = { path, answer: () => new Response('{"id":') };
+      const r = await link(ownerA(), 'owner').catch((e) => ({ status: 0, body: { error: String(e), code: null } }));
+      expect([path, r.status, r.body.code, r.body.error.endsWith(`: GitHub's answer ${why}`)]).toEqual([path, 502, 'github_error', true]);
+    }
+    // GitHub's own refusals stay refusals.
+    for (const [path, answer] of [
+      ['/login/oauth/access_token', () => json({ error: 'bad_verification_code' })], ['/login/oauth/access_token', () => json({}, 404)],
+      ['/user/installations', () => json({ message: 'Bad credentials' }, 401)], ['/user/installations', () => json({ total_count: 0, installations: [] })],
+    ] as const) {
+      brokenPath = { path, answer };
+      const r = await link(ownerA(), 'owner');
+      expect([path, r.status, r.body.code]).toEqual([path, 403, 'not_verified']);
+    }
+    expect(await pg`SELECT 1 FROM runner_installations WHERE org_id = ${orgA}`).toHaveLength(0);
   } finally { brokenPath = null; }
   expect((await link(ownerA(), 'owner')).status).toBe(200);
 }, 30_000);
