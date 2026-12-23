@@ -79,6 +79,12 @@ export function captchaArg(args: { captcha?: unknown; 'captcha-max-solves'?: unk
   }
   return out;
 }
+/** A flag that names several things: comma-separated, repeated, or both. One that names none is a slip, not an empty list. */
+export function listArg(flag: string, v: unknown): string[] {
+  const items = [v].flat().flatMap((s) => String(s).split(',')).map((s) => s.trim()).filter(Boolean);
+  if (!items.length) throw new CliError(`--${flag} needs a value`);
+  return items;
+}
 const create = defineCommand({
   meta: { name: 'create', description: 'Create a browser and print its CDP URL (a credential).' },
   args: {

@@ -244,6 +244,9 @@ pt vol log data                              # history, newest first
 | `pt browser signing-key list` / `get <id>` / `rotate <id> [--overlap seconds] [--private-key-file file]` / `rm <id>` | Lists, shows, rotates or deletes signing keys |
 | `pt browser extension upload <file> [--name n] [--allow-permissions p1,p2]` | Uploads a [Chrome extension](browsers-extensions.md#upload-an-extension): a CRX, or a zip of its folder. `--allow-permissions` allows a dangerous permission by name, such as `debugger` |
 | `pt browser extension list [--limit n] [--offset n]` / `get <id>` / `rm <id>` | Lists, shows or deletes extensions. `get` says why a [restricted browser](browsers-extensions.md#restricted-cdp-and-sealed-profiles) would refuse one |
+| `pt browser credential create <name> --origin https://example.com [--username u] [--login-url url] [--totp]` | Saves a login your browsers sign in with. Asks for the password without showing it, or reads it from a pipe. `--totp` also asks for the TOTP secret of its 2FA codes; a pipe then holds two lines, the password first. Saved logins are turned on per organization |
+| `pt browser credential list [--limit n] [--offset n]` / `get <name>` / `rm <name>` | Lists, shows or deletes saved logins, by name or id. The username, the password and the TOTP secret are never shown |
+| `pt browser credential update <name> [--name n] [--origin url] [--username u] [--login-url url\|--clear-login-url] [--password] [--totp\|--clear-totp]` | Changes only what you name. `--password` and `--totp` take no value: each is asked for, or read from a pipe |
 
 ## Run CI work on runner VMs
 

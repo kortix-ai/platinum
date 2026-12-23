@@ -3,9 +3,10 @@
 import type { CommandDef } from 'citty';
 import { listing, readStrict, type Typed } from '../flags';
 import { browserCommand } from './browser';
+import { browserCredentialCommand, refuseTypedSecret } from './browserCredential';
 import { browserExtensionCommand } from './browserExtension';
 
-const STRICT: Record<string, CommandDef<any>> = { extension: browserExtensionCommand };
+const STRICT: Record<string, CommandDef<any>> = { extension: browserExtensionCommand, credential: browserCredentialCommand };
 
 /** These in the list of `pt browser`'s commands (../flags.ts). */
 export const strictListings = Object.fromEntries(Object.entries(STRICT).map(([name, cmd]) => [name, listing(`browser ${name}`, cmd)]));
@@ -13,6 +14,7 @@ export const strictListings = Object.fromEntries(Object.entries(STRICT).map(([na
 /** The command a line names, ready to run; null when it is not one of these. */
 export function readBrowser(words: string[], others: string[]): Typed | null {
   if (!words.some((w) => Object.hasOwn(STRICT, w))) return null;
+  if (words.includes('browser') && words.includes('credential')) refuseTypedSecret(words);
   const t = readStrict(words, 'browser', { meta: browserCommand.meta, subCommands: STRICT }, others);
   return t && t.path.length > 2 ? t : null;
 }
