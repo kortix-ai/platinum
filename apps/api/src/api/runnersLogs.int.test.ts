@@ -261,7 +261,7 @@ dbTest('the cache is bounded by the memory its logs hold, not by their character
   clearJobLogCache();
 }, 60_000);
 
-dbTest('an org reads at most 4 logs from GitHub at once and the process 8; the rest wait and are answered', async () => {
+dbTest('an org reads at most 4 logs from GitHub at once: the rest wait, and another org is not behind them', async () => {
   clearJobLogCache();
   const ids = Array.from({ length: 6 }, (_, i) => 540 + i);
   for (const id of ids) {
