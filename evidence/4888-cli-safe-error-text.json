@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-safe-error-text",
   "pr": 4888,
-  "commit": "786c41890891dde1fa57bacabc54b1f6f9d6280f",
+  "commit": "847c25d91c46daea64768f89429206e7e060be6b",
   "claim": "Error text from the API no longer acts in the terminal: of one hostile error, 6 control characters and 2 forged lines were printed before, and 0 of either now.",
   "metrics": [
     {
@@ -31,7 +31,7 @@
       "command": "cd verify/giga && python3 giga.py run --target dev --match cli.error_text",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 39e5afddb: the escape codes and the forged line reached the terminal as they came"
+      "without_change": "with packages/cli/src of 58fb6a6f3: the escape codes and the forged line reached the terminal as they came"
     },
     {
       "id": "packages/cli/test/error-text.test.ts",
@@ -39,16 +39,16 @@
       "command": "cd packages/cli && bun test test/error-text.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of ffec800c9: 0 pass, 1 fail; the file does not load, because termLines is not there. The metrics above are the same failure seen through the real command"
+      "without_change": "with packages/cli/src of 58fb6a6f3: 0 pass, 1 fail; the file does not load, because termLines is not there. The metrics above are the same failure seen through the real command"
     }
   ],
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "786c41890891dde1fa57bacabc54b1f6f9d6280f",
+      "commit": "847c25d91c46daea64768f89429206e7e060be6b",
       "result": "pass",
       "detail": "cli.error_text passed: a refusal of api-dev.platinum.dev printed as one line, and a hostile one from a server of the check printed with no control character.",
-      "source": "cd verify/giga && python3 giga.py run --target dev --match cli.error_text, run 20261223T121222-658f29"
+      "source": "cd verify/giga && python3 giga.py run --target dev --match cli.error_text, run 20261223T123434-d4e9e5"
     }
   ],
   "not_measured": [
