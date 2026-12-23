@@ -46,7 +46,7 @@
       "kind": "live-dev",
       "commit": "fc1fe43a445bd57ecae4f349ce46af82fbe6639b",
       "result": "pass",
-      "detail": "browsers.cli_create_extension passed with this commit's CLI: the mistyped line started no browser, and one with --extension started a browser that lists 1 extension. Two earlier comparison runs of this check (20261223T110620-a1c45d and 20261223T110625-aac00f) did not clean up: each left a browser running on Dev, removed later by hand. The check now finds its browsers by a random tag of the run, deletes only those, and fails when the list is incomplete. An earlier version of this file said a 10-minute maximum bounds what is left: with the 5-minute idle pause it set then, a browser could pause first, and a paused browser is not deleted at its maximum. The check now sets no idle pause. After the runs above, Dev listed 0 browsers and 0 extensions.",
+      "detail": "The mistyped line started no browser; one with --extension started a browser that lists 1 extension. Dev listed 0 browsers and 0 extensions after. Correction: two earlier comparison runs (20261223T110620-a1c45d, 20261223T110625-aac00f) each left a browser on Dev, removed by hand, and an earlier version of this file said a 10-minute maximum bounds that. It did not: with the 5-minute idle pause set then, a browser could pause first, and a paused one is kept. The check now sets no idle pause.",
       "source": "cd verify/giga && python3 giga.py run --target dev --match browsers.cli_create_extension, run 20261223T115933-f77614"
     }
   ],
