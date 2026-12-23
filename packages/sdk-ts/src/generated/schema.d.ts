@@ -8778,6 +8778,7 @@ export interface operations {
                 state?: string;
                 runtime?: string;
                 worker?: string;
+                name?: string;
             };
             header?: never;
             path?: never;
@@ -8797,7 +8798,16 @@ export interface operations {
                         offset?: number;
                         limit?: number;
                         has_more?: boolean;
-                    };
+                    } | components["schemas"]["SandboxState"][];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
