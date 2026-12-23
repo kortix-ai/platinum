@@ -36,6 +36,24 @@ const kebab = (s: string) => s.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
 /** Whether a name turns off a flag: --no-x, for the one declared as x. Not for its one-letter alias, nor for one that is a --no- itself. */
 const turnsOff = (defs: FlagDefs, name: string) => name.startsWith('no-') && !name.startsWith('no-no-') && !names(defs).has(name) && defs[name.slice(3)]?.type === 'boolean';
 
+/** Short flags in one word: -qd, -qo=json. */
+const isGroup = (word: string) => isFlag(word) && !word.startsWith('--') && word.split('=')[0]!.length > 2;
+/** The flags of a group, each as a word of its own, or what is wrong with it. -qd is -q -d, and -qo json is -q -o json.
+ *  One that takes a value comes last: before other letters, where its value starts depends on the reader. */
+function ungroup(defs: FlagDefs, word: string): string[] | CliError {
+  const named = names(defs), eq = word.indexOf('='), letters = [...word.slice(1, eq < 0 ? undefined : eq)], out: string[] = [];
+  for (const [i, l] of letters.entries()) {
+    const key = named.get(l), last = i === letters.length - 1;
+    if (key === undefined) return new CliError(`unknown flag -${l}`, 'a flag of more than one letter takes two dashes; see --help');
+    if (defs[key]!.type === 'boolean') {
+      if (last && eq >= 0) return new CliError(`-${l} is on or off: it takes no value here`);
+      out.push(`-${l}=true`);   // with its value on it: a `false` after the group is a word of its own
+    } else if (last) out.push(`-${l}${eq < 0 ? '' : word.slice(eq)}`);
+    else return new CliError(`write -${l} on its own, with its value after it`);
+  }
+  return out;
+}
+
 /** The flags by the names they are declared under, and in `_` the words that are not flags. */
 export function readFlags(defs: FlagDefs, words: string[]): Flags {
   const named = names(defs), out: Flags = { _: [] }, turned = new Map<string, boolean>();
@@ -53,17 +71,10 @@ export function readFlags(defs: FlagDefs, words: string[]): Flags {
     if (!isFlag(word)) { out._.push(word); continue; }
     const eq = word.indexOf('='), typed = eq < 0 ? word : word.slice(0, eq), given = eq < 0 ? undefined : word.slice(eq + 1);
     const long = typed.startsWith('--');
-    if (!long && typed.length > 2) {
-      // -qd is -q -d, and -qo json is -q -o json. One that takes a value comes last: before other letters, where its value starts depends on the reader.
-      const last = typed.at(-1)!, takes = named.has(last) && defs[named.get(last)!]!.type !== 'boolean';
-      for (const l of typed.slice(1, takes ? -1 : undefined)) {
-        const key = named.get(l);
-        if (key === undefined) throw new CliError(`unknown flag -${l}`, 'a flag of more than one letter takes two dashes; see --help');
-        if (defs[key]!.type !== 'boolean') throw new CliError(`write -${l} on its own, with its value after it`);
-        give(key, `-${l}`, true);
-      }
-      if (takes) { words = [...words.slice(0, i), `-${last}${eq < 0 ? '' : word.slice(eq)}`, ...words.slice(i + 1)]; i--; }
-      else if (given !== undefined) throw new CliError(`-${last} is on or off: it takes no value here`);
+    if (isGroup(word)) {
+      const flags = ungroup(defs, word);
+      if (flags instanceof CliError) throw flags;
+      words = [...words.slice(0, i), ...flags, ...words.slice(i + 1)]; i--;
       continue;
     }
     const name = long ? kebab(typed.slice(2)) : typed.slice(1);
@@ -85,7 +96,9 @@ export function readFlags(defs: FlagDefs, words: string[]): Flags {
   }
   const places = Object.entries(defs).filter(([, d]) => d.type === 'positional');
   places.forEach(([key, d], i) => {
-    if (out._[i]) out[key] = out._[i];
+    // An empty word (`"$ID"` with nothing in it) is not a word left out: without its argument a command can mean all of them.
+    if (out._[i] === '') throw new CliError(`${key.toUpperCase()} is empty`, 'see --help');
+    if (out._[i] !== undefined) out[key] = out._[i];
     else if (d.required !== false) throw new CliError(`${key.toUpperCase()} is missing`, 'see --help');
   });
   if (out._.length > places.length && !places.at(-1)?.[1].rest) {
@@ -100,8 +113,11 @@ type Command = CommandDef<any>;
 export type Typed = { cmd: Command; parent?: Command; path: string[]; badToken?: string; args?: Flags };
 
 const helps = (word: string) => word === '--help' || word === '-h';
-/** A flag that takes the next word, spelled as it is declared. Written any other way it takes nothing. */
-const takesNext = (defs: FlagDefs, word: string) => isFlag(word) && [...names(defs)].some(([n, key]) => word === (n.length === 1 ? `-${n}` : `--${n}`) && defs[key]!.type === 'string');
+/** A flag that takes the next word, spelled as it is declared, or a group that ends in one. Written any other way it takes nothing. */
+const takesNext = (defs: FlagDefs, word: string): boolean => {
+  if (isGroup(word)) { const flags = ungroup(defs, word); return !(flags instanceof CliError) && takesNext(defs, flags.at(-1)!); }
+  return isFlag(word) && [...names(defs)].some(([n, key]) => word === (n.length === 1 ? `-${n}` : `--${n}`) && defs[key]!.type === 'string');
+};
 
 /** Where `name` is, when it is the command `words` name; -1 when they name another, or none. */
 function placeOf(name: string, words: string[], others: string[], globals: FlagDefs): number {
@@ -119,6 +135,13 @@ function placeOf(name: string, words: string[], others: string[], globals: FlagD
  *  after the name can be read behind them: an on/off flag has its value written on it, or it would take a first `false`. */
 function readLead(lead: string[], globals: FlagDefs, path: string): string[] {
   const known = names(globals);
+  lead = lead.flatMap((w) => {
+    if (!isGroup(w)) return w;
+    const flags = ungroup(globals, w);
+    if (!(flags instanceof CliError)) return flags;
+    if ([...w.split('=')[0]!.slice(1)].every((l) => known.has(l))) throw flags;
+    return w;   // it has a letter that is not one of them: in the wrong place, below
+  });
   for (let i = 0; i < lead.length; i++) {
     const w = lead[i]!;
     if (takesNext(globals, w)) { i++; continue; }
