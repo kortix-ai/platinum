@@ -339,6 +339,14 @@ describe('pt billing — amounts are decimal, not whatever Number() will swallow
   });
 });
 
+describe('pt billing — a group of short flags goes in front too', () => {
+  for (const group of [['-qo=json'], ['-qo', 'json'], ['-qq', '-o', 'json']]) test(group.join(' '), async () => {
+    const r = await pt([...group, 'billing', 'limits', '--limit', '50']);
+    expect([r.code, r.err, JSON.parse(r.out)]).toEqual([0, '', expect.any(Object)]);
+    expect(seen.length).toBeGreaterThan(0);
+  });
+});
+
 describe('pt billing — a repeated flag is named for what it is', () => {
   test('--limit twice says so instead of blaming a comma', async () => {
     const r = await pt(['billing', 'limits', '--limit', '100', '--limit', '200']);
@@ -382,4 +390,6 @@ test('pt billing — a line that says something the command does not take sends 
 test('pt billing — the flags every command has still go in front too', async () => {
   const r = await pt(['-q', '--output', 'json', 'billing', 'limits', '--limit', '250'], { envUrl: true });
   expect([r.code, writes().map((w) => w.body)]).toEqual([0, [{ usage_limit_usd: 250 }]]);
+  const g = await pt(['--no-debug', 'billing', 'limits', '--limit', '250', '--limit=250', '--debug', '--no-debug', '-qo', 'json', '-q'], { envUrl: true });
+  expect([g.code, g.err, writes().length]).toEqual([0, '', 2]);
 }, 30_000);

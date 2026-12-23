@@ -293,6 +293,7 @@ A key acts in one organization. To use another, log in with `pt login --org <org
 | --- | --- |
 | `pt org list` | Lists the organizations you belong to, with your role. `*` marks the one the key acts in. The key needs the `*` scope |
 | `pt org current` | Shows the organization the key acts in, and your role there |
+| `pt org rename "<name>"` | Renames the organization the key acts in. Owners and admins only. The key needs the `*` scope. The slug does not change. A name that starts with a dash goes after `--`: `pt org rename -- "-Name"` |
 
 ## Manage keys, webhooks, billing and audit
 
@@ -311,6 +312,15 @@ A key acts in one organization. To use another, log in with `pt login --org <org
 | `pt regions` | Lists the regions you can pass to `--region` |
 
 See [API keys](api-keys.md), [Webhooks](webhooks.md), [Billing](billing.md) and [Audit log](audit.md).
+
+## Manage your team
+
+| Command | What it does |
+| --- | --- |
+| `pt member list` | Lists the members of your organization with their role and user id |
+| `pt member invites list` | Lists the invitations it sent. Owners and admins only. The table shows a pending invitation past its end as `expired`; `-o json` and `-o yaml` keep the API's `pending`, with its `expiresAt`. It never prints an invitation's id, because the id is the code that accepts it |
+
+An API key needs the `*` scope for these commands.
 
 ## Connect an AI agent
 
