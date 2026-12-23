@@ -106,12 +106,12 @@ test('logs without --process reads a log file, and a sandbox that has none says 
   answers[path] = { body: { ...base, exists: true, lines: [], truncated: false } };
   const empty = await pt('logs', SBX);
   expect([empty.code, empty.out]).toEqual([0, '']);
-  expect(empty.err).toContain('has printed nothing');
+  expect(empty.err).toContain('the app log is empty');
   expect(empty.err).toContain(`pt sandbox logs ${SBX} --process HANDLE`);
   answers[path] = { body: { ...base, exists: false, lines: [], truncated: false } };
   const none = await pt('logs', SBX);
   expect([none.code, none.out]).toEqual([1, '']);
-  expect(none.err).toContain('this sandbox has no log file');
+  expect(none.err).toContain('the app log file is missing in this sandbox (/var/log/pt-app.log)');
   expect(none.err).toContain(`pt sandbox logs ${SBX} --process HANDLE`);
   const json = await pt('logs', SBX, '-o', 'json');
   expect([json.code, JSON.parse(json.out).exists]).toEqual([1, false]);
@@ -120,9 +120,27 @@ test('logs without --process reads a log file, and a sandbox that has none says 
 }, 30_000);
 
 test('logs refuses what it cannot read before it asks', async () => {
-  for (const [flags, why] of [[['--tail', '0'], '--tail must be'], [['--tail', 'x'], '--tail must be'], [['--process', HANDLE, '--source', 'app'], 'pass one of them'], [['--process', '../x'], 'process handle must be']] as const) {
+  for (const [flags, why] of [
+    ...['0', 'x', '1e2', '0x10', '1.5', '+5', ' 5', '-3', '9'.repeat(400)].map((n) => [[`--tail=${n}`], '--tail must be'] as const),
+    [['--tail', '2001'], 'at most 2000 lines'], [['--tail'], '--tail needs a value'], [['--tail', '1', '--tail', '2'], 'more than once'],
+    [['--proces', HANDLE], 'unknown flag --proces'], [['more'], 'too many words'], [['--process', HANDLE, '-o', 'xml'], '--output is not table, json or yaml'],
+    [['--process', HANDLE, '--source', 'app'], 'pass one of them'], [['--process', '../x'], 'process handle must be']] as const) {
     const r = await pt('logs', SBX, ...flags);
     expect([r.code, r.err.includes(why)]).toEqual([1, true]);
   }
   expect(calls).toEqual([]);
+}, 30_000);
+
+test('ps refuses a flag or a word it does not know, before it asks', async () => {
+  for (const [words, why] of [[[SBX, '--process', 'p_1'], 'unknown flag --process'], [[SBX, '-xyz'], 'unknown flag -x'], [[SBX, 'more'], 'too many words'], [[SBX, '--quiet=no'], '--quiet is on or off'], [[SBX, '-o', 'xml'], '--output is not table, json or yaml'], [[], 'ID is missing']] as const) {
+    const r = await pt('ps', ...words);
+    expect([words, r.code, r.out, r.err.includes(why)]).toEqual([words, 1, '', true]);
+  }
+  expect(calls).toEqual([]);
+}, 30_000);
+
+test('a sandbox command that only has ps among its words is still the command it names', async () => {
+  answers[`/v1/sandboxes/${SBX}/exec`] = { body: { result: { ok: true, stdout: 'ran\n', stderr: '', exit_code: 0 } } };
+  for (const line of [['ps'], ['--', 'ps', '-aux', '--help-me']]) expect((await pt('exec', SBX, ...line)).out).toBe('ran\n');
+  expect((await pt('ps', '--help')).out).toContain('pt sandbox ps');
 }, 30_000);

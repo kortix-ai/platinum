@@ -7,6 +7,8 @@ import { render, paint, termSafe, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { ApiError } from '../client';
+import type { Typed } from '../flags';
+import { readStrict } from '../strict';
 import { resolveSandboxId } from '../resolve';
 import { mountHandle, repeated, reportCommit, volumeFlagsToMap } from './volume';
 
@@ -947,6 +949,9 @@ export function lastLines(bytes: Uint8Array, n: number | undefined): Buffer {
   return Buffer.from(Buffer.from(bytes).toString('latin1').split(/(?<=\n)/).slice(-n).join(''), 'latin1');
 }
 
+/** The most lines the API reads from the end of a log file. */
+const LOG_FILE_MAX = 2000;
+
 const logs = defineCommand({
   meta: { name: 'logs', description: 'Show what the command a running sandbox starts at boot (its template\'s entrypoint) printed, or a background process (--process, handles from `pt sandbox ps`).' },
   args: {
@@ -957,8 +962,9 @@ const logs = defineCommand({
     tail: { type: 'string', description: 'Only the last N lines, of each stream with --process. Default: 200 of a log file (max 2000), all that is kept of a process' },
   },
   run: handler(async (ctx, args) => {
-    const tail = args.tail === undefined ? undefined : Number(args.tail);
+    const tail = args.tail === undefined ? undefined : /^\d+$/.test(args.tail) ? Number(args.tail) : 0;
     if (tail !== undefined && (!Number.isSafeInteger(tail) || tail < 1)) throw new CliError('--tail must be a whole number of lines, 1 or more');
+    if (tail !== undefined && tail > LOG_FILE_MAX && args.process === undefined) throw new CliError(`--tail is at most ${LOG_FILE_MAX} lines of a log file`);
     if (args.process !== undefined && args.source !== undefined) throw new CliError('--source is for a log file and --process for a process: pass one of them');
     const handle = args.process === undefined ? undefined : resourceIdSegment(args.process, 'process handle');
     const id = await resolveSandboxId(ctx, args.id);
@@ -966,17 +972,16 @@ const logs = defineCommand({
 
     const r = await ctx.client.get(`/v1/sandboxes/${id}/logs`, { source: args.source, tail });
     if (ctx.output !== 'table') render(r, ctx.output);
-    // `app` is the entrypoint's output, the one log file of an ordinary sandbox. Many templates' entrypoint prints nothing.
+    // `app` is the entrypoint's output, the one log file of an ordinary sandbox. Not every template has one, and many print nothing.
     const instead = `for a background process: \`pt sandbox ps ${id}\`, then \`pt sandbox logs ${id} --process HANDLE\``;
     if (!r.exists) {
-      throw r.source === 'app'
-        ? new CliError('this sandbox has no log file: its template starts no command at boot', instead)
-        : new CliError(`the ${termSafe(r.source)} log does not exist yet (${termSafe(r.path)})`, `log files of this sandbox: ${termSafe(r.sources.join(', '))}`);
+      throw new CliError(`the ${termSafe(r.source)} log file is missing in this sandbox (${termSafe(r.path)})`,
+        r.source === 'app' ? instead : `log files of this sandbox: ${termSafe(r.sources.join(', '))}`);
     }
     if (ctx.output !== 'table') return;
     if (r.lines.length) process.stdout.write(r.lines.join('\n') + '\n');
-    else note(ctx, paint.dim(r.source === 'app' ? `the command this sandbox starts at boot has printed nothing\n  → ${instead}` : `the ${termSafe(r.source)} log is empty`));
-    if (r.truncated && tail === undefined) note(ctx, paint.dim(`the last ${r.lines.length} lines; --tail N for more (max 2000)`));
+    else note(ctx, paint.dim(`the ${termSafe(r.source)} log is empty${r.source === 'app' ? `\n  → ${instead}` : ''}`));
+    if (r.truncated && tail === undefined) note(ctx, paint.dim(`the last ${r.lines.length} lines; --tail N for more (max ${LOG_FILE_MAX})`));
   }, { resourceIds: false }),
 });
 
@@ -994,6 +999,9 @@ async function processLogs(ctx: Ctx, id: string, handle: string, tail: number | 
   process.stderr.write(stderr);
   if (!stdout.length && !stderr.length) note(ctx, paint.dim(`no output${r.running ? ' yet' : ''}`));
 }
+
+/** Read strictly (../strict.ts): citty drops a flag it does not know, so `ps ID --process H` listed them all, and `logs ID --proces H` printed another log. */
+const strict = { ps, logs };
 
 // The state each lifecycle verb settles in. The API waits for it server-side
 // (`wait_for_state`, as create does for running); archive has no wait.
@@ -1370,10 +1378,17 @@ export const sandboxCommand = defineCommand({
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
-    fork, clone, resize, metrics, events, ps, logs, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
+    fork, clone, resize, metrics, events, ...strict, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     archive: lifecycle('archive', 'archive', 'archived'),
     rm, delete: rm,
   },
 });
+
+/** The strict `pt sandbox` command a line names, ready to run; null when citty is to read the line. */
+export function readSandbox(words: string[], others: string[]): Typed | null {
+  if (!words.some((w) => Object.hasOwn(strict, w))) return null;
+  const t = readStrict('sandbox', { meta: sandboxCommand.meta, subCommands: strict }, words, others);
+  return t && t.path.length > 2 ? t : null;
+}

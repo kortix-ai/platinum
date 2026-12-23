@@ -109,7 +109,7 @@ See [Sandboxes](sandboxes.md).
 | `pt sandbox exec <id> '<cmd>' [--timeout s]` | Runs a command and prints its output. The exit code is the command's. The default deadline is 30 s, and a timeout exits `124` |
 | `pt sandbox exec <id> -- <program> <args…>` | Runs a program with arguments, without a shell |
 | `pt sandbox run-code <id> '<code>' [--lang l] [--file f]` | Runs a snippet. `--lang` is `python` (default), `node`, `bash` or `sh`. Reads stdin when you give no code |
-| `pt sandbox ps <id>` | Lists the [background processes](processes.md) of a running sandbox, and those that exited in the last 10 minutes |
+| `pt sandbox ps <id>` | Lists the [background processes](processes.md) of a running sandbox. One that exited normally stays for 10 minutes, less when many are started. Commands are shown as they were started, so pass secrets in the environment, not as arguments |
 | `pt sandbox logs <id> --process <handle> [--tail N]` | Prints what a background process wrote, stdout and stderr apart. The sandbox keeps the last 256 KiB of each |
 | `pt sandbox logs <id> [--source s] [--tail N]` | Prints what the command the sandbox starts at boot (its template's `entrypoint`) wrote, stdout and stderr together (default 200 lines, max 2000) |
 | `pt sandbox ssh <id>` | Opens an interactive shell in a running sandbox. No SSH key is needed |
