@@ -100,3 +100,30 @@ def cli_credential(ctx):
             ctx.metric("cli_credential_commands_worked", 5)
         finally:
             ctx.req("DELETE", f"/v1/browsers/credentials/{name}", retry_503=False)
+
+
+@check("browsers.cli_create_extension", "browsers", kind="correctness", cost="heavy", serial=True)
+def cli_create_extension(ctx):
+    """pt browser create --extension starts a browser with the extension, and starts none when a flag is mistyped."""
+    with _cli() as cli, browsers_on(ctx):
+        name = f"giga-cli-{os.urandom(4).hex()}"
+        eid, bid = _uploaded(ctx, cli, name), None
+        try:
+            code, _, err = _pt(ctx, cli, "create", "--name", name, "--extention", eid)
+            if not code or "unknown flag --extention" not in err:
+                raise Fail(f"create with an unknown flag exited {code}: {err[:200]}")
+            left = [b["id"] for b in _json(ctx, cli, "list", "--limit", "200")["rows"] if b.get("name") == name]
+            if left:
+                bid = left[0]
+                raise Fail("create with an unknown flag started a browser")
+            ctx.reserve()
+            made = _json(ctx, cli, "create", "--name", name, "--extension", eid, "--idle-timeout", "5")
+            bid = made["id"]
+            ctx.adopt(made["sandbox_id"])
+            if [e["id"] for e in made.get("extensions") or []] != [eid]:
+                raise Fail(f"the browser's extensions read {made.get('extensions')}, wanted {eid}")
+            ctx.metric("cli_browser_extensions_loaded", 1)
+        finally:
+            if bid:
+                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+            ctx.req("DELETE", f"/v1/browsers/extensions/{eid}", timeout=60)
