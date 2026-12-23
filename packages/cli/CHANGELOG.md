@@ -20,12 +20,13 @@
   `--timeout`, and exits with the command's status (124 at the deadline).
 - Of an app on several VMs, `pt app exec` and `pt app logs` are of one, a healthy one unless `--vm ID` names another, and say which.
 - `pt org list` shows the organizations you belong to and marks the one the key acts in. `pt org current` shows that one.
-- `pt billing invoices` lists the organization's invoices, and `pt billing invoice-pdf ID [--out FILE]` saves one as a PDF.
-  It writes a new file and never replaces one. On macOS and Linux only you can read it; on Windows, save it into a private folder.
+- `pt org rename "New Name"` renames the organization the key acts in. Owners and admins only.
 - `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
   `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
   (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and
   `pt runner caches ls|rm <tag>`. `pt runner ssh` also takes a runner's own id.
+- `pt billing invoices` lists the organization's invoices, and `pt billing invoice-pdf ID [--out FILE]` saves one as a PDF.
+  It writes a new file and never replaces one. On macOS and Linux only you can read it; on Windows, save it into a private folder.
 - `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
 - `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
@@ -39,6 +40,10 @@
   on a terminal (not on Windows). It charges nothing itself. `pt billing packs` lists the packs.
 
 ### Fixed
+- A sandbox name is refused while a region does not answer, because the sandbox meant may be there. It could resolve to
+  another sandbox of the same name. The same goes for an organization with more than 5,000 sandboxes, where the search
+  stops before the end, and for a list that keeps changing during the search or that
+  the API does not give to its end. Ids work as before.
 - `-o yaml` writes control characters as escapes. A name with a terminal sequence in it used to reach the terminal as it was.
 - `-o yaml` quotes a string that YAML would read as something else, such as an empty one, `true` or `001`.
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
