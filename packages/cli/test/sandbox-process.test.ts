@@ -1,6 +1,7 @@
 // `pt sandbox ps` and `pt sandbox logs`: what they ask for, what they print, and what a sandbox with no log file says.
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, rmSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { lastLines } from '../src/commands/sandbox';
@@ -21,6 +22,7 @@ beforeAll(() => {
     if (!u.pathname.startsWith('/v1/')) return new Response('');
     calls.push(`${req.method} ${u.pathname}${u.search}`);
     const given = answers[u.pathname], a = typeof given === 'function' ? given(u) : given;
+    if (typeof a?.body === 'string') return new Response(a.body, { headers: { 'content-type': 'text/event-stream' } });
     return a ? Response.json(a.body, { status: a.status ?? 200 }) : Response.json({ error: 'no such route' }, { status: 404 });
   } });
 });
@@ -168,11 +170,40 @@ test('logs refuses what it cannot read before it asks', async () => {
     ...['0', 'x', '1e2', '0x10', '1.5', '+5', ' 5', '-3', '9'.repeat(400)].map((n) => [[`--tail=${n}`], '--tail must be'] as const),
     [['--tail', '2001'], 'at most 2000 lines'], [['--tail'], '--tail needs a value'], [['--tail', '1', '--tail', '2'], 'more than once'],
     [['--proces', HANDLE], 'unknown flag --proces'], [['more'], 'too many words'], [['--process', HANDLE, '-o', 'xml'], '--output is not table, json or yaml'],
-    [['--process', HANDLE, '--source', 'app'], 'pass one of them'], [['--process', '../x'], 'process handle must be']] as const) {
+    [['--process', HANDLE, '--source', 'app'], 'pass one of them'], [['--process', '../x'], 'process handle must be'],
+    [['--follow'], '--follow needs --process'], [['-f', '--process', HANDLE, '-o', 'yaml'], 'one JSON object per line'],
+    [['--process', HANDLE, '--folow'], 'unknown flag --folow'], [['--process', HANDLE, '--follow=no'], '--follow is on or off']] as const) {
     const r = await pt('logs', SBX, ...flags);
     expect([r.code, r.err.includes(why)]).toEqual([1, true]);
   }
   expect(calls).toEqual([]);
+}, 30_000);
+
+const at = `/v1/sandboxes/${SBX}/processes/${HANDLE}`;
+const frame = (event: string, data: object) => `event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`;
+
+test('logs --follow prints what comes until the process exits, and --tail goes on at the next byte', async () => {
+  const exit = frame('exit', { exit_code: 143, signal: 15, stdout_offset: 19, stderr_offset: 5 });
+  answers[`${at}/stream`] = { body: frame('stdout', { data: b64('four\n'), offset: 19, dropped: 6 }) + frame('stderr', { data: b64('bad\n'), offset: 9 }) + exit };
+  const r = await pt('logs', SBX, '--process', HANDLE, '--follow');
+  expect([r.code, r.out]).toEqual([0, 'four\n']);
+  expect(r.err).toContain('6 bytes of stdout are no longer kept');
+  expect(r.err).toEndWith('bad\nprocess killed (signal 15)\n');
+  expect(calls.length).toBe(1);
+
+  calls = [];
+  answers[`${at}/logs`] = output({});
+  answers[`${at}/stream`] = { body: frame('stdout', { data: b64('four\n'), offset: 19 }) + exit };
+  const j = await pt('logs', SBX, '--process', HANDLE, '-f', '--tail', '1', '-o', 'json');
+  expect(j.out.trimEnd().split('\n').map((l) => JSON.parse(l))).toEqual([
+    { type: 'stdout', data: 'three\n', offset: 14 }, { type: 'stderr', data: 'warn\n', offset: 5 }, { type: 'stdout', data: 'four\n', offset: 19 },
+    { type: 'exit', exit_code: 143, signal: 15, stdout_offset: 19, stderr_offset: 5 },
+  ]);
+  expect(calls[1]).toContain('stdout_offset=14&stderr_offset=5');
+
+  answers[`${at}/stream`] = { status: 404, body: { error: 'no such process in this sandbox', code: 'process_not_found' } };
+  const gone = await pt('logs', SBX, '--process', HANDLE, '-f');
+  expect([gone.code, gone.err]).toEqual([1, '✗ (404) no such process in this sandbox [process_not_found]\n']);
 }, 30_000);
 
 test('ps refuses a flag or a word it does not know, before it asks', async () => {
@@ -188,4 +219,145 @@ test('a sandbox command that only has ps among its words is still the command it
   for (const line of [['ps'], ['--', 'ps', '-aux', '--help-me']]) expect((await pt('exec', SBX, ...line)).out).toBe('ran\n');
   // With no terminal, or in CI, the usage line has backticks where a terminal gets colours.
   expect(Bun.stripANSI((await pt('ps', '--help')).out).replaceAll('`', '')).toContain('USAGE sandbox ps');
+}, 30_000);
+
+const events = (r: { out: string }) => r.out.trimEnd().split('\n').map((l) => JSON.parse(l));
+
+test('--tail -f says what the first read had already lost, unless the lines asked for are whole', async () => {
+  answers[`${at}/logs`] = output({ stdout: b64('the end of a long line'), stdout_offset: 922, stdout_dropped: 900, stderr_dropped: 0 });
+  answers[`${at}/stream`] = { body: frame('exit', { exit_code: 0 }) };
+  const follow = ['logs', SBX, '--process', HANDLE, '-f', '--tail'];
+  const r = await pt(...follow, '1');
+  expect([r.out, r.err]).toEqual(['the end of a long line', '\n[… 900 bytes of stdout are no longer kept …]\nwarn\nprocess exited 0\n']);
+  expect(events(await pt(...follow, '1', '-o', 'json')).slice(0, 2)).toEqual([
+    { type: 'gap', stream: 'stdout', dropped: 900, offset: 0 }, { type: 'stdout', data: 'the end of a long line', offset: 922 },
+  ]);
+  answers[`${at}/logs`] = output({ stdout_dropped: 900 });
+  expect((await pt(...follow, '2')).err).not.toContain('no longer kept');
+  expect((await pt(...follow, '3')).err).toContain('900 bytes of stdout');
+}, 30_000);
+
+test('--tail -f ends with the first read when it holds everything, and streams when it may not', async () => {
+  const follow = ['logs', SBX, '--process', HANDLE, '-f', '--tail', '1'];
+  // The record is reclaimed, or every stream slot is taken: neither matters any more.
+  for (const [status, code] of [[404, 'process_not_found'], [429, 'too_many_holds']] as const) {
+    calls = [];
+    answers[`${at}/logs`] = output({ running: false, drained: true, exit_code: 143, signal: 15, timed_out: false });
+    answers[`${at}/stream`] = { status, body: { error: 'refused', code } };
+    const r = await pt(...follow);
+    expect([r.code, r.out, r.err]).toEqual([0, 'three\n', 'warn\nprocess killed (signal 15)\n']);
+    expect(events(await pt(...follow, '-o', 'json')).at(-1)).toEqual({ type: 'exit', exit_code: 143, signal: 15, timed_out: false, stdout_offset: 14, stderr_offset: 5 });
+    expect(calls.filter((c) => c.includes('/stream'))).toEqual([]);
+  }
+  answers[`${at}/stream`] = { body: frame('stdout', { data: b64('four\n'), offset: 19 }) + frame('exit', { exit_code: 0 }) };
+  for (const drained of [{ drained: false }, {}]) {
+    answers[`${at}/logs`] = output({ running: false, ...drained });
+    expect((await pt(...follow)).out).toBe('three\nfour\n');
+  }
+}, 30_000);
+
+test('--tail -f reads more than one read returns to its end before it cuts, then follows from there', async () => {
+  const all = long(2 * MAX, 'before last\nlast\n');
+  bigBuffer(() => all);
+  answers[`${at}/stream`] = { status: 404, body: { error: 'gone', code: 'process_not_found' } };
+  const r = await pt('logs', SBX, '--process', HANDLE, '--tail', '1', '-f');
+  expect([r.code, r.out, r.err]).toEqual([0, 'last\n', 'process exited 0\n']);
+}, 30_000);
+
+test('-f says how the process ended on a line of its own', async () => {
+  // On a terminal and with 2>&1 the two outputs are one: an unfinished line of either is ended first, on stderr.
+  answers[`${at}/stream`] = { body: frame('stdout', { data: b64('no newline'), offset: 10 }) + frame('exit', { exit_code: 1 }) };
+  const p = Bun.spawn(['bash', '-c', '"$@" 2>&1', '-', process.execPath, MAIN, 'sandbox', 'logs', SBX, '--process', HANDLE, '-f'], { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', env: env() });
+  expect(await new Response(p.stdout).text()).toBe('no newline\nprocess exited 1\n');
+  expect((await pt('logs', SBX, '--process', HANDLE, '-f')).out).toBe('no newline');
+  // With stdout elsewhere, what it printed last does not end the line on stderr.
+  answers[`${at}/stream`] = { body: frame('stderr', { data: b64('warning'), offset: 7 }) + frame('stdout', { data: b64('done\n'), offset: 5 }) + frame('exit', { exit_code: 3 }) };
+  expect(await pt('logs', SBX, '--process', HANDLE, '-f')).toEqual({ code: 0, out: 'done\n', err: 'warning\nprocess exited 3\n' });
+  answers[`${at}/stream`] = { body: frame('stderr', { data: b64('no newline'), offset: 10 }) + frame('exit', { exit_code: 1 }) };
+  expect((await pt('logs', SBX, '--process', HANDLE, '-f')).err).toBe('no newline\nprocess exited 1\n');
+}, 30_000);
+
+test('-f -o json puts a character back together that two reads split, and only then', async () => {
+  const bytes = (...b: number[]) => Buffer.from(b).toString('base64');
+  const follow = ['logs', SBX, '--process', HANDLE, '-f', '--tail', '5', '-o', 'json'];
+  answers[`${at}/logs`] = output({ stdout: bytes(0x61, 0xf0, 0x9f), stdout_offset: 3, stderr: '', stderr_offset: 0 });
+  answers[`${at}/stream`] = { body: frame('stdout', { data: bytes(0x98), offset: 4 }) + frame('stderr', { data: bytes(0xef, 0xbb, 0xbf, 0x62), offset: 4 }) + frame('stdout', { data: bytes(0x80, 0xc3), offset: 6 }) + frame('exit', { exit_code: 0 }) };
+  expect(events(await pt(...follow))).toEqual([
+    { type: 'stdout', data: 'a', offset: 3 }, { type: 'stderr', data: '\ufeffb', offset: 4 }, { type: 'stdout', data: '😀', offset: 6 },
+    { type: 'stdout', data: '\ufffd', offset: 6 }, { type: 'exit', exit_code: 0, stdout_offset: 6, stderr_offset: 4 },
+  ]);
+  // The byte after a gap does not finish the character before it.
+  answers[`${at}/stream`] = { body: frame('stdout', { data: bytes(0x98, 0x80, 0x7a), offset: 13, dropped: 7 }) + frame('exit', { exit_code: 0 }) };
+  expect(events(await pt(...follow)).slice(1)).toEqual([
+    { type: 'stdout', data: '\ufffd', offset: 3 }, { type: 'gap', stream: 'stdout', dropped: 7, offset: 3 },
+    { type: 'stdout', data: '\ufffd\ufffdz', offset: 13 }, { type: 'exit', exit_code: 0, stdout_offset: 13, stderr_offset: 0 },
+  ]);
+}, 30_000);
+
+// A slow reader. The CLI runs on Node here, as it does when installed: on Bun 1.3 fetch reads a whole answer at once, however slow its reader is.
+const MIB = 1024 * 1024, WHOLE = 96 * MIB, NODE = Bun.which('node')!;
+const BUILT = join(home, 'cli', 'pt.mjs');
+let sent = 0;   // how much of WHOLE the CLI took
+let onto: 'stdout' | 'stderr' = 'stdout';
+// Every request is answered with WHOLE bytes, as fast as they are read. Not Bun.serve, which on Bun 1.3 does not wait for the reader either.
+const flood = createServer((s) => {
+  let go = () => {};
+  s.on('error', () => {}); s.on('drain', () => go()); s.on('close', () => go());
+  s.once('data', async () => {
+    const data = Buffer.alloc(64 * 1024, 'x'.repeat(63) + '\n').toString('base64');
+    s.write('HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n');
+    for (sent = 0; sent < WHOLE && !s.destroyed;) {
+      sent += 64 * 1024;
+      if (!s.write(frame(onto, { data, offset: sent }))) await new Promise<void>((done) => { go = done; });
+    }
+    s.end(frame('exit', { exit_code: 0 }));
+  });
+});
+beforeAll(async () => {
+  // In a process of its own: after other test files, Bun.build in this one can fail with "Unseekable reading file: socket:[…]".
+  const built = Bun.spawn([process.execPath, 'build', MAIN, '--target=node', `--outfile=${BUILT}`], { stdin: 'ignore', stdout: 'ignore', stderr: 'pipe' });
+  expect([await built.exited, await new Response(built.stderr).text()]).toEqual([0, '']);
+  await new Promise<void>((up) => flood.listen(0, '127.0.0.1', up));
+});
+afterAll(() => { flood.close(); });
+const floodEnv = () => ({ ...env(), PLATINUM_API_URL: `http://127.0.0.1:${(flood.address() as AddressInfo).port}` });
+/** Runs `pt sandbox logs -f` with one of its outputs going into `reader`; the last line is its exit code. */
+function piped(program: string, event: 'stdout' | 'stderr', flags: readonly string[], reader: string) {
+  onto = event; sent = 0;
+  return Bun.spawn(
+    ['bash', '-c', `"$@" ${event === 'stderr' ? '2>&1 >/dev/null' : ''} | ${reader}; echo "\${PIPESTATUS[0]}"`, '-', program, BUILT, 'sandbox', 'logs', SBX, '--process', HANDLE, '-f', ...flags],
+    { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: floodEnv() });
+}
+
+for (const [what, event, flags] of [['stdout', 'stdout', []], ['stderr', 'stderr', []], ['JSON', 'stdout', ['-o', 'json']]] as const) {
+  test(`-f waits for a slow reader of ${what}, then gives it every byte`, async () => {
+    const p = piped(NODE, event, flags, `{ sleep 3; tr -cd x | wc -c; }`);
+    await Bun.sleep(2000);
+    expect(sent).toBeGreaterThan(0);
+    expect(sent).toBeLessThan(WHOLE / 2);   // what the pipe and the sockets hold; the rest was not asked for
+    const [count, code] = (await new Response(p.stdout).text()).trim().split(/\s+/).map(Number);
+    // "exited" on stderr and "exit" in JSON have an x too.
+    expect([count, code]).toEqual([WHOLE / 64 * 63 + (what === 'stdout' ? 0 : what === 'stderr' ? 1 : 2), 0]);
+  }, 60_000);
+
+  test(`-f stops when the reader of ${what} leaves while it waits, on Node and on Bun`, async () => {
+    for (const program of [NODE, process.execPath]) {
+      const p = piped(program, event, flags, 'sleep 2');
+      expect((await new Response(p.stdout).text()).trim()).toBe('0');
+      if (program === NODE) expect(sent).toBeLessThan(WHOLE);
+    }
+  }, 30_000);
+}
+
+test('Ctrl-C ends -f while it waits for its reader', async () => {
+  onto = 'stdout'; sent = 0;
+  const fifo = join(home, 'fifo');
+  expect(Bun.spawnSync(['mkfifo', fifo]).exitCode).toBe(0);
+  const fd = openSync(fifo, 'r+');   // open for reading too, and never read
+  const p = Bun.spawn([NODE, BUILT, 'sandbox', 'logs', SBX, '--process', HANDLE, '-f'], { stdin: 'ignore', stdout: fd, stderr: 'ignore', env: floodEnv() });
+  for (let last = -1; sent === 0 || sent !== last; await Bun.sleep(500)) last = sent;
+  p.kill('SIGINT');
+  await p.exited;
+  closeSync(fd);
+  expect(p.signalCode).toBe('SIGINT');
 }, 30_000);

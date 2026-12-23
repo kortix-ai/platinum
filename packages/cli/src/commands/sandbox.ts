@@ -928,7 +928,7 @@ const events = defineCommand({
 });
 
 /** How a managed process stands. `exit_code` is 0 while it runs, so `running` is read first; only a kill has `signal`. */
-function processStatus(p: { running?: boolean; timed_out?: boolean; signal?: number; exit_code?: number }): string {
+function processStatus(p: { running?: boolean; timed_out?: boolean; signal?: number; exit_code?: number; stdout_offset?: number; stderr_offset?: number }): string {
   if (p.running) return 'running';
   if (p.timed_out) return 'timed out';
   return p.signal ? `killed (signal ${p.signal})` : `exited ${p.exit_code ?? '?'}`;
@@ -968,15 +968,18 @@ const logs = defineCommand({
     process: { type: 'string', description: 'Handle (p_…) of a background process: show its output' },
     source: { type: 'string', description: 'Which log file, when the sandbox has several (default: the first; a wrong name lists them)' },
     tail: { type: 'string', description: 'Only the last N lines, of each stream with --process. Default: 200 of a log file (max 2000), all that is kept of a process' },
+    follow: { type: 'boolean', alias: 'f', description: 'With --process: keep printing until the process exits. Ctrl-C stops the reading, not the process. When the reader of a pipe leaves, it ends at the next output. The sandbox counts as in use meanwhile' },
   },
   run: handler(async (ctx, args) => {
     const tail = args.tail === undefined ? undefined : /^\d+$/.test(args.tail) ? Number(args.tail) : 0;
     if (tail !== undefined && (!Number.isSafeInteger(tail) || tail < 1)) throw new CliError('--tail must be a whole number of lines, 1 or more');
     if (tail !== undefined && tail > LOG_FILE_MAX && args.process === undefined) throw new CliError(`--tail is at most ${LOG_FILE_MAX} lines of a log file`);
     if (args.process !== undefined && args.source !== undefined) throw new CliError('--source is for a log file and --process for a process: pass one of them');
+    if (args.follow && args.process === undefined) throw new CliError('--follow needs --process: a log file cannot be followed', 'handles: `pt sandbox ps ID`');
+    if (args.follow && ctx.output === 'yaml') throw new CliError('--follow prints text, or one JSON object per line with -o json');
     const handle = args.process === undefined ? undefined : resourceIdSegment(args.process, 'process handle');
     const id = await resolveSandboxId(ctx, args.id);
-    if (handle !== undefined) return processLogs(ctx, id, handle, tail);
+    if (handle !== undefined) return args.follow ? followProcess(ctx, id, handle, tail) : processLogs(ctx, id, handle, tail);
 
     const r = await ctx.client.get(`/v1/sandboxes/${id}/logs`, { source: args.source, tail });
     if (ctx.output !== 'table') render(r, ctx.output);
@@ -1043,6 +1046,78 @@ async function processLogs(ctx: Ctx, id: string, handle: string, tail: number | 
   }
   if (!stdout.data.length && !stderr.data.length) before += paint.dim(`no output${last.running ? ' yet' : ''}`) + '\n';
   await writeBoth([process.stdout, stdout.data], [process.stderr, Buffer.concat([Buffer.from(ctx.quiet ? '' : before), stderr.data])]);
+}
+
+/** Resolves when the reader has taken it, so that a slow one slows the stream instead of filling memory here. A write that fails ends the command:
+ *  in the 'error' listeners, or here on Bun 1.3, which tells the callback alone. */
+const send = (to: NodeJS.WriteStream, data: string | Uint8Array) => new Promise<void>((done, failed) => {
+  to.write(data, (e?: NodeJS.ErrnoException | null) => (!e ? done() : e.code === 'EPIPE' ? process.exit(0) : failed(e)));
+});
+
+async function followProcess(ctx: Ctx, id: string, handle: string, tail: number | undefined): Promise<void> {
+  const p = new ProcessHandle(sdk(ctx), id, handle);
+  const json = ctx.output !== 'table';
+  // As main.ts does for stdout: a reader that left is no failure.
+  process.stderr.on('error', (e: NodeJS.ErrnoException) => { if (e?.code === 'EPIPE') process.exit(0); throw e; });
+  const line = (o: object) => send(process.stdout, JSON.stringify(o) + '\n');
+  const say = async (msg: string) => { if (!ctx.quiet) await send(process.stderr, msg + '\n'); };
+  // The last byte printed was not a newline: on either output, which are one on a terminal, and on stderr by itself.
+  let midLine = false, midStderr = false;
+
+  // One decoder for each stream from the first byte to the last: a character can be split between two reads.
+  const text = { stdout: new TextDecoder('utf-8', { ignoreBOM: true }), stderr: new TextDecoder('utf-8', { ignoreBOM: true }) };
+  const at = { stdout: 0, stderr: 0 };
+  type Name = keyof typeof text;
+  const show = async (type: Name, data: Uint8Array, offset: number) => {
+    at[type] = offset;
+    if (!json) {
+      if (!data.length) return;
+      midLine = data.at(-1) !== 10;
+      if (type === 'stderr') midStderr = midLine;
+      return send(process[type], data);
+    }
+    const s = text[type].decode(data, { stream: true });
+    if (s) await line({ type, data: s, offset });
+  };
+  /** The bytes after this do not continue the ones before: what is left of a cut character is printed as it is. */
+  const flush = async (type: Name) => {
+    const s = json ? text[type].decode() : '';
+    if (s) await line({ type, data: s, offset: at[type] });
+  };
+  const gap = async (stream: Name, dropped: number, offset: number) => {
+    await flush(stream);
+    await (json ? line({ type: 'gap', stream, dropped, offset }) : say(paint.yellow(`\n[… ${dropped} bytes of ${stream} are no longer kept …]`)));
+    midLine = midStderr = false;
+  };
+  const end = async (ev: { type: 'exit' } & Parameters<typeof processStatus>[0]) => {
+    await flush('stdout'); await flush('stderr');
+    await (json ? line(ev) : say((midLine || midStderr ? '\n' : '') + paint.dim(`process ${processStatus(ev)}`)));
+  };
+
+  await viaSdk(async () => {
+    // --tail: read what there is, print its end, and go on from the byte after it. Without it the stream starts with all that is kept.
+    let from = {};
+    if (tail !== undefined) {
+      const { last: r, stdout, stderr } = await readKept(p, tail);
+      for (const [type, k, offset] of [['stdout', stdout, r.stdout_offset], ['stderr', stderr, r.stderr_offset]] as const) {
+        // Shorter than what was read: these are the lines asked for, whole.
+        if (k.dropped && k.data.length === k.read) await gap(type, k.dropped, 0);
+        await show(type, k.data, offset);
+      }
+      // It exited, nothing more can come, and the last read had room for all of it: there is nothing to stream.
+      if (!r.running && r.drained && !isFull(r)) {
+        const { exit_code, signal, timed_out, stdout_offset, stderr_offset } = r;
+        return end({ type: 'exit', exit_code, signal, timed_out, stdout_offset, stderr_offset });
+      }
+      from = { stdoutOffset: r.stdout_offset, stderrOffset: r.stderr_offset };
+    }
+    for await (const ev of p.stream(from)) {
+      if (ev.type === 'stdout' || ev.type === 'stderr') await show(ev.type, ev.data, ev.offset);
+      else if (ev.type === 'gap') await gap(ev.stream, ev.dropped, ev.offset);
+      else if (ev.type === 'exit') await end(ev);
+      // 'reconnect': it goes on at the next byte.
+    }
+  });
 }
 
 /** Read strictly (flags.ts): citty drops a flag it does not know, so `ps ID --process H` listed them all, and `logs ID --proces H` printed another log. */
