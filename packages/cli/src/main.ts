@@ -152,6 +152,7 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt runner runs --status fail --range 7d', 'the GitHub Actions runs that failed this week'],
     ['pt runner runs <run>', "one run's jobs, with their ids"],
     ['pt runner logs <job> --grep error', "the lines of a job's log with this text"],
+    ['pt runner rightsize', 'the size each job should ask for, by what it used'],
   ],
   'pt auth': [
     ['pt auth oidc exchange --token "$CI_JOB_JWT_V2"', "store a short-lived key minted from the CI job's OIDC token"],

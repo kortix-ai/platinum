@@ -29,6 +29,8 @@
   `--label`, `--search` and `--range`; `--jobs` lists single jobs and `pt runner runs <run>` shows one run and its jobs.
   `pt runner logs <job>` prints a finished job's log (the last 8 MiB of a longer one), and `--grep` only the lines that contain a text.
 - `pt runner ssh` takes a job URL only from github.com or your own dashboard, and refuses one that names another repository.
+- `pt runner resources <job>` shows the CPU and memory a job used, and `pt runner rightsize [--days n]` the size each job
+  should ask for, with what the change costs or saves a month.
 - `pt sandbox ps ID` lists the background processes of a sandbox: handle, pid, how each stands and its command.
 - `pt sandbox logs ID --process HANDLE` prints what a background process wrote, and `pt sandbox logs ID` what the
   command the sandbox starts at boot (its template's entrypoint) wrote. `--tail N` prints only the last lines.
