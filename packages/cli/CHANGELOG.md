@@ -36,6 +36,7 @@
 ### Fixed
 - `--profile NAME` no longer acts with the key in `PLATINUM_API_KEY` or `PT_TOKEN` when the profile has a different key of its
   own. The command is refused before it sends anything, and says how to choose.
+- `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.
