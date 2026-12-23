@@ -1,6 +1,7 @@
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, confirm, handler, note, resourceIdSegment } from '../util';
 import { render, paint, termSafe, type Column } from '../output';
+import { ApiError } from '../client';
 import { CliError, type Ctx } from '../context';
 import { listing, readStrict, type Typed } from '../flags';
 
@@ -119,19 +120,34 @@ const invitesList = defineCommand({
 });
 
 const invitesRevoke = defineCommand({
-  meta: { name: 'revoke', description: 'Revoke the pending invitation of an email address (owners and admins).' },
+  meta: { name: 'revoke', description: 'Revoke every pending invitation of an email address (owners and admins).' },
   args: { ...GLOBAL_ARGS, email: { type: 'positional', required: true, description: 'Email address that was invited' }, yes: YES },
   run: handler(async (ctx, args) => {
     const email = String(args.email).trim();
     // Not repeated: what was given can be an invitation's id, which is the code that accepts it.
     if (!isEmail(email)) throw new CliError('name the invitation by its email address', 'see `pt member invites list`');
     const rows: any[] = await ctx.client.get('/v1/auth/orgs/invites');
-    const ids = rows.filter((r) => inviteStatus(r) === 'pending' && sameEmail(r.email, email)).map((r) => resourceIdSegment(r.id, 'invitation id'));
-    if (!ids.length) throw new CliError(`${email} has no pending invitation`, 'see `pt member invites list`');
-    await sure(ctx, args, `revoke the invitation of ${email}?`);
-    for (const id of ids) await ctx.client.del(`/v1/auth/orgs/invites/${id}`);
-    if (ctx.output !== 'table') return render({ ok: true, revoked: ids.length }, ctx.output);
-    note(ctx, paint.green('✓') + ` revoked the invitation of ${email}`);
+    const live = rows.filter((r) => inviteStatus(r) === 'pending' && sameEmail(r.email, email))
+      .map((r) => ({ id: resourceIdSegment(r.id, 'invitation id'), role: termSafe(r.role || 'member') }));
+    if (!live.length) throw new CliError(`${email} has no pending invitation`, 'see `pt member invites list`');
+    // One address can have several. Their ids cannot be shown to choose between them, so it is all of them.
+    const count = `${live.length} pending invitation${live.length > 1 ? 's' : ''}`;
+    await sure(ctx, args, `revoke ${count} of ${email} (${live.map((i) => i.role).join(', ')})?`);
+    const failed: Array<{ role: string; error: string }> = [];
+    for (const { id, role } of live) {
+      // Each is its own: one that was accepted in the meantime does not keep the others.
+      try { await ctx.client.del(`/v1/auth/orgs/invites/${id}`); }
+      catch (e) {
+        const said = e instanceof ApiError ? `${e.status ? `(${e.status}) ` : ''}${termSafe(e.message)}${e.code ? ` [${termSafe(e.code)}]` : ''}` : 'its answer could not be read';
+        failed.push({ role, error: said });
+      }
+    }
+    const revoked = live.length - failed.length;
+    if (ctx.output !== 'table') render({ ok: !failed.length, revoked, failed }, ctx.output);
+    if (failed.length) {
+      throw new CliError(`revoked ${revoked} of ${count} of ${email}; not revoked: ${failed.map((f) => `${f.role}: ${f.error}`).join('; ')}`, 'see `pt member invites list`');
+    }
+    if (ctx.output === 'table') note(ctx, paint.green('✓') + ` revoked ${count} of ${email}`);
   }),
 });
 

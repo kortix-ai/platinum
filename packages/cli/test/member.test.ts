@@ -43,10 +43,11 @@ beforeAll(() => {
 afterAll(() => server?.stop(true));
 beforeEach(() => { seen = []; answers = {}; });
 
+const env = () => ({ ...process.env, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, PLATINUM_OUTPUT: 'table', NO_COLOR: '1' });
 async function pt(...args: string[]): Promise<{ code: number; out: string; err: string }> {
   const proc = Bun.spawn([process.execPath, MAIN, 'member', ...args], {
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
-    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, PLATINUM_OUTPUT: 'table', NO_COLOR: '1' },
+    env: env(),
   });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   return { code, out, err };
@@ -252,9 +253,52 @@ describe('pt member invites revoke', () => {
     const more = [invite('inv_old2', 'new@example.com', 'pending', -3), invite('inv_done2', 'new@example.com', 'accepted', 3)];
     answers['GET /v1/auth/orgs/invites'] = () => Response.json([...INVITES, ...more]);
     const r = await pt('invites', 'revoke', 'new@example.com', '--yes', '-o', 'json');
-    expect(JSON.parse(r.out)).toEqual({ ok: true, revoked: 1 });
+    expect(JSON.parse(r.out)).toEqual({ ok: true, revoked: 1, failed: [] });
     expect((await pt('invites', 'revoke', 'late@example.com', '--yes')).code).toBe(1);
     expect(writes()).toEqual(['DELETE /v1/auth/orgs/invites/inv_live']);
+  });
+
+  describe('an address with several', () => {
+    const second = invite('inv_live2', 'New@example.com', 'pending', 4), third = invite('inv_live3', 'new@example.com', 'pending', 3);
+    beforeEach(() => { answers['GET /v1/auth/orgs/invites'] = () => Response.json([...INVITES, second, third]); });
+    const gone = () => Response.json({ error: 'invite already accepted', code: 'invite_not_pending' }, { status: 409 });
+    const all = ['inv_live', 'inv_live2', 'inv_live3'].map((id) => `DELETE /v1/auth/orgs/invites/${id}`);
+
+    test('revokes them all, and says how many', async () => {
+      const r = await pt('invites', 'revoke', 'new@example.com', '--yes');
+      expect(r.code).toBe(0);
+      expect(r.err).toContain('revoked 3 pending invitations of new@example.com');
+      expect(writes()).toEqual(all);
+    });
+
+    test('goes on after one that is no longer pending, reports both counts, and exits 1', async () => {
+      answers[all[1]!] = gone;
+      const r = await pt('invites', 'revoke', 'new@example.com', '--yes');
+      expect(r.code).toBe(1);
+      expect(r.err).toContain('revoked 2 of 3 pending invitations of new@example.com; not revoked: member: (409) invite already accepted [invite_not_pending]');
+      expect(writes()).toEqual(all);
+      const json = await pt('invites', 'revoke', 'new@example.com', '--yes', '-o', 'json');
+      expect(json.code).toBe(1);
+      expect(JSON.parse(json.out)).toEqual({ ok: false, revoked: 2, failed: [{ role: 'member', error: '(409) invite already accepted [invite_not_pending]' }] });
+      expect(r.out + r.err + json.out + json.err).not.toContain('inv_');
+    });
+
+    test('asks once on a terminal, with how many and the role of each', async () => {
+      let shown = '', answered = false;
+      const proc = Bun.spawn([process.execPath, MAIN, 'member', 'invites', 'revoke', 'new@example.com'], {
+        env: { ...env(), TERM: 'xterm' },
+        terminal: {
+          cols: 200, rows: 24,
+          data(t: any, bytes: Uint8Array) {
+            shown += Buffer.from(bytes).toString();
+            if (!answered && shown.includes('[y/N]')) { answered = true; t.write('n\r'); }
+          },
+        },
+      } as any);
+      expect(await proc.exited).toBe(1);
+      expect(shown).toContain('revoke 3 pending invitations of new@example.com (admin, member, member)?');
+      expect(writes()).toEqual([]);
+    });
   });
 
   test('--debug, and a refusal that repeats the path, do not show the id', async () => {
@@ -290,6 +334,30 @@ describe("an invitation's id in what the client prints", () => {
       expect(r.message).toBe(`a key cannot access ${full.slice(0, -path.length)}${hidden}, nor ${hidden}/decline`);
       expect(r.log).toContain(`DELETE ${base.replace(/\/$/, '')}${hidden}  auth=`);
     }
+  });
+
+  test('is hidden on the shorter route that is redirected to that one', async () => {
+    const r = await calls('https://api.test/gateway', '/v1/orgs/invites/inv_live', Response.json({ error: 'no DELETE /gateway/v1/orgs/invites/inv_live, nor /v1/auth/orgs/invites/inv_live' }, { status: 404 }));
+    expect(r.message).toBe('no DELETE /gateway/v1/orgs/invites/[redacted], nor /v1/auth/orgs/invites/[redacted]');
+    expect(r.log).toContain('DELETE https://api.test/gateway/v1/orgs/invites/[redacted]  auth=');
+    const accept = await calls('https://api.test', '/v1/orgs/invites/accept', Response.json({}), { code: 'inv_live' });
+    expect(accept.log).toContain('/v1/orgs/invites/accept  auth=');
+    expect(accept.log).toContain('body={"code":"[redacted]"}');
+  });
+
+  test('is hidden in a URL-encoded path, and in the status text', async () => {
+    const path = '/v1/auth/orgs/invites/inv_live', url = `https://api.test${path}?x=1`;
+    for (const said of [encodeURIComponent(url), encodeURIComponent(encodeURIComponent(url)), encodeURIComponent(url).toLowerCase(), url.replace('auth', '%61uth')]) {
+      const r = await calls('https://api.test', path, Response.json({ error: `cannot reach ${said} now` }, { status: 502 }));
+      expect(r.message, said).toBe(`cannot reach ${said.replace('inv_live', '[redacted]')} now`);
+      const text = await calls('https://api.test', path, new Response('', { status: 502, statusText: `cannot reach ${said}` }));
+      expect(text.message + text.log, said).not.toContain('inv_live');
+      expect(text.log, said).toContain('← 502 cannot reach ');
+    }
+    const typed = await calls('https://api.test', '/v1/%61uth/orgs/invites/inv_live', Response.json({}));
+    expect(typed.log).not.toContain('inv_live');
+    const received = await calls('https://api.test', '/v1/auth/orgs/invites/received', Response.json({ error: `no ${encodeURIComponent('/v1/orgs/invites/received/count')}` }, { status: 404 }));
+    expect(received.log + received.message).not.toContain('[redacted]');
   });
 
   test('is hidden in the body that accepts it, in that request only', async () => {

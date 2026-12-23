@@ -47,10 +47,17 @@ const redact = (t?: string) => (t ? t.slice(0, 12) + '…' : '(none)');
 // size is logged.
 const REDACTED = '[redacted]';
 
+/** A pattern for `text` in a path, plain or with any of its characters URL-encoded, once or more. */
+const inPath = (text: string) => [...text].map((c) => `(?:${c}|%(?:25)*${c.charCodeAt(0).toString(16)})`).join('');
+/** Where the API serves invitations, behind whatever prefix: /v1/orgs is redirected to /v1/auth/orgs. */
+const INVITES = `${inPath('/v1')}(?:${inPath('/auth')})?${inPath('/orgs/invites')}(?:${inPath('/')})+`;
+// What follows is one segment: up to a plain delimiter, or an encoded / ? # " ' or space when it is not the first.
+const INVITE_ID = new RegExp(`(${INVITES})(?!(?:${inPath('received')}|${inPath('accept')})(?![\\w-]))[^/?#\\s"'\`<>()[\\],;](?:(?!%(?:25)*(?:2f|3f|23|22|27|20))[^/?#\\s"'\`<>()[\\],;])*`, 'gi');
+const ACCEPTS_INVITE = new RegExp(`${INVITES}${inPath('accept')}/*$`, 'i');
+
 /** Takes the id of an invitation out of any path in `s`: the id is the code that accepts the invitation, and what a
- *  server or fetch says can repeat the path, behind whatever prefix the API is served at. */
-const hideInviteIds = (s: string) => s.replace(/(\/v1\/auth\/orgs\/invites\/)(?!(?:received|accept)\b(?!-))[^/?#\s"'`<>()[\],;]+/g, `$1${REDACTED}`);
-const ACCEPTS_INVITE = /\/v1\/auth\/orgs\/invites\/accept\/?$/;
+ *  server, a proxy or fetch says can repeat the path. */
+const hideInviteIds = (s: string) => s.replace(INVITE_ID, `$1${REDACTED}`);
 const ENV_MAP_KEYS = new Set(['env', 'envs', 'envvars', 'runtimeenv', 'environment']);
 const SECRET_KEY = /token|secret|password|passwd|passphrase|apikey|privatekey|accesskey|credential|cookie|authorization/;
 const IDENTIFIER_KEY = /(id|ids|name|names)$/;
@@ -166,7 +173,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
       if (debug) process.stderr.write(`\x1b[2m[debug] ← 429, retry ${attempt + 1}/${RATE_LIMIT_RETRIES} in ${wait}ms\x1b[0m\n`);
       await sleep(wait);
     }
-    if (debug) process.stderr.write(`\x1b[2m[debug] ← ${res.status} ${res.statusText} (${Date.now() - t0}ms)\x1b[0m\n`);
+    if (debug) process.stderr.write(`\x1b[2m[debug] ← ${res.status} ${hideInviteIds(res.statusText)} (${Date.now() - t0}ms)\x1b[0m\n`);
 
     if (o.raw === 'response') {
       if (!res.ok) {
