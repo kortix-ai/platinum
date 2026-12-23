@@ -1,38 +1,25 @@
-// The `pt browser` commands whose line is read strictly (../flags.ts), as `pt app` is: a flag they do not declare, or a
-// word too many, is refused before anything is sent. The others go through citty (main.ts).
-import type { CommandDef } from 'citty';
-import { listing, readCommand, readStrict, type FlagDefs, type Typed } from '../flags';
+// `pt browser …` is read strictly (../flags.ts), as `pt app` is: a flag its command does not declare, or a word too many,
+// is refused before anything is sent. A password in the wrong place looks like any other word, so what is refused here is
+// never repeated: not a word, nor a flag that is not declared.
+import { defineCommand, type CommandDef } from 'citty';
+import { listing, readStrict, Unexpected, type Typed } from '../flags';
 import { CliError } from '../context';
-import { GLOBAL_ARGS } from '../util';
-import { browserCommand, create } from './browser';
+import { browserCommand } from './browser';
 import { browserCredentialCommand } from './browserCredential';
 import { browserEventsCommand } from './browserEvents';
 import { browserExtensionCommand } from './browserExtension';
-import { refuseTypedSecret } from './browserTypedSecret';
 
-const STRICT: Record<string, CommandDef<any>> = { create, extension: browserExtensionCommand, credential: browserCredentialCommand };
+const commands: Record<string, CommandDef<any>> = { ...(browserCommand.subCommands as Record<string, CommandDef<any>>), events: browserEventsCommand, extension: browserExtensionCommand, credential: browserCredentialCommand };
+const top = defineCommand({ meta: browserCommand.meta, subCommands: commands });
 
-/** These in the list of `pt browser`'s commands (../flags.ts). */
-export const strictListings = Object.fromEntries(Object.entries(STRICT).map(([name, cmd]) => [name, listing(`browser ${name}`, cmd)]));
+/** Its place in the list of `pt`'s commands (main.ts). */
+export const browserListing = listing('browser', top);
 
-/** Every flag of `pt browser`, by name. */
-const flagsUnder = (cmd: CommandDef<any>): string[] => [...Object.keys(cmd.args ?? {}), ...Object.values((cmd.subCommands ?? {}) as Record<string, CommandDef<any>>).flatMap(flagsUnder)];
-
-/** The command a line names, ready to run; null when it is not one of these. */
+/** The command a line names, ready to run; null when it is not `pt browser`'s. */
 export function readBrowser(words: string[], others: string[]): Typed | null {
-  const top = { meta: browserCommand.meta, subCommands: STRICT }, dd = words.indexOf('--'), line = dd < 0 ? words : words.slice(0, dd);
-  // Asked for usage, the reader says which command a line names and leaves its flags unread.
-  const named = (n: number, of: CommandDef<any>) => readCommand([...line.slice(0, n), '--help'], 'browser', of, others, GLOBAL_ARGS);
-  if (!named(line.length, { meta: browserCommand.meta })) return null;
-  refuseTypedSecret(line, new Set([browserCommand, browserEventsCommand, top].flatMap(flagsUnder)), (n) => {
-    const at = named(n, top);
-    return at?.path[2] === 'credential' && at.path.length === 4 ? at.cmd.args as FlagDefs : null;
-  });
-  if (!words.some((w) => Object.hasOwn(STRICT, w))) return null;
-  const t = readStrict(words, 'browser', top, others);
-  // A word after a flag in front of the command can be that flag's value, and citty would repeat it as an unknown command.
-  if (t?.path.length === 2 && /^-(?!h$|-help$)/.test(line[line.indexOf('browser') + 1] ?? '')) {
-    throw new CliError('a flag is in the wrong place', 'flags go after the command: pt browser COMMAND …');
+  try { return readStrict(words, 'browser', top, others); } catch (e) {
+    if (!(e instanceof Unexpected)) throw e;
+    const secret = words.includes('credential') ? 'a password or a TOTP secret is never typed on the command line: it is asked for, or read from a pipe. If you just typed one, take it out of your shell history and change it' : undefined;
+    throw new CliError(e.plain, [e.hint, secret].filter(Boolean).join('; '));
   }
-  return t && t.path.length > 2 ? t : null;
 }

@@ -13,7 +13,7 @@ const COLS: Column[] = [
 
 const ID = { type: 'positional', required: true, description: 'Browser id (brw_…)' } as const;
 const METADATA = { type: 'string', repeatable: true, description: 'A tag key=value. Repeatable' } as const;
-const METADATA_FILTER = { type: 'string', description: 'Only rows tagged key=value. Repeatable (all must match)' } as const;
+const METADATA_FILTER = { type: 'string', repeatable: true, description: 'Only rows tagged key=value. Repeatable (all must match)' } as const;
 
 /** `--metadata k=v`, repeatable: citty gives a string for one and an array for several. */
 export function metadataPairs(v: unknown): Record<string, string> | undefined {
@@ -103,7 +103,7 @@ export function listArg(flag: string, v: unknown): string[] {
   return items;
 }
 /** Its line is read strictly (browserStrict.ts): a mistyped flag would start a browser without what it asks for. */
-export const create = defineCommand({
+const create = defineCommand({
   meta: { name: 'create', description: 'Create a browser and print its CDP URL (a credential).' },
   args: {
     ...GLOBAL_ARGS,

@@ -105,10 +105,10 @@ describe('pt browser credential', () => {
       [['list', '--limit', '201'], '', 'from 1 to 200'],
       [[...create, '--username', '--totp'], 'DUMMY', '--username needs a value'], [['create', 'shop', '--origin', ','], 'DUMMY', '--origin has an empty place'], [['update', 'shop', '--origin', 'https://a.example,,https://b.example'], '', '--origin has an empty place'],
       [['update', '--password', 'DUMMY'], '', 'never typed on the command line'], [['create', 'shop', 'DUMMY', '--origin', 'https://a.example'], 'DUMMY', 'too many words'],
-      [['create', 'shop'], 'DUMMY', '--origin is missing'], [[...create, '--user', 'DUMMY'], 'DUMMY', 'unknown flag --user'], [[...create, '--username', 'a', '--username', 'DUMMY'], 'DUMMY', 'more than once'],
-      [['rm', 'shop', '-dry-run'], '', 'unknown flag -d'], [['rm', 'shop', '--dry-run'], '', 'unknown flag --dry-run'], [['rm', 'shop', 'shop2'], '', 'too many words'], [['rm', 'shop', '-o', 'xml'], '', 'not table, json or yaml'],
-      [['update', 'shop', '--clear-totp=maybe'], '', 'never typed on the command line'], [['update', 'shop', '--clear-login'], '', 'unknown flag --clear-login'],
-      [['list', '--limit', '0x10'], '', '--limit must be a whole number'], [['list', '--limt', '5'], '', 'unknown flag --limt'],
+      [['create', 'shop'], 'DUMMY', '--origin is missing'], [[...create, '--user', 'DUMMY'], 'DUMMY', 'unknown flag'], [[...create, '--username', 'a', '--username', 'DUMMY'], 'DUMMY', 'more than once'],
+      [['rm', 'shop', '-dry-run'], '', 'unknown flag'], [['rm', 'shop', '--dry-run'], '', 'unknown flag'], [['rm', 'shop', 'shop2'], '', 'too many words'], [['rm', 'shop', '-o', 'xml'], '', 'not table, json or yaml'],
+      [['update', 'shop', '--clear-totp=maybe'], '', 'never typed on the command line'], [['update', 'shop', '--clear-login'], '', 'unknown flag'],
+      [['list', '--limit', '0x10'], '', '--limit must be a whole number'], [['list', '--limt', '5'], '', 'unknown flag'],
       [['update', 'shop'], 'DUMMY', 'nothing to update'], [['update', 'shop', '--totp', '--clear-totp'], 'DUMMY', 'cannot be used together'],
     ];
     const got = await Promise.all(refused.map(async ([args, stdin, says]) => {
@@ -165,30 +165,34 @@ describe('pt browser credential', () => {
     expect(seen.at(-1)).toEqual({ method: 'DELETE', path: `${ROOT}/${BCR}` });
   }, 30_000);
 
-  test('a secret typed anywhere on a pt browser line is refused with one message, and is not repeated', async () => {
-    const said = 'a password or a TOTP secret is never typed on the command line';
-    const flags = ['--password', '-password', '--PASSWORD', '--passwd', '--pass', '--pas', '--pwd', '--pswd', '--pasword', '--passowrd', '--psswrd', '--no-password', '--new-password', '--totp', '-totp', '--topt', '--totpp', '--totp-secret', '--totpSecret', '--otp', '--secret', '--value', '--clear-totp', '-p', '-t'];
-    const lines = [
-      ...flags.flatMap((f) => [
-        ['browser', f, 'DUMMY', 'credential', 'update', 'shop', '--help'], ['browser', 'credential', f, 'DUMMY', 'update', 'shop', '--help'], ['browser', 'credential', 'update', 'shop', f, 'DUMMY'],
-        ['browser', 'credential', 'update', 'shop', f, '--DUMMY'], ['browser', 'credential', 'update', 'shop', `${f}=DUMMY`, '--help'], [f, 'DUMMY', 'browser', 'credential', 'update', 'shop'],
-      ]),
-      ...['--password', '--totp'].flatMap((f) => [
-        ['browser', 'credential', 'update', 'shop', f, '--no-DUMMY'], ['browser', 'credential', 'update', 'shop', f, '-DUMMY'], ['browser', 'credential', 'update', 'shop', f, '--no-username'], ['browser', 'credential', 'update', 'shop', '--name', 'x', f, 'DUMMY', '--help'],
-        ['browser', 'credential', 'DUMMY', f, 'x', '--help'], ['browser', 'extension', 'rm', 'x', f, 'DUMMY'], ['browser', 'get', 'x', f, 'DUMMY'], ['browser', 'list', `${f}=DUMMY`], ['browser', f, 'DUMMY', 'list', '--help'], ['--debug', 'browser', f, 'DUMMY', 'create'],
-        ['browser', 'credential', 'rm', 'shop', f, 'DUMMY', '--yes'], ['browser', 'credential', 'list', f, '--limit', 'DUMMY'],
-      ]),
-      ['browser', 'credential', 'update', 'shop', '-pDUMMY'], ['browser', 'credential', 'update', 'shop', '-qp', 'DUMMY'],
+  test('a word in the wrong place of a pt browser line is not repeated, whatever is in front of it, and nothing is sent', async () => {
+    const typed = [
+      ...['--password', '--totp', '--top', '--zzz', '-p'].flatMap((f) => [[f, 'DUMMY'], [`${f}=DUMMY`], [f, '--DUMMY']]), ['DUMMY'], ['--DUMMY'], ['-DUMMY'],
     ];
+    const commands = [['browser', 'credential', 'update', 'shop'], ['browser', 'list'], ['browser', 'get', 'x']];
+    // At every place on the line, and with --help first too. A bare word before `browser` makes it another command's line.
+    const lines = commands.flatMap((c) => typed.flatMap((t) => [...c.keys(), c.length].filter((at) => at > 0 || t[0] !== 'DUMMY').flatMap((at) => {
+      const words = [...c.slice(0, at), ...t, ...c.slice(at), '--debug'], b = words.indexOf('browser') + 1;
+      return [words, [...words.slice(0, b), '--help', ...words.slice(b)]];
+    })));
     const got: unknown[] = [];
-    for (let i = 0; i < lines.length; i += 12) got.push(...await Promise.all(lines.slice(i, i + 12).map(async (words) => { const r = await any([...words, ...(words.includes('--debug') ? [] : ['--debug'])]); return [words, r.code, r.all.includes(said), r.all.includes('DUMMY')]; })));
-    expect(got).toEqual(lines.map((words) => [words, 1, true, false]));
-    // A flag that is nothing like one of these: its value is not taken for a command, and so is not repeated either.
-    for (const words of [['browser', '--zzz', 'DUMMY', 'credential', 'update', 'shop'], ['browser', 'credential', '--zzz', 'DUMMY', 'update', 'shop'], ['browser', 'credential', 'update', 'shop', '--zzz', 'DUMMY']]) {
-      for (const help of [[], ['--help']]) expect((await any([...words, ...help])).all).not.toContain('DUMMY');
-    }
+    for (let i = 0; i < lines.length; i += 12) got.push(...await Promise.all(lines.slice(i, i + 12).map(async (words) => { const r = await any(words); return [words, words.includes('--help') || r.code, r.all.includes('DUMMY')]; })));
+    expect(got).toEqual(lines.map((words) => [words, words.includes('--help') || 1, false]));
     expect(seen).toEqual([]);
-  }, 60_000);
+  }, 120_000);
+
+  test('an unknown pt browser command is answered with the ones there are', async () => {
+    expect((await any(['browser', 'DUMMY'])).all).toMatch(/unknown pt browser command\n.*one of list, ls, create, get, .*credential/);
+    expect((await any(['browser', 'credential', 'updat'])).all).toMatch(/unknown pt browser credential command\n.*did you mean pt browser credential update\?/);
+  });
+
+  test('flags every command has go beside --password in either order, and --metadata repeats', async () => {
+    for (const args of [['--password', '--no-debug'], ['--no-debug', '--password']]) expect((await pt(['update', 'shop', ...args], PASSWORD)).code).toBe(0);
+    expect(seen.filter((s) => s.method === 'PATCH').map((s) => s.body)).toEqual([{ password: PASSWORD }, { password: PASSWORD }]);
+    seen.length = 0;
+    await any(['browser', 'list', '--metadata', 'a=1', '--metadata', 'b=2']);
+    expect(seen[0]?.path).toBe('/v1/browsers?metadata%5Ba%5D=1&metadata%5Bb%5D=2');
+  });
 
   test('no flag of pt browser, and no other command, is taken for a secret', async () => {
     const said = 'never typed on the command line';

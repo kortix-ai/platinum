@@ -90,7 +90,7 @@ def cli_extension(ctx):
         if eid not in [r["id"] for r in _json(ctx, cli, "extension", "list", "--limit", "200")["rows"]]:
             raise Fail(f"the list has no {eid} after its upload")
         code, _, err = _pt(ctx, cli, "extension", "rm", eid, "--yes", "--forse")
-        if not code or "unknown flag --forse" not in err:
+        if not code or "unknown flag" not in err:
             raise Fail(f"rm with an unknown flag exited {code}: {err[:200]}")
         if _json(ctx, cli, "extension", "get", eid).get("name") != name:
             raise Fail(f"get does not show the name {name}")
@@ -125,14 +125,11 @@ def cli_credential(ctx):
         code, b, _ = ctx.req("GET", "/v1/browsers/credentials?limit=1", retry_503=False)
         if code == 404 and isinstance(b, dict) and b.get("code") == "credentials_not_enabled":
             raise Skip("saved logins are not enabled for this target's organization (limits.org_overrides[org].credentials)")
-        name, cid, lost = f["name"], None, False
+        # A create can fail here and still have saved the login. It is found by its login URL, which no login but this run's has.
+        name, cid, mark = f["name"], None, f"{SITE}/?giga={os.urandom(16).hex()}"
         try:
-            try:
-                made = _json(ctx, cli, "credential", "create", name, "--origin", SITE, "--username", f["username"], "--totp",
-                             stdin=f"{f['password']}\n{f['totp_secret']}")
-            except subprocess.TimeoutExpired:
-                lost = True   # it may have been made: only then is it looked for by its random name
-                raise
+            made = _json(ctx, cli, "credential", "create", name, "--origin", SITE, "--login-url", mark, "--username", f["username"], "--totp",
+                         stdin=f"{f['password']}\n{f['totp_secret']}")
             cid = made["id"]
             read = _json(ctx, cli, "credential", "get", name)
             changed = _json(ctx, cli, "credential", "update", cid, "--clear-totp", "--clear-username")
@@ -146,7 +143,7 @@ def cli_credential(ctx):
                 raise Fail(f"{cid} is still there after rm")
             ctx.metric("cli_credential_commands_worked", 5)
         finally:
-            _delete(ctx, lambda: [f"/v1/browsers/credentials/{r['id']}" for r in _all(ctx, "/v1/browsers/credentials") if r["name"] == name] if lost else [],
+            _delete(ctx, lambda: [f"/v1/browsers/credentials/{r['id']}" for r in _all(ctx, "/v1/browsers/credentials") if r["login_url"] == mark],
                     [f"/v1/browsers/credentials/{cid}"] if cid else [])
 
 
@@ -176,7 +173,7 @@ def cli_create_extension(ctx):
             code, _, err = create("--extention", eid)
             started = len(set(known + tagged()))
             ctx.metric("cli_browsers_started_by_a_mistyped_line", started)
-            if not code or started or "unknown flag --extention" not in err:
+            if not code or started or "unknown flag" not in err:
                 raise Fail(f"create with an unknown flag exited {code} and started {started} browser(s): {err[:200]}")
             code, made, err = create("--extension", eid)
             if code:

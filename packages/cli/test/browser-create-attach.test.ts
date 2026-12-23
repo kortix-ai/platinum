@@ -22,8 +22,8 @@ test('create sends the extensions and credentials it names, comma-separated or r
     for (const flag of ['extension', 'credential']) for (const v of [',', 'bex_1,,bex_2', 'bex_1,', ' ']) expect(await create(`--${flag}`, v)).toEqual([1, expect.stringContaining(`--${flag} has an empty place in its list`)]);
     // A line that is not read whole starts nothing.
     for (const [args, says] of [
-      [['--extensions', 'bex_1'], 'unknown flag --extensions'], [['--credentials', 'shop'], 'unknown flag --credentials'], [['--extension'], '--extension needs a value'],
-      [['shop'], 'too many words'], [['--record=maybe'], '--record is on or off'], [['--name', 'a', '--name', 'b'], 'more than once'], [['-dry-run'], 'unknown flag -d'],
+      [['--extensions', 'bex_1'], 'unknown flag'], [['--credentials', 'shop'], 'unknown flag'], [['--extension'], '--extension needs a value'],
+      [['shop'], 'too many words'], [['--record=maybe'], '--record is on or off'], [['--name', 'a', '--name', 'b'], 'more than once'], [['-dry-run'], 'unknown flag'],
       [['--idle-timeout', '0x10'], '--idle-timeout must be a whole number'], [['--max-duration', '1e2'], '--max-duration must be a whole number'],
       [['--captcha-max-solves', '5'], '--captcha-max-solves needs --captcha'], [['--captcha-max-spend', 'x'], '--captcha-max-spend needs --captcha'],
       [['--captcha', 'auto', '--captcha-max-solves', '1e2'], 'must be a positive whole number'], [['--captcha', 'auto', '--captcha-max-spend', '0x1'], 'must be a positive number of USD'],

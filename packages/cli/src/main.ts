@@ -12,7 +12,6 @@ import { VERSION } from './version';
 import { updateCheck } from './update';
 import { fail } from './util';
 import { CliError } from './context';
-import { levenshtein } from './distance';
 import { paint } from './output';
 import { initCommand } from './commands/init';
 import { loginCommand, logoutCommand } from './commands/login';
@@ -28,9 +27,7 @@ import { appListing, readApp } from './commands/app';
 import { keyCommand } from './commands/key';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
-import { browserCommand } from './commands/browser';
-import { browserEventsCommand } from './commands/browserEvents';
-import { readBrowser, strictListings } from './commands/browserStrict';
+import { browserListing, readBrowser } from './commands/browserStrict';
 import { runnerCommand } from './commands/runner';
 import { authCommand } from './commands/auth';
 import { billingListing, readBilling } from './commands/billing';
@@ -60,12 +57,11 @@ const main = defineCommand({
     template: templateCommand,
     worker: workerCommand,
     regions: regionsCommand,
-    app: appListing,   // for the list of commands; `pt app …` and `pt billing …` are runStrict's, below
+    app: appListing,   // for the list of commands; `pt app …`, `pt billing …` and `pt browser …` are runStrict's, below
     key: keyCommand,
     secret: secretCommand,
     webhook: webhookCommand,
-    // `pt browser events` (commands/browserEvents.ts) and those runStrict reads (commands/browserStrict.ts) beside the commands in commands/browser.ts.
-    browser: { ...browserCommand, subCommands: { ...(browserCommand.subCommands as Record<string, CommandDef<any>>), events: browserEventsCommand, ...strictListings } },
+    browser: browserListing,
     runner: runnerCommand,
     auth: authCommand,
     billing: billingListing,
@@ -214,6 +210,16 @@ function walk(rawArgs: string[]): Walked {
   }
 }
 
+function levenshtein(a: string, b: string): number {
+  const m = a.length, n = b.length;
+  const d = Array.from({ length: m + 1 }, (_, i) => [i, ...Array(n).fill(0)]);
+  for (let j = 1; j <= n; j++) d[0][j] = j;
+  for (let i = 1; i <= m; i++) for (let j = 1; j <= n; j++) {
+    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  }
+  return d[m][n];
+}
+
 function unknownCommand(w: Walked): never {
   const here = w.path.join(' ');
   const subs = Object.keys((w.cmd as any).subCommands ?? {});
@@ -222,8 +228,11 @@ function unknownCommand(w: Walked): never {
     .filter(([, d]) => d <= 2)
     .sort((a, b) => a[1] - b[1])
     .map(([s]) => s);
-  process.stderr.write(paint.red('✗ ') + `unknown command "${w.badToken}" for "${here}"\n`);
+  // Under `pt browser` the word can be a secret in the wrong place (commands/browserStrict.ts): it is not repeated.
+  const plain = w.path[1] === 'browser';
+  process.stderr.write(paint.red('✗ ') + (plain ? `unknown ${here} command` : `unknown command "${w.badToken}" for "${here}"`) + '\n');
   if (near.length) process.stderr.write('  ' + paint.dim('→ did you mean ') + near.map((s) => paint.cyan(`${here} ${s}`)).join(paint.dim(' or ')) + paint.dim('?') + '\n');
+  else if (plain) process.stderr.write('  ' + paint.dim('→ one of ') + subs.join(', ') + '\n');
   process.stderr.write('  ' + paint.dim(`→ run \`${here} --help\` for the full command list`) + '\n');
   process.exit(1);
 }
@@ -269,7 +278,7 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   throw e;
 });
 
-/** `pt app …`, `pt billing …` and some of `pt browser …` are read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
+/** `pt app …`, `pt billing …` and `pt browser …` are read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
 async function runStrict(): Promise<boolean> {
   try {
     const others = Object.keys(main.subCommands as object), t = readApp(argv, others) ?? readBilling(argv, others) ?? readBrowser(argv, others);
