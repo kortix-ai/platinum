@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-runner-tests",
   "pr": 4868,
-  "commit": "8bd9dfe4f0eb66753f75140d4212368a8802f3f0",
+  "commit": "a29e6884a2433a43712e0985dd4da822d6bcae68",
   "claim": "pt runner tests lists 1 flaky and 1 quarantined test of a mock API and marks a test by its id. Dev has recorded no test result.",
   "metrics": [
     {
@@ -35,10 +35,10 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "8bd9dfe4f0eb66753f75140d4212368a8802f3f0",
+      "commit": "a29e6884a2433a43712e0985dd4da822d6bcae68",
       "result": "pass",
       "detail": "Dev has 0 recorded tests: the counts and both lists were empty, equal to the API's own answers",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_tests, run 20261223T114320-38018a"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_tests, run 20261223T123812-c52e26"
     }
   ],
   "not_measured": [
