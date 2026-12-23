@@ -30,6 +30,8 @@
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
 - `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
   one, counted from now.
+- `pt billing auto-topup` shows auto top-up. `--threshold USD --target USD` turns it on after saying what the saved card can be
+  charged and asking (`--yes` in a script), and `--off` turns it off.
 - `pt vol mount NAME DIR` mounts a volume as a folder on this machine (Linux: FUSE; macOS: the built-in NFS
   client, no kernel extension), and `pt vol unmount DIR` unmounts it once pending writes are saved. A shared volume
   mounts read-write and shows other machines' changes within seconds; a block volume, `--at REF` or a read-only key
