@@ -60,3 +60,17 @@ test('ps takes a name, and passes on why the API refused', async () => {
   expect([r.code, r.out]).toEqual([1, '']);
   expect(r.err).toContain('(409) sandbox not running [sandbox_not_running]');
 }, 30_000);
+
+test('ps refuses a flag or a word it does not know, before it asks', async () => {
+  for (const [words, why] of [[[SBX, '--process', 'p_1'], 'unknown flag --process'], [[SBX, '-xyz'], 'unknown flag -x'], [[SBX, 'more'], 'too many words'], [[SBX, '--quiet=no'], '--quiet is on or off'], [[SBX, '-o', 'xml'], '--output is not table, json or yaml'], [[], 'ID is missing']] as const) {
+    const r = await pt('ps', ...words);
+    expect([words, r.code, r.out, r.err.includes(why)]).toEqual([words, 1, '', true]);
+  }
+  expect(calls).toEqual([]);
+}, 30_000);
+
+test('a sandbox command that only has ps among its words is still the command it names', async () => {
+  answers[`/v1/sandboxes/${SBX}/exec`] = { body: { result: { ok: true, stdout: 'ran\n', stderr: '', exit_code: 0 } } };
+  for (const line of [['ps'], ['--', 'ps', '-aux', '--help-me']]) expect((await pt('exec', SBX, ...line)).out).toBe('ran\n');
+  expect((await pt('ps', '--help')).out).toContain('pt sandbox ps');
+}, 30_000);

@@ -7,6 +7,8 @@ import { render, paint, termSafe, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { ApiError } from '../client';
+import type { Typed } from '../flags';
+import { readStrict } from '../strict';
 import { resolveSandboxId } from '../resolve';
 import { mountHandle, repeated, reportCommit, volumeFlagsToMap } from './volume';
 
@@ -941,6 +943,9 @@ const ps = defineCommand({
   }, { resourceIds: false }),
 });
 
+/** Read strictly (../strict.ts): citty drops a flag it does not know, so `ps ID --process H` listed them all. */
+const strict = { ps };
+
 // The state each lifecycle verb settles in. The API waits for it server-side
 // (`wait_for_state`, as create does for running); archive has no wait.
 const LIFECYCLE_TARGET: Record<string, string> = { stop: 'stopped', pause: 'stopped', start: 'running', resume: 'running' };
@@ -1316,10 +1321,17 @@ export const sandboxCommand = defineCommand({
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
-    fork, clone, resize, metrics, events, ps, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
+    fork, clone, resize, metrics, events, ...strict, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     archive: lifecycle('archive', 'archive', 'archived'),
     rm, delete: rm,
   },
 });
+
+/** The strict `pt sandbox` command a line names, ready to run; null when citty is to read the line. */
+export function readSandbox(words: string[], others: string[]): Typed | null {
+  if (!words.some((w) => Object.hasOwn(strict, w))) return null;
+  const t = readStrict('sandbox', { meta: sandboxCommand.meta, subCommands: strict }, words, others);
+  return t && t.path.length > 2 ? t : null;
+}
