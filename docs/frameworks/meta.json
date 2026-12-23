@@ -8,8 +8,10 @@
     "browser-use",
     "deepagents",
     "hermes-agent",
+    "inspect-ai",
     "mastra",
     "openai-agents",
-    "pydantic-ai"
+    "pydantic-ai",
+    "smolagents"
   ]
 }

@@ -22,6 +22,8 @@ Optional extras run other frameworks' agent tools in a sandbox:
 | LangChain Deep Agents | `pip install 'platinum-sdk[deepagents]'` | [LangChain Deep Agents](../frameworks/deepagents.md) |
 | Pydantic AI | `pip install 'platinum-sdk[pydantic-ai]'` | [Pydantic AI](../frameworks/pydantic-ai.md) |
 | Google ADK | `pip install 'platinum-sdk[adk]'` | [Google ADK](../frameworks/adk.md) |
+| Inspect AI | `pip install 'platinum-sdk[inspect-ai]'` | [Inspect AI](../frameworks/inspect-ai.md) |
+| smolagents | `pip install 'platinum-sdk[smolagents]'` | [smolagents](../frameworks/smolagents.md) |
 
 ## Create a client
 
