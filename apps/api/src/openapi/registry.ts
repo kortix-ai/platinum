@@ -3279,7 +3279,7 @@ const UNAVAILABLE_REGIONS: JSON = { 'x-pt-unavailable-regions': {
 } };
 
 // ── response headers: "METHOD path" -> { status -> { header -> OpenAPI header object } } ──
-export const RESPONSE_HEADERS: Record<string, Record<string, JSON>> = {
+const RESPONSE_HEADERS: Record<string, Record<string, JSON>> = {
   'GET /v1/browsers': { '200': UNAVAILABLE_REGIONS },
   'GET /v1/sandboxes': { '200': UNAVAILABLE_REGIONS },
 };
@@ -4293,3 +4293,14 @@ RESPONSES['POST /v1/auth/oidc/exchange'] = {
     required: ['api_key', 'key_id', 'expires_at', 'org_id', 'scopes', 'trust_id'],
   },
 };
+
+/** The documented responses of "METHOD path", for the live document and the committed codegen spec alike. */
+export function documentedResponses(key: string): Record<string, unknown> {
+  const registered = RESPONSES[key];
+  if (!registered) return { '200': { description: 'OK' } };
+  return Object.fromEntries(Object.entries(registered).map(([status, schema]) => {
+    const headers = RESPONSE_HEADERS[key]?.[status];
+    const mediaType = RESPONSE_MEDIA_TYPES[key]?.[status] ?? 'application/json';
+    return [status, { description: 'OK', ...(headers ? { headers } : {}), content: { [mediaType]: { schema } } }];
+  }));
+}

@@ -62,4 +62,7 @@ dbTest('the answer with a region down is the documented one, in both shapes', as
     }
   }
   expect(ok.headers['x-pt-unavailable-regions'].schema).toEqual({ type: 'string' });
+  // The committed spec, which the SDK types come from, says the same.
+  const committed = await Bun.file(new URL('../openapi.codegen.json', import.meta.url)).json();
+  expect(committed.paths['/v1/sandboxes'].get.responses['200']).toEqual(ok);
 });
