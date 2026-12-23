@@ -24,6 +24,8 @@ test('create sends the extensions and credentials it names, comma-separated or r
     for (const [args, says] of [
       [['--extensions', 'bex_1'], 'unknown flag --extensions'], [['--credentials', 'shop'], 'unknown flag --credentials'], [['--extension'], '--extension needs a value'],
       [['shop'], 'too many words'], [['--record=maybe'], '--record is on or off'], [['--name', 'a', '--name', 'b'], 'more than once'], [['-dry-run'], 'unknown flag -d'],
+      [['--idle-timeout', '0x10'], '--idle-timeout must be a whole number'], [['--max-duration', '1e2'], '--max-duration must be a whole number'],
+      [['--captcha', 'auto', '--captcha-max-solves', '1e2'], 'must be a positive whole number'], [['--captcha', 'auto', '--captcha-max-spend', '0x1'], 'must be a positive number of USD'],
     ] as const) expect([args, await create(...args)]).toEqual([args, [1, expect.stringContaining(says)]]);
     expect(sent).toHaveLength(3);
   } finally { server.stop(true); }

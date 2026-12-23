@@ -77,13 +77,13 @@ export function captchaArg(args: { captcha?: unknown; 'captcha-max-solves'?: unk
   if (solve !== 'auto' && solve !== 'manual' && solve !== 'off') throw new CliError('--captcha must be auto, manual or off');
   const out: Record<string, unknown> = { solve };
   if (args['captcha-max-solves'] !== undefined) {
-    const n = Number(args['captcha-max-solves']);
-    if (!Number.isInteger(n) || n < 1) throw new CliError('--captcha-max-solves must be a positive whole number');
+    const n = /^\d+$/.test(String(args['captcha-max-solves'])) ? Number(args['captcha-max-solves']) : 0;
+    if (!Number.isSafeInteger(n) || n < 1) throw new CliError('--captcha-max-solves must be a positive whole number');
     out.max_solves = n;
   }
   if (args['captcha-max-spend'] !== undefined) {
-    const n = Number(args['captcha-max-spend']);
-    if (!(n > 0)) throw new CliError('--captcha-max-spend must be a positive number of USD');
+    const n = /^\d*\.?\d+$/.test(String(args['captcha-max-spend'])) ? Number(args['captcha-max-spend']) : 0;
+    if (!(n > 0 && Number.isFinite(n))) throw new CliError('--captcha-max-spend must be a positive number of USD');
     out.max_spend_usd = n;
   }
   return out;
@@ -145,8 +145,8 @@ export const create = defineCommand({
       if (!body.profile_id) throw new CliError('--persist needs --browser-profile: the profile the browser saves into');
       body.persist = true;
     }
-    if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = Number(args['idle-timeout']);
-    if (args['max-duration'] !== undefined) body.max_duration_minutes = Number(args['max-duration']);
+    if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = wholeNumber('idle-timeout', args['idle-timeout']);
+    if (args['max-duration'] !== undefined) body.max_duration_minutes = wholeNumber('max-duration', args['max-duration']);
     if (args['on-expire'] !== undefined) body.on_expire = args['on-expire'];
     if (args.region) body.region = args.region;
     if (args['cdp-access'] !== undefined) {
