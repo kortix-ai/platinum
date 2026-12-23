@@ -48,7 +48,9 @@
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.
 - `pt app` and `pt billing` take these spellings again: a value after the last letter of a group (`-qo json`), `--no-debug` and
   `--apiUrl=URL` in front of the command, and a flag with its `--no-` form on one line, where the last one counts. The same flag twice with the same
-  value is taken once; two different values are refused.
+  value is taken once; two different values are refused. A group of short flags goes in front of the command too
+  (`pt -qo=json billing limits`).
+- An empty argument (`pt app get ""`) is refused as empty by the commands that read their line strictly.
 - A global flag typed before the command (`pt --profile p runner run ID -- make`) is no longer moved after `--`, where it
   became part of the command.
 

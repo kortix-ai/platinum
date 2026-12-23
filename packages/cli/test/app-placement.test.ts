@@ -13,9 +13,9 @@ const SPELLINGS: { words: string[]; gives?: Record<string, string>; after?: true
   ...[['-o', 'json'], ['-o=json'], ['--output', 'json']].map((words) => ({ words, gives: { output: 'json' } })), { words: ['--output=yaml'], gives: { output: 'yaml' } },
   ...[['-q'], ['--quiet'], ['--quiet=true']].map((words) => ({ words, gives: { quiet: 'true' } })), { words: ['--quiet=false'], gives: { quiet: 'false' } },
   { words: ['-q', 'true'], gives: { quiet: 'true' }, after: true }, { words: ['--apiUrl', 'http://x.test'], gives: { 'api-url': 'x' }, after: true },
-  { words: ['-qo', 'json'], gives: { quiet: 'true', output: 'json' }, after: true }, { words: ['--no-quiet'], gives: { quiet: 'false' }, off: true },
+  ...[['-qo', 'json'], ['-qo=json'], ['-qqo', 'json']].map((words) => ({ words, gives: { quiet: 'true', output: 'json' } })), { words: ['-qq'], gives: { quiet: 'true' } }, { words: ['--no-quiet'], gives: { quiet: 'false' }, off: true },
   { words: ['--no-input'], gives: { 'no-input': 'true' } }, { words: ['--'], gives: {}, after: true },
-  ...[['-ojson'], ['-oq', 'json'], ['--o', 'json'], ['--o=json'], ['--output', 'xml'], ['-o'], ['--profile'], ['--quiet=maybe'], ['--no-q'], ['--json'], ['--bogus'], ['--wait', 'list']].map((words) => ({ words })),
+  ...[['-ojson'], ['-oq', 'json'], ['-qo'], ['-qx'], ['--o', 'json'], ['--o=json'], ['--output', 'xml'], ['-o'], ['--profile'], ['--quiet=maybe'], ['--no-q'], ['--json'], ['--bogus'], ['--wait', 'list']].map((words) => ({ words })),
 ];
 /** Names that are also words of the command line: a misread line acts on the wrong one. */
 const COMMANDS: { words: string[]; sends: string }[] = [
