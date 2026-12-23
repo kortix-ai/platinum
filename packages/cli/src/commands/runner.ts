@@ -27,6 +27,7 @@ import { CliError, type Ctx } from '../context';
 import { openTerminal, execCommand } from './sandbox';
 import { repeated } from './volume';
 import { logs, parseJobRef, runs } from './runnerRuns';
+import { resources, rightsize } from './runnerSize';
 
 export type RunnerVm = { sandbox_id: string | null; job_id: number | string | null; state: string; repo: string; label: string };
 
@@ -331,5 +332,6 @@ export const runnerCommand = defineCommand({
     caches,
     runs,
     logs,
+    resources, rightsize,
   },
 });
