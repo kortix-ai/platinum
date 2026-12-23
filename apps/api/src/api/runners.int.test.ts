@@ -12,6 +12,7 @@ import { runnersRoute } from './runners';
 import { K, loadConfig, setConfig } from '../config';
 import { resetRunnerTokens } from '../runners/github';
 import { reconcileInstallations } from '../runners/service';
+import { handleDelivery } from '../runners/webhooks';
 import { flushAudit } from '../audit';
 
 const pg = intPg();
@@ -377,14 +378,13 @@ dbTest('a grant is taken away only when two reads of a list of several pages agr
     expect((await call(ownerA(), 'PATCH', '/v1/runners/repos/acme/r101', { enabled: false })).status).toBe(200);
     const kept = ['r1:on:linked', 'r2:on:linked', 'r101:off:linked', 'r102:on:linked'];
 
-    // They swap after page 1, and the second read fails: nothing is taken away, and the sync says why.
+    // They swap after page 1, and the second read fails: nothing changes, and the sync says why.
     onAsk = () => { if (++asked === 2) now = after; };
     brokenList = (page) => asked < 2 ? serve(page) : (asked++, json({ message: 'Server Error' }, 500));
     expect([await sync(), asked]).toEqual([1, 3]);
-    expect(await rows()).toEqual(kept);
+    expect(await rows()).toEqual(kept.slice(0, 3));
 
     // The same with a second read that answers.
-    await pg`DELETE FROM runner_repos WHERE org_id = ${orgA} AND repo_id = 102`;
     now = before; brokenList = serve;
     expect([await sync(), asked]).toEqual([0, 4]);
     expect(await rows()).toEqual(kept);
@@ -401,6 +401,48 @@ dbTest('a grant is taken away only when two reads of a list of several pages agr
     expect([await sync(), asked]).toEqual([0, 1]);
     expect(await rows()).toEqual([...settled.slice(0, 3), 'r102:off:-']);
   } finally { brokenList = null; }
+}, 60_000);
+
+dbTest('what a webhook changed while the list was read a second time stays as the webhook left it', async () => {
+  await configure(true);
+  await pg`DELETE FROM runner_repos WHERE org_id = ${orgA}`;
+  await pg`INSERT INTO runner_installations (installation_id, org_id, account_login, link_method) VALUES (7003, ${orgA}, 'labs', 'verified')`;
+  const all = Array.from({ length: 102 }, (_, i) => repo(i + 1, `r${i + 1}`));
+  granted = all.slice(0, 100);
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
+  granted = all;
+  expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).body.errors).toEqual([]);
+  const news = async (event: string, installation: number, payload: object) =>
+    expect(await handleDelivery({ id: `reread-${event}-${installation}-${Math.random()}`, event, payload: { ...payload, installation: { id: installation } } })).toMatchObject({ ok: true, event });
+  // r102 is in neither read. r1 and r2 leave after the first; r3, r4 and r105 change after the second has listed them.
+  const first = all.slice(0, 101), second = all.slice(2, 101).concat([repo(103, 'r103'), repo(104, 'r104')]);
+  let asked = 0;
+  brokenList = async (page) => {
+    const now = asked++ < 2 ? first : second;
+    if (asked === 3) {
+      await news('installation_repositories', INST, { action: 'removed', repositories_added: [], repositories_removed: [all[0]] });
+      await news('repository', 7003, { action: 'transferred', repository: { ...all[1]!, full_name: 'labs/r2' }, changes: { owner: { from: { organization: { login: 'acme' } } } } });
+    }
+    if (asked === 4) {
+      await news('installation_repositories', INST, { action: 'removed', repositories_added: [], repositories_removed: [all[2]] });
+      await news('repository', INST, { action: 'renamed', repository: { ...all[3]!, full_name: 'acme/r4-new' }, changes: { repository: { name: { from: 'r4' } } } });
+      await news('installation_repositories', INST, { action: 'added', repositories_added: [repo(105, 'r105')], repositories_removed: [] });
+    }
+    return json({ total_count: now.length, repositories: now.slice((page - 1) * 100, page * 100) });
+  };
+  try {
+    // The other installation of the org is not faked, and fails.
+    expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).body.errors.map((e: any) => e.installation_id)).toEqual([7003]);
+    expect(asked).toBe(4);
+    const rows = await pg`SELECT full_name, enabled, installation_id::int AS inst FROM runner_repos
+                          WHERE org_id = ${orgA} AND repo_id IN (1, 2, 3, 4, 5, 102, 103, 105) ORDER BY repo_id`;
+    expect(rows.map((r: any) => `${r.full_name}:${r.enabled ? 'on' : 'off'}:${r.inst ?? '-'}`)).toEqual(['acme/r1:off:-', 'labs/r2:on:7003', 'acme/r3:off:-',
+      `acme/r4-new:on:${INST}`, `acme/r5:on:${INST}`, 'acme/r102:off:-', `acme/r103:on:${INST}`, `acme/r105:on:${INST}`]);
+  } finally {
+    brokenList = null;
+    await pg`DELETE FROM runner_repos WHERE installation_id = 7003`;
+    await pg`DELETE FROM runner_installations WHERE installation_id = 7003`;
+  }
 }, 60_000);
 
 dbTest('the audit entry of a sync says how many installations failed', async () => {

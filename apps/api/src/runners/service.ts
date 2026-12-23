@@ -417,13 +417,12 @@ async function absorbRepo(ex: Ex, orgId: string, name: string, into: string | nu
  * `granted`. A repository new to the installation starts enabled; one it
  * already served keeps its switch, under whatever name GitHub now gives it
  * (carryRenames). One it no longer
- * grants is disabled and loses the installation, and stays for its history;
- * not so when `granted` may lack some (`whole` false).
+ * grants is disabled and loses the installation, and stays for its history.
  */
-async function applyGrant(orgId: string, g: Grant, granted: GhRepo[], whole = true): Promise<number> {
+async function applyGrant(orgId: string, g: Grant, granted: GhRepo[]): Promise<number> {
   await db.transaction(async (tx) => {
     await grantRepos(tx, orgId, g, granted);
-    if (whole) await ungrantRepos(tx, orgId, g.installationId, { except: granted.map((r) => r.full_name) });
+    await ungrantRepos(tx, orgId, g.installationId, { except: granted.map((r) => r.full_name) });
   });
   return granted.length;
 }
@@ -509,43 +508,57 @@ export async function listRepos(auth: AuthCtx) {
  * Re-read one installation's repositories from GitHub and apply them. Returns
  * why it was left as it was, or null: whatever fails here is this
  * installation's alone, and the caller goes on to the next. A list of several
- * pages that would take a grant away is read a second time, and only what
- * neither read has loses its grant; without that second read nothing does.
+ * pages that would take a grant away is read a second time (applyRereads);
+ * without that second read nothing changes.
  */
 async function refreshInstallation(i: LinkedInstallation): Promise<string | null> {
-  const unread = (e: unknown) =>
-    e instanceof GitHubError || e instanceof AppKeyError ? e.message : `GitHub could not be reached (${(e as Error)?.name ?? 'error'})`;
-  let granted: GhRepo[], unsure: string | null = null;
-  try { granted = await installationRepos(i.installationId); } catch (e) { return unread(e); }
+  const read = async () => {
+    try { return await installationRepos(i.installationId); }
+    catch (e) { return e instanceof GitHubError || e instanceof AppKeyError ? e.message : `GitHub could not be reached (${(e as Error)?.name ?? 'error'})`; }
+  };
+  const granted = await read();
+  if (typeof granted === 'string') return granted;
   try {
-    if (granted.length > PAGE && await dropsAny(i, granted)) {
-      try { granted = inEither(granted, await installationRepos(i.installationId)); } catch (e) { unsure = unread(e); }
-    }
-    await applyGrant(i.orgId, grantOf(i), granted, unsure === null);
-    return unsure;
+    const served = granted.length > PAGE ? await reposServed(i) : [];
+    if (!served.some(notIn(granted))) { await applyGrant(i.orgId, grantOf(i), granted); return null; }
+    const again = await read();
+    if (typeof again === 'string') return again;
+    await applyRereads(i, served, granted, again);
+    return null;
   } catch (e: any) {
     // A database error's message holds the statement and its values: only its code is told.
     return `its repositories could not be saved (${e?.cause?.code ?? e?.code ?? e?.name ?? 'error'})`;
   }
 }
 
-/** The installation serves a repository that is not in `granted`. */
-async function dropsAny(i: LinkedInstallation, granted: GhRepo[]): Promise<boolean> {
-  const ids = new Set(granted.map((r) => r.id)), names = new Set(granted.map((r) => r.full_name));
-  const rows = await db.select({ repoId: runnerRepos.repoId, fullName: runnerRepos.fullName }).from(runnerRepos)
+type Served = Pick<typeof runnerRepos.$inferSelect, 'repoId' | 'fullName'>;
+const reposServed = (i: LinkedInstallation, ex: Ex = db) =>
+  ex.select({ repoId: runnerRepos.repoId, fullName: runnerRepos.fullName }).from(runnerRepos)
     .where(and(eq(runnerRepos.orgId, i.orgId), eq(runnerRepos.installationId, i.installationId)));
-  return rows.some((r) => r.repoId === null ? !names.has(r.fullName) : !ids.has(r.repoId));
-}
+
+const notIn = (list: GhRepo[]) => {
+  const ids = new Set(list.map((r) => r.id)), names = new Set(list.map((r) => r.full_name));
+  return (r: Served) => r.repoId === null ? !names.has(r.fullName) : !ids.has(r.repoId);
+};
 
 /**
- * What two reads of one list hold between them. When one repository leaves and
- * another arrives between two pages the count stays the same, and a repository
- * that moved across the pages is in neither: a second read has it. The later
- * read wins on a repository's name, and on whose a name is.
+ * Apply a list read twice. When one repository leaves and another arrives
+ * between two pages the count stays the same, and one that moved across the
+ * pages is in neither: so only what both reads lack loses its grant. What is
+ * granted, and under which name, is the second read's alone. A repository a
+ * webhook unlinked, moved or renamed since `served` was read stays as the
+ * webhook left it, and one it added is not taken away.
  */
-function inEither(first: GhRepo[], second: GhRepo[]): GhRepo[] {
-  const ids = new Set(second.map((r) => r.id)), names = new Set(second.map((r) => r.full_name.toLowerCase()));
-  return [...second, ...first.filter((r) => !ids.has(r.id) && !names.has(r.full_name.toLowerCase()))];
+async function applyRereads(i: LinkedInstallation, served: Served[], first: GhRepo[], second: GhRepo[]): Promise<void> {
+  await db.transaction(async (tx) => {
+    const now = new Set((await reposServed(i, tx).for('update')).map((r) => `${r.repoId} ${r.fullName}`));
+    const changed = served.filter((r) => !now.has(`${r.repoId} ${r.fullName}`));
+    const ids = new Set(changed.map((r) => r.repoId)), names = new Set(changed.filter((r) => r.repoId === null).map((r) => r.fullName));
+    // Before the grants, while each row still has the name it was served under.
+    const gone = served.filter((r) => !changed.includes(r)).filter(notIn(first)).filter(notIn(second));
+    await ungrantRepos(tx, i.orgId, i.installationId, { names: gone.map((r) => r.fullName) });
+    await grantRepos(tx, i.orgId, grantOf(i), second.filter((r) => !ids.has(r.id) && !names.has(r.full_name)));
+  });
 }
 
 /**
