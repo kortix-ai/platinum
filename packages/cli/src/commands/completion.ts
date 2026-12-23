@@ -31,7 +31,7 @@ const TOP = [
 // the SDK projection that keeps a value from ever being printed. Keep in sync
 // with commands/secret.ts `subCommands`.
 const SUB: Record<string, string[]> = {
-  member: ['list', 'ls', 'invites'],
+  member: ['list', 'ls', 'invite', 'role', 'rm', 'delete', 'invites'],
   secret: ['create', 'list', 'ls', 'get', 'update', 'rotate', 'rm', 'delete', 'bind', 'unbind'],
   vol: ['create', 'list', 'info', 'mounts', 'delete', 'rename', 'limits', 'ls', 'cat', 'cp', 'mv', 'rm',
     'log', 'tag', 'restore', 'fork', 'convert', 'commit', 'pull', 'status'],
