@@ -25,7 +25,8 @@ beforeAll(() => {
 afterAll(() => { server?.stop(true); rmSync(home, { recursive: true, force: true }); });
 beforeEach(() => { calls = []; answers = {}; });
 
-const { PLATINUM_OUTPUT: _, ...inherited } = process.env;
+// bun test's NODE_ENV=test silences the usage text.
+const { NODE_ENV: _, PLATINUM_OUTPUT: __, ...inherited } = process.env;
 async function pt(...args: string[]) {
   const p = Bun.spawn([process.execPath, MAIN, 'sandbox', ...args], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
     env: { ...inherited, HOME: home, XDG_CONFIG_HOME: home, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1' } });
