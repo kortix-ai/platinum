@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-runner-rightsize",
   "pr": 4866,
-  "commit": "cf53c08df89438ab11590e4f7c5e2bc4b7721d39",
+  "commit": "0c41308a3d5aef01be23a047637a6ad3ffbdf306",
   "claim": "pt runner rightsize lists the 3 jobs of a mock API with the largest saving first, and pt runner resources shows the peaks of 1. Dev has no measured job.",
   "metrics": [
     {
@@ -35,10 +35,10 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "cf53c08df89438ab11590e4f7c5e2bc4b7721d39",
+      "commit": "0c41308a3d5aef01be23a047637a6ad3ffbdf306",
       "result": "pass",
       "detail": "Dev has 0 measured jobs: the list was empty with its reason, and resources of 1 job said it has no samples",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_rightsize, run 20261223T114320-485d7a"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_rightsize, run 20261223T123754-1b7578"
     }
   ],
   "not_measured": [
