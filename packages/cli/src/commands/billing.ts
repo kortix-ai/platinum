@@ -1,7 +1,8 @@
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler } from '../util';
+import { GLOBAL_ARGS, handler, noFlag, note } from '../util';
 import { CliError } from '../context';
-import { render } from '../output';
+import { render, termSafe, type Column } from '../output';
+import { openUrl } from '../browser';
 import { listing, readStrict, type Typed } from '../flags';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
@@ -118,9 +119,51 @@ const limits = defineCommand({
   }),
 });
 
+const PACK_COLS: Column[] = [
+  { key: 'id' }, { key: 'price', get: (p) => `$${p.usd}` }, { key: 'bonus', get: (p) => `${p.bonus_pct}%` }, { key: 'credit', get: (p) => `$${p.credit_usd}` },
+];
+const packs = defineCommand({
+  meta: { name: 'packs', description: 'List the credit packs `pt billing buy --pack` takes.' },
+  args: { ...GLOBAL_ARGS },
+  run: handler(async (ctx) => {
+    const r = await ctx.client.get('/v1/billing/credit-packs');
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    render(r.packs, ctx.output, PACK_COLS);
+    if (r.custom?.enabled) note(ctx, `or any amount from $${r.custom.min_usd} to $${r.custom.max_usd}: pt billing buy --amount USD`);
+  }),
+});
+
+/** What to buy. The checkout charges whole cents, so a finer amount would not be the one that was typed. */
+function purchase(args: { amount?: string; pack?: string }): { amount_usd: number } | { pack_id: string } {
+  if ((args.amount === undefined) === (args.pack === undefined)) throw new CliError('give --amount or --pack, one of them', '`pt billing packs` lists the packs');
+  if (args.pack !== undefined) return { pack_id: args.pack };
+  const n = decimal(args.amount!);
+  if (n === undefined || n <= 0 || Number(n.toFixed(2)) !== n) throw new CliError('--amount must be a number of US dollars above 0, with at most 2 decimals', 'digits only, e.g. --amount 25');
+  return { amount_usd: n };
+}
+
+// Makes a checkout page and stops there: a person pays on it. No saved card is charged.
+const buy = defineCommand({
+  meta: { name: 'buy', description: 'Print a link to a checkout page where a person pays for credits (owner/admin only). Charges nothing itself.' },
+  args: {
+    ...GLOBAL_ARGS,
+    amount: { type: 'string', description: 'Credits to buy, in USD' },
+    pack: { type: 'string', description: 'A credit pack, from `pt billing packs`' },
+    'no-browser': { type: 'boolean', description: 'Only print the link, also on a terminal' },
+  },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.post('/v1/billing/checkout', purchase(args));
+    if (ctx.output !== 'table') render(r, ctx.output);
+    else process.stdout.write(termSafe(r.url) + '\n');
+    note(ctx, 'nothing is charged until someone pays on that page; the credits arrive seconds after');
+    const person = process.stdin.isTTY && process.stdout.isTTY && !ctx.noInput && !process.env.CI && !process.env.SSH_CONNECTION;
+    if (person && !noFlag(args, 'browser') && /^https:\/\//.test(r.url)) openUrl(r.url);
+  }),
+});
+
 const billingCommand = defineCommand({
-  meta: { name: 'billing', description: 'View billing account, usage, ledger, and limits.' },
-  subCommands: { account, usage, ledger, limits },
+  meta: { name: 'billing', description: 'View billing account, usage, ledger, and limits, and buy credits.' },
+  subCommands: { account, usage, ledger, limits, packs, buy },
 });
 
 /** `billing` in the list of `pt`'s commands (../flags.ts). */
