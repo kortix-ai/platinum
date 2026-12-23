@@ -15,9 +15,9 @@ import {
   REQUEST_BODIES,
   REQUEST_MEDIA_TYPES,
   RESPONSES,
-  RESPONSE_ALSO,
   RESPONSE_MEDIA_TYPES,
   HEADER_PARAMS,
+  documentedResponses,
 } from '../src/openapi/registry';
 import { DEPRECATED_VOLUME_OPERATIONS } from '../src/vol/publicApi';
 
@@ -49,17 +49,7 @@ for (const key of keys) {
   const m = method.toLowerCase();
   const secured = path.startsWith('/v1') || path.startsWith('/internal');
 
-  const responses: Record<string, unknown> = {};
-  const registered = RESPONSES[key];
-  if (registered) {
-    for (const [status, schema] of Object.entries(registered)) {
-      const mediaType = RESPONSE_MEDIA_TYPES[key]?.[status] ?? 'application/json';
-      const also = RESPONSE_ALSO[key]?.[status];
-      responses[status] = { description: 'OK', ...(also ? { headers: also.headers } : {}), content: { [mediaType]: { schema }, ...also?.content } };
-    }
-  } else {
-    responses['200'] = { description: 'OK' };
-  }
+  const responses = documentedResponses(key);
   if (secured) responses['401'] = { description: 'Unauthorized' };
 
   const parameters = [...pathParams(path), ...(QUERY_PARAMS[key] ?? []), ...(HEADER_PARAMS[key] ?? [])];

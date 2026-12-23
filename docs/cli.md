@@ -243,6 +243,9 @@ pt vol log data                              # history, newest first
 | `pt browser profile upload <id> <file.json>` / `download <id> [file]` | Replaces a profile with a Playwright `storageState` file / writes its state to a file (mode 0600) or stdout. The state holds live session cookies |
 | `pt browser signing-key create [--name n] [--signature-agent url] [--private-key-file file]` | Creates a [Web Bot Auth signing key](browsers-identity.md#create-a-signing-key), generated or uploaded (`-` reads stdin). Never prints the private key |
 | `pt browser signing-key list` / `get <id>` / `rotate <id> [--overlap seconds] [--private-key-file file]` / `rm <id>` | Lists, shows, rotates or deletes signing keys |
+| `pt browser extension upload <file> [--name n] [--allow-permissions p1,p2]` | Uploads a [Chrome extension](browsers-extensions.md#upload-an-extension): a CRX, or a zip of its folder. `--allow-permissions` allows a dangerous permission by name, such as `debugger`. The file is at most 10 MiB, and not a symbolic link |
+| `pt browser extension list [--limit n] [--offset n]` / `get <id>` | Lists (`--limit` 1 to 200) or shows extensions. `get` says why a [restricted browser](browsers-extensions.md#restricted-cdp-and-sealed-profiles) would refuse one |
+| `pt browser extension rm <id> [--yes]` | Deletes an extension. Asks first; without a terminal it needs `--yes`. Browsers created with it keep their copy, but can no longer load a sealed profile or save into one, and one that persists into a sealed profile stops without saving |
 
 ## Run CI work on runner VMs
 

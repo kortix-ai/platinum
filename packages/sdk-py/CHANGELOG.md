@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+- `platinum.inspect_ai`: a command that ended right after its start could be reported as timed out, once its whole
+  `timeout` had passed.
+
 ## 0.12.0
 
 Framework integrations for Inspect AI, smolagents and the Deep Agents CLI (#4849), plus the API models of the releases since 0.11.1 (GPU types, coding agents in a sandbox, the public volume API). Every server feature this release calls is in Production at c5eb5e300.

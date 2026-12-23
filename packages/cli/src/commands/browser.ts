@@ -1,6 +1,6 @@
 import { defineCommand } from 'citty';
 import { readFileSync, openSync, fchmodSync, writeSync, closeSync } from 'node:fs';
-import { GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
+import { GLOBAL_ARGS, confirm, handler, note, resourceIdSegment } from '../util';
 import { CliError, type Ctx } from '../context';
 import { render, paint, termSafe, type Column } from '../output';
 
@@ -39,6 +39,23 @@ export function viewportArg(v: unknown): { width: number; height: number } {
   return { width: Number(m[1]), height: Number(m[2]) };
 }
 
+/** A flag that is a whole number, in decimal digits: Number() also reads "", 1e2 and 0x10. */
+export function wholeNumber(flag: string, v: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): number | undefined {
+  if (v === undefined) return undefined;
+  const n = /^\d+$/.test(String(v)) ? Number(v) : NaN;
+  if (!(n >= min && n <= max)) throw new CliError(`--${flag} must be a whole number${max < Number.MAX_SAFE_INTEGER ? ` from ${min} to ${max}` : ''}`, 'digits only');
+  return n;
+}
+/** Before a command that asks: without a terminal to ask on, only --yes goes on. */
+export function canAsk(ctx: Ctx, yes: unknown): void {
+  if (!yes && (ctx.noInput || !process.stdin.isTTY)) throw new CliError('this asks first; pass --yes to confirm without a terminal', 'nothing changed');
+}
+export async function sure(yes: unknown, question: string): Promise<void> {
+  if (!yes && !(await confirm(question))) throw new CliError('cancelled; nothing changed');
+}
+/** `--limit` and `--offset`, checked here: the API changes one it does not take, and does not say so. */
+export const pageQuery = (args: { limit?: unknown; offset?: unknown }) => ({ limit: wholeNumber('limit', args.limit, 1, 200), offset: wholeNumber('offset', args.offset) });
+
 /** Print the CDP URL alone on stdout in table mode so it pipes; it is a credential. */
 function printCdp(ctx: { output: string }, r: any): void {
   if (ctx.output !== 'table') return render(r, ctx.output);
@@ -47,7 +64,7 @@ function printCdp(ctx: { output: string }, r: any): void {
 
 /** A table is one page: say on stderr when there are more rows, and the flag that shows them.
  *  JSON output carries `total` and `has_more` itself. */
-function morePages(ctx: Ctx, r: any, offset: string | undefined): void {
+export function morePages(ctx: Ctx, r: any, offset: string | undefined): void {
   if (ctx.output !== 'table' || !r?.has_more || !Array.isArray(r.rows)) return;
   const next = (Number.parseInt(offset ?? '0', 10) || 0) + r.rows.length;
   note(ctx, `showing ${r.rows.length} of ${r.total}; next page: --offset ${next}`);
@@ -139,7 +156,7 @@ const create = defineCommand({
   }),
 });
 /** A byte count for people: 1536 MiB reads as 1.5 GiB. */
-const bytes = (n: number) => {
+export const bytes = (n: number) => {
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
   let v = n, i = 0;
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
