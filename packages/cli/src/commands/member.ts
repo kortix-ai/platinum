@@ -35,7 +35,7 @@ async function resolveMemberId(ctx: Ctx, given: unknown): Promise<string> {
   return resourceIdSegment(ids[0], 'user id');
 }
 
-/** Asks before a removal. Without a terminal to ask on, only --yes goes on. */
+/** Asks before a removal, or before making an owner. Without a terminal to ask on, only --yes goes on. */
 async function sure(ctx: Ctx, args: any, question: string): Promise<void> {
   if (args.yes) return;
   if (ctx.noInput || !process.stdin.isTTY) throw new CliError('this asks first; pass --yes to confirm without a terminal', 'nothing changed');
@@ -74,9 +74,12 @@ const role = defineCommand({
     ...GLOBAL_ARGS,
     member: { type: 'positional', required: true, description: 'Email or user id' },
     role: { type: 'positional', required: true, description: 'owner | admin | member' },
+    yes: { ...YES, description: 'Do not ask before making an owner' },
   },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.patch(`/v1/auth/orgs/members/${await resolveMemberId(ctx, args.member)}`, { role: args.role });
+    const id = await resolveMemberId(ctx, args.member);
+    if (args.role === 'owner') await sure(ctx, args, `make ${args.member} an owner? Owners can manage billing, members and other owners.`);
+    const r = await ctx.client.patch(`/v1/auth/orgs/members/${id}`, { role: args.role });
     if (ctx.output !== 'table') return render(r, ctx.output);
     note(ctx, paint.green('✓') + ` ${args.member} is now ${args.role}`);
   }),

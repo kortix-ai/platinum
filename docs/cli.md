@@ -291,7 +291,7 @@ A change to `--allow`, `--header` or `--on-echo` needs the `secrets:use` scope a
 | --- | --- |
 | `pt member list` | Lists the members of your organization with their role and user id |
 | `pt member invite <email> [--role admin]` | Emails an invitation. The default role is `member`, and only an owner can invite an admin. If a new invitation could not be emailed, it prints the link to pass on. An address that already has an invitation gets no second email or link |
-| `pt member role <email\|user-id> <owner\|admin\|member>` | Changes a member's role. Owners only |
+| `pt member role <email\|user-id> <owner\|admin\|member> [--yes]` | Changes a member's role. Owners only. It asks before making an owner, as `rm` does |
 | `pt member rm <email\|user-id> [--yes]` | Removes a member and revokes their API keys for the organization. It asks first, and needs `--yes` without a terminal |
 | `pt member invites revoke <email> [--yes]` | Takes back a pending invitation. It asks first, as `rm` does |
 | `pt member invites list` | Lists the invitations it sent. Owners and admins only. The table shows a pending invitation past its end as `expired`; `-o json` and `-o yaml` keep the API's `pending`, with its `expiresAt`. It never prints an invitation's id, because the id is the code that accepts it |

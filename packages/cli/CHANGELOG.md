@@ -4,7 +4,8 @@
 
 ### Added
 - `pt member invite EMAIL [--role admin]`, `pt member role MEMBER ROLE`, `pt member rm MEMBER` and `pt member invites revoke EMAIL`
-  manage who is in your organization. A member is an email or a user id. `rm` and `revoke` ask first; pass `--yes` in a script.
+  manage who is in your organization. A member is an email or a user id. `rm`, `revoke` and making an owner ask
+  first; pass `--yes` in a script.
 - `pt member list` lists the members of your organization, and `pt member invites list` the invitations it sent.
 - `pt sandbox create --gpus N [--gpu-type h100]` asks for GPUs, and for one model of them by name or PCI id.
 - `pt app deploy .` deploys the folder you are in: it packs what git would commit, uploads it, creates the app on the first

@@ -1,6 +1,7 @@
 // `pt member` against a stand-in API: what it asks for, and what it prints.
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { join } from 'node:path';
+import { makeClient } from '../src/client';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
 const DAY = 86_400_000;
@@ -166,7 +167,7 @@ describe('pt member invite', () => {
 describe('pt member role and rm', () => {
   test('a member is named by email in any case, or by user id', async () => {
     expect((await pt('role', 'SAM@example.com', 'admin')).code).toBe(0);
-    expect((await pt('role', 'usrMember2', 'owner')).code).toBe(0);
+    expect((await pt('role', 'usrMember2', 'owner', '--yes')).code).toBe(0);
     expect((await pt('rm', 'sam@example.com', '--yes')).code).toBe(0);
     const json = await pt('rm', 'usrMember2', '-y', '-o', 'json');
     expect(JSON.parse(json.out)).toEqual({ ok: true });
@@ -211,8 +212,8 @@ describe('pt member role and rm', () => {
     expect(seen).toEqual([]);
   });
 
-  test('without a terminal, a removal needs --yes', async () => {
-    for (const args of [['rm', 'sam@example.com'], ['rm', 'usrMember2', '--no-input'], ['invites', 'revoke', 'new@example.com']]) {
+  test('without a terminal, a removal and a new owner need --yes', async () => {
+    for (const args of [['rm', 'sam@example.com'], ['rm', 'usrMember2', '--no-input'], ['invites', 'revoke', 'new@example.com'], ['role', 'usrMember2', 'owner'], ['role', 'sam@example.com', 'owner', '--no-input']]) {
       const r = await pt(...args);
       expect(r.code, args.join(' ')).toBe(1);
       expect(r.err, args.join(' ')).toContain('pass --yes');
@@ -266,5 +267,37 @@ describe('pt member invites revoke', () => {
     expect(refused.code).toBe(1);
     expect(refused.err).toContain('cannot access /v1/auth/orgs/invites/[redacted] [insufficient_scope]');
     expect(ok.out + ok.err + refused.out + refused.err).not.toContain('inv_live');
+  });
+});
+
+describe("an invitation's id in what the client prints", () => {
+  const ID = 'a';   // as short as can be: only the path segment may change
+  async function calls(base: string, path: string, answer: Response, body?: unknown) {
+    let err = '';
+    const write = spyOn(process.stderr, 'write').mockImplementation(((s: string) => { err += s; return true; }) as any);
+    try {
+      const client = makeClient({ apiUrl: base, token: 'pt_live_test', debug: true, fetch: (async () => answer) as any });
+      const message = await client.request(body ? 'POST' : 'DELETE', path, { body }).then(() => '', (e) => String(e.message));
+      return { message, log: err };
+    } finally { write.mockRestore(); }
+  }
+
+  test('is hidden behind any API base, and nothing else is', async () => {
+    for (const base of ['https://api.test', 'https://api.test/gateway', 'https://api.test/v1/auth/x/']) {
+      const path = `/v1/auth/orgs/invites/${ID}`, full = new URL(base).pathname.replace(/\/$/, '') + path;
+      const r = await calls(base, path, Response.json({ error: `a key cannot access ${full}, nor ${path}/decline` }, { status: 403 }));
+      const hidden = '/v1/auth/orgs/invites/[redacted]';
+      expect(r.message).toBe(`a key cannot access ${full.slice(0, -path.length)}${hidden}, nor ${hidden}/decline`);
+      expect(r.log).toContain(`DELETE ${base.replace(/\/$/, '')}${hidden}  auth=`);
+    }
+  });
+
+  test('is hidden in the body that accepts it, in that request only', async () => {
+    for (const body of [{ code: 'inv_live', note: 'x' }, '{"code":"inv_live","note":"x"}']) {
+      const r = await calls('https://api.test/gateway', '/v1/auth/orgs/invites/accept', Response.json({}), body);
+      expect(r.log).toContain('/gateway/v1/auth/orgs/invites/accept  auth=');
+      expect(r.log).toContain('body={"code":"[redacted]","note":"x"}');
+    }
+    expect((await calls('https://api.test', '/v1/sandboxes/sbx_1/run-code', Response.json({}), { code: 'print(1)' })).log).toContain('"code":"print(1)"');
   });
 });

@@ -47,12 +47,10 @@ const redact = (t?: string) => (t ? t.slice(0, 12) + '…' : '(none)');
 // size is logged.
 const REDACTED = '[redacted]';
 
-/** Takes an invitation's id out of what is printed about a request to it: the id is the code that accepts the
- *  invitation, and a server's message can repeat the path. */
-function redactorFor(path: string): (s: string) => string {
-  const id = /^\/v1\/auth\/orgs\/invites\/([^/]+)/.exec(path)?.[1];
-  return id && id !== 'received' && id !== 'accept' ? (s) => s.replaceAll(id, REDACTED) : (s) => s;
-}
+/** Takes the id of an invitation out of any path in `s`: the id is the code that accepts the invitation, and what a
+ *  server or fetch says can repeat the path, behind whatever prefix the API is served at. */
+const hideInviteIds = (s: string) => s.replace(/(\/v1\/auth\/orgs\/invites\/)(?!(?:received|accept)\b(?!-))[^/?#\s"'`<>()[\],;]+/g, `$1${REDACTED}`);
+const ACCEPTS_INVITE = /\/v1\/auth\/orgs\/invites\/accept\/?$/;
 const ENV_MAP_KEYS = new Set(['env', 'envs', 'envvars', 'runtimeenv', 'environment']);
 const SECRET_KEY = /token|secret|password|passwd|passphrase|apikey|privatekey|accesskey|credential|cookie|authorization/;
 const IDENTIFIER_KEY = /(id|ids|name|names)$/;
@@ -77,12 +75,14 @@ function redactTree(v: unknown): unknown {
 }
 
 /** What `--debug` may print for a JSON-or-string request body. Exported for tests. */
-export function debugBody(body: unknown): string {
+export function debugBody(body: unknown, path = ''): string {
   let tree: unknown = body;
   if (typeof body === 'string') {
     try { tree = JSON.parse(body); } catch { return `<${body.length} chars, not JSON>`; }
   }
-  return JSON.stringify(redactTree(tree)).slice(0, 500);
+  const shown = redactTree(tree) as any;
+  if (ACCEPTS_INVITE.test(path) && shown && typeof shown === 'object' && 'code' in shown) shown.code = REDACTED;
+  return JSON.stringify(shown).slice(0, 500);
 }
 const SAFE_CUSTOM_HEADERS = new Set(['idempotency-key', 'x-pt-operator']);
 
@@ -127,7 +127,6 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
         + `Pass a path (pt api /v1/…), or point the CLI at that control plane with --api-url ${url.origin}.`);
     }
     for (const [k, v] of Object.entries(o.query ?? {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
-    const hide = redactorFor(url.pathname);
     const headers: Record<string, string> = { 'user-agent': `platinum-cli/${VERSION}`, accept: o.raw === 'buffer' ? '*/*' : 'application/json' };
     if (opts.token) headers.authorization = `Bearer ${opts.token}`;
     Object.assign(headers, safeHeaders(o.headers));
@@ -148,10 +147,10 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
       } else {
         headers['content-type'] = 'application/json';
         bodyInit = typeof o.body === 'string' ? o.body : JSON.stringify(o.body);
-        if (debug) bodyLog = debugBody(o.body);
+        if (debug) bodyLog = debugBody(o.body, url.pathname);
       }
     }
-    if (debug) process.stderr.write(`\x1b[2m[debug] → ${method} ${hide(String(url))}  auth=${redact(opts.token)}${bodyLog ? `  body=${bodyLog}` : ''}\x1b[0m\n`);
+    if (debug) process.stderr.write(`\x1b[2m[debug] → ${method} ${hideInviteIds(String(url))}  auth=${redact(opts.token)}${bodyLog ? `  body=${bodyLog}` : ''}\x1b[0m\n`);
     const t0 = Date.now();
     let res: Response;
     const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -159,7 +158,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
       try {
         res = await (opts.fetch ?? fetch)(url, { method, headers, body: bodyInit });
       } catch (e: any) {
-        throw new ApiError(0, hide(`network error reaching ${base}: ${e?.message ?? e}`), 'network');
+        throw new ApiError(0, hideInviteIds(`network error reaching ${base}: ${e?.message ?? e}`), 'network');
       }
       if (res.status !== 429 || o.retry429 === false || attempt >= RATE_LIMIT_RETRIES) break;
       const wait = rateLimitWaitMs(attempt + 1, res.headers.get('retry-after'));
@@ -174,7 +173,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
         const text = await res.text();
         let msg = `HTTP ${res.status} ${res.statusText}`, code: string | undefined;
         try { const j = JSON.parse(text); msg = j.error || j.message || msg; code = j.code; } catch {}
-        throw new ApiError(res.status, hide(String(msg)), code, undefined, hide(url.pathname));
+        throw new ApiError(res.status, hideInviteIds(String(msg)), code, undefined, hideInviteIds(url.pathname));
       }
       return res;
     }
@@ -184,7 +183,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
       if (!res.ok) {
         let msg = `HTTP ${res.status} ${res.statusText}`, code: string | undefined;
         try { const j = JSON.parse(buf.toString('utf8')); msg = j.error || j.message || msg; code = j.code; } catch {}
-        throw new ApiError(res.status, hide(String(msg)), code, undefined, hide(url.pathname));
+        throw new ApiError(res.status, hideInviteIds(String(msg)), code, undefined, hideInviteIds(url.pathname));
       }
       return buf;
     }
@@ -194,7 +193,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
     try { json = text ? JSON.parse(text) : undefined; } catch { json = text; }
     if (!res.ok) {
       const msg = (json && typeof json === 'object' && (json.error || json.message)) || `HTTP ${res.status} ${res.statusText}`;
-      throw new ApiError(res.status, hide(String(msg)), json?.code, json, hide(url.pathname));
+      throw new ApiError(res.status, hideInviteIds(String(msg)), json?.code, json, hideInviteIds(url.pathname));
     }
     return o.raw ? text : json;
   }
