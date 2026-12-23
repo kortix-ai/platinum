@@ -26,6 +26,7 @@ import { paint, render, termSafe, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
 import { openTerminal, execCommand } from './sandbox';
 import { repeated } from './volume';
+import { disks } from './runnerDisks';
 import { logs, parseJobRef, runs } from './runnerRuns';
 
 export type RunnerVm = { sandbox_id: string | null; job_id: number | string | null; state: string; repo: string; label: string };
@@ -328,6 +329,7 @@ export const runnerCommand = defineCommand({
     ssh,
     finish,
     rm, delete: rm,
+    disks,
     caches,
     runs,
     logs,

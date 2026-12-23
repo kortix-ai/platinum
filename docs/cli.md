@@ -255,6 +255,7 @@ pt vol log data                              # history, newest first
 | `pt runner finish <id> --success\|--failure` | Keeps or drops the runner's cache writes, then deletes it. Prints each cache's outcome. A cache that did not stop cleanly is discarded even with `--success`, and the reason is shown. Exits non-zero if the runner could not be deleted. The verdict on its caches stands, and its TTL deletes it |
 | `pt runner rm <id>` | Deletes a runner without a finish. Its cache writes are dropped |
 | `pt runner caches ls` / `rm <tag>` | Lists your organization's caches / deletes one and every version of it |
+| `pt runner disks ls` / `rm <id> [--yes]` | Lists the [sticky disks](runners.md#keep-build-caches-on-a-sticky-disk) of your repositories / deletes one, so the next job starts with an empty disk. `rm` needs an owner or admin. It asks first, and without a terminal it needs `--yes` |
 
 ```bash
 id=$(pt runner create --size 4vcpu --cache npm:/root/.npm)

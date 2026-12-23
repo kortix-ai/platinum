@@ -35,6 +35,8 @@
   mounts read-write and shows other machines' changes within seconds; a block volume, `--at REF` or a read-only key
   mounts read-only. The `ptfs` binary is found on PATH or downloaded from its GitHub release and checked against
   the release's SHA256SUMS.
+- `pt runner disks ls` lists the sticky disks that keep build caches between GitHub Actions jobs, and `pt runner disks rm <id>`
+  deletes one. It asks first; `--yes` does not.
 
 ### Fixed
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
