@@ -4291,3 +4291,36 @@ RESPONSES['PATCH /v1/auth/orgs/current'] = {
   },
   '403': ref('ApiError'), '410': ref('ApiError'),
 };
+REQUEST_BODIES['POST /v1/auth/orgs'] = {
+  type: 'object', required: ['name'],
+  properties: {
+    name: { type: 'string', minLength: 2, maxLength: 80 },
+    api_key: {
+      type: 'object', required: ['name'],
+      description: 'Ask for one API key of the new organization, with the * scope. Left out, no key is made.',
+      properties: {
+        name: { type: 'string', minLength: 1, maxLength: 120 },
+        expires_at: { type: ['string', 'null'], format: 'date-time', description: 'Never later than the expiry of the key making this call. Left out, it is that expiry, or none when that key never expires.' },
+      },
+    },
+  },
+};
+RESPONSES['POST /v1/auth/orgs'] = {
+  '200': {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, name: { type: 'string' }, slug: { type: 'string' }, my_role: { type: 'string', enum: ['owner'] },
+      api_key: {
+        type: 'object', description: 'Only when the request asked for it.',
+        properties: {
+          id: { type: 'string' }, name: { type: 'string' }, prefix: { type: 'string' },
+          token: { type: 'string', description: 'A pt_live_ key, shown once.' },
+          scopes: { type: 'array', items: { type: 'string' } }, expiresAt: { type: ['string', 'null'], format: 'date-time' },
+        },
+        required: ['id', 'name', 'prefix', 'token', 'scopes', 'expiresAt'],
+      },
+    },
+    required: ['id', 'name', 'slug', 'my_role'],
+  },
+  '401': ref('ApiError'), '403': ref('ApiError'), '409': ref('ApiError'), '410': ref('ApiError'),
+};
