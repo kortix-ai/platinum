@@ -296,6 +296,7 @@ A change to `--allow`, `--header` or `--on-echo` needs the `secrets:use` scope a
 | `pt webhook test <id>` / `pt webhook deliveries <id> [--status s]` / `pt webhook retry <id> <delivery>` | Sends a test event / lists deliveries / retries one |
 | `pt webhook list` / `pt webhook rm <id>` | Lists / deletes webhooks |
 | `pt billing account` / `usage` / `ledger [--limit n]` | Shows the account, the usage of this period, or the credit ledger |
+| `pt billing invoices [--limit n] [--offset n]` / `pt billing invoice-pdf <id> [--out file]` | Lists invoices / saves one as a PDF. Owners and admins only |
 | `pt billing limits [--limit USD] [--alert USD]` | Shows the limits, or sets the monthly limit and the alert. An empty value clears one |
 | `pt audit list [--action prefix] [--actor id] [--status s] [--limit n]` | Lists audit-log events. Owners and admins only |
 | `pt regions` | Lists the regions you can pass to `--region` |

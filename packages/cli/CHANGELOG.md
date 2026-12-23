@@ -32,6 +32,7 @@
   mounts read-write and shows other machines' changes within seconds; a block volume, `--at REF` or a read-only key
   mounts read-only. The `ptfs` binary is found on PATH or downloaded from its GitHub release and checked against
   the release's SHA256SUMS.
+- `pt billing invoices` lists the organization's invoices, and `pt billing invoice-pdf ID [--out FILE]` saves one as a PDF.
 
 ### Fixed
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.

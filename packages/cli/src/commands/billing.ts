@@ -1,7 +1,8 @@
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler } from '../util';
+import { writeFileSync } from 'node:fs';
+import { GLOBAL_ARGS, handler, note } from '../util';
 import { CliError } from '../context';
-import { render } from '../output';
+import { paint, render, termSafe, type Column } from '../output';
 import { listing, readStrict, type Typed } from '../flags';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
@@ -61,23 +62,23 @@ function usdAmount(flag: 'limit' | 'alert', raw: string): number {
 /** One threshold field of the PUT body: an amount, or null to clear it (`--limit ""`). */
 const threshold = (flag: 'limit' | 'alert', typed: string): number | null => (typed === '' ? null : usdAmount(flag, typed));
 
-/** The row count a token spells, for `ledger`. Not money — a bad one cannot
+/** The row count a token spells, for `ledger` and `invoices`. Not money — a bad one cannot
  *  move a threshold. It still cannot do anything useful though: the API parses
  *  `?limit=` with finiteInt, which treats garbage as absent and answers with
  *  the default page, so a typo silently returns 50 rows as if the flag had
- *  worked. The API clamps the top end (500), so only the floor is checked. */
-function rowCount(raw: string): number {
+ *  worked. The API clamps the top end (`max`), so only the floor is checked. */
+function rowCount(raw: string, max: number): number {
   const n = decimal(raw);
   if (n === undefined || !Number.isInteger(n) || n < 1) {
     throw new CliError(`--limit must be a positive whole number of rows (got ${JSON.stringify(raw)})`,
-      'e.g. --limit 100 (the API caps it at 500)');
+      `e.g. --limit 100 (the API caps it at ${max})`);
   }
   return n;
 }
 
-/** Row count for `ledger`. `--limit ""` asks for the default page, as no flag does: there is nothing to clear here, and
+/** Row count for `ledger` and `invoices`. `--limit ""` asks for the default page, as no flag does: there is nothing to clear here, and
  *  `ledger --limit "$ROWS"` with ROWS unset has to keep listing. */
-const rowLimit = (typed: string | undefined): number | undefined => (typed ? rowCount(typed) : undefined);
+const rowLimit = (typed: string | undefined, max = 500): number | undefined => (typed ? rowCount(typed, max) : undefined);
 
 const account = defineCommand({
   meta: { name: 'account', description: 'Show the org billing account (plan, credits, status).' },
@@ -95,6 +96,61 @@ const ledger = defineCommand({
   run: handler(async (ctx, args) => {
     const limit = rowLimit(args.limit);
     render(await ctx.client.get('/v1/billing/ledger', limit === undefined ? undefined : { limit }), ctx.output);
+  }),
+});
+
+/** Rows to skip. The API reads garbage as 0, so a typo would show the first page again. */
+function rowOffset(typed: string | undefined): number | undefined {
+  if (typed === undefined) return undefined;
+  const n = decimal(typed);
+  if (n === undefined || !Number.isInteger(n) || n < 0) {
+    throw new CliError('--offset must be a whole number of rows to skip', 'e.g. --offset 10');
+  }
+  return n;
+}
+
+const INVOICE_COLS: Column[] = [
+  { key: 'id' }, { key: 'number' }, { key: 'issued', get: (r) => r.issued_at && String(r.issued_at).slice(0, 10) },
+  { key: 'type' }, { key: 'status' },
+  { key: 'due', get: (r) => money(r.amount_due_usd, r.currency) }, { key: 'paid', get: (r) => money(r.amount_paid_usd, r.currency) },
+];
+const money = (n: unknown, currency: unknown) => `${Number(n).toFixed(2)} ${String(currency ?? 'usd').toUpperCase()}`;
+const invoices = defineCommand({
+  meta: { name: 'invoices', description: 'List invoices, newest first (owner/admin only).' },
+  args: {
+    ...GLOBAL_ARGS,
+    limit: { type: 'string', empty: true, description: 'Max rows (default 10, max 100)' },
+    offset: { type: 'string', description: 'Rows to skip' },
+  },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get('/v1/billing/invoices', { limit: rowLimit(args.limit, 100), offset: rowOffset(args.offset) });
+    // Whoever has one of these links can open the invoice, so they stay out of the output.
+    const rows = r.invoices.map(({ hosted_url: _page, pdf_url: _pdf, ...row }: any) => row);
+    if (ctx.output !== 'table') return render({ ...r, invoices: rows }, ctx.output);
+    render(rows, ctx.output, INVOICE_COLS);
+    if (r.has_more) note(ctx, `showing ${rows.length} of ${r.total}; next page: --offset ${r.offset + rows.length}`);
+  }),
+});
+
+// The route redirects to a link that works now; the one the API stores goes stale. The key goes to the API
+// alone: fetch drops it when a redirect leaves the origin.
+const invoicePdf = defineCommand({
+  meta: { name: 'invoice-pdf', description: 'Write an invoice\'s PDF to a file (owner/admin only).' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'Invoice id (in_…), from `pt billing invoices`' },
+    out: { type: 'string', description: 'File to write (default <invoice id>.pdf)' },
+  },
+  run: handler(async (ctx, args) => {
+    const pdf = await ctx.client.getBuffer(`/v1/billing/invoices/${args.id}/pdf`);
+    // An invoice with no PDF redirects to its web page instead.
+    if (pdf.subarray(0, 5).toString('latin1') !== '%PDF-') {
+      throw new CliError(`${args.id} has no PDF, so nothing was written`, `its web page is in the dashboard: ${ctx.webUrl}/dashboard#billing`);
+    }
+    const file: string = args.out ?? `${args.id}.pdf`;
+    writeFileSync(file, pdf);
+    if (ctx.output !== 'table') return render({ id: args.id, file, bytes: pdf.length }, ctx.output);
+    note(ctx, paint.green('✓') + ` wrote ${termSafe(file)}`);
   }),
 });
 
@@ -119,8 +175,8 @@ const limits = defineCommand({
 });
 
 const billingCommand = defineCommand({
-  meta: { name: 'billing', description: 'View billing account, usage, ledger, and limits.' },
-  subCommands: { account, usage, ledger, limits },
+  meta: { name: 'billing', description: 'View billing account, usage, ledger, invoices, and limits.' },
+  subCommands: { account, usage, ledger, invoices, 'invoice-pdf': invoicePdf, limits },
 });
 
 /** `billing` in the list of `pt`'s commands (../flags.ts). */
