@@ -62,6 +62,10 @@ const jsonObject = async (c: any): Promise<Record<string, unknown>> => {
 };
 const denied = (c: any) => c.json({ error: 'admin only' }, 403);
 
+/** A task's result as the audit log keeps it: an error of GitHub's ("GitHub 502: <what it wrote>") is its status alone. */
+const withoutGitHubText = (result: unknown): unknown =>
+  JSON.parse(JSON.stringify(result ?? null, (_, v) => typeof v === 'string' ? v.replace(/^(GitHub \d+): [^]*$/, '$1') : v));
+
 async function answer(c: any, fn: () => Promise<unknown>) {
   try { return c.json(await fn(), 200); }
   catch (e) {
@@ -211,7 +215,7 @@ export const adminRunnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: `${task} runs on the region leader only; ask for a rebuild with POST /internal/admin/runners/images/rebuild`, code: 'leader_only' }, 409);
     }
     const out = await runOnce(task);
-    await audit(c, 'admin.runner.maintenance', { resourceType: 'runner_task', resourceId: task, status: 'ok', metadata: { result: out as Record<string, unknown> }, sync: true });
+    await audit(c, 'admin.runner.maintenance', { resourceType: 'runner_task', resourceId: task, status: 'ok', metadata: { result: withoutGitHubText(out) }, sync: true });
     return c.json({ task, result: out });
   })
 
