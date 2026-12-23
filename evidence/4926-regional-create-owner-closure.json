@@ -8,9 +8,9 @@
     {
       "name": "regional_closure_integration_failures",
       "unit": "tests",
-      "before": 1,
+      "before": 2,
       "after": 0,
-      "n_before": 2,
+      "n_before": 3,
       "n_after": 3,
       "where": "local",
       "source": "Bun 1.4.2: DATABASE_URL=postgres://platinum_admin:***@127.0.0.1:5432/platinum_test bun --no-env-file test src/regionalCreateClosure.int.test.ts with fencedNativeCreate.ts reverted to origin/main (1 pass, 2 fail) and at 653a9e5fc (3 pass, 0 fail); logs /tmp/k5902-without-change3.log and /tmp/k5902-r5.log."
