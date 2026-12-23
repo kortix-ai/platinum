@@ -11435,7 +11435,7 @@
                     },
                     "regions": {
                       "type": "object",
-                      "description": "Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its browsers are missing from this page; the x-pt-unavailable-regions header names the same regions.",
+                      "description": "Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` gave no usable answer, so its browsers are missing from this page; the x-pt-unavailable-regions header names the same regions.",
                       "properties": {
                         "asked": {
                           "type": "array",
@@ -13300,6 +13300,41 @@
                         },
                         "has_more": {
                           "type": "boolean"
+                        },
+                        "regions": {
+                          "type": "object",
+                          "description": "Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` gave no usable answer, so its sandboxes are missing from this page; the x-pt-unavailable-regions header names the same regions.",
+                          "properties": {
+                            "asked": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              },
+                              "description": "The other regions asked, besides the one that served the request."
+                            },
+                            "unavailable": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "region": {
+                                    "type": "string"
+                                  },
+                                  "error": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "region",
+                                  "error"
+                                ]
+                              }
+                            }
+                          },
+                          "required": [
+                            "asked",
+                            "unavailable"
+                          ]
                         }
                       },
                       "required": [
@@ -13309,7 +13344,7 @@
                     },
                     {
                       "type": "array",
-                      "description": "Without `paginated`: the rows alone.",
+                      "description": "Without `paginated`: the rows alone. Only the x-pt-unavailable-regions header says that a region is missing.",
                       "items": {
                         "$ref": "#/components/schemas/SandboxState"
                       }
