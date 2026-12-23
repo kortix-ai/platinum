@@ -41,7 +41,7 @@ export const POLL_AFTER_MS = 30_000;
 export const GH_QUEUE_LIMIT_MS = 24 * 60 * 60_000;
 /** Only a job queued at least this long has its run's status read: a fresh one is almost always a real wait. */
 export const GHOST_CHECK_AFTER_MS = 10 * 60_000;
-/** A run status read for the ghost check is reused this long (any status but completed). */
+/** A run the ghost check read as not completed is not read again for this long. */
 const RUN_STATUS_TTL_MS = 5 * 60_000;
 /** Calls left in an installation's hour below which the poll leaves it alone. */
 export const RATE_RESERVE = 500;
@@ -52,7 +52,8 @@ const ROWS_PER_POLL = 5_000;
 /** Jobs of one run read on their own (held here, not in the run's latest attempt) per poll. */
 const SINGLE_READS_PER_RUN = 20;
 
-const runStatus = new Map<string, { status: string | null; at: number }>();
+/** When each run was read as not completed. A completed one is not kept: it may be re-run. */
+const runWaiting = new Map<string, number>();
 /** When each run was last read, so a poll that cannot read them all reads the others next. */
 const lastPolled = new Map<string, number>();
 
@@ -64,7 +65,7 @@ type Row = {
 };
 
 /** Forget the poll's in-process memory, as a fresh process would. */
-export function resetSafetyPoll(): void { runStatus.clear(); lastPolled.clear(); }
+export function resetSafetyPoll(): void { runWaiting.clear(); lastPolled.clear(); }
 
 /** One poll. `leading` is checked before each run is read: a process that lost the lead stops. */
 export async function safetyPoll(now = Date.now(), leading: () => boolean = () => true): Promise<PollSummary> {
@@ -100,14 +101,10 @@ export async function safetyPoll(now = Date.now(), leading: () => boolean = () =
     lastPolled.set(k, now);
     sum.runs++;
     try { await pollRun(inst, held, now, sum); }
-    catch (e) {
-      if (e instanceof GitHubError && (e.status === 429 || e.status === 403)) rateExhausted(inst, now);
-      sum.errors++;
-      console.warn(`[runners] safety poll of ${held[0]!.repo} run ${held[0]!.runId}: ${(e as Error)?.message ?? e}`);
-    }
+    catch (e) { failed(e, inst, held[0]!.repo, held[0]!.runId, now, sum); }
   }
   for (const [k, at] of lastPolled) if (now - at > 10 * SAFETY_POLL_MS) lastPolled.delete(k);
-  for (const [k, v] of runStatus) if (now - v.at > RUN_STATUS_TTL_MS) runStatus.delete(k);
+  for (const [k, at] of runWaiting) if (now - at > RUN_STATUS_TTL_MS) runWaiting.delete(k);
   return sum;
 }
 
@@ -119,13 +116,14 @@ async function pollRun(inst: number, held: Row[], now: number, sum: PollSummary)
   const mayAdmit = held[0]!.enabled === true && runnersOn();
   const ours = new Map(held.map((r) => [r.id, r]));
   const listed = new Set<number>();
+  let over: boolean | null = null;                         // the run is completed: asked at most once, whatever comes back
   const seen = async (j: GhJob, row: Row | undefined) => {
     if (!runnerLabelOf(j.labels ?? [])) return;
     if (!row && !mayAdmit) return;
     const created = Date.parse(j.created_at ?? '') || row?.createdAt.getTime() || now;
     if (j.status === 'queued') {
       const ghost = now - created > GH_QUEUE_LIMIT_MS ? 'queue limit'
-        : now - created >= GHOST_CHECK_AFTER_MS && await runCompleted(inst, orgId, repo, runId, now) ? 'run completed' : null;
+        : now - created >= GHOST_CHECK_AFTER_MS && (over ??= await runCompleted(inst, orgId, repo, runId, now, sum)) ? 'run completed' : null;
       if (ghost) { await close(row ?? { orgId, repo, repoId } as Row, j, ghost, sum); return; }
     }
     if (await record(orgId, repo, j, repoId)) sum.recorded++;
@@ -138,26 +136,36 @@ async function pollRun(inst: number, held: Row[], now: number, sum: PollSummary)
   let reads = 0;
   for (const r of held) {
     if (listed.has(r.id) || reads++ >= SINGLE_READS_PER_RUN) continue;
-    try { await seen(await installationJob(inst, repo, r.id), r); }
+    if (rateLow(inst, 1, now)) break;                      // GitHub asked for a pause while the run was read
+    let j: GhJob;
+    try { j = await installationJob(inst, repo, r.id); }
     catch (e) {
       if (e instanceof GitHubError && e.status === 404) { await close(r, ghRowOf(r), 'gone at GitHub', sum); continue; }
       throw e;
     }
+    await seen(j, r);
   }
 }
 
 /**
  * Whether GitHub says the run has completed. Our own row of the run is not asked: after a re-run it holds the
- * attempt before until a delivery moves it. For the same reason only the poll that read `completed` uses it.
+ * attempt before until a delivery moves it. A read that fails, for any reason, is reported and is no yes.
  */
-async function runCompleted(inst: number, orgId: string, repo: string, runId: number, now: number): Promise<boolean> {
+async function runCompleted(inst: number, orgId: string, repo: string, runId: number, now: number, sum: PollSummary): Promise<boolean> {
   const k = runKey(orgId, repo, runId);
-  let hit = runStatus.get(k);
-  if (!hit || now - hit.at > (hit.status === 'completed' ? 0 : RUN_STATUS_TTL_MS)) {
-    hit = { status: (await installationRun(inst, repo, runId)).status ?? null, at: now };
-    runStatus.set(k, hit);
-  }
-  return hit.status === 'completed';
+  if (now - (runWaiting.get(k) ?? 0) <= RUN_STATUS_TTL_MS) return false;
+  try {
+    if ((await installationRun(inst, repo, runId)).status === 'completed') return true;
+    runWaiting.set(k, now);
+  } catch (e) { failed(e, inst, repo, runId, now, sum); }
+  return false;
+}
+
+/** Count and log a run GitHub could not be read about; a 403 or 429 rests its installation. */
+function failed(e: unknown, inst: number, repo: string, runId: number, now: number, sum: PollSummary): void {
+  if (e instanceof GitHubError && (e.status === 429 || e.status === 403)) rateExhausted(inst, now);
+  sum.errors++;
+  console.warn(`[runners] safety poll of ${repo} run ${runId}: ${(e as Error)?.message ?? e}`);
 }
 
 /** A held row as a GitHub job, for a close that asks GitHub nothing. */

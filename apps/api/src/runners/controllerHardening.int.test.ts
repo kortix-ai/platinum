@@ -60,6 +60,7 @@ type FakeJob = {
 };
 const gh: string[] = [];                                   // "METHOD path?query" of every call
 const jobs = new Map<number, FakeJob>();
+const unlisted = new Set<number>();                         // jobs the run's list leaves out: of an attempt before the latest
 const runMeta = new Map<number, { status: string; http?: number; origin?: Record<string, unknown> }>();
 const registered = new Map<number, { name: string; at: string; group: number }>();
 let groups: Array<{ id: number; name: string }> = [];
@@ -82,7 +83,7 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
   if ((m = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(p))) return json({ token: `ghs_${m[1]}`, expires_at: new Date(Date.now() + 3600_000).toISOString() }, 201);
   if ((m = /^\/app\/installations\/(\d+)$/.exec(p))) return json({ id: Number(m[1]), account: { login: orgLogin, id: 900, type: 'Organization' } });
   if ((m = /^\/repos\/(acme\/[a-z]+)\/actions\/runs\/(\d+)\/jobs$/.exec(p))) {
-    return json({ jobs: slice([...jobs.values()].filter((j) => j.repo === m![1] && j.run_id === Number(m![2]))) });
+    return json({ jobs: slice([...jobs.values()].filter((j) => j.repo === m![1] && j.run_id === Number(m![2]) && !unlisted.has(j.id))) });
   }
   if ((m = /^\/repos\/acme\/[a-z]+\/actions\/jobs\/(\d+)$/.exec(p))) {
     const j = jobs.get(Number(m[1]));
@@ -194,7 +195,7 @@ beforeEach(async () => {
   await pg`UPDATE runner_installations SET account_login = 'acme' WHERE installation_id = ${INST}`;
   await seedRepos();
   await runnerGroup('');
-  calls.length = 0; gh.length = 0; exited.clear(); jobs.clear(); runMeta.clear(); registered.clear();
+  calls.length = 0; gh.length = 0; exited.clear(); jobs.clear(); unlisted.clear(); runMeta.clear(); registered.clear();
   groups = []; orgLogin = 'acme'; rateRemaining = 5000; noRoom = 0;
 });
 afterAll(async () => {
@@ -274,6 +275,10 @@ dbTest('a re-run job that waited long stays queued though our row of the run is 
   await age();
   await poll();
   await pass();
+  // Past the grace a finished job's machine gets.
+  await pg`UPDATE runner_vms SET busy_at = busy_at - interval '2 minutes' WHERE org_id = ${org}`;
+  await pg`UPDATE runner_jobs SET started_at = started_at - interval '2 minutes', completed_at = completed_at - interval '2 minutes' WHERE org_id = ${org}`;
+  await pass();
   expect((await vms()).map((v: any) => [v.state, v.job_id])).toEqual([['busy', '7']]);
 }, 30_000);
 
@@ -298,9 +303,33 @@ dbTest("a completed run's ghosts are closed on GitHub's word alone: none while i
   expect(await statuses()).toEqual(['queued', 'queued', 'queued']);
   runMeta.set(90, { status: 'completed' });
   gh.length = 0;
+  await age();
   await poll();
   expect(await statuses()).toEqual(['completed', 'completed', 'completed']);
   expect(runReads(90)).toBe(1);
+});
+
+dbTest('a run GitHub does not find, or refuses to be asked about, closes none of its jobs, and is asked about once', async () => {
+  for (const id of [20, 21, 22]) { await heldQueued(id, 100, 30 * MIN); unlisted.add(id); }
+  const states = async () => (await pg`SELECT status FROM runner_jobs WHERE org_id = ${org}`).map((r) => r.status);
+  const jobReads = () => gh.filter((c) => c.includes('/actions/jobs/')).length;
+  for (const [http, reads] of [[404, 3], [403, 1]] as const) {   // after a 403 the installation is left alone
+    runMeta.set(100, { status: 'completed', http });
+    gh.length = 0;
+    await age();
+    expect((await safetyPoll()).errors).toBe(1);
+    expect([http, await states(), runReads(100), jobReads()]).toEqual([http, ['queued', 'queued', 'queued'], 1, reads]);
+  }
+});
+
+dbTest("a run that cannot be read does not keep the run's other jobs from being recorded", async () => {
+  for (const id of [30, 31, 32]) await heldQueued(id, 110, 30 * MIN);
+  take(31, 'platinum-elsewhere');
+  complete(32);
+  runMeta.set(110, { status: 'completed', http: 503 });
+  expect((await safetyPoll()).errors).toBe(1);
+  expect([(await jobRow(30)).status, (await jobRow(31)).status, (await jobRow(32)).status]).toEqual(['queued', 'in_progress', 'completed']);
+  expect(runReads(110)).toBe(1);
 });
 
 dbTest('a real queued job still listed by GitHub is untouched, and gets its VM', async () => {
