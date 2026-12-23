@@ -15,6 +15,7 @@ import {
   REQUEST_BODIES,
   REQUEST_MEDIA_TYPES,
   RESPONSES,
+  RESPONSE_ALSO,
   RESPONSE_MEDIA_TYPES,
   HEADER_PARAMS,
 } from '../src/openapi/registry';
@@ -53,7 +54,8 @@ for (const key of keys) {
   if (registered) {
     for (const [status, schema] of Object.entries(registered)) {
       const mediaType = RESPONSE_MEDIA_TYPES[key]?.[status] ?? 'application/json';
-      responses[status] = { description: 'OK', content: { [mediaType]: { schema } } };
+      const also = RESPONSE_ALSO[key]?.[status];
+      responses[status] = { description: 'OK', ...(also ? { headers: also.headers } : {}), content: { [mediaType]: { schema }, ...also?.content } };
     }
   } else {
     responses['200'] = { description: 'OK' };
