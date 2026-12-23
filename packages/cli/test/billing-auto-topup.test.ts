@@ -9,7 +9,7 @@ const off = {
   available: true, daily_cap_usd: 2000, charged_24h_usd: 0, paused_until: null, min_usd: 5, max_usd: 2000, min_gap_usd: 10,
 };
 let server: ReturnType<typeof Bun.serve>;
-let posts: unknown[] = [], account: any, cards: any[], refuse = false;
+let posts: unknown[] = [], account: any, cards: any[], refuse = false, answer: any;
 
 beforeAll(() => {
   server = Bun.serve({ port: 0, async fetch(req) {
@@ -20,12 +20,12 @@ beforeAll(() => {
     const body = await req.json();
     posts.push(body);
     if (refuse) return Response.json({ error: 'the target balance must be at least $10 above the threshold', code: 'bad_request' }, { status: 400 });
-    return Response.json({ ok: true, auto_topup: { ...off, ...body, payment_method: visa } });
+    return Response.json({ ok: true, auto_topup: { ...off, ...body, payment_method: visa, ...answer } });
   } });
 });
 afterAll(() => server?.stop(true));
 beforeEach(() => {
-  posts = []; refuse = false;
+  posts = []; refuse = false; answer = {};
   account = { balance_usd: 80, auto_topup: off };
   cards = [{ id: 'pm_1', ...visa, last4: '1111', is_default: false }, { id: 'pm_2', ...visa, is_default: true }];
 });
@@ -66,9 +66,11 @@ test('without a terminal, turning it on needs --yes, and the refusal says what i
   }
   expect(posts).toEqual([]);
   const r = await pt(...ON, '--yes');
-  expect(r.err).toContain('Whenever the balance is below $10, your visa ending 4242 is charged, without asking, to bring it back to $50.');
-  expect(r.err).toContain('One charge is $5 to $2000, and at most $2000 is charged in 24 hours.');
-  expect(r.err).not.toContain('right away');
+  expect(r.err).toBe(`When a check finds the balance below $10, it may charge a saved card, without asking, to bring the balance back to $50.
+The card is whichever one is your organization's default at that time, currently visa ending 4242.
+One charge is $5 to $2000. In any 24 hours at most $2000 is charged, and $2000 of that is left now.
+The monthly usage limit does not limit these charges.
+`);
   expect([r.code, JSON.parse(r.out).enabled, posts]).toEqual([0, true, [{ enabled: true, threshold_usd: 10, target_usd: 50 }]]);
 }, 30_000);
 
@@ -76,19 +78,42 @@ test('on a terminal it asks, and only a yes turns it on', async () => {
   for (const answer of ['n\r', '\r']) expect(await typed(answer, ...ON)).toContain('cancelled; nothing changed');
   expect(posts).toEqual([]);
   // --quiet drops notes, never what is being agreed to.
-  expect(await typed('y\r', ...ON, '--quiet')).toContain('visa ending 4242 is charged');
+  expect(await typed('y\r', ...ON, '--quiet')).toContain('default at that time, currently visa ending 4242');
   expect(posts).toHaveLength(1);
 }, 30_000);
 
-test('it says when the card is charged at once, how much, and when this server charges nothing yet', async () => {
-  for (const [balance, now] of [[3.2, '$46.80'], [-5000, '$2000']] as const) {
-    account = { balance_usd: balance, auto_topup: { ...off, payment_method: { ...visa, last4: '9999' } } };
+test('below the threshold it says what the next check may charge, as the API counts it, and never that a charge is certain', async () => {
+  const cases = [
+    [3.2, {}, 'The balance is $3.20 now. The next check may charge up to about $46.80.'],
+    [3.201999, {}, 'up to about $46.80.'],                                               // the API rounds up to a cent
+    [-5000, {}, 'The balance is -$5000 now. The next check may charge up to about $2000.'],
+    [3.2, { charged_24h_usd: 1980 }, '$20 of that is left now.'], [3.2, { charged_24h_usd: 1980 }, 'may charge up to about $20.'],
+    [3.2, { charged_24h_usd: 1996 }, 'Too little of the 24-hour limit is left for a charge'],
+    [3.2, { daily_cap_usd: null }, 'There is no limit for 24 hours.'],
+    [3.2, { charged_24h_usd: undefined }, 'at most $2000 is charged.'],
+    [3.2, { available: false }, 'switched off on this server: the settings are saved, and nothing is charged while that is so.'],
+  ] as const;
+  for (const [balance, status, says] of cases) {
+    account = { balance_usd: balance, auto_topup: { ...off, payment_method: { ...visa, last4: '9999' }, ...status } };
     const r = await pt(...ON);
-    expect([r.err.includes(`about ${now} is charged right away`), r.err.includes('visa ending 9999')]).toEqual([true, true]);
+    expect([says, r.err.includes(says), r.err.includes('visa ending 9999'), /right away|will be charged/.test(r.err)]).toEqual([says, true, true, false]);
+    if (says.startsWith('Too little') || says.startsWith('switched off')) expect(r.err).not.toContain('next check');
   }
-  account = { balance_usd: 80, auto_topup: { ...off, available: false, daily_cap_usd: null } };
-  const r = await pt(...ON);
-  expect([r.err.includes('switched off on this server'), r.err.includes('24 hours')]).toEqual([true, false]);
+  expect(posts).toEqual([]);
+}, 60_000);
+
+test('an answer that is not what was asked for is an error, on and off', async () => {
+  for (const [flags, enabled, want] of [[['--off'], true, 'off'], [['--off'], undefined, 'off'], [[...ON, '--yes'], false, 'on'], [[...ON, '--yes'], undefined, 'on']] as const) {
+    answer = { enabled };
+    const r = await pt(...flags);
+    expect([r.code, r.err.includes(`did not say that auto top-up is ${want}`), r.err.includes('auto top-up is off;'), JSON.parse(r.out).enabled]).toEqual([1, true, false, enabled]);
+  }
+}, 30_000);
+
+test('the amounts are sent as typed, cents too', async () => {
+  const r = await pt('--threshold', '10.5', '--target', '1050.05', '--yes');
+  expect([r.code, r.err.includes('below $10.50'), r.err.includes('back to $1050.05')]).toEqual([0, true, true]);
+  expect(posts).toEqual([{ enabled: true, threshold_usd: 10.5, target_usd: 1050.05 }]);
 }, 30_000);
 
 test('with no saved card it is refused before the question', async () => {
@@ -105,7 +130,8 @@ test('--off sends the switch alone, so the amounts are kept, and needs no yes', 
 test('a wrong or half-given setting, or a line with anything extra, sends nothing', async () => {
   const wrong = [
     ['--threshold', '10'], ['--target', '50'], ['--threshold', '0', '--target', '0'], ['--threshold', '-5', '--target', '50'], ['--threshold', '$10', '--target', '50'],
-    ['--threshold', '', '--target', '50'], ['--threshold', '--target', '50'], ['--threshold', '1e400', '--target', '50'], ['--threshold', '50', '--target', '50'],
+    ['--threshold', '', '--target', '50'], ['--threshold', '--target', '50'], ['--threshold', '1e400', '--target', '50'], ['--threshold', '10', '--target', '1e2'], ['--threshold', '+10', '--target', '50'], ['--threshold', '10', '--target', '50.005'],
+    ['--threshold', '.5', '--target', '50'], ['--threshold', '10', '--target', '50.'], ['--threshold', ' 10', '--target', '50'], ['--threshold', '10', '--target', '1000000000'], ['--threshold', '50', '--target', '50'],
     [...ON, '--target', '60'], [...ON, '--off'], [...ON, '--dry-run'], [...ON, '60'], ['-threshold', '10', '--target', '50'], ['--off', 'now'], ['--of'],
   ];
   // None of these is a yes. The default parser read -dry-run as -d -r -y …, and --yes=no as yes.

@@ -89,7 +89,7 @@ Promotion credit lasts as long as its campaign says, counted from the claim. Usa
 
 ### Turn on auto top-up
 
-Turn on auto top-up by setting a threshold and a target balance. When the balance drops below the threshold, Platinum charges the saved card enough to reach the target. Only owners and admins can turn it on.
+Turn on auto top-up by setting a threshold and a target balance. Platinum checks the balance regularly. When a check finds it below the threshold, it charges your default card enough to reach the target, within the limits below. Only owners and admins can turn it on.
 
 ```ts
 await client.request("POST", "/v1/billing/auto-topup", {
