@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-org-rename",
+  "pr": 4872,
+  "commit": "c669b6335c787ed004b0e872c9321f6caccf31df",
+  "claim": "pt org rename renames the organization the key acts in and says which: 1 of 1 rename worked against a local API, where the CLI before it has no such command.",
+  "metrics": [
+    {
+      "name": "organizations renamed with pt org rename",
+      "unit": "renames",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cli_org_renames of auth.cli_org_rename against a local API on a throwaway database; before is packages/cli/src of the PR below with the same check: unknown command \"rename\""
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_org.py::auth.cli_org_rename",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target local --check auth.cli_org_rename",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 93c916148: unknown command \"rename\" for \"pt org\""
+    },
+    {
+      "id": "packages/cli/test/org.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test --timeout 60000 test/org.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 93c916148: 8 pass, 2 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "c669b6335c787ed004b0e872c9321f6caccf31df",
+      "result": "pass",
+      "detail": "auth.cli_org_rename passed with this commit's CLI against this commit's API on one machine, not a deployed one: a mistyped line renamed nothing, the rename named the old name, the new name and the id, and the old name was put back.",
+      "source": "cd verify/giga && python3 giga.py run --target local --check auth.cli_org_rename, run 20261223T114105-5a63bc"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a rename on a deployed API",
+      "why": "it renames a real organization, so it ran against a local API only; the lane runs the check named in tests before a release"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the PR. The API route below it stays."
+}
