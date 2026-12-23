@@ -282,6 +282,7 @@ dbTest('rightsize judges a job on its VM\'s samples and suggests a smaller machi
     expect(g).toMatchObject({ repo: 'acme/web', name: 'build', label: LABEL, runs: 1, latest_job_id: 3 });
     expect(g.peak_cpu).toBeCloseTo(0.4, 2);
     expect(g.hint).toMatchObject({ kind: 'downsize', suggest: 'platinum-2vcpu-ubuntu-2404', vcpu: 4 });
+    expect(g.hint.message).toMatch(/ of 4 vCPU and [\d.]+ of 16 GiB: /);
     expect(g.monthly_usd).toBeLessThan(0);
     const one = await get('/v1/runners/jobs/3/resources');
     expect(one.status).toBe(200);
