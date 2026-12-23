@@ -21,6 +21,7 @@ beforeAll(() => {
         : { days: 14, kpis, flakiest: [row], failing: [{ ...row, id: 8, suite: '', name: 'pays', window_runs: 40, window_fails: 3 }], slowest: [] });
     }
     if (url.pathname === '/v1/runners/tests/quarantine') return Response.json({ tests: [{ ...row, id: 9, quarantined_at: T, suggested: false }, { ...row, suggested: true }] });
+    if (url.pathname === '/v1/runners/tests/cases/7') return Response.json({ case: row });
     if (url.pathname === '/v1/runners/tests/cases/7/quarantine') return Response.json({ ok: true, ...JSON.parse(body) });
     return Response.json({ error: 'test not found', code: 'not_found' }, { status: 404 });
   } });
@@ -42,7 +43,7 @@ test('summary prints the counts and what failed most', async () => {
   const r = await pt('summary', '--repo', 'acme/app', '--days', '7');
   expect([r.code, r.err, seen]).toEqual([0, '', ['GET /v1/runners/tests/summary?repo=acme/app&days=7']]);
   const [counts, failing] = r.out.split('\n\n');
-  expect(counts).toMatch(/results\s+80\nfailed\s+3\ntime spent\s+2m12s\nflaky\s+1\nquarantined\s+1/);
+  expect(counts).toMatch(/^tests, last 14 days\s+2\nresults, last 14 days\s+80\nfailed results, last 14 days\s+3\ntime spent, last 14 days\s+2m12s\nflaky tests, right now\s+1\nquarantined tests, right now\s+1$/);
   expect(cells(failing!)).toEqual([['8', 'pays', 'acme/app', '3 of 40', 'passed']]);
   empty = true;
   expect((await pt('summary')).err).toContain('no test result was recorded');
@@ -55,14 +56,14 @@ test('flaky lists the flakiest, and quarantined only what is quarantined', async
 });
 
 test('quarantine and unquarantine mark that one test', async () => {
-  expect(await pt('quarantine', '7')).toMatchObject({ code: 0, err: '✓ test 7 quarantined\n' });
-  expect(await pt('unquarantine', '7')).toMatchObject({ code: 0, err: '✓ test 7 no longer quarantined\n' });
-  expect(seen).toEqual(['PUT /v1/runners/tests/cases/7/quarantine {"quarantined":true}', 'PUT /v1/runners/tests/cases/7/quarantine {"quarantined":false}']);
+  expect(await pt('quarantine', '7')).toMatchObject({ code: 0, err: '✓ test 7 (acme/app, auth › logs in ?[2J) quarantined\n' });
+  expect(await pt('unquarantine', '7')).toMatchObject({ code: 0, err: '✓ test 7 (acme/app, auth › logs in ?[2J) no longer quarantined\n' });
+  expect(seen).toEqual(['GET /v1/runners/tests/cases/7', 'PUT /v1/runners/tests/cases/7/quarantine {"quarantined":true}', 'GET /v1/runners/tests/cases/7', 'PUT /v1/runners/tests/cases/7/quarantine {"quarantined":false}']);
   expect((await pt('quarantine', '99')).err).toContain('(404) test not found [not_found]');
 });
 
 test('a wrong value is refused and nothing is sent', async () => {
-  for (const [args, message] of [[['summary', '--days', '91'], '--days must be 1 to 90'], [['flaky', '--repo', ''], '--repo needs a value'], [['quarantine', 'logs in'], 'not a test id']] as const) {
+  for (const [args, message] of [...['91', '0', '0x7', '1e1'].map((d) => [['summary', '--days', d], '--days must be 1 to 90'] as const), [['flaky', '--repo', ''], '--repo needs a value'], [['quarantine', 'logs in'], 'not a test id']] as const) {
     const r = await pt(...args);
     expect([args, r.code, r.err.includes(message)]).toEqual([args, 1, true]);
   }
