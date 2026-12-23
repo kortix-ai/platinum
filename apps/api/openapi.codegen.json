@@ -13254,6 +13254,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63,
+              "description": "Only sandboxes of exactly this name (case-sensitive): at most one per region. Deleted sandboxes are not listed. Blank, longer or given twice: 400 invalid_name."
+            }
           }
         ],
         "security": [
@@ -13267,31 +13278,53 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "rows": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "description": "With `paginated=true`.",
+                      "properties": {
+                        "rows": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/SandboxState"
+                          }
+                        },
+                        "total": {
+                          "type": "integer"
+                        },
+                        "offset": {
+                          "type": "integer"
+                        },
+                        "limit": {
+                          "type": "integer"
+                        },
+                        "has_more": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "rows",
+                        "total"
+                      ]
+                    },
+                    {
                       "type": "array",
+                      "description": "Without `paginated`: the rows alone.",
                       "items": {
                         "$ref": "#/components/schemas/SandboxState"
                       }
-                    },
-                    "total": {
-                      "type": "integer"
-                    },
-                    "offset": {
-                      "type": "integer"
-                    },
-                    "limit": {
-                      "type": "integer"
-                    },
-                    "has_more": {
-                      "type": "boolean"
                     }
-                  },
-                  "required": [
-                    "rows",
-                    "total"
                   ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }
