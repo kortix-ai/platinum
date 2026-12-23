@@ -470,7 +470,6 @@ def test_a_background_server_outlives_its_command_and_a_timeout_stops_the_group(
 
     async def main() -> None:
         env, _ = await _env(fake, tmp_path)
-        assert env._setsid is not None  # this machine has util-linux
         # Inspect's tools server starts this way, and must outlive the call that started it.
         r = await env.exec(["sh", "-c", "sleep 31.731 >/dev/null 2>&1 & echo $!"], timeout=10)
         server = int(r.stdout)

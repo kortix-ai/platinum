@@ -35,6 +35,15 @@ Pass the agent's extra imports. The ones the sandbox cannot import yet are insta
 executor = PlatinumExecutor(additional_imports=["numpy", "pandas"], cpu=2, ram_mb=4096)
 ```
 
+smolagents' own tool code imports `numpy` and `pillow`, so they are installed at start too. A sandbox without internet access needs them built in.
+
+```python
+from platinum import Template
+
+image = Template.from_python_image("3.12-slim").pip_install(["numpy", "pillow"])
+executor = PlatinumExecutor(image=image, allow_internet_access=False)
+```
+
 ## Errors and timeouts
 
 | What happens | What the model sees |

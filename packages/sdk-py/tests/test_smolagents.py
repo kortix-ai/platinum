@@ -253,6 +253,15 @@ def test_only_what_the_sandbox_cannot_import_is_installed(fake: FakePlatinum) ->
         ex.install_packages(["another_missing_mod_xyz"])
 
 
+def test_an_inline_image_replaces_the_template(fake: FakePlatinum) -> None:
+    from platinum import Template
+
+    executor(fake, image=Template.from_image("python:3.12-slim").pip_install(["numpy", "pillow"]),
+             allow_internet_access=False)
+    assert "template" not in fake.created and fake.created["image"]["base_image"] == "python:3.12-slim"
+    assert fake.created["allow_internet_access"] is False
+
+
 def test_cleanup_deletes_only_a_sandbox_it_made(fake: FakePlatinum) -> None:
     ex = executor(fake)
     ex.cleanup()

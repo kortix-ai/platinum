@@ -69,6 +69,7 @@ _MAX_TIMEOUT = 75
 # The largest cell a code context takes in one request; a larger one goes through a file.
 _CELL_MAX_BYTES = 60 * 1024
 _INSTALL_TIMEOUT_MS = 15 * 60 * 1000
+_IMAGE_BUILD_WAIT_MS = 15 * 60 * 1000  # an inline image is built on its first use
 # Runs a cell from a file the way the context runs one it is sent: the last
 # expression's value is the result. The file is removed before it runs.
 _FILE_CELL = """\
@@ -115,6 +116,10 @@ class PlatinumExecutor(RemotePythonExecutor):  # type: ignore[misc, unused-ignor
             Otherwise one is opened from ``token``/``api_url`` (default:
             ``PT_TOKEN``/``PT_API_URL``) and closed by :meth:`cleanup`.
         template: What the sandbox boots from (``pt-base``: Debian, Python 3.12, pip).
+            Pass ``image=`` (a :class:`platinum.Template`) instead to build one inline.
+            smolagents' tool code imports ``numpy`` and ``PIL``, which are
+            installed at start when missing; a sandbox without internet access
+            needs a template or image that has them.
         timeout: Seconds one step may run, up to 75.
         context: The name of the code context the agent's code runs in.
         **create_options: Passed to ``Platinum.sandboxes.create`` as they are
@@ -132,7 +137,7 @@ class PlatinumExecutor(RemotePythonExecutor):  # type: ignore[misc, unused-ignor
         client: Optional[Platinum] = None,
         token: Optional[str] = None,
         api_url: Optional[str] = None,
-        template: str = "pt-base",
+        template: Optional[str] = "pt-base",
         timeout: float = DEFAULT_TIMEOUT,
         context: str = "smolagents",
         **create_options: Any,
@@ -155,6 +160,9 @@ class PlatinumExecutor(RemotePythonExecutor):  # type: ignore[misc, unused-ignor
             platinum = client
             if platinum is None:
                 platinum = self._owned_client = Platinum(token=token, api_url=api_url)
+            if create_options.get("image") is not None:
+                template = None  # one or the other
+                create_options.setdefault("wait_timeout_ms", _IMAGE_BUILD_WAIT_MS)
             try:
                 sandbox = platinum.sandboxes.create(
                     template=template, name=f"smolagents-{uuid.uuid4().hex[:12]}", wait_for_running=True,
