@@ -180,7 +180,7 @@ const buy = defineCommand({
   },
   run: handler(async (ctx, args) => {
     const r = await ctx.client.post('/v1/billing/checkout', purchase(args));
-    if (!isHttps(r?.url)) throw new CliError('the API answered without a link to a checkout page, so there is nothing to pay on', 'run it again');
+    if (!isHttps(r?.url)) throw new CliError('the API answered without a link to a checkout page, so there is nothing to pay on', 'an unpaid checkout may already exist, and running this again starts another; `pt billing account` shows the balance');
     if (ctx.output !== 'table') render(r, ctx.output);
     else process.stdout.write(termSafe(r.url) + '\n');
     note(ctx, 'nothing is charged until someone pays on that page. A payment can be held for a check before its credit is added; `pt billing account` shows the balance');

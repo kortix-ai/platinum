@@ -101,7 +101,7 @@ test('an answer without a link is an error, not a link to print', async () => {
   for (const l of [undefined, null, '', '-a', 7, 'http://checkout.stripe.com/c/pay/x', 'file:///etc/passwd', 'blob:https://checkout.stripe.com/c']) for (const format of ['table', 'json']) {
     link = l;
     const r = await pt('buy', '--pack', 'starter', '-o', format);
-    expect([l, r.code, r.out, r.err.includes('without a link to a checkout page')]).toEqual([l, 1, '', true]);
+    expect([l, format, r.code, r.out, r.err]).toEqual([l, format, 1, '', '✗ the API answered without a link to a checkout page, so there is nothing to pay on\n  → an unpaid checkout may already exist, and running this again starts another; `pt billing account` shows the balance\n']);
   }
 }, 30_000);
 
