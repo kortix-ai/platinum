@@ -91,6 +91,9 @@ func trimAllGuests() {
 	vmsMu.Lock()
 	ids := make([]string, 0, len(vms))
 	for id := range vms {
+		if isWarmBuilder(id) { // snapshot_warm.go: frozen for its capture
+			continue
+		}
 		ids = append(ids, id)
 	}
 	vmsMu.Unlock()
