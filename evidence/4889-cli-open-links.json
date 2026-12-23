@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-open-links",
   "pr": 4889,
-  "commit": "faeec24cd8286e826bb5cfdea3d069393e1b11d1",
+  "commit": "2dc7ffc9ee60cb4d6e3aab37f42e0227d1df6be8",
   "claim": "Links reach the browser as one argument and without a shell, and 0 of 6 links that are not plain https are opened, where all 6 were before.",
   "metrics": [
     {
@@ -17,6 +17,14 @@
   ],
   "tests": [
     {
+      "id": "verify/giga/checks_cli_open_links.py::cli.open_links",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target dev --match cli.open_links",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 39e5afddb: the plain http link was handed to the browser"
+    },
+    {
       "id": "packages/cli/test/open-link.test.ts",
       "kind": "unit",
       "command": "cd packages/cli && bun test test/open-link.test.ts",
@@ -28,24 +36,20 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "faeec24cd8286e826bb5cfdea3d069393e1b11d1",
+      "commit": "2dc7ffc9ee60cb4d6e3aab37f42e0227d1df6be8",
       "result": "pass",
-      "detail": "pt open for api-dev.platinum.dev handed https://dev.platinum.dev/ to a stand-in browser.",
-      "source": "pt open, with PLATINUM_API_URL=https://api-dev.platinum.dev and a stand-in xdg-open first in PATH"
+      "detail": "cli.open_links passed: pt open for api-dev.platinum.dev handed its https dashboard link to a stand-in browser as one argument, and a plain http link was printed only.",
+      "source": "cd verify/giga && python3 giga.py run --target dev --match cli.open_links, run 20261223T121225-6298dd"
     }
   ],
   "not_measured": [
-    {
-      "what": "dynamic test on the load lane",
-      "why": "opening a link happens on the user's computer and the lane has no browser to open; the unit test runs the real commands with a stand-in"
-    },
     {
       "what": "a real Windows or macOS computer",
       "why": "the tests ran on Linux, with the process call replaced for the other two systems"
     },
     {
       "what": "pre-prod gate run on this head",
-      "why": "the release gate runs on staging's head after the merge"
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
     }
   ],
   "rollback": "Revert the commit. It changes only the CLI."
