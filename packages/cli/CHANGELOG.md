@@ -49,6 +49,12 @@
   on a terminal (not on Windows). It charges nothing itself. `pt billing packs` lists the packs, and `pt billing checkout ID` says whether
   a checkout was paid.
 
+### Changed
+- A sandbox name is looked up with one request, in an organization of any size, when the API can filter by name. With an
+  older API, or an older region, the whole list is searched as before.
+- A sandbox name that is not found is looked for once more in every region, including one the organization may no longer
+  create in. If a region does not answer, the error says that the search was incomplete and names the region.
+
 ### Fixed
 - Stored keys that exist but cannot be read are an error. They used to count as no key, so another one could be used without a word.
   Commands that store a key, such as `pt login`, say so before they make one.
