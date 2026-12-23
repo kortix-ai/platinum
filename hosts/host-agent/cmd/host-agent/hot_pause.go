@@ -96,6 +96,12 @@ type hotMarker struct {
 type hotEntry struct {
 	marker hotMarker
 	timer  *time.Timer
+	// ending: a resume, unpause or stop of this pause holds hotLock and is under
+	// way. The entry stays registered until it is done, so a start or a command
+	// that arrives meanwhile sees a hot pause, waits on hotLock, and then finds
+	// what the ending left: a running VM, or a stopped sandbox. Never a VM the
+	// stop is about to snapshot and kill reported as running.
+	ending bool
 }
 
 var (
@@ -152,6 +158,29 @@ var (
 	hotApplyEgress = applyEgressPolicy
 	// hotSyncClock resyncs a resumed guest's clock; nil is guestSyncClock (a test sets a no-op).
 	hotSyncClock func(string)
+	// hotAwaitPriorStop waits, with the VM still paused, for what a stop would
+	// otherwise wait for with the guest running: the previous stop's snapshot
+	// upload (cancelled, then waited out, as pauseAndSave does: 69 s seen on
+	// prod) and its staging clone. The spill then lets the guest run only for
+	// the stop's own guest calls.
+	hotAwaitPriorStop = func(sandboxID string) {
+		mu := getSnapUploadLock(sandboxID)
+		if err := acquireSnapUploadLockForStop(sandboxID, mu); err != nil {
+			log.Printf("[hot-pause] %s: %v; the stop decides", sandboxID, err)
+		} else {
+			mu.Unlock()
+		}
+		awaitSnapStaging(sandboxID)
+	}
+	// hotPrefaultPending: the VM was restored on demand and its background
+	// prefault has not finished, so stopping it fills its RAM before it frees it.
+	hotPrefaultPending = func(v *vmEntry) bool {
+		if !v.resumedOndemand && !hasUFFDRestoreMarker(v.jailDir) {
+			return false
+		}
+		b, err := os.ReadFile(filepath.Join(v.jailDir, "ch.log"))
+		return err != nil || !strings.Contains(string(b), "UFFD handler: prefault done")
+	}
 )
 
 // hotCHResume lets a paused VM run again (ch-remote resume) and, once it runs,
@@ -177,7 +206,8 @@ func hotLock(sandboxID string) func() {
 	return mu.Unlock
 }
 
-// isHotPaused reports whether this sandbox's VM is hot-paused here.
+// isHotPaused reports whether this sandbox's VM is hot-paused here, or its
+// hot pause is ending (whoever ends it holds hotLock).
 func isHotPaused(sandboxID string) bool {
 	hotMu.Lock()
 	defer hotMu.Unlock()
@@ -185,30 +215,40 @@ func isHotPaused(sandboxID string) bool {
 	return ok
 }
 
-// hotPauseToken is the capture token of a hot pause in force, or "".
+// hotPauseToken is the capture token of a hot pause in force (not ending), or "".
 func hotPauseToken(sandboxID string) string {
 	hotMu.Lock()
 	defer hotMu.Unlock()
-	if e := hotEntries[sandboxID]; e != nil {
+	if e := hotEntries[sandboxID]; e != nil && !e.ending {
 		return e.marker.Token
 	}
 	return ""
 }
 
-// takeHotEntry removes a sandbox's hot pause from the registry and stops its
-// timer. The caller holds hotLock.
+// takeHotEntry starts ending a sandbox's hot pause: it stops its timer and
+// marks it ending, and the caller, which holds hotLock, calls endHotEntry when
+// done. nil when none is in force.
 func takeHotEntry(sandboxID string) *hotEntry {
 	hotMu.Lock()
 	defer hotMu.Unlock()
 	e := hotEntries[sandboxID]
-	if e == nil {
+	if e == nil || e.ending {
 		return nil
 	}
-	delete(hotEntries, sandboxID)
+	e.ending = true
 	if e.timer != nil {
 		e.timer.Stop()
 	}
 	return e
+}
+
+// endHotEntry takes an ended hot pause out of the registry.
+func endHotEntry(sandboxID string) {
+	hotMu.Lock()
+	defer hotMu.Unlock()
+	if e := hotEntries[sandboxID]; e != nil && e.ending {
+		delete(hotEntries, sandboxID)
+	}
 }
 
 // hotPauseWindow is the window this host grants for a stop that asked for sec
@@ -335,6 +375,7 @@ func hotResume(sandboxID string, egress func() error) (string, bool) {
 	if e == nil {
 		return "", false
 	}
+	defer endHotEntry(sandboxID)
 	v := hotVM(sandboxID)
 	if v == nil {
 		hotEndGone(sandboxID, e.marker, "its VM was gone at the resume")
@@ -369,6 +410,7 @@ func hotSpillOf(sandboxID, token, why string) {
 		return
 	}
 	if e := takeHotEntry(sandboxID); e != nil {
+		defer endHotEntry(sandboxID)
 		hotSpillEntry(sandboxID, e, why)
 	}
 }
@@ -381,6 +423,12 @@ func hotSpillEntry(sandboxID string, e *hotEntry, why string) {
 	t0 := hotNow()
 	v := hotVM(sandboxID)
 	if v == nil {
+		hotEndGone(sandboxID, e.marker, why+"; its VM was gone")
+		return
+	}
+	// What the stop would wait for, waited for with the guest still paused.
+	hotAwaitPriorStop(sandboxID)
+	if v = hotVM(sandboxID); v == nil {
 		hotEndGone(sandboxID, e.marker, why+"; its VM was gone")
 		return
 	}
@@ -447,6 +495,7 @@ func hotUnpause(sandboxID, why string) {
 	if e == nil {
 		return
 	}
+	defer endHotEntry(sandboxID)
 	v := hotVM(sandboxID)
 	if v == nil {
 		removeHotMarker(jailDirFor(sandboxID))
@@ -482,17 +531,44 @@ func hotBeforeCommand(op, sandboxID, commandID string) {
 	}
 }
 
-// hotIDsOldestFirst lists the hot pauses in force, oldest first.
-func hotIDsOldestFirst() []string {
-	hotMu.Lock()
-	defer hotMu.Unlock()
-	ids := make([]string, 0, len(hotEntries))
-	for id := range hotEntries {
-		ids = append(ids, id)
+// hotPressureVictims lists the hot pauses in force in the order memory
+// pressure stops them: first those whose stop frees their RAM without filling
+// it first (not an on-demand restore still prefaulting), largest first, then
+// oldest first.
+func hotPressureVictims() []string {
+	type cand struct {
+		id      string
+		pending bool
+		ramMb   int
+		at      int64
 	}
-	sort.Slice(ids, func(i, j int) bool {
-		return hotEntries[ids[i]].marker.PausedAtMs < hotEntries[ids[j]].marker.PausedAtMs
+	hotMu.Lock()
+	cs := make([]cand, 0, len(hotEntries))
+	for id, e := range hotEntries {
+		if !e.ending {
+			cs = append(cs, cand{id: id, ramMb: e.marker.RamMb, at: e.marker.PausedAtMs})
+		}
+	}
+	hotMu.Unlock()
+	for i := range cs {
+		if v := hotVM(cs[i].id); v != nil {
+			cs[i].pending = hotPrefaultPending(v)
+		}
+	}
+	sort.Slice(cs, func(i, j int) bool {
+		a, b := cs[i], cs[j]
+		if a.pending != b.pending {
+			return !a.pending
+		}
+		if a.ramMb != b.ramMb {
+			return a.ramMb > b.ramMb
+		}
+		return a.at < b.at
 	})
+	ids := make([]string, len(cs))
+	for i, c := range cs {
+		ids[i] = c.id
+	}
 	return ids
 }
 
@@ -512,11 +588,11 @@ func hotPressureLoop(gap time.Duration) {
 	}
 }
 
-// hotRelievePressure spills hot pauses, oldest first, until the host is below
-// its spill line or none is left. Returns how many it spilled.
+// hotRelievePressure spills hot pauses (hotPressureVictims' order) until the
+// host is below its spill line or none is left. Returns how many it spilled.
 func hotRelievePressure() int {
 	n := 0
-	for _, id := range hotIDsOldestFirst() {
+	for _, id := range hotPressureVictims() {
 		pct, ok := hotMemPressure()
 		if !ok || pct < hotPauseSpillPct() {
 			break
@@ -604,20 +680,20 @@ func removeHotMarker(jailDir string) {
 	}
 }
 
-// hotPauseCompletionResult is a hot pause's sandbox.stop completion result.
-// memorySaved: the guest's memory is kept (in place, then by the spill's own
-// stop, whose answer the control plane records when it is reported).
+// hotPauseCompletionResult is a hot pause's sandbox.stop completion result. No
+// memorySaved: nothing is saved yet, the memory is only in the paused VM. The
+// stop that ends the pause reports what it saved (hot-pause-ended).
 func hotPauseCompletionResult(window time.Duration) map[string]any {
 	return map[string]any{
-		"memorySaved": true,
-		"hotPause":    map[string]any{"v": hotPauseWireVersion, "windowS": int(window / time.Second)},
+		"hotPause": map[string]any{"v": hotPauseWireVersion, "windowS": int(window / time.Second)},
 	}
 }
 
 // postHotPauseEnded tells the control plane a hot pause ended with the sandbox
 // stopped, and what that stop saved, so it gives back the host capacity it held.
-// Best-effort with a few retries: the control plane's hold ends on its own a
-// little after the window.
+// Retried for about ten minutes: the control plane keeps the capacity booked
+// until it hears this, or until its own bound runs out (hotPause.ts
+// HOT_PAUSE_HOLD_MAX_S).
 func postHotPauseEnded(sandboxID, token string, saved, known bool, why string) {
 	body := map[string]any{"captureToken": token, "reason": why}
 	if known {
@@ -625,7 +701,7 @@ func postHotPauseEnded(sandboxID, token string, saved, known bool, why string) {
 	}
 	path := fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/hot-pause-ended", hostID, sandboxID)
 	var err error
-	for i, wait := 0, time.Second; i < 4; i, wait = i+1, wait*2 {
+	for i, wait := 0, time.Second; i < 14; i, wait = i+1, time.Duration(min64(int64(wait*2), int64(time.Minute))) {
 		if err = postJSONTimeout(path, body, nil, 10*time.Second); err == nil {
 			return
 		}

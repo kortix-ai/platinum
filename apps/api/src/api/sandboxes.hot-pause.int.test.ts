@@ -53,7 +53,7 @@ const ended = (sandboxId: string, body: any) => {
 };
 
 /** What the host answers a hot pause with (host-agent hotPauseCompletionResult). */
-const HOT = (windowS: number) => ({ memorySaved: true, hotPause: { v: 1, windowS } });
+const HOT = (windowS: number) => ({ hotPause: { v: 1, windowS } });
 
 const row = async (id: string) => ((await pg!`SELECT state, hot_paused_until, metadata, snap_capture_token
   FROM sandboxes WHERE id = ${id}`)[0] as any);
@@ -185,18 +185,23 @@ describe('the hot pause and its end', () => {
     expect(await hostRam()).toBe(512);
     const t0 = Date.now();
     const { cmd, body } = await pause(id, 30);
-    // The public contract: a paused box IS a stopped one, its memory kept; plus when the window ends.
-    expect(body).toMatchObject({ id, state: 'stopped', memory_saved: true });
+    // The public contract: a paused box IS a stopped one. What is true now: nothing is saved yet, the memory
+    // is in the paused VM until the window ends.
+    expect(body).toMatchObject({ id, state: 'stopped', memory_saved: null, memory_in_place: true });
     const until = Date.parse(body.hot_pause_until);
     expect(until).toBeGreaterThanOrEqual(t0 + 29_000);
     expect(until).toBeLessThanOrEqual(Date.now() + 31_000);
     const r = await row(id);
     expect(r.state).toBe('stopped');
     expect(r.snap_capture_token).toBe(cmd.id);
-    expect(r.metadata.last_stop).toMatchObject({ memory_saved: true, command_id: cmd.id });
-    // Its RAM is still on the host: booked, and held through the recompute that drops every stopped box.
+    expect(r.metadata.last_stop).toBeUndefined();
+    // Its RAM is still on the host: booked, and held through the recompute that drops every stopped box,
+    // also long after the window while the host's stop of a large guest still runs (as if 5 minutes passed).
     expect(await hostRam()).toBe(512);
     expect((await holds()).map((h) => h.ram_mb)).toEqual([512]);
+    await reconcileHostCapacity();
+    expect(await hostRam()).toBe(512);
+    await pg!`UPDATE host_recent_reservations SET at = at - interval '5 minutes' WHERE host_id = ${hostId}`;
     await reconcileHostCapacity();
     expect(await hostRam()).toBe(512);
     // GET: stopped, and the window's end.
@@ -219,6 +224,9 @@ describe('the hot pause and its end', () => {
     expect(after.hot_paused_until).toBeNull();
     expect(after.metadata.last_stop).toMatchObject({ memory_saved: false, command_id: cmd.id });
     expect(await hostRam()).toBe(0);
+    expect(await holds()).toEqual([]);
+    const final = await (await userApp.request(`/v1/sandboxes/${id}`)).json() as any;
+    expect(final.memory_saved).toBe(false);
     // Reported twice: given back once.
     expect(await (await ended(id, { captureToken: cmd.id, memorySaved: false })).json()).toMatchObject({ ended: false });
     expect(await hostRam()).toBe(0);
@@ -248,7 +256,7 @@ describe('the hot pause and its end', () => {
     const { cmd } = await pause(id, 30);
     // The window and the stop's grace are over and a recompute took the hold back.
     await pg!`UPDATE host_recent_reservations SET at = now() - interval '16 seconds' WHERE host_id = ${hostId}`;
-    await pg!`UPDATE sandboxes SET hot_paused_until = now() - interval '16 seconds' WHERE id = ${id}`;
+    await pg!`UPDATE sandboxes SET hot_paused_until = now() - interval '1300 seconds' WHERE id = ${id}`;
     await reconcileHostCapacity();
     expect(await hostRam()).toBe(0);
     // Another box lands on the host meanwhile.
@@ -262,9 +270,22 @@ describe('the hot pause and its end', () => {
   dbTest('a delete after the hold ran out gives nothing back twice', async () => {
     const id = await runningBox();
     await pause(id, 30);
-    await pg!`UPDATE sandboxes SET hot_paused_until = now() - interval '16 seconds' WHERE id = ${id}`;
+    await pg!`UPDATE sandboxes SET hot_paused_until = now() - interval '1300 seconds' WHERE id = ${id}`;
     await userApp.request(`/v1/sandboxes/${id}`, { method: 'DELETE' });
     expect((await claim(id, 'sandbox.delete')).payload).toMatchObject({ capacityFreed: true });
+  });
+
+  dbTest('a hot result for a stop that did not ask for one is an ordinary stop', async () => {
+    const id = await runningBox();
+    await pg!`UPDATE sandboxes SET state = 'stopping' WHERE id = ${id}`;
+    const commandId = await makeHostCommand(pg!, { hostId, sandboxId: id }, { op: 'sandbox.stop', status: 'in_progress', maxAttempts: 1 });
+    await pg!`UPDATE host_commands SET payload = ${pg!.json({ sandboxId: id })}, picked_at = now(), acked_at = now() WHERE id = ${commandId}`;
+    const res = await complete({ commandId, status: 'done', result: HOT(30),
+      sandboxStateUpdate: { sandboxId: id, state: 'stopped', snapCaptureToken: commandId } });
+    expect(res.status).toBe(200);
+    expect((await row(id)).hot_paused_until).toBeNull();
+    expect(await hostRam()).toBe(0);
+    expect(await holds()).toEqual([]);
   });
 
   dbTest('a host report needs the pause\'s own capture token', async () => {
@@ -295,6 +316,7 @@ describe('the resume', () => {
     const r = await row(id);
     expect(r.hot_paused_until).toBeNull();
     expect(r.metadata.last_start).toMatchObject({ restore: 'memory', hot: true });
+    expect(await holds()).toEqual([]); // the running box has the booking; the hold is gone
     // A late end report of that pause finds a running box: nothing is given back.
     expect(await (await ended(id, { captureToken: cmd.id, memorySaved: true })).json()).toMatchObject({ ended: false });
     expect(await hostRam()).toBe(262144);
@@ -337,6 +359,7 @@ describe('the delete', () => {
     expect(del.payload).not.toHaveProperty('capacityFreed');
     await complete({ commandId: del.id, status: 'done', sandboxStateUpdate: { sandboxId: id, state: 'deleted' } });
     expect(await hostRam()).toBe(0);
+    expect(await holds()).toEqual([]);
   });
 
   dbTest('a delete of an ordinary stopped box gives nothing back twice', async () => {

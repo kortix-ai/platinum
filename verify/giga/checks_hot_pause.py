@@ -4,13 +4,14 @@ hosts/host-agent/cmd/host-agent/hot_pause.go).
 With the check's own org granted a short window, set with the target's operator credential and put back after,
 a /pause keeps the VM paused in place for that window instead of writing a memory image and stopping it:
 
-- pause, then resume at once: the pause answers `stopped`, memory_saved true and hot_pause_until; GET reads
+- pause, then resume at once: the pause answers `stopped`, memory_saved null (nothing is saved yet),
+  memory_in_place true and hot_pause_until; GET reads
   `stopped` with hotPausedUntil (a paused sandbox is a stopped one) and exec answers 409; the resume answers
   running, restore "memory", hot_resume true, and a process started before the pause is the same process
   after it, its counter still counting;
 - pause, then wait past the window: the host runs the stop the pause would have been and reports it
-  (hotPausedUntil clears on GET); the resume is an ordinary one (no hot_resume), the box runs with its files,
-  and memory_saved agrees with what the resume restored.
+  (hotPausedUntil clears on GET, memory_saved says what that stop saved); the resume is an ordinary one (no
+  hot_resume), the box runs with its files, and memory_saved agrees with what the resume restored.
 
 Timed: hot_pause_api, hot_resume_api, spilled_resume_api, hot_spill_reported. Serial: the grant is the
 org's, so no other check's pause may run while it is set. No operator credential, or an API without the
@@ -80,8 +81,8 @@ def hot_pause_resume(ctx):
         # 1. pause, resume at once: in place.
         b, ms = _pause(ctx, sid)
         ctx.time("hot_pause_api", ms)
-        if b.get("memory_saved") is not True or not b.get("hot_pause_until"):
-            raise Fail(f"a granted pause answered {b}, wanted memory_saved true and hot_pause_until")
+        if b.get("memory_saved") is not None or b.get("memory_in_place") is not True or not b.get("hot_pause_until"):
+            raise Fail(f"a granted pause answered {b}, wanted memory_saved null, memory_in_place true and hot_pause_until")
         g = _get(ctx, sid)
         if g.get("state") != "stopped" or not g.get("hotPausedUntil"):
             raise Fail(f"GET after a hot pause reads state={g.get('state')!r} hotPausedUntil={g.get('hotPausedUntil')!r}")
@@ -117,6 +118,8 @@ def hot_pause_resume(ctx):
             raise Fail(f"the host did not report the end of a {WINDOW_S} s hot pause within {WINDOW_S + 60} s")
         ctx.time("hot_spill_reported", (time.monotonic() - t0) * 1000)
         saved = g.get("memory_saved")
+        if saved not in (True, False):
+            raise Fail(f"after the host's own stop GET reads memory_saved={saved!r}, wanted what that stop saved")
         rb, ms = _resume(ctx, sid)
         ctx.time("spilled_resume_api", ms)
         if rb.get("hot_resume"):

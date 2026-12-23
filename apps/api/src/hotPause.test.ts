@@ -8,7 +8,7 @@ import {
   __setConfigValueForTest, hotPauseSecondsFor, patchOrgOverride, validateOrgOverrides,
   HOT_PAUSE_MAX_S, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY,
 } from './config';
-import { HOT_PAUSE_STOP_GRACE_S, hotPauseFromResult, hotPauseHeld } from './hotPause';
+import { HOT_PAUSE_HOLD_MAX_S, hotPauseFromResult, hotPauseHeld } from './hotPause';
 import { lastStartRecord, restoreFieldsFromRecord, startRestoreFromResult } from './startRestore';
 
 afterEach(() => {
@@ -52,21 +52,28 @@ test('the grant is an org override: stored as whole seconds, patched from 1 to 6
   }
 });
 
-test('only a host that hot-paused says so; any other stop result is an ordinary stop', () => {
-  expect(hotPauseFromResult({ memorySaved: true, hotPause: { v: 1, windowS: 30 } })).toEqual({ windowS: 30 });
-  expect(hotPauseFromResult({ hotPause: { v: 1, windowS: 600 } })).toEqual({ windowS: 60 });
+test('only a stop that asked for a hot pause, and whose host made one, is one; never longer than asked', () => {
+  const asked = { sandboxId: 'sbx_a', hotPauseSec: 30 };
+  expect(hotPauseFromResult({ hotPause: { v: 1, windowS: 30 } }, asked)).toEqual({ windowS: 30 });
+  expect(hotPauseFromResult({ hotPause: { v: 1, windowS: 600 } }, asked)).toEqual({ windowS: 30 });
+  expect(hotPauseFromResult({ hotPause: { v: 1, windowS: 600 } }, { hotPauseSec: 600 })).toEqual({ windowS: 60 });
+  for (const p of [{ sandboxId: 'sbx_a' }, null, undefined, { hotPauseSec: 0 }, { hotPauseSec: '30' }]) {
+    expect(hotPauseFromResult({ hotPause: { v: 1, windowS: 30 } }, p)).toBeNull();
+  }
   for (const r of [null, undefined, {}, { memorySaved: true }, { hotPause: true }, { hotPause: { windowS: 0 } },
     { hotPause: { windowS: '30' } }, { hotPause: { windowS: 1.5 } }]) {
-    expect(hotPauseFromResult(r)).toBeNull();
+    expect(hotPauseFromResult(r, asked)).toBeNull();
   }
 });
 
-test('a row is held while stopped, until the stop that ends the window has had its time', () => {
+test('a row is held while stopped, until its end is reported or the bound past the window runs out', () => {
   const now = Date.parse('2026-12-22T12:00:00Z');
   const until = new Date(now + 5_000);
   expect(hotPauseHeld({ state: 'stopped', hotPausedUntil: until }, now)).toBe(true);
-  expect(hotPauseHeld({ state: 'stopped', hotPausedUntil: until }, now + 5_000 + HOT_PAUSE_STOP_GRACE_S * 1000 - 1)).toBe(true);
-  expect(hotPauseHeld({ state: 'stopped', hotPausedUntil: until }, now + 5_000 + HOT_PAUSE_STOP_GRACE_S * 1000)).toBe(false);
+  expect(HOT_PAUSE_HOLD_MAX_S).toBe(1200);
+  expect(hotPauseHeld({ state: 'stopped', hotPausedUntil: until }, now + 5_000 + 300_000)).toBe(true);
+  expect(hotPauseHeld({ state: 'stopped', hotPausedUntil: until }, now + 5_000 + HOT_PAUSE_HOLD_MAX_S * 1000 - 1)).toBe(true);
+  expect(hotPauseHeld({ state: 'stopped', hotPausedUntil: until }, now + 5_000 + HOT_PAUSE_HOLD_MAX_S * 1000)).toBe(false);
   expect(hotPauseHeld({ state: 'starting', hotPausedUntil: until }, now)).toBe(false);
   expect(hotPauseHeld({ state: 'stopped', hotPausedUntil: null }, now)).toBe(false);
 });

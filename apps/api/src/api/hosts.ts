@@ -16,7 +16,7 @@ import { eq, and, or, sql, ne, isNull, inArray, notInArray, gt, lt, getTableColu
 import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
 import { GUEST_RAM_SQL, releaseCapacity } from '../scheduler';
-import { endHotPause, holdHotPauseCapacity, hotPauseFromResult, hotPausedUntilSql } from '../hotPause';
+import { dropHotPauseHold, endHotPause, holdHotPauseCapacity, hotPauseFromResult, hotPausedUntilSql } from '../hotPause';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
@@ -1060,6 +1060,8 @@ export function oneTripCompletionEligible(body: CompleteBodyT): boolean {
     if (Array.isArray(r.volMounted) && r.volMounted.length > 0) return false;
     if (Array.isArray(r.guestCaps) || r.code === 'template_lacks_volume_support' || r.volumeMountFailed === true
       || Array.isArray(r.volUnflushed)) return false;
+    // A hot pause's resume (hotPause.ts): the ordinary path also takes the pause's capacity hold away.
+    if (r.hotPause === true) return false;
   }
   return true;
 }
@@ -4793,10 +4795,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         committedLastStart = undefined;
         committedLastStop = undefined;
         // A hot pause (hotPause.ts): the host paused the VM in place for this
-        // window. It marks the row and keeps the host booked below; every other
-        // transition ends any such mark (a resume, the stop of a resumed box).
-        const hot = u.state === 'stopped' && origCmd?.op === 'sandbox.stop' ? hotPauseFromResult(body.result) : null;
+        // window, and only a stop that asked for one counts as one. It marks the
+        // row and keeps the host booked below; every other transition ends any
+        // such mark (a resume, a delete, a move) and takes its hold away.
+        const hot = u.state === 'stopped' && origCmd?.op === 'sandbox.stop' ? hotPauseFromResult(body.result, origCmd.payload) : null;
         upd.hotPausedUntil = hot ? hotPausedUntilSql(hot.windowS) : null;
+        if (!hot && lockedSandbox?.hotPausedUntil && lockedSandbox.hostId) await dropHotPauseHold(tx, lockedSandbox.hostId, lockedSandbox.id);
         if (u.internalIp) upd.internalIp = u.internalIp;
         if (u.errorMessage) upd.errorMessage = u.errorMessage;
         // Recoverable resize failure. A failed sandbox.resize_boot would otherwise

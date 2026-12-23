@@ -46,6 +46,14 @@ func newHotRig(t *testing.T) *hotRig {
 		clock    func(string)
 	}{hotCHRemote, hotAfterFunc, hotStop, hotStopDiskOnly, hotReportEnded, hotMemPressure, hotPressureGap, hotSyncClock}
 	hotSyncClock = func(string) {}
+	prevAwait, prevPending := hotAwaitPriorStop, hotPrefaultPending
+	hotAwaitPriorStop = func(id string) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.ch = append(r.ch, "await "+id)
+	}
+	hotPrefaultPending = func(*vmEntry) bool { return false }
+	t.Cleanup(func() { hotAwaitPriorStop, hotPrefaultPending = prevAwait, prevPending })
 	hotCHRemote = func(apiSock string, _ time.Duration, args ...string) ([]byte, error) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -241,8 +249,8 @@ func TestHotPauseWindowEndRunsTodaysStopWithThePausesToken(t *testing.T) {
 	}
 	fire()
 	ch, stops, _ := r.snapshot()
-	if strings.Join(ch, ",") != "pause sbx_hot2,resume sbx_hot2" || strings.Join(stops, ",") != "cmd_p2" {
-		t.Fatalf("ch=%v stops=%v; want the VM resumed, then one stop under cmd_p2", ch, stops)
+	if strings.Join(ch, ",") != "pause sbx_hot2,await sbx_hot2,resume sbx_hot2" || strings.Join(stops, ",") != "cmd_p2" {
+		t.Fatalf("ch=%v stops=%v; want the prior stop waited out with the VM paused, then the VM resumed, then one stop under cmd_p2", ch, stops)
 	}
 	rep := r.waitReports(1)
 	if rep[0] != (hotReport{"sbx_hot2", "cmd_p2", true, true}) {
@@ -257,6 +265,83 @@ func TestHotPauseWindowEndRunsTodaysStopWithThePausesToken(t *testing.T) {
 	// A start after the spill starts as before (from the stop's image).
 	if _, resumed := hotResume("sbx_hot2", nil); resumed {
 		t.Fatal("a spilled sandbox must not resume in place")
+	}
+}
+
+// A start that arrives while the stop that ends a pause is running (waiting on
+// the previous stop's upload, 69 s on prod) waits for that stop and then finds
+// the stopped sandbox: it never sees the live VM and reports it running while
+// the stop snapshots and kills it. Commands for the sandbox wait the same way.
+func TestHotPauseStartDuringItsStopWaitsForTheStop(t *testing.T) {
+	r := newHotRig(t)
+	r.vm("sbx_hot7")
+	if err := hotPauseVM("sbx_hot7", "cmd_p7", 5*time.Second, false, noRefusal); err != nil {
+		t.Fatal(err)
+	}
+	inStop, release := make(chan struct{}), make(chan struct{})
+	prev := hotStop
+	hotStop = func(id, token string, keep bool) error {
+		close(inStop)
+		<-release
+		return prev(id, token, keep)
+	}
+	spilled := make(chan struct{})
+	go func() { r.timers["sbx_hot7"](); close(spilled) }()
+	<-inStop
+	if !isHotPaused("sbx_hot7") {
+		t.Fatal("a pause whose stop is running must still read as hot-paused, or a start skips the wait")
+	}
+	type res struct {
+		ip string
+		ok bool
+	}
+	started := make(chan res, 1)
+	go func() { ip, ok := hotResume("sbx_hot7", nil); started <- res{ip, ok} }()
+	deleted := make(chan struct{})
+	go func() { hotBeforeCommand("sandbox.delete", "sbx_hot7", "cmd_d7"); close(deleted) }()
+	select {
+	case got := <-started:
+		t.Fatalf("the start went on during the stop: %+v", got)
+	case <-deleted:
+		t.Fatal("the delete went on during the stop")
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(release)
+	<-spilled
+	got := <-started
+	<-deleted
+	if got.ok {
+		t.Fatal("a start after the stop resumed in place a VM that stop had stopped")
+	}
+	ch, stops, _ := r.snapshot()
+	if strings.Join(ch, ",") != "pause sbx_hot7,await sbx_hot7,resume sbx_hot7" || strings.Join(stops, ",") != "cmd_p7" {
+		t.Fatalf("ch=%v stops=%v; want only the stop's own resume and one stop", ch, stops)
+	}
+	if isHotPaused("sbx_hot7") {
+		t.Fatal("still registered after its stop")
+	}
+}
+
+// Memory pressure stops first what frees memory without filling it first (an
+// on-demand restore still prefaulting goes last), the largest first.
+func TestHotPausePressureStopsWhatFreesMemoryFirst(t *testing.T) {
+	r := newHotRig(t)
+	for i, c := range []struct {
+		id    string
+		ramMb int
+	}{{"sbx_hotP", 4096}, {"sbx_hotS", 1024}, {"sbx_hotB", 2048}} {
+		v := r.vm(c.id)
+		v.ramMb = c.ramMb
+		if err := hotPauseVM(c.id, "cmd_"+c.id, 30*time.Second, false, noRefusal); err != nil {
+			t.Fatal(err)
+		}
+		hotMu.Lock()
+		hotEntries[c.id].marker.PausedAtMs = int64(1000 + i)
+		hotMu.Unlock()
+	}
+	hotPrefaultPending = func(v *vmEntry) bool { return filepath.Base(v.jailDir) == "sbx_hotP" }
+	if got := strings.Join(hotPressureVictims(), ","); got != "sbx_hotB,sbx_hotS,sbx_hotP" {
+		t.Fatalf("pressure order = %s", got)
 	}
 }
 

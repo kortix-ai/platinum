@@ -720,6 +720,10 @@ export const hostRecentReservations = pgTable('host_recent_reservations', {
   diskGb: integer('disk_gb').notNull(),
   gpus: integer('gpus').notNull().default(0),
   at: timestamp('at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  // A hot pause's capacity hold (hotPause.ts): the stopped box whose paused VM it
+  // keeps booked, so the end of that pause takes the hold away. NULL for every
+  // placement's reservation.
+  sandboxId: text('sandbox_id'),
 }, (t) => ({
   hostAtIdx: index('host_recent_reservations_host_at_idx').on(t.hostId, t.at),
 }));
