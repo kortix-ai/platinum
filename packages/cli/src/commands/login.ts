@@ -66,7 +66,7 @@ function loopbackLogin(ctx: Ctx, dash: string, org?: string): Promise<string> {
 // The full auth flow (browser loopback / paste / --token), shared by `pt login`
 // and `pt init`. Stores the key and returns the verified /v1/auth/me payload.
 export async function performLogin(ctx: Ctx, args: any) {
-  checkStoredKeys();
+  checkStoredKeys(ctx.profile);
   const profile = ctx.profile;
   const s = resolveSettings({ profile, apiUrl: args['api-url'], output: args.output });
   const dash = s.webUrl;   // dashboard origin (defaults from api url; over/ride with `pt config web`)

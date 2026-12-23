@@ -17,7 +17,7 @@ export const configureCommand = defineCommand({
   },
   // auth:false — this command SETS auth, so it must not require it first.
   run: handler(async (ctx, args) => {
-    checkStoredKeys();
+    checkStoredKeys(ctx.profile);
     const profile = ctx.profile;
     let token = (args.token as string | undefined)?.trim();
     if (!token) {

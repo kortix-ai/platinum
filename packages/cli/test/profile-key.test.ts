@@ -266,3 +266,35 @@ test('--quiet and --debug more than once: the same thing is said once, and after
   }
   expect((await pt([...table, '--quiet', '--quiet=false'])).err).toContain('--quiet was given more than once, with different values');
 }, 30_000);
+
+const NAMES = ['alice@example.com', 'my team', 'ü/1', '__proto__', 'constructor'];
+test('a key is read back under any name it is stored under, and refused beside another one', async () => {
+  for (const name of NAMES) {
+    expect({ name, code: (await pt(['login', '--profile', name, '--token', SIDE])).code }).toEqual({ name, code: 0 });
+    keys = [];
+    const r = await pt(['whoami', '--profile', name], { PLATINUM_API_KEY: OTHER });
+    expect({ name, code: r.code, out: r.out, keys }).toEqual({ name, code: 1, out: '', keys: [] });
+    expect(r.err).toContain(`--profile ${name} has its own stored key`);
+    expect({ name, code: (await pt(['whoami', '--profile', name])).code, keys }).toEqual({ name, code: 0, keys: [SIDE] });
+  }
+}, 60_000);
+
+test('signing in or out of one profile keeps every other line', async () => {
+  const file = join(home, 'platinum', 'credentials'), kept = ['# mine', 'no key here', ...NAMES.map((n) => `${n} = ${SIDE}`)];
+  writeFileSync(file, `${kept.join('\n')}\nside = ${SIDE}\n`, { mode: 0o600 });
+  expect((await pt(['login', '--profile', 'second', '--token', OTHER])).code).toBe(0);
+  expect((await pt(['login', '--profile', 'side', '--token', OTHER])).code).toBe(0);
+  expect(stored().trim().split('\n').sort()).toEqual([...kept, `second = ${OTHER}`, `side = ${OTHER}`].sort());
+  for (const name of ['second', 'side']) expect((await pt(['logout', '--profile', name])).code).toBe(0);
+  expect(stored().trim().split('\n')).toEqual(kept);
+}, 60_000);
+
+test('a name that would not be read back is refused before a key is made, and nothing is written', async () => {
+  const before = stored(), config = () => readFileSync(join(home, 'platinum', 'config.toml'), 'utf8'), settings = config();
+  for (const name of ['a=b', '#a', ' a', 'a ', 'a\nb = c', 'a\rb']) for (const args of [['login', '--token', OTHER], ['configure', '--token', OTHER], ['auth', 'oidc', 'exchange', '--token', 'a.b.c']]) {
+    const r = await pt([...args, `--profile=${name}`]);
+    expect({ name, args, code: r.code, out: r.out }).toEqual({ name, args, code: 1, out: '' });
+    expect(r.err).toContain('a key cannot be stored under this profile name');
+  }
+  expect({ keys, bodies, stored: stored(), config: config() }).toEqual({ keys: [], bodies: [], stored: before, config: settings });
+}, 60_000);

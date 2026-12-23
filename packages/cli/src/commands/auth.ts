@@ -49,7 +49,7 @@ async function githubToken(audience: string | undefined): Promise<string> {
 }
 
 async function exchange(ctx: Ctx, args: Record<string, any>) {
-  if (!args['print-key']) checkStoredKeys();
+  if (!args['print-key']) checkStoredKeys(ctx.profile);   // --print-key stores nothing
   let jwt: string;
   if (args.token !== undefined && args.github) throw new CliError('pass --token or --github, not both');
   if (args.token !== undefined) jwt = readTokenArg(String(args.token));
