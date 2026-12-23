@@ -2,20 +2,28 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-browser-extension",
   "pr": 4877,
-  "commit": "f568279cddeac32ae243b8c063d53b5d569cd408",
-  "claim": "pt browser extension uploads, lists, shows and deletes an organization's Chrome extensions: 4 of 4 commands worked on Development, where the CLI before it has none.",
+  "commit": "d24d1e924cf3ea72f6f85072fdb87c8e5515e2c7",
+  "claim": "pt browser extension uploads, lists, shows and deletes an organization's Chrome extensions: 4 of 4 commands worked on Dev, where the CLI before it has none.",
   "metrics": [
     {
-      "name": "pt browser extension commands that worked against Development",
+      "name": "pt browser extension commands that worked",
       "unit": "commands",
       "before": 0,
       "after": 4,
       "n": 4,
       "where": "dev",
-      "source": "upload, list, get and rm run with bun packages/cli/src/main.ts; before is main at 24dbc80bf, which has no such command"
+      "source": "cli_extension_commands_worked of browsers.cli_extension; before is the CLI at fb74b84a0 with the same check, which stops at upload: unknown command \"extension\""
     }
   ],
   "tests": [
+    {
+      "id": "verify/giga/checks_cli_browser.py::browsers.cli_extension",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target dev --match browsers.cli_extension",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of fb74b84a0: pt browser extension upload exited 1, unknown command \"extension\""
+    },
     {
       "id": "packages/cli/test/browser-extension.test.ts",
       "kind": "unit",
@@ -28,17 +36,13 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "f568279cddeac32ae243b8c063d53b5d569cd408",
+      "commit": "d24d1e924cf3ea72f6f85072fdb87c8e5515e2c7",
       "result": "pass",
-      "detail": "With throwaway extensions, deleted after: upload with a name and with an allowed permission, list, a second page, get, rm. The API refused debugger, manifest version 2, an 11 MiB file and a deleted id, and the CLI printed its message and code.",
-      "source": "bun packages/cli/src/main.ts browser … with PLATINUM_API_URL=https://api-dev.platinum.dev, 2026-12-23"
+      "detail": "browsers.cli_extension passed with this commit's CLI against api-dev.platinum.dev: an extension was uploaded, listed, shown and deleted, and rm with an unknown flag left it in place. By hand, the API's refusals of the debugger permission, manifest version 2, an 11 MiB file and a deleted id were printed with their codes.",
+      "source": "cd verify/giga && python3 giga.py run --target dev --match browsers.cli_extension, run 20261223T110620-a1c45d"
     }
   ],
   "not_measured": [
-    {
-      "what": "dynamic test of the CLI commands",
-      "why": "browsers.extensions already covers the API routes on every release; the CLI was run by hand on Development"
-    },
     {
       "what": "the published npm package",
       "why": "this is in the source; the next CLI release carries it"
