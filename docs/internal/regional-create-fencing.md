@@ -182,12 +182,18 @@ expired response. Disable stops fresh admission but native/compat/global writers
 still refuse or recover existing reservations instead of falling back.
 
 Erasure first checks authoritative archived admission under the shared global
-org lock, then closes local owned generations on their resource lock before
-any deletion step. Home waits for every stored owner to acknowledge closure;
-an unavailable owner leaves erasure failed/retryable, not authorized to delete
-the reservation. No global transaction spans the regional closure. The barrier
-only retires this preparation-free sandbox operation; future adapter protocols
-must implement their own durable preparation retirement.
+org lock, then resolves each stored owner through its authoritative control
+plane: a local owner closes its own database directly, and a foreign owner
+must answer `POST /internal/regional-creates/close` with an admin credential
+over the peer origin (`regionalCreateClosure.ts`). The owner awaits the same
+regional resource lock as create and returns the committed resource pointer; a
+misdirected peer is refused rather than writing a tombstone in another region.
+Only that acknowledged closure publishes global `closed`. A failed or lost
+acknowledgement aborts the pass and leaves the receipt `closing`, never
+closed-empty or reusable; retrying the exact identity is safe. No global
+transaction spans the regional closure. The barrier only retires this
+preparation-free sandbox operation; future adapter protocols must implement
+their own durable preparation retirement.
 
 ### Cutover and rollback (not performed by this PR)
 
@@ -219,6 +225,13 @@ not permission to erase fences. No Staging/Production activity was performed.
   CP processes, a global DB and two independently migrated regional DBs; explicit
   and template-inferred owner, different actors/ingresses, one command/object per
   key, zero objects in the wrong region. Synthetic hosts do not execute VMs.
+- `regionalCreateClosure.int.test.ts`: real HTTP to two owner control-plane
+  processes and PostgreSQL; wrong credential, wrong-region peer, resource-lock
+  contention, repeated closure, and home erasure waiting on an unavailable
+  owner before retry.
+- `verify/giga/checks_regional_create_closure.py` registers
+  `lifecycle.regional_create_closure_auth`; it refuses anonymous, invalid and
+  misdirected closure calls without writing a fence and never enables a target.
 - `verify/giga/checks_regional_create_idempotency.py` registers
   `lifecycle.regional_create_idempotency`. It never enables a target, requires
   explicit template ID and `meta.regional_create_idempotency_enabled` after the
@@ -227,6 +240,5 @@ not permission to erase fences. No Staging/Production activity was performed.
 
 Still unfinished: durable runner/cache/build/root preparations; native volume
 inference; Daytona/E2B outward result/token recovery; public expiry/reuse and
-committed-pointer reconciliation; autonomous remote owner closure RPC; broad
-all-create dynamic/Dev acceptance. These remain follow-up scope, not completed
-by this restricted canary.
+committed-pointer reconciliation; broad all-create dynamic/Dev acceptance.
+These remain follow-up scope, not completed by this restricted canary.

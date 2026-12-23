@@ -90,6 +90,7 @@ import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { usageInvoicesAdminRoute } from './api/usageInvoicesAdmin';
+import { createRegionalCreateClosureRoute } from './regionalCreateClosure';
 import { startUsageStatementLoops } from './usageInvoices';
 import { makeAdminGate, adminAllowlistEnabled, adminIpAllowed, adminIpAllowedFor, adminIpGate } from './adminGate';
 import { providersRoute } from './api/providers';
@@ -3603,6 +3604,7 @@ app.post('/internal/wake/:hostId', async (c) => {
   if (auth?.role !== 'admin') return c.json({ error: 'admin credential required' }, 403);
   return c.json({ woken: wakeLocal(c.req.param('hostId')) });
 });
+app.route('/internal/regional-creates', createRegionalCreateClosureRoute());
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/cache-nodes', cacheNodesInternalRoute);
 app.route('/internal/admin', adminRoute);

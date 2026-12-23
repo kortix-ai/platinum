@@ -76,7 +76,7 @@ export function peerOriginForRegion(pub: string): string | null {
   return origin === apiOriginForRegion(null) ? null : origin;
 }
 
-function peerToken(): string | null {
+export function peerToken(): string | null {
   return process.env.PT_CP_PEER_TOKEN ?? process.env.ADMIN_TOKEN ?? null;
 }
 

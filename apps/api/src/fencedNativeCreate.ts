@@ -8,7 +8,8 @@ import { sandboxes, sandboxIdempotencyKeys, webhookCreateReceipts as receipts } 
 import { regionalCreateIdempotencyEnabled, orgMayUseRegion } from './config';
 import { globalCreateReceipt, createKeyReused, lockGlobalCreate } from './globalCreateReceipt';
 import { admitGlobalRegionalCreate, completeGlobalRegionalCreate, type GlobalRegionalIdentity } from './globalRegionalCreate';
-import { initializeRegionalCreate, closeRegionalCreate } from './regionalCreateFence';
+import { initializeRegionalCreate } from './regionalCreateFence';
+import { closeRegionalCreateAtOwner } from './regionalCreateClosure';
 import { canonicalJson, sha256hex, idemKeyInvalid } from './idempotency';
 import { PT_REGION } from './cpRegion';
 import { normalizeToPublicRegion, apiOriginForRegion, landingRegionFor } from './regions';
@@ -161,17 +162,22 @@ export async function closeNativeCreatesForErasure(orgId: string, home: boolean)
     const [archived] = await tx.execute(sql`SELECT 1 FROM org_tombstones WHERE org_id=${orgId}`);
     if (!archived) throw new Error('create erasure barrier requires archived org');
     const rows = await tx.select().from(receipts).where(and(eq(receipts.orgId, orgId), sql`${receipts.operationId} IS NOT NULL`));
-    for (const row of rows) if (ownerHere(row.ownerRegion ?? '')) {
+    for (const row of rows) if (row.phase !== 'closed' && (home || ownerHere(row.ownerRegion ?? ''))) {
       await tx.update(receipts).set({ phase: 'closing' }).where(and(eq(receipts.orgId, orgId), eq(receipts.key, row.key), eq(receipts.operationId, row.operationId ?? '')));
     }
     return rows;
   });
   for (const row of selected) {
-    if (!ownerHere(row.ownerRegion ?? '')) continue;
+    if (row.phase === 'closed' || (!home && !ownerHere(row.ownerRegion ?? ''))) continue;
     if (row.operation !== 'sandbox') throw new Error('regional erasure has no preparation-retirement protocol for this operation');
-    if (!row.operationId || !row.generation) throw new Error('incomplete regional erasure identity');
-    await closeRegionalCreate(db, { orgId, operationId: row.operationId, generation: row.generation });
-    await dbGlobal.update(receipts).set({ phase: 'closed' }).where(and(eq(receipts.orgId, orgId), eq(receipts.key, row.key),
+    if (!row.operationId || !row.generation || !row.ownerRegion) throw new Error('incomplete regional erasure identity');
+    // Home resolves a foreign owner through the authenticated owner CP; a local
+    // owner closes its own database. A failed/lost acknowledgement aborts the
+    // pass and stays closing, never closed-empty or eligible for reuse.
+    await closeRegionalCreateAtOwner({ orgId, operationId: row.operationId,
+      generation: row.generation, ownerRegion: row.ownerRegion });
+    await dbGlobal.update(receipts).set({ phase: 'closed' })
+      .where(and(eq(receipts.orgId, orgId), eq(receipts.key, row.key),
       eq(receipts.operationId, row.operationId), eq(receipts.generation, row.generation), eq(receipts.phase, 'closing')));
   }
   if (home) {
