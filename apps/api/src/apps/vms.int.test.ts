@@ -23,7 +23,15 @@ beforeAll(async () => {
   ({ monitorPass, HEALTH } = await import('./monitor'));
   ({ platform } = await import('./platform'));
 });
-afterEach(() => { rig.answers.clear(); rig.holdBoots = false; if (DB_READY) fake(null); });
+afterEach(async () => {
+  rig.answers.clear(); rig.holdBoots = false;
+  if (!DB_READY) return;
+  fake(null);
+  // A test that failed leaves its app. Each later one would wait 45 s for those VMs to go, and fail too.
+  for (const { id } of await pg`SELECT id FROM apps WHERE org_id = ${rig.org} AND deleted_at IS NULL`) {
+    await rig.call('DELETE', `/${id}`); await rig.settled(id, 10_000).catch(() => {});
+  }
+});
 afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); });
 
 const at = (ms: number) => new Date(Date.now() + ms);
@@ -48,6 +56,8 @@ const remove = async (id: string) => {
   expect(await rows(id)).toEqual([]);
   expect(await rig.vms()).toEqual([]);
 };
+/** What these releases have left to do is due now, and the worker, which may sleep for up to a minute, is told. */
+const due = async (which: ReturnType<typeof pg>) => { await pg`UPDATE app_deployments SET run_at = now() WHERE ${which} AND run_at IS NOT NULL`; (await import('./worker')).kickApps(); };
 const releases = async (id: string) => Number((await pg`SELECT count(*) AS n FROM app_deployments WHERE app_id = ${id}`)[0]!.n);
 
 describe('as many VMs as the app wants', () => {
@@ -173,7 +183,7 @@ describe('one VM of several', () => {
     expect((await rig.ended(back)).status).toBe('live');
     expect((await serving(a.id)).filter((v) => old.includes(v))).toEqual([]);
     fake(null);
-    await pg`UPDATE app_deployments SET run_at = now() WHERE app_id = ${a.id} AND run_at IS NOT NULL`;
+    await due(pg`app_id = ${a.id}`);
     await settled(a.id, 2);
     await remove(a.id);
   });
@@ -888,7 +898,7 @@ describe('beside a control plane from before app_vms', () => {
     expect((await rig.vms()).map((v) => v.id)).toContain(vm);
     await rig.call('POST', `/${a.id}/start`);
     await pg`UPDATE app_vms SET drain_until = now() WHERE state = 'draining'`;
-    await pg`UPDATE app_deployments SET run_at = now() WHERE app_id = ${a.id} AND status = 'superseded' AND run_at IS NOT NULL`;
+    await due(pg`app_id = ${a.id} AND status = 'superseded'`);
     await settled(a.id, 1);
     expect(await serving(a.id)).toEqual([vm]);
     await remove(a.id);
@@ -903,8 +913,7 @@ describe('beside a control plane from before app_vms', () => {
     expect((await rows(a.id)).map((v) => [v.sandbox_id, v.state]).sort()).toEqual([[old, 'draining'], [vm, 'serving']].sort());
     await Bun.sleep(1050);
     expect((await rig.visit(a.slug)).body).toBe(`sandbox ${vm}`);
-    await pg`UPDATE app_deployments SET run_at = now() WHERE app_id = ${a.id} AND status = 'superseded' AND run_at IS NOT NULL`;
-    (await import('./worker')).kickApps();
+    await due(pg`app_id = ${a.id} AND status = 'superseded'`);
     await settled(a.id, 1);
     await remove(a.id);
   });
@@ -931,8 +940,7 @@ describe('beside a control plane from before app_vms', () => {
       expect(await serving(a.id)).toEqual([v1!]);
       expect((await rows(a.id)).find((v) => v.sandbox_id === v1)).toMatchObject({ deployment_id: d3, drain_until: null });
       await pg`UPDATE app_vms SET drain_until = now() WHERE state = 'draining'`;
-      await pg`UPDATE app_deployments SET run_at = now() WHERE app_id = ${a.id} AND run_at IS NOT NULL`;
-      (await import('./worker')).kickApps();
+      await due(pg`app_id = ${a.id}`);
       await settled(a.id, 1);
       expect((await rig.vms()).map((v) => v.id)).toEqual([v1]);
       await remove(a.id);

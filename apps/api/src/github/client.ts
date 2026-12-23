@@ -67,39 +67,47 @@ export function appJwt(iss: string, pem: string): string {
   return `${head}.${body}.${sig}`;
 }
 
-// OAuth code → user access token, used once to verify an installer and never
-// stored. Null when GitHub refuses the code or cannot be reached.
-export async function exchangeOAuthCode(
+/**
+ * OAuth code → user access token, used once to verify an installer and never
+ * stored. Null when GitHub refuses the code; throws when it does not answer.
+ */
+export async function redeemOAuthCode(
   clientId: string, clientSecret: string, code: string, userAgent = 'Platinum',
 ): Promise<string | null> {
-  try {
-    const res = await fetch('https://github.com/login/oauth/access_token', {
-      method: 'POST',
-      headers: { accept: 'application/json', 'content-type': 'application/json', 'user-agent': userAgent },
-      body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
-    });
-    const d: any = await res.json().catch(() => ({}));
-    return d?.access_token ?? null;
-  } catch { return null; }
+  const res = await fetch('https://github.com/login/oauth/access_token', {
+    method: 'POST',
+    headers: { accept: 'application/json', 'content-type': 'application/json', 'user-agent': userAgent },
+    body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
+  });
+  const d: any = await res.json().catch(() => ({}));
+  if (d?.access_token) return d.access_token;
+  // A refusal is a 200 with an `error`, or a 4xx.
+  if (d?.error || (res.status >= 400 && res.status < 500 && res.status !== 429)) return null;
+  throw new GitHubError(res.ok ? 502 : res.status, res.ok ? "GitHub's answer has no token" : `GitHub ${res.status}: request failed`);
 }
+
+/** redeemOAuthCode, with null also when GitHub does not answer. */
+export const exchangeOAuthCode = (...a: Parameters<typeof redeemOAuthCode>): Promise<string | null> => redeemOAuthCode(...a).catch(() => null);
 
 /**
  * Does the GitHub user behind `userToken` have access to `installationId`?
  * GitHub's own guidance: the `installation_id` on the setup callback is
  * spoofable and must be checked against GET /user/installations with the
  * installer's user token, or anyone could bind another account's install.
+ * Throws when GitHub refuses the token or does not answer with a list.
  */
-export async function userHasInstallation(userToken: string, installationId: number, userAgent?: string): Promise<boolean> {
+export async function findUserInstallation(userToken: string, installationId: number, userAgent?: string): Promise<boolean> {
   for (let page = 1; page <= 10; page++) {
-    let r: any;
-    try { r = await callGitHub(`/user/installations?per_page=100&page=${page}`, userToken, { userAgent }); }
-    catch { return false; }
-    const list: any[] = Array.isArray(r?.installations) ? r.installations : [];
+    const list = (await callGitHub(`/user/installations?per_page=100&page=${page}`, userToken, { userAgent }))?.installations;
+    if (!Array.isArray(list)) throw new GitHubError(502, "GitHub's answer has no list of installations");
     if (list.some((i) => Number(i?.id) === installationId)) return true;
     if (list.length < 100) return false;
   }
   return false;
 }
+
+/** findUserInstallation, with false also when GitHub does not answer. */
+export const userHasInstallation = (...a: Parameters<typeof findUserInstallation>): Promise<boolean> => findUserInstallation(...a).catch(() => false);
 
 /** X-Hub-Signature-256 is the HMAC-SHA256 of exactly these bytes under `secret`. Constant time. */
 export function webhookSignatureValid(body: Uint8Array, header: string | null | undefined, secret: string): boolean {

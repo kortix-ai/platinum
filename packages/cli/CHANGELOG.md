@@ -25,6 +25,10 @@
 - Of an app on several VMs, `pt app exec` and `pt app logs` are of one, a healthy one unless `--vm ID` names another, and say which.
 - `pt org list` shows the organizations you belong to and marks the one the key acts in. `pt org current` shows that one.
 - `pt org rename "New Name"` renames the organization the key acts in. Owners and admins only.
+- `pt runner runs` lists the GitHub Actions runs on Platinum Runners, by `--status`, `--repo`, `--branch`, `--workflow`,
+  `--label`, `--search` and `--range`; `--jobs` lists single jobs and `pt runner runs <run>` shows one run and its jobs.
+  `pt runner logs <job>` prints a finished job's log (the last 8 MiB of a longer one), and `--grep` only the lines that contain a text.
+- `pt runner ssh` takes a job URL only from github.com or your own dashboard, and refuses one that names another repository.
 - `pt sandbox ps ID` lists the background processes of a sandbox: handle, pid, how each stands and its command.
 - `pt sandbox logs ID --process HANDLE` prints what a background process wrote, and `pt sandbox logs ID` what the
   command the sandbox starts at boot (its template's entrypoint) wrote. `--tail N` prints only the last lines.
@@ -37,6 +41,8 @@
   It writes a new file and never replaces one. On macOS and Linux only you can read it; on Windows, save it into a private folder.
 - `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
+- `pt browser extension upload FILE [--name] [--allow-permissions]`, `list`, `get` and `rm` manage the Chrome extensions of your
+  organization. `rm` asks first (`--yes` in a script).
 - `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
   one, counted from now.
 - `pt billing auto-topup` shows auto top-up. `--threshold USD --target USD` turns it on after saying what the saved card can be
@@ -50,13 +56,32 @@
   on a terminal (not on Windows). It charges nothing itself. `pt billing packs` lists the packs, and `pt billing checkout ID` says whether
   a checkout was paid.
 
+### Changed
+- A sandbox name is looked up with one request, in an organization of any size, when the API can filter by name. With an
+  older API, or an older region, the whole list is searched as before.
+- A sandbox name that is not found is looked for once more in every region, including one the organization may no longer
+  create in. If a region does not answer, the error says that the search was incomplete and names the region.
+
 ### Fixed
+- Stored keys that exist but cannot be read are an error. They used to count as no key, so another one could be used without a word.
+  Commands that store a key, such as `pt login`, say so before they make one.
+- `--no-profile`, `--no-api-url` and `--no-output` are refused as unknown flags by the commands that use the profile's settings or key.
+- A key stored under a name such as `alice@example.com` or `my team` is found again. It was written but never read, and the next
+  `pt login` for any profile dropped it. `pt login` refuses a name it could not read back, such as one with `=` in it.
+- `--api-url` and `--apiUrl` with different values are refused, as one flag given twice.
+- `--profile NAME` no longer acts with the key in `PLATINUM_API_KEY` or `PT_TOKEN` when the profile has a different key of its
+  own. The command is refused before it sends anything, and says how to choose.
+- `--profile`, `--api-url` or `--output` given twice with the same value is read as that value. The profile's region and other
+  settings used to be dropped. Different values are refused.
 - A sandbox name is refused while a region does not answer, because the sandbox meant may be there. It could resolve to
   another sandbox of the same name. The same goes for an organization with more than 5,000 sandboxes, where the search
   stops before the end, and for a list that keeps changing during the search or that
   the API does not give to its end. Ids work as before.
 - `-o yaml` writes control characters as escapes. A name with a terminal sequence in it used to reach the terminal as it was.
 - `-o yaml` quotes a string that YAML would read as something else, such as an empty one, `true` or `001`.
+- Error text from the API is made safe for the terminal, for every command: messages, codes, hints and `--debug` lines. Control
+  characters print as `?`, and each further line of a message starts with `  | `, so it cannot look like one of the CLI's own. So is
+  the text of progress lines, such as those of `pt box move`.
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
   Also refused now: shortened flags (`--o json`), and a flag given twice with different values.
 - Ctrl-C, Ctrl-D or a closed pipe at a question ends the command there, with exit code 130 for Ctrl-C and 1 otherwise. It used

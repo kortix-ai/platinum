@@ -1,7 +1,7 @@
 import { defineCommand } from 'citty';
 import type { AgentName, AgentRunEvent } from '@platinum-dev/sdk';
 import { CliError } from '../context';
-import { paint, render, type Column } from '../output';
+import { paint, render, termLines, type Column } from '../output';
 import { GLOBAL_ARGS, handler, note, sdk } from '../util';
 
 const sandboxArg = { sandbox: { type: 'positional', description: 'Sandbox id', required: true } } as const;
@@ -16,8 +16,8 @@ export function eventLine(e: AgentRunEvent): string | null {
     case 'message': return e.role === 'user' ? paint.cyan(`> ${e.text}`) : e.thinking ? paint.dim(oneLine(e.text)) : e.text;
     case 'tool_call': return paint.dim(`· ${e.name} ${oneLine(JSON.stringify(e.input))}`);
     case 'tool_result': return e.is_error ? paint.red(`  ${oneLine(e.output)}`) : paint.dim(`  ${oneLine(e.output)}`);
-    case 'error': return paint.red(`✗ ${e.message}`);
-    case 'status': return e.reason === 'model_retry' ? paint.dim(`· retrying the model: ${e.message ?? ''}`) : e.status === 'running' ? null : paint.dim(`· ${e.status}`);
+    case 'error': return paint.red(`✗ ${termLines(e.message)}`);
+    case 'status': return e.reason === 'model_retry' ? paint.dim(`· retrying the model: ${termLines(e.message ?? '')}`) : e.status === 'running' ? null : paint.dim(`· ${e.status}`);
     default: return null;
   }
 }

@@ -36,7 +36,7 @@ const SUB: Record<string, string[]> = {
   vol: ['create', 'list', 'info', 'mounts', 'delete', 'rename', 'limits', 'ls', 'cat', 'cp', 'mv', 'rm',
     'log', 'tag', 'restore', 'fork', 'convert', 'commit', 'pull', 'status'],
   org: ['list', 'ls', 'current', 'rename'],
-  browser: ['create', 'list', 'ls', 'get', 'pause', 'resume', 'cdp-url', 'save-profile', 'profile', 'rm', 'delete', 'events'],
+  browser: ['create', 'list', 'ls', 'get', 'pause', 'resume', 'cdp-url', 'save-profile', 'profile', 'rm', 'delete', 'events', 'extension'],
 };
 
 export const completionCommand = defineCommand({
