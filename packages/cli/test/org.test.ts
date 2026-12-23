@@ -90,3 +90,22 @@ test('current shows id, name, slug and role, in every output', async () => {
   expect(yaml.out).toBe('id: org_A\nname: Acme\nslug: acme-abc123\nrole: owner\n');
   expect(seen).toEqual(['GET /v1/auth/me', 'GET /v1/auth/me', 'GET /v1/auth/me']);
 });
+
+test('a line that is not read whole sends nothing', async () => {
+  for (const line of [
+    ['current', '--profiel', 'test'], ['current', 'oops'], ['current', '-debug'], ['current', '--profile'], ['current', '-o', 'jsn'],
+    ['list', '--limit', '5'], ['ls', 'oops'], ['list', '-o', 'json', '-o', 'yaml'], ['--profile', 'test', 'current'], ['currant'],
+  ]) {
+    const r = await pt('org', ...line);
+    expect({ line, code: r.code, out: r.out }).toEqual({ line, code: 1, out: '' });
+  }
+  expect(seen).toEqual([]);
+});
+
+test('a flag every command has may stand in front, and --help sends nothing', async () => {
+  const r = await pt('-o', 'json', 'org', 'current');
+  expect(JSON.parse(r.out).id).toBe('org_A');
+  seen = [];
+  expect((await pt('org', 'list', '--help')).code).toBe(0);
+  expect(seen).toEqual([]);
+});

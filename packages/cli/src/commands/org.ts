@@ -1,6 +1,7 @@
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note } from '../util';
 import { render, paint, type Column } from '../output';
+import { listing, readStrict, type Typed } from '../flags';
 
 const list = defineCommand({
   meta: { name: 'list', description: 'List the organizations you belong to. * marks the one this key acts in.' },
@@ -36,7 +37,12 @@ const current = defineCommand({
   }),
 });
 
-export const orgCommand = defineCommand({
+const orgCommand = defineCommand({
   meta: { name: 'org', description: 'See your organizations.' },
   subCommands: { list, ls: list, current },
 });
+
+/** `org` in the list of `pt`'s commands (../flags.ts). */
+export const orgListing = listing('org', orgCommand);
+/** The `pt org` command a line names, ready to run; null when the line is for another command. */
+export const readOrg = (words: string[], others: string[]): Typed | null => readStrict(words, 'org', orgCommand, others);
