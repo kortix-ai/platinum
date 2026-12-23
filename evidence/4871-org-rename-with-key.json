@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "org-rename-with-key",
   "pr": 4871,
-  "commit": "94a730054dba30081ca0d98cc27e9f594e466f66",
+  "commit": "9c0b2c9e30999d23f7adbf88540403121a9f28f7",
   "claim": "An owner's API key renames its organization: 1 of 1 rename worked against a local API, where the API before it answers 404 no such route.",
   "metrics": [
     {
@@ -12,17 +12,17 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "org_renames_with_key of auth.org_rename_with_key against a local API on a throwaway database; before is the API at df1a4981f with the same check: rename -> 404, no such route"
+      "source": "org_renames_with_key of auth.org_rename_with_key against a local API on a throwaway database, run 20261223T125227-c720bc; before is the API at d8778b1f7 with the same check: rename -> 404, no such route (run 20261223T125249-a4bf70)"
     }
   ],
   "tests": [
     {
-      "id": "verify/giga/checks_org_rename.py::auth.org_rename_with_key",
+      "id": "verify/giga/checks_org_rename.py::auth.org_rename_answers",
       "kind": "giga",
-      "command": "cd verify/giga && python3 giga.py run --target local --check auth.org_rename_with_key",
+      "command": "cd verify/giga && python3 giga.py run --target local --check auth.org_rename_answers",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "against the API at df1a4981f: rename -> 404, no such route"
+      "without_change": "against the API at d8778b1f7: no name -> 404, wanted 400 (run 20261223T125249-d31b8e)"
     },
     {
       "id": "apps/api/src/auth.orgrename.int.test.ts",
@@ -31,33 +31,25 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "with api/auth.ts of the first commit, which checked role and status before the transaction: 9 pass, 7 fail; all 5 race tests fail"
-    },
-    {
-      "id": "verify/giga/test_org_rename.py",
-      "kind": "unit",
-      "command": "cd verify/giga && python3 -m unittest test_org_rename",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "with the live check of 124795575: 1 pass, 4 fail; an organization stayed renamed and the check passed"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "94a730054dba30081ca0d98cc27e9f594e466f66",
+      "commit": "9c0b2c9e30999d23f7adbf88540403121a9f28f7",
       "result": "pass",
-      "detail": "auth.org_rename_with_key passed against this commit's API on this machine, not a deployed one: an owner's key renamed the organization, the name was read back, a one-letter name got 400, and the old name was put back and read back. For an organization named A, which the route refuses, the check skipped and renamed nothing (run 20261223T121757-0a03d5).",
-      "source": "cd verify/giga && python3 giga.py run --target local --check auth.org_rename_with_key, run 20261223T121753-0832dc"
+      "detail": "auth.org_rename_with_key passed against this commit's API on one machine, not a deployed one: a new account's owner key renamed the account's own organization, the name was read back, and a one-letter name got 400. Two runs at the same time both passed, and the shared organization kept its name.",
+      "source": "cd verify/giga && python3 giga.py run --target local --check auth.org_rename_with_key, runs 20261223T125227-c720bc, 20261223T125230-e5876d and 20261223T125230-1e4a5e"
     }
   ],
   "not_measured": [
     {
-      "what": "a rename on a deployed API",
-      "why": "it renames a real organization, so it ran against a local API only; the lane runs the check named in tests before a release"
+      "what": "the real rename on a deployed API or on the lane",
+      "why": "it renames only an organization made for the run, and the lane has sign-ups closed, so it skips there; the check named first in tests runs there and renames nothing"
     },
     {
       "what": "pre-prod gate run on this head",
-      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+      "why": "the release gate runs on staging's head after the merge, and runs the first check named in tests"
     }
   ],
   "rollback": "Revert the PR, after the pt org rename one above it. No migration."
