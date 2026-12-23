@@ -68,3 +68,11 @@ test('a wrong value is refused and nothing is sent', async () => {
   }
   expect(seen).toEqual([]);
 });
+
+test('a write with a flag or a word it does not know sends nothing', async () => {
+  for (const args of [
+    ...['quarantine', 'unquarantine'].flatMap((c) => [['--dry-run'], ['-dry-run'], ['8'], ['--quiet=no'], ['--', '8'], ['-o', 'jsn']].map((more) => [c, '7', ...more])),
+    ['--dry-run', 'quarantine', '7'],
+  ]) expect([args, (await pt(...args)).code]).toEqual([args, 1]);
+  expect(seen).toEqual([]);
+});

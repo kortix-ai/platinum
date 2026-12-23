@@ -76,6 +76,7 @@ test('a wrong value is refused and nothing is sent', async () => {
   for (const [args, message] of [
     [['runs', '--status', 'failed'], '--status failed: expected ok, fail'], [['runs', '--range', '30d'], '--range must be one of'], [['runs', '--limit', '0'], '--limit must be 1 to 200'],
     [['runs', '--repo', ''], '--repo needs a value'], [['runs', 'latest'], 'not a GitHub run id'], [['runs', '111', '--status', 'fail'], 'leave them out with a run id'],
+    [['runs', '--stauts', 'fail'], 'unknown flag --stauts'], [['runs', '111', '112'], 'too many words'], [['runs', '-o', 'jsn'], '--output is not table'], [['logs', '222', 'error'], 'too many words'],
     [['logs', 'https://github.com/acme/app/actions/runs/111'], 'not a GitHub job id'], [['logs', '222', '--grep', '('], '--grep: '],
   ] as const) {
     const r = await pt(...args);
@@ -97,6 +98,22 @@ test('logs says when the log was cut, and passes on why there is none', async ()
   truncated = true;
   expect((await pt('logs', '222')).err).toContain('only its first 8 MiB are here');
   expect(await pt('logs', '333')).toMatchObject({ code: 1, err: "✗ (409) GitHub publishes a job's log once the job finishes [log_not_ready]\n" });
+});
+
+test('help is shown for each command, and the runner VM commands are read as before', async () => {
+  const { NODE_ENV: _, ...env } = process.env;
+  const line = async (...args: string[]) => {
+    const p = Bun.spawn([process.execPath, MAIN, ...args], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: { ...env, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1' } });
+    return [await new Response(p.stdout).text(), await p.exited] as const;
+  };
+  for (const [args, shows] of [[['runner', '--help'], 'finish|rm|delete|caches'], [['runner'], 'finish|rm|delete|caches'], [['runner', 'runs', '--help'], '--range'], [['runner', 'create', '--help'], '--cache']] as const) {
+    const [out, code] = await line(...args);
+    expect([args, code, out.includes(shows)]).toEqual([args, 0, true]);
+  }
+  expect(seen).toEqual([]);
+  await line('-q', 'runner', 'rm', 'sbx_1', '--unknown');
+  await line('--profile', 'p', 'runner', 'runs', '111');
+  expect(seen).toEqual(['DELETE /v1/sandboxes/sbx_1', 'GET /v1/runners/runs/111']);
 });
 
 test('the small readers', () => {
