@@ -7,7 +7,7 @@ from core import Fail, check
 
 @check("cli.runner_disks", "meta", kind="correctness", cost="light")
 def runner_disks(ctx):
-    """pt runner disks ls shows every sticky disk of the organization, and rm asks before it deletes one."""
+    """pt runner disks ls shows every sticky disk of the organization."""
     with pt_runner(ctx) as pt:
         before = {d["id"] for d in api(ctx, "/v1/runners/sticky")["disks"]}
         table = pt("disks", "ls").stdout
