@@ -29,6 +29,7 @@ import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
 import { browserCommand } from './commands/browser';
 import { browserEventsCommand } from './commands/browserEvents';
+import { readBrowser, strictListings } from './commands/browserStrict';
 import { runnerCommand } from './commands/runner';
 import { authCommand } from './commands/auth';
 import { billingListing, readBilling } from './commands/billing';
@@ -62,8 +63,8 @@ const main = defineCommand({
     key: keyCommand,
     secret: secretCommand,
     webhook: webhookCommand,
-    // `pt browser events` (commands/browserEvents.ts) beside the commands in commands/browser.ts.
-    browser: { ...browserCommand, subCommands: { ...(browserCommand.subCommands as Record<string, typeof browserEventsCommand>), events: browserEventsCommand } },
+    // `pt browser events` (commands/browserEvents.ts) and those runStrict reads (commands/browserStrict.ts) beside the commands in commands/browser.ts.
+    browser: { ...browserCommand, subCommands: { ...(browserCommand.subCommands as Record<string, CommandDef<any>>), events: browserEventsCommand, ...strictListings } },
     runner: runnerCommand,
     auth: authCommand,
     billing: billingListing,
@@ -277,10 +278,10 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   throw e;
 });
 
-/** `pt app …` and `pt billing …` are read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
+/** `pt app …`, `pt billing …` and some of `pt browser …` are read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
 async function runStrict(): Promise<boolean> {
   try {
-    const others = Object.keys(main.subCommands as object), t = readApp(argv, others) ?? readBilling(argv, others);
+    const others = Object.keys(main.subCommands as object), t = readApp(argv, others) ?? readBilling(argv, others) ?? readBrowser(argv, others);
     if (!t) return false;
     if (t.badToken) unknownCommand(t);
     if (t.args) await t.cmd.run!({ args: t.args as any, rawArgs: argv, cmd: t.cmd });

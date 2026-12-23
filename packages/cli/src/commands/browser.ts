@@ -47,7 +47,7 @@ function printCdp(ctx: { output: string }, r: any): void {
 
 /** A table is one page: say on stderr when there are more rows, and the flag that shows them.
  *  JSON output carries `total` and `has_more` itself. */
-function morePages(ctx: Ctx, r: any, offset: string | undefined): void {
+export function morePages(ctx: Ctx, r: any, offset: string | undefined): void {
   if (ctx.output !== 'table' || !r?.has_more || !Array.isArray(r.rows)) return;
   const next = (Number.parseInt(offset ?? '0', 10) || 0) + r.rows.length;
   note(ctx, `showing ${r.rows.length} of ${r.total}; next page: --offset ${next}`);
@@ -139,7 +139,7 @@ const create = defineCommand({
   }),
 });
 /** A byte count for people: 1536 MiB reads as 1.5 GiB. */
-const bytes = (n: number) => {
+export const bytes = (n: number) => {
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
   let v = n, i = 0;
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
