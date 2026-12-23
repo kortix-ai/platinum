@@ -26,9 +26,11 @@ import { paint, render, termSafe, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
 import { readStrict, type Typed } from '../flags';
 import { openTerminal, execCommand } from './sandbox';
+import { tests } from './runnerTests';
 import { repeated } from './volume';
 import { checkRef, jobRef } from './runnerRef';
 import { logs, runs } from './runnerRuns';
+import { resources, rightsize } from './runnerSize';
 
 export type RunnerVm = { sandbox_id: string | null; job_id: number | string | null; state: string; repo: string; label: string };
 
@@ -333,7 +335,9 @@ const caches = defineCommand({
 const strict = {
   // Runs and jobs.
   runs,
+  tests,
   logs,
+  resources, rightsize,
 };
 
 const meta = { name: 'runner', description: 'Platinum Runners: CI runner VMs on demand, and the GitHub Actions jobs that ran on them.' };

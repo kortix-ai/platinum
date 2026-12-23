@@ -1,0 +1,3 @@
+# Read by `bun test` only: no build and no other bun command uses this section.
+[test]
+preload = ["./test/default-timeout.ts"]
