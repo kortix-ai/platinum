@@ -37,7 +37,8 @@
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
 - Commands that open the browser (`pt login`, `pt open`, `pt app open`, `pt sandbox open`) pass the link on as one argument. On
   Windows a shell used to read it, which cut a link at `&`. Only https links are opened, and http ones on this computer; any
-  other link is printed, without a name and password in it. So is a link that no program could open. `pt login` goes on then;
+  other link is printed, without a name and password in it, and without what follows its `?` or `#`: the link of a private
+  preview has its token there. So is a link that no program could open. `pt login` goes on then;
   it used to stop there. `pt login --no-browser`, and `pt login` over SSH, only print the link.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
