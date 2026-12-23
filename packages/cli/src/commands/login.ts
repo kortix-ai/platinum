@@ -31,7 +31,7 @@ function loopbackLogin(ctx: Ctx, dash: string, org?: string): Promise<string> {
   const state = randomBytes(16).toString('hex');
   return new Promise<string>((resolve, reject) => {
     let settled = false;
-    const done = (fn: () => void) => { if (!settled) { settled = true; fn(); server.close(); } };
+    const done = (fn: () => void) => { if (!settled) { settled = true; clearTimeout(timer); fn(); server.close(); } };
 
     const server = createServer((req, res) => {
       const u = new URL(req.url || '/', 'http://127.0.0.1');
@@ -57,7 +57,7 @@ function loopbackLogin(ctx: Ctx, dash: string, org?: string): Promise<string> {
       note(ctx, paint.dim(`  if your browser didn't open, visit:\n  ${url}`));
       openBrowser(url);
     });
-    setTimeout(() => done(() => reject(new CliError('login timed out after 2 min', 'try `pt login --no-browser` to paste a key'))), 120_000);
+    const timer = setTimeout(() => done(() => reject(new CliError('login timed out after 2 min', 'try `pt login --no-browser` to paste a key'))), 120_000);
   });
 }
 
