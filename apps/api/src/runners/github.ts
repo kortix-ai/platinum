@@ -137,7 +137,7 @@ export type GhRepo = {
 
 /** The installation as the App sees it. Throws GitHubError (404: not an installation of this App). */
 export const getInstallation = (installationId: number): Promise<GhInstallation> =>
-  gh(`/app/installations/${installationId}`, jwt());
+  inOurWords(async () => gh(`/app/installations/${installationId}`, jwt()));
 
 /**
  * Every repository of a paged list, or a GitHubError: what is not in this list
@@ -180,20 +180,30 @@ export const repoPath = (name: string, id?: number | string | null): string =>
 
 /**
  * Every repository the installation grants, as the installation sees them. Throws GitHubError when that is not
- * the whole list. The message is always ours: a sync's answer, the audit log and the background log carry it.
+ * the whole list.
  */
-export async function installationRepos(installationId: number): Promise<GhRepo[]> {
-  try { return await paged('/installation/repositories', await installationToken(installationId)); }
+export const installationRepos = (installationId: number): Promise<GhRepo[]> =>
+  inOurWords(async () => paged('/installation/repositories', await installationToken(installationId)));
+
+/**
+ * A read whose failure is told to people (a link's or a sync's answer, the audit log, the background log): a
+ * GitHubError with a message of ours, never what GitHub or the connection wrote. An AppKeyError stays one.
+ */
+async function inOurWords<T>(read: () => Promise<T>): Promise<T> {
+  try { return await read(); }
   catch (e) {
+    if (e instanceof AppKeyError) throw e;
+    if (!(e instanceof GitHubError)) throw new GitHubError(502, `GitHub could not be reached (${(e as Error)?.name ?? 'error'})`);
     // callGitHub's message ends with what GitHub wrote.
-    if (e instanceof GitHubError && e.message.startsWith(`GitHub ${e.status}: `)) throw new GitHubError(e.status, `GitHub ${e.status}: ${whyRefused(e)}`);
+    if (e.message.startsWith(`GitHub ${e.status}: `)) throw new GitHubError(e.status, `GitHub ${e.status}: ${whyRefused(e)}`);
     throw e;
   }
 }
 
 function whyRefused({ status, message }: GitHubError): string {
   if (status === 429 || (status === 403 && /rate limit/i.test(message))) return 'too many requests for now, try again later';
-  if (status === 401 || status === 403) return 'the App has no access, it may be suspended';
+  if (status === 401) return "the App's credentials were not accepted";
+  if (status === 403) return 'the App has no access, it may be suspended';
   if (status === 404) return 'the installation is gone';
   return status >= 500 ? 'GitHub had a problem, try again later' : 'GitHub refused the request';
 }
@@ -354,7 +364,7 @@ export const userCanAccessInstallation = (userToken: string, installationId: num
 
 /** Ids of the installation's repositories the token's user administers. */
 export async function administeredRepoIds(userToken: string, installationId: number): Promise<Set<number>> {
-  const repos = await paged(`/user/installations/${installationId}/repositories`, userToken);
+  const repos = await inOurWords(() => paged(`/user/installations/${installationId}/repositories`, userToken));
   return new Set(repos.filter((r) => r.permissions?.admin).map((r) => r.id));
 }
 
