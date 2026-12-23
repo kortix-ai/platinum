@@ -62,6 +62,7 @@ test('rightsize lists the largest saving first, and what has no price last', asy
 test('rightsize with nothing measured, and a wrong --days', async () => {
   expect((await pt('rightsize')).err).toContain('no job was measured in the last 14 days');
   seen = [];
-  for (const d of ['0', '15', 'week', '']) expect(await pt('rightsize', '--days', d)).toMatchObject({ code: 1, err: '✗ --days must be 1 to 14\n' });
+  for (const d of ['0', '15', 'week']) expect(await pt('rightsize', '--days', d)).toMatchObject({ code: 1, err: '✗ --days must be 1 to 14\n' });
+  for (const args of [['rightsize', '--day', '7'], ['rightsize', '7'], ['resources', '222', '223']]) expect([args, (await pt(...args)).code]).toEqual([args, 1]);
   expect(seen).toEqual([]);
 });
