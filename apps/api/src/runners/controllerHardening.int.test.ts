@@ -64,6 +64,8 @@ const unlisted = new Set<number>();                         // jobs the run's li
 const runMeta = new Map<number, { status: string; http?: number; origin?: Record<string, unknown> }>();
 const registered = new Map<number, { name: string; at: string; group: number }>();
 let groups: Array<{ id: number; name: string }> = [];
+let groupsAnswer: ((page: number) => Response) | null = null;   // set: how GitHub answers for the groups instead
+let lookupDown = false;                                    // set: GitHub cannot be asked about a runner
 let orgLogin = 'acme';                                     // the organization's login GitHub answers to
 let rateRemaining = 5000;
 let nextRunner = 1;
@@ -96,7 +98,8 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
   }
   if ((m = /^\/orgs\/([a-z-]+)\/actions\/runner-groups$/.exec(p))) {
     if (m[1] !== orgLogin) return json({ message: 'Not Found' }, 404);
-    return json({ runner_groups: slice(groups) });
+    if (groupsAnswer) return groupsAnswer(page);
+    return json({ total_count: groups.length, runner_groups: slice(groups) });
   }
   if (!(m = /^\/(orgs\/[a-z-]+|repos\/acme\/[a-z]+)\/actions\/runners(?:\/(generate-jitconfig|\d+))?$/.exec(p))) return json({ message: `not faked: ${method} ${p}` }, 404);
   const [, at, rest] = m;
@@ -108,6 +111,7 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
     return json({ runner: { id, name: b.name }, encoded_jit_config: `jit-for-${b.name}` }, 201);
   }
   if (!rest && method === 'GET') {
+    if (lookupDown) return json({ message: 'unavailable' }, 503);
     const name = url.searchParams.get('name');
     return json({ runners: [...registered].filter(([, r]) => r.at === at && r.name === name).map(([id, r]) => ({ id, name: r.name, busy: false })) });
   }
@@ -196,7 +200,7 @@ beforeEach(async () => {
   await seedRepos();
   await runnerGroup('');
   calls.length = 0; gh.length = 0; exited.clear(); jobs.clear(); unlisted.clear(); runMeta.clear(); registered.clear();
-  groups = []; orgLogin = 'acme'; rateRemaining = 5000; noRoom = 0;
+  groups = []; groupsAnswer = null; lookupDown = false; orgLogin = 'acme'; rateRemaining = 5000; noRoom = 0;
 });
 afterAll(async () => {
   globalThis.fetch = realFetch;
@@ -530,6 +534,53 @@ dbTest("runner group: a spawn registers an organization's runner in the resolved
   await pass();
   expect([...registered.values()].map((r) => `${r.at}:${r.group}`)).toEqual(['orgs/acme:12']);
 });
+
+const unread = (why: string) => `the runner groups of acme could not be read (${why}), so no runner was registered: runners.runner_group names a group, and Default is not used in its place`;
+
+dbTest('runner group: a list that cannot be read is an error that says why, never Default, and is read again', async () => {
+  await runnerGroup('Dedicated');
+  groups = manyGroups;
+  for (const [answer, status, why] of [
+    [() => json({}), 502, 'an answer without a list'],
+    [() => new Response('{"total_count":2,"runner_gr'), 502, 'an answer without a list'],
+    [() => json({ total_count: 1, runner_groups: [{ name: 'Dedicated' }] }), 502, 'an answer without a list'],
+    [() => json({ total_count: 2, runner_groups: [{ id: 1, name: 'Default' }] }), 502, '1 of 2 groups'],
+    // A last page that does not say how many there are.
+    [(page: number) => json(page === 1 ? { total_count: 102, runner_groups: manyGroups.slice(0, 100) } : { runner_groups: [{ id: 101, name: 'Other' }] }), 502, '101 of 102 groups'],
+    [() => json({ message: 'GitHub text' }, 403), 403, 'GitHub 403'],
+    [() => json({ message: 'GitHub text' }, 503), 503, 'GitHub 503'],
+    [() => { throw new TypeError('socket'); }, 502, 'no answer from GitHub'],
+  ] as const) {
+    groupsAnswer = answer;
+    const got = await runnerGroupId(INST, ORG_SCOPE).catch((e) => [e.status, e.message]);
+    expect([why, got]).toEqual([why, [status, unread(why)]]);
+  }
+  groupsAnswer = null;
+  expect(await runnerGroupId(INST, ORG_SCOPE)).toBe(12);
+  // A list that never says how many there are is taken as whole.
+  resetRunnerTokens();
+  groupsAnswer = () => json({ runner_groups: [{ id: 1, name: 'Default' }] });
+  expect(await runnerGroupId(INST, ORG_SCOPE)).toBe(1);
+});
+
+dbTest('runner group: a start that cannot read the list asks for no registration and says why; once GitHub answers its sandbox goes and a new start registers in the named group', async () => {
+  await seedRepos('Organization');
+  await runnerGroup('Dedicated');
+  groups = manyGroups;
+  groupsAnswer = () => json({}); lookupDown = true;         // nor can it be asked about the runner
+  await heldQueued(1, 1, 0);
+  await pass();
+  const registrations = () => gh.filter((c) => c.includes('/generate-jitconfig'));
+  expect([registrations(), registered.size, (await vms()).map((v) => v.state)]).toEqual([[], 0, ['reaping']]);
+  expect((await pg`SELECT reason FROM runner_spawn_failures WHERE org_id = ${org}`).map((r) => r.reason)).toEqual([`register: ${unread('an answer without a list')}`]);
+  const [old] = await vms();
+  groupsAnswer = null; lookupDown = false;
+  resetRunnerController();                                 // the pause after a failed start is over
+  await pass();
+  expect((await vms()).map((v) => v.state)).toEqual(['failed', 'idle']);
+  expect((await pg`SELECT deleted_at FROM sandboxes WHERE id = ${old!.sandbox_id}`)[0]!.deleted_at).toBeInstanceOf(Date);
+  expect([registrations().length, [...registered.values()].map((r) => r.group)]).toEqual([1, [12]]);
+}, 30_000);
 
 // ── an organization renamed on GitHub ──────────────────────────────────────
 

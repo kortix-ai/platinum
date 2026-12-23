@@ -91,7 +91,7 @@ Promotion credit lasts as long as its campaign says, counted from the claim. Usa
 
 ### Turn on auto top-up
 
-Turn on auto top-up by setting a threshold and a target balance. When the balance drops below the threshold, Platinum charges the saved card enough to reach the target. Only owners and admins can turn it on.
+Turn on auto top-up by setting a threshold and a target balance. Platinum checks the balance regularly. When a check finds it below the threshold, it charges the card set for auto top-up enough to reach the target, within the limits below. That card can differ from your default card; `pt billing auto-topup` shows it. Only owners and admins can turn it on.
 
 ```ts
 await client.request("POST", "/v1/billing/auto-topup", {
@@ -104,7 +104,7 @@ await client.request("POST", "/v1/billing/auto-topup", {
 client.request("POST", "/v1/billing/auto-topup", json={"enabled": True, "threshold_usd": 10, "target_usd": 50})
 ```
 ```bash
-pt api POST /v1/billing/auto-topup -d '{"enabled": true, "threshold_usd": 10, "target_usd": 50}'
+pt billing auto-topup --threshold 10 --target 50   # asks first; --yes in a script
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/billing/auto-topup" -H "Authorization: Bearer $PT_TOKEN" \
@@ -116,10 +116,10 @@ curl -X POST "$PT_API_URL/v1/billing/auto-topup" -H "Authorization: Bearer $PT_T
 | Threshold | More than $0 |
 | Target | At least $10 above the threshold |
 | One charge | $5 to $2,000 |
-| Any 24 hours | At most 6 attempts and $2,000 charged |
+| Charges started in the last 24 hours | At most 6 attempts and $2,000, checked before a new one starts. A delayed charge can be taken later |
 | Between attempts | At least 15 minutes |
 
-Auto top-up needs a saved card under **Payment methods**. Send `{"enabled": false}` to turn auto top-up off.
+Auto top-up needs a saved card under **Payment methods**. Send `{"enabled": false}`, or run `pt billing auto-topup --off`, to turn auto top-up off.
 
 ## Zero balance
 
