@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-browser-create-attach",
   "pr": 4879,
-  "commit": "c560db240a3adda54fbd9dfac565b17fb2fa2915",
+  "commit": "09e4fdb0fc514185bdcb70692e52fe1f96de655a",
   "claim": "pt browser create takes --extension and --credential: on Dev a browser started with --extension listed 1 extension, where the CLI before it refuses the flag.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 1,
       "n": 1,
       "where": "dev",
-      "source": "cli_browser_extensions_loaded of browsers.cli_create_extension; before: run 20261223T123233-52c6d2 with packages/cli/src of 546b2fd45, where the create was refused; after: run 20261223T123222-875ea4"
+      "source": "cli_browser_extensions_loaded of browsers.cli_create_extension; before: run 20261223T124602-f5136e with packages/cli/src of 677d37f5b, where the create was refused; after: run 20261223T124553-55b17e"
     }
   ],
   "tests": [
@@ -22,7 +22,7 @@
       "command": "cd verify/giga && python3 giga.py run --target dev --match browsers.cli_create_extension",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 546b2fd45: create --extension exited 1, unknown flag (run 20261223T123233-52c6d2)"
+      "without_change": "with packages/cli/src of 677d37f5b: create --extension exited 1, unknown flag (run 20261223T124602-f5136e)"
     },
     {
       "id": "packages/cli/test/browser-create-attach.test.ts",
@@ -30,7 +30,7 @@
       "command": "cd packages/cli && bun test test/browser-create-attach.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 546b2fd45: 0 pass, 1 fail"
+      "without_change": "with packages/cli/src of 677d37f5b: 0 pass, 1 fail"
     },
     {
       "id": "verify/giga/test_cli_browser.py",
@@ -44,10 +44,10 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "c560db240a3adda54fbd9dfac565b17fb2fa2915",
+      "commit": "09e4fdb0fc514185bdcb70692e52fe1f96de655a",
       "result": "pass",
       "detail": "The mistyped line started no browser; one with --extension started a browser that lists 1 extension. Dev listed 0 browsers and 0 extensions after. Correction: two earlier comparison runs (20261223T110620-a1c45d, 20261223T110625-aac00f) each left a browser on Dev, removed by hand, and an earlier version of this file said a 10-minute maximum bounds that. It did not: with the 5-minute idle pause set then, a browser could pause first, and a paused one is kept. The check now sets no idle pause.",
-      "source": "cd verify/giga && python3 giga.py run --target dev --match browsers.cli_create_extension, run 20261223T123222-875ea4"
+      "source": "cd verify/giga && python3 giga.py run --target dev --match browsers.cli_create_extension, run 20261223T124553-55b17e"
     }
   ],
   "not_measured": [
