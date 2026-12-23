@@ -114,8 +114,9 @@ function placeOf(name: string, words: string[], others: string[], globals: FlagD
   return -1;
 }
 
-/** The flags in front of the name: those every command has, spelled as declared, and nothing else. */
-function readLead(lead: string[], globals: FlagDefs, path: string): Flags {
+/** The flags in front of the name: those every command has, and nothing else. They are complete on their own, so the words
+ *  after the name can be read behind them: an on/off flag has its value written on it, or it would take a first `false`. */
+function readLead(lead: string[], globals: FlagDefs, path: string): string[] {
   const known = names(globals);
   for (let i = 0; i < lead.length; i++) {
     const w = lead[i]!;
@@ -126,14 +127,15 @@ function readLead(lead: string[], globals: FlagDefs, path: string): Flags {
       throw new CliError(`${nameOf(w)} is in the wrong place`, `flags of a command go after it: ${path} …`);
     }
   }
-  return readFlags(globals, lead);
+  readFlags(globals, lead);
+  return lead.map((w) => (isFlag(w) && !w.includes('=') && !takesNext(globals, w) && !turnsOff(globals, kebab(w.slice(2))) ? `${w}=true` : w));
 }
 
 /**
  * The command under `pt <name>` that `words` (all of the line after `pt`) name, with its flags; null when the line is
  * for another command. The flags every command has (`globals`) go before `<name>` or after the command; a flag
- * between the two is refused, because its value could be read as the command. The words in front and the words after
- * are read apart: joined, a flag at the end of one could take the first word of the other.
+ * between the two is refused, because its value could be read as the command. The words in front are
+ * checked on their own: a flag at the end of them must not take the first word after the name.
  */
 export function readCommand(words: string[], name: string, top: Command, others: string[], globals: FlagDefs): Typed | null {
   const at = placeOf(name, words, others, globals);
@@ -157,16 +159,7 @@ export function readCommand(words: string[], name: string, top: Command, others:
   const defs = (cmd.args ?? {}) as FlagDefs;
   if (!Object.values(defs).some((d) => d.rest)) help ||= line.some(helps);
   if (help) return { cmd, parent, path };
-  const front = readLead(lead, globals, path.join(' ')), args = readFlags(defs, line.slice(i));
-  for (const key of Object.keys(front)) {
-    if (key === '_') continue;
-    // In front and after, --x and --no-x are the same change of mind: the one after counts.
-    const off = (part: string[]) => part.some((w) => kebab(w) === `--no-${key}`);
-    if (Object.hasOwn(args, key) && off(lead) !== off(line)) continue;
-    if (Object.hasOwn(args, key)) throw new CliError(`--${key} was given more than once`);
-    args[key] = front[key];
-  }
-  return { cmd, parent, path, args };
+  return { cmd, parent, path, args: readFlags(defs, [...readLead(lead, globals, path.join(' ')), ...line.slice(i)]) };
 }
 
 /** A strictly read command in the list of `pt`'s commands, and no more than that. citty reads the other commands' lines,

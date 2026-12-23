@@ -91,7 +91,8 @@ test('a line names one command: flags of every command go before app or after th
   expect(line('--no-quiet', '--apiUrl=http://x', 'app', 'list')).toEqual({ path: 'list', args: { _: [], quiet: false, 'api-url': 'http://x' } });
   expect(line('--quiet', 'app', 'list', '--no-quiet')).toEqual({ path: 'list', args: { _: [], quiet: false } });
   expect(line('--no-quiet', 'app', 'list', '-q')).toEqual({ path: 'list', args: { _: [], quiet: true } });
-  for (const words of [['-q', 'app', 'list', '--quiet'], ['--no-quiet', 'app', 'list', '--no-quiet']]) expect(() => line(...words)).toThrow('--quiet was given more than once');
+  expect(line('--no-quiet', 'app', 'list', '-q', '--no-quiet')).toEqual({ path: 'list', args: { _: [], quiet: false } });
+  for (const words of [['-q', 'app', 'list', '--quiet'], ['--no-quiet', 'app', 'list', '--no-quiet'], ['--no-quiet', 'app', 'list', '-q', '--quiet']]) expect(() => line(...words)).toThrow('quiet was given more than once');
   for (const words of [['--apiUrl', 'http://x', 'app', 'list'], ['--no-wait', 'app', 'deploy', 'a'], ['--no-no-input', 'app', 'list'], ['--no-profile', 'app', 'list'], ['-qo', 'json', 'app', 'list']]) expect(() => line(...words)).toThrow('is in the wrong place');
   expect(line('app', 'domain', 'rm')).toEqual({ path: 'domain rm', args: { _: [] } });
   for (const [words, says] of [

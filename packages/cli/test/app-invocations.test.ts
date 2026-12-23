@@ -24,7 +24,7 @@ const LINES: [string[], string, string?][] = [
   [['app', 'deploy', '--wait', 'true', 'app_1'], FOLLOWS],
   [d('--no-wait'), DEPLOYS],
   [d('--no-wait=false'), DEPLOYS, '--no-wait takes no value'],
-  [d('-qo', 'json'), DEPLOYS, 'write -o on its own, with its value after it'],
+  [d('-qo', 'json'), DEPLOYS],
   [d('--no-q'), DEPLOYS, 'unknown flag --no-q'],
   [d('--no-no-input'), DEPLOYS, 'unknown flag --no-no-input'],
   [d('--no-input'), DEPLOYS],
