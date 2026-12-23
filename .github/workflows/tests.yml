@@ -683,7 +683,13 @@ jobs:
     needs: changes
     if: needs.changes.outputs.sdk == 'true'
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    # Two shards: the suite starts the CLI thousands of times and is CPU-bound, 250-380 s on one runner, and one
+    # slow runner took it past the 10 min bound (2026-12-23). As in api-unit, every file runs in exactly one shard.
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -705,12 +711,14 @@ jobs:
         run: |
           set -o pipefail
           bun install
-          bun test 2>&1 | tee "$RUNNER_TEMP/cli-tests.log"
+          # One bun process per file: a file cannot upset the ones after it. No timings are kept for these files.
+          find . -name '*.test.ts' -not -path '*/node_modules/*' | sort | TEST_DURATIONS='' TEST_SHARD="${{ matrix.shard }}/2" \
+            bash ../../apps/api/scripts/test-files.sh "$RUNNER_TEMP/cli" 2 2>&1 | tee "$RUNNER_TEMP/cli-tests.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: cli-test-logs
+          name: cli-test-logs-${{ matrix.shard }}
           path: ${{ runner.temp }}/cli-tests.log
           retention-days: 14
 
