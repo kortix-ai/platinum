@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-billing-strict-flags",
+  "pr": 4870,
+  "commit": "862d8a16468f5e5ab11c9acb9f8c859e5c4a77c2",
+  "claim": "pt billing refuses a line with a flag or word it does not know: 2 of 2 unclear lines are refused on Dev, where the CLI before it ran the first one, and exited 0.",
+  "metrics": [
+    {
+      "name": "unclear lines refused",
+      "unit": "lines",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "dev",
+      "source": "cli_billing_unclear_lines_refused of billing.cli_strict_flags; before is the CLI at 9c8e91062 with the same check, which stops at the first line, exited 0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_billing.py::billing.cli_strict_flags",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target dev --match billing.cli_strict_flags",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 9c8e91062: pt billing account --limt 5 exited 0"
+    },
+    {
+      "id": "packages/cli/test/billing-limits.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/billing-limits.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of 9c8e91062: 9 fail, 48 pass"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "862d8a16468f5e5ab11c9acb9f8c859e5c4a77c2",
+      "result": "pass",
+      "detail": "billing.cli_strict_flags passed with this commit's CLI against api-dev.platinum.dev, one read-only run: an unknown flag and an extra word are refused, and the clear line runs.",
+      "source": "cd verify/giga && python3 giga.py run --target dev --match billing.cli_strict_flags, run 20261223T105718-52cbda"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "setting a limit on a real API",
+      "why": "it changes the spend limit of an organization, so the writes ran against a mock API only"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. It changes only the CLI."
+}

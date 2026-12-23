@@ -32,7 +32,7 @@ import { browserCommand } from './commands/browser';
 import { browserEventsCommand } from './commands/browserEvents';
 import { runnerCommand } from './commands/runner';
 import { authCommand } from './commands/auth';
-import { billingCommand } from './commands/billing';
+import { billingListing, readBilling } from './commands/billing';
 import { auditCommand } from './commands/audit';
 import { apiCommand } from './commands/api';
 import { mcpCommand } from './commands/mcp';
@@ -59,7 +59,7 @@ const main = defineCommand({
     template: templateCommand,
     worker: workerCommand,
     regions: regionsCommand,
-    app: appListing,   // for the list of commands; `pt app …` is runStrict's, below
+    app: appListing,   // for the list of commands; `pt app …`, `pt billing …` and `pt member …` are runStrict's, below
     key: keyCommand,
     member: memberListing,
     secret: secretCommand,
@@ -68,7 +68,7 @@ const main = defineCommand({
     browser: { ...browserCommand, subCommands: { ...(browserCommand.subCommands as Record<string, typeof browserEventsCommand>), events: browserEventsCommand } },
     runner: runnerCommand,
     auth: authCommand,
-    billing: billingCommand,
+    billing: billingListing,
     audit: auditCommand,
     api: apiCommand,
     mcp: mcpCommand,
@@ -283,11 +283,11 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   throw e;
 });
 
-/** `pt app …` and `pt member …` are read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
+/** `pt app …`, `pt billing …` and `pt member …` are read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
 async function runStrict(): Promise<boolean> {
   try {
     const others = Object.keys(main.subCommands as object);
-    const t = readApp(argv, others) ?? readMember(argv, others);
+    const t = readApp(argv, others) ?? readBilling(argv, others) ?? readMember(argv, others);
     if (!t) return false;
     if (t.badToken) unknownCommand(t);
     if (t.args) await t.cmd.run!({ args: t.args as any, rawArgs: argv, cmd: t.cmd });

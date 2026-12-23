@@ -2,13 +2,9 @@
 // a ctx-resolving `handler` wrapper, uniform error rendering, a tiny dependency-
 // free spinner, and readline prompts.
 import { createInterface } from 'node:readline';
-import { defineCommand, type CommandDef } from 'citty';
 import { Platinum, PlatinumError } from '@platinum-dev/sdk';
 import { CliError, resolveCtx, pickGlobalFrom, type Ctx } from './context';
 import { ApiError } from './client';
-import { getToken } from './auth';
-import { resolveSettings } from './config';
-import { readCommand, type Typed } from './flags';
 import { paint } from './output';
 import { VERSION } from './version';
 
@@ -90,26 +86,6 @@ export function handler(
       await fn(ctx, c.args);
     } catch (e) { fail(e); }
   };
-}
-
-// ── groups whose command lines are read strictly (flags.ts) ─────────────────
-
-/** Group `name` in the list of `pt`'s commands, and no more than that. citty reads the other commands' lines, and must
- *  never run one of these: a line that readStrict did not take to be the group's is refused here, whatever it says. */
-export const listingOf = (name: string, group: CommandDef<any>) => defineCommand({
-  meta: group.meta,
-  run() { throw new CliError(`this pt ${name} line could not be read`, `write it as pt ${name} COMMAND …; see pt ${name} --help`); },
-});
-
-const FORMATS = ['table', 'json', 'yaml'];
-/** The command of group `name` a line names, ready to run; null when the line is for another command. */
-export function readStrict(words: string[], name: string, group: CommandDef<any>, others: string[]): Typed | null {
-  const t = readCommand(words, name, group, others, GLOBAL_ARGS);
-  if (!t?.args) return t;
-  const { profile, output } = resolveSettings({ profile: t.args.profile, output: t.args.output });
-  if (!FORMATS.includes(output)) throw new CliError(`${t.args.output ? '--output' : 'the default output'} is not table, json or yaml`, t.args.output ? undefined : 'it comes from PLATINUM_OUTPUT or the profile');
-  if (!getToken(profile)) throw new CliError(`not authenticated${t.args.profile ? ' for the profile given with --profile' : ''}`, 'run `pt login` to sign in, or set PLATINUM_API_KEY');
-  return t;
 }
 
 // Minimal spinner (no dep). No-ops when stderr isn't a TTY so CI logs stay clean.
