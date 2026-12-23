@@ -1,36 +1,11 @@
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler } from '../util';
+import { spawn } from 'node:child_process';
+import { GLOBAL_ARGS, handler, noFlag, note } from '../util';
 import { CliError } from '../context';
-import { render } from '../output';
+import { render, termSafe, type Column } from '../output';
+import { listing, readStrict, type Typed } from '../flags';
 
-/** What the user actually typed after `--<flag>`, straight out of argv.
- *
- *  citty's parser yields the EMPTY STRING for both `--limit ""` and
- *  `--limit -50`: a token starting with `-` is read as the next flag, and a
- *  string flag left without a value collapses to "". Empty is this command's
- *  "clear the threshold" sentinel, so the two must not be confused — a
- *  mistyped negative would remove the spend cap instead of being refused.
- *  argv is the only place the difference survives. Scanned in full (not
- *  sliced): no launcher path can look like `--limit`, and that keeps this
- *  correct under `bun src/main.ts`, `node dist/pt.js` and the compiled binary
- *  alike. It stops at `--` though: past the end-of-options marker a token that
- *  spells the flag is a positional, and reading it would let
- *  `--limit "" -- --limit 999` set a cap where a clear was asked for.
- *
- *  Last-occurrence-wins is this scan's own rule, not the parser's — main.ts
- *  hoistGlobalFlags() reorders argv before citty parses it, and citty answers a
- *  repeated flag with an array rather than picking a winner. Repeats are
- *  refused before anything calls this, so there is only ever one to find. */
-function typedValue(flag: string): string | undefined {
-  const argv = process.argv;
-  const term = argv.indexOf('--');
-  for (let i = (term === -1 ? argv.length : term) - 1; i >= 0; i--) {
-    // `--limit --` carries no value: the marker is not a token typed as one.
-    if (argv[i] === `--${flag}`) return argv[i + 1] === '--' ? undefined : argv[i + 1];
-    if (argv[i].startsWith(`--${flag}=`)) return argv[i].slice(flag.length + 3);
-  }
-  return undefined;
-}
+// Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
 
 /** The number a token spells in base 10, or undefined if it doesn't spell one.
  *
@@ -51,16 +26,6 @@ function decimal(raw: string): number | undefined {
   // `1e400` is well-formed and still overflows to Infinity, which
   // JSON.stringify writes as null — the clear sentinel. Keep the finiteness check.
   return Number.isFinite(n) ? n : undefined;
-}
-
-/** citty (mri) collects a repeated flag into an array, and String() would join
- *  it on a comma — so `--limit 100 --limit 200` came back as a complaint about
- *  the thousands separator in "100,200", a value nobody typed. Name the actual
- *  mistake instead, and refuse rather than guess which one was meant. */
-function rejectRepeated(flag: 'limit' | 'alert', parsed: unknown): void {
-  if (!Array.isArray(parsed)) return;
-  throw new CliError(`--${flag} was given ${parsed.length} times`,
-    `pass it once — got ${parsed.map((v) => JSON.stringify(String(v))).join(', ')}`);
 }
 
 /** A USD amount typed on the command line.
@@ -94,20 +59,16 @@ function usdAmount(flag: 'limit' | 'alert', raw: string): number {
   return n;
 }
 
-/** One threshold field of the PUT body: an amount, or null to clear it. */
-function threshold(flag: 'limit' | 'alert', parsed: unknown): number | null {
-  rejectRepeated(flag, parsed);
-  if (parsed !== '') return usdAmount(flag, String(parsed));
-  const typed = typedValue(flag);
-  if (typed === '') return null;                    // `--limit ""` / `--limit=` — the deliberate clear
-  // Otherwise the parser swallowed the token after the flag, or there was none
-  // at all. A swallowed token that reads as a number was meant as the amount
-  // (`--limit -50`), so judge it as one; anything else was genuinely the next
-  // flag (`--limit --debug`), leaving this one with no value.
-  if (typed !== undefined && !Number.isNaN(Number(typed))) return usdAmount(flag, typed);
-  throw new CliError(`--${flag} needs a value`,
-    `an amount, e.g. --${flag} 100 — or --${flag} "" to clear the threshold`);
+/** Dollars typed for a charge: plain digits and at most two decimals, so what is sent is what was typed. The limits also
+ *  take `1e3` and `+5`; here a slip would cost money. How much is allowed is the API's to say. */
+function chargeUsd(flag: string, typed: string, hint = `e.g. --${flag} 50 or --${flag} 12.50`): number {
+  const n = /^\d{1,9}(\.\d{1,2})?$/.test(typed) ? Number(typed) : 0;
+  if (n <= 0) throw new CliError(`--${flag} must be US dollars above 0 in plain digits, with at most 2 decimals, e.g. 50 or 12.50`, hint);
+  return n;
 }
+
+/** One threshold field of the PUT body: an amount, or null to clear it (`--limit ""`). */
+const threshold = (flag: 'limit' | 'alert', typed: string): number | null => (typed === '' ? null : usdAmount(flag, typed));
 
 /** The row count a token spells, for `ledger`. Not money — a bad one cannot
  *  move a threshold. It still cannot do anything useful though: the API parses
@@ -123,35 +84,9 @@ function rowCount(raw: string): number {
   return n;
 }
 
-/** Row count for `ledger`, or undefined to ask for the default page.
- *
- *  "The flag was never typed" and "the flag was typed with no value" are
- *  different mistakes and must not collapse into each other. Only the first is
- *  a request for the default page:
- *
- *    (absent)        → default page. Nothing was asked for.
- *    --limit ""      → default page. Unlike `limits` this command has nothing
- *                      to clear, so an empty value carries no meaning, and
- *                      `ledger --limit "$ROWS"` with ROWS unset has to keep
- *                      listing rather than abort a read-only call.
- *    --limit         → refused. The flag was typed, so answering with the
- *                      default page is the same silent no-op this guard exists
- *                      to stop. Same for `--limit --`, where the marker is a
- *                      terminator rather than a value.
- *    --limit -5      → judged as the row count it was meant to be. The parser
- *                      swallows a `-`-leading token, so typedValue recovers it. */
-function rowLimit(parsed: unknown): number | undefined {
-  if (parsed === undefined) return undefined;
-  rejectRepeated('limit', parsed);
-  if (parsed !== '') return rowCount(String(parsed));
-  const typed = typedValue('limit');
-  if (typed === '') return undefined;
-  if (typed === undefined) {
-    throw new CliError('--limit needs a value',
-      'a row count, e.g. --limit 100 — or drop the flag for the default page');
-  }
-  return rowCount(typed);
-}
+/** Row count for `ledger`. `--limit ""` asks for the default page, as no flag does: there is nothing to clear here, and
+ *  `ledger --limit "$ROWS"` with ROWS unset has to keep listing. */
+const rowLimit = (typed: string | undefined): number | undefined => (typed ? rowCount(typed) : undefined);
 
 const account = defineCommand({
   meta: { name: 'account', description: 'Show the org billing account (plan, credits, status).' },
@@ -165,7 +100,7 @@ const usage = defineCommand({
 });
 const ledger = defineCommand({
   meta: { name: 'ledger', description: 'List credit ledger entries (top-ups and charges).' },
-  args: { ...GLOBAL_ARGS, limit: { type: 'string', description: 'Max rows' } },
+  args: { ...GLOBAL_ARGS, limit: { type: 'string', empty: true, description: 'Max rows' } },
   run: handler(async (ctx, args) => {
     const limit = rowLimit(args.limit);
     render(await ctx.client.get('/v1/billing/ledger', limit === undefined ? undefined : { limit }), ctx.output);
@@ -178,8 +113,8 @@ const limits = defineCommand({
   meta: { name: 'limits', description: 'Show billing limits, or set them with --limit / --alert.' },
   args: {
     ...GLOBAL_ARGS,
-    limit: { type: 'string', description: 'Monthly usage limit in USD (empty = clear)' },
-    alert: { type: 'string', description: 'Usage alert threshold in USD (empty = clear)' },
+    limit: { type: 'string', empty: true, description: 'Monthly usage limit in USD (empty = clear)' },
+    alert: { type: 'string', empty: true, description: 'Usage alert threshold in USD (empty = clear)' },
   },
   run: handler(async (ctx, args) => {
     if (args.limit === undefined && args.alert === undefined) {
@@ -192,7 +127,68 @@ const limits = defineCommand({
   }),
 });
 
-export const billingCommand = defineCommand({
-  meta: { name: 'billing', description: 'View billing account, usage, ledger, and limits.' },
-  subCommands: { account, usage, ledger, limits },
+const PACK_COLS: Column[] = [
+  { key: 'id' }, { key: 'price', get: (p) => `$${p.usd}` }, { key: 'bonus', get: (p) => `${p.bonus_pct}%` }, { key: 'credit', get: (p) => `$${p.credit_usd}` },
+];
+const packs = defineCommand({
+  meta: { name: 'packs', description: 'List the credit packs `pt billing buy --pack` takes.' },
+  args: { ...GLOBAL_ARGS },
+  run: handler(async (ctx) => {
+    const r = await ctx.client.get('/v1/billing/credit-packs');
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    render(r.packs, ctx.output, PACK_COLS);
+    if (r.custom?.enabled) note(ctx, `or any amount from $${r.custom.min_usd} to $${r.custom.max_usd}: pt billing buy --amount USD`);
+  }),
 });
+
+/** What to buy: one of the two, sent as typed. */
+function purchase(args: { amount?: string; pack?: string }): { amount_usd: number } | { pack_id: string } {
+  if ((args.amount === undefined) === (args.pack === undefined)) throw new CliError('give --amount or --pack, one of them', '`pt billing packs` lists the packs');
+  return args.pack !== undefined ? { pack_id: args.pack } : { amount_usd: chargeUsd('amount', args.amount!, '`pt billing packs` shows how much it can be') };
+}
+
+/** Whether a link is a checkout page that is safe to hand to the browser. Any other one is only printed. The origin alone
+ *  is not enough: that of a `blob:` link is the one inside it. */
+function isCheckoutPage(link: unknown): link is string {
+  if (typeof link !== 'string' || /[\s\p{Cc}\p{Cf}]/u.test(link)) return false;
+  try {
+    const u = new URL(link);
+    return u.protocol === 'https:' && u.origin === 'https://checkout.stripe.com' && !u.username && !u.password;
+  } catch { return false; }
+}
+
+/** Opens the page and says nothing when it cannot: stdout has the link already, and it is all anyone needs to pay on it.
+ *  Not on Windows, where opening a link goes through a shell. */
+function openQuietly(link: string): void {
+  if (process.platform === 'win32') return;
+  spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [link], { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
+}
+
+// Makes a checkout page and stops there: a person pays on it. No saved card is charged.
+const buy = defineCommand({
+  meta: { name: 'buy', description: 'Print a link to a checkout page where a person pays for credits (owner/admin only). Charges nothing itself. Each run makes another link, and only the links that are paid are charged.' },
+  args: {
+    ...GLOBAL_ARGS,
+    amount: { type: 'string', description: 'Credits to buy, in USD' },
+    pack: { type: 'string', description: 'A credit pack, from `pt billing packs`' },
+    'no-browser': { type: 'boolean', description: 'Only print the link. Without this, a terminal also opens it, except on Windows' },
+  },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.post('/v1/billing/checkout', purchase(args));
+    if (ctx.output !== 'table') render(r, ctx.output);
+    else process.stdout.write(termSafe(r.url) + '\n');
+    note(ctx, 'nothing is charged until someone pays on that page. A payment can be held for a check before its credit is added; `pt billing account` shows the balance');
+    const person = process.stdin.isTTY && process.stdout.isTTY && !ctx.noInput && !process.env.CI && !process.env.SSH_CONNECTION;
+    if (person && !noFlag(args, 'browser') && isCheckoutPage(r.url)) openQuietly(r.url);
+  }),
+});
+
+const billingCommand = defineCommand({
+  meta: { name: 'billing', description: 'View billing account, usage, ledger, and limits, and buy credits.' },
+  subCommands: { account, usage, ledger, limits, packs, buy },
+});
+
+/** `billing` in the list of `pt`'s commands (../flags.ts). */
+export const billingListing = listing('billing', billingCommand);
+/** The `pt billing` command a line names, ready to run; null when the line is for another command. */
+export const readBilling = (words: string[], others: string[]): Typed | null => readStrict(words, 'billing', billingCommand, others);

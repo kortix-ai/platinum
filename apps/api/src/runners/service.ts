@@ -505,9 +505,26 @@ export async function listRepos(auth: AuthCtx) {
 }
 
 /**
- * Re-read every linked, unsuspended installation's repositories from GitHub
- * and apply them. One installation GitHub will not answer for is reported and
- * left as it was; the others still sync.
+ * Re-read one installation's repositories from GitHub and apply them. Returns
+ * why it was left as it was, or null: whatever fails here is this
+ * installation's alone, and the caller goes on to the next.
+ */
+async function refreshInstallation(i: LinkedInstallation): Promise<string | null> {
+  let granted: GhRepo[];
+  try { granted = await installationRepos(i.installationId); }
+  catch (e) {
+    return e instanceof GitHubError || e instanceof AppKeyError ? e.message : `GitHub could not be reached (${(e as Error)?.name ?? 'error'})`;
+  }
+  try { await applyGrant(i.orgId, grantOf(i), granted); return null; }
+  catch (e: any) {
+    // A database error's message holds the statement and its values: only its code is told.
+    return `its repositories could not be saved (${e?.cause?.code ?? e?.code ?? e?.name ?? 'error'})`;
+  }
+}
+
+/**
+ * Every linked, unsuspended installation of the org re-read and applied. One
+ * that could not be is reported and left as it was; the others still sync.
  */
 export async function syncRepos(auth: AuthCtx) {
   if (!canManageRunners(auth)) throw forbidden();
@@ -515,40 +532,37 @@ export async function syncRepos(auth: AuthCtx) {
   const errors: { installation_id: number; error: string }[] = [];
   for (const i of insts) {
     if (i.suspendedAt) continue;
-    let granted: GhRepo[];
-    try { granted = await installationRepos(i.installationId); }
-    catch (e) {
-      if (!(e instanceof GitHubError)) throw e;
-      errors.push({ installation_id: i.installationId, error: e.message });
-      continue;
-    }
-    await applyGrant(auth.orgId, { installationId: i.installationId, accountType: i.accountType, accountId: i.accountId }, granted);
+    const error = await refreshInstallation(i);
+    if (error) errors.push({ installation_id: i.installationId, error });
   }
   return { ...(await listRepos(auth)), errors };
 }
+
+/** Why each installation failed the last reconcile pass: the same reason is logged once. */
+const failing = new Map<number, string>();
 
 /**
  * Every org's linked, unsuspended installations re-read from GitHub and
  * applied, as syncRepos does for one org: the backstop for deliveries that
  * never came (a repository granted, removed or renamed while the webhook was
- * down). One installation GitHub will not answer for is reported and left as
- * it was. Region leader, every RECONCILE_MS (maintenance.ts).
+ * down). One installation that could not be is reported, logged when its
+ * reason is new, and left as it was. Region leader, every 15 minutes
+ * (maintenance.ts).
  */
 export async function reconcileInstallations(): Promise<{ installations: number; errors: { installation_id: number; error: string }[] }> {
   const insts = await db.select().from(runnerInstallations).where(isNull(runnerInstallations.suspendedAt));
   const errors: { installation_id: number; error: string }[] = [];
   let n = 0;
   for (const i of insts) {
-    let granted: GhRepo[];
-    try { granted = await installationRepos(i.installationId); }
-    catch (e) {
-      if (!(e instanceof GitHubError)) throw e;
-      errors.push({ installation_id: i.installationId, error: e.message });
-      continue;
-    }
-    await applyGrant(i.orgId, { installationId: i.installationId, accountType: i.accountType, accountId: i.accountId }, granted);
-    n++;
+    const error = await refreshInstallation(i);
+    if (!error) { n++; failing.delete(i.installationId); continue; }
+    errors.push({ installation_id: i.installationId, error });
+    // `GitHub <status>: <what its body says>`: the log takes the status alone.
+    const reason = error.replace(/^(GitHub \d+): [^]*$/, '$1');
+    if (failing.get(i.installationId) !== reason) console.warn(`[runners] installation ${i.installationId} was not re-read from GitHub, its repositories stay as they were: ${reason}`);
+    failing.set(i.installationId, reason);
   }
+  for (const id of failing.keys()) if (!insts.some((i) => i.installationId === id)) failing.delete(id);
   return { installations: n, errors };
 }
 

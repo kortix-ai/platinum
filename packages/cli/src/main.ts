@@ -25,13 +25,14 @@ import { workerCommand } from './commands/worker';
 import { regionsCommand } from './commands/regions';
 import { appListing, readApp } from './commands/app';
 import { keyCommand } from './commands/key';
+import { orgListing, readOrg } from './commands/org';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
 import { browserCommand } from './commands/browser';
 import { browserEventsCommand } from './commands/browserEvents';
 import { runnerCommand } from './commands/runner';
 import { authCommand } from './commands/auth';
-import { billingCommand } from './commands/billing';
+import { billingListing, readBilling } from './commands/billing';
 import { auditCommand } from './commands/audit';
 import { apiCommand } from './commands/api';
 import { mcpCommand } from './commands/mcp';
@@ -58,15 +59,16 @@ const main = defineCommand({
     template: templateCommand,
     worker: workerCommand,
     regions: regionsCommand,
-    app: appListing,   // for the list of commands; `pt app …` is runApp's, below
+    app: appListing,   // for the list of commands; `pt app …`, `pt billing …` and `pt org …` are runStrict's, below
     key: keyCommand,
+    org: orgListing,
     secret: secretCommand,
     webhook: webhookCommand,
     // `pt browser events` (commands/browserEvents.ts) beside the commands in commands/browser.ts.
     browser: { ...browserCommand, subCommands: { ...(browserCommand.subCommands as Record<string, typeof browserEventsCommand>), events: browserEventsCommand } },
     runner: runnerCommand,
     auth: authCommand,
-    billing: billingCommand,
+    billing: billingListing,
     audit: auditCommand,
     api: apiCommand,
     mcp: mcpCommand,
@@ -152,6 +154,10 @@ const EXAMPLES: Record<string, [string, string][]> = {
   'pt key': [
     ['pt key create --name ci --scope sandboxes:read --expires-in 30', 'mint a scoped key (shown once)'],
     ['pt key scopes', 'list available scopes + presets'],
+  ],
+  'pt org': [
+    ['pt org list', 'your organizations; * marks the one this key acts in'],
+    ['pt org current -o json', 'the id, name, slug and your role'],
   ],
   'pt secret': [
     ['printf %s "$KEY" | pt secret create search-api --allow api.example.com --header authorization', 'store a credential (value on stdin, never a flag)'],
@@ -277,10 +283,10 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   throw e;
 });
 
-/** `pt app …` is read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
-async function runApp(): Promise<boolean> {
+/** `pt app …`, `pt billing …` and `pt org …` are read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
+async function runStrict(): Promise<boolean> {
   try {
-    const t = readApp(argv, Object.keys(main.subCommands as object));
+    const others = Object.keys(main.subCommands as object), t = readApp(argv, others) ?? readBilling(argv, others) ?? readOrg(argv, others);
     if (!t) return false;
     if (t.badToken) unknownCommand(t);
     if (t.args) await t.cmd.run!({ args: t.args as any, rawArgs: argv, cmd: t.cmd });
@@ -291,7 +297,7 @@ async function runApp(): Promise<boolean> {
 
 (async () => {
   if (rawArgs[0] === '--version' || rawArgs[0] === '-V') { process.stdout.write(VERSION + '\n'); return; }
-  if (await runApp()) return;
+  if (await runStrict()) return;
   const wantsHelp = rawArgs.includes('--help') || rawArgs.includes('-h');
   // A bare `ptxp` typed by a person is onboarding (internal.ts); scripts and
   // pipes still get the usage text.

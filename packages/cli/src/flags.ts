@@ -1,5 +1,5 @@
-// Strict reading of a command line, for `pt app`, where a flag that is dropped does harm: an app is created open to
-// anyone, a mount goes away, a list becomes a deployment.
+// Strict reading of a command line, for `pt app`, `pt billing` and `pt org`, where a flag that is dropped does harm: an app
+// is created open to anyone, a mount goes away, a list becomes a deployment, a card is charged, another organization answers.
 //
 // The words are read once, as they were typed, by the definitions the commands declare: which command it is, then its
 // flags. Whatever those do not declare is refused before the command runs. The command gets this reading and no other:
@@ -7,7 +7,10 @@
 //
 // No message repeats a value, only the name of its flag. A value can be a secret, and stderr ends up in CI logs.
 import type { CommandDef } from 'citty';
+import { getToken } from './auth';
+import { resolveSettings } from './config';
 import { CliError } from './context';
+import { GLOBAL_ARGS } from './util';
 
 /** An entry of a command's `args`: citty's own fields, and what only this reader knows. */
 export type FlagDef = {
@@ -156,4 +159,22 @@ export function readCommand(words: string[], name: string, top: Command, others:
     args[key] = front[key];
   }
   return { cmd, parent, path, args };
+}
+
+/** A strictly read command in the list of `pt`'s commands, and no more than that. citty reads the other commands' lines,
+ *  and must never run one of these: a line that readStrict did not take to be ours is refused here, whatever it says. */
+export const listing = (name: string, cmd: Command): Command => ({
+  meta: cmd.meta,
+  run() { throw new CliError(`this pt ${name} line could not be read`, `write it as pt ${name} COMMAND …; see pt ${name} --help`); },
+});
+
+const FORMATS = ['table', 'json', 'yaml'];
+/** The command under `pt <name>` a line names, ready to run; null when the line is for another command. */
+export function readStrict(words: string[], name: string, top: Command, others: string[]): Typed | null {
+  const t = readCommand(words, name, top, others, GLOBAL_ARGS);
+  if (!t?.args) return t;
+  const { profile, output } = resolveSettings({ profile: t.args.profile, output: t.args.output });
+  if (!FORMATS.includes(output)) throw new CliError(`${t.args.output ? '--output' : 'the default output'} is not table, json or yaml`, t.args.output ? undefined : 'it comes from PLATINUM_OUTPUT or the profile');
+  if (!getToken(profile)) throw new CliError(`not authenticated${t.args.profile ? ' for the profile given with --profile' : ''}`, 'run `pt login` to sign in, or set PLATINUM_API_KEY');
+  return t;
 }

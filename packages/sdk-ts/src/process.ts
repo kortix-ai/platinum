@@ -817,8 +817,8 @@ export class ProcessHandle {
         if (opts?.signal?.aborted) return;
         // A 404/409/400 is an answer, not a blip: the process is gone, the
         // sandbox is not running, or the guest is too old. Retrying any of them
-        // is a loop that cannot succeed. Only transport failures and 5xx are
-        // worth resuming.
+        // is a loop that cannot succeed. Only transport failures and 5xx (but
+        // not 501) are worth resuming.
         if (!isResumable(e)) throw e;
         reason = 'disconnected';
         error = e instanceof Error ? e.message : String(e);
@@ -974,9 +974,9 @@ export class ProcessHandle {
  *  listener, a control-plane redeploy, a roaming client. A 4xx is an answer —
  *  the process is gone (404), the sandbox is not running (409), the agent is
  *  too old (409 `managed_procs_unsupported`) — and retrying it is a loop that
- *  cannot succeed. */
+ *  cannot succeed. So is a 501: the sandbox's runtime has no processes. */
 function isResumable(e: unknown): boolean {
   if (e instanceof PlatinumConnectionError || e instanceof PlatinumTimeoutError) return true;
-  if (e instanceof PlatinumError) return e.status >= 500;
+  if (e instanceof PlatinumError) return e.status >= 500 && e.status !== 501;
   return false;
 }

@@ -11,15 +11,20 @@ import { makeOrg, cleanupOrg } from '../test/factories';
 import { runnersRoute } from './runners';
 import { K, loadConfig, setConfig } from '../config';
 import { resetRunnerTokens } from '../runners/github';
+import { reconcileInstallations } from '../runners/service';
+import { flushAudit } from '../audit';
 
 const pg = intPg();
-const INST = 7001;
+const INST = 7001, OTHER = 7002;
 
 type Repo = { id: number; full_name: string; private: boolean; default_branch: string; owner: { id: number; type: string } };
 const repo = (id: number, name: string): Repo => ({ id, full_name: `acme/${name}`, private: true, default_branch: 'main', owner: { id: 900, type: 'Organization' } });
 // What GitHub says: the repositories INST grants, and which user tokens may see
 // the installation and administer its repositories.
 let granted: Repo[] = [];
+// The other installation's repositories, and how GitHub answers INST's list when not as it should.
+let grantedOther: Repo[] = [];
+let brokenList: ((page: number) => Response | Promise<Response>) | null = null;
 const access: Record<string, { installations: number[]; admin: boolean }> = {
   ghu_owner: { installations: [INST], admin: true },
   ghu_outsider: { installations: [], admin: false },
@@ -45,15 +50,18 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
     return json({ id: INST, account: { login: 'acme', id: 900, type: 'Organization' }, repository_selection: 'selected', suspended_at: null });
   }
   if (p === '/installation/repositories') {
+    const page = Number(url.searchParams.get('page'));
+    if (auth === `ghs_${OTHER}`) return json({ total_count: grantedOther.length, repositories: grantedOther });
+    if (auth === `ghs_${INST}` && brokenList) return brokenList(page);
     if (auth !== `ghs_${INST}`) return json({ message: 'Bad credentials' }, 401);
-    return json({ total_count: granted.length, repositories: url.searchParams.get('page') === '1' ? granted : [] });
+    return json({ total_count: granted.length, repositories: granted.slice((page - 1) * 100, page * 100) });
   }
   const user = access[auth];
   if (!user) return json({ message: 'Bad credentials' }, 401);
   if (p === '/user/installations') return json({ installations: user.installations.map((id) => ({ id })) });
   if ((m = /^\/user\/installations\/(\d+)\/repositories$/.exec(p))) {
     if (!user.installations.includes(Number(m[1]))) return json({ message: 'Not Found' }, 404);
-    return json({ repositories: granted.map((r) => ({ ...r, permissions: { admin: user.admin } })) });
+    return json({ total_count: granted.length, repositories: granted.map((r) => ({ ...r, permissions: { admin: user.admin } })) });
   }
   return json({ message: `not faked: ${p}` }, 404);
 }
@@ -282,3 +290,121 @@ dbTest('an installation counts only its own repositories, whatever other install
   await pg`DELETE FROM runner_repos WHERE installation_id IN (7003, 7004)`;
   await pg`DELETE FROM runner_installations WHERE installation_id IN (7003, 7004)`;
 }, 30_000);
+
+// A page of 100 repositories GitHub would call full.
+const fullPage = (page: number) => Array.from({ length: 100 }, (_, i) => repo(10_000 + page * 100 + i, `bulk-${page}-${i}`));
+const LISTS: Record<string, (page: number) => Response | Promise<Response>> = {
+  'no repositories array': () => json({}),
+  'no count': () => json({ repositories: [] }),
+  'a count that is no whole number': () => json({ total_count: '0', repositories: [] }),
+  'repositories of the wrong type': () => json({ total_count: 2, repositories: { 0: 'acme/api' } }),
+  'an entry that is no repository': () => json({ total_count: 2, repositories: [repo(1, 'api'), null] }),
+  'a body cut off': () => new Response(JSON.stringify({ total_count: 2, repositories: [repo(1, 'api')] }).slice(0, -20), { status: 200 }),
+  'a body that is not JSON': () => new Response('<html>try again</html>', { status: 200 }),
+  'an empty body': () => new Response('', { status: 200 }),
+  'a body that fails while it is read': () => new Response(new ReadableStream({ pull(c) { c.error(new Error('connection reset')); } }), { status: 200 }),
+  'a count that moves every time': (() => { let n = 100; return (page: number) => json({ total_count: ++n, repositories: page === 1 ? fullPage(1) : [] }); })(),
+  'one repository twice': (page) => json({ total_count: 101, repositories: page === 1 ? fullPage(1) : fullPage(1).slice(0, 1) }),
+  'one the database refuses': () => json({ total_count: 1, repositories: [repo(1, 'a\u0000b')] }),
+  'fewer than it counts': () => json({ total_count: 2, repositories: [repo(1, 'api')] }),
+  'a failed second page': (page) => page === 1 ? json({ total_count: 150, repositories: fullPage(1) }) : json({ message: 'Server Error' }, 500),
+  'an unreadable second page': (page) => page === 1 ? json({ total_count: 150, repositories: fullPage(1) }) : new Response('{"repositor', { status: 200 }),
+  'no connection': () => Promise.reject(new TypeError('Unable to connect')),
+  'more than 5,000 repositories': (page) => json({ total_count: 6_000, repositories: fullPage(page) }),
+};
+
+dbTest('a repository list that is not whole changes no grant, and the other installations still sync', async () => {
+  await configure(true);
+  await pg`DELETE FROM runner_repos WHERE org_id IN (${orgA}, ${orgB})`;
+  granted = [repo(1, 'api'), repo(2, 'web')];
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
+  expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).status).toBe(200);
+  expect((await call(ownerA(), 'PATCH', '/v1/runners/repos/acme/web', { enabled: false })).status).toBe(200);
+  await pg`INSERT INTO runner_installations (installation_id, org_id, account_login, link_method) VALUES (${OTHER}, ${orgB}, 'other', 'verified')`;
+  const rows = async (org: string) => (await pg`SELECT full_name, enabled, installation_id::int AS inst FROM runner_repos WHERE org_id = ${org} ORDER BY full_name`)
+    .map((r: any) => `${r.full_name}:${r.enabled ? 'on' : 'off'}:${r.inst ?? '-'}`);
+  const before = [`acme/api:on:${INST}`, `acme/web:off:${INST}`];
+  expect(await rows(orgA)).toEqual(before);
+  try {
+    let n = 0;
+    for (const [what, answer] of Object.entries(LISTS)) {
+      brokenList = answer;
+      const synced = await call(ownerA(), 'POST', '/v1/runners/repos/sync');
+      expect({ what, status: synced.status, errors: synced.body.errors?.map((e: any) => e.installation_id), rows: await rows(orgA) })
+        .toEqual({ what, status: 200, errors: [INST], rows: before });
+      // The background pass: the same, and the other org's installation is applied.
+      grantedOther = [{ ...repo(50 + ++n, `new-${n}`), full_name: `other/new-${n}` }];
+      const pass = await reconcileInstallations();
+      expect({ what, errors: pass.errors.map((e) => e.installation_id).filter((i) => i === INST || i === OTHER), rows: await rows(orgA) })
+        .toEqual({ what, errors: [INST], rows: before });
+      expect(await rows(orgB)).toContain(`other/new-${n}:on:${OTHER}`);
+    }
+    // The next whole list applies as ever: the switched-off one stays off, and an empty one is a real answer.
+    brokenList = null;
+    expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).body.errors).toEqual([]);
+    expect(await rows(orgA)).toEqual(before);
+    granted = [];
+    expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).body.errors).toEqual([]);
+    expect(await rows(orgA)).toEqual(['acme/api:off:-', 'acme/web:off:-']);
+  } finally {
+    brokenList = null;
+    await pg`DELETE FROM runner_repos WHERE org_id = ${orgB}`;
+    await pg`DELETE FROM runner_installations WHERE installation_id = ${OTHER}`;
+  }
+}, 60_000);
+
+dbTest('a repository that leaves while the pages are read moves no other: the list is read again', async () => {
+  await configure(true);
+  await pg`DELETE FROM runner_repos WHERE org_id = ${orgA}`;
+  const all = Array.from({ length: 101 }, (_, i) => repo(i + 1, `r${i + 1}`));
+  granted = all.slice(0, 100);
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
+  granted = all;
+  expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).body.errors).toEqual([]);
+  expect((await call(ownerA(), 'PATCH', '/v1/runners/repos/acme/r101', { enabled: false })).status).toBe(200);
+  let asked = 0;
+  // r1 loses access after page 1: r101 moves onto it, and page 2 is empty.
+  brokenList = (page) => {
+    const now = asked++ === 0 ? all : all.slice(1);
+    return json({ total_count: now.length, repositories: now.slice((page - 1) * 100, page * 100) });
+  };
+  try {
+    expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).body.errors).toEqual([]);
+    const rows = await pg`SELECT full_name, enabled, installation_id::int AS inst FROM runner_repos WHERE org_id = ${orgA} AND full_name IN ('acme/r1', 'acme/r2', 'acme/r101') ORDER BY repo_id`;
+    expect(rows.map((r: any) => `${r.full_name}:${r.enabled ? 'on' : 'off'}:${r.inst ?? '-'}`)).toEqual(['acme/r1:off:-', `acme/r2:on:${INST}`, `acme/r101:off:${INST}`]);
+    expect(asked).toBe(3);
+  } finally { brokenList = null; }
+}, 60_000);
+
+dbTest('the audit entry of a sync says how many installations failed', async () => {
+  await configure(true);
+  granted = [repo(1, 'api')];
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
+  await flushAudit();
+  await pg`DELETE FROM audit_events WHERE org_id = ${orgA}`;
+  try {
+    for (const answer of [null, () => json({})]) {
+      brokenList = answer;
+      expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).status).toBe(200);
+    }
+    await flushAudit();
+    const rows = await pg`SELECT status, metadata FROM audit_events WHERE org_id = ${orgA} AND action = 'runner.repos.sync'`;
+    expect(rows.map((r: any) => `${r.status}:${r.metadata.failed_installations}`).sort()).toEqual(['ok:0', 'ok:1']);
+  } finally { brokenList = null; }
+}, 30_000);
+
+dbTest('the background pass logs why an installation failed once while the reason stays, without what GitHub said', async () => {
+  await configure(true);
+  const warned: string[] = [], warn = console.warn;
+  console.warn = (...a: unknown[]) => { if (String(a[0]).includes(`installation ${INST} `)) warned.push(a.join(' ')); };
+  const pass = async (answer: typeof brokenList) => { brokenList = answer; await reconcileInstallations(); return warned.length; };
+  granted = [repo(1, 'api')];
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
+  try {
+    await pass(null);
+    const down = () => json({ message: 'a body with ghs_secret' }, 500);
+    expect([await pass(down), await pass(down), await pass(() => json({})), await pass(null), await pass(down)]).toEqual([1, 1, 2, 2, 3]);
+    expect(warned.join()).not.toContain('ghs_');
+    expect(warned[0]).toEndWith(': GitHub 500');
+  } finally { console.warn = warn; brokenList = null; }
+}, 60_000);
