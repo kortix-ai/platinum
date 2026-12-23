@@ -135,6 +135,10 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   // containerfile_guard.go, specLineField). The same file is refused the same
   // way on every attempt and every host.
   { name: 'containerfile_refused', re: /containerfile refused( at line \d+)?: /, sample: 'Containerfile refused: line 4: RUN --mount=type=cache: id "../x" has a ".." path component' },
+  // A Railpack build (host-agent build_railpack.go) whose own step failed, or
+  // whose source could not be planned. It keeps no layers, so another attempt
+  // is the whole build again.
+  { name: 'railpack_failed', re: /railpack build failed: /, sample: 'Railpack build failed: a step exited with status 1' },
 ];
 
 /**
@@ -319,6 +323,9 @@ export function isTenantBuildTimeout(errorMessage?: string | null): boolean {
 // read from build output, where a tenant's step could print it.
 const CONTAINERFILE_REFUSED = /^Containerfile refused( at line \d+)?: /;
 
+// The same for a Railpack build (host-agent build_railpack.go).
+const RAILPACK_FAILED = /^Railpack build failed: /;
+
 export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const logs = stripEchoedDockerfile(buildLogs ?? '');
   const both = `${errorMessage ?? ''}\n${logs}`;
@@ -326,7 +333,7 @@ export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: str
   // image/repo reference was unusable, the build context they uploaded is not
   // a .tar.gz, or the host refused their Containerfile before podman ran.
   return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both)
-    || isTenantBuildTimeout(errorMessage) || CONTAINERFILE_REFUSED.test(errorMessage ?? '');
+    || isTenantBuildTimeout(errorMessage) || CONTAINERFILE_REFUSED.test(errorMessage ?? '') || RAILPACK_FAILED.test(errorMessage ?? '');
 }
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {

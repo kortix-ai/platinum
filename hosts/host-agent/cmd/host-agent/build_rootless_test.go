@@ -306,6 +306,11 @@ func TestSpareRootlessPause(t *testing.T) {
 	if got := spareRootlessPause(orphans, ps, 200); !reflect.DeepEqual(got, orphans) {
 		t.Fatalf("pause.pid naming a non-catatonit spared it: %v", got)
 	}
+	// A host without catatonit: podman is its own pause process.
+	ps[0].cmd = "podman pause"
+	if got := spareRootlessPause([]int{100, 200}, ps, 100); !reflect.DeepEqual(got, []int{200}) {
+		t.Fatalf("podman's own pause process: %v, want [200]", got)
+	}
 	if got := spareRootlessPause(orphans, ps, 0); !reflect.DeepEqual(got, orphans) {
 		t.Fatalf("no pause.pid: %v", got)
 	}

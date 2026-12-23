@@ -1,11 +1,12 @@
 import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler, listingOf, note, promptHidden, readStrict, resourceIdSegment } from '../util';
+import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
+import { listing, readStrict, type Typed } from '../flags';
 import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
@@ -577,6 +578,6 @@ export const appCommand = defineCommand({
   },
 });
 
-export const appListing = listingOf('app', appCommand);
-/** The `pt app` command a line names, ready to run; null when the line is for another command. */
-export const readApp = (words: string[], others: string[]) => readStrict(words, 'app', appCommand, others);
+export const appListing = listing('app', appCommand);
+/** The `pt app` command a line names, ready to run; null when the line is for another command (../flags.ts). */
+export const readApp = (words: string[], others: string[]): Typed | null => readStrict(words, 'app', appCommand, others);

@@ -1,7 +1,8 @@
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, confirm, handler, listingOf, note, readStrict, resourceIdSegment } from '../util';
+import { GLOBAL_ARGS, confirm, handler, note, resourceIdSegment } from '../util';
 import { render, paint, termSafe, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
+import { listing, readStrict, type Typed } from '../flags';
 
 const day = (v: unknown) => (v ? String(v).slice(0, 10) : '-');
 
@@ -143,6 +144,6 @@ const memberCommand = defineCommand({
   meta: { name: 'member', description: 'Manage the members of your organization.' },
   subCommands: { list, ls: list, invite, role, rm, delete: rm, invites },
 });
-export const memberListing = listingOf('member', memberCommand);
+export const memberListing = listing('member', memberCommand);
 /** The `pt member` command a line names, ready to run; null when the line is for another command. */
-export const readMember = (words: string[], others: string[]) => readStrict(words, 'member', memberCommand, others);
+export const readMember = (words: string[], others: string[]): Typed | null => readStrict(words, 'member', memberCommand, others);
