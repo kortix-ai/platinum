@@ -168,7 +168,8 @@ dbTest('a run answer that says nothing admits no job; once GitHub says it is a p
     expect((await refusals(job))[0]!.reason).toStartWith('refused: GitHub would not say');
     // Still nothing: still refused, with one record of it.
     await safetyPoll();
-    expect([await jobRow(job), (await refusals(job)).length]).toEqual([undefined, 1]);
+    expect(await jobRow(job)).toBeUndefined();
+    expect(await refusals(job)).toHaveLength(1);
     run(runId, 'push', { id: 41, full_name: 'acme/pub' });
     await safetyPoll(Date.now() + 2 * MIN);
     expect((await jobRow(job))?.status).toBe('queued');
@@ -184,7 +185,8 @@ dbTest("a job of unknown origin that turns out to be a fork's stays refused, and
   await jobDelivery(PUB, 5033, 9013);
   run(9012, 'pull_request', { id: 666, full_name: 'evil/pub' });
   await safetyPoll();
-  expect([await jobRow(5032), await jobRow(5033)]).toEqual([undefined, undefined]);
+  expect(await jobRow(5032)).toBeUndefined();
+  expect(await jobRow(5033)).toBeUndefined();
   expect((await refusals(5032))[0]!.reason).toStartWith('refused: a pull request from a fork (evil/pub)');
   expect((await refusals(5033))[0]!.reason).toStartWith('refused: the job ended before GitHub said');
   jobReads = 0;
@@ -208,6 +210,7 @@ dbTest('a job whose origin GitHub never says is asked about at growing gaps, and
   expect(reads[1]!).toBeGreaterThan(8);
   expect(reads[2]).toBe(0);
   expect(await jobRow(5034)).toBeUndefined();
+  await pg`DELETE FROM runner_spawn_failures WHERE org_id = ${org} AND job_id IN (5032, 5033, 5034)`;
 }, 30_000);
 
 let vmCount = 0;
