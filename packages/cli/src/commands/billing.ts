@@ -60,9 +60,9 @@ function usdAmount(flag: 'limit' | 'alert', raw: string): number {
 
 /** Dollars typed for a charge: plain digits and at most two decimals, so what is sent is what was typed. The limits also
  *  take `1e3` and `+5`; here a slip would cost money. How much is allowed is the API's to say. */
-function chargeUsd(flag: string, typed: string): number {
+function chargeUsd(flag: string, typed: string, hint = `e.g. --${flag} 50 or --${flag} 12.50`): number {
   const n = /^\d{1,9}(\.\d{1,2})?$/.test(typed) ? Number(typed) : 0;
-  if (n <= 0) throw new CliError(`--${flag} must be US dollars in plain digits, from 0.01 to 999999999.99, with at most 2 decimals`, `e.g. --${flag} 50 or --${flag} 12.50`);
+  if (n <= 0) throw new CliError(`--${flag} must be US dollars above 0 in plain digits, with at most 2 decimals, e.g. 50 or 12.50`, hint);
   return n;
 }
 
@@ -128,8 +128,8 @@ const limits = defineCommand({
 
 const usd = (n: number) => `${n < 0 ? '-' : ''}$${Number.isInteger(n) ? Math.abs(n) : Math.abs(n).toFixed(2)}`;
 
-/** The card the API would charge now: the one auto top-up points at, else the default, else the first. Making another
- *  card the default points auto top-up at that one too. */
+/** The card set for auto top-up, which need not be the default one. When none is set, turning it on sets the default,
+ *  else the first. */
 async function topupCard(ctx: Ctx, chosen: any): Promise<string> {
   const card = chosen ?? await ctx.client.get('/v1/billing/payment-methods', { limit: 100 })
     .then((r) => r.payment_methods.find((c: any) => c.is_default) ?? r.payment_methods[0]);
@@ -138,7 +138,7 @@ async function topupCard(ctx: Ctx, chosen: any): Promise<string> {
 }
 
 /** What turning it on allows, in the words the question is asked with. Saving the settings charges nothing: a check in the
- *  API decides later, from the balance, the earlier charges and the default card it finds then. */
+ *  API decides later, from the balance, the earlier charges and the card it finds then. */
 function topupTerms(a: any, card: string, threshold: number, target: number): string {
   const t = a.auto_topup, balance = Number(a.balance_usd), cap = t.daily_cap_usd;
   const left = typeof cap === 'number' && typeof t.charged_24h_usd === 'number' ? Math.max(cap - t.charged_24h_usd, 0) : undefined;
@@ -146,7 +146,7 @@ function topupTerms(a: any, card: string, threshold: number, target: number): st
     : cap === null ? ' There is no limit for 24 hours.' : '';   // absent when the API could not look it up
   const lines = [
     `When a check finds the balance below ${usd(threshold)}, it may charge a saved card, without asking, to bring the balance back to ${usd(target)}.`,
-    `The card is whichever one is your organization's default at that time, currently ${card}.`,
+    `The card is the one set for auto top-up at the time of the charge, which can differ from your default card. For now that is ${card}.`,
     `One charge is ${usd(t.min_usd)} to ${usd(t.max_usd)}.${day}`,
     'The monthly usage limit does not limit these charges.',
   ];
@@ -155,17 +155,23 @@ function topupTerms(a: any, card: string, threshold: number, target: number): st
     // As the API does it: up to a whole cent, and nothing at all when less than its smallest charge is left for the day.
     const need = Math.ceil(Math.round(Math.min(Math.max(target - balance, t.min_usd), t.max_usd) * 1e6) / 1e4) / 100;
     const next = left !== undefined && left < Math.max(t.min_usd, 0.5) ? 'Too little of the 24-hour limit is left for a charge; one may follow when more of it is free.'
-      : `The next check may charge up to about ${usd(Math.min(need, left ?? need))}.`;
+      : `As things are now, the next check may charge about ${usd(Math.min(need, left ?? need))}. That is an estimate: the balance and the last 24 hours change${typeof cap === 'number' ? `, and the limit is ${usd(cap)} in any 24 hours` : ''}.`;
     lines.push(`The balance is ${usd(balance)} now. ${next}`);
   }
   return lines.join('\n');
 }
 
-/** Prints the settings the API answered with, which are the only proof that it did what was asked. */
-function topupSaved(ctx: Ctx, r: any, on: boolean): void {
-  render(r?.auto_topup, ctx.output);
-  const want = on ? 'on' : 'off';
-  if (r?.auto_topup?.enabled !== on) throw new CliError(`the API did not say that auto top-up is ${want} now, so take it that it is not`, '`pt billing auto-topup` shows how it is');
+/** Saves the settings and prints what the API answered, which is the only proof that it did what was asked. */
+async function saveTopup(ctx: Ctx, want: { enabled: boolean; threshold_usd?: number; target_usd?: number }): Promise<void> {
+  const unsure = `the saved settings could not be confirmed; automatic charging may ${want.enabled ? 'already' : 'still'} be on`;
+  const hint = '`pt billing auto-topup` shows how it is, and `pt billing auto-topup --off` turns it off';
+  const r = await ctx.client.post('/v1/billing/auto-topup', want).catch((e: any) => {
+    if (e?.status >= 400 && e.status < 500) throw e;   // refused. Anything else can come after the settings were saved
+    throw new CliError(`${unsure} (${termSafe(e?.message ?? e)})`, hint);
+  });
+  const saved = r?.auto_topup;
+  if (saved) render(saved, ctx.output);
+  if (Object.entries(want).some(([k, v]) => saved?.[k] !== v)) throw new CliError(unsure, hint);
 }
 
 // Reads with no flags. --threshold with --target turns it on (or changes it), which lets a card be charged with
@@ -183,8 +189,7 @@ const autoTopup = defineCommand({
     const setting = args.threshold !== undefined || args.target !== undefined;
     if (args.off) {
       if (setting) throw new CliError('--off goes without --threshold and --target');
-      const r = await ctx.client.post('/v1/billing/auto-topup', { enabled: false });
-      topupSaved(ctx, r, false);
+      await saveTopup(ctx, { enabled: false });
       return note(ctx, 'auto top-up is off; a charge already under way may still complete');
     }
     if (!setting) return render((await ctx.client.get('/v1/billing/account')).auto_topup, ctx.output);
@@ -199,8 +204,7 @@ const autoTopup = defineCommand({
       if (ctx.noInput || !process.stdin.isTTY) throw new CliError('turning on auto top-up asks first; pass --yes to confirm without a terminal', `nothing changed. ${terms}`);
       if (!(await confirm(`${terms}\nTurn on auto top-up?`))) throw new CliError('cancelled; nothing changed');
     }
-    const r = await ctx.client.post('/v1/billing/auto-topup', { enabled: true, threshold_usd: threshold, target_usd: target });
-    topupSaved(ctx, r, true);
+    await saveTopup(ctx, { enabled: true, threshold_usd: threshold, target_usd: target });
   }),
 });
 
