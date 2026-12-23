@@ -39,17 +39,37 @@ def _serves(apps, app, name):
     return body.split()[-1]
 
 
+# The host agent's own words when the nixpacks branch finds no nixpacks binary (templates.go buildTemplateFromGit).
+NO_NIXPACKS = "nixpacks is not installed on this host"
+
+
 @check("apps.railpack_not_enrolled", "lifecycle", kind="correctness", cost="light", serial=True)
 def railpack_not_enrolled(ctx):
-    """An app nobody enrolled is built with nixpacks and answers, although its repository has a railpack.json."""
+    """An app nobody enrolled takes the nixpacks branch, as before Railpack, although its repository has a
+    railpack.json: Railpack never runs for it. Where the host has nixpacks the app is built with nixpacks
+    alone and answers. Where it has none (the load lane, and prod hosts today: no installer ships it) the
+    deploy fails with the nixpacks branch's own "not installed" error, which only that branch raises,
+    exactly as it did before #4844; the check proves the branch and notes the missing binary."""
     with apps_on(ctx) as apps:
         a = apps.create(_source("node"), port=8080)
         d = a["deployment"]["id"]
-        apps.live(a["id"], d)
-        _serves(apps, a, "node")
+        end = apps.ended(a["id"], d)
         log = _log(apps, a["id"], d)
-        if NIXPACKS not in log or PLAN in log or BUILD in log:
-            raise Fail(f"an app that is not enrolled was not built with nixpacks alone: {log[:1000]!r}")
+        if PLAN in log or BUILD in log:
+            raise Fail(f"an app that is not enrolled reached Railpack: {log[:1000]!r}")
+        if end["status"] == "live":
+            _serves(apps, a, "node")
+            if NIXPACKS not in log:
+                raise Fail(f"an app that is not enrolled was not built with nixpacks alone: {log[:1000]!r}")
+            ctx.metric("nixpacks_on_host", 1)
+            return
+        err = str(end.get("error") or end.get("errorMessage") or "")
+        if NO_NIXPACKS in err or NO_NIXPACKS in log:
+            ctx.metric("nixpacks_on_host", 0)
+            ctx.note(f"this target's host has no nixpacks: deployment #{end.get('seq')} took the nixpacks branch and "
+                     f"stopped at its own error ({NO_NIXPACKS!r}), never Railpack. Serving it needs nixpacks on the host.")
+            return
+        raise Fail(f"deployment #{end.get('seq')} ended {end['status']}: {err[:300]}")
 
 
 @check("apps.railpack_enrolled", "lifecycle", kind="correctness", cost="light", serial=True)

@@ -65,14 +65,6 @@
       "fails_without_change": false
     },
     {
-      "id": "verify/giga/checks_apps_railpack.py::apps.railpack_enrolled",
-      "kind": "giga",
-      "command": "cd verify/giga && GIGA_RAILPACK_REF=feat/railpack-trial-builds python3 giga.py run --target lab --check apps.railpack_enrolled",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "with the app taken out of PT_RAILPACK_TRIAL_APPS, so its build is what it was: FAIL in 101.0 s, 'the enrolled app's node release was not built with Railpack alone'; its log names Nixpacks v1.41.0"
-    },
-    {
       "id": "hosts/host-agent/cmd/host-agent TestRailpackE2E",
       "kind": "e2e",
       "command": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v",
@@ -137,8 +129,8 @@
   ],
   "not_measured": [
     {
-      "what": "apps.railpack_enrolled on a shared lane",
-      "why": "no lane has an enrolled app, so the check skips there and says so; its result is from the isolated lab only"
+      "what": "dynamic test apps.railpack_enrolled on the load lane",
+      "why": "no lane app is enrolled (PT_RAILPACK_TRIAL_APPS is a CP env list no API sets), so the check skips there; it passed on the isolated lab (giga run --target lab --check apps.railpack_enrolled), and fails there with the app taken out of the list"
     },
     {
       "what": "production hosts, a host roll and the pre-prod gate",
