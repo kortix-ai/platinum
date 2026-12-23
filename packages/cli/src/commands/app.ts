@@ -4,6 +4,7 @@ import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
+import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
 import { getToken } from '../auth';
 import { resolveSettings } from '../config';
@@ -285,7 +286,7 @@ const deploy = defineCommand({
 });
 const ENV_ARGS = {
   set: { type: 'string', repeatable: true, description: '"K=V,K2=V2". Repeatable' },
-  secret: { type: 'string', repeatable: true, description: 'Secrets "K=V,K2=V2" (never shown again). Repeatable' },
+  secret: { type: 'string', repeatable: true, description: 'A secret (never shown again): KEY asks for its value, or reads it from a pipe. Or "K=V,K2=V2". Repeatable' },
   unset: { type: 'string', repeatable: true, description: '"K,K2". Repeatable' },
 } as const;
 const env = defineCommand({
@@ -297,8 +298,16 @@ const env = defineCommand({
   },
   run: handler(async (ctx, args) => {
     // Read before the API is asked: what is mistyped changes nothing.
-    const set = parseEnv(args.set, 'set'), secret = parseEnv(args.secret, 'secret', true);
+    const secrets: string[] = args.secret ?? [], toRead = entriesOf(secrets.filter((s) => !s.includes('=')), 'secret');
+    const set = parseEnv(args.set, 'set'), secret = parseEnv(secrets.filter((s) => s.includes('=')), 'secret', true);
     const gone = Object.fromEntries(entriesOf(args.unset, 'unset').map((k) => [k, null]));
+    if (toRead.length > 1) throw new CliError('--secret: only one value can be read at a time', 'run the command once for each KEY');
+    for (const key of toRead) {
+      checkSettings({ runtime_env: parseEnv(`${key}=`, 'secret') });   // its name, before its value is asked for
+      if ([set, secret, gone].some((named) => Object.hasOwn(named, key))) throw new CliError('--secret: the variable to read a value for is named twice', 'name it once');
+      secret[key] = { value: await readSecretValue(ctx, 'app env APP_ID --secret KEY'), secret: true };
+      checkSettings({ runtime_env: secret });
+    }
     if (!args.set && !args.secret && !args.unset) return render((await ctx.client.get(`/v1/apps/${args.id}`)).runtime_env, ctx.output);
     // Only what is named is sent, and the API keeps the rest: a list read here first would remove what someone else adds meanwhile.
     const r = await ctx.client.patch(`/v1/apps/${args.id}`, { env_mode: 'merge', runtime_env: { ...set, ...secret, ...gone } });
