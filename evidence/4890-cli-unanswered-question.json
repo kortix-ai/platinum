@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-unanswered-question",
   "pr": 4890,
-  "commit": "6879cfe5433ee4af9ff0c85a432f4bed639cdc34",
+  "commit": "ff4a2a92c657aa24977f969c6534f9b2fd8507f4",
   "claim": "A question of the CLI that gets no answer ends as a failure: 3 of 3 ways to give none exited 0 before, and 0 of 3 now.",
   "metrics": [
     {
@@ -22,7 +22,7 @@
       "command": "cd verify/giga && python3 giga.py run --target dev --match cli.prompt_no_answer",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 39e5afddb: Ctrl-C at the question exited 0"
+      "without_change": "with packages/cli/src of 58fb6a6f3: Ctrl-C at the question exited 0"
     },
     {
       "id": "packages/cli/test/prompt-confirm.test.ts",
@@ -30,16 +30,16 @@
       "command": "cd packages/cli && bun test test/prompt-confirm.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 39e5afddb: 3 fail, 0 pass"
+      "without_change": "with packages/cli/src of 58fb6a6f3: 3 fail, 1 pass"
     }
   ],
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "6879cfe5433ee4af9ff0c85a432f4bed639cdc34",
+      "commit": "ff4a2a92c657aa24977f969c6534f9b2fd8507f4",
       "result": "pass",
       "detail": "cli.prompt_no_answer passed: a key typed at the question of pt configure was taken by api-dev.platinum.dev and saved in a temporary home folder; Ctrl-C and Ctrl-D there saved nothing and exited 130 and 1.",
-      "source": "cd verify/giga && python3 giga.py run --target dev --match cli.prompt_no_answer, run 20261223T121422-a3fa28"
+      "source": "cd verify/giga && python3 giga.py run --target dev --match cli.prompt_no_answer, run 20261223T123438-acffc2"
     }
   ],
   "not_measured": [
