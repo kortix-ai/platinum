@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-repository-picker",
   "pr": 4839,
-  "commit": "5f83201c3dce57b015bbeda9720bfdc2e7ed732c",
+  "commit": "300b1732cd914c4d666627ae1e16021b9b053d65",
   "claim": "A connection to an account of 2,400 repositories answers with 100 for one GitHub call, its pages reach all 2,400 where main reaches 100, and a search finds number 2,351.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 2400,
       "n": 1,
       "where": "local",
-      "source": "repos_reached of apps.repository_picker, the same check on two local control planes: main a18107223e90 (run 20261223T103453-bf2ac1) and 5f83201c3dce (run 20261223T103453-ed54d3)"
+      "source": "repos_reached of apps.repository_picker, the same check on two local control planes: main a18107223e90 (run 20261223T104237-2e65cf) and 300b1732cd91 (run 20261223T104237-479f78)"
     },
     {
       "name": "repository number 2,351 found by a search for its name",
@@ -60,10 +60,10 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "5f83201c3dce57b015bbeda9720bfdc2e7ed732c",
+      "commit": "300b1732cd914c4d666627ae1e16021b9b053d65",
       "result": "pass",
-      "detail": "apps.repository_picker passed in 47.4 s against a local control plane on Postgres: over HTTP it connected a token, read all 2,400 repositories page by page without a repeat, found giga/Hidden-Needle and not the stranger's repository of that name, got 400 for a bad cursor and 404 once the connection was removed.",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.repository_picker, run 20261223T103453-ed54d3"
+      "detail": "apps.repository_picker passed in 49.4 s against a local control plane on Postgres: over HTTP it connected a token, read all 2,400 repositories page by page without a repeat, found giga/Hidden-Needle and not the stranger's repository of that name, got 400 for a bad cursor and 404 once the connection was removed.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.repository_picker, run 20261223T104237-479f78"
     }
   ],
   "not_measured": [
