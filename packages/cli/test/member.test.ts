@@ -54,7 +54,7 @@ describe('pt member list', () => {
   test('a row per member, with text another member chose made safe for a terminal', async () => {
     const r = await pt('list');
     expect(r.code).toBe(0);
-    const [head, owner, member] = r.out.trimEnd().split('\n').map((l) => l.split(/ {2,}/));
+    const [head, owner, member] = r.out.trimEnd().split('\n').map((l) => l.trim().split(/ {2,}/));
     expect(head).toEqual(['EMAIL', 'NAME', 'ROLE', 'JOINED', 'USER ID']);
     expect(owner).toEqual(['dana@example.com', 'Dana', 'owner', '2026-08-01', 'usrOwner1']);
     expect(member).toEqual(['Sam@example.com', 'S?[31mam', 'member', '2026-09-02', 'usrMember2']);
