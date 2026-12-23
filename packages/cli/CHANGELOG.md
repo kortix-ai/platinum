@@ -93,6 +93,11 @@
   Also refused now: shortened flags (`--o json`), and a flag given twice with different values.
 - Ctrl-C, Ctrl-D or a closed pipe at a question ends the command there, with exit code 130 for Ctrl-C and 1 otherwise. It used
   to exit 0, so a script took it as done.
+- Two profiles that each have a box called `main` each get their own `pt box link`. The second got none, while `--status` said it ran.
+  A link that an earlier version started is replaced by the next `pt box attach`; until then `--status` shows `running: null`
+  for it, and `--stop` stops it.
+- `pt box link` ends when its box is deleted. It used to ask for the box forever, and nothing could stop it.
+  It connects again after a refused connection, such as a 502. On Node it used to stop trying.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
 - `pt box rm` asks with the box's id beside its name, since two names can look the same.

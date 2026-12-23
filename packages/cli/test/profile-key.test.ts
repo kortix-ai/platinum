@@ -147,7 +147,7 @@ test('the link that attach starts has the key, profile and API of the command', 
   for (const [args, env, key, profile] of VALID) {
     // As `pt box attach` does it. The API refuses the link's first request, so it ends there.
     const script = `import { resolveCtx } from '${join(import.meta.dir, '../src/context.ts')}'; import { ensureLinkDaemon } from '${join(import.meta.dir, '../src/commands/box/link/daemon.ts')}';
-      process.argv[1] = '${MAIN}'; process.execArgv.length = 0; ensureLinkDaemon(resolveCtx(${JSON.stringify({ profile: args[1], 'api-url': `http://127.0.0.1:${server.port}/v1/refuse` })}), 'main');`;
+      process.argv[1] = '${MAIN}'; process.execArgv.length = 0; ensureLinkDaemon(resolveCtx(${JSON.stringify({ profile: args[1], 'api-url': `http://127.0.0.1:${server.port}/v1/refuse` })}), { id: 'sbx_main', name: 'main' });`;
     const all: Record<string, string | undefined> = { ...process.env, HOME: home, XDG_CONFIG_HOME: home, ...env };
     for (const k of ['PLATINUM_API_KEY', 'PT_TOKEN', 'PLATINUM_PROFILE', 'PLATINUM_API_URL']) if (!(k in env)) delete all[k];
     keys = [];
