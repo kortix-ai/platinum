@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-org-rename",
   "pr": 4872,
-  "commit": "568e6a2160985f6a92c8255da568805e166b4089",
+  "commit": "0fd646fdc345383dc6c6d6fdf70963540b9e45a1",
   "claim": "pt org rename renames the organization the key acts in and says which: 2 of 2 renames worked against a local API, where the CLI before it has no such command.",
   "metrics": [
     {
@@ -12,17 +12,17 @@
       "after": 2,
       "n": 2,
       "where": "local",
-      "source": "cli_org_renames of auth.cli_org_rename against a local API on a throwaway database; before is packages/cli/src of the PR below with the same check: unknown command \"rename\""
+      "source": "cli_org_renames of auth.cli_org_rename against a local API on a throwaway database, run 20261223T125228-3b0ef5; before is packages/cli/src of the PR below with the same check: unknown command \"rename\" (run 20261223T125233-ea2e06)"
     }
   ],
   "tests": [
     {
-      "id": "verify/giga/checks_cli_org.py::auth.cli_org_rename",
+      "id": "verify/giga/checks_cli_org.py::auth.cli_org_rename_answers",
       "kind": "giga",
-      "command": "cd verify/giga && python3 giga.py run --target local --check auth.cli_org_rename",
+      "command": "cd verify/giga && python3 giga.py run --target local --check auth.cli_org_rename_answers",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 93c916148: unknown command \"rename\" for \"pt org\""
+      "without_change": "with packages/cli/src of the PR below: unknown command \"rename\" for \"pt org\" (run 20261223T125233-71f6f1)"
     },
     {
       "id": "packages/cli/test/org.test.ts",
@@ -31,29 +31,21 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "with packages/cli/src of 93c916148: 8 pass, 2 fail; with that of 8c47ee9b2 the help does not say how to give a name that starts with a dash"
-    },
-    {
-      "id": "verify/giga/test_cli_org.py",
-      "kind": "unit",
-      "command": "cd verify/giga && python3 -m unittest test_cli_org",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "with the live check of 6f8f24b0b: 1 pass, 5 fail; an organization named -Acme stayed renamed and the check passed"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "568e6a2160985f6a92c8255da568805e166b4089",
+      "commit": "0fd646fdc345383dc6c6d6fdf70963540b9e45a1",
       "result": "pass",
-      "detail": "auth.cli_org_rename passed with this commit's CLI against this commit's API on one machine, not a deployed one: a mistyped line renamed nothing, two renames, one to a name that starts with a dash, named the old name, the new name and the id, and the old name was put back through the API. It also passed for an organization named -Acme (run 20261223T121756-c90bbe).",
-      "source": "cd verify/giga && python3 giga.py run --target local --check auth.cli_org_rename, run 20261223T121754-047a6a"
+      "detail": "auth.cli_org_rename passed with this commit's CLI against a local API, not a deployed one, on an organization made for the run: a mistyped line renamed nothing, and two renames, one to a name that starts with a dash, named the old name, the new name and the id. Two runs at the same time both passed, and the shared organization kept its name.",
+      "source": "cd verify/giga && python3 giga.py run --target local --check auth.cli_org_rename, runs 20261223T125228-3b0ef5, 20261223T125230-0cd9dd and 20261223T125230-60aeaa"
     }
   ],
   "not_measured": [
     {
-      "what": "a rename on a deployed API",
-      "why": "it renames a real organization, so it ran against a local API only; the lane runs the check named in tests before a release"
+      "what": "the real rename on a deployed API or on the lane",
+      "why": "it renames only an organization made for the run, and the lane has sign-ups closed, so it skips there; the check named first in tests runs there and renames nothing"
     },
     {
       "what": "the published npm package",
@@ -61,7 +53,7 @@
     },
     {
       "what": "pre-prod gate run on this head",
-      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+      "why": "the release gate runs on staging's head after the merge, and runs the first check named in tests"
     }
   ],
   "rollback": "Revert the PR. The API route below it stays."
