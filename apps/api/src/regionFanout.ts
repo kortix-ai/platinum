@@ -160,8 +160,12 @@ type RegionalPageReply = RegionReply & { total?: number };
 /** A global offset applies AFTER the merge, never separately to each region.
  * Collect each sorted prefix in bounded pages under one peer deadline. Counts
  * come from the remote query's total, not the number of rows in its first page.
+ *
+ * `name`: the request's own ?name=. A region on a release from before that filter lists every sandbox, so one row of
+ * another name means none of its answer was filtered. A name is unique in an org's region, so two rows are enough to see it.
  */
-export async function regionalSandboxPages(c: Context, regions: string[], prefix: number): Promise<RegionalPageReply[]> {
+export async function regionalSandboxPages(c: Context, regions: string[], prefix: number, name?: string): Promise<RegionalPageReply[]> {
+  if (name !== undefined) prefix = Math.max(prefix, 2);
   return Promise.all(regions.map(async region => {
     const deadline = Date.now() + FANOUT_TIMEOUT_MS;
     const rows: unknown[] = [];
@@ -175,6 +179,7 @@ export async function regionalSandboxPages(c: Context, regions: string[], prefix
           || !Number.isSafeInteger(body.total) || body.total < 0 || typeof body.has_more !== 'boolean') {
           throw new Error('invalid regional sandbox page');
         }
+        if (name !== undefined && body.rows.some((r: any) => r.name !== name)) throw new Error('this region does not filter by name yet');
         return [body];
       }, [region], { query: { paginated: 'true', limit: String(pageLimit), offset: String(rows.length) }, timeoutMs: remaining });
       if (!reply.ok) return reply;
