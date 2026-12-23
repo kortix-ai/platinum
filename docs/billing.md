@@ -85,7 +85,9 @@ Only owners and admins can buy credits.
 
 Or run `pt billing buy --pack starter` or `pt billing buy --amount 25`, and pay on the page it links to. Each run makes another link, and only the links that are paid are charged.
 
-The balance updates when the payment clears, usually seconds after checkout.
+The balance updates once the payment clears. A payment can be held for a check first.
+
+To see where a checkout stands, run `pt billing checkout <id>` with the id that `pt billing buy` prints. It exits 0 for every known state, also when nothing was paid. A script must look for `"state": "granted"` with `-o json`: only then was the credit added.
 
 Promotion credit lasts as long as its campaign says, counted from the claim. Usage spends it first. When it ends, Platinum removes what is left of it within 20 minutes. Credit you paid for is never removed.
 

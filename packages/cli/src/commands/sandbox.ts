@@ -7,6 +7,7 @@ import { render, paint, termLines, termSafe, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { ApiError } from '../client';
+import { readStrict, type Typed } from '../flags';
 import { resolveSandboxId } from '../resolve';
 import { mountHandle, repeated, reportCommit, volumeFlagsToMap } from './volume';
 
@@ -16,7 +17,7 @@ import { mountHandle, repeated, reportCommit, volumeFlagsToMap } from './volume'
 const noWait = (args: Record<string, unknown>): boolean =>
   args['no-wait'] === true || args.wait === false;
 
-const AGE = (iso?: string) => {
+const AGE = (iso?: string | number) => {
   if (!iso) return '-';
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
   if (s < 60) return `${Math.floor(s)}s`;
@@ -917,6 +918,33 @@ const events = defineCommand({
   }),
 });
 
+/** How a managed process stands. `exit_code` is 0 while it runs, so `running` is read first; only a kill has `signal`. */
+function processStatus(p: { running?: boolean; timed_out?: boolean; signal?: number; exit_code?: number }): string {
+  if (p.running) return 'running';
+  if (p.timed_out) return 'timed out';
+  return p.signal ? `killed (signal ${p.signal})` : `exited ${p.exit_code ?? '?'}`;
+}
+
+const ps = defineCommand({
+  meta: { name: 'ps', description: 'List the background processes of a running sandbox (started with the SDK or POST /v1/sandboxes/:id/processes), and those that exited lately (normally kept 10 minutes).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Sandbox id or name' } },
+  run: handler(async (ctx, args) => {
+    const id = await resolveSandboxId(ctx, args.id);
+    const { procs } = await ctx.client.get(`/v1/sandboxes/${id}/processes`);
+    render(procs, ctx.output, [
+      { key: 'handle' },
+      { key: 'pid' },
+      { key: 'status', get: processStatus, color: (p) => (p.running ? paint.green : undefined) },
+      { key: 'age', get: (p) => AGE(p.started_at * 1000) },
+      // Last, and cut: one long command would wrap every row. -o json has all of it.
+      { key: 'command', get: (p) => { const cmd = p.cmd.join(' '); return cmd.length > 80 ? cmd.slice(0, 79) + '…' : cmd; } },
+    ]);
+  }, { resourceIds: false }),
+});
+
+/** Read strictly (flags.ts): citty drops a flag it does not know, so `ps ID --process H` listed them all. */
+const strict = { ps };
+
 // The state each lifecycle verb settles in. The API waits for it server-side
 // (`wait_for_state`, as create does for running); archive has no wait.
 const LIFECYCLE_TARGET: Record<string, string> = { stop: 'stopped', pause: 'stopped', start: 'running', resume: 'running' };
@@ -1292,10 +1320,17 @@ export const sandboxCommand = defineCommand({
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
-    fork, clone, resize, metrics, events, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
+    fork, clone, resize, metrics, events, ...strict, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     archive: lifecycle('archive', 'archive', 'archived'),
     rm, delete: rm,
   },
 });
+
+/** The strict `pt sandbox` command a line names, ready to run; null when citty is to read the line. */
+export function readSandbox(words: string[], others: string[]): Typed | null {
+  if (!words.some((w) => Object.hasOwn(strict, w))) return null;
+  const t = readStrict(words, 'sandbox', { meta: sandboxCommand.meta, subCommands: strict }, others);
+  return t && t.path.length > 2 ? t : null;
+}
