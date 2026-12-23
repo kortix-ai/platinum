@@ -109,6 +109,7 @@ See [Sandboxes](sandboxes.md).
 | `pt sandbox exec <id> '<cmd>' [--timeout s]` | Runs a command and prints its output. The exit code is the command's. The default deadline is 30 s, and a timeout exits `124` |
 | `pt sandbox exec <id> -- <program> <args…>` | Runs a program with arguments, without a shell |
 | `pt sandbox run-code <id> '<code>' [--lang l] [--file f]` | Runs a snippet. `--lang` is `python` (default), `node`, `bash` or `sh`. Reads stdin when you give no code |
+| `pt sandbox ps <id>` | Lists the [background processes](processes.md) of a running sandbox, and those that exited in the last 10 minutes |
 | `pt sandbox ssh <id>` | Opens an interactive shell in a running sandbox. No SSH key is needed |
 | `pt shell [-v NAME[:/mount][:ro]] [-t template] [--keep]` | Opens a shell in a new sandbox, with volumes at `/mnt/NAME`. The sandbox is deleted on exit unless you pass `--keep` |
 
