@@ -40,7 +40,7 @@ test('with no opener the link is printed, on every system', () => {
 
 test('only https opens, and http on this computer; anything else is printed, safe for a terminal', () => {
   for (const url of ['http://localhost:3000/a', 'http://3000-x.sbx.localhost:8080/', 'http://127.0.0.1:3000/', 'http://[::1]:3000/']) expect([url, opened(url, 'linux').ran.length]).toEqual([url, 1]);
-  for (const url of ['http://app.test/', 'http://localhost.evil.test/', 'http://127.0.0.1.evil.test/', 'file:///etc/passwd', 'javascript:alert(1)', '-a', 'calc.exe', '', 'https://user:pw@app.test/', 'https://good.test@evil.test/',
+  for (const url of ['http://app.test/', 'http://localhost.evil.test/', 'http://127.0.0.1.evil.test/', 'file:///etc/passwd', 'javascript:alert(1)', 'blob:https://app.test/x', '-a', 'calc.exe', '', 'https://user:pw@app.test/', 'https://good.test@evil.test/',
     'https://app.test/\u001b]0;x\u0007', 'https://app.test/\na', 'https://app.test/a b', 'https://app.test/\u202egpj', undefined as any]) {
     const r = opened(url, 'win32');
     expect([url, r.ran, r.said.startsWith('not opened, because'), /[\u001b\u0007\u202e]|\n./.test(r.said)]).toEqual([url, [], true, false]);
