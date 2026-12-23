@@ -25,6 +25,7 @@ import { workerCommand } from './commands/worker';
 import { regionsCommand } from './commands/regions';
 import { appListing, readApp } from './commands/app';
 import { keyCommand } from './commands/key';
+import { orgListing, readOrg } from './commands/org';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
 import { browserCommand } from './commands/browser';
@@ -58,8 +59,9 @@ const main = defineCommand({
     template: templateCommand,
     worker: workerCommand,
     regions: regionsCommand,
-    app: appListing,   // for the list of commands; `pt app …` and `pt billing …` are runStrict's, below
+    app: appListing,   // for the list of commands; `pt app …`, `pt billing …` and `pt org …` are runStrict's, below
     key: keyCommand,
+    org: orgListing,
     secret: secretCommand,
     webhook: webhookCommand,
     // `pt browser events` (commands/browserEvents.ts) beside the commands in commands/browser.ts.
@@ -152,6 +154,10 @@ const EXAMPLES: Record<string, [string, string][]> = {
   'pt key': [
     ['pt key create --name ci --scope sandboxes:read --expires-in 30', 'mint a scoped key (shown once)'],
     ['pt key scopes', 'list available scopes + presets'],
+  ],
+  'pt org': [
+    ['pt org list', 'your organizations; * marks the one this key acts in'],
+    ['pt org current -o json', 'the id, name, slug and your role'],
   ],
   'pt secret': [
     ['printf %s "$KEY" | pt secret create search-api --allow api.example.com --header authorization', 'store a credential (value on stdin, never a flag)'],
@@ -277,10 +283,10 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   throw e;
 });
 
-/** `pt app …` and `pt billing …` are read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
+/** `pt app …`, `pt billing …` and `pt org …` are read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
 async function runStrict(): Promise<boolean> {
   try {
-    const others = Object.keys(main.subCommands as object), t = readApp(argv, others) ?? readBilling(argv, others);
+    const others = Object.keys(main.subCommands as object), t = readApp(argv, others) ?? readBilling(argv, others) ?? readOrg(argv, others);
     if (!t) return false;
     if (t.badToken) unknownCommand(t);
     if (t.args) await t.cmd.run!({ args: t.args as any, rawArgs: argv, cmd: t.cmd });
