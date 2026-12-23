@@ -9,7 +9,7 @@ import { browserCredentialCommand } from './browserCredential';
 import { browserEventsCommand } from './browserEvents';
 import { browserExtensionCommand } from './browserExtension';
 
-const commands = { ...(browserCommand.subCommands as Record<string, CommandDef<any>>), events: browserEventsCommand, extension: browserExtensionCommand, credential: browserCredentialCommand };
+const commands: Record<string, CommandDef<any>> = { ...(browserCommand.subCommands as Record<string, CommandDef<any>>), events: browserEventsCommand, extension: browserExtensionCommand, credential: browserCredentialCommand };
 const top = defineCommand({ meta: browserCommand.meta, subCommands: commands });
 
 /** What citty has of `pt browser` (main.ts): its place in the list of commands, and `create`, which it still reads. */
