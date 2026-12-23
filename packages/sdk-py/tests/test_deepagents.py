@@ -755,6 +755,30 @@ def test_the_cli_provider_describes_itself_and_reads_the_cli_environment(monkeyp
     assert pda._cli_env("PT_TOKEN") == "from-dcode" and pda._cli_env("PT_API_URL") is None
 
 
+def test_commands_run_where_the_cli_says_they_do(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    class Registry:
+        @staticmethod
+        def load() -> "Registry":
+            return Registry()
+
+        def get_metadata(self, name: str) -> Any:
+            assert name == "platinum"
+            return types.SimpleNamespace(working_dir="/srv/agent")
+
+    registry_module = types.ModuleType("deepagents_code.integrations.sandbox_registry")
+    registry_module.SandboxRegistry = Registry  # type: ignore[attr-defined]
+    for name, module in (("deepagents_code", types.ModuleType("deepagents_code")),
+                         ("deepagents_code.integrations", types.ModuleType("deepagents_code.integrations")),
+                         ("deepagents_code.integrations.sandbox_registry", registry_module)):
+        monkeypatch.setitem(sys.modules, name, module)
+    fake = FakePlatinum()
+    provider = pda.PlatinumSandboxProvider()
+    provider._client = fake.client()
+    assert provider.get_or_create()._workdir == "/srv/agent"  # a config file's working_dir
+
+
 def test_dcode_registry_lists_and_builds_the_provider() -> None:
     registry_module = pytest.importorskip("deepagents_code.integrations.sandbox_registry")
     from deepagents_code.integrations.sandbox_config import SandboxConfig

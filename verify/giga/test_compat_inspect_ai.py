@@ -9,6 +9,7 @@ GOOD = {"status": "success", "error": None, "id": "sbx_a", "exec_ms": 90,
         "exec": {"stdout": "from stdin\ninspect\n", "returncode": 3},
         "managed": {"stderr": "managed\n", "returncode": 4},
         "timeout": {"raised": True, "reason": "command", "kept": True, "seconds": 2.2},
+        "exec_remote": {"stdout": "remote\n", "returncode": 5},
         "binary_round_trip": True, "missing": "FileNotFoundError",
         "score": "C", "tool_outputs": ["giga-inspect\nLinux\n"], "state_after_eval": "not_found"}
 
@@ -33,6 +34,7 @@ class InspectSandbox(unittest.TestCase):
             "managed process": {**GOOD, "managed": {"stderr": "", "returncode": 0}},
             "2 s timeout": {**GOOD, "timeout": {"raised": True, "reason": "no_response", "kept": True, "seconds": 2}},
             "file operations": {**GOOD, "missing": "no error"},
+            "tools server": {**GOOD, "exec_remote": {"stdout": "", "returncode": 1}},
             "bash tool": {**GOOD, "tool_outputs": ["cat: note.txt: No such file"]},
             "not deleted": {**GOOD, "state_after_eval": "running"},
         }

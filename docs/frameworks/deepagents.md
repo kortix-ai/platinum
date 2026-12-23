@@ -46,6 +46,17 @@ Attach to a sandbox you already have with `--sandbox-id`. The CLI leaves it runn
 dcode --sandbox platinum --sandbox-id sbx_01K...
 ```
 
+Set a template or a size in `~/.deepagents/config.toml`. Declaring the provider there takes the place of the installed one, so name its class.
+
+```toml
+[sandboxes.providers.platinum]
+class_path = "platinum.deepagents:PlatinumSandboxProvider"
+
+[sandboxes.providers.platinum.params]
+template = "my-template"
+cpu = 2
+```
+
 ## See also
 
 - [Python SDK](../sdk/python.md)

@@ -31,23 +31,33 @@ What a sample's sandbox boots from:
 - a Dockerfile: the same translation.
 
 ``exec`` runs the command in the sample's working directory, as the default
-user unless ``user`` is given. A timeout up to 80 s is one ``POST /exec``; a
-longer one, or none, runs as a managed process whose output goes to files in
-the guest and is read back. The deadline is enforced in the guest, which kills
-the command's process group. ``read_file``/``write_file`` use the filesystem API
-as root, and run ``cat`` as the user when the user is another one, so the
-user's permissions decide.
+user unless ``user`` is given (a name or ``name:group`` with ``runuser``, a UID
+or ``uid:gid`` with ``setpriv``). The command runs in a session of its own, so
+what it starts in the background (Inspect's tools server) outlives the call, as
+with ``docker exec``; a timeout stops the command's process group. A timeout up
+to 70 s is one ``POST /exec``; a longer one, or none, runs as a managed process
+whose output goes to files in the guest and is read back. ``read_file`` and
+``write_file`` use the filesystem API as root, and run ``head``/``cat`` as the
+user when the user is another one, so the user's permissions decide.
+
+Not applied: the ``USER``, ``WORKDIR`` and ``ENTRYPOINT`` built into a base image
+(set ``user`` and ``working_dir``), compose ``command``, ``ports`` and
+``volumes``, and more than one service.
 """
 
 from __future__ import annotations
 
 import errno
+import getpass
 import hashlib
 import logging
 import math
+import os
 import posixpath
 import re
 import shlex
+import socket
+import time
 import uuid
 from contextvars import ContextVar
 from pathlib import Path
@@ -93,8 +103,10 @@ logger = logging.getLogger(__name__)
 #: What a sample boots from when the config names no template and no image.
 DEFAULT_TEMPLATE = "pt-base"
 
-# The longest timeout one POST /exec serves; beyond it, a managed process.
+# The longest deadline one POST /exec serves; beyond it, a managed process.
 _EXEC_MAX_S = 80
+# The timeout of the cat/head a file operation as another user runs: one exec request.
+_FILE_AS_USER_TIMEOUT_S = 60
 # Client-side slack past the guest-side deadline, so the guest answers first.
 _EXEC_HTTP_GRACE_S = 15.0
 # How long a create may wait: an inline image is built on its first use.
@@ -105,49 +117,91 @@ _RANGE_READ_BYTES = 50 * 1024 * 1024  # GET /files?offset&limit cap per range
 _MAX_COPY_BYTES = 256 * 1024  # one template `copy` step
 # The metadata that marks a sandbox as made by this provider (cli_cleanup finds them by it).
 _CREATED_BY = "inspect-ai"
+_CLEANUP_DELETE_S = 30  # how long a sample's cleanup waits for its delete
 _NAME_MAX = 63
 
 # Every command runs under this script, as root. Inspect asks a provider to
 # launch what it inserts ahead of the command by absolute path, so nothing here
 # comes from the image's PATH: the shell is /bin/sh, the user switch
-# /usr/sbin/runuser, the rest are shell builtins. $1 is the working directory,
-# $2 a file to read stdin from ("" for /dev/null, removed as soon as it is open),
-# $3 and $4 files for stdout and stderr ("" keeps the call's own), $5 the user
-# ("" stays root), then NAME=VALUE pairs up to "--", then the command. The
-# command runs in a child the shell waits for, so a signal death reads 128+N,
-# as in Docker. The shell's own report of that death ("Terminated") goes to its
-# stderr, which is /dev/null by then; the child has the real one.
+# /usr/sbin/runuser or /usr/bin/setpriv, the rest are shell builtins.
+#
+# $1 is the working directory; $2 a file to read stdin from ("" for /dev/null);
+# $3 and $4 files for stdout and stderr ("" keeps the call's own); $5 the user
+# ("" stays root); $6 a file of `export NAME='value'` lines ("" for none); $7
+# the timeout in seconds ("" for none); $8 a file for the command's pid; $9
+# setsid's path ("" when the image has none); then the command. The stdin and
+# env files sit in a root-only directory and are removed once read, so no other
+# user sees them, and no value lands in a process's argv.
+#
+# The command runs in a session of its own (setsid), as docker exec runs it
+# apart from the call: Platinum stops the call's process group when the call
+# returns, and a server the command starts in the background (Inspect's tools
+# server) must outlive it. The script then enforces the timeout itself, as
+# Docker's `timeout` does: TERM to the command's process group, KILL 2 s later.
+# The watcher holds none of the call's output pipes, and stopping it stops its
+# sleep. The command runs in a child the shell waits for in the foreground (an
+# asynchronous child would start with SIGINT ignored), so a signal death reads
+# 128+N; the shell's own report of it goes to its stderr, /dev/null by then.
 _EXEC_SCRIPT = """\
 if [ -n "$2" ]; then exec <"$2" || exit 125; /bin/rm -f -- "$2"; else exec </dev/null; fi
 if [ -n "$3" ]; then exec >"$3" || exit 125; fi
 if [ -n "$4" ]; then exec 2>"$4" || exit 125; fi
 cd -- "$1" || exit 125
-user=$5
-shift 5
-while [ "$#" -gt 0 ] && [ "$1" != -- ]; do export "$1" || exit 125; shift; done
-shift
-if [ -n "$user" ]; then
-  if [ -x /usr/sbin/runuser ]; then set -- /usr/sbin/runuser -u "$user" -- "$@"
-  elif [ -x /sbin/runuser ]; then set -- /sbin/runuser -u "$user" -- "$@"
-  else echo "inspect-exec: cannot run as $user: the image has no runuser (util-linux)" >&2; exit 125
+user=$5 envf=$6 limit=$7 pidf=$8 setsid=$9
+shift 9
+if [ -n "$envf" ]; then . "$envf" || exit 125; /bin/rm -f -- "$envf"; fi
+case $user in
+'') ;;
+*[!0-9:]*)
+  if [ -x /usr/sbin/runuser ]; then r=/usr/sbin/runuser; elif [ -x /sbin/runuser ]; then r=/sbin/runuser
+  else echo "inspect-exec: cannot run as $user: the image has no runuser (util-linux)" >&2; exit 125; fi
+  case $user in
+  *:*) set -- "$r" -u "${user%%:*}" -g "${user#*:}" -- "$@" ;;
+  *) set -- "$r" -u "$user" -- "$@" ;;
+  esac ;;
+*)
+  if [ -x /usr/bin/setpriv ]; then r=/usr/bin/setpriv; elif [ -x /bin/setpriv ]; then r=/bin/setpriv
+  else echo "inspect-exec: cannot run as $user: the image has no setpriv (util-linux)" >&2; exit 125; fi
+  uid=${user%%:*} gid=${user#*:}
+  if [ "$gid" = "$user" ]; then
+    gid=0
+    while IFS=: read -r n x u g rest; do if [ "$u" = "$uid" ]; then gid=$g; break; fi; done </etc/passwd
   fi
-fi
+  set -- "$r" --reuid="$uid" --regid="$gid" --clear-groups -- "$@" ;;
+esac
 exec 9>&2 2>/dev/null
-( exec "$@" 2>&9 9>&- )
-exit $?
+watcher=
+if [ -n "$setsid" ] && [ -n "$limit" ]; then
+  ( trap 'kill "$t"; exit 0' TERM; /bin/sleep "$limit" & t=$!; wait "$t" || exit 0
+    read -r p <"$pidf" && kill -s TERM -- "-$p"; /bin/sleep 2; kill -s KILL -- "-$p" ) </dev/null >/dev/null 2>&1 &
+  watcher=$!
+fi
+( exec /bin/sh -c 'echo $$ >"$1"; shift; exec "$@"' inspect-exec "${pidf:-/dev/null}" $setsid "$@" 2>&9 9>&- )
+status=$?
+if [ -n "$watcher" ]; then kill "$watcher"; fi
+if [ -n "$pidf" ]; then /bin/rm -f -- "$pidf"; fi
+exit $status
 """
 _EXEC_NAME = "inspect-exec"
-_EXEC_FAILED = 125  # the script itself failed (a redirect, the working directory)
-_NO_RUNUSER = "the image has no runuser"
+_EXEC_FAILED = 125  # the script itself failed (a redirect, the working directory, the user switch)
+_CANNOT_RUN_AS = _EXEC_NAME + ": cannot run as "
+# Platinum's own deadline sits this far past the script's, as a backstop.
+_DEADLINE_GRACE_S = 10
+# Kills the command's process group, from the pid the script wrote ($1), when a call is abandoned.
+_KILL_SESSION_SCRIPT = 'read -r p <"$1" && kill -s KILL -- "-$p"'
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # A fixed PATH for the helper scripts that run as another user.
 _SYSTEM_PATH = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # $1 the scratch directory (root only), $2 the working directory to create ("" for where exec starts).
+# Prints the working directory, then setsid's path when the image has one.
 _PREPARE_SCRIPT = (
     '/bin/mkdir -m 700 -- "$1" || exit 1; '
-    'if [ -n "$2" ]; then /bin/mkdir -p -- "$2" && echo "$2"; else pwd; fi'
+    'if [ -n "$2" ]; then /bin/mkdir -p -- "$2" && echo "$2" || exit 1; else pwd; fi; '
+    'for s in /usr/bin/setsid /bin/setsid; do if [ -x "$s" ]; then echo "$s"; break; fi; done'
 )
 _WRITE_AS_USER = _SYSTEM_PATH + '; d=$(dirname -- "$1") && mkdir -p -- "$d" && cat > "$1"'
-_READ_AS_USER = _SYSTEM_PATH + '; exec cat -- "$1"'
+# head, not cat: one byte past the limit is enough to know the file is over it.
+_READ_AS_USER = _SYSTEM_PATH + '; exec head -c "$2" -- "$1"'
 
 
 class PlatinumSandboxEnvironmentConfig(BaseModel, frozen=True):
@@ -380,7 +434,13 @@ def _service_environment(service: ComposeService) -> Dict[str, str]:
 _IGNORED_INSTRUCTIONS = frozenset(
     {"CMD", "ENTRYPOINT", "EXPOSE", "LABEL", "MAINTAINER", "HEALTHCHECK", "STOPSIGNAL", "VOLUME"}
 )
-_VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))")
+# `\$`, `${NAME}` / `${NAME<op>word}`, any other `${...}`, `$NAME`.
+_VAR_RE = re.compile(
+    r"\\\$|\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-+])([^}]*))?\}|\{([^}]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
+)
+# BuildKit predefines these in the global scope (a stage sees them after `ARG NAME`). Platinum hosts are x86_64.
+_PLATFORM_ARGS = {"TARGETPLATFORM": "linux/amd64", "TARGETOS": "linux", "TARGETARCH": "amd64", "TARGETVARIANT": "",
+                  "BUILDPLATFORM": "linux/amd64", "BUILDOS": "linux", "BUILDARCH": "amd64", "BUILDVARIANT": ""}
 
 
 def _dockerfile_instructions(text: str) -> List[Tuple[str, str]]:
@@ -409,12 +469,30 @@ def _dockerfile_instructions(text: str) -> List[Tuple[str, str]]:
 
 
 def _substitute(value: str, variables: Dict[str, str]) -> str:
+    """Docker's variable replacement: an unset name is empty; ``${X:-w}``, ``${X-w}``,
+    ``${X:+w}`` and ``${X+w}`` as in the shell; ``\\$`` is a literal ``$``. Other forms
+    are refused rather than replaced wrongly."""
+
     def replace(match: "re.Match[str]") -> str:
-        name = match.group(1) or match.group(3)
-        default = match.group(2)
-        if name in variables:
-            return variables[name]
-        return default if default is not None else match.group(0)
+        if match.group(0) == "\\$":
+            return "$"
+        if match.group(4) is not None:
+            raise ValueError(f"Dockerfile variable form ${{{match.group(4)}}} is not supported")
+        name = match.group(1) or match.group(5)
+        op, word = match.group(2), match.group(3)
+        if word is not None and "${" in word:
+            raise ValueError(f"nested Dockerfile variables in ${{{name}{op}{word}}} are not supported")
+        current = variables.get(name)
+        word = _substitute(word, variables) if word else ""
+        if op is None:
+            return current or ""
+        if op == ":-":
+            return current if current else word
+        if op == "-":
+            return current if current is not None else word
+        if op == ":+":
+            return word if current else ""
+        return word if current is not None else ""  # "+"
 
     return _VAR_RE.sub(replace, value)
 
@@ -443,6 +521,80 @@ def _key_values(arguments: str) -> List[Tuple[str, str]]:
     return pairs
 
 
+def _arg_declarations(arguments: str) -> List[Tuple[str, Optional[str]]]:
+    """``ARG`` names with their defaults, None for a name declared without one."""
+    out: List[Tuple[str, Optional[str]]] = []
+    for part in shlex.split(arguments):
+        key, sep, value = part.partition("=")
+        out.append((key, value if sep else None))
+    return out
+
+
+def _dockerignore(context: Path) -> List[Tuple[bool, str]]:
+    """The context's ``.dockerignore`` as ``(exception, pattern)`` pairs, in order."""
+    path = context / ".dockerignore"
+    if not path.is_file():
+        return []
+    patterns: List[Tuple[bool, str]] = []
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        exception = line.startswith("!")
+        line = posixpath.normpath(line[1:].strip() if exception else line).lstrip("/")
+        if line and line != ".":
+            patterns.append((exception, line))
+    return patterns
+
+
+def _pattern_regex(pattern: str) -> "re.Pattern[str]":
+    """A ``.dockerignore`` pattern (Go filepath.Match, plus ``**``) as a regex."""
+    out, i = [], 0
+    while i < len(pattern):
+        c = pattern[i]
+        if pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+            if pattern.startswith("/", i):
+                out.append("/?")
+                i += 1
+            continue
+        if c == "*":
+            out.append("[^/]*")
+        elif c == "?":
+            out.append("[^/]")
+        elif c == "[":
+            end = pattern.find("]", i + 1)
+            if end == -1:
+                out.append(re.escape(c))
+            else:
+                body = pattern[i + 1:end].replace("\\", "\\\\")
+                out.append("[" + ("^" + body[1:] if body.startswith("^") else body) + "]")
+                i = end
+        elif c == "\\" and i + 1 < len(pattern):
+            i += 1
+            out.append(re.escape(pattern[i]))
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return re.compile("".join(out))
+
+
+def _ignored(relative: str, patterns: List[Tuple[bool, str]]) -> bool:
+    """Whether ``.dockerignore`` leaves a context path out: the last pattern that
+    matches it, or one of its parent directories, decides."""
+    if not patterns:
+        return False
+    parts = relative.split("/")
+    prefixes = ["/".join(parts[:n]) for n in range(1, len(parts) + 1)]
+    excluded = False
+    for exception, pattern in patterns:
+        regex = _pattern_regex(pattern)
+        if any(regex.fullmatch(prefix) for prefix in prefixes):
+            excluded = not exception
+    return excluded
+
+
 def _template_from_dockerfile(
     dockerfile: Path, context: Path, build_args: Dict[str, str]
 ) -> Tuple[Template, Optional[str], Optional[str]]:
@@ -456,8 +608,9 @@ def _template_from_dockerfile(
     ``USER`` and ``COPY``, and a ``RUN`` sees the stage's build arguments as
     variables.
     """
-    global_args: Dict[str, str] = {}
+    global_args: Dict[str, str] = dict(_PLATFORM_ARGS)
     stage_args: Dict[str, str] = {}
+    ignore = _dockerignore(context)
     env: Dict[str, str] = {}
     template: Optional[Template] = None
     user: Optional[str] = None
@@ -465,13 +618,19 @@ def _template_from_dockerfile(
     workdir_set = False
     for instruction, arguments in _dockerfile_instructions(dockerfile.read_text()):
         if instruction == "ARG":
-            for key, default in _key_values(arguments):
+            for key, default in _arg_declarations(arguments):
+                # A build argument wins; then the declared default; an ARG with neither stays unset.
                 if template is None:
-                    global_args[key] = build_args.get(key, _substitute(default, global_args))
+                    value = build_args.get(key, _substitute(default, global_args) if default is not None else None)
+                    if value is not None:
+                        global_args[key] = value
                 else:
-                    value = build_args.get(key, _substitute(default, {**stage_args, **env}) if default else
-                                           global_args.get(key, ""))
-                    stage_args[key] = value
+                    if key in build_args:
+                        stage_args[key] = build_args[key]
+                    elif default is not None:
+                        stage_args[key] = _substitute(default, {**stage_args, **env})
+                    elif key in global_args:
+                        stage_args[key] = global_args[key]
             continue
         if instruction == "FROM":
             if template is not None:
@@ -496,8 +655,9 @@ def _template_from_dockerfile(
                 command = "export " + " ".join(f"{k}={shlex.quote(v)}" for k, v in build_vars.items()) + "; " + command
             template.run_cmd(command)
         elif instruction == "ENV":
-            for key, value in _key_values(arguments):
-                env[key] = _substitute(value, variables)
+            # shlex would take `\$` for `$` before substitution sees it: hold it apart.
+            for key, value in _key_values(arguments.replace("\\$", "\0")):
+                env[key] = _substitute(value, variables).replace("\0", "$")
                 variables[key] = env[key]
                 template.env(key, env[key])
         elif instruction == "WORKDIR":
@@ -505,10 +665,17 @@ def _template_from_dockerfile(
             workdir_set = True
             template.workdir(workdir)
         elif instruction == "USER":
-            user = _substitute(arguments, variables).strip().split(":", 1)[0]
+            user = _substitute(arguments, variables).strip()
             template.user(user)
         elif instruction in ("COPY", "ADD"):
-            _copy_into(template, instruction, _substitute(arguments, variables), context, workdir, dockerfile)
+            # COPY makes root-owned files whatever the USER; the steps that place them run as root.
+            as_root = user not in (None, "root", "0")
+            if as_root:
+                template.user("root")
+            _copy_into(template, instruction, _substitute(arguments, variables), context, workdir, dockerfile,
+                       ignore)
+            if as_root and user is not None:
+                template.user(user)
         else:
             raise ValueError(f"{dockerfile}: {instruction} is not supported by the Platinum sandbox")
     if template is None:
@@ -520,7 +687,7 @@ _ARCHIVE_SUFFIXES = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", 
 
 
 def _copy_into(template: Template, instruction: str, arguments: str, context: Path, workdir: str,
-               dockerfile: Path) -> None:
+               dockerfile: Path, ignore: List[Tuple[bool, str]]) -> None:
     argv = _exec_form(arguments)
     words = argv if argv is not None else shlex.split(arguments)
     chown: Optional[str] = None
@@ -544,36 +711,67 @@ def _copy_into(template: Template, instruction: str, arguments: str, context: Pa
     into_directory = (raw_destination.endswith(("/", "/.")) or raw_destination in (".", "..")
                       or len(sources) > 1)
     root = context.resolve()
+
+    def inside(path: Path) -> bool:
+        resolved = path.resolve()
+        return resolved == root or root in resolved.parents
+
     copied: List[str] = []
     for source in sources:
         if "://" in source:
             raise ValueError(f"{dockerfile}: {instruction} from a URL is not supported")
         if instruction == "ADD" and source.endswith(_ARCHIVE_SUFFIXES):
             raise ValueError(f"{dockerfile}: ADD of an archive (extracted by Docker) is not supported; use RUN tar")
-        matches = sorted(root.glob(source)) if any(c in source for c in "*?[") else [root / source]
-        if any(c in source for c in "*?[") and len(matches) > 1:
+        pattern = any(c in source for c in "*?[")
+        matches = sorted(root.glob(source)) if pattern else [root / source]
+        if pattern and len(matches) > 1:
             into_directory = True
         for match in matches:
-            resolved = match.resolve()
-            if resolved != root and root not in resolved.parents:
+            relative = os.path.relpath(os.path.normpath(match), root).replace(os.sep, "/")
+            if relative.startswith("../") or relative == "..":
                 raise ValueError(f"{dockerfile}: {source} is outside the build context")
-            if not resolved.exists():
-                raise FileNotFoundError(f"{dockerfile}: {instruction} source not found: {resolved}")
-            if resolved.is_dir():  # as in Docker, the directory's contents, not the directory
-                for file in sorted(p for p in resolved.rglob("*") if p.is_file()):
-                    target = posixpath.join(destination, file.relative_to(resolved).as_posix())
-                    _copy_file(template, file, target, chmod, dockerfile)
-                    copied.append(target)
+            if relative != "." and _ignored(relative, ignore):
+                if pattern:
+                    continue
+                raise FileNotFoundError(f"{dockerfile}: {instruction} source {source} is excluded by .dockerignore")
+            # As BuildKit does, a source named itself is followed if it is a link, inside the context only.
+            if not inside(match):
+                raise ValueError(f"{dockerfile}: {source} links outside the build context")
+            if not match.exists():
+                raise FileNotFoundError(f"{dockerfile}: {instruction} source not found: {match}")
+            if match.is_dir():  # as in Docker, the directory's contents, not the directory
+                base = match.resolve()
+                for dirpath, dirnames, filenames in os.walk(base):  # links are not followed
+                    for name in sorted(dirnames + filenames):
+                        entry = Path(dirpath) / name
+                        rel_in = entry.relative_to(base).as_posix()
+                        rel_ctx = os.path.relpath(entry, root).replace(os.sep, "/")
+                        if _ignored(rel_ctx, ignore):
+                            # An excluded directory is still walked when an exception could bring back
+                            # something under it, as Docker does.
+                            if name in dirnames and not any(exception for exception, _ in ignore):
+                                dirnames.remove(name)
+                            continue
+                        target = posixpath.join(destination, rel_in)
+                        if entry.is_symlink():  # a link stays a link, as Docker copies it
+                            template.run_cmd(f"mkdir -p {shlex.quote(posixpath.dirname(target))} && "
+                                             f"ln -sfn {shlex.quote(os.readlink(entry))} {shlex.quote(target)}")
+                            copied.append(target)
+                            if name in dirnames:
+                                dirnames.remove(name)
+                        elif name in filenames:
+                            _copy_file(template, entry, target, chmod, dockerfile)
+                            copied.append(target)
             elif into_directory:
-                target = posixpath.join(destination, resolved.name)
-                _copy_file(template, resolved, target, chmod, dockerfile)
+                target = posixpath.join(destination, match.name)
+                _copy_file(template, match.resolve(), target, chmod, dockerfile)
                 copied.append(target)
             else:
                 # Staged at a path named by the destination (template steps are a cache key), then
                 # moved into the destination if the image has a directory there, else onto it.
                 staged_dir = "/tmp/.pt-copy-" + hashlib.sha256(destination.encode()).hexdigest()[:12]
-                staged = posixpath.join(staged_dir, resolved.name)
-                _copy_file(template, resolved, staged, chmod, dockerfile)
+                staged = posixpath.join(staged_dir, match.name)
+                _copy_file(template, match.resolve(), staged, chmod, dockerfile)
                 dest, staged_q = shlex.quote(destination), shlex.quote(staged)
                 template.run_cmd(
                     f"if [ -d {dest} ]; then mv {staged_q} {dest}/; "
@@ -581,7 +779,7 @@ def _copy_into(template: Template, instruction: str, arguments: str, context: Pa
                 )
                 copied.append(destination)
     if chown and copied:
-        template.run_cmd("chown " + shlex.quote(chown) + " -- " + " ".join(shlex.quote(p) for p in copied))
+        template.run_cmd("chown -h " + shlex.quote(chown) + " -- " + " ".join(shlex.quote(p) for p in copied))
 
 
 def _copy_file(template: Template, source: Path, target: str, chmod: Optional[str], dockerfile: Path) -> None:
@@ -620,6 +818,15 @@ def _sandbox_name(task_name: str, metadata: Dict[str, Any]) -> str:
     return "-".join(parts)[:_NAME_MAX]
 
 
+def _owner() -> str:
+    """Who made a sandbox, as a hash of this user and machine (cli_cleanup deletes only those)."""
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = ""
+    return hashlib.sha256(f"{user}@{socket.gethostname()}".encode()).hexdigest()[:16]
+
+
 def _running_list() -> List[Tuple[str, Optional[str]]]:
     try:
         return _running.get()
@@ -645,8 +852,8 @@ def _raise_for_file_error(error: PlatinumError, file: str, *, writing: bool) -> 
     """Raise the Python error Inspect expects for a filesystem API refusal."""
     code = error.code or ""
     text = str(error).lower()
-    if code == "sandbox_not_running":
-        raise SandboxUnavailableError(f"The Platinum sandbox is not running: {error}") from error
+    if code in ("sandbox_not_running", "sandbox_not_found"):
+        raise SandboxUnavailableError(f"The Platinum sandbox cannot serve files: {error}") from error
     if code == "not_a_file" or (error.status == 404 and "is a directory" in text):
         raise IsADirectoryError(errno.EISDIR, "Is a directory", file) from error
     if code == "permission_denied" or "permission denied" in text:
@@ -660,11 +867,11 @@ def _raise_for_file_error(error: PlatinumError, file: str, *, writing: bool) -> 
 
 
 def _raise_for_cat(stderr: str, file: str, user: str) -> None:
-    """Raise the error a ``cat`` run as ``user`` reported, if it reported one."""
+    """Raise the error a ``cat``/``head`` run as ``user`` reported, if it reported one."""
     text = stderr.lower()
-    if _NO_RUNUSER in text:
+    if _CANNOT_RUN_AS in stderr:
         raise SandboxUserUnsupportedError(stderr.strip())
-    if "does not exist" in text and user.lower() in text:
+    if "does not exist" in text and user.split(":")[0].lower() in text:
         raise SandboxUserUnsupportedError(f"No user {user!r} in the Platinum sandbox: {stderr.strip()}")
     if "is a directory" in text:
         raise IsADirectoryError(errno.EISDIR, "Is a directory", file)
@@ -676,13 +883,13 @@ def _raise_for_cat(stderr: str, file: str, user: str) -> None:
 
 def _is_exec_permission_error(stderr: str, returncode: int) -> bool:
     """The command could not be executed (``/etc/passwd`` as a program), as the
-    script's shell or ``runuser`` reports it."""
+    script's shell, ``setsid``, ``runuser`` or ``setpriv`` reports it."""
     text = stderr.strip().lower()
     if "permission denied" not in text:
         return False
-    return (returncode == 126 and text.startswith(_EXEC_NAME + ":")) or (
-        text.startswith("runuser: failed to execute")
-    )
+    return (returncode == 126 and text.startswith(_EXEC_NAME + ":")) or any(
+        text.startswith(tool) for tool in ("setsid: failed to execute", "runuser: failed to execute",
+                                           "setpriv: failed to execute", "setpriv: cannot execute"))
 
 
 class _Run(NamedTuple):
@@ -705,14 +912,16 @@ class PlatinumSandboxEnvironment(SandboxEnvironment):
     """One Platinum sandbox serving one Inspect sample."""
 
     def __init__(self, client: AsyncPlatinum, sandbox: AsyncSandbox, *, working_dir: str,
-                 user: Optional[str], scratch: str = "/tmp") -> None:
+                 user: Optional[str], scratch: str = "/tmp", setsid: Optional[str] = None) -> None:
         super().__init__()
         self._client = client
         self._sandbox = sandbox
         self._working_dir = working_dir
         self._user = user
-        # Root-only (0700): where stdin, output and read-back files wait, so no other user reads them.
+        # Root-only (0700): where stdin, env, output and read-back files wait, so no other user reads them.
         self._scratch = scratch
+        # Runs each command in a session of its own; None on an image without it (see _EXEC_SCRIPT).
+        self._setsid = setsid
 
     @property
     def sandbox(self) -> AsyncSandbox:
@@ -748,7 +957,7 @@ class PlatinumSandboxEnvironment(SandboxEnvironment):
         try:
             sandbox = await cls._create(client, spec, task_name, metadata)
             try:
-                working_dir, scratch = await cls._prepare(sandbox, spec)
+                working_dir, scratch, setsid = await cls._prepare(sandbox, spec)
             except BaseException:
                 with anyio.CancelScope(shield=True):
                     await _delete_quietly(client, sandbox.id)
@@ -759,11 +968,12 @@ class PlatinumSandboxEnvironment(SandboxEnvironment):
             raise
         _running_list().append((sandbox.id, client.api_url))
         logger.info("Platinum sandbox %s created for task %s", sandbox.id, task_name)
-        return {"default": cls(client, sandbox, working_dir=working_dir, user=spec.user, scratch=scratch)}
+        return {"default": cls(client, sandbox, working_dir=working_dir, user=spec.user, scratch=scratch,
+                               setsid=setsid)}
 
     @staticmethod
     async def _create(client: AsyncPlatinum, spec: _Spec, task_name: str, metadata: Dict[str, str]) -> AsyncSandbox:
-        tags = {**spec.create.get("metadata", {}), "created_by": _CREATED_BY,
+        tags = {**spec.create.get("metadata", {}), "created_by": _CREATED_BY, "inspect_owner": _owner(),
                 "inspect_run_id": _current_run_id(), "inspect_task": task_name[:200]}
         options = {**spec.create, "metadata": tags}
         try:
@@ -783,16 +993,17 @@ class PlatinumSandboxEnvironment(SandboxEnvironment):
             raise
 
     @staticmethod
-    async def _prepare(sandbox: AsyncSandbox, spec: _Spec) -> Tuple[str, str]:
+    async def _prepare(sandbox: AsyncSandbox, spec: _Spec) -> Tuple[str, str, Optional[str]]:
         """The sample's working directory (the configured one, created, else where exec
-        starts) and its root-only scratch directory."""
+        starts), its root-only scratch directory, and setsid's path in the image."""
         scratch = f"/tmp/.inspect-{uuid.uuid4().hex[:16]}"
         argv = ["/bin/sh", "-c", _PREPARE_SCRIPT, "inspect-prepare", scratch, spec.working_dir or ""]
         result = await _exec_once(sandbox, argv, 30)
-        working_dir = result.stdout.strip()
-        if result.returncode != 0 or not working_dir.startswith("/"):
+        lines = result.stdout.splitlines()
+        if result.returncode != 0 or not lines or not lines[0].startswith("/"):
             raise RuntimeError(f"Preparing the Platinum sandbox {sandbox.id} failed: {result.stderr or result.stdout}")
-        return working_dir, scratch
+        setsid = lines[1] if len(lines) > 1 and lines[1].startswith("/") else None
+        return lines[0], scratch, setsid
 
     @classmethod
     async def sample_cleanup(
@@ -805,54 +1016,75 @@ class PlatinumSandboxEnvironment(SandboxEnvironment):
         for env in environments.values():
             if not isinstance(env, PlatinumSandboxEnvironment):
                 continue
-            # An interrupted sample may be cancelled again mid-delete: task_cleanup deletes what is left.
-            if not interrupted:
-                try:
-                    await env._sandbox.delete()
-                except NotFoundError:
-                    pass
-                except Exception as e:
-                    logger.warning("Platinum sandbox %s: delete failed (task cleanup retries): %s", env._sandbox.id, e)
-                else:
-                    running = _running_list()
-                    running[:] = [r for r in running if r[0] != env._sandbox.id]
+            # Inspect also calls this "interrupted" for a sample whose setup failed, so delete then too,
+            # shielded and bounded; what is left, task_cleanup deletes.
             with anyio.CancelScope(shield=True):
+                with anyio.move_on_after(_CLEANUP_DELETE_S):
+                    try:
+                        await env._sandbox.delete()
+                    except NotFoundError:
+                        pass
+                    except Exception as e:
+                        logger.warning("Platinum sandbox %s: delete failed (task cleanup retries): %s",
+                                       env._sandbox.id, e)
+                    else:
+                        running = _running_list()
+                        running[:] = [r for r in running if r[0] != env._sandbox.id]
                 await env._client.aclose()
 
     @classmethod
     async def task_cleanup(
         cls, task_name: str, config: Optional[SandboxEnvironmentConfigType], cleanup: bool
     ) -> None:
-        running = _running_list()
-        if not cleanup or not running:
+        if not cleanup:
             return
+        running = _running_list()
         left = list(running)
         running.clear()
         by_api: Dict[Optional[str], List[str]] = {}
         for sandbox_id, api_url in left:
             by_api.setdefault(api_url, []).append(sandbox_id)
+        by_api.setdefault(None, [])
+        try:
+            run_id = _run_id.get()
+        except LookupError:
+            run_id = None
         for api_url, ids in by_api.items():
             async with _new_client(api_url) as client:
                 for sandbox_id in ids:
                     await _delete_quietly(client, sandbox_id)
+                if api_url is None and run_id is not None:
+                    # A create whose answer never came (cancelled, timed out) still made a sandbox,
+                    # and only its tag says so.
+                    try:
+                        async for row in client.sandboxes.iter():
+                            meta = row.get("metadata")
+                            if (isinstance(meta, dict) and meta.get("inspect_run_id") == run_id
+                                    and row.get("state") != "deleted" and row.get("id") not in ids):
+                                await _delete_quietly(client, str(row["id"]))
+                    except PlatinumError as e:
+                        logger.warning("Platinum: listing this run's sandboxes for cleanup failed: %s", e)
 
     @classmethod
     async def cli_cleanup(cls, id: Optional[str]) -> None:
         """``inspect sandbox cleanup platinum [id]``: delete that sandbox, or every
-        sandbox this provider made (its metadata says ``created_by: inspect-ai``)."""
+        sandbox this provider made for this user on this machine (as Docker's
+        cleanup touches only local containers)."""
         async with _new_client() as client:
             if id is not None:
                 await client.sandboxes.delete(id)
                 print(f"Deleted Platinum sandbox {id}")
                 return
             ids = []
+            owner = _owner()
             async for row in client.sandboxes.iter():
                 meta = row.get("metadata")
-                if isinstance(meta, dict) and meta.get("created_by") == _CREATED_BY and row.get("state") != "deleted":
+                if (isinstance(meta, dict) and meta.get("created_by") == _CREATED_BY
+                        and meta.get("inspect_owner") == owner and row.get("state") != "deleted"):
                     ids.append(str(row["id"]))
             for sandbox_id in ids:
                 await _delete_quietly(client, sandbox_id)
-            print(f"Deleted {len(ids)} Platinum sandbox(es) made by Inspect")
+            print(f"Deleted {len(ids)} Platinum sandbox(es) Inspect made here")
 
     # ── exec ─────────────────────────────────────────────────────────────────
 
@@ -871,6 +1103,9 @@ class PlatinumSandboxEnvironment(SandboxEnvironment):
             raise ValueError("exec needs a command")
         if user == "":
             raise SandboxUserUnsupportedError("The user must not be empty")
+        bad = [k for k in (env or {}) if not _ENV_NAME_RE.match(k)]
+        if bad:
+            raise ValueError(f"Environment variable names must be shell identifiers: {bad}")
         run = await self._run(
             list(cmd),
             input=input.encode("utf-8") if isinstance(input, str) else input,
@@ -879,7 +1114,7 @@ class PlatinumSandboxEnvironment(SandboxEnvironment):
             user=self._as_user(user),
             timeout=timeout if timeout else None,
         )
-        if _NO_RUNUSER in run.stderr and run.returncode == _EXEC_FAILED:
+        if run.returncode == _EXEC_FAILED and _CANNOT_RUN_AS in run.stderr:
             raise SandboxUserUnsupportedError(run.stderr.strip())
         if _is_exec_permission_error(run.stderr, run.returncode):
             raise PermissionError(errno.EACCES, f"Permission denied: {run.stderr.strip()}", cmd[0])
@@ -900,7 +1135,8 @@ class PlatinumSandboxEnvironment(SandboxEnvironment):
         return None if user == "root" else user
 
     def _path(self, file: str) -> str:
-        return file if posixpath.isabs(file) else posixpath.join(self._working_dir, file)
+        # Normalized, as the kernel resolves it: the filesystem API refuses `..` segments.
+        return posixpath.normpath(file if posixpath.isabs(file) else posixpath.join(self._working_dir, file))
 
     async def _run(
         self,
@@ -913,71 +1149,107 @@ class PlatinumSandboxEnvironment(SandboxEnvironment):
         timeout: Optional[int],
         stdout_file: Optional[str] = None,
     ) -> _Run:
-        stdin_file: Optional[str] = None
-        if input is not None:
-            stdin_file = f"{self._scratch}/stdin-{uuid.uuid4().hex}"
-            await self._write_root(stdin_file, input, stdin_file)
-        pairs = [f"{k}={v}" for k, v in env.items()]
+        tag = uuid.uuid4().hex
+        stdin_file = f"{self._scratch}/stdin-{tag}" if input is not None else None
+        env_file = f"{self._scratch}/env-{tag}" if env else None
+        pid_file = f"{self._scratch}/pid-{tag}"
+        staged = [f for f in (stdin_file, env_file) if f is not None]
         try:
-            if timeout is not None and timeout <= _EXEC_MAX_S:
-                argv = ["/bin/sh", "-c", _EXEC_SCRIPT, _EXEC_NAME, cwd, stdin_file or "", stdout_file or "", "",
-                        user or "", *pairs, "--", *cmd]
-                return await self._run_once(argv, timeout)
-            return await self._run_managed(cwd, stdin_file, stdout_file, user, pairs, cmd, timeout)
+            if stdin_file is not None and input is not None:
+                await self._write_root(stdin_file, input, stdin_file)
+            if env_file is not None:
+                lines = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items())
+                await self._write_root(env_file, lines.encode("utf-8"), env_file)
+            # With setsid the script enforces the timeout on the command's own session, and Platinum's
+            # deadline is a backstop behind it; without, Platinum's deadline is the timeout.
+            watched = timeout is not None and self._setsid is not None
+            deadline = timeout + _DEADLINE_GRACE_S if watched and timeout is not None else timeout
+            args = [cwd, stdin_file or "", stdout_file or "", "", user or "", env_file or "",
+                    str(timeout) if watched else "", pid_file, self._setsid or "", *cmd]
+            started = time.monotonic()
+            if deadline is not None and deadline <= _EXEC_MAX_S:
+                run = await self._run_once(["/bin/sh", "-c", _EXEC_SCRIPT, _EXEC_NAME, *args], deadline, timeout,
+                                           pid_file)
+            else:
+                run = await self._run_managed(args, deadline, timeout, pid_file)
+            # Docker's rule: an exit the watcher's TERM or KILL explains, once the timeout has passed, is a timeout.
+            if (watched and timeout is not None and run.returncode in (124, 137, 143)
+                    and time.monotonic() - started >= timeout):
+                raise SandboxTimeoutError(f"Command timed out after {timeout} seconds",
+                                          truncated_output=(run.stdout + run.stderr) or None, reason="command")
+            return run
         except BaseException:
-            if stdin_file is not None:  # the script removes it once it is open; it may not have run
-                with anyio.CancelScope(shield=True):
-                    await self._remove_quietly(stdin_file)
+            # The script removes what it read once it is read; it may not have run.
+            with anyio.CancelScope(shield=True):
+                await self._remove_quietly(*staged)
             raise
 
-    async def _run_once(self, argv: List[str], timeout: int) -> _Run:
+    async def _run_once(self, argv: List[str], deadline: int, timeout: Optional[int], pid_file: str) -> _Run:
         try:
-            result = await _exec_once(self._sandbox, argv, timeout)
+            result = await _exec_once(self._sandbox, argv, deadline)
         except PlatinumTimeoutError as e:
-            raise SandboxTimeoutError(f"No answer from the Platinum sandbox within {timeout} seconds",
+            raise SandboxTimeoutError(f"No answer from the Platinum sandbox within {deadline} seconds",
                                       reason="no_response") from e
         except PlatinumError as e:
             raise _unavailable(e, self._sandbox.id) from e
+        except BaseException:
+            # The caller gave up: stop the command, which runs apart from the call.
+            with anyio.CancelScope(shield=True):
+                await self._kill_session(pid_file)
+            raise
         if result.timed_out:
+            await self._kill_session(pid_file)
             partial = result.stdout + result.stderr
-            raise SandboxTimeoutError(f"Command timed out after {timeout} seconds", truncated_output=partial or None,
-                                      reason="command")
+            raise SandboxTimeoutError(f"Command timed out after {timeout or deadline} seconds",
+                                      truncated_output=partial or None, reason="command")
         return _Run(result.stdout, result.stderr, result.returncode)
 
-    async def _run_managed(self, cwd: str, stdin_file: Optional[str], stdout_file: Optional[str],
-                           user: Optional[str], pairs: List[str], cmd: List[str], timeout: Optional[int]) -> _Run:
+    async def _run_managed(self, args: List[str], deadline: Optional[int], timeout: Optional[int],
+                           pid_file: str) -> _Run:
         """A managed process for a timeout past one exec request (or none).
         Its output goes to files in the guest, so none of it is lost to the
         process's output ring, and is read back after it exits."""
         stem = f"{self._scratch}/exec-{uuid.uuid4().hex}"
-        out, err = stdout_file or f"{stem}.out", f"{stem}.err"
-        argv = ["/bin/sh", "-c", _EXEC_SCRIPT, _EXEC_NAME, cwd, stdin_file or "", out, err, user or "", *pairs,
-                "--", *cmd]
+        out, err = args[2] or f"{stem}.out", f"{stem}.err"
+        argv = ["/bin/sh", "-c", _EXEC_SCRIPT, _EXEC_NAME, args[0], args[1], out, err, *args[4:]]
+        own_out = not args[2]
         try:
             try:
-                process = await self._sandbox.process.start(argv, timeout_ms=int(timeout * 1000) if timeout else None)
+                process = await self._sandbox.process.start(argv, timeout_ms=deadline * 1000 if deadline else None)
             except PlatinumError as e:
                 raise _unavailable(e, self._sandbox.id) from e
             try:
-                wait_ms = int((timeout + 60) * 1000) if timeout else 10 * 365 * 24 * 3600 * 1000
+                wait_ms = (deadline + 60) * 1000 if deadline else 10 * 365 * 24 * 3600 * 1000
                 process = await process.wait(timeout_ms=wait_ms)
             except BaseException:
+                # The caller gave up: stop the script and the command, which runs apart from it.
                 with anyio.CancelScope(shield=True):
                     try:
                         await process.kill()
                     except Exception as e:
                         logger.debug("Platinum sandbox %s: kill failed: %s", self._sandbox.id, e)
+                    await self._kill_session(pid_file)
                 raise
-            stdout = "" if stdout_file else await self._read_output(out)
+            stdout = await self._read_output(out) if own_out else ""
             stderr = await self._read_output(err)
         finally:
             with anyio.CancelScope(shield=True):
-                await self._remove_quietly(*([err] if stdout_file else [out, err]))
+                await self._remove_quietly(*([out, err] if own_out else [err]))
         if process.timed_out:
-            raise SandboxTimeoutError(f"Command timed out after {timeout} seconds",
+            await self._kill_session(pid_file)
+            raise SandboxTimeoutError(f"Command timed out after {timeout or deadline} seconds",
                                       truncated_output=(stdout + stderr) or None, reason="command")
         returncode = process.exit_code if process.exit_code is not None else -1
         return _Run(stdout, stderr, returncode)
+
+    async def _kill_session(self, pid_file: str) -> None:
+        """KILL the process group of a command whose call is over (best effort)."""
+        if self._setsid is None:
+            return
+        try:
+            await _exec_once(self._sandbox, ["/bin/sh", "-c", _KILL_SESSION_SCRIPT, "inspect-kill", pid_file], 10)
+        except Exception as e:
+            logger.debug("Platinum sandbox %s: stopping a command failed: %s", self._sandbox.id, e)
 
     async def _read_output(self, path: str) -> str:
         """An output file of a managed process, within Inspect's per-stream limit."""
@@ -991,6 +1263,8 @@ class PlatinumSandboxEnvironment(SandboxEnvironment):
         return data.decode("utf-8", errors="replace")
 
     async def _remove_quietly(self, *paths: str) -> None:
+        if not paths:
+            return
         try:
             await _exec_once(self._sandbox, ["/bin/rm", "-f", "--", *paths], 30)
         except Exception as e:
@@ -1008,7 +1282,7 @@ class PlatinumSandboxEnvironment(SandboxEnvironment):
             await self._write_root(path, data, file)
             return
         run = await self._run(["/bin/sh", "-c", _WRITE_AS_USER, "inspect-write", path], input=data, cwd="/", env={},
-                              user=as_user, timeout=_EXEC_MAX_S)
+                              user=as_user, timeout=_FILE_AS_USER_TIMEOUT_S)
         if run.returncode != 0:
             _raise_for_cat(run.stderr, file, as_user)
             raise RuntimeError(f"Writing {file} as {as_user} failed: {run.stderr.strip() or run.returncode}")
@@ -1048,8 +1322,8 @@ class PlatinumSandboxEnvironment(SandboxEnvironment):
         """``cat`` the file as ``user`` into a file root opened, then read that."""
         copy = f"{self._scratch}/read-{uuid.uuid4().hex}"
         try:
-            run = await self._run(["/bin/sh", "-c", _READ_AS_USER, "inspect-read", path], input=None, cwd="/", env={},
-                                  user=user, timeout=_EXEC_MAX_S, stdout_file=copy)
+            run = await self._run(["/bin/sh", "-c", _READ_AS_USER, "inspect-read", path, str(limit + 1)], input=None,
+                                  cwd="/", env={}, user=user, timeout=_FILE_AS_USER_TIMEOUT_S, stdout_file=copy)
             if run.returncode != 0:
                 _raise_for_cat(run.stderr, file, user)
                 raise RuntimeError(f"Reading {file} as {user} failed: {run.stderr.strip() or run.returncode}")

@@ -277,8 +277,11 @@ With no config a sample boots `pt-base`. `PlatinumSandboxEnvironmentConfig` name
 file maps its `image`, its `build` Dockerfile (translated into template steps: `FROM`,
 `RUN`, `ENV`, `ARG`, `WORKDIR`, `USER`, `COPY`/`ADD` of local files up to 256 KiB),
 `user`, `working_dir`, `environment`, `cpus`/`mem_limit` and `network_mode: none`, and
-an `x-platinum` block sets any config field. A timeout up to 80 s is one exec request;
-a longer one, or none, runs as a managed process. `user=` switches with `runuser`.
+an `x-platinum` block sets any config field (a base image's own `USER`, `WORKDIR` and
+`ENTRYPOINT` are not applied). Each command runs in a session of its own, so what it starts
+in the background (Inspect's tools server) outlives the call, as with Docker, and a timeout
+stops its process group. A timeout up to 70 s is one exec request; a longer one, or none,
+runs as a managed process. `user=` switches with `runuser` (a name) or `setpriv` (a UID).
 It passes Inspect's provider self-check (`tests/live/test_inspect_ai_self_check.py`).
 `import platinum` does not import `inspect_ai`.
 

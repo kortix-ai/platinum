@@ -198,6 +198,41 @@ def test_a_restarted_interpreter_gets_its_tools_back(fake: FakePlatinum) -> None
     assert ex("x").output == "3"
 
 
+def test_a_step_still_running_is_stopped_and_the_tools_come_back(fake: FakePlatinum) -> None:
+    ex = executor(fake)
+    ex.send_tools({"final_answer": FinalAnswerTool()})
+    ex("x = 1")
+    fake.cell_hook = lambda code: ({"timed_out": True, "exception": {"name": "ContextBusy", "value": "busy",
+                                                                     "traceback": ""}} if "busy" in code else None)
+    with pytest.raises(AgentError, match="did not run"):
+        ex("print('busy')")
+    fake.cell_hook = None
+    assert any(c.get("reset") for c in fake.cells[-3:])  # the stuck interpreter was replaced
+    assert "final_answer" in fake.contexts["smolagents"] and "x" not in fake.contexts["smolagents"]
+
+
+def test_the_value_is_the_last_expression_not_a_figure(fake: FakePlatinum) -> None:
+    import base64
+    import io as _io
+
+    import PIL.Image
+
+    buf = _io.BytesIO()
+    PIL.Image.new("RGB", (2, 2)).save(buf, format="PNG")
+    png = base64.b64encode(buf.getvalue()).decode()
+    figure = {"type": "image/png", "data": png}
+    ex = executor(fake)
+    replies = {
+        "a": [figure, {"type": "text/plain", "data": "3"}],
+        "b": [figure, {"type": "image/png", "data": png}, {"type": "text/plain", "data": "<PIL.Image.Image ...>"}],
+        "c": [figure],
+    }
+    fake.cell_hook = lambda code: {"results": replies[code]} if code in replies else None
+    assert ex("a").output == "3"
+    assert isinstance(ex("b").output, PIL.Image.Image)
+    assert ex("c").output is None
+
+
 def test_a_cell_over_the_context_limit_goes_through_a_file(fake: FakePlatinum) -> None:
     ex = executor(fake)
     big = "s = " + repr("a" * 100_000) + "\nlen(s)"

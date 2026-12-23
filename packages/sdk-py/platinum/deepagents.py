@@ -924,6 +924,23 @@ def _cli_env(name: str) -> Optional[str]:
     return cast(Optional[str], resolve_env_var(name))
 
 
+def _cli_working_dir() -> str:
+    """Where the CLI tells the agent its tools run: a config file's ``working_dir``
+    for ``platinum``, else :data:`CLI_WORKDIR`."""
+    try:
+        from deepagents_code.integrations.sandbox_registry import (  # type: ignore[import-not-found, unused-ignore]
+            SandboxRegistry,
+        )
+    except ImportError:
+        return CLI_WORKDIR
+    try:
+        working_dir = getattr(SandboxRegistry.load().get_metadata("platinum"), "working_dir", None)
+    except Exception as e:  # a broken config is the CLI's to report
+        logger.debug("deepagents CLI registry: %s", e)
+        return CLI_WORKDIR
+    return working_dir if isinstance(working_dir, str) and working_dir.startswith("/") else CLI_WORKDIR
+
+
 class PlatinumSandboxProvider(_CliProviderBase):
     """The ``platinum`` sandbox provider of the Deep Agents CLI.
 
@@ -937,7 +954,15 @@ class PlatinumSandboxProvider(_CliProviderBase):
     The key and the API come from ``PT_TOKEN`` and ``PT_API_URL`` (or their
     ``DEEPAGENTS_CODE_`` variants). ``get_or_create`` takes the create options
     of :meth:`PlatinumSandbox.create` (``template``, ``cpu``, ``ram_mb``,
-    ``region``, ...), which a config file can set as provider ``params``.
+    ``region``, ...). To set them in ``~/.deepagents/config.toml``, declare the
+    provider there, which then takes the place of the entry point::
+
+        [sandboxes.providers.platinum]
+        class_path = "platinum.deepagents:PlatinumSandboxProvider"
+        working_dir = "/workspace"          # optional; commands run where the CLI says they do
+        [sandboxes.providers.platinum.params]
+        template = "my-template"
+        cpu = 2
     """
 
     def __init__(self) -> None:
@@ -982,13 +1007,12 @@ class PlatinumSandboxProvider(_CliProviderBase):
             raise ValueError(f"Received unsupported arguments: {unknown}")
         backend_options = {k: v for k, v in kwargs.items() if k in _CLI_BACKEND_OPTIONS}
         create_options = {k: v for k, v in kwargs.items() if k in _CLI_CREATE_OPTIONS}
+        workdir = _cli_working_dir()
         if sandbox_id:
             if create_options:
                 raise ValueError(f"{sorted(create_options)} cannot be combined with sandbox_id")
-            return PlatinumSandbox.connect(
-                sandbox_id, client=self._platinum(), workdir=CLI_WORKDIR, **backend_options
-            )
-        return PlatinumSandbox.create(client=self._platinum(), workdir=CLI_WORKDIR, **backend_options, **create_options)
+            return PlatinumSandbox.connect(sandbox_id, client=self._platinum(), workdir=workdir, **backend_options)
+        return PlatinumSandbox.create(client=self._platinum(), workdir=workdir, **backend_options, **create_options)
 
     def delete(self, *, sandbox_id: str, **kwargs: Any) -> None:
         """Delete the sandbox. One that is already gone is not an error."""

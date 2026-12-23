@@ -10,6 +10,7 @@ sends and how it reads the answer. Skipped when inspect-ai is not installed.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -76,6 +77,9 @@ class FakePlatinum:
             out, err = proc.communicate()
             return {"ok": False, "stdout": out.decode(), "stderr": err.decode(), "exit_code": -1,
                     "error": "timeout", "timed_out": True}
+        # As Platinum does: the call's process group is stopped when the call returns.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
         result: dict[str, Any] = {"ok": True, "exit_code": proc.returncode}
         if out:
             result["stdout"] = out.decode()
@@ -291,6 +295,62 @@ def test_a_dockerfile_becomes_template_steps(tmp_path: Path) -> None:
         pia._resolve_config(str(tmp_path / "Dockerfile"))
 
 
+def test_dockerfile_variables_follow_buildkit(tmp_path: Path) -> None:
+    (tmp_path / "Dockerfile").write_text(
+        "ARG PYV\n"
+        "FROM python:${PYV:-3.12}-slim\n"
+        "ARG TARGETARCH\n"
+        "ARG EMPTY=\n"
+        "ENV MODE=${MODE:-production} ARCH=$TARGETARCH DASH=${EMPTY-unset} PLUS=${MODE:+on} LITERAL=\\$HOME\n"
+    )
+    template = pia._resolve_config(str(tmp_path / "Dockerfile")).create["image"]
+    assert template.base == "python:3.12-slim"
+    assert {s["key"]: s["value"] for s in template.steps} == {
+        "MODE": "production", "ARCH": "amd64", "DASH": "", "PLUS": "on", "LITERAL": "$HOME"}
+    assert pia._template_from_dockerfile(tmp_path / "Dockerfile", tmp_path, {"PYV": "3.13"})[0].base == "python:3.13-slim"
+    (tmp_path / "Dockerfile").write_text("FROM python:3.12\nENV A=${B#prefix}\n")
+    with pytest.raises(ValueError, match="not supported"):
+        pia._resolve_config(str(tmp_path / "Dockerfile"))
+
+
+def test_copy_keeps_to_the_context_and_dockerignore(tmp_path: Path) -> None:
+    ctx = tmp_path / "ctx"
+    (ctx / "app" / "secrets").mkdir(parents=True)
+    (ctx / "app" / "main.py").write_text("print(1)\n")
+    (ctx / "app" / ".env").write_text("TOKEN=abc\n")
+    (ctx / "app" / "secrets" / "flag.txt").write_text("flag{x}\n")
+    (ctx / "app" / "secrets" / "keep.txt").write_text("public\n")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("SECRET=hunter2\n")
+    (ctx / "app" / "link").symlink_to(outside)
+    (ctx / "toplink").symlink_to(outside)
+    (ctx / ".dockerignore").write_text("**/.env\napp/secrets\n!app/secrets/keep.txt\n")
+    (ctx / "Dockerfile").write_text("FROM python:3.12-slim\nCOPY app /srv/app\n")
+    template = pia._resolve_config(str(ctx / "Dockerfile")).create["image"]
+    copies = {s["dst"]: s for s in template.steps if s["op"] == "copy"}
+    assert sorted(copies) == ["/srv/app/main.py", "/srv/app/secrets/keep.txt"]
+    links = [s["cmd"] for s in template.steps if s["op"] == "run"]
+    assert links == ["mkdir -p /srv/app && ln -sfn " + str(outside) + " /srv/app/link"]  # a link, not the bytes
+    assert all("hunter2" not in json.dumps(s) and "abc" not in json.dumps(s) for s in template.steps)
+    (ctx / "Dockerfile").write_text("FROM python:3.12-slim\nCOPY toplink /srv/x\n")
+    with pytest.raises(ValueError, match="outside the build context"):
+        pia._resolve_config(str(ctx / "Dockerfile"))
+    (ctx / "Dockerfile").write_text("FROM python:3.12-slim\nCOPY app/.env /srv/x\n")
+    with pytest.raises(FileNotFoundError, match="dockerignore"):
+        pia._resolve_config(str(ctx / "Dockerfile"))
+
+
+def test_copy_after_a_user_switch_places_files_as_root(tmp_path: Path) -> None:
+    (tmp_path / "task.py").write_text("print(1)\n")
+    (tmp_path / "Dockerfile").write_text(
+        "FROM python:3.12-slim\nRUN useradd -m agent\nUSER agent:agent\nWORKDIR /home/agent\nCOPY task.py .\n")
+    spec = pia._resolve_config(str(tmp_path / "Dockerfile"))
+    ops = [(s["op"], s.get("user") or s.get("dst") or s.get("path")) for s in spec.create["image"].steps][1:]
+    assert ops == [("user", "agent:agent"), ("workdir", "/home/agent"), ("user", "root"),
+                   ("copy", "/home/agent/task.py"), ("user", "agent:agent")]
+    assert (spec.user, spec.working_dir) == ("agent:agent", "/home/agent")
+
+
 # ── lifecycle ────────────────────────────────────────────────────────────
 
 
@@ -310,23 +370,32 @@ def test_a_sample_gets_its_own_sandbox_and_cleanup_deletes_it(fake: FakePlatinum
     run(main)
 
 
-def test_an_interrupted_sample_is_deleted_by_task_cleanup(fake: FakePlatinum, tmp_path: Path) -> None:
+def test_interrupted_samples_and_unanswered_creates_are_deleted(fake: FakePlatinum, tmp_path: Path) -> None:
     async def main() -> None:
         _env1, envs = await _env(fake, tmp_path)
+        # Inspect calls a sample whose setup failed "interrupted": it is deleted all the same.
         await PlatinumSandboxEnvironment.sample_cleanup("t", None, envs, True)
-        assert len(fake.live()) == 1
-        await PlatinumSandboxEnvironment.task_cleanup("t", None, True)
         assert fake.live() == []
+        # A create whose answer never came made a sandbox only its run tag names: task cleanup finds it.
+        async with fake.client() as c:
+            orphan = await c.sandboxes.create(template="pt-base", metadata={"inspect_run_id": pia._run_id.get()})
+            other_run = await c.sandboxes.create(template="pt-base", metadata={"inspect_run_id": "another-run"})
+        await PlatinumSandboxEnvironment.task_cleanup("t", None, True)
+        assert fake.live() == [other_run.id] and orphan.id not in fake.live()
 
     run(main)
 
 
-def test_cli_cleanup_deletes_only_what_inspect_made(fake: FakePlatinum, tmp_path: Path) -> None:
+def test_cli_cleanup_deletes_only_what_inspect_made_here(fake: FakePlatinum, tmp_path: Path) -> None:
     async def main() -> None:
         await _env(fake, tmp_path)
         async with fake.client() as c:
             other = await c.sandboxes.create(template="pt-base", name="keep-me")
+            colleague = await c.sandboxes.create(template="pt-base", metadata={
+                "created_by": "inspect-ai", "inspect_owner": "someone-else"})
         await PlatinumSandboxEnvironment.cli_cleanup(None)
+        assert sorted(fake.live()) == sorted([other.id, colleague.id])
+        await PlatinumSandboxEnvironment.cli_cleanup(colleague.id)
         assert fake.live() == [other.id]
 
     run(main)
@@ -338,12 +407,14 @@ def test_cli_cleanup_deletes_only_what_inspect_made(fake: FakePlatinum, tmp_path
 def test_exec_runs_in_the_working_directory_with_env_and_input(fake: FakePlatinum, tmp_path: Path) -> None:
     async def main() -> None:
         env, _ = await _env(fake, tmp_path)
-        r = await env.exec(["sh", "-c", "pwd; echo $GREETING; cat; echo err >&2; exit 3"], input="from stdin\n",
-                           env={"GREETING": "hi there"}, timeout=10)
+        cmd = ["sh", "-c", "pwd; echo $GREETING; cat; echo err >&2; exit 3"]
+        r = await env.exec(cmd, input="from stdin\n", env={"GREETING": "hi there"}, timeout=10)
         assert (r.success, r.returncode, r.stdout, r.stderr) == (False, 3, f"{tmp_path}\nhi there\nfrom stdin\n", "err\n")
         argv = fake.calls("POST", "/exec")[-1][3]["cmd"]
-        assert argv[:3] == ["/bin/sh", "-c", pia._EXEC_SCRIPT] and argv[-5:-3] == ["GREETING=hi there", "--"]
-        stdin_file = argv[5]
+        assert argv[:3] == ["/bin/sh", "-c", pia._EXEC_SCRIPT] and argv[13:] == cmd
+        assert not any("hi there" in a for a in argv)  # values travel in a root-only file, never in argv
+        env_file, stdin_file = argv[9], argv[5]
+        assert env_file.startswith(env._scratch + "/env-") and not Path(env_file).exists()
         assert stdin_file.startswith(env._scratch + "/stdin-") and not Path(stdin_file).exists()
         assert Path(env._scratch).stat().st_mode & 0o777 == 0o700  # no other user reads what waits there
         (tmp_path / "sub").mkdir()
@@ -357,10 +428,12 @@ def test_exec_runs_in_the_working_directory_with_env_and_input(fake: FakePlatinu
 def test_exec_timeouts_pick_the_route_and_raise(fake: FakePlatinum, tmp_path: Path) -> None:
     async def main() -> None:
         env, _ = await _env(fake, tmp_path)
-        assert (await env.exec(["echo", "one"], timeout=80)).stdout == "one\n"
-        assert fake.calls("POST", "/exec")[-1][3]["timeout_ms"] == 80_000
+        # the script enforces the timeout; Platinum's deadline is 10 s behind it, up to one exec request's 80
+        assert (await env.exec(["echo", "one"], timeout=70)).stdout == "one\n"
+        sent = fake.calls("POST", "/exec")[-1][3]
+        assert (sent["timeout_ms"], sent["cmd"][10]) == (80_000, "70")
         # past one exec request, or none: a managed process whose output comes back from files
-        r = await env.exec(["sh", "-c", "echo out; echo err >&2"], timeout=81)
+        r = await env.exec(["sh", "-c", "echo out; echo err >&2"], timeout=71)
         assert (r.stdout, r.stderr) == ("out\n", "err\n")
         start = fake.calls("POST", "/processes")[-1][3]
         assert start["timeout_ms"] == 81_000
@@ -384,7 +457,48 @@ def test_exec_reports_signals_and_unexecutable_commands_as_docker_does(fake: Fak
         with pytest.raises(PermissionError):
             await env.exec([str(tmp_path / "data.txt")], timeout=10)
         r = await env.exec(["definitely-not-a-command-xyz"], timeout=10)
-        assert r.returncode == 127 and "not found" in r.stderr
+        assert r.returncode == 127 and "definitely-not-a-command-xyz" in r.stderr  # a result, not an exception
+
+    run(main)
+
+
+def test_a_background_server_outlives_its_command_and_a_timeout_stops_the_group(
+        fake: FakePlatinum, tmp_path: Path) -> None:
+    def alive(token: str) -> bool:  # a `sleep` process with this argument (not a shell whose argv mentions it)
+        rows = subprocess.run(["ps", "-eo", "comm=,args="], capture_output=True, text=True).stdout.splitlines()
+        return any(row.split(None, 1)[0] == "sleep" and row.rstrip().endswith(token) for row in rows if row.strip())
+
+    async def main() -> None:
+        env, _ = await _env(fake, tmp_path)
+        assert env._setsid is not None  # this machine has util-linux
+        # Inspect's tools server starts this way, and must outlive the call that started it.
+        r = await env.exec(["sh", "-c", "sleep 31.731 >/dev/null 2>&1 & echo $!"], timeout=10)
+        server = int(r.stdout)
+        try:
+            assert alive("sleep 31.731")
+        finally:
+            os.kill(server, signal.SIGKILL)
+        with pytest.raises(SandboxTimeoutError):
+            await env.exec(["sh", "-c", "sleep 31.732 & sleep 31.733"], timeout=1)
+        await anyio.sleep(0.5)
+        assert not alive("sleep 31.732") and not alive("sleep 31.733")
+        # a command's own exit 124 and a fast SIGTERM death are not timeouts
+        assert (await env.exec(["sh", "-c", "exit 124"], timeout=30)).returncode == 124
+        assert (await env.exec(["sh", "-c", "kill -TERM $$"], timeout=30)).returncode == 143
+
+    run(main)
+
+
+def test_numeric_and_group_users_switch_with_setpriv_and_runuser(fake: FakePlatinum, tmp_path: Path) -> None:
+    async def main() -> None:
+        env, _ = await _env(fake, tmp_path)
+        # As root these switch; elsewhere the tool says it may not, which still shows which one ran.
+        r = await env.exec(["id", "-u"], user="1000", timeout=10)
+        assert r.stdout == "1000\n" or "setpriv" in r.stderr, r
+        r = await env.exec(["id", "-un"], user="nobody:nogroup", timeout=10)
+        assert r.stdout == "nobody\n" or "runuser" in r.stderr, r
+        with pytest.raises(ValueError, match="identifiers"):
+            await env.exec(["true"], env={"BAD-NAME": "x"}, timeout=10)
 
     run(main)
 
@@ -413,7 +527,7 @@ def test_exec_as_another_user_goes_through_runuser(fake: FakePlatinum, tmp_path:
             if user == "ghost":
                 return {"ok": True, "stderr": "runuser: user ghost does not exist\n", "exit_code": 1}
             if user == "bare":
-                return {"ok": True, "stderr": f"{pia._EXEC_NAME}: cannot run as bare: {pia._NO_RUNUSER} (util-linux)\n",
+                return {"ok": True, "stderr": f"{pia._CANNOT_RUN_AS}bare: the image has no runuser (util-linux)\n",
                         "exit_code": 125}
             return {"ok": True, "stdout": f"{user}\n", "exit_code": 0}
         return None
@@ -482,11 +596,13 @@ def test_files_as_another_user_run_cat_as_that_user(fake: FakePlatinum, tmp_path
     def hook(argv: list[str]) -> Optional[dict[str, Any]]:
         if argv[:3] != ["/bin/sh", "-c", pia._EXEC_SCRIPT] or argv[8] != "agent":
             return None
-        command = argv[argv.index("--") + 1:]
+        command = argv[13:]
         if command[2] == pia._READ_AS_USER:
-            if command[-1].endswith("secret"):
-                return {"ok": True, "stderr": f"cat: {command[-1]}: Permission denied\n", "exit_code": 1}
-            Path(argv[6]).write_bytes(Path(command[-1]).read_bytes())  # stdout went to the file root opened
+            path, most = command[4], int(command[5])
+            if path.endswith("secret"):
+                return {"ok": True, "stderr": f"head: cannot open '{path}' for reading: Permission denied\n",
+                        "exit_code": 1}
+            Path(argv[6]).write_bytes(Path(path).read_bytes()[:most])  # stdout went to the file root opened
             return {"ok": True, "exit_code": 0}
         if command[2] == pia._WRITE_AS_USER:
             if command[-1].endswith("secret"):

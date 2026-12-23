@@ -53,6 +53,10 @@ def probe() -> Solver:
         except SandboxTimeoutError as e:
             PROBE["timeout"] = {"raised": True, "reason": e.reason, "kept": e.truncated_output == "early\n",
                                 "seconds": round(time.monotonic() - t0, 2)}
+        # exec_remote goes through Inspect's tools server, which a call starts in the background and
+        # which has to outlive that call (Platinum stops a call's process group when it returns).
+        r = await sandbox().exec_remote(["sh", "-c", "echo remote; echo err >&2; exit 5"], stream=False)
+        PROBE["exec_remote"] = {"stdout": r.stdout, "returncode": r.returncode}
         await env.write_file("data/blob.bin", b"\xc3\x28giga")
         PROBE["binary_round_trip"] = await env.read_file("data/blob.bin", text=False) == b"\xc3\x28giga"
         try:
@@ -79,13 +83,13 @@ def main() -> dict[str, Any]:
         scorer=includes(),
         sandbox=("platinum", config),
     )
-    with tempfile.TemporaryDirectory() as logs:
+    with tempfile.TemporaryDirectory() as logs:  # the log's samples are read from it, so read them in here
         log = eval(task, model=model, log_dir=logs, display="none")[0]
-    out: dict[str, Any] = {"status": log.status, "error": str(log.error)[:300] if log.error else None, **PROBE}
-    if log.samples:
-        sample = log.samples[0]
-        out["score"] = sample.scores["includes"].value if sample.scores else None
-        out["tool_outputs"] = [m.text for m in sample.messages if m.role == "tool"]
+        out: dict[str, Any] = {"status": log.status, "error": str(log.error)[:300] if log.error else None, **PROBE}
+        if log.samples:
+            sample = log.samples[0]
+            out["score"] = sample.scores["includes"].value if sample.scores else None
+            out["tool_outputs"] = [m.text for m in sample.messages if m.role == "tool"]
     if PROBE.get("id"):
         client = Platinum(token=os.environ["GIGA_KEY"], api_url=os.environ["GIGA_API"])
         try:

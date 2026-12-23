@@ -55,7 +55,9 @@ sandbox = SandboxEnvironmentSpec(
 )
 ```
 
-A Dockerfile becomes template steps: `FROM`, `RUN`, `ENV`, `ARG`, `WORKDIR`, `USER`, and `COPY` or `ADD` of local files up to 256 KiB each. A multi-stage build is refused.
+A Dockerfile becomes template steps: `FROM`, `RUN`, `ENV`, `ARG`, `WORKDIR`, `USER`, and `COPY` or `ADD` of local files up to 256 KiB each, minus what `.dockerignore` leaves out. A multi-stage build is refused.
+
+Commands run as root in `/` unless you set `user` and `working_dir`. A Dockerfile's last `USER` and `WORKDIR` set them for you. The `USER`, `WORKDIR` and `ENTRYPOINT` built into a base image are not applied.
 
 ## Use a compose file
 
@@ -78,7 +80,7 @@ Set `allow_internet_access=False`, or `network_mode: none` in compose. The sandb
 
 ## Clean up
 
-Delete every sandbox Inspect made, found by its `created_by: inspect-ai` metadata.
+Delete every sandbox Inspect made from this machine and user.
 
 ```bash
 inspect sandbox cleanup platinum
@@ -89,9 +91,10 @@ inspect sandbox cleanup platinum sbx_01K...
 
 | Behavior | Detail |
 | --- | --- |
-| A command up to 80 s | One exec request |
+| A command up to 70 s | One exec request |
 | A longer command, or none | A managed process, its output read back from files |
-| Users | `user=` runs the command with `runuser`, which the image needs |
+| A timeout | Stops the command's process group. What it started in the background otherwise keeps running, as with Docker. |
+| Users | A name or `name:group` switches with `runuser`, a UID or `uid:gid` with `setpriv`. The image needs util-linux. |
 | Services | One per sample |
 
 ## See also

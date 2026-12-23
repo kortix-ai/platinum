@@ -185,7 +185,7 @@ class PlatinumExecutor(RemotePythonExecutor):  # type: ignore[misc, unused-ignor
         if result.context_started and self._context_started:
             # The interpreter restarted (the sandbox booted cold, or the code killed it): the code
             # above ran without the tools and variables. Put them back and say so.
-            self._replay_setup()
+            self._restart_context()
             raise AgentError(
                 "The Python interpreter in the sandbox restarted, so variables from earlier steps are gone. "
                 "The tools are defined again. Run the code again.",
@@ -199,10 +199,19 @@ class PlatinumExecutor(RemotePythonExecutor):  # type: ignore[misc, unused-ignor
         if exception and exception.get("name") == "ContextLost":
             # The code ended the interpreter (os._exit, a crash, out of memory). The next cell
             # starts a fresh one: put the tools and variables back now, and say what was lost.
-            self._replay_setup()
+            self._restart_context()
             raise AgentError(
                 f"{logs}\nThe Python interpreter exited while running this code, so variables from earlier "
                 "steps are gone. The tools are defined again.",
+                self.logger,
+            )
+        if exception and exception.get("name") == "ContextBusy":
+            # An earlier step ignored its interrupt and still runs, so this one never started. Stop it.
+            self._restart_context()
+            raise AgentError(
+                "An earlier step was still running, so this code did not run. The Python interpreter was "
+                "restarted: variables from earlier steps are gone, and the tools are defined again. "
+                "Run the code again.",
                 self.logger,
             )
         if result.timed_out:
@@ -294,6 +303,15 @@ class PlatinumExecutor(RemotePythonExecutor):  # type: ignore[misc, unused-ignor
             code = _FILE_CELL.format(path=path)
         return self.sandbox.run_code(code, timeout_ms=timeout_ms, context=self.context, reset=reset)
 
+    def _restart_context(self) -> None:
+        """A fresh interpreter, with what send_tools and send_variables ran replayed in it."""
+        if self._setup:
+            self._replay_setup()  # its first cell resets the context
+        else:
+            self.sandbox.run_code("pass", timeout_ms=int((self.timeout + _CONTEXT_GRACE_S) * 1000),
+                                  context=self.context, reset=True)
+            self._context_started = True
+
     def _replay_setup(self) -> None:
         """Run what send_tools and send_variables ran, in a fresh interpreter.
         With nothing to replay, the next cell starts the interpreter itself."""
@@ -331,18 +349,24 @@ class PlatinumExecutor(RemotePythonExecutor):  # type: ignore[misc, unused-ignor
 
 
 def _main_result(results: Optional[List[dict[str, str]]]) -> Any:
-    """The cell's value: a PIL image for an image, else its text form; None when there is none."""
+    """The value of the cell's last expression, as the remote executors return it:
+    its text form, or a PIL image when the value is one. Figures the cell left
+    open come first in ``results`` and are not the value; with no value, None."""
     if not results:
         return None
-    for item in results:
-        if item.get("type") == "image/png":
-            try:
-                import PIL.Image
+    plain = [i for i, item in enumerate(results) if item.get("type") == "text/plain"]
+    if not plain:
+        return None
+    last = plain[-1]
+    text = results[last].get("data")
+    if isinstance(text, str) and text.startswith("<PIL."):
+        # The value's own PNG sits in its bundle, just before its text form.
+        for item in reversed(results[:last]):
+            if item.get("type") == "image/png":
+                try:
+                    import PIL.Image
 
-                return PIL.Image.open(io.BytesIO(base64.b64decode(item["data"])))
-            except Exception:
-                continue
-    for item in results:
-        if item.get("type") == "text/plain":
-            return item.get("data")
-    return results[0].get("data")
+                    return PIL.Image.open(io.BytesIO(base64.b64decode(item["data"])))
+                except Exception:
+                    break
+    return text

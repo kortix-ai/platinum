@@ -42,6 +42,7 @@ executor = PlatinumExecutor(additional_imports=["numpy", "pandas"], cpu=2, ram_m
 | The code raises | The error, its traceback and the output before it |
 | A step runs past `timeout` (30 s by default, up to 75 s) | That the step was interrupted. The interpreter keeps its state. |
 | The interpreter exits | That earlier variables are gone. The tools are defined again. |
+| A step still runs past its interrupt | That the next step did not run. The interpreter restarts with the tools defined again. |
 
 A failure of Platinum itself, such as a missing key or a deleted sandbox, stops the run.
 

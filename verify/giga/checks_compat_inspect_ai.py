@@ -1,7 +1,8 @@
 """The Inspect AI sandbox provider (packages/sdk-py/platinum/inspect_ai.py), driven the way a user drives it: an
 Inspect eval with sandbox="platinum" whose sample sandbox the provider creates, runs the agent's bash tool in, and
 deletes. Before the agent runs, a solver drives the provider directly: exec with stdin, env and an exit code, a
-timeout past one exec request (a managed process), a 2 s timeout, a binary file round trip, a missing file.
+timeout past one exec request (a managed process), a 2 s timeout, exec_remote (through Inspect's tools server,
+which must outlive the call that starts it), a binary file round trip, a missing file.
 
 The SDK lives outside the repo in its own venv, apart from /opt/giga-sdk/py (its dependencies differ from the
 Daytona and E2B SDKs'). Every package is pinned with a hash, so nothing resolves at install time:
@@ -54,6 +55,9 @@ def flow_errors(r: dict) -> list[str]:
     to = r.get("timeout") or {}
     if not to.get("raised") or to.get("reason") != "command" or not to.get("kept") or not 1.5 <= float(to.get("seconds") or 0) < 9:
         errs.append(f"a 2 s timeout on `sleep 10`: wanted SandboxTimeoutError (command) with the early output, got {to}")
+    er = r.get("exec_remote") or {}
+    if er.get("returncode") != 5 or er.get("stdout") != "remote\n":
+        errs.append(f"exec_remote (Inspect's tools server, started in the background): wanted 'remote' and exit 5, got {er}")
     if r.get("binary_round_trip") is not True or r.get("missing") != "FileNotFoundError":
         errs.append(f"file operations: binary round trip {r.get('binary_round_trip')}, missing file {r.get('missing')}")
     tools = " ".join(r.get("tool_outputs") or [])
