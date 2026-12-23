@@ -46,12 +46,12 @@ def cli_extension(ctx):
         try:
             if eid not in [r["id"] for r in _json(ctx, cli, "extension", "list", "--limit", "200")["rows"]]:
                 raise Fail(f"the list has no {eid} after its upload")
-            code, _, err = _pt(ctx, cli, "extension", "rm", eid, "--forse")
+            code, _, err = _pt(ctx, cli, "extension", "rm", eid, "--yes", "--forse")
             if not code or "unknown flag --forse" not in err:
                 raise Fail(f"rm with an unknown flag exited {code}: {err[:200]}")
             if _json(ctx, cli, "extension", "get", eid).get("name") != name:
                 raise Fail(f"get does not show the name {name}")
-            _json(ctx, cli, "extension", "rm", eid)
+            _json(ctx, cli, "extension", "rm", eid, "--yes")
             if ctx.req("GET", f"/v1/browsers/extensions/{eid}")[0] != 404:
                 raise Fail(f"{eid} is still there after rm")
             ctx.metric("cli_extension_commands_worked", 4)
