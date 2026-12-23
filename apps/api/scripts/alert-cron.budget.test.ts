@@ -10,7 +10,7 @@ const cfg: Config = {
   stuckProvisioningMin: 3, stuckStoppingMin: 2, hostSilentMin: 3, queueBacklogMin: 2,
   failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20,
   denialWindowMin: 10, denialCountThreshold: 1,
-  ramAllocRatio: 0.8, boxCpu: 16, boxRamMb: 65536, boxDiskGb: 100, guestDiskFullPct: 95, guestDiskFullMin: 10, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
+  ramAllocRatio: 0.8, boxCpu: 16, boxRamMb: 65536, boxDiskGb: 100, guestDiskFullPct: 95, guestDiskFullMin: 10, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, runnerWebhookSilentCheckEnabled: true, webhookUrl: '',
   volApi: { windowMin: 10, s3ErrPct: 5, s3MinRequests: 20, s3P95Ms: 2000, s3MinLatency: 20, sfsFailPct: 5, sfsBusyPct: 10, sfsMinCalls: 20 },
   sharedfsKvCommitMs: 100, sharedfsKvGrvMs: 50,
   buildWindowMin: 30, buildFailThreshold: 1,
