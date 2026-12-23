@@ -2,15 +2,15 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-org-rename",
   "pr": 4872,
-  "commit": "c669b6335c787ed004b0e872c9321f6caccf31df",
-  "claim": "pt org rename renames the organization the key acts in and says which: 1 of 1 rename worked against a local API, where the CLI before it has no such command.",
+  "commit": "568e6a2160985f6a92c8255da568805e166b4089",
+  "claim": "pt org rename renames the organization the key acts in and says which: 2 of 2 renames worked against a local API, where the CLI before it has no such command.",
   "metrics": [
     {
       "name": "organizations renamed with pt org rename",
       "unit": "renames",
       "before": 0,
-      "after": 1,
-      "n": 1,
+      "after": 2,
+      "n": 2,
       "where": "local",
       "source": "cli_org_renames of auth.cli_org_rename against a local API on a throwaway database; before is packages/cli/src of the PR below with the same check: unknown command \"rename\""
     }
@@ -30,16 +30,24 @@
       "command": "cd packages/cli && bun test --timeout 60000 test/org.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 93c916148: 8 pass, 2 fail"
+      "without_change": "with packages/cli/src of 93c916148: 8 pass, 2 fail; with that of 8c47ee9b2 the help does not say how to give a name that starts with a dash"
+    },
+    {
+      "id": "verify/giga/test_cli_org.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_cli_org",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the live check of 6f8f24b0b: 1 pass, 5 fail; an organization named -Acme stayed renamed and the check passed"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "c669b6335c787ed004b0e872c9321f6caccf31df",
+      "commit": "568e6a2160985f6a92c8255da568805e166b4089",
       "result": "pass",
-      "detail": "auth.cli_org_rename passed with this commit's CLI against this commit's API on one machine, not a deployed one: a mistyped line renamed nothing, the rename named the old name, the new name and the id, and the old name was put back.",
-      "source": "cd verify/giga && python3 giga.py run --target local --check auth.cli_org_rename, run 20261223T114105-5a63bc"
+      "detail": "auth.cli_org_rename passed with this commit's CLI against this commit's API on one machine, not a deployed one: a mistyped line renamed nothing, two renames, one to a name that starts with a dash, named the old name, the new name and the id, and the old name was put back through the API. It also passed for an organization named -Acme (run 20261223T121756-c90bbe).",
+      "source": "cd verify/giga && python3 giga.py run --target local --check auth.cli_org_rename, run 20261223T121754-047a6a"
     }
   ],
   "not_measured": [
