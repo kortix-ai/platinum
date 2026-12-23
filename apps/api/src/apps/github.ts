@@ -19,7 +19,7 @@ export function githubAppConfigured(): boolean {
 }
 export function githubAppSlug(): string { return cfgString(K.GITHUB_APP_SLUG); }
 
-const callGitHub = (path: string, token: string, opts: { method?: string; body?: any } = {}): Promise<any> =>
+const callGitHub = (path: string, token: string, opts: { method?: string; body?: any; onResponse?: (h: Headers) => void } = {}): Promise<any> =>
   callGitHubAs(path, token, { ...opts, userAgent: UA });
 
 function githubAppJwt(): string {
@@ -82,21 +82,55 @@ function mapRepo(x: any): RepoRef {
 }
 
 const REPOS_PER_PAGE = 100;
-/** At most 1000 repositories: each page is a call the picker waits for. */
-const MAX_REPO_PAGES = 10;
-// List the repositories a connection can reach (for the repo picker).
-export async function connectionRepos(conn: Conn): Promise<RepoRef[]> {
+/** The pages one search request reads; the caller asks for the ones after them. */
+const SEARCH_PAGES = 10;
+/** How long a page is reused: a search reads every page, and each letter typed is a search. */
+const PAGE_MS = 60_000;
+/** At most 50,000 repositories over all connections. */
+const MAX_PAGES_KEPT = 500;
+
+/** `last`: the number of the listing's last page, or of a later page when GitHub does not say how many there are. */
+type RepoPage = { repos: RepoRef[]; last: number };
+const kept = new Map<string, { until: number; page: Promise<RepoPage> }>();
+
+async function readRepoPage(conn: Conn, page: number): Promise<RepoPage> {
   const token = await connectionToken(conn);
   const app = conn.kind === 'github_app_installation';
   const path = app ? '/installation/repositories?' : '/user/repos?sort=updated&visibility=all&';
-  const out: RepoRef[] = [];
-  for (let page = 1; page <= MAX_REPO_PAGES; page++) {
-    const r = await callGitHub(`${path}per_page=${REPOS_PER_PAGE}&page=${page}`, token);
-    const some: any[] = (app ? r?.repositories : Array.isArray(r) ? r : null) ?? [];
-    out.push(...some.map(mapRepo));
-    if (some.length < REPOS_PER_PAGE) break;
-  }
-  return out;
+  let link = '';
+  const r = await callGitHub(`${path}per_page=${REPOS_PER_PAGE}&page=${page}`, token, { onResponse: (h) => { link = h.get('link') ?? ''; } });
+  const some: any[] = (app ? r?.repositories : Array.isArray(r) ? r : null) ?? [];
+  const last = Number(/[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(link)?.[1]) || (/rel="next"/.test(link) ? page + 1 : page);
+  return { repos: some.map(mapRepo), last };
+}
+
+function repoPage(conn: Conn, n: number): Promise<RepoPage> {
+  const key = `${conn.id}:${n}`, now = Date.now(), hit = kept.get(key);
+  if (hit && hit.until > now) return hit.page;
+  const page = readRepoPage(conn, n);
+  kept.delete(key);
+  kept.set(key, { until: now + PAGE_MS, page });
+  page.catch(() => { if (kept.get(key)?.page === page) kept.delete(key); });
+  // Oldest first, so the first one worth keeping ends it.
+  for (const [k, v] of kept) { if (kept.size <= MAX_PAGES_KEPT && v.until > now) break; kept.delete(k); }
+  return page;
+}
+
+/**
+ * The repositories a connection can reach, for the repo picker: one page of them, or with `q` those whose name holds it.
+ * `next` is the cursor of the rest, null at the end. A search reads the connection's own listing: GitHub's search also
+ * answers with public repositories the connection was never given.
+ */
+export async function connectionRepos(conn: Conn, { q = '', cursor = 1 }: { q?: string; cursor?: number } = {}): Promise<{ repos: RepoRef[]; next: number | null }> {
+  if (!q && cursor === 1) for (const k of kept.keys()) if (k.startsWith(`${conn.id}:`)) kept.delete(k);   // a listing starts from what is there now
+  const first = await repoPage(conn, cursor);
+  const to = q ? Math.min(first.last, cursor + SEARCH_PAGES - 1) : cursor;
+  const rest = await Promise.all(Array.from({ length: Math.max(0, to - cursor) }, (_, i) => repoPage(conn, cursor + 1 + i)));
+  const name = q.toLowerCase();
+  return {
+    repos: [first, ...rest].flatMap((p) => p.repos).filter((r) => r.full_name.toLowerCase().includes(name)),
+    next: to < first.last ? to + 1 : null,
+  };
 }
 
 // Verify a PAT works + return the account login (for display + a fast fail on
