@@ -2,17 +2,17 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-browser-create-attach",
   "pr": 4879,
-  "commit": "a32521d0aa661b6975bd1f20f277419a58a9f6e3",
-  "claim": "pt browser create takes --extension and --credential, and starts nothing when a flag is mistyped: a browser on Dev was created with 1 of 1 extension, which the CLI before it could not ask for.",
+  "commit": "90d9d1f4a0dd2a4c45a2cb9d82f5c6644077e11f",
+  "claim": "pt browser create takes --extension and --credential, and a line with a mistyped flag starts nothing: 0 browsers on Dev, where the CLI before it started 1.",
   "metrics": [
     {
-      "name": "extensions loaded by pt browser create",
-      "unit": "extensions",
-      "before": 0,
-      "after": 1,
+      "name": "browsers started by one create line with a mistyped --extension",
+      "unit": "browsers",
+      "before": 1,
+      "after": 0,
       "n": 1,
       "where": "dev",
-      "source": "cli_browser_extensions_loaded of browsers.cli_create_extension; before is the CLI at 3e778c2d7 with the same check, which drops the unknown flag and exits 0"
+      "source": "cli_browsers_started_by_a_mistyped_line of browsers.cli_create_extension; before: run 20261223T113645-c33425 with packages/cli/src of f33bb2c0b; after: run 20261223T113628-c82d8e"
     }
   ],
   "tests": [
@@ -22,7 +22,7 @@
       "command": "cd verify/giga && python3 giga.py run --target dev --match browsers.cli_create_extension",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 3e778c2d7: create with an unknown flag exited 0"
+      "without_change": "with packages/cli/src of f33bb2c0b: create with an unknown flag exited 0 and started 1 browser (run 20261223T113645-c33425)"
     },
     {
       "id": "packages/cli/test/browser-create-attach.test.ts",
@@ -30,22 +30,34 @@
       "command": "cd packages/cli && bun test test/browser-create-attach.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of the branch under it: 0 pass, 1 fail"
+      "without_change": "with packages/cli/src of f33bb2c0b: 0 pass, 1 fail"
+    },
+    {
+      "id": "verify/giga/test_cli_browser.py",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s verify/giga -t verify/giga -p test_cli_browser.py",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with checks_cli_browser.py of 6660ddb77: 2 failures and 4 errors of 6, the browser left behind among them"
     }
   ],
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "a32521d0aa661b6975bd1f20f277419a58a9f6e3",
+      "commit": "90d9d1f4a0dd2a4c45a2cb9d82f5c6644077e11f",
       "result": "pass",
-      "detail": "browsers.cli_create_extension passed with this commit's CLI: a create with an unknown flag started no browser, and one with --extension started a browser that lists the extension. By hand, an unknown extension was refused with extension_not_found and --credential with credentials_not_enabled.",
-      "source": "cd verify/giga && python3 giga.py run --target dev --match browsers.cli_create_extension, run 20261223T111304-d6a288"
+      "detail": "browsers.cli_create_extension passed with this commit's CLI: the mistyped line started no browser, and one with --extension started a browser that lists 1 extension. Two earlier comparison runs of this check (20261223T110620-a1c45d and 20261223T110625-aac00f) did not clean up: each left a browser running on Dev, removed later by hand. The check now deletes every browser it made and gives each a maximum of 10 minutes; after both runs above, Dev listed 0 browsers and 0 extensions.",
+      "source": "cd verify/giga && python3 giga.py run --target dev --match browsers.cli_create_extension, run 20261223T113628-c82d8e"
     }
   ],
   "not_measured": [
     {
       "what": "--credential on a server with saved logins on",
       "why": "Dev has them off for the test organization; the unit test covers what is sent"
+    },
+    {
+      "what": "how many extensions the CLI before this could load",
+      "why": "it has no flag for one, so there is no number to compare the 1 loaded extension with"
     },
     {
       "what": "the published npm package",
