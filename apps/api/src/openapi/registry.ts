@@ -3273,15 +3273,23 @@ const mergedRegions = (what: string): JSON => ({
   },
   required: ['asked', 'unavailable'],
 });
-const UNAVAILABLE_REGIONS: JSON = { 'x-pt-unavailable-regions': {
+const UNAVAILABLE_REGIONS: Record<string, JSON> = { 'x-pt-unavailable-regions': {
   schema: { type: 'string' },
-  description: 'The regions missing from this list, comma-separated. Absent when every region asked answered.',
+  description: 'The regions missing from this list, comma-separated. Absent when every region asked gave a usable answer.',
 } };
 
-// ── response headers: "METHOD path" -> { status -> { header -> OpenAPI header object } } ──
-const RESPONSE_HEADERS: Record<string, Record<string, JSON>> = {
-  'GET /v1/browsers': { '200': UNAVAILABLE_REGIONS },
-  'GET /v1/sandboxes': { '200': UNAVAILABLE_REGIONS },
+/** A response's other media types (a query parameter picks one) and its headers. */
+export const RESPONSE_ALSO: Record<string, Record<string, { content?: Record<string, { schema: JSON }>; headers: Record<string, JSON> }>> = {
+  'GET /v1/browsers': { '200': { headers: UNAVAILABLE_REGIONS } },
+  'GET /v1/sandboxes': { '200': { headers: UNAVAILABLE_REGIONS } },
+  'GET /v1/runners/jobs/{id}/logs': { '200': {
+    content: { 'text/plain': { schema: { type: 'string', description: 'With `format=text`: the bare log.' } } },
+    headers: {
+      'x-log-kept': { description: 'With `format=text`: the part of the log the answer holds.', schema: { type: 'string', enum: ['all', 'head', 'tail'] } },
+      'x-log-truncated': { description: 'With `format=text`: `true` when the log is longer than the answer; absent when it is whole.', schema: { type: 'string', enum: ['true'] } },
+      'content-disposition': { description: 'With `format=text`: a file name for the log, shown inline.', schema: { type: 'string' } },
+    },
+  } },
 };
 
 // ── responses: "METHOD path" -> { status -> schema } ──
@@ -3547,6 +3555,13 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/sandboxes': { '201': ref('SandboxCreated') },
   'POST /v1/sandboxes/{id}/runner/finish': { '200': ref('RunnerFinished'), '502': ref('RunnerFinished') },
   'GET /v1/runners/live': { '200': ref('RunnerLive') },
+  'GET /v1/runners/jobs/{id}/logs': { '200': { type: 'object', properties: {
+    job_id: { type: 'integer' }, run_id: { type: 'integer' }, repo: { type: 'string' }, name: { type: 'string' },
+    conclusion: { type: ['string', 'null'] }, html_url: { type: ['string', 'null'] }, completed_at: { type: ['string', 'null'], format: 'date-time' },
+    bytes: { type: 'integer' }, truncated: { type: 'boolean', description: 'True when the log is longer than the answer holds.' },
+    kept: { type: 'string', enum: ['all', 'head', 'tail'], description: 'The part of the log `text` holds.' },
+    fetched_at: { type: 'string', format: 'date-time' }, text: { type: 'string' },
+  }, required: ['job_id', 'run_id', 'repo', 'name', 'bytes', 'truncated', 'kept', 'fetched_at', 'text'] }, '404': ref('ApiError'), '409': ref('ApiError'), '410': ref('ApiError'), '503': ref('ApiError'), '504': ref('ApiError') },
   'GET /v1/runners/caches': { '200': { type: 'object', properties: { caches: { type: 'array', items: ref('RunnerCacheEntry') } }, required: ['caches'] } },
   'DELETE /v1/runners/caches/{tag}': { '200': { type: 'object', properties: { ok: { type: 'boolean' }, tag: { type: 'string' } }, required: ['ok', 'tag'] } },
   'GET /v1/sandboxes/{id}': { '200': ref('SandboxState') },
@@ -4128,6 +4143,10 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/runners/live': [
     q('regions', 'string', false, { description: '`all` counts every region the organization may use; without it, this region only.' }),
   ],
+  'GET /v1/runners/jobs/{id}/logs': [
+    q('format', 'string', false, { enum: ['text'], description: '`text` answers the bare log; without it, JSON.' }),
+    q('tail', 'integer', false, { enum: [0, 1], description: 'A log is at most 8 MiB in an answer. `1` keeps the end of a longer one, where a failure usually is; without it, the start. `kept` in JSON and the `x-log-kept` header say what the answer holds: `all`, `head` or `tail`.' }),
+  ],
   'GET /v1/browsers': [
     q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),
     q('regions', 'string', false, { description: '`all` lists the browsers of every region; `local` only this one. Without it, an organization enabled for several regions sees all of them.' }),
@@ -4294,13 +4313,31 @@ RESPONSES['POST /v1/auth/oidc/exchange'] = {
   },
 };
 
+// ── The caller's own organization (api/auth.ts) ─────────────────────────────
+REQUEST_BODIES['PATCH /v1/auth/orgs/current'] = {
+  type: 'object', required: ['name'],
+  properties: { name: { type: 'string', minLength: 2, maxLength: 80, description: 'The new name. The slug does not change.' } },
+};
+RESPONSES['PATCH /v1/auth/orgs/current'] = {
+  '200': {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, name: { type: 'string' }, slug: { type: 'string' },
+      previous_name: { type: 'string', description: 'The name this call replaced.' },
+      my_role: { type: 'string', description: 'Your role: `owner` or `admin`. A member with several roles has them separated by commas, such as `owner,admin`.' },
+    },
+    required: ['id', 'name', 'previous_name', 'slug', 'my_role'],
+  },
+  '400': ref('ApiError'), '403': ref('ApiError'), '404': ref('ApiError'), '410': ref('ApiError'),
+};
+
 /** The documented responses of "METHOD path", for the live document and the committed codegen spec alike. */
 export function documentedResponses(key: string): Record<string, unknown> {
   const registered = RESPONSES[key];
   if (!registered) return { '200': { description: 'OK' } };
   return Object.fromEntries(Object.entries(registered).map(([status, schema]) => {
-    const headers = RESPONSE_HEADERS[key]?.[status];
+    const also = RESPONSE_ALSO[key]?.[status];
     const mediaType = RESPONSE_MEDIA_TYPES[key]?.[status] ?? 'application/json';
-    return [status, { description: 'OK', ...(headers ? { headers } : {}), content: { [mediaType]: { schema } } }];
+    return [status, { description: 'OK', ...(also ? { headers: also.headers } : {}), content: { [mediaType]: { schema }, ...also?.content } }];
   }));
 }

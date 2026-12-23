@@ -11421,7 +11421,7 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "The regions missing from this list, comma-separated. Absent when every region asked answered."
+                "description": "The regions missing from this list, comma-separated. Absent when every region asked gave a usable answer."
               }
             },
             "content": {
@@ -13175,6 +13175,217 @@
         }
       }
     },
+    "/v1/runners/jobs/{id}/logs": {
+      "get": {
+        "operationId": "getV1RunnersJobsIdLogs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "text"
+              ],
+              "description": "`text` answers the bare log; without it, JSON."
+            }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "enum": [
+                0,
+                1
+              ],
+              "description": "A log is at most 8 MiB in an answer. `1` keeps the end of a longer one, where a failure usually is; without it, the start. `kept` in JSON and the `x-log-kept` header say what the answer holds: `all`, `head` or `tail`."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "headers": {
+              "x-log-kept": {
+                "description": "With `format=text`: the part of the log the answer holds.",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "all",
+                    "head",
+                    "tail"
+                  ]
+                }
+              },
+              "x-log-truncated": {
+                "description": "With `format=text`: `true` when the log is longer than the answer; absent when it is whole.",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                }
+              },
+              "content-disposition": {
+                "description": "With `format=text`: a file name for the log, shown inline.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "job_id": {
+                      "type": "integer"
+                    },
+                    "run_id": {
+                      "type": "integer"
+                    },
+                    "repo": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "conclusion": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "html_url": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "completed_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    },
+                    "bytes": {
+                      "type": "integer"
+                    },
+                    "truncated": {
+                      "type": "boolean",
+                      "description": "True when the log is longer than the answer holds."
+                    },
+                    "kept": {
+                      "type": "string",
+                      "enum": [
+                        "all",
+                        "head",
+                        "tail"
+                      ],
+                      "description": "The part of the log `text` holds."
+                    },
+                    "fetched_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "job_id",
+                    "run_id",
+                    "repo",
+                    "name",
+                    "bytes",
+                    "truncated",
+                    "kept",
+                    "fetched_at",
+                    "text"
+                  ]
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "description": "With `format=text`: the bare log."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/runners/live": {
       "get": {
         "operationId": "getV1RunnersLive",
@@ -13288,7 +13499,7 @@
                 "schema": {
                   "type": "string"
                 },
-                "description": "The regions missing from this list, comma-separated. Absent when every region asked answered."
+                "description": "The regions missing from this list, comma-separated. Absent when every region asked gave a usable answer."
               }
             },
             "content": {
@@ -17460,6 +17671,117 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/auth/orgs/current": {
+      "patch": {
+        "operationId": "patchV1AuthOrgsCurrent",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 80,
+                    "description": "The new name. The slug does not change."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "slug": {
+                      "type": "string"
+                    },
+                    "previous_name": {
+                      "type": "string",
+                      "description": "The name this call replaced."
+                    },
+                    "my_role": {
+                      "type": "string",
+                      "description": "Your role: `owner` or `admin`. A member with several roles has them separated by commas, such as `owner,admin`."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name",
+                    "previous_name",
+                    "slug",
+                    "my_role"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
