@@ -18,7 +18,7 @@ while status is None:
 print(json.dumps({'shown':out.decode(),'code':status,'echo':bool(termios.tcgetattr(slave)[3]&termios.ECHO)}))`;
 let server: ReturnType<typeof Bun.serve>, writes: string[] = [];
 beforeAll(() => {
-  const box = { id: 'sbx_1', name: 'work', state: 'running', metadata: { ptxp: 'box' }, labels: {}, tags: {} };
+  const box = { id: 'sbx_1', name: 'work', state: 'running', metadata: { 'pt.experience': 'box', 'pt.box': 'work' }, labels: {}, tags: {} };
   server = Bun.serve({ port: 0, fetch(req) {
     const p = new URL(req.url).pathname;
     if (req.method !== 'GET') writes.push(`${req.method} ${p}`);
@@ -46,19 +46,19 @@ test('Ctrl-C, Ctrl-D and a closed pipe fail, whatever the default, and an answer
   expect(answers.map((r) => [r.code, r.echo, /answer (\w+)/.exec(r.shown)?.[1], r.shown.includes('cancelled')])).toEqual([[0, true, 'true', false], [0, true, 'false', false], [0, true, 'true', false], [0, true, 'false', false]]);
 }, 30_000);
 
-test('an answer from a pipe is read, with or without its newline, and an empty pipe is no answer', async () => {
+test('a line from a pipe is an answer, and a pipe that ends before a whole line is not', async () => {
   const seen = await Promise.all(['y\n', 'y', ''].map(async (input) => {
     const p = Bun.spawn([process.execPath, ...asks(false)], { stdin: new TextEncoder().encode(input), stdout: 'pipe', stderr: 'pipe', env: env() });
     const out = await new Response(p.stdout).text();
     return [await p.exited, out.includes('[answer true]')];
   }));
-  expect(seen).toEqual([[0, true], [0, true], [1, false]]);
+  expect(seen).toEqual([[0, true], [1, false], [1, false]]);
 }, 30_000);
 
 test('pt box rm: no answer deletes nothing and fails, a typed no deletes nothing, a yes deletes', async () => {
   for (const [keys, code, sent] of [['\x03', 130, []], ['\x04', 1, []], ['n\r', 0, []], ['y\r', 0, ['DELETE /v1/sandboxes/sbx_1']]] as const) {
     writes = [];
     const r = await typed(keys, [MAIN, 'box', 'rm', 'work']);
-    expect([keys, r.code, r.echo, writes]).toEqual([keys, code, true, [...sent]]);
+    expect([r.shown.includes('delete work'), r.code, r.echo, writes]).toEqual([true, code, true, [...sent]]);
   }
 }, 30_000);
