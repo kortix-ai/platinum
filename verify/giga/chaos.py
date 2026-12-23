@@ -44,17 +44,17 @@ def _local_cp(ctx):
     return urllib.parse.urlparse(ctx.t.api).hostname in ("127.0.0.1", "localhost")
 
 
-def cp_run(ctx, cmd, timeout=120, check=False):
+def cp_run(ctx, cmd, timeout=120, check=False, stdin=None):
     """Run on the control-plane box: locally when the runner sits on it (bench), else over
-    meta.cp_ssh {"host", "key"} (the load lane)."""
+    meta.cp_ssh {"host", "key"} (the load lane). A secret goes in stdin: cmd is in every process list on the way."""
     if _local_cp(ctx):
-        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(["bash", "-c", cmd], input=stdin, capture_output=True, text=True, timeout=timeout)
     else:
         cs = ctx.t.meta.get("cp_ssh") or {}
         if not cs.get("host"):
             raise Skip("no CP shell: the runner is not on the CP box and meta.cp_ssh is unset")
         r = subprocess.run(["ssh", "-i", cs.get("key", ""), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", cs["host"],
-                            "sudo -n bash -c " + shlex.quote(cmd)], capture_output=True, text=True, timeout=timeout)
+                            "sudo -n bash -c " + shlex.quote(cmd)], input=stdin, capture_output=True, text=True, timeout=timeout)
     if check and r.returncode != 0:
         raise Fail(f"CP command failed ({r.returncode}): {cmd[:80]!r}: {r.stderr.strip()[:200]}")
     return r.stdout
