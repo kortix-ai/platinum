@@ -337,6 +337,7 @@ func podmanImagePrune(rootfulAll, rootlessAll bool) {
 	// PT_BUILD_ROOTLESS=1 builds commit to pt-builder's own store (build_rootless.go).
 	if buildRootless() {
 		if l, err := rootlessLauncher(); err == nil {
+			railpackSweep(l)
 			runPodmanPrune(rootlessPruneArgs(l, rootlessAll, os.Geteuid() == 0), rootlessAll, "rootless ")
 		}
 	}

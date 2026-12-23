@@ -106,7 +106,7 @@ test('a wrong value is refused and nothing is sent', async () => {
     [['logs', 'https://github.com/acme/app/actions/runs/111'], 'not a GitHub job id'], [['logs', '222', '--grep', ''], '--grep needs a value'],
     [['runs', '--limit', '0x10'], '--limit must be 1 to 200'], [['runs', '--limit', '1e1'], '--limit must be 1 to 200'], [['runs', '--limit', '-1'], '--limit'],
     [['runs', '--repo', Array(51).fill('a/b').join(',')], '--repo takes at most 50 values, not 51'], [['runs', '--search', 'x'.repeat(201)], '--search takes at most 200 characters'],
-    [['runs', '--cursor', 'abc'], '--cursor is not one this list gave'], [['runs', '--cursor', CURSOR.slice(0, 20)], '--cursor is not'], [['runs', '--cursor', ''], '--cursor is not'],
+    [['runs', '--cursor', 'abc'], '--cursor is not one this list gave'], [['runs', '--cursor', CURSOR.slice(0, 20)], '--cursor is not'], [['runs', '--cursor', ''], '--cursor needs a value'],
     [['logs', '222', '-i'], '-i is for --grep'], [['logs', 'https://example.com/acme/app/actions/runs/111/job/222'], 'not a GitHub job id'],
   ] as const) {
     const r = await pt(...args);
