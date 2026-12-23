@@ -15,9 +15,7 @@ import {
   COMPONENTS,
   REQUEST_BODIES,
   REQUEST_MEDIA_TYPES,
-  RESPONSE_ALSO,
-  RESPONSE_MEDIA_TYPES,
-  RESPONSES,
+  documentedResponses,
   QUERY_PARAMS,
   HEADER_PARAMS,
   WILDCARD_OPERATIONS,
@@ -428,17 +426,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
     const parameters = [...pathParams, ...(QUERY_PARAMS[key] ?? []), ...(HEADER_PARAMS[key] ?? [])];
     const reqBody = REQUEST_BODIES[key];
     // Responses: typed from the registry when present, else the generic 200.
-    const registered = RESPONSES[key];
-    const responses: Record<string, unknown> = {};
-    if (registered) {
-      for (const [status, schema] of Object.entries(registered)) {
-        const mediaType = RESPONSE_MEDIA_TYPES[key]?.[status] ?? 'application/json';
-        const also = RESPONSE_ALSO[key]?.[status];
-        responses[status] = { description: 'OK', ...(also ? { headers: also.headers } : {}), content: { [mediaType]: { schema }, ...also?.content } };
-      }
-    } else {
-      responses['200'] = { description: 'OK' };
-    }
+    const responses = documentedResponses(key);
     if (secured) responses['401'] = { description: 'Unauthorized' };
     (paths[path] ??= {})[m] = {
       tags: [tagFor(path)],

@@ -70,6 +70,8 @@ Every command takes these flags.
 
 A flag wins over a variable, a variable wins over the profile, and the profile wins over the default.
 
+The key in the environment wins over the stored one. When you pass `--profile` for a profile that has a different key of its own, the command is refused before it sends anything. Unset `PLATINUM_API_KEY` to use the profile's key, or drop `--profile` to use the key in the environment. `pt login`, `pt logout`, `pt configure` and `pt config` are not affected.
+
 A profile keeps its own key, API URL, dashboard URL, region and output format. Use one profile for each organization.
 
 | Command | What it does |
@@ -109,6 +111,9 @@ See [Sandboxes](sandboxes.md).
 | `pt sandbox exec <id> '<cmd>' [--timeout s]` | Runs a command and prints its output. The exit code is the command's. The default deadline is 30 s, and a timeout exits `124` |
 | `pt sandbox exec <id> -- <program> <args…>` | Runs a program with arguments, without a shell |
 | `pt sandbox run-code <id> '<code>' [--lang l] [--file f]` | Runs a snippet. `--lang` is `python` (default), `node`, `bash` or `sh`. Reads stdin when you give no code |
+| `pt sandbox ps <id>` | Lists the [background processes](processes.md) of a running sandbox. One that exited normally stays for 10 minutes, less when many are started. Commands are shown as they were started, so pass secrets in the environment, not as arguments |
+| `pt sandbox logs <id> --process <handle> [--tail N]` | Prints what a background process wrote, stdout and stderr apart. The sandbox keeps the last 256 KiB of each |
+| `pt sandbox logs <id> [--source s] [--tail N]` | Prints what the command the sandbox starts at boot (its template's `entrypoint`) wrote, stdout and stderr together (default 200 lines, max 2000) |
 | `pt sandbox ssh <id>` | Opens an interactive shell in a running sandbox. No SSH key is needed |
 | `pt shell [-v NAME[:/mount][:ro]] [-t template] [--keep]` | Opens a shell in a new sandbox, with volumes at `/mnt/NAME`. The sandbox is deleted on exit unless you pass `--keep` |
 
@@ -242,6 +247,9 @@ pt vol log data                              # history, newest first
 | `pt browser profile upload <id> <file.json>` / `download <id> [file]` | Replaces a profile with a Playwright `storageState` file / writes its state to a file (mode 0600) or stdout. The state holds live session cookies |
 | `pt browser signing-key create [--name n] [--signature-agent url] [--private-key-file file]` | Creates a [Web Bot Auth signing key](browsers-identity.md#create-a-signing-key), generated or uploaded (`-` reads stdin). Never prints the private key |
 | `pt browser signing-key list` / `get <id>` / `rotate <id> [--overlap seconds] [--private-key-file file]` / `rm <id>` | Lists, shows, rotates or deletes signing keys |
+| `pt browser extension upload <file> [--name n] [--allow-permissions p1,p2]` | Uploads a [Chrome extension](browsers-extensions.md#upload-an-extension): a CRX, or a zip of its folder. `--allow-permissions` allows a dangerous permission by name, such as `debugger`. The file is at most 10 MiB, and not a symbolic link |
+| `pt browser extension list [--limit n] [--offset n]` / `get <id>` | Lists (`--limit` 1 to 200) or shows extensions. `get` says why a [restricted browser](browsers-extensions.md#restricted-cdp-and-sealed-profiles) would refuse one |
+| `pt browser extension rm <id> [--yes]` | Deletes an extension. Asks first; without a terminal it needs `--yes`. Browsers created with it keep their copy, but can no longer load a sealed profile or save into one, and one that persists into a sealed profile stops without saving |
 
 ## Run CI work on runner VMs
 
@@ -317,8 +325,11 @@ A key acts in one organization. To use another, log in with `pt login --org <org
 | `pt webhook test <id>` / `pt webhook deliveries <id> [--status s]` / `pt webhook retry <id> <delivery>` | Sends a test event / lists deliveries / retries one |
 | `pt webhook list` / `pt webhook rm <id>` | Lists / deletes webhooks |
 | `pt billing account` / `usage` / `ledger [--limit n]` | Shows the account, the usage of this period, or the credit ledger |
+| `pt billing invoices [--limit n] [--offset n]` / `pt billing invoice-pdf <id> [--out file]` | Lists invoices / saves one as a new PDF file. On macOS and Linux only you can read it. On Windows the folder decides that, so save it into a private folder. A file that exists already is never replaced. Owners and admins only |
 | `pt billing limits [--limit USD] [--alert USD]` | Shows the limits, or sets the monthly limit and the alert. An empty value clears one |
+| `pt billing auto-topup [--threshold USD --target USD] [--off] [--yes]` | Shows auto top-up, turns it on after asking, or turns it off. When it is on, the card it shows may be charged with nobody there |
 | `pt billing packs` / `pt billing buy --pack <id>` / `pt billing buy --amount USD` | Lists credit packs / prints a link to a checkout page where a person pays. Charges nothing itself. Each run makes another link, and only the links that are paid are charged |
+| `pt billing checkout <cs_id>` | Shows whether that checkout was paid. `pt billing buy` prints the id. Every known state exits 0, so a script must look for state `granted` with `-o json` |
 | `pt audit list [--action prefix] [--actor id] [--status s] [--limit n]` | Lists audit-log events. Owners and admins only |
 | `pt regions` | Lists the regions you can pass to `--region` |
 
@@ -329,9 +340,13 @@ See [API keys](api-keys.md), [Webhooks](webhooks.md), [Billing](billing.md) and 
 | Command | What it does |
 | --- | --- |
 | `pt member list` | Lists the members of your organization with their role and user id |
+| `pt member invite <email> [--role admin]` | Emails an invitation. The default role is `member`, and only an owner can invite an admin. If a new invitation could not be emailed, it prints the link to pass on. An address that already has an invitation gets no second email or link |
+| `pt member role <email\|user-id> <owner\|admin\|member> [--yes]` | Changes a member's role. Owners only. It asks before making an owner, as `rm` does |
+| `pt member rm <email\|user-id> [--yes]` | Removes a member and revokes their API keys for the organization. It asks first, and needs `--yes` without a terminal |
+| `pt member invites revoke <email> [--yes]` | Takes back every pending invitation of the address. It asks first, as `rm` does, with how many there are and their roles. It then says how many were revoked and how many were already gone, and exits 1 if one could not be revoked |
 | `pt member invites list` | Lists the invitations it sent. Owners and admins only. The table shows a pending invitation past its end as `expired`; `-o json` and `-o yaml` keep the API's `pending`, with its `expiresAt`. It never prints an invitation's id, because the id is the code that accepts it |
 
-An API key needs the `*` scope for these commands.
+An API key needs the `*` scope for these commands. Owners and admins can invite, revoke and remove, but only an owner can remove an owner or another admin. The person invited accepts in the dashboard.
 
 ## Connect an AI agent
 

@@ -1,0 +1,77 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-member-writes",
+  "pr": 4862,
+  "commit": "cfac18b03c4da87dd0b7399c984a23e164abcda8",
+  "claim": "pt member invite, role, rm and invites revoke work end to end against a local API, 6 of 6 scenarios. On Dev only refused lines ran: 8 of 8 refused, nothing changed.",
+  "metrics": [
+    {
+      "name": "pt member write lines that Dev's check saw refused with the right reason and no change",
+      "unit": "lines",
+      "before": 0,
+      "after": 8,
+      "n": 8,
+      "where": "dev",
+      "source": "cli_member_refusals of cli.member_refusals, run 20261223T120620-56707a; before is run 20261223T111848-8c1620, with the CLI source of #4861: unknown command \"rm\""
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_member.py::cli.member_refusals",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.member_refusals",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the CLI source of #4861 at a76a94a2e: unknown command \"rm\""
+    },
+    {
+      "id": "verify/cli-member-e2e.ts",
+      "kind": "e2e",
+      "command": "API=http://127.0.0.1:3417 DATABASE_URL=postgres://127.0.0.1:5432/throwaway bun verify/cli-member-e2e.ts packages/cli/dist/pt.js",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/cli/test/member.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/member.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "cfac18b03c4da87dd0b7399c984a23e164abcda8",
+      "result": "pass",
+      "detail": "no write was sent: malformed flags, an address that is no member and an address with no invitation were refused, and the members and invitations read the same before and after",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.member_refusals, run 20261223T120620-56707a"
+    },
+    {
+      "kind": "bench",
+      "commit": "cfac18b03c4da87dd0b7399c984a23e164abcda8",
+      "result": "pass",
+      "detail": "local API, throwaway Postgres 16, no email provider, synthetic users at example.test: 6 of 6 scenarios passed with the built CLI (invite, repeat invite, revoke of two invitations, join, role with owner, rm with API key and last owner)",
+      "source": "API=http://127.0.0.1:3417 DATABASE_URL=postgres://127.0.0.1:5432/throwaway bun verify/cli-member-e2e.ts packages/cli/dist/pt.js"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real invite, role change, remove or revoke on a deployed environment",
+      "why": "no write ran on a deployed environment: an invitation there mails a real address, and the others change real members. They ran on a local API"
+    },
+    {
+      "what": "the invitation email",
+      "why": "the local API had no email provider; its log shows each email skipped"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. Members and invitations are managed in the dashboard as before."
+}

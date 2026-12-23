@@ -10,7 +10,7 @@ import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { GLOBAL_ARGS, handler, ask, note, noFlag } from '../util';
-import { setToken, deleteToken } from '../auth';
+import { checkStoredKeys, setToken, deleteToken } from '../auth';
 import { setProfileSettings, resolveSettings } from '../config';
 import { makeClient } from '../client';
 import { CliError, type Ctx } from '../context';
@@ -66,6 +66,7 @@ function loopbackLogin(ctx: Ctx, dash: string, org?: string): Promise<string> {
 // The full auth flow (browser loopback / paste / --token), shared by `pt login`
 // and `pt init`. Stores the key and returns the verified /v1/auth/me payload.
 export async function performLogin(ctx: Ctx, args: any) {
+  checkStoredKeys(ctx.profile);
   const profile = ctx.profile;
   const s = resolveSettings({ profile, apiUrl: args['api-url'], output: args.output });
   const dash = s.webUrl;   // dashboard origin (defaults from api url; over/ride with `pt config web`)

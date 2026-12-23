@@ -2,7 +2,7 @@
 // flow (the AWS/doctl paste path, and the way to manage named profiles / CI).
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, ask, note } from '../util';
-import { setToken } from '../auth';
+import { checkStoredKeys, setToken } from '../auth';
 import { setProfileSettings, resolveSettings } from '../config';
 import { makeClient } from '../client';
 import { CliError } from '../context';
@@ -17,6 +17,7 @@ export const configureCommand = defineCommand({
   },
   // auth:false — this command SETS auth, so it must not require it first.
   run: handler(async (ctx, args) => {
+    checkStoredKeys(ctx.profile);
     const profile = ctx.profile;
     let token = (args.token as string | undefined)?.trim();
     if (!token) {

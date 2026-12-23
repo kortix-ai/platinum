@@ -103,7 +103,7 @@ procs = sbx.process.list()
 again = sbx.process.get("p_5dd6d23f457f1cef")
 ```
 ```bash
-pt api /v1/sandboxes/$ID/processes
+pt sandbox ps $ID
 ```
 ```curl
 curl "$PT_API_URL/v1/sandboxes/$ID/processes" -H "Authorization: Bearer $PT_TOKEN"
@@ -125,7 +125,7 @@ out = proc.logs(stdout_offset=0)
 # stdout="line 1\nline 2\nline 3\n", stdout_offset=21, stdout_dropped=0, running=False
 ```
 ```bash
-pt api /v1/sandboxes/$ID/processes/$HANDLE/logs --query "stdout_offset=0"
+pt sandbox logs $ID --process $HANDLE   # all that is kept; --tail 50 for the last lines
 ```
 ```curl
 curl "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE/logs?stdout_offset=0&stderr_offset=0" \

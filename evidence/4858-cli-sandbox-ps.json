@@ -1,0 +1,48 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-sandbox-ps",
+  "pr": 4858,
+  "commit": "a2726bf75707b179b3cd31e969d3d06e793247e6",
+  "claim": "pt sandbox ps lists a sandbox's background processes: 2 of 2 on a Dev sandbox, each with how it stands, where the CLI before it has no such command.",
+  "metrics": [
+    {
+      "name": "background processes of a sandbox that pt sandbox ps showed with their status and command",
+      "unit": "processes",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "dev",
+      "source": "cli.sandbox_ps, run 20261223T111252-8e8c2d; before is run 20261223T111328-dfeec1, with the CLI source of main at 9c8e91062: unknown command \"ps\" for \"pt sandbox\""
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_sandbox_process.py::cli.sandbox_ps",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.sandbox_ps",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the CLI source of main at 9c8e91062: unknown command \"ps\" for \"pt sandbox\""
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "a2726bf75707b179b3cd31e969d3d06e793247e6",
+      "result": "pass",
+      "detail": "one sandbox with a process that exited 3 and one still running; both were in the table and in -o json",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.sandbox_ps, run 20261223T111252-8e8c2d"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. The API and the SDKs list processes as before."
+}
