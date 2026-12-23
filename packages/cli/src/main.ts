@@ -19,7 +19,7 @@ import { loginCommand, logoutCommand } from './commands/login';
 import { configureCommand } from './commands/configure';
 import { configCommand } from './commands/config';
 import { whoamiCommand } from './commands/whoami';
-import { sandboxCommand, shellCommand } from './commands/sandbox';
+import { readSandbox, sandboxCommand, shellCommand } from './commands/sandbox';
 import { volumeCommand, STDIO_OPERAND } from './commands/volume';
 import { templateCommand } from './commands/template';
 import { workerCommand } from './commands/worker';
@@ -298,6 +298,7 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
 
 /** The commands read strictly, from the words as typed (flags.ts), each by its own reader. Every other command goes through citty, below. */
 const STRICT = [
+  readSandbox,
   readApp,
   readBilling,
   readMember,
