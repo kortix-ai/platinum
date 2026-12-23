@@ -13,7 +13,7 @@ import { updateCheck } from './update';
 import { fail } from './util';
 import type { Typed } from './flags';
 import { CliError } from './context';
-import { paint } from './output';
+import { paint, termLines } from './output';
 import { initCommand } from './commands/init';
 import { loginCommand, logoutCommand } from './commands/login';
 import { configureCommand } from './commands/configure';
@@ -342,7 +342,7 @@ async function runStrict(): Promise<boolean> {
     // usage (every argument, examples) so nobody has to re-run with --help.
     if (e instanceof CliError) fail(e);
     await printUsage(w);
-    process.stderr.write(paint.red('✗ ') + ((e as Error)?.message ?? String(e)) + '\n');
+    process.stderr.write(paint.red('✗ ') + termLines((e as Error)?.message ?? e) + '\n');
     process.exit(1);
   }
 })();

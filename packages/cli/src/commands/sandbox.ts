@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, spinner, note, noFlag, parseTtl, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
-import { render, paint, termSafe, type Column } from '../output';
+import { render, paint, termLines, termSafe, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { ApiError } from '../client';
@@ -420,7 +420,7 @@ const exec = defineCommand({
       process.stderr.write(paint.red('✗ ') + `command timed out after ${Math.round(ms / 1000)}s` + (r.timeout_ms_clamped ? ' (the most one exec call allows)' : '') + '\n');
       process.stderr.write('  ' + paint.dim('→ raise --timeout, or run long jobs as a background process (SDK `sandbox.process.start`)') + '\n');
     } else if (r.error && r.exit_code === 1 && !r.stderr) {
-      process.stderr.write(paint.red('✗ ') + r.error + '\n');
+      process.stderr.write(paint.red('✗ ') + termLines(r.error) + '\n');
     }
     process.exit(r.exit_code);
   }, { resourceIds: false }),
@@ -1156,7 +1156,7 @@ const secretsCmd = defineCommand({
     // rather than leaving three `unavailable` rows to be interpreted.
     if (r.policy_blocked?.length) {
       process.stderr.write(paint.yellow('! ') + "this sandbox's egress policy cannot carry a credential\n");
-      for (const m of r.policy_blocked) process.stderr.write(paint.yellow('  ') + m + '\n');
+      for (const m of r.policy_blocked) process.stderr.write(paint.yellow('  ') + termLines(m) + '\n');
     }
   }),
 });
@@ -1236,7 +1236,7 @@ export async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: (
       // exit directly: raw-mode stdin keeps the loop alive otherwise
       if (!beforeExit) process.exit(code);
       beforeExit().then(() => process.exit(code), (e) => {
-        process.stderr.write(paint.red('✗ ') + (e?.message ?? String(e)) + '\n');
+        process.stderr.write(paint.red('✗ ') + termLines(e?.message ?? e) + '\n');
         process.exit(1);
       });
     };
@@ -1303,7 +1303,7 @@ export const shellCommand = defineCommand({
       for (const [path, m] of Object.entries(volumes ?? {})) {
         if ((m as any).read_only) continue;
         const r = await viaSdk(async () => (await mountHandle(new Sandbox(sdk(ctx).forOrigin(sb.api_url), id), path)).commit())
-          .catch((e) => { process.stderr.write(paint.yellow('! ') + `commit ${path}: ${e?.message ?? e}\n`); return null; });
+          .catch((e) => { process.stderr.write(paint.yellow('! ') + `commit ${path}: ${termLines(e?.message ?? e)}\n`); return null; });
         if (r) reportCommit(ctx, `committed ${path}`, r);
       }
       if (args.keep) return void note(ctx, paint.dim(`kept ${id} (pt sandbox rm ${id} when done)`));

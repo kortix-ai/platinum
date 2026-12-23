@@ -66,6 +66,9 @@
   the API does not give to its end. Ids work as before.
 - `-o yaml` writes control characters as escapes. A name with a terminal sequence in it used to reach the terminal as it was.
 - `-o yaml` quotes a string that YAML would read as something else, such as an empty one, `true` or `001`.
+- Error text from the API is made safe for the terminal, for every command: messages, codes, hints and `--debug` lines. Control
+  characters print as `?`, and each further line of a message starts with `  | `, so it cannot look like one of the CLI's own. So is
+  the text of progress lines, such as those of `pt box move`.
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
   Also refused now: shortened flags (`--o json`), and a flag given twice with different values.
 - Ctrl-C, Ctrl-D or a closed pipe at a question ends the command there, with exit code 130 for Ctrl-C and 1 otherwise. It used
