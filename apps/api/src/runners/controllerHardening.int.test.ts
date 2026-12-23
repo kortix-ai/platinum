@@ -60,9 +60,12 @@ type FakeJob = {
 };
 const gh: string[] = [];                                   // "METHOD path?query" of every call
 const jobs = new Map<number, FakeJob>();
-const runMeta = new Map<number, { status: string; origin?: Record<string, unknown> }>();
+const unlisted = new Set<number>();                         // jobs the run's list leaves out: of an attempt before the latest
+const runMeta = new Map<number, { status: string; http?: number; origin?: Record<string, unknown> }>();
 const registered = new Map<number, { name: string; at: string; group: number }>();
 let groups: Array<{ id: number; name: string }> = [];
+let groupsAnswer: ((page: number) => Response) | null = null;   // set: how GitHub answers for the groups instead
+let lookupDown = false;                                    // set: GitHub cannot be asked about a runner
 let orgLogin = 'acme';                                     // the organization's login GitHub answers to
 let rateRemaining = 5000;
 let nextRunner = 1;
@@ -82,7 +85,7 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
   if ((m = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(p))) return json({ token: `ghs_${m[1]}`, expires_at: new Date(Date.now() + 3600_000).toISOString() }, 201);
   if ((m = /^\/app\/installations\/(\d+)$/.exec(p))) return json({ id: Number(m[1]), account: { login: orgLogin, id: 900, type: 'Organization' } });
   if ((m = /^\/repos\/(acme\/[a-z]+)\/actions\/runs\/(\d+)\/jobs$/.exec(p))) {
-    return json({ jobs: slice([...jobs.values()].filter((j) => j.repo === m![1] && j.run_id === Number(m![2]))) });
+    return json({ jobs: slice([...jobs.values()].filter((j) => j.repo === m![1] && j.run_id === Number(m![2]) && !unlisted.has(j.id))) });
   }
   if ((m = /^\/repos\/acme\/[a-z]+\/actions\/jobs\/(\d+)$/.exec(p))) {
     const j = jobs.get(Number(m[1]));
@@ -90,11 +93,13 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
   }
   if ((m = /^\/repos\/acme\/[a-z]+\/actions\/runs\/(\d+)$/.exec(p))) {
     const r = runMeta.get(Number(m[1]));
+    if (r?.http) return json({ message: 'unavailable' }, r.http);
     return json({ id: Number(m[1]), status: r?.status ?? 'in_progress', ...r?.origin });
   }
   if ((m = /^\/orgs\/([a-z-]+)\/actions\/runner-groups$/.exec(p))) {
     if (m[1] !== orgLogin) return json({ message: 'Not Found' }, 404);
-    return json({ runner_groups: slice(groups) });
+    if (groupsAnswer) return groupsAnswer(page);
+    return json({ total_count: groups.length, runner_groups: slice(groups) });
   }
   if (!(m = /^\/(orgs\/[a-z-]+|repos\/acme\/[a-z]+)\/actions\/runners(?:\/(generate-jitconfig|\d+))?$/.exec(p))) return json({ message: `not faked: ${method} ${p}` }, 404);
   const [, at, rest] = m;
@@ -106,6 +111,7 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
     return json({ runner: { id, name: b.name }, encoded_jit_config: `jit-for-${b.name}` }, 201);
   }
   if (!rest && method === 'GET') {
+    if (lookupDown) return json({ message: 'unavailable' }, 503);
     const name = url.searchParams.get('name');
     return json({ runners: [...registered].filter(([, r]) => r.at === at && r.name === name).map(([id, r]) => ({ id, name: r.name, busy: false })) });
   }
@@ -193,8 +199,8 @@ beforeEach(async () => {
   await pg`UPDATE runner_installations SET account_login = 'acme' WHERE installation_id = ${INST}`;
   await seedRepos();
   await runnerGroup('');
-  calls.length = 0; gh.length = 0; exited.clear(); jobs.clear(); runMeta.clear(); registered.clear();
-  groups = []; orgLogin = 'acme'; rateRemaining = 5000; noRoom = 0;
+  calls.length = 0; gh.length = 0; exited.clear(); jobs.clear(); unlisted.clear(); runMeta.clear(); registered.clear();
+  groups = []; groupsAnswer = null; lookupDown = false; orgLogin = 'acme'; rateRemaining = 5000; noRoom = 0;
 });
 afterAll(async () => {
   globalThis.fetch = realFetch;
@@ -253,6 +259,81 @@ dbTest("a run that has not completed keeps its job queued, and its status is rea
   expect((await jobRow(4)).status).toBe('queued');
   expect((await jobRow(5)).status).toBe('queued');
   expect(runReads(40)).toBe(1);
+});
+
+/** The run as its first attempt left it here: a re-run moves this row only once a delivery arrives. */
+const firstAttemptDone = (runId: number) => pg`
+  INSERT INTO runner_runs (org_id, id, repo, workflow, status, conclusion, run_attempt, created_at)
+  VALUES (${org}, ${runId}, 'acme/api', 'ci', 'completed', 'failure', 1, now() - interval '1 hour')`;
+
+dbTest('a re-run job that waited long stays queued though our row of the run is completed, and keeps its machine once it starts', async () => {
+  await firstAttemptDone(70);
+  await heldQueued(7, 70, 30 * MIN);
+  runMeta.set(70, { status: 'queued', origin: { run_attempt: 2 } });
+  await poll();
+  expect(await jobRow(7)).toMatchObject({ status: 'queued', conclusion: null });
+  await pass();
+  const [vm] = await vms();
+  expect(vm.state).toBe('idle');
+  take(7, vm.runner_name);
+  await age();
+  await poll();
+  await pass();
+  // Past the grace a finished job's machine gets.
+  await pg`UPDATE runner_vms SET busy_at = busy_at - interval '2 minutes' WHERE org_id = ${org}`;
+  await pg`UPDATE runner_jobs SET started_at = started_at - interval '2 minutes', completed_at = completed_at - interval '2 minutes' WHERE org_id = ${org}`;
+  await pass();
+  expect((await vms()).map((v: any) => [v.state, v.job_id])).toEqual([['busy', '7']]);
+}, 30_000);
+
+dbTest('a run read as completed is read again by the next poll: it may have been re-run', async () => {
+  await heldQueued(8, 80, 30 * MIN);
+  runMeta.set(80, { status: 'completed' });
+  await poll();
+  expect((await jobRow(8)).status).toBe('completed');
+  jobs.delete(8);
+  await heldQueued(9, 80, 30 * MIN);
+  runMeta.set(80, { status: 'queued', origin: { run_attempt: 2 } });
+  await poll();
+  expect((await jobRow(9)).status).toBe('queued');
+});
+
+dbTest("a completed run's ghosts are closed on GitHub's word alone: none while it does not answer, then all with one read", async () => {
+  await firstAttemptDone(90);
+  for (const id of [10, 11, 12]) await heldQueued(id, 90, 30 * MIN);
+  const statuses = async () => (await pg`SELECT status FROM runner_jobs WHERE org_id = ${org} ORDER BY id`).map((r) => r.status);
+  runMeta.set(90, { status: 'completed', http: 503 });
+  await poll();
+  expect(await statuses()).toEqual(['queued', 'queued', 'queued']);
+  runMeta.set(90, { status: 'completed' });
+  gh.length = 0;
+  await age();
+  await poll();
+  expect(await statuses()).toEqual(['completed', 'completed', 'completed']);
+  expect(runReads(90)).toBe(1);
+});
+
+dbTest('a run GitHub does not find, or refuses to be asked about, closes none of its jobs, and is asked about once', async () => {
+  for (const id of [20, 21, 22]) { await heldQueued(id, 100, 30 * MIN); unlisted.add(id); }
+  const states = async () => (await pg`SELECT status FROM runner_jobs WHERE org_id = ${org}`).map((r) => r.status);
+  const jobReads = () => gh.filter((c) => c.includes('/actions/jobs/')).length;
+  for (const [http, reads] of [[404, 3], [403, 1]] as const) {   // after a 403 the installation is left alone
+    runMeta.set(100, { status: 'completed', http });
+    gh.length = 0;
+    await age();
+    expect((await safetyPoll()).errors).toBe(1);
+    expect([http, await states(), runReads(100), jobReads()]).toEqual([http, ['queued', 'queued', 'queued'], 1, reads]);
+  }
+});
+
+dbTest("a run that cannot be read does not keep the run's other jobs from being recorded", async () => {
+  for (const id of [30, 31, 32]) await heldQueued(id, 110, 30 * MIN);
+  take(31, 'platinum-elsewhere');
+  complete(32);
+  runMeta.set(110, { status: 'completed', http: 503 });
+  expect((await safetyPoll()).errors).toBe(1);
+  expect([(await jobRow(30)).status, (await jobRow(31)).status, (await jobRow(32)).status]).toEqual(['queued', 'in_progress', 'completed']);
+  expect(runReads(110)).toBe(1);
 });
 
 dbTest('a real queued job still listed by GitHub is untouched, and gets its VM', async () => {
@@ -453,6 +534,53 @@ dbTest("runner group: a spawn registers an organization's runner in the resolved
   await pass();
   expect([...registered.values()].map((r) => `${r.at}:${r.group}`)).toEqual(['orgs/acme:12']);
 });
+
+const unread = (why: string) => `the runner groups of acme could not be read (${why}), so no runner was registered: runners.runner_group names a group, and Default is not used in its place`;
+
+dbTest('runner group: a list that cannot be read is an error that says why, never Default, and is read again', async () => {
+  await runnerGroup('Dedicated');
+  groups = manyGroups;
+  for (const [answer, status, why] of [
+    [() => json({}), 502, 'an answer without a list'],
+    [() => new Response('{"total_count":2,"runner_gr'), 502, 'an answer without a list'],
+    [() => json({ total_count: 1, runner_groups: [{ name: 'Dedicated' }] }), 502, 'an answer without a list'],
+    [() => json({ total_count: 2, runner_groups: [{ id: 1, name: 'Default' }] }), 502, '1 of 2 groups'],
+    // A last page that does not say how many there are.
+    [(page: number) => json(page === 1 ? { total_count: 102, runner_groups: manyGroups.slice(0, 100) } : { runner_groups: [{ id: 101, name: 'Other' }] }), 502, '101 of 102 groups'],
+    [() => json({ message: 'GitHub text' }, 403), 403, 'GitHub 403'],
+    [() => json({ message: 'GitHub text' }, 503), 503, 'GitHub 503'],
+    [() => { throw new TypeError('socket'); }, 502, 'no answer from GitHub'],
+  ] as const) {
+    groupsAnswer = answer;
+    const got = await runnerGroupId(INST, ORG_SCOPE).catch((e) => [e.status, e.message]);
+    expect([why, got]).toEqual([why, [status, unread(why)]]);
+  }
+  groupsAnswer = null;
+  expect(await runnerGroupId(INST, ORG_SCOPE)).toBe(12);
+  // A list that never says how many there are is taken as whole.
+  resetRunnerTokens();
+  groupsAnswer = () => json({ runner_groups: [{ id: 1, name: 'Default' }] });
+  expect(await runnerGroupId(INST, ORG_SCOPE)).toBe(1);
+});
+
+dbTest('runner group: a start that cannot read the list asks for no registration and says why; once GitHub answers its sandbox goes and a new start registers in the named group', async () => {
+  await seedRepos('Organization');
+  await runnerGroup('Dedicated');
+  groups = manyGroups;
+  groupsAnswer = () => json({}); lookupDown = true;         // nor can it be asked about the runner
+  await heldQueued(1, 1, 0);
+  await pass();
+  const registrations = () => gh.filter((c) => c.includes('/generate-jitconfig'));
+  expect([registrations(), registered.size, (await vms()).map((v) => v.state)]).toEqual([[], 0, ['reaping']]);
+  expect((await pg`SELECT reason FROM runner_spawn_failures WHERE org_id = ${org}`).map((r) => r.reason)).toEqual([`register: ${unread('an answer without a list')}`]);
+  const [old] = await vms();
+  groupsAnswer = null; lookupDown = false;
+  resetRunnerController();                                 // the pause after a failed start is over
+  await pass();
+  expect((await vms()).map((v) => v.state)).toEqual(['failed', 'idle']);
+  expect((await pg`SELECT deleted_at FROM sandboxes WHERE id = ${old!.sandbox_id}`)[0]!.deleted_at).toBeInstanceOf(Date);
+  expect([registrations().length, [...registered.values()].map((r) => r.group)]).toEqual([1, [12]]);
+}, 30_000);
 
 // ── an organization renamed on GitHub ──────────────────────────────────────
 

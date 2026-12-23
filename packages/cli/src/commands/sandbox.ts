@@ -1,12 +1,13 @@
 import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
-import { Sandbox } from '@platinum-dev/sdk';
+import { ProcessHandle, Sandbox } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, spinner, note, noFlag, parseTtl, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
-import { render, paint, termSafe, type Column } from '../output';
+import { render, paint, termLines, termSafe, type Column } from '../output';
 import { openUrl, shownLink } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { ApiError } from '../client';
+import { readStrict, type Typed } from '../flags';
 import { resolveSandboxId } from '../resolve';
 import { mountHandle, repeated, reportCommit, volumeFlagsToMap } from './volume';
 
@@ -16,7 +17,7 @@ import { mountHandle, repeated, reportCommit, volumeFlagsToMap } from './volume'
 const noWait = (args: Record<string, unknown>): boolean =>
   args['no-wait'] === true || args.wait === false;
 
-const AGE = (iso?: string) => {
+const AGE = (iso?: string | number) => {
   if (!iso) return '-';
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
   if (s < 60) return `${Math.floor(s)}s`;
@@ -428,7 +429,7 @@ const exec = defineCommand({
       process.stderr.write(paint.red('✗ ') + `command timed out after ${Math.round(ms / 1000)}s` + (r.timeout_ms_clamped ? ' (the most one exec call allows)' : '') + '\n');
       process.stderr.write('  ' + paint.dim('→ raise --timeout, or run long jobs as a background process (SDK `sandbox.process.start`)') + '\n');
     } else if (r.error && r.exit_code === 1 && !r.stderr) {
-      process.stderr.write(paint.red('✗ ') + r.error + '\n');
+      process.stderr.write(paint.red('✗ ') + termLines(r.error) + '\n');
     }
     process.exit(r.exit_code);
   }, { resourceIds: false }),
@@ -926,6 +927,127 @@ const events = defineCommand({
   }),
 });
 
+/** How a managed process stands. `exit_code` is 0 while it runs, so `running` is read first; only a kill has `signal`. */
+function processStatus(p: { running?: boolean; timed_out?: boolean; signal?: number; exit_code?: number }): string {
+  if (p.running) return 'running';
+  if (p.timed_out) return 'timed out';
+  return p.signal ? `killed (signal ${p.signal})` : `exited ${p.exit_code ?? '?'}`;
+}
+
+const ps = defineCommand({
+  meta: { name: 'ps', description: 'List the background processes of a running sandbox (started with the SDK or POST /v1/sandboxes/:id/processes), and those that exited lately (normally kept 10 minutes).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Sandbox id or name' } },
+  run: handler(async (ctx, args) => {
+    const id = await resolveSandboxId(ctx, args.id);
+    const { procs } = await ctx.client.get(`/v1/sandboxes/${id}/processes`);
+    render(procs, ctx.output, [
+      { key: 'handle' },
+      { key: 'pid' },
+      { key: 'status', get: processStatus, color: (p) => (p.running ? paint.green : undefined) },
+      { key: 'age', get: (p) => AGE(p.started_at * 1000) },
+      // Last, and cut: one long command would wrap every row. -o json has all of it.
+      { key: 'command', get: (p) => { const cmd = p.cmd.join(' '); return cmd.length > 80 ? cmd.slice(0, 79) + '…' : cmd; } },
+    ]);
+  }, { resourceIds: false }),
+});
+
+/** The last `n` lines of some output, byte for byte: latin1 maps every byte to one character and back. */
+export function lastLines(bytes: Uint8Array, n: number | undefined): Buffer {
+  if (n === undefined) return Buffer.from(bytes);
+  return Buffer.from(Buffer.from(bytes).toString('latin1').split(/(?<=\n)/).slice(-n).join(''), 'latin1');
+}
+
+/** The most lines the API reads from the end of a log file. */
+const LOG_FILE_MAX = 2000;
+
+const logs = defineCommand({
+  meta: { name: 'logs', description: 'Show what the command a running sandbox starts at boot (its template\'s entrypoint) printed, or a background process (--process, handles from `pt sandbox ps`).' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'Sandbox id or name' },
+    process: { type: 'string', description: 'Handle (p_…) of a background process: show its output' },
+    source: { type: 'string', description: 'Which log file, when the sandbox has several (default: the first; a wrong name lists them)' },
+    tail: { type: 'string', description: 'Only the last N lines, of each stream with --process. Default: 200 of a log file (max 2000), all that is kept of a process' },
+  },
+  run: handler(async (ctx, args) => {
+    const tail = args.tail === undefined ? undefined : /^\d+$/.test(args.tail) ? Number(args.tail) : 0;
+    if (tail !== undefined && (!Number.isSafeInteger(tail) || tail < 1)) throw new CliError('--tail must be a whole number of lines, 1 or more');
+    if (tail !== undefined && tail > LOG_FILE_MAX && args.process === undefined) throw new CliError(`--tail is at most ${LOG_FILE_MAX} lines of a log file`);
+    if (args.process !== undefined && args.source !== undefined) throw new CliError('--source is for a log file and --process for a process: pass one of them');
+    const handle = args.process === undefined ? undefined : resourceIdSegment(args.process, 'process handle');
+    const id = await resolveSandboxId(ctx, args.id);
+    if (handle !== undefined) return processLogs(ctx, id, handle, tail);
+
+    const r = await ctx.client.get(`/v1/sandboxes/${id}/logs`, { source: args.source, tail });
+    if (ctx.output !== 'table') render(r, ctx.output);
+    // `app` is the entrypoint's output, the one log file of an ordinary sandbox. Not every template has one, and many print nothing.
+    const instead = `for a background process: \`pt sandbox ps ${id}\`, then \`pt sandbox logs ${id} --process HANDLE\``;
+    if (!r.exists) {
+      throw new CliError(`the ${termSafe(r.source)} log file is missing in this sandbox (${termSafe(r.path)})`,
+        r.source === 'app' ? instead : `log files of this sandbox: ${termSafe(r.sources.join(', '))}`);
+    }
+    if (ctx.output !== 'table') return;
+    if (r.lines.length) process.stdout.write(r.lines.join('\n') + '\n');
+    else note(ctx, paint.dim(`the ${termSafe(r.source)} log is empty${r.source === 'app' ? `\n  → ${instead}` : ''}`));
+    if (r.truncated && tail === undefined) note(ctx, paint.dim(`the last ${r.lines.length} lines; --tail N for more (max ${LOG_FILE_MAX})`));
+  }, { resourceIds: false }),
+});
+
+/** The most one read returns of each stream. The guest keeps 256 KiB, unless its template sets PT_PROC_BUF_BYTES. */
+const PROCESS_READ_MAX = 4 * 1024 * 1024;
+
+/** What is held of one stream, out of `read` bytes in a row; the `dropped` ones before those are gone. */
+type Kept = { data: Buffer; read: number; dropped: number };
+const isFull = (r: { stdout: Uint8Array; stderr: Uint8Array }) => Math.max(r.stdout.length, r.stderr.length) >= PROCESS_READ_MAX;
+
+/** All that the sandbox still has of a process's output, or its last `tail` lines, and the last answer read. */
+async function readKept(p: ProcessHandle, tail: number | undefined) {
+  const stdout: Kept = { data: Buffer.alloc(0), read: 0, dropped: 0 }, stderr: Kept = { ...stdout };
+  const add = (k: Kept, bytes: Uint8Array, dropped: number) => {
+    if (dropped) Object.assign(k, { data: Buffer.alloc(0), read: 0, dropped: k.dropped + k.read + dropped });
+    k.data = lastLines(Buffer.concat([k.data, bytes]), tail);
+    k.read += bytes.length;
+  };
+  let last = await p.logs({ limit: PROCESS_READ_MAX });
+  add(stdout, last.stdout, last.stdout_dropped); add(stderr, last.stderr, last.stderr_dropped);
+  if (isFull(last)) {
+    const end = await p.info();   // what was written until now: a process that writes on does not keep this going
+    while (last.stdout_offset < end.stdout_len || last.stderr_offset < end.stderr_len) {
+      last = await p.logs({ limit: PROCESS_READ_MAX, stdoutOffset: last.stdout_offset, stderrOffset: last.stderr_offset });
+      add(stdout, last.stdout, last.stdout_dropped); add(stderr, last.stderr, last.stderr_dropped);
+    }
+  }
+  return { last, stdout, stderr };
+}
+
+/** Writes both outputs, each until its reader took it all or left. A reader that left is no failure, and does not cut the other output short.
+ *  A failed write is told to its callback and to the 'error' listeners, by Bun 1.3 to the callback alone. */
+async function writeBoth(...outputs: [NodeJS.WriteStream, Uint8Array][]): Promise<void> {
+  await Promise.all(outputs.map(([to, data]) => new Promise<void>((done, failed) => {
+    to.removeAllListeners('error');   // main.ts exits there when stdout is closed
+    const ended = (e?: NodeJS.ErrnoException | null) => (!e || e.code === 'EPIPE' ? done() : failed(e));
+    to.on('error', ended);
+    to.write(data, ended);
+  })));
+}
+
+async function processLogs(ctx: Ctx, id: string, handle: string, tail: number | undefined): Promise<void> {
+  const { last, stdout, stderr } = await viaSdk(() => readKept(new ProcessHandle(sdk(ctx), id, handle), tail));
+  if (ctx.output !== 'table') {
+    const { stdout_text: _, stderr_text: __, ...r } = last;
+    return render({ ...r, stdout: stdout.data.toString(), stderr: stderr.data.toString(), stdout_dropped: stdout.dropped, stderr_dropped: stderr.dropped }, ctx.output);
+  }
+  let before = '';
+  for (const [name, k] of [['stdout', stdout], ['stderr', stderr]] as const) {
+    if (k.dropped && k.data.length === k.read) before += paint.yellow(`[… the first ${k.dropped} bytes of ${name} are no longer kept …]`) + '\n';
+  }
+  if (!stdout.data.length && !stderr.data.length) before += paint.dim(`no output${last.running ? ' yet' : ''}`) + '\n';
+  await writeBoth([process.stdout, stdout.data], [process.stderr, Buffer.concat([Buffer.from(ctx.quiet ? '' : before), stderr.data])]);
+}
+
+/** Read strictly (flags.ts): citty drops a flag it does not know, so `ps ID --process H` listed them all, and `logs ID --proces H` printed another log. */
+const strict = { ps, logs };
+
 // The state each lifecycle verb settles in. The API waits for it server-side
 // (`wait_for_state`, as create does for running); archive has no wait.
 const LIFECYCLE_TARGET: Record<string, string> = { stop: 'stopped', pause: 'stopped', start: 'running', resume: 'running' };
@@ -1137,7 +1259,7 @@ const secretsCmd = defineCommand({
     // rather than leaving three `unavailable` rows to be interpreted.
     if (r.policy_blocked?.length) {
       process.stderr.write(paint.yellow('! ') + "this sandbox's egress policy cannot carry a credential\n");
-      for (const m of r.policy_blocked) process.stderr.write(paint.yellow('  ') + m + '\n');
+      for (const m of r.policy_blocked) process.stderr.write(paint.yellow('  ') + termLines(m) + '\n');
     }
   }),
 });
@@ -1217,7 +1339,7 @@ export async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: (
       // exit directly: raw-mode stdin keeps the loop alive otherwise
       if (!beforeExit) process.exit(code);
       beforeExit().then(() => process.exit(code), (e) => {
-        process.stderr.write(paint.red('✗ ') + (e?.message ?? String(e)) + '\n');
+        process.stderr.write(paint.red('✗ ') + termLines(e?.message ?? e) + '\n');
         process.exit(1);
       });
     };
@@ -1284,7 +1406,7 @@ export const shellCommand = defineCommand({
       for (const [path, m] of Object.entries(volumes ?? {})) {
         if ((m as any).read_only) continue;
         const r = await viaSdk(async () => (await mountHandle(new Sandbox(sdk(ctx).forOrigin(sb.api_url), id), path)).commit())
-          .catch((e) => { process.stderr.write(paint.yellow('! ') + `commit ${path}: ${e?.message ?? e}\n`); return null; });
+          .catch((e) => { process.stderr.write(paint.yellow('! ') + `commit ${path}: ${termLines(e?.message ?? e)}\n`); return null; });
         if (r) reportCommit(ctx, `committed ${path}`, r);
       }
       if (args.keep) return void note(ctx, paint.dim(`kept ${id} (pt sandbox rm ${id} when done)`));
@@ -1301,10 +1423,17 @@ export const sandboxCommand = defineCommand({
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
-    fork, clone, resize, metrics, events, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
+    fork, clone, resize, metrics, events, ...strict, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     archive: lifecycle('archive', 'archive', 'archived'),
     rm, delete: rm,
   },
 });
+
+/** The strict `pt sandbox` command a line names, ready to run; null when citty is to read the line. */
+export function readSandbox(words: string[], others: string[]): Typed | null {
+  if (!words.some((w) => Object.hasOwn(strict, w))) return null;
+  const t = readStrict(words, 'sandbox', { meta: sandboxCommand.meta, subCommands: strict }, others);
+  return t && t.path.length > 2 ? t : null;
+}

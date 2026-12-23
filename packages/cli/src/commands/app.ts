@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
-import { render, paint, termSafe, type Column } from '../output';
+import { render, paint, termLines, type Column } from '../output';
 import { openUrl, shownLink } from '../browser';
 import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
@@ -453,7 +453,7 @@ const exec = defineCommand({
     if (r.stderr) process.stderr.write(r.stderr);
     if (r.truncated) process.stderr.write(paint.yellow('•') + ' output cut at 1 MiB per stream; write it to a file to read it all\n');
     if (r.timed_out) process.stderr.write(paint.red('✗ ') + `command timed out after ${Number(args.timeout ?? EXEC_TIMEOUT_S)}s\n`);
-    else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + r.error + '\n');
+    else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + termLines(r.error) + '\n');
     sayWhichVm(ctx, args, r);
   }, { resourceIds: false })(c),
 });
@@ -492,7 +492,7 @@ function sayDns(ctx: Ctx, app: string, d: { id?: string; dns_instructions?: Dns 
   if (!i) return;
   note(ctx, 'Add these records at your DNS provider:');
   for (const l of dnsLines(i)) note(ctx, l);
-  if (i.is_apex && i.apex_note) note(ctx, paint.yellow('•') + ` ${i.apex_note}`);
+  if (i.is_apex && i.apex_note) note(ctx, paint.yellow('•') + ` ${termLines(i.apex_note)}`);
   if (d.id) note(ctx, paint.dim(`then: pt app domain verify ${app} ${d.id}`));
 }
 const DOMAIN_COLS: Column[] = [

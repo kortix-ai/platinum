@@ -103,6 +103,7 @@ class FakeCtx:
         return 404, {}, 5
 
     def create(self, **kw):
+        self.created_with = kw
         self.sandboxes.append("sbx_SRC")
         return "sbx_SRC", 300
 
@@ -168,6 +169,13 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((ctx.puts, ctx.reverted, ctx.snap_deleted), ([True], 1, 1))
         self.assertEqual(ctx.sandboxes, [])
         self.assertEqual(len(ctx.times["from_snapshot_running_ms"]), s.RESTORES)
+
+    def test_source_fits_a_warm_builder(self):
+        # The host skips the capture of a sandbox above warmCaptureMaxRamMb (4096, snapshot_warm.go), and the lane's
+        # default shape has 8 GiB: a source created at the default made every gate fail "not captured".
+        ctx, _ = self.run_check("warm")
+        cpu, ram_mb, _disk = ctx.created_with["shape"]
+        self.assertLessEqual(ram_mb, 4096)
 
     def test_flag_that_was_on_stays_on(self):
         ctx, _ = self.run_check("warm", old=True)

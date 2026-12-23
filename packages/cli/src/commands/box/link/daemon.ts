@@ -11,6 +11,7 @@ import { mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFile
 import { createServer, type Server, type Socket } from 'node:net';
 import { homedir, hostname, platform, userInfo } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
+import { termLines } from '../../../output';
 import type { Ctx } from '../../../context';
 import { browserLink, launch, shownLink } from '../../../browser';
 import { type Box, exec, getBox, wake } from '../api';
@@ -138,12 +139,13 @@ export function linkRunning(name: string): boolean {
   try { process.kill(Number(readFileSync(pidFile(name), 'utf8')), 0); return true; } catch { return false; }
 }
 
-/** Starts `ptxp link <name>` in the background unless one runs. */
-export function ensureLinkDaemon(name: string): void {
+/** Starts `ptxp link <name>` in the background unless one runs, with the profile and API of this command. They go in
+ *  its environment, as defaults: this command's own flags were checked already. */
+export function ensureLinkDaemon(ctx: Pick<Ctx, 'profile' | 'apiUrl'>, name: string): void {
   if (linkRunning(name)) return;
   mkdirSync(cfgDir(), { recursive: true });
   const child = spawn(process.execPath, [...process.execArgv, process.argv[1], 'box', 'link', name], {
-    detached: true, stdio: ['ignore', 'ignore', 'ignore'], env: { ...process.env, PT_LINK_DAEMON: '1' },
+    detached: true, stdio: ['ignore', 'ignore', 'ignore'], env: { ...process.env, PLATINUM_PROFILE: ctx.profile, PLATINUM_API_URL: ctx.apiUrl, PT_LINK_DAEMON: '1' },
   });
   child.unref();
 }
@@ -221,7 +223,7 @@ export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
       try {
         if (!t) { box = await wake(ctx, await getBox(ctx, box.id)); t = await prepare(ctx, box); }
       } catch (e: any) {
-        log(`link: ${e?.message ?? e}`);
+        log(`link: ${termLines(e?.message ?? e)}`);
         setTimeout(open, Math.min(30_000, 1000 * 2 ** Math.min(tries++, 5)));
         return;
       }

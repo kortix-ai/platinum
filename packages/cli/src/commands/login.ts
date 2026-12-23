@@ -9,7 +9,7 @@ import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { GLOBAL_ARGS, handler, ask, note, noFlag } from '../util';
-import { setToken, deleteToken } from '../auth';
+import { checkStoredKeys, setToken, deleteToken } from '../auth';
 import { setProfileSettings, resolveSettings } from '../config';
 import { makeClient } from '../client';
 import { CliError, type Ctx } from '../context';
@@ -22,7 +22,7 @@ function loopbackLogin(ctx: Ctx, dash: string, org?: string): Promise<string> {
   const state = randomBytes(16).toString('hex');
   return new Promise<string>((resolve, reject) => {
     let settled = false;
-    const done = (fn: () => void) => { if (!settled) { settled = true; fn(); server.close(); } };
+    const done = (fn: () => void) => { if (!settled) { settled = true; clearTimeout(timer); fn(); server.close(); } };
 
     const server = createServer((req, res) => {
       const u = new URL(req.url || '/', 'http://127.0.0.1');
@@ -39,6 +39,8 @@ function loopbackLogin(ctx: Ctx, dash: string, org?: string): Promise<string> {
       else done(() => reject(new CliError('login callback failed (state mismatch)')));
     });
 
+    // A browser keeps connections open, some without ever using them. They do not keep the command running once it is done.
+    server.on('connection', (socket) => socket.unref());
     server.on('error', (e) => done(() => reject(new CliError(`could not start local login server: ${e.message}`))));
     server.listen(0, '127.0.0.1', () => {
       const port = (server.address() as { port: number }).port;
@@ -48,13 +50,14 @@ function loopbackLogin(ctx: Ctx, dash: string, org?: string): Promise<string> {
       note(ctx, paint.dim(`  if your browser didn't open, visit:\n  ${shownLink(url, true)}`));
       openUrl(url, { quiet: ctx.quiet, whole: true });
     });
-    setTimeout(() => done(() => reject(new CliError('login timed out after 2 min', 'try `pt login --no-browser` to paste a key'))), 120_000);
+    const timer = setTimeout(() => done(() => reject(new CliError('login timed out after 2 min', 'try `pt login --no-browser` to paste a key'))), 120_000);
   });
 }
 
 // The full auth flow (browser loopback / paste / --token), shared by `pt login`
 // and `pt init`. Stores the key and returns the verified /v1/auth/me payload.
 export async function performLogin(ctx: Ctx, args: any) {
+  checkStoredKeys(ctx.profile);
   const profile = ctx.profile;
   const s = resolveSettings({ profile, apiUrl: args['api-url'], output: args.output });
   const dash = s.webUrl;   // dashboard origin (defaults from api url; over/ride with `pt config web`)
