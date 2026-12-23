@@ -13,6 +13,7 @@
 
 import postgres, { type Sql } from 'postgres';
 import { egressOption } from './db/egressMeter';
+import { BLOCKERS_DB_MAX } from './db/poolSize';
 
 const BLOCKERS_MIN_INTERVAL_MS = 30_000;
 const OVERALL_DEADLINE_MS = 5_000;
@@ -59,7 +60,7 @@ function getClient(): Sql | undefined {
   const url = process.env.DATABASE_URL;
   if (!url) return undefined;
   client ??= postgres(url, {
-    max: 1, connect_timeout: 3, idle_timeout: 10, max_lifetime: 600, prepare: false, ...egressOption('blockers'),
+    max: BLOCKERS_DB_MAX, connect_timeout: 3, idle_timeout: 10, max_lifetime: 600, prepare: false, ...egressOption('blockers'),
     connection: { application_name: `platinum-cp-blockers-${process.pid}` } as any,
   });
   return client;

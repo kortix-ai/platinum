@@ -1302,7 +1302,7 @@ describe('the connection-leak threshold tracks the connection ARCHITECTURE', () 
   const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
     fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
     userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
-  const leakAt = (n: number, threshold = dbConnLeakThreshold()) =>
+  const leakAt = (n: number, threshold = dbConnLeakThreshold({})) =>
     evaluate({ ...zero, ourDbConns: n }, { ...cfg, dbConnLeakAt: threshold }, Number.MAX_SAFE_INTEGER)
       .filter((a) => a.key === 'db_conn_leak');
 

@@ -2836,32 +2836,26 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.failedCommands >= cfg.failedCountThreshold)
     alerts.push({ key: 'failed_commands', severity: 'warning', count: m.failedCommands,
       message: `${m.failedCommands} host command(s) failed in the last ${cfg.failedWindowMin}m` });
-  // 34, not 16, and not a percentage.
+  // 94 now (was 34), and still not a percentage.
   //
-  // The old 16 was correct for a POOLED connection: behind the transaction
-  // pooler our 8+8 client connections multiplexed onto ~5 server backends, so
-  // steady state was 5 and ~12 was a blue-green swap. 16 meant a colour had
-  // leaked its pools — the failure that exhausted the server on 2026-08-04 and
-  // put the fleet on the read-only replica.
+  // History, because this number has broken twice: 16 was right for a POOLED
+  // connection (8+8 client connections multiplexed onto ~5 server backends);
+  // on 2026-08-12 prod moved to a DIRECT connection, every client connection
+  // became a backend, and 34 = 4×pool + 2 was set for 16 healthy / ~32 mid-swap.
   //
-  // 2026-08-12 changed the premise. Prod now connects DIRECT (:5432) instead of
-  // through PlanetScale's pooler, because that pooler was routing a majority of
-  // write transactions to a read-only backend and cost us 2,000 SQLSTATE 25006
-  // errors. With a direct connection every client connection IS a backend, so
-  // the same healthy 8+8 pool now shows as 16 — and the old threshold fired on
-  // the new steady state within two hours.
-  //
-  // Measured after the switch: 16 ours / 28 total / 100 max, with ZERO idle
-  // connections older than 5 minutes — a leak strands old idle backends, and
-  // there were none. 34 keeps the original intent (one leaked colour's worth of
-  // headroom above the real steady state: 16 healthy, ~32 during a blue-green
-  // swap) while still firing long before the server is exhausted at 100.
+  // On 2026-12 the CP grew dedicated clients outside request+control (sweep,
+  // status, billing, admin, prewarm, catalog, usage, spend guard, retention,
+  // vol loops, live relay, background, request settlement, blockers = 30), so
+  // one colour's budget is 8 + 8 + 30 = 46 rather than 16. Dev paged at 40–46
+  // with no leak. The threshold is now derived from that budget in poolSize.ts:
+  // 2 × 46 + 2 = 94 (two full colours mid-swap, plus 2). A leaked colour
+  // (~138) is still well past it; a healthy swap (92) is not.
   //
   // Deliberately NOT a percentage of max_connections: that version paged
   // continuously because the provider holds connections at rest, making the
   // healthy baseline ~84%. An alert that fires on the steady state is the noise
   // that trains people to ignore the channel — which is exactly what the stale
-  // 16 became the moment the architecture moved beneath it.
+  // 16 (and then 34) became the moment the architecture moved beneath it.
   if (m.ourDbConns >= cfg.dbConnLeakAt)
     alerts.push({ key: 'db_conn_leak', severity: 'critical', count: m.ourDbConns,
       message: `${m.ourDbConns} database connections held by OUR processes (direct :5432, so normal is ~${(cfg.dbConnLeakAt - 2) / 2}, ~${cfg.dbConnLeakAt - 2} mid-deploy). `
