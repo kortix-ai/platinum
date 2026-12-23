@@ -3258,6 +3258,18 @@ export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
   'GET /v1/browsers/profiles/{id}/archive': { '200': 'application/zstd' },
 };
 
+/** A response's other media types (a query parameter picks one) and its headers. */
+export const RESPONSE_ALSO: Record<string, Record<string, { content: Record<string, { schema: JSON }>; headers: Record<string, JSON> }>> = {
+  'GET /v1/runners/jobs/{id}/logs': { '200': {
+    content: { 'text/plain': { schema: { type: 'string', description: 'With `format=text`: the bare log.' } } },
+    headers: {
+      'x-log-kept': { description: 'With `format=text`: the part of the log the answer holds.', schema: { type: 'string', enum: ['all', 'head', 'tail'] } },
+      'x-log-truncated': { description: 'With `format=text`: `true` when the log is longer than the answer; absent when it is whole.', schema: { type: 'string', enum: ['true'] } },
+      'content-disposition': { description: 'With `format=text`: a file name for the log, shown inline.', schema: { type: 'string' } },
+    },
+  } },
+};
+
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/browsers': {

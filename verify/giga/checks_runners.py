@@ -1483,7 +1483,7 @@ def runners_job_log_tail(ctx):
         raise Fail(f"GET /v1/runners/runs -> {code}: {str(b)[:200]}")
     code, r, _ = ctx.req("GET", "/v1/runners/jobs/1/logs?tail=yes")
     if (code, r.get("code")) != (400, "bad_request"):
-        raise Fail(f"?tail=yes is not refused: {code} {str(r)[:120]}")
+        raise Fail(f"?tail=yes is not refused: {code} {r.get('code')}")
     for job in [r for r in b["rows"] if r["state"] in ("ok", "fail")][:10]:
         path = f"/v1/runners/jobs/{job['id']}/logs"
         code, head, _ = ctx.req("GET", path)
@@ -1491,13 +1491,13 @@ def runners_job_log_tail(ctx):
             continue   # GitHub has no log of this job any more, or its repository was unlinked
         tcode, tail, _ = ctx.req("GET", path + "?tail=1")
         if (code, tcode) != (200, 200):
-            raise Fail(f"GET {path} -> {code}, with ?tail=1 {tcode}: {str(tail)[:160]}")
+            raise Fail(f"GET {path} -> {code}, with ?tail=1 {tcode}: {head.get('code')}, {tail.get('code')}")
         want = ("head", "tail") if head["truncated"] else ("all", "all")
         if (head.get("kept"), tail.get("kept")) != want or tail["truncated"] != head["truncated"]:
             raise Fail(f"job {job['id']}: kept is {head.get('kept')} and {tail.get('kept')}, want {want}")
         if not head["truncated"] and head["text"] != tail["text"]:
             raise Fail(f"job {job['id']}: a whole log differs with ?tail=1")
         ctx.metric("runner_log_kept", tail["kept"])
-        ctx.metric("runner_log_last_line", tail["text"].rstrip("\n").rsplit("\n", 1)[-1][-80:])
+        ctx.metric("runner_log_bytes", tail["bytes"])   # never the log's own text
         return
     ctx.note("no finished job with a log in the last 7 days")

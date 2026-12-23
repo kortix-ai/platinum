@@ -85,33 +85,35 @@ async function readHead(res: Response, max: number): Promise<Body> {
   return { text, bytes: n, kept: cut ? 'head' : 'all' };
 }
 
-/** The last `max` bytes of the body, read to its end; when that is not all of it, without the line it starts inside. */
+/** The last `max` bytes of the body, read to its end; when that is not all of it, from the first line that starts there. */
 export async function readTail(res: Response, max: number): Promise<Body> {
   const reader = res.body?.getReader();
   if (!reader) return { text: '', bytes: 0, kept: 'all' };
-  // Byte i of the body is at i % max. The ring starts small and grows to `max`: most logs are short.
-  let ring = Buffer.allocUnsafe(Math.min(64 * 1024, max));
+  // Byte i of the body is at i % size: the last `max`, and the one before them, which says whether they start a line.
+  // The ring starts small and grows to `size`: most logs are short.
+  const size = max + 1;
+  let ring = Buffer.allocUnsafe(Math.min(64 * 1024, size));
   let n = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    if (ring.length < max && n + value.length > ring.length) {
-      const grown = Buffer.allocUnsafe(Math.min(max, Math.max(ring.length * 2, n + value.length)));
+    if (ring.length < size && n + value.length > ring.length) {
+      const grown = Buffer.allocUnsafe(Math.min(size, Math.max(ring.length * 2, n + value.length)));
       ring.copy(grown, 0, 0, n);
       ring = grown;
     }
-    const last = value.subarray(Math.max(0, value.length - max));
-    const at = (n + value.length - last.length) % max;
-    const first = last.subarray(0, max - at);
+    const last = value.subarray(Math.max(0, value.length - size));
+    const at = (n + value.length - last.length) % size;
+    const first = last.subarray(0, size - at);
     ring.set(first, at);
     ring.set(last.subarray(first.length), 0);
     n += value.length;
   }
   if (n <= max) return { text: new TextDecoder().decode(ring.subarray(0, n)), bytes: n, kept: 'all' };
-  const kept = Buffer.concat([ring.subarray(n % max), ring.subarray(0, n % max)]);
+  const kept = Buffer.concat([ring.subarray(n % size), ring.subarray(0, n % size)]);
   let from = kept.indexOf(10) + 1;
   // One line longer than `max`: its end, from the first whole character.
-  if (from === 0 || from === kept.length) for (from = 0; (kept[from]! & 0xc0) === 0x80;) from++;
+  if (from === 0 || from === kept.length) for (from = 1; (kept[from]! & 0xc0) === 0x80;) from++;
   return { text: new TextDecoder().decode(kept.subarray(from)), bytes: max, kept: 'tail' };
 }
 
@@ -189,22 +191,24 @@ async function fetchLog(key: string, orgId: string, jobId: number, tail: boolean
     throw new RunnerError(409, 'repo_not_linked', `${j.repo} is no longer granted to a linked GitHub installation, so its logs cannot be read`);
   }
   let body: Body;
+  // One deadline for the wait, the installation token, the redirect, the download and reading it.
+  const deadline = AbortSignal.timeout(FETCH_TIMEOUT_MS);
   try {
-    // One deadline for the wait, the redirect, the download and reading it.
-    const deadline = AbortSignal.timeout(FETCH_TIMEOUT_MS);
     body = await withSlot(orgId, deadline, async () => {
       // By the repository's id: a repository renamed on GitHub keeps answering there.
       const res = await jobLogResponse(Number(j.installation_id), j.repo, jobId, deadline, j.repo_id == null ? null : Number(j.repo_id));
       return (tail ? readTail : readHead)(res, MAX_LOG_BYTES);
     });
   } catch (e) {
+    const name = (e as Error)?.name;
+    if (!(e instanceof RunnerError) && (deadline.aborted || name === 'TimeoutError' || name === 'AbortError')) {
+      throw new RunnerError(504, 'github_timeout', 'GitHub did not send the log in time');
+    }
     if (e instanceof GitHubError) {
       if (e.status === 404) throw new RunnerError(404, 'log_unavailable', 'GitHub has no log for this job: it never ran, or GitHub is still assembling it');
       if (e.status === 410) throw new RunnerError(410, 'log_expired', 'GitHub no longer keeps this job\'s log (past the repository\'s log retention)');
       throw new RunnerError(502, 'github_error', e.message);
     }
-    const name = (e as Error)?.name;
-    if (name === 'TimeoutError' || name === 'AbortError') throw new RunnerError(504, 'github_timeout', 'GitHub did not send the log in time');
     throw e;
   }
   const log: JobLog = {
