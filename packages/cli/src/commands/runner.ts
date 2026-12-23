@@ -29,8 +29,8 @@ import { readStrict } from '../strict';
 import { openTerminal, execCommand } from './sandbox';
 import { repeated } from './volume';
 import { checkRef, jobRef } from './runnerRef';
-import { logs, runs } from './runnerRuns';
 import { disks } from './runnerDisks';
+import { logs, runs } from './runnerRuns';
 
 export type RunnerVm = { sandbox_id: string | null; job_id: number | string | null; state: string; repo: string; label: string };
 
