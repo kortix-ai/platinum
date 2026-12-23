@@ -67,12 +67,22 @@ def sandbox_logs(ctx):
 
 @check("cli.sandbox_logs_follow", "exec", kind="correctness", cost="light")
 def sandbox_logs_follow(ctx):
-    """pt sandbox logs --follow prints what a process writes after the command began, and ends when it exits."""
+    """pt sandbox logs --follow prints what a process writes after the command began, says what was lost before it, and ends when it exits."""
     sid = _box(ctx)
     # 8 s of silence: the CLI is reading before the first late line.
     h = _pstart(ctx, sid, {"cmd": ["sh", "-c", "echo first; sleep 8; for i in 1 2 3; do echo late$i; sleep 0.5; done; exit 3"]})
     with _pt(ctx) as pt:
         r = pt("logs", sid, "--process", h, "--follow")
+        # One line longer than the buffer: its end is printed, and the rest is counted.
+        long = _pstart(ctx, sid, {"cmd": ["sh", "-c", "head -c 400000 /dev/zero | tr '\\0' x"]})
+        g.until(lambda: not _pget(ctx, sid, long)["running"], 15, 0.3, "the process to exit")
+        cut = pt("logs", sid, "--process", long, "--follow", "--tail", "1")
+        events = [json.loads(line) for line in pt("logs", sid, "--process", long, "--follow", "--tail", "1", "-o", "json").stdout.splitlines()]
+    lost = 400_000 - len(cut.stdout)
+    if lost <= 0 or f"{lost} bytes of stdout are no longer kept" not in cut.stderr:
+        raise Fail(f"--tail 1 --follow printed {len(cut.stdout)} of 400000 bytes and said {cut.stderr!r}")
+    if [e["type"] for e in events] != ["gap", "stdout", "exit"] or events[0]["dropped"] != lost:
+        raise Fail(f"-o json lacks the gap of {lost} bytes: {[(e['type'], e.get('dropped')) for e in events]}")
     if r.stdout != "first\nlate1\nlate2\nlate3\n":
         raise Fail(f"--follow printed {r.stdout!r}")
     if "process exited 3" not in r.stderr:
