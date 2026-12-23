@@ -25,7 +25,7 @@ import { workerCommand } from './commands/worker';
 import { regionsCommand } from './commands/regions';
 import { appListing, readApp } from './commands/app';
 import { keyCommand } from './commands/key';
-import { orgCommand } from './commands/org';
+import { orgListing, readOrg } from './commands/org';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
 import { browserCommand } from './commands/browser';
@@ -59,9 +59,9 @@ const main = defineCommand({
     template: templateCommand,
     worker: workerCommand,
     regions: regionsCommand,
-    app: appListing,   // for the list of commands; `pt app …` is runApp's, below
+    app: appListing,   // for the list of commands; `pt app …` is runStrict's, below
     key: keyCommand,
-    org: orgCommand,
+    org: orgListing,   // as app
     secret: secretCommand,
     webhook: webhookCommand,
     // `pt browser events` (commands/browserEvents.ts) beside the commands in commands/browser.ts.
@@ -158,6 +158,7 @@ const EXAMPLES: Record<string, [string, string][]> = {
   'pt org': [
     ['pt org list', 'your organizations; * marks the one this key acts in'],
     ['pt org current -o json', 'the id, name, slug and your role'],
+    ['pt org rename "New Name"', 'rename the one this key acts in (owners and admins)'],
   ],
   'pt secret': [
     ['printf %s "$KEY" | pt secret create search-api --allow api.example.com --header authorization', 'store a credential (value on stdin, never a flag)'],
@@ -283,10 +284,11 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   throw e;
 });
 
-/** `pt app …` is read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
-async function runApp(): Promise<boolean> {
+/** `pt app …` and `pt org …` are read strictly, from the words as typed (strict.ts). Every other command goes through citty, below. */
+async function runStrict(): Promise<boolean> {
   try {
-    const t = readApp(argv, Object.keys(main.subCommands as object));
+    const others = Object.keys(main.subCommands as object);
+    const t = readApp(argv, others) ?? readOrg(argv, others);
     if (!t) return false;
     if (t.badToken) unknownCommand(t);
     if (t.args) await t.cmd.run!({ args: t.args as any, rawArgs: argv, cmd: t.cmd });
@@ -297,7 +299,7 @@ async function runApp(): Promise<boolean> {
 
 (async () => {
   if (rawArgs[0] === '--version' || rawArgs[0] === '-V') { process.stdout.write(VERSION + '\n'); return; }
-  if (await runApp()) return;
+  if (await runStrict()) return;
   const wantsHelp = rawArgs.includes('--help') || rawArgs.includes('-h');
   // A bare `ptxp` typed by a person is onboarding (internal.ts); scripts and
   // pipes still get the usage text.

@@ -6,9 +6,8 @@ import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
-import { getToken } from '../auth';
-import { resolveSettings } from '../config';
-import { readCommand, type Typed } from '../flags';
+import type { Typed } from '../flags';
+import { readStrict } from '../strict';
 import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
@@ -587,13 +586,5 @@ export const appListing = defineCommand({
   run() { throw new CliError('this pt app line could not be read', 'write it as pt app COMMAND …; see pt app --help'); },
 });
 
-const FORMATS = ['table', 'json', 'yaml'];
-/** The `pt app` command a line names, ready to run; null when the line is for another command (../flags.ts). */
-export function readApp(words: string[], others: string[]): Typed | null {
-  const t = readCommand(words, 'app', appCommand, others, GLOBAL_ARGS);
-  if (!t?.args) return t;
-  const { profile, output } = resolveSettings({ profile: t.args.profile, output: t.args.output });
-  if (!FORMATS.includes(output)) throw new CliError(`${t.args.output ? '--output' : 'the default output'} is not table, json or yaml`, t.args.output ? undefined : 'it comes from PLATINUM_OUTPUT or the profile');
-  if (!getToken(profile)) throw new CliError(`not authenticated${t.args.profile ? ' for the profile given with --profile' : ''}`, 'run `pt login` to sign in, or set PLATINUM_API_KEY');
-  return t;
-}
+/** The `pt app` command a line names, ready to run; null when the line is for another command (../strict.ts). */
+export const readApp = (words: string[], others: string[]): Typed | null => readStrict('app', appCommand, words, others);

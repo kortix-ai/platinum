@@ -1,6 +1,9 @@
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note } from '../util';
-import { render, paint, type Column } from '../output';
+import { CliError } from '../context';
+import type { Typed } from '../flags';
+import { readStrict } from '../strict';
+import { render, paint, termSafe, type Column } from '../output';
 
 const list = defineCommand({
   meta: { name: 'list', description: 'List the organizations you belong to. * marks the one this key acts in.' },
@@ -36,7 +39,26 @@ const current = defineCommand({
   }),
 });
 
-export const orgCommand = defineCommand({
-  meta: { name: 'org', description: 'See your organizations.' },
-  subCommands: { list, ls: list, current },
+const rename = defineCommand({
+  meta: { name: 'rename', description: 'Rename the organization this key acts in. Owners and admins only.' },
+  args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true, description: 'The new name, 2 to 80 characters' } },
+  run: handler(async (ctx, args) => {
+    const org = await ctx.client.patch('/v1/auth/orgs/current', { name: args.name });
+    if (ctx.output !== 'table') return render(org, ctx.output);
+    note(ctx, paint.green('✓') + ` renamed ${termSafe(org.id)} to ${termSafe(org.name)}`);
+  }),
 });
+
+const orgCommand = defineCommand({
+  meta: { name: 'org', description: 'See and rename your organizations.' },
+  subCommands: { list, ls: list, current, rename },
+});
+
+/** `org` in the list of `pt`'s commands, and no more: its lines are read by readOrg, and citty must never run one. */
+export const orgListing = defineCommand({
+  meta: orgCommand.meta,
+  run() { throw new CliError('this pt org line could not be read', 'write it as pt org COMMAND …; see pt org --help'); },
+});
+
+/** The `pt org` command a line names, ready to run; null when the line is for another command (../strict.ts). */
+export const readOrg = (words: string[], others: string[]): Typed | null => readStrict('org', orgCommand, words, others);

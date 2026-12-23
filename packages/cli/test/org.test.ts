@@ -19,14 +19,16 @@ const ME = {
 let server: ReturnType<typeof Bun.serve>;
 let answers: Record<string, () => Response>;
 let seen: string[] = [];
+let bodies: unknown[] = [];
 
 beforeAll(() => {
   server = Bun.serve({
     port: 0,
-    fetch(req) {
+    async fetch(req) {
       const route = `${req.method} ${new URL(req.url).pathname}`;
       if (!route.includes(' /v1/')) return new Response(null, { status: 404 });
       seen.push(route);
+      if (req.method !== 'GET') bodies.push(await req.json());
       return answers[route]?.() ?? Response.json({ error: 'no such route' }, { status: 404 });
     },
   });
@@ -34,6 +36,7 @@ beforeAll(() => {
 afterAll(() => server?.stop(true));
 beforeEach(() => {
   seen = [];
+  bodies = [];
   answers = { 'GET /v1/auth/orgs': () => Response.json(ORGS), 'GET /v1/auth/me': () => Response.json(ME) };
 });
 
@@ -89,4 +92,38 @@ test('current shows id, name, slug and role, in every output', async () => {
   const yaml = await pt('org', 'current', '-o', 'yaml');
   expect(yaml.out).toBe('id: org_A\nname: Acme\nslug: acme-abc123\nrole: owner\n');
   expect(seen).toEqual(['GET /v1/auth/me', 'GET /v1/auth/me', 'GET /v1/auth/me']);
+});
+
+test('rename sends the name alone and says what it renamed', async () => {
+  answers['PATCH /v1/auth/orgs/current'] = () => Response.json({ id: 'org_A', name: 'New\u001b Name', slug: 'acme-abc123', my_role: 'owner' });
+  const r = await pt('org', 'rename', 'New Name');
+  expect(r.code).toBe(0);
+  expect(r.err).toContain('renamed org_A to New? Name');
+  expect(bodies).toEqual([{ name: 'New Name' }]);
+  const json = await pt('org', 'rename', 'New Name', '-o', 'json');
+  expect(JSON.parse(json.out)).toMatchObject({ id: 'org_A', slug: 'acme-abc123', my_role: 'owner' });
+});
+
+test('a rename line that is not read whole sends nothing', async () => {
+  for (const line of [
+    ['rename'], ['rename', ''], ['rename', 'New', 'Name'], ['rename', 'New Name', '-dry-run'], ['rename', 'New Name', '--dry-run'],
+    ['rename', 'New Name', '--name', 'Other'], ['rename', 'New Name', '--quiet=no'], ['rename', 'New Name', '-o', 'jsn'],
+    ['rename', 'New Name', '--profile'], ['rename', 'New Name', '-o', 'json', '-o', 'yaml'], ['--force', 'rename', 'New Name'],
+  ]) {
+    const r = await pt('org', ...line);
+    expect({ line, code: r.code }).toEqual({ line, code: 1 });
+  }
+  expect(seen).toEqual([]);
+});
+
+test('a flag every command has may stand in front', async () => {
+  const r = await pt('-o', 'json', 'org', 'current');
+  expect(JSON.parse(r.out).id).toBe('org_A');
+});
+
+test('rename shows the API refusal and its code', async () => {
+  answers['PATCH /v1/auth/orgs/current'] = () => Response.json({ error: 'owner/admin only', code: 'forbidden' }, { status: 403 });
+  const r = await pt('org', 'rename', 'New Name');
+  expect(r.code).toBe(1);
+  expect(r.err).toContain('(403) owner/admin only [forbidden]');
 });
