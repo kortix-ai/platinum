@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "org-rename-with-key",
   "pr": 4871,
-  "commit": "93c91614818cc771ce66877bbaaba30d57271ad0",
+  "commit": "94a730054dba30081ca0d98cc27e9f594e466f66",
   "claim": "An owner's API key renames its organization: 1 of 1 rename worked against a local API, where the API before it answers 404 no such route.",
   "metrics": [
     {
@@ -31,15 +31,23 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "with api/auth.ts of the first commit, which checked role and status before the transaction: 9 pass, 7 fail; all 5 race tests fail"
+    },
+    {
+      "id": "verify/giga/test_org_rename.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_org_rename",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the live check of 124795575: 1 pass, 4 fail; an organization stayed renamed and the check passed"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "93c91614818cc771ce66877bbaaba30d57271ad0",
+      "commit": "94a730054dba30081ca0d98cc27e9f594e466f66",
       "result": "pass",
-      "detail": "auth.org_rename_with_key passed against this commit's API on this machine, not a deployed one: an owner's key renamed the organization, the name was read back, a one-letter name got 400, and the old name was put back.",
-      "source": "cd verify/giga && python3 giga.py run --target local --check auth.org_rename_with_key, run 20261223T113639-c903b9"
+      "detail": "auth.org_rename_with_key passed against this commit's API on this machine, not a deployed one: an owner's key renamed the organization, the name was read back, a one-letter name got 400, and the old name was put back and read back. For an organization named A, which the route refuses, the check skipped and renamed nothing (run 20261223T121757-0a03d5).",
+      "source": "cd verify/giga && python3 giga.py run --target local --check auth.org_rename_with_key, run 20261223T121753-0832dc"
     }
   ],
   "not_measured": [
