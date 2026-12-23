@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "org-rename-with-key",
+  "pr": 4871,
+  "commit": "93c91614818cc771ce66877bbaaba30d57271ad0",
+  "claim": "An owner's API key renames its organization: 1 of 1 rename worked against a local API, where the API before it answers 404 no such route.",
+  "metrics": [
+    {
+      "name": "organizations renamed with an API key",
+      "unit": "renames",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "org_renames_with_key of auth.org_rename_with_key against a local API on a throwaway database; before is the API at df1a4981f with the same check: rename -> 404, no such route"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_org_rename.py::auth.org_rename_with_key",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target local --check auth.org_rename_with_key",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against the API at df1a4981f: rename -> 404, no such route"
+    },
+    {
+      "id": "apps/api/src/auth.orgrename.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 60000 src/auth.orgrename.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with api/auth.ts of the first commit, which checked role and status before the transaction: 9 pass, 7 fail; all 5 race tests fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "93c91614818cc771ce66877bbaaba30d57271ad0",
+      "result": "pass",
+      "detail": "auth.org_rename_with_key passed against this commit's API on this machine, not a deployed one: an owner's key renamed the organization, the name was read back, a one-letter name got 400, and the old name was put back.",
+      "source": "cd verify/giga && python3 giga.py run --target local --check auth.org_rename_with_key, run 20261223T113639-c903b9"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a rename on a deployed API",
+      "why": "it renames a real organization, so it ran against a local API only; the lane runs the check named in tests before a release"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the PR, after the pt org rename one above it. No migration."
+}
