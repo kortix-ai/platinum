@@ -24,8 +24,7 @@ import {
 import { GLOBAL_ARGS, handler, note, parseTtl, resourceIdSegment, sdk, spinner, viaSdk } from '../util';
 import { paint, render, termSafe, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
-import type { Typed } from '../flags';
-import { readStrict } from '../strict';
+import { readStrict, type Typed } from '../flags';
 import { repos, usage } from './runnerUsage';
 import { openTerminal, execCommand } from './sandbox';
 import { repeated } from './volume';
@@ -326,7 +325,7 @@ const caches = defineCommand({
   subCommands: { ls: cachesLs, list: cachesLs, rm: cachesRm, delete: cachesRm },
 });
 
-/** What GitHub Actions jobs did, and the commands for them. Read strictly (../strict.ts): citty drops a flag it does
+/** What GitHub Actions jobs did, and the commands for them. Read strictly (../flags.ts): citty drops a flag it does
  *  not know and reads `-dry-run` as `-y`. The runner VM commands above are still citty's. */
 const strict = {
   // Runs and jobs.
@@ -344,6 +343,6 @@ export const runnerCommand = defineCommand({
 /** The strict `pt runner` command a line names, ready to run; null when citty is to read the line. */
 export function readRunner(words: string[], others: string[]): Typed | null {
   if (!words.some((w) => Object.hasOwn(strict, w))) return null;
-  const t = readStrict('runner', { meta, subCommands: strict }, words, others);
+  const t = readStrict(words, 'runner', { meta, subCommands: strict }, others);
   return t && t.path.length > 2 ? t : null;
 }
