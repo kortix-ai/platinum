@@ -6,13 +6,15 @@ of this org that is in the list, named by meta.railpack_app, and Skips on a targ
 app's source, so it takes only one made for it: its slug starts with giga-railpack.
 """
 import os
+import re
 
 from checks_apps import DEPLOY_S, _until, apps_on
 from core import Fail, Skip, check
 
 # The apps are verify/giga/fixtures/railpack of this repository. A branch that changes them names itself here.
 REPO, REF = "https://github.com/kortix-ai/platinum", os.environ.get("GIGA_RAILPACK_REF") or "main"
-PLAN, BUILD, NIXPACKS = "---- railpack (plan) ----", "---- railpack (build) ----", "---- nixpacks (framework detect) ----"
+# What each builder says of itself in an app's log: Railpack's planner, BuildKit reading its plan, and nixpacks.
+PLAN, BUILD, NIXPACKS = "\u2502 Railpack ", "load build definition from railpack-plan.json", " Nixpacks v"
 
 
 def _source(name):
@@ -25,7 +27,7 @@ def _log(apps, app, deployment):
         b = apps.call("GET", f"/{app}/deployments/{deployment}/logs?cursor={cursor}")
         text += b["text"]
         if not b["text"] or b.get("cursor", cursor) == cursor:
-            return text
+            return re.sub(r"\x1b\[[0-9;]*m", "", text)
         cursor = b["cursor"]
 
 
@@ -46,8 +48,8 @@ def railpack_not_enrolled(ctx):
         apps.live(a["id"], d)
         _serves(apps, a, "node")
         log = _log(apps, a["id"], d)
-        if NIXPACKS not in log or "railpack (" in log:
-            raise Fail(f"an app that is not enrolled was not built with nixpacks alone: {log[:600]!r}")
+        if NIXPACKS not in log or PLAN in log or BUILD in log:
+            raise Fail(f"an app that is not enrolled was not built with nixpacks alone: {log[:1000]!r}")
 
 
 @check("apps.railpack_enrolled", "lifecycle", kind="correctness", cost="light", serial=True)
@@ -72,8 +74,8 @@ def railpack_enrolled(ctx):
             apps.live(me, d)
             ctx.metric(f"railpack_{name}_version", _serves(apps, app, name))
             log = _log(apps, me, d)
-            if PLAN not in log or BUILD not in log or "nixpacks" in log:
-                raise Fail(f"the enrolled app's {name} release was not built with Railpack alone: {log[:600]!r}")
+            if PLAN not in log or BUILD not in log or NIXPACKS in log:
+                raise Fail(f"the enrolled app's {name} release was not built with Railpack alone: {log[:1000]!r}")
 
         built("node")
         built("flask")
