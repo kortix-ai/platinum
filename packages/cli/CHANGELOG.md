@@ -35,6 +35,8 @@
   the release's SHA256SUMS.
 
 ### Fixed
+- `-o yaml` writes control characters as escapes. A name with a terminal sequence in it used to reach the terminal as it was.
+- `-o yaml` quotes a string that YAML would read as something else, such as an empty one, `true` or `001`.
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
