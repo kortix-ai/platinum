@@ -1,4 +1,4 @@
-"""pt browser's extension commands, run from this revision's source against the live API."""
+"""pt browser's extension and saved-login commands, run from this revision's source against the live API."""
 import json
 import os
 from pathlib import Path
@@ -8,6 +8,7 @@ import tempfile
 
 from checks_browser_extensions import _zip
 from checks_browsers import browsers_on
+from checks_browsers_credentials import SITE, _fake, _values
 from checks_cli_volume_labels import _cli
 from core import Fail, Skip, check
 
@@ -57,3 +58,45 @@ def cli_extension(ctx):
             ctx.metric("cli_extension_commands_worked", 4)
         finally:
             ctx.req("DELETE", f"/v1/browsers/extensions/{eid}", timeout=60)
+
+
+@check("browsers.cli_credential_typed_secret", "browsers", kind="correctness", cost="light")
+def cli_credential_typed_secret(ctx):
+    """pt browser credential refuses a password or TOTP secret typed on the command line, and does not repeat it."""
+    f, refused = _fake(), 0
+    with _cli() as cli:
+        for args in (("create", f["name"], "--origin", SITE, f"--password={f['password']}"),
+                     ("create", f["name"], "--origin", SITE, "--totp", f["totp_secret"]),
+                     ("update", f["name"], "--password", f["password"])):
+            code, out, err = _pt(ctx, cli, "credential", *args, "--debug", stdin="unused")
+            if not code or "never typed on the command line" not in err:
+                raise Fail(f"credential {args[0]} with a typed secret exited {code}")
+            if any(v in out + err for v in _values(f)):
+                raise Fail(f"credential {args[0]} printed the typed secret")
+            refused += 1
+    ctx.metric("cli_typed_secret_lines_refused", refused)
+
+
+@check("browsers.cli_credential", "browsers", kind="correctness", cost="light", serial=True)
+def cli_credential(ctx):
+    """pt browser credential saves a login from a pipe, shows it without its values, changes and deletes it."""
+    with _cli() as cli, browsers_on(ctx, template=False):
+        f = _fake()
+        code, b, _ = ctx.req("GET", "/v1/browsers/credentials?limit=1", retry_503=False)
+        if code == 404 and isinstance(b, dict) and b.get("code") == "credentials_not_enabled":
+            raise Skip("saved logins are not enabled for this target's organization (limits.org_overrides[org].credentials)")
+        name, shown = f["name"], []
+        try:
+            for args, stdin in ((("create", name, "--origin", SITE, "--username", f["username"], "--totp"), f"{f['password']}\n{f['totp_secret']}"),
+                                (("get", name), ""), (("update", name, "--clear-totp"), ""), (("list", "--limit", "200"), "")):
+                shown.append(_json(ctx, cli, "credential", *args, stdin=stdin))
+            if any(v in json.dumps(shown) for v in _values(f)):
+                raise Fail("pt browser credential printed a saved value")
+            if (shown[1].get("has_totp"), shown[2].get("has_totp")) != (True, False) or name not in [r["name"] for r in shown[3]["rows"]]:
+                raise Fail(f"has_totp read {shown[1].get('has_totp')} then {shown[2].get('has_totp')} after --clear-totp, or the list has no {name}")
+            _json(ctx, cli, "credential", "rm", name)
+            if ctx.req("GET", f"/v1/browsers/credentials/{name}", retry_503=False)[0] != 404:
+                raise Fail(f"{name} is still there after rm")
+            ctx.metric("cli_credential_commands_worked", 5)
+        finally:
+            ctx.req("DELETE", f"/v1/browsers/credentials/{name}", retry_503=False)
