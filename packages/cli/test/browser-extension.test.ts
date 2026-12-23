@@ -76,6 +76,7 @@ describe('pt browser extension', () => {
       [['rm'], 'ID is missing'], [['rm', BEX, '--quiet=maybe'], '--quiet is on or off'], [['rm', BEX, '-o', 'xml'], '--output is not table, json or yaml'],
       [['upload', zip, '--allow-permission', 'debugger'], 'unknown flag --allow-permission'], [['upload', zip, '--name'], '--name needs a value'],
       [['upload', zip, '--name', 'a', '--name', 'b'], 'more than once'], [['upload', zip, 'my', 'wallet'], 'too many words'], [['--debug', 'rm', BEX], 'wrong place'],
+      [['list', '--limit', '1e2'], '--limit must be a whole number'], [['list', '--offset', '-1'], '--offset must be a whole number'], [['list', '--limt', '5'], 'unknown flag --limt'],
       [['remove', BEX], 'unknown command "remove" for "pt browser extension"'],
     ];
     const got = await Promise.all(refused.map(async ([args, says]) => { const r = await pt(args); return [args, r.code, r.err.includes(says) ? says : r.err]; }));
