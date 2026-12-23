@@ -31,6 +31,7 @@ import { orgListing, readOrg } from './commands/org';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
 import { browserCommand } from './commands/browser';
+import { readBrowser, strictListings } from './commands/browserStrict';
 import { browserEventsCommand } from './commands/browserEvents';
 import { runnerCommand } from './commands/runner';
 import { authCommand } from './commands/auth';
@@ -67,8 +68,8 @@ const main = defineCommand({
     org: orgListing,
     secret: secretCommand,
     webhook: webhookCommand,
-    // `pt browser events` (commands/browserEvents.ts) beside the commands in commands/browser.ts.
-    browser: { ...browserCommand, subCommands: { ...(browserCommand.subCommands as Record<string, typeof browserEventsCommand>), events: browserEventsCommand } },
+    // `pt browser events` (commands/browserEvents.ts) and those runStrict reads (commands/browserStrict.ts) beside the commands in commands/browser.ts.
+    browser: { ...browserCommand, subCommands: { ...(browserCommand.subCommands as Record<string, CommandDef<any>>), events: browserEventsCommand, ...strictListings } },
     runner: runnerCommand,
     auth: authCommand,
     billing: billingListing,
@@ -301,6 +302,7 @@ const STRICT = [
   readSandbox,
   readApp,
   readBilling,
+  readBrowser,
   readMember,
   readOrg,
 ];
