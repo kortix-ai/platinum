@@ -240,6 +240,20 @@ describe('pt browser credential', () => {
     expect((await sends(['events', '--cursor', 'c1', '--limit', '2'])).got).toEqual([`GET ${B}/events?limit=2&cursor=c1`]);
   }, 60_000);
 
+  test('an argument, a list or a number with nothing in it is refused, and nothing is sent', async () => {
+    const lines: [string[], string][] = [
+      [['events', ''], 'ID is empty'], [['events', '--limit', '5', ''], 'ID is empty'], [['get', ''], 'ID is empty'], [['profile', 'download', 'bpf_1', ''], 'FILE is empty'],
+      ...['https://a.example,', ',https://a.example', 'https://a.example,,https://b.example', ' ', ','].flatMap((v): [string[], string][] => [
+        [['save-profile', 'brw_1', 'bpf_1', '--require-origins', v], '--require-origins has an empty place'], [['live-url', 'brw_1', '--mode', 'control', '--allowed-origins', v], '--allowed-origins has an empty place']]),
+      ...[' ', '0x10', '1e2', '-1', 'soon'].map((v): [string[], string] => [['signing-key', 'rotate', 'wba_1', `--overlap=${v}`], '--overlap must be a whole number']),
+    ];
+    const got = await Promise.all(lines.map(async ([words, says]) => { const r = await any(['browser', ...words]); return [words, r.code, r.all.includes(says) ? says : r.all]; }));
+    expect(got).toEqual(lines.map(([words, says]) => [words, 1, says]));
+    expect(seen).toEqual([]);
+    await any(['browser', 'signing-key', 'rotate', 'wba_1', '--overlap', '0']);
+    expect(seen.map((r) => r.body)).toEqual([{ overlap_seconds: 0 }]);
+  }, 30_000);
+
   test('no flag of pt browser, and no other command, is taken for a secret', async () => {
     const said = 'never typed on the command line';
     const lines = [
