@@ -3,7 +3,7 @@
   "feature": "cli-profile-other-key",
   "pr": 4884,
   "commit": "7de2ac732b0c57444480bd1129946231bc5ebc2b",
-  "claim": "pt --profile NAME is refused when the environment holds another key than the profile's, also when --profile is given twice: 2 of 2 such lines are refused on Dev, where the CLI before it ran with the environment's key.",
+  "claim": "pt --profile NAME is refused when the environment holds another key than the profile's, also with --profile given twice: 2 of 2 such lines are refused on Dev, where 0 were before.",
   "metrics": [
     {
       "name": "lines naming a profile with another key that were refused",
