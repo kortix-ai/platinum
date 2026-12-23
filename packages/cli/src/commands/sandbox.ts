@@ -927,7 +927,7 @@ function processStatus(p: { running?: boolean; timed_out?: boolean; signal?: num
 }
 
 const ps = defineCommand({
-  meta: { name: 'ps', description: 'List the background processes of a running sandbox (started with the SDK or POST /v1/sandboxes/:id/processes), and those that exited in the last 10 minutes.' },
+  meta: { name: 'ps', description: 'List the background processes of a running sandbox (started with the SDK or POST /v1/sandboxes/:id/processes), and those that exited lately (normally kept 10 minutes).' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Sandbox id or name' } },
   run: handler(async (ctx, args) => {
     const id = await resolveSandboxId(ctx, args.id);
