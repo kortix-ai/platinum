@@ -34,6 +34,7 @@ beforeAll(() => {
       if (answer) return answer();
       if (req.method === 'GET' && path === '/v1/auth/orgs/members') return Response.json(MEMBERS);
       if (req.method === 'GET' && path === '/v1/auth/orgs/invites') return Response.json(INVITES);
+      if (req.method === 'PATCH' || req.method === 'DELETE') return Response.json({ ok: true });
       return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
     },
   });
@@ -109,4 +110,161 @@ test('-o json and yaml keep the status the API gave an invitation past its end',
   expect(JSON.parse(r.out).find((i: any) => i.email === 'late@example.com').status).toBe('pending');
   const yaml = await pt('invites', 'list', '-o', 'yaml');
   expect((Bun.YAML.parse(yaml.out) as any[]).map((i) => [i.email, i.status])).toEqual(INVITES.map((i) => [i.email, i.status]));
+});
+
+const writes = () => seen.filter((r) => r.method !== 'GET').map((r) => `${r.method} ${r.path}${r.body ? ` ${JSON.stringify(r.body)}` : ''}`);
+const INVITE = 'POST /v1/auth/orgs/members/invite';
+const LINK = 'https://web.test/dashboard?invite=inv_new';
+const invited = (over: object = {}) => () => Response.json({ id: 'inv_new', email: 'kim@example.com', role: 'member', expiresAt: '2027-01-02T00:00:00.000Z', acceptUrl: LINK, emailed: true, emailSkipped: false, ...over });
+
+describe('pt member invite', () => {
+  test('sends the address and the role, and does not print the link an email carried', async () => {
+    answers[INVITE] = invited();
+    const r = await pt('invite', 'kim@example.com');
+    expect(r.code).toBe(0);
+    expect(writes()).toEqual([`${INVITE} {"email":"kim@example.com","role":"member"}`]);
+    expect(r.err).toContain('invited kim@example.com as member, until 2027-01-02');
+    const json = await pt('invite', 'kim@example.com', '-o', 'json');
+    expect(JSON.parse(json.out)).toEqual({ email: 'kim@example.com', role: 'member', expiresAt: '2027-01-02T00:00:00.000Z', emailed: true, emailSkipped: false });
+    expect(r.out + r.err + json.err).not.toContain('inv_new');
+  });
+
+  test('prints the link when no email was sent', async () => {
+    answers[INVITE] = invited({ role: 'admin', emailed: false, emailSkipped: true });
+    const r = await pt('invite', 'kim@example.com', '--role', 'admin');
+    expect(r.code).toBe(0);
+    expect(r.out).toBe(`${LINK}\n`);
+    expect(JSON.parse((await pt('invite', 'kim@example.com', '--role', 'admin', '-o', 'json')).out).acceptUrl).toBe(LINK);
+  });
+
+  test('an address that already has one gets no second link, in any format', async () => {
+    answers[INVITE] = invited({ emailed: false, deduped: true });
+    for (const args of [[], ['-q'], ['-o', 'json'], ['-o', 'yaml'], ['--debug']]) {
+      const r = await pt('invite', 'kim@example.com', ...args);
+      expect(r.code, args.join(' ')).toBe(0);
+      expect(r.out + r.err, args.join(' ')).not.toContain('inv_new');
+    }
+  });
+
+  test('fails when the address keeps an earlier invitation with another role', async () => {
+    answers[INVITE] = invited({ emailed: false, deduped: true });
+    const r = await pt('invite', 'kim@example.com', '--role', 'admin');
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('already has an invitation as member, and it was not changed');
+    expect(r.out).toBe('');
+  });
+
+  test('a cap is answered at once, with its code', async () => {
+    answers[INVITE] = () => Response.json({ error: 'too many invitations sent, try again later', code: 'invite_rate_limited' }, { status: 429, headers: { 'retry-after': '3600' } });
+    const r = await pt('invite', 'kim@example.com');
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('(429) too many invitations sent, try again later [invite_rate_limited]');
+    expect(writes()).toHaveLength(1);
+  });
+});
+
+describe('pt member role and rm', () => {
+  test('a member is named by email in any case, or by user id', async () => {
+    expect((await pt('role', 'SAM@example.com', 'admin')).code).toBe(0);
+    expect((await pt('role', 'usrMember2', 'owner')).code).toBe(0);
+    expect((await pt('rm', 'sam@example.com', '--yes')).code).toBe(0);
+    const json = await pt('rm', 'usrMember2', '-y', '-o', 'json');
+    expect(JSON.parse(json.out)).toEqual({ ok: true });
+    expect(writes()).toEqual([
+      'PATCH /v1/auth/orgs/members/usrMember2 {"role":"admin"}',
+      'PATCH /v1/auth/orgs/members/usrMember2 {"role":"owner"}',
+      'DELETE /v1/auth/orgs/members/usrMember2',
+      'DELETE /v1/auth/orgs/members/usrMember2',
+    ]);
+    expect(seen.filter((r) => r.method === 'GET')).toHaveLength(2);   // only an email is looked up
+  });
+
+  test('an email that is not a member, and an id that is not one word, change nothing', async () => {
+    const r = await pt('rm', 'nobody@example.com', '--yes');
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('nobody@example.com is not a member');
+    expect((await pt('rm', '../api-keys/key_1', '--yes')).code).toBe(1);
+    expect(writes()).toEqual([]);
+  });
+
+  test('an email two accounts have, in different case, changes neither', async () => {
+    const twin = { ...MEMBERS[1]!, userId: 'usrTwin3', user: { ...MEMBERS[1]!.user, id: 'usrTwin3', email: 'sam@example.com' } };
+    answers['GET /v1/auth/orgs/members'] = () => Response.json([...MEMBERS, twin]);
+    for (const args of [['role', 'sam@example.com', 'owner'], ['rm', 'Sam@example.com', '--yes']]) {
+      const r = await pt(...args);
+      expect(r.code, args[0]).toBe(1);
+      expect(r.err, args[0]).toContain('use a user id: usrMember2, usrTwin3');
+    }
+    expect(writes()).toEqual([]);
+  });
+
+  test('a line it cannot read exactly writes nothing', async () => {
+    for (const args of [
+      ['rm', 'usrMember2', '-dry-run'], ['rm', 'usrMember2', '--dry-run'], ['rm', 'usrMember2', '--yes=no'], ['rm', 'usrMember2', '--yes', '--dry-run'], ['rm', 'usrMember2', 'usrOwner1', '--yes'],
+      ['invites', 'revoke', 'new@example.com', '-dry-run'], ['invites', 'revoke', 'new@example.com', '--yes=no'], ['invites', 'revoke', 'new@example.com', 'late@example.com', '--yes'],
+      ['role', 'usrMember2', 'owner', '--dry-run'], ['role', 'usrMember2', 'owner', '-dry-run'], ['role', 'usrMember2', 'owner', 'admin'], ['role', 'usrMember2'],
+      ['invite', 'kim@example.com', '--dry-run'], ['invite', 'kim@example.com', '--rol', 'admin'], ['invite', 'kim@example.com', '--role'], ['invite', 'kim@example.com', 'lee@example.com'],
+    ]) {
+      const r = await pt(...args);
+      expect(r.code, args.join(' ')).toBe(1);
+    }
+    expect(seen).toEqual([]);
+  });
+
+  test('without a terminal, a removal needs --yes', async () => {
+    for (const args of [['rm', 'sam@example.com'], ['rm', 'usrMember2', '--no-input'], ['invites', 'revoke', 'new@example.com']]) {
+      const r = await pt(...args);
+      expect(r.code, args.join(' ')).toBe(1);
+      expect(r.err, args.join(' ')).toContain('pass --yes');
+    }
+    expect(writes()).toEqual([]);
+  });
+
+  test("the API's refusal is shown with its code", async () => {
+    answers['DELETE /v1/auth/orgs/members/usrOwner1'] = () => Response.json({ error: 'only an owner can remove an admin', code: 'owner_required' }, { status: 403 });
+    const r = await pt('rm', 'dana@example.com', '--yes');
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('(403) only an owner can remove an admin [owner_required]');
+  });
+});
+
+describe('pt member invites revoke', () => {
+  test('by email: its pending invitation, never one that was accepted', async () => {
+    const r = await pt('invites', 'revoke', 'New@example.com', '--yes');
+    expect(r.code).toBe(0);
+    expect(r.out + r.err).not.toContain('inv_live');
+    const none = await pt('invites', 'revoke', 'sam@example.com', '--yes');
+    expect(none.code).toBe(1);
+    expect(none.err).toContain('has no pending invitation');
+    expect(writes()).toEqual(['DELETE /v1/auth/orgs/invites/inv_live']);
+  });
+
+  test('an id is refused and not repeated: it is the code that accepts the invitation', async () => {
+    const r = await pt('invites', 'revoke', 'inv_live', '--yes', '--debug');
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('by its email address');
+    expect(r.out + r.err).not.toContain('inv_live');
+    expect(seen).toEqual([]);
+  });
+
+  test('only a live one, not one past its end', async () => {
+    const more = [invite('inv_old2', 'new@example.com', 'pending', -3), invite('inv_done2', 'new@example.com', 'accepted', 3)];
+    answers['GET /v1/auth/orgs/invites'] = () => Response.json([...INVITES, ...more]);
+    const r = await pt('invites', 'revoke', 'new@example.com', '--yes', '-o', 'json');
+    expect(JSON.parse(r.out)).toEqual({ ok: true, revoked: 1 });
+    expect((await pt('invites', 'revoke', 'late@example.com', '--yes')).code).toBe(1);
+    expect(writes()).toEqual(['DELETE /v1/auth/orgs/invites/inv_live']);
+  });
+
+  test('--debug, and a refusal that repeats the path, do not show the id', async () => {
+    const path = '/v1/auth/orgs/invites/inv_live';
+    const ok = await pt('invites', 'revoke', 'new@example.com', '--yes', '--debug');
+    expect(ok.code).toBe(0);
+    expect(ok.err).toContain('/v1/auth/orgs/invites/[redacted]');
+    answers[`DELETE ${path}`] = () => Response.json({ error: `this API key cannot access ${path}`, code: 'insufficient_scope' }, { status: 403 });
+    const refused = await pt('invites', 'revoke', 'new@example.com', '--yes', '--debug');
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain('cannot access /v1/auth/orgs/invites/[redacted] [insufficient_scope]');
+    expect(ok.out + ok.err + refused.out + refused.err).not.toContain('inv_live');
+  });
 });

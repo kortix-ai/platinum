@@ -46,6 +46,13 @@ const redact = (t?: string) => (t ? t.slice(0, 12) + '…' : '(none)');
 // debugging signal. A body that is not JSON cannot be inspected, so only its
 // size is logged.
 const REDACTED = '[redacted]';
+
+/** Takes an invitation's id out of what is printed about a request to it: the id is the code that accepts the
+ *  invitation, and a server's message can repeat the path. */
+function redactorFor(path: string): (s: string) => string {
+  const id = /^\/v1\/auth\/orgs\/invites\/([^/]+)/.exec(path)?.[1];
+  return id && id !== 'received' && id !== 'accept' ? (s) => s.replaceAll(id, REDACTED) : (s) => s;
+}
 const ENV_MAP_KEYS = new Set(['env', 'envs', 'envvars', 'runtimeenv', 'environment']);
 const SECRET_KEY = /token|secret|password|passwd|passphrase|apikey|privatekey|accesskey|credential|cookie|authorization/;
 const IDENTIFIER_KEY = /(id|ids|name|names)$/;
@@ -120,6 +127,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
         + `Pass a path (pt api /v1/…), or point the CLI at that control plane with --api-url ${url.origin}.`);
     }
     for (const [k, v] of Object.entries(o.query ?? {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+    const hide = redactorFor(url.pathname);
     const headers: Record<string, string> = { 'user-agent': `platinum-cli/${VERSION}`, accept: o.raw === 'buffer' ? '*/*' : 'application/json' };
     if (opts.token) headers.authorization = `Bearer ${opts.token}`;
     Object.assign(headers, safeHeaders(o.headers));
@@ -143,7 +151,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
         if (debug) bodyLog = debugBody(o.body);
       }
     }
-    if (debug) process.stderr.write(`\x1b[2m[debug] → ${method} ${url}  auth=${redact(opts.token)}${bodyLog ? `  body=${bodyLog}` : ''}\x1b[0m\n`);
+    if (debug) process.stderr.write(`\x1b[2m[debug] → ${method} ${hide(String(url))}  auth=${redact(opts.token)}${bodyLog ? `  body=${bodyLog}` : ''}\x1b[0m\n`);
     const t0 = Date.now();
     let res: Response;
     const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -151,7 +159,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
       try {
         res = await (opts.fetch ?? fetch)(url, { method, headers, body: bodyInit });
       } catch (e: any) {
-        throw new ApiError(0, `network error reaching ${base}: ${e?.message ?? e}`, 'network');
+        throw new ApiError(0, hide(`network error reaching ${base}: ${e?.message ?? e}`), 'network');
       }
       if (res.status !== 429 || o.retry429 === false || attempt >= RATE_LIMIT_RETRIES) break;
       const wait = rateLimitWaitMs(attempt + 1, res.headers.get('retry-after'));
@@ -166,7 +174,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
         const text = await res.text();
         let msg = `HTTP ${res.status} ${res.statusText}`, code: string | undefined;
         try { const j = JSON.parse(text); msg = j.error || j.message || msg; code = j.code; } catch {}
-        throw new ApiError(res.status, String(msg), code, undefined, url.pathname);
+        throw new ApiError(res.status, hide(String(msg)), code, undefined, hide(url.pathname));
       }
       return res;
     }
@@ -176,7 +184,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
       if (!res.ok) {
         let msg = `HTTP ${res.status} ${res.statusText}`, code: string | undefined;
         try { const j = JSON.parse(buf.toString('utf8')); msg = j.error || j.message || msg; code = j.code; } catch {}
-        throw new ApiError(res.status, String(msg), code, undefined, url.pathname);
+        throw new ApiError(res.status, hide(String(msg)), code, undefined, hide(url.pathname));
       }
       return buf;
     }
@@ -186,7 +194,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
     try { json = text ? JSON.parse(text) : undefined; } catch { json = text; }
     if (!res.ok) {
       const msg = (json && typeof json === 'object' && (json.error || json.message)) || `HTTP ${res.status} ${res.statusText}`;
-      throw new ApiError(res.status, String(msg), json?.code, json, url.pathname);
+      throw new ApiError(res.status, hide(String(msg)), json?.code, json, hide(url.pathname));
     }
     return o.raw ? text : json;
   }

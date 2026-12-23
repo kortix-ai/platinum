@@ -157,7 +157,11 @@ const EXAMPLES: Record<string, [string, string][]> = {
   ],
   'pt member': [
     ['pt member list', 'who is in your organization, and their role'],
+    ['pt member invite sam@example.com --role admin', 'email an invitation (the default role is member)'],
+    ['pt member role sam@example.com member', "change a member's role (owners only)"],
+    ['pt member rm sam@example.com', 'remove a member and revoke their API keys (--yes in a script)'],
     ['pt member invites list', 'the invitations it sent'],
+    ['pt member invites revoke sam@example.com', 'take back a pending invitation'],
   ],
   'pt secret': [
     ['printf %s "$KEY" | pt secret create search-api --allow api.example.com --header authorization', 'store a credential (value on stdin, never a flag)'],

@@ -52,7 +52,7 @@ pt sandbox get <id> -o yaml     # YAML
 | `pt template list/get/rm` | VM templates |
 | `pt app list/get/create/deploy/env/rollback/cancel/logs/rm` | on-demand apps; `pt app deploy .` deploys a folder with a Dockerfile |
 | `pt key list/create/rm/scopes` | API keys |
-| `pt member list` · `pt member invites list` | your organization's members and invitations |
+| `pt member list/invite/role/rm` · `pt member invites list/revoke` | your organization's members and invitations |
 | `pt webhook list/create/test/rm` | webhooks |
 | `pt api <METHOD> <path>` | authenticated passthrough to **any** endpoint |
 | `pt completion bash\|zsh\|fish` | shell completion |
