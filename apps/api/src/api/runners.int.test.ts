@@ -12,6 +12,7 @@ import { runnersRoute } from './runners';
 import { K, loadConfig, setConfig } from '../config';
 import { resetRunnerTokens } from '../runners/github';
 import { reconcileInstallations } from '../runners/service';
+import { flushAudit } from '../audit';
 
 const pg = intPg();
 const INST = 7001, OTHER = 7002;
@@ -351,12 +352,30 @@ dbTest('a repository that leaves while the pages are read moves no other: the li
   } finally { brokenList = null; }
 }, 60_000);
 
+dbTest('the audit entry of a sync says how many installations failed', async () => {
+  await configure(true);
+  granted = [repo(1, 'api')];
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
+  await flushAudit();
+  await pg`DELETE FROM audit_events WHERE org_id = ${orgA}`;
+  try {
+    for (const answer of [null, () => json({})]) {
+      brokenList = answer;
+      expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).status).toBe(200);
+    }
+    await flushAudit();
+    const rows = await pg`SELECT status, metadata FROM audit_events WHERE org_id = ${orgA} AND action = 'runner.repos.sync'`;
+    expect(rows.map((r: any) => `${r.status}:${r.metadata.failed_installations}`).sort()).toEqual(['ok:0', 'ok:1']);
+  } finally { brokenList = null; }
+}, 30_000);
+
 dbTest('the background pass logs why an installation failed once while the reason stays, without what GitHub said', async () => {
   await configure(true);
   const warned: string[] = [], warn = console.warn;
   console.warn = (...a: unknown[]) => { if (String(a[0]).includes(`installation ${INST} `)) warned.push(a.join(' ')); };
   const pass = async (answer: typeof brokenList) => { brokenList = answer; await reconcileInstallations(); return warned.length; };
   granted = [repo(1, 'api')];
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
   try {
     await pass(null);
     const down = () => json({ message: 'a body with ghs_secret' }, 500);
