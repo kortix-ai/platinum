@@ -198,6 +198,17 @@ dbTest('an installation links only for an installer GitHub vouches for, and to o
   expect(elsewhere.body.code).toBe('installation_linked_elsewhere');
 }, 30_000);
 
+dbTest('an installation whose repositories could not be saved is not linked, so linking it again takes them in', async () => {
+  await configure(true);
+  await pg`DELETE FROM runner_repos WHERE org_id = ${orgA}`;
+  await pg`DELETE FROM runner_installations WHERE org_id = ${orgA}`;
+  granted = [repo(1, 'api'), repo(2, 'we\u0000b')];   // a name the database refuses
+  await link(ownerA(), 'owner').catch(() => null);
+  expect((await pg`SELECT 1 FROM runner_installations WHERE installation_id = ${INST}`).length).toBe(0);
+  granted = [repo(1, 'api'), repo(2, 'web')];
+  expect((await link(ownerA(), 'owner')).body).toEqual({ linked: true, installation_id: INST, account: 'acme', repos: 2 });
+}, 30_000);
+
 dbTest('repositories: list, enable, and a sync that follows what GitHub grants', async () => {
   await configure(true);
   granted = [repo(1, 'api'), repo(2, 'web')];

@@ -241,27 +241,35 @@ async function verifyInstaller(userToken: string, installationId: number): Promi
   return { inst, granted };
 }
 
-/** Claim the installation for the caller's org, then take in its repositories. Never moves one another org holds. */
+/**
+ * Claim the installation for the caller's org and take in its repositories, both or neither: one linked
+ * without them reads as done when the install is tried again. Never moves one another org holds.
+ */
 async function linkInstallation(auth: AuthCtx, inst: GhInstallation, granted: GhRepo[]): Promise<number> {
   const row = {
     installationId: inst.id, orgId: auth.orgId, accountLogin: inst.account.login, accountId: inst.account.id ?? null,
     accountType: inst.account.type || 'Organization', repositorySelection: inst.repository_selection ?? null,
     linkMethod: 'verified', linkedBy: auth.userId ?? null, linkedAt: new Date(), suspendedAt: null,
   };
-  const won = await db.insert(runnerInstallations).values(row)
-    .onConflictDoUpdate({
-      target: runnerInstallations.installationId,
-      set: {
-        accountLogin: row.accountLogin, accountId: row.accountId, accountType: row.accountType,
-        repositorySelection: row.repositorySelection, linkMethod: row.linkMethod, linkedBy: row.linkedBy,
-        linkedAt: row.linkedAt, suspendedAt: null,
-      },
-      // Another org may have linked it since the check in completeInstall.
-      setWhere: eq(runnerInstallations.orgId, auth.orgId),
-    })
-    .returning({ orgId: runnerInstallations.orgId });
-  if (!won.length) throw alreadyLinked(inst.id);
-  return applyGrant(auth.orgId, { installationId: inst.id, accountType: row.accountType, accountId: row.accountId }, granted);
+  const g: Grant = { installationId: inst.id, accountType: row.accountType, accountId: row.accountId };
+  await db.transaction(async (tx) => {
+    const won = await tx.insert(runnerInstallations).values(row)
+      .onConflictDoUpdate({
+        target: runnerInstallations.installationId,
+        set: {
+          accountLogin: row.accountLogin, accountId: row.accountId, accountType: row.accountType,
+          repositorySelection: row.repositorySelection, linkMethod: row.linkMethod, linkedBy: row.linkedBy,
+          linkedAt: row.linkedAt, suspendedAt: null,
+        },
+        // Another org may have linked it since the check in completeInstall.
+        setWhere: eq(runnerInstallations.orgId, auth.orgId),
+      })
+      .returning({ orgId: runnerInstallations.orgId });
+    if (!won.length) throw alreadyLinked(inst.id);
+    await grantRepos(tx, auth.orgId, g, granted);
+    await ungrantRepos(tx, auth.orgId, g.installationId, { except: granted.map((r) => r.full_name) });
+  });
+  return granted.length;
 }
 
 export async function listInstallations(auth: AuthCtx) {
