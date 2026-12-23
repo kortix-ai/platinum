@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-sandbox-logs",
   "pr": 4859,
-  "commit": "b1b0d4d98ae7d2a497d45045b81cf949a4f2143f",
+  "commit": "0c4ec47adf20e8c245bcac9348286be6c307a28b",
   "claim": "pt sandbox logs prints a process's output and the boot log: 3 of 3 reads on a Dev sandbox were right, where the CLI before it has no such command.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 3,
       "n": 3,
       "where": "dev",
-      "source": "cli.sandbox_logs, run 20261223T105203-63e4f2; before is run 20261223T105223-43750f, with the CLI source of #4858: unknown command \"logs\" for \"pt sandbox\""
+      "source": "cli.sandbox_logs, run 20261223T111256-43619a; before is run 20261223T111331-c1f2b3, with the CLI source of #4858: unknown command \"logs\" for \"pt sandbox\""
     }
   ],
   "tests": [
@@ -28,13 +28,17 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "b1b0d4d98ae7d2a497d45045b81cf949a4f2143f",
+      "commit": "0c4ec47adf20e8c245bcac9348286be6c307a28b",
       "result": "pass",
-      "detail": "one sandbox: stdout and stderr of a process came apart, --tail 1 gave its last line, the boot log had the line written to it, and an unknown handle exited 1",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.sandbox_logs, run 20261223T105203-63e4f2"
+      "detail": "one sandbox: stdout and stderr of a process came apart, --tail 1 gave its last line, the boot log file had the line that the check itself appends to it, and an unknown handle exited 1",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.sandbox_logs, run 20261223T111256-43619a"
     }
   ],
   "not_measured": [
+    {
+      "what": "that a template's own boot command writes this file, live",
+      "why": "the check appends a line to /var/log/pt-app.log itself: it shows that the file is read, not who wrote it"
+    },
     {
       "what": "a sandbox runtime with more than one log file, live",
       "why": "the check makes an ordinary sandbox; the unit test uses a mock answer for the other runtime"
