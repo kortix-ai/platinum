@@ -3,15 +3,16 @@
 // Where an app's code comes from: a repository (from a connected GitHub account, or by URL) or a Docker image. New app
 // and Settings share these fields.
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Lock } from '@phosphor-icons/react';
 import { GithubMark } from '@/components/github-mark';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
-import { Combobox } from '@/components/ui/combobox';
+import { Combobox, type ComboOption } from '@/components/ui/combobox';
 import { Field, Input } from '@/components/ui/field';
-import { appsHref, errText, imageProblem, normalizeRepo, repoLooksValid, type AppSource } from '@/lib/apps';
-import { LinkButton, useApps, useConnectGithub } from './parts';
+import { appsHref, imageProblem, normalizeRepo, repoLooksValid, type AppSource } from '@/lib/apps';
+import { LinkButton, useConnectGithub } from './parts';
+import { repoKey, repoUrl, useRepos } from './use-repos';
 
 export type SourceForm = { kind: 'git' | 'image'; repo: string; ref: string; subdir: string; dockerfile: string; connection: string; token: string; hasToken: boolean; image: string };
 
@@ -32,13 +33,12 @@ export function sourceProblem(f: SourceForm): string | null {
   return !f.repo.trim() ? 'Choose a repository.' : repoLooksValid(f.repo) ? null : 'Enter a repository like https://github.com/owner/repo.';
 }
 
-type Repo = { full_name: string; private: boolean; default_branch?: string; clone_url?: string };
-const sameRepo = (a: string, b: string) => a.replace(/\.git$/, '').toLowerCase() === b.replace(/\.git$/, '').toLowerCase();
+/** As the API searches. */
+const holds = (o: ComboOption, typed: string) => o.label.toLowerCase().includes(typed.toLowerCase());
 
 export function SourceFields({ form, onChange, showErrors }: { form: SourceForm; onChange: (patch: Partial<SourceForm>) => void; showErrors?: boolean }) {
-  const { api } = useApps();
   const { conns, installable, connect: openGithub } = useConnectGithub(form.kind === 'git');
-  const [repos, setRepos] = useState<{ of: string; rows: Repo[]; error?: string } | null>(null);
+  const repos = useRepos(form.kind === 'git' ? form.connection : '', form.repo);
   const [priv, setPriv] = useState(form.hasToken);
   const latest = useRef({ form, onChange });
   latest.current = { form, onChange };
@@ -46,13 +46,14 @@ export function SourceFields({ form, onChange, showErrors }: { form: SourceForm;
 
   // A connected account is the better default than typing a URL, so a blank form starts on the first one.
   useEffect(() => { const l = latest.current; if (conns?.length && !l.form.repo && !l.form.connection && !defaulted.current) { defaulted.current = true; l.onChange({ connection: conns[0].id }); } }, [conns]);
-  useEffect(() => {
-    const of = form.connection;
-    if (form.kind !== 'git' || !of) return;
-    let dead = false;
-    api.get(`/v1/apps/connections/${of}/repos`, { quiet: true }).then((r: any) => { if (!dead) setRepos({ of, rows: r?.repos ?? [] }); }).catch((e: any) => { if (!dead) setRepos({ of, rows: [], error: errText(e) }); });
-    return () => { dead = true; };
-  }, [form.kind, form.connection]);
+  const { rows } = repos;
+  const pick = useMemo(() => {
+    const saved = repoKey(form.repo);
+    const of = rows.map((r) => ({ value: repoKey(repoUrl(r)) === saved ? form.repo : repoUrl(r), label: r.full_name, hint: r.private ? 'Private' : undefined }));
+    // A saved repository the list does not hold (renamed, access removed, not loaded yet) still shows as what it is.
+    if (form.repo && form.connection && !of.some((p) => p.value === form.repo)) of.unshift({ value: form.repo, label: form.repo.replace(/^https?:\/\/(github\.com\/)?/, '').replace(/\.git$/, ''), hint: undefined });
+    return of;
+  }, [rows, form.repo, form.connection]);
 
   const connect = () => openGithub((c) => onChange({ connection: c.id, repo: '', ref: '' }));
 
@@ -61,10 +62,6 @@ export function SourceFields({ form, onChange, showErrors }: { form: SourceForm;
     return <Field label="Image" error={(showErrors || form.image.length > 3) && bad ? bad : showErrors && !form.image.trim() ? 'Enter an image.' : undefined}>
       <Input value={form.image} placeholder="ghcr.io/owner/app:1.2.3" spellCheck={false} autoComplete="off" autoCapitalize="none" onChange={(e) => onChange({ image: e.target.value })} /></Field>;
   }
-  const mine = repos?.of === form.connection ? repos : null;
-  const pick = mine?.rows.map((r) => ({ value: r.clone_url || `https://github.com/${r.full_name}`, label: r.full_name, hint: r.private ? 'Private' : undefined })) ?? [];
-  // A saved repository the list does not hold (renamed, access removed) still shows as what it is.
-  if (form.repo && form.connection && !pick.some((p) => sameRepo(p.value, form.repo))) pick.unshift({ value: form.repo, label: form.repo.replace(/^https?:\/\/(github\.com\/)?/, '').replace(/\.git$/, ''), hint: undefined });
   const repoErr = showErrors || (form.repo.length > 12 && !form.connection) ? sourceProblem(form) ?? undefined : undefined;
   return (
     <>
@@ -78,9 +75,12 @@ export function SourceFields({ form, onChange, showErrors }: { form: SourceForm;
       )}
       <div className="ap-two">
         {form.connection ? (
-          <Field label="Repository" error={mine?.error ? `The repository list did not load: ${mine.error}` : repoErr}>
-            <Combobox options={pick} value={pick.find((p) => sameRepo(p.value, form.repo))?.value ?? null} placeholder={mine ? 'Search repositories' : 'Loading repositories…'} emptyText={mine ? 'No repository matches.' : 'Loading…'}
-              onValueChange={(v) => onChange({ repo: v ?? '', ref: (v && mine?.rows.find((r) => (r.clone_url || `https://github.com/${r.full_name}`) === v)?.default_branch) || '' })} />
+          <Field label="Repository" error={repos.error ? `The repository list did not load: ${repos.error}` : repoErr}>
+            <Combobox key={form.connection} options={pick} value={form.repo || null} filter={holds}
+              placeholder={repos.loaded ? 'Search repositories' : 'Loading repositories…'} emptyText={repos.error ? 'The list did not load.' : !repos.loaded ? 'Loading…' : repos.more ? 'Searching…' : 'No repository matches.'}
+              status={repos.q && repos.more && !repos.error && pick.some((p) => holds(p, repos.q)) ? 'Searching…' : undefined}
+              onInputValueChange={repos.search} onEndReached={repos.onEndReached}
+              onValueChange={(v) => onChange({ repo: v ?? '', ref: (v && rows.find((r) => repoKey(repoUrl(r)) === repoKey(v))?.default_branch) || '' })} />
           </Field>
         ) : (
           <Field label="Repository" error={repoErr}>
