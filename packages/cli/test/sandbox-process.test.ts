@@ -117,9 +117,9 @@ test('more output than one read returns is read to its end before the last lines
   expect((await pt('logs', SBX, '--process', HANDLE)).out.length).toBe(all.length);
   // It writes on between two reads, and the buffer rolls over: what is printed is one piece, and the rest is counted.
   let reads = 0;
-  bigBuffer(() => (reads++ ? all : all.subarray(0, MAX + 10)), MAX + 100);
+  bigBuffer(() => (reads++ ? all : all.subarray(0, MAX + 10)), MAX - 100);
   const r = await pt('logs', SBX, '--process', HANDLE);
-  expect([r.out.length, r.err]).toEqual([MAX + 100, `[… the first ${all.length - MAX - 100} bytes of stdout are no longer kept …]\n`]);
+  expect([r.out.length, r.err]).toEqual([MAX - 100, `[… the first ${all.length - MAX + 100} bytes of stdout are no longer kept …]\n`]);
 }, 30_000);
 
 test.if(existsSync('/dev/full'))('logs fails when what it says cannot be written', async () => {
