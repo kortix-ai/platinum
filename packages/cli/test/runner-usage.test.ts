@@ -87,9 +87,14 @@ test('repos disable asks first, says what happens, and needs --yes without a ter
   expect(seen).toEqual(['PATCH /v1/runners/repos/acme/app {"enabled":false}']);
 }, 30_000);
 
+test('the current month is not a future one', async () => {
+  const month = new Date().toISOString().slice(0, 7);
+  expect([(await pt('usage', '--period', month)).code, seen]).toEqual([0, [`GET /v1/runners/usage?period=${month}`]]);
+});
+
 test('a wrong value is refused and nothing is sent', async () => {
   for (const [args, message] of [
-    [['usage', '--range', '2d'], '--range must be one of'], [['usage', '--period', '2026-13'], 'YYYY-MM'], [['usage', '--range', '7d', '--period', '2026-11'], 'not both'], [['usage', '--by', 'day'], '--by must be one of'],
+    [['usage', '--range', '2d'], '--range must be one of'], [['usage', '--period', '2026-13'], 'YYYY-MM'], [['usage', '--period', '2999-01'], 'or an earlier one'], [['usage', '--range', '7d', '--period', '2026-11'], 'not both'], [['usage', '--by', 'day'], '--by must be one of'],
     [['repos', 'enable', 'app'], 'owner/name'], [['repos', 'disable', 'acme/..'], 'owner/name'], [['repos', 'enable', 'acme/app/x'], 'owner/name'],
   ] as const) {
     const r = await pt(...args);

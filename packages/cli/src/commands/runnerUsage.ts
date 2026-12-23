@@ -22,6 +22,7 @@ export const usage = defineCommand({
     if (args.range !== undefined && args.period !== undefined) throw new CliError('pass --range or --period, not both');
     if (args.range !== undefined && !RANGES.includes(String(args.range))) throw new CliError(`--range must be one of ${RANGES.join(', ')}`);
     if (args.period !== undefined && !/^\d{4}-(0[1-9]|1[0-2])$/.test(String(args.period))) throw new CliError('--period must be a month as YYYY-MM');
+    if (args.period !== undefined && String(args.period) > new Date().toISOString().slice(0, 7)) throw new CliError('--period must be this month (UTC) or an earlier one');
     const by = String(args.by ?? 'repo');
     if (!BY.includes(by)) throw new CliError(`--by must be one of ${BY.join(', ')}`);
     const r = await ctx.client.get('/v1/runners/usage', { range: args.range, period: args.period });
