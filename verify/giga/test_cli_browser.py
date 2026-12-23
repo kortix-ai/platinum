@@ -103,7 +103,7 @@ class Target:
             if "--extention" in args and self.strict:
                 return 1, "", "unknown flag --extention"
             flag = lambda n: args[args.index(n) + 1]  # noqa: E731
-            made = {"id": f"brw_made{len(self.lines)}", "name": flag("--name"), "sandbox_id": "sbx_1", "metadata": dict([flag("--metadata").split("=")]),
+            made = {"id": f"brw_made{len(self.lines)}", "name": flag("--name"), "sandbox_id": "sbx_1", "metadata": dict([flag("--metadata").split("=")]) if "--metadata" in args else {},
                     "extensions": [{"id": flag("--extension")}] if self.loads and "--extension" in args else []}
             # Someone else's browser of the same name starts at the same time, and three more after it.
             self.theirs = [{"id": f"brw_own{i}", "name": made["name"], "metadata": {"giga_cli": "another run"}} for i in range(4)]
