@@ -3541,16 +3541,20 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/sandboxes/{id}/fork': { '201': ref('SandboxForkResult') },
   'GET /v1/sandboxes': {
     '200': {
-      type: 'object',
-      properties: {
-        rows: { type: 'array', items: ref('SandboxState') },
-        total: { type: 'integer' },
-        offset: { type: 'integer' },
-        limit: { type: 'integer' },
-        has_more: { type: 'boolean' },
-      },
-      required: ['rows', 'total'],
+      oneOf: [{
+        type: 'object',
+        description: 'With `paginated=true`.',
+        properties: {
+          rows: { type: 'array', items: ref('SandboxState') },
+          total: { type: 'integer' },
+          offset: { type: 'integer' },
+          limit: { type: 'integer' },
+          has_more: { type: 'boolean' },
+        },
+        required: ['rows', 'total'],
+      }, { type: 'array', description: 'Without `paginated`: the rows alone.', items: ref('SandboxState') }],
     },
+    '400': ref('ApiError'),
   },
   'POST /v1/apps/{id}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
@@ -4154,7 +4158,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   ],
   'GET /v1/sandboxes': [
     q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'), q('worker'),
-    q('name', 'string', false, { minLength: 1, maxLength: 63, description: 'Only the sandbox of exactly this name (case-sensitive). Deleted sandboxes are not listed. Blank or longer: 400 invalid_name.' }),
+    q('name', 'string', false, { minLength: 1, maxLength: 63, description: 'Only sandboxes of exactly this name (case-sensitive): at most one per region. Deleted sandboxes are not listed. Blank, longer or given twice: 400 invalid_name.' }),
   ],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
   'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), putFileMode, putFileStream],
