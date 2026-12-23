@@ -37,8 +37,9 @@ mock.module('../hostCommandPolicy', () => ({
   policyFor: () => ({}),
 }));
 
-const { templatesRoute, resolveImageSpecToTemplate, railpackTrial } = await import('./templates');
+const { templatesRoute, resolveImageSpecToTemplate, railpackTrial, RAILPACK_FENCE } = await import('./templates');
 const { buildCacheScope } = await import('../buildCacheScope');
+const { buildPathError } = await import('../buildPaths');
 
 let currentAuth: any;
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -101,12 +102,16 @@ test('inline image build (POST /v1/sandboxes with image) carries the org\'s cach
 
 test('only an app enrolled in the Railpack trial is built with it, never a plain git build', async () => {
   const app = (appId: string) => ({ appId, commit: 'c', env: {}, envKey: '' }) as any;
-  expect(railpackTrial(app('app_a'), 'app_b, app_a')).toEqual({ builder: 'railpack' });
-  for (const [b, apps] of [[app('app_a'), 'app_b'], [app('app_a'), ''], [app('app_a'), undefined], [app('app'), 'app_a'], [app(''), ','], [undefined, 'app_a']] as const)
-    expect(railpackTrial(b, apps)).toEqual({});
+  expect(railpackTrial(app('app_a'), undefined, 'app_b, app_a')).toEqual({ builder: 'railpack', dockerfile: RAILPACK_FENCE });
+  for (const [b, dockerfile, apps] of [[app('app_a'), undefined, 'app_b'], [app('app_a'), undefined, ''], [app('app_a'), undefined, undefined], [app('app'), undefined, 'app_a'],
+    [app(''), undefined, ','], [undefined, undefined, 'app_a'], [app('app_a'), 'deploy/Dockerfile', 'app_a']] as const)
+    expect(railpackTrial(b, dockerfile, apps)).toEqual({});
+  // Outside the clone from any subdir a build may name: what a host agent without the trial refuses it for.
+  for (const subdir of ['', 'a', 'a/'.repeat(100)]) expect(buildPathError(RAILPACK_FENCE, subdir)).not.toBeNull();
   process.env.PT_RAILPACK_TRIAL_APPS = 'app_a';
   try {
     const { cmd } = await post(ORG, '/from-git', { name: 'rp-git', repo: 'https://github.com/example/repo', size_mb: 256, builder: 'railpack' });
     expect(cmd.payload).not.toHaveProperty('builder');
+    expect(cmd.payload.dockerfile).toBe('');
   } finally { delete process.env.PT_RAILPACK_TRIAL_APPS; }
 });

@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -24,6 +28,9 @@ func TestRailpackE2E(t *testing.T) {
 	oldHome := rootlessHome // nowhere, by TestMain
 	rootlessHome = "/var/lib/pt-builder"
 	t.Cleanup(func() { rootlessHome = oldHome })
+	if err := ensureBuildGuard(); err != nil {
+		t.Fatalf("the build egress guard: %v", err)
+	}
 	launcher, err := rootlessLauncher()
 	if err != nil {
 		t.Fatal(err)
@@ -63,7 +70,12 @@ func TestRailpackE2E(t *testing.T) {
 	}
 	build := func(id, repo, subdir string) (string, error) {
 		rootfs := filepath.Join(dataRoot, "templates", id, "rootfs.ext4")
-		logs, err := buildTemplateFromGit(context.Background(), id, "", id, repo, "", "", subdir, "", "", railpackBuilder, buildEnv{}, 0, 0, rootfs)
+		railpack, done, err := startGitBuilder(context.Background(), id, railpackBuilder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer done()
+		logs, err := buildTemplateFromGit(context.Background(), id, "", id, repo, "", "", subdir, railpackFence, "", railpack, buildEnv{}, 0, 0, rootfs)
 		if err == nil {
 			if st, serr := os.Stat(rootfs); serr != nil || st.Size() == 0 {
 				t.Errorf("%s: no rootfs: %v", id, serr)
@@ -110,6 +122,83 @@ func TestRailpackE2E(t *testing.T) {
 		t.Log(err)
 		if l := left(); l != "" {
 			t.Errorf("left: %s", l)
+		}
+	})
+	t.Run("a step reaches the internet and not this host", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "0.0.0.0:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		var hits atomic.Int32
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				hits.Add(1)
+				_ = c.Close()
+			}
+		}()
+		port := ln.Addr().(*net.TCPAddr).Port
+		if c, err := net.Dial("tcp", ln.Addr().String()); err != nil {
+			t.Fatal(err)
+		} else {
+			_ = c.Close()
+		}
+		time.Sleep(100 * time.Millisecond)
+		before := hits.Load()
+		files := node("node probe.js")
+		files["probe.js"] = fmt.Sprintf(`const net=require("net");const t=(h,p)=>new Promise(r=>{const s=net.connect({host:h,port:p,timeout:4000});s.on("connect",()=>{s.destroy();r("open")});s.on("timeout",()=>{s.destroy();r("shut")});s.on("error",()=>r("shut"))});
+(async()=>console.log("PROBE","host",await t("127.0.0.1",%d),"metadata",await t("169.254.169.254",80),"internet",await t("registry.npmjs.org",443)))()`, port)
+		logs, err := build("rp-net", repo(t, files), "")
+		if err != nil || !strings.Contains(logs, "PROBE host shut metadata shut internet open") || hits.Load() != before {
+			t.Errorf("%v, %d connections\n%s", err, hits.Load()-before, logs)
+		}
+	})
+	t.Run("a guard that only counts refuses", func(t *testing.T) {
+		t.Setenv("PT_BUILD_EGRESS", "audit")
+		if logs, err := build("rp-audit", repo(t, node("true")), ""); err == nil || !strings.Contains(err.Error(), "audit mode") || strings.Contains(logs, "Railpack 0") {
+			t.Errorf("%v\n%s", err, logs)
+		}
+	})
+	t.Run("a cancel after the build ends it too", func(t *testing.T) {
+		for id, reached := range map[string]func() bool{
+			"rp-cancel-archive": func() bool { // sealed, and read or imported
+				m, _ := filepath.Glob("/tmp/aec-git-*/railpack-out/image.tar")
+				if len(m) != 1 {
+					return false
+				}
+				st, err := os.Stat(m[0])
+				return err == nil && st.Sys().(*syscall.Stat_t).Uid == 0
+			},
+			"rp-cancel-bake": func() bool {
+				return exec.Command("pgrep", "-f", "template-from-docker.sh.*rp-cancel-bake").Run() == nil
+			},
+		} {
+			_ = os.RemoveAll(filepath.Join(dataRoot, "templates", id))
+			done := make(chan error, 1)
+			r := repo(t, node("true"))
+			go func() { _, err := build(id, r, ""); done <- err }()
+			for end := time.Now().Add(3 * time.Minute); !reached() && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			}
+			cancelTemplateBuild(id)
+			select {
+			case err := <-done:
+				t.Logf("%s: %v", id, err)
+				if err == nil {
+					t.Errorf("%s: built", id)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatalf("%s: outlived its cancel", id)
+			}
+			if _, err := os.Stat(filepath.Join(dataRoot, "templates", id, "rootfs.ext4")); err == nil {
+				t.Errorf("%s: a rootfs", id)
+			}
+			if l := left(); l != "" {
+				t.Errorf("%s: left: %s", id, l)
+			}
 		}
 	})
 	t.Run("no start command is the tenant's", func(t *testing.T) {
@@ -171,7 +260,13 @@ func TestRailpackE2E(t *testing.T) {
 		}
 	})
 	t.Run("what an agent that died left is removed", func(t *testing.T) {
-		r := railpackRun{launcher: launcher, leaf: rootlessBuildCgroup(), name: railpackLabel + "-r-1-1"}
+		r := railpackRun{railpackBuild: &railpackBuild{leaf: rootlessBuildCgroup()}, launcher: launcher, name: railpackLabel + "-r-1-1"}
+		plan := railpackRun{railpackBuild: r.railpackBuild, launcher: launcher, name: railpackLabel + "-r-1-2"}
+		// It died while it planned: no volume.
+		if out, err := plan.podmanQuiet("run", "-d", "--name", plan.name, "--label", railpackLabel, "--network=host", "--cgroups=disabled",
+			"--entrypoint", "sleep", railpackBuildkitImage, "987656"); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
 		if out, err := r.podmanQuiet("volume", "create", "--label", railpackLabel, r.name); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}

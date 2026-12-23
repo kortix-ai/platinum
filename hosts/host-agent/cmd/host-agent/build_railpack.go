@@ -16,11 +16,14 @@ package main
 //   - both containers are rootless podman's, as pt-builder, through
 //     pt-builder-podman.sh. Root in them is an unprivileged uid of the host. A
 //     host without PT_BUILD_ROOTLESS=1 refuses.
+//   - both are on the host's network, so both are refused unless the build
+//     egress guard is there and drops (requireBuildEgressGuard). Every other
+//     build runs without it; this one does not.
 //   - both run in the build's own leaf of pt-builds.slice, so the slice's limits
 //     and the egress guard hold for BuildKit and every step it runs. The leaf is
 //     killed when the build ends, however it ends: a container's processes are
 //     init's children, not podman's, and a cancel that kills podman does not
-//     reach them. railpackLeaves tells the agent whose they are meanwhile.
+//     reach them. railpackBuilds tells the agent whose they are meanwhile.
 //   - BuildKit's socket is inside its container, and its state is a volume
 //     deleted with the build. There is no daemon to share and no cache to leak,
 //     at the price of a cold build every time.
@@ -32,11 +35,13 @@ package main
 
 import (
 	"archive/tar"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -47,6 +52,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
 const (
@@ -121,18 +128,120 @@ func railpackSuits(dir string, env buildEnv) string {
 	return ""
 }
 
-// railpackLeaves is the cgroup of every Railpack build this agent runs, by
-// template. What else watches a build walks down from podman and misses its
-// containers: without this their processes are orphans to buildorphan.go, which
-// kills them, and a long quiet step is a stalled build to buildMadeProgress.
-var railpackLeaves sync.Map
+// railpackBuild is an enrolled app's build, from before it waits for a slot to
+// after its rootfs is uploaded.
+type railpackBuild struct {
+	leaf string // cgroup, made by the first podman in it
+	// A cancel kills what runs when it comes. The build is also at times between
+	// two commands, or at work in this process, so it is remembered: no command of
+	// it starts, and none survives, once this is done (runLowPrioBuildTemplate).
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// railpackBuilds is every such build of this agent, by template. What else
+// watches a build walks down from podman and misses its containers: without this
+// their processes are orphans to buildorphan.go, which kills them, and a long
+// quiet step is a stalled build to buildMadeProgress.
+var railpackBuilds sync.Map
+
+// railpackFence is the Dockerfile an enrolled app's build names, here and in the
+// control plane's templates.ts. It is outside the clone from any subdir (200
+// characters at most). An agent that does not know "builder" refuses it for that
+// before it looks for a framework, so on such a host the build fails and is not
+// nixpacks'.
+var railpackFence = strings.Repeat("../", 101) + "this-host-agent-cannot-build-with-railpack"
+
+var errBuildCancelled = errors.New("the build was cancelled")
+
+// startGitBuilder registers templateID's build if builder is Railpack; done
+// forgets it. b is nil for any other git build, and its methods below take that.
+func startGitBuilder(ctx context.Context, templateID, builder string) (b *railpackBuild, done func(), err error) {
+	switch builder {
+	case "":
+		return nil, func() {}, nil
+	case railpackBuilder:
+	default: // not one to replace with nixpacks
+		return nil, func() {}, fmt.Errorf("this host agent does not know the builder %q", builder)
+	}
+	b = &railpackBuild{leaf: rootlessBuildCgroup()}
+	b.ctx, b.cancel = context.WithCancel(ctx)
+	railpackBuilds.Store(templateID, b)
+	return b, func() {
+		railpackBuilds.CompareAndDelete(templateID, b)
+		b.cancel()
+	}, nil
+}
+
+func (b *railpackBuild) err() error {
+	if b != nil && b.ctx.Err() != nil {
+		return errBuildCancelled
+	}
+	return nil
+}
+
+// finishGitBuild boot-tests the rootfs buildTemplateFromGit made and uploads it.
+// A cancelled build stops at the next of the two, and in the middle of an upload.
+func finishGitBuild(ctx context.Context, railpack *railpackBuild, templateID, rootfsPath, buildLogs string) (result map[string]any, err error) {
+	result = map[string]any{"templateId": templateID, "buildLogs": buildLogs}
+	// It may have come while the build cleaned up after itself.
+	if err := railpack.err(); err != nil {
+		return result, err
+	}
+	proceed, failReason, logs := gateBuildOnBootTest(templateID, rootfsPath, buildLogs)
+	result["buildLogs"] = logs
+	if !proceed {
+		return result, errors.New(failReason)
+	}
+	if err := railpack.err(); err != nil {
+		return result, err
+	}
+	if railpack != nil {
+		ctx = railpack.ctx
+	}
+	uploaded := maybeChunkUpload(ctx, templateID, rootfsPath)
+	if err := railpack.err(); err != nil {
+		return result, err
+	}
+	result["rootfsPath"] = rootfsPath
+	maps.Copy(result, uploaded)
+	return result, nil
+}
+
+// railpackCancelled reports whether templateID's build is one that was cancelled.
+func railpackCancelled(templateID string) bool {
+	b, ok := railpackBuilds.Load(templateID)
+	return ok && b.(*railpackBuild).err() != nil
+}
+
+// cancelRailpack is cancelTemplateBuild's half for a Railpack build.
+func cancelRailpack(templateID string) {
+	if b, ok := railpackBuilds.Load(templateID); ok {
+		b.(*railpackBuild).cancel()
+		_ = os.WriteFile(filepath.Join(b.(*railpackBuild).leaf, "cgroup.kill"), []byte("1"), 0)
+	}
+}
+
+// requireBuildEgressGuard refuses unless the guard's chains are in the kernel now
+// and drop. The heartbeat's status is up to 30 s old, and is the same for a guard
+// that only counts.
+var requireBuildEgressGuard = func() error {
+	g, _ := buildGuardConfig()
+	if g.Mode != l2iso.ModeEnforce {
+		return fmt.Errorf("railpack: the build egress guard is in %s mode on this host; refusing to run on its network", g.Mode)
+	}
+	if err := l2iso.VerifyBuildGuard(listTable("inet", l2iso.FilterTable), g); err != nil {
+		return fmt.Errorf("railpack: the build egress guard is not in place on this host; refusing to run on its network: %w", err)
+	}
+	return nil
+}
 
 // spareRailpack drops the processes of running Railpack builds from an orphan
 // kill list. After a restart there are none, and all of them go.
 func spareRailpack(pids []int, ps []procInfo) []int {
 	live := map[string]bool{}
-	railpackLeaves.Range(func(_, leaf any) bool {
-		live["0::"+strings.TrimPrefix(leaf.(string), buildCgroupRoot)] = true
+	railpackBuilds.Range(func(_, b any) bool {
+		live["0::"+strings.TrimPrefix(b.(*railpackBuild).leaf, buildCgroupRoot)] = true
 		return true
 	})
 	if len(live) == 0 {
@@ -147,11 +256,11 @@ func spareRailpack(pids []int, ps []procInfo) []int {
 
 // railpackPIDs is every process of templateID's Railpack build, if it has one.
 func railpackPIDs(templateID string) []int {
-	leaf, ok := railpackLeaves.Load(templateID)
+	build, ok := railpackBuilds.Load(templateID)
 	if !ok {
 		return nil
 	}
-	b, _ := os.ReadFile(filepath.Join(leaf.(string), "cgroup.procs"))
+	b, _ := os.ReadFile(filepath.Join(build.(*railpackBuild).leaf, "cgroup.procs"))
 	var pids []int
 	for _, f := range strings.Fields(string(b)) {
 		if pid, err := strconv.Atoi(f); err == nil && pid > 1 {
@@ -163,9 +272,9 @@ func railpackPIDs(templateID string) []int {
 
 // railpackRun is one build: its names, and where its containers run.
 type railpackRun struct {
+	*railpackBuild
 	templateID string
 	launcher   string
-	leaf       string // cgroup
 	name       string // of the containers and the volume
 	sink       func([]byte)
 }
@@ -175,7 +284,11 @@ func (r railpackRun) podman(args ...string) []string {
 	return maybeSudo(append([]string{"bash", r.launcher, "--cgroup", r.leaf}, args...))
 }
 
+// run runs one of the two containers, which are on the host's network.
 func (r railpackRun) run(args ...string) ([]byte, error) {
+	if err := requireBuildEgressGuard(); err != nil {
+		return nil, err
+	}
 	return runLowPrioBuildTemplate(r.templateID, r.sink, lowPrioBuildCommand(r.podman(args...)...))
 }
 
@@ -211,7 +324,7 @@ func railpackBuildArgs(name, repoDir, planDir, outDir, app string) []string {
 
 // buildWithRailpack builds the app at repoDir/subdir into the image tag of
 // pt-builder's store. work is the build's own directory.
-func buildWithRailpack(templateID, work, repoDir, subdir, tag string, sink func([]byte)) (logs string, err error) {
+func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag string, sink func([]byte)) (logs string, err error) {
 	if !buildRootless() || !useBuildSlice() {
 		return "", fmt.Errorf("railpack: this host does not build rootless in its own slice (%s=1); refusing to run BuildKit", buildRootlessEnv)
 	}
@@ -228,10 +341,7 @@ func buildWithRailpack(templateID, work, repoDir, subdir, tag string, sink func(
 	if err := chownForRootlessBuild(work); err != nil {
 		return "", fmt.Errorf("hand the build context to %s: %w", rootlessBuildUser, err)
 	}
-	leaf := rootlessBuildCgroup()
-	r := railpackRun{templateID, launcher, leaf, railpackLabel + "-" + filepath.Base(leaf), sink}
-	railpackLeaves.Store(templateID, leaf)
-	defer railpackLeaves.Delete(templateID)
+	r := railpackRun{b, templateID, launcher, railpackLabel + "-" + filepath.Base(b.leaf), sink}
 	defer r.end()
 	app := path.Join("/src", filepath.ToSlash(subdir))
 	log.Printf("[host-agent] git-build: railpack for %s (%s)", templateID, r.name)
@@ -251,10 +361,13 @@ func buildWithRailpack(templateID, work, repoDir, subdir, tag string, sink func(
 	}
 
 	// Nothing of the build may still run while its archive is read, and nothing
-	// but root may write the archive between the check and the import.
-	r.kill()
+	// but root may write the archive between the check and the import. A process
+	// that is left could: it may hold the file open.
+	if err := r.kill(); err != nil {
+		return logs, fmt.Errorf("railpack: not importing the image: %w", err)
+	}
 	archive := filepath.Join(outDir, "image.tar")
-	if err := sealRailpackArchive(outDir, archive); err != nil {
+	if err := sealRailpackArchive(outDir, archive, b.err); err != nil {
 		return logs, fmt.Errorf("railpack: image: %w", err)
 	}
 	if out, err = r.podmanQuiet("pull", "-q", "oci-archive:"+archive); err != nil {
@@ -278,30 +391,38 @@ func (r railpackRun) podmanQuiet(args ...string) ([]byte, error) {
 	return runLowPrioBuildTemplate(r.templateID, nil, lowPrioBuildCommand(r.podman(args...)...))
 }
 
-// kill ends every process of the build. It is waited for: a volume of a running
-// container is not removed.
-func (r railpackRun) kill() {
-	if err := os.WriteFile(filepath.Join(r.leaf, "cgroup.kill"), []byte("1"), 0); err != nil {
-		if !os.IsNotExist(err) {
-			log.Printf("[host-agent] railpack: kill %s: %v", r.leaf, err)
+// kill ends every process of the build, and is nil only when the kernel says
+// there is none.
+func (b *railpackBuild) kill() error {
+	if err := os.WriteFile(filepath.Join(b.leaf, "cgroup.kill"), []byte("1"), 0); err != nil {
+		if os.IsNotExist(err) {
+			return nil // no cgroup: nothing ran, or it was removed, which takes an empty one
 		}
-		return
+		return fmt.Errorf("kill %s: %w", b.leaf, err)
 	}
-	for i := 0; i < 100; i++ {
-		b, err := os.ReadFile(filepath.Join(r.leaf, "cgroup.events"))
-		if err != nil || strings.Contains(string(b), "populated 0") {
-			return
+	for end := time.Now().Add(railpackKillWait); ; time.Sleep(50 * time.Millisecond) {
+		ev, err := os.ReadFile(filepath.Join(b.leaf, "cgroup.events"))
+		if err != nil {
+			return fmt.Errorf("kill %s: %w", b.leaf, err)
 		}
-		time.Sleep(50 * time.Millisecond)
+		if slices.Contains(strings.Split(string(ev), "\n"), "populated 0") {
+			return nil
+		}
+		if time.Now().After(end) {
+			return fmt.Errorf("%s still runs %s after a kill", b.leaf, railpackKillWait)
+		}
 	}
-	log.Printf("[host-agent] railpack: %s still runs after a kill", r.leaf)
 }
+
+var railpackKillWait = 10 * time.Second
 
 // end leaves nothing of the build but its image. Its podman runs in the
 // launcher's shared leaf and outside the template's process groups, so the
 // cancel that ended the build does not end this.
 func (r railpackRun) end() {
-	r.kill()
+	if err := r.kill(); err != nil {
+		log.Printf("[host-agent] railpack: %v", err)
+	}
 	for _, args := range [][]string{{"rm", "-f", "--ignore", r.name}, {"volume", "rm", "-f", r.name}} {
 		if out, err := railpackPodman(r.launcher, args...); err != nil && !strings.Contains(out, "no such volume") {
 			log.Printf("[host-agent] railpack: podman %s %s: %v: %s", args[0], r.name, err, out)
@@ -318,14 +439,19 @@ func railpackPodman(launcher string, args ...string) (string, error) {
 
 // railpackSweep removes what builds that died with the agent left. Its caller
 // holds every build slot, so none of it is in use.
+// Containers first and by their label: a build that died while it was planned has
+// no volume, and a volume in use is not removed.
 func railpackSweep(launcher string) {
-	left, _ := filepath.Glob(filepath.Join(rootlessHome, "storage", "volumes", railpackLabel+"-*"))
-	for _, dir := range left {
-		name := filepath.Base(dir)
-		for _, args := range [][]string{{"rm", "-f", "--ignore", name}, {"volume", "rm", "-f", name}} {
-			if out, err := railpackPodman(launcher, args...); err != nil {
-				log.Printf("[build-gc] railpack: podman %s %s: %v: %s", args[0], name, err, out)
-			}
+	for _, what := range []struct{ list, rm []string }{
+		{[]string{"ps", "-aq", "--filter", "label=" + railpackLabel}, []string{"rm", "-f", "--ignore"}},
+		{[]string{"volume", "ls", "-q", "--filter", "label=" + railpackLabel}, []string{"volume", "rm", "-f"}},
+	} {
+		out, err := railpackPodman(launcher, what.list...)
+		if left := strings.Fields(out); err == nil && len(left) > 0 {
+			out, err = railpackPodman(launcher, append(what.rm, left...)...)
+		}
+		if err != nil {
+			log.Printf("[build-gc] railpack: podman %s: %v: %s", what.list[0], err, out)
 		}
 	}
 }
@@ -395,8 +521,9 @@ func readRegularNoFollow(name string, max int64) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, max))
 }
 
-// sealRailpackArchive takes the archive from pt-builder and checks it.
-func sealRailpackArchive(dir, archive string) error {
+// sealRailpackArchive takes the archive from pt-builder and checks it. The
+// archive is gigabytes at worst: stop is asked all through it.
+func sealRailpackArchive(dir, archive string, stop func() error) error {
 	for _, step := range []struct {
 		name string
 		mode os.FileMode
@@ -420,7 +547,19 @@ func sealRailpackArchive(dir, archive string) error {
 		return err
 	}
 	defer f.Close()
-	return checkRailpackArchive(f)
+	return checkRailpackArchive(stoppableReader{f, stop})
+}
+
+type stoppableReader struct {
+	io.Reader
+	stop func() error
+}
+
+func (r stoppableReader) Read(p []byte) (int, error) {
+	if err := r.stop(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
 }
 
 // checkRailpackArchive accepts an OCI archive of plain files with one image and

@@ -845,7 +845,10 @@ func missingDockerfile(dfPath, name, where string) error {
 // app in its trial (build_railpack.go). Everything from the
 // podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
-func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile, token, builder string, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile, token string, railpack *railpackBuild, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	if railpack != nil && dockerfile == railpackFence {
+		dockerfile = ""
+	}
 	// Prune after our own slot release (LIFO) — see buildTemplateFromContext.
 	defer prunePodmanImages()
 	acquireBuildSlot(templateID)
@@ -935,12 +938,12 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 	if _, serr := os.Stat(dfPath); serr != nil {
 		// An app enrolled in the Railpack trial, and a source it is for
 		// (build_railpack.go). No way back to nixpacks from here on.
-		if builder == railpackBuilder {
+		if railpack != nil {
 			if why := railpackSuits(appDir, env); why != "" {
 				log.Printf("[host-agent] git-build: %s is enrolled for railpack but builds with nixpacks: %s", templateID, why)
 			} else {
 				tag := localBuildTag(name)
-				rlogs, rerr := buildWithRailpack(templateID, work, repoDir, subdir, tag, sink)
+				rlogs, rerr := buildWithRailpack(railpack, templateID, work, repoDir, subdir, tag, sink)
 				logs += rlogs
 				if rerr != nil {
 					if len(logs) > 32*1024 {

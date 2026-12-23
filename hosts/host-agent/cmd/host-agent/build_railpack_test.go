@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRailpackSuits(t *testing.T) {
@@ -53,7 +54,7 @@ func TestRailpackSuits(t *testing.T) {
 
 func TestRailpackRefusesASharedBuilder(t *testing.T) {
 	t.Setenv(buildRootlessEnv, "")
-	if _, err := buildWithRailpack("tpl", t.TempDir(), t.TempDir(), "", "tag", nil); err == nil || !strings.Contains(err.Error(), "refusing to run BuildKit") {
+	if _, err := buildWithRailpack(&railpackBuild{}, "tpl", t.TempDir(), t.TempDir(), "", "tag", nil); err == nil || !strings.Contains(err.Error(), "refusing to run BuildKit") {
 		t.Fatalf("a host that builds as root ran it: %v", err)
 	}
 }
@@ -146,11 +147,11 @@ func TestRailpackBuildIsNotAnOrphan(t *testing.T) {
 		{pid: 10, ppid: 1, cgroup: "0::/pt.slice/pt-builds.slice/r-1-2\n"},
 		{pid: 11, ppid: 1, cgroup: "0::/pt.slice/pt-builds.slice/r-1-23\n"},
 	}
-	railpackLeaves.Store("tpl-orphan", leaf)
+	railpackBuilds.Store("tpl-orphan", &railpackBuild{leaf: leaf})
 	if got := spareRailpack(orphanedBuildPids(ps), ps); !slices.Equal(got, []int{11}) {
 		t.Errorf("while it runs: kills %v, want 11", got)
 	}
-	railpackLeaves.Delete("tpl-orphan")
+	railpackBuilds.Delete("tpl-orphan")
 	if got := spareRailpack(orphanedBuildPids(ps), ps); !slices.Equal(got, []int{10, 11}) {
 		t.Errorf("after a restart: kills %v, want 10 and 11", got)
 	}
@@ -180,7 +181,7 @@ func TestGitBuildPicksItsBuilder(t *testing.T) {
 	}{
 		{name: "not enrolled", files: []string{"package.json"}, want: "nixpacks"},
 		{name: "not enrolled, with a railpack.json", files: []string{"package.json", "railpack.json"}, want: "nixpacks"},
-		{name: "a builder this host does not know", builder: "other", files: []string{"package.json"}, want: "nixpacks"},
+		{name: "a builder this host does not know", builder: "other", files: []string{"package.json"}, want: "none"},
 		{name: "enrolled", builder: "railpack", files: []string{"package.json"}, want: "railpack"},
 		{name: "enrolled, with a nixpacks.toml", builder: "railpack", files: []string{"package.json", "nixpacks.toml"}, want: "nixpacks"},
 		{name: "enrolled, with a Procfile", builder: "railpack", files: []string{"requirements.txt", "Procfile"}, want: "nixpacks"},
@@ -199,7 +200,16 @@ func TestGitBuildPicksItsBuilder(t *testing.T) {
 		if out, err := exec.Command("sh", "-c", `cd "$1" && git init -q && git add -A && git -c user.name=t -c user.email=t@t.invalid commit -qm x`, "sh", repo).CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
-		logs, err := buildTemplateFromGit(context.Background(), "", "", "t", "file://"+repo, "", "", "", "", "", c.builder, c.env, 0, 0, filepath.Join(t.TempDir(), "rootfs.ext4"))
+		dockerfile := ""
+		if c.builder == railpackBuilder {
+			dockerfile = railpackFence // as the control plane sends it
+		}
+		railpack, done, err := startGitBuilder(context.Background(), "", c.builder)
+		var logs string
+		if err == nil {
+			logs, err = buildTemplateFromGit(context.Background(), "", "", "t", "file://"+repo, "", "", "", dockerfile, "", railpack, c.env, 0, 0, filepath.Join(t.TempDir(), "rootfs.ext4"))
+		}
+		done()
 		if err == nil {
 			t.Fatalf("%s: built", c.name)
 		}
@@ -209,10 +219,98 @@ func TestGitBuildPicksItsBuilder(t *testing.T) {
 			got = "nixpacks"
 		case strings.Contains(err.Error(), "refusing to run BuildKit"):
 			got = "railpack"
+		case strings.Contains(err.Error(), "does not know the builder"):
+			got = "none"
 		}
 		if got != c.want {
 			t.Errorf("%s: %s, want %s: %v\n%s", c.name, got, c.want, err, logs)
 		}
+	}
+}
+
+// What a host agent without the trial does with an enrolled build: it takes the
+// fence for a Dockerfile, and refuses it from any subdir.
+func TestRailpackFenceStopsAnOlderAgent(t *testing.T) {
+	for _, subdir := range []string{"", "web", strings.Repeat("a/", 100)} {
+		if p, err := resolveBuildPath(t.TempDir(), filepath.Join(subdir, railpackFence), "dockerfile"); err == nil {
+			t.Errorf("from %q it is %s", subdir, p)
+		}
+	}
+}
+
+// Both containers are on the host's network: a guard that only counts, or that
+// is not in the kernel, is no guard.
+func TestRailpackNeedsTheEgressGuard(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // no nft: no chain to be found
+	for mode, says := range map[string]string{"audit": "audit mode", "": "not in place", "enforce": "not in place"} {
+		t.Setenv("PT_BUILD_EGRESS", mode)
+		if err := requireBuildEgressGuard(); err == nil || !strings.Contains(err.Error(), says) {
+			t.Errorf("PT_BUILD_EGRESS=%q: %v", mode, err)
+		}
+		r := railpackRun{railpackBuild: &railpackBuild{}, launcher: "/none"}
+		if _, err := r.run("run", "x"); err == nil || !strings.Contains(err.Error(), "refusing to run on its network") {
+			t.Errorf("PT_BUILD_EGRESS=%q: a container was started: %v", mode, err)
+		}
+	}
+}
+
+// A cancel that comes while no command of the build runs still ends it.
+func TestRailpackCancelIsRemembered(t *testing.T) {
+	const tpl = "tpl-cancel"
+	b, done, err := startGitBuilder(context.Background(), tpl, railpackBuilder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	touched := filepath.Join(t.TempDir(), "ran")
+	if _, err := runLowPrioBuildTemplate(tpl, nil, exec.Command("true")); err != nil {
+		t.Fatal(err)
+	}
+	cancelTemplateBuild(tpl)
+	if _, err := runLowPrioBuildTemplate(tpl, nil, exec.Command("touch", touched)); !errors.Is(err, errBuildCancelled) {
+		t.Errorf("a command after the cancel: %v", err)
+	}
+	if _, err := os.Stat(touched); err == nil {
+		t.Error("a command ran after the cancel")
+	}
+	if err := checkRailpackArchive(stoppableReader{bytes.NewReader(make([]byte, 1<<20)), b.err}); !errors.Is(err, errBuildCancelled) {
+		t.Errorf("the archive was read on after the cancel: %v", err)
+	}
+	// The build itself was over: its rootfs is neither booted nor uploaded.
+	if _, err := finishGitBuild(context.Background(), b, tpl, filepath.Join(t.TempDir(), "none"), ""); !errors.Is(err, errBuildCancelled) {
+		t.Errorf("a finished build went on after the cancel: %v", err)
+	}
+	done()
+	if railpackCancelled(tpl) {
+		t.Error("the build is over and still cancelled")
+	}
+	// Any other build is as it was.
+	cancelTemplateBuild("tpl-other")
+	if _, err := runLowPrioBuildTemplate("tpl-other", nil, exec.Command("true")); err != nil {
+		t.Errorf("another build: %v", err)
+	}
+}
+
+// The image is imported only once the kernel says nothing of the build runs.
+func TestRailpackKillIsConfirmed(t *testing.T) {
+	old := railpackKillWait
+	railpackKillWait = 100 * time.Millisecond
+	t.Cleanup(func() { railpackKillWait = old })
+	leaf := t.TempDir()
+	b := &railpackBuild{leaf: leaf}
+	for events, ok := range map[string]bool{"populated 1\nfrozen 0\n": false, "populated 0\nfrozen 0\n": true, "": false} {
+		if err := os.WriteFile(filepath.Join(leaf, "cgroup.events"), []byte(events), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.kill(); (err == nil) != ok {
+			t.Errorf("%q: %v", events, err)
+		}
+	}
+	_ = os.Remove(filepath.Join(leaf, "cgroup.events"))
+	if b.kill() == nil {
+		t.Error("a cgroup that cannot be read counts as empty")
+	}
+	if err := (&railpackBuild{leaf: filepath.Join(leaf, "none")}).kill(); err != nil {
+		t.Errorf("no cgroup: %v", err)
 	}
 }
 
