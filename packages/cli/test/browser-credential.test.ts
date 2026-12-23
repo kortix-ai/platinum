@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
 const BCR = 'bcr_01JQXY7Z8Q0000000000000005';
+const OTHER = 'bcr_01JQXY7Z8Q0000000000000006';
 const VIEW = {
   id: BCR, name: 'shop', origins: ['https://a.example', 'https://b.example'], login_url: null, has_totp: true,
   last_used_at: null, last_outcome: 'logged_in', created_at: '2026-12-23T00:00:00.000Z', updated_at: '2026-12-23T00:00:00.000Z',
@@ -12,7 +13,7 @@ const VIEW = {
 const PASSWORD = ' DUMMY,pw== ', TOTP = 'DUMMYSEEDDUMMYSEED', USERNAME = 'dummy-user@a.example';
 const ROOT = '/v1/browsers/credentials';
 
-let server: ReturnType<typeof Bun.serve>, off = false;
+let server: ReturnType<typeof Bun.serve>, off = false, busy = 0, rows: any[] = [];
 const seen: { method: string; path: string; body?: any }[] = [];
 beforeAll(() => {
   server = Bun.serve({
@@ -21,14 +22,19 @@ beforeAll(() => {
       const u = new URL(req.url);
       seen.push({ method: req.method, path: u.pathname + u.search, ...(req.method === 'POST' || req.method === 'PATCH' ? { body: await req.json() } : {}) });
       if (off) return Response.json({ error: 'saved logins are not enabled for this organization', code: 'credentials_not_enabled' }, { status: 404 });
+      if (busy && req.method !== 'GET') {
+        // The login loses its name to another one while the write is retried.
+        busy--; rows = [{ ...VIEW, name: 'old' }, { ...VIEW, id: OTHER }];
+        return Response.json({ error: 'try again', code: 'overloaded' }, { status: 503, headers: { 'retry-after': '0' } });
+      }
       if (req.method === 'DELETE') return Response.json({ id: BCR, deleted: true });
-      if (u.pathname === ROOT && req.method === 'GET') return Response.json({ rows: [VIEW], total: 2, has_more: true });
+      if (u.pathname === ROOT && req.method === 'GET') { const at = Number(u.searchParams.get('offset') ?? 0); return Response.json({ rows: rows.slice(at, at + 1), total: rows.length, has_more: at + 1 < rows.length }); }
       return Response.json(VIEW, { status: req.method === 'POST' ? 201 : 200 });
     },
   });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { seen.length = 0; off = false; });
+beforeEach(() => { seen.length = 0; off = false; busy = 0; rows = [{ ...VIEW, id: OTHER, name: 'blog' }, VIEW]; });
 
 const line = (args: string[]) => [process.execPath, MAIN, 'browser', 'credential', ...args, '--api-url', `http://127.0.0.1:${server.port}`];
 const env = { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'table' };
@@ -83,10 +89,15 @@ describe('pt browser credential', () => {
   test('a secret typed on the command line, or one that is missing, is refused, not repeated, and nothing is sent', async () => {
     const create = ['create', 'shop', '--origin', 'https://a.example'];
     const refused: [string[], string, string][] = [
-      ...[['--password', 'DUMMY'], ['--password=DUMMY'], ['--totp', 'DUMMY'], ['--totp=DUMMY'], ['--totp-secret', 'DUMMY'], ['--totpSecret=DUMMY'], ['-password', 'DUMMY']].map((f): [string[], string, string] => [[...create, ...f], 'DUMMY', 'never typed on the command line']),
+      ...[['--password', 'DUMMY'], ['--password=DUMMY'], ['--totp', 'DUMMY'], ['--totp=DUMMY'], ['--totp-secret', 'DUMMY'], ['--totpSecret=DUMMY'], ['-password', 'DUMMY'], ['--password', '--DUMMY'], ['--totp', '-DUMMY'], ['--password', '--DUMMY=x']].map((f): [string[], string, string] => [[...create, ...f], 'DUMMY', 'never typed on the command line']),
       ...[['--password', 'DUMMY'], ['--password=DUMMY'], ['--totp', 'DUMMY'], ['--totp-secret=DUMMY']].map((f): [string[], string, string] => [['update', 'shop', ...f], 'DUMMY', 'never typed on the command line']),
       [create, '', 'the value is empty'], [[...create, '--totp'], 'DUMMY\n', 'must hold two lines'],
-      [[...create, '--username', '--totp'], 'DUMMY', '--username needs a value'], [['create', 'shop', '--origin', ','], 'DUMMY', '--origin needs a value'],
+      [[...create, '--totp'], 'DUMMY\nDUMMY\nDUMMY', 'must hold two lines'], [[...create, '--totp'], 'DUMMY\nDUMMY\n\n', 'must hold two lines'], [create, 'DUMMY\nDUMMY', 'must hold one line: the password'],
+      [['update', 'shop', '--totp'], 'DUMMY\nDUMMY', 'must hold one line: the TOTP secret'], [['update', 'shop', '--password', '--totp'], 'DUMMY\n\nDUMMY', 'must hold two lines'],
+      [['create', BCR, '--origin', 'https://a.example'], 'DUMMY', 'cannot look like a credential id'], [['update', 'shop', '--name', BCR], '', 'cannot look like a credential id'],
+      [['update', 'shop', '--username', 'DUMMY', '--clear-username'], '', 'cannot be used together'], [['rm', 'shop'], '', 'pass --yes'], [['rm', 'shop', '--yes=no'], '', '--yes is on or off'],
+      [['list', '--limit', '201'], '', 'from 1 to 200'],
+      [[...create, '--username', '--totp'], 'DUMMY', '--username needs a value'], [['create', 'shop', '--origin', ','], 'DUMMY', '--origin has an empty place'], [['update', 'shop', '--origin', 'https://a.example,,https://b.example'], '', '--origin has an empty place'],
       [['update', '--password', 'DUMMY'], '', 'never typed on the command line'], [['create', 'shop', 'DUMMY', '--origin', 'https://a.example'], 'DUMMY', 'too many words'],
       [['create', 'shop'], 'DUMMY', '--origin is missing'], [[...create, '--user', 'DUMMY'], 'DUMMY', 'unknown flag --user'], [[...create, '--username', 'a', '--username', 'DUMMY'], 'DUMMY', 'more than once'],
       [['rm', 'shop', '-dry-run'], '', 'unknown flag -d'], [['rm', 'shop', '--dry-run'], '', 'unknown flag --dry-run'], [['rm', 'shop', 'shop2'], '', 'too many words'], [['rm', 'shop', '-o', 'xml'], '', 'not table, json or yaml'],
@@ -107,21 +118,60 @@ describe('pt browser credential', () => {
       [['--name', 'shop2', '--origin', 'https://c.example', '--username', 'u'], '', { name: 'shop2', origins: ['https://c.example'], username: 'u' }],
       [['--password'], PASSWORD, { password: PASSWORD }], [['--totp'], `${TOTP}\n`, { totp_secret: TOTP }],
       [['--password', '--totp'], `${PASSWORD}\n${TOTP}`, { password: PASSWORD, totp_secret: TOTP }],
-      [['--clear-login-url', '--clear-totp'], '', { login_url: null, totp_secret: null }],
+      [['--clear-login-url', '--clear-totp', '--clear-username'], '', { username: '', login_url: null, totp_secret: null }],
     ];
     for (const [args, stdin] of runs) expect((await pt(['update', 'shop', ...args], stdin)).code).toBe(0);
-    expect(seen).toEqual(runs.map(([, , body]) => ({ method: 'PATCH', path: `${ROOT}/shop`, body })));
+    expect(seen.filter((s) => s.method !== 'GET')).toEqual(runs.map(([, , body]) => ({ method: 'PATCH', path: `${ROOT}/${BCR}`, body })));
   });
 
   test('list, get and rm take a name or an id', async () => {
     const l = await pt(['list', '--limit', '1']);
-    expect(l.out).toMatch(new RegExp(`^${BCR} +shop +https://a.example,https://b.example +yes +logged_in`, 'm'));
+    expect(l.out).toMatch(new RegExp(`^${OTHER} +blog +https://a.example,https://b.example +yes +logged_in`, 'm'));
     expect(l.err).toContain('showing 1 of 2; next page: --offset 1');
     expect((await pt(['get', 'shop'])).out).toContain('has_totp');
-    expect((await pt(['rm', BCR])).err).toContain(`deleted ${BCR}`);
-    expect(JSON.parse((await pt(['rm', 'shop', '-o', 'json'])).out)).toEqual({ id: BCR, deleted: true });
-    expect(seen.map((s) => `${s.method} ${s.path}`)).toEqual([`GET ${ROOT}?limit=1`, `GET ${ROOT}/shop`, `DELETE ${ROOT}/${BCR}`, `DELETE ${ROOT}/shop`]);
+    expect((await pt(['rm', BCR, '--yes'])).err).toContain(`deleted shop (${BCR})`);
+    expect(JSON.parse((await pt(['rm', 'shop', '--yes', '-o', 'json'])).out)).toEqual({ id: BCR, deleted: true });
+    const looked = [`GET ${ROOT}?limit=200&offset=0`, `GET ${ROOT}?limit=200&offset=1`];
+    expect(seen.map((s) => `${s.method} ${s.path}`)).toEqual([`GET ${ROOT}?limit=1`, `GET ${ROOT}/shop`, ...looked, `DELETE ${ROOT}/${BCR}`, ...looked, `DELETE ${ROOT}/${BCR}`]);
   });
+
+  test('a write that is retried stays with the login it was for, when its name passes to another', async () => {
+    for (const args of [['update', 'shop', '--clear-totp'], ['rm', 'shop', '--yes']]) {
+      seen.length = 0; busy = 1; rows = [VIEW];
+      expect((await pt(args)).code).toBe(0);
+      expect(seen.filter((s) => s.method !== 'GET').map((s) => s.path)).toEqual([`${ROOT}/${BCR}`, `${ROOT}/${BCR}`]);
+    }
+  });
+
+  test('a word that is no login, or two of them, changes nothing', async () => {
+    rows.push({ ...VIEW, id: 'bcr_01JQXY7Z8Q0000000000000007', name: BCR });
+    for (const [ref, says] of [['nosuch', 'no saved login has that name or id'], [BCR, 'the id of one saved login and the name of another']] as const) {
+      for (const args of [['update', ref, '--clear-totp'], ['rm', ref, '--yes']]) expect(await pt(args)).toMatchObject({ code: 1, err: expect.stringContaining(says) });
+    }
+    expect(seen.filter((s) => s.method !== 'GET')).toEqual([]);
+  });
+
+  test('rm says what the delete does and asks', async () => {
+    const said = 'No browser can sign in with it any more';
+    const no = await typed(['rm', 'shop'], [['[y/N]', 'n\r']]);
+    expect([no.includes(`Delete the saved login shop (${BCR})? ${said}`), no.includes('nothing changed'), seen.some((s) => s.method === 'DELETE')]).toEqual([true, true, false]);
+    expect(await typed(['rm', 'shop'], [['[y/N]', 'y\r']])).toContain(`deleted shop (${BCR})`);
+    expect(seen.at(-1)).toEqual({ method: 'DELETE', path: `${ROOT}/${BCR}` });
+  }, 30_000);
+
+  test('only a line of pt browser credential is looked at for a typed secret, and only up to a --', async () => {
+    const run = async (words: string[]) => {
+      const p = Bun.spawn([process.execPath, MAIN, ...words, '--api-url', `http://127.0.0.1:${server.port}`], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env });
+      return (await new Response(p.stderr).text()) + (await new Response(p.stdout).text());
+    };
+    const other = [['browser', 'extension', 'get', 'credential', '--password', 'DUMMY'], ['browser', 'extension', 'upload', 'browser', '--name', 'credential', '--secret=DUMMY'], ['browser', 'credential', 'get', '--', '--password=DUMMY']];
+    for (const words of other) expect(await run(words)).not.toContain('never typed');
+    for (const words of [['--quiet', 'browser', 'credential', 'update', '--password', 'DUMMY'], ['browser', 'credential', '--password', 'DUMMY', 'create', 'shop']]) {
+      const r = await run(words);
+      expect(r).toContain('never typed on the command line');
+      expect(r).not.toContain('DUMMY');
+    }
+  }, 30_000);
 
   test('a refusal of the API has no secret in it, with --debug too', async () => {
     off = true;

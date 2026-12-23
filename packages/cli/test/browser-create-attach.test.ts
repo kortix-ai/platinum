@@ -19,14 +19,17 @@ test('create sends the extensions and credentials it names, comma-separated or r
     expect((await create('--extension', 'bex_1'))[0]).toBe(0);
     expect((await create('--extension', 'bex_1, bex_2', '--extension', 'bex_3', '--credential', 'shop', '--credential', 'bcr_1'))[0]).toBe(0);
     expect(sent).toEqual([{}, { extensions: ['bex_1'] }, { extensions: ['bex_1', 'bex_2', 'bex_3'], credentials: ['shop', 'bcr_1'] }]);
-    for (const flag of ['extension', 'credential']) expect(await create(`--${flag}`, ',')).toEqual([1, expect.stringContaining(`--${flag} needs a value`)]);
+    for (const flag of ['extension', 'credential']) for (const v of [',', 'bex_1,,bex_2', 'bex_1,', ' ']) expect(await create(`--${flag}`, v)).toEqual([1, expect.stringContaining(`--${flag} has an empty place in its list`)]);
     // A line that is not read whole starts nothing.
     for (const [args, says] of [
       [['--extensions', 'bex_1'], 'unknown flag --extensions'], [['--credentials', 'shop'], 'unknown flag --credentials'], [['--extension'], '--extension needs a value'],
       [['shop'], 'too many words'], [['--record=maybe'], '--record is on or off'], [['--name', 'a', '--name', 'b'], 'more than once'], [['-dry-run'], 'unknown flag -d'],
       [['--idle-timeout', '0x10'], '--idle-timeout must be a whole number'], [['--max-duration', '1e2'], '--max-duration must be a whole number'],
+      [['--captcha-max-solves', '5'], '--captcha-max-solves needs --captcha'], [['--captcha-max-spend', 'x'], '--captcha-max-spend needs --captcha'],
       [['--captcha', 'auto', '--captcha-max-solves', '1e2'], 'must be a positive whole number'], [['--captcha', 'auto', '--captcha-max-spend', '0x1'], 'must be a positive number of USD'],
     ] as const) expect([args, await create(...args)]).toEqual([args, [1, expect.stringContaining(says)]]);
     expect(sent).toHaveLength(3);
+    expect((await create('--captcha', 'auto', '--captcha-max-solves', '5'))[0]).toBe(0);
+    expect(sent[3]).toEqual({ captcha: { solve: 'auto', max_solves: 5 } });
   } finally { server.stop(true); }
 });

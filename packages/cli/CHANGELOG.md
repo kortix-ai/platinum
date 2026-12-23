@@ -26,9 +26,10 @@
 - `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
 - `pt browser extension upload FILE [--name] [--allow-permissions]`, `list`, `get` and `rm` manage the Chrome extensions of your
-  organization.
+  organization. `rm` asks first (`--yes` in a script).
 - `pt browser credential create NAME --origin URL --username U [--login-url] [--totp]`, `list`, `get`, `update` and `rm` manage
-  the saved logins your browsers sign in with. The password and the TOTP secret are asked for, or read from a pipe.
+  the saved logins your browsers sign in with. The password and the TOTP secret are asked for, or read from a pipe. `rm` asks
+  first (`--yes` in a script).
 - `pt browser create --extension bex_…` loads extensions, and `--credential NAME` lets the browser sign in with saved logins.
 - `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
   one, counted from now.

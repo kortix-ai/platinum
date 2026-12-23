@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -47,12 +48,12 @@ def cli_extension(ctx):
         try:
             if eid not in [r["id"] for r in _json(ctx, cli, "extension", "list", "--limit", "200")["rows"]]:
                 raise Fail(f"the list has no {eid} after its upload")
-            code, _, err = _pt(ctx, cli, "extension", "rm", eid, "--forse")
+            code, _, err = _pt(ctx, cli, "extension", "rm", eid, "--yes", "--forse")
             if not code or "unknown flag --forse" not in err:
                 raise Fail(f"rm with an unknown flag exited {code}: {err[:200]}")
             if _json(ctx, cli, "extension", "get", eid).get("name") != name:
                 raise Fail(f"get does not show the name {name}")
-            _json(ctx, cli, "extension", "rm", eid)
+            _json(ctx, cli, "extension", "rm", eid, "--yes")
             if ctx.req("GET", f"/v1/browsers/extensions/{eid}")[0] != 404:
                 raise Fail(f"{eid} is still there after rm")
             ctx.metric("cli_extension_commands_worked", 4)
@@ -85,45 +86,80 @@ def cli_credential(ctx):
         code, b, _ = ctx.req("GET", "/v1/browsers/credentials?limit=1", retry_503=False)
         if code == 404 and isinstance(b, dict) and b.get("code") == "credentials_not_enabled":
             raise Skip("saved logins are not enabled for this target's organization (limits.org_overrides[org].credentials)")
-        name, shown = f["name"], []
+        name, cid = f["name"], None
         try:
-            for args, stdin in ((("create", name, "--origin", SITE, "--username", f["username"], "--totp"), f"{f['password']}\n{f['totp_secret']}"),
-                                (("get", name), ""), (("update", name, "--clear-totp"), ""), (("list", "--limit", "200"), "")):
-                shown.append(_json(ctx, cli, "credential", *args, stdin=stdin))
-            if any(v in json.dumps(shown) for v in _values(f)):
+            made = _json(ctx, cli, "credential", "create", name, "--origin", SITE, "--username", f["username"], "--totp",
+                         stdin=f"{f['password']}\n{f['totp_secret']}")
+            cid = made["id"]
+            read = _json(ctx, cli, "credential", "get", name)
+            changed = _json(ctx, cli, "credential", "update", name, "--clear-totp", "--clear-username")
+            rows = _json(ctx, cli, "credential", "list", "--limit", "200")["rows"]
+            if any(v in json.dumps([made, read, changed, rows]) for v in _values(f)):
                 raise Fail("pt browser credential printed a saved value")
-            if (shown[1].get("has_totp"), shown[2].get("has_totp")) != (True, False) or name not in [r["name"] for r in shown[3]["rows"]]:
-                raise Fail(f"has_totp read {shown[1].get('has_totp')} then {shown[2].get('has_totp')} after --clear-totp, or the list has no {name}")
-            _json(ctx, cli, "credential", "rm", name)
-            if ctx.req("GET", f"/v1/browsers/credentials/{name}", retry_503=False)[0] != 404:
-                raise Fail(f"{name} is still there after rm")
+            if (read.get("has_totp"), changed.get("has_totp")) != (True, False) or cid not in [r["id"] for r in rows]:
+                raise Fail(f"has_totp read {read.get('has_totp')} then {changed.get('has_totp')} after --clear-totp, or the list has no {cid}")
+            _json(ctx, cli, "credential", "rm", name, "--yes")
+            if ctx.req("GET", f"/v1/browsers/credentials/{cid}", retry_503=False)[0] != 404:
+                raise Fail(f"{cid} is still there after rm")
             ctx.metric("cli_credential_commands_worked", 5)
         finally:
-            ctx.req("DELETE", f"/v1/browsers/credentials/{name}", retry_503=False)
+            if cid:
+                ctx.req("DELETE", f"/v1/browsers/credentials/{cid}", retry_503=False)
+
+
+# Each browser made here is deleted at 10 minutes by the platform, whatever becomes of this check.
+_SHORT = ("--max-duration", "10", "--on-expire", "delete", "--idle-timeout", "5")
+
+
+def _delete_all(ctx, name, bids, eid):
+    """Every browser this check made, by the ids its creates printed and by its name (an answer can be lost), and the extension."""
+    left = []
+
+    def gone(path):
+        try:
+            code = ctx.req("DELETE", path, timeout=120)[0]
+        except Exception as e:  # noqa: BLE001 — the next one is still deleted
+            code = type(e).__name__
+        if code not in (200, 202, 204, 404):
+            left.append(f"{path} -> {code}")
+
+    try:
+        code, b, _ = ctx.req("GET", "/v1/browsers?limit=200", timeout=60)
+        bids = bids + [r["id"] for r in b["rows"] if r.get("name") == name]
+    except Exception as e:  # noqa: BLE001
+        left.append(f"the list of browsers: {type(e).__name__}")
+    for bid in dict.fromkeys(bids):
+        gone(f"/v1/browsers/{bid}")
+    gone(f"/v1/browsers/extensions/{eid}")
+    if left:
+        raise Fail(f"not cleaned up: {'; '.join(left)}")
 
 
 @check("browsers.cli_create_extension", "browsers", kind="correctness", cost="heavy", serial=True)
 def cli_create_extension(ctx):
     """pt browser create --extension starts a browser with the extension, and starts none when a flag is mistyped."""
     with _cli() as cli, browsers_on(ctx):
-        name = f"giga-cli-{os.urandom(4).hex()}"
-        eid, bid = _uploaded(ctx, cli, name), None
-        try:
-            code, _, err = _pt(ctx, cli, "create", "--name", name, "--extention", eid)
-            if not code or "unknown flag --extention" not in err:
-                raise Fail(f"create with an unknown flag exited {code}: {err[:200]}")
-            left = [b["id"] for b in _json(ctx, cli, "list", "--limit", "200")["rows"] if b.get("name") == name]
-            if left:
-                bid = left[0]
-                raise Fail("create with an unknown flag started a browser")
+        name, bids = f"giga-cli-{os.urandom(4).hex()}", []
+        eid = _uploaded(ctx, cli, name)
+
+        def create(*args):
             ctx.reserve()
-            made = _json(ctx, cli, "create", "--name", name, "--extension", eid, "--idle-timeout", "5")
-            bid = made["id"]
+            code, out, err = _pt(ctx, cli, "create", "--name", name, *_SHORT, *args, "-o", "json")
+            bids.extend(re.findall(r"brw_[0-9A-Za-z]+", out))
+            return code, out, err
+
+        try:
+            code, out, err = create("--extention", eid)
+            ctx.metric("cli_browsers_started_by_a_mistyped_line", len(set(bids)))
+            if not code or bids or "unknown flag --extention" not in err:
+                raise Fail(f"create with an unknown flag exited {code} and started {len(set(bids))} browser(s): {err[:200]}")
+            code, out, err = create("--extension", eid)
+            if code:
+                raise Fail(f"create --extension exited {code}: {err[:200]}")
+            made = json.loads(out)
             ctx.adopt(made["sandbox_id"])
             if [e["id"] for e in made.get("extensions") or []] != [eid]:
                 raise Fail(f"the browser's extensions read {made.get('extensions')}, wanted {eid}")
             ctx.metric("cli_browser_extensions_loaded", 1)
         finally:
-            if bid:
-                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
-            ctx.req("DELETE", f"/v1/browsers/extensions/{eid}", timeout=60)
+            _delete_all(ctx, name, bids, eid)
