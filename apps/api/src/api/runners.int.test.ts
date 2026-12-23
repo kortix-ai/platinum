@@ -218,6 +218,30 @@ dbTest('repositories: list, enable, and a sync that follows what GitHub grants',
   expect(await names(ownerA())).toContain(`acme/web:off:${INST}`);
 }, 30_000);
 
+dbTest('repositories whose names differ only in case: the exact name is switched, any other case is refused', async () => {
+  await configure(true);
+  granted = [repo(8, 'Twin')];
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
+  expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).status).toBe(200);
+  // Alone, it answers to any case.
+  expect((await call(ownerA(), 'PATCH', '/v1/runners/repos/ACME/twin', { enabled: true })).body.full_name).toBe('acme/Twin');
+  // acme/Twin is deleted on GitHub and acme/twin made as another repository: the old row stays for its history.
+  granted = [repo(9, 'twin')];
+  expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).status).toBe(200);
+  const rows = async () => (await pg`SELECT full_name, repo_id::int AS id, enabled FROM runner_repos
+    WHERE org_id = ${orgA} AND lower(full_name) = 'acme/twin' ORDER BY repo_id`).map((r: any) => `${r.id}:${r.full_name}:${r.enabled ? 'on' : 'off'}`);
+  expect(await rows()).toEqual(['8:acme/Twin:off', '9:acme/twin:on']);
+
+  const off = await call(ownerA(), 'PATCH', '/v1/runners/repos/acme/twin', { enabled: false });
+  expect([off.status, off.body.repo_id]).toEqual([200, 9]);
+  expect(await rows()).toEqual(['8:acme/Twin:off', '9:acme/twin:off']);
+  expect((await call(ownerA(), 'PATCH', '/v1/runners/repos/acme/twin', { enabled: true })).status).toBe(200);
+  const other = await call(ownerA(), 'PATCH', '/v1/runners/repos/acme/TWIN', { enabled: false });
+  expect([other.status, other.body.code]).toEqual([409, 'repo_ambiguous']);
+  expect(other.body.error).toContain('acme/Twin, acme/twin');
+  expect(await rows()).toEqual(['8:acme/Twin:off', '9:acme/twin:on']);
+}, 30_000);
+
 dbTest('a repository renamed on GitHub keeps its row, its switch and its history', async () => {
   await configure(true);
   granted = [repo(4, 'cli'), repo(5, 'left'), repo(6, 'right')];

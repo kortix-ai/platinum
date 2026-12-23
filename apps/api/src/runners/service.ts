@@ -555,12 +555,21 @@ export async function reconcileInstallations(): Promise<{ installations: number;
 /** A repository's runner settings; any left out stay as they are. */
 export type RepoSettings = { enabled?: boolean; stickyDisk?: boolean; debugHoldMinutes?: number };
 
+/**
+ * The name may differ from the stored one in case. Two rows can differ only
+ * in case (a repository deleted on GitHub, then made again as another), so
+ * the exact name wins, and with no exact name nothing is changed.
+ */
 export async function updateRepo(auth: AuthCtx, fullName: string, set: RepoSettings) {
   if (!canManageRunners(auth)) throw forbidden();
   const enabled = set.enabled === true;
-  const [r] = await db.select({ repo: runnerRepos, suspendedAt: runnerInstallations.suspendedAt }).from(runnerRepos)
+  const named = await db.select({ repo: runnerRepos, suspendedAt: runnerInstallations.suspendedAt }).from(runnerRepos)
     .leftJoin(runnerInstallations, eq(runnerInstallations.installationId, runnerRepos.installationId))
-    .where(and(eq(runnerRepos.orgId, auth.orgId), sql`lower(${runnerRepos.fullName}) = lower(${fullName})`)).limit(1);
+    .where(and(eq(runnerRepos.orgId, auth.orgId), sql`lower(${runnerRepos.fullName}) = lower(${fullName})`));
+  const r = named.length > 1 ? named.find((n) => n.repo.fullName === fullName) : named[0];
+  if (!r && named.length) {
+    throw new RunnerError(409, 'repo_ambiguous', `more than one repository has this name in another case: use the exact name, one of ${named.map((n) => n.repo.fullName).sort().join(', ')}`);
+  }
   if (!r) throw new RunnerError(404, 'not_found', 'repository not found');
   if (enabled && r.repo.installationId === null) {
     throw new RunnerError(409, 'repo_not_granted', `${r.repo.fullName} is not in a linked installation of the runner GitHub App: grant it on GitHub, then sync`);
