@@ -8637,6 +8637,12 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /** @description With `format=text`: the part of the log the answer holds. */
+                    "x-log-kept"?: "all" | "head" | "tail";
+                    /** @description With `format=text`: `true` when the log is longer than the answer; absent when it is whole. */
+                    "x-log-truncated"?: "true";
+                    /** @description With `format=text`: a file name for the log, shown inline. */
+                    "content-disposition"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -8661,6 +8667,7 @@ export interface operations {
                         fetched_at: string;
                         text: string;
                     };
+                    "text/plain": string;
                 };
             };
             /** @description Unauthorized */

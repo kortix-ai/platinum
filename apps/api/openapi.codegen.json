@@ -13213,6 +13213,34 @@
         "responses": {
           "200": {
             "description": "OK",
+            "headers": {
+              "x-log-kept": {
+                "description": "With `format=text`: the part of the log the answer holds.",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "all",
+                    "head",
+                    "tail"
+                  ]
+                }
+              },
+              "x-log-truncated": {
+                "description": "With `format=text`: `true` when the log is longer than the answer; absent when it is whole.",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                }
+              },
+              "content-disposition": {
+                "description": "With `format=text`: a file name for the log, shown inline.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -13284,6 +13312,12 @@
                     "fetched_at",
                     "text"
                   ]
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "description": "With `format=text`: the bare log."
                 }
               }
             }

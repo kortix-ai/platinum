@@ -290,17 +290,6 @@ dbTest('an org reads at most 4 logs from GitHub at once: the rest wait, and anot
   } finally { hold = null; release(); }
 }, 30_000);
 
-dbTest('the deadline of a log covers getting the installation token', async () => {
-  resetRunnerTokens();
-  noToken = true;
-  try {
-    const at = Date.now();
-    const e = await jobLogResponse(INST_A, 'acme/api', 501, AbortSignal.timeout(300)).catch((x) => x);
-    expect(e.name).toBe('TimeoutError');
-    expect(Date.now() - at).toBeLessThan(3_000);
-  } finally { noToken = false; }
-}, 30_000);
-
 dbTest('a job recorded under a name its repository no longer has is read by GitHub\'s repository id, with its repository\'s installation', async () => {
   clearJobLogCache();
   seen.length = 0;
@@ -316,6 +305,17 @@ dbTest('a job recorded under a name its repository no longer has is read by GitH
   await pg`UPDATE runner_jobs SET repo_id = 99 WHERE org_id = ${orgA} AND id = 508`;
   expect((await get('/v1/runners/jobs/508/logs')).status).toBe(409);
 });
+
+dbTest('the deadline of a log covers getting the installation token', async () => {
+  resetRunnerTokens();
+  noToken = true;
+  try {
+    const at = Date.now();
+    const e = await jobLogResponse(INST_A, 'acme/api', 501, AbortSignal.timeout(300)).catch((x) => x);
+    expect(e.name).toBe('TimeoutError');
+    expect(Date.now() - at).toBeLessThan(3_000);
+  } finally { noToken = false; }
+}, 30_000);
 
 dbTest('unconfigured: the logs route is a 503 like the rest', async () => {
   await configure(false);
