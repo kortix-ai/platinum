@@ -355,30 +355,6 @@ dbTest('a repository that leaves while the pages are read moves no other: the li
   } finally { brokenList = null; }
 }, 60_000);
 
-dbTest('a link that GitHub does not answer says so in our words, whichever read failed', async () => {
-  await configure(true);
-  await pg`DELETE FROM runner_repos WHERE org_id = ${orgA}`;
-  await pg`DELETE FROM runner_installations WHERE org_id = ${orgA}`;
-  granted = [repo(1, 'api')];
-  const down = () => json({ message: 'a body with ghs_secret' }, 500);
-  const cut = (): Response => { throw new TypeError('no route to ghs_secret'); };
-  try {
-    for (const path of [`/app/installations/${INST}`, `/app/installations/${INST}/access_tokens`, '/installation/repositories', `/user/installations/${INST}/repositories`]) {
-      for (const [answer, why] of [[down, 'GitHub 500: GitHub had a problem, try again later'], [cut, 'GitHub could not be reached (TypeError)']] as const) {
-        resetRunnerTokens();
-        brokenPath = { path, answer };
-        const r = await link(ownerA(), 'owner').catch((e) => ({ status: 0, body: { error: String(e), code: null } }));
-        expect({ path, status: r.status, code: r.body.code, error: r.body.error }).toEqual({ path, status: 502, code: 'github_error', error: expect.stringMatching(/^could not read /) });
-        expect(r.body.error).toEndWith(`: ${why}`);
-      }
-    }
-    brokenPath = { path: '/user/installations', answer: down };
-    const r = await link(ownerA(), 'owner');
-    expect([r.status, r.body.code, r.body.error.includes('ghs_')]).toEqual([403, 'not_verified', false]);
-  } finally { brokenPath = null; }
-  expect((await link(ownerA(), 'owner')).status).toBe(200);
-}, 30_000);
-
 dbTest('the audit entry of a sync says how many installations failed', async () => {
   await configure(true);
   granted = [repo(1, 'api')];
@@ -415,6 +391,30 @@ dbTest('a sync says why GitHub refused in our words, never in what GitHub wrote'
       expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).body.errors).toEqual([{ installation_id: INST, error }]);
     }
   } finally { brokenList = null; }
+}, 30_000);
+
+dbTest('a link that GitHub does not answer says so in our words, whichever read failed', async () => {
+  await configure(true);
+  await pg`DELETE FROM runner_repos WHERE org_id = ${orgA}`;
+  await pg`DELETE FROM runner_installations WHERE org_id = ${orgA}`;
+  granted = [repo(1, 'api')];
+  const down = () => json({ message: 'a body with ghs_secret' }, 500);
+  const cut = (): Response => { throw new TypeError('no route to ghs_secret'); };
+  try {
+    for (const path of [`/app/installations/${INST}`, `/app/installations/${INST}/access_tokens`, '/installation/repositories', `/user/installations/${INST}/repositories`]) {
+      for (const [answer, why] of [[down, 'GitHub 500: GitHub had a problem, try again later'], [cut, 'GitHub could not be reached (TypeError)']] as const) {
+        resetRunnerTokens();
+        brokenPath = { path, answer };
+        const r = await link(ownerA(), 'owner').catch((e) => ({ status: 0, body: { error: String(e), code: null } }));
+        expect({ path, status: r.status, code: r.body.code, error: r.body.error }).toEqual({ path, status: 502, code: 'github_error', error: expect.stringMatching(/^could not read /) });
+        expect(r.body.error).toEndWith(`: ${why}`);
+      }
+    }
+    brokenPath = { path: '/user/installations', answer: down };
+    const r = await link(ownerA(), 'owner');
+    expect([r.status, r.body.code, r.body.error.includes('ghs_')]).toEqual([403, 'not_verified', false]);
+  } finally { brokenPath = null; }
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
 }, 30_000);
 
 dbTest('the background pass logs why an installation failed once while the reason stays, without what GitHub said', async () => {
