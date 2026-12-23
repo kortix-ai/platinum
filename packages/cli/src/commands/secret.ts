@@ -22,7 +22,7 @@ import { readFileSync } from 'node:fs';
 import { type SecretPatch } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, note, promptHidden, sdk, viaSdk as call } from '../util';
 import { CliError, type Ctx } from '../context';
-import { render, paint, type Column } from '../output';
+import { render, paint, termLines, type Column } from '../output';
 
 const COLS: Column[] = [
   { key: 'name' },
@@ -365,7 +365,7 @@ const unbind = defineCommand({
     // shape of the ✓ line — this is not a clean success.
     if (r.warning) {
       process.stderr.write(paint.yellow('! ') + paint.bold('unbind left the sandbox failing closed') + '\n');
-      process.stderr.write(paint.yellow('  ') + r.warning + '\n');
+      process.stderr.write(paint.yellow('  ') + termLines(r.warning) + '\n');
     }
     if (ctx.output !== 'table') return render(r, ctx.output);
     if (!r.warning) {

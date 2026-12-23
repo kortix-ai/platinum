@@ -11,7 +11,7 @@ pt sandbox create -t pt-base  # create a sandbox, wait until it's running
 
 ## Auth
 
-`pt login` opens the dashboard so you can create an API key, then stores it in a `0600` credentials file at `~/.config/platinum/credentials` (the aws-cli / gh model). For CI, set the key in the environment — it always wins and never touches disk:
+`pt login` opens the dashboard so you can create an API key, then stores it in a `0600` credentials file at `~/.config/platinum/credentials` (the aws-cli / gh model). For CI, set the key in the environment — it wins over the stored key and never touches disk:
 
 ```sh
 export PLATINUM_API_KEY=pt_live_...
@@ -26,7 +26,9 @@ Keys are **scoped** — mint least-privilege ones with `pt key create --name ci 
 
 ## Profiles & config
 
-Non-secret settings live in `~/.config/platinum/config.toml` as named `[profile …]`s (default region, output). Select one with `--profile prod` or `PLATINUM_PROFILE`. Precedence everywhere is **flag > env > profile > default**.
+Non-secret settings live in `~/.config/platinum/config.toml` as named `[profile …]`s (default region, output). Select one with `--profile prod` or `PLATINUM_PROFILE`. Precedence for settings is **flag > env > profile > default**.
+
+The key follows its own rule: `PLATINUM_API_KEY` wins over the stored key of the profile. If you pass `--profile` and that profile has a different key of its own, the command is refused before it sends anything: unset `PLATINUM_API_KEY`, or drop `--profile`.
 
 ## Output
 
@@ -44,9 +46,11 @@ pt sandbox get <id> -o yaml     # YAML
 |---|---|
 | `pt sandbox create/list/get/exec/wait/expose/stop/start/rm` | sandboxes (create auto-waits for `running`) |
 | `pt sandbox events <id>` | what happened to a sandbox: failed starts, retries, disk pressure |
+| `pt sandbox ps <id>` / `logs <id> --process <handle>` | background processes and their output; `logs <id>` alone is the output of the template's entrypoint |
 | `pt vol …` | volumes: named, versioned filesystems you mount into sandboxes or onto your machine (`pt vol mount`) |
 | `pt browser create/list/get/pause/resume/cdp-url/rm` | headless Chromium over CDP (the CDP URL is a credential) |
 | `pt runner create/run/ssh/finish/rm` · `pt runner caches ls/rm` | CI runner VMs with named caches and a hard lifetime |
+| `pt runner runs` · `pt runner logs <job>` | the GitHub Actions runs on Platinum Runners, and a job's log |
 | `pt auth oidc exchange` · `pt auth oidc trusts …` | log in from CI with the job's OIDC token |
 | `pt secret …` | org secrets the egress proxy spends on a sandbox's behalf |
 | `pt template list/get/rm` | VM templates |
