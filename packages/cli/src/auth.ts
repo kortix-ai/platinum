@@ -33,6 +33,11 @@ export function getToken(profile: string): string | undefined {
   return readCredFile()[profile];
 }
 
+/** Whether the credentials file has a key for this profile, whatever the environment says. */
+export function hasStoredToken(profile: string): boolean {
+  return Object.hasOwn(readCredFile(), profile);
+}
+
 // Returns the path it landed in so `pt login` can tell the user exactly where
 // the key lives (discoverable, greppable, deletable — no hidden OS store).
 export function setToken(profile: string, token: string): string {

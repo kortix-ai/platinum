@@ -3,6 +3,8 @@
 // The answers have the shapes of GET /v1/auth/orgs and GET /v1/auth/me
 // (apps/api/src/api/auth.ts).
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
@@ -40,10 +42,11 @@ beforeEach(() => {
   answers = { 'GET /v1/auth/orgs': () => Response.json(ORGS), 'GET /v1/auth/me': () => Response.json(ME) };
 });
 
-async function pt(...args: string[]): Promise<{ code: number; out: string; err: string }> {
+const pt = (...args: string[]) => ptEnv({}, ...args);
+async function ptEnv(env: Record<string, string | undefined>, ...args: string[]): Promise<{ code: number; out: string; err: string }> {
   const proc = Bun.spawn([process.execPath, MAIN, ...args], {
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
-    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1', PLATINUM_OUTPUT: '' },
+    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${server.port}`, NO_COLOR: '1', PLATINUM_OUTPUT: '', ...env },
   });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   return { code, out, err };
@@ -126,4 +129,90 @@ test('rename shows the API refusal and its code', async () => {
   const r = await pt('org', 'rename', 'New Name');
   expect(r.code).toBe(1);
   expect(r.err).toContain('(403) owner/admin only [forbidden]');
+});
+
+const TOKEN = 'pt_live_abcdefgh_thesecretpart';
+const MADE = { id: 'org_N', name: 'Side Project', slug: 'side-project-xyz789', my_role: 'owner' };
+const KEY = { id: 'key_N', name: 'pt on box', prefix: 'pt_live_abcdefgh', token: TOKEN, scopes: ['*'], expiresAt: null };
+
+/** A config directory of its own, with a stored key for `default` and no config.toml, as `pt auth oidc exchange` leaves it. */
+async function withHome(fn: (env: Record<string, string | undefined>, dir: string) => Promise<void>): Promise<void> {
+  const home = mkdtempSync(join(tmpdir(), 'pt-org-'));
+  const dir = join(home, 'platinum');
+  await Bun.write(join(dir, 'credentials'), 'default = pt_live_old\n');
+  try { await fn({ XDG_CONFIG_HOME: home, PLATINUM_API_KEY: undefined, PT_TOKEN: undefined, PLATINUM_PROFILE: undefined }, dir); }
+  finally { rmSync(home, { recursive: true, force: true }); }
+}
+
+test('create asks for no key unless told to, prints the id, and says how to use the organization', async () => {
+  answers['POST /v1/auth/orgs'] = () => Response.json(MADE);
+  const r = await pt('org', 'create', 'Side Project');
+  expect(r.code).toBe(0);
+  expect(r.out).toBe('org_N\n');
+  expect(r.err).toContain('pt login --org org_N');
+  expect(bodies).toEqual([{ name: 'Side Project' }]);
+});
+
+test('create --save-profile saves the key and never prints it, in any output, with --debug too', async () => {
+  answers['POST /v1/auth/orgs'] = () => Response.json({ ...MADE, api_key: KEY });
+  await withHome(async (env, dir) => {
+    for (const [i, extra] of [['--debug'], ['-o', 'json', '--debug'], ['-o', 'yaml', '--debug']].entries()) {
+      const r = await ptEnv(env, 'org', 'create', 'Side Project', '--save-profile', `side${i}`, ...extra);
+      expect(r.code).toBe(0);
+      expect(r.out + r.err).not.toContain('thesecretpart');
+      if (i === 1) expect(JSON.parse(r.out)).toEqual({ ...MADE, profile: 'side1', key_id: 'key_N', expires_at: null, stored_in: join(dir, 'credentials') });
+    }
+    expect(bodies[0]).toEqual({ name: 'Side Project', api_key: { name: expect.stringMatching(/^pt on /) } });
+    const creds = readFileSync(join(dir, 'credentials'), 'utf8');
+    expect(creds).toContain(`side0 = ${TOKEN}\n`);
+    expect(creds).toContain('default = pt_live_old\n');
+    expect(statSync(join(dir, 'credentials')).mode & 0o777).toBe(0o600);
+    // The new profile keeps the API it was made on, and is not what a plain `pt` uses from now on.
+    const cfg = readFileSync(join(dir, 'config.toml'), 'utf8');
+    expect(cfg).toContain('default_profile = "default"');
+    expect(cfg).toContain(`api_url = "http://127.0.0.1:${server.port}"`);
+  });
+});
+
+test('create: a taken profile, or a line that is not read whole, makes nothing', async () => {
+  await withHome(async (env) => {
+    const taken = await ptEnv(env, 'org', 'create', 'Side Project', '--save-profile', 'default');
+    expect(taken.code).toBe(1);
+    expect(taken.err).toContain('already has a key');
+    for (const line of [
+      ['Side Project', '--save-profile', 'a b'], ['Side Project', '--save-profile', 'a=b'], ['Side Project', '--save-profile', '__proto__'],
+      ['Side Project', '--save-profile'], ['Side Project', '--save-profile='], ['Side Project', '--save-profile', 'a', '--save-profile', 'b'],
+      ['Side Project', '--saveprofile', 'side'], ['Side Project', '-save-profile', 'side'], ['Side', 'Project'], [], ['Side Project', '-dry-run'],
+      ['Side Project', '--save-profile', 'side', '-o', 'jsn'],
+    ]) {
+      const r = await ptEnv(env, 'org', 'create', ...line);
+      expect({ line, code: r.code }).toEqual({ line, code: 1 });
+    }
+    expect(seen).toEqual([]);
+  });
+});
+
+test('create --save-profile says what was made when the key is missing or cannot be saved', async () => {
+  answers['POST /v1/auth/orgs'] = () => Response.json(MADE);   // an API from before api_key drops the field
+  await withHome(async (env) => {
+    const r = await ptEnv(env, 'org', 'create', 'Side Project', '--save-profile', 'side');
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('created org_N, but this API gave no key for it');
+    expect(r.err).toContain('pt login --org org_N --profile side');
+  });
+  answers['POST /v1/auth/orgs'] = () => Response.json({ ...MADE, api_key: KEY });
+  const file = join(mkdtempSync(join(tmpdir(), 'pt-org-')), 'not-a-directory');
+  writeFileSync(file, '');
+  const r = await ptEnv({ XDG_CONFIG_HOME: file }, 'org', 'create', 'Side Project', '--save-profile', 'side');
+  expect(r.code).toBe(1);
+  expect(r.err).toContain('created org_N, but its key could not be saved');
+  expect(r.out + r.err).not.toContain('thesecretpart');
+});
+
+test('create shows the API refusal and its code', async () => {
+  answers['POST /v1/auth/orgs'] = () => Response.json({ error: 'You can have up to 3 organizations. Delete one to create another.', code: 'org_limit_reached' }, { status: 409 });
+  const r = await pt('org', 'create', 'Side Project');
+  expect(r.code).toBe(1);
+  expect(r.err).toContain('(409) You can have up to 3 organizations');
+  expect(r.err).toContain('[org_limit_reached]');
 });

@@ -158,6 +158,7 @@ const EXAMPLES: Record<string, [string, string][]> = {
   'pt org': [
     ['pt org list', 'your organizations; * marks the one this key acts in'],
     ['pt org current -o json', 'the id, name, slug and your role'],
+    ['pt org create "Side Project" --save-profile side', 'create one, and save its key as a profile'],
     ['pt org rename "New Name"', 'rename the one this key acts in (owners and admins)'],
   ],
   'pt secret': [

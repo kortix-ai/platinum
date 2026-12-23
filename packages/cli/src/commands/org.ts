@@ -1,5 +1,8 @@
+import { hostname } from 'node:os';
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note } from '../util';
+import { hasStoredToken, setToken, tokenSource } from '../auth';
+import { loadConfig, setProfileSettings } from '../config';
 import { CliError } from '../context';
 import type { Typed } from '../flags';
 import { readStrict } from '../strict';
@@ -49,9 +52,54 @@ const rename = defineCommand({
   }),
 });
 
+const create = defineCommand({
+  meta: { name: 'create', description: 'Create an organization you own. --save-profile also gets a key for it and saves that as a CLI profile.' },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: true, description: 'The name, 2 to 80 characters' },
+    'save-profile': { type: 'string', description: 'Save a full-access key for the new organization as this profile. The key is never printed' },
+  },
+  run: handler(async (ctx, args) => {
+    const profile = args['save-profile'] as string | undefined;
+    // Checked before anything is made: the key is handed over once.
+    if (profile !== undefined) {
+      if (!/^[A-Za-z0-9][\w.-]*$/.test(profile)) throw new CliError('--save-profile takes a name of letters, numbers, dots, underscores and hyphens, starting with a letter or a number');
+      if (hasStoredToken(profile)) throw new CliError(`profile "${profile}" already has a key`, `pick another name, or run \`pt logout --profile ${profile}\` first`);
+    }
+    const { api_key: key, ...org } = await ctx.client.post('/v1/auth/orgs', {
+      name: args.name, ...(profile === undefined ? {} : { api_key: { name: `pt on ${hostname()}`.slice(0, 120) } }),
+    });
+    if (profile === undefined) {
+      if (ctx.output !== 'table') return render(org, ctx.output);
+      note(ctx, paint.green('✓') + ` created ${termSafe(org.name)}`);
+      process.stdout.write(termSafe(org.id) + '\n');
+      return note(ctx, paint.dim(`  to use it: pt login --org ${termSafe(org.id)} --profile <name>`));
+    }
+    const login = `the organization is there; to use it: pt login --org ${termSafe(org.id)} --profile ${profile}`;
+    if (!key?.token) throw new CliError(`created ${termSafe(org.id)}, but this API gave no key for it`, login);
+    let storedIn: string;
+    try {
+      storedIn = setToken(profile, key.token);
+      // The first profile in the config becomes the default one. A new organization's must not.
+      if (!loadConfig().default_profile) setProfileSettings('default', {});
+      setProfileSettings(profile, { api_url: ctx.apiUrl });
+    } catch (e) {
+      throw new CliError(`created ${termSafe(org.id)}, but its key could not be saved: ${(e as Error).message}`, login);
+    }
+    if (ctx.output !== 'table') render({ ...org, profile, key_id: key.id, expires_at: key.expiresAt, stored_in: storedIn }, ctx.output);
+    else {
+      note(ctx, paint.green('✓') + ` created ${termSafe(org.name)}, with its key saved as profile "${profile}"` + paint.dim(`  (in ${storedIn})`));
+      process.stdout.write(termSafe(org.id) + '\n');
+      if (key.expiresAt) note(ctx, paint.dim(`  the key expires ${termSafe(key.expiresAt)}, as the one you used does`));
+      note(ctx, paint.dim(`  to use it: pt sandbox list --profile ${profile}`));
+    }
+    if (tokenSource() === 'env') process.stderr.write(paint.yellow('! ') + 'PLATINUM_API_KEY / PT_TOKEN is set and wins over the saved key; unset it to use the profile\n');
+  }),
+});
+
 const orgCommand = defineCommand({
-  meta: { name: 'org', description: 'See and rename your organizations.' },
-  subCommands: { list, ls: list, current, rename },
+  meta: { name: 'org', description: 'See, create and rename your organizations.' },
+  subCommands: { list, ls: list, current, create, rename },
 });
 
 /** `org` in the list of `pt`'s commands, and no more: its lines are read by readOrg, and citty must never run one. */
