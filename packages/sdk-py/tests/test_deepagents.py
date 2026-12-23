@@ -674,6 +674,100 @@ def test_a_deep_agent_runs_its_tools_in_the_sandbox(tmp_path: Path) -> None:
     assert Path(hello).read_text() == "print('bye from the sandbox')\n"
 
 
+# ── the Deep Agents CLI provider ─────────────────────────────────────────
+
+
+def test_dcode_finds_the_provider_under_its_entry_point() -> None:
+    import tomllib
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    entry_points = tomllib.loads(pyproject.read_text())["project"]["entry-points"]
+    assert entry_points["deepagents_code.sandbox_providers"] == {
+        "platinum": "platinum.deepagents:PlatinumSandboxProvider"}
+    assert pda.PlatinumSandboxProvider.__module__ == "platinum.deepagents"
+
+
+def test_the_cli_provider_builds_without_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    # dcode builds every entry-point provider just to read its metadata.
+    monkeypatch.delenv("PT_TOKEN", raising=False)
+    provider = pda.PlatinumSandboxProvider()
+    with pytest.raises(ValueError, match="PT_TOKEN"):
+        provider.get_or_create()
+
+
+def test_the_cli_provider_creates_attaches_and_deletes() -> None:
+    fake = FakePlatinum()
+    provider = pda.PlatinumSandboxProvider()
+    provider._client = fake.client()
+    backend = provider.get_or_create(template="pt-base", cpu=2, region="eu", timeout=600)
+    _m, _p, _q, body = fake.calls("POST")[0]
+    assert (body["template"], body["cpu"], body["region"]) == ("pt-base", 2, "eu")
+    assert isinstance(backend, PlatinumSandbox)
+    assert (backend._workdir, backend._default_timeout) == (pda.CLI_WORKDIR, 600)
+    attached = provider.get_or_create(sandbox_id=backend.id)
+    assert attached.id == backend.id and len(fake.calls("POST", "/v1/sandboxes")) == 1
+    assert attached._workdir == pda.CLI_WORKDIR
+    provider.delete(sandbox_id=backend.id)
+    provider.delete(sandbox_id=backend.id)  # already gone: not an error
+    assert fake.sandboxes[backend.id]["state"] == "deleted"
+    with pytest.raises(ValueError, match="unsupported"):
+        provider.get_or_create(snapshot="x")
+    with pytest.raises(ValueError, match="sandbox_id"):
+        provider.get_or_create(sandbox_id=backend.id, cpu=2)
+    # dcode's async path
+    created = asyncio.run(provider.aget_or_create())
+    asyncio.run(provider.adelete(sandbox_id=created.id))
+    assert fake.sandboxes[created.id]["state"] == "deleted"
+
+
+def test_the_cli_provider_describes_itself_and_reads_the_cli_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dataclasses
+    import types
+
+    @dataclasses.dataclass(frozen=True)
+    class SandboxInstallHint:
+        kind: str
+        name: str
+
+    @dataclasses.dataclass(frozen=True)
+    class SandboxProviderMetadata:
+        name: str
+        working_dir: str
+        install: Any = None
+        supports_sandbox_id: bool = True
+        supports_snapshot_name: bool = False
+        backend_module: Optional[str] = None
+
+    provider_module = types.ModuleType("deepagents_code.integrations.sandbox_provider")
+    provider_module.SandboxInstallHint = SandboxInstallHint  # type: ignore[attr-defined]
+    provider_module.SandboxProviderMetadata = SandboxProviderMetadata  # type: ignore[attr-defined]
+    config_module = types.ModuleType("deepagents_code.model_config")
+    config_module.resolve_env_var = lambda name: {"PT_TOKEN": "from-dcode"}.get(name)  # type: ignore[attr-defined]
+    for name, module in (("deepagents_code", types.ModuleType("deepagents_code")),
+                         ("deepagents_code.integrations", types.ModuleType("deepagents_code.integrations")),
+                         ("deepagents_code.integrations.sandbox_provider", provider_module),
+                         ("deepagents_code.model_config", config_module)):
+        monkeypatch.setitem(sys.modules, name, module)
+    meta = pda.PlatinumSandboxProvider().metadata
+    assert meta == SandboxProviderMetadata(
+        name="platinum", working_dir="/workspace", install=SandboxInstallHint(kind="package", name="platinum-sdk"),
+        supports_sandbox_id=True, supports_snapshot_name=False, backend_module="platinum.deepagents")
+    assert pda._cli_env("PT_TOKEN") == "from-dcode" and pda._cli_env("PT_API_URL") is None
+
+
+def test_dcode_registry_lists_and_builds_the_provider() -> None:
+    registry_module = pytest.importorskip("deepagents_code.integrations.sandbox_registry")
+    from deepagents_code.integrations.sandbox_config import SandboxConfig
+    from deepagents_code.integrations.sandbox_provider import SandboxProvider
+
+    registry = registry_module.SandboxRegistry(config=SandboxConfig(), include_entry_points=True)
+    assert "platinum" in registry.available_providers()
+    provider = registry.create_provider("platinum")
+    assert isinstance(provider, pda.PlatinumSandboxProvider) and isinstance(provider, SandboxProvider)
+    meta = registry.get_metadata("platinum")
+    assert (meta.working_dir, meta.supports_sandbox_id, meta.supports_snapshot_name) == ("/workspace", True, False)
+
+
 def test_importing_platinum_does_not_import_deepagents() -> None:
     code = "import sys, platinum; sys.exit(1 if any(m == 'deepagents' or m.startswith('deepagents.') for m in sys.modules) else 0)"
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0

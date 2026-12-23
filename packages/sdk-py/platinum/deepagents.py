@@ -49,19 +49,26 @@ own API through :class:`platinum.Platinum`:
 Commands run as the template's user (root on ``pt-base``), in the template's
 working directory (``/`` on ``pt-base``) unless ``workdir`` is set.
 ``import platinum`` never imports this module or ``deepagents``.
+
+:class:`PlatinumSandboxProvider` is the ``platinum`` provider of the Deep Agents
+CLI (``dcode``), registered under its ``deepagents_code.sandbox_providers``
+entry point, so ``dcode --sandbox platinum`` runs the agent's tools in a new
+Platinum sandbox and deletes it on exit.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import functools
 import inspect
 import logging
+import os
 import time
 import uuid
 from collections.abc import Generator
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Optional, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar, cast
 
 try:
     from deepagents.backends.protocol import (
@@ -91,10 +98,12 @@ from . import (
 )
 
 __all__ = [
+    "CLI_WORKDIR",
     "DEFAULT_MAX_OUTPUT_BYTES",
     "DEFAULT_TIMEOUT",
     "TIMEOUT_EXIT_CODE",
     "PlatinumSandbox",
+    "PlatinumSandboxProvider",
 ]
 
 logger = logging.getLogger(__name__)
@@ -870,3 +879,126 @@ for _name in ("ls", "als", "read", "aread", "write", "awrite", "edit", "aedit",
     if callable(_base_method):
         setattr(PlatinumSandbox, _name, _as_file_operation(_base_method))
 del _name, _base_method
+
+
+# ── the Deep Agents CLI provider ─────────────────────────────────────────────
+
+
+def _cli_provider_base() -> type:
+    """The CLI's ``SandboxProvider`` base class when ``deepagents_code`` is
+    installed (it always is inside ``dcode``), so the provider inherits what the
+    CLI adds to it; ``object`` otherwise, so this module imports without it."""
+    try:
+        from deepagents_code.integrations.sandbox_provider import (  # type: ignore[import-not-found, unused-ignore]
+            SandboxProvider,
+        )
+    except ImportError:
+        return object
+    return cast(type, SandboxProvider)
+
+
+if TYPE_CHECKING:
+    _CliProviderBase = object
+else:
+    _CliProviderBase = _cli_provider_base()
+
+#: The working directory of a sandbox the Deep Agents CLI uses. The CLI tells
+#: the agent its tools run here, and every command starts in it.
+CLI_WORKDIR = "/workspace"
+
+# What a CLI user may set under [sandboxes.providers.platinum.params].
+_CLI_CREATE_OPTIONS = frozenset(
+    {"template", "name", "cpu", "ram_mb", "disk_gb", "region", "env", "secrets", "volumes",
+     "allow_internet_access", "network", "auto_stop_minutes", "ttl_seconds", "metadata"}
+)
+_CLI_BACKEND_OPTIONS = frozenset({"timeout", "max_output_bytes", "file_transfer_timeout", "start_timeout"})
+
+
+def _cli_env(name: str) -> Optional[str]:
+    """A variable as the CLI resolves it: ``DEEPAGENTS_CODE_<name>`` first, in
+    the workspace's environment. Plain ``os.environ`` outside the CLI."""
+    try:
+        from deepagents_code.model_config import resolve_env_var  # type: ignore[import-not-found, unused-ignore]
+    except ImportError:
+        return os.environ.get(name) or None
+    return cast(Optional[str], resolve_env_var(name))
+
+
+class PlatinumSandboxProvider(_CliProviderBase):
+    """The ``platinum`` sandbox provider of the Deep Agents CLI.
+
+    ``pip install platinum-sdk`` next to ``deepagents-code`` (``dcode install
+    platinum-sdk --package``) registers it through the
+    ``deepagents_code.sandbox_providers`` entry point; ``dcode --sandbox
+    platinum`` then creates a sandbox, runs the agent's tools in
+    :data:`CLI_WORKDIR`, and deletes it on exit. ``--sandbox-id`` attaches to an
+    existing sandbox, which the CLI leaves running.
+
+    The key and the API come from ``PT_TOKEN`` and ``PT_API_URL`` (or their
+    ``DEEPAGENTS_CODE_`` variants). ``get_or_create`` takes the create options
+    of :meth:`PlatinumSandbox.create` (``template``, ``cpu``, ``ram_mb``,
+    ``region``, ...), which a config file can set as provider ``params``.
+    """
+
+    def __init__(self) -> None:
+        # The CLI builds a provider just to read its metadata, so nothing here
+        # may need a key or the network: the client opens on first use.
+        self._client: Optional[Platinum] = None
+
+    @property
+    def metadata(self) -> Any:
+        """The CLI's ``SandboxProviderMetadata`` for ``platinum``, or None
+        outside the CLI."""
+        try:
+            from deepagents_code.integrations.sandbox_provider import (  # type: ignore[import-not-found, unused-ignore]
+                SandboxInstallHint,
+                SandboxProviderMetadata,
+            )
+        except ImportError:
+            return None
+        return SandboxProviderMetadata(
+            name="platinum",
+            working_dir=CLI_WORKDIR,
+            install=SandboxInstallHint(kind="package", name="platinum-sdk"),
+            supports_sandbox_id=True,
+            supports_snapshot_name=False,
+            backend_module="platinum.deepagents",
+        )
+
+    def _platinum(self) -> Platinum:
+        if self._client is None:
+            self._client = Platinum(token=_cli_env("PT_TOKEN"), api_url=_cli_env("PT_API_URL"))
+        return self._client
+
+    def get_or_create(self, *, sandbox_id: Optional[str] = None, **kwargs: Any) -> PlatinumSandbox:
+        """Attach to ``sandbox_id``, or create a sandbox and wait until it runs.
+
+        Raises:
+            ValueError: An option this provider does not know, or create
+                options together with ``sandbox_id``.
+        """
+        unknown = sorted(set(kwargs) - _CLI_CREATE_OPTIONS - _CLI_BACKEND_OPTIONS)
+        if unknown:
+            raise ValueError(f"Received unsupported arguments: {unknown}")
+        backend_options = {k: v for k, v in kwargs.items() if k in _CLI_BACKEND_OPTIONS}
+        create_options = {k: v for k, v in kwargs.items() if k in _CLI_CREATE_OPTIONS}
+        if sandbox_id:
+            if create_options:
+                raise ValueError(f"{sorted(create_options)} cannot be combined with sandbox_id")
+            return PlatinumSandbox.connect(
+                sandbox_id, client=self._platinum(), workdir=CLI_WORKDIR, **backend_options
+            )
+        return PlatinumSandbox.create(client=self._platinum(), workdir=CLI_WORKDIR, **backend_options, **create_options)
+
+    def delete(self, *, sandbox_id: str, **kwargs: Any) -> None:
+        """Delete the sandbox. One that is already gone is not an error."""
+        try:
+            self._platinum().sandboxes.delete(sandbox_id)
+        except NotFoundError:
+            pass
+
+    async def aget_or_create(self, *, sandbox_id: Optional[str] = None, **kwargs: Any) -> PlatinumSandbox:
+        return await asyncio.to_thread(functools.partial(self.get_or_create, sandbox_id=sandbox_id, **kwargs))
+
+    async def adelete(self, *, sandbox_id: str, **kwargs: Any) -> None:
+        await asyncio.to_thread(functools.partial(self.delete, sandbox_id=sandbox_id, **kwargs))

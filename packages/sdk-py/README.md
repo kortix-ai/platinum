@@ -254,6 +254,58 @@ always take the one-request path and are not cut. `upload_files`/`download_files
 use the filesystem API and move large files in parts. A stopped sandbox is
 started again on the next call. `import platinum` does not import `deepagents`.
 
+The package also registers `platinum` with the Deep Agents CLI (`deepagents-code`)
+through the `deepagents_code.sandbox_providers` entry point. Install it next to the
+CLI (`dcode install platinum-sdk --package`) and run `dcode --sandbox platinum`: the
+agent's tools run in `/workspace` in a new sandbox, which the CLI deletes on exit
+(`--sandbox-id` attaches to an existing one and leaves it running).
+
+## Inspect AI
+
+`platinum.inspect_ai` is a sandbox environment for Inspect AI (`inspect-ai` 0.3.298 or
+later 0.3.x, Python 3.10+). Installing the extra registers `platinum` with Inspect, so
+each sample of an eval runs its tools in its own Platinum microVM:
+
+```bash
+pip install 'platinum-sdk[inspect-ai]'
+inspect eval task.py --sandbox platinum        # PT_TOKEN / PT_API_URL
+```
+
+With no config a sample boots `pt-base`. `PlatinumSandboxEnvironmentConfig` names a
+`template` or an `image` (built inline and cached), resources, `region`, `env`, `user`,
+`working_dir`, `ttl_seconds` and `allow_internet_access=False`. A one-service compose
+file maps its `image`, its `build` Dockerfile (translated into template steps: `FROM`,
+`RUN`, `ENV`, `ARG`, `WORKDIR`, `USER`, `COPY`/`ADD` of local files up to 256 KiB),
+`user`, `working_dir`, `environment`, `cpus`/`mem_limit` and `network_mode: none`, and
+an `x-platinum` block sets any config field. A timeout up to 80 s is one exec request;
+a longer one, or none, runs as a managed process. `user=` switches with `runuser`.
+It passes Inspect's provider self-check (`tests/live/test_inspect_ai_self_check.py`).
+`import platinum` does not import `inspect_ai`.
+
+## smolagents
+
+`platinum.smolagents.PlatinumExecutor` runs a smolagents `CodeAgent`'s Python in a
+Platinum sandbox (`smolagents` 1.26 or later 1.x):
+
+```bash
+pip install 'platinum-sdk[smolagents]'
+```
+
+```python
+from smolagents import CodeAgent
+from platinum.smolagents import PlatinumExecutor
+
+with CodeAgent(tools=[], model=model, executor=PlatinumExecutor()) as agent:   # deleted on exit
+    agent.run("What is the 20th Fibonacci number?")
+```
+
+The code runs in one code context (a long-lived interpreter), so variables and tools
+persist between steps. `final_answer` ends the run; an exception or a step past
+`timeout` (30 s, up to 75 s) is an `AgentError` the model sees; a Platinum failure is
+raised as it is. Imports the sandbox lacks are `pip install`ed. It is also declared
+under the `smolagents.executors` entry point proposed in huggingface/smolagents#2722.
+`import platinum` does not import `smolagents`.
+
 ## Pydantic AI
 
 `platinum.pydantic_ai` is a workspace for Pydantic AI (`pydantic-ai` 2.71 or later 2.x,
@@ -395,8 +447,9 @@ behavior. The live e2e is opt-in:
 (`pip install -e '.[test,openai-agents]'`) and is skipped otherwise;
 `tests/test_deepagents.py` likewise needs the `deepagents` extra,
 `tests/test_pydantic_ai.py` the `pydantic-ai` extra, `tests/test_adk.py`
-the `adk` extra, and `tests/test_browser_use.py` the `browser-use` extra, in an
-environment of its own.
+the `adk` extra, `tests/test_inspect_ai.py` the `inspect-ai` extra,
+`tests/test_smolagents.py` the `smolagents` extra, and `tests/test_browser_use.py`
+the `browser-use` extra, in an environment of its own.
 
 ## Examples
 

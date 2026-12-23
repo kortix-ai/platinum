@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+- `platinum.inspect_ai`: the `platinum` sandbox environment for Inspect AI (extra `inspect-ai`), registered through
+  Inspect's `inspect_ai` entry point. One sandbox per sample, from `pt-base`, a template, an inline image or a
+  one-service compose file (its Dockerfile translated into template steps); `network_mode: none` or
+  `allow_internet_access=False` cuts egress; `inspect sandbox cleanup platinum` deletes what it made. Passes Inspect's
+  provider self-check as root and as a non-root user.
+- `platinum.smolagents.PlatinumExecutor`: a remote Python executor for smolagents' `CodeAgent`
+  (`CodeAgent(..., executor=PlatinumExecutor())`, extra `smolagents`), running the agent's code in a code context
+  of one sandbox; also declared under the `smolagents.executors` entry point proposed in huggingface/smolagents#2722.
+- `platinum.deepagents.PlatinumSandboxProvider`: the `platinum` provider of the Deep Agents CLI, registered under the
+  `deepagents_code.sandbox_providers` entry point (`dcode --sandbox platinum`).
+
 ### Deprecated
 - `sync_mode` on `volumes.open/create` and `volumes.set_sync_mode()`: the API accepts and ignores them. Every new
   volume of that type takes in other mounts' commits on its own.

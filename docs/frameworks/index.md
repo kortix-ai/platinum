@@ -9,9 +9,11 @@ Each integration gives your framework's agent a Platinum sandbox to work in. The
 | --- | --- |
 | [Google ADK](adk.md) | `pip install 'platinum-sdk[adk]'` |
 | [browser-use](browser-use.md) | `pip install 'platinum-sdk[browser-use]'` |
+| [Inspect AI](inspect-ai.md) | `pip install 'platinum-sdk[inspect-ai]'` |
 | [LangChain Deep Agents](deepagents.md) | `pip install 'platinum-sdk[deepagents]'` |
 | [Mastra](mastra.md) | `npm install @platinum-dev/mastra @mastra/core` |
 | [OpenAI Agents SDK](openai-agents.md) | `pip install 'platinum-sdk[openai-agents]'` |
 | [Pydantic AI](pydantic-ai.md) | `pip install 'platinum-sdk[pydantic-ai]' pydantic-ai-harness` |
+| [smolagents](smolagents.md) | `pip install 'platinum-sdk[smolagents]'` |
 
 Every integration reads `PT_TOKEN` and `PT_API_URL` from the environment. Get a key on [API keys](../api-keys.md).

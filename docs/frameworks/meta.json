@@ -7,8 +7,10 @@
     "adk",
     "browser-use",
     "deepagents",
+    "inspect-ai",
     "mastra",
     "openai-agents",
-    "pydantic-ai"
+    "pydantic-ai",
+    "smolagents"
   ]
 }

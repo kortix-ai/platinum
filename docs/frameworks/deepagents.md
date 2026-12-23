@@ -24,6 +24,28 @@ with PlatinumSandbox.create(cpu=2, ram_mb=2048) as backend:
 
 Leaving the `with` block deletes the sandbox.
 
+## Use Platinum from the Deep Agents CLI
+
+Install the SDK next to the CLI. It registers `platinum` as a sandbox provider.
+
+```bash
+dcode install platinum-sdk --package
+```
+
+Run the CLI with `--sandbox platinum`. The agent's tools run in `/workspace` in a new sandbox, which the CLI deletes when it exits.
+
+```bash
+export PT_TOKEN=...
+dcode --sandbox platinum
+dcode -n "Write hello.py and run it." --sandbox platinum
+```
+
+Attach to a sandbox you already have with `--sandbox-id`. The CLI leaves it running.
+
+```bash
+dcode --sandbox platinum --sandbox-id sbx_01K...
+```
+
 ## See also
 
 - [Python SDK](../sdk/python.md)
