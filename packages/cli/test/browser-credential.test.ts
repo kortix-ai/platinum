@@ -126,7 +126,7 @@ describe('pt browser credential', () => {
 
   test('list, get and rm take a name or an id', async () => {
     const l = await pt(['list', '--limit', '1']);
-    expect(l.out).toMatch(new RegExp(`^${BCR} +shop +https://a.example,https://b.example +yes +logged_in`, 'm'));
+    expect(l.out).toMatch(new RegExp(`^${OTHER} +blog +https://a.example,https://b.example +yes +logged_in`, 'm'));
     expect(l.err).toContain('showing 1 of 2; next page: --offset 1');
     expect((await pt(['get', 'shop'])).out).toContain('has_totp');
     expect((await pt(['rm', BCR, '--yes'])).err).toContain(`deleted shop (${BCR})`);

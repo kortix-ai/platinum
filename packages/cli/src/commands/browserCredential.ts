@@ -28,7 +28,10 @@ const LOGIN_URL = 'The page a login starts on, on one of the origins (default: t
  *  --password or --totp is taken for one, unless it is a flag of the command, so a name goes before them. `line`: the
  *  words typed, up to a `--`. `flags`: what the command declares. */
 export function refuseTypedSecret(line: string[], flags: string[]): void {
-  const declared = (w: string) => /^(--help|-h)$/.test(w) || (w.startsWith('-') && flags.includes(w.split('=')[0]!.replace(/^--?(no-)?/, '')));
+  const declared = (w: string) => {
+    const name = /^--?([^=]+)/.exec(w)?.[1]!.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+    return name !== undefined && ['help', 'h', ...flags].some((f) => f === name || `no-${f}` === name);
+  };
   const typed = line.some((w, i) => {
     const flag = /^--?(password|passwd|pass|totp|totp-?secret|secret|value)(=|$)/i.exec(w), next = line[i + 1];
     return flag && (flag[2] === '=' || (next !== undefined && !declared(next)));
