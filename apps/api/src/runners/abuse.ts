@@ -79,6 +79,9 @@ export const runViaCache = (installationId: number, repo: string, runId: number)
 /** Tests: forget the cached runs. */
 export const resetForkCache = () => runCache.clear();
 
+/** How the refusal of a job starts when GitHub would not say where it comes from: the safety poll asks again (poll.ts). */
+export const UNKNOWN_ORIGIN = 'refused: GitHub would not say';
+
 /**
  * Why a job seen for the first time must not run, or null when it may: a
  * job of a public repository from a fork's pull request, unless the org
@@ -96,13 +99,17 @@ export async function forkRefusal(
     isPrivate = r?.private ?? true;
   }
   if (isPrivate) return null;
-  let run: GhRunOrigin;
-  try { run = await cachedRun(installationId, repo, runId); }
+  try { return await originRefusal(installationId, repo, typeof payloadRepo?.id === 'number' ? payloadRepo.id : null, runId); }
   catch (e: any) {
-    return `refused: GitHub would not say whether this job comes from a fork's pull request (${String(e?.message ?? e).slice(0, 120)}); on a public repository a job runs only once that is known`;
+    return `${UNKNOWN_ORIGIN} whether this job comes from a fork's pull request (${String(e?.message ?? e).slice(0, 120)}); on a public repository a job runs only once that is known`;
   }
+}
+
+/** forkRefusal for a job of a public repository. Throws when GitHub does not say where the run comes from. */
+export async function originRefusal(installationId: number, repo: string, repoId: number | null, runId: number): Promise<string | null> {
+  const run = await cachedRun(installationId, repo, runId);
   if (!PR_EVENTS.has(run.event ?? '')) return null;
-  const base = run.repository?.id ?? (typeof payloadRepo?.id === 'number' ? payloadRepo.id : null);
+  const base = run.repository?.id ?? repoId;
   const head = run.head_repository;
   if (head?.id != null && base != null && head.id === base) return null;
   return `refused: a pull request from a fork (${head?.full_name ?? 'a deleted fork'}) on a public repository; fork pull requests do not run on this org's runners`;

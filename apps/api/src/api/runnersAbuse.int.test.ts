@@ -9,9 +9,10 @@ import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { K, cfgJson, loadConfig, runnerJobLimitMs, setConfig } from '../config';
-import { resetRunnerTokens } from '../runners/github';
+import { rateExhausted, resetRunnerTokens } from '../runners/github';
 import { handleDelivery } from '../runners/webhooks';
 import { guardPass, resetForkCache, resetGuard } from '../runners/abuse';
+import { resetSafetyPoll, safetyPoll } from '../runners/poll';
 import { adminRunnersRoute } from './adminRunners';
 
 const pg = intPg();
@@ -26,6 +27,9 @@ let prevOverrides: unknown = {};
 // GitHub's runs: id -> what GET /repos/{repo}/actions/runs/{id} answers (a number: that status).
 const ghRuns = new Map<number, Record<string, unknown> | number | string>();   // a string: that body, as it is
 let runReads = 0;
+const ghJobs = new Map<number, Record<string, unknown>>();
+let jobReads: number[] = [];
+let onRunRead = async () => {};
 const realFetch = globalThis.fetch;
 async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
   const url = new URL(typeof input === 'string' ? input : input.url);
@@ -37,10 +41,16 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
   }
   if ((m = /^\/repos\/[^/]+\/[^/]+\/actions\/runs\/(\d+)$/.exec(url.pathname))) {
     runReads++;
+    await onRunRead();
     const r = ghRuns.get(Number(m[1]));
     if (typeof r === 'number') return json({ message: 'boom' }, r);
     if (typeof r === 'string') return new Response(r, { status: 200 });
     return r ? json(r) : json({ message: 'Not Found' }, 404);
+  }
+  if ((m = /^\/repositories\/4\d\/actions\/jobs\/(\d+)$/.exec(url.pathname))) {
+    jobReads.push(Number(m[1]));
+    const j = ghJobs.get(Number(m[1]));
+    return j ? json(j) : json({ message: 'Not Found' }, 404);
   }
   return json({ message: `not faked: ${url.pathname}` }, 404);
 }
@@ -157,6 +167,129 @@ dbTest('a run answer that says nothing admits no job, and is asked for again', a
   await jobDelivery(PUB, 5025, 9007);
   expect((await jobRow(5025))?.status).toBe('queued');
   await pg`DELETE FROM runner_spawn_failures WHERE org_id = ${org} AND job_id BETWEEN 5021 AND 5024`;
+});
+
+// ── the safety poll asks again about jobs of unknown origin ─────────────────
+
+const UNKNOWN = 'refused: GitHub would not say';
+const ghJob = (id: number, runId: number, status = 'queued') =>
+  ghJobs.set(id, { id, run_id: runId, name: 'build', status, conclusion: null, labels: [LABEL], created_at: new Date().toISOString() });
+/** A job refused `minAgo` for its unknown origin, still queued at GitHub. */
+async function unknownJob(id: number, runId: number, minAgo = 1, repo = PUB, status = 'queued') {
+  ghJob(id, runId, status);
+  await pg`INSERT INTO runner_spawn_failures (id, org_id, failed_at, repo, repo_id, label, attempts, reason, job_id)
+           VALUES (${`rsf_${tag}_${id}`}, ${org}, ${new Date(Date.now() - minAgo * MIN)}, ${repo.full_name}, ${repo.id}, ${LABEL}, 0, ${`${UNKNOWN} (test)`}, ${id})`;
+}
+/** One poll with a fresh memory. */
+const poll = async (now?: number) => { resetSafetyPoll(); jobReads = []; runReads = 0; await safetyPoll(now); };
+const settled = async (id: number) => (await jobRow(id))?.status ?? (await refusals(id))[0]?.reason;
+/** Each test starts without refusals, jobs or a rate limit, and leaves none. */
+const originTest = (name: string, f: () => Promise<void>) => dbTest(name, async () => {
+  const clean = async () => {
+    resetSafetyPoll(); resetRunnerTokens(); ghJobs.clear(); onRunRead = async () => {};
+    await pg`DELETE FROM runner_spawn_failures WHERE org_id = ${org} AND job_id >= 5100`;
+    await pg`DELETE FROM runner_jobs WHERE org_id = ${org} AND id >= 5100`;
+  };
+  await clean();
+  try { await f(); } finally { await clean(); }
+}, 30_000);
+
+originTest('a job refused while GitHub was down runs once GitHub says it is a push; a fork\'s, or one that ended, stays refused', async () => {
+  for (const [job, runId] of [[5100, 9100], [5101, 9101], [5102, 9102]] as const) {
+    ghRuns.set(runId, 502); ghJob(job, runId);
+    await jobDelivery(PUB, job, runId);
+  }
+  await poll();
+  for (const job of [5100, 5101, 5102]) expect(await settled(job)).toStartWith(UNKNOWN);
+  run(9100, 'push', { id: 41, full_name: 'acme/pub' });
+  run(9101, 'pull_request', { id: 666, full_name: 'evil/pub' });
+  ghJob(5102, 9102, 'completed');
+  await poll();
+  expect(await settled(5100)).toBe('queued');
+  expect(await refusals(5100)).toHaveLength(0);
+  expect(await settled(5101)).toStartWith('refused: a pull request from a fork (evil/pub)');
+  expect(await settled(5102)).toStartWith('refused: the job ended');
+});
+
+originTest('a job refused as a public repository\'s is asked about as one, though the repository is stored as private now', async () => {
+  run(9103, 'pull_request', { id: 666, full_name: 'evil/pub' });
+  await unknownJob(5103, 9103);
+  await pg`UPDATE runner_repos SET private = true WHERE org_id = ${org} AND repo_id = 41`;
+  try { await poll(); } finally { await pg`UPDATE runner_repos SET private = false WHERE org_id = ${org} AND repo_id = 41`; }
+  expect(await settled(5103)).toStartWith('refused: a pull request from a fork');
+});
+
+originTest('a poll asks about at most 50 jobs: the oldest first, the installations in turn, none of one with no calls left', async () => {
+  const OTHER = INST + 1, LAB = { id: 43, full_name: 'labs/pub', private: false };
+  await pg`INSERT INTO runner_installations (installation_id, org_id, account_login, link_method) VALUES (${OTHER}, ${org}, 'labs', 'manual')`;
+  await pg`INSERT INTO runner_repos (org_id, full_name, repo_id, private, installation_id, enabled) VALUES (${org}, 'labs/pub', 43, false, ${OTHER}, true)`;
+  try {
+    ghRuns.set(9104, 502);
+    for (let i = 0; i < 60; i++) await unknownJob(5200 + i, 9104, 120 - i);
+    await unknownJob(5300, 9104, 1, LAB);
+    await poll();
+    expect(jobReads).toHaveLength(50);
+    expect(jobReads).toContain(5300);
+    expect(jobReads).toContain(5200);
+    expect(jobReads).not.toContain(5259);
+    // The next polls reach the rest before any is asked about again.
+    jobReads = [];
+    await safetyPoll(Date.now() + 1_000);
+    expect(jobReads.sort()).toEqual(Array.from({ length: 11 }, (_, i) => 5249 + i));
+    rateExhausted(INST);
+    await poll();
+    expect(jobReads).toEqual([5300]);
+  } finally {
+    await pg`DELETE FROM runner_repos WHERE org_id = ${org} AND repo_id = 43`;
+    await pg`DELETE FROM runner_installations WHERE installation_id = ${OTHER}`;
+  }
+});
+
+originTest('GitHub asking for a pause ends the poll for that installation, and the jobs of a run share one read of it', async () => {
+  for (let i = 0; i < 10; i++) { ghRuns.set(9110 + i, 403); await unknownJob(5110 + i, 9110 + i); }
+  await poll();
+  expect([jobReads.length, runReads]).toEqual([1, 1]);
+  await pg`DELETE FROM runner_spawn_failures WHERE org_id = ${org} AND job_id >= 5100`;
+  resetRunnerTokens();
+  ghRuns.set(9120, 502);
+  for (let i = 0; i < 10; i++) await unknownJob(5120 + i, 9120);
+  await poll();
+  expect([jobReads.length, runReads]).toEqual([10, 1]);
+});
+
+originTest('a job whose run is over is not queued again, nor one another poll has settled meanwhile', async () => {
+  ghRuns.set(9130, { id: 9130, event: 'push', status: 'completed', repository: { id: 41 }, head_repository: { id: 41 } });
+  await unknownJob(5130, 9130);
+  await poll();
+  expect(await settled(5130)).toStartWith('refused: the job ended');
+
+  run(9131, 'push', { id: 41, full_name: 'acme/pub' });
+  await unknownJob(5131, 9131);
+  onRunRead = async () => { await pg`UPDATE runner_spawn_failures SET reason = 'refused: settled' WHERE org_id = ${org} AND job_id = 5131`; };
+  await poll();
+  expect(await settled(5131)).toBe('refused: settled');
+  // The same for a refusal: the later one changes nothing.
+  run(9132, 'pull_request', { id: 666, full_name: 'evil/pub' });
+  await unknownJob(5132, 9132);
+  onRunRead = async () => { await pg`UPDATE runner_spawn_failures SET reason = 'refused: settled' WHERE org_id = ${org} AND job_id = 5132`; };
+  await poll();
+  expect(await settled(5132)).toBe('refused: settled');
+});
+
+originTest('a job GitHub never describes is asked about at growing gaps, and no more after 24 hours', async () => {
+  ghRuns.set(9140, '{}');
+  await unknownJob(5140, 9140, 0);
+  const t0 = Date.now(), reads: number[] = [];
+  for (const [from, to] of [[0, 60], [60, 180], [24 * 60 + 1, 24 * 60 + 30]] as const) {
+    jobReads = [];
+    for (let m = from; m < to; m++) await safetyPoll(t0 + m * MIN);
+    reads.push(jobReads.length);
+  }
+  expect(reads[0]!).toBeLessThanOrEqual(12);
+  expect(reads[1]!).toBeGreaterThan(8);
+  expect(reads[1]!).toBeLessThanOrEqual(13);
+  expect(reads[2]).toBe(0);
+  expect(await settled(5140)).toStartWith(UNKNOWN);
 });
 
 let vmCount = 0;
