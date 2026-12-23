@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-runner-disks",
   "pr": 4869,
-  "commit": "6dd4769ea498aa758a7d69a94068c1400efb5f43",
+  "commit": "0ffb73630e23f8a0b30aba680205c276644eead9",
   "claim": "pt runner disks ls lists the 2 sticky disks of a mock API, and disks rm deletes 1 after a yes and none after a no. Dev has no sticky disk.",
   "metrics": [
     {
@@ -35,10 +35,10 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "6dd4769ea498aa758a7d69a94068c1400efb5f43",
+      "commit": "0ffb73630e23f8a0b30aba680205c276644eead9",
       "result": "pass",
       "detail": "Dev has 0 sticky disks: the list was empty, equal to the API's own answer",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_disks, run 20261223T114320-43096a"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_disks, run 20261223T123755-05e6cc"
     }
   ],
   "not_measured": [
