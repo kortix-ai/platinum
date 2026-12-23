@@ -59,6 +59,7 @@
 - An empty argument (`pt app get ""`) is refused as empty by the commands that read their line strictly.
 - A global flag typed before the command (`pt --profile p runner run ID -- make`) is no longer moved after `--`, where it
   became part of the command.
+- `pt login` returns as soon as you are logged in. It used to keep running until two minutes after it had started.
 
 ## 0.10.0
 
