@@ -12,7 +12,7 @@
 //   - a job we hold that the run's latest attempt no longer lists is read on
 //     its own.
 //   - a ghost: a job GitHub still reads as queued that will never run, because
-//     its run already completed or it has waited past GitHub's 24-hour queue
+//     GitHub says its run completed or it has waited past GitHub's 24-hour queue
 //     limit, is closed here as cancelled, so it stops counting as demand. A
 //     job past the limit is closed without asking GitHub; a run's status is
 //     read only for a job queued GHOST_CHECK_AFTER_MS or more, once per run.
@@ -30,7 +30,7 @@ import { runnersOn } from '../config';
 import { GitHubError } from '../github/client';
 import { installationJob, installationRun, rateExhausted, rateLow, runJobs } from './github';
 import { recordJob, runnerLabelOf, sameRepo, wakesController, type GhJob } from './jobs';
-import { runnerInstallations, runnerJobs, runnerRepos, runnerRuns } from './schema';
+import { runnerInstallations, runnerJobs, runnerRepos } from './schema';
 import { wakeRunners } from './wake';
 
 /** How often the leader polls. */
@@ -146,14 +146,14 @@ async function pollRun(inst: number, held: Row[], now: number, sum: PollSummary)
   }
 }
 
-/** Whether the run has completed: as recorded here, else as GitHub says (once per run per RUN_STATUS_TTL_MS). */
+/**
+ * Whether GitHub says the run has completed. Our own row of the run is not asked: after a re-run it holds the
+ * attempt before until a delivery moves it. For the same reason only the poll that read `completed` uses it.
+ */
 async function runCompleted(inst: number, orgId: string, repo: string, runId: number, now: number): Promise<boolean> {
-  const [row] = await db.select({ status: runnerRuns.status }).from(runnerRuns)
-    .where(and(eq(runnerRuns.orgId, orgId), eq(runnerRuns.id, runId))).limit(1);
-  if (row?.status === 'completed') return true;
   const k = runKey(orgId, repo, runId);
   let hit = runStatus.get(k);
-  if (!hit || (hit.status !== 'completed' && now - hit.at > RUN_STATUS_TTL_MS)) {
+  if (!hit || now - hit.at > (hit.status === 'completed' ? 0 : RUN_STATUS_TTL_MS)) {
     hit = { status: (await installationRun(inst, repo, runId)).status ?? null, at: now };
     runStatus.set(k, hit);
   }

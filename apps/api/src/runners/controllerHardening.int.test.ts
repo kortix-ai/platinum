@@ -60,7 +60,7 @@ type FakeJob = {
 };
 const gh: string[] = [];                                   // "METHOD path?query" of every call
 const jobs = new Map<number, FakeJob>();
-const runMeta = new Map<number, { status: string; origin?: Record<string, unknown> }>();
+const runMeta = new Map<number, { status: string; http?: number; origin?: Record<string, unknown> }>();
 const registered = new Map<number, { name: string; at: string; group: number }>();
 let groups: Array<{ id: number; name: string }> = [];
 let orgLogin = 'acme';                                     // the organization's login GitHub answers to
@@ -90,6 +90,7 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
   }
   if ((m = /^\/repos\/acme\/[a-z]+\/actions\/runs\/(\d+)$/.exec(p))) {
     const r = runMeta.get(Number(m[1]));
+    if (r?.http) return json({ message: 'unavailable' }, r.http);
     return json({ id: Number(m[1]), status: r?.status ?? 'in_progress', ...r?.origin });
   }
   if ((m = /^\/orgs\/([a-z-]+)\/actions\/runner-groups$/.exec(p))) {
@@ -253,6 +254,53 @@ dbTest("a run that has not completed keeps its job queued, and its status is rea
   expect((await jobRow(4)).status).toBe('queued');
   expect((await jobRow(5)).status).toBe('queued');
   expect(runReads(40)).toBe(1);
+});
+
+/** The run as its first attempt left it here: a re-run moves this row only once a delivery arrives. */
+const firstAttemptDone = (runId: number) => pg`
+  INSERT INTO runner_runs (org_id, id, repo, workflow, status, conclusion, run_attempt, created_at)
+  VALUES (${org}, ${runId}, 'acme/api', 'ci', 'completed', 'failure', 1, now() - interval '1 hour')`;
+
+dbTest('a re-run job that waited long stays queued though our row of the run is completed, and keeps its machine once it starts', async () => {
+  await firstAttemptDone(70);
+  await heldQueued(7, 70, 30 * MIN);
+  runMeta.set(70, { status: 'queued', origin: { run_attempt: 2 } });
+  await poll();
+  expect(await jobRow(7)).toMatchObject({ status: 'queued', conclusion: null });
+  await pass();
+  const [vm] = await vms();
+  expect(vm.state).toBe('idle');
+  take(7, vm.runner_name);
+  await age();
+  await poll();
+  await pass();
+  expect((await vms()).map((v: any) => [v.state, v.job_id])).toEqual([['busy', '7']]);
+}, 30_000);
+
+dbTest('a run read as completed is read again by the next poll: it may have been re-run', async () => {
+  await heldQueued(8, 80, 30 * MIN);
+  runMeta.set(80, { status: 'completed' });
+  await poll();
+  expect((await jobRow(8)).status).toBe('completed');
+  jobs.delete(8);
+  await heldQueued(9, 80, 30 * MIN);
+  runMeta.set(80, { status: 'queued', origin: { run_attempt: 2 } });
+  await poll();
+  expect((await jobRow(9)).status).toBe('queued');
+});
+
+dbTest("a completed run's ghosts are closed on GitHub's word alone: none while it does not answer, then all with one read", async () => {
+  await firstAttemptDone(90);
+  for (const id of [10, 11, 12]) await heldQueued(id, 90, 30 * MIN);
+  const statuses = async () => (await pg`SELECT status FROM runner_jobs WHERE org_id = ${org} ORDER BY id`).map((r) => r.status);
+  runMeta.set(90, { status: 'completed', http: 503 });
+  await poll();
+  expect(await statuses()).toEqual(['queued', 'queued', 'queued']);
+  runMeta.set(90, { status: 'completed' });
+  gh.length = 0;
+  await poll();
+  expect(await statuses()).toEqual(['completed', 'completed', 'completed']);
+  expect(runReads(90)).toBe(1);
 });
 
 dbTest('a real queued job still listed by GitHub is untouched, and gets its VM', async () => {
