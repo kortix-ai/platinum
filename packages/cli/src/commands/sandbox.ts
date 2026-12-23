@@ -7,6 +7,8 @@ import { render, paint, termSafe, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { ApiError } from '../client';
+import type { Typed } from '../flags';
+import { readStrict } from '../strict';
 import { resolveSandboxId } from '../resolve';
 import { mountHandle, repeated, reportCommit, volumeFlagsToMap } from './volume';
 
@@ -947,6 +949,9 @@ export function lastLines(bytes: Uint8Array, n: number | undefined): Buffer {
   return Buffer.from(Buffer.from(bytes).toString('latin1').split(/(?<=\n)/).slice(-n).join(''), 'latin1');
 }
 
+/** The most lines the API reads from the end of a log file. */
+const LOG_FILE_MAX = 2000;
+
 const logs = defineCommand({
   meta: { name: 'logs', description: 'Show what the command a running sandbox starts at boot (its template\'s entrypoint) printed, or a background process (--process, handles from `pt sandbox ps`).' },
   args: {
@@ -958,8 +963,9 @@ const logs = defineCommand({
     follow: { type: 'boolean', alias: 'f', description: 'With --process: keep printing until the process exits. Ctrl-C stops the reading, not the process. The sandbox counts as in use meanwhile' },
   },
   run: handler(async (ctx, args) => {
-    const tail = args.tail === undefined ? undefined : Number(args.tail);
+    const tail = args.tail === undefined ? undefined : /^\d+$/.test(args.tail) ? Number(args.tail) : 0;
     if (tail !== undefined && (!Number.isSafeInteger(tail) || tail < 1)) throw new CliError('--tail must be a whole number of lines, 1 or more');
+    if (tail !== undefined && tail > LOG_FILE_MAX && args.process === undefined) throw new CliError(`--tail is at most ${LOG_FILE_MAX} lines of a log file`);
     if (args.process !== undefined && args.source !== undefined) throw new CliError('--source is for a log file and --process for a process: pass one of them');
     if (args.follow && args.process === undefined) throw new CliError('--follow needs --process: a log file cannot be followed', 'handles: `pt sandbox ps ID`');
     if (args.follow && ctx.output === 'yaml') throw new CliError('--follow prints text, or one JSON object per line with -o json');
@@ -969,17 +975,16 @@ const logs = defineCommand({
 
     const r = await ctx.client.get(`/v1/sandboxes/${id}/logs`, { source: args.source, tail });
     if (ctx.output !== 'table') render(r, ctx.output);
-    // `app` is the entrypoint's output, the one log file of an ordinary sandbox. Many templates' entrypoint prints nothing.
+    // `app` is the entrypoint's output, the one log file of an ordinary sandbox. Not every template has one, and many print nothing.
     const instead = `for a background process: \`pt sandbox ps ${id}\`, then \`pt sandbox logs ${id} --process HANDLE\``;
     if (!r.exists) {
-      throw r.source === 'app'
-        ? new CliError('this sandbox has no log file: its template starts no command at boot', instead)
-        : new CliError(`the ${termSafe(r.source)} log does not exist yet (${termSafe(r.path)})`, `log files of this sandbox: ${termSafe(r.sources.join(', '))}`);
+      throw new CliError(`the ${termSafe(r.source)} log file is missing in this sandbox (${termSafe(r.path)})`,
+        r.source === 'app' ? instead : `log files of this sandbox: ${termSafe(r.sources.join(', '))}`);
     }
     if (ctx.output !== 'table') return;
     if (r.lines.length) process.stdout.write(r.lines.join('\n') + '\n');
-    else note(ctx, paint.dim(r.source === 'app' ? `the command this sandbox starts at boot has printed nothing\n  → ${instead}` : `the ${termSafe(r.source)} log is empty`));
-    if (r.truncated && tail === undefined) note(ctx, paint.dim(`the last ${r.lines.length} lines; --tail N for more (max 2000)`));
+    else note(ctx, paint.dim(`the ${termSafe(r.source)} log is empty${r.source === 'app' ? `\n  → ${instead}` : ''}`));
+    if (r.truncated && tail === undefined) note(ctx, paint.dim(`the last ${r.lines.length} lines; --tail N for more (max ${LOG_FILE_MAX})`));
   }, { resourceIds: false }),
 });
 
@@ -998,32 +1003,64 @@ async function processLogs(ctx: Ctx, id: string, handle: string, tail: number | 
   if (!stdout.length && !stderr.length) note(ctx, paint.dim(`no output${r.running ? ' yet' : ''}`));
 }
 
+/** Resolves when the reader has taken it, so that a slow one slows the stream instead of filling memory here. A write that fails ends the command: see the 'error' listeners. */
+const send = (to: NodeJS.WriteStream, data: string | Uint8Array) => new Promise<void>((done) => to.write(data, (e) => { if (!e) done(); }));
+
 async function followProcess(ctx: Ctx, id: string, handle: string, tail: number | undefined): Promise<void> {
   const p = new ProcessHandle(sdk(ctx), id, handle);
   const json = ctx.output !== 'table';
-  const line = (o: object) => process.stdout.write(JSON.stringify(o) + '\n');
+  // As main.ts does for stdout: a reader that left is no failure.
+  process.stderr.on('error', (e: NodeJS.ErrnoException) => { if (e?.code === 'EPIPE') process.exit(0); throw e; });
+  const line = (o: object) => send(process.stdout, JSON.stringify(o) + '\n');
+  const say = async (msg: string) => { if (!ctx.quiet) await send(process.stderr, msg + '\n'); };
+
+  // One decoder for each stream from the first byte to the last: a character can be split between two reads.
+  const text = { stdout: new TextDecoder('utf-8', { ignoreBOM: true }), stderr: new TextDecoder('utf-8', { ignoreBOM: true }) };
+  const at = { stdout: 0, stderr: 0 };
+  type Name = keyof typeof text;
+  const show = async (type: Name, data: Uint8Array, offset: number) => {
+    at[type] = offset;
+    if (!json) return data.length ? send(process[type], data) : undefined;
+    const s = text[type].decode(data, { stream: true });
+    if (s) await line({ type, data: s, offset });
+  };
+  /** The bytes after this do not continue the ones before: what is left of a cut character is printed as it is. */
+  const flush = async (type: Name) => {
+    const s = json ? text[type].decode() : '';
+    if (s) await line({ type, data: s, offset: at[type] });
+  };
+  const gap = async (stream: Name, dropped: number, offset: number) => {
+    await flush(stream);
+    await (json ? line({ type: 'gap', stream, dropped, offset }) : say(paint.yellow(`\n[… ${dropped} bytes of ${stream} are no longer kept …]`)));
+  };
+
   await viaSdk(async () => {
     // --tail: read what there is, print its end, and go on from the byte after it. Without it the stream starts with all that is kept.
     let from = {};
     if (tail !== undefined) {
       const r = await p.logs({ limit: PROCESS_READ_MAX });
-      for (const [type, bytes, offset] of [['stdout', r.stdout, r.stdout_offset], ['stderr', r.stderr, r.stderr_offset]] as const) {
+      for (const [type, bytes, offset, dropped] of [['stdout', r.stdout, r.stdout_offset, r.stdout_dropped], ['stderr', r.stderr, r.stderr_offset, r.stderr_dropped]] as const) {
         const data = lastLines(bytes, tail);
-        if (!data.length) continue;
-        if (json) line({ type, data: data.toString(), offset });
-        else process[type].write(data);
+        // Shorter than what is kept: these are the lines asked for, whole.
+        if (dropped && data.length === bytes.length) await gap(type, dropped, 0);
+        await show(type, data, offset);
       }
       from = { stdoutOffset: r.stdout_offset, stderrOffset: r.stderr_offset };
     }
     for await (const ev of p.stream(from)) {
-      if (ev.type === 'reconnect') continue;   // it goes on at the next byte
-      if (json) line(ev.type === 'stdout' || ev.type === 'stderr' ? { type: ev.type, data: ev.text, offset: ev.offset } : ev);
-      else if (ev.type === 'stdout' || ev.type === 'stderr') process[ev.type].write(ev.data);
-      else if (ev.type === 'gap') note(ctx, paint.yellow(`\n[… ${ev.dropped} bytes of ${ev.stream} are no longer kept …]`));
-      else if (ev.type === 'exit') note(ctx, paint.dim(`process ${processStatus(ev)}`));
+      if (ev.type === 'stdout' || ev.type === 'stderr') await show(ev.type, ev.data, ev.offset);
+      else if (ev.type === 'gap') await gap(ev.stream, ev.dropped, ev.offset);
+      else if (ev.type === 'exit') {
+        await flush('stdout'); await flush('stderr');
+        await (json ? line(ev) : say(paint.dim(`process ${processStatus(ev)}`)));
+      }
+      // 'reconnect': it goes on at the next byte.
     }
   });
 }
+
+/** Read strictly (../strict.ts): citty drops a flag it does not know, so `ps ID --process H` listed them all, and `logs ID --proces H` printed another log. */
+const strict = { ps, logs };
 
 // The state each lifecycle verb settles in. The API waits for it server-side
 // (`wait_for_state`, as create does for running); archive has no wait.
@@ -1400,10 +1437,17 @@ export const sandboxCommand = defineCommand({
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
-    fork, clone, resize, metrics, events, ps, logs, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
+    fork, clone, resize, metrics, events, ...strict, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     archive: lifecycle('archive', 'archive', 'archived'),
     rm, delete: rm,
   },
 });
+
+/** The strict `pt sandbox` command a line names, ready to run; null when citty is to read the line. */
+export function readSandbox(words: string[], others: string[]): Typed | null {
+  if (!words.some((w) => Object.hasOwn(strict, w))) return null;
+  const t = readStrict('sandbox', { meta: sandboxCommand.meta, subCommands: strict }, words, others);
+  return t && t.path.length > 2 ? t : null;
+}

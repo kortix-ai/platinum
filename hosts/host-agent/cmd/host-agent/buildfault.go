@@ -135,6 +135,11 @@ func isTenantBuildInputFault(op, errMsg string, result any) bool {
 	if strings.HasPrefix(errMsg, containerfileRefusedPrefix+": ") || strings.HasPrefix(errMsg, containerfileRefusedPrefix+" at line ") {
 		return true
 	}
+	// A step of a Railpack build failed, or the source could not be planned
+	// (build_railpack.go). The host's own words too.
+	if strings.HasPrefix(errMsg, railpackFailedPrefix+": ") {
+		return true
+	}
 	// The exit code alone is never the signal: 125 means podman itself failed,
 	// which is OUR fault for a broken host and THEIRS for an unpullable base
 	// image. Only the build output can distinguish them, so an absent log means

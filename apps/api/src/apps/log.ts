@@ -84,7 +84,7 @@ export const maskedLog = (window: string, secrets: string[]): string =>
  * writes them, each once and before its phase, after an empty line when it is
  * not the first (host-agent templates.go). The stream has none of them.
  */
-const HEADINGS = [/^---- git clone \(.*\) ----$/, /^---- nixpacks \(framework detect\) ----$/, /^---- podman build ----$/, /^---- template-from-docker\.sh ----$/];
+const HEADINGS = [/^---- git clone \(.*\) ----$/, /^---- nixpacks \(framework detect\) ----$/, /^---- railpack \(plan\) ----$/, /^---- railpack \(build\) ----$/, /^---- podman build ----$/, /^---- template-from-docker\.sh ----$/];
 /** What the host says in the stream alone, about its own work on the Dockerfile. */
 const STREAM_NOTES = /^\x1b\[36m▶\x1b\[0m (?:Expanded Dockerfile heredocs \(podman 4\.9 lacks native support\)|\d+ build variable\(s\) in the environment of \d+ RUN step\(s\))\n/gm;
 

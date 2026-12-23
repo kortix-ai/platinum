@@ -156,7 +156,7 @@ curl -N "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE/stream" -H "Authorizatio
 # event: stdout | stderr | exit | error | end
 ```
 
-One connection lasts 30 minutes at most. The SDKs and the CLI then reconnect at the last offset, so no byte is lost or repeated.
+One connection lasts 30 minutes at most. The SDKs and the CLI then reconnect at the last offset, so no byte is repeated. Output can be lost when the process writes more than the 256 KiB buffer holds while you are disconnected, or read slower than it writes: a `gap` event (a note on stderr in the CLI) says how many bytes. If the process exited and its record expired in the meantime, the stream ends with an error.
 
 ## Wait for a process to exit
 
