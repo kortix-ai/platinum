@@ -49,7 +49,8 @@ const LINES: [string[], string, string?][] = [
   [['app', '--profile', 'deploy', 'list'], '0 | POST /v1/apps/list/deploy', '--profile is in the wrong place'],
   [['app', '--wait', 'deploy', 'app_1'], DEPLOYS, '--wait is in the wrong place'],
   [['app', 'list', 'extra'], LISTS, 'too many words: none is expected'],
-  [['app', 'env', 'app_1', '--set', 'A=1', '--set', 'B=2'], '0 | GET /v1/apps/app_1 | PATCH /v1/apps/app_1 {"runtime_env":{"A":{"value":"1"},"B":{"value":"2"}}}'],
+  // Not as recorded: it read the app first, and sent the whole list back.
+  [['app', 'env', 'app_1', '--set', 'A=1', '--set', 'B=2'], '0 | PATCH /v1/apps/app_1 {"env_mode":"merge","runtime_env":{"A":{"value":"1"},"B":{"value":"2"}}}'],
   [['app', 'env', 'app_1', '--unset', 'A', '--sett', 'B=1'], '0 | GET /v1/apps/app_1 | PATCH /v1/apps/app_1 {"runtime_env":{"A":null}}', 'unknown flag --sett'],
   [['app', 'logs', 'app_1', '--deploymnt', 'dpl_1'], '0 | GET /v1/apps/app_1/logs', 'unknown flag --deploymnt'],
   [['--version', 'app', 'list'], LISTS, '--version is in the wrong place'], [['app', 'list', '--version'], LISTS, 'unknown flag --version'], [['app', 'list', '--json'], LISTS, 'unknown flag --json'],
