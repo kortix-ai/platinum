@@ -3,24 +3,26 @@ import { expect, test } from 'bun:test';
 import { resolveSandboxId } from '../src/resolve';
 
 const SBX = 'sbx_01JQXY7Z8Q0000000000000001';
+/** What the filtered request gets in the tests of the search: an answer that proves nothing, so the search runs. */
+const UNPROVEN = { rows: [], total: 1, has_more: true };
 function ctx(...pages: unknown[]) {
   let calls = 0;
-  return { calls: () => calls, client: { get: async () => pages[calls++] } } as any;
+  return { calls: () => calls, client: { get: async (_path: string, q: any) => (q.name ? UNPROVEN : pages[calls++]) } } as any;
 }
 const row = (name: string, id = SBX) => ({ id, name });
 const regions = (...missing: string[]) => ({ asked: ['us-east'], unavailable: missing.map((region) => ({ region, error: '503' })) });
 
 test('a name is refused while a region does not answer, found or not, on any page', async () => {
   for (const rows of [[row('web')], []]) {
-    await expect(resolveSandboxId(ctx({ rows, regions: regions('us-east') }), 'web')).rejects.toThrow('no answer from us-east');
+    await expect(resolveSandboxId(ctx({ rows, has_more: false, regions: regions('us-east') }), 'web')).rejects.toThrow('no answer from us-east');
   }
   const full = Array.from({ length: 200 }, (_, i) => (i ? row(`other-${i}`, `sbx_${i}`) : row('web')));
-  await expect(resolveSandboxId(ctx({ rows: full, regions: regions() }, { rows: [], regions: regions('us-east') }), 'web')).rejects.toThrow('no answer from us-east');
+  await expect(resolveSandboxId(ctx({ rows: full, has_more: true, regions: regions() }, { rows: [], has_more: false, regions: regions('us-east') }), 'web')).rejects.toThrow('no answer from us-east');
 });
 
 test('a name resolves when every region answered, and an id is never looked up', async () => {
-  expect(await resolveSandboxId(ctx({ rows: [row('web')], regions: regions() }), 'web')).toBe(SBX);
-  expect(await resolveSandboxId(ctx({ rows: [row('web')] }), 'web')).toBe(SBX);
+  expect(await resolveSandboxId(ctx({ rows: [row('web')], has_more: false, regions: regions() }), 'web')).toBe(SBX);
+  expect(await resolveSandboxId(ctx({ rows: [row('web')], has_more: false }), 'web')).toBe(SBX);
   const c = ctx();
   expect([await resolveSandboxId(c, SBX), c.calls()]).toEqual([SBX, 0]);
 });
@@ -44,12 +46,17 @@ test('has_more says where the list ends, and a bare array ends at its first shor
   expect([await resolveSandboxId(short, 'web'), short.calls()]).toEqual([SBX, 2]);
   const old = ctx(full, [row('other', 'sbx_other')]);
   expect([await resolveSandboxId(old, 'web'), old.calls()]).toEqual([SBX, 2]);
+  // A wrapped answer that does not say is not a bare array: its short page proves nothing.
+  for (const rows of [[row('web')], []]) {
+    await expect(resolveSandboxId(ctx({ rows, total: rows.length }), 'web')).rejects.toThrow('did not say whether its list of sandboxes is complete');
+  }
 });
 
 /** An API that honours limit and offset over `list(call)`, and returns `size(offset)` rows at most. */
 function api(list: (call: number) => any[], size = (_offset: number) => 200) {
   const offsets: number[] = [];
   return { offsets, client: { get: async (_path: string, q: any) => {
+    if (q.name) return UNPROVEN;
     const all = list(offsets.length), offset = Number(q.offset);
     offsets.push(offset);
     const rows = all.slice(offset, offset + Math.min(Number(q.limit), size(offset)));
@@ -87,6 +94,7 @@ type Row = { id: string; name: string; at: number };
 function regional(lists: (call: number) => [Row[], Row[], later?: Row[]]) {
   const offsets: number[] = [];
   return { offsets, client: { get: async (_path: string, q: any) => {
+    if (q.name) return UNPROVEN;
     const offset = Number(q.offset), end = offset + Number(q.limit), [here, there, later = there] = lists(offsets.length);
     offsets.push(offset);
     const newest = (rows: Row[]) => [...rows].sort((a, b) => b.at - a.at);
@@ -126,4 +134,76 @@ test('a name is refused when two regions list the same sandbox', async () => {
   // With another age it is on two pages.
   const more = euRows(300);
   await expect(resolveSandboxId(regional(() => [more, [{ ...more[250]!, at: 3000 }]]), 'web')).rejects.toThrow('or two regions list the same one');
+});
+
+/** An API over one or two regions' lists, each of which reads `name` or, from before the filter, does not. */
+function served(...regionsOf: { list: any[]; filters: boolean; down?: boolean }[]) {
+  const asked: any[] = [];
+  return { asked, client: { get: async (_path: string, q: any) => {
+    asked.push(q);
+    const up = regionsOf.filter((g) => !g.down), all = up.flatMap((g) => g.list.filter((s) => !g.filters || !q.name || s.name === q.name));
+    const offset = Number(q.offset ?? 0), rows = all.slice(offset, offset + Number(q.limit));
+    const more = { total: all.length, has_more: offset + rows.length < all.length };
+    return { rows, ...more, ...(regionsOf.length > 1 ? { regions: regions(...regionsOf.filter((g) => g.down).map(() => 'us-east')) } : {}) };
+  } } } as any;
+}
+const boxes = (prefix: string, n: number, web = -1) => Array.from({ length: n }, (_, i) => ({ id: `sbx_${prefix}${i}`, name: i === web ? 'web' : `${prefix}-${i}` }));
+const FILTERED = { paginated: 'true', limit: '200', name: 'web' };
+
+test('an API with the name filter answers in one request, however many sandboxes there are', async () => {
+  const one = served({ list: boxes('eu', 6000, 5999), filters: true });
+  expect([await resolveSandboxId(one, 'web'), one.asked]).toEqual(['sbx_eu5999', [FILTERED]]);
+  const two = served({ list: boxes('eu', 300, 299), filters: true }, { list: boxes('us', 300, 299), filters: true });
+  await expect(resolveSandboxId(two, 'web')).rejects.toThrow('2 sandboxes are named "web"');
+  const none = served({ list: boxes('eu', 300), filters: true });
+  await expect(resolveSandboxId(none, 'web')).rejects.toThrow('no sandbox named "web"');
+  expect([two.asked.length, none.asked.length]).toEqual([1, 1]);
+});
+
+test('an API from before the filter lists every sandbox, and the search finds the one', async () => {
+  for (const n of [2, 300]) {
+    const old = served({ list: boxes('eu', n, n - 1), filters: false });
+    expect(await resolveSandboxId(old, 'web')).toBe(`sbx_eu${n - 1}`);
+    expect(old.asked.map((q: any) => [q.name, q.offset])).toEqual([['web', undefined], [undefined, '0'], ...(n > 200 ? [[undefined, '200']] : [])]);
+  }
+  await expect(resolveSandboxId(served({ list: boxes('eu', 300), filters: false }), 'web')).rejects.toThrow('no sandbox named "web"');
+  // The match is on its first page and a second one of the name is not: the page is not taken for the filter's answer.
+  const twice = [{ id: 'sbx_a', name: 'web' }, ...boxes('eu', 250), { id: 'sbx_b', name: 'web' }];
+  await expect(resolveSandboxId(served({ list: twice, filters: false }), 'web')).rejects.toThrow('2 sandboxes are named "web"');
+  // Bare arrays, from before has_more: a full one may go on.
+  const bare = { client: { get: async (_path: string, q: any) => boxes('eu', 201, 200).slice(Number(q.offset ?? 0)).slice(0, 200) } } as any;
+  expect(await resolveSandboxId(bare, 'web')).toBe('sbx_eu200');
+});
+
+test('no rows and no more is an empty list even from an API that ignored the filter: no sandbox has the name', async () => {
+  // Such an API lists every sandbox, so it answers no rows only when there are none. With one of any name it answers a row.
+  const empty = served({ list: [], filters: false });
+  await expect(resolveSandboxId(empty, 'web')).rejects.toThrow('no sandbox named "web"');
+  expect(empty.asked).toEqual([FILTERED]);
+  const other = served({ list: boxes('eu', 1), filters: false });
+  await expect(resolveSandboxId(other, 'web')).rejects.toThrow('no sandbox named "web"');
+  expect(other.asked).toHaveLength(2);
+  // No rows with more to come, or without saying, is not that.
+  const gap = { client: { get: async (_path: string, q: any) => (q.name ? UNPROVEN : { rows: [row('web')], total: 1, has_more: false }) } } as any;
+  expect(await resolveSandboxId(gap, 'web')).toBe(SBX);
+});
+
+test('one region with the filter and one without: the search runs, and finds the name in either', async () => {
+  for (const [here, there] of [[true, false], [false, true]] as const) {
+    for (const [webHere, webThere] of [[5, -1], [-1, 205]] as const) {
+      const mixed = served({ list: boxes('eu', 210, webHere), filters: here }, { list: boxes('us', 210, webThere), filters: there });
+      expect(await resolveSandboxId(mixed, 'web')).toBe(webHere < 0 ? 'sbx_us205' : 'sbx_eu5');
+      expect(mixed.asked.map((q: any) => q.name)).toEqual(['web', undefined, undefined, undefined]);
+    }
+    const both = served({ list: boxes('eu', 210, 5), filters: here }, { list: boxes('us', 210, 205), filters: there });
+    await expect(resolveSandboxId(both, 'web')).rejects.toThrow('2 sandboxes are named "web"');
+  }
+});
+
+test('a region that does not answer the filtered request refuses the name, and there is no search', async () => {
+  for (const web of [0, -1]) {
+    const down = served({ list: boxes('eu', 3, web), filters: true }, { list: boxes('us', 3, 0), filters: true, down: true });
+    await expect(resolveSandboxId(down, 'web')).rejects.toThrow('no answer from us-east');
+    expect(down.asked).toEqual([FILTERED]);
+  }
 });

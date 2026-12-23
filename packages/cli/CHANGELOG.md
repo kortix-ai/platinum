@@ -33,6 +33,10 @@
   mounts read-only. The `ptfs` binary is found on PATH or downloaded from its GitHub release and checked against
   the release's SHA256SUMS.
 
+### Changed
+- A sandbox name is looked up with one request, in an organization of any size, when the API can filter by name. With an
+  older API, or an older region, the whole list is searched as before.
+
 ### Fixed
 - A sandbox name is refused while a region does not answer, because the sandbox meant may be there. It could resolve to
   another sandbox of the same name. The same goes for an organization with more than 5,000 sandboxes, where the search
