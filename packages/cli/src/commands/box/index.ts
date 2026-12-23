@@ -359,9 +359,9 @@ const open = defineCommand({
   args: { ...GLOBAL_ARGS },
   run: handler(async (ctx) => {
     const url = `${ctx.webUrl.replace(/\/+$/, '')}/experience`;
-    const { openUrl } = await import('../../browser');
-    openUrl(url);
-    process.stdout.write(url + '\n');
+    const { openUrl, shownLink } = await import('../../browser');
+    openUrl(url, { quiet: ctx.quiet });
+    process.stdout.write(shownLink(url) + '\n');
   }),
 });
 

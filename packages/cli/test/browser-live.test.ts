@@ -34,6 +34,12 @@ async function pt(args: string[]) {
   return { out, err, code };
 }
 
+test('live-url --allowed-origins repeats', async () => {
+  seen.length = 0;
+  await pt(['browser', 'live-url', BRW, '--mode', 'control', '--allowed-origins', 'https://a.example', '--allowed-origins', 'https://b.example,https://c.example']);
+  expect(seen.at(-1)).toEqual(['POST', `/v1/browsers/${BRW}/live-url`, { mode: 'control', allowed_origins: ['https://a.example', 'https://b.example', 'https://c.example'] }]);
+});
+
 test('live-url prints the page (or the CDP URL with --cdp); a bad mode is refused before any request', async () => {
   seen.length = 0;
   const v = await pt(['browser', 'live-url', BRW, '--mode', 'view']);

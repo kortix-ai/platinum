@@ -14,6 +14,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { ApiError } from '../../../client';
 import { termLines, termSafe } from '../../../output';
 import type { Ctx } from '../../../context';
+import { browserLink, launch, shownLink } from '../../../browser';
 import { type Box, exec, getBox, wake } from '../api';
 import { BOX_PREFIX } from '../spec';
 import { AGENT_PORT, DEFAULT_POLICY, SECRET_PATH, type LinkPolicy, type LinkRequest } from './protocol';
@@ -95,14 +96,16 @@ export async function answer(policy: LinkPolicy, q: LinkRequest, portMap: Map<nu
     }
     case 'open': {
       if (!policy.open) throw new Error('opening links on this computer is not allowed');
-      let url = String(a.url ?? '');
-      if (!/^(https?|mailto):/i.test(url)) throw new Error('only http(s) and mailto links open');
+      // What a box may open here, on purpose: any web page, also over http, which a dev server on the box speaks, and a mail.
+      let url = browserLink(a.url, ['http:', 'mailto:']);
+      if (!url) throw new Error(`only http(s) and mailto links open, without a name or password in them: ${shownLink(a.url)}`);
       // A box's localhost:N is this computer's forwarded port.
       url = url.replace(/^(https?:\/\/)(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])(?::(\d+))?/i, (_m, s, _h, port) => {
         const p = Number(port || (s.toLowerCase() === 'https://' ? 443 : 80));
         return `${s}localhost:${portMap.get(p) ?? p}`;
       });
-      spawn(platform() === 'darwin' ? 'open' : 'xdg-open', [url], { stdio: 'ignore', detached: true }).unref();
+      // An error, not a field of the answer: a box with an older CLI prints it too.
+      if (await launch(url) !== 'opened') throw new Error(`no browser on your computer opened the link: ${shownLink(url)}`);
       return { url };
     }
     case 'clipboard.copy':

@@ -12,8 +12,8 @@ const COLS: Column[] = [
 ];
 
 const ID = { type: 'positional', required: true, description: 'Browser id (brw_…)' } as const;
-const METADATA = { type: 'string', description: 'A tag key=value. Repeatable' } as const;
-const METADATA_FILTER = { type: 'string', description: 'Only rows tagged key=value. Repeatable (all must match)' } as const;
+const METADATA = { type: 'string', repeatable: true, description: 'A tag key=value. Repeatable' } as const;
+const METADATA_FILTER = { type: 'string', repeatable: true, description: 'Only rows tagged key=value. Repeatable (all must match)' } as const;
 
 /** `--metadata k=v`, repeatable: citty gives a string for one and an array for several. */
 export function metadataPairs(v: unknown): Record<string, string> | undefined {
@@ -53,8 +53,9 @@ export function canAsk(ctx: Ctx, yes: unknown): void {
 export async function sure(yes: unknown, question: string): Promise<void> {
   if (!yes && !(await confirm(question))) throw new CliError('cancelled; nothing changed');
 }
-/** `--limit` and `--offset`, checked here: the API changes one it does not take, and does not say so. */
-export const pageQuery = (args: { limit?: unknown; offset?: unknown }) => ({ limit: wholeNumber('limit', args.limit, 1, 200), offset: wholeNumber('offset', args.offset) });
+/** `--limit` and `--offset`, checked here: the API changes one it does not take, and does not say so. Empty is not given: a script pages with
+ *  `--offset "$next"`, and that is empty on the first page. */
+export const pageQuery = (args: { limit?: unknown; offset?: unknown }) => ({ limit: wholeNumber('limit', args.limit || undefined, 1, 200), offset: wholeNumber('offset', args.offset || undefined) });
 
 /** Print the CDP URL alone on stdout in table mode so it pipes; it is a credential. */
 function printCdp(ctx: { output: string }, r: any): void {
@@ -72,9 +73,9 @@ export function morePages(ctx: Ctx, r: any, offset: string | undefined): void {
 
 const list = defineCommand({
   meta: { name: 'list', description: 'List browsers.' },
-  args: { ...GLOBAL_ARGS, limit: { type: 'string', description: 'Page size' }, offset: { type: 'string', description: 'Rows to skip' }, metadata: METADATA_FILTER },
+  args: { ...GLOBAL_ARGS, limit: { type: 'string', empty: true, description: 'Page size' }, offset: { type: 'string', empty: true, description: 'Rows to skip' }, metadata: METADATA_FILTER },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.get('/v1/browsers', { limit: args.limit, offset: args.offset, ...metadataQuery(args.metadata) });
+    const r = await ctx.client.get('/v1/browsers', { limit: args.limit || undefined, offset: args.offset || undefined, ...metadataQuery(args.metadata) });
     render(ctx.output === 'table' ? r.rows : r, ctx.output, COLS);
     morePages(ctx, r, args.offset);
   }),
@@ -95,6 +96,12 @@ export function captchaArg(args: { captcha?: unknown; 'captcha-max-solves'?: unk
     out.max_spend_usd = n;
   }
   return out;
+}
+/** A flag that names several things: comma-separated, repeated, or both. An empty place in the list is a slip: something is missing there. */
+export function listArg(flag: string, v: unknown): string[] {
+  const items = [v].flat().flatMap((s) => String(s).split(',')).map((s) => s.trim());
+  if (items.includes('')) throw new CliError(`--${flag} has an empty place in its list`, 'nothing was sent');
+  return items;
 }
 const create = defineCommand({
   meta: { name: 'create', description: 'Create a browser and print its CDP URL (a credential).' },
@@ -198,7 +205,7 @@ const cdpUrl = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     id: ID,
-    ttl: { type: 'string', description: 'Lifetime in seconds (60-86400, default 3600)' },
+    ttl: { type: 'string', empty: true, description: 'Lifetime in seconds (60-86400, default 3600)' },
     rotate: { type: 'boolean', description: 'Invalidate every earlier CDP URL (browser must be running)' },
   },
   run: handler(async (ctx, args) => {
@@ -227,9 +234,9 @@ const REC_COLS: Column[] = [
 ];
 const recordingList = defineCommand({
   meta: { name: 'list', description: 'List a browser\'s recordings, newest first.' },
-  args: { ...GLOBAL_ARGS, id: ID, limit: { type: 'string', description: 'Page size (1-200, default 50)' }, before: { type: 'string', description: 'Only recordings that started before this time (a started_at)' } },
+  args: { ...GLOBAL_ARGS, id: ID, limit: { type: 'string', empty: true, description: 'Page size (1-200, default 50)' }, before: { type: 'string', empty: true, description: 'Only recordings that started before this time (a started_at)' } },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.get(`/v1/browsers/${args.id}/recordings`, { limit: args.limit, before: args.before });
+    const r = await ctx.client.get(`/v1/browsers/${args.id}/recordings`, { limit: args.limit || undefined, before: args.before || undefined });
     render(ctx.output === 'table' ? r.rows : r, ctx.output, REC_COLS);
     if (ctx.output === 'table' && r?.has_more && r.rows?.length) note(ctx, `more: --before ${termSafe(r.rows[r.rows.length - 1].started_at)}`);
   }),
@@ -296,9 +303,9 @@ const liveUrl = defineCommand({
     ...GLOBAL_ARGS,
     id: ID,
     mode: { type: 'string', description: 'view (default), control, or drive (also opens, closes and moves tabs)' },
-    ttl: { type: 'string', description: 'Seconds the link opens new connections (60-86400, default 3600)' },
+    ttl: { type: 'string', empty: true, description: 'Seconds the link opens new connections (60-86400, default 3600)' },
     cdp: { type: 'boolean', description: 'Print the scoped CDP WebSocket URL instead of the page' },
-    'allowed-origins': { type: 'string', description: 'control or drive: comma-separated http(s) origins the browser\'s pages stay on while the link is connected' },
+    'allowed-origins': { type: 'string', repeatable: true, description: 'control or drive: comma-separated http(s) origins the browser\'s pages stay on while the link is connected' },
     'allow-subdomains': { type: 'boolean', description: 'With --allowed-origins: also each origin\'s site and every host under it' },
     screen: { type: 'boolean', description: 'Print the display stream\'s URL (RFB in a WebSocket; headful browsers) instead of the page' },
   },
@@ -308,7 +315,7 @@ const liveUrl = defineCommand({
     if (mode) body.mode = mode;
     if (args.ttl) body.ttl_seconds = Number(args.ttl);
     const origins = args['allowed-origins'];
-    if (origins !== undefined) body.allowed_origins = String(origins).split(',').map((o) => o.trim()).filter(Boolean);
+    if (origins !== undefined) body.allowed_origins = listArg('allowed-origins', origins);
     if (args['allow-subdomains']) body.allow_subdomains = true;
     printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/live-url`, body), !!args.cdp, !!args.screen);
   }),
@@ -327,8 +334,8 @@ const handoffStart = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     id: ID,
-    instructions: { type: 'string', description: 'What the person should do (shown on the page)' },
-    timeout: { type: 'string', description: 'Seconds until it ends by itself (30-3600, default 600)' },
+    instructions: { type: 'string', empty: true, description: 'What the person should do (shown on the page)' },
+    timeout: { type: 'string', empty: true, description: 'Seconds until it ends by itself (30-3600, default 600)' },
     block: { type: 'string', description: 'input (default): the agent loses input and navigation; all: every command' },
     cdp: { type: 'boolean', description: 'Print the scoped CDP WebSocket URL instead of the page' },
   },
@@ -358,7 +365,7 @@ const handoffComplete = defineCommand({
     ...GLOBAL_ARGS,
     id: ID,
     failed: { type: 'boolean', description: 'The person could not do it (result failed)' },
-    note: { type: 'string', description: 'What happened (at most 500 characters)' },
+    note: { type: 'string', empty: true, description: 'What happened (at most 500 characters)' },
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = { result: args.failed ? 'failed' : 'done' };
@@ -429,9 +436,9 @@ const profileSeal = defineCommand({
 });
 const profileList = defineCommand({
   meta: { name: 'list', description: 'List saved profiles.' },
-  args: { ...GLOBAL_ARGS, limit: { type: 'string', description: 'Page size' }, offset: { type: 'string', description: 'Rows to skip' }, metadata: METADATA_FILTER },
+  args: { ...GLOBAL_ARGS, limit: { type: 'string', empty: true, description: 'Page size' }, offset: { type: 'string', empty: true, description: 'Rows to skip' }, metadata: METADATA_FILTER },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.get('/v1/browsers/profiles', { limit: args.limit, offset: args.offset, ...metadataQuery(args.metadata) });
+    const r = await ctx.client.get('/v1/browsers/profiles', { limit: args.limit || undefined, offset: args.offset || undefined, ...metadataQuery(args.metadata) });
     render(ctx.output === 'table' ? r.rows : r, ctx.output, PROFILE_COLS);
     morePages(ctx, r, args.offset);
   }),
@@ -468,7 +475,7 @@ const profileUpload = defineCommand({
 const profileDownload = defineCommand({
   meta: { name: 'download', description: 'Write a profile\'s storageState JSON, or (--archive) a full profile\'s tar.zst (a credential: live session cookies), to a file (mode 0600), or stdout.' },
   args: {
-    ...GLOBAL_ARGS, id: PROFILE_ID, file: { type: 'positional', required: false, description: 'Output file (default: stdout)' },
+    ...GLOBAL_ARGS, id: PROFILE_ID, file: { type: 'positional', required: false, description: 'Output file (default, and with -: stdout)' },
     archive: { type: 'boolean', description: 'Download a full profile\'s current version as a tar.zst' },
   },
   run: handler(async (ctx, args) => {
@@ -476,7 +483,7 @@ const profileDownload = defineCommand({
     const data: Uint8Array = args.archive
       ? await ctx.client.getBuffer(`/v1/browsers/profiles/${pid}/archive`)
       : Buffer.from(JSON.stringify(await ctx.client.get(`/v1/browsers/profiles/${pid}/state`), null, 2) + '\n');
-    if (!args.file) return void process.stdout.write(data);
+    if (!args.file || args.file === '-') return void process.stdout.write(data);
     const fd = openSync(String(args.file), 'w', 0o600);
     try { fchmodSync(fd, 0o600); writeSync(fd, data); } finally { closeSync(fd); }
     note(ctx, paint.green('✓') + ` wrote ${args.file} (mode 0600)`);
@@ -527,13 +534,13 @@ const saveProfile = defineCommand({
     ...GLOBAL_ARGS, id: ID, 'profile-id': PROFILE_ID,
     full: { type: 'boolean', description: 'Save the whole profile directory as a new version. Restarts the browser\'s Chromium: open tabs close' },
     'service-worker-cache': { type: 'boolean', description: 'With --full: keep the Cache API storage of service workers' },
-    'require-origins': { type: 'string', description: 'Comma-separated origins (https://example.com) the jar must hold cookies for, or the save is refused and the profile kept' },
+    'require-origins': { type: 'string', repeatable: true, description: 'Comma-separated origins (https://example.com) the jar must hold cookies for, or the save is refused and the profile kept' },
     'min-cookies': { type: 'string', description: 'Cookies each --require-origins origin needs (default 1); alone, the whole jar' },
   },
   run: handler(async (ctx, args) => {
     const profileId = resourceIdSegment(args['profile-id'], 'profile id');
     const body: Record<string, unknown> = { profile_id: profileId };
-    if (args['require-origins'] !== undefined) body.require_origins = String(args['require-origins']).split(',').map((o) => o.trim()).filter(Boolean);
+    if (args['require-origins'] !== undefined) body.require_origins = listArg('require-origins', args['require-origins']);
     if (args['min-cookies'] !== undefined) {
       const n = Number(args['min-cookies']);
       if (!Number.isInteger(n) || n < 1) throw new CliError('--min-cookies must be a whole number from 1');
@@ -594,9 +601,9 @@ const keyCreate = defineCommand({
 });
 const keyList = defineCommand({
   meta: { name: 'list', description: 'List signing keys.' },
-  args: { ...GLOBAL_ARGS, limit: { type: 'string', description: 'Page size' }, offset: { type: 'string', description: 'Rows to skip' } },
+  args: { ...GLOBAL_ARGS, limit: { type: 'string', empty: true, description: 'Page size' }, offset: { type: 'string', empty: true, description: 'Rows to skip' } },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.get('/v1/browsers/signing-keys', { limit: args.limit, offset: args.offset });
+    const r = await ctx.client.get('/v1/browsers/signing-keys', { limit: args.limit || undefined, offset: args.offset || undefined });
     render(ctx.output === 'table' ? r.rows : r, ctx.output, KEY_COLS);
   }),
 });
@@ -614,7 +621,7 @@ const keyRotate = defineCommand({
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
-    if (args.overlap !== undefined) body.overlap_seconds = Number(args.overlap);
+    if (args.overlap !== undefined) body.overlap_seconds = wholeNumber('overlap', args.overlap);
     if (args['private-key-file']) body.private_key = readPrivateKey(args['private-key-file']);
     render(await ctx.client.post(`/v1/browsers/signing-keys/${resourceIdSegment(args.id, 'signing key id')}/rotate`, body), ctx.output);
   }),
@@ -641,9 +648,9 @@ const captchaSolve = defineCommand({
 });
 const captchaShow = defineCommand({
   meta: { name: 'show', description: 'What a browser solved, passed and spent on CAPTCHAs.' },
-  args: { ...GLOBAL_ARGS, id: ID, limit: { type: 'string', description: 'Most solves to list (1-200, default 50)' } },
+  args: { ...GLOBAL_ARGS, id: ID, limit: { type: 'string', empty: true, description: 'Most solves to list (1-200, default 50)' } },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.get(`/v1/browsers/${resourceIdSegment(args.id, 'browser id')}/captcha`, { limit: args.limit });
+    const r = await ctx.client.get(`/v1/browsers/${resourceIdSegment(args.id, 'browser id')}/captcha`, { limit: args.limit || undefined });
     if (ctx.output !== 'table') return render(r, ctx.output);
     render((r.solves ?? []).map((c: any) => ({ id: c.id, type: c.type, status: c.status, host: c.host ?? '', usd: c.price_usd, created: c.created_at })), ctx.output);
     const t = r.totals ?? {};

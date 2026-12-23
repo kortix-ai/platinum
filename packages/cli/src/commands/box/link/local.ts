@@ -86,7 +86,9 @@ const cp = defineCommand({
 const open = defineCommand({
   meta: { name: 'open', description: 'Open a link in your computer\'s browser (localhost links reach this box).' },
   args: { ...GLOBAL_ARGS, url: { type: 'positional', required: true } },
-  run: handler(async (_ctx, args) => { await call('open', { url: String(args.url) }); }, noAuth),
+  run: handler(async (_ctx, args) => {
+    await call('open', { url: String(args.url) });
+  }, noAuth),
 });
 
 const copy = defineCommand({

@@ -4,7 +4,7 @@ import { basename, join, posix } from 'node:path';
 import { ProcessHandle, Sandbox } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, spinner, note, noFlag, parseTtl, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, termLines, termSafe, type Column } from '../output';
-import { openUrl } from '../browser';
+import { openUrl, shownLink } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { ApiError } from '../client';
 import { readStrict, type Typed } from '../flags';
@@ -333,6 +333,15 @@ const create = defineCommand({
 
 const shellQuote = (w: string) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`);
 
+/** The --profile and --api-url of this line, for a command it suggests: without them that command would ask another account.
+ *  One that cannot be printed as typed, or that holds a key or a password, is only named. */
+function sameAccount(args: { profile?: string; 'api-url'?: string }): string {
+  return (['profile', 'api-url'] as const).filter((f) => args[f]).map((f) => {
+    const v = String(args[f]);
+    return ` --${f} ${/pt_[a-z]+_/.test(v) || shownLink(v) !== v ? '<the same>' : shellQuote(v)}`;
+  }).join('');
+}
+
 /** One quoted operand is a shell command line, run as written. Several are a
  *  program and its arguments: each is quoted, so `exec ID echo hi there` and
  *  `exec ID -- sh -c "echo a b"` run exactly those words, not just the first. */
@@ -529,8 +538,8 @@ const open = defineCommand({
       url = previewUrlOf(await ctx.client.get(`/v1/sandboxes/${args.id}`));
     }
     if (!url) throw new CliError('no exposed URL on this sandbox', 'pass a port: `pt sandbox open <id> <port>`');
-    note(ctx, paint.dim('opening ') + url);
-    openUrl(url);
+    note(ctx, paint.dim('opening ') + shownLink(url));
+    openUrl(url, { quiet: ctx.quiet, hint: `\`pt sandbox expose ${shellQuote(String(args.id))} ${args.port ?? '<port>'}${sameAccount(args)}\` prints one that works` });
   }),
 });
 

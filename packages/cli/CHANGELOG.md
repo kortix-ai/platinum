@@ -23,12 +23,16 @@
 - `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…` runs a command in the app's live VM, with `--cwd`, `--env` and
   `--timeout`, and exits with the command's status (124 at the deadline).
 - Of an app on several VMs, `pt app exec` and `pt app logs` are of one, a healthy one unless `--vm ID` names another, and say which.
+- `pt runner tests summary|flaky|quarantined` show the test results of GitHub Actions jobs, and
+  `pt runner tests quarantine|unquarantine <id>` mark a test as quarantined, or not.
 - `pt org list` shows the organizations you belong to and marks the one the key acts in. `pt org current` shows that one.
 - `pt org rename "New Name"` renames the organization the key acts in. Owners and admins only.
 - `pt runner runs` lists the GitHub Actions runs on Platinum Runners, by `--status`, `--repo`, `--branch`, `--workflow`,
   `--label`, `--search` and `--range`; `--jobs` lists single jobs and `pt runner runs <run>` shows one run and its jobs.
   `pt runner logs <job>` prints a finished job's log (the last 8 MiB of a longer one), and `--grep` only the lines that contain a text.
 - `pt runner ssh` takes a job URL only from github.com or your own dashboard, and refuses one that names another repository.
+- `pt runner resources <job>` shows the CPU and memory a job used, and `pt runner rightsize [--days n]` the size each job
+  should ask for, with what the change costs or saves a month.
 - `pt sandbox ps ID` lists the background processes of a sandbox: handle, pid, how each stands and its command.
 - `pt sandbox logs ID --process HANDLE` prints what a background process wrote, and `pt sandbox logs ID` what the
   command the sandbox starts at boot (its template's entrypoint) wrote. `--tail N` prints only the last lines.
@@ -42,6 +46,9 @@
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
 - `pt browser extension upload FILE [--name] [--allow-permissions]`, `list`, `get` and `rm` manage the Chrome extensions of your
   organization. `rm` asks first (`--yes` in a script).
+- `pt browser credential create NAME --origin URL --username U [--login-url] [--totp]`, `list`, `get`, `update` and `rm` manage
+  the saved logins your browsers sign in with. The password and the TOTP secret are asked for, or read from a pipe. `rm` asks
+  first (`--yes` in a script).
 - `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
   one, counted from now.
 - `pt billing auto-topup` shows auto top-up. `--threshold USD --target USD` turns it on after saying what the saved card can be
@@ -93,12 +100,22 @@
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
 - `pt box rm` asks with the box's id beside its name, since two names can look the same.
+- Commands that open the browser (`pt login`, `pt open`, `pt app open`, `pt sandbox open`) pass the link on as one argument. On
+  Windows a shell used to read it, which cut a link at `&`. Only https links are opened, and http ones on this computer; any
+  other link is printed, without a name and password in it, and without what follows its `?` or `#`: the link of a private
+  preview has its token there. So is a link that no program could open. `pt login` goes on then;
+  it used to stop there. `pt login --no-browser`, and `pt login` over SSH, only print the link.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.
 - `pt app` and `pt billing` take these spellings again: a value after the last letter of a group (`-qo json`), `--no-debug` and
   `--apiUrl=URL` in front of the command, and a flag with its `--no-` form on one line, where the last one counts. The same flag twice with the same
   value is taken once; two different values are refused. A group of short flags goes in front of the command too
   (`pt -qo=json billing limits`).
 - An empty argument (`pt app get ""`) is refused as empty by the commands that read their line strictly.
+- `pt browser` refuses a flag or word it does not know, and does not repeat it: it can be a password
+  in the wrong place. `pt browser list --limt 5` used to drop it and carry on. An empty value is refused too, except where a
+  script can have nothing to pass, as in `--cursor "$next"` on a first page: there it counts as not given.
+- `pt browser save-profile --require-origins` and `live-url --allowed-origins` refuse an empty place in their list, which was
+  dropped, and `signing-key rotate --overlap` takes decimal digits only: a blank value was 0, which retires the old key at once.
 - A global flag typed before the command (`pt --profile p runner run ID -- make`) is no longer moved after `--`, where it
   became part of the command.
 - `pt login` returns as soon as you are logged in. It used to keep running until two minutes after it had started.
