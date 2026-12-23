@@ -14,6 +14,8 @@
   release goes live. If it fails, the release does not go live. `pt app set` changes it, or takes it away with
   `--clear-release-cmd`. `pt app cancel`, `rm`, `stop` and `rollback` say when the command of the deploy they ended may
   have run.
+- `pt app env ID --secret KEY` asks for the value without showing it, or reads it from a pipe
+  (`printf %s "$TOKEN" | pt app env ID --secret KEY`), so it is not in the shell's history. `--secret KEY=value` still works.
 - `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…` runs a command in the app's live VM, with `--cwd`, `--env` and
   `--timeout`, and exits with the command's status (124 at the deadline).
 - Of an app on several VMs, `pt app exec` and `pt app logs` are of one, a healthy one unless `--vm ID` names another, and say which.

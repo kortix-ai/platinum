@@ -75,13 +75,13 @@ export function rejectValueFlag(args: Record<string, unknown>): void {
 }
 
 /** Hidden prompt on a TTY, stdin otherwise. Never an argument. */
-export async function readSecretValue(ctx: Ctx, label: string): Promise<string> {
+export async function readSecretValue(ctx: Ctx, command: string): Promise<string> {
   let value: string;
   if (process.stdin.isTTY) {
     if (ctx.noInput) {
       throw new CliError(
         'a secret value needs an interactive prompt or piped stdin',
-        'pipe it: printf %s "$TOKEN" | pt secret ' + label,
+        'pipe it: printf %s "$TOKEN" | pt ' + command,
       );
     }
     value = await promptHidden(paint.dim('value (not echoed): '));
@@ -152,7 +152,7 @@ const create = defineCommand({
       throw new CliError('--header must name at least one request header',
         'e.g. --header authorization — a secret with nowhere to land can never be spent');
     }
-    const value = await readSecretValue(ctx, 'create');
+    const value = await readSecretValue(ctx, 'secret create');
     const r = await call(() => sdk(ctx).secrets.create({
       name: String(args.name), value, allow,
       headers: headers.length ? headers : undefined,
@@ -283,7 +283,7 @@ const rotate = defineCommand({
   run: handler(async (ctx, args) => {
     rejectValueFlag(args);
     const id = await resolveSecretId(ctx, args.id);
-    const value = await readSecretValue(ctx, 'rotate');
+    const value = await readSecretValue(ctx, 'secret rotate');
     const r = await call(() => sdk(ctx).secrets.rotate(id, value));
     if (ctx.output !== 'table') return render(r, ctx.output);
     note(ctx, paint.green('✓') + ` rotated ${r.name} to generation ${r.current_gen}`);
