@@ -42,3 +42,23 @@ def cli_org_reads(ctx):
             if p.returncode != 1 or says not in p.stderr or p.stdout:
                 raise Fail(f"pt org {' '.join(args)} exited {p.returncode}: {p.stderr[:160]}")
     ctx.metric("cli_org_reads_worked", 2)
+
+
+@check("auth.cli_org_rename", "auth", kind="correctness", cost="destructive", needs=("user_token",))
+def cli_org_rename(ctx):
+    """pt org rename renames the key's organization and says which, and a mistyped line renames nothing. The old name is put back."""
+    with _cli() as cli:
+        was, new = _json(ctx, cli, "current"), f"giga-rename-{os.urandom(4).hex()}"
+        try:
+            p = _pt(ctx, cli, "rename", new, "-dry-run")
+            if p.returncode != 1 or _json(ctx, cli, "current") != was:
+                raise Fail(f"a mistyped rename exited {p.returncode}: {p.stderr[:160]}")
+            p = _pt(ctx, cli, "rename", new)
+            if p.returncode or f'"{was["name"]}" to "{new}" ({was["id"]})' not in p.stderr:
+                raise Fail(f"pt org rename exited {p.returncode}: {p.stderr[:160]}")
+            if _json(ctx, cli, "current") != {**was, "name": new}:
+                raise Fail("the new name is not read back, or something else changed")
+            ctx.metric("cli_org_renames", 1)
+        finally:
+            if _json(ctx, cli, "current")["name"] != was["name"]:
+                _pt(ctx, cli, "rename", was["name"])
