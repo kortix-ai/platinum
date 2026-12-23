@@ -310,6 +310,7 @@ A key acts in one organization. To use another, log in with `pt login --org <org
 | `pt billing limits [--limit USD] [--alert USD]` | Shows the limits, or sets the monthly limit and the alert. An empty value clears one |
 | `pt billing auto-topup [--threshold USD --target USD] [--off] [--yes]` | Shows auto top-up, turns it on after asking, or turns it off. When it is on, the card it shows may be charged with nobody there |
 | `pt billing packs` / `pt billing buy --pack <id>` / `pt billing buy --amount USD` | Lists credit packs / prints a link to a checkout page where a person pays. Charges nothing itself. Each run makes another link, and only the links that are paid are charged |
+| `pt billing checkout <cs_id>` | Shows whether that checkout was paid. `pt billing buy` prints the id. Every known state exits 0, so a script must look for state `granted` with `-o json` |
 | `pt audit list [--action prefix] [--actor id] [--status s] [--limit n]` | Lists audit-log events. Owners and admins only |
 | `pt regions` | Lists the regions you can pass to `--region` |
 

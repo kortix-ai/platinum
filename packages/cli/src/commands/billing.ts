@@ -338,6 +338,11 @@ function purchase(args: { amount?: string; pack?: string }): { amount_usd: numbe
   return args.pack !== undefined ? { pack_id: args.pack } : { amount_usd: chargeUsd('amount', args.amount!, '`pt billing packs` shows how much it can be') };
 }
 
+/** Whether a person can pay on this link at all. What is opened for them is held to more, below. */
+function isHttps(link: unknown): link is string {
+  try { return typeof link === 'string' && new URL(link).protocol === 'https:'; } catch { return false; }   // Node 18.0 has no URL.canParse
+}
+
 /** Whether a link is a checkout page that is safe to hand to the browser. Any other one is only printed. The origin alone
  *  is not enough: that of a `blob:` link is the one inside it. */
 function isCheckoutPage(link: unknown): link is string {
@@ -366,11 +371,36 @@ const buy = defineCommand({
   },
   run: handler(async (ctx, args) => {
     const r = await ctx.client.post('/v1/billing/checkout', purchase(args));
+    if (!isHttps(r?.url)) throw new CliError('the API answered without a link to a checkout page, so there is nothing to pay on', 'an unpaid checkout may already exist, and running this again starts another; `pt billing account` shows the balance');
     if (ctx.output !== 'table') render(r, ctx.output);
     else process.stdout.write(termSafe(r.url) + '\n');
     note(ctx, 'nothing is charged until someone pays on that page. A payment can be held for a check before its credit is added; `pt billing account` shows the balance');
+    const session = /\/(cs_\w+)/.exec(String(r.url))?.[1];   // the API gives the id only inside the link
+    if (session) note(ctx, `to see if it was paid and credited: pt billing checkout ${session}`);
     const person = process.stdin.isTTY && process.stdout.isTTY && !ctx.noInput && !process.env.CI && !process.env.SSH_CONNECTION;
     if (person && !noFlag(args, 'browser') && isCheckoutPage(r.url)) openQuietly(r.url);
+  }),
+});
+
+const CHECKOUT_SAYS: Record<string, string> = {
+  granted: 'paid, and the credits were added to the balance',
+  processing: 'Payment confirmed. Credit not confirmed yet. If it stays like this, contact support',
+  pending_async: 'the payment has not settled yet',
+  open: 'no payment was seen when this was last looked up, which can be a few seconds ago. If you just paid, ask again; if not, try the original link from `pt billing buy`',
+  expired: 'the link ran out before anyone paid, so nothing was charged',
+  unknown: 'the payment provider did not answer, so this says nothing about the payment; ask again',
+};
+const checkout = defineCommand({
+  meta: { name: 'checkout', description: 'Show whether a checkout from `pt billing buy` was paid. Every known state exits 0, also when nothing was paid: a script must look for state granted in -o json.' },
+  args: { ...GLOBAL_ARGS, session: { type: 'positional', required: true, description: 'Checkout session id (cs_…), printed by `pt billing buy`' } },
+  run: handler(async (ctx, args) => {
+    const id: string = args.session;   // the API's own grammar, which is longer than that of other ids
+    if (!/^cs_[A-Za-z0-9_]{8,250}$/.test(id)) throw new CliError('a checkout session id is cs_ and then letters, digits and _', '`pt billing buy` prints it, and it is in the link');
+    // resume_url lets anyone who has it open the checkout, so it stays out of the output.
+    const { resume_url: _link, ...r } = (await ctx.client.get(`/v1/billing/checkout-session/${id}`)) ?? {};
+    if (typeof r.state !== 'string' || !r.state) throw new CliError('the API answered without a state, so this says nothing about the payment', 'ask again');
+    render(r, ctx.output);
+    if (Object.hasOwn(CHECKOUT_SAYS, r.state)) note(ctx, CHECKOUT_SAYS[r.state]);
   }),
 });
 
@@ -378,6 +408,7 @@ const billingCommand = defineCommand({
   meta: { name: 'billing', description: 'View billing account, usage, ledger, invoices, and limits, and buy credits.' },
   subCommands: { account, usage, ledger, invoices, 'invoice-pdf': invoicePdf, limits, packs, buy },
 });
+Object.assign(billingCommand.subCommands!, { checkout });
 
 /** `billing` in the list of `pt`'s commands (../flags.ts). */
 export const billingListing = listing('billing', billingCommand);
