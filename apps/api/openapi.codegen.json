@@ -17425,20 +17425,32 @@
                     "slug": {
                       "type": "string"
                     },
+                    "previous_name": {
+                      "type": "string",
+                      "description": "The name this call replaced."
+                    },
                     "my_role": {
                       "type": "string",
-                      "enum": [
-                        "owner",
-                        "admin"
-                      ]
+                      "description": "Your role: `owner` or `admin`. A member with several roles has them separated by commas, such as `owner,admin`."
                     }
                   },
                   "required": [
                     "id",
                     "name",
+                    "previous_name",
                     "slug",
                     "my_role"
                   ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }
@@ -17447,6 +17459,16 @@
             "description": "Unauthorized"
           },
           "403": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
             "description": "OK",
             "content": {
               "application/json": {

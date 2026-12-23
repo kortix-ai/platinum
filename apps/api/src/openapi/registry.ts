@@ -4285,9 +4285,10 @@ RESPONSES['PATCH /v1/auth/orgs/current'] = {
     type: 'object',
     properties: {
       id: { type: 'string' }, name: { type: 'string' }, slug: { type: 'string' },
-      my_role: { type: 'string', enum: ['owner', 'admin'] },
+      previous_name: { type: 'string', description: 'The name this call replaced.' },
+      my_role: { type: 'string', description: 'Your role: `owner` or `admin`. A member with several roles has them separated by commas, such as `owner,admin`.' },
     },
-    required: ['id', 'name', 'slug', 'my_role'],
+    required: ['id', 'name', 'previous_name', 'slug', 'my_role'],
   },
-  '403': ref('ApiError'), '410': ref('ApiError'),
+  '400': ref('ApiError'), '403': ref('ApiError'), '404': ref('ApiError'), '410': ref('ApiError'),
 };

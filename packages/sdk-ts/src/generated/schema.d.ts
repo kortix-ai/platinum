@@ -10986,9 +10986,20 @@ export interface operations {
                         id: string;
                         name: string;
                         slug: string;
-                        /** @enum {string} */
-                        my_role: "owner" | "admin";
+                        /** @description The name this call replaced. */
+                        previous_name: string;
+                        /** @description Your role: `owner` or `admin`. A member with several roles has them separated by commas, such as `owner,admin`. */
+                        my_role: string;
                     };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -11000,6 +11011,15 @@ export interface operations {
             };
             /** @description OK */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
