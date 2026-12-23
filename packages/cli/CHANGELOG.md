@@ -37,6 +37,10 @@
   on a terminal (not on Windows). It charges nothing itself. `pt billing packs` lists the packs.
 
 ### Fixed
+- A sandbox name is refused while a region does not answer, because the sandbox meant may be there. It could resolve to
+  another sandbox of the same name. The same goes for an organization with more than 5,000 sandboxes, where the search
+  stops before the end, and for a list that keeps changing during the search or that
+  the API does not give to its end. Ids work as before.
 - `-o yaml` writes control characters as escapes. A name with a terminal sequence in it used to reach the terminal as it was.
 - `-o yaml` quotes a string that YAML would read as something else, such as an empty one, `true` or `001`.
 - `pt billing` refuses a flag or word it does not know. `pt billing limits --limt 100` used to drop it and carry on.
