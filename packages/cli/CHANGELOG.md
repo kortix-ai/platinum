@@ -46,6 +46,7 @@
   A link that an earlier version started is replaced by the next `pt box attach`; until then `--status` shows `running: null`
   for it, and `--stop` stops it.
 - `pt box link` ends when its box is deleted. It used to ask for the box forever, and nothing could stop it.
+  It connects again after a refused connection, such as a 502. On Node it used to stop trying.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.

@@ -1,15 +1,25 @@
 // Which link serves which box: two profiles can each have a box called `main`, and links of earlier versions are known
-// by that name only.
-import { afterEach, beforeEach, expect, test } from 'bun:test';
+// by that name only. The link runs as users run it, built and on Node: its WebSocket library behaves differently on Bun.
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connect, createServer } from 'node:net';
 import { ApiError } from '../src/client';
-import { boxGone, ensureLinkDaemon, links, pidFile, stopLink } from '../src/commands/box/link/daemon';
+import { boxGone, ensureLinkDaemon, linkOf, links, pidFile, stopLink } from '../src/commands/box/link/daemon';
 
-const MAIN = join(import.meta.dir, '../src/main.ts');
+const pkg = join(import.meta.dir, '..');
+let dist = '', MAIN = '';
+beforeAll(() => {
+  mkdirSync(join(pkg, 'node_modules'), { recursive: true });
+  dist = mkdtempSync(join(pkg, 'node_modules', '.link-test-'));   // in the package, where the build finds its dependencies
+  const r = spawnSync(process.execPath, ['x', 'tsup', '--out-dir', dist], { cwd: pkg, env: { ...process.env, PT_CLI_BUILD: 'internal' }, encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(`tsup failed (${r.status}): ${r.stdout}\n${r.stderr}`);
+  MAIN = join(dist, 'pt.js');
+}, 120_000);
+afterAll(() => { if (dist) rmSync(dist, { recursive: true, force: true }); });
+
 let home: string, cfg: string, a: ReturnType<typeof api>, b: ReturnType<typeof api>;
 const started: ChildProcess[] = [];
 let background: number | undefined;
@@ -18,17 +28,21 @@ let background: number | undefined;
 let answer: (() => Response) | undefined, reads = 0;
 /** The port the box listens on. Without one, the link never gets further than preparing the box. */
 let boxPort: number | undefined;
+/** The box's state, what a start of it answers first, and what the first WebSocket handshakes answer. */
+let state = 'running', starts: (() => Response)[] = [], handshakes: number[] = [];
 
 /** An API with one box called main, and the box's link agent. */
 const api = (id: string) => Bun.serve<string>({
   port: 0,
   websocket: { open: (ws) => { if (ws.data === '/ports') ws.send(JSON.stringify([boxPort])); }, message() {} },
   fetch: (req, server): Response | undefined => {
-    const box = { id, name: 'box-main', state: 'running', cpu: 1, ram_mb: 1024, disk_gb: 10, metadata: {} };
+    const box = { id, name: 'box-main', state, cpu: 1, ram_mb: 1024, disk_gb: 10, metadata: {} };
     const path = new URL(req.url).pathname;
     if (path === '/v1/auth/me') return Response.json({ orgId: 'org_1', features: { ptxpEnabled: true } });
     if (path === '/v1/sandboxes') return Response.json({ data: [box] });
     if (path === `/v1/sandboxes/${id}`) { reads++; return answer?.() ?? Response.json(box); }
+    if (path === `/v1/sandboxes/${id}/start` && !answer) { const no = starts.shift(); if (!no) state = 'running'; return no?.() ?? Response.json(box); }
+    if (['/ports', '/link'].includes(path) && handshakes.length) return new Response('', { status: handshakes.shift() });
     if (boxPort && !answer) {
       if (path === `/v1/sandboxes/${id}/exec`) return Response.json({ exit_code: 0, stdout: '', stderr: '' });
       if (path === `/v1/sandboxes/${id}/expose`) return Response.json({ url: `http://127.0.0.1:${server.port}`, token: 't' });
@@ -42,7 +56,7 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'pt-link-running-'));
   cfg = join(home, '.config', 'platinum');
   mkdirSync(cfg, { recursive: true });
-  answer = undefined; boxPort = undefined; reads = 0;
+  answer = undefined; boxPort = undefined; reads = 0; state = 'running'; starts = []; handshakes = [];
   a = api('sbx_a'); b = api('sbx_b');
 });
 afterEach(() => {
@@ -58,7 +72,7 @@ const env = (s: { port?: number }) => {
   return { ...rest, HOME: home, PLATINUM_API_KEY: 'pt_live_test', PLATINUM_API_URL: `http://127.0.0.1:${s.port}` };
 };
 async function link(s: { port?: number }, ...args: string[]) {
-  const p = Bun.spawn([process.execPath, MAIN, 'box', 'link', 'main', ...args], { env: env(s), stdout: 'pipe', stderr: 'pipe' });
+  const p = Bun.spawn(['node', MAIN, 'box', 'link', 'main', ...args], { env: env(s), stdout: 'pipe', stderr: 'pipe' });
   const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { out, err };
 }
@@ -67,7 +81,7 @@ const gone = async (p: ChildProcess) => { for (let i = 0; i < 100 && p.exitCode 
 const pids = () => readdirSync(cfg).filter((f) => f.endsWith('.pid')).map((f) => Number(readFileSync(join(cfg, f), 'utf8')));
 
 async function start(s: { port?: number }): Promise<ChildProcess> {
-  const p = spawn(process.execPath, [MAIN, 'box', 'link', 'main'], { env: env(s), stdio: 'ignore' });
+  const p = spawn('node', [MAIN, 'box', 'link', 'main'], { env: env(s), stdio: 'ignore' });
   started.push(p);
   for (let i = 0; i < 200 && !pids().includes(p.pid!); i++) await Bun.sleep(50);
   expect(pids()).toContain(p.pid!);
@@ -142,11 +156,12 @@ test('a process that took over the number is not a link and is left alone', asyn
 
 test('a process that took over the number of a link of this version is not one either', async () => {
   const file = pidFile(`http://127.0.0.1:${a.port}`, 'sbx_a').split('/').pop()!;
-  for (const args of [['something', 'else'], ['box', 'link', 'sbx_other']]) {
+  for (const args of [['something', 'else'], ['box', 'link', 'sbx_other'], ['box', 'link', 'other'], ['link', 'other', '--daemon']]) {
     const other = recorded(file, ...args);
     expect({ args, running: await running(a) }).toEqual({ args, running: false });
     expect((await link(a, '--stop')).err).toContain('no link running');
     expect(await Promise.race([gone(other), Bun.sleep(300)])).toBeUndefined();
+    expect(existsSync(join(cfg, file))).toBe(false);
   }
   await start(a);   // and it keeps no link from starting
 }, 60_000);
@@ -200,4 +215,40 @@ test('only the API saying that this box is gone counts as deleted', () => {
     new ApiError(404, 'x', 'sandbox_not_found', undefined, '/v1/sandboxes/sbx_b'), new ApiError(404, 'x', 'not_found', undefined, path), new ApiError(404, 'x', undefined, undefined, path),
     new ApiError(401, 'x', 'unauthorized', undefined, path), new ApiError(403, 'x', 'forbidden', undefined, path), new ApiError(503, 'x', 'sandbox_not_found', undefined, path), new ApiError(0, 'x', 'network'), new Error('sandbox_not_found'),
   ]) expect(boxGone(e, 'sbx_a')).toBe(false);
+});
+
+const opens = async (port: number) => { for (let i = 0; i < 300 && !(await open(port)); i++) await Bun.sleep(50); return open(port); };
+
+for (const status of [404, 502, 503]) test(`a link connects again after a handshake answered with ${status}`, async () => {
+  boxPort = await freePort();
+  handshakes = [status, status, status];
+  const p = await start(a);
+  expect(await opens(boxPort)).toBe(true);
+  expect(p.exitCode).toBeNull();
+}, 60_000);
+
+test('a box that does not start at once does not end its link', async () => {
+  boxPort = await freePort(); state = 'stopped'; starts = [refuse(503, 'unavailable'), refuse(503, 'unavailable')];
+  const p = await start(a);
+  expect(await opens(boxPort)).toBe(true);
+  expect(p.exitCode).toBeNull();
+}, 60_000);
+
+test('a box deleted before its link first wakes it ends the link and its record', async () => {
+  state = 'stopped'; answer = refuse(404, 'sandbox_not_found');
+  const p = spawn('node', [MAIN, 'box', 'link', 'main'], { env: env(a), stdio: 'ignore' });
+  started.push(p);
+  await gone(p);
+  expect(p.exitCode).toBe(0);
+  expect(pids()).toEqual([]);
+}, 60_000);
+
+test('the command lines that are links, and the box each is for', () => {
+  for (const [cmd, by, box] of [
+    ['node /usr/bin/pt box link sbx_a1', 'id', 'sbx_a1'], ['node /usr/bin/pt box link --profile side sbx_a1', 'id', 'sbx_a1'],
+    ['node /usr/bin/pt box link main', 'name', 'main'], ['/usr/bin/node /home/me/ptxp/dist/pt.js box link main', 'name', 'main'], ['node pt box link', 'name', ''],
+    ['node pt box link --profile side -o json', 'name', ''], ['node pt box link --profile=side main --allow-write', 'name', 'main'],
+    ['/usr/local/bin/ptxp link main --daemon', 'ptxp', 'main'], ['ptxp --profile side link main', 'ptxp', 'main'],
+  ] as const) expect({ cmd, ...linkOf(cmd) }).toEqual({ cmd, by, box });
+  for (const cmd of ['vim link main', 'node pt box link-agent', 'node pt box attach main', 'npm link main', '']) expect({ cmd, link: linkOf(cmd) }).toEqual({ cmd, link: undefined });
 });
