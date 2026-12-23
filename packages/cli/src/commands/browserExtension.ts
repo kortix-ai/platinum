@@ -18,7 +18,7 @@ const COLS: Column[] = [
 ];
 const EXTENSION_ID = { type: 'positional', required: true, description: 'Extension id (bex_…)' } as const;
 const MAX_BYTES = 10 * 1024 * 1024;   // the API's EXTENSION_MAX_BYTES
-const CRX_HEADER_MAX = 64 * 1024;
+const CRX_HEADER_MAX = 512 * 1024;   // CRX_HEADER_MAX_BYTES
 
 /** Whether these bytes have the outline of a zip: its first entry at the start, and a directory's end record where the
  *  API looks for one. The API reads the rest. */
@@ -27,7 +27,7 @@ function zipShaped(b: Buffer): boolean {
   for (let i = b.length - 22; i >= Math.max(4, b.length - 22 - 0xffff); i--) if (b.readUInt32LE(i) === 0x06054b50) return true;
   return false;
 }
-/** A CRX is a header (version 2: a key and a signature, 3: one block of at most 64 KiB) with a zip after it. */
+/** A CRX is a header (version 2: a key and a signature, 3: one block of at most 512 KiB) with a zip after it. */
 function extensionShaped(b: Buffer): boolean {
   if (b.length < 16 || b.toString('latin1', 0, 4) !== 'Cr24') return zipShaped(b);
   const version = b.readUInt32LE(4), len = b.readUInt32LE(8);

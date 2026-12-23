@@ -101,7 +101,7 @@ describe('pt browser extension', () => {
     const taken: [string, Uint8Array][] = [['v3.crx', crxOf(3, [5], Buffer.concat([Buffer.alloc(5), ZIP]))], ['v2.crx', crxOf(2, [3, 4], Buffer.concat([Buffer.alloc(7), ZIP]))]];
     const shapeless: [string, Uint8Array | string][] = [
       ['pkg.zip', 'PKG_CONFIG_PATH=/usr/lib/pkgconfig and more text'], ['cut.zip', zipOf(400).subarray(0, 300)], ['end.zip', zipOf(40).subarray(18)], ['four.crx', 'Cr24'],
-      ['v4.crx', crxOf(4, [0], ZIP)], ['long.crx', crxOf(3, [0xffffffff], ZIP)], ['nozip.crx', crxOf(3, [5], Buffer.alloc(60))], ['wide.crx', crxOf(3, [65537], Buffer.concat([Buffer.alloc(65537), ZIP]))],
+      ['v4.crx', crxOf(4, [0], ZIP)], ['long.crx', crxOf(3, [0xffffffff], ZIP)], ['nozip.crx', crxOf(3, [5], Buffer.alloc(60))], ['wide.crx', crxOf(3, [524289], Buffer.concat([Buffer.alloc(524289), ZIP]))],
     ];
     for (const [name, data] of [...taken, ...shapeless]) writeFileSync(at(name), data);
     const refused: [string, string][] = [
