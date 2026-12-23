@@ -34,6 +34,7 @@
   the release's SHA256SUMS.
 
 ### Fixed
+- `-o yaml` writes control characters as escapes. A name with a terminal sequence in it used to reach the terminal as it was.
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.

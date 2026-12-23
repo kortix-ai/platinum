@@ -87,14 +87,20 @@ function toYaml(data: unknown, indent = 0): string {
     const entries = Object.entries(data as object);
     if (!entries.length) return pre + '{}';
     return entries.map(([k, v]) => {
-      if (v && typeof v === 'object') return `${pre}${k}:\n${toYaml(v, indent + 1)}`;
-      return `${pre}${k}: ${scalar(v)}`;
+      if (v && typeof v === 'object') return `${pre}${scalar(k)}:\n${toYaml(v, indent + 1)}`;
+      return `${pre}${scalar(k)}: ${scalar(v)}`;
     }).join('\n');
   }
   return pre + scalar(data);
 }
 function scalar(v: unknown): string {
   if (v === null || v === undefined) return 'null';
-  if (typeof v === 'string') return /[:#\n]|^\s|\s$/.test(v) ? JSON.stringify(v) : v;
+  // Control and format characters are written as escapes: raw, they act in the terminal (termSafe), and YAML allows
+  // most of them only escaped. JSON.stringify leaves DEL, C1 and the format characters as they are.
+  if (typeof v === 'string') return /[:#\p{Cc}\p{Cf}]|^\s|\s$/u.test(v) ? JSON.stringify(v).replace(/[\p{Cc}\p{Cf}]/gu, yamlEscape) : v;
   return String(v);
+}
+function yamlEscape(ch: string): string {
+  const hex = ch.codePointAt(0)!.toString(16);
+  return hex.length > 4 ? `\\U${hex.padStart(8, '0')}` : `\\u${hex.padStart(4, '0')}`;
 }
