@@ -184,9 +184,8 @@ describe('pt browser credential', () => {
     for (let i = 0; i < lines.length; i += 12) got.push(...await Promise.all(lines.slice(i, i + 12).map(async (words) => { const r = await any([...words, ...(words.includes('--debug') ? [] : ['--debug'])]); return [words, r.code, r.all.includes(said), r.all.includes('DUMMY')]; })));
     expect(got).toEqual(lines.map((words) => [words, 1, true, false]));
     // A flag that is nothing like one of these: its value is not taken for a command, and so is not repeated either.
-    for (const words of [['browser', '--zzz', 'DUMMY', 'credential', 'update', 'shop', '--help'], ['browser', 'credential', '--zzz', 'DUMMY', 'update', 'shop', '--help']]) {
-      const r = await any(words);
-      expect([r.code, r.all.includes('wrong place'), r.all.includes('DUMMY')]).toEqual([1, true, false]);
+    for (const words of [['browser', '--zzz', 'DUMMY', 'credential', 'update', 'shop'], ['browser', 'credential', '--zzz', 'DUMMY', 'update', 'shop'], ['browser', 'credential', 'update', 'shop', '--zzz', 'DUMMY']]) {
+      for (const help of [[], ['--help']]) expect((await any([...words, ...help])).all).not.toContain('DUMMY');
     }
     expect(seen).toEqual([]);
   }, 60_000);

@@ -30,8 +30,8 @@ export function readBrowser(words: string[], others: string[]): Typed | null {
   });
   if (!words.some((w) => Object.hasOwn(STRICT, w))) return null;
   const t = readStrict(words, 'browser', top, others);
-  // A word after a flag that is not known can be that flag's value, and not a command: it is not repeated.
-  if (t?.badToken !== undefined && line.slice(line.indexOf('browser') + 1, line.indexOf(t.badToken)).some((w) => w.startsWith('-'))) {
+  // A word after a flag in front of the command can be that flag's value, and citty would repeat it as an unknown command.
+  if (t?.path.length === 2 && /^-(?!h$|-help$)/.test(line[line.indexOf('browser') + 1] ?? '')) {
     throw new CliError('a flag is in the wrong place', 'flags go after the command: pt browser COMMAND …');
   }
   return t && t.path.length > 2 ? t : null;
