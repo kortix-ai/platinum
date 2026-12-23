@@ -2,7 +2,8 @@
 
 Enrolment is the control plane's PT_RAILPACK_TRIAL_APPS, a list of app ids. No API sets it, so a check cannot enrol
 an app it makes. apps.railpack_not_enrolled runs wherever Apps can be turned on. apps.railpack_enrolled needs an app
-of this org that is in the list, named by meta.railpack_app, and Skips on a target that names none.
+of this org that is in the list, named by meta.railpack_app, and Skips on a target that names none. It changes that
+app's source, so it takes only one made for it: its slug starts with giga-railpack.
 """
 import os
 
@@ -58,6 +59,8 @@ def railpack_enrolled(ctx):
         raise Skip("no app of this org is enrolled here (meta.railpack_app): the Railpack path was not checked")
     with apps_on(ctx) as apps:
         app = apps.call("GET", f"/{me}")
+        if not app["slug"].startswith("giga-railpack"):
+            raise Fail(f"meta.railpack_app is {app['slug']!r}, not an app made for this check: nothing was changed")
 
         def deploy(name):
             """A release of the fixture `name`; an edit of the source may have queued one already."""
