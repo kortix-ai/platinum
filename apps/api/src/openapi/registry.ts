@@ -3258,8 +3258,30 @@ export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
   'GET /v1/browsers/profiles/{id}/archive': { '200': 'application/zstd' },
 };
 
+/** A list over several regions (regionFanout.ts mergeRows) names those missing from it, in its body and in a header. */
+const mergedRegions = (what: string): JSON => ({
+  type: 'object',
+  description: 'Present when other regions were asked (an organization enabled for several regions, or ?regions=all): '
+    + 'rows, total and has_more then cover every region that answered. A region in `unavailable` gave no usable answer, so its '
+    + `${what} are missing from this page; the x-pt-unavailable-regions header names the same regions.`,
+  properties: {
+    asked: { type: 'array', items: { type: 'string' }, description: 'The other regions asked, besides the one that served the request.' },
+    unavailable: {
+      type: 'array',
+      items: { type: 'object', properties: { region: { type: 'string' }, error: { type: 'string' } }, required: ['region', 'error'] },
+    },
+  },
+  required: ['asked', 'unavailable'],
+});
+const UNAVAILABLE_REGIONS: Record<string, JSON> = { 'x-pt-unavailable-regions': {
+  schema: { type: 'string' },
+  description: 'The regions missing from this list, comma-separated. Absent when every region asked gave a usable answer.',
+} };
+
 /** A response's other media types (a query parameter picks one) and its headers. */
-export const RESPONSE_ALSO: Record<string, Record<string, { content: Record<string, { schema: JSON }>; headers: Record<string, JSON> }>> = {
+export const RESPONSE_ALSO: Record<string, Record<string, { content?: Record<string, { schema: JSON }>; headers: Record<string, JSON> }>> = {
+  'GET /v1/browsers': { '200': { headers: UNAVAILABLE_REGIONS } },
+  'GET /v1/sandboxes': { '200': { headers: UNAVAILABLE_REGIONS } },
   'GET /v1/runners/jobs/{id}/logs': { '200': {
     content: { 'text/plain': { schema: { type: 'string', description: 'With `format=text`: the bare log.' } } },
     headers: {
@@ -3281,20 +3303,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       type: 'object',
       properties: {
         rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' },
-        regions: {
-          type: 'object',
-          description: 'Present when other regions were asked (an organization enabled for several regions, or ?regions=all): '
-            + 'rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its '
-            + 'browsers are missing from this page; the x-pt-unavailable-regions header names the same regions.',
-          properties: {
-            asked: { type: 'array', items: { type: 'string' }, description: 'The other regions asked, besides the one that served the request.' },
-            unavailable: {
-              type: 'array',
-              items: { type: 'object', properties: { region: { type: 'string' }, error: { type: 'string' } }, required: ['region', 'error'] },
-            },
-          },
-          required: ['asked', 'unavailable'],
-        },
+        regions: mergedRegions('browsers'),
       },
       required: ['rows', 'total', 'has_more'],
     },
@@ -3560,16 +3569,21 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/sandboxes/{id}/fork': { '201': ref('SandboxForkResult') },
   'GET /v1/sandboxes': {
     '200': {
-      type: 'object',
-      properties: {
-        rows: { type: 'array', items: ref('SandboxState') },
-        total: { type: 'integer' },
-        offset: { type: 'integer' },
-        limit: { type: 'integer' },
-        has_more: { type: 'boolean' },
-      },
-      required: ['rows', 'total'],
+      oneOf: [{
+        type: 'object',
+        description: 'With `paginated=true`.',
+        properties: {
+          rows: { type: 'array', items: ref('SandboxState') },
+          total: { type: 'integer' },
+          offset: { type: 'integer' },
+          limit: { type: 'integer' },
+          has_more: { type: 'boolean' },
+          regions: mergedRegions('sandboxes'),
+        },
+        required: ['rows', 'total'],
+      }, { type: 'array', description: 'Without `paginated`: the rows alone. Only the x-pt-unavailable-regions header says that a region is missing.', items: ref('SandboxState') }],
     },
+    '400': ref('ApiError'),
   },
   'POST /v1/apps/{id}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
@@ -4177,6 +4191,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   ],
   'GET /v1/sandboxes': [
     q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'), q('worker'),
+    q('name', 'string', false, { minLength: 1, maxLength: 63, description: 'Only sandboxes of exactly this name (case-sensitive): at most one per region. Deleted sandboxes are not listed. Blank, longer or given twice: 400 invalid_name.' }),
   ],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
   'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), putFileMode, putFileStream],
@@ -4315,3 +4330,14 @@ RESPONSES['PATCH /v1/auth/orgs/current'] = {
   },
   '400': ref('ApiError'), '403': ref('ApiError'), '404': ref('ApiError'), '410': ref('ApiError'),
 };
+
+/** The documented responses of "METHOD path", for the live document and the committed codegen spec alike. */
+export function documentedResponses(key: string): Record<string, unknown> {
+  const registered = RESPONSES[key];
+  if (!registered) return { '200': { description: 'OK' } };
+  return Object.fromEntries(Object.entries(registered).map(([status, schema]) => {
+    const also = RESPONSE_ALSO[key]?.[status];
+    const mediaType = RESPONSE_MEDIA_TYPES[key]?.[status] ?? 'application/json';
+    return [status, { description: 'OK', ...(also ? { headers: also.headers } : {}), content: { [mediaType]: { schema }, ...also?.content } }];
+  }));
+}

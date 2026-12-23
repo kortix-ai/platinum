@@ -7558,6 +7558,8 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /** @description The regions missing from this list, comma-separated. Absent when every region asked gave a usable answer. */
+                    "x-pt-unavailable-regions"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -7565,7 +7567,7 @@ export interface operations {
                         rows: components["schemas"]["Browser"][];
                         total: number;
                         has_more: boolean;
-                        /** @description Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its browsers are missing from this page; the x-pt-unavailable-regions header names the same regions. */
+                        /** @description Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` gave no usable answer, so its browsers are missing from this page; the x-pt-unavailable-regions header names the same regions. */
                         regions?: {
                             /** @description The other regions asked, besides the one that served the request. */
                             asked: string[];
@@ -8778,6 +8780,7 @@ export interface operations {
                 state?: string;
                 runtime?: string;
                 worker?: string;
+                name?: string;
             };
             header?: never;
             path?: never;
@@ -8788,6 +8791,8 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /** @description The regions missing from this list, comma-separated. Absent when every region asked gave a usable answer. */
+                    "x-pt-unavailable-regions"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -8797,7 +8802,25 @@ export interface operations {
                         offset?: number;
                         limit?: number;
                         has_more?: boolean;
-                    };
+                        /** @description Present when other regions were asked (an organization enabled for several regions, or ?regions=all): rows, total and has_more then cover every region that answered. A region in `unavailable` gave no usable answer, so its sandboxes are missing from this page; the x-pt-unavailable-regions header names the same regions. */
+                        regions?: {
+                            /** @description The other regions asked, besides the one that served the request. */
+                            asked: string[];
+                            unavailable: {
+                                region: string;
+                                error: string;
+                            }[];
+                        };
+                    } | components["schemas"]["SandboxState"][];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */

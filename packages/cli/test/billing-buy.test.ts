@@ -11,7 +11,7 @@ const PACKS = {
   custom: { enabled: true, min_usd: 5, max_usd: 1000 },
 };
 let server: ReturnType<typeof Bun.serve>;
-let seen: unknown[] = [], dir = '', link = LINK;
+let seen: unknown[] = [], dir = '', link: unknown = LINK, state: unknown;
 
 beforeAll(() => {
   // A browser that writes down what it was asked to open.
@@ -26,6 +26,10 @@ beforeAll(() => {
     const body = req.method === 'POST' ? await req.json() : undefined;
     seen.push([req.method, p, ...(body ? [body] : [])]);
     if (p === '/v1/billing/credit-packs') return Response.json(PACKS);
+    const session = p.split('/checkout-session/')[1];
+    if (session === 'cs_test_stateless') return Response.json(state);
+    if (session === 'cs_test_other') return Response.json({ error: 'unknown checkout session', code: 'not_found' }, { status: 404 });
+    if (session) return Response.json({ state: session.slice('cs_test_'.length), ...(session.endsWith('open') ? { resume_url: LINK } : {}) });
     if (body?.pack_id === 'nope') return Response.json({ error: "unknown credit pack 'nope'", code: 'bad_request' }, { status: 400 });
     return Response.json({ url: link, order_id: 'ord_1' });
   } });
@@ -35,7 +39,7 @@ beforeEach(() => { seen = []; link = LINK; });
 
 const env = (opened: string) => {
   const { CI: _, SSH_CONNECTION: __, ...rest } = process.env;
-  return { ...rest, PATH: `${dir}:${process.env.PATH}`, OPENED: join(dir, opened), PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_API_URL: `http://127.0.0.1:${server.port}` };
+  return { ...rest, PATH: `${dir}:${process.env.PATH}`, OPENED: join(dir, opened), PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', NODE_ENV: 'production', PLATINUM_API_URL: `http://127.0.0.1:${server.port}` };
 };
 async function pt(...args: string[]) {
   const p = Bun.spawn([process.execPath, MAIN, 'billing', ...args], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: env('piped') });
@@ -75,8 +79,8 @@ test('on a terminal buy opens the page, unless --no-browser, --no-input or CI sa
 }, 30_000);
 
 test('a link that is not a checkout page is printed, safe for a terminal, and never opened', async () => {
-  const links = ['https://pay.test/c/pay/cs_test_a1B2c3D4', 'http://checkout.stripe.com/c/pay/x', 'https://checkout.stripe.com.evil.test/c', 'https://checkout.stripe.com@evil.test/c',
-    'https://user:pw@checkout.stripe.com/c', 'https://checkout.stripe.com:8443/c', 'https://checkout.stripe.com/c\u001b]0;x\u0007', 'https://checkout.stripe.com/\nc', 'file:///etc/passwd', 'blob:https://checkout.stripe.com/c', '-a', ''];
+  const links = ['https://pay.test/c/pay/cs_test_a1B2c3D4', 'https://checkout.stripe.com.evil.test/c', 'https://checkout.stripe.com@evil.test/c',
+    'https://user:pw@checkout.stripe.com/c', 'https://checkout.stripe.com:8443/c', 'https://checkout.stripe.com/c\u001b]0;x\u0007', 'https://checkout.stripe.com/\nc'];
   for (const [i, l] of links.entries()) {
     link = l;
     const said = await onTerminal(`other-${i}`, []);
@@ -85,6 +89,21 @@ test('a link that is not a checkout page is printed, safe for a terminal, and ne
   await Bun.sleep(300);
   expect(links.map((_, i) => existsSync(join(dir, `other-${i}`)))).toEqual(links.map(() => false));
 }, 60_000);
+
+test('buy keeps the link on a Node that has no URL.canParse, as 18.0 has not', async () => {
+  const preload = join(dir, 'old-node.cjs');
+  writeFileSync(preload, 'delete URL.canParse; if (URL.canParse) throw new Error("still there");');
+  const p = Bun.spawn([process.execPath, '--preload', preload, MAIN, 'billing', 'buy', '--pack', 'starter'], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: env('old-node') });
+  expect([await new Response(p.stdout).text(), await p.exited]).toEqual([LINK + '\n', 0]);
+}, 30_000);
+
+test('an answer without a link is an error, not a link to print', async () => {
+  for (const l of [undefined, null, '', '-a', 7, 'http://checkout.stripe.com/c/pay/x', 'file:///etc/passwd', 'blob:https://checkout.stripe.com/c']) for (const format of ['table', 'json']) {
+    link = l;
+    const r = await pt('buy', '--pack', 'starter', '-o', format);
+    expect([l, format, r.code, r.out, r.err]).toEqual([l, format, 1, '', '✗ the API answered without a link to a checkout page, so there is nothing to pay on\n  → an unpaid checkout may already exist, and running this again starts another; `pt billing account` shows the balance\n']);
+  }
+}, 30_000);
 
 test('when no browser starts, the link is on stdout once and nothing else is said about it', async () => {
   const said = await onTerminal('none', [], { PATH: '/nonexistent' }, Bun.which('python3')!);
@@ -100,4 +119,30 @@ test('a purchase that is not clear, or a line with anything extra, asks for no p
   expect((await pt('buy', '--amount', '1e2')).err).toBe('✗ --amount must be US dollars above 0 in plain digits, with at most 2 decimals, e.g. 50 or 12.50\n  → `pt billing packs` shows how much it can be\n');
   const r = await pt('buy', '--pack', 'nope');
   expect([r.code, r.err.includes("(400) unknown credit pack 'nope' [bad_request]")]).toEqual([1, true]);
+}, 30_000);
+
+test('buy names the session, and checkout says what its state means for the money', async () => {
+  expect((await pt('buy', '--pack', 'starter')).err).toContain('pt billing checkout cs_test_a1B2c3D4\n');
+  seen = [];
+  for (const [state, says] of [['granted', 'credits were added'], ['processing', 'Payment confirmed. Credit not confirmed yet. If it stays like this, contact support'], ['pending_async', 'has not settled yet'], ['open', 'If you just paid, ask again'], ['expired', 'nothing was charged'], ['unknown', 'says nothing about the payment'], ['constructor', '']] as const) {
+    const r = await pt('checkout', `cs_test_${state}`, '-o', 'json');
+    expect([r.code, JSON.parse(r.out).state, r.err.includes(says), r.err === '']).toEqual([0, state, true, says === '']);
+    expect(r.out + r.err).not.toContain(LINK);
+  }
+  expect(seen[0]).toEqual(['GET', '/v1/billing/checkout-session/cs_test_granted']);
+  expect((await pt('checkout', 'cs_test_open')).err).toMatch(/try the original link/);
+  for (state of [{}, { state: null }, { state: '' }, null]) {
+    const r = await pt('checkout', 'cs_test_stateless');
+    expect([state, r.code, r.out, r.err.includes('without a state')]).toEqual([state, 1, '', true]);
+  }
+  const help = await pt('checkout', '--help');
+  expect(help.out + help.err).toContain('state granted');
+  const long = 'cs_live_' + 'a1'.repeat(122);   // 252 characters; other ids stop at 128
+  expect((await pt('checkout', long)).code).toBe(0);
+  expect(seen.at(-1)).toEqual(['GET', `/v1/billing/checkout-session/${long}`]);
+  const other = await pt('checkout', 'cs_test_other');
+  expect([other.code, other.err.includes('(404) unknown checkout session [not_found]')]).toEqual([1, true]);
+  seen = [];
+  for (const line of [['ord_1'], ['cs_test/../../account'], ['cs_test-open'], ['cs_short'], [`cs_${'a'.repeat(251)}`], [], ['cs_test_open', 'cs_test_granted'], ['cs_test_open', '--wait']]) expect((await pt('checkout', ...line)).code).toBe(1);
+  expect(seen).toEqual([]);
 }, 30_000);
