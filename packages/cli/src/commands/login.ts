@@ -48,6 +48,8 @@ function loopbackLogin(ctx: Ctx, dash: string, org?: string): Promise<string> {
       else done(() => reject(new CliError('login callback failed (state mismatch)')));
     });
 
+    // A browser keeps connections open, some without ever using them. They do not keep the command running once it is done.
+    server.on('connection', (socket) => socket.unref());
     server.on('error', (e) => done(() => reject(new CliError(`could not start local login server: ${e.message}`))));
     server.listen(0, '127.0.0.1', () => {
       const port = (server.address() as { port: number }).port;
