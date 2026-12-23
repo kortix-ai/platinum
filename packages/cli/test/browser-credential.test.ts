@@ -91,6 +91,7 @@ describe('pt browser credential', () => {
       [['create', 'shop'], 'DUMMY', '--origin is missing'], [[...create, '--user', 'DUMMY'], 'DUMMY', 'unknown flag --user'], [[...create, '--username', 'a', '--username', 'DUMMY'], 'DUMMY', 'more than once'],
       [['rm', 'shop', '-dry-run'], '', 'unknown flag -d'], [['rm', 'shop', '--dry-run'], '', 'unknown flag --dry-run'], [['rm', 'shop', 'shop2'], '', 'too many words'], [['rm', 'shop', '-o', 'xml'], '', 'not table, json or yaml'],
       [['update', 'shop', '--clear-totp=maybe'], '', '--clear-totp is on or off'], [['update', 'shop', '--clear-login'], '', 'unknown flag --clear-login'],
+      [['list', '--limit', '0x10'], '', '--limit must be a whole number'], [['list', '--limt', '5'], '', 'unknown flag --limt'],
       [['update', 'shop'], 'DUMMY', 'nothing to update'], [['update', 'shop', '--totp', '--clear-totp'], 'DUMMY', 'cannot be used together'],
     ];
     const got = await Promise.all(refused.map(async ([args, stdin, says]) => {

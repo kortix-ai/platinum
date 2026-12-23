@@ -9,7 +9,7 @@ import type { BrowserCredentialUpdateOptions } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, note, sdk, viaSdk } from '../util';
 import { CliError, type Ctx } from '../context';
 import { render, paint, type Column } from '../output';
-import { listArg, morePages } from './browser';
+import { listArg, morePages, pageQuery } from './browser';
 import { readSecretValue } from './secret';
 
 const COLS: Column[] = [
@@ -72,7 +72,7 @@ const list = defineCommand({
   meta: { name: 'list', description: 'List saved logins, newest first.' },
   args: { ...GLOBAL_ARGS, limit: { type: 'string', description: 'Page size (1-200, default 50)' }, offset: { type: 'string', description: 'Rows to skip' } },
   run: handler(async (ctx, args) => {
-    const r = await viaSdk(() => sdk(ctx).browsers.credentials.list({ limit: args.limit, offset: args.offset }));
+    const r = await viaSdk(() => sdk(ctx).browsers.credentials.list(pageQuery(args)));
     render(ctx.output === 'table' ? r.rows : r, ctx.output, COLS);
     morePages(ctx, r, args.offset);
   }),

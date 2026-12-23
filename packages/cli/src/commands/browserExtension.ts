@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { GLOBAL_ARGS, handler, note } from '../util';
 import { CliError } from '../context';
 import { render, paint, termSafe, type Column } from '../output';
-import { bytes, morePages } from './browser';
+import { bytes, morePages, pageQuery } from './browser';
 
 const COLS: Column[] = [
   { key: 'id' },
@@ -38,7 +38,7 @@ const list = defineCommand({
   meta: { name: 'list', description: 'List extensions, newest first.' },
   args: { ...GLOBAL_ARGS, limit: { type: 'string', description: 'Page size (1-200, default 50)' }, offset: { type: 'string', description: 'Rows to skip' } },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.get('/v1/browsers/extensions', { limit: args.limit, offset: args.offset });
+    const r = await ctx.client.get('/v1/browsers/extensions', pageQuery(args));
     render(ctx.output === 'table' ? r.rows : r, ctx.output, COLS);
     morePages(ctx, r, args.offset);
   }),
