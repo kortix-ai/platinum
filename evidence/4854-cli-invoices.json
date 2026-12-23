@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-invoices",
   "pr": 4854,
-  "commit": "d3976b4c5d86acb5f59202309f41b75a76571ed1",
+  "commit": "4ab2016310effaeb7f482f7f316f08b49b8ae334",
   "claim": "pt billing invoices lists the invoices and invoice-pdf saves one as a file: 1 of 1 list read from Dev equals the API's, where the CLI before it has no such command.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 1,
       "n": 1,
       "where": "dev",
-      "source": "cli_invoice_list_matches_api of billing.cli_invoices; before is the CLI at 9c8e91062 with the same check, which stops at the unknown command"
+      "source": "cli_invoice_list_matches_api of billing.cli_invoices; before is the CLI at 39e5afddb with the same check, which stops at the unknown command"
     }
   ],
   "tests": [
@@ -22,7 +22,7 @@
       "command": "cd verify/giga && python3 giga.py run --target dev --match billing.cli_invoices",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 9c8e91062: unknown command \"invoices\" for \"pt billing\""
+      "without_change": "with packages/cli/src of 39e5afddb: unknown command \"invoices\" for \"pt billing\""
     },
     {
       "id": "packages/cli/test/billing-invoices.test.ts",
@@ -30,22 +30,26 @@
       "command": "cd packages/cli && bun test test/billing-invoices.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with packages/cli/src of 9c8e91062: 7 fail, 1 pass"
+      "without_change": "with packages/cli/src of 39e5afddb: 9 fail, 2 pass"
     }
   ],
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "d3976b4c5d86acb5f59202309f41b75a76571ed1",
+      "commit": "4ab2016310effaeb7f482f7f316f08b49b8ae334",
       "result": "pass",
       "detail": "billing.cli_invoices passed with this commit's CLI against api-dev.platinum.dev, one read-only run: the list equals the API's (it is empty there), and an unknown invoice is a 404 that writes no file.",
-      "source": "cd verify/giga && python3 giga.py run --target dev --match billing.cli_invoices, run 20261223T113537-057b2d"
+      "source": "cd verify/giga && python3 giga.py run --target dev --match billing.cli_invoices, run 20261223T120928-fcfc58"
     }
   ],
   "not_measured": [
     {
       "what": "a real PDF saved",
       "why": "the organization on Dev has no invoices; the mock serves the PDF from a second origin, and the live check saves one where there is one"
+    },
+    {
+      "what": "how a real invoice PDF ends",
+      "why": "none was available; so with a right announced length, bytes after the end marker are accepted, and only without a length does the marker have to be the end"
     },
     {
       "what": "pre-prod gate run on this head",
