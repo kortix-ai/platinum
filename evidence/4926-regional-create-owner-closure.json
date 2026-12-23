@@ -82,7 +82,7 @@
       "why": "Integration hosts are synthetic and acknowledgement loss is tested with an unreachable peer origin, not a packet-level fault injector."
     }
   ],
-  "rollback": "Disable the regionalCreateIdempotency per-org grant, keep permanent fence identities and compatible writers, and revert 38ff24675.",
+  "rollback": "Disable the regionalCreateIdempotency per-org grant, keep permanent fence identities and compatible writers, and revert this PR's commits (38ff24675 and 653a9e5fc).",
   "links": [
     "docs/internal/regional-create-fencing.md",
     "https://github.com/kortix-ai/platinum/pull/4926"
