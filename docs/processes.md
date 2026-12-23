@@ -258,7 +258,7 @@ Deleting the sandbox ends all its processes.
 | Running processes per sandbox | 64 |
 | Output kept per stream | 256 KiB |
 | One `logs` read | Default 64 KiB, max 4 MiB per stream |
-| Exited process kept | 10 minutes |
+| Exited process kept | Normally 10 minutes, less when many are started |
 | One REST wait (`wait_ms`) | 55000 ms |
 | One stream connection | 5 to 1800 s (`max_seconds`, default 1800) |
 | One `stdin` write | 1 MiB |
@@ -270,7 +270,7 @@ Deleting the sandbox ends all its processes.
 | Status | `code` | Cause |
 | --- | --- | --- |
 | `400` | `process_start_failed` | The command could not start. |
-| `404` | `process_not_found` | No such process, or it exited more than 10 minutes ago. |
+| `404` | `process_not_found` | No such process, or it exited and is no longer kept. |
 | `409` | `sandbox_not_running` | The sandbox is not `running`. |
 | `409` | `managed_procs_unsupported` | The template predates managed processes. Rebuild it. |
 | `409` | `process_not_running` | The process has exited. |

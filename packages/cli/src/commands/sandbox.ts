@@ -988,8 +988,32 @@ const logs = defineCommand({
   }, { resourceIds: false }),
 });
 
-/** The most one read returns of each stream; the guest keeps 256 KiB. */
+/** The most one read returns of each stream. The guest keeps 256 KiB, unless its template sets PT_PROC_BUF_BYTES. */
 const PROCESS_READ_MAX = 4 * 1024 * 1024;
+
+/** What is held of one stream, out of `read` bytes in a row; the `dropped` ones before those are gone. */
+type Kept = { data: Buffer; read: number; dropped: number };
+const isFull = (r: { stdout: Uint8Array; stderr: Uint8Array }) => Math.max(r.stdout.length, r.stderr.length) >= PROCESS_READ_MAX;
+
+/** All that the sandbox still has of a process's output, or its last `tail` lines, and the last answer read. */
+async function readKept(p: ProcessHandle, tail: number | undefined) {
+  const stdout: Kept = { data: Buffer.alloc(0), read: 0, dropped: 0 }, stderr: Kept = { ...stdout };
+  const add = (k: Kept, bytes: Uint8Array, dropped: number) => {
+    if (dropped) Object.assign(k, { data: Buffer.alloc(0), read: 0, dropped: k.dropped + k.read + dropped });
+    k.data = lastLines(Buffer.concat([k.data, bytes]), tail);
+    k.read += bytes.length;
+  };
+  let last = await p.logs({ limit: PROCESS_READ_MAX });
+  add(stdout, last.stdout, last.stdout_dropped); add(stderr, last.stderr, last.stderr_dropped);
+  if (isFull(last)) {
+    const end = await p.info();   // what was written until now: a process that writes on does not keep this going
+    while (last.stdout_offset < end.stdout_len || last.stderr_offset < end.stderr_len) {
+      last = await p.logs({ limit: PROCESS_READ_MAX, stdoutOffset: last.stdout_offset, stderrOffset: last.stderr_offset });
+      add(stdout, last.stdout, last.stdout_dropped); add(stderr, last.stderr, last.stderr_dropped);
+    }
+  }
+  return { last, stdout, stderr };
+}
 
 /** Writes both outputs, each until its reader took it all or left. A reader that left is no failure, and does not cut the other output short. */
 async function writeBoth(...outputs: [NodeJS.WriteStream, Uint8Array][]): Promise<void> {
@@ -1001,15 +1025,17 @@ async function writeBoth(...outputs: [NodeJS.WriteStream, Uint8Array][]): Promis
 }
 
 async function processLogs(ctx: Ctx, id: string, handle: string, tail: number | undefined): Promise<void> {
-  const { stdout_text: _, stderr_text: __, ...r } = await viaSdk(() => new ProcessHandle(sdk(ctx), id, handle).logs({ limit: PROCESS_READ_MAX }));
-  const stdout = lastLines(r.stdout, tail), stderr = lastLines(r.stderr, tail);
-  if (ctx.output !== 'table') return render({ ...r, stdout: stdout.toString(), stderr: stderr.toString() }, ctx.output);
-  let lost = '';
-  for (const [name, dropped, whole] of [['stdout', r.stdout_dropped, stdout.length === r.stdout.length], ['stderr', r.stderr_dropped, stderr.length === r.stderr.length]] as const) {
-    if (dropped && whole && !ctx.quiet) lost += paint.yellow(`[… the first ${dropped} bytes of ${name} are no longer kept …]`) + '\n';
+  const { last, stdout, stderr } = await viaSdk(() => readKept(new ProcessHandle(sdk(ctx), id, handle), tail));
+  if (ctx.output !== 'table') {
+    const { stdout_text: _, stderr_text: __, ...r } = last;
+    return render({ ...r, stdout: stdout.data.toString(), stderr: stderr.data.toString(), stdout_dropped: stdout.dropped, stderr_dropped: stderr.dropped }, ctx.output);
   }
-  await writeBoth([process.stdout, stdout], [process.stderr, Buffer.concat([Buffer.from(lost), stderr])]);
-  if (!stdout.length && !stderr.length) note(ctx, paint.dim(`no output${r.running ? ' yet' : ''}`));
+  let before = '';
+  for (const [name, k] of [['stdout', stdout], ['stderr', stderr]] as const) {
+    if (k.dropped && k.data.length === k.read) before += paint.yellow(`[… the first ${k.dropped} bytes of ${name} are no longer kept …]`) + '\n';
+  }
+  if (!stdout.data.length && !stderr.data.length) before += paint.dim(`no output${last.running ? ' yet' : ''}`) + '\n';
+  await writeBoth([process.stdout, stdout.data], [process.stderr, Buffer.concat([Buffer.from(ctx.quiet ? '' : before), stderr.data])]);
 }
 
 /** Resolves when the reader has taken it, so that a slow one slows the stream instead of filling memory here. A write that fails ends the command: see the 'error' listeners. */
@@ -1022,7 +1048,7 @@ async function followProcess(ctx: Ctx, id: string, handle: string, tail: number 
   process.stderr.on('error', (e: NodeJS.ErrnoException) => { if (e?.code === 'EPIPE') process.exit(0); throw e; });
   const line = (o: object) => send(process.stdout, JSON.stringify(o) + '\n');
   const say = async (msg: string) => { if (!ctx.quiet) await send(process.stderr, msg + '\n'); };
-  let midLine = false;   // the last byte on stderr was not a newline
+  let midLine = false;   // the last byte printed was not a newline; on a terminal both outputs are one
 
   // One decoder for each stream from the first byte to the last: a character can be split between two reads.
   const text = { stdout: new TextDecoder('utf-8', { ignoreBOM: true }), stderr: new TextDecoder('utf-8', { ignoreBOM: true }) };
@@ -1032,7 +1058,7 @@ async function followProcess(ctx: Ctx, id: string, handle: string, tail: number 
     at[type] = offset;
     if (!json) {
       if (!data.length) return;
-      if (type === 'stderr') midLine = data.at(-1) !== 10;
+      midLine = data.at(-1) !== 10;
       return send(process[type], data);
     }
     const s = text[type].decode(data, { stream: true });
@@ -1057,15 +1083,14 @@ async function followProcess(ctx: Ctx, id: string, handle: string, tail: number 
     // --tail: read what there is, print its end, and go on from the byte after it. Without it the stream starts with all that is kept.
     let from = {};
     if (tail !== undefined) {
-      const r = await p.logs({ limit: PROCESS_READ_MAX });
-      for (const [type, bytes, offset, dropped] of [['stdout', r.stdout, r.stdout_offset, r.stdout_dropped], ['stderr', r.stderr, r.stderr_offset, r.stderr_dropped]] as const) {
-        const data = lastLines(bytes, tail);
-        // Shorter than what is kept: these are the lines asked for, whole.
-        if (dropped && data.length === bytes.length) await gap(type, dropped, 0);
-        await show(type, data, offset);
+      const { last: r, stdout, stderr } = await readKept(p, tail);
+      for (const [type, k, offset] of [['stdout', stdout, r.stdout_offset], ['stderr', stderr, r.stderr_offset]] as const) {
+        // Shorter than what was read: these are the lines asked for, whole.
+        if (k.dropped && k.data.length === k.read) await gap(type, k.dropped, 0);
+        await show(type, k.data, offset);
       }
-      // It exited, nothing more can come, and this read had room for all of it: there is nothing to stream.
-      if (!r.running && r.drained && Math.max(r.stdout.length, r.stderr.length) < PROCESS_READ_MAX) {
+      // It exited, nothing more can come, and the last read had room for all of it: there is nothing to stream.
+      if (!r.running && r.drained && !isFull(r)) {
         const { exit_code, signal, timed_out, stdout_offset, stderr_offset } = r;
         return end({ type: 'exit', exit_code, signal, timed_out, stdout_offset, stderr_offset });
       }
