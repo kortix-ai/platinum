@@ -17,7 +17,8 @@ export type FlagDef = {
   type?: string; alias?: string | string[]; required?: boolean;
   /** May be given more than once: always read as a list, in the order typed. */
   repeatable?: boolean;
-  /** `--x ""` says something (it clears the field) instead of being a value that went missing. */
+  /** `--x ""` is taken instead of being a value that went missing: the command clears the field with it, or reads it as
+   *  not given (`--cursor "$next"` on a first page). */
   empty?: boolean;
   /** The last positional, when it is a command line to pass on: takes every word that is left (they are in `_`), and
    *  after `--` even `--help` is that command's. */
@@ -50,8 +51,9 @@ export function readFlags(defs: FlagDefs, words: string[]): Flags {
   const give = (key: string, typed: string, value: string | boolean, off = false) => {
     if (value === '' && !defs[key]!.empty) throw new CliError(`${typed} needs a value`);
     if (defs[key]!.repeatable) (out[key] ??= []).push(value);
-    // --x and then --no-x is a change of mind: the last one counts. The same one twice is a slip.
-    else if (Object.hasOwn(out, key) && turned.get(key) === off) throw new CliError(`${typed} was given more than once`);
+    // --x and then --no-x is a change of mind: the last one counts. The same thing said twice is harmless (a wrapper and
+    // its caller can both say it). Two different values are a slip.
+    else if (Object.hasOwn(out, key) && turned.get(key) === off && out[key] !== value) throw new CliError(`${typed} was given more than once`);
     else { out[key] = value; turned.set(key, off); }
   };
   for (let i = 0; i < words.length; i++) {

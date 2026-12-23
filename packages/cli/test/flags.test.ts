@@ -34,7 +34,16 @@ test('of a flag and its negation the last one counts', () => {
   expect(read('--clear-volumes', '--no-clear-volumes')).toEqual({ 'clear-volumes': false });
   expect(read('--no-clear-volumes', '--clear-volumes')).toEqual({ 'clear-volumes': true });
   expect(read('-q', '--no-quiet')).toEqual({ quiet: false });
-  expect(() => read('--no-clear-volumes', '--no-clear-volumes')).toThrow('--no-clear-volumes was given more than once');
+});
+
+test('the same thing said twice is said once; a repeatable flag still keeps both', () => {
+  expect(read('-q', '--quiet', '-qd', '-q')).toEqual({ quiet: true, debug: true });
+  expect(read('--clear-volumes=false', '--clear-volumes', 'false')).toEqual({ 'clear-volumes': false });
+  expect(read('--no-clear-volumes', '--no-clear-volumes')).toEqual({ 'clear-volumes': false });
+  expect(read('--port', '80', '--port=80', '-o', 'json', '-qo', 'json')).toEqual({ port: '80', output: 'json', quiet: true });
+  expect(read('--name', '', '--name=')).toEqual({ name: '' });
+  expect(read('-v', 'a:/a', '-v', 'a:/a')).toEqual({ volume: ['a:/a', 'a:/a'] });
+  for (const words of [['--port', '80', '--port', '080'], ['--name', '', '--name', 'x'], ['--clear-volumes', '--clear-volumes=false'], ['--port', '80', '--port', '80', '--port', '90']]) expect(() => read(...words)).toThrow('was given more than once');
 });
 
 test('a bare - is a value like any other', () => {
@@ -62,7 +71,7 @@ test('whatever is not declared is refused', () => {
   for (const [words, says] of [
     [['--prot', '80'], 'unknown flag --prot'], [['-x'], 'unknown flag -x'], [['--v', 'a:/a'], 'unknown flag --v'], [['--no-port'], 'unknown flag --no-port'], [['--input'], 'unknown flag --input'],
     [['--no-q'], 'unknown flag --no-q'], [['--no-no-input'], 'unknown flag --no-no-input'],
-    [['--port', '80', '--port', '90'], '--port was given more than once'], [['--clear-volumes=false', '--clear-volumes=false'], 'more than once'], [['--quiet', '-q'], '-q was given more than once'],
+    [['--port', '80', '--port', '90'], '--port was given more than once'], [['-q', '--quiet=false'], '--quiet was given more than once'],
     [['--port'], '--port needs a value'], [['--port', ''], '--port needs a value'], [['--port=', '80'], '--port needs a value'], [['--volume', 'a:/a', '--volume', ''], '--volume needs a value'],
     [['--name'], '--name needs a value'], [['--name', '--port', '80'], '--name needs a value'], [['--name', '--'], '--name needs a value'],
     [['--clear-volumes=yes'], '--clear-volumes is on or off'], [['--no-clear-volumes=true'], '--no-clear-volumes takes no value'], [['--clear-volumes', 'yes'], 'only ID is expected'],
@@ -92,7 +101,9 @@ test('a line names one command: flags of every command go before app or after th
   expect(line('--quiet', 'app', 'list', '--no-quiet')).toEqual({ path: 'list', args: { _: [], quiet: false } });
   expect(line('--no-quiet', 'app', 'list', '-q')).toEqual({ path: 'list', args: { _: [], quiet: true } });
   expect(line('--no-quiet', 'app', 'list', '-q', '--no-quiet')).toEqual({ path: 'list', args: { _: [], quiet: false } });
-  for (const words of [['-q', 'app', 'list', '--quiet'], ['--no-quiet', 'app', 'list', '--no-quiet'], ['--no-quiet', 'app', 'list', '-q', '--quiet']]) expect(() => line(...words)).toThrow('quiet was given more than once');
+  expect(line('-q', '--profile', 'p', 'app', 'list', '--quiet', '--profile=p')).toEqual({ path: 'list', args: { _: [], quiet: true, profile: 'p' } });
+  expect(() => line('-q', 'app', 'list', '--quiet=false')).toThrow('--quiet was given more than once');
+  expect(() => line('--profile', 'p', 'app', 'list', '--profile', 'q')).toThrow('--profile was given more than once');
   for (const words of [['--apiUrl', 'http://x', 'app', 'list'], ['--no-wait', 'app', 'deploy', 'a'], ['--no-no-input', 'app', 'list'], ['--no-profile', 'app', 'list'], ['-qo', 'json', 'app', 'list']]) expect(() => line(...words)).toThrow('is in the wrong place');
   expect(line('app', 'domain', 'rm')).toEqual({ path: 'domain rm', args: { _: [] } });
   for (const [words, says] of [

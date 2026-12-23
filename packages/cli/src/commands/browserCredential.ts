@@ -98,7 +98,7 @@ const create = defineCommand({
 });
 const list = defineCommand({
   meta: { name: 'list', description: 'List saved logins, newest first.' },
-  args: { ...GLOBAL_ARGS, limit: { type: 'string', description: 'Page size (1-200, default 50)' }, offset: { type: 'string', description: 'Rows to skip' } },
+  args: { ...GLOBAL_ARGS, limit: { type: 'string', empty: true, description: 'Page size (1-200, default 50)' }, offset: { type: 'string', empty: true, description: 'Rows to skip' } },
   run: handler(async (ctx, args) => {
     const r = await viaSdk(() => sdk(ctx).browsers.credentials.list(pageQuery(args)));
     render(ctx.output === 'table' ? r.rows : r, ctx.output, COLS);

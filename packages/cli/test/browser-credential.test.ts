@@ -208,6 +208,38 @@ describe('pt browser credential', () => {
     expect(seen[0]?.path).toBe('/v1/browsers?metadata%5Ba%5D=1&metadata%5Bb%5D=2');
   });
 
+  test('an empty value is read as not given where a script can have nothing to pass, and refused everywhere else', async () => {
+    /** What one line sends, to an API of its own. */
+    const sends = async (words: string[]) => {
+      const got: string[] = [];
+      const api = Bun.serve({ port: 0, async fetch(req) { const u = new URL(req.url); got.push(`${req.method} ${u.pathname}${u.search} ${await req.text()}`.trim()); return Response.json({ ...VIEW, rows: [], handoff: { id: 'h', status: 'done' } }); } });
+      try { const r = await any(['browser', ...words, '--api-url', `http://127.0.0.1:${api.port}`]); return { got, all: r.all }; } finally { api.stop(true); }
+    };
+    const B = '/v1/browsers', taken: [string[], string, string[]][] = [
+      [['events'], `GET ${B}/events`, ['cursor', 'limit']], [['events', 'brw_1'], `GET ${B}/brw_1/events`, ['cursor', 'limit']],
+      [['list'], `GET ${B}`, ['limit', 'offset']], [['profile', 'list'], `GET ${B}/profiles`, ['limit', 'offset']], [['signing-key', 'list'], `GET ${B}/signing-keys`, ['limit', 'offset']],
+      [['extension', 'list'], `GET ${B}/extensions`, ['limit', 'offset']], [['credential', 'list'], `GET ${ROOT}`, ['limit', 'offset']],
+      [['recording', 'list', 'brw_1'], `GET ${B}/brw_1/recordings`, ['before', 'limit']], [['captcha', 'show', 'brw_1'], `GET ${B}/brw_1/captcha`, ['limit']],
+      [['cdp-url', 'brw_1'], `POST ${B}/brw_1/cdp-url {}`, ['ttl']], [['live-url', 'brw_1'], `POST ${B}/brw_1/live-url {}`, ['ttl']],
+      [['handoff', 'start', 'brw_1'], `POST ${B}/brw_1/handoff {}`, ['timeout', 'instructions']], [['handoff', 'complete', 'brw_1'], `POST ${B}/brw_1/handoff/complete {"result":"done"}`, ['note']],
+    ];
+    const refused: [string[], string[]][] = [
+      [['create'], ['browser-profile', 'web-bot-auth-key', 'name', 'region', 'idle-timeout', 'max-duration', 'on-expire']], [['events'], ['since']],
+      [['captcha', 'solve', 'brw_1'], ['type', 'action']], [['live-url', 'brw_1'], ['allowed-origins']], [['save-profile', 'brw_1', 'bpf_1'], ['require-origins']],
+      [['recording', 'download', 'brw_1', 'brec_1'], ['out']], [['signing-key', 'create'], ['name', 'private-key-file', 'signature-agent']], [['signing-key', 'rotate', 'wba_1'], ['overlap', 'private-key-file']],
+      ...[['list'], ['profile', 'list'], ['recording', 'list', 'brw_1'], ['signing-key', 'list']].map((c): [string[], string[]] => [c, ['output', 'profile']]),
+    ];
+    const lines = [
+      ...taken.flatMap(([c, request, flags]) => [...flags.map((f) => [...c, `--${f}`, '']), [...c, ...flags.map((f) => `--${f}=`)]].map((words) => ({ words, want: [request], says: '' }))),
+      ...refused.flatMap(([c, flags]) => flags.map((f) => ({ words: [...c, `--${f}`, ''], want: [] as string[], says: `--${f} needs a value` }))),
+    ];
+    const got: unknown[] = [];
+    for (let i = 0; i < lines.length; i += 8) got.push(...await Promise.all(lines.slice(i, i + 8).map(async ({ words, says }) => { const r = await sends(words); return [words.join(' '), r.got, r.all.includes(says) ? says : r.all]; })));
+    expect(got).toEqual(lines.map(({ words, want, says }) => [words.join(' '), want, says]));
+    // A page that is named is still sent.
+    expect((await sends(['events', '--cursor', 'c1', '--limit', '2'])).got).toEqual([`GET ${B}/events?limit=2&cursor=c1`]);
+  }, 60_000);
+
   test('no flag of pt browser, and no other command, is taken for a secret', async () => {
     const said = 'never typed on the command line';
     const lines = [
