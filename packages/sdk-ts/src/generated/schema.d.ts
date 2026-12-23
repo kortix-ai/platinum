@@ -7526,6 +7526,8 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /** @description The regions missing from this list, comma-separated. Absent when every region asked answered. */
+                    "x-pt-unavailable-regions"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -8653,6 +8655,8 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
+                    /** @description The regions missing from this list, comma-separated. Absent when every region asked answered. */
+                    "x-pt-unavailable-regions"?: string;
                     [name: string]: unknown;
                 };
                 content: {

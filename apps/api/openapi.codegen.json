@@ -11416,6 +11416,14 @@
         "responses": {
           "200": {
             "description": "OK",
+            "headers": {
+              "x-pt-unavailable-regions": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The regions missing from this list, comma-separated. Absent when every region asked answered."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -13275,6 +13283,14 @@
         "responses": {
           "200": {
             "description": "OK",
+            "headers": {
+              "x-pt-unavailable-regions": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The regions missing from this list, comma-separated. Absent when every region asked answered."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
