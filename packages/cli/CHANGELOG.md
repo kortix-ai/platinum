@@ -95,6 +95,11 @@
 - `pt app env` sends only the variables it changes. It used to read the whole list and send it back, which could remove a
   variable that was added in between.
 - `pt box rm` asks with the box's id beside its name, since two names can look the same.
+- Commands that open the browser (`pt login`, `pt open`, `pt app open`, `pt sandbox open`) pass the link on as one argument. On
+  Windows a shell used to read it, which cut a link at `&`. Only https links are opened, and http ones on this computer; any
+  other link is printed, without a name and password in it, and without what follows its `?` or `#`: the link of a private
+  preview has its token there. So is a link that no program could open. `pt login` goes on then;
+  it used to stop there. `pt login --no-browser`, and `pt login` over SSH, only print the link.
 - `pt app rollback`, `start` and `restart` said they were done when they had only been queued.
 - `pt app` and `pt billing` take these spellings again: a value after the last letter of a group (`-qo json`), `--no-debug` and
   `--apiUrl=URL` in front of the command, and a flag with its `--no-` form on one line, where the last one counts. The same flag twice with the same
