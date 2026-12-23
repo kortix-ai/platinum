@@ -96,10 +96,10 @@ export function captchaArg(args: { captcha?: unknown; 'captcha-max-solves'?: unk
   }
   return out;
 }
-/** A flag that names several things: comma-separated, repeated, or both. One that names none is a slip, not an empty list. */
+/** A flag that names several things: comma-separated, repeated, or both. An empty place in the list is a slip: something is missing there. */
 export function listArg(flag: string, v: unknown): string[] {
-  const items = [v].flat().flatMap((s) => String(s).split(',')).map((s) => s.trim()).filter(Boolean);
-  if (!items.length) throw new CliError(`--${flag} needs a value`);
+  const items = [v].flat().flatMap((s) => String(s).split(',')).map((s) => s.trim());
+  if (items.includes('')) throw new CliError(`--${flag} has an empty place in its list`, 'nothing was sent');
   return items;
 }
 const create = defineCommand({

@@ -97,7 +97,7 @@ describe('pt browser credential', () => {
       [['create', BCR, '--origin', 'https://a.example'], 'DUMMY', 'cannot look like a credential id'], [['update', 'shop', '--name', BCR], '', 'cannot look like a credential id'],
       [['update', 'shop', '--username', 'DUMMY', '--clear-username'], '', 'cannot be used together'], [['rm', 'shop'], '', 'pass --yes'], [['rm', 'shop', '--yes=no'], '', '--yes is on or off'],
       [['list', '--limit', '201'], '', 'from 1 to 200'],
-      [[...create, '--username', '--totp'], 'DUMMY', '--username needs a value'], [['create', 'shop', '--origin', ','], 'DUMMY', '--origin needs a value'],
+      [[...create, '--username', '--totp'], 'DUMMY', '--username needs a value'], [['create', 'shop', '--origin', ','], 'DUMMY', '--origin has an empty place'], [['update', 'shop', '--origin', 'https://a.example,,https://b.example'], '', '--origin has an empty place'],
       [['update', '--password', 'DUMMY'], '', 'never typed on the command line'], [['create', 'shop', 'DUMMY', '--origin', 'https://a.example'], 'DUMMY', 'too many words'],
       [['create', 'shop'], 'DUMMY', '--origin is missing'], [[...create, '--user', 'DUMMY'], 'DUMMY', 'unknown flag --user'], [[...create, '--username', 'a', '--username', 'DUMMY'], 'DUMMY', 'more than once'],
       [['rm', 'shop', '-dry-run'], '', 'unknown flag -d'], [['rm', 'shop', '--dry-run'], '', 'unknown flag --dry-run'], [['rm', 'shop', 'shop2'], '', 'too many words'], [['rm', 'shop', '-o', 'xml'], '', 'not table, json or yaml'],
