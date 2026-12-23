@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-browser-create-attach",
   "pr": 4879,
-  "commit": "aa8b94c569d0fc34d7bfd46129f48ff455951854",
+  "commit": "a32521d0aa661b6975bd1f20f277419a58a9f6e3",
   "claim": "pt browser create takes --extension and --credential, and starts nothing when a flag is mistyped: a browser on Dev was created with 1 of 1 extension, which the CLI before it could not ask for.",
   "metrics": [
     {
@@ -36,10 +36,10 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "aa8b94c569d0fc34d7bfd46129f48ff455951854",
+      "commit": "a32521d0aa661b6975bd1f20f277419a58a9f6e3",
       "result": "pass",
       "detail": "browsers.cli_create_extension passed with this commit's CLI: a create with an unknown flag started no browser, and one with --extension started a browser that lists the extension. By hand, an unknown extension was refused with extension_not_found and --credential with credentials_not_enabled.",
-      "source": "cd verify/giga && python3 giga.py run --target dev --match browsers.cli_create_extension, run 20261223T110603-912597"
+      "source": "cd verify/giga && python3 giga.py run --target dev --match browsers.cli_create_extension, run 20261223T111304-d6a288"
     }
   ],
   "not_measured": [
