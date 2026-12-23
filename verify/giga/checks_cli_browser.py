@@ -145,3 +145,42 @@ def cli_credential(ctx):
         finally:
             _delete(ctx, lambda: [f"/v1/browsers/credentials/{r['id']}" for r in _all(ctx, "/v1/browsers/credentials") if r["login_url"] == mark],
                     [f"/v1/browsers/credentials/{cid}"] if cid else [])
+
+
+# The platform deletes each browser made here at 10 minutes, whatever becomes of this check. That clock only counts a
+# running browser, so none may pause for being idle: a paused one is kept.
+_SHORT = ("--max-duration", "10", "--on-expire", "delete", "--idle-timeout", "0")
+
+
+@check("browsers.cli_create_extension", "browsers", kind="correctness", cost="heavy", serial=True)
+def cli_create_extension(ctx):
+    """pt browser create --extension starts a browser with the extension, and starts none when a flag is mistyped."""
+    tag, known = os.urandom(16).hex(), []
+
+    def tagged():
+        """The browsers of this run, by a tag no other browser has."""
+        return [r["id"] for r in _all(ctx, "/v1/browsers", f"&metadata[giga_cli]={tag}") if (r.get("metadata") or {}).get("giga_cli") == tag]
+
+    with _cli() as cli, browsers_on(ctx), _extension(ctx, cli) as (eid, name):
+        def create(*args):
+            ctx.reserve()
+            code, out, err = _pt(ctx, cli, "create", "--name", name, "--metadata", f"giga_cli={tag}", *_SHORT, *args, "-o", "json")
+            made = json.loads(out) if not code else {}
+            known.extend([made["id"]] if made else [])
+            return code, made, err
+
+        try:
+            code, _, err = create("--extention", eid)
+            started = len(set(known + tagged()))
+            ctx.metric("cli_browsers_started_by_a_mistyped_line", started)
+            if not code or started or "unknown flag" not in err:
+                raise Fail(f"create with an unknown flag exited {code} and started {started} browser(s): {err[:200]}")
+            code, made, err = create("--extension", eid)
+            if code:
+                raise Fail(f"create --extension exited {code}: {err[:200]}")
+            ctx.adopt(made["sandbox_id"])
+            if [e["id"] for e in made.get("extensions") or []] != [eid]:
+                raise Fail(f"the browser's extensions read {made.get('extensions')}, wanted {eid}")
+            ctx.metric("cli_browser_extensions_loaded", 1)
+        finally:
+            _delete(ctx, lambda: [f"/v1/browsers/{i}" for i in tagged()], [f"/v1/browsers/{i}" for i in known])

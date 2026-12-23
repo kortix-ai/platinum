@@ -10,18 +10,21 @@ from unittest import mock
 import checks_cli_browser as c
 from core import Fail
 
-EXTENSIONS, LOGINS = "/v1/browsers/extensions", "/v1/browsers/credentials"
+EXTENSIONS, LOGINS, BROWSERS = "/v1/browsers/extensions", "/v1/browsers/credentials", "/v1/browsers"
 
 
 class Target:
     """An organization with things of its own, two to a page of every list, and a pt that adds to them.
     `lost`: the command whose answer never arrives; `cut`: it says so
-    at once, as pt does when the connection drops. `stuck`: a list that says there is more and gives none."""
+    at once, as pt does when the connection drops. `stuck`: a list that says there is more and gives none.
+    `strict`: pt refuses a flag it does not know. `loads`: the browser gets its extension."""
 
-    def __init__(self, lost=None, cut=False, stuck=None, refuses=(), taken=False):
+    def __init__(self, lost=None, cut=False, stuck=None, refuses=(), taken=False, strict=True, loads=True):
         self.lost, self.cut, self.stuck, self.refuses, self.taken = lost, cut, stuck, refuses, taken
         self.lists = {EXTENSIONS: [{"id": f"bex_own{i}", "name": f"own {i}", "sha256": "0"} for i in range(5)],
                       LOGINS: [{"id": f"bcr_own{i}", "name": f"own-{i}", "login_url": None, "has_totp": True} for i in range(3)]}
+        self.lists[BROWSERS] = []
+        self.strict, self.loads = strict, loads
         self.own = json.dumps(self.lists)
         self.lines, self.deleted = [], []
 
@@ -39,7 +42,8 @@ class Target:
         return self.lists.get(base, []), next((r for r in self.lists.get(base, []) if r["id"] == rid), None)
 
     def matching(self, rows, query):
-        return rows
+        want = dict(p[len("metadata["):].split("]=", 1) for p in query.split("&") if p.startswith("metadata["))
+        return [r for r in rows if want.items() <= r.get("metadata", {}).items()]
 
     def req(self, method, path, *_, **__):
         path, _, query = path.partition("?")
@@ -100,6 +104,16 @@ class Target:
         if args[:2] == ("extension", "rm"):
             self.req("DELETE", f"{EXTENSIONS}/{args[2]}")
             return 0, "{}", ""
+        if args[0] == "create":
+            if "--extention" in args and self.strict:
+                return 1, "", "unknown flag"
+            flag = lambda n: args[args.index(n) + 1]  # noqa: E731
+            made = {"id": f"brw_made{len(self.lines)}", "name": flag("--name"), "sandbox_id": "sbx_1", "metadata": dict([flag("--metadata").split("=")]) if "--metadata" in args else {},
+                    "extensions": [{"id": flag("--extension")}] if self.loads and "--extension" in args else []}
+            # Someone else's browser of the same name starts at the same time, and three more after it.
+            self.theirs = [{"id": f"brw_own{i}", "name": made["name"], "metadata": {"giga_cli": "another run"}} for i in range(4)]
+            self.lists[BROWSERS] = [*self.theirs, made]
+            return 0, json.dumps(made), ""
         raise AssertionError(args)
 
 
@@ -150,6 +164,51 @@ class Login(unittest.TestCase):
             with self.subTest(cut=cut), self.assertRaises(fails):
                 run(t, c.cli_credential)
             self.assertEqual((json.dumps(t.lists), t.deleted), (t.own, [f"{LOGINS}/bcr_made"]))
+
+
+class Create(unittest.TestCase):
+    def test_a_pass_deletes_its_own_browser_and_no_other_of_that_name(self):
+        t = Target()
+        run(t, c.cli_create_extension)
+        self.assertEqual((t.lists[BROWSERS], len(t.lists[EXTENSIONS])), (t.theirs, 5))
+
+    def test_no_browser_can_pause_and_outlive_its_limit(self):
+        t = Target()
+        run(t, c.cli_create_extension)
+        lines = [" ".join(a) for a in t.lines if a[0] == "create"]
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertIn("--max-duration 10 --on-expire delete --idle-timeout 0", line)
+
+    def test_a_cli_that_drops_the_flag_fails_and_its_browser_is_deleted(self):
+        t = Target(strict=False)
+        with self.assertRaisesRegex(Fail, "exited 0 and started 1 browser"):
+            run(t, c.cli_create_extension)
+        self.assertEqual((t.lists[BROWSERS], len(t.lists[EXTENSIONS])), (t.theirs, 5))
+
+    def test_a_browser_without_the_extension_fails_and_is_deleted(self):
+        t = Target(loads=False)
+        with self.assertRaisesRegex(Fail, "extensions read"):
+            run(t, c.cli_create_extension)
+        self.assertEqual(t.lists[BROWSERS], t.theirs)
+
+    def test_a_browser_whose_answer_was_lost_is_found_by_its_tag(self):
+        t = Target(lost=("create",), strict=False)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run(t, c.cli_create_extension)
+        self.assertEqual((t.lists[BROWSERS], len(t.lists[EXTENSIONS])), (t.theirs, 5))
+
+    def test_a_list_that_cannot_be_completed_is_a_failure(self):
+        t = Target(lost=("create",), strict=False, stuck=BROWSERS)
+        with self.assertRaisesRegex(Fail, "not cleaned up: .*not complete"):
+            run(t, c.cli_create_extension)
+        self.assertEqual([p for p in t.deleted if "own" in p], [])
+
+    def test_a_delete_that_is_refused_is_named_and_the_rest_is_deleted(self):
+        t = Target(refuses=("brw_made3",))
+        with self.assertRaisesRegex(Fail, "not cleaned up: /v1/browsers/brw_made3 -> 500"):
+            run(t, c.cli_create_extension)
+        self.assertEqual(len(t.lists[EXTENSIONS]), 5)
 
 
 if __name__ == "__main__":

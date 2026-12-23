@@ -86,13 +86,13 @@ export function captchaArg(args: { captcha?: unknown; 'captcha-max-solves'?: unk
   if (solve !== 'auto' && solve !== 'manual' && solve !== 'off') throw new CliError('--captcha must be auto, manual or off');
   const out: Record<string, unknown> = { solve };
   if (args['captcha-max-solves'] !== undefined) {
-    const n = Number(args['captcha-max-solves']);
-    if (!Number.isInteger(n) || n < 1) throw new CliError('--captcha-max-solves must be a positive whole number');
+    const n = /^\d+$/.test(String(args['captcha-max-solves'])) ? Number(args['captcha-max-solves']) : 0;
+    if (!Number.isSafeInteger(n) || n < 1) throw new CliError('--captcha-max-solves must be a positive whole number');
     out.max_solves = n;
   }
   if (args['captcha-max-spend'] !== undefined) {
-    const n = Number(args['captcha-max-spend']);
-    if (!(n > 0)) throw new CliError('--captcha-max-spend must be a positive number of USD');
+    const n = /^\d*\.?\d+$/.test(String(args['captcha-max-spend'])) ? Number(args['captcha-max-spend']) : 0;
+    if (!(n > 0 && Number.isFinite(n))) throw new CliError('--captcha-max-spend must be a positive number of USD');
     out.max_spend_usd = n;
   }
   return out;
@@ -103,6 +103,7 @@ export function listArg(flag: string, v: unknown): string[] {
   if (items.includes('')) throw new CliError(`--${flag} has an empty place in its list`, 'nothing was sent');
   return items;
 }
+/** Its line is read strictly (browserStrict.ts): a mistyped flag would start a browser without what it asks for. */
 const create = defineCommand({
   meta: { name: 'create', description: 'Create a browser and print its CDP URL (a credential).' },
   args: {
@@ -127,10 +128,15 @@ const create = defineCommand({
     'captcha-max-spend': { type: 'string', description: 'With --captcha: at most this many USD spent on solves in the browser\'s life' },
     record: { type: 'boolean', description: 'Record every running period as an H.264 MP4 (pt browser recording list)' },
     viewport: { type: 'string', description: 'The page viewport of a headless browser, WIDTHxHEIGHT (e.g. 1280x720)' },
+    extension: { type: 'string', repeatable: true, description: 'Load an extension (bex_…, see `pt browser extension list`). Comma-separated or repeated, at most 5' },
+    credential: { type: 'string', repeatable: true, description: 'Let it sign in with a saved login, by name or id. Comma-separated or repeated. Its CDP is then restricted' },
     metadata: METADATA,
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
+    for (const flag of ['extension', 'credential'] as const) if (args[flag] !== undefined) body[`${flag}s`] = listArg(flag, args[flag]);
+    // By the API's rule for a name, which an id fits too. Its refusal repeats the word, which can be a login typed out.
+    if ([body.credentials ?? []].flat().some((c) => !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(String(c)))) throw new CliError('--credential takes the name or id of a saved login', 'see `pt browser credential list`; nothing was sent');
     if (args['start-url'] !== undefined) {
       if (!/^https?:\/\//i.test(args['start-url'])) throw new CliError('--start-url must be an http or https URL');
       body.start_url = args['start-url'];
@@ -142,6 +148,7 @@ const create = defineCommand({
     if (args.headful) body.headful = true;
     if (args['solve-captchas']) body.solve_captchas = true;
     if (args.captcha !== undefined) body.captcha = captchaArg(args);
+    else for (const cap of ['captcha-max-solves', 'captcha-max-spend']) if (args[cap] !== undefined) throw new CliError(`--${cap} needs --captcha`, 'it caps what --captcha auto or manual may do');
     const metadata = metadataPairs(args.metadata);
     if (metadata) body.metadata = metadata;
     if (args.name) body.name = args.name;
@@ -150,8 +157,8 @@ const create = defineCommand({
       if (!body.profile_id) throw new CliError('--persist needs --browser-profile: the profile the browser saves into');
       body.persist = true;
     }
-    if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = Number(args['idle-timeout']);
-    if (args['max-duration'] !== undefined) body.max_duration_minutes = Number(args['max-duration']);
+    if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = wholeNumber('idle-timeout', args['idle-timeout']);
+    if (args['max-duration'] !== undefined) body.max_duration_minutes = wholeNumber('max-duration', args['max-duration']);
     if (args['on-expire'] !== undefined) body.on_expire = args['on-expire'];
     if (args.region) body.region = args.region;
     if (args['cdp-access'] !== undefined) {

@@ -231,6 +231,7 @@ pt vol log data                              # history, newest first
 | `pt browser create --start-url <url>` | Opens an http(s) URL in the browser's start tab before it prints the CDP URL. See [Open a page at create](browsers.md#open-a-page-at-create) |
 | `pt browser create --web-bot-auth` / `--web-bot-auth-key <key-id>` | Signs every request under the platform's key / one of your signing keys. See [Web Bot Auth](browsers-identity.md#sign-requests-with-web-bot-auth) |
 | `pt browser create --record` / `--viewport WIDTHxHEIGHT` | [Records](browsers-recordings.md) the tab the agent is on while the browser runs / sets a headless browser's [page viewport](browsers.md#set-the-viewport) |
+| `pt browser create --extension bex_…` / `--credential name` | Loads up to 5 of your [extensions](browsers-extensions.md) / lets the browser sign in with saved logins, by name or id, and restricts its CDP. Both take a comma-separated list or repeat |
 | `pt browser list [--limit n] [--offset n] [--metadata key=value]` / `pt browser get <id>` | Lists browsers, only those tagged with every pair when `--metadata` is given / shows one |
 | `pt browser pause <id>` / `pt browser resume <id>` | Pauses (closes every CDP connection) / resumes and prints a fresh CDP URL |
 | `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mints a CDP URL (60 to 86400 s, default 3600). `--rotate` stops every earlier URL and live link |
