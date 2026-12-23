@@ -215,8 +215,9 @@ const checkout = defineCommand({
 
 const billingCommand = defineCommand({
   meta: { name: 'billing', description: 'View billing account, usage, ledger, and limits, and buy credits.' },
-  subCommands: { account, usage, ledger, limits, packs, buy, checkout },
+  subCommands: { account, usage, ledger, limits, packs, buy },
 });
+Object.assign(billingCommand.subCommands!, { checkout });
 
 /** `billing` in the list of `pt`'s commands (../flags.ts). */
 export const billingListing = listing('billing', billingCommand);

@@ -182,7 +182,9 @@ export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/repos/sync', async (c) => {
     const res = await answer(c, () => syncRepos(c.get('auth')));
-    await audit(c, 'runner.repos.sync', on('runner_repo', null, res.status < 400));
+    // An installation that failed does not fail the request, so the entry says how many did.
+    const failed = res.status < 400 ? (await res.clone().json() as { errors: unknown[] }).errors.length : null;
+    await audit(c, 'runner.repos.sync', on('runner_repo', null, res.status < 400, { failed_installations: failed }));
     return res;
   })
 
