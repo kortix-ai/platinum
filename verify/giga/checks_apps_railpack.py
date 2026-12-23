@@ -1,0 +1,83 @@
+"""Which builder an app with no Dockerfile gets: nixpacks, or Railpack for an app its operator enrolled in the trial.
+
+Enrolment is the control plane's PT_RAILPACK_TRIAL_APPS, a list of app ids. No API sets it, so a check cannot enrol
+an app it makes. apps.railpack_not_enrolled runs wherever Apps can be turned on. apps.railpack_enrolled needs an app
+of this org that is in the list, named by meta.railpack_app, and Skips on a target that names none.
+"""
+from checks_apps import DEPLOY_S, _until, apps_on
+from core import Fail, Skip, check
+
+# verify/giga/fixtures/railpack at a commit, so that what is built never changes.
+REPO, COMMIT = "https://github.com/kortix-ai/platinum", "e9d7b5d0dee15ee587876108ba94d03de015a539"
+PLAN, BUILD, NIXPACKS = "---- railpack (plan) ----", "---- railpack (build) ----", "---- nixpacks (framework detect) ----"
+
+
+def _source(name):
+    return {"kind": "git", "repo": REPO, "ref": COMMIT, "subdir": f"verify/giga/fixtures/railpack/{name}"}
+
+
+def _log(apps, app, deployment):
+    text, cursor = "", 0
+    while True:
+        b = apps.call("GET", f"/{app}/deployments/{deployment}/logs?cursor={cursor}")
+        text += b["text"]
+        if not b["text"] or b.get("cursor", cursor) == cursor:
+            return text
+        cursor = b["cursor"]
+
+
+def _serves(apps, app, name):
+    """The app's URL answers as the fixture `name` does, and with which version."""
+    code, body = _until(f"the {name} app to answer", lambda: (lambda r: r if r[0] == 200 else None)(apps.visit(app)), 60)
+    if not body.startswith(f"railpack-fixture {name} "):
+        raise Fail(f"the {name} app answered {body[:200]!r}")
+    return body.split()[-1]
+
+
+@check("apps.railpack_not_enrolled", "lifecycle", kind="correctness", cost="light", serial=True)
+def railpack_not_enrolled(ctx):
+    """An app nobody enrolled is built with nixpacks and answers, although its repository has a railpack.json."""
+    with apps_on(ctx) as apps:
+        a = apps.create(_source("node"), port=8080)
+        d = a["deployment"]["id"]
+        apps.live(a["id"], d)
+        _serves(apps, a, "node")
+        log = _log(apps, a["id"], d)
+        if NIXPACKS not in log or "railpack (" in log:
+            raise Fail(f"an app that is not enrolled was not built with nixpacks alone: {log[:600]!r}")
+
+
+@check("apps.railpack_enrolled", "lifecycle", kind="correctness", cost="light", serial=True)
+def railpack_enrolled(ctx):
+    """An enrolled app is built with Railpack, Node and then Python, and answers. A deploy cancelled while Railpack
+    builds ends cancelled, what serves goes on serving, and the next deploy goes live."""
+    me = ctx.t.meta.get("railpack_app")
+    if not me:
+        raise Skip("no app of this org is enrolled here (meta.railpack_app): the Railpack path was not checked")
+    with apps_on(ctx) as apps:
+        app = apps.call("GET", f"/{me}")
+
+        def deploy(name):
+            """A release of the fixture `name`; an edit of the source may have queued one already."""
+            b = apps.call("PATCH", f"/{me}", {"source": _source(name), "port": 8080})
+            return (b.get("deployment") or apps.call("POST", f"/{me}/deploy", {})["deployment"])["id"]
+
+        def built(name):
+            d = deploy(name)
+            apps.live(me, d)
+            ctx.metric(f"railpack_{name}_version", _serves(apps, app, name))
+            log = _log(apps, me, d)
+            if PLAN not in log or BUILD not in log or "nixpacks" in log:
+                raise Fail(f"the enrolled app's {name} release was not built with Railpack alone: {log[:600]!r}")
+
+        built("node")
+        built("flask")
+        late = deploy("node")
+        _until("Railpack to build the release to cancel", lambda: BUILD in _log(apps, me, late), DEPLOY_S, 0.5)
+        apps.call("POST", f"/{me}/deployments/{late}/cancel")
+        d = apps.ended(me, late)
+        if d["status"] != "cancelled":
+            raise Fail(f"a deploy cancelled while Railpack builds ended {d['status']}: {d.get('error')}")
+        _serves(apps, app, "flask")
+        built("node")
+        ctx.metric("railpack_releases_live", 3)
