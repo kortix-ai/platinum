@@ -44,3 +44,22 @@ def sandbox_ps(ctx):
         if handle not in records:
             raise Fail(f"pt sandbox ps -o json lacks {handle}")
     ctx.metric("cli_processes_listed", len(lines) - 1)
+
+
+@check("cli.sandbox_logs", "exec", kind="correctness", cost="light")
+def sandbox_logs(ctx):
+    """pt sandbox logs prints a process's two streams apart, the last lines of them, and the boot log."""
+    sid = _box(ctx)
+    h = _pstart(ctx, sid, {"cmd": ["sh", "-c", "echo one; echo two; echo oops >&2; echo from-boot >> /var/log/pt-app.log"]})
+    g.until(lambda: not _pget(ctx, sid, h)["running"], 15, 0.3, "the process to exit")
+    with _pt(ctx) as pt:
+        whole, last = pt("logs", sid, "--process", h), pt("logs", sid, "--process", h, "--tail", "1")
+        boot = pt("logs", sid, "--tail", "2000")
+        pt("logs", sid, "--process", "p_0000000000000000", code=1)
+    if (whole.stdout, whole.stderr) != ("one\ntwo\n", "oops\n"):
+        raise Fail(f"pt sandbox logs --process printed {whole.stdout!r} and {whole.stderr!r}")
+    if last.stdout != "two\n":
+        raise Fail(f"--tail 1 printed {last.stdout!r}")
+    if "from-boot" not in boot.stdout.splitlines():
+        raise Fail(f"pt sandbox logs lacks the line in the boot log: {boot.stdout[-200:]!r}")
+    ctx.metric("cli_logs_read", 3)

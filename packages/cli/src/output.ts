@@ -31,13 +31,25 @@ export function render(data: unknown, format: string, columns?: Column[]): void 
 
 /**
  * Server text made safe for a terminal: control and format characters (ESC,
- * newlines, bidi overrides) become '?'. An org name, an app or browser name is
+ * newlines, line separators, bidi overrides) become '?'. The few that real text needs stay:
+ * the joiners (Persian spelling, emoji of several parts) and the tags of flag emoji. Variation
+ * selectors are not format characters, so they stay too. An org name, an app or browser name is
  * text another member chose, and printed raw an ANSI/OSC sequence in it acts
  * in this user's terminal: fake links, the window title, the clipboard on
  * some terminals (review 2026-11-16).
  */
 export function termSafe(v: unknown): string {
-  return String(v).replace(/[\p{Cc}\p{Cf}]/gu, '?');
+  return String(v).replace(/(?![\u200c\u200d\u{e0020}-\u{e007f}])[\p{Cc}\p{Cf}\u2028\u2029]/gu, '?');
+}
+
+/**
+ * The same for text that may honestly have several lines: an error message, a build log in one. Tabs stay, and every
+ * line after the first starts with `  | `, which no line of the CLI's own does. So a message that contains
+ * "\n✓ deleted" or a question cannot pass for a line that the CLI wrote.
+ */
+export function termLines(v: unknown): string {
+  const lines = String(v).replace(/\r\n|[\u2028\u2029]/g, '\n').trimEnd().split('\n');
+  return lines.map((l) => l.split('\t').map(termSafe).join('\t')).join('\n  | ');
 }
 
 function cell(v: unknown): string {

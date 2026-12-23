@@ -13,7 +13,7 @@ import { updateCheck } from './update';
 import { fail } from './util';
 import type { Typed } from './flags';
 import { CliError } from './context';
-import { paint } from './output';
+import { paint, termLines } from './output';
 import { initCommand } from './commands/init';
 import { loginCommand, logoutCommand } from './commands/login';
 import { configureCommand } from './commands/configure';
@@ -31,7 +31,7 @@ import { orgListing, readOrg } from './commands/org';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
 import { browserListing, readBrowser } from './commands/browserStrict';
-import { runnerCommand } from './commands/runner';
+import { readRunner, runnerCommand } from './commands/runner';
 import { authCommand } from './commands/auth';
 import { billingListing, readBilling } from './commands/billing';
 import { auditCommand } from './commands/audit';
@@ -146,6 +146,9 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt runner caches ls', "the org's named caches"],
     ['pt runner ssh <id>', 'a shell in a runner VM'],
     ['pt runner ssh https://github.com/me/app/actions/runs/123/job/456', 'shell into the VM running (or holding) that GitHub job'],
+    ['pt runner runs --status fail --range 7d', 'the GitHub Actions runs that failed this week'],
+    ['pt runner runs <run>', "one run's jobs, with their ids"],
+    ['pt runner logs <job> --grep error', "the lines of a job's log with this text"],
   ],
   'pt auth': [
     ['pt auth oidc exchange --token "$CI_JOB_JWT_V2"', "store a short-lived key minted from the CI job's OIDC token"],
@@ -301,6 +304,7 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
 const STRICT = [
   readSandbox,
   readApp,
+  readRunner,
   readBilling,
   readBrowser,
   readMember,
@@ -342,7 +346,7 @@ async function runStrict(): Promise<boolean> {
     // usage (every argument, examples) so nobody has to re-run with --help.
     if (e instanceof CliError) fail(e);
     await printUsage(w);
-    process.stderr.write(paint.red('✗ ') + ((e as Error)?.message ?? String(e)) + '\n');
+    process.stderr.write(paint.red('✗ ') + termLines((e as Error)?.message ?? e) + '\n');
     process.exit(1);
   }
 })();

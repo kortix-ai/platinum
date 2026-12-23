@@ -4,7 +4,7 @@ import { defineCommand } from 'citty';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { CliError, type Ctx } from '../../context';
-import { paint, render } from '../../output';
+import { paint, render, termLines, termSafe } from '../../output';
 import { GLOBAL_ARGS, confirm, note, spinner } from '../../util';
 import { boxHandler as handler } from './gate';
 import { type Box, cachedBox, deleteBox, ensureTemplate, exec, findBox, forkBox, getBox, listBoxes, resizeBox, runLong, wake, createBox, bootstrap } from './api';
@@ -104,7 +104,7 @@ const onboard = defineCommand({
     const res = await runOnboarding(ctx, {
       only: args.only ? String(args.only).split(',').map((s) => s.trim()).filter(Boolean) : undefined,
       repos: args.repos, worktrees: !!args.worktrees, history: historyArg(args.history), box: args.box, hook: !!args.hook, cpu: num(args.cpu), ramMb: num(args.ram), diskGb: num(args.disk),
-    }, (s) => (sp ? sp.update(s) : process.stderr.write(paint.dim(s) + '\n'))).finally(() => sp?.stop());
+    }, (s) => (sp ? sp.update(s) : process.stderr.write(paint.dim(termSafe(s)) + '\n'))).finally(() => sp?.stop());
     if (ctx.output !== 'table') return render(res, ctx.output);
     printResult(res);
   }),
@@ -148,7 +148,7 @@ const attachCmd = defineCommand({
     const go = handler(async (ctx, args) => {
       if (!process.stdin.isTTY) throw new CliError('attach needs a terminal');
       const box = await mustBox(ctx, args.name);
-      if (process.env.PT_LINK !== '0') ensureLinkDaemon(box.name);
+      if (process.env.PT_LINK !== '0') ensureLinkDaemon(ctx, box.name);
       process.exit(await attach(ctx, box, { tab: args.tab, keep: !!args.keep, quietBanner: fromHook }));
     });
     if (!fromHook) return go(c);
@@ -158,10 +158,10 @@ const attachCmd = defineCommand({
       // The fast path: connect to the remembered box; attach looks it up only if that fails.
       const box = cachedBox(c.args.name) ?? await findBox(ctx, c.args.name);
       if (!box) process.exit(1);
-      if (process.env.PT_LINK !== '0') ensureLinkDaemon(box.name);
+      if (process.env.PT_LINK !== '0') ensureLinkDaemon(ctx, box.name);
       process.exit(await attach(ctx, box, { quietBanner: true }));
     } catch (e: any) {
-      process.stderr.write(paint.dim(`platinum: ${e?.message ?? e}\n`));
+      process.stderr.write(paint.dim(`platinum: ${termLines(e?.message ?? e)}\n`));
       process.exit(1);
     }
   },
@@ -267,7 +267,7 @@ const move = defineCommand({
       const r = await moveRepo(ctx, box, plan, (s) => sp.update(s)).finally(() => sp.stop());
       out.push({ name: plan.name, dest: r.dest, ok: r.result.code === 0, stage_ms: r.ms.stage, restore_ms: r.ms.restore, staged_bytes: r.stagedBytes });
       if (r.result.code === 0) moves.push({ from: plan.path, to: plan.dest });
-      else process.stderr.write(paint.red(`✗ ${plan.name}: `) + r.result.stdout.trim().split('\n').slice(-5).join('\n') + '\n');
+      else process.stderr.write(paint.red(`✗ ${plan.name}: `) + termLines(r.result.stdout.trim().split('\n').slice(-5).join('\n')) + '\n');
     }
     if (moves.length) await rekeyAgentProjects(ctx, box, moves);
     await writeManifest(ctx, (m) => {
@@ -394,7 +394,7 @@ const doctor = defineCommand({
     }
     const m = await readManifest(ctx);
     if (ctx.output !== 'table') return render({ box: pub(box), checks: rows, manifest: m }, ctx.output);
-    for (const r of rows) process.stdout.write(`  ${r.ok ? paint.green('✓') : paint.red('✗')} ${r.check.padEnd(22)} ${paint.dim(r.ok ? r.detail : '→ ' + r.fix)}\n`);
+    for (const r of rows) process.stdout.write(`  ${r.ok ? paint.green('✓') : paint.red('✗')} ${r.check.padEnd(22)} ${paint.dim(r.ok ? termSafe(r.detail) : '→ ' + r.fix)}\n`);
     if (rows.some((r) => !r.ok)) process.exitCode = 1;
   }),
 });
