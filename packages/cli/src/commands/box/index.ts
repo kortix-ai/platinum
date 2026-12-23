@@ -4,7 +4,7 @@ import { defineCommand } from 'citty';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { CliError, type Ctx } from '../../context';
-import { paint, render, termLines } from '../../output';
+import { paint, render, termLines, termSafe } from '../../output';
 import { GLOBAL_ARGS, confirm, note, spinner } from '../../util';
 import { boxHandler as handler } from './gate';
 import { type Box, cachedBox, deleteBox, ensureTemplate, exec, findBox, forkBox, getBox, listBoxes, resizeBox, runLong, wake, createBox, bootstrap } from './api';
@@ -267,7 +267,7 @@ const move = defineCommand({
       const r = await moveRepo(ctx, box, plan, (s) => sp.update(s)).finally(() => sp.stop());
       out.push({ name: plan.name, dest: r.dest, ok: r.result.code === 0, stage_ms: r.ms.stage, restore_ms: r.ms.restore, staged_bytes: r.stagedBytes });
       if (r.result.code === 0) moves.push({ from: plan.path, to: plan.dest });
-      else process.stderr.write(paint.red(`✗ ${plan.name}: `) + r.result.stdout.trim().split('\n').slice(-5).join('\n') + '\n');
+      else process.stderr.write(paint.red(`✗ ${plan.name}: `) + termLines(r.result.stdout.trim().split('\n').slice(-5).join('\n')) + '\n');
     }
     if (moves.length) await rekeyAgentProjects(ctx, box, moves);
     await writeManifest(ctx, (m) => {
@@ -394,7 +394,7 @@ const doctor = defineCommand({
     }
     const m = await readManifest(ctx);
     if (ctx.output !== 'table') return render({ box: pub(box), checks: rows, manifest: m }, ctx.output);
-    for (const r of rows) process.stdout.write(`  ${r.ok ? paint.green('✓') : paint.red('✗')} ${r.check.padEnd(22)} ${paint.dim(r.ok ? r.detail : '→ ' + r.fix)}\n`);
+    for (const r of rows) process.stdout.write(`  ${r.ok ? paint.green('✓') : paint.red('✗')} ${r.check.padEnd(22)} ${paint.dim(r.ok ? termSafe(r.detail) : '→ ' + r.fix)}\n`);
     if (rows.some((r) => !r.ok)) process.exitCode = 1;
   }),
 });

@@ -1128,7 +1128,7 @@ const secretsCmd = defineCommand({
     // rather than leaving three `unavailable` rows to be interpreted.
     if (r.policy_blocked?.length) {
       process.stderr.write(paint.yellow('! ') + "this sandbox's egress policy cannot carry a credential\n");
-      for (const m of r.policy_blocked) process.stderr.write(paint.yellow('  ') + m + '\n');
+      for (const m of r.policy_blocked) process.stderr.write(paint.yellow('  ') + termLines(m) + '\n');
     }
   }),
 });

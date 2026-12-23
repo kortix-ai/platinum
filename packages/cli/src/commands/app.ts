@@ -492,7 +492,7 @@ function sayDns(ctx: Ctx, app: string, d: { id?: string; dns_instructions?: Dns 
   if (!i) return;
   note(ctx, 'Add these records at your DNS provider:');
   for (const l of dnsLines(i)) note(ctx, l);
-  if (i.is_apex && i.apex_note) note(ctx, paint.yellow('•') + ` ${i.apex_note}`);
+  if (i.is_apex && i.apex_note) note(ctx, paint.yellow('•') + ` ${termLines(i.apex_note)}`);
   if (d.id) note(ctx, paint.dim(`then: pt app domain verify ${app} ${d.id}`));
 }
 const DOMAIN_COLS: Column[] = [

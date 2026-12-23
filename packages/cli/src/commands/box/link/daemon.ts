@@ -11,6 +11,7 @@ import { mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFile
 import { createServer, type Server, type Socket } from 'node:net';
 import { homedir, hostname, platform, userInfo } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
+import { termLines } from '../../../output';
 import type { Ctx } from '../../../context';
 import { type Box, exec, getBox, wake } from '../api';
 import { AGENT_PORT, DEFAULT_POLICY, SECRET_PATH, type LinkPolicy, type LinkRequest } from './protocol';
@@ -218,7 +219,7 @@ export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
       try {
         if (!t) { box = await wake(ctx, await getBox(ctx, box.id)); t = await prepare(ctx, box); }
       } catch (e: any) {
-        log(`link: ${e?.message ?? e}`);
+        log(`link: ${termLines(e?.message ?? e)}`);
         setTimeout(open, Math.min(30_000, 1000 * 2 ** Math.min(tries++, 5)));
         return;
       }

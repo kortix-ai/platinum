@@ -31,13 +31,15 @@ export function render(data: unknown, format: string, columns?: Column[]): void 
 
 /**
  * Server text made safe for a terminal: control and format characters (ESC,
- * newlines, bidi overrides) become '?'. An org name, an app or browser name is
+ * newlines, line separators, bidi overrides) become '?'. The few that real text needs stay:
+ * the joiners (Persian spelling, emoji of several parts) and the tags of flag emoji. Variation
+ * selectors are not format characters, so they stay too. An org name, an app or browser name is
  * text another member chose, and printed raw an ANSI/OSC sequence in it acts
  * in this user's terminal: fake links, the window title, the clipboard on
  * some terminals (review 2026-11-16).
  */
 export function termSafe(v: unknown): string {
-  return String(v).replace(/[\p{Cc}\p{Cf}]/gu, '?');
+  return String(v).replace(/(?![\u200c\u200d\u{e0020}-\u{e007f}])[\p{Cc}\p{Cf}\u2028\u2029]/gu, '?');
 }
 
 /**
