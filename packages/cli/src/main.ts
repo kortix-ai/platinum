@@ -11,6 +11,7 @@ import { runCommand, showUsage, defineCommand, type CommandDef } from 'citty';
 import { VERSION } from './version';
 import { updateCheck } from './update';
 import { fail } from './util';
+import type { Typed } from './flags';
 import { CliError } from './context';
 import { paint } from './output';
 import { initCommand } from './commands/init';
@@ -24,8 +25,9 @@ import { templateCommand } from './commands/template';
 import { workerCommand } from './commands/worker';
 import { regionsCommand } from './commands/regions';
 import { appListing, readApp } from './commands/app';
-import { keyCommand } from './commands/key';
 import { memberListing, readMember } from './commands/member';
+import { keyCommand } from './commands/key';
+import { orgListing, readOrg } from './commands/org';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
 import { browserCommand } from './commands/browser';
@@ -59,9 +61,10 @@ const main = defineCommand({
     template: templateCommand,
     worker: workerCommand,
     regions: regionsCommand,
-    app: appListing,   // for the list of commands; `pt app …`, `pt billing …` and `pt member …` are runStrict's, below
-    key: keyCommand,
+    app: appListing,   // a listing is only for the list of commands: runStrict, below, reads and runs these
     member: memberListing,
+    key: keyCommand,
+    org: orgListing,
     secret: secretCommand,
     webhook: webhookCommand,
     // `pt browser events` (commands/browserEvents.ts) beside the commands in commands/browser.ts.
@@ -151,13 +154,17 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt auth oidc exchange --github --audience platinum', 'the same in GitHub Actions (needs id-token: write)'],
     ['pt auth oidc trusts create --issuer https://gitlab.com --audience platinum --subject "project_path:acme/*" --scope sandboxes:write', 'accept those tokens (org admin)'],
   ],
+  'pt member': [
+    ['pt member list', 'who is in your organization, and their role'],
+    ['pt member invites list', 'the invitations it sent'],
+  ],
   'pt key': [
     ['pt key create --name ci --scope sandboxes:read --expires-in 30', 'mint a scoped key (shown once)'],
     ['pt key scopes', 'list available scopes + presets'],
   ],
-  'pt member': [
-    ['pt member list', 'who is in your organization, and their role'],
-    ['pt member invites list', 'the invitations it sent'],
+  'pt org': [
+    ['pt org list', 'your organizations; * marks the one this key acts in'],
+    ['pt org current -o json', 'the id, name, slug and your role'],
   ],
   'pt secret': [
     ['printf %s "$KEY" | pt secret create search-api --allow api.example.com --header authorization', 'store a credential (value on stdin, never a flag)'],
@@ -283,11 +290,18 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   throw e;
 });
 
-/** `pt app …`, `pt billing …` and `pt member …` are read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
+/** The commands read strictly, from the words as typed (flags.ts), each by its own reader. Every other command goes through citty, below. */
+const STRICT = [
+  readApp,
+  readBilling,
+  readMember,
+  readOrg,
+];
 async function runStrict(): Promise<boolean> {
   try {
     const others = Object.keys(main.subCommands as object);
-    const t = readApp(argv, others) ?? readBilling(argv, others) ?? readMember(argv, others);
+    let t: Typed | null = null;
+    for (const read of STRICT) if ((t = read(argv, others))) break;
     if (!t) return false;
     if (t.badToken) unknownCommand(t);
     if (t.args) await t.cmd.run!({ args: t.args as any, rawArgs: argv, cmd: t.cmd });
