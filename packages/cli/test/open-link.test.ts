@@ -96,6 +96,8 @@ beforeAll(() => {
   }
   server = Bun.serve({ port: 0, fetch(req) {
     const p = new URL(req.url).pathname;
+    const key = req.headers.get('authorization');
+    if (p === '/v1/sandboxes/sbx_3/expose' && key === 'Bearer pt_live_work') return Response.json({ url: 'https://3000-3.sbx.test/?t=s3cret' });
     if (p === '/v1/auth/me') return Response.json({ orgId: 'org_1', features: { ptxpEnabled: true } });   // `box` asks
     if (p === '/v1/apps/app_1') return Response.json({ id: 'app_1', url: appUrl });
     if (p === '/v1/sandboxes/sbx_1/expose') return Response.json({ url: LINK });
@@ -160,6 +162,27 @@ test('sandbox open never prints the token of a private preview, and says how to 
   }
   const works = await pt('preview-opened', ['sandbox', 'open', 'sbx_2', '3000']);
   expect([await works.link(), (await new Response(works.p.stderr).text()).includes('s3cret')]).toEqual(['https://3000-2.sbx.test/?t=s3cret', false]);
+}, 30_000);
+
+test('the command that sandbox open suggests is for the same account and API, and never holds a key', async () => {
+  const conf = join(dir, 'conf', 'platinum'), api = `http://127.0.0.1:${server.port}`;
+  mkdirSync(conf, { recursive: true });
+  writeFileSync(join(conf, 'config.toml'), `default_profile = "home"\n[profile.home]\napi_url = "${api}"\n[profile.work]\napi_url = "http://127.0.0.1:1"\n`);
+  writeFileSync(join(conf, 'credentials'), 'home = pt_live_home\nwork = pt_live_work\n', { mode: 0o600 });
+  writeFileSync(join(dir, 'pt'), `#!/bin/sh\nexec '${process.execPath}' '${join(import.meta.dir, '..', 'src', 'main.ts')}' "$@"\n`, { mode: 0o755 });
+  const env = { XDG_CONFIG_HOME: join(dir, 'conf'), PLATINUM_API_KEY: '', PLATINUM_API_URL: '', PT_TOKEN: '', PT_API_URL: '', PLATINUM_PROFILE: '' };
+  const open = async (args: string[], more = {}) => { const r = await pt('accounts', args, { ...env, ...more }, join(dir, 'none')); return new Response(r.p.stderr).text(); };
+  // Run as it is suggested, the command gets the link; for the default profile the sandbox does not exist.
+  for (const args of [['--profile', 'work', '--api-url', api, 'sandbox', 'open', 'sbx_3', '3000'], ['sandbox', 'open', 'sbx_3', '3000', '--profile=work', `--api-url=${api}`]]) {
+    const said = await open(args), command = /`(pt sandbox expose [^`]*)`/.exec(said)?.[1] ?? 'false';
+    const run = Bun.spawn(['/bin/sh', '-c', `"${join(dir, 'pt')}"${command.slice(2)}`], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, ...env, NO_COLOR: '1', HOME: dir } });
+    expect([command, await new Response(run.stdout).text(), await run.exited]).toEqual([`pt sandbox expose sbx_3 3000 --profile work --api-url ${api}`, 'https://3000-3.sbx.test/?t=s3cret\n', 0]);
+  }
+  expect(await open(['sandbox', 'open', 'sbx_3', '3000', '--profile', 'home'])).toContain('(404)');
+  // With the key from the environment any name goes: one that needs quotes gets them, and what holds a secret is only named.
+  const suggested = async (...args: string[]) => /`(pt sandbox expose [^`]*)`/.exec(await open(['sandbox', 'open', 'sbx_3', '3000', ...args], { PLATINUM_API_KEY: 'pt_live_work', PLATINUM_API_URL: api }))?.[1];
+  expect(await Promise.all([suggested(), suggested('--profile', "my work's; id"), suggested('--profile', 'pt_live_work'), suggested('--api-url', api.replace('//', '//bob:hunter2@'))]))
+    .toEqual(['', ` --profile 'my work'\\''s; id'`, ' --profile <the same>', ' --api-url <the same>'].map((more) => `pt sandbox expose sbx_3 3000${more}`));
 }, 30_000);
 
 test('the sign-in link is printed whole, since the user may have to open it by hand', async () => {
