@@ -382,4 +382,6 @@ test('pt billing — a line that says something the command does not take sends 
 test('pt billing — the flags every command has still go in front too', async () => {
   const r = await pt(['-q', '--output', 'json', 'billing', 'limits', '--limit', '250'], { envUrl: true });
   expect([r.code, writes().map((w) => w.body)]).toEqual([0, [{ usage_limit_usd: 250 }]]);
+  const g = await pt(['--no-debug', 'billing', 'limits', '--limit', '250', '--debug', '--no-debug', '-qo', 'json'], { envUrl: true });
+  expect([g.code, g.err, writes().length]).toEqual([0, '', 2]);
 }, 30_000);

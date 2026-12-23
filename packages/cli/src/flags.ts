@@ -33,14 +33,18 @@ const names = (defs: FlagDefs) => new Map(Object.entries(defs).filter(([, d]) =>
 /** --healthPath is --health-path, as citty has it. */
 const kebab = (s: string) => s.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
 
+/** Whether a name turns off a flag: --no-x, for the one declared as x. Not for its one-letter alias, nor for one that is a --no- itself. */
+const turnsOff = (defs: FlagDefs, name: string) => name.startsWith('no-') && !name.startsWith('no-no-') && !names(defs).has(name) && defs[name.slice(3)]?.type === 'boolean';
+
 /** The flags by the names they are declared under, and in `_` the words that are not flags. */
 export function readFlags(defs: FlagDefs, words: string[]): Flags {
-  const named = names(defs), out: Flags = { _: [] };
-  const give = (key: string, typed: string, value: string | boolean) => {
+  const named = names(defs), out: Flags = { _: [] }, turned = new Map<string, boolean>();
+  const give = (key: string, typed: string, value: string | boolean, off = false) => {
     if (value === '' && !defs[key]!.empty) throw new CliError(`${typed} needs a value`);
     if (defs[key]!.repeatable) (out[key] ??= []).push(value);
-    else if (Object.hasOwn(out, key)) throw new CliError(`${typed} was given more than once`);
-    else out[key] = value;
+    // --x and then --no-x is a change of mind: the last one counts. The same one twice is a slip.
+    else if (Object.hasOwn(out, key) && turned.get(key) === off) throw new CliError(`${typed} was given more than once`);
+    else { out[key] = value; turned.set(key, off); }
   };
   for (let i = 0; i < words.length; i++) {
     const word = words[i]!, next = words[i + 1];
@@ -49,24 +53,25 @@ export function readFlags(defs: FlagDefs, words: string[]): Flags {
     const eq = word.indexOf('='), typed = eq < 0 ? word : word.slice(0, eq), given = eq < 0 ? undefined : word.slice(eq + 1);
     const long = typed.startsWith('--');
     if (!long && typed.length > 2) {
-      // -qd is -q -d. One that takes a value is not read from a group: where the value starts depends on the reader.
-      for (const l of typed.slice(1)) {
+      // -qd is -q -d, and -qo json is -q -o json. One that takes a value comes last: before other letters, where its value starts depends on the reader.
+      const last = typed.at(-1)!, takes = named.has(last) && defs[named.get(last)!]!.type !== 'boolean';
+      for (const l of typed.slice(1, takes ? -1 : undefined)) {
         const key = named.get(l);
         if (key === undefined) throw new CliError(`unknown flag -${l}`, 'a flag of more than one letter takes two dashes; see --help');
         if (defs[key]!.type !== 'boolean') throw new CliError(`write -${l} on its own, with its value after it`);
         give(key, `-${l}`, true);
       }
-      if (given !== undefined) throw new CliError(`-${typed.at(-1)} is on or off: it takes no value here`);
+      if (takes) { words = [...words.slice(0, i), `-${last}${eq < 0 ? '' : word.slice(eq)}`, ...words.slice(i + 1)]; i--; }
+      else if (given !== undefined) throw new CliError(`-${last} is on or off: it takes no value here`);
       continue;
     }
     const name = long ? kebab(typed.slice(2)) : typed.slice(1);
-    // --no-x turns off the flag declared as x: not its one-letter alias, and not one that is a --no- itself.
-    const off = long && !named.has(name) && name.startsWith('no-') && !name.startsWith('no-no-') && defs[name.slice(3)]?.type === 'boolean';
+    const off = long && turnsOff(defs, name);
     const key = long && name.length === 1 ? undefined : off ? name.slice(3) : named.get(name);
     if (key === undefined) throw new CliError(`unknown flag ${typed}`, 'see --help');
     if (off) {
       if (given !== undefined) throw new CliError(`${typed} takes no value`, `${typed} turns it off; --${key} turns it on`);
-      give(key, typed, false);
+      give(key, typed, false, true);
     } else if (defs[key]!.type === 'boolean') {
       // `--wait false` as two words, as citty reads it. No other word is a flag's: it stays an argument.
       const apart = given === undefined && (next === 'true' || next === 'false');
@@ -116,8 +121,8 @@ function readLead(lead: string[], globals: FlagDefs, path: string): Flags {
     const w = lead[i]!;
     if (takesNext(globals, w)) { i++; continue; }
     if (!isFlag(w)) throw new CliError('a word is in the wrong place', `only the flags every command has go in front: ${path} …`);
-    const long = w.startsWith('--'), n = w.split('=')[0]!.slice(long ? 2 : 1);
-    if (!known.has(n) || long !== n.length > 1) {
+    const long = w.startsWith('--'), typed = w.split('=')[0]!, n = long ? kebab(typed.slice(2)) : typed.slice(1);
+    if (!(known.has(n) || turnsOff(globals, n)) || long !== n.length > 1) {
       throw new CliError(`${nameOf(w)} is in the wrong place`, `flags of a command go after it: ${path} …`);
     }
   }
@@ -155,6 +160,9 @@ export function readCommand(words: string[], name: string, top: Command, others:
   const front = readLead(lead, globals, path.join(' ')), args = readFlags(defs, line.slice(i));
   for (const key of Object.keys(front)) {
     if (key === '_') continue;
+    // In front and after, --x and --no-x are the same change of mind: the one after counts.
+    const off = (part: string[]) => part.some((w) => kebab(w) === `--no-${key}`);
+    if (Object.hasOwn(args, key) && off(lead) !== off(line)) continue;
     if (Object.hasOwn(args, key)) throw new CliError(`--${key} was given more than once`);
     args[key] = front[key];
   }
