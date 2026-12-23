@@ -102,7 +102,7 @@ await client.request("POST", "/v1/billing/auto-topup", {
 client.request("POST", "/v1/billing/auto-topup", json={"enabled": True, "threshold_usd": 10, "target_usd": 50})
 ```
 ```bash
-pt api POST /v1/billing/auto-topup -d '{"enabled": true, "threshold_usd": 10, "target_usd": 50}'
+pt billing auto-topup --threshold 10 --target 50   # asks first; --yes in a script
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/billing/auto-topup" -H "Authorization: Bearer $PT_TOKEN" \
@@ -117,7 +117,7 @@ curl -X POST "$PT_API_URL/v1/billing/auto-topup" -H "Authorization: Bearer $PT_T
 | Any 24 hours | At most 6 attempts and $2,000 charged |
 | Between attempts | At least 15 minutes |
 
-Auto top-up needs a saved card under **Payment methods**. Send `{"enabled": false}` to turn auto top-up off.
+Auto top-up needs a saved card under **Payment methods**. Send `{"enabled": false}`, or run `pt billing auto-topup --off`, to turn auto top-up off.
 
 ## Zero balance
 

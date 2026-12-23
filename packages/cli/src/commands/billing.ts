@@ -1,7 +1,7 @@
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler } from '../util';
-import { CliError } from '../context';
-import { render } from '../output';
+import { confirm, GLOBAL_ARGS, handler, note } from '../util';
+import { CliError, type Ctx } from '../context';
+import { render, termSafe } from '../output';
 import { listing, readStrict, type Typed } from '../flags';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
@@ -118,9 +118,76 @@ const limits = defineCommand({
   }),
 });
 
+/** A dollar amount above 0 that has no "clear" value, unlike a limit. */
+function dollars(flag: string, typed: string): number {
+  const n = decimal(typed);
+  if (n === undefined || n <= 0) throw new CliError(`--${flag} must be a number of US dollars above 0`, `digits only, e.g. --${flag} 50`);
+  return n;
+}
+const usd = (n: number) => `$${Number.isInteger(n) ? n : n.toFixed(2)}`;
+
+/** The card the API will charge: the one auto top-up points at, else the default, else the first. */
+async function topupCard(ctx: Ctx, chosen: any): Promise<string> {
+  const card = chosen ?? await ctx.client.get('/v1/billing/payment-methods', { limit: 100 })
+    .then((r) => r.payment_methods.find((c: any) => c.is_default) ?? r.payment_methods[0]);
+  if (!card) throw new CliError('auto top-up needs a saved card, and there is none', `add one under Payment methods: ${ctx.webUrl}/dashboard#billing`);
+  return termSafe(`${card.brand ?? 'card'} ending ${card.last4 ?? '????'}`);
+}
+
+/** What turning it on lets Platinum charge, in the words the question is asked with. */
+function topupTerms(a: any, card: string, threshold: number, target: number): string {
+  const t = a.auto_topup, balance = Number(a.balance_usd);
+  const lines = [
+    `Whenever the balance is below ${usd(threshold)}, your ${card} is charged, without asking, to bring it back to ${usd(target)}.`,
+    `One charge is ${usd(t.min_usd)} to ${usd(t.max_usd)}${t.daily_cap_usd ? `, and at most ${usd(t.daily_cap_usd)} is charged in 24 hours` : ''}.`,
+  ];
+  if (balance < threshold) {
+    const now = Math.min(Math.max(target - balance, t.min_usd), t.max_usd);
+    lines.push(`The balance is ${usd(balance)} now, so about ${usd(now)} is charged right away.`);
+  }
+  if (t.available === false) lines.push('Automatic charges are switched off on this server: the settings are kept, and charges start when it switches them on.');
+  return lines.join('\n');
+}
+
+// Reads with no flags. --threshold with --target turns it on (or changes it), which lets a card be charged with
+// nobody there, so that always asks first. --off sends `enabled` alone: the API keeps the two amounts.
+const autoTopup = defineCommand({
+  meta: { name: 'auto-topup', description: 'Show auto top-up, turn it on with --threshold and --target (charges the saved card), or turn it --off.' },
+  args: {
+    ...GLOBAL_ARGS,
+    threshold: { type: 'string', description: 'Top up when the balance is below this many USD' },
+    target: { type: 'string', description: 'Balance in USD that a top-up brings back' },
+    off: { type: 'boolean', description: 'Turn it off; the threshold and target are kept' },
+    yes: { type: 'boolean', alias: 'y', description: 'Do not ask before turning it on' },
+  },
+  run: handler(async (ctx, args) => {
+    const setting = args.threshold !== undefined || args.target !== undefined;
+    if (args.off) {
+      if (setting) throw new CliError('--off goes without --threshold and --target');
+      const r = await ctx.client.post('/v1/billing/auto-topup', { enabled: false });
+      render(r.auto_topup, ctx.output);
+      return note(ctx, 'auto top-up is off; a charge already under way still completes');
+    }
+    if (!setting) return render((await ctx.client.get('/v1/billing/account')).auto_topup, ctx.output);
+    if (args.threshold === undefined || args.target === undefined) throw new CliError('give both --threshold and --target', 'e.g. --threshold 10 --target 50');
+    const threshold = dollars('threshold', args.threshold), target = dollars('target', args.target);
+    if (target <= threshold) throw new CliError('--target must be above --threshold');
+
+    const account = await ctx.client.get('/v1/billing/account');
+    const terms = topupTerms(account, await topupCard(ctx, account.auto_topup.payment_method), threshold, target);
+    if (args.yes) note(ctx, terms);
+    else {
+      if (ctx.noInput || !process.stdin.isTTY) throw new CliError('turning on auto top-up asks first; pass --yes to confirm without a terminal', `nothing changed. ${terms}`);
+      if (!(await confirm(`${terms}\nTurn on auto top-up?`))) throw new CliError('cancelled; nothing changed');
+    }
+    const r = await ctx.client.post('/v1/billing/auto-topup', { enabled: true, threshold_usd: threshold, target_usd: target });
+    render(r.auto_topup, ctx.output);
+  }),
+});
+
 const billingCommand = defineCommand({
-  meta: { name: 'billing', description: 'View billing account, usage, ledger, and limits.' },
-  subCommands: { account, usage, ledger, limits },
+  meta: { name: 'billing', description: 'View billing account, usage, ledger, limits, and auto top-up.' },
+  subCommands: { account, usage, ledger, limits, 'auto-topup': autoTopup },
 });
 
 /** `billing` in the list of `pt`'s commands (../flags.ts). */
