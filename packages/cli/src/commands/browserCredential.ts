@@ -44,6 +44,25 @@ const CREDENTIAL_ID = /^bcr_[0-9A-HJKMNP-TV-Z]{26}$/;   // the server's id shape
 function checkName(name: string | undefined): void {
   if (name !== undefined && CREDENTIAL_ID.test(name)) throw new CliError('a name cannot look like a credential id (bcr_…)');
 }
+/** The origins of --origin, by the API's own rule (browsers/credentials.ts canonicalOrigin). Checked here because its refusal
+ *  repeats the value, which can have a password in it. */
+function originsArg(v: unknown): string[] {
+  const all = listArg('origin', v);
+  for (const o of all) {
+    let u: URL | undefined;
+    try { u = new URL(o); } catch { /* not a URL */ }
+    if (!u || o.length > 512 || o.includes('*') || u.protocol !== 'https:' || u.username || u.password || u.pathname !== '/' || u.search || u.hash || u.hostname.endsWith('.')) {
+      throw new CliError('--origin takes https origins only, such as https://example.com', 'no user name or password, no path, query or fragment, and no wildcard; nothing was sent');
+    }
+  }
+  return all;
+}
+function loginUrl(v: string | undefined): string | undefined {
+  let u: URL | undefined;
+  try { u = v === undefined ? undefined : new URL(v); } catch { /* not a URL */ }
+  if (v !== undefined && (u?.protocol !== 'https:' || u.username || u.password)) throw new CliError('--login-url must be an https URL without a user name or password', 'nothing was sent');
+  return v;
+}
 /** The one saved login a word names. A write goes to its id: a name can pass to another login while a write is retried. */
 async function named(ctx: Ctx, ref: string): Promise<{ id: string; name: string }> {
   const found = new Map<string, { id: string; name: string }>();
@@ -72,7 +91,7 @@ const create = defineCommand({
   },
   run: handler(async (ctx, args) => {
     checkName(args.name);
-    const rest = { name: args.name, origins: listArg('origin', args.origin), username: args.username ?? '', login_url: args['login-url'] };
+    const rest = { name: args.name, origins: originsArg(args.origin), username: args.username ?? '', login_url: loginUrl(args['login-url']) };
     const { password, totp_secret } = await readSecrets(ctx, 'browser credential create NAME …', { password: true, totp: !!args.totp });
     render(await viaSdk(() => sdk(ctx).browsers.credentials.create({ ...rest, password: password!, totp_secret })), ctx.output);
   }),
@@ -110,8 +129,8 @@ const update = defineCommand({
     checkName(args.name);
     for (const k of ['login-url', 'username', 'totp']) if (args[k] && args[`clear-${k}`]) throw new CliError(`--${k} and --clear-${k} cannot be used together`);
     const all = {
-      name: args.name, origins: args.origin === undefined ? undefined : listArg('origin', args.origin), username: args['clear-username'] ? '' : args.username,
-      login_url: args['clear-login-url'] ? null : args['login-url'], totp_secret: args['clear-totp'] ? null : undefined,
+      name: args.name, origins: args.origin === undefined ? undefined : originsArg(args.origin), username: args['clear-username'] ? '' : args.username,
+      login_url: args['clear-login-url'] ? null : loginUrl(args['login-url']), totp_secret: args['clear-totp'] ? null : undefined,
     };
     const change: BrowserCredentialUpdateOptions = Object.fromEntries(Object.entries(all).filter(([, v]) => v !== undefined));
     if (args.password || args.totp) Object.assign(change, await readSecrets(ctx, 'browser credential update NAME …', { password: !!args.password, totp: !!args.totp }));

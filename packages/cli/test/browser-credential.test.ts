@@ -119,6 +119,20 @@ describe('pt browser credential', () => {
     expect(seen).toEqual([]);
   }, 30_000);
 
+  test('an origin or a login URL the API would refuse is refused here, not repeated, and nothing is sent', async () => {
+    const origins = ['https://user:DUMMY@a.example', 'https://DUMMY@a.example', 'http://a.example', 'https://a.example/DUMMY', 'https://a.example?DUMMY', 'https://a.example#DUMMY', 'https://*.DUMMY.example', 'https://a.example.', 'DUMMY', 'https://a.example,https://user:DUMMY@b.example'];
+    const urls = ['https://user:DUMMY@a.example/in', 'http://a.example/DUMMY', 'DUMMY'];
+    const lines = [
+      ...origins.flatMap((o) => [[['create', 'shop', '--origin', o], '--origin takes https origins only'], [['update', 'shop', '--origin', o], '--origin takes https origins only']]),
+      ...urls.flatMap((u) => [[['create', 'shop', '--origin', 'https://a.example', '--login-url', u], '--login-url must be'], [['update', 'shop', '--login-url', u], '--login-url must be']]),
+    ] as [string[], string][];
+    const got = await Promise.all(lines.map(async ([args, says]) => { const r = await pt(args, PASSWORD); return [args, r.code, r.err.includes(says), /DUMMY/i.test(r.out + r.err)]; }));
+    expect(got).toEqual(lines.map(([args]) => [args, 1, true, false]));
+    expect(seen).toEqual([]);
+    expect((await pt(['update', 'shop', '--origin', 'https://A.example:8443/', '--login-url', 'https://a.example:8443/in?next=/x#y'])).code).toBe(0);
+    expect(seen.at(-1)?.body).toEqual({ origins: ['https://A.example:8443/'], login_url: 'https://a.example:8443/in?next=/x#y' });
+  }, 30_000);
+
   test('update sends only what is named', async () => {
     const runs: [string[], string, object][] = [
       [['--name', 'shop2', '--origin', 'https://c.example', '--username', 'u'], '', { name: 'shop2', origins: ['https://c.example'], username: 'u' }],
@@ -169,7 +183,7 @@ describe('pt browser credential', () => {
     const typed = [
       ...['--password', '--totp', '--top', '--zzz', '-p'].flatMap((f) => [[f, 'DUMMY'], [`${f}=DUMMY`], [f, '--DUMMY']]), ['DUMMY'], ['--DUMMY'], ['-DUMMY'],
     ];
-    const commands = [['browser', 'credential', 'update', 'shop'], ['browser', 'list'], ['browser', 'get', 'x']];
+    const commands = [['browser', 'credential', 'update', 'shop'], ['browser', 'create'], ['browser', 'get', 'x']];
     // At every place on the line, and with --help first too. A bare word before `browser` makes it another command's line.
     const lines = commands.flatMap((c) => typed.flatMap((t) => [...c.keys(), c.length].filter((at) => at > 0 || t[0] !== 'DUMMY').flatMap((at) => {
       const words = [...c.slice(0, at), ...t, ...c.slice(at), '--debug'], b = words.indexOf('browser') + 1;

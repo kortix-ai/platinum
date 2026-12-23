@@ -2,7 +2,7 @@
 // bodies sent, the 0600 download file, and that a save never prints a value.
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { join } from 'node:path';
-import { mkdtempSync, writeFileSync, readFileSync, statSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
@@ -78,6 +78,24 @@ describe('pt browser profiles', () => {
     seen.length = 0;
     await pt(['browser', 'profile', 'upload', BPF, f]);
     expect(seen[0]).toMatchObject({ method: 'PUT', path: `/v1/browsers/profiles/${BPF}/state`, body: STATE });
+  });
+
+  test('download to - writes to stdout, not to a file of that name', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'pt-dash-'));
+    const p = Bun.spawn([process.execPath, MAIN, 'browser', 'profile', 'download', BPF, '-', '--api-url', apiUrl], { cwd, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test' } });
+    expect([JSON.parse(await new Response(p.stdout).text()), await p.exited, readdirSync(cwd)]).toEqual([STATE, 0, []]);
+  });
+
+  test('--require-origins repeats', async () => {
+    seen.length = 0;
+    await pt(['browser', 'save-profile', BRW, BPF, '--require-origins', 'https://a.example', '--require-origins', 'https://b.example,https://c.example']);
+    expect(seen[0].body).toEqual({ profile_id: BPF, require_origins: ['https://a.example', 'https://b.example', 'https://c.example'] });
+  });
+
+  test('a create with a flag or a word it does not know starts nothing', async () => {
+    seen.length = 0;
+    for (const args of [['credential', 'shop', '--password', 'x'], ['--nme', 'x'], ['--name', 'x', 'y'], ['--password', 'x']]) await expect(pt(['browser', 'create', ...args])).rejects.toThrow('pt exited 1');
+    expect(seen).toEqual([]);
   });
 
   test('download writes the state with mode 0600', async () => {

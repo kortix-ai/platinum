@@ -309,7 +309,7 @@ const liveUrl = defineCommand({
     mode: { type: 'string', description: 'view (default), control, or drive (also opens, closes and moves tabs)' },
     ttl: { type: 'string', description: 'Seconds the link opens new connections (60-86400, default 3600)' },
     cdp: { type: 'boolean', description: 'Print the scoped CDP WebSocket URL instead of the page' },
-    'allowed-origins': { type: 'string', description: 'control or drive: comma-separated http(s) origins the browser\'s pages stay on while the link is connected' },
+    'allowed-origins': { type: 'string', repeatable: true, description: 'control or drive: comma-separated http(s) origins the browser\'s pages stay on while the link is connected' },
     'allow-subdomains': { type: 'boolean', description: 'With --allowed-origins: also each origin\'s site and every host under it' },
     screen: { type: 'boolean', description: 'Print the display stream\'s URL (RFB in a WebSocket; headful browsers) instead of the page' },
   },
@@ -479,7 +479,7 @@ const profileUpload = defineCommand({
 const profileDownload = defineCommand({
   meta: { name: 'download', description: 'Write a profile\'s storageState JSON, or (--archive) a full profile\'s tar.zst (a credential: live session cookies), to a file (mode 0600), or stdout.' },
   args: {
-    ...GLOBAL_ARGS, id: PROFILE_ID, file: { type: 'positional', required: false, description: 'Output file (default: stdout)' },
+    ...GLOBAL_ARGS, id: PROFILE_ID, file: { type: 'positional', required: false, description: 'Output file (default, and with -: stdout)' },
     archive: { type: 'boolean', description: 'Download a full profile\'s current version as a tar.zst' },
   },
   run: handler(async (ctx, args) => {
@@ -487,7 +487,7 @@ const profileDownload = defineCommand({
     const data: Uint8Array = args.archive
       ? await ctx.client.getBuffer(`/v1/browsers/profiles/${pid}/archive`)
       : Buffer.from(JSON.stringify(await ctx.client.get(`/v1/browsers/profiles/${pid}/state`), null, 2) + '\n');
-    if (!args.file) return void process.stdout.write(data);
+    if (!args.file || args.file === '-') return void process.stdout.write(data);
     const fd = openSync(String(args.file), 'w', 0o600);
     try { fchmodSync(fd, 0o600); writeSync(fd, data); } finally { closeSync(fd); }
     note(ctx, paint.green('✓') + ` wrote ${args.file} (mode 0600)`);
@@ -538,7 +538,7 @@ const saveProfile = defineCommand({
     ...GLOBAL_ARGS, id: ID, 'profile-id': PROFILE_ID,
     full: { type: 'boolean', description: 'Save the whole profile directory as a new version. Restarts the browser\'s Chromium: open tabs close' },
     'service-worker-cache': { type: 'boolean', description: 'With --full: keep the Cache API storage of service workers' },
-    'require-origins': { type: 'string', description: 'Comma-separated origins (https://example.com) the jar must hold cookies for, or the save is refused and the profile kept' },
+    'require-origins': { type: 'string', repeatable: true, description: 'Comma-separated origins (https://example.com) the jar must hold cookies for, or the save is refused and the profile kept' },
     'min-cookies': { type: 'string', description: 'Cookies each --require-origins origin needs (default 1); alone, the whole jar' },
   },
   run: handler(async (ctx, args) => {
