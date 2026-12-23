@@ -80,7 +80,8 @@ export function readFlags(defs: FlagDefs, words: string[]): Flags {
   const places = Object.entries(defs).filter(([, d]) => d.type === 'positional');
   places.forEach(([key, d], i) => {
     if (out._[i]) out[key] = out._[i];
-    else if (d.required !== false) throw new CliError(`${key.toUpperCase()} is missing`, 'see --help');
+    // An empty word is a value that went missing (an unset variable), also where none is needed.
+    else if (d.required !== false || i < out._.length) throw new CliError(`${key.toUpperCase()} is missing`, 'see --help');
   });
   if (out._.length > places.length && !places.at(-1)?.[1].rest) {
     throw new CliError(places.length ? `too many words: only ${places.map(([k]) => k.toUpperCase()).join(' and ')} is expected` : 'too many words: none is expected', 'quote a value that has spaces; see --help');
