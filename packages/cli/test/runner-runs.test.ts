@@ -103,7 +103,7 @@ test('a wrong value is refused and nothing is sent', async () => {
     [['runs', '--status', 'failed'], '--status failed: expected ok, fail'], [['runs', '--range', '30d'], '--range must be one of'], [['runs', '--limit', '0'], '--limit must be 1 to 200'],
     [['runs', '--repo', ''], '--repo needs a value'], [['runs', 'latest'], 'not a GitHub run id'], [['runs', '111', '--status', 'fail'], 'leave them out with a run id'],
     [['runs', '--stauts', 'fail'], 'unknown flag --stauts'], [['runs', '111', '112'], 'too many words'], [['runs', '-o', 'jsn'], '--output is not table'], [['logs', '222', 'error'], 'too many words'],
-    [['logs', 'https://github.com/acme/app/actions/runs/111'], 'not a GitHub job id'], [['logs', '222', '--grep', ''], '--grep needs a text'],
+    [['logs', 'https://github.com/acme/app/actions/runs/111'], 'not a GitHub job id'], [['logs', '222', '--grep', ''], '--grep needs a value'],
     [['runs', '--limit', '0x10'], '--limit must be 1 to 200'], [['runs', '--limit', '1e1'], '--limit must be 1 to 200'], [['runs', '--limit', '-1'], '--limit'],
     [['runs', '--repo', Array(51).fill('a/b').join(',')], '--repo takes at most 50 values, not 51'], [['runs', '--search', 'x'.repeat(201)], '--search takes at most 200 characters'],
     [['runs', '--cursor', 'abc'], '--cursor is not one this list gave'], [['runs', '--cursor', CURSOR.slice(0, 20)], '--cursor is not'], [['runs', '--cursor', ''], '--cursor is not'],

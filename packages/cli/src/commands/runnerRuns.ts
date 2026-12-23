@@ -158,7 +158,6 @@ export const logs = defineCommand({
   },
   run: handler(async (ctx, args) => {
     const ref = jobRef(args.job, ctx.webUrl);
-    if (args.grep === '') throw new CliError('--grep needs a text');
     if (args.grep === undefined && args['ignore-case']) throw new CliError('-i is for --grep: give both, or neither');
     const fold = (s: string) => (args['ignore-case'] ? s.toLowerCase() : s);
     const needle = args.grep === undefined ? undefined : fold(String(args.grep));
