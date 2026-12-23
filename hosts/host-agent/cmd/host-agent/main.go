@@ -510,6 +510,47 @@ func isBootRetrying(sandboxID string) bool {
 	return bootRetrying[sandboxID]
 }
 
+// coldBootAttemptDeadlines is the staged relaunch schedule for a cold boot
+// (sandbox.create and sandbox.clone): short first deadlines escape a transient
+// virtio/vsock activation miss in seconds; later ones let a genuinely slow but
+// healthy boot finish. The total stays under the control plane's wait.
+func coldBootAttemptDeadlines() []time.Duration {
+	return []time.Duration{8 * time.Second, 8 * time.Second, 12 * time.Second, guestReadyTimeout()}
+}
+
+// launchCloneAndWaitReady boots a disk-copy clone and waits for its in-VM
+// agent, relaunching the clone on the same staged deadlines as sandbox.create
+// when the guest does not answer (the intermittent CH virtio/vsock
+// activation miss). launch copies the snapshot's disk and starts a fresh CH;
+// ready waits for the in-VM agent. The caller publishes the final state.
+func launchCloneAndWaitReady(sandboxID string, launch func() (string, error), ready func(string, time.Duration) bool) (string, bool, error) {
+	deadlines := coldBootAttemptDeadlines()
+	var ip string
+	var err error
+	setBootRetrying(sandboxID, true)
+	defer setBootRetrying(sandboxID, false)
+	for attempt, deadline := range deadlines {
+		chLogOff := chLogSize(jailDirFor(sandboxID))
+		ip, err = launch()
+		if err != nil {
+			return ip, false, err
+		}
+		if ready(sandboxID, deadline) {
+			return ip, true, nil
+		}
+		if denied := chLaunchDenied(jailDirFor(sandboxID), chLogOff); denied != "" {
+			stopVM(sandboxID)
+			log.Printf("[host-agent] %s %s — not relaunching clone (attempt %d/%d)", sandboxID, denied, attempt+1, len(deadlines))
+			return ip, false, nil
+		}
+		stopVM(sandboxID)
+		if attempt+1 < len(deadlines) {
+			log.Printf("[host-agent] %s guest not ready after clone — relaunching (attempt %d/%d failed)", sandboxID, attempt+1, len(deadlines))
+		}
+	}
+	return ip, false, nil
+}
+
 // bootActive counts guests currently in their cold-boot window (from the moment
 // the spawn goroutine starts materialize/clone until the guest reaches vsock-
 // ready or fails all attempts). It is the I/O-contention guard for cold boots.
@@ -3188,7 +3229,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// (heavy host load) is never falsely failed. A truly broken guest (corrupt
 		// rootfs / kernel panic) fails every attempt and we surface failed-start
 		// honestly. Deadlines cap at ~48s total — comfortably under comp's 60s wait.
-		attemptDeadlines := []time.Duration{8 * time.Second, 8 * time.Second, 12 * time.Second, guestReadyTimeout()}
+		attemptDeadlines := coldBootAttemptDeadlines()
 		if p.Gpus > 0 {
 			d := gpuReadyTimeout(p.Gpus, p.RamMb)
 			attemptDeadlines = []time.Duration{d, d}
@@ -3647,11 +3688,13 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		// RamMb on a disk copy: the RAM it boots at (restoreVM diskRamMb), named only
 		// to an agent that advertises diskCloneRamV.
-		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.RamMb, p.Egress)
+		ip, ready, err := launchCloneAndWaitReady(p.SandboxID, func() (string, error) {
+			return restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.RamMb, p.Egress)
+		}, waitForGuestReady)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-		} else if waitForGuestReady(p.SandboxID, guestReadyTimeout()) {
+		} else if ready {
 			// A clone is a new sandbox with its source's disk: new identity.
 			// From a memory image (a legacy snapshot) it also resumed the
 			// source's CRNG, so there the reseed is required, as on restore_clone.
@@ -3666,7 +3709,6 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s after clone", guestReadyTimeout())
-			stopVM(p.SandboxID) // don't leak the DOA VM (see sandbox.create)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		}
 
