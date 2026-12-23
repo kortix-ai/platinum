@@ -95,11 +95,15 @@ function refuse(r: LoopbackResult, code: 'build_failed' | 'release_failed' | 'bo
   throw new Refused(code, why, sizeHint(r.body));
 }
 
+const onGitHub = (repo: string): boolean => { try { return new URL(repo).origin === 'https://github.com'; } catch { return false; } };
+
 /** The token a private repository is read with, or undefined for a public one. */
 export async function sourceToken(orgId: string, source: AppRow['source']): Promise<string | undefined> {
   if (source.kind !== 'git') return undefined;
   if (source.token_enc) return decrypt(source.token_enc);
   if (!source.connection_id) return undefined;
+  // The address is whatever a member types; the token opens every repository the connection was given.
+  if (!onGitHub(source.repo)) throw new Refused('build_failed', 'a GitHub connection only reads repositories at https://github.com', 'For another git host, send an access token as source.token.');
   const [conn] = await db.select().from(gitConnections)
     .where(and(eq(gitConnections.id, source.connection_id), eq(gitConnections.orgId, orgId), isNull(gitConnections.deletedAt))).limit(1);
   if (!conn) throw new Refused('build_failed', 'the GitHub connection this app uses was removed', 'Choose a connection under Settings, then deploy again.');
