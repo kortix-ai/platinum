@@ -4154,6 +4154,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   ],
   'GET /v1/sandboxes': [
     q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'), q('worker'),
+    q('name', 'string', false, { minLength: 1, maxLength: 63, description: 'Only the sandbox of exactly this name (case-sensitive). Deleted sandboxes are not listed. Blank or longer: 400 invalid_name.' }),
   ],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
   'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), putFileMode, putFileStream],
