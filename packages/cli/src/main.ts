@@ -33,7 +33,7 @@ import { webhookCommand } from './commands/webhook';
 import { browserCommand } from './commands/browser';
 import { readBrowser, strictListings } from './commands/browserStrict';
 import { browserEventsCommand } from './commands/browserEvents';
-import { runnerCommand } from './commands/runner';
+import { readRunner, runnerCommand } from './commands/runner';
 import { authCommand } from './commands/auth';
 import { billingListing, readBilling } from './commands/billing';
 import { auditCommand } from './commands/audit';
@@ -149,6 +149,9 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt runner caches ls', "the org's named caches"],
     ['pt runner ssh <id>', 'a shell in a runner VM'],
     ['pt runner ssh https://github.com/me/app/actions/runs/123/job/456', 'shell into the VM running (or holding) that GitHub job'],
+    ['pt runner runs --status fail --range 7d', 'the GitHub Actions runs that failed this week'],
+    ['pt runner runs <run>', "one run's jobs, with their ids"],
+    ['pt runner logs <job> --grep error', "the lines of a job's log with this text"],
   ],
   'pt auth': [
     ['pt auth oidc exchange --token "$CI_JOB_JWT_V2"', "store a short-lived key minted from the CI job's OIDC token"],
@@ -301,6 +304,7 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
 const STRICT = [
   readSandbox,
   readApp,
+  readRunner,
   readBilling,
   readBrowser,
   readMember,

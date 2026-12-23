@@ -25,7 +25,13 @@
 - Of an app on several VMs, `pt app exec` and `pt app logs` are of one, a healthy one unless `--vm ID` names another, and say which.
 - `pt org list` shows the organizations you belong to and marks the one the key acts in. `pt org current` shows that one.
 - `pt org rename "New Name"` renames the organization the key acts in. Owners and admins only.
+- `pt runner runs` lists the GitHub Actions runs on Platinum Runners, by `--status`, `--repo`, `--branch`, `--workflow`,
+  `--label`, `--search` and `--range`; `--jobs` lists single jobs and `pt runner runs <run>` shows one run and its jobs.
+  `pt runner logs <job>` prints a finished job's log (the last 8 MiB of a longer one), and `--grep` only the lines that contain a text.
+- `pt runner ssh` takes a job URL only from github.com or your own dashboard, and refuses one that names another repository.
 - `pt sandbox ps ID` lists the background processes of a sandbox: handle, pid, how each stands and its command.
+- `pt sandbox logs ID --process HANDLE` prints what a background process wrote, and `pt sandbox logs ID` what the
+  command the sandbox starts at boot (its template's entrypoint) wrote. `--tail N` prints only the last lines.
 - `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
   `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
   (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and
@@ -48,6 +54,12 @@
 - `pt billing buy --pack ID` or `--amount USD` prints a link to a checkout page where a person pays for credits, and opens it
   on a terminal (not on Windows). It charges nothing itself. `pt billing packs` lists the packs, and `pt billing checkout ID` says whether
   a checkout was paid.
+
+### Changed
+- A sandbox name is looked up with one request, in an organization of any size, when the API can filter by name. With an
+  older API, or an older region, the whole list is searched as before.
+- A sandbox name that is not found is looked for once more in every region, including one the organization may no longer
+  create in. If a region does not answer, the error says that the search was incomplete and names the region.
 
 ### Fixed
 - Stored keys that exist but cannot be read are an error. They used to count as no key, so another one could be used without a word.

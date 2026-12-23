@@ -112,6 +112,8 @@ See [Sandboxes](sandboxes.md).
 | `pt sandbox exec <id> -- <program> <args…>` | Runs a program with arguments, without a shell |
 | `pt sandbox run-code <id> '<code>' [--lang l] [--file f]` | Runs a snippet. `--lang` is `python` (default), `node`, `bash` or `sh`. Reads stdin when you give no code |
 | `pt sandbox ps <id>` | Lists the [background processes](processes.md) of a running sandbox. One that exited normally stays for 10 minutes, less when many are started. Commands are shown as they were started, so pass secrets in the environment, not as arguments |
+| `pt sandbox logs <id> --process <handle> [--tail N]` | Prints what a background process wrote, stdout and stderr apart. The sandbox keeps the last 256 KiB of each |
+| `pt sandbox logs <id> [--source s] [--tail N]` | Prints what the command the sandbox starts at boot (its template's `entrypoint`) wrote, stdout and stderr together (default 200 lines, max 2000) |
 | `pt sandbox ssh <id>` | Opens an interactive shell in a running sandbox. No SSH key is needed |
 | `pt shell [-v NAME[:/mount][:ro]] [-t template] [--keep]` | Opens a shell in a new sandbox, with volumes at `/mnt/NAME`. The sandbox is deleted on exit unless you pass `--keep` |
 
@@ -266,6 +268,16 @@ pt vol log data                              # history, newest first
 id=$(pt runner create --size 4vcpu --cache npm:/root/.npm)
 if pt runner run "$id" -- 'cd /src && npm ci && npm test'; then pt runner finish "$id" --success; else pt runner finish "$id" --failure; fi
 ```
+
+### See what GitHub Actions jobs did
+
+These commands read the [GitHub Actions jobs](runners.md) that ran on Platinum Runners. `<job>` is a GitHub job id or its `https://github.com/…/actions/runs/<run>/job/<job>` URL. A URL is checked: a job or run that is on record in another repository or run is refused.
+
+| Command | What it does |
+| --- | --- |
+| `pt runner runs [--status ok\|fail\|cancelled\|running\|queued] [--repo owner/name] [--branch b] [--workflow w] [--label l] [--search text] [--range 1h\|2h\|4h\|12h\|1d\|2d\|7d] [--jobs] [--limit n] [--cursor c]` | Lists workflow runs, newest first, from the last day unless `--range` says otherwise. `--jobs` lists single jobs. `--status`, `--repo`, `--branch`, `--workflow` and `--label` repeat. With `-o json`, `next` is the `--cursor` of the next page. When GitHub did not report the runs of enough jobs of the last 7 days, the API lists single jobs instead, and a warning says so (`view` is `jobs`) |
+| `pt runner runs <run>` | Shows one run and its jobs, each with its id, machine, queue time and duration. Takes a GitHub run id, or the URL of a run or of one of its jobs. Only a run's latest attempt is shown, and a URL of an earlier one is refused |
+| `pt runner logs <job> [--grep text] [-i]` | Prints a finished job's log, without colors. `--grep` keeps the lines that contain a text (not a pattern), and `-i` ignores case. Of a log over 8 MiB only the last 8 MiB are read, with a warning on stderr. `--grep` exits 1 when no line matches, and 2 when no line matches in a log that was not searched whole. `-o json` carries `truncated` and `kept` (`all`, `tail` or `head`) |
 
 ## Manage secrets
 
