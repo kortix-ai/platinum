@@ -23,6 +23,8 @@
 - `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…` runs a command in the app's live VM, with `--cwd`, `--env` and
   `--timeout`, and exits with the command's status (124 at the deadline).
 - Of an app on several VMs, `pt app exec` and `pt app logs` are of one, a healthy one unless `--vm ID` names another, and say which.
+- `pt runner tests summary|flaky|quarantined` show the test results of GitHub Actions jobs, and
+  `pt runner tests quarantine|unquarantine <id>` mark a test as quarantined, or not.
 - `pt org list` shows the organizations you belong to and marks the one the key acts in. `pt org current` shows that one.
 - `pt org rename "New Name"` renames the organization the key acts in. Owners and admins only.
 - `pt runner runs` lists the GitHub Actions runs on Platinum Runners, by `--status`, `--repo`, `--branch`, `--workflow`,

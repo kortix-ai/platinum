@@ -26,6 +26,7 @@ import { paint, render, termSafe, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
 import { readStrict, type Typed } from '../flags';
 import { openTerminal, execCommand } from './sandbox';
+import { tests } from './runnerTests';
 import { repeated } from './volume';
 import { checkRef, jobRef } from './runnerRef';
 import { logs, runs } from './runnerRuns';
@@ -334,6 +335,7 @@ const caches = defineCommand({
 const strict = {
   // Runs and jobs.
   runs,
+  tests,
   logs,
   resources, rightsize,
 };
