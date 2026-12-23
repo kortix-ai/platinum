@@ -25,6 +25,10 @@
 - Of an app on several VMs, `pt app exec` and `pt app logs` are of one, a healthy one unless `--vm ID` names another, and say which.
 - `pt org list` shows the organizations you belong to and marks the one the key acts in. `pt org current` shows that one.
 - `pt org rename "New Name"` renames the organization the key acts in. Owners and admins only.
+- `pt runner runs` lists the GitHub Actions runs on Platinum Runners, by `--status`, `--repo`, `--branch`, `--workflow`,
+  `--label`, `--search` and `--range`; `--jobs` lists single jobs and `pt runner runs <run>` shows one run and its jobs.
+  `pt runner logs <job>` prints a finished job's log (the last 8 MiB of a longer one), and `--grep` only the lines that contain a text.
+- `pt runner ssh` takes a job URL only from github.com or your own dashboard, and refuses one that names another repository.
 - `pt sandbox ps ID` lists the background processes of a sandbox: handle, pid, how each stands and its command.
 - `pt sandbox logs ID --process HANDLE` prints what a background process wrote, and `pt sandbox logs ID` what the
   command the sandbox starts at boot (its template's entrypoint) wrote. `--tail N` prints only the last lines.

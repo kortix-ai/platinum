@@ -13,6 +13,8 @@
 // /v1/runners/vms/:sandboxId/shell, runners/debugShell.ts: org owner or admin,
 // sandboxes:write, VM running) and says which region's API serves its
 // terminal. The attach is the sandbox terminal itself.
+//
+// What GitHub Actions jobs did is in runnerRuns.ts.
 import { defineCommand } from 'citty';
 import { readFileSync } from 'node:fs';
 import {
@@ -22,21 +24,11 @@ import {
 import { GLOBAL_ARGS, handler, note, parseTtl, resourceIdSegment, sdk, spinner, viaSdk } from '../util';
 import { paint, render, termSafe, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
+import { readStrict, type Typed } from '../flags';
 import { openTerminal, execCommand } from './sandbox';
 import { repeated } from './volume';
-
-/** A GitHub job id from a plain id, a GitHub job URL (…/actions/runs/<run>/job/<job>) or a URL with ?job=<id>. */
-export function parseJobRef(arg: string): number | null {
-  const s = arg.trim();
-  if (/^\d+$/.test(s)) return Number(s);
-  const gh = /\/actions\/runs\/\d+\/job\/(\d+)(?:[/?#]|$)/.exec(s);
-  if (gh) return Number(gh[1]);
-  try {
-    const q = new URL(s).searchParams.get('job');
-    if (q && /^\d+$/.test(q)) return Number(q);
-  } catch { /* not a URL */ }
-  return null;
-}
+import { checkRef, jobRef } from './runnerRef';
+import { logs, runs } from './runnerRuns';
 
 export type RunnerVm = { sandbox_id: string | null; job_id: number | string | null; state: string; repo: string; label: string };
 
@@ -218,16 +210,17 @@ const run = defineCommand({
 });
 
 async function runnerSsh(ctx: Ctx, ref: string) {
-  const jobId = parseJobRef(ref);
-  if (jobId === null) {
-    // Not a job: a runner VM's own sandbox id.
-    const id = resourceIdSegment(ref.trim(), 'runner id');
+  const text = ref.trim();
+  // Only digits or a URL can be a job: anything else is a runner VM's own sandbox id.
+  if (!/^\d+$/.test(text) && !text.includes('/')) {
+    const id = resourceIdSegment(text, 'runner id');
     const sb = await ctx.client.get(`/v1/sandboxes/${id}`) as { state: string; api_url?: string };
     if (sb.state !== 'running') throw new CliError(`runner ${id} is ${termSafe(sb.state)}, not running`);
     await openTerminal(ctx, id, sb);
     return;
   }
 
+  const job = jobRef(text, ctx.webUrl), jobId = job.job;
   const { vms } = await ctx.client.get('/v1/runners/vms') as { vms: RunnerVm[] };
   const vm = vmForJob(vms ?? [], jobId);
   if (!vm) {
@@ -236,9 +229,14 @@ async function runnerSsh(ctx: Ctx, ref: string) {
       'a queued job has no VM yet; a finished job\'s VM is reaped at once unless the repository sets debug_hold_minutes and the job failed',
     );
   }
+  // The job's own record: a VM started for one repository of an organization may take another's job. A plain id has
+  // nothing to check, so there a failed read only leaves the repository out of the line below.
+  const record = ctx.client.get(`/v1/runners/jobs/${jobId}/resources`).then((r: any) => r.job ?? {});
+  const own = await (job.repo || job.run ? record : record.catch(() => ({})));
+  checkRef(job, own);
   const t = await ctx.client.get(`/v1/runners/vms/${encodeURIComponent(vm.sandbox_id!)}/shell`) as ShellTarget;
   const hold = t.hold_until ? `, held until ${new Date(t.hold_until).toLocaleTimeString()}` : '';
-  process.stderr.write(paint.dim(`${termSafe(t.repo)} · ${termSafe(t.label)} · job ${jobId}${hold} · sandbox ${t.sandbox_id} · exit or Ctrl-D to leave`) + '\n');
+  process.stderr.write(paint.dim(`${own.repo ? `${termSafe(own.repo)} · ` : ''}${termSafe(t.label)} · job ${jobId}${hold} · sandbox ${t.sandbox_id} · exit or Ctrl-D to leave`) + '\n');
   await openTerminal(ctx, t.sandbox_id, { api_url: t.api_url });
 }
 
@@ -330,7 +328,23 @@ const caches = defineCommand({
   subCommands: { ls: cachesLs, list: cachesLs, rm: cachesRm, delete: cachesRm },
 });
 
+/** What GitHub Actions jobs did, and the commands for them. Read strictly (../flags.ts): citty drops a flag it does
+ *  not know and reads `-dry-run` as `-y`. The runner VM commands above are still citty's. */
+const strict = {
+  // Runs and jobs.
+  runs,
+  logs,
+};
+
+const meta = { name: 'runner', description: 'Platinum Runners: CI runner VMs on demand, and the GitHub Actions jobs that ran on them.' };
 export const runnerCommand = defineCommand({
-  meta: { name: 'runner', description: 'Platinum Runners: CI runner VMs on demand, and shells into GitHub Actions jobs.' },
-  subCommands: { create, run, ssh, finish, rm, delete: rm, caches },
+  meta,
+  subCommands: { create, run, ssh, finish, rm, delete: rm, caches, ...strict },
 });
+
+/** The strict `pt runner` command a line names, ready to run; null when citty is to read the line. */
+export function readRunner(words: string[], others: string[]): Typed | null {
+  if (!words.some((w) => Object.hasOwn(strict, w))) return null;
+  const t = readStrict(words, 'runner', { meta, subCommands: strict }, others);
+  return t && t.path.length > 2 ? t : null;
+}
