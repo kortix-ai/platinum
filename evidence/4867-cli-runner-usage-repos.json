@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cli-runner-usage-repos",
   "pr": 4867,
-  "commit": "ac987981693f57508eda9eb4a43a5bbe9ede340b",
+  "commit": "10c9964ab3e02f2bb514f9b7549cb711c34498b4",
   "claim": "pt runner usage gives the API's count of finished jobs for a month, 32 of 32 on Dev, and pt runner repos ls shows 1 of 1 repositories with its switch.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 32,
       "n": 32,
       "where": "dev",
-      "source": "cli.runner_usage, run 20261223T114320-0aac57; before is run 20261223T114320-8abdac, with the CLI source of main at e5e683184: unknown command \"usage\""
+      "source": "cli.runner_usage, run 20261223T124000-2ad3b6; before is run 20261223T114320-8abdac, with the CLI source of main at e5e683184: unknown command \"usage\""
     },
     {
       "name": "repositories that pt runner repos ls showed with their switch",
@@ -21,7 +21,7 @@
       "after": 1,
       "n": 1,
       "where": "dev",
-      "source": "cli.runner_usage, run 20261223T114320-0aac57; before is run 20261223T114320-8abdac, with the CLI source of main at e5e683184: unknown command \"usage\""
+      "source": "cli.runner_usage, run 20261223T124000-2ad3b6; before is run 20261223T114320-8abdac, with the CLI source of main at e5e683184: unknown command \"usage\""
     }
   ],
   "tests": [
@@ -44,10 +44,10 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "ac987981693f57508eda9eb4a43a5bbe9ede340b",
+      "commit": "10c9964ab3e02f2bb514f9b7549cb711c34498b4",
       "result": "pass",
       "detail": "32 jobs and 1 repository, each equal to the API's own answer",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_usage, run 20261223T114320-0aac57"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_usage, run 20261223T124000-2ad3b6"
     }
   ],
   "not_measured": [
