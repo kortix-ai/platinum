@@ -1,5 +1,11 @@
 # @platinum-dev/sdk changelog
 
+## Unreleased
+
+### Fixed
+- `process.stream()` on a sandbox whose runtime has no processes throws the API's `runtime_capability_unsupported` (501) at
+  once. It used to reconnect five times and then say that the stream kept dropping. Other 5xx answers are still retried.
+
 ## 0.14.0
 
 ### Added
