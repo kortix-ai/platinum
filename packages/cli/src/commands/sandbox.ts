@@ -920,7 +920,7 @@ const events = defineCommand({
 });
 
 /** How a managed process stands. `exit_code` is 0 while it runs, so `running` is read first; only a kill has `signal`. */
-function processStatus(p: { running?: boolean; timed_out?: boolean; signal?: number; exit_code?: number }): string {
+function processStatus(p: { running?: boolean; timed_out?: boolean; signal?: number; exit_code?: number; stdout_offset?: number; stderr_offset?: number }): string {
   if (p.running) return 'running';
   if (p.timed_out) return 'timed out';
   return p.signal ? `killed (signal ${p.signal})` : `exited ${p.exit_code ?? '?'}`;
@@ -960,7 +960,7 @@ const logs = defineCommand({
     process: { type: 'string', description: 'Handle (p_…) of a background process: show its output' },
     source: { type: 'string', description: 'Which log file, when the sandbox has several (default: the first; a wrong name lists them)' },
     tail: { type: 'string', description: 'Only the last N lines, of each stream with --process. Default: 200 of a log file (max 2000), all that is kept of a process' },
-    follow: { type: 'boolean', alias: 'f', description: 'With --process: keep printing until the process exits. Ctrl-C stops the reading, not the process. The sandbox counts as in use meanwhile' },
+    follow: { type: 'boolean', alias: 'f', description: 'With --process: keep printing until the process exits. Ctrl-C stops the reading, not the process. When the reader of a pipe leaves, it ends at the next output. The sandbox counts as in use meanwhile' },
   },
   run: handler(async (ctx, args) => {
     const tail = args.tail === undefined ? undefined : /^\d+$/.test(args.tail) ? Number(args.tail) : 0;
@@ -1022,6 +1022,7 @@ async function followProcess(ctx: Ctx, id: string, handle: string, tail: number 
   process.stderr.on('error', (e: NodeJS.ErrnoException) => { if (e?.code === 'EPIPE') process.exit(0); throw e; });
   const line = (o: object) => send(process.stdout, JSON.stringify(o) + '\n');
   const say = async (msg: string) => { if (!ctx.quiet) await send(process.stderr, msg + '\n'); };
+  let midLine = false;   // the last byte on stderr was not a newline
 
   // One decoder for each stream from the first byte to the last: a character can be split between two reads.
   const text = { stdout: new TextDecoder('utf-8', { ignoreBOM: true }), stderr: new TextDecoder('utf-8', { ignoreBOM: true }) };
@@ -1029,7 +1030,11 @@ async function followProcess(ctx: Ctx, id: string, handle: string, tail: number 
   type Name = keyof typeof text;
   const show = async (type: Name, data: Uint8Array, offset: number) => {
     at[type] = offset;
-    if (!json) return data.length ? send(process[type], data) : undefined;
+    if (!json) {
+      if (!data.length) return;
+      if (type === 'stderr') midLine = data.at(-1) !== 10;
+      return send(process[type], data);
+    }
     const s = text[type].decode(data, { stream: true });
     if (s) await line({ type, data: s, offset });
   };
@@ -1041,6 +1046,11 @@ async function followProcess(ctx: Ctx, id: string, handle: string, tail: number 
   const gap = async (stream: Name, dropped: number, offset: number) => {
     await flush(stream);
     await (json ? line({ type: 'gap', stream, dropped, offset }) : say(paint.yellow(`\n[… ${dropped} bytes of ${stream} are no longer kept …]`)));
+    midLine = false;
+  };
+  const end = async (ev: { type: 'exit' } & Parameters<typeof processStatus>[0]) => {
+    await flush('stdout'); await flush('stderr');
+    await (json ? line(ev) : say((midLine ? '\n' : '') + paint.dim(`process ${processStatus(ev)}`)));
   };
 
   await viaSdk(async () => {
@@ -1054,15 +1064,17 @@ async function followProcess(ctx: Ctx, id: string, handle: string, tail: number 
         if (dropped && data.length === bytes.length) await gap(type, dropped, 0);
         await show(type, data, offset);
       }
+      // It exited, nothing more can come, and this read had room for all of it: there is nothing to stream.
+      if (!r.running && r.drained && Math.max(r.stdout.length, r.stderr.length) < PROCESS_READ_MAX) {
+        const { exit_code, signal, timed_out, stdout_offset, stderr_offset } = r;
+        return end({ type: 'exit', exit_code, signal, timed_out, stdout_offset, stderr_offset });
+      }
       from = { stdoutOffset: r.stdout_offset, stderrOffset: r.stderr_offset };
     }
     for await (const ev of p.stream(from)) {
       if (ev.type === 'stdout' || ev.type === 'stderr') await show(ev.type, ev.data, ev.offset);
       else if (ev.type === 'gap') await gap(ev.stream, ev.dropped, ev.offset);
-      else if (ev.type === 'exit') {
-        await flush('stdout'); await flush('stderr');
-        await (json ? line(ev) : say(paint.dim(`process ${processStatus(ev)}`)));
-      }
+      else if (ev.type === 'exit') await end(ev);
       // 'reconnect': it goes on at the next byte.
     }
   });

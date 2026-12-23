@@ -92,7 +92,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/processes" \
 
 ### Find a process again
 
-List every process, or get one by its handle. The list includes processes that exited in the last 10 minutes.
+List every process, or get one by its handle. Exited processes stay in the list, normally for 10 minutes, less when many are started.
 
 ```ts
 const all = await sbx.process.list();
@@ -156,7 +156,7 @@ curl -N "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE/stream" -H "Authorizatio
 # event: stdout | stderr | exit | error | end
 ```
 
-One connection lasts 30 minutes at most. The SDKs and the CLI then reconnect at the last offset, so no byte is repeated. Output can be lost when the process writes more than the 256 KiB buffer holds while you are disconnected, or read slower than it writes: a `gap` event (a note on stderr in the CLI) says how many bytes. If the process exited and its record expired in the meantime, the stream ends with an error.
+One connection lasts 30 minutes at most. The SDKs and the CLI then reconnect at the last offset, so no byte is repeated. Output can be lost when the process writes more than the 256 KiB buffer holds while you are disconnected, or read slower than it writes: the TypeScript SDK then yields a `gap` event, the Python SDK and the API set `dropped` on the next `stdout` or `stderr` event, and the CLI prints a note on stderr (a `gap` line with `-o json`). Each says how many bytes. If the process exited and its record expired in the meantime, the stream ends with an error.
 
 ## Wait for a process to exit
 

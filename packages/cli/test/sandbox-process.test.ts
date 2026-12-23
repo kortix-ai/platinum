@@ -150,7 +150,7 @@ const at = `/v1/sandboxes/${SBX}/processes/${HANDLE}`;
 const frame = (event: string, data: object) => `event: ${event}\ndata: ${JSON.stringify({ type: event, ...data })}\n\n`;
 
 test('logs --follow prints what comes until the process exits, and --tail goes on at the next byte', async () => {
-    const exit = frame('exit', { exit_code: 143, signal: 15, stdout_offset: 19, stderr_offset: 5 });
+  const exit = frame('exit', { exit_code: 143, signal: 15, stdout_offset: 19, stderr_offset: 5 });
   answers[`${at}/stream`] = { body: frame('stdout', { data: b64('four\n'), offset: 19, dropped: 6 }) + frame('stderr', { data: b64('bad\n'), offset: 9 }) + exit };
   const r = await pt('logs', SBX, '--process', HANDLE, '--follow');
   expect([r.code, r.out]).toEqual([0, 'four\n']);
@@ -201,6 +201,30 @@ test('--tail -f says what the first read had already lost, unless the lines aske
   answers[`${at}/logs`] = output({ stdout_dropped: 900 });
   expect((await pt(...follow, '2')).err).not.toContain('no longer kept');
   expect((await pt(...follow, '3')).err).toContain('900 bytes of stdout');
+}, 30_000);
+
+test('--tail -f ends with the first read when it holds everything, and streams when it may not', async () => {
+  const follow = ['logs', SBX, '--process', HANDLE, '-f', '--tail', '1'];
+  // The record is reclaimed, or every stream slot is taken: neither matters any more.
+  for (const [status, code] of [[404, 'process_not_found'], [429, 'too_many_holds']] as const) {
+    calls = [];
+    answers[`${at}/logs`] = output({ running: false, drained: true, exit_code: 143, signal: 15, timed_out: false });
+    answers[`${at}/stream`] = { status, body: { error: 'refused', code } };
+    const r = await pt(...follow);
+    expect([r.code, r.out, r.err]).toEqual([0, 'three\n', 'warn\nprocess killed (signal 15)\n']);
+    expect(events(await pt(...follow, '-o', 'json')).at(-1)).toEqual({ type: 'exit', exit_code: 143, signal: 15, timed_out: false, stdout_offset: 14, stderr_offset: 5 });
+    expect(calls.filter((c) => c.includes('/stream'))).toEqual([]);
+  }
+  answers[`${at}/stream`] = { body: frame('stdout', { data: b64('four\n'), offset: 19 }) + frame('exit', { exit_code: 0 }) };
+  for (const drained of [{ drained: false }, {}]) {
+    answers[`${at}/logs`] = output({ running: false, ...drained });
+    expect((await pt(...follow)).out).toBe('three\nfour\n');
+  }
+}, 30_000);
+
+test('-f says how the process ended on a line of its own', async () => {
+  answers[`${at}/stream`] = { body: frame('stderr', { data: b64('no newline'), offset: 10 }) + frame('exit', { exit_code: 1 }) };
+  expect((await pt('logs', SBX, '--process', HANDLE, '-f')).err).toBe('no newline\nprocess exited 1\n');
 }, 30_000);
 
 test('-f -o json puts a character back together that two reads split, and only then', async () => {
