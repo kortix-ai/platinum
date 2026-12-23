@@ -7,6 +7,7 @@
 
 import { expect, afterAll, afterEach } from 'bun:test';
 import postgres from 'postgres';
+import { drizzle } from 'drizzle-orm/postgres-js';
 import { dbTest, DB_READY } from './test/integration';
 import { url } from './db/client';
 import {
@@ -14,6 +15,7 @@ import {
   dbWakeSnapshot, listenUrl, onDbWake, publishDbWake, resetDbWakeForTests, selfForTests, startDbWake,
 } from './dbWake';
 import { armWork, setCrossProcessWakeHook, wakeHost } from './commandWake';
+import { reapZombieBackends } from './db/zombieBackends';
 import {
   SANDBOX_STATE_BACKSTOP_MS, notifyCommand, notifySandbox, resetSandboxEventsForTests, waitForCommandEvent, waitForSandboxState,
 } from './sandboxEvents';
@@ -26,6 +28,28 @@ const until = async (ok: () => boolean, ms = 3_000) => { const t0 = Date.now(); 
 
 afterEach(async () => { setCrossProcessWakeHook(null); resetSandboxEventsForTests(); await resetDbWakeForTests(null); });
 afterAll(async () => { await raw?.end({ timeout: 2 }); });
+
+dbTest('the zombie reaper leaves the long-lived LISTEN session alone and it keeps receiving', async () => {
+  await resetDbWakeForTests(url);
+  startDbWake();
+  expect(await until(() => dbWakeHealthy(), 4_000)).toBe(true);
+  const [listener] = await raw!<{ pid: number }[]>`
+    SELECT pid FROM pg_stat_activity
+     WHERE backend_type = 'client backend' AND application_name LIKE 'platinum%listen%'
+  `;
+  expect(listener).toBeDefined();
+  // Past the 1 s idle threshold used here. The listener sits idle between
+  // NOTIFYs for the life of the process, so the reaper's own default threshold
+  // (300 s) would eventually treat it as a wedged pool connection.
+  await Bun.sleep(1_200);
+  const reaped = await reapZombieBackends(drizzle(raw!), { idleS: 1, reapIdleInTx: false });
+  expect(reaped.map((r) => r.pid)).not.toContain(listener!.pid);
+  const got: unknown[] = [];
+  const off = onDbWake('pt_test_reaper', (d) => got.push(d));
+  expect(await until(() => { if (!got.length) fire('another-process', 'pt_test_reaper', { alive: true }); return got.length > 0; })).toBe(true);
+  expect(got).toEqual([{ alive: true }]);
+  off();
+});
 
 dbTest('where the listener connects: PT_DB_LISTEN_URL, else Postgres itself, never a transaction pooler', () => {
   expect(listenUrl({}, 'postgres://u@db:5432/x')).toBe('postgres://u@db:5432/x');

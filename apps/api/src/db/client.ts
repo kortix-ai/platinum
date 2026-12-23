@@ -73,6 +73,7 @@ async function probeServerConnLimit(): Promise<{ maxConn: number; usable: number
              current_setting('superuser_reserved_connections')::int AS reserved,
              (SELECT count(*) FROM pg_stat_activity
                WHERE application_name NOT LIKE 'platinum-cp%'
+                 AND application_name <> 'platinum-listen'
                  AND application_name <> 'platinum-cp-probe')::int AS others` as any[];
     const maxConn = Number(row?.max_conn ?? 0);
     if (!maxConn) return null;

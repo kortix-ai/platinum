@@ -147,6 +147,16 @@ function warn(msg: string): void {
 }
 
 /**
+ * The listener's application_name. Deliberately NOT under `platinum-cp-*`:
+ * that prefix is reserved for the pool connections in db/client.ts, which
+ * close after 30 s idle and are watched by the zombie reaper (db/zombieBackends.ts).
+ * This connection is one dedicated session that stays idle between NOTIFYs for
+ * the life of the process by design; the reaper must not see it as wedged.
+ * `platinum-` keeps it counted among the control plane's own connections.
+ */
+export const LISTEN_APP_NAME = 'platinum-listen';
+
+/**
  * Open the listener and LISTEN on every channel registered so far. Once per
  * process, at startup; a no-op when listenUrl() says none.
  */
@@ -155,7 +165,7 @@ export function startDbWake(): void {
   if (!u || client) return;
   client = postgres(u, {
     max: 1, connect_timeout: 5, prepare: false,
-    connection: { application_name: 'platinum-cp-listen' } as any,
+    connection: { application_name: LISTEN_APP_NAME } as any,
   });
   listenOn(PING_CHANNEL);
   for (const ch of handlers.keys()) listenOn(ch);
