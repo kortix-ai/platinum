@@ -1,5 +1,5 @@
-// Strict reading of a command line, for `pt app` and `pt billing`, where a flag that is dropped does harm: an app is
-// created open to anyone, a mount goes away, a list becomes a deployment, a card is charged.
+// Strict reading of a command line, for `pt app`, `pt billing` and `pt org`, where a flag that is dropped does harm: an app
+// is created open to anyone, a mount goes away, a list becomes a deployment, a card is charged, another organization answers.
 //
 // The words are read once, as they were typed, by the definitions the commands declare: which command it is, then its
 // flags. Whatever those do not declare is refused before the command runs. The command gets this reading and no other:
@@ -33,14 +33,37 @@ const names = (defs: FlagDefs) => new Map(Object.entries(defs).filter(([, d]) =>
 /** --healthPath is --health-path, as citty has it. */
 const kebab = (s: string) => s.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
 
+/** Whether a name turns off a flag: --no-x, for the one declared as x. Not for its one-letter alias, nor for one that is a --no- itself. */
+const turnsOff = (defs: FlagDefs, name: string) => name.startsWith('no-') && !name.startsWith('no-no-') && !names(defs).has(name) && defs[name.slice(3)]?.type === 'boolean';
+
+/** Short flags in one word: -qd, -qo=json. */
+const isGroup = (word: string) => isFlag(word) && !word.startsWith('--') && word.split('=')[0]!.length > 2;
+/** The flags of a group, each as a word of its own, or what is wrong with it. -qd is -q -d, and -qo json is -q -o json.
+ *  One that takes a value comes last: before other letters, where its value starts depends on the reader. */
+function ungroup(defs: FlagDefs, word: string): string[] | CliError {
+  const named = names(defs), eq = word.indexOf('='), letters = [...word.slice(1, eq < 0 ? undefined : eq)], out: string[] = [];
+  for (const [i, l] of letters.entries()) {
+    const key = named.get(l), last = i === letters.length - 1;
+    if (key === undefined) return new CliError(`unknown flag -${l}`, 'a flag of more than one letter takes two dashes; see --help');
+    if (defs[key]!.type === 'boolean') {
+      if (last && eq >= 0) return new CliError(`-${l} is on or off: it takes no value here`);
+      out.push(`-${l}=true`);   // with its value on it: a `false` after the group is a word of its own
+    } else if (last) out.push(`-${l}${eq < 0 ? '' : word.slice(eq)}`);
+    else return new CliError(`write -${l} on its own, with its value after it`);
+  }
+  return out;
+}
+
 /** The flags by the names they are declared under, and in `_` the words that are not flags. */
 export function readFlags(defs: FlagDefs, words: string[]): Flags {
-  const named = names(defs), out: Flags = { _: [] };
-  const give = (key: string, typed: string, value: string | boolean) => {
+  const named = names(defs), out: Flags = { _: [] }, turned = new Map<string, boolean>();
+  const give = (key: string, typed: string, value: string | boolean, off = false) => {
     if (value === '' && !defs[key]!.empty) throw new CliError(`${typed} needs a value`);
     if (defs[key]!.repeatable) (out[key] ??= []).push(value);
-    else if (Object.hasOwn(out, key)) throw new CliError(`${typed} was given more than once`);
-    else out[key] = value;
+    // --x and then --no-x is a change of mind: the last one counts. The same thing said twice is harmless (a wrapper and
+    // its caller can both say it). Two different values are a slip.
+    else if (Object.hasOwn(out, key) && turned.get(key) === off && out[key] !== value) throw new CliError(`${typed} was given more than once`);
+    else { out[key] = value; turned.set(key, off); }
   };
   for (let i = 0; i < words.length; i++) {
     const word = words[i]!, next = words[i + 1];
@@ -48,25 +71,19 @@ export function readFlags(defs: FlagDefs, words: string[]): Flags {
     if (!isFlag(word)) { out._.push(word); continue; }
     const eq = word.indexOf('='), typed = eq < 0 ? word : word.slice(0, eq), given = eq < 0 ? undefined : word.slice(eq + 1);
     const long = typed.startsWith('--');
-    if (!long && typed.length > 2) {
-      // -qd is -q -d. One that takes a value is not read from a group: where the value starts depends on the reader.
-      for (const l of typed.slice(1)) {
-        const key = named.get(l);
-        if (key === undefined) throw new CliError(`unknown flag -${l}`, 'a flag of more than one letter takes two dashes; see --help');
-        if (defs[key]!.type !== 'boolean') throw new CliError(`write -${l} on its own, with its value after it`);
-        give(key, `-${l}`, true);
-      }
-      if (given !== undefined) throw new CliError(`-${typed.at(-1)} is on or off: it takes no value here`);
+    if (isGroup(word)) {
+      const flags = ungroup(defs, word);
+      if (flags instanceof CliError) throw flags;
+      words = [...words.slice(0, i), ...flags, ...words.slice(i + 1)]; i--;
       continue;
     }
     const name = long ? kebab(typed.slice(2)) : typed.slice(1);
-    // --no-x turns off the flag declared as x: not its one-letter alias, and not one that is a --no- itself.
-    const off = long && !named.has(name) && name.startsWith('no-') && !name.startsWith('no-no-') && defs[name.slice(3)]?.type === 'boolean';
+    const off = long && turnsOff(defs, name);
     const key = long && name.length === 1 ? undefined : off ? name.slice(3) : named.get(name);
     if (key === undefined) throw new CliError(`unknown flag ${typed}`, 'see --help');
     if (off) {
       if (given !== undefined) throw new CliError(`${typed} takes no value`, `${typed} turns it off; --${key} turns it on`);
-      give(key, typed, false);
+      give(key, typed, false, true);
     } else if (defs[key]!.type === 'boolean') {
       // `--wait false` as two words, as citty reads it. No other word is a flag's: it stays an argument.
       const apart = given === undefined && (next === 'true' || next === 'false');
@@ -79,7 +96,9 @@ export function readFlags(defs: FlagDefs, words: string[]): Flags {
   }
   const places = Object.entries(defs).filter(([, d]) => d.type === 'positional');
   places.forEach(([key, d], i) => {
-    if (out._[i]) out[key] = out._[i];
+    // An empty word (`"$ID"` with nothing in it) is not a word left out: without its argument a command can mean all of them.
+    if (out._[i] === '') throw new CliError(`${key.toUpperCase()} is empty`, 'see --help');
+    if (out._[i] !== undefined) out[key] = out._[i];
     else if (d.required !== false) throw new CliError(`${key.toUpperCase()} is missing`, 'see --help');
   });
   if (out._.length > places.length && !places.at(-1)?.[1].rest) {
@@ -94,8 +113,11 @@ type Command = CommandDef<any>;
 export type Typed = { cmd: Command; parent?: Command; path: string[]; badToken?: string; args?: Flags };
 
 const helps = (word: string) => word === '--help' || word === '-h';
-/** A flag that takes the next word, spelled as it is declared. Written any other way it takes nothing. */
-const takesNext = (defs: FlagDefs, word: string) => isFlag(word) && [...names(defs)].some(([n, key]) => word === (n.length === 1 ? `-${n}` : `--${n}`) && defs[key]!.type === 'string');
+/** A flag that takes the next word, spelled as it is declared, or a group that ends in one. Written any other way it takes nothing. */
+const takesNext = (defs: FlagDefs, word: string): boolean => {
+  if (isGroup(word)) { const flags = ungroup(defs, word); return !(flags instanceof CliError) && takesNext(defs, flags.at(-1)!); }
+  return isFlag(word) && [...names(defs)].some(([n, key]) => word === (n.length === 1 ? `-${n}` : `--${n}`) && defs[key]!.type === 'string');
+};
 
 /** Where `name` is, when it is the command `words` name; -1 when they name another, or none. */
 function placeOf(name: string, words: string[], others: string[], globals: FlagDefs): number {
@@ -109,26 +131,36 @@ function placeOf(name: string, words: string[], others: string[], globals: FlagD
   return -1;
 }
 
-/** The flags in front of the name: those every command has, spelled as declared, and nothing else. */
-function readLead(lead: string[], globals: FlagDefs, path: string): Flags {
+/** The flags in front of the name: those every command has, and nothing else. They are complete on their own, so the words
+ *  after the name can be read behind them: an on/off flag has its value written on it, or it would take a first `false`. */
+function readLead(lead: string[], globals: FlagDefs, path: string): string[] {
   const known = names(globals);
+  lead = lead.flatMap((w) => {
+    if (!isGroup(w)) return w;
+    const flags = ungroup(globals, w);
+    if (!(flags instanceof CliError)) return flags;
+    const bad = [...w.split('=')[0]!.slice(1)].find((l) => globals[known.get(l)!]?.type !== 'boolean');
+    if (bad === undefined || known.has(bad)) throw flags;
+    return w;   // a flag that is not one of them: in the wrong place, below
+  });
   for (let i = 0; i < lead.length; i++) {
     const w = lead[i]!;
     if (takesNext(globals, w)) { i++; continue; }
     if (!isFlag(w)) throw new CliError('a word is in the wrong place', `only the flags every command has go in front: ${path} …`);
-    const long = w.startsWith('--'), n = w.split('=')[0]!.slice(long ? 2 : 1);
-    if (!known.has(n) || long !== n.length > 1) {
+    const long = w.startsWith('--'), typed = w.split('=')[0]!, n = long ? kebab(typed.slice(2)) : typed.slice(1);
+    if (!(known.has(n) || turnsOff(globals, n)) || long !== n.length > 1) {
       throw new CliError(`${nameOf(w)} is in the wrong place`, `flags of a command go after it: ${path} …`);
     }
   }
-  return readFlags(globals, lead);
+  readFlags(globals, lead);
+  return lead.map((w) => (isFlag(w) && !w.includes('=') && !takesNext(globals, w) && !turnsOff(globals, kebab(w.slice(2))) ? `${w}=true` : w));
 }
 
 /**
  * The command under `pt <name>` that `words` (all of the line after `pt`) name, with its flags; null when the line is
  * for another command. The flags every command has (`globals`) go before `<name>` or after the command; a flag
- * between the two is refused, because its value could be read as the command. The words in front and the words after
- * are read apart: joined, a flag at the end of one could take the first word of the other.
+ * between the two is refused, because its value could be read as the command. The words in front are
+ * checked on their own: a flag at the end of them must not take the first word after the name.
  */
 export function readCommand(words: string[], name: string, top: Command, others: string[], globals: FlagDefs): Typed | null {
   const at = placeOf(name, words, others, globals);
@@ -152,13 +184,7 @@ export function readCommand(words: string[], name: string, top: Command, others:
   const defs = (cmd.args ?? {}) as FlagDefs;
   if (!Object.values(defs).some((d) => d.rest)) help ||= line.some(helps);
   if (help) return { cmd, parent, path };
-  const front = readLead(lead, globals, path.join(' ')), args = readFlags(defs, line.slice(i));
-  for (const key of Object.keys(front)) {
-    if (key === '_') continue;
-    if (Object.hasOwn(args, key)) throw new CliError(`--${key} was given more than once`);
-    args[key] = front[key];
-  }
-  return { cmd, parent, path, args };
+  return { cmd, parent, path, args: readFlags(defs, [...readLead(lead, globals, path.join(' ')), ...line.slice(i)]) };
 }
 
 /** A strictly read command in the list of `pt`'s commands, and no more than that. citty reads the other commands' lines,
