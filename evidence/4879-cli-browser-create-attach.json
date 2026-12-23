@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-browser-create-attach",
+  "pr": 4879,
+  "commit": "95041b724901a3310c9e9e1fb3e9b0d92438562f",
+  "claim": "pt browser create takes --extension and --credential, and starts nothing when a flag is mistyped: 7 of 7 malformed lines sent 0 requests.",
+  "metrics": [
+    {
+      "name": "tests of browser-create-attach.test.ts that pass",
+      "unit": "tests",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd packages/cli && bun test test/browser-create-attach.test.ts; before is packages/cli/src of the branch under it: 0 pass, 1 fail"
+    }
+  ],
+  "tests": [
+    {
+      "id": "packages/cli/test/browser-create-attach.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/browser-create-attach.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of the branch under it: 0 pass, 1 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "95041b724901a3310c9e9e1fb3e9b0d92438562f",
+      "result": "pass",
+      "detail": "A throwaway browser created with --extension was running and listed the extension; both were deleted after. An unknown extension was refused with extension_not_found, and --credential with credentials_not_enabled.",
+      "source": "bun packages/cli/src/main.ts browser … with PLATINUM_API_URL=https://api-dev.platinum.dev, 2026-12-23"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "--credential on a server with saved logins on",
+      "why": "Development has them off for the test organization"
+    },
+    {
+      "what": "dynamic test of the CLI flags",
+      "why": "browsers.extensions already covers a create with extensions on every release; the CLI was run by hand on Development"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    }
+  ],
+  "rollback": "Revert the commit. The API is unchanged."
+}
