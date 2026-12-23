@@ -268,6 +268,9 @@ test('-f says how the process ended on a line of its own', async () => {
   const p = Bun.spawn(['bash', '-c', '"$@" 2>&1', '-', process.execPath, MAIN, 'sandbox', 'logs', SBX, '--process', HANDLE, '-f'], { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', env: env() });
   expect(await new Response(p.stdout).text()).toBe('no newline\nprocess exited 1\n');
   expect((await pt('logs', SBX, '--process', HANDLE, '-f')).out).toBe('no newline');
+  // With stdout elsewhere, what it printed last does not end the line on stderr.
+  answers[`${at}/stream`] = { body: frame('stderr', { data: b64('warning'), offset: 7 }) + frame('stdout', { data: b64('done\n'), offset: 5 }) + frame('exit', { exit_code: 3 }) };
+  expect(await pt('logs', SBX, '--process', HANDLE, '-f')).toEqual({ code: 0, out: 'done\n', err: 'warning\nprocess exited 3\n' });
   answers[`${at}/stream`] = { body: frame('stderr', { data: b64('no newline'), offset: 10 }) + frame('exit', { exit_code: 1 }) };
   expect((await pt('logs', SBX, '--process', HANDLE, '-f')).err).toBe('no newline\nprocess exited 1\n');
 }, 30_000);

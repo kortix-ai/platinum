@@ -1047,7 +1047,8 @@ async function followProcess(ctx: Ctx, id: string, handle: string, tail: number 
   process.stderr.on('error', (e: NodeJS.ErrnoException) => { if (e?.code === 'EPIPE') process.exit(0); throw e; });
   const line = (o: object) => send(process.stdout, JSON.stringify(o) + '\n');
   const say = async (msg: string) => { if (!ctx.quiet) await send(process.stderr, msg + '\n'); };
-  let midLine = false;   // the last byte printed was not a newline; on a terminal both outputs are one
+  // The last byte printed was not a newline: on either output, which are one on a terminal, and on stderr by itself.
+  let midLine = false, midStderr = false;
 
   // One decoder for each stream from the first byte to the last: a character can be split between two reads.
   const text = { stdout: new TextDecoder('utf-8', { ignoreBOM: true }), stderr: new TextDecoder('utf-8', { ignoreBOM: true }) };
@@ -1058,6 +1059,7 @@ async function followProcess(ctx: Ctx, id: string, handle: string, tail: number 
     if (!json) {
       if (!data.length) return;
       midLine = data.at(-1) !== 10;
+      if (type === 'stderr') midStderr = midLine;
       return send(process[type], data);
     }
     const s = text[type].decode(data, { stream: true });
@@ -1071,11 +1073,11 @@ async function followProcess(ctx: Ctx, id: string, handle: string, tail: number 
   const gap = async (stream: Name, dropped: number, offset: number) => {
     await flush(stream);
     await (json ? line({ type: 'gap', stream, dropped, offset }) : say(paint.yellow(`\n[… ${dropped} bytes of ${stream} are no longer kept …]`)));
-    midLine = false;
+    midLine = midStderr = false;
   };
   const end = async (ev: { type: 'exit' } & Parameters<typeof processStatus>[0]) => {
     await flush('stdout'); await flush('stderr');
-    await (json ? line(ev) : say((midLine ? '\n' : '') + paint.dim(`process ${processStatus(ev)}`)));
+    await (json ? line(ev) : say((midLine || midStderr ? '\n' : '') + paint.dim(`process ${processStatus(ev)}`)));
   };
 
   await viaSdk(async () => {
