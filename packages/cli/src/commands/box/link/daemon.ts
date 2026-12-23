@@ -12,7 +12,7 @@ import { createServer, type Server, type Socket } from 'node:net';
 import { homedir, hostname, platform, userInfo } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { ApiError } from '../../../client';
-import { termLines } from '../../../output';
+import { termLines, termSafe } from '../../../output';
 import type { Ctx } from '../../../context';
 import { type Box, exec, getBox, wake } from '../api';
 import { BOX_PREFIX } from '../spec';
@@ -214,7 +214,7 @@ export function linkInPlace(apiUrl: string, box: Linked): Link | undefined {
   if (!stays) for (const l of all) stopLink(l);
   return stays;
 }
-export const unknownLink = (l: Link) => `cannot tell whether process ${l.pid}, named in ${l.file}, is this box's link; if it is not, remove that file`;
+export const unknownLink = (l: Link) => `cannot tell whether process ${l.pid}, named in ${termSafe(l.file)}, is this box's link; if it is not, remove that file`;
 
 /** Starts `pt box link <id>` in the background unless one runs, with the profile and API of this command. */
 export function ensureLinkDaemon(ctx: Where, box: Linked): void {
@@ -356,10 +356,10 @@ export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
     );
   });
 
-  log(`link to ${box.name} (${box.id})`);
+  log(`link to ${termSafe(box.name)} (${box.id})`);
   await deleted;
   if (livePid(record) === process.pid) rmSync(record, { force: true });
-  log(`${box.name} was deleted: the link has ended`);
+  log(`${termSafe(box.name)} was deleted: the link has ended`);
   process.exit(0);   // frees the forwarded ports, and the other channel's retry
 }
 

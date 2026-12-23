@@ -331,19 +331,19 @@ const link = defineCommand({
       if (!running.length) return note(ctx, 'no link running');
       for (const l of running) {
         stopLink(l);
-        note(ctx, l.serves === 'unknown' ? `${unknownLink(l)}. It was not stopped` : l.serves === 'older' ? `stopped a link to a box named ${box.name} that an older version started` : `stopped the link to ${box.name}`);
+        note(ctx, l.serves === 'unknown' ? `${unknownLink(l)}. It was not stopped` : l.serves === 'older' ? `stopped a link to a box named ${termSafe(box.name)} that an older version started` : `stopped the link to ${termSafe(box.name)}`);
       }
       return;
     }
     if (changes || args.status) {
       const all = links(ctx.apiUrl, box), running = all.some((l) => l.serves === 'this');
       // Not known to serve this box: null, not a guess.
-      if (!running && all.length) note(ctx, all[0].serves === 'unknown' ? unknownLink(all[0]) : `an older version started a link to a box named ${box.name} (pid ${all[0].pid}), maybe not this one; \`pt box attach\` replaces it, --stop stops it`);
+      if (!running && all.length) note(ctx, all[0].serves === 'unknown' ? unknownLink(all[0]) : `an older version started a link to a box named ${termSafe(box.name)} (pid ${all[0].pid}), maybe not this one; \`pt box attach\` replaces it, --stop stops it`);
       render({ box: box.name, running: running || (all.length ? null : false), policy: readPolicy() }, ctx.output === 'table' ? 'yaml' : ctx.output);
       return;
     }
     const stays = linkInPlace(ctx.apiUrl, box);
-    if (stays) return note(ctx, stays.serves === 'unknown' ? `${unknownLink(stays)}. No link was started` : `the link to ${box.name} is already running`);
+    if (stays) return note(ctx, stays.serves === 'unknown' ? `${unknownLink(stays)}. No link was started` : `the link to ${termSafe(box.name)} is already running`);
     await runLinkDaemon(ctx, box);
   }),
 });

@@ -271,3 +271,12 @@ test('a link whose box cannot be told from its command line is neither stopped n
   expect(p.exitCode).toBeNull();
   expect(pids()).toEqual([p.pid!]);
 }, 60_000);
+
+test('a box name with control characters is printed safely', async () => {
+  boxName = 'a\x1b[2J';
+  recorded(`link-${boxName}.pid`, 'box', 'link', boxName);   // one of an earlier version
+  const said = [(await link(a, '--status')).err, (await link(a, '--stop')).err];
+  await start(a);
+  said.push((await link(a)).err, (await link(a, '--stop')).err);
+  expect(said.map((s) => [s.includes('\x1b'), s.includes('a?[2J')])).toEqual(said.map(() => [false, true]));
+}, 60_000);
