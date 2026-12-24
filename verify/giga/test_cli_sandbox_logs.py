@@ -12,10 +12,12 @@ from core import Fail
 
 
 class Ctx:
-    def __init__(self, append_rc, api):
-        self.append_rc, self.api, self.metrics, self.notes = append_rc, api, {}, []
+    def __init__(self, append_rc, api, command_sees=""):
+        self.append_rc, self.api, self.metrics, self.notes, self.command_sees = append_rc, api, {}, [], command_sees
 
     def exec(self, sid, cmd, check_rc=True, **kw):
+        if cmd.startswith("tail "):
+            return self.command_sees, 0, 5
         return "", self.append_rc, 5
 
     def req(self, method, path, body=None, **kw):
@@ -28,8 +30,8 @@ class Ctx:
         self.notes.append(s)
 
 
-def run(append_rc, api, boot_out, boot_err="", boot_rc=0):
-    ctx = Ctx(append_rc, api)
+def run(append_rc, api, boot_out, boot_err="", boot_rc=0, command_sees=""):
+    ctx = Ctx(append_rc, api, command_sees)
 
     def pt(*args, code=0):
         if args[:2] == ("logs", "sbx_1") and "--process" not in args:
@@ -59,6 +61,11 @@ class SandboxLogs(unittest.TestCase):
     def test_root_template_without_the_line_fails(self):
         with self.assertRaisesRegex(Fail, "lacks the line appended"):
             run(0, {"exists": True, "lines": ["boot"]}, "boot\n")
+
+    def test_commands_and_the_route_see_different_files_holds_the_cli_to_the_api(self):
+        # The load lane (gate bf08a19f3): the append lands (rc 0) and a command reads it back, the route shows [].
+        ctx = run(0, {"exists": True, "lines": []}, "", "the app log is empty\n", command_sees="boot\nfrom-boot\n")
+        self.assertIn("does not read", ctx.notes[0])
 
     def test_non_root_template_holds_the_cli_to_the_api_lines(self):
         # The load lane: /var/log/pt-app.log is root's, the process user has no sudo; the log is empty.
