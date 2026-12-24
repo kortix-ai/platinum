@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 
 import gutil as g
 from checks_cli_volume_labels import _cli
@@ -46,6 +47,17 @@ def sandbox_ps(ctx):
     ctx.metric("cli_processes_listed", len(lines) - 1)
 
 
+def _wait_boot_log(ctx, sid, timeout=15, step=0.5):
+    """Until /var/log/pt-app.log exists (the init has opened it), at most `timeout` s; a template whose init never
+    opens it is appended to anyway."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if ctx.exec(sid, "test -e /var/log/pt-app.log", check_rc=False)[1] == 0:
+            return True
+        time.sleep(step)
+    return False
+
+
 @check("cli.sandbox_logs", "exec", kind="correctness", cost="light")
 def sandbox_logs(ctx):
     """pt sandbox logs prints a process's two streams apart, the last lines of them, and the boot log: the lines the
@@ -53,6 +65,10 @@ def sandbox_logs(ctx):
     not write /var/log/pt-app.log (root-owned; the load lane's template runs as a user without sudo) cannot take the
     appended line, so there the boot log the CLI prints is held to the API's lines alone, and the note says why."""
     sid = _box(ctx)
+    # A sandbox answers running before its init has started the boot app with `>/var/log/pt-app.log`
+    # (template-from-docker.sh pt-app-launch), which truncates the file: an append made in between is wiped
+    # (lane, 2026-12-24: the file appeared 8 ms after running). Append once the file exists.
+    _wait_boot_log(ctx, sid)
     _, rc, _ = ctx.exec(sid, "echo from-boot >> /var/log/pt-app.log 2>/dev/null || sudo -n sh -c 'echo from-boot >> /var/log/pt-app.log' 2>/dev/null",
                         check_rc=False)
     appended = rc == 0
@@ -76,14 +92,7 @@ def sandbox_logs(ctx):
     if boot.stdout.splitlines() != want:
         raise Fail(f"pt sandbox logs printed {boot.stdout[-200:]!r}, the API's boot log is {want[-5:]!r}")
     if appended and "from-boot" not in want:
-        # A command and the boot-log route may not see one file: the load lane's template runs commands where an
-        # append to /var/log/pt-app.log lands (rc 0, the command reads it back) while the route, which reads the
-        # guest's own file, never shows it. Then the CLI is held to the route's lines, as above, and the note says so.
-        seen, _, _ = ctx.exec(sid, "tail -n 50 /var/log/pt-app.log 2>/dev/null || true", check_rc=False)
-        if "from-boot" not in seen.splitlines():
-            raise Fail(f"the boot log lacks the line appended to it: {want[-5:]!r}")
-        ctx.note("this template's commands write a /var/log/pt-app.log the boot-log route does not read: "
-                 "the boot log is held to the API's lines")
+        raise Fail(f"the boot log lacks the line appended to it: {want[-5:]!r}")
     if not appended:
         ctx.note("this template's process user cannot write /var/log/pt-app.log: the boot log is held to the API's lines")
     ctx.metric("cli_logs_read", 3)
