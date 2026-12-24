@@ -6688,7 +6688,7 @@ func watchCHExit(sandboxID string, cmd *exec.Cmd, epoch uint64) {
 		return
 	}
 	_ = cmd.Wait()
-	releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d %s", cmd.Process.Pid, chExitDesc(cmd)), epoch)
+	releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d %s", cmd.Process.Pid, chExitDesc(cmd)), chExitClean(cmd), epoch)
 }
 
 // watchCHByPid watches a RE-ADOPTED CH — one recovered from disk after a
@@ -6707,7 +6707,7 @@ func watchCHByPid(sandboxID string, pid int, epoch uint64) {
 		if syscall.Kill(pid, 0) != nil { // ESRCH (gone) or EPERM — treat as gone
 			// Not our child, so there is no wait status; ch.log is still the
 			// fd this VMM was launched with, so the tail is still there.
-			releaseDeadVM(sandboxID, fmt.Sprintf("recovered pid=%d exit status unknown", pid), epoch)
+			releaseDeadVM(sandboxID, fmt.Sprintf("recovered pid=%d exit status unknown", pid), false, epoch)
 			return
 		}
 		vmsMu.Lock()
@@ -6842,7 +6842,7 @@ func scrubDataLostMarker(err error) string {
 
 // releaseDeadVM — shared cleanup when a CH dies unexpectedly (child OR recovered).
 // Idempotent: only the first caller that finds the entry still tracked acts.
-func releaseDeadVM(sandboxID, who string, epoch uint64) {
+func releaseDeadVM(sandboxID, who string, clean bool, epoch uint64) {
 	// Its CH exited: a per-VM uid's jail is root's again, and the uid goes back
 	// once nothing runs as it (ch_pervm_uid.go).
 	chUIDJailReleased(sandboxID)
@@ -6892,20 +6892,27 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 		}
 		return
 	}
-	// The VMM's last words (a panic message before an abort) are in ch.log,
-	// and the stop/delete that follows removes the jail. Read them now.
-	tail := "(no ch.log output)"
-	if v != nil {
-		if t := chLogTail(v.jailDir, chLogTailBytes); t != "" {
-			tail = t
+	// A clean exit status 0 is a guest-initiated shutdown (poweroff via sysrq o
+	// or ACPI), not a crash: still release resources and publish failed-start,
+	// but do not page. Abnormal exits keep the alert.
+	if clean {
+		log.Printf("[host-agent] CH for %s exited cleanly (%s) — guest-initiated shutdown; publishing failed-start + releasing resources", sandboxID, who)
+	} else {
+		// The VMM's last words (a panic message before an abort) are in ch.log,
+		// and the stop/delete that follows removes the jail. Read them now.
+		tail := "(no ch.log output)"
+		if v != nil {
+			if t := chLogTail(v.jailDir, chLogTailBytes); t != "" {
+				tail = t
+			}
 		}
-	}
-	log.Printf("[host-agent] CH for %s died unexpectedly (%s) → publishing failed-start + releasing resources; ch.log tail: %s", sandboxID, who, tail)
-	if !retrying {
-		// Surface terminal failures to Better Stack — NOT journal-only. Individual
-		// deaths are rare in steady state, so the rate alerts.
-		captureErr(fmt.Errorf("cloud-hypervisor died unexpectedly for %s (%s) — failed-start; ch.log tail: %s", sandboxID, who, tail),
-			"ch-died", map[string]string{"host": hostID, "sandbox": sandboxID})
+		log.Printf("[host-agent] CH for %s died unexpectedly (%s) → publishing failed-start + releasing resources; ch.log tail: %s", sandboxID, who, tail)
+		if !retrying {
+			// Surface terminal failures to Better Stack — NOT journal-only. Individual
+			// deaths are rare in steady state, so the rate alerts.
+			captureErr(fmt.Errorf("cloud-hypervisor died unexpectedly for %s (%s) — failed-start; ch.log tail: %s", sandboxID, who, tail),
+				"ch-died", map[string]string{"host": hostID, "sandbox": sandboxID})
+		}
 	}
 
 	// Mirror stopVM's cleanup so TAP, IP slot, and GPUs return to the pool
@@ -6967,8 +6974,17 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	}
 	// Keep the event message stable for grouping. Carry only the wait status,
 	// not ch.log (which can include guest-controlled text), to the CP event.
-	if chExitEvidence.Load() {
-		body["result"] = map[string]any{"chExit": who}
+	// cleanExit rides even with the evidence flag off so the CP records a clean
+	// shutdown at warn (non-paging) instead of the old error.
+	result := map[string]any{}
+	if clean {
+		result["cleanExit"] = true
+	}
+	if chExitEvidence.Load() && who != "" {
+		result["chExit"] = who
+	}
+	if len(result) > 0 {
+		body["result"] = result
 	}
 	_ = postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil)
 }
