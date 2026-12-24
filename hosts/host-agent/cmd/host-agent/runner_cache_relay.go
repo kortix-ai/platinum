@@ -137,11 +137,14 @@ var (
 	rcFwErr    error
 	rcFwAt     time.Time
 	rcFwLogged string
+	// rcFwGen counts the refreshes: two in the same clock tick are still two
+	// rulesets.
+	rcFwGen uint64
 	// With flags.restore_attach_fast (restore_attach_fast.go): rcFwRaw read
-	// once (rcrelay.Compile), for the ruleset read at rcFwPolAt.
+	// once (rcrelay.Compile), for the ruleset of refresh rcFwPolGen.
 	rcFwPol    *rcrelay.Policy
 	rcFwPolErr error
-	rcFwPolAt  time.Time
+	rcFwPolGen uint64
 	// rcFwCompileMu: one compile per ruleset, the others wait for it.
 	rcFwCompileMu sync.Mutex
 )
@@ -155,6 +158,7 @@ func rcRelayRefreshFirewall() {
 	raw, err := rcRelayListRuleset()
 	rcFwMu.Lock()
 	rcFwRaw, rcFwErr, rcFwAt = raw, err, time.Now()
+	rcFwGen++
 	rcFwMu.Unlock()
 }
 
@@ -222,7 +226,7 @@ func rcRelayPolicy() (*rcrelay.Policy, error) {
 		if rcFwErr != nil {
 			return nil, fmt.Errorf("cannot read the host firewall: %w", rcFwErr), true
 		}
-		if rcFwPolAt.Equal(rcFwAt) && (rcFwPol != nil || rcFwPolErr != nil) {
+		if rcFwPolGen == rcFwGen && (rcFwPol != nil || rcFwPolErr != nil) {
 			return rcFwPol, rcFwPolErr, true
 		}
 		return nil, nil, false
@@ -236,14 +240,14 @@ func rcRelayPolicy() (*rcrelay.Policy, error) {
 		return pol, err
 	}
 	rcFwMu.Lock()
-	raw, at := rcFwRaw, rcFwAt
+	raw, gen := rcFwRaw, rcFwGen
 	rcFwMu.Unlock()
 	pol, err := rcFwCompile(raw)
 	rcFwMu.Lock()
 	// A refresh that landed meanwhile keeps its own (newer) ruleset; this
 	// compile serves the probes that read the older one.
-	if rcFwAt.Equal(at) {
-		rcFwPol, rcFwPolErr, rcFwPolAt = pol, err, at
+	if rcFwGen == gen {
+		rcFwPol, rcFwPolErr, rcFwPolGen = pol, err, gen
 	}
 	rcFwMu.Unlock()
 	return pol, err

@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"regexp"
@@ -109,14 +110,28 @@ func TestBridgeJoinRequestIsIpLinkSetMaster(t *testing.T) {
 	}
 }
 
-// As root, in a network namespace of its own: the native join makes the TAP a port of the bridge, as `ip` does,
-// and a join to a bridge that is gone fails (so joinBridge falls back) and forgets the cached index.
+// In a network namespace of its own (as root, or re-run under `unshare -rn` in a user namespace): the native join
+// makes a link a port of the bridge, as `ip` does; a join of a missing link fails and forgets the cached index; and
+// after the bridge is deleted and recreated (a new index, which the stale one answers with EINVAL), the first join
+// fails and forgets it, and the next one looks it up again and succeeds. Dummy links, so no /dev/net/tun is needed.
 func TestBridgeJoinNetlinkJoinsInANetns(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("needs root for a network namespace")
-	}
 	if _, err := exec.LookPath("ip"); err != nil {
 		t.Skip("no ip binary")
+	}
+	if os.Geteuid() != 0 {
+		if os.Getenv("PT_TEST_IN_USERNS") == "1" {
+			t.Skip("not root even in the user namespace")
+		}
+		cmd := exec.Command("unshare", "-rn", os.Args[0], "-test.run", "^TestBridgeJoinNetlinkJoinsInANetns$", "-test.v")
+		cmd.Env = append(os.Environ(), "PT_TEST_IN_USERNS=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil && !strings.Contains(string(out), "--- FAIL") {
+			t.Skipf("no user namespace here (%v): %s", err, strings.TrimSpace(string(out)))
+		}
+		if err != nil || !strings.Contains(string(out), "--- PASS: TestBridgeJoinNetlinkJoinsInANetns") {
+			t.Fatalf("in a user namespace: %v\n%s", err, out)
+		}
+		return
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -128,13 +143,32 @@ func TestBridgeJoinNetlinkJoinsInANetns(t *testing.T) {
 		}
 		forgetBridgeIfindex()
 		defer forgetBridgeIfindex()
-		run := func(args ...string) (string, error) {
-			out, err := exec.Command("ip", args...).CombinedOutput()
-			return string(out), err
+		run := func(args ...string) error {
+			if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+				return fmt.Errorf("ip %v: %v %s", args, err, out)
+			}
+			return nil
 		}
-		for _, a := range [][]string{{"link", "add", "ptjt-br0", "type", "bridge"}, {"tuntap", "add", "dev", "ptjt-t1", "mode", "tap"}} {
-			if out, err := run(a...); err != nil {
-				done <- fmt.Errorf("ip %v: %v %s", a, err, out)
+		master := func(link string) string {
+			out, _ := exec.Command("ip", "-o", "link", "show", "dev", link).CombinedOutput()
+			return string(out)
+		}
+		cached := func() int {
+			bridgeIndex.Lock()
+			defer bridgeIndex.Unlock()
+			return bridgeIndex.idx
+		}
+		indexOf := func(name string) int {
+			ifc, err := net.InterfaceByName(name)
+			if err != nil {
+				return -1
+			}
+			return ifc.Index
+		}
+		for _, a := range [][]string{{"link", "add", "ptjt-br0", "type", "bridge"}, {"link", "add", "ptjt-t1", "type", "dummy"},
+			{"link", "add", "ptjt-t2", "type", "dummy"}} {
+			if err := run(a...); err != nil {
+				done <- err
 				return
 			}
 		}
@@ -142,21 +176,42 @@ func TestBridgeJoinNetlinkJoinsInANetns(t *testing.T) {
 			done <- fmt.Errorf("native join: %w", err)
 			return
 		}
-		out, _ := run("-o", "link", "show", "dev", "ptjt-t1")
-		if !strings.Contains(out, "master ptjt-br0") {
-			done <- fmt.Errorf("after the native join: %q", out)
+		if !strings.Contains(master("ptjt-t1"), "master ptjt-br0") || cached() != indexOf("ptjt-br0") {
+			done <- fmt.Errorf("after the native join: %q, cached index %d", master("ptjt-t1"), cached())
 			return
 		}
-		if err := bridgeJoinNetlink("ptjt-missing", "ptjt-br0"); err == nil {
-			done <- errors.New("a join of a missing link succeeded")
+		if err := bridgeJoinNetlink("ptjt-missing", "ptjt-br0"); err == nil || cached() != 0 {
+			done <- fmt.Errorf("a join of a missing link: err %v, cached index %d (want an error and 0)", err, cached())
 			return
 		}
-		if out, err := run("link", "del", "ptjt-br0"); err != nil {
-			done <- fmt.Errorf("ip link del: %v %s", err, out)
+		// The cache holds the bridge's index again; then the bridge is recreated under a new index.
+		if err := bridgeJoinNetlink("ptjt-t1", "ptjt-br0"); err != nil || cached() == 0 {
+			done <- fmt.Errorf("rejoin: %v, cached %d", err, cached())
 			return
 		}
-		if err := bridgeJoinNetlink("ptjt-t1", "ptjt-br0"); err == nil {
-			done <- errors.New("a join to a deleted bridge succeeded")
+		old := cached()
+		if err := run("link", "del", "ptjt-br0"); err != nil {
+			done <- err
+			return
+		}
+		if err := run("link", "add", "ptjt-br0", "type", "bridge"); err != nil {
+			done <- err
+			return
+		}
+		if indexOf("ptjt-br0") == old {
+			done <- fmt.Errorf("the recreated bridge kept index %d", old)
+			return
+		}
+		if err := bridgeJoinNetlink("ptjt-t2", "ptjt-br0"); err == nil || cached() != 0 {
+			done <- fmt.Errorf("a join with the stale index %d: err %v, cached %d (want an error and 0)", old, err, cached())
+			return
+		}
+		if err := bridgeJoinNetlink("ptjt-t2", "ptjt-br0"); err != nil {
+			done <- fmt.Errorf("the join after the stale one: %w", err)
+			return
+		}
+		if !strings.Contains(master("ptjt-t2"), "master ptjt-br0") || cached() != indexOf("ptjt-br0") {
+			done <- fmt.Errorf("after the bridge was recreated: %q, cached %d, bridge %d", master("ptjt-t2"), cached(), indexOf("ptjt-br0"))
 			return
 		}
 		done <- nil
@@ -183,7 +238,7 @@ func TestRelayFirewallCompiledAnswersLikeTheOneCallCheck(t *testing.T) {
 	reset := func() {
 		rcFwMu.Lock()
 		rcFwRaw, rcFwErr, rcFwAt, rcFwLogged = nil, nil, time.Time{}, ""
-		rcFwPol, rcFwPolErr, rcFwPolAt = nil, nil, time.Time{}
+		rcFwPol, rcFwPolErr, rcFwPolGen = nil, nil, 0
 		rcFwMu.Unlock()
 	}
 	t.Cleanup(func() { rcRelayListRuleset, rcFwCompile = oldList, oldCompile; reset() })
@@ -226,11 +281,13 @@ func TestRelayFirewallCompiledAnswersLikeTheOneCallCheck(t *testing.T) {
 	if n := compiles.Load(); n != 1 || denied.Load() != 0 {
 		t.Fatalf("64 concurrent checks: %d compiles (want 1), %d denied (want 0)", n, denied.Load())
 	}
-	time.Sleep(2 * time.Millisecond) // a refresh at a new time is a new ruleset
+	// Two refreshes in a row (the same clock tick, as like as not): the second's ruleset is the one served.
+	ruleset = fwOpen
+	rcRelayRefreshFirewall()
 	ruleset = fwClosed
 	rcRelayRefreshFirewall()
 	if rcRelayFirewallAdmits("10.42.7.9") || compiles.Load() != 2 {
-		t.Fatalf("after a refresh to a closed ruleset: admitted, or %d compiles (want 2)", compiles.Load())
+		t.Fatalf("after two refreshes, the second to a closed ruleset: admitted, or %d compiles (want 2)", compiles.Load())
 	}
 }
 

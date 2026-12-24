@@ -24,6 +24,7 @@ package main
 // restore's attach steps are logged on a [perf] attach-steps line either way.
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -77,7 +78,9 @@ var (
 )
 
 // bridgeIndex caches the bridge's ifindex: the bridge lives as long as the
-// host's network does. A join that fails with ENODEV forgets it.
+// host's network does. A join that fails for any reason forgets it, so the
+// next one looks it up again: a bridge deleted and recreated has a new index,
+// and the stale one answers EINVAL, not ENODEV.
 var bridgeIndex struct {
 	sync.Mutex
 	name string
@@ -136,20 +139,14 @@ func bridgeJoinNetlink(tap, bridge string) error {
 	}
 	defer c.Close()
 	if _, err := c.Execute(msg); err != nil {
-		if isENODEV(err) {
-			forgetBridgeIfindex()
+		forgetBridgeIfindex()
+		var oe *netlink.OpError
+		if errors.As(err, &oe) {
+			return fmt.Errorf("RTM_NEWLINK %s master %s (index %d): %w", tap, bridge, idx, oe)
 		}
 		return err
 	}
 	return nil
-}
-
-func isENODEV(err error) bool {
-	var oe *netlink.OpError
-	if e, ok := err.(*netlink.OpError); ok {
-		oe = e
-	}
-	return oe != nil && oe.Err == unix.ENODEV
 }
 
 // attachTimings: TAP name -> *attachSteps, registered by a restore just before

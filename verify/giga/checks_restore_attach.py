@@ -38,6 +38,27 @@ def _set_flag(ctx, admin, value):
     return b.get("old")
 
 
+def _stored_flag(ctx, admin):
+    """(True, value) when the flag is stored, (False, None) when it is at its default (GET /internal/admin/config.json
+    source "db" or "default")."""
+    code, b, _ = ctx.req("GET", "/internal/admin/config.json", timeout=30, retry_503=False,
+                         headers={"Authorization": f"Bearer {admin}"})
+    rows = (b or {}).get("config") if code == 200 and isinstance(b, dict) else None
+    if not isinstance(rows, list):
+        raise Fail(f"GET /internal/admin/config.json -> {code}: {str(b)[:160]}")
+    row = next((r for r in rows if isinstance(r, dict) and r.get("key") == FLAG), None)
+    if row is None:
+        raise Fail(f"GET /internal/admin/config.json has no {FLAG}: the control plane predates it")
+    return (True, row.get("value")) if row.get("source") == "db" else (False, None)
+
+
+def _unset_flag(ctx, admin):
+    code, b, _ = ctx.req("DELETE", f"/internal/admin/config/{FLAG}", retry_503=False,
+                         headers={"Authorization": f"Bearer {admin}"})
+    if code not in (200, 204, 404):
+        raise Fail(f"DELETE /internal/admin/config/{FLAG} -> {code}: {str(b)[:160]}")
+
+
 def _attach_lines(ctx, since, ids):
     """Every attach-steps line for ids on any of the target's hosts: {sid: match}."""
     pat = "|".join(re.escape(i) for i in ids)
@@ -64,7 +85,8 @@ def restore_attach_fast(ctx):
     if ctx.created + BURST > ctx.t.budget_sandboxes:
         raise Skip("sandbox budget")
     since = int(time.time()) - 60
-    old = _set_flag(ctx, admin, True)
+    was_set, old = _stored_flag(ctx, admin)
+    _set_flag(ctx, admin, True)
     ids = []
     try:
         request_pause(ctx, FLAG_SETTLE_S)
@@ -105,4 +127,7 @@ def restore_attach_fast(ctx):
         ctx.metric("restore_attach_restores", len(restored))
         ctx.metric("restore_attach_ms_max", max(slow))
     finally:
-        _set_flag(ctx, admin, old if isinstance(old, bool) else False)
+        if was_set and isinstance(old, bool):
+            _set_flag(ctx, admin, old)
+        else:
+            _unset_flag(ctx, admin)  # it was never set: back to the default, not a stored false
