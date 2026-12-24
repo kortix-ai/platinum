@@ -2695,7 +2695,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           for (const e of body.chStuckExits) {
             if (prev.has(e.pid)) continue;
             recordHostEvent({
-              hostId: id, sandboxId: e.sandboxId, kind: 'ch_stuck_exit', severity: 'error',
+              // Non-paging on first report: vold's orphan reaper usually frees
+              // the held I/O within a minute, and alert-cron pages only once a
+              // stuck exit stays past CH_STUCK_EXIT_CRIT_MIN (KRTX-6012).
+              hostId: id, sandboxId: e.sandboxId, kind: 'ch_stuck_exit', severity: 'warn',
               message: `cloud-hypervisor pid ${e.pid} has not exited since ${e.since} (${e.threadsInD} threads in D, wchan ${e.wchan}); its box starts elsewhere`,
               context: e, dedupeWithinMinutes: 24 * 60,
             });
