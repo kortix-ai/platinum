@@ -28,6 +28,8 @@ const HandoffBody = z.object({
   instructions: z.string().max(HANDOFF_INSTRUCTIONS_MAX).optional(),
   timeout_seconds: z.number().int().min(HANDOFF_TIMEOUT_MIN_S).max(HANDOFF_TIMEOUT_MAX_S).default(HANDOFF_TIMEOUT_DEFAULT_S),
   block: z.enum(HANDOFF_BLOCKS as unknown as [HandoffBlock, ...HandoffBlock[]]).default('input'),
+  // The person's link: "drive" is opt-in, so a handoff that does not ask for it hands out no navigation.
+  mode: z.enum(['control', 'drive']).default('control'),
 }).strict();
 
 const CompleteBody = z.object({
@@ -89,8 +91,8 @@ export const browserLiveRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!parsed.success) return bad(c, parsed.error);
     const { res, body } = await run(c, () => startHandoff(c.get('auth'), id, parsed.data));
     await audit(c, 'browser.handoff', on(id, !!body, body
-      ? { handoff_id: body.handoff.id, link_id: body.id, block: parsed.data.block, timeout_seconds: parsed.data.timeout_seconds }
-      : { block: parsed.data.block }));
+      ? { handoff_id: body.handoff.id, link_id: body.id, mode: body.mode, block: parsed.data.block, timeout_seconds: parsed.data.timeout_seconds }
+      : { mode: parsed.data.mode, block: parsed.data.block }));
     return res;
   })
 

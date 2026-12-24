@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+- `browsers.handoff.start(id, mode="drive")`: the person's live page also has an address bar and opens and closes tabs.
+  The default stays `control`.
+
 ### Fixed
 - `platinum.inspect_ai`: a command that ended right after its start could be reported as timed out, once its whole
   `timeout` had passed.
