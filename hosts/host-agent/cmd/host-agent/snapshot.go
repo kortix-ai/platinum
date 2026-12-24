@@ -1501,6 +1501,9 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// Holes served by the kernel when the control plane asks (holes_native.go),
 	// never for a restore that records the template's list or its misses. Never fails the restore.
 	holesNativePrepare(sandboxID, jailDir, img.holesNative, hot.Mode == "record" || hot.Refine)
+	// The prefault on more than one thread when this host asks (prefault_threads.go),
+	// never for a restore that records the template's list or its misses. Never fails the restore.
+	prefaultThreadsPrepare(sandboxID, jailDir, "snap", hot.Mode == "record" || hot.Refine)
 	// Provenance for the kill gate, written before the guest can fault.
 	if werr := os.WriteFile(uffdSessionMarkerPath(jailDir), nil, 0644); werr != nil {
 		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)
