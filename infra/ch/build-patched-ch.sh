@@ -59,6 +59,11 @@ set -euo pipefail
 # asks; rebuilding 0001-0013 with these pins gave 93f18628… again):
 # 0001-0008 + 0010 + 0012 + 0013 + 0014 build sha256
 # d547f9376a7b7cad1b1553514ff3a36f3e3b959dcc14270529b28c85800766f5.
+# patches/0016 (2026-12-24, the io_uring backend keeps each read/write's
+# iovec array until its completion is reaped, and a read or write that moved
+# fewer bytes than it asked for fails with EIO instead of looking done):
+# 0001-0008 + 0010 + 0012 + 0013 + 0014 + 0016 build sha256
+# 574c856148f5559d55249fd1f37c55f86b37c1a9b2f1674823334a4a77fc3ba1.
 CH_REPO="${CH_REPO:-https://github.com/kortix-ai/cloud-hypervisor.git}"
 # A full 40-hex commit. A branch or tag name is refused (it can move).
 CH_REF="${CH_REF:-ae713bdeffdef73d32fc586b842767b8a10260bf}"
