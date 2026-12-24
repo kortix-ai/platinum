@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import checks_storage_zero_punch as s
-from core import REGISTRY, Fail
+from core import REGISTRY, Fail, Skip
 
 
 class Local:
@@ -57,13 +57,25 @@ class EndToEnd(unittest.TestCase):
                         setattr(s, "DROP", saved[2]) or setattr(s, "ZERO_MIB", saved[3]) or
                         setattr(s, "DATA_MIB", saved[4]))
 
-    def run_check(self, ctx):
-        with patch.object(s.g, "stop", lambda c, sid: None), patch.object(s.g, "start", lambda c, sid: ctx.restart()):
+    def run_check(self, ctx, host=None):
+        """host: what the host probe prints (None: no host access, as gutil raises without hosts_ssh)."""
+        def host_ssh(cmd, ctx=None, sid=None, **kw):
+            if host is None:
+                raise Skip("no host access")
+            return host
+        # The guest is this machine: filefrag sees the temp file's extents on this file system.
+        exts = "ext 100 512\n" if shutil.which("filefrag") is None else None
+        mangle = ctx.mangle
+        if exts is not None:
+            ctx.mangle = lambda cmd: f"printf '{exts}'" if cmd.startswith("filefrag") else mangle(cmd)
+        with patch.object(s.g, "stop", lambda c, sid: None), patch.object(s.g, "start", lambda c, sid: ctx.restart()), \
+                patch.object(s.g, "host_ssh", host_ssh):
             REGISTRY["storage.zero_punch"].fn(ctx)
 
     def test_a_disk_that_keeps_every_write_passes(self):
         ctx = Local()
         self.run_check(ctx)
+        self.assertEqual(ctx.metrics["host_view"], "none", "no host access: data judged, never a skip")
         self.assertTrue(ctx.restarted)
         self.assertEqual(ctx.deleted, ["sbx_1"])
         self.assertEqual(ctx.shape, (1, 512, 4))
@@ -85,6 +97,50 @@ class EndToEnd(unittest.TestCase):
     def test_a_file_lost_across_the_stop_and_start_fails(self):
         with self.assertRaisesRegex(Fail, "after a stop and start: the random file read back"):
             self.run_check(Local(lose_on_restart="d"))
+
+
+    def test_with_host_access_a_punched_zero_file_passes_when_on_and_fails_when_off(self):
+        big = 64 << 20
+        ctx = Local()
+        self.run_check(ctx, host="patched=1\nenv=1\ndata_bytes=0\n")
+        self.assertEqual(ctx.metrics["zero_punch_mode"], "on")
+        with self.assertRaisesRegex(Fail, "zero punching is off, but only 0"):
+            self.run_check(Local(), host="patched=1\nenv=0\ndata_bytes=0\n")
+        ctx = Local()
+        self.run_check(ctx, host=f"patched=0\nenv=0\ndata_bytes={big}\n")
+        self.assertEqual(ctx.metrics["zero_punch_mode"], "off")
+        with self.assertRaisesRegex(Fail, "zero punching is on, but"):
+            self.run_check(Local(), host=f"patched=1\nenv=1\ndata_bytes={big}\n")
+
+
+class HostProbe(unittest.TestCase):
+    def test_parse_extents(self):
+        out = "ext 867261 495\next 864044 471\nnoise\next 5 0\n"
+        self.assertEqual(s.parse_extents(out), [(867261, 495), (864044, 471)])
+
+    def test_verdicts(self):
+        on = {"patched": 1, "env": 1}
+        self.assertEqual(s.host_verdict(dict(on, data_bytes=4096), 1 << 25), ("on", None))
+        self.assertIn("is on, but", s.host_verdict(dict(on, data_bytes=2 << 20), 1 << 25)[1])
+        self.assertEqual(s.host_verdict({"patched": 0, "env": 1, "data_bytes": 1 << 25}, 1 << 25), ("off", None))
+        self.assertIn("is off, but", s.host_verdict({"patched": 1, "env": 0, "data_bytes": 0}, 1 << 25)[1])
+        self.assertIn("did not say", s.host_verdict(on, 1 << 25)[1])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("python3"), "SEEK_DATA")
+    def test_the_host_probe_counts_data_bytes_in_a_sparse_image(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(f"{d}/sbx_T")
+        with open(f"{d}/sbx_T/rootfs.ext4", "wb") as f:
+            f.truncate(16 << 20)
+            f.seek(4 << 20)
+            f.write(b"x" * (1 << 20))  # data at blocks 1024..1279, holes elsewhere
+        with patch.object(s, "VM_DIR", d), patch.object(s, "SUDO", ""):
+            out = subprocess.run(["sh", "-c", s.host_probe("sbx_T", [(1024, 256), (2048, 256)])],
+                                 capture_output=True, text=True).stdout
+        got = s.parse_host(out)
+        self.assertEqual((got["patched"], got["env"]), (0, 0), "no CH process for the sandbox")
+        self.assertEqual(got["data_bytes"], 1 << 20, out)
 
 
 class Verdict(unittest.TestCase):

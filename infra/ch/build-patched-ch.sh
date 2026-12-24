@@ -148,6 +148,11 @@ grep -q "Eq, UFFDIO_UNREGISTER" "$WORK/vmm/src/seccomp_filters.rs" 2>/dev/null \
 # a checksum offload that overwrites an IPv4 header (CVE-2026-99999, PwnEscape).
 grep -q "tx_guard::check" "$WORK/net_util/src/queue_pair.rs" 2>/dev/null \
   || { echo "[!] FATAL: net_util TX checksum guard (0006) absent after reconciliation"; exit 2; }
+# HARD gate: patches/0015 MUST be present: a host that sets PT_CH_ZERO_PUNCH=1
+# expects zero writes to be punched, and its giga check fails a CH without it.
+grep -q "pub struct ZeroPunch" "$WORK/block/src/zero_punch.rs" 2>/dev/null \
+  && grep -q "with_zero_punch(zero_punch)" "$WORK/block/src/factory.rs" 2>/dev/null \
+  || { echo "[!] FATAL: zero-punch (0015) absent after reconciliation"; exit 2; }
 
 # Build env quirk: the host/container cargo may reject workspace `resolver = "3"`
 # ("valid options are 1 or 2"). resolver 2 vs 3 only changes feature unification —

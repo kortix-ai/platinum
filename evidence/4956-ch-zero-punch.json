@@ -3,8 +3,18 @@
  "feature": "ch-zero-punch",
  "pr": 4956,
  "commit": "40afe8d7bb483a5c464e8ffc25a4b399ea3044d7",
- "claim": "PT_CH_ZERO_PUNCH=1 + CH 0015: a guest's 256 MiB zero write + fsync 673-767 -> 58-69 ms (nested KVM, direct=on), nothing allocated, every byte read back intact.",
+ "claim": "PT_CH_ZERO_PUNCH=1 + CH 0015: mixed guest workload 8.1 -> 5.5 s, 256 MiB zero write + fsync 673-767 -> 58-69 ms, every byte read back intact.",
  "metrics": [
+  {
+   "name": "Real guest, nested KVM, mixed workload (3,000 random writes, a third zero), direct=on: off vs on",
+   "unit": "ms",
+   "before": 8115.4,
+   "after": 5497.2,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "/var/tmp/zp/mixed (init.c, run.sh, results.txt), CH 0001-0016 + 0015: direct=on off 8115.4/8114.5/8127.3 on 5497.2/6153.4/5455.1; direct=off off 7740.3/7838.2/7724.7 on 5424.7/5380.2/5462.2; every run 0 write errors, 0 bad live O_DIRECT reads, 0 bad MiB in the final 256 MiB read-back against a shadow copy (2026-12-24)"
+  },
   {
    "name": "Real guest, nested KVM, 256 MiB zero write + fsync over allocated blocks, direct=on: off vs on",
    "unit": "ms",
@@ -38,12 +48,12 @@
   {
    "name": "CH release build, 256 x 1 MiB zero writes into a 256 MiB file + flush (synchronous backend): written vs punched",
    "unit": "ms",
-   "before": 357.2,
-   "after": 13.8,
+   "before": 455.6,
+   "after": 26.9,
    "n_before": 3,
    "n_after": 3,
    "where": "local",
-   "source": "cargo test --release -p block --lib zero_punch::tests::timing -- --ignored: written 333.3/470.3/357.2, punched 13.5/13.8/13.9"
+   "source": "cargo test --release -p block --lib zero_punch::tests::timing -- --ignored (volatile scan): written 527.1/428.1/455.6, punched 24.8/27.1/26.9"
   },
   {
    "name": "Prod us-east guest on the OVH host: 256 MiB of zeroes, page-cache fill then sync (the before on Prod)",
@@ -60,7 +70,7 @@
   {
    "id": "infra/ch/patches/0015-block-zero-writes-become-hole-punches.patch",
    "kind": "unit",
-   "command": "build-patched-ch.sh's fork commit and rust image, 0001-0015 applied: docker run --security-opt seccomp=unconfined ... cargo test --locked -p block --lib zero_punch (6 pass, 1 timing test ignored)",
+   "command": "build-patched-ch.sh's pins, 0001-0016 applied: docker run --security-opt seccomp=unconfined ... cargo test --locked -p block --lib zero_punch raw_disk (zero_punch 8 pass + timing ignored; raw_disk 8 pass incl. sparse=off)",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "On 0001-0014 the zero_punch module and its tests do not exist; a zero write reaches write_vectored and allocates its blocks."
@@ -84,7 +94,7 @@
   {
    "id": "verify/giga/checks_storage_zero_punch.py::storage.zero_punch",
    "kind": "giga",
-   "command": "cd verify/giga && python3 -m unittest test_storage_zero_punch test_browsers_on_serial test_browsers_create_needs_on (10 pass): the check's own probes run on this machine end to end; a disk keeping every write passes, a zero overwrite that did not land, a zero file read back as data and a file lost across the stop/start fail",
+   "command": "cd verify/giga && python3 -m unittest test_storage_zero_punch test_browsers_on_serial test_browsers_create_needs_on: the check's probes run on this machine end to end; with a host view, a zero file that is a hole passes only when the VM's CH is patched and has PT_CH_ZERO_PUNCH=1, and one that is data passes only when it does not; the host probe's SEEK_DATA count is checked on a sparse file",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "On main the check does not exist."
@@ -113,7 +123,7 @@
   },
   {
    "what": "storage.zero_punch live with the setting on",
-   "why": "the lane's hosts run a CH without 0015 and the setting off, so on the lane the check proves the data path as it is; the on path is proven by the local KVM boots and the unit tests"
+   "why": "the lane's hosts run their CH with the setting off, so on the lane the check proves the off side (the zero file is data in the image) and the data path; the on side is proven by the local KVM runs, the unit tests and the offline check run"
   },
   {
    "what": "XFS reflink clones (the Prod data root)",
