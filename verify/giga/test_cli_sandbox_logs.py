@@ -12,12 +12,15 @@ from core import Fail
 
 
 class Ctx:
-    def __init__(self, append_rc, api, command_sees=""):
-        self.append_rc, self.api, self.metrics, self.notes, self.command_sees = append_rc, api, {}, [], command_sees
+    def __init__(self, append_rc, api, boot_exists_after=0):
+        self.append_rc, self.api, self.metrics, self.notes = append_rc, api, {}, []
+        self.boot_exists_after, self.checked_exists, self.appended_after = boot_exists_after, 0, None
 
     def exec(self, sid, cmd, check_rc=True, **kw):
-        if cmd.startswith("tail "):
-            return self.command_sees, 0, 5
+        if cmd.startswith("test -e"):
+            self.checked_exists += 1
+            return "", 0 if self.checked_exists > self.boot_exists_after else 1, 5
+        self.appended_after = self.checked_exists
         return "", self.append_rc, 5
 
     def req(self, method, path, body=None, **kw):
@@ -30,8 +33,8 @@ class Ctx:
         self.notes.append(s)
 
 
-def run(append_rc, api, boot_out, boot_err="", boot_rc=0, command_sees=""):
-    ctx = Ctx(append_rc, api, command_sees)
+def run(append_rc, api, boot_out, boot_err="", boot_rc=0, boot_exists_after=0):
+    ctx = Ctx(append_rc, api, boot_exists_after)
 
     def pt(*args, code=0):
         if args[:2] == ("logs", "sbx_1") and "--process" not in args:
@@ -46,7 +49,7 @@ def run(append_rc, api, boot_out, boot_err="", boot_rc=0, command_sees=""):
             raise Fail(f"pt sandbox {args[0]} exited {out.returncode}, not {code}")
         return out
 
-    with patch.object(cp, "_box", lambda c: "sbx_1"), patch.object(cp, "_pstart", lambda c, s, b: "p_1"), \
+    with patch.object(cp.time, "sleep", lambda s: None), patch.object(cp, "_box", lambda c: "sbx_1"), patch.object(cp, "_pstart", lambda c, s, b: "p_1"), \
          patch.object(cp, "_pget", lambda c, s, h: {"running": False}), patch.object(cp, "_pt", lambda c: contextlib.nullcontext(pt)):
         cp.sandbox_logs(ctx)
     return ctx
@@ -62,10 +65,10 @@ class SandboxLogs(unittest.TestCase):
         with self.assertRaisesRegex(Fail, "lacks the line appended"):
             run(0, {"exists": True, "lines": ["boot"]}, "boot\n")
 
-    def test_commands_and_the_route_see_different_files_holds_the_cli_to_the_api(self):
-        # The load lane (gate bf08a19f3): the append lands (rc 0) and a command reads it back, the route shows [].
-        ctx = run(0, {"exists": True, "lines": []}, "", "the app log is empty\n", command_sees="boot\nfrom-boot\n")
-        self.assertIn("does not read", ctx.notes[0])
+    def test_the_append_waits_for_the_init_to_open_the_boot_log(self):
+        # The lane (2026-12-24): the init's `>/var/log/pt-app.log` wiped an append made right after running.
+        ctx = run(0, {"exists": True, "lines": ["from-boot"]}, "from-boot\n", boot_exists_after=2)
+        self.assertEqual(ctx.checked_exists, 3)
 
     def test_non_root_template_holds_the_cli_to_the_api_lines(self):
         # The load lane: /var/log/pt-app.log is root's, the process user has no sudo; the log is empty.
