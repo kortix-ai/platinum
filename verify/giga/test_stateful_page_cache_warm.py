@@ -30,6 +30,11 @@ class PageCacheWarmCheck(unittest.TestCase):
         self.assertIsNone(c.PCW_LINE.search("PCW  256"))
         self.assertIn("warm.bin", c.PCW_WARM_CMD)
         self.assertNotIn("cold.bin", c.PCW_WARM_CMD)
+        # KB from disk (pgpgin), not major faults: cat's read(2) misses are never faults (gate fd206ed8e saw 0).
+        self.assertIn("/^pgpgin /", c.PCW_PROBE)
+        self.assertNotIn("pgmajfault", c.PCW_PROBE)
+        self.assertGreater(c.PCW_COLD_MIN_KB, c.PCW_WARM_MAX_KB)
+        self.assertLessEqual(c.PCW_COLD_MIN_KB, c.PCW_FILE_MB * 1024)
 
 
 if __name__ == "__main__":

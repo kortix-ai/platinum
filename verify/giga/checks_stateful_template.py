@@ -588,15 +588,18 @@ def stateful_stop_keeps_memory(ctx):
 # the capture, and the host keeps the guest page cache (keepPageCache) instead of dropping it, so a clone's first read
 # of what the command read comes from the memory image, not its own disk. Two 32 MiB random files: the command reads
 # warm.bin only, so in a restored clone warm.bin reads with (almost) no major faults and cold.bin, never read in the
-# builder, with one per readahead window. Prod us-east 2026-12-24 (node22-us, cache dropped): a fresh clone's first
+# builder, from its disk. Prod us-east 2026-12-24 (node22-us, cache dropped): a fresh clone's first
 # `node -v` took 188 major faults, 74-195 ms; the second, none and 5 ms.
+# The probe counts KB read from the guest's block devices (/proc/vmstat pgpgin), not major faults: `cat` reads with
+# read(2), whose page-cache misses are never major faults, so the first gate run (fd206ed8e, 2026-12-24) saw cold.bin
+# read with 0 faults on every restore and could not tell warm from cold.
 PCW_FILE_MB = 32
 PCW_WARM_CMD = "cat /opt/giga/warm.bin >/dev/null"
 PCW_KEY = "templates.page_cache_warm"
-PCW_COLD_MIN_FAULTS = 16   # 32 MiB from disk is >= 64 faults at the largest default readahead (512 KiB)
-PCW_WARM_MAX_FAULTS = 2
-# awk and cat are run once first so their own pages are not counted; then major faults around each read.
-PCW_PROBE = ("awk 1 /dev/null; cat /dev/null; f() { awk '/^pgmajfault /{print $2}' /proc/vmstat; }; "
+PCW_COLD_MIN_KB = 16 * 1024   # half of the 32 MiB file: it came from disk
+PCW_WARM_MAX_KB = 1024        # at most 1 MiB from disk (metadata): it came from the page cache
+# awk and cat are run once first so their own pages are not counted; then KB read from disk around each read.
+PCW_PROBE = ("awk 1 /dev/null; cat /dev/null; f() { awk '/^pgpgin /{print $2}' /proc/vmstat; }; "
              "a=$(f); cat /opt/giga/warm.bin >/dev/null; b=$(f); cat /opt/giga/cold.bin >/dev/null; c=$(f); "
              "echo PCW $((b - a)) $((c - b))")
 PCW_LINE = re.compile(r"PCW (\d+) (\d+)")
@@ -612,7 +615,7 @@ def _pcw_set(ctx, admin, value):
 
 
 def _pcw_faults(ctx, sid):
-    """(warm.bin major faults, cold.bin major faults) of the first reads in a fresh sandbox."""
+    """(warm.bin KB read from disk, cold.bin KB read from disk) of the first reads in a fresh sandbox."""
     out, _, _ = ctx.exec(sid, PCW_PROBE, timeout_ms=30000, check_rc=False)
     m = PCW_LINE.search(out)
     if not m:
@@ -623,10 +626,10 @@ def _pcw_faults(ctx, sid):
 @check("template.stateful_page_cache_warm", "template", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
 def stateful_page_cache_warm(ctx):
     """A stateful template listed in templates.page_cache_warm by its id, with a command that reads one of two
-    32 MiB files: a sandbox restored from its capture reads that file with at most PCW_WARM_MAX_FAULTS major faults
+    32 MiB files: a sandbox restored from its capture reads that file with at most PCW_WARM_MAX_KB from disk
     (from the memory image's page cache), and the other, never read in the builder, with at least
-    PCW_COLD_MIN_FAULTS (from its disk: the probe is live). The setting is put back after. Needs the operator
-    credential. Reports page_cache_warm_faults and page_cache_cold_faults."""
+    PCW_COLD_MIN_KB from disk (the probe is live). The setting is put back after. Needs the operator
+    credential. Reports page_cache_warm_disk_kb and page_cache_cold_disk_kb."""
     admin = _admin_key(ctx)
     if not admin:
         raise Skip("needs the operator credential (meta.admin_key_file) to set templates.page_cache_warm")
@@ -664,19 +667,19 @@ def stateful_page_cache_warm(ctx):
                 if sb.get("via") == "restore":
                     warm, cold = _pcw_faults(ctx, sid)
                     seen.append((warm, cold))
-                    if cold < PCW_COLD_MIN_FAULTS:
-                        raise Fail(f"{sid}: cold.bin read with {cold} major faults (< {PCW_COLD_MIN_FAULTS}): the probe "
+                    if cold < PCW_COLD_MIN_KB:
+                        raise Fail(f"{sid}: cold.bin read {cold} KB from disk (< {PCW_COLD_MIN_KB}): the probe "
                                    "does not see disk reads, so it cannot tell a warm capture from a cold one")
-                    if warm <= PCW_WARM_MAX_FAULTS:
+                    if warm <= PCW_WARM_MAX_KB:
                         break
             finally:
                 ctx.delete(sid)
             if clock() - t0 > BAKE_WAIT_S:
                 raise Fail(f"no restore read warm.bin from its page cache in {BAKE_WAIT_S} s after the template was "
-                           f"ready: (warm, cold) major faults per restored create {seen}")
+                           f"ready: (warm, cold) KB read from disk per restored create {seen}")
             time.sleep(20)
-        ctx.metric("page_cache_warm_faults", warm)
-        ctx.metric("page_cache_cold_faults", cold)
+        ctx.metric("page_cache_warm_disk_kb", warm)
+        ctx.metric("page_cache_cold_disk_kb", cold)
         ctx.metric("page_cache_restores_seen", len(seen))
     finally:
         try:
