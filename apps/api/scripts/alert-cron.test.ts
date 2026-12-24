@@ -23,7 +23,7 @@ const cfg: Config = {
   spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
   volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36, casSweepStaleHours: 48,
-  volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576, guestUnreachableMisses: 3,
+  volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576, guestUnreachableMisses: 3, guestUnreachableCheckEnabled: true,
   volRpoTargetS: 60, volRpoPageX: 5,
   inferenceCheckEnabled: true, inferenceWindowMin: 10, inferenceUnservedMin: 3,
   runnerQueueStuckMin: 15, runnerSpawnWindowMin: 15, runnerSpawnFailCount: 5, runnerVmMaxHours: 13, runnerVmAfterJobMin: 30,
@@ -1372,7 +1372,7 @@ describe('failed builds', () => {
 });
 
 describe('guest_unreachable', () => {
-  const cfg = readConfig({});
+  const cfg = readConfig({ PT_ENV: 'production' });
   const m = (over: Partial<Metrics> = {}): Metrics => ({ ...zero, ...over } as Metrics);
 
   test('a running guest its host cannot reach pages critical (prod 2026-11-02: CH out of descriptors)', () => {
@@ -1384,6 +1384,18 @@ describe('guest_unreachable', () => {
   test('none, no page; and the threshold is over a minute of 30 s probes', () => {
     expect(evaluate(m(), cfg).map((x) => x.key)).not.toContain('guest_unreachable');
     expect(cfg.guestUnreachableMisses * 30).toBeGreaterThan(60);
+  });
+
+  test('dev/staging (guestUnreachableCheckEnabled=false) never pages wedged test sandboxes', () => {
+    expect(evaluate(m({ guestUnreachable: 2 }), { ...cfg, guestUnreachableCheckEnabled: false })).toEqual([]);
+  });
+
+  test('readConfig enables the guest unreachable check only for production env', () => {
+    expect(readConfig({ PT_ENV: 'production' }).guestUnreachableCheckEnabled).toBe(true);
+    expect(readConfig({ PT_SENTRY_ENV: 'production' }).guestUnreachableCheckEnabled).toBe(true);
+    expect(readConfig({ PT_ENV: 'staging' }).guestUnreachableCheckEnabled).toBe(false);
+    expect(readConfig({}).guestUnreachableCheckEnabled).toBe(false);
+    expect(readConfig({ PT_ALERT_GUEST_UNREACHABLE_FORCE: '1' }).guestUnreachableCheckEnabled).toBe(true);
   });
 });
 

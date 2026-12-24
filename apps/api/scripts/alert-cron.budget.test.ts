@@ -20,7 +20,7 @@ const cfg: Config = {
   spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
   volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36,
-  volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576,
+  volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576, guestUnreachableCheckEnabled: true,
 };
 
 /** A postgres.js stand-in: every query answers [{ n: 1 }] except those whose text

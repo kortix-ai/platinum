@@ -132,6 +132,7 @@ class GuestEvidenceCheck(unittest.TestCase):
         self.assertIn('pg.begin', seen[0])
         self.assertIn('throw rollback', seen[0])
         self.assertIn('-u PT_SENTRY_DSN', seen[0])
+        self.assertIn("readConfig({ PT_ENV: 'production' })", c._GUEST_EVIDENCE_TS)
         self.assertEqual(REGISTRY['ops.guest_unreachable_evidence'].kind, 'correctness')
 
     def test_the_script_survives_systemd_run_variable_expansion(self):
