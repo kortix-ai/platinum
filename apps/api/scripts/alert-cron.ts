@@ -636,6 +636,8 @@ export interface Metrics {
   guestUnreachable: number;
   /** Cloud Hypervisors killed or dying that have not exited after 60 s, fleet-wide (hosts.metadata.chStuckExits). */
   chStuckExits: number;
+  /** Of those, still present longer than CH_STUCK_EXIT_CRIT_MIN (since, stamped by the host agent when it killed the CH). */
+  chStuckExitsLong?: number;
   /** Volume mounts their host fenced (I/O failing, state lock held for minutes), from fresh heartbeats' volUnflushed. */
   volFencedMounts?: number;
   /** Of those, fenced for longer than volFencedCritMin (fencedSince, stamped by the control plane). */
@@ -2301,10 +2303,21 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     ['volMetaLost', sql`SELECT count(*)::int AS n FROM volume_commit_meta WHERE lost_at > now() - interval '24 hours'`],
     ['volObjectsMissing', sql`SELECT COALESCE((SELECT CASE WHEN jsonb_typeof(value->'missing') = 'array' THEN jsonb_array_length(value->'missing') END
           FROM region_state WHERE key = 'vol.scrub'), 0)::int AS n`],
+    // A stuck exit is first reported 60 s after the kill (host-agent
+    // chStuckExitAfter) and the orphan-device reaper usually fails its held
+    // I/O within a minute or two; only one still there past
+    // CH_STUCK_EXIT_CRIT_MIN is past that handoff. since is the host's UTC
+    // RFC3339 string; compare it as text so one malformed value can never throw
+    // the whole check. An entry without a valid timestamp is not long.
+    ['chStuckExitsLong', sql`SELECT count(*)::int AS n FROM hosts h, jsonb_array_elements(CASE WHEN jsonb_typeof(h.metadata->'chStuckExits') = 'array' THEN h.metadata->'chStuckExits' ELSE '[]'::jsonb END) e
+        WHERE jsonb_typeof(h.metadata->'chStuckExits') = 'array' AND h.state <> 'gone'
+          AND h.last_heartbeat > now() - interval '5 minutes'
+          AND e->>'since' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+          AND (e->>'since') < to_char((now() - make_interval(mins => ${CH_STUCK_EXIT_CRIT_MIN})) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS".000Z"')`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, unreachableReadyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volOrgsUnmeasured: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0, runnerQueueStuck: 0, runnerSpawnFailed: 0, runnerVmsLeaked: 0, runnerWebhookSilentSec: 0, runnerControllerAgeSec: 0, runnerQueueP90Sec: 0, runnerOrgsAtCap: 0 };
+  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, unreachableReadyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volOrgsUnmeasured: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, chStuckExitsLong: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0, runnerQueueStuck: 0, runnerSpawnFailed: 0, runnerVmsLeaked: 0, runnerWebhookSilentSec: 0, runnerControllerAgeSec: 0, runnerQueueP90Sec: 0, runnerOrgsAtCap: 0 };
   let diskDet = '';
   let guestEvidence: GuestProbeEvidence[] | undefined;
   let denialEvidence: DenialEvidence[] | undefined;
@@ -2746,6 +2759,9 @@ export function volSweepVerdict(m: Pick<Metrics, 'volSweepStaleSec' | 'volSweepS
 /** Minutes a fenced mount may stay fenced before vol_mount_fenced pages critical: the host's own handoff bound (volWedgedMax, vol_liveness.go). */
 export const VOL_FENCED_CRIT_MIN = 10;
 
+/** Minutes a stuck Cloud Hypervisor exit may stay present before ch_stuck_exit pages: the host reports it 60 s after the kill and the orphan-device reaper (PT_VOLD_UBLK_REAP) frees the held I/O within a minute or two. */
+export const CH_STUCK_EXIT_CRIT_MIN = 5;
+
 export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = '', guestDiskDetail: string = '', volSweepPausedDetail: string = '', volSweepAbortedDetail: string = '', capacityDetail: string = '', runnerQueueDetail: string = '', runnerCapDetail: string = ''): Alert[] {
   const alerts: Alert[] = [];
   if (m.stuckProvisioning > 0)
@@ -3052,9 +3068,9 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + `PTXP boxes restart by themselves after PT_BOX_HEAL_AFTER_S (boxRestart.ts, a ptxp.box.healed event); a stop is safe: the host keeps unsaved writes and the box starts only once its disk has saved. `
         + `SELECT id, host_id, metadata->'agent' FROM sandboxes WHERE deleted_at IS NULL AND state = 'running' `
         + `AND metadata->'agent'->>'ready' = 'false' ORDER BY (metadata->'agent'->>'misses')::int DESC` });
-  if (m.chStuckExits > 0)
-    alerts.push({ key: 'ch_stuck_exit', severity: 'critical', count: m.chStuckExits,
-      message: `${m.chStuckExits} Cloud Hypervisor process(es) were killed and have not exited for over 60 s: a task in uninterruptible I/O holds each `
+  if ((m.chStuckExitsLong ?? 0) > 0)
+    alerts.push({ key: 'ch_stuck_exit', severity: 'critical', count: m.chStuckExitsLong!,
+      message: `${m.chStuckExitsLong} Cloud Hypervisor process(es) were killed and have not exited for over ${CH_STUCK_EXIT_CRIT_MIN} min: a task in uninterruptible I/O holds each `
         + `(2026-10-30 .126: io_uring workers in submit_bio_wait on a ublk device no vold served). Its box is listed wedged and starts elsewhere; `
         + `vold's orphan-device reaper (PT_VOLD_UBLK_REAP) fails the held I/O within a minute or two, which lets the process exit. If one stays: `
         + `host-diagnostics.yml hosts=<ip> (uninterruptible_tasks, ublk_devices). Never reboot a host for it without draining. `
