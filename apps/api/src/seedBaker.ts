@@ -15,7 +15,7 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
-import { K, browserBurstOrgs, browserBurstVcpusFor, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, burstColdPayloadOf, burstRamOf, cfgNumber, guestSrsoMicrocodeEnabled, orgDefaultTemplate, orgGrantedPools, orgSpecLimits, sandboxBurstColdPayload, sandboxBurstOrgs, sandboxBurstRamDefaultTemplateOnly, sandboxBurstRamMbFor, sandboxBurstVcpusFor, templateCompactEnabled, templateDensifyEnabled, templateZeroHolesEnabled } from "./config";
+import { K, browserBurstOrgs, browserBurstVcpusFor, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, burstColdPayloadOf, burstRamOf, cfgNumber, guestSrsoMicrocodeEnabled, orgDefaultTemplate, orgGrantedPools, orgSpecLimits, sandboxBurstColdPayload, sandboxBurstOrgs, sandboxBurstRamDefaultTemplateOnly, sandboxBurstRamMbFor, sandboxBurstVcpusFor, templateCompactEnabled, templateDensifyEnabled, templatePageCacheWarmCmd, templateZeroHolesEnabled } from "./config";
 import { GENERAL_POOL } from "./hostPools";
 import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, PROXY_PRESTART_ENV, browserSpec, type BrowserVcpu } from "./browsers/image";
 
@@ -1039,6 +1039,47 @@ export function keepsPageCache(cfg: { template: string; ownerOrgId?: string | nu
     && ALL_BROWSER_TEMPLATE_PREFIXES.some((p) => cfg.template.startsWith(p));
 }
 
+// A platform template listed in templates.page_cache_warm keeps its page cache too, after its builder ran the
+// listed command (warmPageCache below): a clone's first run of that runtime then reads its pages from the
+// template's memory image, one file every clone shares in the host page cache, instead of its own reflinked
+// rootfs. Prod us-east 2026-12-24, node22-us (cache dropped): a fresh clone's first `node -v` read ~22 MB in
+// 188 major faults, 74-195 ms; the second took 5 ms; and a burst of 100 clones reads that 100 times from NVMe.
+// The image does not grow: CH writes every page the guest touched either way (host-agent prepTemplateGuest).
+// Only keepPageCache follows it; a browser template's other behaviour (keepsPageCache) is unchanged.
+/** Does this capture keep a warmed page cache (templates.page_cache_warm)? */
+export function warmsPageCache(cfg: { template: string; ownerOrgId?: string | null }): boolean {
+  return templatePageCacheWarmCmd(cfg.template, cfg.ownerOrgId) !== null;
+}
+
+/** How long a builder's warm command may run before the capture goes ahead without it. */
+export const PAGE_CACHE_WARM_TIMEOUT_MS = 60_000;
+
+/**
+ * Runs the template's warm command (templates.page_cache_warm) in its builder, best-effort: a command that
+ * fails or times out is logged and the capture goes ahead (it keeps whatever the command did read). Returns
+ * what happened, for the log and the tests; 'none' when the template is not listed.
+ */
+export async function warmPageCache(
+  builderId: string,
+  cfg: { template: string; snapshotName: string; ownerOrgId?: string | null },
+  exec: (sandboxId: string, cmd: string[], timeoutMs: number) => Promise<{ exit_code?: number; stderr?: string }>,
+): Promise<'none' | 'ok' | 'failed'> {
+  const cmd = templatePageCacheWarmCmd(cfg.template, cfg.ownerOrgId);
+  if (cmd === null) return 'none';
+  const t0 = Date.now();
+  try {
+    const r = await exec(builderId, ['sh', '-c', cmd], PAGE_CACHE_WARM_TIMEOUT_MS);
+    if (r.exit_code === 0) {
+      console.log(`[seed-baker] ${cfg.snapshotName}: page cache warmed in ${Date.now() - t0} ms`);
+      return 'ok';
+    }
+    console.warn(`[seed-baker] ${cfg.snapshotName}: warm command exited ${r.exit_code} (${(r.stderr ?? '').slice(0, 200)}); capturing anyway`);
+  } catch (e: any) {
+    console.warn(`[seed-baker] ${cfg.snapshotName}: warm command failed (${e?.message ?? e}); capturing anyway`);
+  }
+  return 'failed';
+}
+
 /**
  * The env a snapshot builder boots with: the template's capture env, and for a platform browser
  * template captured while flags.browser_proxy_prestart is on, PROXY_PRESTART_ENV (image.ts): its
@@ -1074,7 +1115,7 @@ export function templateSnapshotPayload(
   return {
     sandboxId: builderId,
     templateName: cfg.snapshotName,
-    ...(keepsPageCache(cfg) ? { keepPageCache: true as const } : {}),
+    ...(keepsPageCache(cfg) || warmsPageCache(cfg) ? { keepPageCache: true as const } : {}),
     ...(densify ? { densify: true as const } : {}),
     ...(!densify && templateCompactEnabled(cfg.ownerOrgId) ? { compact: true as const } : {}),
     ...(templateZeroHolesEnabled(cfg.ownerOrgId) ? { zeroHoles: true as const } : {}),
@@ -1129,9 +1170,10 @@ export function hostSnapshotsFrom(snaps: unknown, pageCacheV: unknown): HostSnap
 const CURRENT_BROWSER_TEMPLATES: ReadonlySet<string> = new Set(
   (Object.keys(BROWSER_KINDS) as Array<keyof typeof BROWSER_KINDS>).flatMap((k) => BROWSER_VCPUS.map((v) => browserSpec(k, v).template)));
 
-/** A current browser template's snapshot this host baked with the cache dropped, on a host that now keeps it. */
+/** A current browser template's snapshot, or a templates.page_cache_warm one's, this host baked with the cache dropped,
+ *  on a host that now keeps it. */
 export function needsPageCacheRebake(cfg: { template: string; snapshotName: string; ownerOrgId?: string | null }, inv?: HostSnapshots): boolean {
-  return !!inv && inv.pageCacheV >= 1 && !cfg.ownerOrgId && CURRENT_BROWSER_TEMPLATES.has(cfg.template)
+  return !!inv && inv.pageCacheV >= 1 && !cfg.ownerOrgId && (CURRENT_BROWSER_TEMPLATES.has(cfg.template) || warmsPageCache(cfg))
     && inv.names.has(cfg.snapshotName) && !inv.kept.has(cfg.snapshotName);
 }
 
@@ -1596,6 +1638,9 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string,
       console.warn(`[seed-baker] builder ${builderId} capture cmd never exited 0 within ${tmoSec}s — snapshotting anyway`);
     }
   }
+
+  // A template listed in templates.page_cache_warm: its runtime's pages go into the page cache the capture keeps.
+  await warmPageCache(builderId, cfg, async (id, cmd, ms) => (await import("./invmAgent")).execInvm(id, cmd, ms));
 
   const snapCmd = await enqueueHostCommand({
     hostId: placement.hostId,
