@@ -18692,6 +18692,15 @@
                     ],
                     "default": "input",
                     "description": "What connections made with the browser's CDP URL (the agent's) lose meanwhile."
+                  },
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "control",
+                      "drive"
+                    ],
+                    "default": "control",
+                    "description": "The person's live link. drive: they can also go to an address, and open and close tabs (the public web only)."
                   }
                 }
               }

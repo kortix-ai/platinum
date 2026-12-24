@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- `pt browser handoff start ID --mode drive`: the person's live page also has an address bar and opens and closes tabs.
 - `pt member invite EMAIL [--role admin]`, `pt member role MEMBER ROLE`, `pt member rm MEMBER` and `pt member invites revoke EMAIL`
   manage who is in your organization. A member is an email or a user id. `rm`, `revoke` and making an owner ask
   first; pass `--yes` in a script.

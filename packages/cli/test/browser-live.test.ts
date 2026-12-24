@@ -60,17 +60,18 @@ test('live-url prints the page (or the CDP URL with --cdp); a bad mode is refuse
 test('revoke-live-url and the handoff: start, status, complete', async () => {
   seen.length = 0;
   expect((await pt(['browser', 'revoke-live-url', BRW, 'lvl_1'])).code).toBe(0);
-  const s = await pt(['browser', 'handoff', 'start', BRW, '--instructions', 'Enter the code', '--timeout', '300', '--block', 'all']);
+  const s = await pt(['browser', 'handoff', 'start', BRW, '--instructions', 'Enter the code', '--timeout', '300', '--block', 'all', '--mode', 'drive']);
   expect(s.out.trim()).toBe('https://platinum.dev/live#wss://x');
   expect((await pt(['browser', 'handoff', 'status', BRW])).out).toContain('hnd_1  active  block=input');
   expect((await pt(['browser', 'handoff', 'complete', BRW, '--failed', '--note', 'no code'])).code).toBe(0);
   expect(seen).toEqual([
     ['DELETE', `/v1/browsers/${BRW}/live-url/lvl_1`, undefined],
-    ['POST', `/v1/browsers/${BRW}/handoff`, { instructions: 'Enter the code', timeout_seconds: 300, block: 'all' }],
+    ['POST', `/v1/browsers/${BRW}/handoff`, { instructions: 'Enter the code', timeout_seconds: 300, block: 'all', mode: 'drive' }],
     ['GET', `/v1/browsers/${BRW}`, undefined],
     ['POST', `/v1/browsers/${BRW}/handoff/complete`, { result: 'failed', note: 'no code' }],
   ]);
   expect((await pt(['browser', 'handoff', 'start', BRW, '--block', 'some'])).err).toContain('--block must be input or all');
+  expect((await pt(['browser', 'handoff', 'start', BRW, '--mode', 'view'])).err).toContain('--mode must be control or drive');
 });
 
 test('live-url limited to origins sends allowed_origins and allow_subdomains', async () => {
