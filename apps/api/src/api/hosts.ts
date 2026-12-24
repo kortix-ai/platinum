@@ -4098,11 +4098,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await flushReapedResidual([dead as ReapedRow], 'synthetic CH-death');
         await releaseCapacity(hostId, dead.cpu, dead.ram_mb, dead.disk_gb, dead.gpus ?? 0).catch(() => {});
         const { recordHostEvent } = await import('../hostEvents');
+        // A clean exit status 0 means the guest powered itself off; release
+        // and failed-start stay the same, but it is not a crash to page on.
+        const cleanExit = body.result?.cleanExit === true;
         recordHostEvent({
           hostId,
           sandboxId: u.sandboxId,
           kind: 'ch_died',
-          severity: 'error',
+          severity: cleanExit ? 'warn' : 'error',
           message: u.errorMessage ?? 'CH process exited unexpectedly',
           // Only this synthetic report uses chExit. Other command results,
           // old agents and malformed optional evidence keep the old context.

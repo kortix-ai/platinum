@@ -506,7 +506,7 @@ def sweep_failed_own_org_only(ctx):
         a swept box is gone (404).
     Serial: a sweep tombstones every unrestorable failed-start row of its org, so it must not race
     a parallel check reading its own failed box. Never on prod (it would sweep a real workspace).
-    On Dev the host-agent reports the guest's power-off as a VMM death (one ch-died event a run)."""
+    On Dev the host-agent reports the guest's power-off as a warn ch-died event (one a run, non-paging)."""
     mutating(ctx)
     kb = other_key(ctx)
     a_org, b_org = whoami(ctx).get("orgId"), whoami(ctx, key=kb).get("orgId")

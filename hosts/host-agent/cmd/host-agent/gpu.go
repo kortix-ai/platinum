@@ -354,7 +354,7 @@ func reapLeakedGPUs() {
 		v := vms[sandboxID]
 		vmsMu.Unlock()
 		if v != nil && v.gpuClaim == claim {
-			go releaseDeadVM(sandboxID, "no process holds its GPU", v.epoch)
+			go releaseDeadVM(sandboxID, "no process holds its GPU", false, v.epoch)
 		}
 	}
 }

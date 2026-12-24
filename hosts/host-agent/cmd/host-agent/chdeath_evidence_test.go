@@ -10,7 +10,9 @@ import (
 )
 
 // Exercise the real child watcher and its HTTP completion, not a payload builder.
-// A clean exit is still unexpected while tracked: do not mute the page or change state.
+// A clean exit status 0 is a guest-initiated shutdown: the CP turns cleanExit
+// into a non-paging warn event, but state and cleanup stay the same. Abnormal
+// exits and re-adopted PIDs omit cleanExit, so they keep the error page.
 func TestCHDeathCompletionEvidence(t *testing.T) {
 	oldURL := cpURL
 	defer func() { cpURL = oldURL }()
@@ -19,6 +21,7 @@ func TestCHDeathCompletionEvidence(t *testing.T) {
 		on                 bool
 	}{
 		{"off", "exit 7", "", false},
+		{"clean-off", "exit 0", "", false},
 		{"clean", "exit 0", "exit status 0", true},
 		{"failed", "exit 7", "exit status 7", true},
 		{"signal", "kill -TERM $$", "signal: terminated", true},
@@ -46,7 +49,7 @@ func TestCHDeathCompletionEvidence(t *testing.T) {
 			withVMs(t, map[string]*vmEntry{"sbx_evidence": {epoch: 27}}, func() {
 				if tc.name == "recovered" {
 					_ = cmd.Wait()
-					releaseDeadVM("sbx_evidence", "recovered pid=123 exit status unknown", 27)
+					releaseDeadVM("sbx_evidence", "recovered pid=123 exit status unknown", false, 27)
 				} else {
 					watchCHExit("sbx_evidence", cmd, 27)
 				}
@@ -61,12 +64,24 @@ func TestCHDeathCompletionEvidence(t *testing.T) {
 			if u["state"] != "failed-start" || u["errorMessage"] != "host-agent: CH process exited" {
 				t.Fatalf("state changed: %v", u)
 			}
+			result, _ := body["result"].(map[string]any)
+			clean := strings.HasPrefix(tc.name, "clean")
+			if clean {
+				if result["cleanExit"] != true {
+					t.Fatalf("clean exit must carry cleanExit even with the evidence flag off: %v", body)
+				}
+			} else if _, ok := result["cleanExit"]; ok {
+				t.Fatalf("abnormal exit must not carry cleanExit: %v", body)
+			}
 			if !tc.on {
-				if _, ok := body["result"]; ok {
+				if clean {
+					if len(result) != 1 {
+						t.Fatalf("off clean exit must carry only cleanExit: %v", body)
+					}
+				} else if _, ok := body["result"]; ok {
 					t.Fatalf("off must retain legacy payload: %v", body)
 				}
 			} else {
-				result, _ := body["result"].(map[string]any)
 				if got, _ := result["chExit"].(string); !strings.Contains(got, tc.want) {
 					t.Fatalf("chExit=%q, want %q", got, tc.want)
 				}
