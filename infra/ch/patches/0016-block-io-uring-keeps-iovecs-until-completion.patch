@@ -3,50 +3,64 @@ Subject: [PATCH] block: io_uring keeps a request's iovec array until it complete
 
 The raw io_uring backend pushed each readv/writev SQE with a pointer to the
 caller's iovec array, a local of the virtio-blk worker that is gone as
-soon as the call returns. The kernel may read that array again after
-io_uring_enter has returned: a direct-I/O bio that fails with EAGAIN under
-REQ_NOWAIT is reissued from io-wq, and the reissue imports the iovecs once
-more from the address in the SQE. It then read whatever had taken the
-array's place. CH reported every completion with a result >= 0 to the
-guest as done (virtio-devices/src/block.rs never compares a transfer's
-result with its length), so a write that moved nothing looked written.
+soon as the call returns. io_uring only guarantees the array is read when
+the SQE is consumed; anything that has the kernel consume or re-import it
+after that call has returned (an SQE a later io_uring_enter picks up, a
+reissue) reads whatever has taken the array's place. CH reported every
+completion with a result >= 0 to the guest as done
+(virtio-devices/src/block.rs never compares a transfer's result with its
+length), so a write that moved nothing looked written. Which kernel path
+read the stale array was not pinned down; the A/B runs below are the
+evidence.
 
-Measured on a local nested KVM (host 6.8.0-88, raw image on ext4,
-direct=on, a 2 vCPU guest writing 512 MiB through its page cache, then
-zeroes over 256 MiB of it, each with fsync, then reading the disk back
-with O_DIRECT): with a diagnostic build that logs every write whose
+Measured on a local nested KVM (host 6.8.0-88, raw image on ext4 over
+virtio, direct=on, a 2 vCPU guest writing 512 MiB through its page cache,
+then zeroes over 256 MiB of it, each with fsync, then reading the disk
+back with O_DIRECT): with a diagnostic build that logs every write whose
 result differs from its length, 6 of 12 boots had 73-81 writes of
 516,096 bytes complete with 0 bytes, and 3 of those boots read 38-40 MiB
 of stale bytes back without any error; direct=off: 0 of 6. With every
 submitted array kept alive (leaked, as a test): 0 short writes and 0 bad
-reads in 8 of 8 boots. (Without the reissue the kernel copies the iovecs
-during io_uring_enter, which is why it only shows under direct I/O.)
+reads in 8 of 8 boots. On XFS reflink clones over a loop device: 0 of 16
+boots, direct=on or off.
 
 RawFileAsync now copies each readv/writev's iovec array into a map keyed
 by the request's user_data, points the SQE at that copy, and drops it
-when next_completed_request reaps the completion. A read or write whose
-result is >= 0 but not its full length completes with -EIO (logged), so
-virtio-blk fails it to the guest (VIRTIO_BLK_S_IOERR) instead of
-reporting it done. Arrays still in flight when the backend is dropped are
-leaked, not freed under the kernel. Other operations (fsync, punch hole,
-write zeroes) carry no iovecs and are unchanged.
+when next_completed_request reaps the completion. A second request under
+a key still in flight leaks the earlier copy instead of freeing it. A
+read or write whose result is >= 0 but not its full length completes with
+-EIO (logged "io_uring transfer moved N of M bytes"), so virtio-blk fails
+it to the guest (VIRTIO_BLK_S_IOERR) instead of reporting it done. Arrays
+still in flight when the backend is dropped are leaked, not freed under
+the kernel. Other operations (fsync, punch hole, write zeroes) carry no
+iovecs and are unchanged.
 
-With this patch (pinned build, 0001-0014 + 0016, same harness): direct=on
-12 of 12 boots and direct=off 4 of 4 with no short transfer, no failed
-request and no stale byte. With only the length check (the arrays not
-kept), 4 of 10 boots lost writes again (1, 3, 4 and 77 of them); each one
-failed to the guest with EIO (its fsync returned the error), and the only
-stale bytes read back were in writes the guest had been told failed.
+With this patch (pinned build, same harness): direct=on 12 of 12 boots and
+direct=off 4 of 4 with no short transfer, no failed request and no stale
+byte. With only the length check (the arrays not kept), 4 of 10 boots
+lost writes again (1, 3, 4 and 77 of them); each one failed to the guest
+with EIO (its fsync returned the error), and the only stale bytes read
+back were in writes the guest had been told failed.
 
-Tests (cargo test -p block --features io_uring --lib raw_async::tests, on
-a real io_uring): a write completes with its length after the caller's
-array was overwritten, and its copy is released at completion; a read of
-8,192 bytes from a 4,096-byte file completes with -EIO; a batch keeps one
-array per request and checks each length; full_or_eio changes only a
-partial count.
+Not changed here: the qcow2 io_uring backend has the same pattern (not
+used by Platinum, whose disks are raw); the AIO and synchronous raw
+backends still report a short transfer as success; a device teardown
+frees its requests' aligned bounce buffers while they may be in flight
+(pre-existing).
+
+Tests (by hand: cargo test -p block --features io_uring --lib
+raw_async::tests, needs io_uring, e.g. docker --security-opt
+seccomp=unconfined; a test prints SKIPPED when io_uring is refused): an SQE
+pushed, the caller's array clobbered, then submitted still writes all
+65,536 bytes (without the copy it completes with -EIO: 0 bytes moved); a
+write completes with its length after the caller's array was overwritten
+and its copy is released; a read of 8,192 bytes from a 4,096-byte file
+completes with -EIO; a batch keeps one array per request and checks each
+length; a key reused while in flight keeps the earlier array;
+full_or_eio changes only a partial count.
 ---
 diff --git a/block/src/raw_async.rs b/block/src/raw_async.rs
-index 79c84c0..8e34fda 100644
+index 79c84c0..64661a0 100644
 --- a/block/src/raw_async.rs
 +++ b/block/src/raw_async.rs
 @@ -2,6 +2,7 @@
@@ -116,67 +130,133 @@ index 79c84c0..8e34fda 100644
  }
  
  impl RawFileAsync {
-@@ -39,6 +92,7 @@ impl RawFileAsync {
+@@ -39,8 +92,63 @@ impl RawFileAsync {
              io_uring,
              eventfd,
              alignment: SECTOR_SIZE,
 +            inflight: HashMap::new(),
          })
      }
++
++    /// Push one readv (`In`) or writev (`Out`) SQE pointing at a copy of `iovecs` that the ring keeps
++    /// until the request's completion is reaped, without submitting it.
++    fn push_rw(
++        &mut self,
++        request_type: RequestType,
++        offset: libc::off_t,
++        iovecs: &[libc::iovec],
++        user_data: u64,
++    ) -> AsyncIoResult<()> {
++        let f = Inflight::new(iovecs);
++        let (ptr, n) = (f.iovecs.as_ptr(), f.iovecs.len() as u32);
++        let offset: u64 = offset.try_into().unwrap();
++        let entry = match request_type {
++            RequestType::In => opcode::Readv::new(types::Fd(self.fd), ptr, n)
++                .offset(offset)
++                .build()
++                .user_data(user_data),
++            _ => opcode::Writev::new(types::Fd(self.fd), ptr, n)
++                .offset(offset)
++                .build()
++                .user_data(user_data),
++        };
++        let mut sq = self.io_uring.submission();
++        // SAFETY: we know the file descriptor is valid and we relied on vm-memory to provide the
++        // buffer addresses. The iovec array is `f`'s, kept in `inflight` until completion.
++        unsafe { sq.push(&entry) }.map_err(|e| {
++            let e = Error::other(format!("Submission queue is full: {e:?}"));
++            if request_type == RequestType::In {
++                AsyncIoError::ReadVectored(e)
++            } else {
++                AsyncIoError::WriteVectored(e)
++            }
++        })?;
++        sq.sync();
++        drop(sq);
++        self.keep(user_data, f);
++        Ok(())
++    }
++
++    /// Keep `f`'s iovec array until `user_data`'s completion. A second request under a key still in
++    /// flight (a failed submit the caller retries) must not free the first one's array, which the
++    /// kernel may still read: that one is leaked instead.
++    fn keep(&mut self, user_data: u64, f: Inflight) {
++        keep(&mut self.inflight, user_data, f);
++    }
++}
++
++/// `RawFileAsync::keep` on the map alone, for callers that hold the ring's queues.
++fn keep(inflight: &mut HashMap<u64, Inflight>, user_data: u64, f: Inflight) {
++    if let Some(old) = inflight.insert(user_data, f) {
++        log::warn!("io_uring request {user_data} reused while still in flight: its earlier iovec array is kept");
++        Box::leak(old.iovecs);
++    }
  }
-@@ -58,13 +112,15 @@ impl AsyncIo for RawFileAsync {
+ 
+ impl AsyncIo for RawFileAsync {
+@@ -58,26 +166,9 @@ impl AsyncIo for RawFileAsync {
          iovecs: &[libc::iovec],
          user_data: u64,
      ) -> AsyncIoResult<()> {
-+        let f = Inflight::new(iovecs);
-         let (submitter, mut sq, _) = self.io_uring.split();
- 
-         // SAFETY: we know the file descriptor is valid and we
+-        let (submitter, mut sq, _) = self.io_uring.split();
+-
+-        // SAFETY: we know the file descriptor is valid and we
 -        // relied on vm-memory to provide the buffer address.
-+        // relied on vm-memory to provide the buffer address. The
-+        // iovec array is `f`'s, kept in `inflight` until completion.
-         unsafe {
-             sq.push(
+-        unsafe {
+-            sq.push(
 -                &opcode::Readv::new(types::Fd(self.fd), iovecs.as_ptr(), iovecs.len() as u32)
-+                &opcode::Readv::new(types::Fd(self.fd), f.iovecs.as_ptr(), f.iovecs.len() as u32)
-                     .offset(offset.try_into().unwrap())
-                     .build()
-                     .user_data(user_data),
-@@ -73,6 +129,7 @@ impl AsyncIo for RawFileAsync {
-                 AsyncIoError::ReadVectored(Error::other(format!("Submission queue is full: {e:?}")))
-             })?;
-         };
-+        self.inflight.insert(user_data, f);
+-                    .offset(offset.try_into().unwrap())
+-                    .build()
+-                    .user_data(user_data),
+-            )
+-            .map_err(|e| {
+-                AsyncIoError::ReadVectored(Error::other(format!("Submission queue is full: {e:?}")))
+-            })?;
+-        };
+-
+-        // Update the submission queue and submit new operations to the
+-        // io_uring instance.
+-        sq.sync();
+-        submitter.submit().map_err(AsyncIoError::ReadVectored)?;
++        self.push_rw(RequestType::In, offset, iovecs, user_data)?;
++        // Submit new operations to the io_uring instance.
++        self.io_uring.submit().map_err(AsyncIoError::ReadVectored)?;
  
-         // Update the submission queue and submit new operations to the
-         // io_uring instance.
-@@ -88,13 +145,15 @@ impl AsyncIo for RawFileAsync {
+         Ok(())
+     }
+@@ -88,28 +179,9 @@ impl AsyncIo for RawFileAsync {
          iovecs: &[libc::iovec],
          user_data: u64,
      ) -> AsyncIoResult<()> {
-+        let f = Inflight::new(iovecs);
-         let (submitter, mut sq, _) = self.io_uring.split();
- 
-         // SAFETY: we know the file descriptor is valid and we
+-        let (submitter, mut sq, _) = self.io_uring.split();
+-
+-        // SAFETY: we know the file descriptor is valid and we
 -        // relied on vm-memory to provide the buffer address.
-+        // relied on vm-memory to provide the buffer address. The
-+        // iovec array is `f`'s, kept in `inflight` until completion.
-         unsafe {
-             sq.push(
+-        unsafe {
+-            sq.push(
 -                &opcode::Writev::new(types::Fd(self.fd), iovecs.as_ptr(), iovecs.len() as u32)
-+                &opcode::Writev::new(types::Fd(self.fd), f.iovecs.as_ptr(), f.iovecs.len() as u32)
-                     .offset(offset.try_into().unwrap())
-                     .build()
-                     .user_data(user_data),
-@@ -105,6 +164,7 @@ impl AsyncIo for RawFileAsync {
-                 )))
-             })?;
-         };
-+        self.inflight.insert(user_data, f);
+-                    .offset(offset.try_into().unwrap())
+-                    .build()
+-                    .user_data(user_data),
+-            )
+-            .map_err(|e| {
+-                AsyncIoError::WriteVectored(Error::other(format!(
+-                    "Submission queue is full: {e:?}"
+-                )))
+-            })?;
+-        };
+-
+-        // Update the submission queue and submit new operations to the
+-        // io_uring instance.
+-        sq.sync();
+-        submitter.submit().map_err(AsyncIoError::WriteVectored)?;
++        self.push_rw(RequestType::Out, offset, iovecs, user_data)?;
++        // Submit new operations to the io_uring instance.
++        self.io_uring.submit().map_err(AsyncIoError::WriteVectored)?;
  
-         // Update the submission queue and submit new operations to the
-         // io_uring instance.
-@@ -143,10 +203,16 @@ impl AsyncIo for RawFileAsync {
+         Ok(())
+     }
+@@ -143,10 +215,16 @@ impl AsyncIo for RawFileAsync {
      }
  
      fn next_completed_request(&mut self) -> Option<(u64, i32)> {
@@ -195,7 +275,7 @@ index 79c84c0..8e34fda 100644
      }
  
      fn batch_requests_enabled(&self) -> bool {
-@@ -170,6 +236,7 @@ impl AsyncIo for RawFileAsync {
+@@ -170,6 +248,7 @@ impl AsyncIo for RawFileAsync {
          }
  
          for req in batch_request {
@@ -203,7 +283,7 @@ index 79c84c0..8e34fda 100644
              match req.request_type {
                  RequestType::In => {
                      // SAFETY: we know the file descriptor is valid and we
-@@ -178,8 +245,8 @@ impl AsyncIo for RawFileAsync {
+@@ -178,8 +257,8 @@ impl AsyncIo for RawFileAsync {
                          sq.push(
                              &opcode::Readv::new(
                                  types::Fd(self.fd),
@@ -214,7 +294,7 @@ index 79c84c0..8e34fda 100644
                              )
                              .offset(req.offset as u64)
                              .build()
-@@ -200,8 +267,8 @@ impl AsyncIo for RawFileAsync {
+@@ -200,8 +279,8 @@ impl AsyncIo for RawFileAsync {
                          sq.push(
                              &opcode::Writev::new(
                                  types::Fd(self.fd),
@@ -225,15 +305,15 @@ index 79c84c0..8e34fda 100644
                              )
                              .offset(req.offset as u64)
                              .build()
-@@ -219,6 +286,7 @@ impl AsyncIo for RawFileAsync {
+@@ -219,6 +298,7 @@ impl AsyncIo for RawFileAsync {
                      unreachable!("Unexpected batch request type: {:?}", req.request_type)
                  }
              }
-+            self.inflight.insert(req.user_data, f);
++            keep(&mut self.inflight, req.user_data, f);
          }
  
          // Only submit if we actually queued something
-@@ -284,3 +352,100 @@ impl AsyncIo for RawFileAsync {
+@@ -284,3 +364,139 @@ impl AsyncIo for RawFileAsync {
          Ok(())
      }
  }
@@ -247,8 +327,47 @@ index 79c84c0..8e34fda 100644
 +    use super::*;
 +
 +    fn ring_or_skip(fd: RawFd) -> Option<RawFileAsync> {
-+        // io_uring may be refused (a container's seccomp profile): nothing to test then.
-+        RawFileAsync::new(fd, 16).ok()
++        // io_uring may be refused (a container's default seccomp profile): say so, loudly.
++        match RawFileAsync::new(fd, 16) {
++            Ok(io) => Some(io),
++            Err(e) => {
++                eprintln!("SKIPPED: io_uring is unavailable here ({e:?}); run with seccomp=unconfined");
++                None
++            }
++        }
++    }
++
++    /// The SQE is pushed, the caller's array is clobbered, and only then is the ring submitted: the
++    /// kernel reads the iovecs at submit time, as it does for an SQE a later io_uring_enter picks up.
++    /// Pointing the SQE at the caller's array (the code before 0016), this writes 0 bytes.
++    #[test]
++    fn an_sqe_submitted_after_the_callers_array_is_gone_still_writes_everything() {
++        let mut file = TempFile::new().unwrap().into_file();
++        file.set_len(1 << 20).unwrap();
++        let Some(mut io) = ring_or_skip(file.as_raw_fd()) else { return };
++        let mut data = vec![0x4cu8; 65536];
++        let mut iov = [libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() }];
++        io.push_rw(RequestType::Out, 8192, &iov, 11).unwrap();
++        // SAFETY: a plain store into our own array; volatile so it is not optimised away.
++        unsafe { std::ptr::write_volatile(&mut iov[0], libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }) };
++        io.io_uring.submit().unwrap();
++        assert_eq!(reap(&mut io, 1), vec![(11, 65536)]);
++        let mut back = vec![0u8; 65536];
++        file.seek(SeekFrom::Start(8192)).unwrap();
++        file.read_exact(&mut back).unwrap();
++        assert!(back.iter().all(|&b| b == 0x4c));
++    }
++
++    #[test]
++    fn a_key_reused_while_in_flight_keeps_the_earlier_array() {
++        let file = TempFile::new().unwrap().into_file();
++        let Some(mut io) = ring_or_skip(file.as_raw_fd()) else { return };
++        let iov = [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 4096 }];
++        io.keep(5, Inflight::new(&iov));
++        io.keep(5, Inflight::new(&iov[..0]));
++        assert_eq!(io.inflight.len(), 1);
++        assert_eq!(io.inflight[&5].len, 0, "the newer request is the one tracked");
++        io.inflight.clear();
 +    }
 +
 +    fn reap(io: &mut RawFileAsync, n: usize) -> Vec<(u64, i32)> {

@@ -63,7 +63,7 @@ set -euo pipefail
 # iovec array until its completion is reaped, and a read or write that moved
 # fewer bytes than it asked for fails with EIO instead of looking done):
 # 0001-0008 + 0010 + 0012 + 0013 + 0014 + 0016 build sha256
-# 574c856148f5559d55249fd1f37c55f86b37c1a9b2f1674823334a4a77fc3ba1.
+# 4a0653075198c50f52b84fc9783a4fd459344150007affd73e9ded7fa69da177.
 CH_REPO="${CH_REPO:-https://github.com/kortix-ai/cloud-hypervisor.git}"
 # A full 40-hex commit. A branch or tag name is refused (it can move).
 CH_REF="${CH_REF:-ae713bdeffdef73d32fc586b842767b8a10260bf}"
@@ -149,6 +149,12 @@ grep -q "Eq, UFFDIO_UNREGISTER" "$WORK/vmm/src/seccomp_filters.rs" 2>/dev/null \
 # a checksum offload that overwrites an IPv4 header (CVE-2026-99999, PwnEscape).
 grep -q "tx_guard::check" "$WORK/net_util/src/queue_pair.rs" 2>/dev/null \
   || { echo "[!] FATAL: net_util TX checksum guard (0006) absent after reconciliation"; exit 2; }
+# HARD gate: patches/0016 MUST be present, or a direct-I/O disk (every attached
+# volume, and the root disk under flags.root_disk_direct) can report a write the
+# kernel never made as done: the io_uring backend's SQEs pointed at a freed iovec
+# array, and a short or empty transfer looked complete to the guest.
+grep -q "fn full_or_eio" "$WORK/block/src/raw_async.rs" 2>/dev/null \
+  || { echo "[!] FATAL: io_uring iovec lifetime + short-transfer fix (0016) absent after reconciliation"; exit 2; }
 
 # Build env quirk: the host/container cargo may reject workspace `resolver = "3"`
 # ("valid options are 1 or 2"). resolver 2 vs 3 only changes feature unification —
