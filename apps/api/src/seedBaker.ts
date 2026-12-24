@@ -1039,7 +1039,7 @@ export function keepsPageCache(cfg: { template: string; ownerOrgId?: string | nu
     && ALL_BROWSER_TEMPLATE_PREFIXES.some((p) => cfg.template.startsWith(p));
 }
 
-// A platform template listed in templates.page_cache_warm keeps its page cache too, after its builder ran the
+// A template listed in templates.page_cache_warm (by id) keeps its page cache too, after its builder ran the
 // listed command (warmPageCache below): a clone's first run of that runtime then reads its pages from the
 // template's memory image, one file every clone shares in the host page cache, instead of its own reflinked
 // rootfs. Prod us-east 2026-12-24, node22-us (cache dropped): a fresh clone's first `node -v` read ~22 MB in
@@ -1047,8 +1047,8 @@ export function keepsPageCache(cfg: { template: string; ownerOrgId?: string | nu
 // The image does not grow: CH writes every page the guest touched either way (host-agent prepTemplateGuest).
 // Only keepPageCache follows it; a browser template's other behaviour (keepsPageCache) is unchanged.
 /** Does this capture keep a warmed page cache (templates.page_cache_warm)? */
-export function warmsPageCache(cfg: { template: string; ownerOrgId?: string | null }): boolean {
-  return templatePageCacheWarmCmd(cfg.template, cfg.ownerOrgId) !== null;
+export function warmsPageCache(cfg: { templateId?: string }): boolean {
+  return templatePageCacheWarmCmd(cfg.templateId) !== null;
 }
 
 /** How long a builder's warm command may run before the capture goes ahead without it. */
@@ -1061,10 +1061,10 @@ export const PAGE_CACHE_WARM_TIMEOUT_MS = 60_000;
  */
 export async function warmPageCache(
   builderId: string,
-  cfg: { template: string; snapshotName: string; ownerOrgId?: string | null },
+  cfg: { snapshotName: string; templateId?: string },
   exec: (sandboxId: string, cmd: string[], timeoutMs: number) => Promise<{ exit_code?: number; stderr?: string }>,
 ): Promise<'none' | 'ok' | 'failed'> {
-  const cmd = templatePageCacheWarmCmd(cfg.template, cfg.ownerOrgId);
+  const cmd = templatePageCacheWarmCmd(cfg.templateId);
   if (cmd === null) return 'none';
   const t0 = Date.now();
   try {
@@ -1108,7 +1108,7 @@ export function templateSnapshotBuilderEnv(cfg: { template: string; ownerOrgId?:
  * older than it ignores the field.
  */
 export function templateSnapshotPayload(
-  cfg: { template: string; snapshotName: string; ownerOrgId?: string | null },
+  cfg: { template: string; snapshotName: string; ownerOrgId?: string | null; templateId?: string },
   builderId: string,
 ): { sandboxId: string; templateName: string; keepPageCache?: true; densify?: true; compact?: true; zeroHoles?: true } {
   const densify = templateDensifyEnabled(cfg.ownerOrgId) || (keepsPageCache(cfg) && browserTemplateDensifyEnabled());
@@ -1172,8 +1172,8 @@ const CURRENT_BROWSER_TEMPLATES: ReadonlySet<string> = new Set(
 
 /** A current browser template's snapshot, or a templates.page_cache_warm one's, this host baked with the cache dropped,
  *  on a host that now keeps it. */
-export function needsPageCacheRebake(cfg: { template: string; snapshotName: string; ownerOrgId?: string | null }, inv?: HostSnapshots): boolean {
-  return !!inv && inv.pageCacheV >= 1 && !cfg.ownerOrgId && (CURRENT_BROWSER_TEMPLATES.has(cfg.template) || warmsPageCache(cfg))
+export function needsPageCacheRebake(cfg: { template: string; snapshotName: string; ownerOrgId?: string | null; templateId?: string }, inv?: HostSnapshots): boolean {
+  return !!inv && inv.pageCacheV >= 1 && ((!cfg.ownerOrgId && CURRENT_BROWSER_TEMPLATES.has(cfg.template)) || warmsPageCache(cfg))
     && inv.names.has(cfg.snapshotName) && !inv.kept.has(cfg.snapshotName);
 }
 
@@ -1201,7 +1201,7 @@ export type PageCacheStep = 'skip' | 'bake' | 'none';
 
 export async function pageCacheRebakeStep(
   hostId: string,
-  cfg: { template: string; snapshotName: string; ownerOrgId?: string | null },
+  cfg: { template: string; snapshotName: string; ownerOrgId?: string | null; templateId?: string },
   inv: HostSnapshots | undefined,
   readyHostIds: readonly string[],
   now: number = Date.now(),

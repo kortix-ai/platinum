@@ -52,8 +52,9 @@ BROWSER_ONLY_OVERRIDES = frozenset({
 # What the launch checks switch, one each, for every browser the org creates (camoWave3: browsers.unlocked's page).
 LAUNCH_OVERRIDES = {"browsers.bfcache": "browserBackForwardCache", "browsers.lean_launch": "browserLeanLaunch",
                     "browsers.unlocked": "browserUnlocked"}
-# The platform chain's switches: POST /v1/sandboxes/:id/fork {"memory": true}, and the agents' stub model.
-PLATFORM_KEYS = frozenset({"flags.memory_clone", "agents.test_model_enabled"})
+# The platform chain's switches: POST /v1/sandboxes/:id/fork {"memory": true}, the agents' stub model, and the warm
+# page cache list (keyed by template id: the check lists only the template it built).
+PLATFORM_KEYS = frozenset({"flags.memory_clone", "agents.test_model_enabled", "templates.page_cache_warm"})
 # Read for a plain sandbox's stop, an inline image's template and the org's own template captures: never for a browser.
 PLATFORM_OVERRIDES = frozenset({"stopKeepsForkMemory", "inlineStateful", "templateCompact", "templateDensify",
                                 "templateZeroHoles", "guestSrsoMicrocode"})
