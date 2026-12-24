@@ -937,6 +937,26 @@ export function validateRunnerCaches(v: unknown): string | null {
   return null;
 }
 
+/** Max templates in templates.page_cache_warm, and the longest warm command. */
+export const PAGE_CACHE_WARM_MAX_TEMPLATES = 32;
+export const PAGE_CACHE_WARM_MAX_CMD = 512;
+
+/** templates.page_cache_warm: an object of template id to a non-empty shell command. */
+export function validatePageCacheWarm(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) {
+    return `must be an OBJECT keyed by template name, got ${j(v)}`;
+  }
+  const entries = Object.entries(v as Record<string, unknown>);
+  if (entries.length > PAGE_CACHE_WARM_MAX_TEMPLATES) return `at most ${PAGE_CACHE_WARM_MAX_TEMPLATES} templates, got ${entries.length}`;
+  for (const [id, cmd] of entries) {
+    const at = `page_cache_warm[${JSON.stringify(id)}]`;
+    if (!/^tpl_[A-Za-z0-9_-]{1,64}$/.test(id)) return `${at}: a key is a template id (tpl_…)`;
+    if (typeof cmd !== 'string' || !cmd.trim()) return `${at} must be a non-empty shell command, got ${j(cmd)}`;
+    if (cmd.length > PAGE_CACHE_WARM_MAX_CMD) return `${at}: at most ${PAGE_CACHE_WARM_MAX_CMD} characters`;
+  }
+  return null;
+}
+
 export function validatePoolRamRatios(v: unknown): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) {
     return `must be an OBJECT keyed by pool name, got ${j(v)}`;
@@ -1530,6 +1550,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.template_densify': { type: 'boolean', default: false, category: 'flags', description: 'After a template capture, the host rewrites its rootfs as a dense file (host-agent densify.go), so a burst of restores reflinks it in ms instead of queueing on the extent map (Dev: slowest clone 1,290 ms to 14 ms, 19 at once). Costs up to the rootfs size in disk per capture. Per org: limits.org_overrides[org].templateDensify (true/false) wins over this for that org\'s templates; platform templates follow this flag. OFF = captures stay sparse, as before.' },
   'flags.template_compact': { type: 'boolean', default: false, category: 'flags', description: 'PERF: after a template capture, the host rewrites its rootfs compact (host-agent densify.go compact-wanted): every hole kept, each data run in one allocation, so a burst of restores reflinks it in ms instead of queueing on the extent map. Loop XFS 2026-12-12: 1,734 extents to 37, one reflink 172 ms to 2.6 ms. Unlike flags.template_densify it never fills the holes: about no disk beyond the data it rewrites. A capture asked to densify (templateDensify) is densified as before. Per org: limits.org_overrides[org].templateCompact (true/false) wins over this for that org\'s templates; platform templates follow this flag. Captures made before it was on stay as they are until their next capture. OFF = no compact-only captures, as before.' },
   'flags.template_zero_holes': { type: 'boolean', default: false, category: 'flags', description: 'PERF: after a template capture, the host punches the memory image\'s all-zero page runs (16 pages or more, or at an edge of a data extent) to holes (host-agent template_zero_holes.go), before the image is visible to any restore. The image reads back byte for byte the same, and every restore\'s prefault (CH patches 0004/0007) skips holes, so it copies only the pages that hold something; a zero page the guest never touches is never allocated on the host. Prod us-node1 2026-12-15: the node22-us image held 110,080 data pages, 51,555 of them zeros (47%), and the prefault was ~44% of a restored VM\'s CPU in a c100 burst (336 of 770 ms per VM). Dev, c50 on a quiet 8-thread host: restoreClone TOTAL p50 549 to 324 ms. Per org: limits.org_overrides[org].templateZeroHoles (true/false) wins over this for that org\'s templates; platform templates follow this flag. Captures made before it was on keep their zeros until their next capture. OFF = images as CH writes them, as before.' },
+  'templates.page_cache_warm': { type: 'json', default: {}, validate: validatePageCacheWarm, category: 'flags', description: 'PERF: templates whose capture keeps a warmed guest page cache, as {"<template id>": "<shell command>"}, e.g. {"tpl_01ABC…": "node -v"}. The seed baker runs the command in the builder before the capture and asks the host to keep the page cache (keepPageCache, like the browser templates), so a clone\'s first run of that runtime reads its pages from the shared memory image instead of its own reflinked disk (prod us-east 2026-12-24: a fresh node22-us clone\'s first `node -v` read ~22 MB in 188 major faults, 74-195 ms, the second 5 ms). Listing a template re-bakes its captures one host at a time (pageCacheRebakeStep). Default {} = off. Recommended command: drop and zero first, as the default prep does, then warm, so only the runtime\'s pages are added to the image: "sync; echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/zero of=/dev/shm/.pt-zero bs=1M count=64 2>/dev/null; rm -f /dev/shm/.pt-zero; node -v >/dev/null". Re-bake outside client benchmark windows: the restore wake-up list (template_hot) is recorded again on the new image.' },
   'flags.browser_proxy_prestart': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a platform browser template is captured with its CDP proxy already started and parked (image.ts PROXY_PRESTART, guest/cdp-proxy.cjs): a create restored from it has its proxy listening within milliseconds of the release instead of starting node beside Chromium. us-east 2026-12-11: restore end to proxy listening ~350 ms of a cold create. Takes effect at each browser template capture (seedBaker builder env); captures made with it off keep starting the proxy after the release. Off: as before.' },
   'flags.browser_template_densify': { type: 'boolean', default: false, category: 'flags', description: 'PERF: the platform browser templates (no org, so templateDensify never reached them) get a dense rootfs on each host after their capture (host-agent densify.go, O_DIRECT). Prod 2026-12-11: the headless template rootfs had 2,338 extents, one reflink took 144 ms against 4 ms dense, and a browser burst on one us-east host queued restores to clone= p95 1,727 ms. Costs up to 10 GiB of disk per browser template per host. Captures made before it was on stay sparse until their next capture. Off: browser captures stay sparse as before.' },
   'flags.spawn_fewer_round_trips': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a create, clone or fork takes fewer sequential database round trips (prod: ~20 ms each). (1) The credit gate\'s ADMIT answer is reused per org (creditGateCache.ts), aged from when its query was SENT and never past 2 s of that, end to end (the create\'s p_credit re-check included; the same 2 s a create already reused its own answer for), refreshed in the background once it is 1 s old; a refusal or a failed lookup is never kept. An org that runs out, is suspended (postpaid orgs too) or is deleted is refused within 2 s on every control plane, and at once on the one that wrote the suspension, tombstone or postpaid change. (2) A create\'s template lookup is refreshed in the background once its 5 s cache entry is half way, so steady traffic stops paying the miss; no entry is ever served past 5 s, as before. (3) A create placed by an early reservation takes the host facts (region, snapshot presence, policy versions, pool) from the reservation statement\'s RETURNING instead of re-reading the host in its transaction, draws its vsock cid without a probe (the unique index and the retry arbitrate, as on the plain path) and leaves a name collision to the unique index (409 name_taken, as on the plain path). (4) The create response\'s region comes from the facts the create already holds instead of a read after COMMIT. (5) Clone and fork, once the source is loaded and authorised, send their pre-transaction reads together (each still judged at its place, in the same order; none for a memory fork), and their insert transaction in two flights: the spawn lock with the locked pool count, then the child row, its host command (built without re-reading the row it inserts) and its billing anchor with COMMIT; the first vsock cid without a probe, as in (3). (6) A create with an image reads its inline template (`inline-<hash>`) beside the credit gate instead of after it (the gate still refuses first), and keeps a READY one per org and name for 5 s from when its read was sent (api/templates.ts, THE INLINE LOOKUP CACHE); a kept answer is re-checked by the by-id template lookup the create makes anyway, and one gone, not ready or redirected since is read again, uncached; a delete in the same process drops it at once. OFF (default) = every one of these exactly as before. Per org: limits.org_overrides[org].spawnFewerRoundTrips (true/false) wins over this for that org.' },
@@ -2275,6 +2296,7 @@ export const K = {
   TEMPLATE_DENSIFY: 'flags.template_densify',
   TEMPLATE_COMPACT: 'flags.template_compact',
   TEMPLATE_ZERO_HOLES: 'flags.template_zero_holes',
+  TEMPLATE_PAGE_CACHE_WARM: 'templates.page_cache_warm',
   BROWSER_PROXY_PRESTART: 'flags.browser_proxy_prestart',
   BROWSER_TEMPLATE_DENSIFY: 'flags.browser_template_densify',
   GIT_CLONE_FAILURE_REASON: 'flags.git_clone_failure_reason',
@@ -4696,6 +4718,19 @@ export function templateCompactEnabled(orgId: string | null | undefined): boolea
     if (override === false) return false;
   }
   try { return cfgBool(K.TEMPLATE_COMPACT); } catch { return false; }
+}
+
+/**
+ * The command a template's builder runs to warm its guest page cache before the capture
+ * (templates.page_cache_warm, keyed by template id), or null: no id, an unlisted one, or the key unreadable.
+ * Never throws.
+ */
+export function templatePageCacheWarmCmd(templateId: string | null | undefined): string | null {
+  if (!templateId) return null;
+  let cmd: unknown;
+  try { cmd = (cfgJson<Record<string, unknown>>(K.TEMPLATE_PAGE_CACHE_WARM) || {})?.[templateId]; }
+  catch { return null; }
+  return typeof cmd === 'string' && cmd.trim() ? cmd : null;
 }
 
 /**
