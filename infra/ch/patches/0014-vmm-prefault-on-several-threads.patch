@@ -17,10 +17,15 @@ prefault runs on N threads sharing two cursors: the rest of the wake-up list
 in parts of 256 pages taken front first, so the pages the guest touched
 first still go in first, then the sweep in 2 MiB stripes taken in address
 order, so no two threads copy into one 2 MiB block (one page-table page,
-one lock). Each thread keeps the one-thread rules: the served bitmap is
-checked before a run, a hole is skipped by SEEK_DATA (a stripe stops at its
-own end), a run that meets a page another installer put in stops there
-(EEXIST, or EAGAIN after the pages before it) and resumes past it. A replay
+one lock). Holes come from ONE SEEK_DATA/SEEK_HOLE walk of the image that
+the threads share (the first to reach the sweep walks it, as one thread
+does), and each stripe copies its data runs: a probe per stripe re-walks
+the page cache to the extent's end on shmem, under the inode lock (tmpfs:
+15 ms from the start of a 958 MiB extent), and made a first version of this
+patch 4.5x slower than one thread. Each thread keeps the one-thread rules:
+the served bitmap is checked before a run, a run that meets a page another
+installer put in stops there (EEXIST, or EAGAIN after the pages before it)
+and resumes past it. A replay
 error ends the replay on every thread, as on one; any other error stops
 every thread at its next stripe and is returned, so the handler logs no
 "prefault done", as on one; abort (the handler exiting) stops every thread
@@ -28,6 +33,18 @@ at its next run. The calling uffd-prefault thread is one of the N and
 returns once all have stopped, so the handler still logs ONE "prefault
 done" line, in the same format, after every page is in; a thread that
 cannot be started leaves its share to the others.
+
+Measured on a local KVM (nested; 4 vCPU / 2 GiB guest whose 2 GiB image
+holds 1,109 MiB of data in 90 extents, page-cache resident on tmpfs; a
+65,536-page wake-up list; restores interleaved, n=7 each; CH's own
+"prefault done in"): one thread p50 929 ms on 0001-0013 and 936 ms on 0014
+without the file; 2 threads 534 ms, 4 threads 319 ms (316-331), 8 threads
+299 ms. Without a list: 926 / 930 / 294 ms (4 threads). Demand faults per
+restore 5,906 -> 1,929 with 4 threads. The threads share the VM's cpu.max
+with its vCPUs: capped at 4 CPUs, 4 threads took 424 ms and the cgroup was
+throttled 508 ms (p50), 2 threads 524 ms unthrottled; with 4 CPUs of
+headroom (8), 4 threads 356 ms unthrottled. Every restore logged exactly
+one "prefault done".
 
 Without the file, or with 1, the prefault is the one thread and the same
 code as before: uffd_prefault_ranges, whose per-range sweep is now
@@ -51,7 +68,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
  use std::sync::mpsc::{self, Receiver, SyncSender};
  use std::sync::{Arc, Barrier, Mutex};
  use std::{ffi, result, thread};
-@@ -335,6 +335,112 @@
+@@ -335,6 +335,152 @@
      i > 0 && gpa < spans[i - 1].0 + spans[i - 1].1
  }
  
@@ -128,6 +145,43 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
 +    None
 +}
 +
++/// The pages of `range` that hold snapshot data, as merged runs of page
++/// indices [start, end), from ONE SEEK_DATA/SEEK_HOLE walk of the range. A
++/// page holding any byte of an extent is data (rounded outward, as
++/// next_data_page does). None when lseek cannot walk the file (hugetlbfs, no
++/// SEEK_HOLE) or makes no progress: the caller treats the range as all data.
++///
++/// The threads of uffd_prefault_parallel share this list instead of probing
++/// the file per stripe: on shmem, SEEK_HOLE walks the page cache from where it
++/// starts to the end of the extent, under the inode lock, so a probe from
++/// every 2 MiB stripe of a 958 MiB extent re-walks it ~480 times, one thread
++/// at a time (measured on tmpfs: 15 ms from the extent's start, 7.6 ms from
++/// its middle; the whole 2 GiB image walks once in 18 ms). One thread walks
++/// each extent once, so it never paid this.
++fn data_page_runs(fd: BorrowedFd<'_>, range: &UffdRange) -> Option<Vec<(u64, u64)>> {
++    let end = range.file_offset + range.length;
++    let mut runs: Vec<(u64, u64)> = Vec::new();
++    let mut cursor = range.file_offset;
++    while cursor < end {
++        let Some((off, len)) = next_data_extent(fd, cursor, end).ok()? else {
++            break;
++        };
++        if len == 0 {
++            return None;
++        }
++        let first = (off - range.file_offset) / range.page_size;
++        let last = (off + len - range.file_offset)
++            .div_ceil(range.page_size)
++            .min(range.num_pages());
++        match runs.last_mut() {
++            Some(run) if first <= run.1 => run.1 = run.1.max(last),
++            _ => runs.push((first, last)),
++        }
++        cursor = off + len;
++    }
++    Some(runs)
++}
++
 +/// Pages a prefault installed and pages it skipped as snapshot holes.
 +#[derive(Default)]
 +struct PrefaultCounts {
@@ -146,6 +200,9 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
 +    // When the last thread left the replay, from the prefault's start.
 +    replay_ns: AtomicU64,
 +    stripe_next: AtomicU64,
++    // Each range's data runs (data_page_runs), walked once by the first thread
++    // to reach the sweep; the others wait for it there.
++    data_runs: std::sync::OnceLock<Vec<Option<Vec<(u64, u64)>>>>,
 +    // Set by a thread that fails, or panics: the others stop at their next run.
 +    failed: AtomicBool,
 +}
@@ -164,7 +221,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
  /// The host asks for this session's faults by creating this file, empty,
  /// beside memory-ranges before the restore. A template's image comes from a
  /// cold-booted builder that was never restored, so it has no memory-hot and
-@@ -1242,6 +1348,7 @@
+@@ -1242,6 +1388,7 @@
          let mut prev_hot = read_hot_pages(&file_path.with_file_name(HOT_FILENAME));
          let hot_record = open_hot_record(&file_path.with_file_name(HOT_RECORD_FILENAME));
          let holes_native = holes_native_requested(file_path);
@@ -172,7 +229,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
  
          let uffd_fd = uffd::create(required_uffd_features).map_err(UffdError::Create)?;
  
-@@ -1375,6 +1482,9 @@
+@@ -1375,6 +1522,9 @@
              handler_ranges.len(),
              file_offset
          );
@@ -182,7 +239,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
  
          let stop_event = EventFd::new(libc::EFD_NONBLOCK).map_err(Error::EventFdFail)?;
          let thread_stop_event = stop_event.try_clone().map_err(Error::EventFdFail)?;
-@@ -1408,6 +1518,7 @@
+@@ -1408,6 +1558,7 @@
                          hot_record,
                          &prev_hot,
                          &hot_out,
@@ -190,7 +247,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
                      );
  
                      if let Err(e) = &result {
-@@ -1531,6 +1642,7 @@
+@@ -1531,6 +1682,7 @@
          mut hot_record: Option<File>,
          prev_hot: &[u64],
          hot_out: &Mutex<Vec<u64>>,
@@ -198,7 +255,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
      ) -> Result<(), io::Error> {
          let uffd_raw_fd = uffd_fd.as_raw_fd();
          let mut page_buf = vec![0u8; page_size as usize];
-@@ -1614,14 +1726,28 @@
+@@ -1614,14 +1766,28 @@
                  thread::Builder::new()
                      .name("uffd-prefault".to_string())
                      .spawn_scoped(scope, || {
@@ -235,7 +292,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
                          prefault_done.write(1).ok();
                          result
                      })?,
-@@ -1835,15 +1961,9 @@
+@@ -1835,15 +2001,9 @@
          abort: &AtomicBool,
          prev_hot: &[u64],
      ) -> Result<(u64, u64), io::Error> {
@@ -252,7 +309,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
  
          // First the pages this guest faulted on when it last resumed, in the
          // order it first touched them: its wake-up set, which the guest is
-@@ -1864,9 +1984,9 @@
+@@ -1864,9 +2024,9 @@
                  prev_hot.len(),
                  started.elapsed()
              );
@@ -264,7 +321,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
              }
          }
  
-@@ -1880,109 +2000,325 @@
+@@ -1880,109 +2040,350 @@
          let mut hole_aware = true;
  
          for (range_idx, range) in ranges.iter().enumerate() {
@@ -327,7 +384,8 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
 +    /// installed yet (`served`), in runs of up to PREFAULT_RUN_BYTES, adding
 +    /// what it installed and what it skipped as holes to `counts`. Returns
 +    /// early once `abort` is set. The sweep of uffd_prefault_ranges over a
-+    /// whole range, and of uffd_prefault_worker over one stripe of one.
++    /// whole range (hole-aware), and of uffd_prefault_worker over each data
++    /// run of one stripe (dense: the runs are data).
 +    ///
 +    /// Runs concurrently with uffd_serve_fault (and, with more than one
 +    /// prefault thread, with replays), so a run can reach a page another
@@ -368,7 +426,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
 +                match next_data_page(snapshot_file.as_fd(), range, page_idx, &mut extent_end) {
 +                    Ok(Some(data_page)) => {
 +                        if data_page > page_idx {
-+                            // Data past `end` is the next stripe's.
++                            // Data past `end` is not this call's.
 +                            let next = data_page.min(end);
 +                            counts.skipped += next - page_idx;
 +                            page_idx = next;
@@ -486,14 +544,14 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
 +                                        ),
 +                                    ));
                                  }
-+                                thread::yield_now();
-                             }
+-                            }
 -                            _ => {
 -                                return Err(io::Error::new(
 -                                    e.kind(),
 -                                    format!("UFFDIO_COPY error at {page_addr:#x}: {e}"),
 -                                ));
--                            }
++                                thread::yield_now();
+                             }
                          }
 +                        _ => {
 +                            return Err(io::Error::new(
@@ -501,10 +559,11 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
 +                                format!("UFFDIO_COPY error at {page_addr:#x}: {e}"),
 +                            ));
 +                        }
-+                    }
-+                }
-+            }
-+        }
+                     }
+                 }
+             }
+         }
+-        Ok((pages_prefaulted, pages_skipped))
 +        Ok(())
 +    }
 +
@@ -514,7 +573,9 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
 +    /// list is handed out, then the next stripe of the sweep
 +    /// (PREFAULT_STRIPE_BYTES) until the image is: the list still goes in
 +    /// front first and the sweep in address order, a part or a stripe per
-+    /// thread at a time. A replay error ends the replay on every thread, as on
++    /// thread at a time. Holes come from one walk of the image that the
++    /// threads share (data_page_runs), not a probe per stripe. A replay error
++    /// ends the replay on every thread, as on
 +    /// one; any other error stops every thread at its next stripe and is
 +    /// returned, so the handler logs no "prefault done", as on one. Returns
 +    /// once every thread has stopped, with their counts summed; one line says
@@ -567,9 +628,9 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
 +                            "UFFD prefault: cannot start prefault thread {id} ({e}); the prefault runs on {id}"
 +                        );
 +                        break;
-                     }
-                 }
-             }
++                    }
++                }
++            }
 +            let mine = worker();
 +            let mut counts = PrefaultCounts::default();
 +            let mut error: Option<io::Error> = None;
@@ -600,8 +661,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
 +        match error {
 +            Some(e) => Err(e),
 +            None => Ok((counts.prefaulted, counts.skipped)),
-         }
--        Ok((pages_prefaulted, pages_skipped))
++        }
 +    }
 +
 +    /// One thread of uffd_prefault_parallel: parts of the wake-up list, then
@@ -652,8 +712,19 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
 +            work.replay_ns.fetch_max(ns, Ordering::Relaxed);
 +        }
 +
-+        // Hole state, as in uffd_prefault_ranges.
-+        let mut hole_aware = true;
++        // Holes, as in uffd_prefault_ranges, but from one walk of the file that
++        // every thread shares (data_page_runs): each stripe copies its data runs
++        // densely and counts the rest of it as hole, with no lseek of its own.
++        let data_runs = work.data_runs.get_or_init(|| {
++            let runs: Vec<_> = ranges
++                .iter()
++                .map(|r| data_page_runs(snapshot_file.as_fd(), r))
++                .collect();
++            if runs.iter().any(Option::is_none) {
++                info!("UFFD prefault: no SEEK_HOLE; prefaulting densely");
++            }
++            runs
++        });
 +        loop {
 +            if stopped() {
 +                return Ok(counts);
@@ -662,26 +733,37 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
 +            let Some((range_idx, start, end)) = prefault_stripe(ranges, s) else {
 +                break;
 +            };
-+            if let Err(e) = Self::uffd_sweep_pages(
-+                uffd_fd,
-+                snapshot_file,
-+                &ranges[range_idx],
-+                &served_bitmap[range_idx],
-+                abort,
-+                &mut buf,
-+                &mut hole_aware,
-+                (start, end),
-+                &mut counts,
-+            ) {
-+                work.failed.store(true, Ordering::Relaxed);
-+                return Err(e);
++            let all = [(start, end)];
++            let runs = data_runs[range_idx].as_deref().unwrap_or(&all);
++            let mut data = 0;
++            for &(a, b) in &runs[runs.partition_point(|r| r.1 <= start)..] {
++                if a >= end {
++                    break;
++                }
++                let (a, b) = (a.max(start), b.min(end));
++                data += b - a;
++                if let Err(e) = Self::uffd_sweep_pages(
++                    uffd_fd,
++                    snapshot_file,
++                    &ranges[range_idx],
++                    &served_bitmap[range_idx],
++                    abort,
++                    &mut buf,
++                    &mut false,
++                    (a, b),
++                    &mut counts,
++                ) {
++                    work.failed.store(true, Ordering::Relaxed);
++                    return Err(e);
++                }
 +            }
++            counts.skipped += (end - start) - data;
 +        }
 +        Ok(counts)
      }
  
      /// Install the pages of `hot` (guest-physical addresses, in order) that no
-@@ -2040,14 +2376,28 @@
+@@ -2040,14 +2441,28 @@
          abort: &AtomicBool,
          hot: &[u64],
      ) -> u64 {
@@ -712,7 +794,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
              }
              let gpa = hot[i];
              let Some((range_idx, range, page_idx)) = ranges
-@@ -2081,7 +2431,7 @@
+@@ -2081,7 +2496,7 @@
                  snapshot_file.read_exact_at(&mut buf[..len as usize], range.file_pos(page_idx))
              {
                  warn!("UFFD prefault: hot replay stopped at {gpa:#x}: read: {e}");
@@ -721,7 +803,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
              }
              let done = match uffd::copy_run(uffd_fd, range.page_addr(page_idx), buf.as_ptr(), len) {
                  Ok(_) => end - page_idx,
-@@ -2091,7 +2441,7 @@
+@@ -2091,7 +2506,7 @@
                      Some(libc::EEXIST) | Some(libc::EAGAIN) => copied / ps,
                      _ => {
                          warn!("UFFD prefault: hot replay stopped at {gpa:#x}: {e}");
@@ -730,7 +812,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
                      }
                  },
              };
-@@ -2100,7 +2450,7 @@
+@@ -2100,7 +2515,7 @@
              }
              replayed += done;
          }
@@ -739,7 +821,7 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
      }
  
      fn validate_memory_config(
-@@ -4283,6 +4633,423 @@
+@@ -4283,6 +4698,465 @@
          std::fs::remove_dir_all(&dir).unwrap();
      }
  
@@ -801,6 +883,48 @@ diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
 +        assert_eq!(seen, want, "every page of every range once, ranges and pages in order");
 +        assert_eq!(s, 4 + 1 + 3);
 +        assert_eq!(prefault_stripe(&ranges, s + 100), None);
++    }
++
++    /// The data runs the parallel sweep shares cover every page that holds a
++    /// data byte (rounded outward, merged), relative to the range, and nothing
++    /// past it; the same pages the one-thread cursor copies.
++    #[test]
++    fn data_page_runs_are_the_pages_the_cursor_copies() {
++        use super::data_page_runs;
++        let f = make_memfd(0);
++        sparse_layout(
++            &f,
++            4096 * 64,
++            &[
++                (4096 * 2, 4096 * 3, 0xAA),
++                (4096 * 5, 4096, 0xAB),
++                (4096 * 10, 4096 * 2, 0xBB),
++                (4096 * 40, 4096 * 4, 0xCC),
++            ],
++        );
++        let whole = uffd_range(0, 4096 * 64, 4096);
++        assert_eq!(
++            data_page_runs(f.as_fd(), &whole).unwrap(),
++            vec![(2, 6), (10, 12), (40, 44)],
++            "touching extents merge"
++        );
++        let mut from_runs: Vec<u64> = Vec::new();
++        for (a, b) in data_page_runs(f.as_fd(), &whole).unwrap() {
++            from_runs.extend(a..b);
++        }
++        assert_eq!(from_runs, prefault_walk(&f, &whole), "the pages the one-thread cursor copies");
++        let window = uffd_range(4096 * 8, 4096 * 34, 4096);
++        assert_eq!(
++            data_page_runs(f.as_fd(), &window).unwrap(),
++            vec![(2, 4), (32, 34)],
++            "relative to the range, cut at its end"
++        );
++        assert_eq!(data_page_runs(f.as_fd(), &uffd_range(4096 * 50, 4096 * 14, 4096)).unwrap(), vec![]);
++        // A data byte part-way into a 2 MiB page makes the whole page data.
++        let two_mib = 2 << 20;
++        let g = make_memfd(0);
++        sparse_layout(&g, 4 * two_mib, &[(two_mib + 4096, 4096, 0xDD)]);
++        assert_eq!(data_page_runs(g.as_fd(), &uffd_range(0, 4 * two_mib, two_mib)).unwrap(), vec![(1, 2)]);
 +    }
 +
 +    /// The byte every byte of snapshot page `p` holds in the prefault tests: a

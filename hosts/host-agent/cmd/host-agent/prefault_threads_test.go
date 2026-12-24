@@ -29,8 +29,8 @@ func newPrefaultJail(t *testing.T, name string) (jail, snap string) {
 	return jail, snap
 }
 
-// captureLog collects what the agent logs while f runs.
-func captureLog(t *testing.T, f func()) string {
+// logDuring collects what the agent logs while f runs.
+func logDuring(t *testing.T, f func()) string {
 	t.Helper()
 	var buf bytes.Buffer
 	prev, flags := log.Writer(), log.Flags()
@@ -64,7 +64,7 @@ func TestPrefaultThreadsMarkerWhenAskedAndCHReadsIt(t *testing.T) {
 	t.Setenv("PT_CH_PREFAULT_THREADS", "4")
 	for _, dir := range []string{"snap", "stop-snap"} {
 		jail, snap := newPrefaultJail(t, dir)
-		out := captureLog(t, func() { prefaultThreadsPrepare("sbx_on", jail, dir, false) })
+		out := logDuring(t, func() { prefaultThreadsPrepare("sbx_on", jail, dir, false) })
 		b, err := os.ReadFile(filepath.Join(snap, uffdPrefaultThreadsFile))
 		if err != nil {
 			t.Fatalf("%s: no marker for a host that asks: %v", dir, err)
@@ -99,7 +99,7 @@ func TestPrefaultThreadsNoMarkerOtherwise(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(snap, uffdPrefaultThreadsFile), []byte("8\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		out := captureLog(t, func() { prefaultThreadsPrepare("sbx_off", jail, "snap", c.recording) })
+		out := logDuring(t, func() { prefaultThreadsPrepare("sbx_off", jail, "snap", c.recording) })
 		if _, err := os.Lstat(filepath.Join(snap, uffdPrefaultThreadsFile)); err == nil {
 			t.Fatalf("%s: a marker is left in the snap dir", c.name)
 		}
@@ -133,7 +133,7 @@ func TestPrefaultThreadsOffChangesNothing(t *testing.T) {
 		return b.String()
 	}
 	before := list()
-	out := captureLog(t, func() { prefaultThreadsPrepare("sbx_off", jail, "stop-snap", false) })
+	out := logDuring(t, func() { prefaultThreadsPrepare("sbx_off", jail, "stop-snap", false) })
 	if after := list(); after != before {
 		t.Fatalf("off changed the snap dir:\n%s->\n%s", before, after)
 	}
@@ -152,7 +152,7 @@ func TestPrefaultThreadsFollowsNoSymlink(t *testing.T) {
 	if err := os.Symlink(elsewhere, filepath.Join(jail, "snap")); err != nil {
 		t.Fatal(err)
 	}
-	out := captureLog(t, func() { prefaultThreadsPrepare("sbx_link", jail, "snap", false) })
+	out := logDuring(t, func() { prefaultThreadsPrepare("sbx_link", jail, "snap", false) })
 	if _, err := os.Lstat(filepath.Join(elsewhere, uffdPrefaultThreadsFile)); err == nil {
 		t.Fatal("the marker was written through a symlinked snap dir")
 	}

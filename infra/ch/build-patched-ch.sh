@@ -55,6 +55,10 @@ set -euo pipefail
 # host asks; rebuilding 0001-0012 with these pins gave 2df2a737… again):
 # 0001-0008 + 0010 + 0012 + 0013 build sha256
 # 93f18628b419aa8537ec3d7b908451381a7b541ad65edb9a0b6d91364690a1b0.
+# patches/0014 (2026-12-24, the prefault on several threads when the host
+# asks; rebuilding 0001-0013 with these pins gave 93f18628… again):
+# 0001-0008 + 0010 + 0012 + 0013 + 0014 build sha256
+# d547f9376a7b7cad1b1553514ff3a36f3e3b959dcc14270529b28c85800766f5.
 CH_REPO="${CH_REPO:-https://github.com/kortix-ai/cloud-hypervisor.git}"
 # A full 40-hex commit. A branch or tag name is refused (it can move).
 CH_REF="${CH_REF:-ae713bdeffdef73d32fc586b842767b8a10260bf}"
