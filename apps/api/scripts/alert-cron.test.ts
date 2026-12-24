@@ -519,6 +519,8 @@ const CHECK_KEYS = [
   'volMetaLost',
   // Objects the volume scrub found missing with no copy to write back (vol/scrub.ts).
   'volObjectsMissing',
+  // A stuck Cloud Hypervisor exit past the reaper's handoff (ch_stuck_exit).
+  'chStuckExitsLong',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
@@ -1382,6 +1384,25 @@ describe('guest_unreachable', () => {
   test('none, no page; and the threshold is over a minute of 30 s probes', () => {
     expect(evaluate(m(), cfg).map((x) => x.key)).not.toContain('guest_unreachable');
     expect(cfg.guestUnreachableMisses * 30).toBeGreaterThan(60);
+  });
+});
+
+describe('ch_stuck_exit', () => {
+  const cfg: Config = readConfig({});
+  const m = (over: Partial<Metrics> = {}): Metrics => ({ ...zero, ...over } as Metrics);
+
+  test('a fresh stuck exit heals within vold\'s reaper window and does not page', () => {
+    expect(evaluate(m({ chStuckExits: 1, chStuckExitsLong: 0 }), cfg).map((x) => x.key)).not.toContain('ch_stuck_exit');
+    expect(evaluate(m({ chStuckExits: 3, chStuckExitsLong: 0 }), cfg).map((x) => x.key)).not.toContain('ch_stuck_exit');
+  });
+
+  test('one still present past CH_STUCK_EXIT_CRIT_MIN pages critical with the long count', () => {
+    const a = evaluate(m({ chStuckExits: 3, chStuckExitsLong: 1 }), cfg).find((x) => x.key === 'ch_stuck_exit');
+    expect(a).toBeDefined();
+    expect(a!.severity).toBe('critical');
+    expect(a!.count).toBe(1);
+    expect(a!.message).toContain('over 5 min');
+    expect(a!.message).toContain("SELECT id, metadata->'chStuckExits' FROM hosts");
   });
 });
 
