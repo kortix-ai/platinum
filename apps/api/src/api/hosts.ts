@@ -3474,6 +3474,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       rootDiskDirect: cfgBool(K.ROOT_DISK_DIRECT),
       // flags.net_locks_create_first: VM starts go ahead of queued TAP teardowns on the host's network locks.
       netLocksCreateFirst: cfgBool(K.NET_LOCKS_CREATE_FIRST),
+      // flags.restore_attach_fast: a restore's relay firewall check reads the ruleset once, and its bridge join is native rtnetlink.
+      restoreAttachFast: cfgBool(K.RESTORE_ATTACH_FAST),
       // flags.guest_tmp_no_flush: a guest's /tmp (an ephemeral loop-backed ext4) skips device flushes on fsync.
       guestTmpNoFlush: cfgBool(K.GUEST_TMP_NO_FLUSH),
       // flags.restore_net_fast_verify: a warm fork's IP verify probes for the new address and its link settle starts at the reconfigure.

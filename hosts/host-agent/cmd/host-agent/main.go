@@ -2279,6 +2279,9 @@ func heartbeatLoop(ctx context.Context) {
 			// flags.net_locks_create_first (netlocks_create_first.go). Absent
 			// from a CP that predates it: the order stays as it was.
 			NetLocksCreateFirst *bool `json:"netLocksCreateFirst"`
+			// flags.restore_attach_fast (restore_attach_fast.go). Absent from a
+			// CP that predates it: attaches run as they did.
+			RestoreAttachFast *bool `json:"restoreAttachFast"`
 			// flags.guest_tmp_no_flush (guest_tmp_flush.go). Absent from a CP
 			// that predates it: guests' /tmp stays as it is.
 			GuestTmpNoFlush *bool `json:"guestTmpNoFlush"`
@@ -2393,6 +2396,7 @@ func heartbeatLoop(ctx context.Context) {
 		volNoteGrantKeys(resp.VolGrantKeys)
 		noteRootDiskDirect(resp.RootDiskDirect)
 		noteNetLocksCreateFirst(resp.NetLocksCreateFirst)
+		noteRestoreAttachFast(resp.RestoreAttachFast)
 		noteGuestTmpNoFlush(resp.GuestTmpNoFlush)
 		noteRestoreNetFastVerify(resp.RestoreNetFastVerify)
 		noteGuestKVM(resp.GuestKVM)
