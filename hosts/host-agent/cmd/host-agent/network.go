@@ -464,10 +464,19 @@ func setupTAPDetached(tapName, mac string) error {
 // would drop the guest's ARP and fail the clone. The baked entry is dropped by
 // the next reconcile pass, which is authoritative per TAP.
 func attachTAPBridge(tapName string, binds ...l2iso.Binding) error {
+	// A restore that logs its attach steps registered where they go (attachTimings).
+	st, _ := attachTimings.LoadAndDelete(tapName)
+	t0 := time.Now()
 	stageTapBindings(tapName, binds...)
-	if out, err := exec.Command("ip", "link", "set", "dev", tapName, "master", bridgeName).CombinedOutput(); err != nil {
+	t1 := time.Now()
+	// `ip link set ... master`, or one rtnetlink request with flags.restore_attach_fast (restore_attach_fast.go).
+	how, err := joinBridge(tapName)
+	if a, ok := st.(*attachSteps); ok && a != nil {
+		a.l2, a.join, a.how = t1.Sub(t0), time.Since(t1), how
+	}
+	if err != nil {
 		teardownTAP(tapName)
-		return fmt.Errorf("attach %s to %s: %w: %s", tapName, bridgeName, err, out)
+		return fmt.Errorf("attach %s to %s: %w", tapName, bridgeName, err)
 	}
 	return nil
 }
