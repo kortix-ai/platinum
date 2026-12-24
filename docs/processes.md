@@ -267,6 +267,8 @@ Deleting the sandbox ends all its processes.
 
 ## Errors
 
+To retry a start whose answer was lost without running the command twice, send an `Idempotency-Key`: see [Retries and idempotency](idempotency.md).
+
 | Status | `code` | Cause |
 | --- | --- | --- |
 | `400` | `process_start_failed` | The command could not start. |
