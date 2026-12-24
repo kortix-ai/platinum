@@ -1,0 +1,1165 @@
+From: Platinum <platinum@kortix.ai>
+Subject: [PATCH] vmm: the background prefault runs on several threads when the host asks
+
+An on-demand restore returns while the uffd-prefault thread is still
+installing the snapshot: the rest of the wake-up list (0008, after the head
+0010 put in before the guest ran), then the hole-aware sweep (0004, 0007).
+Where the image is in the page cache that one thread is CPU bound: Prod
+us-node1 (EPYC 7452, 2026-12-23) took p50 807 ms from a browser restore to
+"prefault done" (65,536-page list, 256 MiB) against 202 ms on a Ryzen 9
+9950X3D, while a dd of the same 2 GiB image read 10.8 GB/s there. The
+restore returns in ~190 ms; a client's first exec or CDP WebSocket lands in
+the window and its faults compete with the prefault for the VM.
+
+When the host creates "uffd-prefault-threads" beside memory-ranges (or an
+operator beside the image's own memory-ranges) holding N (1-8, capped), the
+prefault runs on N threads sharing two cursors: the rest of the wake-up list
+in parts of 256 pages taken front first, so the pages the guest touched
+first still go in first, then the sweep in 2 MiB stripes taken in address
+order, so no two threads copy into one 2 MiB block (one page-table page,
+one lock). Each thread keeps the one-thread rules: the served bitmap is
+checked before a run, a hole is skipped by SEEK_DATA (a stripe stops at its
+own end), a run that meets a page another installer put in stops there
+(EEXIST, or EAGAIN after the pages before it) and resumes past it. A replay
+error ends the replay on every thread, as on one; any other error stops
+every thread at its next stripe and is returned, so the handler logs no
+"prefault done", as on one; abort (the handler exiting) stops every thread
+at its next run. The calling uffd-prefault thread is one of the N and
+returns once all have stopped, so the handler still logs ONE "prefault
+done" line, in the same format, after every page is in; a thread that
+cannot be started leaves its share to the others.
+
+Without the file, or with 1, the prefault is the one thread and the same
+code as before: uffd_prefault_ranges, whose per-range sweep is now
+uffd_sweep_pages called with the whole range (the loop moved, unchanged
+but for its end), and uffd_replay_hot, now a wrapper over
+uffd_replay_hot_into with its own buffer. The new threads are spawned by
+uffd-prefault under the vmm seccomp filter that already let uffd-handler
+spawn it and the uffd-hot-head threads; they make the same syscalls
+(pread64, lseek, UFFDIO_COPY, sched_yield). The host agent finds this patch
+by the "uffd-prefault-threads" bytes in the binary.
+---
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -14,7 +14,7 @@
+ use std::os::unix::fs::FileExt;
+ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+ use std::path::{Path, PathBuf};
+-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::mpsc::{self, Receiver, SyncSender};
+ use std::sync::{Arc, Barrier, Mutex};
+ use std::{ffi, result, thread};
+@@ -335,6 +335,112 @@
+     i > 0 && gpa < spans[i - 1].0 + spans[i - 1].1
+ }
+ 
++/// The background prefault installs data in runs of up to this many bytes:
++/// one pread and one UFFDIO_COPY per run.
++const PREFAULT_RUN_BYTES: u64 = 512 << 10;
++
++/// The host asks for the background prefault on more than one thread by
++/// creating this file beside memory-ranges before the restore, holding the
++/// number of threads in decimal (or an operator beside the image's own
++/// memory-ranges, for every restore of that image on that host). Without it,
++/// or with 1, the prefault is the one uffd-prefault thread, as before.
++///
++/// One thread is CPU bound where the image is in the page cache: Prod
++/// us-node1 (EPYC 7452, 2026-12-23) took p50 807 ms from a browser restore to
++/// "prefault done" for 256 MiB of wake-up list plus the sweep, ~330 MB/s,
++/// against 202 ms on a Ryzen 9 9950X3D, while a dd of the same image read
++/// 10.8 GB/s there. The restore returns in ~190 ms and the guest's first
++/// commands run inside that window.
++const PREFAULT_THREADS_FILENAME: &str = "uffd-prefault-threads";
++/// More threads than this are not given, whatever the file says.
++const PREFAULT_THREADS_MAX: usize = 8;
++/// With more than one thread, the sweep hands out the image in stripes of
++/// this many bytes (or one page, if larger), in address order: the threads
++/// still sweep front to back, and two of them never copy into the same 2 MiB
++/// block, whose page-table page and lock are its own.
++const PREFAULT_STRIPE_BYTES: u64 = 2 << 20;
++/// With more than one thread, the wake-up list is handed out in parts of this
++/// many pages, front first: the pages the guest touched first still go in
++/// first, a part at a time on each thread.
++const PREFAULT_HOT_PART: usize = 256;
++
++/// The prefault threads asked for in `text`: a decimal from 1 up, capped at
++/// PREFAULT_THREADS_MAX. None for anything else.
++fn parse_prefault_threads(text: &str) -> Option<usize> {
++    match text.trim().parse::<usize>() {
++        Ok(n) if n >= 1 => Some(n.min(PREFAULT_THREADS_MAX)),
++        _ => None,
++    }
++}
++
++/// How many threads the host asks the prefault to run on (see
++/// PREFAULT_THREADS_FILENAME): 1, as before, without the file or with one
++/// that does not hold a number from 1 up.
++fn prefault_threads_requested(file_path: &Path) -> usize {
++    let read = |p: &Path| std::fs::read_to_string(p.with_file_name(PREFAULT_THREADS_FILENAME));
++    let text = match read(file_path) {
++        Ok(t) => t,
++        Err(_) => match std::fs::canonicalize(file_path).and_then(|p| read(&p)) {
++            Ok(t) => t,
++            Err(_) => return 1,
++        },
++    };
++    parse_prefault_threads(&text).unwrap_or_else(|| {
++        warn!("UFFD restore: ignoring {PREFAULT_THREADS_FILENAME} {text:?}: want a number from 1 up");
++        1
++    })
++}
++
++/// Stripe `s` of the sweep over `ranges` (see PREFAULT_STRIPE_BYTES), as
++/// (range index, first page, end page). Stripes go through the ranges in
++/// order, each range from its first page to its last; None past the end.
++fn prefault_stripe(ranges: &[UffdRange], mut s: u64) -> Option<(usize, u64, u64)> {
++    for (range_idx, range) in ranges.iter().enumerate() {
++        let per = (PREFAULT_STRIPE_BYTES / range.page_size).max(1);
++        let num_pages = range.num_pages();
++        let stripes = num_pages.div_ceil(per);
++        if s < stripes {
++            let start = s * per;
++            return Some((range_idx, start, (start + per).min(num_pages)));
++        }
++        s -= stripes;
++    }
++    None
++}
++
++/// Pages a prefault installed and pages it skipped as snapshot holes.
++#[derive(Default)]
++struct PrefaultCounts {
++    prefaulted: u64,
++    skipped: u64,
++}
++
++/// What the threads of a parallel prefault share: where the next part of the
++/// wake-up list and the next stripe of the sweep start, and what the replay did.
++#[derive(Default)]
++struct PrefaultWork {
++    hot_next: AtomicUsize,
++    // A replay error ends the replay on every thread, as on one.
++    hot_stop: AtomicBool,
++    replayed: AtomicU64,
++    // When the last thread left the replay, from the prefault's start.
++    replay_ns: AtomicU64,
++    stripe_next: AtomicU64,
++    // Set by a thread that fails, or panics: the others stop at their next run.
++    failed: AtomicBool,
++}
++
++/// Sets `failed` if its thread unwinds.
++struct FailOnPanic<'a>(&'a AtomicBool);
++
++impl Drop for FailOnPanic<'_> {
++    fn drop(&mut self) {
++        if thread::panicking() {
++            self.0.store(true, Ordering::Relaxed);
++        }
++    }
++}
++
+ /// The host asks for this session's faults by creating this file, empty,
+ /// beside memory-ranges before the restore. A template's image comes from a
+ /// cold-booted builder that was never restored, so it has no memory-hot and
+@@ -1242,6 +1348,7 @@
+         let mut prev_hot = read_hot_pages(&file_path.with_file_name(HOT_FILENAME));
+         let hot_record = open_hot_record(&file_path.with_file_name(HOT_RECORD_FILENAME));
+         let holes_native = holes_native_requested(file_path);
++        let prefault_threads = prefault_threads_requested(file_path);
+ 
+         let uffd_fd = uffd::create(required_uffd_features).map_err(UffdError::Create)?;
+ 
+@@ -1375,6 +1482,9 @@
+             handler_ranges.len(),
+             file_offset
+         );
++        if prefault_threads > 1 {
++            info!("UFFD restore: the prefault runs on {prefault_threads} threads ({PREFAULT_THREADS_FILENAME})");
++        }
+ 
+         let stop_event = EventFd::new(libc::EFD_NONBLOCK).map_err(Error::EventFdFail)?;
+         let thread_stop_event = stop_event.try_clone().map_err(Error::EventFdFail)?;
+@@ -1408,6 +1518,7 @@
+                         hot_record,
+                         &prev_hot,
+                         &hot_out,
++                        prefault_threads,
+                     );
+ 
+                     if let Err(e) = &result {
+@@ -1531,6 +1642,7 @@
+         mut hot_record: Option<File>,
+         prev_hot: &[u64],
+         hot_out: &Mutex<Vec<u64>>,
++        prefault_threads: usize,
+     ) -> Result<(), io::Error> {
+         let uffd_raw_fd = uffd_fd.as_raw_fd();
+         let mut page_buf = vec![0u8; page_size as usize];
+@@ -1614,14 +1726,28 @@
+                 thread::Builder::new()
+                     .name("uffd-prefault".to_string())
+                     .spawn_scoped(scope, || {
+-                        let result = Self::uffd_prefault_ranges(
+-                            uffd_fd.as_fd(),
+-                            &snapshot_file,
+-                            ranges,
+-                            &served_bitmap,
+-                            &abort,
+-                            hot_rest,
+-                        );
++                        // One thread unless the host asked for more: exactly
++                        // the prefault as it was.
++                        let result = if prefault_threads > 1 {
++                            Self::uffd_prefault_parallel(
++                                uffd_fd.as_fd(),
++                                &snapshot_file,
++                                ranges,
++                                &served_bitmap,
++                                &abort,
++                                hot_rest,
++                                prefault_threads,
++                            )
++                        } else {
++                            Self::uffd_prefault_ranges(
++                                uffd_fd.as_fd(),
++                                &snapshot_file,
++                                ranges,
++                                &served_bitmap,
++                                &abort,
++                                hot_rest,
++                            )
++                        };
+                         prefault_done.write(1).ok();
+                         result
+                     })?,
+@@ -1835,15 +1961,9 @@
+         abort: &AtomicBool,
+         prev_hot: &[u64],
+     ) -> Result<(u64, u64), io::Error> {
+-        const PREFAULT_RUN_BYTES: u64 = 512 << 10;
+-        // EAGAIN without progress only means a concurrent mm change; it is
+-        // retried, but never forever.
+-        const MAX_STALLED_RETRIES: u32 = 1000;
+-
+         let max_page_size = ranges.iter().map(|r| r.page_size).max().unwrap_or(4096);
+         let mut buf = vec![0u8; PREFAULT_RUN_BYTES.max(max_page_size) as usize];
+-        let mut pages_prefaulted: u64 = 0;
+-        let mut pages_skipped: u64 = 0;
++        let mut counts = PrefaultCounts::default();
+ 
+         // First the pages this guest faulted on when it last resumed, in the
+         // order it first touched them: its wake-up set, which the guest is
+@@ -1864,9 +1984,9 @@
+                 prev_hot.len(),
+                 started.elapsed()
+             );
+-            pages_prefaulted += replayed;
++            counts.prefaulted += replayed;
+             if abort.load(Ordering::Relaxed) {
+-                return Ok((pages_prefaulted, pages_skipped));
++                return Ok((counts.prefaulted, counts.skipped));
+             }
+         }
+ 
+@@ -1880,109 +2000,325 @@
+         let mut hole_aware = true;
+ 
+         for (range_idx, range) in ranges.iter().enumerate() {
+-            let ps = range.page_size;
+-            let num_pages = range.num_pages();
+-            let max_run = (PREFAULT_RUN_BYTES / ps).max(1);
+-            let mut extent_end: u64 = 0;
+-            let mut page_idx: u64 = 0;
+-            let mut stalled: u32 = 0;
+-            while page_idx < num_pages {
+-                if abort.load(Ordering::Relaxed) {
+-                    return Ok((pages_prefaulted, pages_skipped));
+-                }
+-                if served_bitmap[range_idx].is_bit_set(page_idx as usize) {
+-                    page_idx += 1;
+-                    continue;
+-                }
+-                let mut run_end = (page_idx + max_run).min(num_pages);
+-                if hole_aware {
+-                    match next_data_page(snapshot_file.as_fd(), range, page_idx, &mut extent_end) {
+-                        Ok(Some(data_page)) => {
+-                            if data_page > page_idx {
+-                                pages_skipped += data_page - page_idx;
+-                                page_idx = data_page;
+-                                continue;
+-                            }
+-                            // Round UP: the page holding the extent's last
+-                            // byte is data even when the extent ends inside it.
+-                            let extent_end_page =
+-                                (extent_end - range.file_offset).div_ceil(ps).min(num_pages);
+-                            run_end = run_end.min(extent_end_page.max(page_idx + 1));
+-                        }
+-                        Ok(None) => {
+-                            // Tail of the range is all hole.
+-                            pages_skipped += num_pages - page_idx;
+-                            break;
+-                        }
+-                        Err(e) => {
+-                            info!("UFFD prefault: no SEEK_HOLE ({e}); prefaulting densely");
+-                            hole_aware = false;
++            Self::uffd_sweep_pages(
++                uffd_fd,
++                snapshot_file,
++                range,
++                &served_bitmap[range_idx],
++                abort,
++                &mut buf,
++                &mut hole_aware,
++                (0, range.num_pages()),
++                &mut counts,
++            )?;
++            if abort.load(Ordering::Relaxed) {
++                break;
++            }
++        }
++        Ok((counts.prefaulted, counts.skipped))
++    }
++
++    /// Install every data page in pages `start..end` of `range` that is not
++    /// installed yet (`served`), in runs of up to PREFAULT_RUN_BYTES, adding
++    /// what it installed and what it skipped as holes to `counts`. Returns
++    /// early once `abort` is set. The sweep of uffd_prefault_ranges over a
++    /// whole range, and of uffd_prefault_worker over one stripe of one.
++    ///
++    /// Runs concurrently with uffd_serve_fault (and, with more than one
++    /// prefault thread, with replays), so a run can reach a page another
++    /// installer put in after the bitmap check: the kernel then stops the
++    /// copy at that page (EAGAIN with the bytes copied before it, or EEXIST
++    /// when it is the first) and the run resumes past it.
++    #[allow(clippy::too_many_arguments)]
++    fn uffd_sweep_pages(
++        uffd_fd: BorrowedFd<'_>,
++        snapshot_file: &File,
++        range: &UffdRange,
++        served: &AtomicBitmap,
++        abort: &AtomicBool,
++        buf: &mut [u8],
++        hole_aware: &mut bool,
++        (start, end): (u64, u64),
++        counts: &mut PrefaultCounts,
++    ) -> Result<(), io::Error> {
++        // EAGAIN without progress only means a concurrent mm change; it is
++        // retried, but never forever.
++        const MAX_STALLED_RETRIES: u32 = 1000;
++
++        let ps = range.page_size;
++        let max_run = (PREFAULT_RUN_BYTES / ps).max(1);
++        let mut extent_end: u64 = 0;
++        let mut page_idx: u64 = start;
++        let mut stalled: u32 = 0;
++        while page_idx < end {
++            if abort.load(Ordering::Relaxed) {
++                return Ok(());
++            }
++            if served.is_bit_set(page_idx as usize) {
++                page_idx += 1;
++                continue;
++            }
++            let mut run_end = (page_idx + max_run).min(end);
++            if *hole_aware {
++                match next_data_page(snapshot_file.as_fd(), range, page_idx, &mut extent_end) {
++                    Ok(Some(data_page)) => {
++                        if data_page > page_idx {
++                            // Data past `end` is the next stripe's.
++                            let next = data_page.min(end);
++                            counts.skipped += next - page_idx;
++                            page_idx = next;
++                            continue;
+                         }
++                        // Round UP: the page holding the extent's last
++                        // byte is data even when the extent ends inside it.
++                        let extent_end_page =
++                            (extent_end - range.file_offset).div_ceil(ps).min(end);
++                        run_end = run_end.min(extent_end_page.max(page_idx + 1));
++                    }
++                    Ok(None) => {
++                        // The rest, up to `end`, is all hole.
++                        counts.skipped += end - page_idx;
++                        return Ok(());
++                    }
++                    Err(e) => {
++                        info!("UFFD prefault: no SEEK_HOLE ({e}); prefaulting densely");
++                        *hole_aware = false;
+                     }
+                 }
+-                // Stop the run at the first page the fault handler served.
+-                let mut end = page_idx + 1;
+-                while end < run_end && !served_bitmap[range_idx].is_bit_set(end as usize) {
+-                    end += 1;
+-                }
++            }
++            // Stop the run at the first page the fault handler served.
++            let mut run_stop = page_idx + 1;
++            while run_stop < run_end && !served.is_bit_set(run_stop as usize) {
++                run_stop += 1;
++            }
+ 
+-                let len = (end - page_idx) * ps;
+-                let file_pos = range.file_pos(page_idx);
+-                let page_addr = range.page_addr(page_idx);
+-                if let Err(e) = snapshot_file.read_exact_at(&mut buf[..len as usize], file_pos) {
+-                    return Err(io::Error::new(
+-                        e.kind(),
+-                        format!("read error at {file_pos:#x}: {e}"),
+-                    ));
+-                }
+-                match uffd::copy_run(uffd_fd, page_addr, buf.as_ptr(), len) {
+-                    Ok(_) => {
+-                        pages_prefaulted += end - page_idx;
+-                        page_idx = end;
+-                        stalled = 0;
+-                    }
+-                    Err((e, copied)) => {
+-                        let done = copied / ps;
+-                        pages_prefaulted += done;
+-                        page_idx += done;
+-                        match e.raw_os_error() {
+-                            // The page at page_idx is present: the fault
+-                            // handler installed it since the bitmap check.
+-                            Some(libc::EEXIST) => {
+-                                page_idx += 1;
++            let len = (run_stop - page_idx) * ps;
++            let file_pos = range.file_pos(page_idx);
++            let page_addr = range.page_addr(page_idx);
++            if let Err(e) = snapshot_file.read_exact_at(&mut buf[..len as usize], file_pos) {
++                return Err(io::Error::new(
++                    e.kind(),
++                    format!("read error at {file_pos:#x}: {e}"),
++                ));
++            }
++            match uffd::copy_run(uffd_fd, page_addr, buf.as_ptr(), len) {
++                Ok(_) => {
++                    counts.prefaulted += run_stop - page_idx;
++                    page_idx = run_stop;
++                    stalled = 0;
++                }
++                Err((e, copied)) => {
++                    let done = copied / ps;
++                    counts.prefaulted += done;
++                    page_idx += done;
++                    match e.raw_os_error() {
++                        // The page at page_idx is present: another installer
++                        // put it in since the bitmap check.
++                        Some(libc::EEXIST) => {
++                            page_idx += 1;
++                            stalled = 0;
++                        }
++                        // Stopped at that page (copied > 0), or a
++                        // concurrent mm change (copied == 0). Either way
++                        // the next pass retries from page_idx.
++                        Some(libc::EAGAIN) => {
++                            if done > 0 {
+                                 stalled = 0;
+-                            }
+-                            // Stopped at that page (copied > 0), or a
+-                            // concurrent mm change (copied == 0). Either way
+-                            // the next pass retries from page_idx.
+-                            Some(libc::EAGAIN) => {
+-                                if done > 0 {
+-                                    stalled = 0;
+-                                } else {
+-                                    stalled += 1;
+-                                    if stalled > MAX_STALLED_RETRIES {
+-                                        return Err(io::Error::new(
+-                                            e.kind(),
+-                                            format!(
+-                                                "UFFDIO_COPY made no progress at {page_addr:#x}: {e}"
+-                                            ),
+-                                        ));
+-                                    }
+-                                    thread::yield_now();
++                            } else {
++                                stalled += 1;
++                                if stalled > MAX_STALLED_RETRIES {
++                                    return Err(io::Error::new(
++                                        e.kind(),
++                                        format!(
++                                            "UFFDIO_COPY made no progress at {page_addr:#x}: {e}"
++                                        ),
++                                    ));
+                                 }
++                                thread::yield_now();
+                             }
+-                            _ => {
+-                                return Err(io::Error::new(
+-                                    e.kind(),
+-                                    format!("UFFDIO_COPY error at {page_addr:#x}: {e}"),
+-                                ));
+-                            }
+                         }
++                        _ => {
++                            return Err(io::Error::new(
++                                e.kind(),
++                                format!("UFFDIO_COPY error at {page_addr:#x}: {e}"),
++                            ));
++                        }
++                    }
++                }
++            }
++        }
++        Ok(())
++    }
++
++    /// uffd_prefault_ranges on `threads` threads, for a host that asks for
++    /// them (PREFAULT_THREADS_FILENAME): the same work, shared out. Each thread
++    /// takes the next PREFAULT_HOT_PART pages of the wake-up list until the
++    /// list is handed out, then the next stripe of the sweep
++    /// (PREFAULT_STRIPE_BYTES) until the image is: the list still goes in
++    /// front first and the sweep in address order, a part or a stripe per
++    /// thread at a time. A replay error ends the replay on every thread, as on
++    /// one; any other error stops every thread at its next stripe and is
++    /// returned, so the handler logs no "prefault done", as on one. Returns
++    /// once every thread has stopped, with their counts summed; one line says
++    /// what the replay did. The calling thread is one of the threads; one that
++    /// cannot be started leaves its share to the others.
++    ///
++    /// Stripes are disjoint. A page of the list can meet a stripe, or a fault,
++    /// as a page of the list meets a fault on one thread: the second copy finds
++    /// the page present (EEXIST, or EAGAIN after the pages before it) and
++    /// moves past it. Each page is installed once, by whoever gets there first.
++    ///
++    /// uffd_prefault_ranges keeps the replay on one thread: four replaying the
++    /// whole list while the guest ran slowed the guest's own first faults on
++    /// Dev (2026-10-29), before the head of the list went in ahead of the guest
++    /// (HOT_HEAD_PAGES). More threads is the host's call, per host.
++    fn uffd_prefault_parallel(
++        uffd_fd: BorrowedFd<'_>,
++        snapshot_file: &File,
++        ranges: &[UffdRange],
++        served_bitmap: &[AtomicBitmap],
++        abort: &AtomicBool,
++        prev_hot: &[u64],
++        threads: usize,
++    ) -> Result<(u64, u64), io::Error> {
++        let work = PrefaultWork::default();
++        let started = std::time::Instant::now();
++        let worker = || {
++            let _fail_on_panic = FailOnPanic(&work.failed);
++            Self::uffd_prefault_worker(
++                uffd_fd,
++                snapshot_file,
++                ranges,
++                served_bitmap,
++                abort,
++                prev_hot,
++                &work,
++                started,
++            )
++        };
++        let (counts, error) = thread::scope(|scope| {
++            let mut others = Vec::with_capacity(threads.saturating_sub(1));
++            for id in 1..threads {
++                match thread::Builder::new()
++                    .name(format!("uffd-prefault-{id}"))
++                    .spawn_scoped(scope, worker)
++                {
++                    Ok(h) => others.push(h),
++                    Err(e) => {
++                        warn!(
++                            "UFFD prefault: cannot start prefault thread {id} ({e}); the prefault runs on {id}"
++                        );
++                        break;
+                     }
+                 }
+             }
++            let mine = worker();
++            let mut counts = PrefaultCounts::default();
++            let mut error: Option<io::Error> = None;
++            for result in std::iter::once(Ok(mine)).chain(others.into_iter().map(|h| h.join())) {
++                match result {
++                    Ok(Ok(c)) => {
++                        counts.prefaulted += c.prefaulted;
++                        counts.skipped += c.skipped;
++                    }
++                    Ok(Err(e)) => {
++                        error.get_or_insert(e);
++                    }
++                    Err(_) => {
++                        error.get_or_insert(io::Error::other("a prefault thread panicked"));
++                    }
++                }
++            }
++            (counts, error)
++        });
++        if !prev_hot.is_empty() {
++            info!(
++                "UFFD prefault: replayed {} of {} hot pages in {:.3?}",
++                work.replayed.load(Ordering::Relaxed),
++                prev_hot.len(),
++                std::time::Duration::from_nanos(work.replay_ns.load(Ordering::Relaxed))
++            );
++        }
++        match error {
++            Some(e) => Err(e),
++            None => Ok((counts.prefaulted, counts.skipped)),
+         }
+-        Ok((pages_prefaulted, pages_skipped))
++    }
++
++    /// One thread of uffd_prefault_parallel: parts of the wake-up list, then
++    /// stripes of the sweep, until none are left, `abort` is set or another
++    /// thread failed.
++    #[allow(clippy::too_many_arguments)]
++    fn uffd_prefault_worker(
++        uffd_fd: BorrowedFd<'_>,
++        snapshot_file: &File,
++        ranges: &[UffdRange],
++        served_bitmap: &[AtomicBitmap],
++        abort: &AtomicBool,
++        hot: &[u64],
++        work: &PrefaultWork,
++        started: std::time::Instant,
++    ) -> Result<PrefaultCounts, io::Error> {
++        let stopped = || abort.load(Ordering::Relaxed) || work.failed.load(Ordering::Relaxed);
++        let max_page_size = ranges.iter().map(|r| r.page_size).max().unwrap_or(4096);
++        let mut buf = vec![0u8; PREFAULT_RUN_BYTES.max(max_page_size) as usize];
++        let mut counts = PrefaultCounts::default();
++
++        while !work.hot_stop.load(Ordering::Relaxed) {
++            if stopped() {
++                return Ok(counts);
++            }
++            let i = work.hot_next.fetch_add(PREFAULT_HOT_PART, Ordering::Relaxed);
++            if i >= hot.len() {
++                break;
++            }
++            let part = &hot[i..(i + PREFAULT_HOT_PART).min(hot.len())];
++            let (replayed, failed) = Self::uffd_replay_hot_into(
++                &mut buf,
++                uffd_fd,
++                snapshot_file,
++                ranges,
++                served_bitmap,
++                abort,
++                part,
++            );
++            counts.prefaulted += replayed;
++            work.replayed.fetch_add(replayed, Ordering::Relaxed);
++            if failed {
++                work.hot_stop.store(true, Ordering::Relaxed);
++            }
++        }
++        if !hot.is_empty() {
++            let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
++            work.replay_ns.fetch_max(ns, Ordering::Relaxed);
++        }
++
++        // Hole state, as in uffd_prefault_ranges.
++        let mut hole_aware = true;
++        loop {
++            if stopped() {
++                return Ok(counts);
++            }
++            let s = work.stripe_next.fetch_add(1, Ordering::Relaxed);
++            let Some((range_idx, start, end)) = prefault_stripe(ranges, s) else {
++                break;
++            };
++            if let Err(e) = Self::uffd_sweep_pages(
++                uffd_fd,
++                snapshot_file,
++                &ranges[range_idx],
++                &served_bitmap[range_idx],
++                abort,
++                &mut buf,
++                &mut hole_aware,
++                (start, end),
++                &mut counts,
++            ) {
++                work.failed.store(true, Ordering::Relaxed);
++                return Err(e);
++            }
++        }
++        Ok(counts)
+     }
+ 
+     /// Install the pages of `hot` (guest-physical addresses, in order) that no
+@@ -2040,14 +2376,28 @@
+         abort: &AtomicBool,
+         hot: &[u64],
+     ) -> u64 {
+-        const PREFAULT_RUN_BYTES: u64 = 512 << 10;
+         let max_page_size = ranges.iter().map(|r| r.page_size).max().unwrap_or(4096);
+         let mut buf = vec![0u8; PREFAULT_RUN_BYTES.max(max_page_size) as usize];
++        Self::uffd_replay_hot_into(&mut buf, uffd_fd, snapshot_file, ranges, served_bitmap, abort, hot).0
++    }
++
++    /// uffd_replay_hot with the caller's buffer (PREFAULT_RUN_BYTES, and at
++    /// least the largest page), for a prefault thread that replays the list a
++    /// part at a time. Also says whether an error stopped it.
++    fn uffd_replay_hot_into(
++        buf: &mut [u8],
++        uffd_fd: BorrowedFd<'_>,
++        snapshot_file: &File,
++        ranges: &[UffdRange],
++        served_bitmap: &[AtomicBitmap],
++        abort: &AtomicBool,
++        hot: &[u64],
++    ) -> (u64, bool) {
+         let mut replayed: u64 = 0;
+         let mut i = 0;
+         while i < hot.len() {
+             if abort.load(Ordering::Relaxed) {
+-                return replayed;
++                return (replayed, false);
+             }
+             let gpa = hot[i];
+             let Some((range_idx, range, page_idx)) = ranges
+@@ -2081,7 +2431,7 @@
+                 snapshot_file.read_exact_at(&mut buf[..len as usize], range.file_pos(page_idx))
+             {
+                 warn!("UFFD prefault: hot replay stopped at {gpa:#x}: read: {e}");
+-                break;
++                return (replayed, true);
+             }
+             let done = match uffd::copy_run(uffd_fd, range.page_addr(page_idx), buf.as_ptr(), len) {
+                 Ok(_) => end - page_idx,
+@@ -2091,7 +2441,7 @@
+                     Some(libc::EEXIST) | Some(libc::EAGAIN) => copied / ps,
+                     _ => {
+                         warn!("UFFD prefault: hot replay stopped at {gpa:#x}: {e}");
+-                        break;
++                        return (replayed, true);
+                     }
+                 },
+             };
+@@ -2100,7 +2450,7 @@
+             }
+             replayed += done;
+         }
+-        replayed
++        (replayed, false)
+     }
+ 
+     fn validate_memory_config(
+@@ -4283,6 +4633,423 @@
+         std::fs::remove_dir_all(&dir).unwrap();
+     }
+ 
++    #[test]
++    fn prefault_threads_are_asked_for_by_a_file_beside_memory_ranges() {
++        use super::{
++            PREFAULT_THREADS_FILENAME, PREFAULT_THREADS_MAX, parse_prefault_threads,
++            prefault_threads_requested,
++        };
++        assert_eq!(parse_prefault_threads("4\n"), Some(4));
++        assert_eq!(parse_prefault_threads(" 2 "), Some(2));
++        assert_eq!(parse_prefault_threads("1"), Some(1));
++        assert_eq!(parse_prefault_threads("99"), Some(PREFAULT_THREADS_MAX), "capped");
++        for bad in ["", "0", "-2", "four", "4 threads"] {
++            assert_eq!(parse_prefault_threads(bad), None, "{bad:?}");
++        }
++        let dir = std::env::temp_dir().join(format!("pt-pf-threads-{}", std::process::id()));
++        let image = dir.join("image");
++        let clone = dir.join("clone");
++        std::fs::create_dir_all(&image).unwrap();
++        std::fs::create_dir_all(&clone).unwrap();
++        std::fs::write(image.join("memory-ranges"), b"x").unwrap();
++        std::os::unix::fs::symlink(image.join("memory-ranges"), clone.join("memory-ranges")).unwrap();
++        let ranges = clone.join("memory-ranges");
++        assert_eq!(prefault_threads_requested(&ranges), 1, "one thread unless asked");
++        std::fs::write(clone.join(PREFAULT_THREADS_FILENAME), b"4\n").unwrap();
++        assert_eq!(prefault_threads_requested(&ranges), 4, "the host's file beside the clone's memory-ranges");
++        std::fs::write(clone.join(PREFAULT_THREADS_FILENAME), b"lots").unwrap();
++        assert_eq!(prefault_threads_requested(&ranges), 1, "a file that holds no number is one thread");
++        std::fs::remove_file(clone.join(PREFAULT_THREADS_FILENAME)).unwrap();
++        std::fs::write(image.join(PREFAULT_THREADS_FILENAME), b"3").unwrap();
++        assert_eq!(prefault_threads_requested(&ranges), 3, "an operator's file beside the image's memory-ranges");
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++
++    #[test]
++    fn prefault_stripes_cover_every_page_once_in_address_order() {
++        use super::{PREFAULT_STRIPE_BYTES, prefault_stripe};
++        let two_mib = 2 << 20;
++        let ranges = [
++            uffd_range(0, PREFAULT_STRIPE_BYTES * 3 + 4096 * 5, 4096),
++            uffd_range(0, 4096, 4096),
++            uffd_range(0, two_mib * 3, two_mib),
++        ];
++        let mut seen: Vec<(usize, u64)> = Vec::new();
++        let mut s = 0;
++        while let Some((range_idx, start, end)) = prefault_stripe(&ranges, s) {
++            assert!(start < end, "stripe {s} is empty");
++            let per = (PREFAULT_STRIPE_BYTES / ranges[range_idx].page_size).max(1);
++            assert!(end - start <= per, "stripe {s} is longer than a stripe");
++            seen.extend((start..end).map(|p| (range_idx, p)));
++            s += 1;
++        }
++        let want: Vec<(usize, u64)> = ranges
++            .iter()
++            .enumerate()
++            .flat_map(|(i, r)| (0..r.num_pages()).map(move |p| (i, p)))
++            .collect();
++        assert_eq!(seen, want, "every page of every range once, ranges and pages in order");
++        assert_eq!(s, 4 + 1 + 3);
++        assert_eq!(prefault_stripe(&ranges, s + 100), None);
++    }
++
++    /// The byte every byte of snapshot page `p` holds in the prefault tests: a
++    /// page installed at the wrong address reads differently.
++    fn page_byte(p: u64) -> u8 {
++        (p % 251) as u8 + 1
++    }
++
++    /// A userfaultfd that takes faults from user space only, which an
++    /// unprivileged test may create (UFFD_USER_MODE_ONLY, Linux 5.11). Fails
++    /// the test where this process may not create one: a container runtime's
++    /// default seccomp filter refuses userfaultfd(2), and a test that passed
++    /// there would have tested nothing.
++    fn user_mode_uffd() -> std::os::fd::OwnedFd {
++        const UFFD_USER_MODE_ONLY: libc::c_long = 1;
++        // SAFETY: userfaultfd(2) with flags only; we own the returned fd.
++        let raw = unsafe {
++            libc::syscall(
++                libc::SYS_userfaultfd,
++                libc::c_long::from(libc::O_CLOEXEC | libc::O_NONBLOCK) | UFFD_USER_MODE_ONLY,
++            )
++        };
++        assert!(
++            raw >= 0,
++            "no userfaultfd here ({}): these tests need one; in a container, run them with --security-opt seccomp=unconfined",
++            std::io::Error::last_os_error()
++        );
++        // SAFETY: the syscall returned a valid fd that we now own.
++        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) };
++        let mut api = crate::uffd::UffdioApi {
++            api: crate::userfaultfd::UFFD_API,
++            features: crate::userfaultfd::UFFD_FEATURE_MISSING_SHMEM,
++            ioctls: 0,
++        };
++        // SAFETY: `api` is a valid, correctly-sized struct for this ioctl.
++        let r = unsafe {
++            libc::ioctl(
++                fd.as_raw_fd(),
++                crate::userfaultfd::UFFDIO_API as libc::Ioctl,
++                &mut api,
++            )
++        };
++        assert!(r >= 0, "UFFDIO_API: {}", std::io::Error::last_os_error());
++        fd
++    }
++
++    /// Guest RAM as an on-demand restore has it: a shared memfd mapping,
++    /// registered with a userfaultfd (MISSING), and a snapshot whose pages
++    /// `data` (page index ranges) hold page_byte and whose others are holes.
++    struct PrefaultGuest {
++        uffd: std::os::fd::OwnedFd,
++        mem: std::fs::File,
++        snap: std::fs::File,
++        addr: u64,
++        len: u64,
++        ranges: Vec<UffdRange>,
++        served: Vec<vm_memory::bitmap::AtomicBitmap>,
++    }
++
++    impl PrefaultGuest {
++        /// `pages` of guest RAM, the first `registered` of them registered.
++        fn new(pages: u64, data: &[(u64, u64)], registered: u64) -> Self {
++            let uffd = user_mode_uffd();
++            let len = pages * 4096;
++            let snap = make_memfd(0);
++            let layout: Vec<(u64, u64, u8)> = data
++                .iter()
++                .flat_map(|&(a, b)| (a..b).map(|p| (p * 4096, 4096, page_byte(p))))
++                .collect();
++            sparse_layout(&snap, len, &layout);
++            let mem = make_memfd(len);
++            // SAFETY: a fresh shared mapping of our own memfd; unmapped on drop.
++            let addr = unsafe {
++                libc::mmap(
++                    std::ptr::null_mut(),
++                    len as usize,
++                    libc::PROT_READ | libc::PROT_WRITE,
++                    libc::MAP_SHARED,
++                    mem.as_raw_fd(),
++                    0,
++                )
++            };
++            assert_ne!(addr, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
++            let addr = addr as u64;
++            crate::uffd::register(uffd.as_fd(), addr, registered * 4096).expect("UFFDIO_REGISTER");
++            let range = UffdRange {
++                host_addr: addr,
++                length: len,
++                file_offset: 0,
++                page_size: 4096,
++                gpa: 0,
++            };
++            let served = vec![vm_memory::bitmap::AtomicBitmap::new(
++                len as usize,
++                std::num::NonZeroUsize::new(4096).unwrap(),
++            )];
++            Self { uffd, mem, snap, addr, len, ranges: vec![range], served }
++        }
++
++        /// The prefault on `threads` threads: uffd_prefault_ranges for one, as
++        /// the handler picks it.
++        fn prefault(
++            &self,
++            threads: usize,
++            abort: &std::sync::atomic::AtomicBool,
++            hot: &[u64],
++        ) -> std::io::Result<(u64, u64)> {
++            if threads > 1 {
++                super::MemoryManager::uffd_prefault_parallel(
++                    self.uffd.as_fd(),
++                    &self.snap,
++                    &self.ranges,
++                    &self.served,
++                    abort,
++                    hot,
++                    threads,
++                )
++            } else {
++                super::MemoryManager::uffd_prefault_ranges(
++                    self.uffd.as_fd(),
++                    &self.snap,
++                    &self.ranges,
++                    &self.served,
++                    abort,
++                    hot,
++                )
++            }
++        }
++
++        /// The pages of guest RAM that hold a page (SEEK_DATA on its memfd:
++        /// UFFDIO_COPY puts single pages in).
++        fn installed(&self) -> Vec<u64> {
++            collect_extents(self.mem.as_fd(), 0, self.len)
++                .unwrap()
++                .into_iter()
++                .flat_map(|(off, len)| (off / 4096)..((off + len) / 4096))
++                .collect()
++        }
++
++        /// Every installed page holds the snapshot's page, byte for byte (read
++        /// through the memfd, not the registered mapping, so nothing faults).
++        fn assert_contents(&self) {
++            let mut got = vec![0u8; 4096];
++            let mut want = vec![0u8; 4096];
++            for p in self.installed() {
++                self.mem.read_exact_at(&mut got, p * 4096).unwrap();
++                self.snap.read_exact_at(&mut want, p * 4096).unwrap();
++                assert!(got == want, "page {p} differs from the snapshot");
++            }
++        }
++
++        /// Serve this guest's faults with uffd_serve_fault, as uffd-handler
++        /// does, until `stop`. Returns how many it served.
++        fn serve_faults(&self, stop: &std::sync::atomic::AtomicBool) -> u64 {
++            use std::sync::atomic::Ordering;
++            let mut buf = vec![0u8; 4096];
++            let mut served = 0;
++            while !stop.load(Ordering::Relaxed) {
++                let mut pfd = libc::pollfd {
++                    fd: self.uffd.as_raw_fd(),
++                    events: libc::POLLIN,
++                    revents: 0,
++                };
++                // SAFETY: one valid pollfd.
++                if unsafe { libc::poll(&mut pfd, 1, 5) } <= 0 {
++                    continue;
++                }
++                // SAFETY: UffdMsg is a plain repr(C) struct, safe to zero-init.
++                let mut msg: crate::uffd::UffdMsg = unsafe { std::mem::zeroed() };
++                let size = std::mem::size_of::<crate::uffd::UffdMsg>();
++                // SAFETY: reading one uffd_msg from the valid uffd fd.
++                let n = unsafe { libc::read(self.uffd.as_raw_fd(), (&raw mut msg).cast(), size) };
++                if n as usize != size || msg.event != crate::userfaultfd::UFFD_EVENT_PAGEFAULT {
++                    continue;
++                }
++                super::MemoryManager::uffd_serve_fault(
++                    self.uffd.as_fd(),
++                    &self.snap,
++                    &self.ranges,
++                    &self.served,
++                    &mut buf,
++                    msg.pf_address,
++                )
++                .unwrap();
++                served += 1;
++            }
++            served
++        }
++
++        /// Read one byte of each of `pages` through the registered mapping (a
++        /// fault for each page not installed yet). Returns the pages that did
++        /// not read what the snapshot holds.
++        fn touch(&self, pages: &[u64], data: &[(u64, u64)]) -> Vec<u64> {
++            let is_data = |p: u64| data.iter().any(|&(a, b)| (a..b).contains(&p));
++            pages
++                .iter()
++                .copied()
++                .filter(|&p| {
++                    // SAFETY: inside our own live mapping; a missing page
++                    // faults and the test's handler serves it.
++                    let got = unsafe { std::ptr::read_volatile((self.addr + p * 4096 + 7) as *const u8) };
++                    got != if is_data(p) { page_byte(p) } else { 0 }
++                })
++                .collect()
++        }
++    }
++
++    impl Drop for PrefaultGuest {
++        fn drop(&mut self) {
++            // SAFETY: the mapping made in new(), unmapped once.
++            unsafe { libc::munmap(self.addr as *mut libc::c_void, self.len as usize) };
++        }
++    }
++
++    /// Pages `data` hold, plus `hot`'s pages (hot is guest-physical, gpa 0 here).
++    fn want_installed(data: &[(u64, u64)], hot: &[u64]) -> Vec<u64> {
++        let mut want: std::collections::BTreeSet<u64> =
++            data.iter().flat_map(|&(a, b)| a..b).collect();
++        want.extend(hot.iter().map(|g| g / 4096));
++        want.into_iter().collect()
++    }
++
++    /// The parallel prefault installs exactly what one thread does: every data
++    /// page and every page of the wake-up list, each with the snapshot's bytes,
++    /// each counted once, and no hole that is not on the list. Data extents
++    /// cross stripes and start and end inside them.
++    #[test]
++    fn prefault_threads_install_what_one_thread_does_each_page_once() {
++        use std::sync::atomic::AtomicBool;
++        // 24 MiB = 12 stripes of 512 pages.
++        let pages = 6144;
++        let data = [(0u64, 700u64), (1000, 1003), (1500, 3000), (3071, 3073), (5000, 5100)];
++        let holes = pages - data.iter().map(|&(a, b)| b - a).sum::<u64>();
++        // A wake-up list: scattered data pages, page-by-page runs, holes
++        // (a hole the guest faulted on is replayed as zeros), out of order.
++        let mut hot: Vec<u64> = (0..300u64).map(|i| (i * 7919) % pages).collect();
++        hot.extend(1490..1510);
++        hot.extend([6000, 2, 4000, 6143]);
++        let hot: Vec<u64> = {
++            let mut seen = std::collections::HashSet::new();
++            hot.into_iter().filter(|p| seen.insert(*p)).map(|p| p * 4096).collect()
++        };
++        for threads in [1usize, 2, 4, 8] {
++            for list in [&[][..], &hot[..]] {
++                let g = PrefaultGuest::new(pages, &data, pages);
++                let (prefaulted, skipped) = g.prefault(threads, &AtomicBool::new(false), list).unwrap();
++                let want = want_installed(&data, list);
++                assert_eq!(g.installed(), want, "{threads} thread(s), list of {}", list.len());
++                assert_eq!(prefaulted, want.len() as u64, "{threads} thread(s): each page counted once");
++                if list.is_empty() {
++                    assert_eq!(skipped, holes, "{threads} thread(s): every hole skipped, once");
++                }
++                g.assert_contents();
++            }
++        }
++    }
++
++    /// While the threads prefault, the guest faults on data pages and holes
++    /// and the handler serves it: every touch reads the snapshot's byte, every
++    /// data page ends up in with its bytes, a hole only where the guest touched
++    /// it, and no page is counted by the prefault that it did not install.
++    #[test]
++    fn prefault_threads_beside_on_demand_faults() {
++        use std::sync::atomic::{AtomicBool, Ordering};
++        let pages = 16384; // 64 MiB
++        let data = [(0u64, 3000u64), (4096, 9000), (9001, 9002), (12000, 16000)];
++        // Data pages from the far end first (the sweep reaches them last),
++        // holes, and pages of the wake-up list.
++        let mut touch: Vec<u64> = (0..2000u64).map(|i| pages - 1 - (i * 13) % 4000).collect();
++        touch.extend((0..500u64).map(|i| 3000 + (i * 31) % 1096));
++        touch.extend((0..500u64).map(|i| 9002 + (i * 17) % 2998));
++        let hot: Vec<u64> = (0..2048u64).map(|i| ((i * 104_729) % pages) * 4096).collect();
++        for threads in [1usize, 4] {
++            let g = PrefaultGuest::new(pages, &data, pages);
++            let stop = AtomicBool::new(false);
++            let (result, wrong, faults) = std::thread::scope(|s| {
++                let handler = s.spawn(|| g.serve_faults(&stop));
++                let guest = s.spawn(|| g.touch(&touch, &data));
++                let result = g.prefault(threads, &AtomicBool::new(false), &hot);
++                let wrong = guest.join().unwrap();
++                stop.store(true, Ordering::Relaxed);
++                (result, wrong, handler.join().unwrap())
++            });
++            let (prefaulted, _) = result.unwrap();
++            assert!(wrong.is_empty(), "{threads} thread(s): pages read wrong: {wrong:?}");
++            let mut want = want_installed(&data, &hot);
++            want.extend(touch.iter().copied());
++            want.sort_unstable();
++            want.dedup();
++            let installed = g.installed();
++            assert_eq!(installed, want, "{threads} thread(s)");
++            assert!(prefaulted <= installed.len() as u64, "{threads} thread(s): a page counted twice");
++            assert!(
++                prefaulted + faults >= installed.len() as u64,
++                "{threads} thread(s): {prefaulted} prefaulted + {faults} faults < {} installed",
++                installed.len()
++            );
++            g.assert_contents();
++        }
++    }
++
++    /// Abort (the handler exiting) stops every thread: set first, nothing goes
++    /// in; set mid-way, the prefault returns with what it installed, each page
++    /// counted once.
++    #[test]
++    fn prefault_threads_stop_on_abort() {
++        use std::sync::atomic::{AtomicBool, Ordering};
++        let g = PrefaultGuest::new(4096, &[(0, 4096)], 4096);
++        let hot: Vec<u64> = (0..1024u64).map(|p| p * 3 * 4096).collect();
++        assert_eq!(g.prefault(4, &AtomicBool::new(true), &hot).unwrap(), (0, 0));
++        assert!(g.installed().is_empty(), "nothing goes in once aborted");
++
++        let pages = 65536; // 256 MiB of data
++        let g = PrefaultGuest::new(pages, &[(0, pages)], pages);
++        let abort = AtomicBool::new(false);
++        let (prefaulted, _) = std::thread::scope(|s| {
++            s.spawn(|| {
++                // SAFETY: lseek on our own memfd.
++                while unsafe { libc::lseek(g.mem.as_raw_fd(), 0, libc::SEEK_DATA) } < 0 {
++                    std::hint::spin_loop();
++                }
++                abort.store(true, Ordering::Relaxed);
++            });
++            g.prefault(4, &abort, &[]).unwrap()
++        });
++        let installed = g.installed().len() as u64;
++        assert!(prefaulted < pages, "aborted after the first pages, yet all {pages} went in");
++        assert_eq!(prefaulted, installed, "each installed page counted once");
++        g.assert_contents();
++    }
++
++    /// An error on one thread (here UFFDIO_COPY into the third stripe, which
++    /// is not registered) is returned, as on one thread, so the handler logs
++    /// no "prefault done"; and it stops the other threads at their next
++    /// stripe, which would otherwise have installed the other 31 of 32.
++    #[test]
++    fn prefault_threads_error_stops_them_all_and_is_returned() {
++        use std::sync::atomic::AtomicBool;
++        let pages = 16384;
++        let bad = 1024..1536;
++        for threads in [1usize, 4] {
++            let g = PrefaultGuest::new(pages, &[(0, pages)], pages);
++            crate::uffd::unregister(g.uffd.as_fd(), g.addr + bad.start * 4096, 512 * 4096).unwrap();
++            let err = g.prefault(threads, &AtomicBool::new(false), &[]).unwrap_err();
++            assert!(err.to_string().contains("UFFDIO_COPY error"), "{threads} thread(s): {err}");
++            let installed = g.installed();
++            assert!(
++                !installed.iter().any(|p| bad.contains(p)),
++                "{threads} thread(s): a page went in where nothing is registered"
++            );
++            assert!(
++                installed.len() < pages as usize / 2,
++                "{threads} thread(s): {} pages went in after the error",
++                installed.len()
++            );
++            g.assert_contents();
++        }
++    }
++
+     fn uffd_range(file_offset: u64, length: u64, page_size: u64) -> UffdRange {
+         UffdRange {
+             host_addr: 0,
