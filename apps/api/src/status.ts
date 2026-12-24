@@ -50,7 +50,12 @@ export const COUNTED_HOST = sql`state NOT IN ('gone', 'installing', 'verifying')
  *  that were not ready. Logged and alerted by the sampler, never served (the public page must not
  *  leak fleet inventory). */
 export type StatusDiag = { apiMs?: number; apiRecheckMs?: number; notReady?: { id: string; state: string; heartbeatAgeS: number | null }[];
-  computeFirst?: Fleet };
+  computeFirst?: Fleet;
+  /** A slow first probe's twin on the status page's own pool, sent beside the re-check: a request pool waiting
+   *  for a connection is slow there and fast here; a stalled database or network is slow on both. */
+  apiStatusPoolMs?: number;
+  /** The largest event-loop delay since the previous sample (loopLagMonitor): a blocked loop delays every probe. */
+  loopLagMs?: number };
 
 /** The API component from its liveness probe: degraded only when the probe AND one immediate re-check
  *  both take over API_SLOW_MS. One slow SELECT 1 followed by a fast one is a momentary stall (a pooled
@@ -102,7 +107,15 @@ export async function computeComponents(diag?: StatusDiag, opts: { recheckMs?: n
       return performance.now() - t0;
     };
     const firstMs = await probe();
-    const recheckMs = firstMs > API_SLOW_MS ? await probe() : null;
+    let recheckMs: number | null = null;
+    if (firstMs > API_SLOW_MS) {
+      // Beside the re-check, the same SELECT 1 on the status page's own pool: diagnosis only, never the verdict.
+      const twin = (async (): Promise<number | null> => {
+        const t0 = performance.now();
+        try { await statusDb().execute(sql`SELECT 1`); return performance.now() - t0; } catch { return null; }
+      })();
+      [recheckMs] = await Promise.all([probe(), twin.then((ms) => { if (diag && ms !== null) diag.apiStatusPoolMs = Math.round(ms); })]);
+    }
     if (diag) { diag.apiMs = Math.round(firstMs); if (recheckMs !== null) diag.apiRecheckMs = Math.round(recheckMs); }
     ({ status: api, detail: apiDetail } = apiLatencyStatus(firstMs, recheckMs));
   } catch { api = 'major_outage'; apiDetail = 'unavailable'; }
@@ -225,7 +238,7 @@ export function sampleFindings(components: Component[], diag: StatusDiag): { key
     if (c.status === 'operational') continue;
     let why = c.detail;
     if (c.key === 'api' && diag.apiMs !== undefined) {
-      why += ` (SELECT 1 ${diag.apiMs} ms${diag.apiRecheckMs !== undefined ? `, re-check ${diag.apiRecheckMs} ms` : ''})`;
+      why += ` (SELECT 1 ${diag.apiMs} ms${diag.apiRecheckMs !== undefined ? `, re-check ${diag.apiRecheckMs} ms` : ''}${apiCauseSuffix(diag)})`;
     }
     if (c.key === 'compute' && diag.notReady?.length) {
       why += ` (not ready: ${diag.notReady.map((h) => `${h.id} ${h.state} hb ${h.heartbeatAgeS ?? '?'}s`).join(', ')})`;
@@ -233,6 +246,12 @@ export function sampleFindings(components: Component[], diag: StatusDiag): { key
     out.push({ key: c.key, status: c.status, line: `${c.key} ${c.status}: ${why}` });
   }
   return out;
+}
+
+/** ", status pool N ms, event loop lag N ms" for the fields a slow probe measured; "" when none. */
+export function apiCauseSuffix(diag: StatusDiag): string {
+  return (diag.apiStatusPoolMs !== undefined ? `, status pool ${diag.apiStatusPoolMs} ms` : '')
+    + (diag.loopLagMs !== undefined ? `, event loop lag ${diag.loopLagMs} ms` : '');
 }
 
 export function overall(components: Component[]): Level {
@@ -725,6 +744,45 @@ let started = false;
 let tick = 0;
 let stopping = false;
 
+/** Largest event-loop delay since it was last read: a 100 ms timer that fires late by the delay. Started by the
+ *  sampler; read (and reset) once per sample. */
+export const LOOP_LAG_TICK_MS = 100;
+let loopLagMax = 0;
+let loopLagLast = 0;
+function startLoopLagMonitor(): void {
+  loopLagLast = performance.now();
+  setInterval(() => {
+    const now = performance.now();
+    loopLagMax = Math.max(loopLagMax, now - loopLagLast - LOOP_LAG_TICK_MS);
+    loopLagLast = now;
+  }, LOOP_LAG_TICK_MS).unref?.();
+}
+function takeLoopLag(): number | undefined {
+  if (!started) return undefined;
+  const v = Math.max(0, Math.round(loopLagMax));
+  loopLagMax = 0;
+  return v;
+}
+
+/** region_state key holding the last API_STALL_KEEP slow API probes, newest first. The public sample has no detail
+ *  and the journal is on the control plane; this row is what anyone with the database can read. */
+export const API_STALL_KEY = 'status.api_stalls';
+export const API_STALL_KEEP = 50;
+export type ApiStall = { at: string; status: Level; apiMs: number; recheckMs: number | null; statusPoolMs: number | null; loopLagMs: number | null };
+export function apiStallEntry(at: string, status: Level, diag: StatusDiag): ApiStall | null {
+  if (diag.apiMs === undefined || diag.apiMs <= API_SLOW_MS) return null;
+  return { at, status, apiMs: diag.apiMs, recheckMs: diag.apiRecheckMs ?? null, statusPoolMs: diag.apiStatusPoolMs ?? null, loopLagMs: diag.loopLagMs ?? null };
+}
+export async function recordApiStall(entry: ApiStall): Promise<void> {
+  await db.execute(sql`
+    INSERT INTO region_state (key, value, updated_by, updated_at)
+    VALUES (${API_STALL_KEY}, jsonb_build_array(${JSON.stringify(entry)}::jsonb), 'status-sampler', now())
+    ON CONFLICT (key) DO UPDATE SET
+      value = jsonb_path_query_array(EXCLUDED.value || CASE WHEN jsonb_typeof(region_state.value) = 'array' THEN region_state.value ELSE '[]'::jsonb END,
+                                     ${`$[0 to ${API_STALL_KEEP - 1}]`}::jsonpath),
+      updated_by = EXCLUDED.updated_by, updated_at = now()`);
+}
+
 /**
  * Stop sampling: called first thing in the control plane's shutdown (server.ts).
  * A process shutting down probes an API it has stopped serving and a pool it is
@@ -804,6 +862,8 @@ type SampleDeps = {
   warn: (line: string) => void;
   /** Alerting's dead-man's switch (checkAlertCron); optional so a test can leave it out. */
   alertCron?: () => Promise<unknown>;
+  /** Keeps a slow API probe's measurements where the database can be read (region_state API_STALL_KEY). */
+  recordStall?: (e: ApiStall) => Promise<void>;
 };
 const sampleDeps: SampleDeps = {
   compute: (diag) => computeComponents(diag, { recheckMs: COMPUTE_RECHECK_MS }),
@@ -816,6 +876,7 @@ const sampleDeps: SampleDeps = {
     capabilityLost(`status.${key}`, `public status sample ${line}`, { component, status }, status === 'degraded' ? 'warning' : 'error'),
   warn: (line) => console.warn(line),
   alertCron: () => checkAlertCron(),
+  recordStall: (e) => recordApiStall(e),
 };
 
 /**
@@ -830,13 +891,18 @@ export async function sampleOnce(deps: SampleDeps = sampleDeps): Promise<'stored
   const diag: StatusDiag = {};
   const comps = await deps.compute(diag);
   if (stopping) return 'stopping';
+  const lag = takeLoopLag();
+  if (lag !== undefined) diag.loopLagMs = lag;
   noteSampledComponents(comps);
   await deps.store(comps);
+  // After the public sample is stored, and never able to delay or fail it.
+  const stall = apiStallEntry(new Date().toISOString(), comps.find((c) => c.key === 'api')?.status ?? 'operational', diag);
+  if (stall && deps.recordStall) await deps.recordStall(stall).catch((e: any) => console.warn(`[status] api stall record failed: ${e?.message ?? e}`));
   for (const f of sampleFindings(comps, diag)) deps.alert(f.key, f.line, f.key, f.status);
   // After the public sample is stored: a slow heartbeat read must never delay or fail it.
   if (deps.alertCron) await deps.alertCron().catch(() => {});
   if (diag.apiMs !== undefined && diag.apiMs > API_SLOW_MS && diag.apiRecheckMs !== undefined && diag.apiRecheckMs <= API_SLOW_MS) {
-    deps.warn(`[status] api probe stalled once: SELECT 1 ${diag.apiMs} ms, re-check ${diag.apiRecheckMs} ms (sample stays operational)`);
+    deps.warn(`[status] api probe stalled once: SELECT 1 ${diag.apiMs} ms, re-check ${diag.apiRecheckMs} ms${apiCauseSuffix(diag)} (sample stays operational)`);
   }
   const cf = diag.computeFirst;
   if (cf && comps.find((c) => c.key === 'compute')?.status === 'operational') {
@@ -873,6 +939,7 @@ export function startStatusSampler(): void {
   if (started) return;
   started = true;
   console.log('[status] sampler starting (60s)');
+  startLoopLagMonitor();
   (async () => {
     while (!stopping) {
       try {
