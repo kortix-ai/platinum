@@ -1,0 +1,470 @@
+From: Platinum <platinum@kortix.ai>
+Subject: [PATCH] block: a write of whole zero blocks becomes a hole punch when the host asks
+
+A guest that writes runs of zero bytes (`head -c N /dev/zero > f`, a zeroed
+preallocation, zero pages in a database file) makes the host write every
+one of those bytes into the raw image and then flush them to the device.
+For a run that covers whole 4 KiB blocks of a sparse-capable regular file,
+fallocate(PUNCH_HOLE | KEEP_SIZE) gives the guest the same disk: the range
+reads back as zeroes, and the guest's next flush (an fsync of the file)
+makes the punch exactly as durable as the write. The device writes nothing
+and the image takes no space for it, which is what QEMU's detect-zeroes=unmap
+does for the same reason.
+
+block/src/zero_punch.rs wraps a raw disk's AsyncIo (sync, AIO and io_uring
+alike): an Out request at a 4 KiB-aligned offset whose total length is a
+whole number of 4 KiB blocks and whose bytes are all zero goes to the
+backend's punch_hole with the same user_data; any other request, and every
+other operation, goes to the backend unchanged. A batch is split the same
+way: its zero writes punched, the requests between them submitted as
+sub-slices of the caller's own batch, in order (no copy, so their iovec
+arrays live exactly as long as they do without this patch). The scan is
+word-wide and stops at the first non-zero word, so data costs a few
+comparisons; a zero run is scanned at ~19 GB/s (release build).
+
+On only when the VMM's environment has PT_CH_ZERO_PUNCH=1 (the host agent
+passes that one key through from /etc/platinum/host.env), and then only for
+a raw disk that is a regular file and passes probe_sparse_support (a
+punch past EOF), so a block device or a file system that cannot punch is
+written as before. A completion is OK for any result >= 0, which a punch's 0
+is (virtio-devices/src/block.rs). Without the variable the AsyncIo is the
+backend itself, as before this patch.
+
+Measured (cargo test --release -p block --lib zero_punch::tests::timing,
+256 x 1 MiB zero writes into a 256 MiB file, then a flush, synchronous
+backend, ext4): written 333-470 ms (571-805 MB/s), 256 MiB allocated;
+punched 13.5-13.9 ms, nothing allocated. Unit tests: exact zero detection
+(heads, tails, lengths), only whole aligned zero blocks qualify, a zero
+write is punched and a data write written, a batch is split, and on real
+files (sync and AIO backends) the punched range reads back as zeroes, the
+data around it is kept, a data write lands and the blocks are freed.
+---
+diff --git a/block/src/lib.rs b/block/src/lib.rs
+index 9d688f5..87e9c3d 100644
+--- a/block/src/lib.rs
++++ b/block/src/lib.rs
+@@ -37,6 +37,7 @@ mod request;
+ pub mod vhd;
+ pub mod vhdx;
+ pub mod vhdx_sync;
++pub mod zero_punch;
+ 
+ use std::alloc::{Layout, alloc_zeroed};
+ use std::collections::VecDeque;
+diff --git a/block/src/raw_disk.rs b/block/src/raw_disk.rs
+index 82dd3c5..dc81cd2 100644
+--- a/block/src/raw_disk.rs
++++ b/block/src/raw_disk.rs
+@@ -39,11 +39,20 @@ pub enum RawBackend {
+ pub struct RawDisk {
+     file: File,
+     backend: RawBackend,
++    /// Writes of whole zero blocks become hole punches (zero_punch.rs): the host
++    /// asked (PT_CH_ZERO_PUNCH=1) and this is a regular file that can punch holes.
++    zero_punch: bool,
+ }
+ 
+ impl RawDisk {
+     pub fn new(file: File, backend: RawBackend) -> Self {
+-        Self { file, backend }
++        let zero_punch = crate::zero_punch::enabled()
++            && file.metadata().map(|m| m.file_type().is_file()).unwrap_or(false)
++            && crate::probe_sparse_support(&file);
++        if zero_punch {
++            log::info!("RAW disk: zero writes become hole punches ({})", crate::zero_punch::ENV_KEY);
++        }
++        Self { file, backend, zero_punch }
+     }
+ }
+ 
+@@ -124,22 +133,27 @@ impl disk_file::AsyncDiskFile for RawDisk {
+         Ok(Box::new(RawDisk {
+             file,
+             backend: self.backend,
++            zero_punch: self.zero_punch,
+         }))
+     }
+ 
+     fn create_async_io(&self, ring_depth: u32) -> BlockResult<Box<dyn AsyncIo>> {
+-        match self.backend {
+-            RawBackend::Sync => Ok(Box::new(RawFileSync::new(self.file.as_raw_fd()))),
++        let io: Box<dyn AsyncIo> = match self.backend {
++            RawBackend::Sync => Box::new(RawFileSync::new(self.file.as_raw_fd())),
+             #[cfg(feature = "io_uring")]
+-            RawBackend::IoUring => Ok(Box::new(RawFileAsync::new(
++            RawBackend::IoUring => Box::new(RawFileAsync::new(
+                 self.file.as_raw_fd(),
+                 ring_depth,
+-            )?)),
+-            RawBackend::Aio => Ok(Box::new(RawFileAsyncAio::new(
++            )?),
++            RawBackend::Aio => Box::new(RawFileAsyncAio::new(
+                 self.file.as_raw_fd(),
+                 ring_depth,
+-            )?)),
++            )?),
++        };
++        if self.zero_punch {
++            return Ok(Box::new(crate::zero_punch::ZeroPunch::new(io)));
+         }
++        Ok(io)
+     }
+ }
+ 
+diff --git a/block/src/zero_punch.rs b/block/src/zero_punch.rs
+new file mode 100644
+index 0000000..224be58
+--- /dev/null
++++ b/block/src/zero_punch.rs
+@@ -0,0 +1,351 @@
++// Copyright 2026 Platinum. All rights reserved.
++//
++// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
++
++//! A write of zeroes becomes a hole punch (PT_CH_ZERO_PUNCH=1, off by default).
++//!
++//! A guest that writes a run of zero bytes (`head -c N /dev/zero > f`, a zeroed
++//! preallocation, a page of zeroes in a database file) makes the host write and
++//! later flush every one of those bytes. When the run covers whole 4 KiB blocks of
++//! a sparse-capable regular file, `fallocate(PUNCH_HOLE | KEEP_SIZE)` gives the
++//! same result: the range reads back as zeroes, and the next guest flush (an
++//! fsync of the file) makes the punch as durable as the write would have been.
++//! The device writes nothing and the image takes no space for it.
++//!
++//! What qualifies: an Out request at a 4 KiB-aligned offset, a total length that
++//! is a whole number of 4 KiB blocks, every byte zero. Anything else goes to the
++//! backend unchanged, and so does every other operation. The scan stops at the
++//! first non-zero byte, so data that is not zero costs a few comparisons.
++
++use std::sync::OnceLock;
++
++use vmm_sys_util::eventfd::EventFd;
++
++use crate::async_io::{AsyncIo, AsyncIoResult};
++use crate::request::{BatchRequest, RequestType};
++
++/// The host env key that turns this on ("1"). Read once per process.
++pub const ENV_KEY: &str = "PT_CH_ZERO_PUNCH";
++/// Punches cover whole blocks of the host filesystem (XFS/ext4: 4 KiB).
++pub const BLOCK: u64 = 4096;
++
++/// Whether the host asked for zero punching. The environment is process memory:
++/// reading it makes no system call, so any thread may ask.
++pub fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var(ENV_KEY).map(|v| v.trim() == "1").unwrap_or(false))
++}
++
++/// Whether every byte of `buf` is zero. Word-wide, stops at the first non-zero word.
++pub fn is_zero(buf: &[u8]) -> bool {
++    // SAFETY: u8 -> u64 reinterpretation of an initialized slice; align_to keeps the
++    // unaligned head and tail as bytes.
++    let (head, words, tail) = unsafe { buf.align_to::<u64>() };
++    head.iter().all(|&b| b == 0)
++        && words.chunks(8).all(|c| c.iter().fold(0u64, |a, &w| a | w) == 0)
++        && tail.iter().all(|&b| b == 0)
++}
++
++/// The length to punch for a write of `iovecs` at `offset`, when it qualifies.
++pub fn zero_run(offset: libc::off_t, iovecs: &[libc::iovec]) -> Option<u64> {
++    if offset < 0 || (offset as u64) % BLOCK != 0 {
++        return None;
++    }
++    let total: u64 = iovecs.iter().map(|v| v.iov_len as u64).sum();
++    if total == 0 || total % BLOCK != 0 {
++        return None;
++    }
++    for v in iovecs {
++        if v.iov_len == 0 {
++            continue;
++        }
++        // SAFETY: the iovec points at guest memory (or an aligned bounce buffer
++        // holding a copy of it) that stays valid for the request, exactly the
++        // bytes the backend would otherwise hand to the kernel to write.
++        let bytes = unsafe { std::slice::from_raw_parts(v.iov_base as *const u8, v.iov_len) };
++        if !is_zero(bytes) {
++            return None;
++        }
++    }
++    Some(total)
++}
++
++/// An AsyncIo that sends qualifying zero writes to the backend's punch_hole.
++pub struct ZeroPunch {
++    inner: Box<dyn AsyncIo>,
++}
++
++impl ZeroPunch {
++    pub fn new(inner: Box<dyn AsyncIo>) -> Self {
++        Self { inner }
++    }
++}
++
++impl AsyncIo for ZeroPunch {
++    fn notifier(&self) -> &EventFd {
++        self.inner.notifier()
++    }
++
++    fn read_vectored(
++        &mut self,
++        offset: libc::off_t,
++        iovecs: &[libc::iovec],
++        user_data: u64,
++    ) -> AsyncIoResult<()> {
++        self.inner.read_vectored(offset, iovecs, user_data)
++    }
++
++    fn write_vectored(
++        &mut self,
++        offset: libc::off_t,
++        iovecs: &[libc::iovec],
++        user_data: u64,
++    ) -> AsyncIoResult<()> {
++        match zero_run(offset, iovecs) {
++            Some(len) => self.inner.punch_hole(offset as u64, len, user_data),
++            None => self.inner.write_vectored(offset, iovecs, user_data),
++        }
++    }
++
++    fn fsync(&mut self, user_data: Option<u64>) -> AsyncIoResult<()> {
++        self.inner.fsync(user_data)
++    }
++
++    fn punch_hole(&mut self, offset: u64, length: u64, user_data: u64) -> AsyncIoResult<()> {
++        self.inner.punch_hole(offset, length, user_data)
++    }
++
++    fn write_zeroes(&mut self, offset: u64, length: u64, user_data: u64) -> AsyncIoResult<()> {
++        self.inner.write_zeroes(offset, length, user_data)
++    }
++
++    fn next_completed_request(&mut self) -> Option<(u64, i32)> {
++        self.inner.next_completed_request()
++    }
++
++    fn batch_requests_enabled(&self) -> bool {
++        self.inner.batch_requests_enabled()
++    }
++
++    fn submit_batch_requests(&mut self, batch_request: &[BatchRequest]) -> AsyncIoResult<()> {
++        // The requests that are not punched go to the backend as sub-slices of the caller's own batch, in order:
++        // no copy, and their iovec arrays live exactly as long as they do without this wrapper.
++        let mut run = 0;
++        for (i, req) in batch_request.iter().enumerate() {
++            let zero = if req.request_type == RequestType::Out {
++                zero_run(req.offset, &req.iovecs)
++            } else {
++                None
++            };
++            let Some(len) = zero else { continue };
++            if run < i {
++                self.inner.submit_batch_requests(&batch_request[run..i])?;
++            }
++            self.inner.punch_hole(req.offset as u64, len, req.user_data)?;
++            run = i + 1;
++        }
++        if run < batch_request.len() {
++            self.inner.submit_batch_requests(&batch_request[run..])?;
++        }
++        Ok(())
++    }
++
++    fn alignment(&self) -> u64 {
++        self.inner.alignment()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn iov(buf: &mut [u8]) -> libc::iovec {
++        libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() }
++    }
++
++    #[test]
++    fn zero_detection_is_exact() {
++        for len in [0usize, 1, 7, 8, 63, 64, 65, 4095, 4096, 65536 + 3] {
++            let mut b = vec![0u8; len];
++            assert!(is_zero(&b), "{len} zero bytes");
++            for i in [0, len / 2, len.saturating_sub(1)] {
++                if len == 0 {
++                    continue;
++                }
++                b[i] = 1;
++                assert!(!is_zero(&b), "{len} bytes with a 1 at {i}");
++                b[i] = 0;
++            }
++        }
++        // Unaligned start: the head bytes are checked too.
++        let mut b = vec![0u8; 4097];
++        b[1] = 9;
++        assert!(!is_zero(&b[1..]));
++        assert!(is_zero(&b[2..]));
++    }
++
++    #[test]
++    fn only_whole_aligned_zero_blocks_qualify() {
++        let mut a = vec![0u8; 8192];
++        let mut c = vec![0u8; 4096];
++        assert_eq!(zero_run(0, &[iov(&mut a)]), Some(8192));
++        assert_eq!(zero_run(4096, &[iov(&mut a), iov(&mut c)]), Some(12288));
++        assert_eq!(zero_run(512, &[iov(&mut a)]), None, "unaligned offset");
++        assert_eq!(zero_run(0, &[iov(&mut a[..4096 + 512])]), None, "partial block");
++        assert_eq!(zero_run(-4096, &[iov(&mut a)]), None);
++        assert_eq!(zero_run(0, &[]), None, "nothing to write");
++        c[4095] = 1;
++        assert_eq!(zero_run(0, &[iov(&mut a), iov(&mut c)]), None, "a non-zero byte in the last iovec");
++    }
++
++    /// Real files, the synchronous and Linux AIO backends: a zero write leaves a hole that reads back as
++    /// zeroes, data around it is kept, and data writes still land.
++    fn real_file(mk: fn(std::os::fd::RawFd) -> Box<dyn AsyncIo>) {
++        use std::io::{Read, Seek, SeekFrom, Write};
++        use std::os::fd::AsRawFd;
++        use std::os::unix::fs::MetadataExt;
++        let mut file = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
++        file.write_all(&vec![0xAAu8; 4 << 20]).unwrap();
++        file.sync_all().unwrap();
++        let before = file.metadata().unwrap().blocks();
++        let mut io = ZeroPunch::new(mk(file.as_raw_fd()));
++        let mut zero = vec![0u8; 1 << 20];
++        io.write_vectored(1 << 20, &[iov(&mut zero)], 1).unwrap();
++        let mut data = vec![0x5Au8; 1 << 20];
++        io.write_vectored(3 << 20, &[iov(&mut data)], 2).unwrap();
++        io.fsync(Some(3)).unwrap();
++        let mut done = vec![];
++        for _ in 0..1000 {
++            while let Some(c) = io.next_completed_request() {
++                done.push(c);
++            }
++            if done.len() == 3 {
++                break;
++            }
++            std::thread::sleep(std::time::Duration::from_millis(2));
++        }
++        done.sort();
++        assert_eq!(done.len(), 3, "completions {done:?}");
++        assert!(done.iter().all(|&(_, r)| r >= 0), "completions {done:?}");
++        let after = file.metadata().unwrap().blocks();
++        assert!(after + 2000 <= before, "1 MiB of blocks freed: {before} -> {after} (512 B units)");
++        let mut back = vec![0u8; 4 << 20];
++        file.seek(SeekFrom::Start(0)).unwrap();
++        file.read_exact(&mut back).unwrap();
++        assert!(back[..1 << 20].iter().all(|&b| b == 0xAA));
++        assert!(back[1 << 20..2 << 20].iter().all(|&b| b == 0), "the punched range reads as zeroes");
++        assert!(back[2 << 20..3 << 20].iter().all(|&b| b == 0xAA));
++        assert!(back[3 << 20..].iter().all(|&b| b == 0x5A), "a data write still lands");
++    }
++
++    #[test]
++    fn real_file_sync_backend() {
++        real_file(|fd| Box::new(crate::raw_sync::RawFileSync::new(fd)));
++    }
++
++    #[test]
++    fn real_file_aio_backend() {
++        if !crate::block_aio_is_supported() {
++            return;
++        }
++        real_file(|fd| Box::new(crate::raw_async_aio::RawFileAsyncAio::new(fd, 64).unwrap()));
++    }
++
++    /// `cargo test -p block --lib zero_punch::tests::timing -- --ignored --nocapture`: 256 MiB of zeroes
++    /// then a flush, written and punched, on the file system the test's temp dir is on.
++    #[test]
++    #[ignore]
++    fn timing() {
++        use std::os::fd::AsRawFd;
++        use std::os::unix::fs::MetadataExt;
++        for round in 0..3 {
++            for punch in [false, true] {
++                let file = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
++                file.set_len(256 << 20).unwrap();
++                let base: Box<dyn AsyncIo> = Box::new(crate::raw_sync::RawFileSync::new(file.as_raw_fd()));
++                let mut io: Box<dyn AsyncIo> = if punch { Box::new(ZeroPunch::new(base)) } else { base };
++                let mut zero = vec![0u8; 1 << 20];
++                let t = std::time::Instant::now();
++                for i in 0..256u64 {
++                    io.write_vectored((i << 20) as libc::off_t, &[iov(&mut zero)], i).unwrap();
++                    while io.next_completed_request().is_some() {}
++                }
++                io.fsync(Some(999)).unwrap();
++                while io.next_completed_request().is_some() {}
++                let ms = t.elapsed().as_secs_f64() * 1e3;
++                println!("round {round} {} 256 MiB zeroes + flush: {ms:.1} ms ({:.0} MB/s), {} KiB allocated",
++                    if punch { "punched" } else { "written" }, 268.435456 / (ms / 1e3), file.metadata().unwrap().blocks() / 2);
++            }
++        }
++    }
++
++    /// A backend that records what it was asked to do.
++    struct Rec {
++        ev: EventFd,
++        log: Vec<String>,
++    }
++    impl AsyncIo for Rec {
++        fn notifier(&self) -> &EventFd { &self.ev }
++        fn read_vectored(&mut self, o: libc::off_t, _: &[libc::iovec], u: u64) -> AsyncIoResult<()> { self.log.push(format!("read {o} {u}")); Ok(()) }
++        fn write_vectored(&mut self, o: libc::off_t, i: &[libc::iovec], u: u64) -> AsyncIoResult<()> { self.log.push(format!("write {o} {} {u}", i.len())); Ok(()) }
++        fn fsync(&mut self, _: Option<u64>) -> AsyncIoResult<()> { self.log.push("fsync".into()); Ok(()) }
++        fn punch_hole(&mut self, o: u64, l: u64, u: u64) -> AsyncIoResult<()> { self.log.push(format!("punch {o} {l} {u}")); Ok(()) }
++        fn write_zeroes(&mut self, o: u64, l: u64, u: u64) -> AsyncIoResult<()> { self.log.push(format!("wz {o} {l} {u}")); Ok(()) }
++        fn next_completed_request(&mut self) -> Option<(u64, i32)> { None }
++        fn batch_requests_enabled(&self) -> bool { true }
++        fn submit_batch_requests(&mut self, b: &[BatchRequest]) -> AsyncIoResult<()> {
++            for r in b { self.log.push(format!("batch {:?} {} {}", r.request_type, r.offset, r.user_data)); }
++            Ok(())
++        }
++    }
++
++    fn rec() -> Box<Rec> {
++        Box::new(Rec { ev: EventFd::new(libc::EFD_NONBLOCK).unwrap(), log: vec![] })
++    }
++
++    #[test]
++    fn a_zero_write_is_punched_and_data_is_written() {
++        let mut z = vec![0u8; 65536];
++        let mut d = vec![0u8; 65536];
++        d[100] = 0xab;
++        let mut io = ZeroPunch::new(rec());
++        io.write_vectored(1 << 20, &[iov(&mut z)], 7).unwrap();
++        io.write_vectored(2 << 20, &[iov(&mut d)], 8).unwrap();
++        io.write_vectored(512, &[iov(&mut z)], 9).unwrap();
++        io.fsync(Some(10)).unwrap();
++        // SAFETY: test-only downcast of the box we built.
++        let r = unsafe { &*(io.inner.as_ref() as *const dyn AsyncIo as *const Rec) };
++        assert_eq!(r.log, vec!["punch 1048576 65536 7", "write 2097152 1 8", "write 512 1 9", "fsync"]);
++    }
++
++    #[test]
++    fn a_batch_punches_its_zero_writes_and_submits_the_rest() {
++        let mut z = vec![0u8; 8192];
++        let mut d = vec![1u8; 8192];
++        let mk = |o, b: &mut Vec<u8>, u, t| BatchRequest { offset: o, iovecs: smallvec::smallvec![iov(b)], user_data: u, request_type: t };
++        let batch = vec![
++            mk(0, &mut z, 1, RequestType::Out),
++            mk(8192, &mut d, 2, RequestType::Out),
++            mk(16384, &mut z, 3, RequestType::In),
++        ];
++        let mut io = ZeroPunch::new(rec());
++        io.submit_batch_requests(&batch).unwrap();
++        // SAFETY: as above.
++        let r = unsafe { &*(io.inner.as_ref() as *const dyn AsyncIo as *const Rec) };
++        assert_eq!(r.log, vec!["punch 0 8192 1", "batch Out 8192 2", "batch In 16384 3"]);
++        let mut io = ZeroPunch::new(rec());
++        io.submit_batch_requests(&batch[..1]).unwrap();
++        let r = unsafe { &*(io.inner.as_ref() as *const dyn AsyncIo as *const Rec) };
++        assert_eq!(r.log, vec!["punch 0 8192 1"], "an all-zero batch submits no empty batch");
++        // A zero write in the middle: the requests before it go first, then the punch, then the rest, in order.
++        let mid = vec![
++            mk(0, &mut d, 4, RequestType::Out),
++            mk(8192, &mut z, 5, RequestType::Out),
++            mk(16384, &mut d, 6, RequestType::Out),
++        ];
++        let mut io = ZeroPunch::new(rec());
++        io.submit_batch_requests(&mid).unwrap();
++        let r = unsafe { &*(io.inner.as_ref() as *const dyn AsyncIo as *const Rec) };
++        assert_eq!(r.log, vec!["batch Out 0 4", "punch 8192 8192 5", "batch Out 16384 6"]);
++    }
++}
