@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "ch-zero-punch",
  "pr": 4956,
- "commit": "40afe8d7bb483a5c464e8ffc25a4b399ea3044d7",
+ "commit": "ff0c8fdaf78c8b19a9fa699d09d1466a0f9e8277",
  "claim": "PT_CH_ZERO_PUNCH=1 + CH 0015: mixed guest workload 8.1 -> 5.5 s, 256 MiB zero write + fsync 673-767 -> 58-69 ms, every byte read back intact.",
  "metrics": [
   {
@@ -103,21 +103,21 @@
  "eval": [
   {
    "kind": "bench",
-   "commit": "40afe8d7bb483a5c464e8ffc25a4b399ea3044d7",
+   "commit": "ff0c8fdaf78c8b19a9fa699d09d1466a0f9e8277",
    "detail": "CH built by infra/ch/build-patched-ch.sh with its pins (0001-0015, sha256 d461126065f1), 42 boots of a real guest on a local nested KVM writing 256 MiB zero, data and zero-over-data phases through the guest page cache with fsync and reading the whole disk back with O_DIRECT: with the setting on, every byte read back as written in every boot and the image allocated 8 KiB.",
    "result": "pass",
    "source": "/var/tmp/zp (run.sh, init.c, results.txt, final/) on the PTXP box"
   },
   {
    "kind": "ci",
-   "commit": "40afe8d7bb483a5c464e8ffc25a4b399ea3044d7",
+   "commit": "ff0c8fdaf78c8b19a9fa699d09d1466a0f9e8277",
    "detail": "CH unit tests, host-agent tests and go vet, infra ch-patches/ch-supply-pins/deploy-ch/host-install carry, the giga offline tests.",
    "result": "pass",
    "source": "local runs on the PR head before push"
   },
   {
    "kind": "bench",
-   "commit": "40afe8d7bb483a5c464e8ffc25a4b399ea3044d7",
+   "commit": "ff0c8fdaf78c8b19a9fa699d09d1466a0f9e8277",
    "detail": "Final pinned build of this branch merged with main (0001-0016, sha256 ec5b4ad0471f) in the same harness, direct=on: 256 MiB zero write + fsync off 761.0/764.9 ms vs on 69.2/70.0 ms (8 KiB allocated); mixed workload off 8107.9/11902.4 ms vs on 6666.9/6253.7 ms; 0 write errors and 0 bad bytes in all 8 boots.",
    "result": "pass",
    "source": "/var/tmp/zp/final2/results.txt on the PTXP box"
