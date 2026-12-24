@@ -1,0 +1,89 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "ch-exit-severity",
+  "pr": 4944,
+  "commit": "6d0bca9f85c46d8a48aa8f737211ca4c3823800a",
+  "claim": "Clean CH exit status 0 now records 1 warn (non-paging) ch_died event instead of an error; abnormal exits keep error severity.",
+  "metrics": [
+    {
+      "name": "clean_ch_exit_paging_events",
+      "unit": "events",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api bun 1.4.2 integration test on migrated Postgres: cleanExit=true request recorded severity error before handler change, warn after handler change"
+    },
+    {
+      "name": "clean_ch_exit_warn_events",
+      "unit": "events",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api bun 1.4.2 integration test on migrated Postgres: cleanExit=true request recorded 1 warn host event after handler change"
+    },
+    {
+      "name": "dev_ch_died_error_occurrences_24h",
+      "unit": "occurrences",
+      "before": 9,
+      "n": 9,
+      "where": "dev",
+      "window": "24h before 2026-12-23T18:44:47Z",
+      "source": "Linear KRTX-3466 [kortix-source] reoccurred 2026-12-23T18:44:47Z signal occurrences_3d=27 users_3d=0 occurrences_24h=9"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts.ch-exit-evidence.int.test.ts:: a clean exit status 0 is a non-paging warn even with evidence off; abnormal exits stay error",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55432/platinum_test $(/workspace/scripts/pdev bun 1.4.2) --no-env-file test src/api/hosts.ch-exit-evidence.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With hosts.ts reverted the new test failed: expected severity warn, received severity error (5 pass, 1 fail). With the fix: 6 pass, 0 fail."
+    },
+    {
+      "id": "TestCHDeathCompletionEvidence",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -run TestCHDeathCompletionEvidence ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the pre-fix host-agent producer, the clean-off case failed: clean exit must carry cleanExit even with the evidence flag off."
+    },
+    {
+      "id": "verify/giga/checks_ch_exit.py::hosts.ch_exit_evidence",
+      "kind": "giga",
+      "command": "PYTHONPATH=verify/giga python3 -m unittest verify/giga/test_ch_exit.py -v",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "6d0bca9f85c46d8a48aa8f737211ca4c3823800a",
+      "result": "pass",
+      "detail": "Real Hono completion route plus migrated Postgres: 6 tests pass; cleanExit=true records warn with flag unset/false/true; abnormal exits stay error; ownership and stopped-row guards pass; API tsc and focused Go tests pass.",
+      "source": "apps/api: bun 1.4.2 test src/api/hosts.ch-exit-evidence.int.test.ts; hosts/host-agent: go test -count=1 -run TestCHDeathCompletionEvidence ./cmd/host-agent; apps/api: bun 1.4.2 x tsc --noEmit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic live giga lane execution of hosts.ch_exit_evidence",
+      "why": "This session has only Dev tenant API access and no dedicated destructive lane credential; the 6 offline controls and local route ran, not the live guest power-off check."
+    },
+    {
+      "what": "pre-prod gate and deployed changed-behavior eval",
+      "why": "No deployment or release workflow was dispatched; the host-agent severity change is not serving on Dev from this branch and cannot be observed before merge and rollout."
+    },
+    {
+      "what": "24-hour production quiet window",
+      "why": "The change has not reached Dev; the 9-occurrence 24h baseline is recorded but a quiet-window check requires post-rollout telemetry."
+    }
+  ],
+  "rollback": "Revert commit 6d0bca9f85c46d8a48aa8f737211ca4c3823800a on main; no data migration. flags.ch_exit_evidence was already default off and is unchanged.",
+  "links": [
+    "apps/api/src/api/hosts.ch-exit-evidence.int.test.ts",
+    "hosts/host-agent/cmd/host-agent/chdeath_evidence_test.go"
+  ]
+}
