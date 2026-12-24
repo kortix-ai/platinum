@@ -92,8 +92,11 @@ const (
 	warmBuilderPrefix = "warmcap-"
 	warmMetaVersion   = 1
 
-	// warmCaptureMaxRamMb: a snapshot of a bigger guest is not captured.
+	// warmCaptureMaxRamMb: a snapshot of a bigger guest is not captured, unless the host raises the cap with
+	// PT_SNAPSHOT_WARM_MAX_RAM_MB (warmCaptureMaxRam).
 	warmCaptureMaxRamMb = 4096
+	// warmCaptureMaxRamCeilMb: the most PT_SNAPSHOT_WARM_MAX_RAM_MB may allow.
+	warmCaptureMaxRamCeilMb = 32768
 	// warmCaptureMemHeadroomMb: MemAvailable must exceed the builder's RAM by this much.
 	warmCaptureMemHeadroomMb = 2048
 	// warmCaptureMaxPending: captures waiting for the slot, past which a new one is skipped.
@@ -523,6 +526,21 @@ func startWarmCapture(sandboxID, snapshotID string) {
 // errWarmSkip: the snapshot is not one a capture is for; nothing went wrong.
 var errWarmSkip = errors.New("skipped")
 
+// warmCaptureMaxRam is the largest guest a warm builder may boot: warmCaptureMaxRamMb, or the host's
+// PT_SNAPSHOT_WARM_MAX_RAM_MB (read per capture, capped at warmCaptureMaxRamCeilMb).
+//
+// A lone create is often a burst VM: charged 1 vCPU / 1 GiB but restored from an 8 vCPU / 16 GiB image, so
+// its snapshot's guest RAM is 16384 MiB and the default cap skips every one of them (prod us-east
+// 2026-12-24: 8 of 8 captures "skipped: 16384 MiB of guest RAM", 20 of 20 snapshot creates cold-booted).
+// The builder's guest memory is allocated as it is touched, so such a builder may take far less than its
+// layout; a host that has measured it can raise the cap. The MemAvailable check below still holds.
+func warmCaptureMaxRam() int {
+	if v := envInt("PT_SNAPSHOT_WARM_MAX_RAM_MB", warmCaptureMaxRamMb); v < warmCaptureMaxRamCeilMb {
+		return v
+	}
+	return warmCaptureMaxRamCeilMb
+}
+
 // runWarmCapture waits for the host's capture slot and captures snapDir's warm
 // image. Returns the capture's timing line.
 func runWarmCapture(ctx context.Context, snapDir, kernel string) (string, error) {
@@ -536,8 +554,8 @@ func runWarmCapture(ctx context.Context, snapDir, kernel string) (string, error)
 	if sm.Cpu <= 0 || sm.RamMb <= 0 {
 		return "", fmt.Errorf("%w: snapshot meta has no cpu/RAM (cpu=%d ram=%d)", errWarmSkip, sm.Cpu, sm.RamMb)
 	}
-	if sm.RamMb > warmCaptureMaxRamMb {
-		return "", fmt.Errorf("%w: %d MiB of guest RAM, above the %d MiB a builder may take", errWarmSkip, sm.RamMb, warmCaptureMaxRamMb)
+	if maxMb := warmCaptureMaxRam(); sm.RamMb > maxMb {
+		return "", fmt.Errorf("%w: %d MiB of guest RAM, above the %d MiB a builder may take", errWarmSkip, sm.RamMb, maxMb)
 	}
 	if _, err := os.Stat(filepath.Join(snapDir, warmDirName)); err == nil {
 		return "", nil // captured already
