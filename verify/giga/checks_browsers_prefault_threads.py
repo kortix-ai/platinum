@@ -93,7 +93,7 @@ def _host(ctx, sid):
     return parse_agent(out, sid), parse_ch(out), restored
 
 
-@check("browsers.prefault_threads", "browsers", kind="correctness", cost="heavy")
+@check("browsers.prefault_threads", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_prefault_threads(ctx):
     """Each fresh browser's restore prefaults on the threads its host asks for (one when none), logs one "prefault
     done", and keeps its memory whole."""
