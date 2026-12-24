@@ -114,6 +114,13 @@
    "detail": "CH unit tests, host-agent tests and go vet, infra ch-patches/ch-supply-pins/deploy-ch/host-install carry, the giga offline tests.",
    "result": "pass",
    "source": "local runs on the PR head before push"
+  },
+  {
+   "kind": "bench",
+   "commit": "40afe8d7bb483a5c464e8ffc25a4b399ea3044d7",
+   "detail": "Final pinned build of this branch merged with main (0001-0016, sha256 ec5b4ad0471f) in the same harness, direct=on: 256 MiB zero write + fsync off 761.0/764.9 ms vs on 69.2/70.0 ms (8 KiB allocated); mixed workload off 8107.9/11902.4 ms vs on 6666.9/6253.7 ms; 0 write errors and 0 bad bytes in all 8 boots.",
+   "result": "pass",
+   "source": "/var/tmp/zp/final2/results.txt on the PTXP box"
   }
  ],
  "not_measured": [

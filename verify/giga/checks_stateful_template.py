@@ -582,3 +582,104 @@ def stateful_stop_keeps_memory(ctx):
                 drop_template(ctx, tid)
         finally:
             undo()
+
+
+# templates.page_cache_warm (apps/api seedBaker.ts warmPageCache): a listed template's builder runs its command before
+# the capture, and the host keeps the guest page cache (keepPageCache) instead of dropping it, so a clone's first read
+# of what the command read comes from the memory image, not its own disk. Two 32 MiB random files: the command reads
+# warm.bin only, so in a restored clone warm.bin reads with (almost) no major faults and cold.bin, never read in the
+# builder, with one per readahead window. Prod us-east 2026-12-24 (node22-us, cache dropped): a fresh clone's first
+# `node -v` took 188 major faults, 74-195 ms; the second, none and 5 ms.
+PCW_FILE_MB = 32
+PCW_WARM_CMD = "cat /opt/giga/warm.bin >/dev/null"
+PCW_KEY = "templates.page_cache_warm"
+PCW_COLD_MIN_FAULTS = 16   # 32 MiB from disk is >= 64 faults at the largest default readahead (512 KiB)
+PCW_WARM_MAX_FAULTS = 2
+# awk and cat are run once first so their own pages are not counted; then major faults around each read.
+PCW_PROBE = ("awk 1 /dev/null; cat /dev/null; f() { awk '/^pgmajfault /{print $2}' /proc/vmstat; }; "
+             "a=$(f); cat /opt/giga/warm.bin >/dev/null; b=$(f); cat /opt/giga/cold.bin >/dev/null; c=$(f); "
+             "echo PCW $((b - a)) $((c - b))")
+PCW_LINE = re.compile(r"PCW (\d+) (\d+)")
+
+
+def _pcw_set(ctx, admin, value):
+    """PUT templates.page_cache_warm; returns the value it replaced."""
+    code, b, _ = ctx.req("PUT", f"/internal/admin/config/{PCW_KEY}", {"value": value}, retry_503=False,
+                         headers={"Authorization": f"Bearer {admin}"})
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"PUT /internal/admin/config/{PCW_KEY} -> {code}: {str(b)[:160]}")
+    return b.get("old")
+
+
+def _pcw_faults(ctx, sid):
+    """(warm.bin major faults, cold.bin major faults) of the first reads in a fresh sandbox."""
+    out, _, _ = ctx.exec(sid, PCW_PROBE, timeout_ms=30000, check_rc=False)
+    m = PCW_LINE.search(out)
+    if not m:
+        raise Fail(f"{sid}: the fault probe printed {out[:160]!r}")
+    return int(m.group(1)), int(m.group(2))
+
+
+@check("template.stateful_page_cache_warm", "template", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def stateful_page_cache_warm(ctx):
+    """A stateful template listed in templates.page_cache_warm by its id, with a command that reads one of two
+    32 MiB files: a sandbox restored from its capture reads that file with at most PCW_WARM_MAX_FAULTS major faults
+    (from the memory image's page cache), and the other, never read in the builder, with at least
+    PCW_COLD_MIN_FAULTS (from its disk: the probe is live). The setting is put back after. Needs the operator
+    credential. Reports page_cache_warm_faults and page_cache_cold_faults."""
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("needs the operator credential (meta.admin_key_file) to set templates.page_cache_warm")
+    if ctx.created >= ctx.t.budget_sandboxes:
+        raise Skip("sandbox budget")
+    name = f"giga-pcw-{ctx.run_id.lower()}"[:64]
+    steps = [{"op": "run", "cmd": f"mkdir -p /opt/giga && head -c {PCW_FILE_MB}M /dev/urandom > /opt/giga/warm.bin && "
+                                  f"head -c {PCW_FILE_MB}M /dev/urandom > /opt/giga/cold.bin"}]
+    code, b, _ = ctx.req("POST", "/v1/templates/from-spec", {
+        "name": name, "base_image": BASE_IMAGE, "steps": steps, "size_mb": 1024, "default_ram_mb": 512, "capture": "stateful",
+    }, timeout=120)
+    tid = (b or {}).get("id") if isinstance(b, dict) else None
+    if code not in (200, 202) or not tid:
+        raise Fail(f"from-spec -> {code}: {str(b)[:200]}")
+    undo = lambda: None
+    try:
+        # Listed before the build ends, so the first capture is warm; one made before every control plane read it
+        # is re-baked by the seed baker (needsPageCacheRebake), which the loop below waits out.
+        old = _pcw_set(ctx, admin, {tid: PCW_WARM_CMD})
+        if isinstance(old, dict) and old:
+            _pcw_set(ctx, admin, {**old, tid: PCW_WARM_CMD})
+
+        def put_back():
+            _pcw_set(ctx, admin, old if isinstance(old, dict) else {})
+        undo = put_back
+        request_pause(ctx, CONFIG_SETTLE_S)
+        st = wait_template(ctx, tid, 900)
+        if st != "ready":
+            raise Fail(f"from-spec build ended {st}")
+        t0 = clock()
+        seen = []
+        while True:
+            sid, sb = create_bare(ctx, name)
+            try:
+                if sb.get("via") == "restore":
+                    warm, cold = _pcw_faults(ctx, sid)
+                    seen.append((warm, cold))
+                    if cold < PCW_COLD_MIN_FAULTS:
+                        raise Fail(f"{sid}: cold.bin read with {cold} major faults (< {PCW_COLD_MIN_FAULTS}): the probe "
+                                   "does not see disk reads, so it cannot tell a warm capture from a cold one")
+                    if warm <= PCW_WARM_MAX_FAULTS:
+                        break
+            finally:
+                ctx.delete(sid)
+            if clock() - t0 > BAKE_WAIT_S:
+                raise Fail(f"no restore read warm.bin from its page cache in {BAKE_WAIT_S} s after the template was "
+                           f"ready: (warm, cold) major faults per restored create {seen}")
+            time.sleep(20)
+        ctx.metric("page_cache_warm_faults", warm)
+        ctx.metric("page_cache_cold_faults", cold)
+        ctx.metric("page_cache_restores_seen", len(seen))
+    finally:
+        try:
+            drop_template(ctx, tid)
+        finally:
+            undo()
