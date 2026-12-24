@@ -155,6 +155,26 @@ def _restore(ctx, snap, n):
     return nid
 
 
+# The source sandbox. A warm builder takes at most 4096 MiB of guest RAM (snapshot_warm.go warmCaptureMaxRamMb) and
+# skips a bigger snapshot, so a source at the target template's own minimum proves nothing where that minimum is above
+# it: the load lane's kortix-twin is 4 vCPU / 8 GiB (targets.json min_shape, which create_body enforces), and every
+# gate from 32fc429cd to 7f1ab1233 failed "not captured: 8192 MiB of guest RAM". A small inline image has no such
+# minimum; the image template is content-addressed, so the lane reuses one build (image.* checks start the same one).
+SOURCE = {"image": {"base_image": "ubuntu:24.04"}, "cpu": 2, "ram_mb": 2048, "disk_gb": 10}
+
+
+def _source(ctx):
+    """A running 2 vCPU / 2 GiB sandbox of SOURCE, adopted (cleaned up with the check's others)."""
+    ctx.reserve()
+    code, b, _ = ctx.req("POST", "/v1/sandboxes", {**SOURCE, "wait": True}, timeout=180, retry_503=False)
+    if code not in (200, 201, 202) or not isinstance(b, dict) or not b.get("id"):
+        raise Fail(f"create the source from {SOURCE['image']['base_image']} -> HTTP {code}: {str(b)[:200]}")
+    ctx.adopt(b["id"])
+    if code == 202 or b.get("wait_timed_out") or b.get("state") != "running":
+        ctx.wait_state(b["id"], {"running"}, timeout=180)
+    return b["id"]
+
+
 @check("snapshot.warm_restore", "snapshot", kind="correctness", cost="heavy", serial=True)
 def snapshot_warm_restore(ctx):
     """flags.snapshot_warm_capture on: creates from a user snapshot restore its warm image (one shared boot id, not
@@ -169,9 +189,7 @@ def snapshot_warm_restore(ctx):
     try:
         request_pause(ctx, SETTLE_S)
         since = time.time() - 2
-        # 2 vCPU / 2 GiB: the lane's default shape has 8 GiB of RAM, above the 4096 MiB a warm builder may take
-        # (snapshot_warm.go warmCaptureMaxRamMb), so the host skips the capture and the check proves nothing.
-        sid, _ = ctx.create(shape=(2, 2048, 10))
+        sid = _source(ctx)
         marker = f"warm-{ctx.run_id}-{int(time.time())}"
         ctx.exec(sid, f"echo {marker} > {FILE} && sync")
         ctx.exec(sid, f"setsid sleep {SLEEPER} </dev/null >/dev/null 2>&1 & echo started")
