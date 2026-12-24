@@ -2,12 +2,11 @@ import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
-import { render, paint, type Column } from '../output';
-import { openUrl } from '../browser';
+import { render, paint, termLines, type Column } from '../output';
+import { openUrl, shownLink } from '../browser';
+import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
-import { getToken } from '../auth';
-import { resolveSettings } from '../config';
-import { readCommand, type Typed } from '../flags';
+import { listing, readStrict, type Typed } from '../flags';
 import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
@@ -285,7 +284,7 @@ const deploy = defineCommand({
 });
 const ENV_ARGS = {
   set: { type: 'string', repeatable: true, description: '"K=V,K2=V2". Repeatable' },
-  secret: { type: 'string', repeatable: true, description: 'Secrets "K=V,K2=V2" (never shown again). Repeatable' },
+  secret: { type: 'string', repeatable: true, description: 'A secret (never shown again): KEY asks for its value, or reads it from a pipe. Or "K=V,K2=V2". Repeatable' },
   unset: { type: 'string', repeatable: true, description: '"K,K2". Repeatable' },
 } as const;
 const env = defineCommand({
@@ -297,12 +296,19 @@ const env = defineCommand({
   },
   run: handler(async (ctx, args) => {
     // Read before the API is asked: what is mistyped changes nothing.
-    const set = parseEnv(args.set, 'set'), secret = parseEnv(args.secret, 'secret', true);
+    const secrets: string[] = args.secret ?? [], toRead = entriesOf(secrets.filter((s) => !s.includes('=')), 'secret');
+    const set = parseEnv(args.set, 'set'), secret = parseEnv(secrets.filter((s) => s.includes('=')), 'secret', true);
     const gone = Object.fromEntries(entriesOf(args.unset, 'unset').map((k) => [k, null]));
-    const app = await ctx.client.get(`/v1/apps/${args.id}`);
-    if (!args.set && !args.secret && !args.unset) return render(app.runtime_env, ctx.output);
-    const kept = Object.fromEntries(Object.keys(app.runtime_env ?? {}).map((k) => [k, { keep: true }]));
-    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { runtime_env: { ...kept, ...set, ...secret, ...gone } });
+    if (toRead.length > 1) throw new CliError('--secret: only one value can be read at a time', 'run the command once for each KEY');
+    for (const key of toRead) {
+      checkSettings({ runtime_env: parseEnv(`${key}=`, 'secret') });   // its name, before its value is asked for
+      if ([set, secret, gone].some((named) => Object.hasOwn(named, key))) throw new CliError('--secret: the variable to read a value for is named twice', 'name it once');
+      secret[key] = { value: await readSecretValue(ctx, 'app env APP_ID --secret KEY'), secret: true };
+      checkSettings({ runtime_env: secret });
+    }
+    if (!args.set && !args.secret && !args.unset) return render((await ctx.client.get(`/v1/apps/${args.id}`)).runtime_env, ctx.output);
+    // Only what is named is sent, and the API keeps the rest: a list read here first would remove what someone else adds meanwhile.
+    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { env_mode: 'merge', runtime_env: { ...set, ...secret, ...gone } });
     await queued(ctx, args, args.id, r.deployment, 'saved, deploying');
   }),
 });
@@ -376,13 +382,30 @@ const rollback = defineCommand({
     note(ctx, paint.dim('auto-deploy is paused until you deploy by hand'));
   }),
 });
+/** Of an app on several VMs a command, or a log, is of one. `pt app get` lists them. */
+const VM_ARG = { vm: { type: 'string', description: 'Which of the app\'s VMs, by its id (`vms` in `pt app get ID`); without it a healthy one' } } as const;
+/** Which VM it was, when there was another it could have been. On stderr: what the app printed is not ours to add to. */
+function sayWhichVm(ctx: Ctx, args: { vm?: string }, r: { vm?: string; other_vms?: number }): void {
+  if (r.other_vms && !args.vm) note(ctx, paint.dim(`from ${r.vm}, one of ${r.other_vms + 1} VMs; --vm picks another`));
+}
+/** Where to ask for it: a VM has an address of its own, which an API that cannot choose one does not know, so nothing runs elsewhere. */
+const vmPath = (id: string, vm?: string): string => `/v1/apps/${id}${vm === undefined ? '' : `/vms/${resourceIdSegment(vm, 'VM id')}`}`;
+/** A VM that does not serve the app: say which do. */
+const orWhichVms = (vm?: string) => (e: any): never => {
+  // An address it does not know, and an organization that has no apps, get the same answer. An app that is not there has no code.
+  if (vm !== undefined && e?.status === 404 && e.body?.code === 'not_found') throw new CliError('this API cannot choose a VM of an app yet, or this organization has no apps; nothing was asked of a VM', 'leave out --vm to see which');
+  throw e?.body?.code === 'vm_not_found' && Array.isArray(e.body.vms) ? new CliError('that is not one of the VMs that serve this app now', e.body.vms.length ? `it has ${e.body.vms.join(', ')}` : 'it has none') : e;
+};
+
 const logs = defineCommand({
-  meta: { name: 'logs', description: 'Show the app\'s own recent output, or a deployment\'s build log.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, deployment: { type: 'string', description: 'Deployment id: its build log, followed until it ends' } },
+  meta: { name: 'logs', description: 'Show the app\'s own recent output (of one VM, when it runs on several), or a deployment\'s build log.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, deployment: { type: 'string', description: 'Deployment id: its build log, followed until it ends' }, ...VM_ARG },
   run: handler(async (ctx, args) => {
+    if (args.deployment && args.vm) throw new CliError('--vm is for the app\'s own output; a build log is of no VM');
     if (args.deployment) { await follow(ctx, args.id, resourceIdSegment(args.deployment, 'deployment id')); return; }
-    const r = await ctx.client.get(`/v1/apps/${args.id}/logs`);
+    const r = await ctx.client.get(`${vmPath(args.id, args.vm)}/logs`).catch(orWhichVms(args.vm));
     process.stdout.write((typeof r === 'string' ? r : (r?.logs ?? JSON.stringify(r, null, 2))) + '\n');
+    if (r && typeof r === 'object') sayWhichVm(ctx, args, r);
   }),
 });
 
@@ -392,12 +415,13 @@ const EXEC_ARGS = {
   cwd: { type: 'string', description: 'Directory to run it in' },
   env: { type: 'string', repeatable: true, description: 'Variables for this command only "K=V,K2=V2". Repeatable' },
   timeout: { type: 'string', description: `Command deadline in seconds (default ${EXEC_TIMEOUT_S}; exits 124 when reached)` },
+  ...VM_ARG,
   json: { type: 'boolean', description: 'Print the answer as JSON (same as -o json)' },
 } as const;
 const exec = defineCommand({
   meta: {
     name: 'exec',
-    description: "Run a command in the app's live VM: `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…`. "
+    description: "Run a command in the app's live VM (one of them, never all): `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…`. "
       + `Waits for it (default deadline ${EXEC_TIMEOUT_S}s, --timeout to raise it, about 85s at most). Each of stdout and stderr returns at most 1 MiB.`,
   },
   args: {
@@ -417,8 +441,8 @@ const exec = defineCommand({
       if (!Number.isFinite(s) || s <= 0) throw new CliError('--timeout must be a positive number of seconds');
       body.timeout_ms = Math.max(Math.round(s * 1000), 100);
     }
-    const r = await ctx.client.post(`/v1/apps/${id}/exec`, body).catch((e) => {
-      throw e?.body?.state === 'sleeping' ? new CliError('the app is asleep, so nothing was run', `a request to its URL wakes it: pt app open ${id}`) : e;
+    const r = await ctx.client.post(`${vmPath(id, args.vm)}/exec`, body).catch((e) => {
+      throw e?.body?.state === 'sleeping' ? new CliError('the app is asleep, so nothing was run', `a request to its URL wakes it: pt app open ${id}`) : orWhichVms(args.vm)(e);
     });
     // Not process.exit(): it drops what a pipe has not taken yet, and an answer can be megabytes.
     // A command with no status of its own (-1) did not succeed.
@@ -429,7 +453,8 @@ const exec = defineCommand({
     if (r.stderr) process.stderr.write(r.stderr);
     if (r.truncated) process.stderr.write(paint.yellow('•') + ' output cut at 1 MiB per stream; write it to a file to read it all\n');
     if (r.timed_out) process.stderr.write(paint.red('✗ ') + `command timed out after ${Number(args.timeout ?? EXEC_TIMEOUT_S)}s\n`);
-    else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + r.error + '\n');
+    else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + termLines(r.error) + '\n');
+    sayWhichVm(ctx, args, r);
   }, { resourceIds: false })(c),
 });
 
@@ -439,8 +464,8 @@ const open = defineCommand({
   run: handler(async (ctx, args) => {
     const app = await ctx.client.get(`/v1/apps/${args.id}`);
     if (!app.url) throw new CliError('app has no URL yet', 'deploy it first, or check `pt app get`');
-    note(ctx, paint.dim('opening ') + app.url);
-    openUrl(app.url);
+    note(ctx, paint.dim('opening ') + shownLink(app.url));
+    openUrl(app.url, { quiet: ctx.quiet });
   }),
 });
 const rm = defineCommand({
@@ -467,7 +492,7 @@ function sayDns(ctx: Ctx, app: string, d: { id?: string; dns_instructions?: Dns 
   if (!i) return;
   note(ctx, 'Add these records at your DNS provider:');
   for (const l of dnsLines(i)) note(ctx, l);
-  if (i.is_apex && i.apex_note) note(ctx, paint.yellow('•') + ` ${i.apex_note}`);
+  if (i.is_apex && i.apex_note) note(ctx, paint.yellow('•') + ` ${termLines(i.apex_note)}`);
   if (d.id) note(ctx, paint.dim(`then: pt app domain verify ${app} ${d.id}`));
 }
 const DOMAIN_COLS: Column[] = [
@@ -553,20 +578,6 @@ export const appCommand = defineCommand({
   },
 });
 
-/** `app` in the list of `pt`'s commands, and no more than that. citty reads the other commands' lines, and must never
- *  run one of these: a line that readApp did not take to be ours is refused here, whatever it says. */
-export const appListing = defineCommand({
-  meta: appCommand.meta,
-  run() { throw new CliError('this pt app line could not be read', 'write it as pt app COMMAND …; see pt app --help'); },
-});
-
-const FORMATS = ['table', 'json', 'yaml'];
+export const appListing = listing('app', appCommand);
 /** The `pt app` command a line names, ready to run; null when the line is for another command (../flags.ts). */
-export function readApp(words: string[], others: string[]): Typed | null {
-  const t = readCommand(words, 'app', appCommand, others, GLOBAL_ARGS);
-  if (!t?.args) return t;
-  const { profile, output } = resolveSettings({ profile: t.args.profile, output: t.args.output });
-  if (!FORMATS.includes(output)) throw new CliError(`${t.args.output ? '--output' : 'the default output'} is not table, json or yaml`, t.args.output ? undefined : 'it comes from PLATINUM_OUTPUT or the profile');
-  if (!getToken(profile)) throw new CliError(`not authenticated${t.args.profile ? ' for the profile given with --profile' : ''}`, 'run `pt login` to sign in, or set PLATINUM_API_KEY');
-  return t;
-}
+export const readApp = (words: string[], others: string[]): Typed | null => readStrict(words, 'app', appCommand, others);

@@ -1,0 +1,149 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "railpack-trial-builds",
+  "pr": 4844,
+  "commit": "93dfd1e325cd07a2173a7dd296aa284e79cd1363",
+  "claim": "An app enrolled in the trial has its plain Node or Python repository built by Railpack in 1 BuildKit of its own; every other build is unchanged.",
+  "metrics": [
+    {
+      "name": "enrolled app: releases built by Railpack that went live and answered HTTP 200 (Node, Flask, then Node after a cancel)",
+      "unit": "releases",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_RAILPACK_REF=feat/railpack-trial-builds python3 giga.py run --target lab --check apps.railpack_enrolled, run 20261223T101629-e42469 in an isolated lab VM. Before: the same check with the app taken out of PT_RAILPACK_TRIAL_APPS, run 20261223T102626-a39f07, whose release was built by Nixpacks v1.41.0"
+    },
+    {
+      "name": "enrolled app: the whole check, 4 deploys of which 1 is cancelled while Railpack builds",
+      "unit": "s",
+      "after": 288.8,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_RAILPACK_REF=feat/railpack-trial-builds python3 giga.py run --target lab --check apps.railpack_enrolled, run 20261223T101629-e42469, wall_ms, 8 vCPU lab VM"
+    },
+    {
+      "name": "not enrolled app: the whole check, 1 deploy built by nixpacks",
+      "unit": "s",
+      "after": 99.2,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_RAILPACK_REF=feat/railpack-trial-builds python3 giga.py run --target lab --check apps.railpack_not_enrolled, run 20261223T101000-b734c4, 8 vCPU lab VM"
+    },
+    {
+      "name": "two builds at once, repository to rootfs.ext4, no layer cache",
+      "unit": "s",
+      "after": 83.9,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v, first subtest, 8 vCPU lab VM"
+    },
+    {
+      "name": "packets the build egress guard dropped while a Railpack step tried this host and the metadata address",
+      "unit": "packets",
+      "before": 0,
+      "after": 8,
+      "n": 1,
+      "where": "local",
+      "source": "nft list ruleset, counter c_build_egr, read before and after the subtest 'a step reaches the internet and not this host' of TestRailpackE2E"
+    },
+    {
+      "name": "containers, volumes, cgroup leaves and work directories left after the enrolled check",
+      "unit": "objects",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "podman ps and volume ls by label, ls of pt-builds.slice/r-* and /tmp/aec-git-*, after run 20261223T101629-e42469"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_railpack.py::apps.railpack_not_enrolled",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_RAILPACK_REF=feat/railpack-trial-builds python3 giga.py run --target lab --check apps.railpack_not_enrolled",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestRailpackE2E",
+      "kind": "e2e",
+      "command": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestGitBuildPicksItsBuilder",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run GitBuildPicks",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the branch in buildTemplateFromGit removed: enrolled: nixpacks, want railpack: nixpacks generate: exit status 9"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestRailpackNeedsTheEgressGuard",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run RailpackNeedsTheEgressGuard",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the check removed the build starts on a host whose guard is off or only counts, and the test panics for want of a refusal"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestRailpackCancelIsRemembered",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run RailpackCancelIsRemembered",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the cancel not remembered: a command ran after the cancel, and a finished build went on to the boot test"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestRailpackKillIsConfirmed",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run RailpackKillIsConfirmed",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the confirmation removed: a cgroup that still says 'populated 1' was accepted as dead"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent Railpack, GitBuild, Rootless, Orphan, BuildGuard and Cancel tests",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run 'Railpack|GitBuild|Rootless|Orphan|BuildGuard|Cancel'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api log, buildRetry and templates.cachescope tests",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/log.test.ts src/buildRetry.test.ts src/api/templates.cachescope.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "93dfd1e325cd07a2173a7dd296aa284e79cd1363",
+      "result": "pass",
+      "detail": "Enrolled path: apps.railpack_enrolled passed over HTTP on this commit, and TestRailpackE2E passed 8 of 8 subtests in 287.6 s. Not enrolled path: apps.railpack_not_enrolled passed on 2d0b94f36, from which this commit differs in 1 test fixture. All in a KVM lab VM with systemd 255, AppArmor and the egress guard on.",
+      "source": "the commands in tests[] and metrics[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test apps.railpack_enrolled on the load lane",
+      "why": "the lane is not configured for it: it needs PT_RAILPACK_TRIAL_APPS on its control plane, meta.railpack_app, PT_BUILD_ROOTLESS=1 and the egress guard on its hosts; it passed on the isolated lab, and fails there with the app taken out of the list"
+    },
+    {
+      "what": "production hosts, a host roll and the pre-prod gate",
+      "why": "no app is enrolled and nothing was deployed"
+    },
+    {
+      "what": "an app moved between a rolled and an older host by a real scheduler",
+      "why": "the lab has 1 host; the previous agent's buildTemplateFromGit was given the same payload and refused it before it chose a builder"
+    },
+    {
+      "what": "pausing a build while a VM boots",
+      "why": "the pause reaches podman and not BuildKit, which keeps running in the build's cgroup under the slice's limits"
+    }
+  ],
+  "rollback": "Empty PT_RAILPACK_TRIAL_APPS, and every app builds with nixpacks again. Or revert the commit; no migration."
+}

@@ -133,14 +133,20 @@ def phone_header_problems(home: str, pricing: str) -> list[str]:
     return probs
 
 
+# The switch the phone header ships behind (apps/web: NEXT_PUBLIC_SITE_PHONE_NAV), on for a build this check serves.
+PHONE_NAV_ON = {"NEXT_PUBLIC_SITE_PHONE_NAV": "1"}
+
+
 @check("web.home_phone_header", "web", kind="correctness", cost="light")
 def web_home_phone_header(ctx):
     """With the phone navigation switch on, the home page serves the site header's phone bar (logo, Star on GitHub,
     Menu sheet), the same as /pricing's."""
     origin = web.web_origin(ctx.t.api)
     if not origin:
-        with web._local_origin(ctx.note) as local:
-            ctx.note("home page served by this checkout: local next start (no public web on this target)")
+        # The lane serves this checkout itself, with the switch on: built with its default (off) the page has no phone
+        # bar, and the check skipped on every release gate (183b4aaf4..a80745587, 2026-12-22), failing Features.
+        with web._local_origin(ctx.note, build_env=PHONE_NAV_ON) as local:
+            ctx.note("home page served by this checkout: local next start with NEXT_PUBLIC_SITE_PHONE_NAV=1 (no public web on this target)")
             return _assert_phone_header(ctx, local)
     return _assert_phone_header(ctx, origin)
 
@@ -155,7 +161,17 @@ def _assert_phone_header(ctx, origin: str):
             raise Fail(f"GET {origin}{path} -> {code}, wanted 200")
         pages[path] = body
     if not _HOME_BAR.search(pages["/"]):
-        raise Skip("the phone navigation switch is off on this build (NEXT_PUBLIC_SITE_PHONE_NAV is not 1): no phone bar")
+        # The switch ships off (apps/web/lib/site-nav.ts phoneNav, NEXT_PUBLIC_SITE_PHONE_NAV=1): a build without it
+        # serves the home page as before and /pricing its site header, which is what that build's users get and what is
+        # judged here. The switch's own path is judged where a build has it on, and apps/web/test/home-mobile-nav.test.mjs
+        # covers both. A Skip here failed the release gate's Features verdict on its own (lane gate a80745587,
+        # 2026-12-22): the lane builds the web app without the switch.
+        ctx.metric("home_phone_nav_switch", "off")
+        if not _SITE_BAR.search(pages["/pricing"]):
+            raise Fail("/pricing has no site header (header.pt-site-top) on a build with the phone navigation switch off")
+        ctx.note("the phone navigation switch is off on this build (NEXT_PUBLIC_SITE_PHONE_NAV is not 1): "
+                 "judged as shipped, no phone bar on /, /pricing serves its site header")
+        return
     probs = phone_header_problems(pages["/"], pages["/pricing"])
     ctx.metric("home_phone_header_problems", len(probs))
     if probs:

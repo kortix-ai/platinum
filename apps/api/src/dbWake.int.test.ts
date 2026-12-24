@@ -7,13 +7,18 @@
 
 import { expect, afterAll, afterEach } from 'bun:test';
 import postgres from 'postgres';
+import { drizzle } from 'drizzle-orm/postgres-js';
 import { dbTest, DB_READY } from './test/integration';
 import { url } from './db/client';
 import {
-  HOST_WAKE_CHANNEL, dbWakeHealthy, dbWakeOn, dbWakeStats, installHostDbWake, listenUrl, onDbWake, publishDbWake,
-  resetDbWakeForTests, selfForTests, startDbWake,
+  HOST_WAKE_CHANNEL, SANDBOX_EVENT_CHANNEL, dbWakeHealthy, dbWakeOn, dbWakeStats, installHostDbWake, installSandboxEventsDbWake,
+  dbWakeSnapshot, listenUrl, onDbWake, publishDbWake, resetDbWakeForTests, selfForTests, startDbWake,
 } from './dbWake';
 import { armWork, setCrossProcessWakeHook, wakeHost } from './commandWake';
+import { reapZombieBackends } from './db/zombieBackends';
+import {
+  SANDBOX_STATE_BACKSTOP_MS, notifyCommand, notifySandbox, resetSandboxEventsForTests, waitForCommandEvent, waitForSandboxState,
+} from './sandboxEvents';
 
 const raw = DB_READY ? postgres(url, { max: 2, idle_timeout: 1 }) : null;
 const notifyAs = (from: string, channel: string, d: unknown) => raw!`SELECT pg_notify(${channel}::text, ${JSON.stringify({ from, d })}::text)`;
@@ -21,8 +26,30 @@ const notifyAs = (from: string, channel: string, d: unknown) => raw!`SELECT pg_n
 const fire = (from: string, channel: string, d: unknown) => { notifyAs(from, channel, d).catch(() => {}); };
 const until = async (ok: () => boolean, ms = 3_000) => { const t0 = Date.now(); while (!ok() && Date.now() - t0 < ms) await Bun.sleep(10); return ok(); };
 
-afterEach(async () => { setCrossProcessWakeHook(null); await resetDbWakeForTests(null); });
+afterEach(async () => { setCrossProcessWakeHook(null); resetSandboxEventsForTests(); await resetDbWakeForTests(null); });
 afterAll(async () => { await raw?.end({ timeout: 2 }); });
+
+dbTest('the zombie reaper leaves the long-lived LISTEN session alone and it keeps receiving', async () => {
+  await resetDbWakeForTests(url);
+  startDbWake();
+  expect(await until(() => dbWakeHealthy(), 4_000)).toBe(true);
+  const [listener] = await raw!<{ pid: number }[]>`
+    SELECT pid FROM pg_stat_activity
+     WHERE backend_type = 'client backend' AND application_name LIKE 'platinum%listen%'
+  `;
+  expect(listener).toBeDefined();
+  // Past the 1 s idle threshold used here. The listener sits idle between
+  // NOTIFYs for the life of the process, so the reaper's own default threshold
+  // (300 s) would eventually treat it as a wedged pool connection.
+  await Bun.sleep(1_200);
+  const reaped = await reapZombieBackends(drizzle(raw!), { idleS: 1, reapIdleInTx: false });
+  expect(reaped.map((r) => r.pid)).not.toContain(listener!.pid);
+  const got: unknown[] = [];
+  const off = onDbWake('pt_test_reaper', (d) => got.push(d));
+  expect(await until(() => { if (!got.length) fire('another-process', 'pt_test_reaper', { alive: true }); return got.length > 0; })).toBe(true);
+  expect(got).toEqual([{ alive: true }]);
+  off();
+});
 
 dbTest('where the listener connects: PT_DB_LISTEN_URL, else Postgres itself, never a transaction pooler', () => {
   expect(listenUrl({}, 'postgres://u@db:5432/x')).toBe('postgres://u@db:5432/x');
@@ -105,4 +132,78 @@ dbTest('with no listener nothing is sent and nothing is healthy: every wait keep
   await Bun.sleep(50);
   expect(dbWakeStats.sent).toBe(0);
   expect(dbWakeHealthy()).toBe(false);
+});
+
+dbTest("a create held here is woken by another process's sandbox event at once, not at its 500 ms backstop", async () => {
+  await resetDbWakeForTests(url);
+  installSandboxEventsDbWake(() => true);
+  startDbWake();
+  const sid = `sbx_dbwake_${Date.now()}`;
+  // Held here (maybeWait behind ?wait_for_state=); the host reported the state to another process.
+  let done = false;
+  const held = waitForSandboxState(sid, 8_000).then((o) => { done = true; return o; });
+  // The LISTEN goes out asynchronously: send until it is up.
+  expect(await until(() => { if (!done) fire('another-process', SANDBOX_EVENT_CHANNEL, [`sbx:${sid}`]); return done; })).toBe(true);
+  expect((await held).woken).toBe(true);
+  // Up: one more wait, woken in about a database round trip.
+  const again = waitForSandboxState(sid, 5_000);
+  const cmd = waitForCommandEvent(`cmd_${sid}`, 5_000);
+  const t0 = Date.now();
+  fire('another-process', SANDBOX_EVENT_CHANNEL, [`sbx:${sid}`, `cmd:cmd_${sid}`]);
+  expect((await again).woken).toBe(true);
+  expect(await cmd).toBe(true);
+  expect(Date.now() - t0).toBeLessThan(SANDBOX_STATE_BACKSTOP_MS);
+});
+
+dbTest("this process's events go out gathered, one NOTIFY for a burst; with the flag off none do", async () => {
+  const heard: string[] = [];
+  const l = await raw!.listen(SANDBOX_EVENT_CHANNEL, (x) => heard.push(x));
+  let on = true;
+  await resetDbWakeForTests(url);
+  installSandboxEventsDbWake(() => on);
+  startDbWake();
+  for (let i = 0; i < 300; i++) { notifySandbox(`sbx_burst_${i}`, { state: 'running' }); notifyCommand(`cmd_burst_${i}`); }
+  notifySandbox('sbx_burst_0', { state: 'running' }); // twice in one gather: sent once
+  expect(await until(() => heard.reduce((n, x) => n + (JSON.parse(x).d as string[]).length, 0) >= 600)).toBe(true);
+  await Bun.sleep(100);
+  const keys = heard.flatMap((x) => JSON.parse(x).d as string[]);
+  expect(keys.length).toBe(600);
+  expect(new Set(keys).size).toBe(600);
+  expect(heard.length).toBeLessThanOrEqual(3); // 600 keys of ~30 bytes under the 7.5 KB payload cap
+  expect(heard.every((x) => JSON.parse(x).from === selfForTests)).toBe(true);
+  const snap = dbWakeSnapshot();
+  expect(snap.sandboxEvents.keysSent).toBe(600);
+  expect(snap.sandboxEvents.notifies).toBe(heard.length);
+  heard.length = 0;
+  on = false;
+  notifySandbox('sbx_off', { state: 'running' });
+  notifyCommand('cmd_off');
+  await Bun.sleep(300);
+  expect(heard).toEqual([]);
+  await l.unlisten();
+});
+
+dbTest('a burst whose events arrive a few ms apart: one NOTIFY in flight at a time, the rest ride the next', async () => {
+  const batches: string[][] = [];
+  let inFlight = 0, maxInFlight = 0;
+  // A 10 ms round trip, as from a CP node to its database. Only the events channel counts: the listener's own
+  // ping (500 ms after the start, then every 10 s) goes out beside it, as it does in production.
+  await resetDbWakeForTests(url, async (channel, text) => {
+    const events = channel === SANDBOX_EVENT_CHANNEL;
+    if (events) { inFlight++; maxInFlight = Math.max(maxInFlight, inFlight); }
+    await Bun.sleep(10);
+    if (events) { batches.push(JSON.parse(text).d as string[]); inFlight--; }
+  });
+  installSandboxEventsDbWake(() => true);
+  startDbWake();
+  // Each host report is its own request: 200 events, 2.5 ms apart (~0.5 s).
+  for (let i = 0; i < 200; i++) { notifySandbox(`sbx_spaced_${i}`, { state: 'running' }); await Bun.sleep(2.5); }
+  expect(await until(() => batches.flat().length >= 200)).toBe(true);
+  await Bun.sleep(50);
+  const keys = batches.flat();
+  expect(keys.length).toBe(200);
+  expect(new Set(keys).size).toBe(200);
+  expect(maxInFlight).toBe(1);
+  expect(batches.length).toBeLessThan(80); // one per event would be 200
+  expect(dbWakeSnapshot().sandboxEvents.notifies).toBe(batches.length);
 });

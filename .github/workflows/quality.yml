@@ -108,8 +108,8 @@ jobs:
         working-directory: packages/sdk-py
         run: |
           python -m pip install --upgrade pip
-          pip install -e '.[test,openai-agents,deepagents,pydantic-ai,adk]' mypy
-          python -m mypy platinum/__init__.py platinum/aio.py platinum/openai_agents.py platinum/deepagents.py platinum/pydantic_ai.py platinum/adk.py
+          pip install -e '.[test,openai-agents,deepagents,pydantic-ai,adk,inspect-ai,smolagents]' mypy
+          python -m mypy platinum/__init__.py platinum/aio.py platinum/openai_agents.py platinum/deepagents.py platinum/pydantic_ai.py platinum/adk.py platinum/inspect_ai.py platinum/smolagents.py
       - name: mypy --strict (packages/sdk-py platinum/browser_use.py)
         working-directory: packages/sdk-py
         run: |
@@ -412,4 +412,12 @@ jobs:
           PATH="$stub:$PATH" PT_VSOCK_RPC_TOKEN=t PT_CP_IP=100.64.0.1 PT_VSOCK_TLS_DIR="$stub/tls" \
             PT_NFTABLES_CONF=/tmp/nftables.conf PUBLIC_IP=203.0.113.5 bash infra/scripts/setup-vsock-rpc.sh
           grep -q '^# BEGIN pt-vsock-rpc' /tmp/nftables.conf
+          sudo nft --check -f /tmp/nftables.conf
+          # A second control-plane node (PT_CP_EXTRA_IPS): admitted beside PT_CP_IP, a duplicate once, junk skipped.
+          cp infra/scripts/nftables-base.nft /tmp/nftables.conf
+          PATH="$stub:$PATH" PT_VSOCK_RPC_TOKEN=t PT_CP_IP=100.64.0.1 PT_CP_EXTRA_IPS="198.51.100.7,100.64.0.1 not-an-ip 999.1.1.1" \
+            PT_VSOCK_TLS_DIR="$stub/tls" PT_NFTABLES_CONF=/tmp/nftables.conf PUBLIC_IP=203.0.113.5 bash infra/scripts/setup-vsock-rpc.sh
+          grep -qE '^ +ip saddr 198\.51\.100\.7 accept$' /tmp/nftables.conf
+          [ "$(grep -cE '^ +ip saddr 100\.64\.0\.1 accept$' /tmp/nftables.conf)" = 1 ]
+          if grep -qE 'not-an-ip|999\.1\.1\.1' /tmp/nftables.conf; then echo "junk admitted"; exit 1; fi
           sudo nft --check -f /tmp/nftables.conf

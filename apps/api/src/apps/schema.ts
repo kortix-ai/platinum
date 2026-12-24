@@ -72,8 +72,12 @@ export type ReleaseConfig = {
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
 export type AppAccessMode = 'public' | 'password' | 'token';
-/** One sample of the live VM: epoch seconds, CPU % of its allocation, resident MB. */
-export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null };
+/**
+ * One sample of the VMs that ran: epoch seconds, CPU % of their allocation, resident MB of all of them together.
+ * And of how many the memory is, and what those could have held: mem_mb is to be read against that, not against
+ * what the app has now. A point from before these were kept has neither, and was of one VM.
+ */
+export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null };
 
 /** The most VMs one app runs on. */
 export const MAX_REPLICAS = 10;

@@ -781,3 +781,12 @@ test('an upload that is not gzip is the tenant\'s and is not retried; a broken s
   expect(isTenantBuildFault(`${patch}unexpected EOF`, null)).toBe(false);
   expect(isTenantBuildFault('template.patch: materialize source rootfs (template=tpl_1): gunzip chunk: gzip: invalid header', null)).toBe(false);
 });
+
+test('a Railpack step that fails is the tenant\'s and is not retried; BuildKit or podman failing is ours', () => {
+  for (const theirs of ['Railpack build failed: a step exited with status 1', 'Railpack build failed: No start command detected'])
+    expect([isTerminalBuildFailure(theirs, null), isTenantBuildFault(theirs, null)], theirs).toEqual([true, true]);
+  for (const ours of ['railpack build: exit status 125', 'railpack plan: a download failed: exit status 75', 'railpack: import the image: exit status 125'])
+    expect([isTerminalBuildFailure(ours, null), isTenantBuildFault(ours, null)], ours).toEqual([false, false]);
+  // The build's own output cannot say it.
+  expect(isTenantBuildFault('railpack build: exit status 125', '#9 Railpack build failed: x')).toBe(false);
+});

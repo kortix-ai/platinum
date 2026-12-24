@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { eligible, pick, type Spreadable } from './spread';
+import { SHUN_MS, eligible, isShunned, pick, shun, type Spreadable } from './spread';
 
 const vm = (sbxId: string, state = 'running', well = true): Spreadable => ({ sbxId, state, well });
 const ids = (vms: Spreadable[]) => eligible(vms).map((v) => v.sbxId).join('');
@@ -25,4 +25,12 @@ test('close to even, and away from a VM that is busier', () => {
   for (const n of Object.values(count({}))) expect(Math.abs(n - 2000)).toBeLessThan(300);
   expect(count({ a: 9 }).a).toBe(0); // it never wins of two
   expect(pick([vm('a')], () => 5).sbxId).toBe('a');
+});
+
+test('a VM that could not be reached is left alone for a while, and what is remembered is bounded', () => {
+  shun('a', 1000);
+  expect([isShunned('a', 1000 + SHUN_MS - 1), isShunned('b', 1000), isShunned('a', 1000 + SHUN_MS)]).toEqual([true, false, false]);
+  for (let i = 0; i < 30_000; i++) shun(`v${i}`, 5000);
+  expect(isShunned('v29999', 5000)).toBe(true);
+  expect(isShunned('v0', 5000)).toBe(false);
 });

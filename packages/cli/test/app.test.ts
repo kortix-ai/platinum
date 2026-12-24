@@ -69,9 +69,9 @@ const last = (method: string) => calls.filter((c) => c.method === method).at(-1)
 const pt = (...args: string[]) => ptWith({}, ...args);
 const ptIn = (cwd: string, ...args: string[]) => ptRun({ cwd }, args);
 const ptWith = (env: Record<string, string>, ...args: string[]) => ptRun({ env }, args);
-async function ptRun({ env, cwd }: { env?: Record<string, string>; cwd?: string }, args: string[]): Promise<{ code: number; out: string; err: string }> {
+async function ptRun({ env, cwd, stdin = '' }: { env?: Record<string, string>; cwd?: string; stdin?: string }, args: string[]): Promise<{ code: number; out: string; err: string }> {
   const p = Bun.spawn([process.execPath, MAIN, 'app', ...args, '--api-url', `http://127.0.0.1:${server.port}`], {
-    cwd, stdin: new TextEncoder().encode(''), stdout: 'pipe', stderr: 'pipe',
+    cwd, stdin: new TextEncoder().encode(stdin), stdout: 'pipe', stderr: 'pipe',
     env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'json', PT_APP_ACCESS_SECRET: '', ...env },
   });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
@@ -129,9 +129,35 @@ describe('pt app', () => {
     expect(bad.err).toContain('look at the app log');
   });
 
-  test('env changes only what it names', async () => {
-    await pt('env', 'app_1', '--set', 'NEW=1', '--unset', 'MODE');
-    expect(calls.at(-1)).toEqual({ method: 'PATCH', path: '/v1/apps/app_1', body: { runtime_env: { TOKEN: { keep: true }, MODE: null, NEW: { value: '1' } } } });
+  test('env sends only what it names, without reading the rest first; alone it lists', async () => {
+    await pt('env', 'app_1', '--set', 'NEW=1,B=2', '--secret', 'KEY=x=y', '--unset', 'MODE');
+    expect(calls.filter((c) => c.path.startsWith('/v1/apps'))).toEqual([{ method: 'PATCH', path: '/v1/apps/app_1', body: {
+      env_mode: 'merge', runtime_env: { NEW: { value: '1' }, B: { value: '2' }, KEY: { value: 'x=y', secret: true }, MODE: null } } }]);
+    calls = [];
+    expect(JSON.parse((await pt('env', 'app_1')).out)).toEqual({ TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } });
+    expect(calls.filter((c) => c.path.startsWith('/v1/apps')).map((c) => c.method)).toEqual(['GET']);
+  });
+
+  test('env --secret KEY reads the value from a pipe as it is, and never prints it', async () => {
+    const value = '  DUMMY,B=2\nline two==  ';
+    const r = await ptRun({ stdin: `${value}\n` }, ['env', 'app_1', '--secret', 'KEY', '--secret', 'A=1,C=3', '--debug', '--no-input']);
+    expect([r.code, last('PATCH')?.body]).toEqual([0, { env_mode: 'merge', runtime_env: { KEY: { value, secret: true }, A: { value: '1', secret: true }, C: { value: '3', secret: true } } }]);
+    expect(r.out + r.err).not.toMatch(/DUMMY|line two/);
+  });
+
+  test('env --secret KEY sends nothing when the name is wrong or named twice, or there is no value', async () => {
+    const refused = [
+      [['--secret', 'BAD-NAME'], 'DUMMY', 'letters, digits and _'], [['--secret', '__proto__'], 'DUMMY', 'a name no variable can have'],
+      [['--secret', 'A', '--secret', 'B'], 'DUMMY', 'one value'], [['--secret', 'A,B'], 'DUMMY', 'one value'],
+      ...[['--set', 'KEY=1'], ['--secret', 'KEY=1'], ['--unset', 'KEY']].map((more) => [['--secret', 'KEY', ...more], 'DUMMY', 'named twice'] as const),
+      [['--secret', 'KEY'], '', 'the value is empty'], [['--secret', 'KEY'], '\n', 'the value is empty'],
+    ] as const;
+    const seen = await Promise.all(refused.map(async ([args, stdin, says]) => {
+      const r = await ptRun({ stdin }, ['env', 'app_1', ...args]);
+      return [args, r.code, r.err.includes(says) ? says : r.err, r.err.includes('DUMMY')];
+    }));
+    expect(seen).toEqual(refused.map(([args, , says]) => [args, 1, says, false]));
+    expect(calls.filter((c) => c.path.startsWith('/v1/apps'))).toEqual([]);
   });
 
   test('a rollback is queued, not done, and says auto-deploy is paused', async () => {
@@ -275,7 +301,7 @@ describe('pt app', () => {
     // -v and --volume together: every mount is kept, whichever way it was written.
     await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '-v', 'data:/data', '--volume', 'models:/models:ro:subdir=/v2');
     expect(last('POST').body.volumes).toEqual(both);
-    await pt('set', 'app_1', '--volume=data:/data', '-v', 'models:/models:ro:subdir=/v2');
+    await pt('set', 'app_1', '--volume=data:/data', '-qv', 'models:/models:ro:subdir=/v2');
     expect(last('PATCH').body).toEqual({ volumes: both });
     const cleared = await pt('set', 'app_1', '--clear-volumes');
     expect(last('PATCH').body).toEqual({ volumes: {} });
@@ -284,7 +310,7 @@ describe('pt app', () => {
     calls = [];
     // set replaces the whole map: a mount or a clear that is misread would take the others away.
     for (const [flags, says] of [
-      [['-qv', 'data:/data', '--volume', 'models:/models:ro'], 'write -v on its own'], [['--clear-volumes=false', '--clear-volumes=false'], 'more than once'],
+      [['-vq', 'data:/data', '--volume', 'models:/models:ro'], 'write -v on its own'], [['--clear-volumes', '--clear-volumes=false'], 'more than once'],
       [['--clear-volumes=false'], 'nothing to change'], [['-v', 'data:/data', '--volume', ''], '--volume needs a value'], [['-v', 'data:/data', '--clear-volumes'], 'give one'],
       [['-v', 'data:/data:subdir=/public:subdir='], 'give subdir once'], [['-v', 'data:/data:ro:rw'], 'give ro or rw once'],
     ] as const) {
@@ -479,7 +505,7 @@ describe('pt app deploy <folder>', () => {
       [['--access', 'pasword', '--access-secret', secret], '--access is public, password or token'],
       [['--access', 'password', '--access-secret', 'open'], 'the password must be 8 to 512 characters'],
       [['--access', 'token', '--access-secret', `${secret} `], 'no space at either end'],
-      [['--access', 'password', '--access-secret', secret, '--access-secret', secret], '--access-secret was given more than once'],
+      [['--access', 'password', '--access-secret', secret, '--access-secret', `${secret}2`], '--access-secret was given more than once'],
       [['--acces', 'password'], 'unknown flag --acces'],
     ] as const) {
       const r = await pt('deploy', dir, ...flags);

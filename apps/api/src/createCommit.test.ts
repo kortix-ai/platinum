@@ -109,7 +109,8 @@ test('tracking starts before authentication: a database failure in auth on POST 
 test('the sandbox and browser create routes track their point of no return', async () => {
   const { readFileSync } = await import('node:fs');
   const sbx = readFileSync(new URL('./api/sandboxes.ts', import.meta.url), 'utf8');
-  const create = sbx.slice(sbx.indexOf(".post('/', (c) => withRunnerCreate(c, async () => {"));
+  // Fenced admission now precedes runner preparation; retain the point-of-no-return contract inside it.
+  const create = sbx.slice(sbx.indexOf(".post('/', (c) => withFencedNativeCreate(c, () => withRunnerCreate(c, async () => {"));
   expect(create.indexOf('trackCreateCommit(c as any)')).toBeGreaterThan(-1);
   expect(create.indexOf('trackCreateCommit(c as any)')).toBeLessThan(create.indexOf('const idemKey'));
   // Set where the spawn transaction's body returned and where its COMMIT is dispatched.

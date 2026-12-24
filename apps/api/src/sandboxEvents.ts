@@ -34,6 +34,34 @@ function notify(key: string, payload?: Payload): void {
   for (const fire of [...set]) { try { fire(payload); } catch { /* a dead waiter must not block the rest */ } }
 }
 
+// OTHER PROCESSES (dbWake.ts installSandboxEventsDbWake, flags.sandbox_events_db_wake).
+// A host reports a command's completion and its sandbox's new state to the
+// control-plane process it long-polls, and only that process's waiters woke.
+// A create, start or stop served by ANOTHER process of the region (a second CP
+// node, the other blue-green colour) slept to its backstop: 0-500 ms after the
+// sandbox was already running, 250 ms on average. Prod us-east 2026-12-22, the
+// same creates through the second node vs the node the hosts poll: request
+// p50 ~800 vs ~550 ms, with the same time before the spawn commit. The hook
+// hands each key to the other processes; what arrives from them wakes only this
+// process's waiters (notifyFromPeer), so a key never travels on. No payload
+// crosses: a waiter woken from another process re-reads its row.
+let peerHook: ((key: string) => void) | null = null;
+/** Install (or with null remove) the hand-off of this process's events to the others. */
+export function setCrossProcessEventHook(fn: ((key: string) => void) | null): void { peerHook = fn; }
+function toPeers(key: string): void {
+  if (!peerHook) return;
+  try { peerHook(key); } catch { /* a hand-off must never fail the write that notified */ }
+}
+/**
+ * An event another process committed (`sbx:<id>` or `cmd:<id>`): stamp it as
+ * notifySandbox / notifyCommand would and wake this process's waiters, without
+ * a payload. Not handed on. Anything else is ignored.
+ */
+export function notifyFromPeer(key: string): void {
+  if (key.startsWith('sbx:') && key.length > 4) { stamp(key.slice(4)); notify(key); return; }
+  if (key.startsWith('cmd:') && key.length > 4) { stamp(key); notify(key); }
+}
+
 export type WaitOutcome<T> = { woken: boolean; payload?: T };
 /** Resolve { woken: true, payload } when `key` is notified, { woken: false } when `timeoutMs` passes first. */
 function waitFor<T extends Payload>(key: string, timeoutMs: number): Promise<WaitOutcome<T>> {
@@ -62,7 +90,7 @@ function waitFor<T extends Payload>(key: string, timeoutMs: number): Promise<Wai
 // if this sandbox has been notified since the caller's write began, read now;
 // if not, nothing this CP knows of has changed the row, so sleep first and
 // read once on wake (or on the backstop, which still covers writers that do
-// not notify — the reconciler, another CP). Bounded, insertion-ordered; an
+// not notify — the reconciler, another CP while flags.sandbox_events_db_wake is off). Bounded, insertion-ordered; an
 // entry is re-inserted on update so eviction drops the least recently woken.
 // The revision also closes read-to-subscribe races when two notifications have
 // the same Date.now() value, or the wall clock moves backwards.
@@ -112,6 +140,7 @@ export type SandboxEventPayload = { state: string; lastStart?: unknown; lastStop
 export function notifySandbox(sandboxId: string, committed?: SandboxEventPayload): void {
   stamp(sandboxId);
   notify(`sbx:${sandboxId}`, committed);
+  toPeers(`sbx:${sandboxId}`);
 }
 /**
  * A host command reached a terminal status. Called after the write COMMITS.
@@ -123,6 +152,7 @@ export function notifySandbox(sandboxId: string, committed?: SandboxEventPayload
 export function notifyCommand(commandId: string, committed?: Record<string, unknown>): void {
   stamp(`cmd:${commandId}`);
   notify(`cmd:${commandId}`, committed);
+  toPeers(`cmd:${commandId}`);
 }
 /** True when notifyCommand(commandId) ran at or after `sinceMs`. */
 export function commandNotifiedSince(commandId: string, sinceMs: number): boolean {
@@ -152,6 +182,7 @@ export function eventWaiterCount(): number {
 
 /** Test-only: release and forget every waiter. */
 export function resetSandboxEventsForTests(): void {
+  peerHook = null;
   lastNotifyAt.clear();
   for (const set of waiters.values()) for (const fire of [...set]) { try { fire(undefined); } catch {} }
   waiters.clear();

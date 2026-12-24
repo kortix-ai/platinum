@@ -2177,6 +2177,9 @@ func resyncDriftedGuestClocks() {
 	vmsMu.Lock()
 	ids := make([]string, 0, len(vms))
 	for id := range vms {
+		if isWarmBuilder(id) { // snapshot_warm.go: its guest is every warm clone's
+			continue
+		}
 		ids = append(ids, id)
 	}
 	vmsMu.Unlock()
@@ -2636,6 +2639,11 @@ func ensureNetKeepalives() {
 	vmsMu.Lock()
 	ids := make([]string, 0, len(vms))
 	for id := range vms {
+		// A warm-capture builder (snapshot_warm.go): a keepalive started in it
+		// would be in every warm clone's memory image. Each clone starts its own.
+		if isWarmBuilder(id) {
+			continue
+		}
 		ids = append(ids, id)
 	}
 	vmsMu.Unlock()

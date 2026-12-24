@@ -15,10 +15,10 @@ import { z } from 'zod';
 import { ulid } from 'ulid';
 import { eq, and, asc, desc, isNull, inArray, ne, sql as sqlExpr, TransactionRollbackError } from 'drizzle-orm';
 import { db } from '../db/client';
-import { dbGlobal } from '../db/global';
+import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { isUniqueViolation } from '../db/pgErrors';
 import { createHmac, timingSafeEqual } from 'crypto';
-import { apps, appCustomDomains, appDeployments, appRuntime, gitConnections } from '../apps/schema';
+import { MAX_REPLICAS, apps, appCustomDomains, appDeployments, appRuntime, gitConnections } from '../apps/schema';
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
@@ -35,23 +35,26 @@ import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVe
 import { SERVING, announceSuspended, checkDns, holderOf, isServing, proven, recordCheck, suspended, type DomainRow } from '../apps/domainChecks';
 import { redact } from '../apps/redact';
 import { GitSourceError, resolveCommit } from '../apps/git';
+import { GitHubError } from '../github/client';
 import { carryOut, markLive, markRestarting, markUnknown, metricPoints, replace, serving, type Vm } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
-import { tooSmall } from '../apps/size';
+import { tooSmall, vmSize } from '../apps/size';
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
 import { PENDING, healthOf, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
-import { vmStates } from '../apps/serving';
-import { vmsOf } from '../apps/vms';
+import { servesApp, servingVms, vmStates, type ServingVm } from '../apps/serving';
+import { chooseVm } from '../apps/vmChoice';
+import { olderRuns, vmsOf } from '../apps/vms';
+import { orgPoolViolation, poolExceededBody } from '../orgPool';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED, accessRule, fitsHeader, openSecret } from '../apps/access';
 import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
-import { audit as writeAudit } from '../audit';
+import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
 import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
@@ -189,15 +192,22 @@ export async function handleGithubCallback(c: any): Promise<Response> {
     return c.html('<p>That GitHub installation is not one your GitHub account can access. Connect again from Platinum.</p>', 403);
   }
   const acct = await installationAccount(installationId).catch(() => null);
-  // One connection per (org, installation) — reuse if it already exists.
-  const [existing] = await db.select().from(gitConnections)
-    .where(and(eq(gitConnections.orgId, orgId), eq(gitConnections.installationId, installationId), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
-  if (!existing) {
-    await db.insert(gitConnections).values({
-      id: `gc_${ulid()}`, orgId, provider: 'github', kind: 'github_app_installation',
+  // One connection per (org, installation): reused if it already exists, also when two windows finish together.
+  const id = `gc_${ulid()}`;
+  const created = await db.transaction(async (tx) => {
+    await tx.execute(sqlExpr`SELECT pg_advisory_xact_lock(hashtext(${`github-connect:${orgId}:${installationId}`}))`);
+    const [existing] = await tx.select({ id: gitConnections.id }).from(gitConnections)
+      .where(and(eq(gitConnections.orgId, orgId), eq(gitConnections.installationId, installationId), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
+    if (existing) return false;
+    await tx.insert(gitConnections).values({
+      id, orgId, provider: 'github', kind: 'github_app_installation',
       name: acct?.login ? `${acct.login} · GitHub` : 'GitHub', accountLogin: acct?.login ?? null,
-      installationId, tokenEnc: null, createdBy: null,
+      installationId, tokenEnc: null, createdBy: st.userId,
     });
+    return true;
+  });
+  if (created) {
+    await auditAs(caller!, c.req.raw.headers, 'git_connection.create', { resourceType: 'app', resourceId: id, sync: true });
   }
   return c.html('<p>✓ GitHub connected. You can close this window.</p><script>setTimeout(()=>window.close(),400)</script>');
 }
@@ -218,7 +228,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, replicas: _replicas, releaseCmd, ...rest } = a;
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, ...rest } = a;
   return {
     ...rest,
     ...(x.state ? { state: x.state } : {}),
@@ -512,6 +522,8 @@ const ExecBody = z.object({
   env: z.record(EnvKeyZ, execWord(8192))
     .refine((o) => Object.keys(o).length <= 64, 'at most 64 env vars').optional(),
   timeout_ms: z.number().int().min(100).max(MAX_EXEC_TIMEOUT_MS).default(30_000),
+  // Refused, not passed over: nobody is to think it chose the VM (ASK_THE_VM).
+  vm: z.unknown().optional(),
 });
 
 /** Scale to zero: idle minutes before the VM sleeps (at most a day); 0 or null = always on. Kept but without effect on a static site: it has no VM. */
@@ -537,6 +549,9 @@ const STATIC_PRESIGN_S = 900;
 const FOREIGN_UPLOAD = { error: 'static bundle key does not belong to this organization', code: 'bad_request' } as const;
 const UPLOAD_GONE = { error: 'this upload has expired; upload the folder again', code: 'upload_expired' } as const;
 
+/** How many VMs the app runs on, each of its whole size. No part of a release: a change of it deploys nothing. */
+const ReplicasZ = z.number().int().min(1).max(MAX_REPLICAS).optional();
+
 const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
     .regex(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/, 'lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
@@ -556,6 +571,7 @@ const CreateBody = z.object({
   disk_gb: z.number().int().max(100).optional(),
   region: z.string().min(1).max(64).optional(),
   sleep_after_minutes: SleepZ,
+  replicas: ReplicasZ,
   access_mode: z.enum(APP_ACCESS_MODES).optional(),
   access_secret: z.string().min(8).max(512).nullable().optional(),
   // {"/data": {"volume", "read_only", "subdir"}}: checked by apps/volumes.ts.
@@ -581,6 +597,7 @@ const PatchBody = z.object({
   ram_mb: z.number().int().max(32768).nullable().optional(),
   disk_gb: z.number().int().max(100).nullable().optional(),
   sleep_after_minutes: SleepZ,
+  replicas: ReplicasZ,
   access_mode: z.enum(APP_ACCESS_MODES).optional(),
   access_secret: z.string().min(8).max(512).nullable().optional(),
   // Replaces the app's mounts; {} or null removes them all.
@@ -595,7 +612,18 @@ function notStoppedSince(asked: AppRow, now: AppRow): void {
 }
 
 /** Fields of a PATCH that no release has. */
-const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'access_mode', 'access_secret']);
+const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'replicas', 'access_mode', 'access_secret']);
+
+/** Why an app cannot be given more VMs now, or null: `more` of them, each of the size of `a`. */
+async function moreVmsRefusal(more: number, a: Pick<AppRow, 'orgId' | 'cpu' | 'ramMb' | 'diskGb'>): Promise<{ body: Record<string, unknown>; status: 409 | 429 } | null> {
+  if (more <= 0) return null;
+  const older = await olderRuns();
+  if (older) return { status: 409, body: { error: 'the platform is being updated, and part of it cannot run an app on several VMs yet; try again in a few minutes', code: 'update_in_progress' } };
+  if (older === null) return { status: 409, body: { error: 'this installation cannot run an app on several VMs: its control plane needs a direct connection to its database, not one through a pooler', code: 'several_vms_unsupported' } };
+  const size = vmSize({ cpu: a.cpu, ram_mb: a.ramMb, disk_gb: a.diskGb });
+  const full = await orgPoolViolation(db, a.orgId, more * size.cpu, more * size.ram_mb, more * size.disk_gb);
+  return full && { status: 429, body: poolExceededBody(full) };
+}
 
 /** Why an access edit cannot be saved. */
 class AccessRefused extends Error {
@@ -658,6 +686,7 @@ async function refusals(c: any, work: () => Promise<Response>): Promise<Response
   catch (e) {
     if (e instanceof GitSourceError) return c.json({ error: e.message, code: e.code }, e.status);
     if (e instanceof Refused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
+    if (e instanceof GitHubError) return c.json({ error: `could not read the repository: ${e.message}`, code: 'git_unreachable' }, 502);
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
     if (e instanceof AppStopped) return c.json({ error: e.message, code: 'app_stopped' }, 409);
     if (e instanceof SourceMoving) return c.json({ error: e.message, code: 'source_changed' }, 409);
@@ -691,6 +720,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: `apps cannot run in region '${body.region}' from here yet; leave region out`, code: 'region_unsupported' }, 400);
     }
     const volumes = await appVolumes(auth, parseAppVolumes(body.volumes));
+    const no = await moreVmsRefusal((body.replicas ?? 1) - 1, { orgId: auth.orgId, cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null });
+    if (no) return c.json(no.body, no.status);
 
     // Per-org live-app quota.
     if (auth.role !== 'admin') {
@@ -743,7 +774,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         releaseCmd: body.release_cmd ?? null,
         autoDeploy: body.auto_deploy ?? true,
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
-        region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes),
+        region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes), replicas: body.replicas ?? 1,
         ...access,
         state: 'created', createdBy: auth.userId ?? null,
       }, source ? { by: auth, createdBy: auth.userId ?? null } : null);
@@ -860,14 +891,18 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id: cid, deleted: true });
   })
 
-  // Repo picker: list what this connection can reach.
+  // Repo picker: what this connection can reach, a page at a time. `q` keeps the names that hold it.
   .get('/connections/:cid/repos', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     const cid = c.req.param('cid');
     const [conn] = await db.select().from(gitConnections).where(and(eq(gitConnections.id, cid), orgScope(auth, gitConnections), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
     if (!conn) return c.json({ error: 'connection not found' }, 404);
-    try { return c.json({ repos: await connectionRepos(conn) }); }
+    const ask = z.object({ q: z.string().trim().optional(), cursor: z.coerce.number().int().min(1).max(100_000).optional() }).parse(c.req.query());
+    try {
+      const { repos, next } = await connectionRepos(conn, ask);
+      return c.json({ repos, next_cursor: next && String(next) });
+    }
     catch (e: any) { return c.json({ error: `could not list repos: ${String(e?.message ?? e)}`, code: 'github_error' }, 502); }
   })
 
@@ -901,7 +936,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // A push deploys the app's mounts: the secret also needs the scope to mount them.
     const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);
     const [view] = await viewsOf([app], deployments);
-    return c.json({ ...view!, git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook });
+    // The VMs that serve it: /v1/apps/:id/vms/<one of these ids>/exec and /logs.
+    return c.json({ ...view!, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook });
   })
 
   // PATCH: edit the app. Anything a release is made from queues one, which
@@ -916,7 +952,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const merge = body.env_mode === 'merge';
     const volumes = body.volumes !== undefined ? await appVolumes(auth, parseAppVolumes(body.volumes)) : undefined;
     // Made to the app as it then is: two people each adding a variable both keep theirs.
-    let slept = false;
+    let slept = false, resized: string | null = null;
     const done = await act(found.id, async (x) => {
       const { app } = x;
       const source = body.source && sealSource(body.source, app.source);
@@ -927,6 +963,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const access = accessEdit(app, body);
       // Only the access was sent, and it is what the app has.
       if (!access && Object.keys(body).every((k) => k === 'access_mode' || k === 'access_secret')) return { d: null, access };
+      const no = await moreVmsRefusal((body.replicas ?? app.replicas) - app.replicas, {
+        orgId: app.orgId, cpu: body.cpu === undefined ? app.cpu : body.cpu, ramMb: body.ram_mb === undefined ? app.ramMb : body.ram_mb, diskGb: body.disk_gb === undefined ? app.diskGb : body.disk_gb,
+      });
+      if (no) return c.json(no.body, no.status);
       // A new source is checked before it is saved, as on create.
       if (moved) { notStoppedSince(found, app); await x.commitOf(source); }
       await x.save({
@@ -941,6 +981,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}),
         ...(volumes !== undefined ? { volumes } : {}),
         ...(body.sleep_after_minutes !== undefined ? { sleepAfterMinutes: sleepIn(body.sleep_after_minutes) } : {}),
+        ...(body.replicas !== undefined ? { replicas: body.replicas } : {}),
         ...(body.build_env !== undefined ? { buildEnv: merge ? patchEnv(app.buildEnv, body.build_env) : editEnv(app.buildEnv, body.build_env) } : {}),
         ...(body.runtime_env !== undefined ? { runtimeEnv: merge ? patchEnv(app.runtimeEnv, body.runtime_env) : editEnv(app.runtimeEnv, body.runtime_env) } : {}),
         // Choosing it yourself ends a rollback's pause, either way.
@@ -950,6 +991,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Deploys on push back on: a push mounts the app's volumes.
       const refused = autoDeploys(x.app) && !autoDeploys(app) && volumeScopeRefusal(auth, x.app.volumes);
       if (refused) throw refused;
+      if (x.app.replicas !== app.replicas && !x.app.stoppedAt && x.app.currentSandboxId) resized = x.app.currentDeploymentId;
       // The live VM is given the policy after this, in place. Always on from now, it must also be up: no
       // visit will wake it. The owner asked for that, so it is not one of the monitor's recoveries, which run out.
       slept = sleepMinutesOf(app) !== sleepMinutesOf(x.app) && !x.app.stoppedAt && !!x.app.currentSandboxId;
@@ -968,6 +1010,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (access) accessChanged(found, APP_ACCESS_CHANGED);
     await audit(auth, 'app.update', found.id, c);
     if (slept) { await carryOut(found.id); await refreshAppState(found.id); }
+    // The deploy worker adds them, or lets those too many finish what they have.
+    if (resized) await makeDue(resized);
     if (!d) return c.json({ ...await currentView(found.id), redeploy_queued: false });
     if (c.req.query('wait_for_state') === 'live') {
       const end = await waitForEnd(d.id);
@@ -1250,81 +1294,136 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const range = c.req.query('range') ?? '1h';
     if (range !== '1h' && range !== '24h') return c.json({ error: 'range must be 1h or 24h', code: 'bad_request' }, 400);
     const [rt] = await db.select({ points: appRuntime.metrics }).from(appRuntime).where(eq(appRuntime.appId, app.id)).limit(1);
-    const [vm] = app.currentSandboxId
-      ? await db.select({ state: sandboxes.state, metadata: sandboxes.metadata, ramMb: sandboxes.ramMb }).from(sandboxes).where(eq(sandboxes.id, app.currentSandboxId)).limit(1) : [];
+    const vms = await servingVms(app), up = vms.filter((v) => v.state === 'running');
+    const of = (up.length ? up : vms).map((v) => v.id);
+    const sizes = of.length ? await db.select({ state: sandboxes.state, metadata: sandboxes.metadata, ramMb: sandboxes.ramMb }).from(sandboxes).where(inArray(sandboxes.id, of)).limit(of.length) : [];
     return c.json({
       points: metricPoints(rt?.points ?? [], range, Math.floor(Date.now() / 1000)),
-      // The ceiling mem_mb is measured against, as the host reports it; the VM's size until it has.
-      mem_limit_mb: (vm ? liveUtil(vm)?.mem_limit_mb : null) ?? vm?.ramMb ?? null,
+      // The ceiling mem_mb is measured against, over the VMs that run now, as their hosts report it; a VM's size until its has.
+      mem_limit_mb: sizes.length ? sizes.reduce((sum, vm) => sum + (liveUtil(vm)?.mem_limit_mb ?? vm.ramMb), 0) : null,
+      vms: up.length,
     });
   })
 
-  // Best-effort log tail from inside the guest.
-  .get('/:id/logs', async (c) => {
-    const g = gate(c); if (g) return g;
-    const { app } = await loadApp(c);
-    if (!app) return c.json({ error: 'app not found' }, 404);
-    if (!app.currentSandboxId) return c.json(await noVm(app), 409);
-    const state = await liveVmState(app.currentSandboxId);
-    if (state === 'stopped' && !app.stoppedAt && sleepMinutesOf(app) > 0) return c.json({ error: 'the app is sleeping', code: 'not_running', state: 'sleeping' }, 409);
-    if (state !== 'running') return c.json({ error: app.stoppedAt ? 'the app is stopped' : `the app's VM is ${state}`, code: 'not_running', state }, 409);
-    const lines = Math.min(Math.max(parseInt(c.req.query('lines') ?? '200') || 200, 1), 2000);
-    const { execInvm } = await import('../invmAgent');
-    try {
-      const r = await execInvm(app.currentSandboxId, ['sh', '-c', `tail -n ${lines} /var/log/pt-app.log 2>/dev/null || true`], 15000);
-      return c.json({ logs: withoutSecrets(String((r as any)?.stdout ?? ''), app, await liveRelease(app)), exit_code: (r as any)?.exit_code });
-    } catch (e: any) {
-      return c.json({ error: 'log fetch failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
-    }
-  })
+  // Best-effort log tail from inside the guest: of a healthy VM, or of the one that is named. That is an address of its
+  // own, not a parameter: a control plane that knows no `vms` then refuses it, where it would pass over a parameter.
+  .get('/:id/logs', (c) => appLogs(c))
+  .get('/:id/vms/:vm/logs', (c) => appLogs(c, c.req.param('vm')))
+  // One command in the live VM, answered when it ends. Not retried: the command may have run. The audit row names the
+  // app only, never the command or env.
+  .post('/:id/exec', (c) => appExec(c))
+  .post('/:id/vms/:vm/exec', (c) => appExec(c, c.req.param('vm')));
 
-  // One command in the live VM, answered when it ends. Not retried: the command
-  // may have run. The audit row names the app only, never the command or env.
-  .post('/:id/exec', async (c) => {
-    const g = gate(c); if (g) return g;
-    const { app, auth } = await loadApp(c);
+const ASK_THE_VM = { error: 'to choose a VM, ask it: /v1/apps/{id}/vms/{vm}/exec or /v1/apps/{id}/vms/{vm}/logs', code: 'bad_request' };
+
+type Chosen = { app: AppRow; live: DeploymentRow | null; vm: ServingVm; others: number };
+/**
+ * The VM of an app to use now: the app, its release and what serves are read here, and belong together. A request can
+ * have waited since the app was found, for its body, and another release have gone live. The app is read where apps are
+ * written: a region's own copy can still name the release before, whose VM is on its way out. A Response = none, and why.
+ */
+async function vmNow(c: any, appId: string, named?: string): Promise<Chosen | Response> {
+  for (let tries = 5; tries; tries--) {
+    const [app] = await dbGlobal.select().from(apps).where(and(eq(apps.id, appId), isNull(apps.deletedAt))).limit(1);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    if (Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'apps', 'write')) {
-      return c.json({ error: 'insufficient scope', code: 'insufficient_scope', required: 'apps:write' }, 403);
-    }
-    const body = ExecBody.parse(await c.req.json());
     // What the owner asked for, not what the VM has got to: a stop is written before its VM is down.
     if (app.stoppedAt) return c.json({ error: 'the app is stopped', code: 'not_running', state: 'stopped' }, 409);
     if (!app.currentSandboxId) return c.json(await noVm(app), 409);
+    const live = await liveRelease(app), vms = await servingVms(app), vm = chooseVm(vms, app, named);
+    const [now] = await dbGlobal.select({ d: apps.currentDeploymentId }).from(apps).where(eq(apps.id, app.id)).limit(1);
+    if (now?.d !== app.currentDeploymentId) continue;
+    if (vm) return { app, live, vm, others: vms.length - 1 };
+    if (vms.length) return c.json(noSuchVm(vms), 404);
+    // The app's row names a release none of whose VMs serves: they are about to, or are being replaced.
+    await Bun.sleep(50);
+  }
+  return c.json({ error: 'which VMs serve the app is changing; try again in a moment', code: 'app_moving' }, 409);
+}
+/** Its VM is not running: what the app's owner is told. */
+const notRunning = (c: any, app: AppRow, state: string | null) => (state === 'stopped' && sleepMinutesOf(app) > 0
+  ? c.json({ error: 'the app is sleeping', code: 'not_running', state: 'sleeping' }, 409)
+  : c.json({ error: `the app's VM is ${state}`, code: 'not_running', state }, 409));
+
+async function appLogs(c: any, named?: string): Promise<Response> {
+  const g = gate(c); if (g) return g;
+  if (c.req.query('vm') !== undefined) return c.json(ASK_THE_VM, 400);
+  const { app: found } = await loadApp(c);
+  if (!found) return c.json({ error: 'app not found' }, 404);
+  const at = await vmNow(c, found.id, named);
+  if (at instanceof Response) return at;
+  const { app, live, vm, others } = at;
+  if (vm.state !== 'running') return notRunning(c, app, vm.state);
+  const lines = Math.min(Math.max(parseInt(c.req.query('lines') ?? '200') || 200, 1), 2000);
+  const { execInvm } = await import('../invmAgent');
+  try {
+    const r = await execInvm(vm.id, ['sh', '-c', `tail -n ${lines} /var/log/pt-app.log 2>/dev/null || true`], 15000);
+    return c.json({ logs: withoutSecrets(String((r as any)?.stdout ?? ''), app, live), exit_code: (r as any)?.exit_code, vm: vm.id, other_vms: others });
+  } catch (e: any) {
+    return c.json({ error: 'log fetch failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
+  }
+}
+
+async function appExec(c: any, named?: string): Promise<Response> {
+  const g = gate(c); if (g) return g;
+  const { app: found, auth } = await loadApp(c);
+  if (!found) return c.json({ error: 'app not found' }, 404);
+  if (Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'apps', 'write')) {
+    return c.json({ error: 'insufficient scope', code: 'insufficient_scope', required: 'apps:write' }, 403);
+  }
+  const body = ExecBody.parse(await c.req.json());
+  if (body.vm !== undefined || c.req.query('vm') !== undefined) return c.json(ASK_THE_VM, 400);
+  let at: Chosen;
+  for (let tries = 5; ; tries--) {
+    if (!tries) return c.json({ error: 'the app was given one release after another meanwhile, and nothing was run; try again', code: 'app_moving' }, 409);
+    const chosen = await vmNow(c, found.id, named);
+    if (chosen instanceof Response) return chosen;
+    at = chosen;
+    const { app, live, vm } = at;
     // A command reaches the files of what the live release mounts.
-    const live = Array.isArray(auth.scopes) ? await liveRelease(app) : null;
-    const refused = live && volumeScopeRefusal(auth, releaseConfig(live, app).volumes);
-    if (refused) return c.json(refused.body, refused.status);
-    // Its VM is found running and its idle time starts again in one write, so it cannot fall asleep before the
-    // command starts. While the command runs, execInvm writes it again every 30 s; the shortest sleep is a minute.
+    if (Array.isArray(auth.scopes)) {
+      if (!live) return c.json({ error: 'the app\'s live release is not known, so neither is what this key may do in its VM', code: 'not_running' }, 409);
+      const refused = volumeScopeRefusal(auth, releaseConfig(live, app).volumes);
+      if (refused) return c.json(refused.body, refused.status);
+    }
+    // Its VM is found running, and serving that same release, and its idle time starts again in one write, so it cannot
+    // fall asleep before the command starts. While the command runs, execInvm writes it again every 30 s; the shortest
+    // sleep is a minute. Where apps are written in another database, that part is asked there, right after.
     const [awake] = await db.update(sandboxes).set({ lastActivityAt: sqlExpr`now()` })
-      .where(and(eq(sandboxes.id, app.currentSandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
-    if (!awake) {
-      const state = await liveVmState(app.currentSandboxId);
-      if (state === 'stopped' && sleepMinutesOf(app) > 0) return c.json({ error: 'the app is sleeping', code: 'not_running', state: 'sleeping' }, 409);
-      return c.json({ error: `the app's VM is ${state}`, code: 'not_running', state }, 409);
+      .where(and(eq(sandboxes.id, vm.id), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt),
+        GLOBAL_DB_IS_SEPARATE ? undefined : sqlExpr`EXISTS (SELECT 1 FROM ${apps} WHERE ${and(eq(apps.id, app.id), isNull(apps.deletedAt), isNull(apps.stoppedAt), sqlExpr`${apps.currentDeploymentId} IS NOT DISTINCT FROM ${app.currentDeploymentId}`, servesApp(sqlExpr`${vm.id}`))})`)).returning({ id: sandboxes.id });
+    if (awake && !GLOBAL_DB_IS_SEPARATE) break;
+    if (awake) {
+      const still = await vmNow(c, found.id, vm.id);
+      if (!(still instanceof Response) && still.app.currentDeploymentId === app.currentDeploymentId) break;
+      continue;
     }
-    await audit(auth, 'app.exec', app.id, c);
-    const { execInvm } = await import('../invmAgent');
-    const start = Date.now();
-    let r: Awaited<ReturnType<typeof execInvm>>;
-    try {
-      r = await execInvm(app.currentSandboxId, execArgv(body.cmd, body.cwd, body.env), body.timeout_ms);
-    } catch (e: any) {
-      // The command ran and its output is over the reply cap: a typed 413, as sandbox /exec answers.
-      if (isRpcReplyTooLarge(e)) return c.json(execOutputTooLarge(e?.maxBytes), 413);
-      return c.json({ error: 'exec failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
-    }
-    const out = capUtf8(String(r.stdout ?? '')), err = capUtf8(String(r.stderr ?? ''));
-    return c.json({
-      exit_code: typeof r.exit_code === 'number' ? r.exit_code : -1,
-      stdout: out.text, stderr: err.text,
-      duration_ms: Date.now() - start,
-      truncated: out.cut || err.cut,
-      // The guest's own word when the command did not run or did not end: "timeout", or why it could not start.
-      ...(r.ok === false ? { timed_out: r.error === 'timeout', error: r.error ?? 'the command failed' } : {}),
-    });
+    const state = await liveVmState(vm.id);
+    if (state !== 'running') return notRunning(c, app, state);
+    // It runs, and is this app's no more: look again at what is.
+  }
+  const { app, vm, others } = at;
+  await audit(auth, 'app.exec', app.id, c);
+  const { execInvm } = await import('../invmAgent');
+  const start = Date.now();
+  let r: Awaited<ReturnType<typeof execInvm>>;
+  try {
+    r = await execInvm(vm.id, execArgv(body.cmd, body.cwd, body.env), body.timeout_ms);
+  } catch (e: any) {
+    // The command ran and its output is over the reply cap: a typed 413, as sandbox /exec answers.
+    if (isRpcReplyTooLarge(e)) return c.json(execOutputTooLarge(e?.maxBytes), 413);
+    return c.json({ error: 'exec failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
+  }
+  const out = capUtf8(String(r.stdout ?? '')), err = capUtf8(String(r.stderr ?? ''));
+  return c.json({
+    exit_code: typeof r.exit_code === 'number' ? r.exit_code : -1,
+    stdout: out.text, stderr: err.text,
+    duration_ms: Date.now() - start,
+    truncated: out.cut || err.cut,
+    vm: vm.id, other_vms: others,
+    // The guest's own word when the command did not run or did not end: "timeout", or why it could not start.
+    ...(r.ok === false ? { timed_out: r.error === 'timeout', error: r.error ?? 'the command failed' } : {}),
   });
+}
 
 /** One writer at a time on a hostname's rows, across apps, orgs and control planes. */
 const lockHostname = (hostname: string) => sqlExpr`SELECT pg_advisory_xact_lock(hashtext(${`app-domain:${hostname}`}))`;
@@ -1374,6 +1473,9 @@ async function loadRelease(c: any): Promise<{ app?: AppRow; d?: DeploymentRow; a
 
 /** A release's whole log, as the worker kept it. */
 const buildLogOf = async (d: DeploymentRow): Promise<string> => logText(await readLog(d.id));
+
+/** The caller named a VM that is not one of those that serve the app now. */
+const noSuchVm = (vms: ServingVm[]) => ({ error: 'no VM of this app that serves it now has this id', code: 'vm_not_found', vms: vms.map((v) => v.id) });
 
 /** What the live VM printed. Nothing keeps that, so its secrets, the release's and the app's as they are now, are taken out here. */
 function withoutSecrets(text: string, app: AppRow, live: DeploymentRow | null): string {

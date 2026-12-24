@@ -64,7 +64,7 @@ import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platfo
 import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
 import { ROUTES_BY_HOSTNAME, ROUTES_BY_SLUG } from './apps/routeSql';
-import { eligible, pick } from './apps/spread';
+import { eligible, isShunned, pick, shun } from './apps/spread';
 import { APP_ACCESS_CHANGED, APP_DELETED, APP_TOKEN_HEADER, accessRule, appAccessOf, checkAppAccess, stripAccessCookies, type AppAccess } from './apps/access';
 import { appRouteKey, cacheRoute, forgetAppRoute, forgetPreviewRoute, forgetRouteKey, forgottenSince, routeCache, routeQueries, routeReadSeq, routeShortId, routeShortIds, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
@@ -178,7 +178,7 @@ function edgeHostForApp(route: RouteRow): string {
 // registered. Returns null when the app/slug is unknown or has no live VM yet.
 // A static release has no VM: its route carries `staticSite` and is served here
 // (apps/siteServe.ts), never sent to an edge.
-async function lookupAppRoute(slug: string, missKey?: string): Promise<RouteRow | null> {
+async function lookupAppRoute(slug: string, missKey?: string, not?: string): Promise<RouteRow | null> {
   // flags.apps_enabled (and the org's grant) gate routing too, not
   // only the /v1/apps API: an app created while the feature was on kept
   // serving its slug after it was turned off (review 2026-11-16). Off, an app
@@ -188,11 +188,17 @@ async function lookupAppRoute(slug: string, missKey?: string): Promise<RouteRow 
   const c = routeCache.get(key);
   const row: RouteRow | null = c && c.until > Date.now() ? c.row : await budgetedRouteQuery(key, missKey, () => queryAppRoute(slug, key, c));
   if (!row || !appsEnabled(row.orgId)) return null;
-  return oneOf(row);
+  return oneOf(row, not);
 }
 
 /** The VM of an app a request goes to: the only one, or one of several. */
-const oneOf = (row: RouteRow): RouteRow => (row.vms ? pick(row.vms, openTo) : row);
+function oneOf(row: RouteRow, not?: string): RouteRow {
+  if (!row.vms) return row;
+  // Not the one this request could not reach, nor one this process just could not, while there is another.
+  const others = row.vms.filter((v) => v.sbxId !== not);
+  const reached = others.filter((v) => !isShunned(v.sbxId));
+  return pick(reached.length ? reached : others.length ? others : row.vms, openTo);
+}
 
 async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | undefined, again = 3): Promise<RouteQueryResult> {
   const now = Date.now();
@@ -274,7 +280,8 @@ const appVisitOf = (r: any) => ({
 /** One route for the VMs that serve an app: to the only one, or to each it may choose from; null for none. */
 function overVms(all: (RouteRow & { well: boolean })[]): RouteRow | null {
   const vms = eligible(all);
-  return vms.length > 1 ? { ...vms[0]!, vms } : vms[0] ?? null;
+  const each = vms.length > 1 ? vms.map((v) => ({ ...v, among: vms.length })) : vms;
+  return each.length > 1 ? { ...each[0]!, vms: each } : each[0] ?? null;
 }
 
 // A VM as an app serves from it: one fixed port, public (apps are public by
@@ -333,12 +340,12 @@ const customKey = (hostname: string) => 'custom:' + hostname;
  */
 const domainReads = makeTurnstile({ atOnce: 2, waiting: 64, waitMs: 1000 });
 
-async function lookupCustomDomainRoute(hostname: string, missKey?: string): Promise<RouteRow | null> {
+async function lookupCustomDomainRoute(hostname: string, missKey?: string, not?: string): Promise<RouteRow | null> {
   if (!cfgBool(K.APPS_ENABLED)) return null;
   const key = customKey(hostname);
   const c = routeCache.get(key);
   const row = c && c.until > Date.now() ? c.row : await budgetedRouteQuery(key, missKey, () => queryCustomDomainRoute(hostname, key));
-  return row && appsEnabled(row.orgId) ? oneOf(row) : null;
+  return row && appsEnabled(row.orgId) ? oneOf(row, not) : null;
 }
 
 /**
@@ -428,8 +435,8 @@ function appTargetOf(hostHeader: string): AppTarget | null {
   const custom = customDomainOf(hostHeader);
   return custom ? { custom } : null;
 }
-const lookupAppTarget = (t: AppTarget, missKey?: string): Promise<RouteRow | null> =>
-  t.custom !== undefined ? lookupCustomDomainRoute(t.custom, missKey) : lookupAppRoute(t.slug, missKey);
+const lookupAppTarget = (t: AppTarget, missKey?: string, not?: string): Promise<RouteRow | null> =>
+  t.custom !== undefined ? lookupCustomDomainRoute(t.custom, missKey, not) : lookupAppRoute(t.slug, missKey, not);
 
 export type AppProbe =
   /** The app answered with this HTTP status. */
@@ -532,6 +539,8 @@ type RouteRow = {
   appAccess?: AppAccess;
   /** App routes: the VMs one of which each request goes to, when there is more than one (lookupAppRoute). */
   vms?: RouteRow[];
+  /** App routes: how many VMs this one was picked from; absent for the only one. */
+  among?: number;
   /** Custom-domain routes: the hostname. Its sockets are held to it as well as to the app's rule. */
   customHost?: string;
   /** App routes: the live release is a static site, served by this process (no VM, no edge). */
@@ -1663,7 +1672,9 @@ export async function prepareSandboxProxyUpstream(data: SandboxProxyWSData, sign
     console.log(`[sbx-proxy-ws] ${data.sbxId}: edge refused the upgrade before the 101: ${e?.message ?? e}`);
     // A refusal the edge decided is relayed as itself; anything else is the edge being unreachable.
     const relay = status === 403 || status === 404 || status === 410 || status === 429 || status === 503;
-    // (A 502 here is also how the edge tells of an app that refused the socket, so it stays one.)
+    // The client's next try goes to another VM of the app. (A 502 here is also how the edge tells of an app that refused
+    // the socket, so it stays one, and says nothing of the VM.)
+    if (data.appId !== undefined && (status === undefined || status === 404 || status === 503)) shun(data.sbxId);
     if (data.appId !== undefined && status === 404) return { ok: false, response: appVmGone('edge-refused-upgrade') };
     return { ok: false, response: notFound(relay ? 'edge-refused-upgrade' : 'upstream-websocket-unavailable', relay ? status : 502) };
   }
@@ -1896,7 +1907,23 @@ export const PROXY_RESPONSE_HEAD_TIMEOUT_S = 150;
  */
 export const PROXY_UPSTREAM_IDLE_MS = 110_000;
 
-export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void): Promise<Response> {
+/**
+ * How long a host may take to accept a connection for an app that has another
+ * VM to send the request to. An app with one VM waits as long as the kernel
+ * does (about 75 s): there is nowhere else to go, and a shorter timer only
+ * turned slow answers into failures (forwardOverTcp).
+ */
+export const APP_CONNECT_MS = 2_000;
+
+/** Nothing changes when a request like this is made twice, and there is no body to send again: a GET may announce one. */
+const repeatable = (req: Request) => (req.method === 'GET' || req.method === 'HEAD') && !req.body
+  && !Number(req.headers.get('content-length') ?? 0) && !req.headers.has('transfer-encoding');
+
+/** The VM of an app that did not answer a request, and what the request is answered when there is no other to send it to. */
+type Tried = { sbxId: string; appId: string; orgId: string; answer: () => Response; dropAuthorization: boolean };
+
+/** `tried`: this request goes to another VM of the same app. Once. */
+export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void, tried?: Tried): Promise<Response> {
   const marks: { start: number; route?: number; denial?: number; hint?: number; dial?: number; connected?: number; headers?: number } = { start: performance.now() };
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
@@ -1908,12 +1935,17 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   let route: RouteRow | null;
   try {
     const missKey = previewMissKey(clientKey);
-    route = appHost ? await lookupAppTarget(appHost, missKey) : await lookupRoute(parsed!.shortId, { missKey });
+    route = appHost ? await lookupAppTarget(appHost, missKey, tried?.sbxId) : await lookupRoute(parsed!.shortId, { missKey });
   } catch (e) {
     if (!(e instanceof RouteUnavailableError)) throw e;
     return routeUnavailable(e);
   }
   marks.route = performance.now();
+  // The name was looked up again, and may be another app's by now: this request was let in to the first one. Or the app has no other VM left.
+  if (tried && (!route || route.sbxId === tried.sbxId || route.orgId !== tried.orgId || route.appAccess?.appId !== tried.appId)) {
+    void req.body?.cancel().catch(() => {});
+    return tried.answer();
+  }
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
   // An app's own gate (apps/access.ts), before the route is signed or the host
   // dialled: a visitor turned away here never reaches, wakes or bills the app.
@@ -1973,7 +2005,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     // here keeps it safe even if EDGE_HINT_SECRET were ever unset.)
     if (lk === 'x-pt-route' || lk === 'x-pt-route-sig') continue;
     // An app's gate credentials are for this hop, not for the app.
-    if (lk === APP_TOKEN_HEADER || (lk === 'authorization' && access.dropAuthorization)) continue;
+    if (lk === APP_TOKEN_HEADER || (lk === 'authorization' && (access.dropAuthorization || tried?.dropAuthorization))) continue;
     // The dashboard session is Domain=.platinum.dev, so a signed-in browser sends
     // it to every preview, and the guest is whoever owns the sandbox: forwarding
     // it handed any tenant the session of anyone who opened their link (C1,
@@ -2081,6 +2113,8 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   }
   const timing: { connectedAt?: number } = {};
   const sbxId = route.sbxId;
+  const among = (route.among ?? 1) > 1;
+  const appId = route.appAccess?.appId, orgId = route.orgId;
   marks.dial = performance.now();
   // Bun's idle timer on the client's connection would end the wait for the
   // response head at 61 s (PROXY_RESPONSE_HEAD_TIMEOUT_S). An open response body
@@ -2104,19 +2138,37 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
       signal,
       idle: suspendIdleTimeout && { suspend: suspendIdleTimeout, upstreamIdleMs: PROXY_UPSTREAM_IDLE_MS },
       timing,
+      ...(among && appId !== undefined && tried === undefined ? { connectMs: APP_CONNECT_MS } : {}),
     });
     marks.headers = performance.now();
     marks.connected = timing.connectedAt;
     if (marks.headers - marks.start > PROXY_SLOW_LOG_MS) console.warn(proxySlowLine(route.sbxId, route.publicIp!, marks, `status=${res.status}`));
     edgeFailureWatch.note(route.publicIp!, route.sbxId, classifyEdgeResponse(res.status, res.headers, marks.headers - marks.dial));
     const verdict = res.headers.get(EDGE_VERDICT_HEADER) ?? '';
-    if (route.appAccess && APP_VM_GONE.has(verdict)) { void res.body?.cancel().catch(() => {}); return appVmGone(verdict); }
+    const gone = route.appAccess !== undefined && APP_VM_GONE.has(verdict);
+    if (among && appId !== undefined && res.status !== 499 && (timing.connectedAt === undefined || gone)) {
+      // Its host could not reach it, or this process not its host. The next requests go elsewhere, and this one too
+      // if it may be sent again: the VM may have acted on it before its host knew.
+      shun(sbxId);
+      if (gone && tried === undefined && repeatable(req)) {
+        void res.body?.cancel().catch(() => {});
+        reservation.release();
+        return await proxySandboxRequest(req, signal, suspendIdleTimeout, holdServerTimeout, { sbxId, appId, orgId, answer: () => appVmGone(verdict), dropAuthorization: access.dropAuthorization });
+      }
+    }
+    if (gone) { void res.body?.cancel().catch(() => {}); return appVmGone(verdict); }
     return res;
   } catch (e) {
     marks.connected = timing.connectedAt;
     if (performance.now() - marks.start > PROXY_SLOW_LOG_MS) console.warn(proxySlowLine(route.sbxId, route.publicIp!, marks, `error=${(e as Error)?.message ?? e}`));
     edgeFailureWatch.note(route.publicIp!, route.sbxId, 'failed');
     releaseTransfer();
+    if (e instanceof NotConnected && appId !== undefined) {
+      // Nothing was sent, and the body was not read.
+      shun(sbxId);
+      reservation.release();
+      return await proxySandboxRequest(req, signal, suspendIdleTimeout, holdServerTimeout, { sbxId, appId, orgId, answer: () => notFound(e.message, e.status), dropAuthorization: access.dropAuthorization || !!tried?.dropAuthorization });
+    }
     throw e;
   } finally {
     reservation.release();
@@ -2160,6 +2212,9 @@ type ProxyIdleControl = {
   upstreamIdleMs: number;
   clientStallMs?: number;
 };
+
+/** A forward given `connectMs` never got a connection it could write to. `message` and `status`: what it would have answered without that. */
+export class NotConnected extends Error { constructor(reason: string, readonly status: number) { super(reason); } }
 
 /**
  * Forward one already-serialized HTTP/1.1 request over a raw TCP socket to the
@@ -2211,6 +2266,11 @@ export function forwardOverTcp(opts: {
   /** Stamped with performance.now() when the connection to the edge is ready to write (TLS: verified). */
   timing?: { connectedAt?: number };
   /**
+   * The caller has somewhere else to send this. A connection not ready to write after this long, or refused, throws
+   * NotConnected: nothing was sent, and the request body is as it was given. What happens after that is as without it.
+   */
+  connectMs?: number;
+  /**
    * TLS to the edge's pinned certificate (edgeTls.ts). Nothing is written until the handshake
    * verified it; one that does not verify is a 502 `edge-tls-unverified`, never a retry in clear.
    */
@@ -2249,7 +2309,8 @@ export function forwardOverTcp(opts: {
   let uploadPumpRunning = false;
   let requestEndRead = !requestReader;
   let uploadFinished = false;
-  return new Promise<Response>((resolve) => {
+  return new Promise<Response>((resolve, reject) => {
+    let connected = false;
     // The response head accumulates in a buffer that grows by doubling, and the
     // CRLFCRLF search resumes where the last read's search stopped (as the host
     // edge does, apps/edge/src/rawHttpForward.ts). Each socket read used to copy
@@ -2318,6 +2379,20 @@ export function forwardOverTcp(opts: {
     };
     // Every terminal failure: settle whatever exists, then drop the socket.
     const fail = (reason: string, status: number, error: unknown = new Error(reason)) => {
+      if (opts.connectMs !== undefined && !connected && status !== 499 && !resolved) {
+        dead = true;
+        resolved = true;
+        cleanup();
+        clearTimeout(connectTimer);
+        uploadFinished = true;
+        uploadWriter = undefined;
+        requestReader?.releaseLock();
+        releaseRequestBytes();
+        reject(new NotConnected(reason, status));
+        closeSocket(true);
+        finishForward(true);
+        return;
+      }
       dead = true;
       cleanup();
       cancelRequestUpload(error);
@@ -2611,6 +2686,9 @@ export function forwardOverTcp(opts: {
     // a sync Socket or an async Promise in any given build.
     // A TLS leg that is not verified EDGE_TLS_HANDSHAKE_TIMEOUT_MS after the dial (a dropped SYN,
     // a peer that never answers the ClientHello) fails, counted, rather than holding the request.
+    const connectTimer: ReturnType<typeof setTimeout> | undefined = opts.connectMs === undefined ? undefined
+      : setTimeout(() => { if (!connected && !dead) fail('upstream-connect-timeout', 504); }, opts.connectMs);
+    const ready = () => { connected = true; clearTimeout(connectTimer); if (opts.timing) opts.timing.connectedAt = performance.now(); };
     let tlsDone = false;
     const tlsTimer: ReturnType<typeof setTimeout> | undefined = opts.tls ? setTimeout(() => {
       if (dead || tlsDone) return;
@@ -2629,7 +2707,7 @@ export function forwardOverTcp(opts: {
             if (dead) { try { s.end(); } catch {} }
             return;
           }
-          if (opts.timing) opts.timing.connectedAt = performance.now();
+          ready();
           // Aborted while the SYN was still outstanding: Bun.connect can't be
           // cancelled, so the socket arrives after we are already dead.
           if (dead) { try { s.end(); } catch {} return; }
@@ -2653,7 +2731,7 @@ export function forwardOverTcp(opts: {
             noteEdgeTlsFailure(hostname, port, unverified ? 'unverified' : 'failed', unverified ? (e as EdgeTlsUnverified).code : e.message);
             return fail(unverified ? 'edge-tls-unverified' : 'edge-tls-handshake-failed', 502, e);
           }
-          if (opts.timing) opts.timing.connectedAt = performance.now();
+          ready();
           void pumpUpload(s);
         },
         drain(s) {
@@ -2689,6 +2767,7 @@ export function forwardOverTcp(opts: {
         },
         close() {
           clearTimeout(tlsTimer);
+          if (opts.connectMs !== undefined && !connected && !dead) return fail('upstream-connect-failed', 502);
           cleanup();
           cancelRequestUpload(new Error('upstream socket closed'));
           if (body === 'open') {

@@ -12,7 +12,7 @@
 import { dbControl as db } from './db/client';
 import { hosts } from './db/schema';
 import { sql } from 'drizzle-orm';
-import { probeHostProxy, lastHostProbeError, usingPublicPath } from './invmAgent';
+import { dialsPublic, probeHostProxy, lastHostProbeError, usingPublicPath } from './invmAgent';
 import { recordHostEvent } from './hostEvents';
 import { isKnownDatacenter } from './regions';
 import { regionScope } from './regionSql';
@@ -505,10 +505,13 @@ async function probeAllHosts(): Promise<void> {
     const write = proxyReachableWrite(reachable, h.prev, reprobing.has(h.id));
     // Which address answered, for every CP process's RPC lookup (invmAgent
     // cacheProxyRow): 'public' only while the private path is down.
+    // A leader that dials public (PT_VSOCK_DIAL_PUBLIC) never probed the private path: it leaves proxy_via as the
+    // region's private-network nodes last found it.
     const via = reachable && usingPublicPath(h.public_ip) ? 'public' : null;
+    const viaSet = dialsPublic() ? sql`` : sql`, proxy_via = ${via}`;
     // Dedicated CP-owned columns — never touched by the heartbeat's metadata write.
     await db.execute(sql`
-      UPDATE ${hosts} SET ${write === null ? sql`` : sql`proxy_reachable = ${write}, `}proxy_checked_at = now(), proxy_via = ${via} WHERE id = ${h.id}
+      UPDATE ${hosts} SET ${write === null ? sql`` : sql`proxy_reachable = ${write}, `}proxy_checked_at = now()${viaSet} WHERE id = ${h.id}
     `).catch((e: any) => console.warn(`[host-health] update ${h.id}: ${e?.message ?? e}`));
     if (!reachable) reprobeSoon(h);
     // Loud on a CONFIRMED outage, and on its recovery — not on a single missed

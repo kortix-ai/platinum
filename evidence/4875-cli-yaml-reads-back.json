@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-yaml-reads-back",
+  "pr": 4875,
+  "commit": "72f55e4e6400ab873e2b3cab4c606cde4aba1c64",
+  "claim": "-o yaml reads back as the values of -o json: 92 of 92 for the key scopes on Dev. The CLI before it wrote YAML there that does not parse.",
+  "metrics": [
+    {
+      "name": "values of GET /v1/auth/scopes that -o yaml read back the same as -o json",
+      "unit": "values",
+      "before": 0,
+      "after": 92,
+      "n": 92,
+      "where": "dev",
+      "source": "cli_yaml_values_same of cli.yaml_reads_back, run 20261223T112050-ab5633; before is run 20261223T111839-64ef9b, with output.ts of main at 9c8e91062: the YAML does not parse"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_yaml.py::cli.yaml_reads_back",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.yaml_reads_back",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with output.ts of main at 9c8e91062: -o yaml does not parse as YAML"
+    },
+    {
+      "id": "packages/cli/test/yaml-output.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/yaml-output.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with output.ts of main at 9c8e91062: 0 pass, 5 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "72f55e4e6400ab873e2b3cab4c606cde4aba1c64",
+      "result": "pass",
+      "detail": "read-only: the YAML of the key scopes parsed to the same 92 values as the JSON",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.yaml_reads_back, run 20261223T112050-ab5633"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. -o json is not touched."
+}

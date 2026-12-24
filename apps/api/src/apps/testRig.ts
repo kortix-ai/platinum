@@ -45,7 +45,7 @@ export class Rig {
   /** What the host's edge answers for a VM it no longer has, whatever the hint says of it. */
   edgeSays = new Map<string, string>();
   /** Requests the edge served to a guest, newest last. */
-  seen: { sandboxId: string; path: string; host: string | null; forwardedHost: string | null; received: Record<string, string> }[] = [];
+  seen: { sandboxId: string; path: string; host: string | null; forwardedHost: string | null; received: Record<string, string>; body: string }[] = [];
   /** Every signed hint the edge was handed, newest last: may it wake the VM, and is the request activity. */
   hints: { sandboxId: string; state: string; autoResume: boolean | undefined; activity: string | null }[] = [];
   /** What each /resume the edge sent was answered, newest last. */
@@ -129,6 +129,9 @@ export class Rig {
         if (at === undefined) {
           this.buildsStarted.set(c.id, Date.now());
           this.built.set(p.templateId, { op: c.op, ...p });
+          // One organization makes every build of a test file, and past 30 the API starts one every 20 s
+          // (api/templates.ts BUILD_START_PACE; templates.buildpace.test.ts holds it): each is given back here.
+          (await import('../rateLimit')).rateRefund(`build-start:${this.org}`, 30);
           await pg`UPDATE templates SET build_logs = ${plan.log ?? `pulling ${p.image ?? p.repo}\n`} WHERE id = ${p.templateId} AND state = 'building'`;
           continue;
         }
@@ -193,7 +196,7 @@ export class Rig {
     if (plan.hang) await Bun.sleep(30_000);
     const fwd = buildForwardHeaders(req.headers, hint.publicHost ?? host, parsed, '203.0.113.9');
     // received: the headers as the control plane sent them, before this edge's own stripping.
-    this.seen.push({ sandboxId: hint.id, path: new URL(req.url).pathname, host: fwd.get('host'), forwardedHost: fwd.get('x-forwarded-host'), received: Object.fromEntries(req.headers) });
+    this.seen.push({ sandboxId: hint.id, path: new URL(req.url).pathname, host: fwd.get('host'), forwardedHost: fwd.get('x-forwarded-host'), received: Object.fromEntries(req.headers), body: req.body ? await req.text() : '' });
     // The app echoes what a WebSocket sends it.
     if (req.headers.get('upgrade') && srv.upgrade(req, { data: undefined })) return undefined as unknown as Response;
     return new Response(`sandbox ${hint.id}`, { status: plan.status ?? 200, headers: { 'x-pt-edge-served': '1' } });

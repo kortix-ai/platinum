@@ -3,8 +3,8 @@ import { armWarm, warmOptsFor } from './warmOnOpen';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
-import { ADMIN_READ_DB_MAX, BACKGROUND_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, LIVE_POLL_DB_MAX, PREWARM_READ_DB_MAX, RETENTION_DB_MAX, publishRequestPoolMax, requestLifetimeS, SPEND_GUARD_DB_MAX, STATUS_DB_MAX, SWEEP_DB_MAX, USAGE_READ_DB_MAX, VOL_LOOP_DB_MAX } from './poolSize';
-import { laneRouted, setBackgroundLane, withStatementDeadline } from './lane';
+import { ADMIN_READ_DB_MAX, BACKGROUND_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, LIVE_POLL_DB_MAX, PREWARM_READ_DB_MAX, RETENTION_DB_MAX, publishRequestPoolMax, requestLifetimeS, SPEND_GUARD_DB_MAX, STATUS_DB_MAX, SWEEP_DB_MAX, USAGE_READ_DB_MAX, VOL_LOOP_DB_MAX, controlPlaneFixedDbMax } from './poolSize';
+import { laneRouted, setBackgroundLane, warmRequestPool, withStatementDeadline } from './lane';
 import { withAcquireDeadline } from './acquireDeadline';
 import { withReadOnlyRetry } from './readOnlyRetry';
 import { inRequestScope, withBackgroundWatch } from './backgroundStatements';
@@ -73,6 +73,7 @@ async function probeServerConnLimit(): Promise<{ maxConn: number; usable: number
              current_setting('superuser_reserved_connections')::int AS reserved,
              (SELECT count(*) FROM pg_stat_activity
                WHERE application_name NOT LIKE 'platinum-cp%'
+                 AND application_name <> 'platinum-listen'
                  AND application_name <> 'platinum-cp-probe')::int AS others` as any[];
     const maxConn = Number(row?.max_conn ?? 0);
     if (!maxConn) return null;
@@ -156,7 +157,7 @@ const controlMaxRequested = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
 // (browsers/liveRelay.ts pollDb)
 // without changing the configured capacity of other
 // control loops.
-const controlBudget = controlMaxRequested + 1 + SWEEP_DB_MAX + STATUS_DB_MAX + BILLING_READ_DB_MAX + ADMIN_READ_DB_MAX + PREWARM_READ_DB_MAX + CATALOG_DB_MAX + USAGE_READ_DB_MAX + SPEND_GUARD_DB_MAX + RETENTION_DB_MAX + VOL_LOOP_DB_MAX + LIVE_POLL_DB_MAX + BACKGROUND_DB_MAX;
+const controlBudget = controlMaxRequested + controlPlaneFixedDbMax();
 let poolMax = poolRequested;
 if (_limit) {
   // Size from what is ACTUALLY free, not a percentage of the theoretical total.
@@ -375,7 +376,8 @@ export function syncBackgroundPool(on: boolean): void {
 // is never idle long enough to matter; a regional CP with one host is.
 const poolMin = Math.min(poolMax, Math.max(0, parseInt(process.env.PT_DB_POOL_MIN ?? '0') || 0));
 if (poolMin > 0) {
-  const warm = () => Promise.all(Array.from({ length: poolMin }, () => sql`select 1`)).catch(() => {});
+  // On the REQUEST pool: from outside a request the lane router would send the pings to the background lane.
+  const warm = () => warmRequestPool(sql, poolMin);
   void warm();
   setInterval(warm, (baseOpts.idle_timeout * 1000) / 2).unref();
   console.log(`[db] pool floor ${poolMin} (PT_DB_POOL_MIN) — warmed every ${baseOpts.idle_timeout / 2}s`);
@@ -402,6 +404,11 @@ if (poolMin > 0) {
 // set as the request pool (shared baseOpts so the two cannot drift) with a
 // distinct application_name so pg_stat_activity shows the split.
 const controlMax = controlMaxRequested;
+/**
+ * Every control plane holds a connection of this name, for the leader lease. `vms`: one that knows an app can have
+ * several VMs. Before that it was platinum-cp-ctl-<pid>, which is how the ones that do not are told (apps/vms.ts olderRuns).
+ */
+export const CONTROL_POOL = `platinum-cp-ctl-vms-${process.pid}`;
 // Same read-only retry as the request pool. The control loops are where a
 // misrouted write hurts most and shows least: on 2026-08-11 the status sampler
 // stopped writing for 186s and the only symptom anyone saw was the
@@ -409,10 +416,10 @@ const controlMax = controlMaxRequested;
 export const sqlControl = withReadOnlyRetry(withPreparedStatements(postgres(url, {
   ...baseOpts,
   ...egressOption('ctl'),
-  ...lostBackendOption(`platinum-cp-ctl-${process.pid}`),
+  ...lostBackendOption(CONTROL_POOL),
   max: controlMax,
   connection: {
-    application_name: `platinum-cp-ctl-${process.pid}`,
+    application_name: CONTROL_POOL,
   } as any,
 }), dbPrepare));
 export const dbControl = drizzle(sqlControl, { schema });

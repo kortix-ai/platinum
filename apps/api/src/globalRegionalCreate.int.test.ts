@@ -253,3 +253,11 @@ dbTest('expired coordinator remains visible to secret/webhook lookup until expli
   await closeGlobalRegionalCreate(dbGlobal, id, region, noPreparation);
   expect(await globalCreateReceipt(dbGlobal, org, id.key)).toMatchObject({ operationId: id.operationId, phase: 'closed' });
 });
+
+dbTest('late finalization cannot resurrect an expired response payload', async () => {
+  const id = await admit('coordinator-expired-finalize');
+  await expire(id.key);
+  expect(await completeGlobalRegionalCreate(dbGlobal, id, { resourceId: 'old-resource', status: 201, response: { name: 'expired' } })).toBe(false);
+  const [row] = await pg`SELECT response, response_status FROM webhook_create_receipts WHERE org_id=${org} AND key=${id.key}`;
+  expect(row.response).toEqual({}); expect(row.response_status).toBeNull();
+});

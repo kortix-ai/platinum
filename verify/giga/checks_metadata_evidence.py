@@ -23,8 +23,7 @@ def candidate_evidence(ctx):
     if not source:
         raise Fail("candidate source missing: set GIGA_REPO/PT_REPO to the candidate checkout")
     api = source.parents[2]
-    installed = subprocess.run([bun, "install", "--frozen-lockfile"], cwd=api,
-                               capture_output=True, text=True, timeout=180)
+    installed = g.install_candidate(api, bun)
     if installed.returncode:
         raise Fail("candidate dependencies did not install: " + installed.stderr[-300:])
     with tempfile.TemporaryDirectory(prefix="pdev-metadata-evidence-") as directory:

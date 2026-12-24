@@ -15,8 +15,7 @@ import {
   COMPONENTS,
   REQUEST_BODIES,
   REQUEST_MEDIA_TYPES,
-  RESPONSE_MEDIA_TYPES,
-  RESPONSES,
+  documentedResponses,
   QUERY_PARAMS,
   HEADER_PARAMS,
   WILDCARD_OPERATIONS,
@@ -160,6 +159,11 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/sandboxes/sweep-failed':       'Delete sandboxes stuck in failed state',
   'GET /v1/sandboxes/{id}/logs':           'Read sandbox serial/boot logs',
   'GET /v1/sandboxes/{id}/metrics':        'Get sandbox CPU, memory and disk metrics',
+  'POST /v1/apps/{id}/exec':               'Run a command in one of an app\'s VMs',
+  'GET /v1/apps/{id}/logs':                'Read the end of what an app printed, of one of its VMs',
+  'POST /v1/apps/{id}/vms/{vm}/exec':      'Run a command in this VM of an app',
+  'GET /v1/apps/{id}/vms/{vm}/logs':       'Read the end of what an app printed in this VM',
+  'GET /v1/apps/{id}/metrics':             'Get an app\'s CPU (average over its VMs) and memory (their sum)',
   'GET /v1/sandboxes/{id}/usage':          'Get billed resource usage for a sandbox',
   'GET /v1/sandboxes/{id}/agent':          'Get guest agent version and status',
   'POST /v1/sandboxes/{id}/agent/upgrade': 'Upgrade the guest agent inside a sandbox',
@@ -422,16 +426,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
     const parameters = [...pathParams, ...(QUERY_PARAMS[key] ?? []), ...(HEADER_PARAMS[key] ?? [])];
     const reqBody = REQUEST_BODIES[key];
     // Responses: typed from the registry when present, else the generic 200.
-    const registered = RESPONSES[key];
-    const responses: Record<string, unknown> = {};
-    if (registered) {
-      for (const [status, schema] of Object.entries(registered)) {
-        const mediaType = RESPONSE_MEDIA_TYPES[key]?.[status] ?? 'application/json';
-        responses[status] = { description: 'OK', content: { [mediaType]: { schema } } };
-      }
-    } else {
-      responses['200'] = { description: 'OK' };
-    }
+    const responses = documentedResponses(key);
     if (secured) responses['401'] = { description: 'Unauthorized' };
     (paths[path] ??= {})[m] = {
       tags: [tagFor(path)],

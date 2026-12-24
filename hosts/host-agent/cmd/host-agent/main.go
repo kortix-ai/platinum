@@ -510,6 +510,47 @@ func isBootRetrying(sandboxID string) bool {
 	return bootRetrying[sandboxID]
 }
 
+// coldBootAttemptDeadlines is the staged relaunch schedule for a cold boot
+// (sandbox.create and sandbox.clone): short first deadlines escape a transient
+// virtio/vsock activation miss in seconds; later ones let a genuinely slow but
+// healthy boot finish. The total stays under the control plane's wait.
+func coldBootAttemptDeadlines() []time.Duration {
+	return []time.Duration{8 * time.Second, 8 * time.Second, 12 * time.Second, guestReadyTimeout()}
+}
+
+// launchCloneAndWaitReady boots a disk-copy clone and waits for its in-VM
+// agent, relaunching the clone on the same staged deadlines as sandbox.create
+// when the guest does not answer (the intermittent CH virtio/vsock
+// activation miss). launch copies the snapshot's disk and starts a fresh CH;
+// ready waits for the in-VM agent. The caller publishes the final state.
+func launchCloneAndWaitReady(sandboxID string, launch func() (string, error), ready func(string, time.Duration) bool) (string, bool, error) {
+	deadlines := coldBootAttemptDeadlines()
+	var ip string
+	var err error
+	setBootRetrying(sandboxID, true)
+	defer setBootRetrying(sandboxID, false)
+	for attempt, deadline := range deadlines {
+		chLogOff := chLogSize(jailDirFor(sandboxID))
+		ip, err = launch()
+		if err != nil {
+			return ip, false, err
+		}
+		if ready(sandboxID, deadline) {
+			return ip, true, nil
+		}
+		if denied := chLaunchDenied(jailDirFor(sandboxID), chLogOff); denied != "" {
+			stopVM(sandboxID)
+			log.Printf("[host-agent] %s %s — not relaunching clone (attempt %d/%d)", sandboxID, denied, attempt+1, len(deadlines))
+			return ip, false, nil
+		}
+		stopVM(sandboxID)
+		if attempt+1 < len(deadlines) {
+			log.Printf("[host-agent] %s guest not ready after clone — relaunching (attempt %d/%d failed)", sandboxID, attempt+1, len(deadlines))
+		}
+	}
+	return ip, false, nil
+}
+
 // bootActive counts guests currently in their cold-boot window (from the moment
 // the spawn goroutine starts materialize/clone until the guest reaches vsock-
 // ready or fails all attempts). It is the I/O-contention guard for cold boots.
@@ -1176,6 +1217,9 @@ func main() {
 	// OOM the host. Run at startup AND every 60 s so a slow leak doesn't pile
 	// up between restarts.
 	sweepOrphanCH()
+	// A warm capture a restart cut short: its builder's CH was just killed as
+	// untracked; its jail and its warm.partial/ go now (snapshot_warm.go).
+	sweepWarmLeftovers()
 	go func() {
 		defer guard("sweepOrphanCH")
 		t := time.NewTicker(60 * time.Second)
@@ -1316,7 +1360,10 @@ func main() {
 	// The restart IS the event that creates them, so reap at boot — then every
 	// 5 min so one created by a crash between deploys can't sit for days.
 	// See buildorphan.go for why ppid==1 AND pt-builds.slice, never age.
-	reapOrphanedBuilds("startup")
+	// Again for what a pass leaves to init: a killed monitor's container.
+	for i := 0; i < 3 && reapOrphanedBuilds("startup") > 0; i++ {
+		time.Sleep(200 * time.Millisecond)
+	}
 	// Before the first new build: keep podman's image store and layer staging
 	// on the data volume, not the OS root. See podman_storage.go.
 	ensurePodmanStorage()
@@ -2241,6 +2288,10 @@ func heartbeatLoop(ctx context.Context) {
 			// flags.guest_kvm (guest_kvm.go). Absent from a CP that predates
 			// it: guests' kvm module stays as it is.
 			GuestKVM *bool `json:"guestKvm"`
+			// flags.snapshot_warm_capture (snapshot_warm.go). Absent from a CP
+			// that predates it: user snapshots stay disk-only, creates from
+			// them cold-boot.
+			SnapshotWarmCapture *bool `json:"snapshotWarmCapture"`
 			// Scratch files this host should delete (scratch_disk.go); absent
 			// from a control plane that predates them, or when it had no opinion.
 			ScratchDrop []string `json:"scratchDrop"`
@@ -2345,6 +2396,7 @@ func heartbeatLoop(ctx context.Context) {
 		noteGuestTmpNoFlush(resp.GuestTmpNoFlush)
 		noteRestoreNetFastVerify(resp.RestoreNetFastVerify)
 		noteGuestKVM(resp.GuestKVM)
+		noteSnapshotWarmCapture(resp.SnapshotWarmCapture)
 		chExitEvidence.Store(resp.ChExitEvidence)
 		takeL2Probe(resp.L2Probe)
 		noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
@@ -2451,6 +2503,12 @@ func ownedSandboxSnapshot() (owned []string, inMap map[string]struct{}) {
 	owned = make([]string, 0, len(vms))
 	inMap = make(map[string]struct{}, len(vms))
 	for id := range vms {
+		// A warm-capture builder is no sandbox of the control plane's, and the
+		// beat's per-sandbox guest probes must not reach it while it is frozen
+		// and paused for its capture (snapshot_warm.go).
+		if isWarmBuilder(id) {
+			continue
+		}
 		owned = append(owned, id)
 		inMap[id] = struct{}{}
 	}
@@ -3171,7 +3229,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// (heavy host load) is never falsely failed. A truly broken guest (corrupt
 		// rootfs / kernel panic) fails every attempt and we surface failed-start
 		// honestly. Deadlines cap at ~48s total — comfortably under comp's 60s wait.
-		attemptDeadlines := []time.Duration{8 * time.Second, 8 * time.Second, 12 * time.Second, guestReadyTimeout()}
+		attemptDeadlines := coldBootAttemptDeadlines()
 		if p.Gpus > 0 {
 			d := gpuReadyTimeout(p.Gpus, p.RamMb)
 			attemptDeadlines = []time.Duration{d, d}
@@ -3460,6 +3518,9 @@ func handle(ctx context.Context, c hostCommand) {
 			// A durable snapshot (CP snapshotsDurable.ts) outlives its sandbox:
 			// recorded in its snap-meta.json, so sandbox.delete keeps its dir.
 			Durable bool `json:"durable,omitempty"`
+			// "user" for POST /:id/snapshot; absent for a fork's own snapshot,
+			// whose clone follows at once and is never warm-captured.
+			SnapshotKind string `json:"snapshotKind,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Per-source mutex: parallel /fork calls each post their own
@@ -3476,6 +3537,12 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = err.Error()
 		} else {
 			result = res
+			// With flags.snapshot_warm_capture, a memory image of this
+			// snapshot's disk, built in the background by a VM of its own
+			// (snapshot_warm.go). The user's VM is not touched again.
+			if p.SnapshotKind == "user" {
+				startWarmCapture(p.SandboxID, p.SnapshotID)
+			}
 		}
 
 	case "sandbox.restore":
@@ -3606,13 +3673,28 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 			break
 		}
+		// With flags.snapshot_warm_capture: the snapshot's warm image, when it has
+		// one captured at the cpu, RAM and kernel of the cold boot below
+		// (snapshot_warm.go). restoreCloneFrom returns with the guest answering on
+		// its new address and the clone hygiene done. A miss, or a warm restore
+		// that failed (it cleans up after itself), cold-boots as before.
+		if wip, used, why, werr := warmSnapshotClone(p.SandboxID, p.SourceSandboxID, p.SnapshotID, p.KernelPath, p.RamMb, p.Egress); used && werr == nil {
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": wip}
+			break
+		} else if werr != nil {
+			log.Printf("[snapshot-warm] %s: warm restore from %s/%s failed (%v); cold-booting the snapshot's disk", p.SandboxID, p.SourceSandboxID, p.SnapshotID, werr)
+		} else if why != "" {
+			log.Printf("[snapshot-warm] %s: cold boot of %s/%s: %s", p.SandboxID, p.SourceSandboxID, p.SnapshotID, why)
+		}
 		// RamMb on a disk copy: the RAM it boots at (restoreVM diskRamMb), named only
 		// to an agent that advertises diskCloneRamV.
-		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.RamMb, p.Egress)
+		ip, ready, err := launchCloneAndWaitReady(p.SandboxID, func() (string, error) {
+			return restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.RamMb, p.Egress)
+		}, waitForGuestReady)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-		} else if waitForGuestReady(p.SandboxID, guestReadyTimeout()) {
+		} else if ready {
 			// A clone is a new sandbox with its source's disk: new identity.
 			// From a memory image (a legacy snapshot) it also resumed the
 			// source's CRNG, so there the reseed is required, as on restore_clone.
@@ -3627,7 +3709,6 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s after clone", guestReadyTimeout())
-			stopVM(p.SandboxID) // don't leak the DOA VM (see sandbox.create)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		}
 
@@ -4818,7 +4899,11 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "invalid sandboxId/snapshotId: " + err.Error()
 		} else {
 			snapPath := filepath.Join(dataRoot, "snapshots", p.SandboxID, p.SnapshotID)
+			// Its warm capture is cancelled and waited out first: a builder still
+			// writing warm.partial/ would leave the dir half-removed (snapshot_warm.go).
+			warmDone := quiesceWarm(snapPath)
 			_ = os.RemoveAll(snapPath)
+			warmDone()
 			result = map[string]any{"ok": true, "removed": snapPath}
 		}
 
@@ -5443,23 +5528,24 @@ func handle(ctx context.Context, c hostCommand) {
 			// The build's variables and their fingerprint (build_env.go).
 			BuildEnv    map[string]string `json:"buildEnv"`
 			BuildEnvKey string            `json:"buildEnvKey"`
+			// "railpack" for an app in the trial (build_railpack.go).
+			Builder string `json:"builder"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		res, err := buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, p.Token, buildEnv{p.BuildEnv, p.BuildEnvKey}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		railpack, done, err := startGitBuilder(ctx, p.TemplateID, p.Builder)
+		defer done()
+		var logs string
+		if err == nil {
+			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, p.Token, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		}
+		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
+		if err == nil {
+			built, err = finishGitBuild(ctx, railpack, p.TemplateID, p.RootfsPath, logs)
+		}
 		if err != nil {
 			errMsg = err.Error()
-			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
-		} else if proceed, failReason, logs := gateBuildOnBootTest(p.TemplateID, p.RootfsPath, res); !proceed {
-			errMsg = failReason
-			result = map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
-		} else {
-			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": logs}
-			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
-				for k, v := range extra {
-					result.(map[string]any)[k] = v
-				}
-			}
 		}
+		result = built
 		stampBuildActive(result, p.TemplateID)
 
 	case "template.build_from_image":
@@ -6791,6 +6877,21 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	// authoritative final result after its remaining attempts, so this child
 	// exit is not yet a terminal failed-start alert.
 	retrying := isBootRetrying(sandboxID)
+	// A warm-capture builder (snapshot_warm.go) is no sandbox of the control
+	// plane's: nothing to publish and nothing to page. Its TAP and address go
+	// back as below; its capture fails and removes its jail.
+	if isWarmBuilder(sandboxID) {
+		log.Printf("[snapshot-warm] builder %s: CH died (%s); its capture fails", sandboxID, who)
+		if v != nil {
+			if v.tapName != "" {
+				teardownTAPBehindStarts(v.tapName)
+			}
+			if idx, ok := ipIndexOf(v.ip); ok {
+				releaseIP(idx)
+			}
+		}
+		return
+	}
 	// The VMM's last words (a panic message before an abort) are in ch.log,
 	// and the stop/delete that follows removes the jail. Read them now.
 	tail := "(no ch.log output)"
@@ -8483,6 +8584,9 @@ func markBootReady(sandboxID string) {
 // generic 0-rows-finalized guard SILENTLY DROPS the state update and the row
 // only converges later via the slow reconciler — the ~30-60s lag we observed.
 func publishSandboxFailed(sandboxID, errMsg string) {
+	if isWarmBuilder(sandboxID) { // snapshot_warm.go: no control plane knows it
+		return
+	}
 	body := map[string]any{
 		"commandId":    fmt.Sprintf("synthetic-death-%s", sandboxID),
 		"status":       "failed",

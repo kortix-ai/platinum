@@ -782,6 +782,9 @@ func chSnapshotSourceDirs() []string {
 	var out []string
 	tpl, _ := filepath.Glob(filepath.Join(dataRoot, "snapshot-templates", "*"))
 	snaps, _ := filepath.Glob(filepath.Join(dataRoot, "snapshots", "*", "*"))
+	// A snapshot's warm image (snapshot_warm.go), which its warm restores read.
+	warm, _ := filepath.Glob(filepath.Join(dataRoot, "snapshots", "*", "*", warmDirName))
+	snaps = append(snaps, warm...)
 	for _, p := range append(tpl, snaps...) {
 		if fi, err := os.Lstat(p); err == nil && fi.IsDir() {
 			out = append(out, p)

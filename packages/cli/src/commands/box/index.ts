@@ -4,12 +4,12 @@ import { defineCommand } from 'citty';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { CliError, type Ctx } from '../../context';
-import { paint, render } from '../../output';
+import { paint, render, termLines, termSafe } from '../../output';
 import { GLOBAL_ARGS, confirm, note, spinner } from '../../util';
 import { boxHandler as handler } from './gate';
 import { type Box, cachedBox, deleteBox, ensureTemplate, exec, findBox, forkBox, getBox, listBoxes, resizeBox, runLong, wake, createBox, bootstrap } from './api';
 import { attach, listTabs } from './attach';
-import { ensureLinkDaemon, linkRunning, pidFile, readPolicy, runLinkDaemon, writePolicy } from './link/daemon';
+import { ensureLinkDaemon, linkInPlace, links, readPolicy, runLinkDaemon, stopLink, unknownLink, writePolicy } from './link/daemon';
 import { hookState, installHook, setHookEnabled, uninstallHook } from './hook';
 import { moveRepo, planFolder, readManifest, rekeyAgentProjects, writeManifest } from './migrate';
 import { interactiveOnboarding, printResult, runOnboarding } from './onboard';
@@ -104,7 +104,7 @@ const onboard = defineCommand({
     const res = await runOnboarding(ctx, {
       only: args.only ? String(args.only).split(',').map((s) => s.trim()).filter(Boolean) : undefined,
       repos: args.repos, worktrees: !!args.worktrees, history: historyArg(args.history), box: args.box, hook: !!args.hook, cpu: num(args.cpu), ramMb: num(args.ram), diskGb: num(args.disk),
-    }, (s) => (sp ? sp.update(s) : process.stderr.write(paint.dim(s) + '\n'))).finally(() => sp?.stop());
+    }, (s) => (sp ? sp.update(s) : process.stderr.write(paint.dim(termSafe(s)) + '\n'))).finally(() => sp?.stop());
     if (ctx.output !== 'table') return render(res, ctx.output);
     printResult(res);
   }),
@@ -148,7 +148,7 @@ const attachCmd = defineCommand({
     const go = handler(async (ctx, args) => {
       if (!process.stdin.isTTY) throw new CliError('attach needs a terminal');
       const box = await mustBox(ctx, args.name);
-      if (process.env.PT_LINK !== '0') ensureLinkDaemon(box.name);
+      if (process.env.PT_LINK !== '0') ensureLinkDaemon(ctx, box);
       process.exit(await attach(ctx, box, { tab: args.tab, keep: !!args.keep, quietBanner: fromHook }));
     });
     if (!fromHook) return go(c);
@@ -158,10 +158,10 @@ const attachCmd = defineCommand({
       // The fast path: connect to the remembered box; attach looks it up only if that fails.
       const box = cachedBox(c.args.name) ?? await findBox(ctx, c.args.name);
       if (!box) process.exit(1);
-      if (process.env.PT_LINK !== '0') ensureLinkDaemon(box.name);
+      if (process.env.PT_LINK !== '0') ensureLinkDaemon(ctx, box);
       process.exit(await attach(ctx, box, { quietBanner: true }));
     } catch (e: any) {
-      process.stderr.write(paint.dim(`platinum: ${e?.message ?? e}\n`));
+      process.stderr.write(paint.dim(`platinum: ${termLines(e?.message ?? e)}\n`));
       process.exit(1);
     }
   },
@@ -246,7 +246,7 @@ const rm = defineCommand({
   args: { ...GLOBAL_ARGS, name: { type: 'positional', required: true }, yes: { type: 'boolean', alias: 'y' } },
   run: handler(async (ctx, args) => {
     const box = await mustBox(ctx, args.name);
-    if (!args.yes && !(await confirm(`delete ${box.name} and everything under /work on it?`, false))) return;
+    if (!args.yes && !(await confirm(`delete ${box.name} (${box.id}) and everything under /work on it?`, false))) return;
     await deleteBox(ctx, box);
     note(ctx, `${paint.green('✓')} deleted ${box.name}`);
   }),
@@ -267,7 +267,7 @@ const move = defineCommand({
       const r = await moveRepo(ctx, box, plan, (s) => sp.update(s)).finally(() => sp.stop());
       out.push({ name: plan.name, dest: r.dest, ok: r.result.code === 0, stage_ms: r.ms.stage, restore_ms: r.ms.restore, staged_bytes: r.stagedBytes });
       if (r.result.code === 0) moves.push({ from: plan.path, to: plan.dest });
-      else process.stderr.write(paint.red(`✗ ${plan.name}: `) + r.result.stdout.trim().split('\n').slice(-5).join('\n') + '\n');
+      else process.stderr.write(paint.red(`✗ ${plan.name}: `) + termLines(r.result.stdout.trim().split('\n').slice(-5).join('\n')) + '\n');
     }
     if (moves.length) await rekeyAgentProjects(ctx, box, moves);
     await writeManifest(ctx, (m) => {
@@ -327,15 +327,24 @@ const link = defineCommand({
     }
     const box = await mustBox(ctx, args.name);
     if (args.stop) {
-      try { process.kill(Number((await import('node:fs')).readFileSync(pidFile(box.name), 'utf8'))); note(ctx, `stopped the link to ${box.name}`); } catch { note(ctx, 'no link running'); }
+      const running = links(ctx.apiUrl, box);
+      if (!running.length) return note(ctx, 'no link running');
+      for (const l of running) {
+        stopLink(l);
+        note(ctx, l.serves === 'unknown' ? `${unknownLink(l)}. It was not stopped` : l.serves === 'older' ? `stopped a link to a box named ${termSafe(box.name)} that an older version started` : `stopped the link to ${termSafe(box.name)}`);
+      }
       return;
     }
     if (changes || args.status) {
-      render({ box: box.name, running: linkRunning(box.name), policy: readPolicy() }, ctx.output === 'table' ? 'yaml' : ctx.output);
+      const all = links(ctx.apiUrl, box), running = all.some((l) => l.serves === 'this');
+      // Not known to serve this box: null, not a guess.
+      if (!running && all.length) note(ctx, all[0].serves === 'unknown' ? unknownLink(all[0]) : `an older version started a link to a box named ${termSafe(box.name)} (pid ${all[0].pid}), maybe not this one; \`pt box attach\` replaces it, --stop stops it`);
+      render({ box: box.name, running: running || (all.length ? null : false), policy: readPolicy() }, ctx.output === 'table' ? 'yaml' : ctx.output);
       return;
     }
-    if (linkRunning(box.name) && !process.env.PT_LINK_DAEMON) return note(ctx, `the link to ${box.name} is already running`);
-    await runLinkDaemon(ctx, await wake(ctx, box));
+    const stays = linkInPlace(ctx.apiUrl, box);
+    if (stays) return note(ctx, stays.serves === 'unknown' ? `${unknownLink(stays)}. No link was started` : `the link to ${termSafe(box.name)} is already running`);
+    await runLinkDaemon(ctx, box);
   }),
 });
 
@@ -350,9 +359,9 @@ const open = defineCommand({
   args: { ...GLOBAL_ARGS },
   run: handler(async (ctx) => {
     const url = `${ctx.webUrl.replace(/\/+$/, '')}/experience`;
-    const { openUrl } = await import('../../browser');
-    openUrl(url);
-    process.stdout.write(url + '\n');
+    const { openUrl, shownLink } = await import('../../browser');
+    openUrl(url, { quiet: ctx.quiet });
+    process.stdout.write(shownLink(url) + '\n');
   }),
 });
 
@@ -394,7 +403,7 @@ const doctor = defineCommand({
     }
     const m = await readManifest(ctx);
     if (ctx.output !== 'table') return render({ box: pub(box), checks: rows, manifest: m }, ctx.output);
-    for (const r of rows) process.stdout.write(`  ${r.ok ? paint.green('✓') : paint.red('✗')} ${r.check.padEnd(22)} ${paint.dim(r.ok ? r.detail : '→ ' + r.fix)}\n`);
+    for (const r of rows) process.stdout.write(`  ${r.ok ? paint.green('✓') : paint.red('✗')} ${r.check.padEnd(22)} ${paint.dim(r.ok ? termSafe(r.detail) : '→ ' + r.fix)}\n`);
     if (rows.some((r) => !r.ok)) process.exitCode = 1;
   }),
 });

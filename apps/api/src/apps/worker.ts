@@ -737,9 +737,11 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
     await vmsOf(tx, a, TUNING.drainMs);
     const live = a.currentDeploymentId === d.id;
     if (live) await drain(tx, sql`${appVms.appId} = ${a.id} AND ${orphansOf(d.id)}`, 0);
-    // Stopped while it was given more: what does not serve yet is made again by the next start.
-    if (live && a.stoppedAt) await drain(tx, sql`${appVms.deploymentId} = ${d.id} AND ${appVms.state} <> 'serving'`, 0);
-    if (live && !a.stoppedAt && !await pendingRelease(a.id, tx)) {
+    // Stopped while it was given more: what does not serve yet is made again by the next start. So for one whose
+    // organization may not use Apps any more: what serves is left, and it gets no more until it may again.
+    const grows = !a.stoppedAt && appsEnabled(a.orgId);
+    if (live && !grows) await drain(tx, sql`${appVms.deploymentId} = ${d.id} AND ${appVms.state} <> 'serving'`, 0);
+    if (live && grows && !await pendingRelease(a.id, tx)) {
       try { await layOut(tx, a, d, TUNING.drainMs); } catch (e) { if (!(e instanceof Refused)) throw e; told = e.message; }
       await repoint(tx, a);
       return rowsOf(tx, a.id, sql`(${appVms.state} <> 'draining' OR (${drainsOf(c.d.id)}))`);

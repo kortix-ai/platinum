@@ -52,8 +52,8 @@ const connection = async (pat: string) => {
   const { encryptJson } = await import('../secrets');
   const id = `gc_${rig.org}`, token = pg.json(encryptJson({ pat }) as any);
   await pg`INSERT INTO git_connections (id, org_id, provider, kind, token_enc) VALUES (${id}, ${rig.org}, 'github', 'pat', ${token}) ON CONFLICT (id) DO UPDATE SET token_enc = excluded.token_enc`;
-  // A commit named as the ref needs no answer from the git server.
-  return { kind: 'git', repo: 'http://127.0.0.1:9/repo', ref: 'a'.repeat(40), connection_id: id };
+  // A commit named as the ref needs no answer from the git server, and an address that names no repository none from GitHub's API.
+  return { kind: 'git', repo: 'https://github.com/acme', ref: 'a'.repeat(40), connection_id: id };
 };
 const command = async (templateId: string) => (await pg`SELECT payload, finished_at FROM host_commands WHERE op LIKE 'template.build_from%' AND payload->>'templateId' = ${templateId}`)[0]!;
 const kept = async (id: string) => (await pg`SELECT build_log FROM app_deployment_logs WHERE deployment_id = ${id}`)[0]?.build_log as string | undefined;
