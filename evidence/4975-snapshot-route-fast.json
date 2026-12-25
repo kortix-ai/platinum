@@ -48,9 +48,23 @@
       "command": "cd apps/api && NODE_ENV=test bun test ./src/snapshotRouteFastFlag.test.ts",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_snapshot_route_fast.py::snapshot.route_fast_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_DEV_KEY=\"$(tr -d '[:space:]' < ~/.config/pt-climb/dev.key)\" GIGA_TARGETS=targets-dev.json python3 giga.py run --target dev --check snapshot.route_fast_contract",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
+    {
+      "kind": "giga",
+      "commit": "338364481c8b4db1dd717018e8b133d7b83de00b",
+      "result": "pass",
+      "detail": "snapshot.route_fast_contract on Development (main, without the snapshotRouteFast override: no operator credential on this box, and main has no such field yet): the contract held end to end, 1 sandbox, Dev run 20261225T173641-7c1467",
+      "source": "cd verify/giga && GIGA_DEV_KEY=\"$(tr -d '[:space:]' < ~/.config/pt-climb/dev.key)\" GIGA_TARGETS=targets-dev.json python3 giga.py run --target dev --check snapshot.route_fast_contract"
+    },
     {
       "kind": "ci",
       "commit": "1ba783cbd8e60bb6aac86c5339837ae95408059e",
@@ -61,8 +75,8 @@
   ],
   "not_measured": [
     {
-      "what": "giga run of snapshot.route_fast_contract on Dev",
-      "why": "the Dev giga eval org holds 256 snapshots, its cap, left by earlier runs: every POST /:id/snapshot there answers 409 snapshot_limit, the existing snapshot.list_and_delete included (run 20261225T171318-5efe46). Rerun once that org is cleaned."
+      "what": "the giga check with snapshotRouteFast granted",
+      "why": "Dev runs main, which does not know the override until this merges, and this box holds no Dev operator credential; on the lane the check grants it with the lane's operator key and puts it back"
     },
     {
       "what": "pre-prod gate run on this head",
