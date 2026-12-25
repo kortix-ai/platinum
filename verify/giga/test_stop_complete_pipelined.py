@@ -1,0 +1,102 @@
+"""sandbox.stop_pipelined_contract (checks_stop_complete_pipelined.py) turns its org's completePipelinedStop on with
+the operator key and must put back what was stored, after any failure, without hiding why the check failed. It
+never Skips: without the key, or on an API that has no such override, it checks the contract as the API is set.
+Offline: the API is faked at the ctx. unittest only (the guard runner has no pytest)."""
+import os
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+import checks_stop_complete_pipelined as sc
+import core
+
+
+class Api:
+    """The admin and public API, as the check calls them through ctx.req."""
+
+    def __init__(self, stored=None, patchable=True, restore_ok=True):
+        self.stored, self.patchable, self.restore_ok, self.patches = stored, patchable, restore_ok, []
+
+    def req(self, method, path, body=None, **kw):
+        if method == "GET" and path == "/v1/me":
+            return 200, {"orgId": "org_x"}, 1.0
+        if method == "PATCH" and path.startswith("/internal/admin/org-overrides/"):
+            self.patches.append(body)
+            if not self.patchable:
+                return 400, {"error": f"{sc.FIELD} is not patchable"}, 1.0
+            if len(self.patches) == 1:
+                return 200, {"ok": True, "old": {} if self.stored is None else {sc.FIELD: self.stored}}, 1.0
+            return (200, {"ok": True, "old": {}}, 1.0) if self.restore_ok else (503, {"error": "unavailable"}, 1.0)
+        raise AssertionError(f"unexpected {method} {path}")
+
+
+class Check(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.key = os.path.join(self.tmp.name, "admin.key")
+        with open(self.key, "w") as f:
+            f.write("ADMINKEY\n")
+        self.metrics, self.notes = {}, []
+        p = mock.patch.object(sc, "request_pause", lambda ctx, s: None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def ctx(self, api, admin=True, create=None):
+        def no_capacity():
+            raise core.Fail("no capacity for the check's sandbox")
+        return types.SimpleNamespace(
+            t=types.SimpleNamespace(meta={"admin_key_file": self.key} if admin else {}), run_id="r1",
+            req=api.req, create=create or no_capacity, metric=self.metrics.__setitem__, note=self.notes.append)
+
+    def test_nothing_stored_is_put_back_as_nothing_after_a_failure(self):
+        api = Api(stored=None)
+        with self.assertRaises(core.Fail) as e:
+            sc.stop_pipelined_contract(self.ctx(api))
+        self.assertIn("no capacity", str(e.exception))
+        self.assertEqual(api.patches, [{"set": {sc.FIELD: True}}, {"unset": [sc.FIELD]}])
+
+    def test_a_stored_value_is_put_back(self):
+        api = Api(stored=False)
+        with self.assertRaises(core.Fail):
+            sc.stop_pipelined_contract(self.ctx(api))
+        self.assertEqual(api.patches, [{"set": {sc.FIELD: True}}, {"set": {sc.FIELD: False}}])
+
+    def test_a_failed_restore_does_not_hide_why_the_check_failed(self):
+        api = Api(stored=None, restore_ok=False)
+        with self.assertRaises(core.Fail) as e:
+            sc.stop_pipelined_contract(self.ctx(api))
+        self.assertIn("no capacity", str(e.exception))
+        self.assertIn("restore_failed", self.metrics)
+
+    def test_no_operator_key_still_checks_the_contract(self):
+        api, created = Api(), []
+
+        def create():
+            created.append(1)
+            raise core.Fail("drove the contract")
+        with self.assertRaises(core.Fail) as e:
+            sc.stop_pipelined_contract(self.ctx(api, admin=False, create=create))
+        self.assertEqual((str(e.exception), created, api.patches), ("drove the contract", [1], []))
+        self.assertEqual(self.metrics.get("override"), "not set")
+
+    def test_an_api_without_the_override_still_checks_the_contract(self):
+        api, created = Api(patchable=False), []
+
+        def create():
+            created.append(1)
+            raise core.Fail("drove the contract")
+        with self.assertRaises(core.Fail) as e:
+            sc.stop_pipelined_contract(self.ctx(api, create=create))
+        self.assertEqual((str(e.exception), created, len(api.patches)), ("drove the contract", [1], 1))
+        self.assertTrue(any("could not be set" in n for n in self.notes))
+
+    def test_never_skips(self):
+        src = open(sc.__file__).read()
+        self.assertNotIn("raise Skip", src)
+        self.assertNotIn("import Skip", src.replace("from core import Fail, check, request_pause", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()
