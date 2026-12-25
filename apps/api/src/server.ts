@@ -17,7 +17,7 @@ import { authBodyLimit } from './auth/bodyLimit';
 import { jsonBodyCap } from './jsonBodyCap';
 import { isAdminCrossSiteRead, isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
 import { PLANTED_SESSION_HEADER, logPlantedSessionCookies, plantedSessionCookies, plantedSessionExpiry, type PlantedSessionCookies } from './auth/plantedSessionCookie';
-import { db, dbControl, sql, preflightDB, sqlControl, startPoolMonitor } from './db/client';
+import { db, dbControl, sql, preflightDB, sqlControl, stallOverflowMetricsLines, startPoolMonitor } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
 import { conflictCopyMetricsLines } from './vol/commits';
@@ -3505,6 +3505,8 @@ app.get('/metrics', async (c) => {
     ...s3FallbackMetricsLines(),
     // Database egress this process has received, per pool (db/egressMeter.ts).
     ...egressMetricsLines(),
+    // The acquire deadline's refusals and the stall overflow (db/acquireDeadline.ts, db.stall_overflow).
+    ...stallOverflowMetricsLines(),
     ...userAgentMetricsLines(),
     ...metricsQueryDurationLines(),
     ...hostLines,

@@ -43,6 +43,27 @@ import { requestScope } from './backgroundStatements';
 
 export const acquireStats = { shed: 0, expired: 0, overflowed: 0 };
 
+/**
+ * /metrics lines for the acquire deadline and the stall overflow (server.ts). The counters are
+ * this process's, across every client wrapped here: shed = refused unsent at a stall, expired =
+ * unsent past the deadline, overflowed = routed to the overflow pool (db.stall_overflow).
+ */
+export function acquireMetricsLines(overflowEnabled: boolean, overflowMax: number): string[] {
+  return [
+    `# HELP platinum_db_stall_overflow_enabled 1 when db.stall_overflow sends new request statements to the overflow pool while the request pool is stalled (db/acquireDeadline.ts), as this process applied it.`,
+    `# TYPE platinum_db_stall_overflow_enabled gauge`,
+    `platinum_db_stall_overflow_enabled ${overflowEnabled ? 1 : 0}`,
+    `# HELP platinum_db_stall_overflow_max Connections the stall overflow pool may open (STALL_OVERFLOW_DB_MAX, counted in the connection budget whether or not it is on).`,
+    `# TYPE platinum_db_stall_overflow_max gauge`,
+    `platinum_db_stall_overflow_max ${overflowMax}`,
+    `# HELP platinum_db_acquire_statements_total Request statements the acquire deadline refused unsent at a stall (shed), expired unsent past the deadline (expired) or routed to the stall overflow pool (overflowed).`,
+    `# TYPE platinum_db_acquire_statements_total counter`,
+    `platinum_db_acquire_statements_total{outcome="shed"} ${acquireStats.shed}`,
+    `platinum_db_acquire_statements_total{outcome="expired"} ${acquireStats.expired}`,
+    `platinum_db_acquire_statements_total{outcome="overflowed"} ${acquireStats.overflowed}`,
+  ];
+}
+
 /** Where a request statement goes while this pool is stalled: the overflow client, or null to fail it as before. */
 export type StallOverflow = { client: () => any | null };
 

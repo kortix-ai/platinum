@@ -5,7 +5,7 @@ import postgres from 'postgres';
 import * as schema from './schema';
 import { ADMIN_READ_DB_MAX, BACKGROUND_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, LIVE_POLL_DB_MAX, PREWARM_READ_DB_MAX, RETENTION_DB_MAX, publishRequestPoolMax, requestLifetimeS, SPEND_GUARD_DB_MAX, STALL_OVERFLOW_DB_MAX, STATUS_DB_MAX, SWEEP_DB_MAX, USAGE_READ_DB_MAX, VOL_LOOP_DB_MAX, controlPlaneFixedDbMax } from './poolSize';
 import { laneRouted, setBackgroundLane, warmRequestPool, withStatementDeadline } from './lane';
-import { withAcquireDeadline } from './acquireDeadline';
+import { acquireMetricsLines, withAcquireDeadline } from './acquireDeadline';
 import { withReadOnlyRetry } from './readOnlyRetry';
 import { inRequestScope, withBackgroundWatch } from './backgroundStatements';
 import { egressOption, poolLabel } from './egressMeter';
@@ -351,6 +351,8 @@ export function syncStallOverflow(on: boolean): void {
 }
 /** Whether request statements take the stall overflow (status.ts probes the way they go). */
 export function stallOverflowEnabled(): boolean { return stallOverflowOn; }
+/** /metrics: the overflow switch as this process applied it, its cap, and the acquire counters. */
+export function stallOverflowMetricsLines(): string[] { return acquireMetricsLines(stallOverflowOn, STALL_OVERFLOW_DB_MAX); }
 function stallOverflowClient(): ReturnType<typeof postgres> | null {
   if (!stallOverflowOn) return null;
   if (!stallOverflowSql) {

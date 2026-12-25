@@ -3,7 +3,7 @@
 // Prod EU 2026-12-25 10:50:03: the request pool's SELECT 1 took 5,556 ms while a fresh client answered in 131 ms.
 import { afterEach, expect, test } from 'bun:test';
 import { requestScope } from './backgroundStatements';
-import { PoolStalledError, acquireStats, withAcquireDeadline } from './acquireDeadline';
+import { PoolStalledError, acquireMetricsLines, acquireStats, withAcquireDeadline } from './acquireDeadline';
 
 type FakeQuery = Promise<unknown> & { resolve: (x: unknown) => unknown; reject: (e: unknown) => unknown; executed: boolean; active: boolean; state?: unknown; cancel: () => void; text: string };
 
@@ -119,4 +119,25 @@ test('an overflow that is stalled too refuses the statement 53300, exactly as th
   await expect(q).rejects.toBeInstanceOf(PoolStalledError);
   expect(overRaw.sent.length).toBe(2); // created on the overflow, refused there, never sent
   expect(overRaw.sent[1].executed).toBe(true);
+});
+
+test('/metrics says whether the overflow is on as this process applied it, its cap, and every acquire outcome', () => {
+  const before = { ...acquireStats };
+  acquireStats.overflowed += 3;
+  try {
+    const off = acquireMetricsLines(false, 4).join('\n');
+    expect(off).toContain('platinum_db_stall_overflow_enabled 0');
+    expect(off).toContain('platinum_db_stall_overflow_max 4');
+    expect(off).toContain(`platinum_db_acquire_statements_total{outcome="overflowed"} ${before.overflowed + 3}`);
+    expect(off).toContain(`platinum_db_acquire_statements_total{outcome="shed"} ${before.shed}`);
+    expect(off).toContain(`platinum_db_acquire_statements_total{outcome="expired"} ${before.expired}`);
+    expect(acquireMetricsLines(true, 4).join('\n')).toContain('platinum_db_stall_overflow_enabled 1');
+    // Every sample has its HELP and TYPE.
+    for (const name of ['platinum_db_stall_overflow_enabled', 'platinum_db_stall_overflow_max', 'platinum_db_acquire_statements_total']) {
+      expect(off).toContain(`# HELP ${name} `);
+      expect(off).toContain(`# TYPE ${name} `);
+    }
+  } finally {
+    Object.assign(acquireStats, before);
+  }
 });
