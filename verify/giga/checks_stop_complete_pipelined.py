@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import time
 
+import gutil as g
 from core import Fail, check, request_pause
 from checks_browsers import _operator_key
-from checks_browsers_warm_pool import _override
+from checks_browsers_warm_pool import _as, _override
 
 FIELD = "completePipelinedStop"
 CONFIG_SETTLE_S = 25  # every control-plane instance reads app_config again within ~20 s
@@ -93,22 +94,34 @@ def stop_pipelined_contract(ctx):
     through /pause and /resume."""
     admin = _operator_key(ctx)
     org = (ctx.req("GET", "/v1/me")[1] or {}).get("orgId") if admin else None
-    restore = None
     if not admin:
         ctx.note(f"no operator key for this target: {FIELD} is not set, the contract is checked with the API's setting")
     elif not org:
         raise Fail("GET /v1/me named no orgId")
-    else:
-        try:
-            r = _override(ctx, admin, org, {"set": {FIELD: True}})
-            was = (r.get("old") or {}).get(FIELD)
-            restore = {"set": {FIELD: was}} if isinstance(was, bool) else {"unset": [FIELD]}
-            request_pause(ctx, CONFIG_SETTLE_S)
-        except Fail as e:
-            ctx.note(f"{FIELD} could not be set on this API ({str(e)[:120]}): the contract is checked with the API's setting")
-    ctx.metric("override", "set" if restore else "not set")
+    # Put back once a set was ATTEMPTED: a PATCH whose answer was lost may still have landed, and a deadline or
+    # a cancel (the load lane's case guard) can interrupt the settle pause. An unknown earlier value is unset.
+    restore = None
     failed = None
     try:
+        if admin and org:
+            restore = {"unset": [FIELD]}
+            code, r, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{g.q(org)}", {"set": {FIELD: True}},
+                                 retry_503=False, headers=_as(admin))
+            if code == 200 and isinstance(r, dict) and r.get("ok"):
+                was = (r.get("old") or {}).get(FIELD)
+                if isinstance(was, bool):
+                    restore = {"set": {FIELD: was}}
+                ctx.metric("override", "set")
+                request_pause(ctx, CONFIG_SETTLE_S)
+            else:
+                # A 400 is a refusal (an API without the override): nothing landed, nothing to put back. Any other
+                # answer may have landed: the field is unset after the check.
+                if code == 400:
+                    restore = None
+                ctx.metric("override", "not set")
+                ctx.note(f"{FIELD} could not be set on this API ({code}: {str(r)[:120]}): the contract is checked with the API's setting")
+        else:
+            ctx.metric("override", "not set")
         sid, _ = ctx.create()
         marker = f"scp-{int(time.time() * 1000) % 10_000_000}"
         ctx.exec(sid, f"echo {marker} > /root/{marker}.txt && sync")

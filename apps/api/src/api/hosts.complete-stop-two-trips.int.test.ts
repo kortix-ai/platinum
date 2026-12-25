@@ -23,7 +23,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, cleanupOrg } from '../test/factories';
 import { roundTrips } from '../test/roundTrips';
-import { __setConfigValueForTest, K, loadConfig, setConfig } from '../config';
+import { __setConfigValueForTest, K, loadConfig } from '../config';
 import { waitForCommandRow, waitForSandboxState } from '../sandboxEvents';
 import * as webhookEmitter from '../webhookEmitter';
 import { hostsRoute, stopTwoTripCounts, stopTwoTripEligible } from './hosts';
@@ -67,15 +67,19 @@ beforeAll(async () => {
   savedConfig = await pg`SELECT * FROM app_config WHERE key = ANY(${BILLING_KEYS})`;
   await pg`INSERT INTO app_config(key, value, updated_by) VALUES (${K.COMPACT_READ_FROM}, ${pg.json(new Date(0).toISOString())}, 'stop-two-trips-test')
            ON CONFLICT(key) DO UPDATE SET value = excluded.value`;
-  await loadConfig();
-  await setMode('accumulators');
-  await setConfig(K.BILLING_ENFORCED, false, 'stop-two-trips-test');
-  await setConfig(K.BILL_STORAGE, true, 'stop-two-trips-test');
+  // Written to app_config directly (as billingDeletePreparation.int.test.ts): setConfig's readiness gate refuses
+  // the mode on a database another file left settlement candidates in.
+  for (const [key, value] of [[K.BILLING_WRITE_MODE, 'accumulators'], [K.BILLING_ENFORCED, false], [K.BILL_STORAGE, true]] as const) await putConfig(key, value);
   await loadConfig();
 });
 
-async function setMode(mode: 'accumulators' | 'events' | 'dual') {
-  await setConfig(K.BILLING_WRITE_MODE, mode, 'stop-two-trips-test');
+async function putConfig(key: string, value: unknown) {
+  await pg!`INSERT INTO app_config(key, value, updated_by) VALUES (${key}, ${pg!.json(value as any)}, 'stop-two-trips-test')
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value`;
+}
+
+async function setMode(mode: 'accumulators' | 'dual') {
+  await putConfig(K.BILLING_WRITE_MODE, mode);
   await loadConfig();
 }
 
@@ -175,9 +179,9 @@ const once: Act = async (f) => [await complete(f.hostId, f.body)];
 /** What the completion(s) left: the answers, the rows they touched, what they emitted. Ids and instants out. */
 async function run(f: Fixture, act: Act = once): Promise<any> {
   webhooks = [];
-  // 90.5 s of compute and storage since the last settlement, at the moment of the report: both twins bill 90 s.
-  await pg!`UPDATE sandbox_billing_watermark SET billed_through = now() - interval '90.5 seconds',
-              storage_billed_through = now() - interval '90.5 seconds' WHERE sandbox_id = ${f.sbxId}`;
+  // 90.1 s of compute and storage since the last settlement, at the moment of the report: both twins bill 90 s.
+  const [{ at: reportedFrom }] = await pg!`UPDATE sandbox_billing_watermark SET billed_through = now() - interval '90.1 seconds',
+              storage_billed_through = now() - interval '90.1 seconds' WHERE sandbox_id = ${f.sbxId} RETURNING billed_through::text AS at`;
   // The waiters, armed before the report, as a waited /stop (waitForSandboxTarget) is.
   const sbxEvent = waitForSandboxState(f.sbxId, 1_500);
   const cmdEvent = waitForCommandRow<any>(f.cmdId, 1_500);
@@ -195,8 +199,14 @@ async function run(f: Fixture, act: Act = once): Promise<any> {
                                 stop_kernel_release, deleted_at IS NOT NULL AS deleted, stopped_at IS NOT NULL AS stopped
                            FROM sandboxes WHERE id = ${f.sbxId}`;
   const capacity = await pg!`SELECT id, cpu_allocated, ram_allocated_mb, disk_allocated_gb, gpu_allocated FROM hosts WHERE id = ANY(${hostIds}) ORDER BY id`;
-  const [wm] = await pg!`SELECT billed_through IS NOT NULL AS billed, finalized_at, open_ver, life_cpu_secs, life_ram_gib_secs,
-                               life_storage_gib_secs, life_sample_count FROM sandbox_billing_watermark WHERE sandbox_id = ${f.sbxId}`;
+  // The watermark's instants as seconds after this twin's last settlement, and against the stop's own stopped_at
+  // (the settlement's end): a wrong end instant reads differently in the twins.
+  const [wm] = await pg!`SELECT w.finalized_at, w.open_ver, w.life_cpu_secs, w.life_ram_gib_secs, w.life_storage_gib_secs, w.life_sample_count,
+                               floor(extract(epoch from w.billed_through - ${reportedFrom}::timestamptz))::int AS billed_after_s,
+                               floor(extract(epoch from w.storage_billed_through - ${reportedFrom}::timestamptz))::int AS storage_billed_after_s,
+                               w.billed_through = s.stopped_at AS billed_to_stop,
+                               w.storage_billed_through = s.stopped_at AS storage_billed_to_stop
+                          FROM sandbox_billing_watermark w JOIN sandboxes s ON s.id = w.sandbox_id WHERE w.sandbox_id = ${f.sbxId}`;
   const segments = await pg!`SELECT bill_state, cpu, ram_mb, disk_gb, cpu_price_micros, ram_price_micros, storage_price_micros, gpus,
                                     ended_at IS NOT NULL AS ended, close_reason
                                FROM billing_usage_segments WHERE sandbox_id = ${f.sbxId} ORDER BY bill_state, ended_at NULLS LAST`;
@@ -245,8 +255,10 @@ dbTest('a /stop that saved memory: two trips, the same row, capacity, settlement
   expect(r.on.events.sandbox).toEqual({ woken: true, payload: { id: '<1>', orgId: expect.any(String), state: 'stopped', pendingPolicy: false,
     pooled: false, lastStop: { memory_saved: true, command_id: '<2>', at: 'T' } } });
   expect(r.on.events.command).toMatchObject({ woken: true, payload: { id: '<2>', status: 'done', op: 'sandbox.stop', attempts: 1 } });
-  // The settlement really ran: 90 s of compute and storage, the compute segment closed by the stop.
+  // The settlement really ran: 90 s of compute and storage, both watermarks moved to the stop's own stopped_at,
+  // the compute segment closed by the stop.
   expect(Number(r.on.wm.life_cpu_secs)).toBe(90);
+  expect(r.on.wm).toMatchObject({ billed_after_s: 90, storage_billed_after_s: 90, billed_to_stop: true, storage_billed_to_stop: true });
   expect(r.on.segments.some((s: any) => s.bill_state === 'compute' && s.ended && s.close_reason === 'stop')).toBe(true);
   expect(r.on.outbox.length).toBeGreaterThan(0);
 }, 30_000);

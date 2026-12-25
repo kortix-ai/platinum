@@ -15,8 +15,9 @@ import core
 class Api:
     """The admin and public API, as the check calls them through ctx.req."""
 
-    def __init__(self, stored=None, patchable=True, restore_ok=True):
+    def __init__(self, stored=None, patchable=True, restore_ok=True, set_answer=None, set_raises=None):
         self.stored, self.patchable, self.restore_ok, self.patches = stored, patchable, restore_ok, []
+        self.set_answer, self.set_raises = set_answer, set_raises
 
     def req(self, method, path, body=None, **kw):
         if method == "GET" and path == "/v1/me":
@@ -26,6 +27,10 @@ class Api:
             if not self.patchable:
                 return 400, {"error": f"{sc.FIELD} is not patchable"}, 1.0
             if len(self.patches) == 1:
+                if self.set_raises:
+                    raise self.set_raises
+                if self.set_answer:
+                    return self.set_answer
                 return 200, {"ok": True, "old": {} if self.stored is None else {sc.FIELD: self.stored}}, 1.0
             return (200, {"ok": True, "old": {}}, 1.0) if self.restore_ok else (503, {"error": "unavailable"}, 1.0)
         raise AssertionError(f"unexpected {method} {path}")
@@ -91,6 +96,29 @@ class Check(unittest.TestCase):
             sc.stop_pipelined_contract(self.ctx(api, create=create))
         self.assertEqual((str(e.exception), created, len(api.patches)), ("drove the contract", [1], 1))
         self.assertTrue(any("could not be set" in n for n in self.notes))
+
+    def test_a_deadline_during_the_settle_pause_still_puts_the_override_back(self):
+        # The load lane runs checks under a case guard: its deadline or cancel raises out of request_pause.
+        import dynamic_cases
+        api = Api(stored=None)
+
+        def deadline(ctx, s):
+            raise dynamic_cases.Incomplete("deadline")
+        with mock.patch.object(sc, "request_pause", deadline):
+            with self.assertRaises(dynamic_cases.Incomplete):
+                sc.stop_pipelined_contract(self.ctx(api))
+        self.assertEqual(api.patches, [{"set": {sc.FIELD: True}}, {"unset": [sc.FIELD]}])
+
+    def test_a_set_whose_answer_was_lost_is_unset_after(self):
+        for answer, raises in (((502, {"error": "bad gateway"}, 1.0), None), (None, TimeoutError("read timed out"))):
+            api, created = Api(set_answer=answer, set_raises=raises), []
+
+            def create():
+                created.append(1)
+                raise core.Fail("drove the contract")
+            with self.assertRaises((core.Fail, TimeoutError)):
+                sc.stop_pipelined_contract(self.ctx(api, create=create))
+            self.assertEqual(api.patches, [{"set": {sc.FIELD: True}}, {"unset": [sc.FIELD]}])
 
     def test_never_skips(self):
         src = open(sc.__file__).read()

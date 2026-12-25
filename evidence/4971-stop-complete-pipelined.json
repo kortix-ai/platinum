@@ -44,7 +44,7 @@
   ],
   "tests": [
     {
-      "id": "apps/api/src/api/hosts.complete-stop-two-trips.int.test.ts: twin fixtures setting off/on leave identical rows, billing and events; the 2026-09-15 late stop and its race with the reconciler still apply; 10 -> 2 round trips",
+      "id": "apps/api/src/api/hosts.complete-stop-two-trips.int.test.ts: twin fixtures setting off/on leave identical rows, billing (watermark instants included) and events; the 2026-09-15 late stop and its race with the reconciler still apply; 10 -> 2 round trips",
       "kind": "integration",
       "command": "cd apps/api && DATABASE_URL=... NODE_ENV=test bun test ./src/api/hosts.complete-stop-two-trips.int.test.ts",
       "result": "pass",
@@ -66,11 +66,12 @@
       "fails_without_change": false
     },
     {
-      "id": "verify/giga/test_stop_complete_pipelined.py: the check restores the override after a failure, and never Skips without a key or on an API without the override",
+      "id": "verify/giga/test_stop_complete_pipelined.py: the check puts the override back after a failure, after a deadline or cancel during its settle pause, and after a set whose answer was lost; it never Skips without a key or on an API without the override",
       "kind": "unit",
       "command": "cd verify/giga && python3 -m unittest test_stop_complete_pipelined",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "against the check as first written (the set and its settle pause outside the restoring try/finally): the deadline test and the lost-answer test fail, the override completePipelinedStop is left set"
     }
   ],
   "eval": [
