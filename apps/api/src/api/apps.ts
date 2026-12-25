@@ -434,22 +434,27 @@ function pushCommit(payload: any, branch: string): DeployCommit | null {
 }
 const clip = (v: unknown, n: number): string | null => (typeof v === 'string' && v ? v.slice(0, n) : null);
 
-/** GitHub waits 10 s for an answer; the repository gets half of it. */
-const ASK_BRANCH_MS = 5_000;
+/** GitHub waits 10 s for an answer to a push. The branch has `answerMs` to give its own, and is asked again after `againMs`. */
+export const PUSH = { answerMs: 7_000, againMs: 500 };
 /**
- * The commit a push deploys. Deliveries come late, out of order, and again when someone redelivers one, so a push that
- * does not start from the app's newest release may be an old one: then the branch itself is asked what it holds. Null =
- * neither says, and the build takes the branch as it finds it.
+ * The commit the pushed branch holds. Deliveries come late, out of order, and again when someone redelivers one, so what
+ * a push says is never enough to deploy it: the branch decides. When it does not say by `until`, the push is refused,
+ * which marks the delivery failed on GitHub, to be sent again.
  */
-async function commitOfPush(app: AppRow, payload: any, branch: string): Promise<DeployCommit | null> {
+async function commitOfPush(app: AppRow, payload: any, branch: string, until: number): Promise<DeployCommit> {
   const said = pushCommit(payload, branch);
-  if (said) {
-    const last = (await newestRelease(app.id, db))?.commit?.sha;
-    if (!last || last === said.sha || last === payload.before) return said;
+  for (let behind = false; ;) {
+    const left = until - Date.now();
+    const now = left > 0 ? await Promise.race([resolveCommit(app.orgId, app.source, said), Bun.sleep(left).then(() => null)]) : null;
+    if (!now) {
+      throw behind ? new GitSourceError(502, 'push_not_found', `branch ${branch} is still where this push started: nothing was deployed`)
+        : new GitSourceError(502, 'git_unreachable', `the repository did not say in time what branch ${branch} holds: nothing was deployed; send the push again`);
+    }
+    // Where the push started: the git server has yet to catch up with its own webhook, or the branch was put back since.
+    behind = now.sha === payload.before && now.sha !== said?.sha;
+    if (!behind) return now;
+    await Bun.sleep(PUSH.againMs);
   }
-  const now = await Promise.race([resolveCommit(app.orgId, app.source).catch(() => null), Bun.sleep(ASK_BRANCH_MS).then(() => null)]);
-  // Still where the push started: the git server has yet to catch up with its own webhook.
-  return !now || now.sha === said?.sha || now.sha === payload.before ? said : now;
 }
 
 const gitPushTooLarge = (c: any) =>
@@ -491,16 +496,25 @@ export async function handleGitPush(c: any): Promise<Response> {
     console.warn(`[apps] webhook redeploy ${app.id} refused for org ${app.orgId}: ${refused.body.code}`);
     return c.json(refused.body, refused.status);
   }
-  const commit = await commitOfPush(app, payload, branch);
-  return refusals(c, () => act(app.id, async (x) => {
-    // The commit is of the repository that was pushed to.
-    const now = pushTo(x.app, payload, app.source);
-    if (now.ignored) return c.json({ ok: true, ignored: now.ignored });
-    // Its signature covers the mounts the app had, and no others.
-    if (!sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
-    if (commit && await alreadyShips(x, commit)) return c.json({ ok: true, ignored: `commit ${commit.sha.slice(0, 7)} is deployed already` });
-    return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ by: null, trigger: 'push', createdBy: null, commit })) });
-  }));
+  const until = Date.now() + PUSH.answerMs;
+  return refusals(c, async () => {
+    for (;;) {
+      const seen = (await newestRelease(app.id, db))?.id;
+      const commit = await commitOfPush(app, payload, branch, until);
+      const answer = await act(app.id, async (x): Promise<Response | null> => {
+        // The commit is of the repository that was pushed to.
+        const now = pushTo(x.app, payload, app.source);
+        if (now.ignored) return c.json({ ok: true, ignored: now.ignored });
+        // Its signature covers the mounts the app had, and no others.
+        if (!sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
+        if (await alreadyShips(x, commit)) return c.json({ ok: true, ignored: `commit ${commit.sha.slice(0, 7)} is deployed already` });
+        // Another release was queued since the branch was read, maybe of a newer commit: read it again, out of the lock.
+        if ((await newestRelease(app.id, x.tx))?.id !== seen) return null;
+        return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ by: null, trigger: 'push', createdBy: null, commit })) });
+      });
+      if (answer) return answer;
+    }
+  });
 }
 
 /** Whether a push (to the repository of `from`) deploys the app, and which branch it moved. */

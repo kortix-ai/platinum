@@ -27,9 +27,12 @@ const TOKEN = 'tok3n';
 const sent: string[] = [];
 /** What /slow waits for before it answers, and who to tell that it was asked. */
 let slow = Promise.resolve(), slowAsked = () => {};
+/** Whether /slow reads the refs before it waits, or after. */
+let slowReadsFirst = false;
 /** /slow does not answer until `answer`; `asked` is when it has been asked. */
-function holdSlow(): { asked: Promise<void>; answer: () => void } {
+function holdSlow({ madeFirst = false } = {}): { asked: Promise<void>; answer: () => void } {
   let answer!: () => void;
+  slowReadsFirst = madeFirst;
   slow = new Promise((r) => { answer = r; });
   return { asked: new Promise((r) => { slowAsked = r; }), answer };
 }
@@ -48,9 +51,10 @@ beforeAll(async () => {
     if (u.pathname === '/private/info/refs' && req.headers.get('authorization') !== `Basic ${btoa(`x-access-token:${TOKEN}`)}`) return new Response('', { status: 401 });
     if (u.pathname === '/broken/info/refs') return new Response('', { status: 503 });
     if (u.pathname === '/page/info/refs') return new Response('<!doctype html><p>not git</p>');
-    if (u.pathname === '/slow/info/refs') { slowAsked(); await slow; }
     if (!['/repo/info/refs', '/private/info/refs', '/slow/info/refs'].includes(u.pathname)) return new Response('', { status: 404 });
-    const refs = Bun.spawnSync(['git', 'upload-pack', '--stateless-rpc', '--advertise-refs', dir]).stdout;
+    const read = () => Bun.spawnSync(['git', 'upload-pack', '--stateless-rpc', '--advertise-refs', dir]).stdout;
+    let refs = read();
+    if (u.pathname === '/slow/info/refs') { const first = slowReadsFirst, held = slow; slowAsked(); await held; if (!first) refs = read(); }
     return new Response(Buffer.concat([Buffer.from('001e# service=git-upload-pack\n0000'), refs]));
   } });
   repo = `http://127.0.0.1:${server.port}`;
@@ -221,14 +225,16 @@ describe('one push, one deploy', () => {
     const a = await rig.create('unused', 'once', { source: { kind: 'git', repo: `${repo}/repo`, ref: 'trunk' } });
     await rig.ended(a.d);
     const secret = (await rig.call('GET', `/${a.id}`)).body.git_webhook.secret;
-    const push = async (before: string, after: string) => {
+    const push = async (before: string, after?: string) => {
       const raw = JSON.stringify({ ref: 'refs/heads/trunk', before, after });
       return await (await new Hono().post('/:id', handleGitPush).request(`/${a.id}`, {
         method: 'POST', body: raw, headers: { 'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}` },
       })).json() as any;
     };
     const shas = async () => (await pg`SELECT commit->>'sha' AS sha FROM app_deployments WHERE app_id = ${a.id} ORDER BY seq`).map((r) => r.sha);
-    return { a, push, shas, end: async () => { await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id); } };
+    /** From now on the app is built from another path of the server. */
+    const from = (path: string) => pg`UPDATE apps SET source = ${pg.json({ kind: 'git', repo: `${repo}/${path}`, ref: 'trunk' })} WHERE id = ${a.id}`;
+    return { a, push, shas, from, end: async () => { await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id); } };
   }
 
   dbTest('a push delivered again, while it builds, once it is live, or by two webhooks at once, deploys nothing more', async () => {
@@ -254,6 +260,65 @@ describe('one push, one deploy', () => {
     git('reset', '-q', '--hard', two);
     await rig.ended((await t.push(three, two)).deployment.id);
     expect(await t.shas()).toEqual([one, three, two]);
+    await t.end();
+  });
+
+  dbTest('while the repository is down or silent nothing is queued, and the push can be sent again', async () => {
+    const { PUSH } = await import('../api/apps');
+    const t = await pushed(), one = git('rev-parse', 'trunk'), two = commit('older'), three = commit('newer'), was = { ...PUSH };
+    const refused = { code: 'git_unreachable', error: 'the git server answered 503' };
+    try {
+      await t.from('broken');
+      // Whether or not it starts from what the app runs, and one too long to name its commit.
+      for (const p of [[one, two], [two, three], [one, undefined]] as const) expect(await t.push(...p)).toEqual(refused);
+      await t.from('slow');
+      const { asked, answer } = holdSlow(); // never answered in time
+      PUSH.answerMs = 300;
+      const waiting = t.push(one, two);
+      await asked;
+      expect(await waiting).toMatchObject({ code: 'git_unreachable', error: expect.stringContaining('nothing was deployed') });
+      answer();
+    } finally { Object.assign(PUSH, was); }
+    expect(await t.shas()).toEqual([one]);
+    // Up again: the old push brings what the branch holds.
+    expect((await rig.ended((await t.push(one, two)).deployment.id)).commit.sha).toBe(three);
+    await t.end();
+  });
+
+  dbTest('an older push still waiting for the repository when a newer one is queued does not go after it', async () => {
+    const t = await pushed(), one = git('rev-parse', 'trunk'), two = commit('older');
+    await t.from('slow');
+    // The older push's answer is made while the branch is at `two`, and kept back until `three` is queued.
+    const { asked, answer } = holdSlow({ madeFirst: true });
+    const older = t.push(one, two);
+    await asked;
+    const three = commit('newer');
+    slow = Promise.resolve();
+    expect((await t.push(two, three)).deploying).toBe(true);
+    answer();
+    expect(await older).toEqual({ ok: true, ignored: `commit ${three.slice(0, 7)} is deployed already` });
+    expect(await t.shas()).toEqual([one, three]);
+    await t.end();
+  });
+
+  dbTest('a branch still where the push started is asked again; put back there for good, the push deploys nothing', async () => {
+    const { PUSH } = await import('../api/apps');
+    const t = await pushed(), one = git('rev-parse', 'trunk'), two = commit('caught up with'), was = { ...PUSH };
+    try {
+      Object.assign(PUSH, { answerMs: 5_000, againMs: 50 });
+      git('reset', '-q', '--hard', one);
+      const waiting = t.push(one, two);
+      await Bun.sleep(200);
+      expect(await t.shas()).toEqual([one]);
+      git('reset', '-q', '--hard', two);
+      await rig.ended((await waiting).deployment.id);
+      // Put back, and that push followed: the first one again is refused, though it starts from what the app runs.
+      git('reset', '-q', '--hard', one);
+      await rig.ended((await t.push(two, one)).deployment.id);
+      PUSH.answerMs = 300;
+      expect((await t.push(one, two)).code).toBe('push_not_found');
+    } finally { Object.assign(PUSH, was); }
+    expect(await t.shas()).toEqual([one, two, one]);
     await t.end();
   });
 
