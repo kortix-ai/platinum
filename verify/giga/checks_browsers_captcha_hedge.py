@@ -19,7 +19,7 @@ integration test (captcha.int.test.ts, "a hedged solve"), which fails without th
 import base64
 import time
 
-from checks_browsers import _Cdp, browsers_on, failure_metric
+from checks_browsers import _Cdp, _operator_key, browsers_on, failure_metric
 from checks_browsers_captcha_click import _create_with_click, _granted, _report
 from core import NO_PREVIEW_ROUTE, Fail, Skip, check, clock
 
@@ -120,3 +120,37 @@ def browsers_captcha_hedged_solve(ctx):
         if solves[0].get("price_usd") != price:
             raise Fail(f"a hedged solve was charged {solves[0].get('price_usd')}, not one solve's {price}")
         ctx.time("browsers_captcha_hedged_token", ms)
+
+
+def _org_patch(ctx, admin, org, body):
+    code, b, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{org}", body, retry_503=False, headers={"Authorization": f"Bearer {admin}"})
+    return code, b if isinstance(b, dict) else {"raw": str(b)[:200]}
+
+
+@check("browsers.captcha_hedge_switch", "browsers", kind="correctness", cost="light", serial=True)
+def browsers_captcha_hedge_switch(ctx):
+    """Hedged solves' per-org switch: captchaHedge is set and read back, a non-boolean is refused, the old value comes back."""
+    admin = _operator_key(ctx)
+    if not admin:
+        raise Skip("no operator credential for this target: hedged solves are turned on per org by an override")
+    code, me, _ = ctx.req("GET", "/v1/me")
+    org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
+    if not org:
+        raise Fail(f"GET /v1/me -> {code}: {str(me)[:160]}")
+    code, r = _org_patch(ctx, admin, org, {"set": {"captchaHedge": True}})
+    if code != 200 or not r.get("ok"):
+        raise Fail(f"PATCH org-overrides {{set: {{captchaHedge: true}}}} -> {code}: {str(r)[:200]}")
+    old = (r.get("old") or {}).get("captchaHedge")
+    try:
+        if (r.get("entry") or {}).get("captchaHedge") is not True:
+            raise Fail(f"the org's override entry does not read captchaHedge true after the PATCH: {str(r.get('entry'))[:200]}")
+        code, bad = _org_patch(ctx, admin, org, {"set": {"captchaHedge": "yes"}})
+        if code != 400:
+            raise Fail(f"a non-boolean captchaHedge was not refused: {code} {str(bad)[:200]}")
+    finally:
+        patch = {"set": {"captchaHedge": old}} if isinstance(old, bool) else {"unset": ["captchaHedge"]}
+        code, back = _org_patch(ctx, admin, org, patch)
+        if code != 200 or not back.get("ok"):
+            raise Fail(f"the org override captchaHedge was not restored: {code} {str(back)[:200]}")
+        if (back.get("entry") or {}).get("captchaHedge") != (old if isinstance(old, bool) else None):
+            raise Fail(f"after the restore the org reads captchaHedge={(back.get('entry') or {}).get('captchaHedge')!r}, not {old!r}")
