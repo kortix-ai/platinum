@@ -86,7 +86,7 @@
       "kind": "ci",
       "commit": "440af898bfea11f371769a0fb3a2c1817bd0c8b7",
       "result": "pass",
-      "detail": "local CI-equivalent on this commit (Bun 1.4.2, Postgres 16 migrated as api-int, scripts/test-files.sh with a fresh clone per file): the new int file 17 pass; resumeViaStartFlag, sandboxStartOpening, createPhaseClock and sandboxes.browser-lifetime unit files pass; the 87 integration files that drive /start or /resume pass, 87/87 with the flag off and 87/87 with its default forced on; tsc --noEmit clean; two independent review rounds (round 1 blockers fixed in d06509220, round 2 PASS, its should-fix fixed in 440af898b)",
+      "detail": "local CI-equivalent on this commit (Bun 1.4.2, Postgres 16 as api-int, a fresh clone per file): the new int file 17 pass; resumeViaStartFlag, sandboxStartOpening, createPhaseClock and browser-lifetime unit files pass; the 87 int files that drive /start or /resume pass 87/87 with the flag off and 87/87 forced on; tsc clean; two independent review rounds (round 1 blockers fixed in d06509220, round 2 PASS, its should-fix fixed in 440af898b)",
       "source": "cd apps/api && find src -name '*.int.test.ts' | xargs grep -lE '/resume|/start' | TEST_DATABASE_TEMPLATE_URL=... TEST_SLOT_DATABASE_URL=..._w{slot} bash scripts/test-files.sh /work/dev/tmp-cptrips/intA-off 4"
     }
   ],
