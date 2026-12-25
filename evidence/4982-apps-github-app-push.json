@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-github-app-push",
   "pr": 4982,
-  "commit": "8391f9a9c22f9101a562da4897c6e4717b8f9027",
+  "commit": "d4b51c0ab38c0fa6402030e1644ad2894fd859f4",
   "claim": "One push to a repository connected through the GitHub App makes 1 deployment of each app on its branch, with 0 webhooks added to the repository.",
   "metrics": [
     {
@@ -25,6 +25,14 @@
   ],
   "tests": [
     {
+      "id": "verify/giga/checks_apps_github.py::apps.github_push",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent commit: the push answered 401 and the app has only its first deployment"
+    },
+    {
       "id": "apps/api/src/apps/githubFlow.int.test.ts",
       "kind": "integration",
       "command": "cd apps/api && bun test src/apps/githubFlow.int.test.ts",
@@ -35,21 +43,17 @@
   ],
   "eval": [
     {
-      "kind": "ci",
-      "commit": "8391f9a9c22f9101a562da4897c6e4717b8f9027",
+      "kind": "giga",
+      "commit": "d4b51c0ab38c0fa6402030e1644ad2894fd859f4",
       "result": "pass",
-      "detail": "Both tests passed on real Postgres: install, callback, repository list, private app, push, the pushed commit live and served, redelivery ignored, foreign repository, installation, branch and signature refused.",
-      "source": "cd apps/api && bun test src/apps/githubFlow.int.test.ts (the api-int lane of tests.yml runs the same file)"
+      "detail": "apps.github_push passed in 50.1 s against a local control plane on Postgres with no hosts: a signed push queued its commit for the one app of that repository; another repository, another installation and a wrong signature queued nothing.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push, run 20261225T194427-c8a962"
     }
   ],
   "not_measured": [
     {
       "what": "the flow against github.com itself",
       "why": "no GitHub App is set up for Apps on any lane; verify/apps_github_live.py is the check to run once one is"
-    },
-    {
-      "what": "dynamic test of a push through the GitHub App",
-      "why": "it needs a customer-side GitHub account with the App installed, which no lane has"
     },
     {
       "what": "a real build and boot of the pushed commit",
