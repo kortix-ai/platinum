@@ -464,4 +464,44 @@ describe('the fixes after the first review', () => {
       await pg!.unsafe(`DROP FUNCTION IF EXISTS pg_temp_hp_clear()`);
     }
   });
+
+  dbTest('a resize of a hot-paused box that comes back with its hot pause kept is reverted, stopped and still hot', async () => {
+    const id = await runningBox();
+    await pause(id, 30);
+    expect(await hostRam()).toBe(512);
+    const rz = await userApp.request(`/v1/sandboxes/${id}/resize`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cpu: 2, ram_mb: 1024 }),
+    });
+    expect(rz.status).toBeLessThan(300);
+    const cmd = await claim(id, 'sandbox.resize_boot');
+    expect(await hostRam()).toBe(512 + 1024); // the resize booked its new size
+    const msg = 'the sandbox\'s hot pause could not be stopped now (its stop rolled back); it is paused in place again with its memory, try again';
+    expect((await complete({
+      commandId: cmd.id, status: 'failed', errorMessage: msg, result: { hotPauseKept: true },
+      sandboxStateUpdate: { sandboxId: id, state: 'stopped', errorMessage: msg },
+    })).status).toBe(200);
+    const r = (await pg!`SELECT state, cpu, ram_mb, hot_paused_until, metadata FROM sandboxes WHERE id = ${id}`)[0] as any;
+    expect(r.state).toBe('stopped');
+    expect([r.cpu, r.ram_mb]).toEqual([1, 512]); // the paused VM's size
+    expect(r.hot_paused_until).not.toBeNull();
+    expect(r.metadata.resize_prev).toBeUndefined();
+    expect((await holds()).map((h) => h.ram_mb)).toEqual([512]);
+    expect(await hostRam()).toBe(512); // the resize's booking went, the paused VM's stayed
+  });
+
+  dbTest('a pause completion that lands after the control plane timed its stop out marks nothing hot', async () => {
+    const id = await runningBox();
+    const resP = userApp.request(`/v1/sandboxes/${id}/pause?wait_for_state=stopped&wait_timeout_ms=3000`, { method: 'POST' });
+    const cmd = await claim(id, 'sandbox.stop');
+    // The reaper timed the stop out; the host's end report is answered for good meanwhile.
+    await pg!`UPDATE host_commands SET status = 'failed', finished_at = now() WHERE id = ${cmd.id}`;
+    const fin = await (await ended(id, { captureToken: cmd.id, memorySaved: true })).json() as any;
+    expect(fin.pending).toBeUndefined();
+    await complete({ commandId: cmd.id, status: 'done', result: HOT(30), sandboxStateUpdate: { sandboxId: id, state: 'stopped', snapCaptureToken: cmd.id } });
+    await resP;
+    const r = await row(id);
+    expect(r.state).toBe('stopped');
+    expect(r.hot_paused_until).toBeNull();
+    expect(await holds()).toEqual([]);
+  });
 });

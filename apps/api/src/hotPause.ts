@@ -69,15 +69,19 @@
 // loses the memory and at most the writes of the milliseconds between that
 // sync and the pause: the disk as of the sync is kept and the next start
 // cold-boots it (memory_saved false), where today's pause has the memory on
-// disk at once. A graceful agent stop (a roll, a planned reboot) spills every
-// hot pause first; an agent crash keeps the paused VM (adopted with what is
-// left of its window). The /pause answer says so: memory_saved null,
-// memory_in_place true, hot_pause_until.
+// disk at once. A host going down cleanly (a reboot, a poweroff) has its hot
+// pauses spilled by the agent before the VM scopes stop, within the agent's
+// 45 s drain; an agent restart (a roll) or crash keeps the paused VM (adopted
+// with what is left of its window). The /pause answer says so: memory_saved
+// null, memory_in_place true, hot_pause_until.
 //
-// A start whose in-place resume cannot go on, and whose stop then rolls back on
-// the host, fails with the box still stopped and hot (result.hotPauseKept: its
-// mark and its hold stay, nothing is given back); so does any command that
-// needed it stopped (it fails, and is retried).
+// A boot of the box (a start, a resize, an in-place restore: HOT_PAUSE_KEPT_OPS)
+// that cannot go on, and whose stop then rolls back on the host, fails with the
+// box still stopped and hot (result.hotPauseKept: its mark and its hold stay,
+// nothing is given back but a resize's own booking); any other command that
+// needed it stopped fails, and is retried. Each such rollback counts as one of
+// the host's two retries, after which the box is stopped disk-only: the hold
+// never outlives the VM it books.
 //
 // ── billing ────────────────────────────────────────────────────────────────
 //
@@ -92,6 +96,13 @@ import { hostCommands, hostRecentReservations, sandboxes } from './db/schema';
 import { guestRamMb, releaseCapacity } from './scheduler';
 import { HOT_PAUSE_MAX_S } from './config';
 import { LAST_STOP_KEY, lastStopRecord } from './startRestore';
+
+/**
+ * The ops that boot the box they are for. One that fails because the box's hot pause could not be stopped (the
+ * host paused the VM in place again) reports state 'stopped' with result.hotPauseKept: the box stays stopped and
+ * hot (mark, hold, booked room), never failed-start (host hot_pause.go hotKeptOps).
+ */
+export const HOT_PAUSE_KEPT_OPS: ReadonlySet<string> = new Set(['sandbox.start', 'sandbox.resize_boot', 'sandbox.restore']);
 
 /**
  * The host's answer to a hot pause, from a sandbox.stop completion result: only for a stop whose command

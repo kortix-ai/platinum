@@ -16,7 +16,7 @@ import { eq, and, or, sql, ne, isNull, inArray, notInArray, gt, lt, getTableColu
 import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
 import { GUEST_RAM_SQL, releaseCapacity } from '../scheduler';
-import { dropHotPauseHold, endHotPause, holdHotPauseCapacity, hotPauseFromResult, hotPausedUntilSql } from '../hotPause';
+import { HOT_PAUSE_KEPT_OPS, dropHotPauseHold, endHotPause, holdHotPauseCapacity, hotPauseFromResult, hotPausedUntilSql } from '../hotPause';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
@@ -4820,11 +4820,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // window, and only a stop that asked for one counts as one. It marks the
         // row and keeps the host booked below; every other transition ends any
         // such mark (a resume, a delete, a move) and takes its hold away.
-        const hot = u.state === 'stopped' && origCmd?.op === 'sandbox.stop' ? hotPauseFromResult(body.result, origCmd.payload) : null;
-        // A start of a hot-paused box that could not resume it in place, and whose stop then rolled back on the
-        // host: the VM is paused in place again. The box goes back to stopped and stays hot: its mark and its hold
-        // stay, and its room is not given back below (hotPause.ts).
-        const keptHot = u.state === 'stopped' && origCmd?.op === 'sandbox.start'
+        // Not on the late path: a pause completion the control plane had already timed out lands after the host's
+        // end report was answered for good, and its mark and hold would stay for the hold's whole bound.
+        const hot = u.state === 'stopped' && origCmd?.op === 'sandbox.stop' && !lateStop ? hotPauseFromResult(body.result, origCmd.payload) : null;
+        // A boot of a hot-paused box (a start, a resize, an in-place restore) that could not go on, and whose stop
+        // then rolled back on the host: the VM is paused in place again. The box goes back to stopped and stays
+        // hot: its mark and its hold stay, and its room is not given back below (hotPause.ts HOT_PAUSE_KEPT_OPS).
+        const keptHot = u.state === 'stopped' && !!origCmd && HOT_PAUSE_KEPT_OPS.has(origCmd.op)
           && (body.result as any)?.hotPauseKept === true && !!lockedSandbox?.hotPausedUntil;
         if (!keptHot) upd.hotPausedUntil = hot ? hotPausedUntilSql(hot.windowS) : null;
         if (!hot && !keptHot && lockedSandbox?.hotPausedUntil && lockedSandbox.hostId) await dropHotPauseHold(tx, lockedSandbox.hostId, lockedSandbox.id);
@@ -4838,7 +4840,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // 'stopped' here lets the existing logic below release the (new)
         // capacity. Gated on the resize_boot op → zero effect on
         // create/start/stop/delete/archive failures.
-        if (u.state === 'failed-start' && origCmd?.op === 'sandbox.resize_boot') {
+        // A resize that came back with its hot pause kept is reverted the same way: the paused VM is the old size.
+        if ((u.state === 'failed-start' || keptHot) && origCmd?.op === 'sandbox.resize_boot') {
           const [pre] = await tx.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
           const prev = (pre?.metadata as any)?.resize_prev;
           if (prev && typeof prev.cpu === 'number') {
@@ -5067,7 +5070,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // host reports its stop ran (hotPause.ts endHotPause), and a hold keeps
           // the recomputes from taking it back before then.
           if (sbx?.hostId && !freed && hot) await holdHotPauseCapacity(tx, sbx.hostId, sbx, hot.windowS);
-          else if (sbx?.hostId && !freed && !keptHot) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
+          // A kept hot pause keeps its room; a resize's own booking at the new size (/resize reserved it) goes.
+          else if (sbx?.hostId && !freed && (!keptHot || origCmd?.op === 'sandbox.resize_boot')) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
         // state='deleted' becomes a tombstone here, with no RESTORABLE check. It

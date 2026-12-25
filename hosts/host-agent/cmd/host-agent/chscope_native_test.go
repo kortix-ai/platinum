@@ -32,7 +32,9 @@ func TestNativeCreateScopePropertiesMatchLaunchLimits(t *testing.T) {
 		for _, p := range props {
 			got[p.Name] = p.Value.Value()
 		}
-		want := map[string]any{"PIDs": []uint32{123}, "Slice": "pt-vms.slice", "CollectMode": "inactive-or-failed", "CPUWeight": tc.weight, "CPUQuotaPerSecUSec": tc.quota, "IOWeight": uint64(100), "TasksMax": uint64(1024)}
+		// Before=: a VM scope stops after the agent when the host goes down (hot_pause.go).
+		want := map[string]any{"PIDs": []uint32{123}, "Slice": "pt-vms.slice", "CollectMode": "inactive-or-failed", "CPUWeight": tc.weight, "CPUQuotaPerSecUSec": tc.quota, "IOWeight": uint64(100), "TasksMax": uint64(1024),
+			"Before": []string{hostAgentUnit}}
 		if tc.ram > 0 {
 			want["MemoryHigh"] = uint64(tc.ram*2+192) * 1024 * 1024
 			want["MemoryMax"] = uint64(tc.ram*2+256) * 1024 * 1024

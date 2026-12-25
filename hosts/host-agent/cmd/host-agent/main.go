@@ -1559,10 +1559,12 @@ func main() {
 		})
 	}()
 	pollLoop(ctx)
-	// Every hot pause is spilled before the agent goes (hot_pause.go): a
-	// planned host reboot stops the agent first, and a paused VM's memory is
-	// nowhere else. Counted in flight, so the drain below waits for them.
-	hotSpillAllForShutdown()
+	// When the host itself is going down, every hot pause is spilled before
+	// the agent goes (hot_pause.go): a paused VM's memory is nowhere else, and
+	// the VM scopes stop only after this agent. Counted in flight, so the
+	// drain below waits for them. A plain restart (a roll) spills nothing: the
+	// next agent adopts the paused VMs.
+	hotSpillAllIfSystemStopping()
 	drainInFlightCommands(inflightDrainTimeout)
 }
 
@@ -3066,6 +3068,14 @@ func handle(ctx context.Context, c hostCommand) {
 	switch hotDispatchOp(c.Op, hotSettleErr) {
 	case hotSettleFailedOp:
 		errMsg = hotSettleErr.Error()
+		// A boot of the box (a resize, an in-place restore) leaves it stopped
+		// and still hot-paused, its VM paused in place again: said so, or the
+		// control plane's reconciler marks it failed-start and the heartbeat
+		// kills the paused VM.
+		if hotKeptOps[c.Op] && sbxLabel != "" {
+			result = map[string]any{"hotPauseKept": true}
+			stateUpdate = map[string]any{"sandboxId": sbxLabel, "state": "stopped", "errorMessage": errMsg}
+		}
 	case "sandbox.create":
 		var p struct {
 			SandboxID  string            `json:"sandboxId"`
