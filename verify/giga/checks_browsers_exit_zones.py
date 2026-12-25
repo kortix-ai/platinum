@@ -94,3 +94,29 @@ def browsers_exit_zone_create(ctx):
                     failed.append(f"{body} -> {c} {str(back)[:160]}")
             if failed:
                 raise Fail(f"the org overrides browserExitRace and browserExitZones were not restored: {failed}")
+
+
+@check("browsers.exit_zones_switch", "browsers", kind="correctness", cost="light", serial=True)
+def browsers_exit_zones_switch(ctx):
+    """The zone preference's per-org switch: browserExitZones is set and read back, a non-boolean is refused, the old value comes back."""
+    admin = _operator_key(ctx)
+    if not admin:
+        raise Skip("no operator credential for this target: the zone preference is turned on per org by an override")
+    org = _org(ctx)
+    code, r = _patch(ctx, admin, org, {"set": {"browserExitZones": True}})
+    if code != 200 or not r.get("ok"):
+        raise Fail(f"PATCH org-overrides {{set: {{browserExitZones: true}}}} -> {code}: {str(r)[:200]}")
+    old = (r.get("old") or {}).get("browserExitZones")
+    try:
+        if (r.get("entry") or {}).get("browserExitZones") is not True:
+            raise Fail(f"the org's override entry does not read browserExitZones true after the PATCH: {str(r.get('entry'))[:200]}")
+        code, bad = _patch(ctx, admin, org, {"set": {"browserExitZones": "yes"}})
+        if code != 400:
+            raise Fail(f"a non-boolean browserExitZones was not refused: {code} {str(bad)[:200]}")
+    finally:
+        patch = {"set": {"browserExitZones": old}} if isinstance(old, bool) else {"unset": ["browserExitZones"]}
+        code, back = _patch(ctx, admin, org, patch)
+        if code != 200 or not back.get("ok"):
+            raise Fail(f"the org override browserExitZones was not restored: {code} {str(back)[:200]}")
+        if (back.get("entry") or {}).get("browserExitZones") != (old if isinstance(old, bool) else None):
+            raise Fail(f"after the restore the org reads browserExitZones={(back.get('entry') or {}).get('browserExitZones')!r}, not {old!r}")
