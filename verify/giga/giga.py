@@ -354,6 +354,7 @@ SERIAL_CHAINS = {
         "browsers.live_clipboard_paste", "browsers.platform_auto", "browsers.captcha_datadome_slide",
         "browsers.captcha_recaptcha_token_waits_for_field", "browsers.captcha_solve_survives_reload",
         "browsers.recover_ladder", "browsers.recover_cloudflare", "browsers.recover_perimeterx",
+        "browsers.exit_zone_create",
     }),
     "platform": frozenset({
         "volume.drive_to_shared.live", "snapshot.memory_clone_processes_survive", "snapshot.memory_fork_running_source",

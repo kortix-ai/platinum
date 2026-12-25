@@ -43,7 +43,7 @@
 
 import net from 'node:net';
 import tls from 'node:tls';
-import { browserExitRaceEnabled, exitHostingFilterEnabled } from '../config';
+import { browserExitRaceEnabled, exitHostingFilterEnabled, exitPreferredZones } from '../config';
 import { creditGateBlockReason } from '../billingGate';
 import { exitRaceCandidates, recordExitRace, residentialBudgetRefusal, residentialProxyPaidFor } from '../residentialGrants';
 import { exitRaceSessionKey } from '../residentialProxy';
@@ -258,7 +258,7 @@ export function raceExits(
         const w = { ...exit, key: c.key, index, ms: elapsed(), wrongCountry: !right };
         const miss = right && opts.accept ? opts.accept(a) : null;
         const soft = right && !miss && opts.prefer ? opts.prefer(a) : null;
-        seen[index] = `${a.ip} ${a.country ?? '??'}${a.asn != null ? ` AS${a.asn}` : ''}${miss ? ` (${miss.code})` : soft ? ' (held back: hosting)' : ''} in ${elapsed()} ms`;
+        seen[index] = `${a.ip} ${a.country ?? '??'}${a.asn != null ? ` AS${a.asn}` : ''}${miss ? ` (${miss.code})` : soft ? ` (held back: ${soft})` : ''} in ${elapsed()} ms`;
         if (right && !miss && !soft) return finish(w);
         if (miss) missed.push(miss);
         else if (soft) { if (!held) held = { ...w, soft }; }
@@ -350,6 +350,8 @@ export function startExitRace(
     zone?: (url: string) => Promise<ExitAnswer>;
     /** The exit quality filter for the org (exitHostingFilterEnabled). */
     hosting?: (orgId: string) => boolean;
+    /** The zones the org's untargeted race prefers in the country, or null (exitPreferredZones). */
+    zones?: (orgId: string, country: string | null) => ReadonlySet<string> | null;
   } = {},
 ): ExitRace | null {
   if (!managed || profileId || !(deps.enabled ?? browserExitRaceEnabled)(orgId)) return null;
@@ -366,10 +368,15 @@ export function startExitRace(
   // budget and one request each, as the trace is) so its AS number is known, and an exit from a hosting or proxy
   // network is held back rather than refused (exitQuality.ts).
   const hosting = (deps.hosting ?? exitHostingFilterEnabled)(orgId);
-  const prefer = hosting ? { prefer: (a: ExitAnswer) => hostingReason(a.asn) } : {};
+  // The zone preference (browsers.exit_zone_preference, browserExitZones): an untargeted exit outside the country's
+  // preferred zones is held back the same way, so a first-page block's switch (which keeps the page's UTC offset)
+  // finds other exits in its zone. Never for a targeted race: the client named the place.
+  const zones = targeted ? null : (deps.zones ?? exitPreferredZones)(orgId, country);
+  const zoneReason = (a: ExitAnswer) => (zones && a.timezone && !zones.has(a.timezone) ? `zone ${a.timezone} is not preferred` : null);
+  const prefer = hosting || zones ? { prefer: (a: ExitAnswer) => (hosting ? hostingReason(a.asn) : null) ?? zoneReason(a) } : {};
   const raceOpts = targeted
     ? { country, target: EXIT_RACE_LOOKUP_TARGET, accept: (a: ExitAnswer) => exitTargetRefusal(target, { city: a.city ?? null, region: a.region ?? null, asn: a.asn ?? null }), ...prefer }
-    : hosting ? { country, target: EXIT_RACE_LOOKUP_TARGET, ...prefer } : { country };
+    : hosting || zones ? { country, target: EXIT_RACE_LOOKUP_TARGET, ...prefer } : { country };
   const result = (deps.allowed ?? exitRaceSeams.allowed ?? raceAllowed)(orgId)
     .then((ok) => (ok ? race(plan.candidates, raceOpts) : none))
     .then((o) => ({ ...o, provider: plan.provider }), (e) => ({ ...none, seen: [`the race failed: ${String((e as Error)?.message ?? e).slice(0, 80)}`], provider: plan.provider }));
