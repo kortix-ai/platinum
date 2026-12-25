@@ -251,6 +251,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // org's new browsers (captchaSlideEnabled), over browsers.captcha_slide.
 // captchaCarry turns the CAPTCHA agent's carry (a solve whose page went away goes into the same widget on the tab's
 // next page of the same host) on or off for one org's new browsers (captchaCarryEnabled), over browsers.captcha_carry.
+// captchaHedge turns hedged solves on or off for one org (captchaHedgeTasks, browsers/captcha.ts askSolve), over
+// browsers.captcha_hedge: a solve of a type browsers.captcha_hedge_tasks names starts that many solver tasks at once.
 // browserPlatformAuto turns the platform rung on or off for one org's new browsers (browserPlatformAutoEnabled,
 // browsers/platformAuto.ts), over browsers.platform_auto.
 // captchaSolving grants CAPTCHA solving to one org's browsers (captchaSolvingEnabled): off
@@ -293,7 +295,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // sandboxPreferHostsLone: one org's lone creates of any size take its sandboxPreferHosts (sandboxPreferHostsFor, sandboxPreferHosts.ts).
 // filesFastPath: one org's /files requests read the sandbox row from the exec cache (filesFastPathEnabled).
 // filesPutStreamNew: one org's plain PUT /files of a new file reaches the guest while it uploads (filesPutStreamNewEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserBlockPerimeterX', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'templateZeroHoles', 'restoreFastNet', 'restoreCpuHeadroom', 'restoreExecPriority', 'restoreHolesNative', 'restoreDeferGuestChores', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices', 'createGateBatch', 'sandboxPoolBatchClaim', 'filesFastPath', 'filesPutStreamNew']);
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'captchaHedge', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserBlockPerimeterX', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'templateZeroHoles', 'restoreFastNet', 'restoreCpuHeadroom', 'restoreExecPriority', 'restoreHolesNative', 'restoreDeferGuestChores', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices', 'createGateBatch', 'sandboxPoolBatchClaim', 'filesFastPath', 'filesPutStreamNew']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -457,6 +459,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'captchaSlide',
   // Browsers: the CAPTCHA agent's carry of a solve whose page went away, for one org (captchaCarryEnabled).
   'captchaCarry',
+  // Browsers: hedged CAPTCHA solves for one org (captchaHedgeTasks).
+  'captchaHedge',
   // Browsers: the platform rung for one org (browserPlatformAutoEnabled, browsers/platformAuto.ts).
   'browserPlatformAuto',
   // Browsers: mode "auto" for one org (browserAutoEnabled).
@@ -621,6 +625,18 @@ function validateCaptchaWaits(v: unknown): string | null {
   for (const [k, ms] of Object.entries(v as Record<string, unknown>)) {
     if (!/^[a-z0-9_]{1,40}$/.test(k)) return `captcha_wait_ms: ${JSON.stringify(k)} is not a CAPTCHA type`;
     if (typeof ms !== 'number' || !Number.isSafeInteger(ms) || ms < 0 || ms > 60_000) return `captcha_wait_ms[${JSON.stringify(k)}] must be whole ms in [0, 60000], got ${j(ms)}`;
+  }
+  return null;
+}
+
+/** The CAPTCHA types a solve asks the solver for (browsers/captchaSolver.ts CAPTCHA_TYPES, written out: config imports no browsers module). */
+const HEDGE_TYPES: ReadonlySet<string> = new Set(['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest']);
+/** browsers.captcha_hedge_tasks: {"<type>": solver tasks per solve, whole in [1, 3]}. */
+function validateCaptchaHedgeTasks(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT of type → tasks per solve, got ${j(v)}`;
+  for (const [k, n] of Object.entries(v as Record<string, unknown>)) {
+    if (!HEDGE_TYPES.has(k)) return `captcha_hedge_tasks: ${JSON.stringify(k)} is not a CAPTCHA type a solver task is made for (${[...HEDGE_TYPES].join(', ')})`;
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 1 || n > 3) return `captcha_hedge_tasks[${JSON.stringify(k)}] must be a whole number of tasks in [1, 3], got ${j(n)}`;
   }
   return null;
 }
@@ -1633,6 +1649,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   'browsers.captcha_click': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA ladder\'s click rung (guest/captcha-agent.cjs). A browser with captcha solve "auto" clicks, as a person would and before any (billed) solve, the checkbox of Cloudflare\'s challenge page ("Just a moment...", cf-mitigated: challenge) once it shows it, and of a Turnstile widget when it shows it within its click window (browsers.captcha_wait_ms.turnstile_click, 6 s; a later one goes to the solver at the window\'s end; the field that had the focus gets it back). Headful: the display\'s own pointer (X11 XTest input, as a mouse gives); headless: Chromium input along a human path. A pass by the click is free (browser.captcha_solved, method waited, with clicks). At most 2 clicks per page, 10 an hour per browser and 5 per site; never while a person has the browser (a handoff); never in a browser created with solve_captchas (its own solver clicks). Read at each create: a running browser keeps what it was created with. Per-org: limits.org_overrides[orgId].captchaClick = true turns one org on while this is off, false turns one org off.' },
   'browsers.captcha_slide': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA ladder\'s slide rung (guest/captcha-agent.cjs slideRung). A browser with captcha solve "auto" that meets DataDome\'s CAPTCHA of the "slide right" kind (a block page answered 403 with DataDome\'s parameters, its CAPTCHA frame on the host those parameters name, a slider with no picture) drags the slider onto its target itself, as a person drags it (Chromium input along a human path, sent to DataDome\'s own frame), and DataDome loads the page again with its clearance. Free, and nothing leaves the guest: the clearance is bound to the address it is earned from, so it is earned through the browser\'s own exit, which is never handed to anyone. One slide per page, at most 6 an hour per browser and 3 per site; never while a person has the browser (a handoff); a picture puzzle or a banned visitor (t=bv) is left to first-page block recovery. With block recovery on, a DataDome CAPTCHA gets the slide before an exit switch. A pass is a free passed row (type datadome, browser.captcha_solved method waited, rung slide); a slide the site rejects is browser.captcha_failed code slide_rejected. Read at each create: a running browser keeps what it was created with. Per-org: limits.org_overrides[orgId].captchaSlide = true turns one org on while this is off, false turns one org off.' },
   'browsers.captcha_carry': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA agent\'s carry (guest/captcha-agent.cjs CARRY_TYPES). A Turnstile or reCAPTCHA v2 token is bound to the widget\'s sitekey and the site\'s host, not to the page. With this on, a solve that answers after its page went away (the site loaded it again, or sent the tab back to the same form) is kept 8 s and goes into the same widget on the tab\'s next page of the exact same host, instead of being dropped (page_navigated) and paid for again there; the same widget is not solved a second time while that solve is in flight, one owner per widget; a reCAPTCHA v2 token waits for the response field its widget draws. A token never goes into another host\'s page: the document and the host are checked again right before it is put in, else it is dropped (page_navigated). Off: the agent drops such a solve, as before. Read at each create: a running browser keeps what it was created with. Per-org: limits.org_overrides[orgId].captchaCarry = true turns one org on while this is off, false turns one org off.' },
+  'browsers.captcha_hedge': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: hedged CAPTCHA solves (browsers/captcha.ts askSolve). A solve of a type that browsers.captcha_hedge_tasks names starts that many tasks with the solver at once for the same CAPTCHA, follows them all, and takes the first answer; the others are left to the solver. The solver\'s time to answer one reCAPTCHA v2 task varies a lot from task to task, so the first of two comes sooner: on Google\'s demo, 30 paired trials from one machine, 2026-12-25, the first of two answered 1.14 s sooner on average (SE 0.44) and the first of three 2.19 s sooner (SE 0.57), the slowest 10% about 1.7 and 2.9 s sooner. The org is billed one solve as ever (pricing.captcha_solve_micros); the solver charges each task it solves, so the provider cost of a hedged solve is up to that many solves (provider_micros records the most). Off: one task per solve, as before. Per-org: limits.org_overrides[orgId].captchaHedge = true turns one org on while this is off, false turns one org off.' },
+  'browsers.captcha_hedge_tasks': { type: 'json', default: { recaptcha_v2: 2 }, validate: validateCaptchaHedgeTasks, category: 'limits', description: 'Browsers: how many solver tasks one hedged solve starts, by CAPTCHA type, 1 to 3 (browsers.captcha_hedge, captchaHedge). A type not named here takes one. Read at each solve.' },
   'browsers.platform_auto': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the platform rung (browsers/platformAuto.ts, guest/captcha-agent.cjs platformRung). A browser with captcha and a fingerprint switches its platform for a site that refuses the one it presents, once per site, and loads the page again: to Linux after DataDome\'s device check banned a Windows or macOS browser (t=bv after the check), to Windows after a Cloudflare rule refused a Linux desktop\'s user agent ("looks like an automated program", 403). The switch is the identity (user agent and client hints, navigator.platform, WebGL GPU, speech voices) drawn at create from the browser\'s own seed, put on by the CDP proxy without restarting Chromium (a client stays connected); the window, screen and fonts it started with stay. At most 2 switches a browser; none while a person has the browser. The page after a switch is reported, and the org keeps per host the platform that passed for 24 h: its next browsers take it at their first page of that host. Never across orgs; never for a browser from a saved profile or one given saved logins; an explicit platform on a create is switched only because the org has this. Read at each create: a running browser keeps what it was created with. Per-org: limits.org_overrides[orgId].browserPlatformAuto = true turns one org on while this is off, false turns one org off.' },
   'browsers.captcha_max_attempts_per_browser': { type: 'number', default: 200, min: 0, max: 100000, category: 'limits', description: 'Browsers: the most CAPTCHA solves one browser may ASK for in its life, failed ones included (pending, solved and failed). Failed solves are free to the org, so without this a page that keeps showing CAPTCHAs the solver cannot solve could drive the solver without end. Over it: no solve, browser.captcha_limit_reached (limit attempts), the page left alone.' },
   'browsers.captcha_max_exit_moves_per_browser': { type: 'number', default: 3, min: 0, max: 100, category: 'limits', description: 'Browsers: how many times the CAPTCHA ladder may move one managed browser to another exit (browsers/captcha.ts moveCaptchaExit) when a site keeps challenging or rejecting it, a move tried counting whether or not an exit was kept. Each move keeps the country and the timezone\'s offset. Over it: browser.captcha_limit_reached (limit exit_moves) and the browser keeps its exit. 0 = never move.' },
@@ -2257,6 +2275,8 @@ export const K = {
   CAPTCHA_CLICK: 'browsers.captcha_click',
   CAPTCHA_SLIDE: 'browsers.captcha_slide',
   CAPTCHA_CARRY: 'browsers.captcha_carry',
+  CAPTCHA_HEDGE: 'browsers.captcha_hedge',
+  CAPTCHA_HEDGE_TASKS: 'browsers.captcha_hedge_tasks',
   BROWSERS_PLATFORM_AUTO: 'browsers.platform_auto',
   BROWSERS_EXIT_HOSTING_FILTER: 'browsers.exit_hosting_filter',
   BROWSER_DISPLAY_STREAM: 'flags.browser_display_stream',
@@ -3375,6 +3395,23 @@ export function captchaCarryEnabled(orgId: string): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.CAPTCHA_CARRY);
+}
+
+/**
+ * Browsers: how many solver tasks one solve of `type` starts for one org (browsers/captcha.ts askSolve): where the
+ * org's captchaHedge override, else browsers.captcha_hedge (off), turns hedging on, browsers.captcha_hedge_tasks[type]
+ * (1 to 3; a type it does not name takes 1); otherwise 1, one task per solve as before.
+ */
+export function captchaHedgeTasks(orgId: string, type: string): number {
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { captchaHedge?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.captchaHedge; }
+  catch { override = undefined; }
+  const on = override === true ? true : override === false ? false : cfgBool(K.CAPTCHA_HEDGE);
+  if (!on) return 1;
+  let tasks: unknown;
+  try { tasks = (cfgJson<Record<string, unknown>>(K.CAPTCHA_HEDGE_TASKS) || {})[type]; }
+  catch { tasks = undefined; }
+  return typeof tasks === 'number' && Number.isSafeInteger(tasks) && tasks >= 1 && tasks <= 3 ? tasks : 1;
 }
 
 /**
