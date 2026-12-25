@@ -61,5 +61,40 @@ class BurstFailureFilter(unittest.TestCase):
         self.assertEqual(c.grouped_rounds({"h1": theirs + "\n" + ours}, ["sbx_mine"]), [(3, ["sbx_a", "sbx_mine", "sbx_b"])])
 
 
+class Bursts(unittest.TestCase):
+    def test_a_burst_without_a_grouped_round_is_run_again(self):
+        seen = []
+
+        def burst(i):
+            seen.append(i)
+            return [] if i == 1 else [(2, ["sbx_a", "sbx_b"])]
+
+        self.assertEqual(c.run_bursts(burst), ([(2, ["sbx_a", "sbx_b"])], 2))
+        self.assertEqual(seen, [1, 2])
+
+    def test_no_grouped_round_in_any_burst_fails_after_all_of_them(self):
+        seen = []
+
+        def burst(i):
+            seen.append(i)
+            return []
+
+        with self.assertRaises(c.Fail) as e:
+            c.run_bursts(burst)
+        self.assertEqual(seen, [1, 2, 3])
+        self.assertIn("3 bursts", str(e.exception))
+
+    def test_a_bad_line_fails_at_once(self):
+        seen = []
+
+        def burst(i):
+            seen.append(i)
+            raise c.Fail(f"burst {i}: h1 logged ...")
+
+        with self.assertRaises(c.Fail):
+            c.run_bursts(burst)
+        self.assertEqual(seen, [1])
+
+
 if __name__ == "__main__":
     unittest.main()

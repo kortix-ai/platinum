@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -19,7 +20,8 @@ from checks_deep_template import BASE_IMAGE, create_bare, drop_template, wait_te
 from core import Fail, Skip, check, clock, request_pause
 
 FLAG = "flags.meter_bind_group_commit"
-BURST = 12          # under the per-IP spawn burst of 20; enough per host that some starts share a round
+BURST = 10          # under the per-IP spawn burst of 20, released together; up to MAX_BURSTS of them per run
+MAX_BURSTS = 3      # a burst whose starts happened not to share a round is run again, up to this many in all
 BAKE_WAIT_S = 600   # a stateful template's capture reaches a host within minutes of the build
 FLAG_SETTLE_S = 60  # app_config refreshes every ~20 s on each control plane; the hosts read it on their next heartbeat
 ROUND_LINE = re.compile(r"\[perf\] netmeter bind-round taps=(\d+) took=(\d+)ms sandboxes=(\S+)")
@@ -102,6 +104,18 @@ def metered(state, sid, ip):
     return bool(m) and re.search(r"counter " + re.escape(m.group(1)) + r"\b", state) is not None
 
 
+def run_bursts(burst, max_bursts=MAX_BURSTS):
+    """Runs burst(1), burst(2), ... until one returns a grouped round for its sandboxes, at most max_bursts: (rounds,
+    bursts run). Whether a burst's starts share a round is timing, not correctness, so only a burst that finds none is
+    run again; a bad line (burst raises Fail) ends the check at once. None in all max_bursts bursts fails."""
+    for i in range(1, max_bursts + 1):
+        rounds = burst(i)
+        if rounds:
+            return rounds, i
+    raise Fail(f"no grouped round (two or more starts sharing one meter transaction) bound any of the sandboxes in "
+               f"{max_bursts} bursts of {BURST} creates at once: the flag reached an agent but no starts shared a round")
+
+
 @check("sandbox.meter_bind_group_commit", "sandbox", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
 def meter_bind_group_commit(ctx):
     """With flags.meter_bind_group_commit on, BURST creates at once of a stateful template it builds: every one runs
@@ -113,7 +127,7 @@ def meter_bind_group_commit(ctx):
         raise Skip("needs the operator credential (meta.admin_key_file) to set flags.meter_bind_group_commit")
     if not g.target_hosts(ctx):
         raise Skip("no host access (meta.hosts_ssh / meta.host_ssh / TWIN_HOST): the meter is read on the hosts")
-    if ctx.created + BURST + 4 > ctx.t.budget_sandboxes:
+    if ctx.created + BURST * MAX_BURSTS + 4 > ctx.t.budget_sandboxes:
         raise Skip("sandbox budget")
     name = f"giga-mgrp-{ctx.run_id.lower()}"[:64]
     code, b, _ = ctx.req("POST", "/v1/templates/from-spec", {
@@ -124,7 +138,6 @@ def meter_bind_group_commit(ctx):
         raise Fail(f"from-spec -> {code}: {str(b)[:200]}")
     was_set, old = False, None
     flag_set = False
-    ids = []
     try:
         was_set, old = _stored(ctx, admin)
         st = wait_template(ctx, tid, 900)
@@ -143,48 +156,66 @@ def meter_bind_group_commit(ctx):
         flag_set = True  # before the PUT: one that lands and then errors is still put back
         _put(ctx, admin, True)
         request_pause(ctx, FLAG_SETTLE_S)
+        flag_logs = _on_hosts(ctx, f"sudo -n journalctl -u platinum-host-agent --since @{since} --no-pager -o cat | "
+                                   f"grep -F -e {shlex.quote(ON_LINE)} || true")
+        if not (was_set and old is True) and not any(ON_LINE in out for out in flag_logs.values()):
+            raise Fail(f"no host logged '{ON_LINE}' after the PUT: the flag never reached an agent, so a burst "
+                       "would prove nothing about grouped meter binds")
         body = {"template": name, "wait": True, "metadata": {"giga_run": ctx.run_id}}
 
-        def one(_):
-            code, b, _ = ctx.req("POST", "/v1/sandboxes", body, timeout=180)
-            return code, b if isinstance(b, dict) else {}
+        def burst(i):
+            """BURST creates released together; every one metered; no bad line naming them; its grouped rounds."""
+            gate = threading.Barrier(BURST)
 
-        with ThreadPoolExecutor(max_workers=BURST) as pool:
-            results = list(pool.map(one, range(BURST)))
-        for _, b in results:
-            if b.get("id"):
-                ctx.created += 1
-                ctx.sandboxes.append(b["id"])
-                ids.append(b["id"])
-        bad = [(c, str(b)[:120]) for c, b in results if c not in (200, 201, 202) or not b.get("id")]
-        if bad:
-            raise Fail(f"{len(bad)} of {BURST} creates at once failed: {bad[:2]}")
-        addrs = {}
-        for sid in ids:
-            ctx.wait_state(sid, {"running"}, timeout=180)
-            out, _, _ = ctx.exec(sid, IP_PROBE, timeout_ms=30000, check_rc=False)
-            ip = out.strip().splitlines()[-1].strip() if out.strip() else ""
-            if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
-                raise Fail(f"{sid} came up but does not run commands or has no address: {out[:120]!r}")
-            addrs[sid] = ip
-        states = _on_hosts(ctx, STATE)
-        unmetered = [f"{sid} {ip}" for sid, ip in addrs.items() if not any(metered(s, sid, ip) for s in states.values())]
-        if unmetered:
-            raise Fail(f"{len(unmetered)} of {len(addrs)} sandboxes have no meter binding on any host: {unmetered[:3]}")
-        logs = _on_hosts(ctx, f"sudo -n journalctl -u platinum-host-agent --since @{since} --no-pager -o cat | "
-                              f"grep -F -e {shlex.quote('netmeter bind-round')} -e {shlex.quote(ON_LINE)} "
-                              f"-e {shlex.quote(BAD_LINES[0])} -e {shlex.quote(BAD_LINES[1])} || true")
-        if not (was_set and old is True) and not any(ON_LINE in out for out in logs.values()):
-            raise Fail(f"no host logged '{ON_LINE}' after the PUT: the flag never reached an agent, so the burst "
-                       "proved nothing about grouped meter binds")
-        bad = burst_failures(logs, ids)
-        if bad:
-            host, line = bad[0]
-            raise Fail(f"{host} logged during the burst ({len(bad)} line(s) naming its sandboxes): {line[:240]}")
-        rounds = grouped_rounds(logs, ids)
-        if not rounds:
-            raise Fail(f"no host logged a grouped round (two or more starts) for any of the burst's {len(ids)} sandboxes: "
-                       "the flag reached an agent but no start shared a round")
+            def one(_):
+                try:
+                    gate.wait(timeout=60)  # every thread is up before any create is sent
+                except threading.BrokenBarrierError:
+                    pass
+                code, b, _ = ctx.req("POST", "/v1/sandboxes", body, timeout=180)
+                return code, b if isinstance(b, dict) else {}
+
+            started = int(time.time()) - 5
+            mine = []
+            try:
+                with ThreadPoolExecutor(max_workers=BURST) as pool:
+                    results = list(pool.map(one, range(BURST)))
+                for _, b in results:
+                    if b.get("id"):
+                        ctx.created += 1
+                        ctx.sandboxes.append(b["id"])
+                        mine.append(b["id"])
+                bad = [(c, str(b)[:120]) for c, b in results if c not in (200, 201, 202) or not b.get("id")]
+                if bad:
+                    raise Fail(f"burst {i}: {len(bad)} of {BURST} creates at once failed: {bad[:2]}")
+                addrs = {}
+                for sid in mine:
+                    ctx.wait_state(sid, {"running"}, timeout=180)
+                    out, _, _ = ctx.exec(sid, IP_PROBE, timeout_ms=30000, check_rc=False)
+                    ip = out.strip().splitlines()[-1].strip() if out.strip() else ""
+                    if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
+                        raise Fail(f"burst {i}: {sid} came up but does not run commands or has no address: {out[:120]!r}")
+                    addrs[sid] = ip
+                states = _on_hosts(ctx, STATE)
+                unmetered = [f"{sid} {ip}" for sid, ip in addrs.items() if not any(metered(x, sid, ip) for x in states.values())]
+                if unmetered:
+                    raise Fail(f"burst {i}: {len(unmetered)} of {len(addrs)} sandboxes have no meter binding on any host: "
+                               f"{unmetered[:3]}")
+                logs = _on_hosts(ctx, f"sudo -n journalctl -u platinum-host-agent --since @{started} --no-pager -o cat | "
+                                      f"grep -F -e {shlex.quote('netmeter bind-round')} "
+                                      f"-e {shlex.quote(BAD_LINES[0])} -e {shlex.quote(BAD_LINES[1])} || true")
+                bad = burst_failures(logs, mine)
+                if bad:
+                    host, line = bad[0]
+                    raise Fail(f"burst {i}: {host} logged ({len(bad)} line(s) naming its sandboxes): {line[:240]}")
+                return grouped_rounds(logs, mine)
+            finally:
+                with ctx.cleanup_phase():
+                    for sid in mine:
+                        ctx.delete(sid)
+
+        rounds, bursts = run_bursts(burst)
+        ctx.metric("meter_bind_bursts", bursts)
         ctx.metric("meter_bind_rounds_grouped", len(rounds))
         ctx.metric("meter_bind_round_taps_max", max(t for t, _ in rounds))
     finally:
