@@ -174,10 +174,14 @@ var railpackBuilds sync.Map
 
 // railpackFence is the Dockerfile such a git build names, here and in the control
 // plane's templates.ts. It is outside the clone from any subdir (200 characters
-// at most). An agent that does not know "builder" refuses it for that before it
-// looks for a framework: a build that was queued here when the agent was rolled
-// back fails, and is not nixpacks'.
-var railpackFence = strings.Repeat("../", 101) + "this-host-agent-cannot-build-with-railpack"
+// at most). An agent that does not know it refuses it for that before it looks for
+// a framework: a build that was queued here when the agent was rolled back fails,
+// and is not nixpacks'. railpackTrialFence is the one of the trial (#4844), whose
+// agent gave nixpacks what the trial did not cover.
+var (
+	railpackFence      = strings.Repeat("../", 101) + "this-host-agent-cannot-build-every-app-with-railpack"
+	railpackTrialFence = strings.Repeat("../", 101) + "this-host-agent-cannot-build-with-railpack"
+)
 
 var errBuildCancelled = errors.New("the build was cancelled")
 

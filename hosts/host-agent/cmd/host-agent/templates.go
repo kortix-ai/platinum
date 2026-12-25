@@ -848,7 +848,7 @@ func missingDockerfile(dfPath, name, where string) error {
 // Railpack (build_railpack.go). Everything from the podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
 func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile, token string, railpack *railpackBuild, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
-	if railpack != nil && dockerfile == railpackFence {
+	if railpack != nil && (dockerfile == railpackFence || dockerfile == railpackTrialFence) {
 		dockerfile = ""
 	}
 	// Prune after our own slot release (LIFO) — see buildTemplateFromContext.
