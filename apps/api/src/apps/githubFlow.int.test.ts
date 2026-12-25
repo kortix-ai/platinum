@@ -38,6 +38,8 @@ const commit = (text: string) => { git('commit', '-q', '--allow-empty', '-m', te
 
 // ── github.com ─────────────────────────────────────────────────────────────
 const GRANTED = 'acme/web', codes = new Set<string>(), userTokens = new Set<string>(), tokens = new Set<string>();
+/** Its git server answers 503. */
+let down = false;
 const signedByUs = (jwt: string): boolean => {
   const [h, p, s] = jwt.split('.');
   return !!s && createVerify('RSA-SHA256').update(`${h}.${p}`).verify(keys.publicKey, s, 'base64url') && JSON.parse(Buffer.from(p!, 'base64url').toString()).iss === APP.id;
@@ -60,6 +62,7 @@ async function github(u: URL, init: RequestInit = {}): Promise<Response> {
     return Response.json({ token: t, expires_at: new Date(Date.now() + 3600_000).toISOString() });
   }
   if (p === `/${GRANTED}/info/refs` || p === `/${GRANTED}.git/info/refs`) {
+    if (down) return no(503);
     if (!tokens.has(Buffer.from(sent.replace(/^Basic /, ''), 'base64').toString().replace(/^x-access-token:/, ''))) return no(401);
     const refs = Bun.spawnSync(['git', 'upload-pack', '--stateless-rpc', '--advertise-refs', dir]).stdout;
     return new Response(Buffer.concat([Buffer.from('001e# service=git-upload-pack\n0000'), refs]));
@@ -135,6 +138,12 @@ dbTest('connect, pick a repository, push: the pushed commit is live, once', asyn
   // The push: only the app on that branch deploys, and what its URL serves is that commit's build.
   const pushed = commit('second'), push = pushOf('main', first, pushed);
   const by = (r: any, id: string) => r.body.apps.find((x: any) => x.app === id);
+  // Its git server is down: nothing is deployed unseen, and GitHub is told that the delivery failed.
+  down = true;
+  const lost = await deliver(push);
+  down = false;
+  expect([lost.status, lost.body.ok, by(lost, a.id).code, by(lost, b.id).ignored]).toEqual([500, false, 'git_unreachable', 'branch main']);
+  expect(await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id}`).toHaveLength(1);
   const r = await deliver(push);
   expect([r.status, r.body.apps.length, by(r, a.id).deploying, by(r, b.id).ignored]).toEqual([200, 2, true, 'branch main']);
   const d = await rig.ended(by(r, a.id).deployment.id);
