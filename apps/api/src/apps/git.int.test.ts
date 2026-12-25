@@ -270,7 +270,7 @@ describe('one push, one deploy', () => {
     try {
       await t.from('broken');
       // Whether or not it starts from what the app runs, and one too long to name its commit.
-      for (const p of [[one, two], [two, three], [one, undefined]] as const) expect(await t.push(...p)).toEqual(refused);
+      for (const [before, after] of [[one, two], [two, three], [one]]) expect(await t.push(before!, after)).toEqual(refused);
       await t.from('slow');
       const { asked, answer } = holdSlow(); // never answered in time
       PUSH.answerMs = 300;
