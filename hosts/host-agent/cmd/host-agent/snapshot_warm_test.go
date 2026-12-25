@@ -211,7 +211,7 @@ func copyFile(src, dst string) error {
 }
 
 func (r *warmRig) capture() (string, error) {
-	return runWarmCapture(context.Background(), r.snapDir, "/k/vmlinux")
+	return runWarmCapture(context.Background(), r.snapDir, "/k/vmlinux", 0)
 }
 
 func TestWarmCaptureBootsTheSnapshotsDiskFreezesPausesSnapshotsAndPublishes(t *testing.T) {
@@ -743,7 +743,7 @@ func TestSnapshotDeleteCancelsARunningCaptureAndNothingComesBack(t *testing.T) {
 	r := newWarmRig(t)
 	snapshotWarmCapture.Store(true)
 	r.ready = make(chan struct{})
-	startWarmCapture(r.src, r.snap)
+	startWarmCapture(r.src, r.snap, 0)
 	deadline := time.Now().Add(5 * time.Second)
 	for !strings.Contains(r.steps(), "ready") {
 		if time.Now().After(deadline) {
@@ -778,7 +778,7 @@ func TestSnapshotDeleteCancelsARunningCaptureAndNothingComesBack(t *testing.T) {
 	}
 	// A capture or a warm restore asked for while it is being removed is refused.
 	done = quiesceWarm(r.snapDir)
-	startWarmCapture(r.src, r.snap)
+	startWarmCapture(r.src, r.snap, 0)
 	warmMu.Lock()
 	queued := warmRuns[r.snapDir] != nil
 	warmMu.Unlock()

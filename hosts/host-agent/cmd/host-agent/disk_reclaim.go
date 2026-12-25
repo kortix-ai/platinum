@@ -340,6 +340,11 @@ func reclaimUnderDiskPressure() {
 	}
 	log.Printf("[disk-reclaim] data disk at %d%% (>= %d%% high-water) — running aggressive reclaim NOW", usedPct, diskPressureHighWaterPct)
 
+	// 0a) Warm images of user snapshots (snapshot_warm.go), oldest first: a
+	//     cache of a cold boot, rebuilt by nothing and needed by nothing but a
+	//     faster create. They go before anything that costs a re-pull.
+	evictWarmImagesUnderPressure()
+
 	// 0) FIRST, before templates and chunks: pushed memory images of stopped
 	//    sandboxes. They are the bulk of a full disk on this fleet, they are
 	//    already in S3, and unlike the chunk cache nothing re-pulls them until a
