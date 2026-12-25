@@ -104,25 +104,30 @@ def railpack_builds(ctx):
 @check("apps.railpack_languages", "lifecycle", kind="correctness", cost="heavy", serial=True)
 def railpack_languages(ctx):
     """The languages Railpack is relied on for: Flask with a requirements.txt, FastAPI with a pyproject.toml and its
-    uv.lock, Go modules with a command below cmd/, and Spring Boot with Maven. Each is built, boots and answers."""
+    uv.lock, Go modules with a command below cmd/, and Spring Boot with Maven, on a port that is not its own default.
+    Each is built, boots and answers."""
     with apps_on(ctx) as apps:
         _need_railpack(ctx)
         a = apps.create(_repo("flask"), port=8080, ram_mb=1024)
         _built(apps, a, a["deployment"]["id"], "flask")
-        for name in ("fastapi", "go", "maven"):
+        for name in ("fastapi", "go"):
             _built(apps, a, _release(apps, a, {"source": _repo(name)}), name)
+        _built(apps, a, _release(apps, a, {"source": _repo("maven"), "port": 9191}), "maven")
 
 
 @check("apps.railpack_layouts", "lifecycle", kind="correctness", cost="heavy", serial=True)
 def railpack_layouts(ctx):
-    """Next.js, Python with Poetry, Spring Boot in a Gradle module, and a Python app with a package.json beside it,
-    which Railpack builds as Python. Each is built, boots and answers."""
+    """Next.js, Python with Poetry, a Python app with a package.json beside it, which Railpack builds as Python, and
+    Spring Boot with Gradle, in a module and in a project that has none, on a port that is not its own default. Each is
+    built, boots and answers."""
     with apps_on(ctx) as apps:
         _need_railpack(ctx)
         a = apps.create(_repo("mixed"), port=8080, ram_mb=1024)
         _built(apps, a, a["deployment"]["id"], "mixed")
-        for name in ("poetry", "next", "gradle"):
+        for name in ("poetry", "next"):
             _built(apps, a, _release(apps, a, {"source": _repo(name)}), name)
+        for name in ("gradle", "gradleroot"):
+            _built(apps, a, _release(apps, a, {"source": _repo(name), "port": 9191}), name)
 
 
 @check("apps.railpack_folder", "lifecycle", kind="correctness", cost="light", serial=True)
