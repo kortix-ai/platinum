@@ -155,7 +155,7 @@ import { testsUploadHandler } from './runners/tests/upload';
 import { readiness as runnersReadiness } from './runners/ops/status';
 import { renderRunnerMetrics } from './runners/ops/metrics';
 import { startRunnerMaintenance } from './runners/maintenance';
-import { startSeedBaker } from './seedBaker';
+import { startSeedBaker, startSnapshotResolveFollower, stopSnapshotResolveFollower } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { compactReadFrom } from './usageSource';
@@ -3997,6 +3997,11 @@ startVolumeSourceRunLoop(() => regionLeader.isLeader());
 // Volume S3 lifecycle rules (api/volumeS3.ts sweepS3Lifecycle): the region
 // leader expires what a bucket's rules say has expired, bounded per run.
 startVolumeS3LifecycleLoop(() => regionLeader.isLeader(), (req) => app.fetch(req));
+// Every process that is not the region leader keeps the warm-snapshot configs a create restores
+// from (flags.snapshot_resolve_followers, off by default): the baker below fills them on the
+// leader only, so a create served anywhere else cold-booted (seedBaker.ts). Started outside
+// runAsLeader with the predicate injected; it stops for good once this process bakes.
+startSnapshotResolveFollower(() => regionLeader.isLeader());
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
@@ -4853,6 +4858,8 @@ async function gracefulShutdown(signal: string) {
   try { stopTcpIngress(); } catch {}
   // A status sample taken from here on would read this process's own teardown as an outage (status.ts).
   stopStatusSampler();
+  // No follower resolve pass from here on: the pools close at the end of the drain.
+  stopSnapshotResolveFollower('shutdown');
   shuttingDown = true;
   drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
   // The block sweep stops at its next progress check, alongside the drain:

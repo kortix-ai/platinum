@@ -21,6 +21,7 @@ It runs `platinum-cp-dns-failover.service` (`infra/scripts/cp-dns-failover.sh`),
    us-cp alone budgets 53 of us-east's 97 (16 request + 33 fixed lanes + 4 global), and a second node at the same size would pass 100 under load.
    The standby sets `PT_DB_POOL_MIN=0` (it holds no floor) and a small `PT_DB_POOL_MAX` in its `node.env`. After a failover, the primary's connections are gone.
 4. Turn on `flags.sandbox_events_db_wake` (#4822). Otherwise a create served by the node the hosts do not report to waits up to 500 ms after its sandbox is running.
+   Turn on `flags.snapshot_resolve_followers` too. Otherwise every create the standby serves cold-boots, because only the region leader resolves warm snapshots: prod us-east 2026-12-25, 6/6 cold through the standby (301-528 ms) against 6/6 restored through the leader (184-315 ms). `GET /internal/admin/snapshot-resolve` on the standby shows its follower passes and the configs it holds.
 5. Install the watchdog:
    ```
    printf 'NAME=us-east.api.platinum.dev\nPRIMARY=<primary ip>\nSELF=<this ip>\n' > /etc/platinum/cp-failover.env
