@@ -13102,6 +13102,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
 
+    // flags.snapshot_warm_capture: the host captures a warm image of this snapshot's disk at the RAM a create from
+    // it will boot at (host-agent snapshot_warm.go warmCaptureRam), because the image restores at that RAM only. For a
+    // burst RAM sandbox that is the RAM it asked for, not the burst RAM its guest has and its snapshot records
+    // (diskCopyRam: prod us-east 2026-12-24, images of a 1 GiB ask under a 16 GiB burst would be captured at
+    // 16384 MiB for creates that boot at 1024). Read only for a burst RAM sandbox, and only with the flag on: every
+    // other snapshot command is what it was.
+    const copyRamMb = cfgBool(K.SNAPSHOT_WARM_CAPTURE) && sbx.hostId
+      ? (await diskCopyRam(sbx, sbx.hostId)).payload.ramMb : undefined;
+
     const snapId = `snap_${ulid()}`;
     // Decided once, here: both inserts of the row (below and hosts.ts) read it,
     // the other from the command payload, so a setting flipped mid-snapshot
@@ -13146,6 +13155,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // (hosts.ts), which also inserts the row, can tell the two apart.
             snapshotKind: 'user',
             durable: capturedDurable ? true : undefined,
+            copyRamMb,
             scrubEnv: body.scrub_env && body.scrub_env.length ? body.scrub_env : undefined,
             clearTmp: body.clear_tmp === true ? true : undefined,
             clearSshKeys: body.clear_ssh_keys === true ? true : undefined,

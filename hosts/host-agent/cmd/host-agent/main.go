@@ -3568,6 +3568,11 @@ func handle(ctx context.Context, c hostCommand) {
 			// "user" for POST /:id/snapshot; absent for a fork's own snapshot,
 			// whose clone follows at once and is never warm-captured.
 			SnapshotKind string `json:"snapshotKind,omitempty"`
+			// CopyRamMb: the RAM a create from this snapshot boots at when it is
+			// not the snapshot's own (a burst RAM sandbox's copies boot at its
+			// ask: the control plane's diskCopyRam), named only while
+			// flags.snapshot_warm_capture is on. Its warm image is captured at it.
+			CopyRamMb int `json:"copyRamMb,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Per-source mutex: parallel /fork calls each post their own
@@ -3588,7 +3593,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// snapshot's disk, built in the background by a VM of its own
 			// (snapshot_warm.go). The user's VM is not touched again.
 			if p.SnapshotKind == "user" {
-				startWarmCapture(p.SandboxID, p.SnapshotID)
+				startWarmCapture(p.SandboxID, p.SnapshotID, p.CopyRamMb)
 			}
 		}
 
