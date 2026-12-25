@@ -1,7 +1,8 @@
 """checks_snapshot_route_fast.py grants its org the snapshotRouteFast override with the operator key and must put the org
-back whenever it tried to set it: after a deadline in the settle wait, after a set whose answer was lost, and after
+back whenever it tried to set it, inside ctx.cleanup_phase(): after a deadline in the settle wait, after a set whose answer was lost, and after
 an answer without the field, without hiding why the check failed. A refused set (not patchable) wrote nothing and is
 not undone. Offline: the admin calls and the ctx are faked. unittest only (the guard runner has no pytest)."""
+import contextlib
 import types
 import unittest
 from unittest import mock
@@ -12,11 +13,15 @@ from dynamic_cases import Incomplete
 
 
 class FakeOverride:
-    """The admin PATCH: records every body; `first` decides what the set does."""
+    """The admin PATCH: records every body it sends; `first` decides what the set does. Past the case's deadline
+    (ctx.expired) a request outside ctx.cleanup_phase() raises Incomplete before anything is sent, as Ctx.req's
+    guard does on the lane."""
     def __init__(self, first="ok", stored=None, entry=True):
         self.first, self.stored, self.entry, self.calls = first, stored, entry, []
 
     def __call__(self, ctx, admin, org, body):
+        if ctx.expired and not ctx.cleaning:
+            raise Incomplete("deadline")
         self.calls.append(body)
         if len(self.calls) == 1:
             if self.first == "lost":
@@ -35,9 +40,18 @@ class PutBack(unittest.TestCase):
         def create():
             raise core.Fail("no capacity for the check's sandbox")
         self.ctx = types.SimpleNamespace(
-            t=types.SimpleNamespace(meta={}), run_id="r1",
+            t=types.SimpleNamespace(meta={}), run_id="r1", expired=False, cleaning=False,
             req=lambda *a, **k: (200, {"orgId": "org_x"}, 1.0), create=create,
             metric=lambda *a: None, note=self.notes.append)
+
+        @contextlib.contextmanager
+        def cleanup_phase(timeout=None):
+            self.ctx.cleaning = True
+            try:
+                yield
+            finally:
+                self.ctx.cleaning = False
+        self.ctx.cleanup_phase = cleanup_phase
         for name, value in (("_operator_key", lambda ctx: "ADMINKEY"), ("request_pause", lambda ctx, s: None)):
             p = mock.patch.object(m, name, value)
             p.start()
@@ -54,6 +68,7 @@ class PutBack(unittest.TestCase):
 
     def test_a_deadline_in_the_settle_wait_puts_the_org_back(self):
         def pause(ctx, s):
+            ctx.expired = True  # every later request outside cleanup_phase raises, as on the lane
             raise Incomplete("deadline")
         api = FakeOverride()
         with self.assertRaises(Incomplete):
