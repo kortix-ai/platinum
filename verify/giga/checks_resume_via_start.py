@@ -74,8 +74,11 @@ def _grant(ctx):
 
 
 def _restore(ctx, granted):
+    # In the case's cleanup phase: on the load lane a deadline or a stop that ended the check would otherwise
+    # refuse this request too, before it is sent (core.Ctx.cleanup_phase).
     admin, org, old = granted
-    _override(ctx, admin, org, {"set": {FIELD: old}} if isinstance(old, bool) else {"unset": [FIELD]})
+    with ctx.cleanup_phase():
+        _override(ctx, admin, org, {"set": {FIELD: old}} if isinstance(old, bool) else {"unset": [FIELD]})
 
 
 @check("sandbox.resume_via_start_contract", "sandbox", kind="correctness", cost="light")

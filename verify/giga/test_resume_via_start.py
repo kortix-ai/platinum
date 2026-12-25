@@ -2,6 +2,7 @@
 key and must take it back whatever ends the check: a failure, a case guard cancelling the settle wait (the load
 lane's Incomplete), or a set whose answer was lost. Offline: the admin API and the ctx are faked. unittest only
 (the guard runner has no pytest)."""
+import contextlib
 import unittest
 from unittest import mock
 
@@ -18,7 +19,15 @@ class Ctx:
         meta = {"admin_key_file": "/dev/null"}
 
     def __init__(self):
-        self.notes = []
+        self.notes, self.cleaning = [], False
+
+    @contextlib.contextmanager
+    def cleanup_phase(self, timeout=None):
+        self.cleaning = True
+        try:
+            yield
+        finally:
+            self.cleaning = False
 
     def req(self, method, path, *a, **k):
         return 200, {"orgId": "org_rvs"}, 1
@@ -88,6 +97,50 @@ class TakesItBack(unittest.TestCase):
                 rvs.resume_via_start_contract(ctx)
         self.assertIn("no sandboxes offline", str(e.exception))
         self.assertTrue(any("not an org override" in n for n in ctx.notes))
+
+
+class LaneGuard(unittest.TestCase):
+    """The real client under the load lane's case guard (loadlab_engine._prepare_case): a deadline or a stop during
+    the settle wait, or a set whose answer was lost, still sends the put-back (test_ch_exit.py's pattern)."""
+
+    def test_real_client_restores_after_deadline_cancel_or_lost_set_answer(self):
+        import io
+        import json
+        import threading
+        import time
+        from core import Ctx as RealCtx, Target
+        from dynamic_cases import Guard, Incomplete as LaneIncomplete
+        for mode in ("deadline", "cancel", "lost"):
+            with self.subTest(mode=mode):
+                ctx = RealCtx(Target("lane", "http://lane.invalid", "synthetic", allow=("light",), meta={"lane": True}), "owned")
+                cancel = threading.Event()
+                ctx._case_guard = Guard(time.monotonic() + 100, cancel)
+                ctx._case_local = threading.local()
+                ctx._case_cleanup_guard = lambda timeout=None: Guard(time.monotonic() + (timeout or 30))
+                patches = []
+
+                class Response(io.BytesIO):
+                    status = 200
+
+                def transport(req, **kw):
+                    if req.get_method() == "GET":
+                        return Response(json.dumps({"orgId": "org_rvs"}).encode())
+                    body = json.loads(req.data)
+                    patches.append(body)
+                    if "set" in body and body["set"].get(rvs.FIELD) is True:
+                        if mode == "deadline":
+                            ctx._case_guard.deadline = time.monotonic() - 1
+                        if mode == "cancel":
+                            cancel.set()
+                        if mode == "lost":
+                            raise OSError("answer lost after the commit")
+                        return Response(json.dumps({"ok": True, "entry": {rvs.FIELD: True}, "old": {}}).encode())
+                    return Response(b'{"ok": true}')
+                with mock.patch.object(rvs, "_operator_key", lambda ctx: "synthetic-test-key"), \
+                        mock.patch("urllib.request.urlopen", side_effect=transport):
+                    with self.assertRaises((LaneIncomplete, Fail)):
+                        rvs.resume_via_start_contract(ctx)
+                self.assertEqual(patches, [{"set": {rvs.FIELD: True}}, {"unset": [rvs.FIELD]}])
 
 
 if __name__ == "__main__":

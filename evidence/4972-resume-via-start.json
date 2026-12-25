@@ -67,12 +67,12 @@
       "fails_without_change": false
     },
     {
-      "id": "verify/giga/test_resume_via_start.py: the giga check takes its org override back after a failure, a cancelled settle wait, or a set whose answer was lost, and never skips",
+      "id": "verify/giga/test_resume_via_start.py: the giga check takes its org override back after a failure, a lane deadline or stop during the settle wait (real client and case guard), or a lost set answer; never skips",
       "kind": "unit",
       "command": "python3 -c \"import sys,unittest; sys.path.insert(0,'verify/giga'); unittest.TextTestRunner().run(unittest.defaultTestLoader.discover('verify/giga', pattern='test_resume_via_start.py'))\"",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "the check as of d06509220: the lost-answer test fails (the set PATCH raised and nothing was taken back); 4 of 5 pass"
+      "without_change": "without the cleanup-phase put-back: the real-client lane test fails (deadline and stop send only the set) and the stub lane test fails; as of d06509220 the lost-answer test fails too"
     },
     {
       "id": "verify/giga/checks_resume_via_start.py::sandbox.resume_via_start_contract",
