@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,23 +170,87 @@ func TestOrgMemoryImageRefusesBadIDsAndNeedsReflink(t *testing.T) {
 			t.Fatalf("org id %q accepted", bad)
 		}
 	}
+	old := orgImageClone
+	t.Cleanup(func() { orgImageClone = old })
+	orgImageClone = func(dst, src *os.File) error { return errors.New("operation not supported") }
+	if _, err := orgMemoryImage(tpl, "org_A"); err == nil {
+		t.Fatal("a failed reflink made an image")
+	}
+	ents, _ := os.ReadDir(tpl)
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), orgImagePrefix) {
+			t.Fatalf("left %s after a failed reflink", e.Name())
+		}
+	}
+}
+
+// copyClone stands in for FICLONE on any file system, counting its calls.
+func copyClone(t *testing.T) *int {
+	t.Helper()
+	n := new(int)
+	old, oldHook := orgImageClone, orgImageBeforeRename
+	t.Cleanup(func() { orgImageClone, orgImageBeforeRename = old, oldHook })
+	orgImageClone = func(dst, src *os.File) error {
+		*n++
+		_, err := io.Copy(dst, src)
+		return err
+	}
+	return n
+}
+
+// An org's image is made once and reused while the template is the same file; a re-captured template
+// (a new memory-ranges) gets a new image holding the new bytes.
+func TestOrgMemoryImageIsReusedOnlyForTheSameTemplateFile(t *testing.T) {
+	tpl := templateDir(t)
+	n := copyClone(t)
 	p, err := orgMemoryImage(tpl, "org_A")
 	if err != nil {
-		// tmpfs or ext4: no reflink. Nothing may be left beside the template.
-		ents, _ := os.ReadDir(tpl)
-		for _, e := range ents {
-			if strings.HasPrefix(e.Name(), orgImagePrefix) {
-				t.Fatalf("left %s after a failed reflink", e.Name())
-			}
+		t.Fatal(err)
+	}
+	if p2, err := orgMemoryImage(tpl, "org_A"); err != nil || p2 != p || *n != 1 {
+		t.Fatalf("reuse: %q %v, %d copies", p2, err, *n)
+	}
+	repl := filepath.Join(tpl, "memory-ranges.new")
+	if err := os.WriteFile(repl, []byte("image-2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(repl, filepath.Join(tpl, "memory-ranges")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orgMemoryImage(tpl, "org_A"); err != nil || *n != 2 {
+		t.Fatalf("after a re-capture: %v, %d copies", err, *n)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "image-2" {
+		t.Fatalf("the org image holds %q after a re-capture", b)
+	}
+}
+
+// A template replaced while its image is being copied: the copy fails, no image and no sidecar are left,
+// and the next restore copies the new template.
+func TestOrgMemoryImageFailsWhenTheTemplateIsSwappedDuringTheCopy(t *testing.T) {
+	tpl := templateDir(t)
+	n := copyClone(t)
+	orgImageBeforeRename = func() {
+		repl := filepath.Join(tpl, "memory-ranges.new")
+		_ = os.WriteFile(repl, []byte("image-2"), 0o600)
+		_ = os.Rename(repl, filepath.Join(tpl, "memory-ranges"))
+	}
+	if _, err := orgMemoryImage(tpl, "org_A"); err == nil || !strings.Contains(err.Error(), "changed during the copy") {
+		t.Fatalf("a swapped template was copied: %v", err)
+	}
+	ents, _ := os.ReadDir(tpl)
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), orgImagePrefix) {
+			t.Fatalf("left %s after a swap", e.Name())
 		}
-		return
 	}
-	if b, _ := os.ReadFile(p); string(b) != "image" {
-		t.Fatalf("org image holds %q", b)
+	orgImageBeforeRename = nil
+	p, err := orgMemoryImage(tpl, "org_A")
+	if err != nil || *n != 2 {
+		t.Fatalf("after the swap: %v, %d copies", err, *n)
 	}
-	p2, err := orgMemoryImage(tpl, "org_A")
-	if err != nil || p2 != p {
-		t.Fatalf("second call: %q %v", p2, err)
+	if b, _ := os.ReadFile(p); string(b) != "image-2" {
+		t.Fatalf("the org image holds %q", b)
 	}
 }
 

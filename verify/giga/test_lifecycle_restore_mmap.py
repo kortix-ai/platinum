@@ -29,8 +29,11 @@ class Ctx:
     def delete(self, sid):
         self.deleted.append(sid)
 
+    me = {"userId": "u_1", "orgId": "org_A", "activeOrgId": "org_A", "activeOrg": {"id": "org_A", "name": "A"}}
+
     def req(self, method, path, body=None, **kw):
-        return 200, {"org": {"id": "org_A"}}, 5
+        assert (method, path) == ("GET", "/v1/me"), (method, path)
+        return 200, self.me, 5
 
 
 def run(ctx, host):
@@ -72,6 +75,12 @@ class Check(unittest.TestCase):
             run(Ctx(), "[perf] sbx_7 restore-mmap on\nprivate=1\nfellback=0\nimage=/d/tpl/memory-ranges\nhas0017=1\n")
         with self.assertRaisesRegex(Fail, "not the org's own image"):
             run(Ctx(), "[perf] sbx_7 restore-mmap on\nprivate=1\nfellback=0\nimage=/d/tpl/memory-ranges.org-org_B\nhas0017=1\n")
+
+    def test_a_mapping_with_no_org_from_v1_me_fails(self):
+        ctx = Ctx()
+        ctx.me = {"userId": "u_1"}
+        with self.assertRaisesRegex(Fail, "named no org"):
+            run(ctx, "[perf] sbx_7 restore-mmap on\nprivate=1\nfellback=0\nimage=/d/tpl/memory-ranges.org-org_A\nhas0017=1\n")
 
     def test_ch_cannot_while_ch_has_0017_fails(self):
         with self.assertRaisesRegex(Fail, "probe is broken"):

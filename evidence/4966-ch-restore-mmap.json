@@ -88,7 +88,7 @@
   {
    "id": "hosts/host-agent/cmd/host-agent/restore_mmap_test.go",
    "kind": "unit",
-   "command": "cd hosts/host-agent && go vet ./cmd/host-agent/ && go test -count=1 -run 'TestRestoreMmap|TestOrgMemoryImage|TestWalkSize|Hygiene' ./cmd/host-agent/ (pass): the probe is one literal of patch 0017, per-org images, template clones only, no marker when blocked or recording, never through a symlink, org images counted once",
+   "command": "cd hosts/host-agent && go vet ./cmd/host-agent/ && go test -count=1 -run 'TestRestoreMmap|TestOrgMemoryImage|TestWalkSize|TestCHPerVM|Hygiene' ./cmd/host-agent/ (pass): probe literal in patch 0017, per-org images reused only for the same template file and refused when the template is swapped mid-copy, template clones only, boot ACL scrub covers per-org images",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "Without restore_mmap.go no marker is ever written: 'marker exists=false, want true'."
@@ -104,7 +104,7 @@
   {
    "id": "verify/giga/checks_lifecycle_restore_mmap.py::lifecycle.restore_mmap",
    "kind": "giga",
-   "command": "cd verify/giga && python3 -m unittest test_lifecycle_restore_mmap test_browsers_on_serial test_browsers_create_needs_on (11 pass): on and mapped, on with a logged fallback, off and not mapped, no host view pass; on but silent, mapped while off, bad guest data fail",
+   "command": "cd verify/giga && python3 -m unittest test_lifecycle_restore_mmap test_browsers_on_serial test_browsers_create_needs_on (14 pass): /v1/me's real shape (orgId); on+mapped own image passes; another org's or the shared image, a mapping with no org, off(ch cannot) with 0017, mapped while off, silent on, bad data fail",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "On main the check does not exist."

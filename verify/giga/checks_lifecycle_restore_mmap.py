@@ -68,7 +68,9 @@ def verdict(host, org=None):
         return f"the agent asked for restore-mmap ({d}) but CH neither mapped the image nor said why not"
     if not on and host["private"]:
         return f"CH mapped the image although the agent did not ask ({d or 'no decision line'})"
-    if host["private"] and org and not host.get("image", "").endswith(f"memory-ranges.org-{org}"):
+    if host["private"] and not org:
+        return "CH mapped an image, but /v1/me named no org to check it is the org's own"
+    if host["private"] and not host.get("image", "").endswith(f"memory-ranges.org-{org}"):
         return f"CH mapped {host.get('image')!r}, not the org's own image (memory-ranges.org-{org})"
     return None
 
@@ -90,7 +92,7 @@ def restore_mmap(ctx):
         ctx.metric("restore_mmap_decision", host["decision"] or "none")
         ctx.metric("restore_mmap_mapped", host["private"])
         code, me, _ = ctx.req("GET", "/v1/me", timeout=30)
-        org = ((me or {}).get("org") or {}).get("id") if code == 200 and isinstance(me, dict) else None
+        org = (me.get("orgId") or me.get("activeOrgId")) if code == 200 and isinstance(me, dict) else None
         why = verdict(host, org)
         if why:
             raise Fail(why)

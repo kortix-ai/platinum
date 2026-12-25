@@ -73,16 +73,22 @@ var validOrgID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 var orgImageLocks sync.Map
 
 // orgMemoryImage is snapDir's memory-ranges as orgID's own inode: a reflink (FICLONE) made once per org
-// per template on this host, beside the template, and removed with it (a re-bake or an eviction removes
-// the template's directory). The page cache is per inode, so clones of one org share the image's
+// per template image on this host, beside the template, and removed with it (a re-bake or an eviction
+// removes the template's directory). The page cache is per inode, so clones of one org share the image's
 // physical pages and clones of two orgs never do: a mapped restore gives one tenant no page another
 // tenant's guest reads (a Flush+Reload or KSM-style channel), as the copy never did. The reflink shares
 // the disk blocks, so it costs no disk. On a file system without reflink it fails, and the restore copies.
+//
+// An image is reused only when its sidecar (<image>.src) names the template's memory-ranges as it is now
+// (device, inode, size, mtime): a template replaced since (a re-capture) gets a new image. A template
+// replaced while the copy runs (the path no longer names the file that was copied, or that file changed)
+// fails the copy, so an old image never lands under a new template's sidecar.
 var orgMemoryImage = func(snapDir, orgID string) (string, error) {
 	if !validOrgID.MatchString(orgID) {
 		return "", fmt.Errorf("org id %q", orgID)
 	}
 	dst := filepath.Join(snapDir, orgImagePrefix+orgID)
+	sidecar := dst + ".src"
 	mu, _ := orgImageLocks.LoadOrStore(dst, &sync.Mutex{})
 	mu.(*sync.Mutex).Lock()
 	defer mu.(*sync.Mutex).Unlock()
@@ -92,24 +98,43 @@ var orgMemoryImage = func(snapDir, orgID string) (string, error) {
 		return "", err
 	}
 	defer src.Close()
+	id, err := fileIdentity(src)
+	if err != nil {
+		return "", err
+	}
+	if b, err := os.ReadFile(sidecar); err == nil && string(b) == id {
+		if fi, err := os.Lstat(dst); err == nil && fi.Mode().IsRegular() {
+			return dst, nil
+		}
+	}
+	_ = os.Remove(sidecar) // from here on no sidecar vouches for whatever image is at dst
+	tmp := fmt.Sprintf("%s.tmp-%d", dst, os.Getpid())
+	_ = os.Remove(tmp)
 	sfi, err := src.Stat()
 	if err != nil {
 		return "", err
 	}
-	// An image made from this template already (same size, newer than the template's): use it.
-	if fi, err := os.Lstat(dst); err == nil && fi.Mode().IsRegular() && fi.Size() == sfi.Size() && !fi.ModTime().Before(sfi.ModTime()) {
-		return dst, nil
-	}
-	tmp := fmt.Sprintf("%s.tmp-%d", dst, os.Getpid())
-	_ = os.Remove(tmp)
 	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, sfi.Mode().Perm())
 	if err != nil {
 		return "", err
 	}
-	if err := unix.IoctlFileClone(int(out.Fd()), int(src.Fd())); err != nil {
+	fail := func(err error) (string, error) {
 		out.Close()
 		_ = os.Remove(tmp)
-		return "", fmt.Errorf("reflink: %w", err)
+		return "", err
+	}
+	if err := orgImageClone(out, src); err != nil {
+		return fail(fmt.Errorf("reflink: %w", err))
+	}
+	if orgImageBeforeRename != nil {
+		orgImageBeforeRename()
+	}
+	// The file copied must still be the template's memory-ranges, unchanged.
+	if now, err := pathIdentity(srcPath); err != nil || now != id {
+		return fail(fmt.Errorf("the template's memory-ranges changed during the copy"))
+	}
+	if again, err := fileIdentity(src); err != nil || again != id {
+		return fail(fmt.Errorf("the template's memory-ranges changed during the copy"))
 	}
 	if err := out.Close(); err != nil {
 		_ = os.Remove(tmp)
@@ -119,7 +144,41 @@ var orgMemoryImage = func(snapDir, orgID string) (string, error) {
 		_ = os.Remove(tmp)
 		return "", err
 	}
+	// The sidecar last: an image without one is made again, never reused.
+	if err := os.WriteFile(sidecar+".tmp", []byte(id), 0o600); err == nil {
+		_ = os.Rename(sidecar+".tmp", sidecar)
+	}
 	return dst, nil
+}
+
+// orgImageClone is the reflink (FICLONE) of src into dst; a seam for the tests.
+var orgImageClone = func(dst, src *os.File) error {
+	return unix.IoctlFileClone(int(dst.Fd()), int(src.Fd()))
+}
+
+// orgImageBeforeRename runs between the copy and its checks; a seam for the tests (nil).
+var orgImageBeforeRename func()
+
+// fileIdentity is "dev ino size mtime_ns" of an open file.
+func fileIdentity(f *os.File) (string, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return "", err
+	}
+	return identityOf(&st), nil
+}
+
+// pathIdentity is fileIdentity of what path names now (not following a final symlink).
+func pathIdentity(path string) (string, error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return "", err
+	}
+	return identityOf(&st), nil
+}
+
+func identityOf(st *unix.Stat_t) string {
+	return fmt.Sprintf("%d %d %d %d", st.Dev, st.Ino, st.Size, st.Mtim.Nano())
 }
 
 // restoreMmapImage decides, before restoreCloneFrom links the clone's memory-ranges, what it links to
