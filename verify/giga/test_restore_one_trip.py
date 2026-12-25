@@ -188,13 +188,19 @@ class OneTripCheckRun(unittest.TestCase):
         self.assertIsInstance(err, c.Fail)
         self.assertIn("the link was bounced", str(err))
 
-    def test_an_old_capture_skips(self):
+    def test_an_old_capture_is_judged_on_the_old_way_not_skipped(self):
+        # The load lane's templates are not re-captured by a roll: a Skip there failed the release gate (2026-12-25).
         old = lambda sid: (TOTAL.replace(SID, sid) + f"\n[host-agent] {sid} one-trip: the guest's agent predates "
                            "restore_init (the capture's agent); the old way")
-        ctx, _, err = self.run_with(lambda n: 2, old)
-        self.assertIsInstance(err, c.Skip)
-        self.assertIn("re-capture", str(err))
+        ctx, out, err = self.run_with(lambda n: 2, old)
+        self.assertIsNone(err, err)
+        self.assertEqual(len(out["old_captures"]), 3)
+        self.assertTrue(any("predates restore_init" in n for n in ctx.notes), ctx.notes)
         self.assertEqual(ctx.patches[-1], {"unset": ["restoreOneTrip"]})
+        # An old capture that came up cold still fails.
+        cold_old = lambda sid: "" if sid != "sbx_T0" else TOTAL.replace(SID, sid)
+        _, _, err = self.run_with(lambda n: 2 if n == 0 else 0, cold_old)
+        self.assertIsInstance(err, c.Fail)
 
     def test_a_cold_control_moves_to_browsers_or_skips(self):
         # The template's control was a cold boot (no TOTAL line); the browser's control and rounds are warm forks.
