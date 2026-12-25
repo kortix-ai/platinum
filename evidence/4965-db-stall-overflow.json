@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "db-stall-overflow",
   "pr": 4965,
-  "commit": "524dcc11f53a6a3d330d6724458a39c732af22c8",
-  "claim": "With db.stall_overflow on, a new request statement during a request-pool stall runs on a 4-connection overflow pool in under 300 ms instead of a 53300/503.",
+  "commit": "1de41f24a6b6239e30ba3f8a3a295b8ea951abc2",
+  "claim": "With db.stall_overflow on, a new request statement in a request-pool stall runs on up to 4 fresh connections in under 300 ms instead of a 503, and the stall ends when the pool answers its own probe.",
   "metrics": [
     {
       "name": "request-pool SELECT 1 during a provider-side stall (first try, then re-check)",
@@ -30,16 +30,35 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "cd apps/api && bun test src/db/acquireDeadline.overflow.int.test.ts (Postgres 16 container, deadline 300 ms): on gh/main the statement fails with PoolStalledError (53300); with the switch on it completes through overflow in under 300 ms on a backend pid different from the pool's, and the table holds exactly the inserted rows."
+      "source": "cd apps/api && bun test src/db/acquireDeadline.overflow.int.test.ts (Postgres 16 container, deadline 300 ms): with the switch off the statement fails with PoolStalledError (53300); on, it completes through the overflow in under 300 ms on another backend, and the table holds exactly the inserted rows."
     },
     {
-      "name": "control-plane DB connections per colour counted by the boot clamp and db_conn_leak",
+      "name": "expire-only stalls (connect hangs, queued statements expire) that end once the DB answers",
+      "unit": "count",
+      "before": 0,
+      "after": 1,
+      "n_before": 1,
+      "n_after": 13,
+      "where": "local",
+      "source": "Same file, EXPIRE-ONLY STALL test: a TCP front that accepts and never answers, then passes new connections through. With the recovery probe disabled the routing never ended (the test failed); with it, 13 of 13 runs went back to the request pool, 407-412 ms after the front was released in each of the 13 timed runs (one connect failure); after several failed connects postgres.js's reconnect backoff bounds it at 20 s."
+    },
+    {
+      "name": "control-plane DB connections per colour counted at boot (default env)",
       "unit": "count",
       "before": 46,
-      "after": 50,
+      "after": 46,
       "n": 1,
       "where": "local",
-      "source": "controlPlaneDbConnections({}) in src/db/poolSizing.test.ts: 46 on gh/main, 50 with STALL_OVERFLOW_DB_MAX = 4; db_conn_leak threshold 94 -> 102 (scripts/alert-cron.test.ts). EU max_connections is 100 with 3 superuser-reserved."
+      "source": "controlPlaneDbConnections({}) in src/db/poolSizing.test.ts, unchanged from gh/main: the overflow is not in the boot budget; it opens only when a reading shows max_connections - reserved - used >= 4 + 10 (src/db/stallOverflowRoom.test.ts)."
+    },
+    {
+      "name": "db_conn_leak threshold with prod's PT_DB_POOL_MAX=24 and max_connections 100",
+      "unit": "count",
+      "before": 126,
+      "after": 75,
+      "n": 1,
+      "where": "local",
+      "source": "scripts/alert-cron.test.ts 'UNREACHABLE BEFORE': dbConnLeakThreshold({PT_DB_POOL_MAX: '24'}) = 2 x 62 + 2 = 126, past max_connections 100, so 99 connections never paged; capped at 100 - 25 = 75, it pages at 75."
     }
   ],
   "tests": [
@@ -49,7 +68,7 @@
       "command": "cd apps/api && bun test src/db/acquireDeadline.overflow.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With gh/main's acquireDeadline.ts swapped in, the file fails to load (acquireMetricsLines does not exist); before the /metrics test was added, the same swap failed 4 of 7: stall routes to overflow, transaction on overflow.begin, drain after the pool answers, and stalled overflow refuses 53300 (every new statement got PoolStalledError)."
+      "without_change": "With the recovery probe disabled (probe() returns at once), 5 of 12 fail: the expire-only stall never routes back, the overflow that also stalls never serves again, and no probe is sent or withdrawn. With gh/main's acquireDeadline.ts the file does not load (no overflow option)."
     },
     {
       "id": "apps/api/src/db/acquireDeadline.overflow.int.test.ts",
@@ -57,48 +76,69 @@
       "command": "cd apps/api && DATABASE_URL=postgres://... bun test src/db/acquireDeadline.overflow.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With gh/main's acquireDeadline.ts swapped in, the blocked-pool test fails: the new request INSERT is refused with PoolStalledError (53300) instead of completing through overflow; the overflow-off test passes on both."
+      "without_change": "With the recovery probe disabled, the EXPIRE-ONLY STALL and OVERFLOW ALSO STALLS tests fail against the real server (no probe is ever sent, so the routing and the overflow's refusals never end); with gh/main's acquireDeadline.ts the blocked-pool INSERT is refused 53300 instead of served."
+    },
+    {
+      "id": "apps/api/src/db/stallOverflowRoom.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/db/stallOverflowRoom.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main and at 6d65737d9 there is no room gate: the overflow opened its connections with no reading of the database (the review's 62 -> 66 per colour, 124 -> 132 mid-swap against 100)."
+    },
+    {
+      "id": "apps/api/src/status.overflow.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/status.overflow.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "At 6d65737d9 the probe itself went the requests' way, so a stall's pool timings were lost and an overflow 53300 'too many clients' read as major_outage; requestsPathMs and servedMs do not exist there."
+    },
+    {
+      "id": "apps/api/scripts/alert-cron.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test scripts/alert-cron.test.ts scripts/alert-cron.budget.test.ts src/db/poolSizing.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main dbConnLeakAt does not exist and, with PT_DB_POOL_MAX=24, 99 of 100 connections do not page (threshold 126)."
     },
     {
       "id": "verify/giga/checks_db_stall_overflow.py::db.stall_overflow_switch",
       "kind": "giga",
-      "command": "cd verify/giga && python3 -m unittest test_db_stall_overflow (6 cases against a fake API); live on the lane by the PR's dynamic run and every pre-prod gate",
+      "command": "cd verify/giga && python3 -m unittest test_db_stall_overflow (8 cases against a fake API); live on the lane by the PR's dynamic run and every pre-prod gate",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Against an API without the switch, the check fails: db.stall_overflow is not in /internal/admin/config.json and /metrics has no platinum_db_stall_overflow_enabled (test_an_api_without_the_switch_fails); a process that never applies the switch fails too, and the switch is put back."
-    },
-    {
-      "id": "apps/api/src/db/poolSizing.test.ts",
-      "kind": "unit",
-      "command": "cd apps/api && bun test src/db/poolSizing.test.ts scripts/alert-cron.test.ts scripts/alert-cron.budget.test.ts",
-      "result": "pass",
-      "fails_without_change": false
+      "without_change": "Against an API without the switch the check fails (no db.stall_overflow row, no platinum_db_stall_overflow_enabled on /metrics); without the operator key it fails instead of passing on request reads; a restore refused 3 times fails naming the undo."
     }
   ],
   "eval": [
     {
       "kind": "ci",
-      "commit": "524dcc11f53a6a3d330d6724458a39c732af22c8",
+      "commit": "1de41f24a6b6239e30ba3f8a3a295b8ea951abc2",
       "result": "pass",
-      "detail": "On this commit: apps/api tsc --noEmit exit 0; overflow unit 8/8, overflow integration 2/2, acquireDeadline.int, status, status.sampler, status.stall, statusApiProbe.int, statusApiStall.int, statusOwnConnection.int, poolSizing, spawnAdmission, policyApplyGate, deleteSettleAfterAnswer metricsText and alert-cron suites pass; giga test_db_stall_overflow 6/6. Three sandboxes.*.int suites fail identically with and without this change (column \"expected\" missing in the local test DB).",
-      "source": "local runs in the PR worktree against a throwaway Postgres container, 2026-12-25"
+      "detail": "On this commit: apps/api tsc --noEmit exit 0; overflow unit 12/12, overflow integration 5/5 (x5 runs), room gate 6/6, status overflow 5/5, acquireDeadline.int, status, status.sampler, status.stall, statusApiProbe.int, statusApiStall.int, statusOwnConnection.int, poolSizing, alert-cron (3 files), metricsText, billingObservability, spawnAdmission, policyApplyGate and deleteSettleAfterAnswer pass (421 tests in one run); each config.* suite passes in its own process; giga test_db_stall_overflow 8/8.",
+      "source": "local runs in the PR worktree against a throwaway Postgres 16 container, 2026-12-25"
     }
   ],
   "not_measured": [
     {
-      "what": "the overflow routing under a real stall on the lane",
-      "why": "The stall is per connection and provider-side; blocking the lane's request pool would stall every concurrent check. The giga check proves the switch reaches the serving process and requests answer with it on; the real-Postgres integration test proves the routing."
+      "what": "the overflow routing under a real provider stall on the lane",
+      "why": "The stall is per connection and provider-side; blocking the lane's request pool would stall every concurrent check. The giga check proves the switch reaches the serving process; the integration tests block a real connection and a real connect."
+    },
+    {
+      "what": "the room reading on the EU database",
+      "why": "This box has no EU control-plane access; whether its pg_stat_database sum includes the provider's own 16 backends decides how often the gate opens there, and it is read once the switch is reviewed, before it is on."
     },
     {
       "what": "prod 503 rate and status-page minutes during stalls with the switch on",
-      "why": "The switch is not armed; it is enabled only after independent review, and the after numbers come from the EU CP log and status history once it is on."
+      "why": "The switch is not armed; it is enabled only after the re-review, and the after numbers come from the EU log and /metrics once it is on."
     },
     {
       "what": "pre-prod gate on the PR head",
       "why": "Not run by this PR's author; the switch is off by default, so the gate measures the unchanged path."
     }
   ],
-  "rollback": "DELETE /internal/admin/config/db.stall_overflow (or set it false): routing stops at the next config refresh and the overflow connections idle-close in 5 s. A revert of this PR needs no migration.",
+  "rollback": "DELETE /internal/admin/config/db.stall_overflow (or set it false): routing and probes stop at the next config refresh (about 20 s) and the overflow connections idle-close in 5 s. A revert of this PR needs no migration; the db_conn_leak cap goes with it.",
   "links": [
     "https://github.com/kortix-ai/platinum/pull/4965"
   ]
