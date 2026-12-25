@@ -20,14 +20,19 @@ const sql = new Bun.SQL(process.env.DATABASE_URL!, { max: 1 });
 await sql`INSERT INTO git_connections (id, org_id, provider, kind, installation_id) VALUES (${'gc_' + G}, ${process.env.GIGA_ORG!}, 'github', 'github_app_installation', ${INSTALL})`;
 await sql.end();
 const ours = (jwt: string) => { const [h, p, s] = jwt.split('.'); return !!s && createVerify('RSA-SHA256').update(`${h}.${p}`).verify(keys.publicKey, s, 'base64url'); };
-const line = (s: string) => (s.length + 4).toString(16).padStart(4, '0') + s, sha = '1'.repeat(40);
+const line = (s: string) => (s.length + 4).toString(16).padStart(4, '0') + s;
+let head = '1'; // The branch moves to '2' once the app's first deploy has read it.
 const real = globalThis.fetch;
 globalThis.fetch = Object.assign(async (to: any, init?: any) => {
   const u = new URL(to?.url ?? String(to)), h = new Headers(init?.headers), sent = (h.get('authorization') ?? '').replace(/^Bearer /, ''), host = h.get('host') ?? u.hostname;
-  if (host === 'github.com' && u.pathname === `/${REPO}/info/refs`) return new Response(`${line('# service=git-upload-pack\n')}0000${line(`${sha} HEAD\0symref=HEAD:refs/heads/main\n`)}${line(`${sha} refs/heads/main\n`)}0000`);
+  if (host === 'github.com' && u.pathname === `/${REPO}/info/refs`) {
+    const sha = head.repeat(40);
+    head = '2';
+    return new Response(`${line('# service=git-upload-pack\n')}0000${line(`${sha} HEAD\0symref=HEAD:refs/heads/main\n`)}${line(`${sha} refs/heads/main\n`)}0000`);
+  }
   if (host !== 'api.github.com') return real(to, init);
   if (u.pathname === '/app' && ours(sent)) return Response.json({ events: ['push'] });
-  if (u.pathname === '/app/hook/config' && ours(sent)) return Response.json({ url: 'https://giga.test/v1/apps/github/webhook' });
+  if (u.pathname === '/app/hook/config' && ours(sent)) return Response.json({ url: new URL('/v1/apps/github/webhook', process.env.PT_PUBLIC_API_URL ||= 'https://giga.test').href, content_type: 'json' });
   if (u.pathname === `/repos/${REPO}/installation` && ours(sent)) return Response.json({ id: INSTALL, suspended_at: null });
   if (u.pathname === `/app/installations/${INSTALL}/access_tokens` && ours(sent)) return Response.json({ token: G, expires_at: new Date(Date.now() + 3600_000).toISOString() });
   if (u.pathname.startsWith(`/repos/${REPO}/commits/`) && sent === G) return Response.json({ commit: { message: 'giga' }, author: { login: 'giga' } });
@@ -53,7 +58,7 @@ try:
         code, b = call('POST', '/v1/apps', {'slug': 'giga-' + token[5:21], 'port': 80, 'source': {'kind': 'git', 'repo': 'https://github.com/' + repo, 'connection_id': 'gc_' + token}})
         if code not in (200, 201, 202): end('create answered %s %s' % (code, word(b)))
         app = b['id']
-        seen['automatic'] = call('GET', '/v1/apps/' + app)[1]['git_webhook'].get('automatic')
+        seen['by_app'] = call('GET', '/v1/apps/' + app)[1]['git_webhook'].get('via_github_app')
         seen['unsigned'] = deliver(secret='guessed')[0]
         seen['others'] = [deliver(full_name=token + '/other'), deliver(installation=1)]
         code, b = deliver()
@@ -67,16 +72,16 @@ finally:
 
 @check("apps.github_push", "lifecycle", kind="correctness", cost="light", serial=True)
 def github_push(ctx):
-    """A push signed for the GitHub App queues its commit for the app built from that repository; one for another repository or installation, or with another signature, queues nothing. The app says that its pushes arrive by themselves."""
+    """A push signed for the GitHub App queues its commit for the app built from that repository; one for another repository or installation, or with another signature, queues nothing. The app says that the GitHub App is set up to send its pushes."""
     refuse_production(ctx)
     with apps_on(ctx):
         org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
         seen = with_copy(ctx, STANDIN, DRIVE, env={"GIGA_ORG": org})
     if not seen["app"]:
         raise Skip("this target has a GitHub App of its own in its settings; verify/apps_github_live.py checks a real one")
-    ctx.metrics["said_automatic"] = int(seen["automatic"] is True)
-    if seen["automatic"] is not True:
-        raise Fail(f"GitHub sends the app its pushes, and git_webhook.automatic is {seen['automatic']}")
+    ctx.metrics["said_by_app"] = int(seen["by_app"] is True)
+    if seen["by_app"] is not True:
+        raise Fail(f"the GitHub App is set up to send the pushes, and git_webhook.via_github_app is {seen['by_app']}")
     ctx.metrics.update(push_deployments=sum(t == "push" for t, _ in seen["deployments"]))
     if seen["push"] != [200, [[True, True]]] or seen["deployments"] != [["create", "1"], ["push", "2"]]:
         raise Fail(f"the push answered {seen['push']} and the app has {seen['deployments']}")

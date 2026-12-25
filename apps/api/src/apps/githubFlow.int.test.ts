@@ -38,8 +38,10 @@ const commit = (text: string) => { git('commit', '-q', '--allow-empty', '-m', te
 
 // ── github.com ─────────────────────────────────────────────────────────────
 const GRANTED = 'acme/web', codes = new Set<string>(), userTokens = new Set<string>(), tokens = new Set<string>();
+/** Its git server answers 503. */
+let down = false;
 /** The App's own settings on GitHub. */
-const hook = { events: ['push'], url: 'https://api.test/v1/apps/github/webhook', suspended: null as string | null };
+const hook = { events: ['push'], url: 'https://api.test/v1/apps/github/webhook', content_type: 'json', suspended: null as string | null };
 const signedByUs = (jwt: string): boolean => {
   const [h, p, s] = jwt.split('.');
   return !!s && createVerify('RSA-SHA256').update(`${h}.${p}`).verify(keys.publicKey, s, 'base64url') && JSON.parse(Buffer.from(p!, 'base64url').toString()).iss === APP.id;
@@ -57,7 +59,7 @@ async function github(u: URL, init: RequestInit = {}): Promise<Response> {
   if (p === '/app' || p === '/app/hook/config' || p.endsWith('/installation')) {
     if (!signedByUs(bearer)) return no(401);
     if (p === '/app') return Response.json({ events: hook.events });
-    if (p === '/app/hook/config') return Response.json({ url: hook.url, content_type: 'json' });
+    if (p === '/app/hook/config') return Response.json({ url: hook.url, content_type: hook.content_type });
     return p === `/repos/${GRANTED}/installation` ? Response.json({ id: INSTALLATION, suspended_at: hook.suspended }) : no(404);
   }
   if (p.startsWith(`/app/installations/${INSTALLATION}`)) {
@@ -68,6 +70,7 @@ async function github(u: URL, init: RequestInit = {}): Promise<Response> {
     return Response.json({ token: t, expires_at: new Date(Date.now() + 3600_000).toISOString() });
   }
   if (p === `/${GRANTED}/info/refs` || p === `/${GRANTED}.git/info/refs`) {
+    if (down) return no(503);
     if (!tokens.has(Buffer.from(sent.replace(/^Basic /, ''), 'base64').toString().replace(/^x-access-token:/, ''))) return no(401);
     const refs = Bun.spawnSync(['git', 'upload-pack', '--stateless-rpc', '--advertise-refs', dir]).stdout;
     return new Response(Buffer.concat([Buffer.from('001e# service=git-upload-pack\n0000'), refs]));
@@ -83,6 +86,7 @@ const spy = spyOn(globalThis, 'fetch').mockImplementation(((to: any, init: any) 
   return ['github.com', 'api.github.com'].includes(u.hostname) ? github(u, init) : real(to, init);
 }) as any);
 
+process.env.PT_PUBLIC_API_URL = 'https://api.test'; // where this control plane is
 const web = new Hono<any>();
 const deliver = async (payload: object, { event = 'push', secret = SECRET } = {}) => {
   const raw = JSON.stringify(payload);
@@ -140,12 +144,18 @@ dbTest('connect, pick a repository, push: the pushed commit is live, once', asyn
   const a = await rig.create('unused', 'main', { source }), b = await rig.create('unused', 'next', { source: { ...source, ref: 'next' } });
   expect([(await rig.ended(a.d)).commit.sha, (await rig.ended(b.d)).commit.sha]).toEqual([first, first]);
 
-  // Nothing to add to the repository, and it says so.
-  expect((await rig.call('GET', `/${a.id}`)).body.git_webhook.automatic).toBe(true);
+  // The App is set up to send its pushes, and it says so.
+  expect((await rig.call('GET', `/${a.id}`)).body.git_webhook.via_github_app).toBe(true);
 
   // The push: only the app on that branch deploys, and what its URL serves is that commit's build.
   const pushed = commit('second'), push = pushOf('main', first, pushed);
   const by = (r: any, id: string) => r.body.apps.find((x: any) => x.app === id);
+  // Its git server is down: nothing is deployed unseen, and GitHub is told that the delivery failed.
+  down = true;
+  const lost = await deliver(push);
+  down = false;
+  expect([lost.status, lost.body.ok, by(lost, a.id).code, by(lost, b.id).ignored]).toEqual([500, false, 'git_unreachable', 'branch main']);
+  expect(await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id}`).toHaveLength(1);
   const r = await deliver(push);
   expect([r.status, r.body.apps.length, by(r, a.id).deploying, by(r, b.id).ignored]).toEqual([200, 2, true, 'branch main']);
   const d = await rig.ended(by(r, a.id).deployment.id);
@@ -206,7 +216,7 @@ dbTest('a delivery GitHub did not sign, or that says too little, starts nothing'
   try { expect((await deliver(pushOf('main', sha, sha), { secret: '' })).status).toBe(503); } finally { set(K.GITHUB_WEBHOOK_SECRET, SECRET); }
 });
 
-dbTest('pushes are said to arrive by themselves only where they do', async () => {
+dbTest('the App is said to send the pushes only where it is set up to, whole', async () => {
   const { K, __setConfigValueForTest: set } = await import('../config');
   const app = { kind: 'github_app_installation', installationId: INSTALLATION } as const;
   let n = 0;
@@ -214,13 +224,24 @@ dbTest('pushes are said to arrive by themselves only where they do', async () =>
   const says = async (change: Partial<typeof hook> = {}, conn: any = app, repo = GRANTED) => {
     const was = { ...hook }, id = APP.id;
     Object.assign(hook, change); APP.id = String(5000 + n++); set(K.GITHUB_APP_ID, APP.id);
-    try { return await (await import('./github')).pushesArrive(conn, repo); }
+    try { return await (await import('./github')).sentByApp(conn, repo); }
     finally { Object.assign(hook, was); APP.id = id; set(K.GITHUB_APP_ID, id); }
   };
   expect(await says()).toBe(true);
   expect(await says({ events: [] })).toBe(false);
   expect(await says({ url: '' })).toBe(false);
-  expect(await says({ url: 'https://api.test/v1/runners/webhook/github' })).toBe(false);
+  // Another route, another lane, no TLS, another port, a path that only ends the same: none of them is this route.
+  for (const url of ['https://api.test/v1/runners/webhook/github', 'https://api-dev.test/v1/apps/github/webhook', 'http://api.test/v1/apps/github/webhook',
+    'https://api.test:8443/v1/apps/github/webhook', 'https://api.test/x/v1/apps/github/webhook', 'https://api.test/v1/apps/github/webhook/', 'https://api.test/v1/apps/github/webhook?x=1']) {
+    expect([url, await says({ url })]).toEqual([url, false]);
+  }
+  expect(await says({ url: 'https://API.test:443/v1/apps/github/webhook' })).toBe(true); // the same address
+  expect(await says({ content_type: 'form' })).toBe(false); // signed, and not JSON
+  for (const own of [undefined, '', 'api.test', 'https://api-dev.test']) {
+    const was = process.env.PT_PUBLIC_API_URL;
+    if (own === undefined) delete process.env.PT_PUBLIC_API_URL; else process.env.PT_PUBLIC_API_URL = own;
+    try { expect([own, await says()]).toEqual([own, false]); } finally { process.env.PT_PUBLIC_API_URL = was; }
+  }
   expect(await says({ suspended: '2026-12-01T00:00:00Z' })).toBe(false);
   expect(await says({}, app, 'acme/public-one-not-given')).toBe(false);
   expect(await says({}, { ...app, installationId: 1 })).toBe(false);

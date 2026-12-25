@@ -53,7 +53,7 @@ import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED, accessRule, fitsHead
 import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
-import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, pushesArrive, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
+import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, sentByApp, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
 import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
@@ -314,13 +314,13 @@ function gitWebhookInfo(a: typeof apps.$inferSelect) {
   return { path: `/v1/apps/${a.id}/git-push`, secret: gitWebhookSecret(a), content_type: 'application/json', events: ['push'] };
 }
 
-/** Whether the app's pushes come through the GitHub App, so that its own webhook need not be added to the repository. */
+/** Whether the GitHub App is set up to send the app's pushes, so that no webhook of the repository's own should be needed. */
 async function pushesByApp(a: AppRow): Promise<boolean> {
   const repo = a.source.kind === 'git' && a.source.connection_id ? gitHubName(a.source.repo) : null;
   if (!repo || a.source.kind !== 'git') return false;
   const [conn] = await db.select().from(gitConnections)
     .where(and(eq(gitConnections.id, a.source.connection_id!), eq(gitConnections.orgId, a.orgId), isNull(gitConnections.deletedAt))).limit(1);
-  return !!conn && pushesArrive(conn, repo);
+  return !!conn && sentByApp(conn, repo);
 }
 
 // The spend gates a push must pass, because nothing else on its path asks them
@@ -443,22 +443,27 @@ function pushCommit(payload: any, branch: string): DeployCommit | null {
 }
 const clip = (v: unknown, n: number): string | null => (typeof v === 'string' && v ? v.slice(0, n) : null);
 
-/** GitHub waits 10 s for an answer; the repository gets half of it. */
-const ASK_BRANCH_MS = 5_000;
+/** GitHub waits 10 s for an answer to a push. The branch has `answerMs` to give its own, and is asked again after `againMs`. */
+export const PUSH = { answerMs: 7_000, againMs: 500 };
 /**
- * The commit a push deploys. Deliveries come late, out of order, and again when someone redelivers one, so a push that
- * does not start from the app's newest release may be an old one: then the branch itself is asked what it holds. Null =
- * neither says, and the build takes the branch as it finds it.
+ * The commit the pushed branch holds. Deliveries come late, out of order, and again when someone redelivers one, so what
+ * a push says is never enough to deploy it: the branch decides. When it does not say by `until`, the push is refused,
+ * which marks the delivery failed on GitHub, to be sent again.
  */
-async function commitOfPush(app: AppRow, payload: any, branch: string): Promise<DeployCommit | null> {
+async function commitOfPush(app: AppRow, payload: any, branch: string, until: number): Promise<DeployCommit> {
   const said = pushCommit(payload, branch);
-  if (said) {
-    const last = (await newestRelease(app.id, db))?.commit?.sha;
-    if (!last || last === said.sha || last === payload.before) return said;
+  for (let behind = false; ;) {
+    const left = until - Date.now();
+    const now = left > 0 ? await Promise.race([resolveCommit(app.orgId, app.source, said), Bun.sleep(left).then(() => null)]) : null;
+    if (!now) {
+      throw behind ? new GitSourceError(502, 'push_not_found', `branch ${branch} is still where this push started: nothing was deployed`)
+        : new GitSourceError(502, 'git_unreachable', `the repository did not say in time what branch ${branch} holds: nothing was deployed; send the push again`);
+    }
+    // Where the push started: the git server has yet to catch up with its own webhook, or the branch was put back since.
+    behind = now.sha === payload.before && now.sha !== said?.sha;
+    if (!behind) return now;
+    await Bun.sleep(PUSH.againMs);
   }
-  const now = await Promise.race([resolveCommit(app.orgId, app.source).catch(() => null), Bun.sleep(ASK_BRANCH_MS).then(() => null)]);
-  // Still where the push started: the git server has yet to catch up with its own webhook.
-  return !now || now.sha === said?.sha || now.sha === payload.before ? said : now;
 }
 
 /** Whether GitHub signed the delivery with the secret `hmacHex` was made with. */
@@ -508,16 +513,25 @@ async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean)
     console.warn(`[apps] webhook redeploy ${app.id} refused for org ${app.orgId}: ${refused.body.code}`);
     return c.json(refused.body, refused.status);
   }
-  const commit = await commitOfPush(app, payload, branch);
-  return refusals(c, () => act(app.id, async (x) => {
-    // The commit is of the repository that was pushed to.
-    const now = pushTo(x.app, payload, app.source);
-    if (now.ignored) return c.json({ ok: true, ignored: now.ignored });
-    // Its signature covers the mounts the app had, and no others.
-    if (itsMounts && !sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
-    if (commit && await alreadyShips(x, commit)) return c.json({ ok: true, ignored: `commit ${commit.sha.slice(0, 7)} is deployed already` });
-    return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ by: null, trigger: 'push', createdBy: null, commit })) });
-  }));
+  const until = Date.now() + PUSH.answerMs;
+  return refusals(c, async () => {
+    for (;;) {
+      const seen = (await newestRelease(app.id, db))?.id;
+      const commit = await commitOfPush(app, payload, branch, until);
+      const answer = await act(app.id, async (x): Promise<Response | null> => {
+        // The commit is of the repository that was pushed to.
+        const now = pushTo(x.app, payload, app.source);
+        if (now.ignored) return c.json({ ok: true, ignored: now.ignored });
+        // Its signature covers the mounts the app had, and no others.
+        if (itsMounts && !sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
+        if (await alreadyShips(x, commit)) return c.json({ ok: true, ignored: `commit ${commit.sha.slice(0, 7)} is deployed already` });
+        // Another release was queued since the branch was read, maybe of a newer commit: read it again, out of the lock.
+        if ((await newestRelease(app.id, x.tx))?.id !== seen) return null;
+        return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ by: null, trigger: 'push', createdBy: null, commit })) });
+      });
+      if (answer) return answer;
+    }
+  });
 }
 
 /**
@@ -1017,8 +1031,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The secret signs a redeploy, so a credential that cannot write apps (an
     // apps:read key or OAuth token) gets the path without it. A session (no
     // scopes) and an apps:write key still see it.
-    // `automatic`: GitHub sends the pushes by itself, and there is nothing to add.
-    const info = gitWebhookInfo(app), hook = info && { ...info, automatic: await pushesByApp(app) };
+    // `via_github_app`: the App is set up to send the pushes. Whether they arrive, GitHub does not say.
+    const info = gitWebhookInfo(app), hook = info && { ...info, via_github_app: await pushesByApp(app) };
     const auth = c.get('auth') as AuthCtx;
     // A push deploys the app's mounts: the secret also needs the scope to mount them.
     const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);
