@@ -1,0 +1,113 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-exit-zone-preference",
+  "pr": 4991,
+  "commit": "b78af83311798d304ca6e2de1e6f8d63cebc27de",
+  "claim": "An org granted browserExitZones gets US exits in the Eastern or Central zone: West-coast browsers failed 4 of 28 pages on Prod, Eastern/Central 0 of 178.",
+  "metrics": [
+    {
+      "name": "Managed-proxy browsers whose page stayed blocked to the 120 s deadline, Pacific or Mountain exit zone",
+      "unit": "browsers",
+      "before": 4,
+      "n": 28,
+      "where": "prod",
+      "window": "2026-12-23 to 2026-12-25 21:32Z",
+      "source": "us-east regional DB, read-only: SELECT proxy->>'timezone' IN (Pacific, Mountain zones) AS west, count(*), count(*) FILTER (WHERE deleted_at - ready_at >= 119 s) AS failed FROM browsers WHERE org_id IN (our two benchmark orgs) AND proxy IS NOT NULL AND fingerprint platform linux AND created_at > '2026-12-23' AND deleted_at IS NOT NULL GROUP BY 1; all 4 were PerimeterX blocks whose exit switches answered no_matching_exit or moved to another West-coast exit refused again (3 used all 3 exit moves)"
+    },
+    {
+      "name": "Managed-proxy browsers whose page stayed blocked to the 120 s deadline, Eastern or Central exit zone",
+      "unit": "browsers",
+      "before": 0,
+      "n": 178,
+      "where": "prod",
+      "window": "2026-12-23 to 2026-12-25 21:32Z",
+      "source": "us-east regional DB, read-only: SELECT proxy->>'timezone' IN (Pacific, Mountain zones) AS west, count(*), count(*) FILTER (WHERE deleted_at - ready_at >= 119 s) AS failed FROM browsers WHERE org_id IN (our two benchmark orgs) AND proxy IS NOT NULL AND fingerprint platform linux AND created_at > '2026-12-23' AND deleted_at IS NOT NULL GROUP BY 1"
+    },
+    {
+      "name": "The benchmark's PerimeterX site (a real estate home page) on a West-coast exit: visits that reached content",
+      "unit": "visits",
+      "before": 1,
+      "n": 5,
+      "where": "prod",
+      "source": "scratch psx.mts on a us-east runner: the protected-sites benchmark's own visit loop (create with stealth, managed US proxy, headless, 1920x1080; goto; its probe every 1.5 s; 120 s deadline), our benchmark test org on Prod us-east, 2026-12-25 20:58-21:32Z; the zone is the browser row's proxy->>'timezone'"
+    },
+    {
+      "name": "The same site on an Eastern or Central exit: visits that reached content",
+      "unit": "visits",
+      "before": 33,
+      "n": 33,
+      "where": "prod",
+      "source": "scratch psx.mts on a us-east runner: the protected-sites benchmark's own visit loop (create with stealth, managed US proxy, headless, 1920x1080; goto; its probe every 1.5 s; 120 s deadline), our benchmark test org on Prod us-east, 2026-12-25 20:58-21:32Z; the zone is the browser row's proxy->>'timezone'"
+    },
+    {
+      "name": "The protected-sites benchmark's nightly score (its own scoring): every exit vs Eastern/Central exits only",
+      "unit": "points",
+      "before": 94.62,
+      "after": 97.37,
+      "n": 20000,
+      "where": "prod",
+      "source": "scratch score.py bootstrap: 20,000 nights of 2 visits per site drawn from 70 measured visits (scratch psx.mts on a us-east runner: the protected-sites benchmark's own visit loop (create with stealth, managed US proxy, headless, 1920x1080; goto; its probe every 1.5 s; 120 s deadline), our benchmark test org on Prod us-east, 2026-12-25 20:58-21:32Z; the zone is the browser row's proxy->>'timezone'), 'after' from the 59 visits on Eastern/Central exits only"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_browsers_exit_zones.py::browsers.exit_zones_switch",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_exit_zones: 5 pass (the registered check against a fake control plane keeping the switch's contract); live: the lane's pre-prod gate after merge",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against a fake control plane where browserExitZones is not patchable (main's org-override fields) the check fails with the PATCH's 400 field is not patchable (test_fails_on_main_where_the_field_is_not_patchable)"
+    },
+    {
+      "id": "apps/api/src/browsers/exitRace.test.ts (the zone preference: 3 cases)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/exitRace.test.ts (bun 1.4.2): 30 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With apps/api/src/browsers/exitRace.ts from main 2 of the 3 new cases fail: the West-coast exit answering first won (Expected the Eastern exit at index 1, Received undefined win shape) and the zone of America/Denver was not held back (Expected 'zone America/Denver is not preferred', Received null); 28 pass, 2 fail"
+    },
+    {
+      "id": "apps/api/src/browsers/exitZones.test.ts (who has it, the zones per country, the config), config.validate.test.ts, config.policy.test.ts, configWriters.lint.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/exitRace.test.ts src/browsers/exitZones.test.ts src/browsers/exitQuality.test.ts src/config.validate.test.ts src/config.policy.test.ts src/configWriters.lint.test.ts: 93 pass",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/test_serial_pool.py",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s verify/giga -p test_serial_pool.py: OK",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "b78af83311798d304ca6e2de1e6f8d63cebc27de",
+      "result": "pass",
+      "detail": "the exit race's unit tests with real local proxies answering the lookup JSON (zone, AS number), run by hand at this commit, not by the CI service",
+      "source": "cd apps/api && bun test src/browsers/exitRace.test.ts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.exit_zone_create (a managed US create with the grant on lands in a preferred zone) on the lane",
+      "why": "not run before opening: it needs a residential provider and an operator credential on the target; the pre-prod gate runs the release's own verify/giga"
+    },
+    {
+      "what": "the pre-prod gate and a live-dev eval of this commit",
+      "why": "a control-plane change reaches Dev only when merged; the gate is run by the release owner"
+    },
+    {
+      "what": "the benchmark's score with the grant on in production",
+      "why": "turning browserExitZones on for an org in production is the owner's call; the score row is a bootstrap of measured visits on Eastern/Central exits"
+    }
+  ],
+  "rollback": "Unset the org's browserExitZones override (or leave browsers.exit_zone_preference false, the default): the first exit from the country wins again, read from Cloudflare's trace. Or revert the commit.",
+  "links": [
+    "apps/api/src/browsers/exitRace.ts",
+    "apps/api/src/browsers/exitZones.ts",
+    "verify/giga/checks_browsers_exit_zones.py"
+  ]
+}
