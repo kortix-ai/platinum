@@ -100,7 +100,8 @@ test('the create wants burst RAM once, before any gate, under the burst vCPUs\' 
   expect(src).toContain('const bootRam = guestRamMb({ ramMb: newRam, burstRamMb: sbx.burstRamMb });');
   expect(src).toContain('sandboxId: id, cpu: newCpu, ramMb: bootRam, diskGb: newDisk,');
   // A resident /resume, which books nothing more before the start is queued, judges the host at the guest's RAM.
-  expect(src).toContain('|| !residentStartFits(srcHost, { cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb })');
+  // (A hot-paused box, whose room there is still booked, is not judged by it: hotPause.ts.)
+  expect(src).toContain('|| (!hotHere && !residentStartFits(srcHost, { cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb }))');
   // A stop's deadline is sized from the guest's memory image.
   expect(read('sandboxStopAdmission.ts')).toContain('GREATEST(${sandboxes.ramMb}, COALESCE(${sandboxes.burstRamMb}, 0)) AS ram_mb');
 });

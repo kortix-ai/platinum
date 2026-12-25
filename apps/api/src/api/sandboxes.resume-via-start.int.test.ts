@@ -409,6 +409,25 @@ describe('a box /resume would not start on its host, as it is', () => {
   });
 });
 
+describe('a hot-paused box (hotPause.ts)', () => {
+  dbTest('resumes /resume\'s resident way: its room is still booked, nothing is booked twice', async () => {
+    const out: Record<string, any> = {};
+    for (const on of [false, true]) {
+      setFlag(on);
+      const host = await readyHost(uniqFamily());
+      const id = await stoppedSbx(host);
+      await pg!`UPDATE sandboxes SET hot_paused_until = now() + interval '60 seconds' WHERE id = ${id}`;
+      await pg!`UPDATE hosts SET cpu_allocated = 1, ram_allocated_mb = 512, disk_allocated_gb = 2 WHERE id = ${host}`;
+      await arm(host);
+      const r = await resume(id);
+      out[String(on)] = { status: r.status, body: { ...r.body, id: r.body.id === id, host_id: r.body.host_id === host },
+        cmds: (await cmds(id)).map((x) => x.op), alloc: await hostAlloc(host), audits: await audits(id) };
+    }
+    expect(out.false).toMatchObject({ status: 200, body: { state: 'starting' }, cmds: ['sandbox.start'], alloc: { cpu: 1, ram: 512, disk: 2 } });
+    expect(out.true).toEqual(out.false);
+  });
+});
+
 describe('stricter where /start is, on purpose', () => {
   dbTest('a memory fork still pinning the stop image: 409 memory_fork_in_progress, nothing queued', async () => {
     setFlag(true);
