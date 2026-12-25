@@ -1,0 +1,77 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "meter-bind-group-commit",
+  "pr": 4967,
+  "commit": "dff38bca556fce75f7e1edd46c9d755d7a57aa07",
+  "claim": "With flags.meter_bind_group_commit, 50 starts queued on the meter lock create their bindings in 2 transactions, not 50: meter p90 15.2-21.9 -> 3.9-8.7 ms (saturated).",
+  "metrics": [
+    {
+      "name": "meterBindTap per start, 50 concurrent, prod OVH ruleset in a netns, 16 cores saturated (24 busy loops), p90",
+      "unit": "ms",
+      "before": 17.6,
+      "after": 5.9,
+      "n": 150,
+      "where": "local",
+      "source": "go test harness under sudo unshare -n: nft -f of the prod OVH ruleset (minus two socket cgroupv2 rules), 50 goroutines released at once calling meterBindTap on the real native path, flag off/on alternating, 3 rounds each: off p90 21.9/15.8/15.2 ms (p50 15.3/11.5/6.5), on p90 3.9/5.2/8.7 ms (p50 3.9/5.1/8.6), 2 transactions per 50 with the flag, 50/50 addresses mapped to an existing counter each round."
+    },
+    {
+      "name": "the same, idle box, p90",
+      "unit": "ms",
+      "before": 17.8,
+      "after": 4.1,
+      "n": 150,
+      "where": "local",
+      "source": "Same harness without the busy loops: off p90 31.5/11.3/10.7 ms, on p90 5.1/3.1/4.0 ms."
+    },
+    {
+      "name": "attach-steps meter= in the 100-create wave, one us-east host (50 restores), p90",
+      "unit": "ms",
+      "before": 370,
+      "after": null,
+      "n_before": 50,
+      "where": "prod",
+      "source": "host-agent journal, prod OVH 2026-12-25 09:02-09:04Z, 50 attach-steps lines: meter p50 30, p90 370, max 589; l2 p90 779; attach sum p90 812."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/netmeter_group_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -race -count=1 -run 'MeterBindGroup|GroupedMeter|MeterBindWithoutAGroup|MeterNativeBatchKernel|QueuedMeterStarts'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main there is no meterBindGroupCommit, meterBindTapGrouped, meterCommitRoundLocked or bindMeterNativeBatch: every start creates its own binding in its own transaction under the meter lock."
+    },
+    {
+      "id": "apps/api/src/api/hosts.meter-bind-group-commit.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/hosts.meter-bind-group-commit.int.test.ts (needs the integration Postgres)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main the heartbeat answer has no meterBindGroupCommit and the config has no flags.meter_bind_group_commit."
+    },
+    {
+      "id": "verify/giga/checks_meter_bind_group.py::sandbox.meter_bind_group_commit",
+      "kind": "giga",
+      "command": "python3 -m unittest discover -s verify/giga (registers the check; it is serial on the platform chain); live on the lane by the PR's dynamic run",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "dff38bca556fce75f7e1edd46c9d755d7a57aa07",
+      "result": "pass",
+      "detail": "On this commit: go vet clean; cmd/host-agent suite passes (densify/compact tests skipped: this box's fragmented /tmp loop fs); apps/api tsc --noEmit exit 0 on bun 1.4.2; the meter tests pass under -race three times.",
+      "source": "local runs in the PR worktree, 2026-12-25"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "attach-steps meter= in a prod or Dev wave with the flag",
+      "why": "needs the host agent with this change on the hosts (a host roll), then the flag; the prod numbers above are the before"
+    }
+  ],
+  "rollback": "PUT flags.meter_bind_group_commit false (or DELETE), and let it reach the hosts before reverting the CP: the next heartbeat returns every start to its own transaction, no restart. Reverting the commit needs no migration."
+}

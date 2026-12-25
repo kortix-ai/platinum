@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
 // withMeterGroup sets the flag and stubs every meter side effect: the batch, the per-binding native try, and nft
@@ -314,16 +316,53 @@ func TestMeterNativeBatchKernelChild(t *testing.T) {
 			t.Fatalf("%s: no counter", b.counter)
 		}
 	}
-	// 300 starts at once through the grouped path: every one bound, over more than one (capped) round.
+	// One full round (meterBindRoundMaxReqs) of dual-stack 10.42.x bindings, sent directly: the kernel commits it and
+	// every ACK fits the batch socket's receive buffer (three ACKs per binding).
+	var full []*meterBinding
+	for i := 0; i < meterBindRoundMaxReqs; i++ {
+		sid := fmt.Sprintf("sbx_full%02d", i)
+		ip4 := fmt.Sprintf("10.42.%d.%d", 100+i/200, 2+i%200)
+		ip6, ok := l2iso.GuestIP6(ip4)
+		if !ok {
+			t.Fatalf("no guest IPv6 for %s", ip4)
+		}
+		name, _ := meterCounterName(sid, "0000bb01")
+		full = append(full, &meterBinding{sandboxID: sid, epoch: "0000bb01", counter: name, ip4: ip4, ip6: ip6})
+	}
+	if err := bindMeterNativeBatch(full); err != nil {
+		t.Fatalf("a full round of %d dual-stack bindings: %v", len(full), err)
+	}
+	st, err = listMeterState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range full {
+		if st.m4[b.ip4] != b.counter || st.m6[b.ip6] != b.counter {
+			t.Fatalf("full round: %s not bound (m4 %q, m6 %q)", b.counter, st.m4[b.ip4], st.m6[b.ip6])
+		}
+	}
+	// 300 starts at once through the grouped path, dual-stack 10.42.x: every one bound, over more than one (capped)
+	// round, and no round's batch may fail (a failure would fall back and still bind, hiding it).
 	meterBindGroupCommit.Store(true)
 	defer meterBindGroupCommit.Store(false)
+	var batchErrs atomic.Int32
+	realBatch := tryNativeMeterBindBatch
+	tryNativeMeterBindBatch = func(bs []*meterBinding) error {
+		err := realBatch(bs)
+		if err != nil {
+			batchErrs.Add(1)
+			t.Errorf("a round of %d failed: %v", len(bs), err)
+		}
+		return err
+	}
+	defer func() { tryNativeMeterBindBatch = realBatch }()
 	r0 := meterBindRounds.Load()
 	var wg sync.WaitGroup
 	for i := 0; i < 300; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			meterBindTap(fmt.Sprintf("sbx_g%03d", i), fmt.Sprintf("pt-g%03d", i), fmt.Sprintf("10.43.%d.%d", 1+i/200, 2+i%200))
+			meterBindTap(fmt.Sprintf("sbx_g%03d", i), fmt.Sprintf("pt-g%03d", i), fmt.Sprintf("10.42.%d.%d", 150+i/200, 2+i%200))
 		}(i)
 	}
 	wg.Wait()
@@ -331,11 +370,17 @@ func TestMeterNativeBatchKernelChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if n := batchErrs.Load(); n != 0 {
+		t.Fatalf("%d grouped rounds failed", n)
+	}
 	for i := 0; i < 300; i++ {
-		ip := fmt.Sprintf("10.43.%d.%d", 1+i/200, 2+i%200)
+		ip := fmt.Sprintf("10.42.%d.%d", 150+i/200, 2+i%200)
 		c := st.m4[ip]
 		if _, ok := st.counters[c]; c == "" || !ok || !strings.HasPrefix(c, fmt.Sprintf("eg_sbx_g%03d_", i)) {
 			t.Fatalf("%s: bound to %q (counter present %v)", ip, c, ok)
+		}
+		if ip6, _ := l2iso.GuestIP6(ip); st.m6[ip6] != c {
+			t.Fatalf("%s: IPv6 %s bound to %q, not %q", ip, ip6, st.m6[ip6], c)
 		}
 	}
 	if rounds := meterBindRounds.Load() - r0; rounds < 2 {
@@ -394,7 +439,17 @@ func TestQueuedMeterStartsHoldOffTeardownsAndRoundsAreCapped(t *testing.T) {
 		for started.Load() < int32(n) {
 			runtime.Gosched()
 		}
-		time.Sleep(5 * time.Millisecond)
+		// Still holding the meter lock: every one of the n starts is queued and counted (none has a round yet).
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if q, _ := meter.queuedStarts(); q == n {
+				break
+			} else if time.Now().After(deadline) {
+				meter.Unlock()
+				t.Fatalf("trial %d: %d of %d queued starts counted while their round cannot hold the lock", trial, q, n)
+			}
+			runtime.Gosched()
+		}
 		var saw atomic.Int32
 		td := make(chan struct{})
 		go func() {
@@ -416,5 +471,70 @@ func TestQueuedMeterStartsHoldOffTeardownsAndRoundsAreCapped(t *testing.T) {
 	}
 	if m := maxRound.Load(); m > meterBindRoundMaxReqs || m < 2 {
 		t.Fatalf("largest round %d (cap %d)", m, meterBindRoundMaxReqs)
+	}
+}
+
+// The round boundary itself, deterministically: a slow first round holds the meter lock (its commit blocks), a start
+// queues and then a teardown waits behind starts. When the first round ends, the queued start's round must hold the
+// lock before the teardown does.
+func TestMeterTeardownWaitsForAQueuedStartAtTheRoundBoundary(t *testing.T) {
+	withMeterGroup(t, true)
+	oldFirst, oldYield := netLocksCreateFirst.Load(), netLockMaxYield
+	netLocksCreateFirst.Store(true)
+	netLockMaxYield = 10 * time.Second
+	t.Cleanup(func() { netLocksCreateFirst.Store(oldFirst); netLockMaxYield = oldYield })
+	tryNativeMeterBindBatch = func([]*meterBinding) error { return errors.New("one request per round here") }
+	for trial := 0; trial < 10; trial++ {
+		inFirst, releaseFirst := make(chan struct{}), make(chan struct{})
+		var bCreated atomic.Bool
+		tryNativeMeterBind = func(b *meterBinding) error {
+			if strings.HasPrefix(b.sandboxID, "sbx_slow") {
+				close(inFirst)
+				<-releaseFirst // the first round's commit, holding the meter lock
+			}
+			if strings.HasPrefix(b.sandboxID, "sbx_next") {
+				bCreated.Store(true)
+			}
+			return nil
+		}
+		aDone, bDone := make(chan struct{}), make(chan struct{})
+		go func() {
+			meterBindTap(fmt.Sprintf("sbx_slow%d", trial), fmt.Sprintf("pt-s%d", trial), "10.42.9.1")
+			close(aDone)
+		}()
+		<-inFirst
+		go func() {
+			meterBindTap(fmt.Sprintf("sbx_next%d", trial), fmt.Sprintf("pt-n%d", trial), "10.42.9.2")
+			close(bDone)
+		}()
+		for {
+			meterBindQ.Lock()
+			queued := len(meterBindQ.pending)
+			meterBindQ.Unlock()
+			if queued == 1 {
+				break
+			}
+			runtime.Gosched()
+		}
+		if q, _ := meter.queuedStarts(); q != 1 {
+			close(releaseFirst)
+			t.Fatalf("trial %d: the queued start is not counted (%d)", trial, q)
+		}
+		var tdSawB atomic.Bool
+		tdDone := make(chan struct{})
+		go func() {
+			meter.LockBehindStarts()
+			tdSawB.Store(bCreated.Load())
+			meter.Unlock()
+			close(tdDone)
+		}()
+		time.Sleep(10 * time.Millisecond)
+		close(releaseFirst)
+		<-aDone
+		<-bDone
+		<-tdDone
+		if !tdSawB.Load() {
+			t.Fatalf("trial %d: the teardown took the meter lock at the round boundary, before the queued start's round", trial)
+		}
 	}
 }

@@ -19,10 +19,10 @@ from checks_deep_template import BASE_IMAGE, create_bare, drop_template, wait_te
 from core import Fail, Skip, check, clock, request_pause
 
 FLAG = "flags.meter_bind_group_commit"
-BURST = 8           # under the per-IP spawn burst of 20
+BURST = 12          # under the per-IP spawn burst of 20; enough per host that some starts share a round
 BAKE_WAIT_S = 600   # a stateful template's capture reaches a host within minutes of the build
 FLAG_SETTLE_S = 60  # app_config refreshes every ~20 s on each control plane; the hosts read it on their next heartbeat
-ROUND_LINE = re.compile(r"\[perf\] netmeter bind-round taps=(\d+) took=(\d+)ms")
+ROUND_LINE = re.compile(r"\[perf\] netmeter bind-round taps=(\d+) took=(\d+)ms sandboxes=(\S+)")
 BAD_LINES = ("[netmeter] batched bindings of", "[netmeter] WARN bind ")
 # The agent's line when the heartbeat turns the flag on (netmeter_group.go noteMeterBindGroupCommit).
 ON_LINE = "meter bindings committed as one batch per round = true"
@@ -64,6 +64,32 @@ def _stored(ctx, admin):
     if row is None:
         raise Fail(f"GET /internal/admin/config.json has no {FLAG}: the control plane predates it")
     return (True, row.get("value")) if row.get("source") == "db" else (False, None)
+
+
+def burst_failures(logs, sids):
+    """The bad lines this burst is answerable for, as (host, line): a failed bind ("[netmeter] WARN bind <sandbox>
+    tap=...", also logged by every 60 s reconcile for any VM with an address conflict) or a failed batch ("[netmeter]
+    batched bindings of N TAPs failed (...); binding each on its own: <sandbox>,<sandbox>,...") counts only when it names
+    one of the burst's sandboxes."""
+    out = []
+    names = [re.compile(r"(?<![\w-])" + re.escape(s) + r"(?![\w-])") for s in sids]
+    for host, text in logs.items():
+        for line in text.splitlines():
+            if any(b in line for b in BAD_LINES) and any(n.search(line) for n in names):
+                out.append((host, line))
+    return out
+
+
+def grouped_rounds(logs, sids):
+    """The rounds of two or more starts that bound at least one of sids: [(taps, [ids])]."""
+    mine = set(sids)
+    rounds = []
+    for text in logs.values():
+        for m in ROUND_LINE.finditer(text):
+            ids = m.group(3).split(",")
+            if int(m.group(1)) >= 2 and mine.intersection(ids):
+                rounds.append((int(m.group(1)), ids))
+    return rounds
 
 
 def _on_hosts(ctx, cmd):
@@ -114,8 +140,8 @@ def meter_bind_group_commit(ctx):
                 raise Fail(f"no create of {name} came up via restore in {BAKE_WAIT_S} s after the template was ready")
             time.sleep(20)
         since = int(time.time()) - 5  # before the PUT: the agents' "= true" line must fall in the window
+        flag_set = True  # before the PUT: one that lands and then errors is still put back
         _put(ctx, admin, True)
-        flag_set = True
         request_pause(ctx, FLAG_SETTLE_S)
         body = {"template": name, "wait": True, "metadata": {"giga_run": ctx.run_id}}
 
@@ -151,13 +177,16 @@ def meter_bind_group_commit(ctx):
         if not (was_set and old is True) and not any(ON_LINE in out for out in logs.values()):
             raise Fail(f"no host logged '{ON_LINE}' after the PUT: the flag never reached an agent, so the burst "
                        "proved nothing about grouped meter binds")
-        for host, out in logs.items():
-            for line in out.splitlines():
-                if any(b in line for b in BAD_LINES):
-                    raise Fail(f"{host} logged during the burst: {line[:240]}")
-        rounds = [int(m.group(1)) for out in logs.values() for m in ROUND_LINE.finditer(out)]
+        bad = burst_failures(logs, ids)
+        if bad:
+            host, line = bad[0]
+            raise Fail(f"{host} logged during the burst ({len(bad)} line(s) naming its sandboxes): {line[:240]}")
+        rounds = grouped_rounds(logs, ids)
+        if not rounds:
+            raise Fail(f"no host logged a grouped round (two or more starts) for any of the burst's {len(ids)} sandboxes: "
+                       "the flag reached an agent but no start shared a round")
         ctx.metric("meter_bind_rounds_grouped", len(rounds))
-        ctx.metric("meter_bind_round_taps_max", max(rounds) if rounds else 1)
+        ctx.metric("meter_bind_round_taps_max", max(t for t, _ in rounds))
     finally:
         try:
             if flag_set:

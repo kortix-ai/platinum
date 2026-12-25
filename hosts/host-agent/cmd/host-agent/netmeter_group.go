@@ -32,6 +32,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,10 +64,18 @@ type meterBindReq struct {
 }
 
 // A round binds at most meterBindRoundMaxReqs starts; the rest wait for the
-// next round. Each binding is two or three netlink messages (NEWOBJ, m4, m6)
-// sent in one batch: 128 of them is ~380 messages and well under 100 KB, far
-// below the netlink socket's send buffer.
-const meterBindRoundMaxReqs = 128
+// next round. The limit is the RECEIVE side: the kernel commits the whole
+// batch, then queues one success ACK per operation (NEWOBJ, m4, m6: three per
+// dual-stack binding), each ~940 bytes of receive buffer (skb truesize, kernel
+// 6.8). On the default 212,992-byte buffer 74 bindings fit and 76 fail with
+// ENOBUFS after the commit (review of #4967). 64 bindings is 192 ACKs, ~180 KB:
+// inside the default buffer, and the batch socket asks for
+// meterBatchReadBuffer on top (the kernel grants up to 2 x net.core.rmem_max,
+// 425,984 bytes by default).
+const (
+	meterBindRoundMaxReqs = 64
+	meterBatchReadBuffer  = 1 << 20
+)
 
 var meterBindQ struct {
 	sync.Mutex
@@ -134,7 +143,11 @@ func meterBindRound() {
 	meterBindRounds.Add(1)
 	meterBindBatched.Add(int64(len(batch)))
 	if len(batch) > 1 {
-		log.Printf("[perf] netmeter bind-round taps=%d took=%dms", len(batch), time.Since(t0).Milliseconds())
+		ids := make([]string, len(batch))
+		for i, r := range batch {
+			ids[i] = r.sandboxID
+		}
+		log.Printf("[perf] netmeter bind-round taps=%d took=%dms sandboxes=%s", len(batch), time.Since(t0).Milliseconds(), strings.Join(ids, ","))
 	}
 	for _, r := range batch {
 		close(r.done)
@@ -179,7 +192,7 @@ func meterCommitRoundLocked(batch []*meterBindReq) {
 			bs[i] = o.b
 		}
 		if err := tryNativeMeterBindBatch(bs); err != nil {
-			log.Printf("[netmeter] batched bindings of %d TAPs failed (%v); binding each on its own", len(bs), err)
+			log.Printf("[netmeter] batched bindings of %d TAPs failed (%v); binding each on its own: %s", len(bs), err, meterRoundIDs(bs))
 			later = together
 		} else {
 			for _, o := range together {
@@ -195,6 +208,15 @@ func meterCommitRoundLocked(batch []*meterBindReq) {
 	for _, r := range laterReqs {
 		meterBindLocked(r.sandboxID, r.tap, r.ip, true)
 	}
+}
+
+// meterRoundIDs lists a round's sandboxes for its log lines.
+func meterRoundIDs(bs []*meterBinding) string {
+	ids := make([]string, len(bs))
+	for i, b := range bs {
+		ids[i] = b.sandboxID
+	}
+	return strings.Join(ids, ",")
 }
 
 // tryNativeMeterBindBatch creates several bindings in one transaction. A var
@@ -228,6 +250,11 @@ func bindMeterNativeBatch(bs []*meterBinding) error {
 		return err
 	}
 	defer c.Close()
+	// Room for the round's ACKs (meterBindRoundMaxReqs). Best effort: the cap
+	// alone fits the default buffer.
+	if rb, ok := c.(interface{ SetReadBuffer(int) error }); ok {
+		_ = rb.SetReadBuffer(meterBatchReadBuffer)
+	}
 	if err := validateMeterMap(c, "m4", nftables.TypeIPAddr.GetNFTMagic(), 4); err != nil {
 		return err
 	}

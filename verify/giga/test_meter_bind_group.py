@@ -26,7 +26,9 @@ class MeterBindGroupCheck(unittest.TestCase):
         with open(os.path.join(AGENT, "netmeter_group.go")) as f:
             src = f.read()
         fmt = re.search(r'log\.Printf\("(\[perf\] netmeter bind-round [^"]*)"', src).group(1)
-        self.assertEqual(c.ROUND_LINE.search(fmt.replace("%d", "7", 1).replace("%d", "12", 1)).groups(), ("7", "12"))
+        line = fmt.replace("%d", "7", 1).replace("%d", "12", 1).replace("%s", "sbx_a,sbx_b", 1)
+        self.assertEqual(c.ROUND_LINE.search(line).groups(), ("7", "12", "sbx_a,sbx_b"))
+        self.assertIn("binding each on its own: %s", src)  # the failed batch names its sandboxes
         self.assertIn(c.BAD_LINES[0], src)
         self.assertIn(c.ON_LINE.replace("= true", "= %v"), src)
         with open(os.path.join(AGENT, "netmeter.go")) as f:
@@ -39,6 +41,24 @@ class MeterBindGroupCheck(unittest.TestCase):
         self.assertFalse(c.metered(state, "sbx_01ABC", "10.42.1.6"))   # another sandbox's counter
         self.assertFalse(c.metered(state, "sbx_01ABC", "10.42.1.7"))   # no element
         self.assertFalse(c.metered(state.replace("counter eg_sbx_01ABC_0011aabb\n", ""), "sbx_01ABC", "10.42.1.5"))  # no counter
+
+
+class BurstFailureFilter(unittest.TestCase):
+    def test_only_lines_naming_this_bursts_sandboxes_count(self):
+        mine = "[netmeter] WARN bind sbx_mine tap=pt-clo-1 ip=10.42.1.5: exit status 1: Error"
+        other = "[netmeter] WARN bind sbx_other tap=pt-clo-2 ip=10.42.1.6: exit status 1: Error"
+        prefix = "[netmeter] WARN bind sbx_mine2 tap=pt-clo-3 ip=10.42.1.7: exit status 1"  # sbx_mine is its prefix
+        their_batch = "[netmeter] batched bindings of 4 TAPs failed (EBUSY); binding each on its own: sbx_a,sbx_b,sbx_c,sbx_d"
+        our_batch = "[netmeter] batched bindings of 3 TAPs failed (EBUSY); binding each on its own: sbx_x,sbx_mine,sbx_y"
+        logs = {"h1": "\n".join([mine, other, prefix, their_batch, our_batch]), "h2": other}
+        self.assertEqual(c.burst_failures(logs, ["sbx_mine"]), [("h1", mine), ("h1", our_batch)])
+        self.assertEqual(c.burst_failures({"h1": other + "\n" + their_batch}, ["sbx_mine"]), [])
+
+    def test_a_grouped_round_must_include_the_burst(self):
+        ours = "[perf] netmeter bind-round taps=3 took=4ms sandboxes=sbx_a,sbx_mine,sbx_b"
+        theirs = "[perf] netmeter bind-round taps=2 took=1ms sandboxes=sbx_c,sbx_d"
+        self.assertEqual(c.grouped_rounds({"h1": theirs}, ["sbx_mine"]), [])
+        self.assertEqual(c.grouped_rounds({"h1": theirs + "\n" + ours}, ["sbx_mine"]), [(3, ["sbx_a", "sbx_mine", "sbx_b"])])
 
 
 if __name__ == "__main__":
