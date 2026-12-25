@@ -2,11 +2,11 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-github-push-shown",
   "pr": 4983,
-  "commit": "9a5c78084603eb99e2bae15b949a5f879ce3d0d4",
-  "claim": "Settings asks for 0 webhooks in the repository when GitHub confirms that the App sends its pushes, and keeps the manual webhook in 8 other cases.",
+  "commit": "b8c8ecf4b38efa6b657cb6e3d4305301e73d3492",
+  "claim": "Settings asks for 0 webhooks in the repository when GitHub confirms that the App is set up to send its pushes to this control plane's own address as JSON, and asks for one in 19 other cases.",
   "metrics": [
     {
-      "name": "rows to copy into the repository's settings for an app whose pushes the GitHub App sends",
+      "name": "rows to copy into the repository's settings for an app the GitHub App is set up for, before one is asked for",
       "unit": "rows",
       "before": 2,
       "after": 0,
@@ -22,7 +22,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on the parent commit: GitHub sends the app its pushes, and git_webhook.automatic is None"
+      "without_change": "on the parent commit: the GitHub App is set up to send the pushes, and git_webhook.via_github_app is None"
     },
     {
       "id": "apps/web/test/apps-pages.test.tsx",
@@ -30,7 +30,7 @@
       "command": "cd apps/web && bun test test/apps-pages.test.tsx",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on the parent commit the page shows Payload URL for an app whose pushes arrive by themselves: 29 pass, 1 fail"
+      "without_change": "on the parent commit the page shows Payload URL for an app the GitHub App is set up for: 29 pass, 1 fail"
     },
     {
       "id": "apps/api/src/apps/githubFlow.int.test.ts",
@@ -43,16 +43,20 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "9a5c78084603eb99e2bae15b949a5f879ce3d0d4",
+      "commit": "b8c8ecf4b38efa6b657cb6e3d4305301e73d3492",
       "result": "pass",
-      "detail": "apps.github_push passed in 50.2 s against a local control plane on Postgres with no hosts: the app said its pushes arrive by themselves, with GitHub stood in for.",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push, run 20261225T194427-012086"
+      "detail": "apps.github_push passed in 48.6 s against a local control plane on Postgres with no hosts: the app said that the GitHub App is set up to send its pushes, with GitHub stood in for.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push, run 20261225T202308-dda07e"
     }
   ],
   "not_measured": [
     {
       "what": "the flow against github.com itself",
       "why": "no GitHub App is set up for Apps on any lane; verify/apps_github_live.py is the check to run once one is"
+    },
+    {
+      "what": "whether the App's webhook is active, and has our secret",
+      "why": "GitHub's API returns neither; the field and the page say only that the App is set up, and the page keeps the repository's own webhook at hand"
     }
   ],
   "rollback": "Revert the commit. There is no setting and no migration."
