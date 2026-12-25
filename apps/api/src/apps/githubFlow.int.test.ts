@@ -180,7 +180,7 @@ dbTest('connect, pick a repository, push: the pushed commit is live, once', asyn
   };
   try {
     expect(await Promise.all([check('setup'), check('push', '--sha', pushed, '--quiet-s', '0'), check('push', '--sha', first, '--arrive-s', '0')])).toEqual([
-      [0, 'ok   GitHub sends its pushes here'], [0, 'ok   one push, one deployment'], [1, `FAIL no deployment of ${first.slice(0, 7)} by a push after 0 s`],
+      [0, expect.stringContaining('ok   the App is set up to send its pushes here')], [0, 'ok   one push, one deployment'], [1, `FAIL no deployment of ${first.slice(0, 7)} by a push after 0 s`],
     ]);
   } finally { server.stop(true); }
 

@@ -77,9 +77,9 @@ def main():
         ok(f"it can read {name}")
         if not app["auto_deploy"]:
             die(f"deploy on push is off (paused by: {app.get('auto_deploy_paused_by')})")
-        if not (app.get("git_webhook") or {}).get("automatic"):
-            die("GitHub does not send this repository's pushes here: github.webhook_secret, the App's webhook URL and its push event (an answer is kept for 60 s)")
-        ok("GitHub sends its pushes here")
+        if not (app.get("git_webhook") or {}).get("via_github_app"):
+            die("the App is not set up to send this repository's pushes here: github.webhook_secret, the App's push event, its webhook URL (this API's own address and /v1/apps/github/webhook) and content type JSON (an answer is kept for 60 s)")
+        ok("the App is set up to send its pushes here; whether its webhook is active, and has our secret, only a push shows")
         return
 
     if not re.fullmatch(r"[0-9a-f]{40}", a.sha):
