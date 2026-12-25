@@ -1,0 +1,108 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "snapshot-warm-burst-ram",
+ "pr": 4992,
+ "commit": "8197eb2f1327be8d94fb6fba7fd26de5409244cd",
+ "claim": "A burst RAM sandbox's user snapshot is warm-captured at the RAM its copies boot at, so creates from it take the warm path: Dev 504 ms p50 against 908 ms cold (n=10 each).",
+ "metrics": [
+  {
+   "name": "create_from_snapshot_to_running_p50",
+   "unit": "ms",
+   "before": 908,
+   "after": 504,
+   "n_before": 10,
+   "n_after": 10,
+   "where": "dev",
+   "source": "POST /v1/sandboxes/from-snapshot?wait_for_state=running&wait_timeout_ms=60000 {snapshot_id}, wall time at the client to the 201 (fresh TLS each), 10 sequential restores per arm of one 1 vCPU / 1024 MB source on Dev (git:48f8d2e4d825), 2 s apart, each deleted after one exec; before: flags.snapshot_warm_capture off (cold boot); after: flag on, a new snapshot, the image captured at the RAM its creates ask; scratch s3_restores.py A|B 10"
+  },
+  {
+   "name": "create_from_snapshot_to_running_min",
+   "unit": "ms",
+   "before": 859,
+   "after": 439,
+   "n_before": 10,
+   "n_after": 10,
+   "where": "dev",
+   "source": "same runs as create_from_snapshot_to_running_p50"
+  },
+  {
+   "name": "create_from_snapshot_to_running_max",
+   "unit": "ms",
+   "before": 1016,
+   "after": 572,
+   "n_before": 10,
+   "n_after": 10,
+   "where": "dev",
+   "source": "same runs as create_from_snapshot_to_running_p50"
+  },
+  {
+   "name": "distinct_guest_boot_ids_across_restores",
+   "unit": "count",
+   "before": 10,
+   "after": 1,
+   "n_before": 10,
+   "n_after": 10,
+   "where": "dev",
+   "source": "cat /proc/sys/kernel/random/boot_id in each restore of the same runs: one shared id is one memory image resumed (warm); cold boots each get their own"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/host-agent/cmd/host-agent/snapshot_warm_ram_test.go",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -count=2 -run 'Warm|Quiesce|SnapshotDelete|SandboxDelete|DiskPressure|Evicted' ./cmd/host-agent/ (7 new tests; the warm rig's disk stubbed at 50%)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Host behavior reverted, tests kept: 6 of 7 fail: 'no image captured at the copy's RAM', 'copyRamMb 1024: 16384, want 1024', 'a capture at 80% disk' passed, 'evicted 0 images, want 2', 'an image a restore holds was evicted', the valve order; the under-lock re-check alone removed: 'an evicted image was restored'."
+  },
+  {
+   "id": "apps/api/src/api/sandboxes.burstRamCopy.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && printf '%s\\n' src/api/sandboxes.burstRamCopy.int.test.ts src/api/sandboxes.snapshot-route-fast.int.test.ts | bash scripts/test-files.sh \"$PWD/out\" 2 (bun 1.4.2, migrated Postgres 16): 4 + 5 pass; bunx tsc --noEmit 0; config and snapshot-limit tests 85 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With the sandboxes.ts change reverted: (fail) 'a user snapshot names the RAM its copies boot at (copyRamMb) with flags.snapshot_warm_capture on, and only then': copyRamMb Expected 2048, Received undefined."
+  },
+  {
+   "id": "verify/giga/checks_snapshot_warm_burst.py::snapshot.warm_restore_burst_ram",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 -m unittest test_snapshot_warm_burst test_snapshot_warm: 21 OK, the registered check end to end against fake control planes: an agent capturing at the RAM the creates boot at passes; flag, grant (as read, also when its PATCH answer is lost) and template put back",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Against a fake agent that captures at the snapshot's burst RAM, as main's does: Fail 'the restores booted separately'; with host lines, Fail 'captured at 2048 MiB, not the 512 MB its creates boot at'. Stale page or inode cache, ext4 errors, a post-snapshot write and a copy at the burst RAM each Fail by name."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "48f8d2e4d825",
+   "result": "pass",
+   "detail": "The warm path this change gives burst RAM sources, on Dev's main agents: with the flag on, 10 creates from a 1 vCPU / 1024 MB source's snapshot (image at the RAM they ask) all ran on one boot id and read the marker written before the snapshot; p50 504 ms against 908 ms for 10 cold creates with the flag off. The flag was put back (DELETE, reverted_to_default true; config.json reads false).",
+   "source": "scratch s2_snap.py, s3_restores.py, s5_taskb.py against https://api-dev.platinum.dev with the Dev bench org key; flag set and reverted with the Dev operator key on the bench box"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test snapshot.warm_restore_burst_ram live on this head",
+   "why": "the PR lane is off since 2026-12-06 and Dev's hosts run main's agent; the release gate runs the check on the lane against staging's head after merge, with its own stateful template and burst grant (lane hosts have diskCloneRamV and 42-44% disk used)"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head after merge"
+  },
+  {
+   "what": "prod us-east latency with the flag on",
+   "why": "needs a release and the flag; this PR makes no Staging or Production write. Reported there today: snapshot restore 517-560 ms, host 181 ms of it"
+  },
+  {
+   "what": "the flag-change window",
+   "why": "a burst snapshot taken in the ~25 s after the flag goes off on the CP but before a host hears it is captured at its burst RAM (when at most 4096 MiB) and never restored; it goes with its snapshot or under disk pressure"
+  }
+ ],
+ "rollback": "Turn flags.snapshot_warm_capture off (PUT /internal/admin/config/flags.snapshot_warm_capture {\"value\": false}, ~25 s to the hosts), then revert this PR. With the flag off the snapshot command carries no copyRamMb and no capture runs; an older agent ignores the field.",
+ "links": [
+  "hosts/host-agent/cmd/host-agent/snapshot_warm.go",
+  "apps/api/src/api/sandboxes.ts",
+  "verify/giga/checks_snapshot_warm_burst.py"
+ ]
+}
