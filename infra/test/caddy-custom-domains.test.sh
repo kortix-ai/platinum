@@ -9,21 +9,27 @@ HERE=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); I="$HERE/caddy/install-c
 CID=""; STUB=""; trap '[ -n "$CID" ] && docker rm -f "$CID" >/dev/null 2>&1; [ -n "$STUB" ] && kill "$STUB" 2>/dev/null; rm -rf "$T" 2>/dev/null' EXIT
 PASS=0; FAIL=0; pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS+1)); }; fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL+1)); }
 
+# Try a command until it succeeds, for that many seconds of wall time: a loaded machine is slow, not wrong.
+within() { local by=$((SECONDS+$1)); shift; until "$@"; do [ "$SECONDS" -lt "$by" ] || return 1; sleep 0.2; done; }
+
 # The API: yes for one customer's name, no for the rest; any other path says what it was sent.
 cat > "$T/api.py" <<'PY'
 import http.server, sys, urllib.parse
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path); q = urllib.parse.parse_qs(u.query).get("domain", [""])[0]
-        if u.path == "/internal/edge/tls-ask": code, body = (200, "ok") if q == "shop.example" else (403, "no")
+        if u.path == "/internal/edge/tls-ask":
+            code, body = (200, "ok") if q == "shop.example" else (403, "no")
+            with open(sys.argv[1], "a") as f: f.write(f"{q} {code}\n")
         elif u.path == "/": code, body = 200, f"host={self.headers['Host']} site={self.headers['X-Pt-Custom-Site']} hint={self.headers['X-Pt-Route']}"
         else: code, body = 404, ""
         self.send_response(code); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body.encode())
     def log_message(self, *a): pass
 s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); print(s.server_port, flush=True); s.serve_forever()
 PY
-python3 "$T/api.py" > "$T/port" & STUB=$!
-for _ in $(seq 50); do [ -s "$T/port" ] && break; sleep 0.1; done
+python3 "$T/api.py" "$T/asked" > "$T/port" 2> "$T/api.log" & STUB=$!
+stub_answers() { [ -s "$T/port" ] && [ "$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1:$(cat "$T/port")/internal/edge/tls-ask?domain=probe.invalid")" = 403 ]; }
+within 60 stub_answers || { fail "the stand-in API did not start in 60 s, so nothing was tested: $(cat "$T/api.log")"; exit 1; }
 export PT_CP_API="http://127.0.0.1:$(cat "$T/port")" PT_DOMAIN_NODES=1 NO_RELOAD=1 CADDY=true
 ASK="$PT_CP_API/internal/edge/tls-ask"
 
@@ -170,21 +176,39 @@ else
 	https_port 18444"
   printf '\nhttps:// {\n\trespond "mine"\n}\n' >> "$T/before"; cp "$T/before" "$T/Caddyfile"; rm -rf "$T/conf.d"; run
   [ $RC -eq 1 ] && untouched && pass "a file with a catch-all of its own is restored: Caddy refuses two" || fail "own catch-all: exit $RC $OUT"
+  # Ports of its own: another run may be on this machine.
+  read -r HTTP HTTPS < <(python3 -c 'import socket; a, b = socket.socket(), socket.socket(); a.bind(("127.0.0.1", 0)); b.bind(("127.0.0.1", 0)); print(a.getsockname()[1], b.getsockname()[1])')
   main "local_certs
 	admin off
-	http_port 18081
-	https_port 18444"; printf 'old.example {\n\treverse_proxy %s\n}\n' "${PT_CP_API#http://}" >> "$T/Caddyfile"; run
-  CID=$(docker run -d --network host -v "$T:$T:ro" caddy:2 caddy run --config "$T/Caddyfile" --adapter caddyfile 2>/dev/null)
-  get() { curl -sk -m 5 --resolve "$1:18444:127.0.0.1" -H 'X-Pt-Route: forged' -H 'X-Pt-Custom-Site: forged' "https://$1:18444/" -D "$T/headers"; }
-  for _ in $(seq 50); do [ "$(get api.example)" = api ] && break; sleep 0.2; done
-  [ "$(get api.example)" = api ] && pass "the API's own site still answers for its name" || fail "api site: $(docker logs "$CID" 2>&1 | tail -3)"
-  B=$(get old.example)
-  [ "$B" = "host=old.example:18444 site=None hint=forged" ] && pass "a client's own marker does not get past a site that was there" || fail "forged marker: $B"
-  B=$(get shop.example)
-  [ "$B" = "host=shop.example site=1 hint=None" ] && pass "a customer's name gets a certificate and reaches the API by its own Host, marked, with a forged hint dropped" || fail "customer: $B"
-  ! grep -qi 'strict-transport-security' "$T/headers" && pass "no HSTS is set for the customer" || fail "HSTS: $(cat "$T/headers")"
-  B=$(get nobody.example); R=$?
-  [ $R -ne 0 ] && [ -z "$B" ] && pass "a name the API says no to gets no certificate (curl exit $R)" || fail "unknown name: $R $B"
+	http_port $HTTP
+	https_port $HTTPS"; printf 'old.example {\n\treverse_proxy %s\n}\n' "${PT_CP_API#http://}" >> "$T/Caddyfile"; run
+  # get <name>: BODY, CODE (000: no HTTP answer), the headers in $T/headers, and curl's own exit code as the result.
+  get() { rm -f "$T/headers"; BODY=$(curl -sk --noproxy '*' -m 30 --resolve "$1:$HTTPS:127.0.0.1" -H 'X-Pt-Route: forged' -H 'X-Pt-Custom-Site: forged' "https://$1:$HTTPS/" -D "$T/headers" -w '\n%{http_code}' 2>"$T/curl.log"); local rc=$?; CODE=${BODY##*$'\n'}; BODY=${BODY%$'\n'*}; return $rc; }
+  saw() { echo "HTTP $CODE, body '$BODY'; Caddy says:"; docker logs "$CID" 2>&1 | tail -15; }
+  # Both sites that name their host: Caddy gets each its certificate on its own, after it listens.
+  up() { get old.example && [ "$CODE" = 200 ] && get api.example && [ "$CODE $BODY" = "200 api" ]; }
+  gone() { [ "$(docker inspect -f '{{.State.Running}}' "$CID" 2>&1)" != true ]; }
+  up_or_gone() { up || gone; }
+  customer() { get shop.example && [ "$CODE $BODY" = "200 host=shop.example site=1 hint=None" ]; }
+  CID=$(docker run -d --network host -v "$T:$T:ro" caddy:2 caddy run --config "$T/Caddyfile" --adapter caddyfile 2>"$T/docker.log")
+  if [ -z "$CID" ]; then fail "docker did not start Caddy, so the live claims were not tested: $(cat "$T/docker.log")"
+  elif ! within 90 up_or_gone || ! up; then fail "Caddy was not ready in 90 s, or ended, so the live claims were not tested: $(saw)"
+  else
+    pass "the API's own site still answers for its name"
+    get old.example; RC=$?
+    [ $RC -eq 0 ] && [ "$CODE $BODY" = "200 host=old.example:$HTTPS site=None hint=forged" ] && pass "a client's own marker does not get past a site that was there" || fail "forged marker: curl exit $RC, $(saw)"
+    customer; RC=$?
+    [ $RC -eq 0 ] && pass "a customer's name gets a certificate and reaches the API by its own Host, marked, with a forged hint dropped" || fail "customer: $(saw)"
+    # Of an answer that is the customer's: no answer has no HSTS either.
+    [ $RC -eq 0 ] && grep -q '^HTTP/' "$T/headers" && ! grep -qi 'strict-transport-security' "$T/headers" && pass "no HSTS is set for the customer" || fail "HSTS, or no customer's answer to look at: $(cat "$T/headers" 2>&1) $(saw)"
+    # Refused in the TLS handshake (curl 35) because the API was asked and said no, by a Caddy that serves a customer
+    # before and after. Any other failure (7: nothing listens, 28: too slow) proves nothing.
+    customer; BEFORE=$?; : > "$T/asked"
+    get nobody.example; RC=$?; NOBODY=$CODE; WHAT="curl exit $RC, HTTP $CODE, body '$BODY', the API was asked: $(tr '\n' ',' < "$T/asked")"
+    customer; AFTER=$?
+    [ $BEFORE -eq 0 ] && [ $AFTER -eq 0 ] && [ $RC -eq 35 ] && [ "$NOBODY" = 000 ] && grep -qx 'nobody.example 403' "$T/asked" && pass "a name the API says no to is refused in the TLS handshake, while a customer's is served" \
+      || fail "unknown name: $WHAT; a customer before: $BEFORE, after: $AFTER (0 is served); $(saw)"
+  fi
 fi
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  the custom-domain installer: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]

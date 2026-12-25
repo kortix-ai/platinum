@@ -126,7 +126,7 @@ fi
 
 # The API must know the new ask before Caddy depends on it: an older one would
 # refuse every on-demand certificate, previews included.
-CODE=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "$ASK?domain=probe.invalid" || true)
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -m 15 "$ASK?domain=probe.invalid" || true)
 [ "$CODE" = 403 ] || refuse "the API here does not answer $ASK yet (HTTP ${CODE:-none}, want 403 for a name that is nobody's)." "Deploy it first."
 
 HAD_SITE=0; if [ -f "$SITE" ]; then HAD_SITE=1; fi
