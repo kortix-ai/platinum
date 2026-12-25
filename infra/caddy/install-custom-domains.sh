@@ -34,9 +34,10 @@
 #      API, a preview): they must be as before.
 #
 # ROLLBACK
-#   sudo cp <the backup it named> /etc/caddy/Caddyfile
-#   sudo rm /etc/caddy/conf.d/custom-domains.caddy && sudo systemctl reload caddy
-#   Custom domains stop having HTTPS at once; nothing else changes.
+#   Run, as root, the "To undo" line it printed. It puts back both files from the
+#   backups beside them (*.before-custom-domains.<time>), and removes the site only
+#   where this run added it. After a first install custom domains stop having HTTPS
+#   at once; after an upgrade the site that was there before serves again.
 #
 # ROLLING BACK THE API to a release from before /internal/edge/tls-ask, with this
 # installed: the ask gets no yes for any name, so Caddy issues NO new on-demand
@@ -60,7 +61,8 @@
 # A visitor who types http:// gets no answer there: this redirects nobody.
 #
 # Idempotent. `caddy validate` runs with the caddy service's environment before
-# any reload, and a failure of either puts both files back byte for byte.
+# any reload. A failure of either, of a write, or an interruption before it is done
+# puts both files back byte for byte; if even that fails it names the backups.
 #
 # usage: PT_DOMAIN_NODES=<n> install-custom-domains.sh [--check] [main-caddyfile] [conf-dir]
 #   PT_DOMAIN_NODES  how many nodes answer at the address customers point at (required)
@@ -127,10 +129,29 @@ fi
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "$ASK?domain=probe.invalid" || true)
 [ "$CODE" = 403 ] || refuse "the API here does not answer $ASK yet (HTTP ${CODE:-none}, want 403 for a name that is nobody's)." "Deploy it first."
 
-BACKUP=$(mktemp); PREV=$(mktemp); NEW=$(mktemp); trap 'rm -f "$BACKUP" "$PREV" "$NEW"' EXIT
-cat "$MAIN" > "$BACKUP"
-HAD_SITE=0; if [ -f "$SITE" ]; then HAD_SITE=1; cp "$SITE" "$PREV"; fi
-restore() { cat "$BACKUP" > "$MAIN"; if [ "$HAD_SITE" = 1 ]; then cat "$PREV" > "$SITE"; else rm -f "$SITE"; fi; }
+HAD_SITE=0; if [ -f "$SITE" ]; then HAD_SITE=1; fi
+STAMP="before-custom-domains.$(date +%Y%m%d%H%M%S).$$"
+KEPT="$MAIN.$STAMP"; KEPT_SITE="$SITE.$STAMP" # not *.caddy: the import does not read it
+# "backing-up" and "writing" are the states an exit of any kind must clean up after.
+STATE=""; NEW=""; LOG=""; TRY=""
+# Every step's own result counts: `set -e` is off inside a condition.
+restore() {
+  cat "$KEPT" > "$MAIN" && if [ "$HAD_SITE" = 1 ]; then cat "$KEPT_SITE" > "$SITE"; else rm -f "$SITE"; fi &&
+    STATE="" && rm -f "$KEPT" "$KEPT_SITE"
+}
+finish() {
+  if [ "$STATE" = writing ]; then
+    if restore; then echo "$me: stopped before it was done — restored, nothing changed"
+    else
+      echo "$me: stopped before it was done, and COULD NOT RESTORE. Do not reload Caddy before this is done by hand:"
+      echo "  $(undo)"
+    fi
+  elif [ "$STATE" = backing-up ]; then rm -f "$KEPT" "$KEPT_SITE"; fi
+  rm -rf ${NEW:+"$NEW" "$NEW.strip"} ${LOG:+"$LOG"} ${TRY:+"$TRY"}
+}
+undo() { if [ "$HAD_SITE" = 1 ]; then echo "cp $KEPT $MAIN && cp $KEPT_SITE $SITE"; else echo "cp $KEPT $MAIN && rm -f $SITE"; fi; }
+trap finish EXIT
+NEW=$(mktemp); LOG=$(mktemp)
 
 # 1. the ask: swapped for the one that answers for both, or added to the global
 #    block, or a global block with it put before the first site (after the
@@ -212,7 +233,7 @@ caddy_env() { # the caddy SERVICE's environment, as install-sbx-edge.sh reads it
 validate() { ( caddy_env; $CADDY validate --config "$1" --adapter caddyfile ); }
 if [ "$CHECK" = 1 ]; then
   # The result, beside the real files: the same main file importing a copy of conf.d with the site in it.
-  TRY=$(mktemp -d "$(dirname "$MAIN")/.custom-domains-check.XXXXXX"); trap 'rm -rf "$BACKUP" "$PREV" "$NEW" "$TRY"' EXIT
+  TRY=$(mktemp -d "$(dirname "$MAIN")/.custom-domains-check.XXXXXX")
   mkdir "$TRY/conf.d"; if [ -d "$CONF" ]; then cp "$CONF"/*.caddy "$TRY/conf.d/" 2>/dev/null || true; fi
   site > "$TRY/conf.d/custom-domains.caddy"
   awk -v from="import $CONF/*.caddy" -v to="import $TRY/conf.d/*.caddy" '$0 == from { print to; next } { print }' "$NEW" > "$TRY/Caddyfile"
@@ -220,17 +241,22 @@ if [ "$CHECK" = 1 ]; then
   diff "$MAIN" "$NEW" | sed 's/^/    /' || true
   if [ "$HAD_SITE" = 1 ]; then echo "  $SITE would change by:"; site | diff "$SITE" - | sed 's/^/    /' || true
   else echo "  $SITE would be new:"; site | sed 's/^/    /'; fi
-  if validate "$TRY/Caddyfile" > "$PREV" 2>&1; then echo "$me: Caddy accepts the result. Run it without --check to install."; exit 0; fi
-  echo "$me: Caddy does NOT accept the result:"; tail -3 "$PREV"; exit 1
+  if validate "$TRY/Caddyfile" > "$LOG" 2>&1; then echo "$me: Caddy accepts the result. Run it without --check to install."; exit 0; fi
+  echo "$me: Caddy does NOT accept the result:"; tail -3 "$LOG"; exit 1
 fi
 mkdir -p "$CONF"
-cat "$NEW" > "$MAIN"; site > "$SITE"
-if ! validate "$MAIN" >/dev/null 2>&1; then
+# Both backups before either file changes.
+STATE=backing-up
+cp -p "$MAIN" "$KEPT"; if [ "$HAD_SITE" = 1 ]; then cp -p "$SITE" "$KEPT_SITE"; fi
+STATE=writing
+cat "$NEW" > "$MAIN"
+site > "$SITE"
+if ! validate "$MAIN" > "$LOG" 2>&1; then
+  restore
   echo "$me: the Caddyfile does not validate with the custom-domain site — restored, nothing changed"
-  validate "$MAIN" 2>&1 | tail -3 || true
-  restore; exit 1
+  tail -3 "$LOG"; exit 1
 fi
-keep() { KEPT="$MAIN.before-custom-domains.$(date +%Y%m%d%H%M%S)"; cp "$BACKUP" "$KEPT"; echo "  To undo: cp $KEPT $MAIN && rm $SITE && systemctl reload caddy"; }
-if [ "${NO_RELOAD:-0}" = 1 ]; then echo "$me: installed (validated; reload skipped)"; keep; exit 0; fi
-if systemctl reload caddy; then echo "$me: customers' hostnames are served, with certificates on demand (asking $ASK)"; keep
-else echo "$me: caddy reload failed — restored"; restore; systemctl reload caddy || true; exit 1; fi
+if [ "${NO_RELOAD:-0}" = 1 ]; then STATE=""; echo "$me: installed (validated; reload skipped)"
+elif systemctl reload caddy; then STATE=""; echo "$me: customers' hostnames are served, with certificates on demand (asking $ASK)"
+else restore; echo "$me: caddy reload failed — restored"; systemctl reload caddy || true; exit 1; fi
+echo "  To undo: $(undo) && systemctl reload caddy"
