@@ -1,0 +1,82 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "snapshot-route-fast",
+  "pr": 4975,
+  "commit": "1ba783cbd8e60bb6aac86c5339837ae95408059e",
+  "claim": "With flags.snapshot_route_fast on, POST /v1/sandboxes/:id/snapshot waits 6 database round trips instead of 12, with the same answers and refusals.",
+  "metrics": [
+    {
+      "name": "snapshot_db_rt: round trips POST /:id/snapshot waits (to the enqueue + after the host's report)",
+      "unit": "round trips",
+      "before": 12,
+      "after": 6,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32881/platinum_test NODE_ENV=test CPRT_ONLY=snapshot CPRT_ITERATIONS=3 CPRT_APP_CONFIG='{\"flags.snapshot_route_fast\": false}' bun scripts/cp-roundtrips.ts (Bun 1.4.2; a throwaway Postgres 16 migrated with bun run db:migrate and migrations/*.sql) ; after: the same with true"
+    },
+    {
+      "name": "snapshot_pre_enqueue_db_rt: round trips before the host can see the command",
+      "unit": "round trips",
+      "before": 10,
+      "after": 6,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32881/platinum_test NODE_ENV=test CPRT_ONLY=snapshot CPRT_ITERATIONS=3 CPRT_APP_CONFIG='{\"flags.snapshot_route_fast\": false}' bun scripts/cp-roundtrips.ts (Bun 1.4.2; a throwaway Postgres 16 migrated with bun run db:migrate and migrations/*.sql) ; after: the same with true"
+    },
+    {
+      "name": "snapshot_db_stmts: statements the request sends (the duplicate snapshots INSERT dropped)",
+      "unit": "statements",
+      "before": 16,
+      "after": 15,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32881/platinum_test NODE_ENV=test CPRT_ONLY=snapshot CPRT_ITERATIONS=3 CPRT_APP_CONFIG='{\"flags.snapshot_route_fast\": false}' bun scripts/cp-roundtrips.ts (Bun 1.4.2; a throwaway Postgres 16 migrated with bun run db:migrate and migrations/*.sql) ; after: the same with true"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.snapshot-route-fast.int.test.ts: twin boxes flag off/on through the real completion: same answer, row, audit row, snapshot.created and refusals; capture COMMIT depth 9 -> 5, 0 round trips after the host",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32879/platinum_test NODE_ENV=test bun test ./src/api/sandboxes.snapshot-route-fast.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the fast path disabled (ahead forced null): the round-trip test fails, capture COMMIT at depth 9 instead of 5, 2 round trips waited after the host instead of 0 and 1 snapshots INSERT instead of 0; the 3 twin tests pass either way"
+    },
+    {
+      "id": "apps/api/src/snapshotRouteFastFlag.test.ts: off by default, per-org override patchable and boolean, the in-process row note taken once with TTL and cap",
+      "kind": "unit",
+      "command": "cd apps/api && NODE_ENV=test bun test ./src/snapshotRouteFastFlag.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "1ba783cbd8e60bb6aac86c5339837ae95408059e",
+      "result": "pass",
+      "detail": "local CI-equivalent runs on this commit (Bun 1.4.2, Postgres 16): the new integration file 4 pass, the new unit file 3 pass, snapshotsDurable source guard 4 pass; neighbours hosts.snapshot-finalize.int 7, sandboxes.durable-snapshots.int 16 (also with the flag forced on), hosts.complete-one-trip.int 33, orgOverridePatch.int 11 pass; 63 source-guard unit files pass one per process; tsc exit 0",
+      "source": "cd apps/api && bun test ./src/api/sandboxes.snapshot-route-fast.int.test.ts ./src/snapshotRouteFastFlag.test.ts ./src/snapshotsDurable.test.ts && bun x tsc --noEmit -p ."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "giga run of snapshot.route_fast_contract on Dev",
+      "why": "the Dev giga eval org holds 256 snapshots, its cap, left by earlier runs: every POST /:id/snapshot there answers 409 snapshot_limit, the existing snapshot.list_and_delete included (run 20261225T171318-5efe46). Rerun once that org is cleaned."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head with every merged change; this PR is admitted on CI and gated with the next release"
+    },
+    {
+      "what": "milliseconds on prod or the lane",
+      "why": "off by default; measured after the release with snapshotRouteFast on for one org (client snapshot latency and the CP share around the host's time)"
+    }
+  ],
+  "rollback": "PUT /internal/admin/config/flags.snapshot_route_fast {\"value\": false} or unset limits.org_overrides[org].snapshotRouteFast; or revert the commit. No schema or data shape change.",
+  "links": [
+    "apps/api/src/api/sandboxes.ts",
+    "apps/api/src/snapshotRecorded.ts",
+    "apps/api/scripts/cp-roundtrips.ts"
+  ]
+}
