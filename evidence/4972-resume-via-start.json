@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "resume-via-start",
   "pr": 4972,
-  "commit": "440af898bfea11f371769a0fb3a2c1817bd0c8b7",
+  "commit": "8b71abca65cc5d82e4862712f127b39f6a461e0d",
   "claim": "With flags.resume_via_start an API key's POST /resume runs /start's handler: 2+1 database round trips instead of 14+5, a waited resume 186 to 41 ms p50 at 7 ms to the database.",
   "metrics": [
     {
@@ -20,7 +20,7 @@
       "after": 2,
       "n": 3,
       "where": "local",
-      "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32877/platinum_test (Postgres 16, migrated as api-int) NODE_ENV=test CPRT_ONLY=resume,start CPRT_ITERATIONS=3 [CPRT_APP_CONFIG='{\"flags.resume_via_start\": true}'] bun scripts/cp-roundtrips.ts: resume_pre_enqueue_db_rt 14 off, 2 on (start_pre_enqueue_db_rt 2 either way); 3 iterations agree"
+      "source": "cd apps/api && for a in false true; do DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32877/platinum_test NODE_ENV=test CPRT_ONLY=resume,start CPRT_ITERATIONS=3 CPRT_APP_CONFIG=\"{\\\"flags.resume_via_start\\\": $a}\" bun scripts/cp-roundtrips.ts; done (the flag explicit in both arms: the script leaves app_config rows behind): resume_pre_enqueue_db_rt 14 off, 2 on; start 2 in both; 3 iterations agree, at 8b71abca6"
     },
     {
       "name": "sequential database round trips of the host's running report of that resume, before the waiter wakes",
@@ -29,7 +29,7 @@
       "after": 1,
       "n": 3,
       "where": "local",
-      "source": "same command: resume_complete_db_rt 5 off (the old handler notes no boot, so hosts.complete_pipelined never applies), 1 on (start_complete_db_rt 1)"
+      "source": "same command, both arms explicit: resume_complete_db_rt 5 off (the old handler notes no boot, so hosts.complete_pipelined never applies), 1 on (start_complete_db_rt 1 in both)"
     },
     {
       "name": "waited POST /resume?wait_for_state=running, database 7 ms away, stand-in host reporting at once",
@@ -39,7 +39,7 @@
       "n_before": 30,
       "n_after": 30,
       "where": "local",
-      "source": "python3 ~/dev/sbx-bench/measure/delayproxy.py 55491 32877 3.5 & ; cd apps/api && cp $SCRATCH/measure/resume_ms_measure.test.ts src/api/zz-resume-ms-measure.test.ts && API_SRC=$PWD/src DATABASE_URL=postgres://...@127.0.0.1:55491/platinum_test DIRECT_URL=postgres://...@127.0.0.1:32877/platinum_test N=30 bun test src/api/zz-resume-ms-measure.test.ts (real routes and hosts route in process, hosts.complete_pipelined on, off/on in alternating rounds of 10): p95 224.6 vs 57.9; before the host 135.7 vs 26.5, after it 50.0 vs 13.5"
+      "source": "python3 ~/dev/sbx-bench/measure/delayproxy.py 55491 32877 3.5 & ; cd apps/api && cp $SCRATCH/measure/resume_ms_measure.test.ts src/api/zz-resume-ms-measure.test.ts && API_SRC=$PWD/src DATABASE_URL=postgres://...@127.0.0.1:55491/platinum_test DIRECT_URL=postgres://...@127.0.0.1:32877/platinum_test N=30 bun test src/api/zz-resume-ms-measure.test.ts (real routes and hosts route in process, hosts.complete_pipelined on, the flag set explicitly per round in the test process, off/on in alternating rounds of 10): p95 224.6 vs 57.9; before the host 135.7 vs 26.5, after it 50.0 vs 13.5"
     }
   ],
   "tests": [
