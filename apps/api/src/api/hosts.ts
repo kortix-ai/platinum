@@ -3478,6 +3478,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       restoreAttachFast: cfgBool(K.RESTORE_ATTACH_FAST),
       // flags.l2_bind_group_commit: queued VM starts commit their TAP bindings in one nftables transaction per round.
       l2BindGroupCommit: cfgBool(K.L2_BIND_GROUP_COMMIT),
+      // flags.meter_bind_group_commit: queued VM starts create their egress meter bindings in one nftables transaction per round.
+      meterBindGroupCommit: cfgBool(K.METER_BIND_GROUP_COMMIT),
       // flags.guest_tmp_no_flush: a guest's /tmp (an ephemeral loop-backed ext4) skips device flushes on fsync.
       guestTmpNoFlush: cfgBool(K.GUEST_TMP_NO_FLUSH),
       // flags.restore_net_fast_verify: a warm fork's IP verify probes for the new address and its link settle starts at the reconfigure.
