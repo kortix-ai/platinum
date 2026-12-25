@@ -104,6 +104,7 @@ afterAll(async () => {
     await pg.unsafe(`DELETE FROM ${table} WHERE sandbox_id = ANY($1)`, [SBX]).catch(() => {});
   }
   await pg`DELETE FROM sandboxes WHERE id = ANY(${SBX})`.catch(() => {});
+  await pg`DELETE FROM host_recent_reservations WHERE host_id = ANY(${HOSTS})`.catch(() => {});
   await pg`DELETE FROM hosts WHERE id = ANY(${HOSTS})`.catch(() => {});
   await cleanupOrg(pg, orgId).catch(() => {});
   await pg`DELETE FROM templates WHERE id = ${tplId}`.catch(() => {});
@@ -122,12 +123,13 @@ async function host(tag: string): Promise<string> {
 
 type Fixture = { tag: string; hostId: string; sbxId: string; cmdId: string; body: any; ids: string[] };
 
-async function sandbox(tag: string, o: { state: string; hostId: string; deleted?: boolean; metadata?: Record<string, unknown>; runtime?: string }): Promise<string> {
+async function sandbox(tag: string, o: { state: string; hostId: string; deleted?: boolean; metadata?: Record<string, unknown>; runtime?: string; hotPausedUntil?: Date }): Promise<string> {
   const id = `sbx_cst_${RUN}_${tag}`;
   await pg!`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_at, started_at, runtime, internal_ip,
-             metadata, snap_capture_token, deleted_at)
+             metadata, snap_capture_token, deleted_at, hot_paused_until)
            VALUES (${id}, ${orgId}, ${tplId}, ${o.hostId}, ${o.state}, 1, 512, 2, now() - interval '10 minutes', now() - interval '5 minutes',
-                   ${o.runtime ?? 'microvm'}, '10.9.1.2', ${pg!.json((o.metadata ?? { keep: 1 }) as any)}, 'cap_before', ${o.deleted ? new Date() : null})`;
+                   ${o.runtime ?? 'microvm'}, '10.9.1.2', ${pg!.json((o.metadata ?? { keep: 1 }) as any)}, 'cap_before', ${o.deleted ? new Date() : null},
+                   ${o.hotPausedUntil ?? null})`;
   await pg!`INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, storage_billed_through, updated_at) VALUES (${id}, now(), now(), now())`;
   SBX.push(id);
   return id;
@@ -148,7 +150,7 @@ const stopped = (cmdId: string, sbxId: string, result: unknown = { memorySaved: 
   ({ commandId: cmdId, status: 'done', result, sandboxStateUpdate: { sandboxId: sbxId, state: 'stopped', snapCaptureToken: cmdId, ...extra } });
 
 /** A stop of a sandbox in `state` on its own host, reported stopped by that host. */
-function stop(state: string, opts: { sbx?: { deleted?: boolean; metadata?: Record<string, unknown>; runtime?: string; otherHost?: boolean };
+function stop(state: string, opts: { sbx?: { deleted?: boolean; metadata?: Record<string, unknown>; runtime?: string; otherHost?: boolean; hotPausedUntil?: Date };
   payload?: Record<string, unknown>; timedOut?: boolean; result?: unknown; body?: (f: Fixture) => any } = {}) {
   return async (tag: string): Promise<Fixture> => {
     const h = await host(tag);
@@ -196,8 +198,10 @@ async function run(f: Fixture, act: Act = once): Promise<any> {
   const cmds = await settled(() => pg!`SELECT id, op, status, result, error_message, attempts, finished_at IS NOT NULL AS finished
                                          FROM host_commands WHERE host_id = ANY(${hostIds}) ORDER BY op, id`);
   const [sbx] = await pg!`SELECT state, host_id, internal_ip, error_message, metadata, snap_capture_token, stop_cpu_features,
-                                stop_kernel_release, deleted_at IS NOT NULL AS deleted, stopped_at IS NOT NULL AS stopped
+                                stop_kernel_release, deleted_at IS NOT NULL AS deleted, stopped_at IS NOT NULL AS stopped,
+                                hot_paused_until IS NOT NULL AS hot_paused
                            FROM sandboxes WHERE id = ${f.sbxId}`;
+  const holds = await pg!`SELECT count(*)::int AS n FROM host_recent_reservations WHERE sandbox_id = ${f.sbxId}`;
   const capacity = await pg!`SELECT id, cpu_allocated, ram_allocated_mb, disk_allocated_gb, gpu_allocated FROM hosts WHERE id = ANY(${hostIds}) ORDER BY id`;
   // The watermark's instants as seconds after this twin's last settlement, and against the stop's own stopped_at
   // (the settlement's end): a wrong end instant reads differently in the twins.
@@ -213,7 +217,7 @@ async function run(f: Fixture, act: Act = once): Promise<any> {
   const outbox = await pg!`SELECT kind, target, org_id, user_id, sandbox_id, micros, settles, bump_debited
                              FROM billing_settlement_outbox WHERE sandbox_id = ${f.sbxId} ORDER BY target`;
   const [events_] = await pg!`SELECT count(*)::int AS n, coalesce(sum(quantity * unit_price_micros), 0)::text AS micros FROM billing_events WHERE sandbox_id = ${f.sbxId}`;
-  const out = { answers, sbx, cmds, audits, webhooks, hostEvents, events, capacity, wm, segments, outbox, billingEvents: events_ };
+  const out = { answers, sbx, cmds, audits, webhooks, hostEvents, events, capacity, wm, segments, outbox, billingEvents: events_, holds: holds[0].n };
   let text = JSON.stringify(out, (_k, v) => (v instanceof Date ? 'T' : v));
   for (const id of [...f.ids].sort((a, b) => b.length - a.length)) text = text.split(id).join(`<${f.ids.indexOf(id)}>`);
   text = text.replace(/"at":"[^"]+"/g, '"at":"T"').replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, 'T');
@@ -310,6 +314,24 @@ dbTest('a stop payload or result this path does not know: the ordinary path (a n
   expect(payload.path).toBe('fell-back');
   const result = await twin('newresult', stop('stopping', { result: { memorySaved: true, hotPause: { windowS: 30 } } }));
   expect(result.path).toBe('not-tried');
+}, 30_000);
+
+dbTest('a hot pause (#4846: payload hotPauseSec, result hotPause): never tried; the ordinary path marks the row and keeps its room booked', async () => {
+  const r = await twin('hotpause', stop('stopping', {
+    payload: { sandboxId: 'x', runtime: 'microvm', hotPauseSec: 30 },
+    result: { hotPause: { windowS: 30 } },
+  }));
+  expect(r.path).toBe('not-tried');
+  expect(r.on.sbx).toMatchObject({ state: 'stopped', hot_paused: true });
+  // Booked, not given back: the host keeps the paused VM's room, held by a reservation.
+  expect(r.on.capacity).toEqual([{ id: '<0>', cpu_allocated: 4, ram_allocated_mb: 2048, disk_allocated_gb: 8, gpu_allocated: 0 }]);
+  expect(r.on.holds).toBe(1);
+}, 30_000);
+
+dbTest('a stop of a row still carrying a hot pause mark: falls back, and the ordinary path ends the mark', async () => {
+  const r = await twin('hotmark', stop('stopping', { sbx: { hotPausedUntil: new Date(Date.now() + 60_000) } }));
+  expect(r.path).toBe('fell-back');
+  expect(r.on.sbx).toMatchObject({ state: 'stopped', hot_paused: false });
 }, 30_000);
 
 dbTest('a capture token that is not the stop\'s own still answers 400, and is never tried', async () => {

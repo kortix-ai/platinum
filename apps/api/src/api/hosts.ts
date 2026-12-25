@@ -1321,9 +1321,11 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
 const billingFinalizeModule = importOnce(() => import('../billingFinalize'));
 const billingGuardModule = importOnce(() => import('../billingGuard'));
 
-/** What a stop's result may carry and still take the two-trip path (host-agent stop_memory.go). */
+/** What a stop's result may carry and still take the two-trip path (host-agent stop_memory.go). A hot pause's
+ *  result (hotPause) is not one of them. */
 const STOP_TWO_TRIP_RESULT_KEYS = new Set(['ok', 'memorySaved', 'stopPath', 'saved']);
-/** What a /stop or /pause command's payload may carry (sandboxStopAdmission.ts). Anything else, the ordinary path. */
+/** What a /stop or /pause command's payload may carry (sandboxStopAdmission.ts). Anything else, the ordinary path:
+ *  a hot pause's hotPauseSec (hotPause.ts books its room instead of giving it back, and marks the row). */
 const STOP_TWO_TRIP_PAYLOAD_KEYS = new Set(['sandboxId', 'runtime', 'guestHung', 'discardMemory', 'keepForkMemory']);
 /** The states a stop's report may move to stopped (the ordinary path's stopCausalGuard). */
 const STOP_TWO_TRIP_FROM = ['stopping', 'migrating'];
@@ -1359,7 +1361,7 @@ class StopTwoTripMiss extends Error {}
 const STOP_TWO_TRIP_LOCKED = {
   id: sandboxes.id, orgId: sandboxes.orgId, createdBy: sandboxes.createdBy, hostId: sandboxes.hostId,
   state: sandboxes.state, deletedAt: sandboxes.deletedAt, cpu: sandboxes.cpu, ramMb: sandboxes.ramMb,
-  diskGb: sandboxes.diskGb, gpus: sandboxes.gpus, runtime: sandboxes.runtime,
+  diskGb: sandboxes.diskGb, gpus: sandboxes.gpus, runtime: sandboxes.runtime, hotPausedUntil: sandboxes.hotPausedUntil,
 };
 
 /**
@@ -1407,7 +1409,9 @@ async function completeStopInTwoTrips(c: any, hostId: string, body: CompleteBody
   const finishedAt = new Date();
   const stoppedAt = new Date();
   // The ordinary path's transition for a stop's report, built the same way (stopRecordInto).
-  const upd: Record<string, any> = { state: 'stopped' };
+  // Not a hot pause (its payload key and result key never get here): the ordinary path's every other transition
+  // ends any hot pause mark (hotPause.ts), and so does this one.
+  const upd: Record<string, any> = { state: 'stopped', hotPausedUntil: null };
   if (u.internalIp) upd.internalIp = u.internalIp;
   if (u.errorMessage) upd.errorMessage = u.errorMessage;
   const { stopMemorySaved, stopRec } = stopRecordInto(upd, u, body.result, body.commandId, hostId);
@@ -1448,6 +1452,8 @@ async function completeStopInTwoTrips(c: any, hostId: string, body: CompleteBody
         || !STOP_TWO_TRIP_FROM.includes(locked.state) || !(hostReportFromStates('stopped') ?? []).includes(locked.state)) {
         throw new StopTwoTripMiss(`the row is ${locked.state} on ${locked.hostId}`);
       }
+      // A row still marked by a hot pause: the ordinary path also takes that pause's capacity hold away.
+      if (locked.hotPausedUntil) throw new StopTwoTripMiss('the row carries a hot pause mark');
       const tail = [
         // A /stop's room goes back to its host (no capacityFreed: that payload never gets here).
         releaseCapacitySql(hostId, locked.cpu, locked.ramMb, locked.diskGb, locked.gpus ?? 0),
