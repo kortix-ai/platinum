@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -19,7 +20,7 @@ import (
 // (infra/scripts/ensure-build-rootless.sh), the build slice, the network and
 // PT_TEMPLATE_BUILDER:
 //
-//	PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 go test ./cmd/host-agent -run TestRailpackE2E -v
+//	PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_RAILPACK_APPS=$PWD/../../verify/giga/fixtures/railpack go test ./cmd/host-agent -run TestRailpackE2E -v
 func TestRailpackE2E(t *testing.T) {
 	if os.Getenv("PT_RAILPACK_E2E") != "1" {
 		t.Skip("needs a build host: PT_RAILPACK_E2E=1 (see the comment)")
@@ -111,6 +112,37 @@ func TestRailpackE2E(t *testing.T) {
 			}()
 		}
 		wg.Wait()
+		if l := left(); l != "" {
+			t.Errorf("left: %s", l)
+		}
+	})
+	// The apps apps.railpack_* deploys: a language is taken because one of its apps
+	// was built here, not because Railpack names it.
+	t.Run("the fixture apps", func(t *testing.T) {
+		dirs, _ := filepath.Glob(filepath.Join(os.Getenv("PT_RAILPACK_APPS"), "*"))
+		if len(dirs) == 0 {
+			t.Skip("PT_RAILPACK_APPS names none (verify/giga/fixtures/railpack)")
+		}
+		for _, dir := range dirs {
+			name := filepath.Base(dir)
+			files := map[string]string{}
+			if err := fs.WalkDir(os.DirFS(dir), ".", func(p string, d fs.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return err
+				}
+				b, err := os.ReadFile(filepath.Join(dir, p))
+				files[p] = string(b)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			t0 := time.Now()
+			logs, err := build("rp-app-"+name, repo(t, files), "")
+			t.Logf("%s: %.1fs, %v", name, time.Since(t0).Seconds(), err)
+			if err != nil {
+				t.Errorf("%s\n%s", name, logs)
+			}
+		}
 		if l := left(); l != "" {
 			t.Errorf("left: %s", l)
 		}
