@@ -40,6 +40,21 @@ test('the set-wise admission counts the org with the statement sandbox_spawn_che
   expect(batch.body).toContain("set_config('synchronous_commit', 'off', true)");
 });
 
+test('each refusal is sandbox_spawn_check_pool\'s condition, per item, and the admission row is sandbox_spawn_admit_pool\'s', () => {
+  const check = newestBody('sandbox_spawn_check_pool').body;
+  const batch = newestBody('sandbox_spawn_admit_pool_batch').body;
+  const conds = [...check.matchAll(/IF (.+?) THEN/g)].map((m) => m[1]!.trim());
+  expect(conds.length).toBe(4);
+  // check_pool's scalar parameters are the batch's arrays, indexed by the item.
+  const perItem = (c: string) => c.replace(/\bp_cap\b/g, 'p_caps[i]')
+    .replace(/\b(p_cpu|p_ram_mb|p_disk_gb|p_max_cpu|p_max_ram_mb|p_max_disk_gb)\b/g, '$1[i]');
+  conds.forEach((c, i) => expect(batch).toContain(`${i === 0 ? 'IF' : 'ELSIF'} ${perItem(c)} THEN`));
+  const admit = newestBody('sandbox_spawn_admit_pool').body;
+  const cols = (b: string) => b.match(/INSERT INTO sandbox_spawn_admissions \(([^)]*)\)/)?.[1]?.replace(/\s+/g, ' ').trim();
+  expect(cols(batch)).toBe(cols(admit));
+  expect(cols(batch)).toBeTruthy();
+});
+
 test('the refusals are judged in sandbox_spawn_check_pool order: in-flight, then cpu, RAM, disk', () => {
   const batch = newestBody('sandbox_spawn_admit_pool_batch').body;
   const at = (s: string) => batch.indexOf(s);

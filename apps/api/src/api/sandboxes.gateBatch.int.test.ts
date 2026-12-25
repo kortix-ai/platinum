@@ -318,16 +318,23 @@ dbTest('setting on: a reservation batch whose COMMIT answer was lost is not run 
 // limit holds exactly as it does one create at a time, and its failures are judged
 // as the transaction's were.
 
-/** Admission batch transactions sent while `fn` runs (pipelinedTransaction calls whose rows are admissions). */
-async function admissionTransactions<T>(fn: () => Promise<T>): Promise<{ out: T; transactions: number }> {
+/** While `fn` runs: admission batch transactions sent (pipelinedTransaction calls whose rows are admissions;
+ *  settleLostBatch's first row is its lock, not an admission) and set-wise admission statements sent. */
+async function admissionTransactions<T>(fn: () => Promise<T>): Promise<{ out: T; transactions: number; setwise: number }> {
   const real = pipeline.pipelinedTransaction;
-  let transactions = 0;
+  const realExecute = db.execute.bind(db);
+  const dialect = new PgDialect();
+  let transactions = 0, setwise = 0;
   const spy = spyOn(pipeline, 'pipelinedTransaction').mockImplementation((async (d: any, run: any, opts: any) => {
     const out = await real(d, run, opts);
-    if (Array.isArray(out) && out.length > 2 && out[0]?.[0] && 'admitted' in out[0][0]) transactions++;
+    if (Array.isArray(out) && out.length >= 2 && out[0]?.[0] && 'admitted' in out[0][0]) transactions++;
     return out;
   }) as any);
-  try { return { out: await fn(), transactions }; } finally { spy.mockRestore(); }
+  const exec = spyOn(db, 'execute').mockImplementation((async (q: any) => {
+    try { if (dialect.sqlToQuery(q).sql.includes('sandbox_spawn_admit_pool_batch')) setwise++; } catch { /* not a drizzle sql */ }
+    return realExecute(q);
+  }) as any);
+  try { const out = await fn(); return { out, transactions, setwise }; } finally { spy.mockRestore(); exec.mockRestore(); }
 }
 
 dbTest('set-wise on: 24 creates at once admit in batches with no admission transaction, all placed, nothing left over', async () => {
@@ -336,13 +343,15 @@ dbTest('set-wise on: 24 creates at once admit in batches with no admission trans
   const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
   try {
     const a0 = admitBatchCounters();
-    const { out: rs, transactions } = await admissionTransactions(() => burstBehindLocks(24));
+    const { out: rs, transactions, setwise } = await admissionTransactions(() => burstBehindLocks(24));
     for (const r of rs) expect(r.status, await r.clone().text()).toBe(201);
     const adm = delta(a0, admitBatchCounters());
     expect(adm.items).toBe(24);
     expect(adm.batches, JSON.stringify(adm)).toBeLessThan(24);
     // Every batch of more than one admission was the one statement: no batch transaction.
     expect(transactions).toBe(0);
+    expect(setwise).toBeGreaterThanOrEqual(1);
+    expect(admitBatchCounters().failures - a0.failures).toBe(0);
     expect(await ledger()).toEqual({ sandboxes: 24, sandboxCpu: 24, allocatedCpu: 24, admissions: 0 });
   } finally { signal.mockRestore(); }
 }, T);
@@ -353,7 +362,7 @@ dbTest('set-wise on: the in-flight cap admits exactly the cap of 20 creates sent
   const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
   try {
     const a0 = admitBatchCounters();
-    const { out: rs, transactions } = await admissionTransactions(() => burstBehindLocks(20));
+    const { out: rs, transactions, setwise } = await admissionTransactions(() => burstBehindLocks(20));
     const codes = rs.map((r) => r.status);
     expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(7);
     expect(codes.filter((c) => c === 429).length, JSON.stringify(codes)).toBe(13);
@@ -361,6 +370,8 @@ dbTest('set-wise on: the in-flight cap admits exactly the cap of 20 creates sent
     expect(adm.items).toBe(20);
     expect(adm.batches, JSON.stringify(adm)).toBeLessThanOrEqual(6);
     expect(transactions).toBe(0);
+    expect(setwise).toBeGreaterThanOrEqual(1);
+    expect(admitBatchCounters().failures - a0.failures).toBe(0);
     expect(await ledger()).toEqual({ sandboxes: 7, sandboxCpu: 7, allocatedCpu: 7, admissions: 0 });
   } finally { signal.mockRestore(); }
 }, T);
@@ -378,10 +389,16 @@ dbTest('set-wise on: the org pool admits exactly what fits of 12 two-vCPU create
   try {
     await held`BEGIN`;
     await held`SELECT pg_advisory_xact_lock(hashtext(${`sbx-admit:${org}`}))`;
-    const sent = Promise.all(Array.from({ length: 12 }, () => two()));
-    await Bun.sleep(1_000);
-    await held`COMMIT`;
-    const rs = await sent;
+    const a0 = admitBatchCounters();
+    const { out: rs, setwise } = await admissionTransactions(async () => {
+      const sent = Promise.all(Array.from({ length: 12 }, () => two()));
+      await Bun.sleep(1_000);
+      await held`COMMIT`;
+      return sent;
+    });
+    // The refusals below were judged inside a set-wise statement, not by a fallback.
+    expect(setwise).toBeGreaterThanOrEqual(1);
+    expect(admitBatchCounters().failures - a0.failures).toBe(0);
     const bodies = await Promise.all(rs.map(async (r) => ({ status: r.status, body: await r.json().catch(() => null) as any })));
     // 9 vCPU of pool: four 2-vCPU creates (8), the fifth would make 10.
     expect(bodies.filter((b) => b.status === 201).length, JSON.stringify(bodies.map((b) => b.status))).toBe(4);

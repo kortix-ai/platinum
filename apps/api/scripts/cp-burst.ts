@@ -321,13 +321,18 @@ for (const [i, arm] of ARMS.entries()) {
   await pg`UPDATE hosts SET last_heartbeat = now() WHERE id IN ${pg(HOSTS)}`;
   lines.length = 0;
   await pg`SELECT pg_stat_statements_reset()`.catch(() => {});
+  // What the request pool holds as the burst starts (its backends at the server, platinum-cp-<pid>): after the idle
+  // pause the driver has closed idle connections (idle_timeout) and retired old ones (max_lifetime), down to what
+  // the floor's pings keep open.
+  const [held] = await pg`SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = ${`platinum-cp-${process.pid}`}` as any[];
   const before = batchCounts();
   traced.length = 0;
-  // The main thread during the burst: its CPU (this process, all threads) and how late a 1 ms timer fires (event-loop lag).
+  // With CPB_TRACE: this process's CPU (all its threads) during the burst, and how late a 1 ms timer fires
+  // (event-loop lag). Off by default: the timer is ~1000 callbacks a second on the loop the creates run on.
   const cpu0 = process.cpuUsage();
   const lags: number[] = [];
   let tick = performance.now();
-  const lagTimer = setInterval(() => { const now = performance.now(); lags.push(Math.max(0, now - tick - 1)); tick = now; }, 1);
+  const lagTimer = TRACE ? setInterval(() => { const now = performance.now(); lags.push(Math.max(0, now - tick - 1)); tick = now; }, 1) : null;
   const t0 = performance.now();
   const res = await Promise.all(Array.from({ length: N }, async () => {
     const s = performance.now();
@@ -337,7 +342,7 @@ for (const [i, arm] of ARMS.entries()) {
     return { status: r.status, ms, host: body?.host_id ?? body?.hostId ?? null, code: body?.code ?? body?.error ?? null };
   }));
   const wall = performance.now() - t0;
-  clearInterval(lagTimer);
+  if (lagTimer) clearInterval(lagTimer);
   const cpuUsed = process.cpuUsage(cpu0);
   const cpuMs = (cpuUsed.user + cpuUsed.system) / 1000;
   const t1 = performance.now();
@@ -354,8 +359,8 @@ for (const [i, arm] of ARMS.entries()) {
     + ` | answer p50/p95/p99 ${Math.round(q(ms, 0.5))}/${Math.round(q(ms, 0.95))}/${Math.round(q(ms, 0.99))}`
     + ` | cp total ${ph('total')} reserve ${ph('reserve')} admit~ ${ph('admit~')} resv~ ${ph('resv~')} slot_wait ${ph('slot_wait')} slot_begin ${ph('slot_begin')}`
     + ` w_pending ${ph('w_pending')} enq_insert ${ph('enq_insert')} commit ${ph('commit')} post ${ph('post')} | hosts ${[...hosts].map(([h, n]) => `${h}:${n}`).join(' ')}`
-    + ` | batches adm/resv (sent/items/largest, cumulative) ${before} -> ${batchCounts()}`
-    + ` | main thread cpu ${Math.round(cpuMs)} ms (${Math.round(100 * cpuMs / wall)}% of wall), loop lag p50/p95/max ${Math.round(q(lags, 0.5))}/${Math.round(q(lags, 0.95))}/${Math.round(Math.max(0, ...lags))} ms`;
+    + ` | batches adm/resv (sent/items/largest, cumulative) ${before} -> ${batchCounts()} | request pool at start ${held?.n ?? '?'}`
+    + (TRACE ? ` | process cpu ${Math.round(cpuMs)} ms (${Math.round(100 * cpuMs / wall)}% of wall), loop lag p50/p95/max ${Math.round(q(lags, 0.5))}/${Math.round(q(lags, 0.95))}/${Math.round(Math.max(0, ...lags))} ms` : '');
   summary.push(line);
   emit(line);
   appendFileSync(join(linesDir, 'summary.txt'), line + '\n');

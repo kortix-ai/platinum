@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -76,17 +77,17 @@ def _undo(ctx, admin, key, row):
 
 
 def _admit_counters(ctx, admin):
-    """(batches, items) of the admission gate from /metrics of the node that answers, or None."""
+    """(batches, items, failures) of the admission gate from /metrics of the node that answers, or None."""
     if not admin:
         return None
     code, b, _ = ctx.req("GET", "/metrics", timeout=30, retry_503=False, raw=True, headers=_as(admin))
     text = b.decode("utf-8", "replace") if isinstance(b, (bytes, bytearray)) else ""
-    n = re.search(r'platinum_create_gate_batches_total\{gate="admit"\} (\d+)', text) if code == 200 else None
-    i = re.search(r'platinum_create_gate_batched_total\{gate="admit"\} (\d+)', text) if code == 200 else None
-    return (int(n.group(1)), int(i.group(1))) if n and i else None
+    found = [re.search(r'platinum_create_gate_%s_total\{gate="admit"\} (\d+)' % name, text) if code == 200 else None
+             for name in ("batches", "batched", "batch_failures")]
+    return tuple(int(m.group(1)) for m in found) if all(found) else None
 
 
-def _burst(ctx, n, admin):
+def _burst(ctx, n, admin, setwise_on=False):
     """n creates at once in the smallest shape: each admitted and created once, each running, one exec in each."""
     before = _admit_counters(ctx, admin)
     code, me, _ = ctx.req("GET", "/v1/me")
@@ -125,6 +126,15 @@ def _burst(ctx, n, admin):
     if before is not None and after is not None:
         ctx.metric("admit_batches", after[0] - before[0])
         ctx.metric("admit_gates_batched", after[1] - before[1])
+        ctx.metric("admit_batch_failures", after[2] - before[2])
+        if setwise_on and after[2] > before[2]:
+            # A set-wise statement that fails (say the lane lacks drizzle 0284) re-runs each admission alone, and the
+            # burst still runs whole: the failure counter is the only sign of it.
+            raise Fail(f"{after[2] - before[2]} admission batch(es) failed with the set-wise statement on "
+                       "(platinum_create_gate_batch_failures_total{gate=\"admit\"})")
+        if setwise_on and after[1] == before[1]:
+            ctx.note("no admission of this burst queued into a batch on the answering node (it went to another node, "
+                     "or each arrived with fewer than 2 in flight): the set-wise statement was not exercised")
     if admin:
         # The burst's [create-timing] lines on the control plane that answered this read (one process's ring).
         q = f"/internal/admin/create-timing?since={g.q(since)}&limit=500" + (f"&org={g.q(org)}" if org else "")
@@ -196,8 +206,9 @@ def create_admit_setwise_burst(ctx):
                 ctx.metric(key, True)
         if undos:
             request_pause(ctx, SETTLE_S)
-        return _burst(ctx, BURST, admin)
+        return _burst(ctx, BURST, admin, setwise_on=True)
     finally:
+        failing = sys.exc_info()[1] is not None
         try:
             errors = []
             for undo in reversed(undos):
@@ -205,8 +216,10 @@ def create_admit_setwise_burst(ctx):
                     undo()
                 except Exception as e:  # every flag goes back, whatever one restore answered
                     errors.append(e)
-            if errors:
+            if errors and not failing:
                 raise errors[0]
+            for e in errors:  # the burst's own failure is the one reported; a failed restore is still said
+                ctx.note(f"restoring a flag also failed: {e}")
         finally:
             with ctx.cleanup_phase():
                 for sid in list(ctx.sandboxes):
