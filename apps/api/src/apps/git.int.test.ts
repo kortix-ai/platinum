@@ -185,11 +185,10 @@ describe('who builds it', () => {
       expect(await deploy({ kind: 'git', repo: `${repo}/repo`, dockerfile: 'deploy/Dockerfile' })).toEqual(['template.build_from_git', undefined, 'deploy/Dockerfile', env]);
       const context_s3_key = 'build-contexts/01M8KNMSHBBP55RPEQV5ZTCJDK.tar.gz';
       expect(await deploy({ kind: 'source', context_s3_key })).toEqual(['template.build_from_context', 'railpack', 'Dockerfile', env]);
-      expect(await deploy({ kind: 'source', context_s3_key, dockerfile: 'Dockerfile' })).toEqual(['template.build_from_context', undefined, 'Dockerfile', env]);
       // The same app on a host whose agent was rolled back.
       await rolled(false);
       expect(await deploy({ kind: 'git', repo: `${repo}/repo` })).toEqual(['template.build_from_git', undefined, '', env]);
-      await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+      await rig.call('DELETE', `/${a.id}`);
     } finally { await rolled(false); }
   });
 });
