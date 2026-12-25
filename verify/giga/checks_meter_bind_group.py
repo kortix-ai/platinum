@@ -1,0 +1,169 @@
+"""flags.meter_bind_group_commit (host-agent netmeter_group.go): VM starts queued on the egress meter lock create
+their meter bindings together, one nftables transaction per round, each start returning only once its counter and
+its address's element exist.
+
+The check builds its own stateful template (so its creates restore), turns the flag on, creates BURST sandboxes at
+once, and proves every one is metered: it runs commands, and on its host the meter's m4 map points its address at a
+counter named for it (eg_<sandbox id>_<epoch>) that exists. No host may log a failed batch or a failed bind in the
+window. It reports how many rounds grouped two or more starts. The flag is put back after (DELETE when it was never
+stored)."""
+from __future__ import annotations
+
+import re
+import shlex
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import gutil as g
+from checks_deep_template import BASE_IMAGE, create_bare, drop_template, wait_template
+from core import Fail, Skip, check, clock, request_pause
+
+FLAG = "flags.meter_bind_group_commit"
+BURST = 8           # under the per-IP spawn burst of 20
+BAKE_WAIT_S = 600   # a stateful template's capture reaches a host within minutes of the build
+FLAG_SETTLE_S = 60  # app_config refreshes every ~20 s on each control plane; the hosts read it on their next heartbeat
+ROUND_LINE = re.compile(r"\[perf\] netmeter bind-round taps=(\d+) took=(\d+)ms")
+BAD_LINES = ("[netmeter] batched bindings of", "[netmeter] WARN bind ")
+# The agent's line when the heartbeat turns the flag on (netmeter_group.go noteMeterBindGroupCommit).
+ON_LINE = "meter bindings committed as one batch per round = true"
+# debian:12-slim has no iproute2; hostname (essential) lists the guest's addresses.
+IP_PROBE = "hostname -I | tr ' ' '\\n' | grep -E '^[0-9]+[.]' | head -n 1"
+STATE = "sudo -n nft list map inet pt_meter m4; sudo -n nft list counters table inet pt_meter | grep -oE 'counter [A-Za-z0-9_]+'"
+
+
+def _admin_key(ctx):
+    import os
+    p = ctx.t.meta.get("admin_key_file")
+    if not p or not os.path.exists(os.path.expanduser(p)):
+        return None
+    return open(os.path.expanduser(p)).read().strip() or None
+
+
+def _put(ctx, admin, value):
+    code, b, _ = ctx.req("PUT", f"/internal/admin/config/{FLAG}", {"value": value}, retry_503=False,
+                         headers={"Authorization": f"Bearer {admin}"})
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"PUT /internal/admin/config/{FLAG} {value} -> {code}: {str(b)[:160]}")
+
+
+def _delete(ctx, admin):
+    code, b, _ = ctx.req("DELETE", f"/internal/admin/config/{FLAG}", retry_503=False,
+                         headers={"Authorization": f"Bearer {admin}"})
+    if code not in (200, 204, 404):
+        raise Fail(f"DELETE /internal/admin/config/{FLAG} -> {code}: {str(b)[:160]}")
+
+
+def _stored(ctx, admin):
+    """(True, value) when the flag is stored, (False, None) at its default (config.json source "db" or "default")."""
+    code, b, _ = ctx.req("GET", "/internal/admin/config.json", timeout=30, retry_503=False,
+                         headers={"Authorization": f"Bearer {admin}"})
+    rows = (b or {}).get("config") if code == 200 and isinstance(b, dict) else None
+    if not isinstance(rows, list):
+        raise Fail(f"GET /internal/admin/config.json -> {code}: {str(b)[:160]}")
+    row = next((r for r in rows if isinstance(r, dict) and r.get("key") == FLAG), None)
+    if row is None:
+        raise Fail(f"GET /internal/admin/config.json has no {FLAG}: the control plane predates it")
+    return (True, row.get("value")) if row.get("source") == "db" else (False, None)
+
+
+def _on_hosts(ctx, cmd):
+    return {host: g._ssh(host, key, cmd, 60).stdout for host, key in g.target_hosts(ctx)}
+
+
+def metered(state, sid, ip):
+    """Does one host's STATE output map ip to an existing counter named for sid?"""
+    m = re.search(re.escape(ip) + r'\s*:\s*"?(eg_' + re.escape(sid) + r'_[0-9a-f]{8})"?', state)
+    return bool(m) and re.search(r"counter " + re.escape(m.group(1)) + r"\b", state) is not None
+
+
+@check("sandbox.meter_bind_group_commit", "sandbox", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def meter_bind_group_commit(ctx):
+    """With flags.meter_bind_group_commit on, BURST creates at once of a stateful template it builds: every one runs
+    commands and its host's meter maps its address to an existing counter named for it, and no host logged a failed
+    batch or bind. Needs the operator credential and host access. Reports meter_bind_rounds_grouped and
+    meter_bind_round_taps_max."""
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("needs the operator credential (meta.admin_key_file) to set flags.meter_bind_group_commit")
+    if not g.target_hosts(ctx):
+        raise Skip("no host access (meta.hosts_ssh / meta.host_ssh / TWIN_HOST): the meter is read on the hosts")
+    if ctx.created + BURST + 4 > ctx.t.budget_sandboxes:
+        raise Skip("sandbox budget")
+    name = f"giga-mgrp-{ctx.run_id.lower()}"[:64]
+    code, b, _ = ctx.req("POST", "/v1/templates/from-spec", {
+        "name": name, "base_image": BASE_IMAGE, "size_mb": 1024, "default_ram_mb": 512, "capture": "stateful",
+    }, timeout=120)
+    tid = (b or {}).get("id") if isinstance(b, dict) else None
+    if code not in (200, 202) or not tid:
+        raise Fail(f"from-spec -> {code}: {str(b)[:200]}")
+    was_set, old = False, None
+    flag_set = False
+    ids = []
+    try:
+        was_set, old = _stored(ctx, admin)
+        st = wait_template(ctx, tid, 900)
+        if st != "ready":
+            raise Fail(f"from-spec build ended {st}")
+        ready_at = clock()
+        while True:  # until a host holds the capture: one create restores
+            sid, sb = create_bare(ctx, name)
+            ctx.delete(sid)
+            if sb.get("via") == "restore":
+                break
+            if clock() - ready_at > BAKE_WAIT_S:
+                raise Fail(f"no create of {name} came up via restore in {BAKE_WAIT_S} s after the template was ready")
+            time.sleep(20)
+        since = int(time.time()) - 5  # before the PUT: the agents' "= true" line must fall in the window
+        _put(ctx, admin, True)
+        flag_set = True
+        request_pause(ctx, FLAG_SETTLE_S)
+        body = {"template": name, "wait": True, "metadata": {"giga_run": ctx.run_id}}
+
+        def one(_):
+            code, b, _ = ctx.req("POST", "/v1/sandboxes", body, timeout=180)
+            return code, b if isinstance(b, dict) else {}
+
+        with ThreadPoolExecutor(max_workers=BURST) as pool:
+            results = list(pool.map(one, range(BURST)))
+        for _, b in results:
+            if b.get("id"):
+                ctx.created += 1
+                ctx.sandboxes.append(b["id"])
+                ids.append(b["id"])
+        bad = [(c, str(b)[:120]) for c, b in results if c not in (200, 201, 202) or not b.get("id")]
+        if bad:
+            raise Fail(f"{len(bad)} of {BURST} creates at once failed: {bad[:2]}")
+        addrs = {}
+        for sid in ids:
+            ctx.wait_state(sid, {"running"}, timeout=180)
+            out, _, _ = ctx.exec(sid, IP_PROBE, timeout_ms=30000, check_rc=False)
+            ip = out.strip().splitlines()[-1].strip() if out.strip() else ""
+            if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
+                raise Fail(f"{sid} came up but does not run commands or has no address: {out[:120]!r}")
+            addrs[sid] = ip
+        states = _on_hosts(ctx, STATE)
+        unmetered = [f"{sid} {ip}" for sid, ip in addrs.items() if not any(metered(s, sid, ip) for s in states.values())]
+        if unmetered:
+            raise Fail(f"{len(unmetered)} of {len(addrs)} sandboxes have no meter binding on any host: {unmetered[:3]}")
+        logs = _on_hosts(ctx, f"sudo -n journalctl -u platinum-host-agent --since @{since} --no-pager -o cat | "
+                              f"grep -F -e {shlex.quote('netmeter bind-round')} -e {shlex.quote(ON_LINE)} "
+                              f"-e {shlex.quote(BAD_LINES[0])} -e {shlex.quote(BAD_LINES[1])} || true")
+        if not (was_set and old is True) and not any(ON_LINE in out for out in logs.values()):
+            raise Fail(f"no host logged '{ON_LINE}' after the PUT: the flag never reached an agent, so the burst "
+                       "proved nothing about grouped meter binds")
+        for host, out in logs.items():
+            for line in out.splitlines():
+                if any(b in line for b in BAD_LINES):
+                    raise Fail(f"{host} logged during the burst: {line[:240]}")
+        rounds = [int(m.group(1)) for out in logs.values() for m in ROUND_LINE.finditer(out)]
+        ctx.metric("meter_bind_rounds_grouped", len(rounds))
+        ctx.metric("meter_bind_round_taps_max", max(rounds) if rounds else 1)
+    finally:
+        try:
+            if flag_set:
+                if was_set and isinstance(old, bool):
+                    _put(ctx, admin, old)
+                else:
+                    _delete(ctx, admin)  # it was never set: back to the default, not a stored false
+        finally:
+            drop_template(ctx, tid)

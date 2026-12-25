@@ -2282,6 +2282,9 @@ func heartbeatLoop(ctx context.Context) {
 			// flags.restore_attach_fast (restore_attach_fast.go). Absent from a
 			// CP that predates it: attaches run as they did.
 			RestoreAttachFast *bool `json:"restoreAttachFast"`
+			// flags.meter_bind_group_commit (netmeter_group.go). Absent from a
+			// CP that predates it: each start creates its own meter binding.
+			MeterBindGroupCommit *bool `json:"meterBindGroupCommit"`
 			// flags.guest_tmp_no_flush (guest_tmp_flush.go). Absent from a CP
 			// that predates it: guests' /tmp stays as it is.
 			GuestTmpNoFlush *bool `json:"guestTmpNoFlush"`
@@ -2397,6 +2400,7 @@ func heartbeatLoop(ctx context.Context) {
 		noteRootDiskDirect(resp.RootDiskDirect)
 		noteNetLocksCreateFirst(resp.NetLocksCreateFirst)
 		noteRestoreAttachFast(resp.RestoreAttachFast)
+		noteMeterBindGroupCommit(resp.MeterBindGroupCommit)
 		noteGuestTmpNoFlush(resp.GuestTmpNoFlush)
 		noteRestoreNetFastVerify(resp.RestoreNetFastVerify)
 		noteGuestKVM(resp.GuestKVM)
