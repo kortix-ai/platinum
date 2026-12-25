@@ -173,7 +173,7 @@ import { recreateCell, CELL_RECREATABLE_STATES, type CellRecreateSource } from '
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
-import { readSandboxStartOpening, consumeSandboxStartOpening } from '../sandboxStartOpening';
+import { readSandboxStartOpening, consumeSandboxStartOpening, setResumeOpeningReader } from '../sandboxStartOpening';
 import { resumeViaStartEnabled } from '../config';
 import { SANDBOX_LIST_COLUMNS, sandboxPage, sandboxChildPage } from '../sandboxInventoryPage';
 import { consumeSandboxListOpening } from '../sandboxListOpening';
@@ -2438,12 +2438,18 @@ type StartRouteContext = Context<{ Variables: SandboxRouteVars }, '/:id/start' |
  *  - its answers: 409 sandbox_not_paused for a box that is not stopped, paused or archived (a failed start
  *    included, which /start would retry), the resume wording of the credit, claim and pool refusals, and the
  *    sandbox.resume audit row (resumeStateRefusal, and `asResume` in /start's handler);
- *  - its own way for what /start would do differently: an archived box, a GPU box, and a box /start would
- *    have to move off its host or cannot book there (/resume's async migrate, answering `migrating`). Those
- *    are handed back to /resume's own handler (resumeOwnWay) before or as /start would diverge, with any
- *    claim and booking given back first;
- *  - the host edge's auto-resume and an app's wake (a host key), and a request this router makes on a
- *    caller's behalf (asCaller), never come here: they are /resume's alone.
+ *  - its own way for what /start would do differently: an archived, GPU or root-volume box, and any box
+ *    /resume would not start on its host as it is (resumeStaysOnItsHost: it moves it with its async migrate,
+ *    answering `migrating`, or refuses in its own words). Those are handed to /resume's own handler
+ *    (resumeOwnWay) before the claim, or, should /start still diverge after it (an archive or a move it
+ *    decides, a host that cannot book it), with its claim and any booking given back first;
+ *  - the host edge's auto-resume and an app's wake (a host key), an operator acting across orgs, and a
+ *    request this router makes on a caller's behalf (asCaller) never come here: they are /resume's alone.
+ *
+ * Where /start's handler is stricter, a resume it serves is too, on purpose: a memory fork still pinning the
+ * box's stop image answers 409 memory_fork_in_progress instead of resuming under it, a wedged VMM on its host
+ * answers 503 instead of a start queued behind it until it times out, a held exclusive volume answers its own
+ * typed error at the enqueue, and a required sub-path mount gets its boot image before the boot.
  */
 const servedAsResume = new WeakSet<object>();
 const resumeOwnWay = new WeakSet<object>();
@@ -2455,6 +2461,65 @@ function resumeTheOwnWay(c: StartRouteContext): Promise<Response> {
   resumeOwnWay.add(c);
   return resumeRouteHandler(c);
 }
+/**
+ * The source host's columns /resume's own handler judges an in-place resume by (resumeStaysOnItsHost), and
+ * whether a live neighbour holds the box's guest address there, for one org's sandbox. Not the whole row:
+ * hosts.metadata is ~115 KB per prod host.
+ */
+const resumeSourceHostOf = (sandboxId: string, orgId: string) => db.select({
+  id: hosts.id, state: hosts.state, lastHeartbeat: hosts.lastHeartbeat, secretPolicyV: hosts.secretPolicyV,
+  volV: hosts.volV, volConfigFingerprint: hosts.volConfigFingerprint, proxyReachable: hosts.proxyReachable,
+  cpuTotal: hosts.cpuTotal, cpuAllocated: hosts.cpuAllocated, ramTotalMb: hosts.ramTotalMb, ramAllocatedMb: hosts.ramAllocatedMb,
+  diskTotalGb: hosts.diskTotalGb, diskAllocatedGb: hosts.diskAllocatedGb, pool: hosts.pool, gpuTotal: hosts.gpuTotal,
+  metadata: sqlExpr<Record<string, unknown>>`jsonb_strip_nulls(jsonb_build_object(
+    'mem_used_pct', ${hosts.metadata}->'mem_used_pct', 'cpu_used_pct', ${hosts.metadata}->'cpu_used_pct',
+    'cpuFeatures', ${hosts.metadata}->'cpuFeatures', 'volChunkV', ${hosts.metadata}->'volChunkV',
+    'sharedfsV', ${hosts.metadata}->'sharedfsV'))`,
+  // As /resume's own: a deleted row is no neighbour, a stopped one proves nothing (a reused address).
+  neighbour: sqlExpr<boolean>`EXISTS (SELECT 1 FROM sandboxes n WHERE n.host_id = ${sqlExpr.raw('"hosts"."id"')}
+    AND n.internal_ip = ${sqlExpr.raw('"sandboxes"."internal_ip"')} AND n.id <> ${sqlExpr.raw('"sandboxes"."id"')} AND n.deleted_at IS NULL
+    AND n.state IN ('running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating'))`,
+}).from(sandboxes).innerJoin(hosts, eq(hosts.id, sandboxes.hostId))
+  .where(and(eq(sandboxes.id, sandboxId), eq(sandboxes.orgId, orgId))).limit(1);
+
+/** What resumeStaysOnItsHost reads: one round trip, sent with the start opening when auth sends it (auth.ts). */
+function resumeOpeningReads(orgId: string, id: string) {
+  return Promise.all([resumeSourceHostOf(id, orgId), requiredSecretPolicyVForSandbox(id), sandboxMountPlacement(id)]);
+}
+type ResumeReads = Awaited<ReturnType<typeof resumeOpeningReads>>;
+setResumeOpeningReader(resumeOpeningReads);
+
+/**
+ * Would /resume's own handler start this stopped box on its host, as it is? Its stopped branch does only when
+ * none of its reasons not to holds: the host gone or unready (no heartbeat for 30 s), a guest-address conflict
+ * (a live neighbour on the address, or the host's own last refusal, which is also where its anti-flap hold
+ * lives), no room by the admission rule, CPU at the refuse line, unreachable, without the secrets or volume
+ * support the box needs, or unable to offer the CPU features its memory image was taken with. For any of them
+ * it moves the box or refuses in its own words, so the resume goes its own way.
+ */
+async function resumeStaysOnItsHost(
+  id: string,
+  sbx: { orgId: string; hostId: string | null; internalIp: string | null; errorMessage: string | null; cpu: number; diskGb: number;
+         stopCpuFeatures?: unknown; relocationOriginHostId?: string | null } & Parameters<typeof guestRamMb>[0],
+  early?: Promise<unknown>,
+): Promise<boolean> {
+  if (!sbx.hostId || isGuestIpConflict(sbx.errorMessage)) return false;
+  // Read with the start opening (no round trip of its own), else now; /start reads the last two again after
+  // its claim, as it always has. A host read for another host than the row's (it moved since) is read again.
+  let reads = early ? await (early as Promise<ResumeReads>).catch(() => undefined) : undefined;
+  if (!reads || reads[0][0]?.id !== sbx.hostId) reads = await resumeOpeningReads(sbx.orgId, id);
+  const [[h], minSecretPolicyV, volNeeds] = reads;
+  if (!h || h.id !== sbx.hostId || h.state !== 'ready' || !h.lastHeartbeat || Date.now() - h.lastHeartbeat.getTime() > 30_000) return false;
+  if (h.neighbour) return false;
+  const cpuPct = (h.metadata as any)?.cpu_used_pct;
+  if (!residentStartFits(h, { cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb })
+    || (cpuPct != null && Number(cpuPct) >= hostCpuRefusePct())
+    || h.proxyReachable === false
+    || Number(h.secretPolicyV ?? 0) < minSecretPolicyV
+    || !hostMeetsVol(h, volNeeds)) return false;
+  return !cannotRestoreOn(await memoryImageCpuFeatures(sbx, h.metadata), h.metadata);
+}
+
 /** The refusal /resume gives a box in `state` that /start would start or refuse otherwise; null to go on. */
 function resumeStateRefusal(c: StartRouteContext, state: string): Response | null {
   if (state === 'stopped' || state === 'archived' || state === 'running' || START_JOINABLE_STATES.includes(state)) return null;
@@ -11505,6 +11570,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // pause() then start() back to back: the pause is still `stopping`. Let the
     // stop settle (bounded), exactly as /resume does, then start what it left.
+    const settled = sbx.state === 'stopping';
     if (sbx.state === 'stopping') {
       await waitForSandboxTarget(id, 'stopping', 'stopped', RESUME_SETTLE_WAIT_MS);
       invalidateSbx(id);
@@ -11515,6 +11581,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A resume of an archived or a GPU box goes /resume's own way (an unarchive placed by its scheduler; a GPU
     // resume /resume forwards to /start itself), before anything is claimed here.
     if (asResume && (sbx.state === 'archived' || sbx.gpus)) return resumeTheOwnWay(c);
+    // Would /resume's own handler start it on its host? Read with the opening (or now, beside the credit gate,
+    // and again now after a stop it let settle), judged before the claim.
+    const staysHere = asResume ? resumeStaysOnItsHost(id, sbx, settled ? undefined : opening?.resumeReads) : null;
+    staysHere?.catch(() => {}); // a refusal before the claim never reads it
     if (sbx.state !== 'running') { const refused = await restrictedStartRefusal(c, sbx); if (refused) return refused; }
     if (asResume) { const refused = resumeStateRefusal(c, sbx.state); if (refused) return refused; }
     // failed-start is retryable IF the sandbox has previously run (startedAt
@@ -11534,6 +11604,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // already starting falls through to the gate below via the null return.
       const joined = await joinOrRefuseStart(c, id, waitSince);
       if (joined) return joined;
+      // Nothing to join (the start we saw gave its claim back): /resume reads the row again and judges it afresh.
+      if (asResume) {
+        invalidateSbx(id);
+        sbx = await sandboxStartRowById(auth, id);
+        if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+        if (sbx.state === 'archived' || sbx.gpus) return resumeTheOwnWay(c);
+        const refused = resumeStateRefusal(c, sbx.state);
+        if (refused) return refused;
+      }
     }
     // An org switched off Workers keeps what is running and boots nothing new
     // (create, recreate): a stopped cell stays stopped. 2026-11-18 review: only
@@ -11610,6 +11689,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       console.log(`[start-timing] ${id} org=${sbx!.orgId} host=${hostId} state=${finalState}${asResume ? ' route=resume' : ''} mw=${middlewareMs} ${timing.line()}`);
       return waitedLifecycleResponse(c, { id, state: finalState, host_id: hostId, ...restore }, START_JOINABLE_STATES);
     };
+    // A box /resume's own handler would not start on its host (it would move it, or refuse in its own words)
+    // goes its own way, before anything is claimed or booked here.
+    if (staysHere && !(await staysHere)) return resumeTheOwnWay(c);
     // The start's command notes its id onto this as it is built (bootOrgHint.ts, hosts.complete_pipelined):
     // its completion may then commit in one round trip. Only for an org with the setting.
     if (completePipelinedEnabled(sbx.orgId)) noteBoot(id, sbx.orgId);
@@ -11795,9 +11877,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
     // A sandbox whose root disk is a volume keeps nothing on its last host:
     // its start is a cold boot of the volume's head, placed like a create.
+    if (rootSandbox && asResume) return handBack(); // /resume asks the org pool before its root-volume start
     if (rootSandbox) {
       handOffStartClaim(c); // startRootVolumeSandbox owns the claim from here
-      return startRootVolumeSandbox(c, auth, sbx, { minSecretPolicyV, volNeeds, waitSince, route: asResume ? 'resume' : 'start' });
+      return startRootVolumeSandbox(c, auth, sbx, { minSecretPolicyV, volNeeds, waitSince, route: 'start' });
     }
     // A volume mounted exclusively: wait for the last session to let go of
     // it, or refuse, before anything is reserved, as a root-volume start does.
@@ -13779,8 +13862,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .post('/:id/resume', startClaimGuard(resumeRouteHandler = async (c) => {
     const auth = c.get('auth');
     // flags.resume_via_start: served by /start's handler (servedAsResume), never for a host key (the edge's
-    // auto-resume, an app's wake), a request made on a caller's behalf, or one /start's handler handed back.
-    if (auth?.role !== 'host' && !c.get('onBehalf') && !resumeOwnWay.has(c) && resumeViaStartEnabled(auth?.orgId)) {
+    // auto-resume, an app's wake), an operator acting across orgs, a request made on a caller's behalf, or one
+    // /start's handler handed back.
+    if (auth && auth.role !== 'host' && !isCrossOrgActor(auth) && !c.get('onBehalf') && !resumeOwnWay.has(c) && resumeViaStartEnabled(auth?.orgId)) {
       servedAsResume.add(c);
       return startRouteHandler(c);
     }

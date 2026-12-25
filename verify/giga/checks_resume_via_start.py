@@ -60,21 +60,29 @@ def _grant(ctx):
             ctx.note(f"{FIELD} is not an org override on this API: the contract is checked with /resume's own handler")
             return None
         raise
+    granted = admin, org, (r.get("old") or {}).get(FIELD)
     if (r.get("entry") or {}).get(FIELD) is not True:
         ctx.note(f"{FIELD} did not stick on this API: the contract is checked with /resume's own handler")
+        _restore(ctx, granted)
         return None
-    request_pause(ctx, CONFIG_SETTLE_S)
-    return admin, org, (r.get("old") or {}).get(FIELD)
+    return granted
+
+
+def _restore(ctx, granted):
+    admin, org, old = granted
+    _override(ctx, admin, org, {"set": {FIELD: old}} if isinstance(old, bool) else {"unset": [FIELD]})
 
 
 @check("sandbox.resume_via_start_contract", "sandbox", kind="correctness", cost="light")
 def resume_via_start_contract(ctx):
     """A resume served by /start's handler answers as /resume always did: running with its host and its memory
     after a pause, running for a running box, running after a pause it had to let settle, 404 for no such box."""
-    granted = _grant(ctx)
-    ctx.metric("resume_via_start", granted is not None)
-    failed = None
+    granted, failed = None, None
     try:
+        granted = _grant(ctx)
+        ctx.metric("resume_via_start", granted is not None)
+        if granted:
+            request_pause(ctx, CONFIG_SETTLE_S)
         sid, _ = ctx.create()
         pid = ctx.exec(sid, LOOP)[0].strip()
         if not pid.isdigit() or ctx.exec(sid, f"kill -0 {pid} && echo alive", check_rc=False)[0].strip() != "alive":
@@ -118,10 +126,8 @@ def resume_via_start_contract(ctx):
         raise
     finally:
         if granted:
-            admin, org, old = granted
-            patch = {"set": {FIELD: old}} if isinstance(old, bool) else {"unset": [FIELD]}
             try:
-                _override(ctx, admin, org, patch)
+                _restore(ctx, granted)
             except BaseException as e:  # a failed restore is the failure only when the check itself passed
                 ctx.note(f"the org override {FIELD} was not restored: {e}")
                 if failed is None:
