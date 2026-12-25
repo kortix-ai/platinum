@@ -145,8 +145,8 @@ def l2_bind_group_commit(ctx):
             time.sleep(20)
         since = int(time.time()) - 5  # before the PUT: the agents' "= true" line must fall in the window
         baseline = {h: set(out.splitlines()) for h, out in _on_hosts(ctx, _bad_grep(since - BASELINE_S, since)).items()}
+        flag_set = True  # before the PUT: one that lands and then errors is still put back
         _put(ctx, admin, True)
-        flag_set = True
         request_pause(ctx, FLAG_SETTLE_S)
         body = {"template": name, "wait": True, "metadata": {"giga_run": ctx.run_id}}
 

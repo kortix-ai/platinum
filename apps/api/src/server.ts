@@ -17,7 +17,7 @@ import { authBodyLimit } from './auth/bodyLimit';
 import { jsonBodyCap } from './jsonBodyCap';
 import { isAdminCrossSiteRead, isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
 import { PLANTED_SESSION_HEADER, logPlantedSessionCookies, plantedSessionCookies, plantedSessionExpiry, type PlantedSessionCookies } from './auth/plantedSessionCookie';
-import { db, dbControl, sql, preflightDB, sqlControl, startPoolMonitor } from './db/client';
+import { db, dbControl, sql, preflightDB, sqlControl, stallOverflowMetricsLines, startPoolMonitor } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
 import { conflictCopyMetricsLines } from './vol/commits';
@@ -155,7 +155,7 @@ import { testsUploadHandler } from './runners/tests/upload';
 import { readiness as runnersReadiness } from './runners/ops/status';
 import { renderRunnerMetrics } from './runners/ops/metrics';
 import { startRunnerMaintenance } from './runners/maintenance';
-import { startSeedBaker } from './seedBaker';
+import { startSeedBaker, startSnapshotResolveFollower, stopSnapshotResolveFollower } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { compactReadFrom } from './usageSource';
@@ -3505,6 +3505,8 @@ app.get('/metrics', async (c) => {
     ...s3FallbackMetricsLines(),
     // Database egress this process has received, per pool (db/egressMeter.ts).
     ...egressMetricsLines(),
+    // The acquire deadline's refusals and the stall overflow (db/acquireDeadline.ts, db.stall_overflow).
+    ...stallOverflowMetricsLines(),
     ...userAgentMetricsLines(),
     ...metricsQueryDurationLines(),
     ...hostLines,
@@ -3995,6 +3997,11 @@ startVolumeSourceRunLoop(() => regionLeader.isLeader());
 // Volume S3 lifecycle rules (api/volumeS3.ts sweepS3Lifecycle): the region
 // leader expires what a bucket's rules say has expired, bounded per run.
 startVolumeS3LifecycleLoop(() => regionLeader.isLeader(), (req) => app.fetch(req));
+// Every process that is not the region leader keeps the warm-snapshot configs a create restores
+// from (flags.snapshot_resolve_followers, off by default): the baker below fills them on the
+// leader only, so a create served anywhere else cold-booted (seedBaker.ts). Started outside
+// runAsLeader with the predicate injected; it stops for good once this process bakes.
+startSnapshotResolveFollower(() => regionLeader.isLeader());
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
@@ -4851,6 +4858,8 @@ async function gracefulShutdown(signal: string) {
   try { stopTcpIngress(); } catch {}
   // A status sample taken from here on would read this process's own teardown as an outage (status.ts).
   stopStatusSampler();
+  // No follower resolve pass from here on: the pools close at the end of the drain.
+  stopSnapshotResolveFollower('shutdown');
   shuttingDown = true;
   drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
   // The block sweep stops at its next progress check, alongside the drain:

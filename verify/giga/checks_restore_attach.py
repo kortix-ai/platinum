@@ -111,8 +111,8 @@ def restore_attach_fast(ctx):
             if clock() - ready_at > BAKE_WAIT_S:
                 raise Fail(f"no create of {name} came up via restore in {BAKE_WAIT_S} s after the template was ready")
             time.sleep(20)
+        flag_set = True  # before the PUT: one that lands and then errors is still put back
         _set_flag(ctx, admin, True)
-        flag_set = True
         request_pause(ctx, FLAG_SETTLE_S)
         since = int(time.time()) - 60
         body = {"template": name, "wait": True, "metadata": {"giga_run": ctx.run_id}}
