@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-github-app-push",
   "pr": 4982,
-  "commit": "d4b51c0ab38c0fa6402030e1644ad2894fd859f4",
+  "commit": "086d295c7c9aceb7e1805094a9fe8c25a54b2da0",
   "claim": "One push to a repository connected through the GitHub App makes 1 deployment of each app on its branch, with 0 webhooks added to the repository.",
   "metrics": [
     {
@@ -44,10 +44,10 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "d4b51c0ab38c0fa6402030e1644ad2894fd859f4",
+      "commit": "086d295c7c9aceb7e1805094a9fe8c25a54b2da0",
       "result": "pass",
-      "detail": "apps.github_push passed in 50.1 s against a local control plane on Postgres with no hosts: a signed push queued its commit for the one app of that repository; another repository, another installation and a wrong signature queued nothing.",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push, run 20261225T194427-c8a962"
+      "detail": "apps.github_push passed in 48.7 s against a local control plane on Postgres with no hosts: a signed push queued its commit for the one app of that repository; another repository, another installation and a wrong signature queued nothing.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push, run 20261225T202308-43bfc1"
     }
   ],
   "not_measured": [
