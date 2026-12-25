@@ -106,6 +106,12 @@
 //                         prints <s>_complete_db_rt / _stmts: the host report's own
 //                         round trips before the waiting request answered, which run in
 //                         the host's request and stand between its report and the answer.
+// resume                   POST /v1/sandboxes/:id/resume?wait_for_state=running, the same stopped
+//                         sandbox as start (the E2B-style SDKs' resume()). Same checks as start, with
+//                         a sandbox.resume audit row.
+// snapshot                 POST /v1/sandboxes/:id/snapshot of a running sandbox, which waits for its host.
+// start, stop, resume, snapshot and from_snapshot_wait also print <s>_complete_db_rt / _stmts: the host
+//                         report's own round trips before the waiting request answered.
 // Legacy unnamed / explicit-id creates and unmounted starts remain controls.
 // A request that fails any check fails the run (exit 1): fewer round trips from
 // a request that stopped doing its work are not an improvement.
@@ -234,7 +240,9 @@ class Trace {
   endClock = 0;
   inflight = 0;
   lastActivity = performance.now();
-  constructor(readonly name: string) {}
+  /** The report's own clock (a waking COMMIT's depth), taken when it first woke a waiter (sandboxEvents). */
+  wokeAt: { rt: number; stmts: number } | null = null;
+  constructor(readonly name: string, readonly latencyMs = LATENCY_MS) {}
   mark(name: string) {
     this.marks.push({ name, clock: this.clock, stmts: this.stmts.filter((s) => s.beforeEnd).length });
     this.phase = `after:${name}`;
@@ -285,7 +293,7 @@ function track(t: Trace, q: any) {
       t.lastActivity = performance.now();
       if (s.depth > t.clock) t.clock = s.depth;
       fn(x);
-    }, LATENCY_MS);
+    }, t.latencyMs);
   };
   q.resolve = (x: unknown) => settle(resolve, x, false);
   q.reject = (x: unknown) => settle(reject, x, true);
@@ -397,6 +405,11 @@ function v1Middleware(app: any) {
 }
 const api = new Hono();
 v1Middleware(api);
+// The host report a request is counting (tracedWithReport): its clock when it first wakes a waiter.
+let reporting: Trace | null = null;
+(await import('../src/sandboxEvents')).setCrossProcessEventHook(() => {
+  if (reporting && !reporting.wokeAt) reporting.wokeAt = { rt: reporting.clock, stmts: reporting.stmts.filter((x) => x.done).length };
+});
 
 const hostApp = new Hono<any>();
 let hostAuth: any = null;
@@ -434,6 +447,8 @@ const PROD_APP_CONFIG: Record<string, unknown> = {
   'flags.storage_nodes_enabled': true,
   'overcommit.ram_alloc_ratio': 1.3,
   'stopsnap.local_ttl_min': 720,
+  // On in Prod since 2026-12-11 (api/hosts.ts completeRunningInOneTrip): a start's report commits in one trip.
+  'hosts.complete_pipelined': true,
 };
 {
   const raw = process.env.CPRT_APP_CONFIG;
@@ -445,6 +460,7 @@ const PROD_APP_CONFIG: Record<string, unknown> = {
   log(`app_config: ${raw === 'defaults' ? 'code defaults' : `${Object.keys(cfg).length} prod keys`}`);
 }
 await loadConfig(); // as server.ts does at boot: app_config, not the code defaults
+(await import('../src/snapshotSig')).init(); // as server.ts does at boot (an ephemeral key here): snapshots are signed
 
 const RUN = `${process.pid.toString(36)}${realNow().toString(36)}`;
 const HOST = `host_cprt_${RUN}`;
@@ -562,7 +578,13 @@ async function hostCompletes(sandboxId: string, timeoutMs = 5_000, completion?: 
       hostAuth = { orgId: 'org_admin', apiKeyId: 'key_cprt_host', role: 'host', hostId: HOST, scopes: ['host:*'] };
       const report = () => hostApp.request(`/internal/hosts/${HOST}/commands/complete`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(cmd.op === 'sandbox.stop' ? {
+        body: JSON.stringify(cmd.op === 'sandbox.snapshot' ? {
+          // What a current agent reports for a snapshot (host-agent main.go
+          // sandbox.snapshot + snapshot.go snapshotVM): its result only, no state.
+          commandId: cmd.id, status: 'done',
+          result: { path: `/var/platinum/data/snapshots/${sandboxId}/${cmd.id}`, sizeBytes: 4096, allocatedBytes: 4096,
+                    tookMs: 12, manifestHash: 'ab'.repeat(32) },
+        } : cmd.op === 'sandbox.stop' ? {
           // What a current agent reports for a stop that saved memory
           // (host-agent main.go sandbox.stop + stopCompletionResult): the
           // stopped state, the stop's own id as the snapshot capture token, and
@@ -578,7 +600,9 @@ async function hostCompletes(sandboxId: string, timeoutMs = 5_000, completion?: 
           sandboxStateUpdate: { sandboxId, state: 'running', internalIp: row?.internal_ip ?? '10.77.250.1' },
         }),
       });
+      reporting = completion ?? null;
       const res = completion ? await als.run(completion, report) : await report();
+      reporting = null;
       completion?.end();
       if (res.status !== 200) log(`fake host: completing ${cmd.op} answered ${res.status}: ${await res.text()}`);
       return res.status === 200;
@@ -591,13 +615,27 @@ async function hostCompletes(sandboxId: string, timeoutMs = 5_000, completion?: 
 /** The same host, slow like a real resume: it reports only once the request is
  *  parked with nothing in flight, and the request's clock restarts from the depth
  *  at which the command became visible. */
-async function slowHostCompletes(t: Trace, sandboxId: string): Promise<void> {
+async function slowHostCompletes(t: Trace, sandboxId: string, completion?: Trace): Promise<void> {
   while (!t.ended) {
     const [cmd] = await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${sandboxId} AND status = 'pending' LIMIT 1` as any[];
     if (cmd) break;
     await Bun.sleep(1);
   }
-  await reportWhenParked(t, sandboxId);
+  await reportWhenParked(t, sandboxId, completion);
+}
+
+/** A waited request whose host report is counted too: `completeRt`/`completeStmts` are the report's own round
+ *  trips and statements up to the commit that woke the waiting request (sandboxEvents: its first notify). They run
+ *  in the host's request, between its report and the caller's answer. The report's replies are held back 1 ms,
+ *  not CPRT_LATENCY_MS: its depths count the same, and a report as quick as an instant host's leaves the waiting
+ *  request's own count (a backstop read it would make past ~500 ms) exactly as it was. */
+async function tracedWithReport(label: string, id: string, request: () => Promise<Response>): Promise<Result> {
+  const completion = new Trace(`${label}/complete`, 1);
+  const r = await traced(label, request, (trace) => slowHostCompletes(trace, id, completion));
+  r.completeRt = completion.wokeAt?.rt ?? -1;
+  r.completeStmts = completion.wokeAt?.stmts ?? -1;
+  if (TRACE) for (const x of completion.stmts) log(`  complete #${String(x.n).padStart(2)} d=${String(x.depth).padStart(2)} ${x.beforeEnd ? '  ' : 'BG'} ${x.sql}`);
+  return r;
 }
 
 /** The same for a waited create, whose sandbox id exists only once the request made it:
@@ -673,18 +711,19 @@ const fail = (label: string, problems: string[]) => {
   if (problems.length) throw new Error(`${label}: the request did not do its work, so its count means nothing: ${problems.join('; ')}`);
 };
 
-async function startOnce(label: string, t: Tenant, id: string, mounted = false): Promise<Result> {
+async function startOnce(label: string, t: Tenant, id: string, mounted = false, route: 'start' | 'resume' = 'start'): Promise<Result> {
   await resetHost();
-  const r = await traced(label, () => api.request(`/v1/sandboxes/${id}/start?wait_for_state=running&wait_timeout_ms=10000`, {
+  const r = await tracedWithReport(label, id, () => api.request(`/v1/sandboxes/${id}/${route}?wait_for_state=running&wait_timeout_ms=10000`, {
     method: 'POST', headers: headers(t),
-  }), (trace) => slowHostCompletes(trace, id));
+  }));
   const [row] = await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[];
   const cmds = await pg`SELECT op, status, payload, host_id FROM host_commands WHERE sandbox_id = ${id}` as any[];
   await flushAudit();
-  const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.start' AND resource_id = ${id}` as any[];
+  const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = ${`sandbox.${route}`} AND resource_id = ${id}` as any[];
   const problems: string[] = [];
   if (r.status !== 200) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
   if (r.body?.state !== 'running') problems.push(`answered state ${r.body?.state}`);
+  if (r.body?.host_id !== HOST) problems.push(`answered host_id ${r.body?.host_id}`);
   if (r.body?.restore !== 'memory' || r.body?.ram_restored !== true) problems.push(`answered restore ${r.body?.restore}/${r.body?.ram_restored}, not memory/true`);
   if (row?.state !== 'running') problems.push(`row state ${row?.state}`);
   if (cmds.length !== 1 || cmds[0].op !== 'sandbox.start' || cmds[0].status !== 'done') problems.push(`commands ${JSON.stringify(cmds.map((c: any) => [c.op, c.status]))}`);
@@ -701,7 +740,7 @@ async function startOnce(label: string, t: Tenant, id: string, mounted = false):
     }
     if (cmds[0]?.payload?.volMounts?.length) problems.push('held optional drives unexpectedly received boot devices');
   }
-  if (aud.n !== 1) problems.push(`sandbox.start audit rows: ${aud.n}`);
+  if (aud.n !== 1) problems.push(`sandbox.${route} audit rows: ${aud.n}`);
   fail(label, problems);
   return r;
 }
@@ -763,9 +802,9 @@ async function deleteOnce(label: string, t: Tenant, id: string): Promise<Result>
  *  wait, and reading back the stop record. */
 async function stopOnce(label: string, t: Tenant, id: string): Promise<Result> {
   await resetHost();
-  const r = await traced(label, () => api.request(`/v1/sandboxes/${id}/stop?wait_for_state=stopped&wait_timeout_ms=10000`, {
+  const r = await tracedWithReport(label, id, () => api.request(`/v1/sandboxes/${id}/stop?wait_for_state=stopped&wait_timeout_ms=10000`, {
     method: 'POST', headers: headers(t),
-  }), (trace) => slowHostCompletes(trace, id));
+  }));
   const [row] = await pg`SELECT state, snap_capture_token FROM sandboxes WHERE id = ${id}` as any[];
   const cmds = await pg`SELECT id, op, status FROM host_commands WHERE sandbox_id = ${id}` as any[];
   await flushAudit();
@@ -1017,6 +1056,35 @@ async function fromSnapshotOnce(label: string, t: Tenant, snapId: string): Promi
   return r;
 }
 
+/** POST /v1/sandboxes/:id/snapshot of a running sandbox, which waits for its host (prod 2026-12-25 us-east: the
+ *  control plane's share ~200 ms around a 12 ms host snapshot). The host is slow, as for start: round trips to
+ *  the command's enqueue + round trips after the host's report, and the report's own (snapshot_complete_db_rt).
+ *  Checked: 200 with the snapshot's id, size and signature, one sandbox.snapshot done, one snapshots row for it
+ *  on HOST, one audit row. */
+async function snapshotOnce(label: string, t: Tenant, id: string): Promise<Result> {
+  await resetHost();
+  const r = await tracedWithReport(label, id, () => api.request(`/v1/sandboxes/${id}/snapshot`, {
+    method: 'POST', headers: headers(t), body: '{}',
+  }));
+  const cmds = await pg`SELECT op, status, payload FROM host_commands WHERE sandbox_id = ${id}` as any[];
+  const snaps = await pg`SELECT id, host_id, size_bytes, kind, manifest_signature FROM snapshots WHERE sandbox_id = ${id}` as any[];
+  await flushAudit();
+  const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.snapshot' AND resource_id = ${id}` as any[];
+  const problems: string[] = [];
+  const snapId = r.body?.id;
+  if (r.status !== 200 || !snapId || r.body?.sandbox_id !== id || r.body?.size_bytes !== 4096 || r.body?.signed !== true) {
+    problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  }
+  if (cmds.length !== 1 || cmds[0].op !== 'sandbox.snapshot' || cmds[0].status !== 'done' || cmds[0].payload?.snapshotId !== snapId) {
+    problems.push(`commands ${JSON.stringify(cmds.map((c: any) => [c.op, c.status, c.payload?.snapshotId]))}`);
+  }
+  if (snaps.length !== 1 || snaps[0].id !== snapId || snaps[0].host_id !== HOST || Number(snaps[0].size_bytes) !== 4096
+    || snaps[0].kind !== 'user' || snaps[0].manifest_signature === 'unsigned-v1') problems.push(`snapshot rows ${JSON.stringify(snaps)}`);
+  if (aud.n !== 1) problems.push(`sandbox.snapshot audit rows: ${aud.n}`);
+  fail(label, problems);
+  return r;
+}
+
 async function stoppedMountedSandbox(t: Tenant): Promise<string> {
   const id = await stoppedSandbox(t);
   const drive = await subpathVolume(t);
@@ -1033,10 +1101,12 @@ async function stoppedMountedSandbox(t: Tenant): Promise<string> {
 const KINDS = ['start', 'stop', 'get', 'list', 'delete', 'create', 'create_idem', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath',
   'create_named', 'create_named_idem', 'create_named_idem_mounts', 'start_mounts',
   'create_wait', 'create_named_wait', 'create_named_idem_mounts_wait', 'create_kortix_shape', 'create_named_secrets',
-  'from_snapshot_wait'] as const;
+  'from_snapshot_wait', 'resume', 'snapshot'] as const;
 type Kind = typeof KINDS[number];
 const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
   kind === 'from_snapshot_wait' ? fromSnapshotOnce(label, t, sbx)
+    : kind === 'resume' ? startOnce(label, t, sbx, false, 'resume')
+    : kind === 'snapshot' ? snapshotOnce(label, t, sbx)
     : kind === 'create_named_secrets' ? createOnce(label, t, true, true, false, true)
     : kind === 'start_mounts' ? startOnce(label, t, sbx, true)
     : kind === 'create_kortix_shape' ? createSubpathMountsOnce(label, t, true, true, true)
@@ -1054,7 +1124,7 @@ const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
 /** One measured request: an org that made the same request GAP ago, on a busy CP. */
 async function iteration(kind: Kind, label: string): Promise<Result> {
   const me = await freshTenant();
-  const fixture = (t: Tenant) => kind === 'from_snapshot_wait' ? snapshottedSandbox(t) : kind === 'start_mounts' ? stoppedMountedSandbox(t) : kind === 'start' ? stoppedSandbox(t) : kind === 'stop' || kind === 'get' || kind === 'list' || kind === 'delete' ? runningSandbox(t) : Promise.resolve('');
+  const fixture = (t: Tenant) => kind === 'from_snapshot_wait' ? snapshottedSandbox(t) : kind === 'start_mounts' ? stoppedMountedSandbox(t) : kind === 'start' || kind === 'resume' ? stoppedSandbox(t) : kind === 'stop' || kind === 'get' || kind === 'list' || kind === 'delete' || kind === 'snapshot' ? runningSandbox(t) : Promise.resolve('');
   const sbx = await fixture(me);
   // The org's previous call, on another of its sandboxes: whatever that path
   // caches per org or per key is now cached.

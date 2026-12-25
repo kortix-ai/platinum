@@ -8,6 +8,7 @@ import { sandboxes } from './db/schema';
 import { startEnvRefMinBytes } from './hostCommandEnv';
 import { creditGateBlockReason, type GateBlockReason } from './billingGate';
 import { bootImageMountOpening } from './vol/bootImageOpening';
+import { resumeViaStartEnabled } from './config';
 
 // Keep large envs out of this read just as the route's original prepared
 // START query did: the host can resolve those by reference at delivery.
@@ -58,8 +59,13 @@ export async function readSandboxStartOpening(orgId: string, id: string, crossOr
 type Answer = Awaited<ReturnType<typeof readSandboxStartOpening>>;
 type Result = { ok: true; row: Answer } | { ok: false; error: unknown };
 type CreditResult = { ok: true; reason: GateBlockReason | null } | { ok: false; error: unknown };
-type Opening = { orgId: string; id: string; asked: number; envRefMin: number; result: Promise<Result>; credit: Promise<CreditResult> };
+type Opening = { orgId: string; id: string; asked: number; envRefMin: number; result: Promise<Result>; credit: Promise<CreditResult>; resumeReads?: Promise<unknown> };
 export const START_OPENING_REUSE_MS = 250;
+
+// The reads a resume served by /start's handler judges its box by (api/sandboxes.ts resumeOpeningReads),
+// registered by that module, so this one imports none of it. Read-only, and only ever handed to that handler.
+let resumeReader: ((orgId: string, id: string) => Promise<unknown>) | null = null;
+export function setResumeOpeningReader(fn: ((orgId: string, id: string) => Promise<unknown>) | null): void { resumeReader = fn; }
 
 // A separate store for each request reader; injectable dependencies let tests
 // hold a reply through expiry without making production SQL accept test hooks.
@@ -68,13 +74,17 @@ export function createStartOpeningStore(
   now: () => number = () => performance.now(),
   threshold: () => number = () => startEnvRefMinBytes(),
   credit: (orgId: string) => Promise<GateBlockReason | null> = orgId => creditGateBlockReason(orgId),
+  // POST /:id/resume opens the same wave for an org whose resume /start's handler serves (flags.resume_via_start).
+  resumes: (orgId: string) => boolean = resumeViaStartEnabled,
+  resumeRead: (orgId: string, id: string) => Promise<unknown> | null = (orgId, id) => resumeReader?.(orgId, id) ?? null,
 ) {
   const pending = new WeakMap<Request, Opening>();
   function prefetch(req: Request, orgId: string): void {
     if (req.method !== 'POST' || !orgId || pending.has(req)) return;
-    // Only the exact native route, without decoding arbitrary URL segments.
-    const match = /^\/v1\/sandboxes\/(sbx_[A-Za-z0-9_-]+)\/start$/.exec(new URL(req.url).pathname);
-    if (!match) return;
+    // Only the exact native route, without decoding arbitrary URL segments. A resume only for an org whose
+    // resume /start's handler serves: any other org's /resume handler would never consume it.
+    const match = /^\/v1\/sandboxes\/(sbx_[A-Za-z0-9_-]+)\/(start|resume)$/.exec(new URL(req.url).pathname);
+    if (!match || (match[2] === 'resume' && !resumes(orgId))) return;
     const id = match[1]!;
     const asked = now(), envRefMin = threshold();
     // A synchronous reader failure is a load failure too, not an auth failure.
@@ -88,9 +98,15 @@ export function createStartOpeningStore(
     try { creditResult = credit(orgId).then<CreditResult, CreditResult>(
       reason => ({ ok: true, reason }), error => ({ ok: false, error })); }
     catch (error) { creditResult = Promise.resolve({ ok: false, error }); }
-    pending.set(req, { orgId, id, asked, envRefMin, result, credit: creditResult });
+    // A resume's own reads leave in the same wave. Their failure is the handler's to see (it reads again).
+    let resumeReads: Promise<unknown> | undefined;
+    if (match[2] === 'resume') {
+      try { resumeReads = resumeRead(orgId, id) ?? undefined; } catch (error) { resumeReads = Promise.reject(error); }
+      resumeReads?.catch(() => {});
+    }
+    pending.set(req, { orgId, id, asked, envRefMin, result, credit: creditResult, resumeReads });
   }
-  async function consume(req: Request, orgId: string, id: string): Promise<{ row: Answer; creditAsked: number; credit: () => Promise<GateBlockReason | null> } | undefined> {
+  async function consume(req: Request, orgId: string, id: string): Promise<{ row: Answer; creditAsked: number; credit: () => Promise<GateBlockReason | null>; resumeReads?: Promise<unknown> } | undefined> {
     const entry = pending.get(req);
     pending.delete(req); // even a miss/mismatch must never be used after settlement
     const fresh = () => entry && entry.orgId === orgId && entry.id === id
@@ -104,7 +120,7 @@ export function createStartOpeningStore(
       const answer = await entry!.credit;
       if (!answer.ok) throw answer.error;
       return answer.reason;
-    } };
+    }, ...(entry!.resumeReads ? { resumeReads: entry!.resumeReads } : {}) };
   }
   return { prefetch, consume };
 }

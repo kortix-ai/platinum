@@ -47,9 +47,10 @@ test('the /start and /resume claims, and only they, restart a browser\'s clock',
   expect(claims).toHaveLength(2);
   const start = src.indexOf(".post('/:id/start'");
   const resume = src.indexOf(".post('/:id/resume'");
+  // Each route's claim and refusals sit within its first 16k characters (the start handler grew a resume variant).
   const at = [...src.matchAll(/\$\{clockRestartSql\(\)\}/g)].map((m) => m.index!);
-  expect(at.filter((i) => i > start && i < start + 12_000)).toHaveLength(1);
-  expect(at.filter((i) => i > resume && i < resume + 12_000)).toHaveLength(1);
+  expect(at.filter((i) => i > start && i < start + 16_000)).toHaveLength(1);
+  expect(at.filter((i) => i > resume && i < resume + 16_000)).toHaveLength(1);
   // ...and both refuse while the expiry sweep holds a pending delete of the browser.
   expect(src.match(/deleted_at IS NULL AND \$\{notDeletingSql\(\)\}/g) ?? []).toHaveLength(2);
   // A claim lost to that mark answers 409 sandbox_deleting, before the in_progress answer of a start in flight.
@@ -57,7 +58,7 @@ test('the /start and /resume claims, and only they, restart a browser\'s clock',
     [start, "?? c.json({ error: 'start already in progress', code: 'in_progress' }, 409)"],
     [resume, "?? c.json({ error: 'resume already in progress', code: 'in_progress' }, 409)"],
   ] as const) {
-    const body = src.slice(route, route + 12_000);
+    const body = src.slice(route, route + 16_000);
     const deleting = body.indexOf('if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);');
     expect(deleting).toBeGreaterThan(-1);
     expect(body.indexOf(inProgress)).toBeGreaterThan(deleting);
