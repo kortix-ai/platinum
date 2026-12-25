@@ -4,8 +4,9 @@ can see the host, the VM's flush mode is the one its host asked for, CH says so,
 
 With the setting on, CH answers a guest's virtio FLUSH with fdatasync(2) of the raw image instead of fsync(2) (io_uring
 IORING_FSYNC_DATASYNC, AIO IOCB_CMD_FDSYNC): the image's timestamps no longer force a host journal commit, and its
-device flushes, per guest flush. What a flush must keep it keeps, so every write a flush covered must read back from
-the disk, also after the VM is stopped and started.
+device flushes, per guest flush. Every flushed write must still read back from the disk, also after the VM is stopped
+and started. The check cannot cut a host's power: it proves the data path and the mode, not durability across a host
+crash (fdatasync's guarantee, the one QEMU relies on for raw files).
 
 storage.flush_datasync (light): a 1 vCPU sandbox overwrites two preallocated files, each write flushed on its own:
 OPS_4K writes of 4 KiB with O_DIRECT|O_DSYNC (a write + fdatasync per op) and OPS_64K buffered writes of 64 KiB with
@@ -14,7 +15,9 @@ the digest of the bytes written, before and after a stop and start. With host ac
 VM's CH process is ON when its binary carries 0018's literal and its environment has PT_CH_FLUSH_DATASYNC=1, and
   - CH's log (ch.log, when it logged the disk's open at info level, as a restore does) must hold 0018's line exactly
     when ON;
-  - an agent whose start line says `flush-datasync off(ch cannot)` while the VM's CH carries 0018 has a broken probe.
+  - an agent whose start line says `flush-datasync off(ch cannot)` while the VM's CH carries 0018 has a broken probe,
+    when the agent started after the CH binary it probes was installed (a CH swapped in later is probed at the next
+    agent start).
 Without host access only the data is judged (metric host_view=none); it never skips. Metrics: microseconds per
 flushed op of each kind, the mode.
 """
@@ -36,6 +39,7 @@ FILES = ("a", "b")
 PROBE = "RAW disk: a guest flush is an fdatasync of the image (PT_CH_FLUSH_DATASYNC)"
 OPENED = "Opening RAW disk file with"  # factory.rs at info level: ch.log logged the disk's open
 VM_DIR = "/var/platinum/data/vms"
+CH_BIN = "/usr/local/bin/cloud-hypervisor"  # the agent's chBinary, the file its start-up probe reads
 SUDO = "sudo -n"
 
 
@@ -101,6 +105,10 @@ def host_probe(sid):
         "then echo env=1; else echo env=0; fi; "
         f"c=$({SUDO} grep -c '{OPENED}' {log} 2>/dev/null); echo opened=${{c:-0}}; "
         f"c=$({SUDO} grep -cF '{PROBE}' {log} 2>/dev/null); echo said=${{c:-0}}; "
+        # Whether the agent started after its CH binary was installed (its start-up probe read that binary).
+        "a=$(systemctl show -p MainPID --value platinum-host-agent 2>/dev/null); "
+        "if [ -n \"$a\" ] && [ \"$a\" != 0 ] && up=$(ps -o etimes= -p \"$a\" | tr -d ' ') && [ -n \"$up\" ] "
+        f"&& m=$(stat -c %Y {CH_BIN} 2>/dev/null); then echo agent_after_ch=$(( $(date +%s) - up >= m ? 1 : 0 )); fi; "
         "journalctl -u platinum-host-agent -b -o cat 2>/dev/null | "
         "grep -oE '\\[host-agent\\] flush-datasync (on|off\\(ch cannot\\))' | tail -1"
     )
@@ -110,7 +118,7 @@ def parse_host(out):
     got = {"agent": None}
     for line in str(out).splitlines():
         line = line.strip()
-        m = re.fullmatch(r"(patched|env|opened|said)=(\d+)", line)
+        m = re.fullmatch(r"(patched|env|opened|said|agent_after_ch)=(\d+)", line)
         if m:
             got[m.group(1)] = int(m.group(2))
         m = re.fullmatch(r"\[host-agent\] flush-datasync (.+)", line)
@@ -125,8 +133,9 @@ def host_verdict(host):
         return "unknown", "the host did not say whether the VM's CH carries 0018 and has PT_CH_FLUSH_DATASYNC"
     on = host["patched"] == 1 and host["env"] == 1
     mode = "on" if on else "off"
-    if host["patched"] == 1 and host["env"] == 1 and host.get("agent") == "off(ch cannot)":
-        return mode, "the agent says its CH cannot flush with fdatasync, but the VM's CH carries 0018: the probe is broken"
+    if on and host.get("agent") == "off(ch cannot)" and host.get("agent_after_ch") == 1:
+        return mode, ("the agent says its CH cannot flush with fdatasync, but the VM's CH carries 0018 and the agent "
+                      "started after that binary was installed: the probe is broken")
     if host.get("said", 0) > 0 and not on:
         return mode, "CH logged fdatasync flushes although the host did not ask (or its binary lacks 0018's literal)"
     if host.get("opened", 0) > 0 and on and host.get("said", 0) == 0:

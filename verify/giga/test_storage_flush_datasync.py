@@ -113,15 +113,19 @@ class HostVerdict(unittest.TestCase):
         self.assertEqual(s.host_verdict({"patched": 1, "env": 1}), ("on", None), "a cold boot logs no info lines")
         self.assertEqual(s.host_verdict({"patched": 1, "env": 0, "opened": 1, "said": 0}), ("off", None))
         self.assertEqual(s.host_verdict({"patched": 0, "env": 1, "opened": 1, "said": 0}), ("off", None))
-        self.assertIn("probe is broken", s.host_verdict({"patched": 1, "env": 1, "agent": "off(ch cannot)"})[1])
+        broken = {"patched": 1, "env": 1, "agent": "off(ch cannot)", "agent_after_ch": 1}
+        self.assertIn("probe is broken", s.host_verdict(broken)[1])
+        self.assertIsNone(s.host_verdict(dict(broken, agent_after_ch=0))[1], "a CH installed after the agent started")
+        self.assertIsNone(s.host_verdict({"patched": 1, "env": 1, "agent": "off(ch cannot)"})[1], "start time unknown")
         self.assertIsNone(s.host_verdict({"patched": 0, "env": 1, "agent": "off(ch cannot)"})[1])
         self.assertIn("did not ask", s.host_verdict({"patched": 1, "env": 0, "said": 1})[1])
         self.assertIn("without saying so", s.host_verdict({"patched": 1, "env": 1, "opened": 2, "said": 0})[1])
         self.assertIn("did not say", s.host_verdict({})[1])
 
     def test_parse_host(self):
-        got = s.parse_host("patched=1\nenv=0\nopened=3\nsaid=0\n[host-agent] flush-datasync off(ch cannot)\nnoise=1\n")
-        self.assertEqual(got, {"patched": 1, "env": 0, "opened": 3, "said": 0, "agent": "off(ch cannot)"})
+        got = s.parse_host("patched=1\nenv=0\nopened=3\nsaid=0\nagent_after_ch=1\n"
+                           "[host-agent] flush-datasync off(ch cannot)\nnoise=1\n")
+        self.assertEqual(got, {"patched": 1, "env": 0, "opened": 3, "said": 0, "agent_after_ch": 1, "agent": "off(ch cannot)"})
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "ps, /proc")
     def test_the_host_probe_reads_chs_log(self):

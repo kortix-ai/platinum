@@ -36,32 +36,39 @@ that literal in the binary.
 
 MEASURED
 
-Unit tests: the setting is on only for "1"; Data is fdatasync and
+A real 1 vCPU guest on a local nested KVM, its raw image on a host file
+system over a disk where each cache flush costs 1 ms (dm-delay under a
+direct-I/O loop device with a write cache and no FUA, so every PREFLUSH
+and FUA is its own flush), 500 ops per run, 3 runs each, mean per op:
+
+  host fs, guest op                 fsync (off)          fdatasync (on)
+  ext4, 4K O_DIRECT + fdatasync     2.0-2.2 ms, 2 flush  1.0-1.1 ms, 1 flush
+  ext4, 64K buffered + fsync        4.4-4.7 ms, 4 flush  1.34-1.35 ms, 1.33-1.43
+  XFS copy, 4K O_DIRECT + fdatasync 2.0 ms, 2 flush      1.0 ms, 1 flush
+  XFS copy, 64K buffered + fsync    4.1-4.2 ms, 4 flush  1.36-1.65 ms, 1.34-1.36
+  XFS reflink, 4K O_DIRECT + fdsync 2.0 ms, 2 flush      1.0-1.1 ms, 1 flush
+  XFS reflink, 64K buffered + fsync 4.1-4.3 ms, 4 flush  4.1-4.3 ms, 4 flush
+
+Off, the counts equal those of the CH built without this patch. Every
+host journal commit per guest flush (ext4 jbd2 transactions, XFS log
+writes: 1 per fdatasync op, 2 per fsync op) is gone with the setting on,
+except on a fresh reflink clone: there each guest journal write lands on
+a block still shared with the template, and the copy-on-write remap is
+metadata fdatasync must commit, so a guest's buffered fsyncs gain only
+once their blocks are unshared. 4K O_DIRECT writes with no flush: 62-88
+us either way (one run 179 us). Every run read its 64 MiB back intact.
+
+Unit tests: the setting is on only for "1"; Data is fdatasync,
 IOCB_CMD_FDSYNC and IORING_FSYNC_DATASYNC, Full is fsync, IOCB_CMD_FSYNC
-and no flag; the flush SQE's bytes carry IORING_FSYNC_DATASYNC (1) exactly
-when asked and are otherwise identical to the SQE built before; the AIO
-iocb's opcode is FDSYNC exactly when asked; every backend a RawDisk makes
-(sync, AIO, io_uring), its clones' backends and the zero-punch layer over
-one flush as the disk was told; seen at the system call (a thread whose
-seccomp filter fails fsync with EXDEV and fdatasync with ENOTTY), a raw
-disk's guest flush and its writethrough flush are fsync off and fdatasync
-on; a datasync flush completes with 0 on a real io_uring and a real AIO
-context.
+and no flag; the flush SQE carries IORING_FSYNC_DATASYNC (1) exactly when
+asked and is otherwise byte for byte the SQE built before, and a backend
+builds it from its own setting; the AIO iocb is FDSYNC exactly when
+asked; seen at the system call (a thread whose seccomp filter traps fsync
+and fdatasync), every backend a RawDisk makes, a clone's and the
+zero-punch layer over one flush with fsync off and fdatasync on (the
+writethrough flush, and the synchronous backend's FLUSH); a datasync
+flush completes with 0 on a real io_uring and a real AIO context.
 ---
-diff --git a/block/src/async_io.rs b/block/src/async_io.rs
-index bbdd777..7b0b981 100644
---- a/block/src/async_io.rs
-+++ b/block/src/async_io.rs
-@@ -109,4 +109,9 @@ pub trait AsyncIo: Send {
-     fn alignment(&self) -> u64 {
-         SECTOR_SIZE
-     }
-+    /// What this backend's flush asks the kernel for (flush_datasync.rs). Tests only.
-+    #[cfg(test)]
-+    fn flush_kind(&self) -> crate::flush_datasync::Flush {
-+        crate::flush_datasync::Flush::Full
-+    }
- }
 diff --git a/block/src/factory.rs b/block/src/factory.rs
 index 38bdab0..9bc721a 100644
 --- a/block/src/factory.rs
@@ -266,7 +273,7 @@ index 87e9c3d..e656a07 100644
  #[cfg(feature = "io_uring")]
  pub(crate) mod qcow_async;
 diff --git a/block/src/raw_async.rs b/block/src/raw_async.rs
-index 64661a0..adb81cf 100644
+index 64661a0..0ce4d8f 100644
 --- a/block/src/raw_async.rs
 +++ b/block/src/raw_async.rs
 @@ -6,12 +6,13 @@ use std::collections::HashMap;
@@ -293,7 +300,7 @@ index 64661a0..adb81cf 100644
  }
  
  /// A readv/writev in flight on the ring.
-@@ -93,9 +96,17 @@ impl RawFileAsync {
+@@ -93,9 +96,22 @@ impl RawFileAsync {
              eventfd,
              alignment: SECTOR_SIZE,
              inflight: HashMap::new(),
@@ -307,11 +314,16 @@ index 64661a0..adb81cf 100644
 +        self
 +    }
 +
++    /// The SQE of this backend's flush (fsync_entry with this backend's Flush).
++    fn flush_entry(&self, user_data: u64) -> squeue::Entry {
++        fsync_entry(self.fd, self.flush, user_data)
++    }
++
 +
      /// Push one readv (`In`) or writev (`Out`) SQE pointing at a copy of `iovecs` that the ring keeps
      /// until the request's completion is reaped, without submitting it.
      fn push_rw(
-@@ -143,6 +154,15 @@ impl RawFileAsync {
+@@ -143,6 +159,15 @@ impl RawFileAsync {
      }
  }
  
@@ -327,11 +339,11 @@ index 64661a0..adb81cf 100644
  /// `RawFileAsync::keep` on the map alone, for callers that hold the ring's queues.
  fn keep(inflight: &mut HashMap<u64, Inflight>, user_data: u64, f: Inflight) {
      if let Some(old) = inflight.insert(user_data, f) {
-@@ -188,16 +208,12 @@ impl AsyncIo for RawFileAsync {
+@@ -188,16 +213,12 @@ impl AsyncIo for RawFileAsync {
  
      fn fsync(&mut self, user_data: Option<u64>) -> AsyncIoResult<()> {
          if let Some(user_data) = user_data {
-+            let entry = fsync_entry(self.fd, self.flush, user_data);
++            let entry = self.flush_entry(user_data);
              let (submitter, mut sq, _) = self.io_uring.split();
  
              // SAFETY: we know the file descriptor is valid.
@@ -346,7 +358,7 @@ index 64661a0..adb81cf 100644
                      AsyncIoError::Fsync(Error::other(format!("Submission queue is full: {e:?}")))
                  })?;
              };
-@@ -207,8 +223,8 @@ impl AsyncIo for RawFileAsync {
+@@ -207,8 +228,8 @@ impl AsyncIo for RawFileAsync {
              sq.sync();
              submitter.submit().map_err(AsyncIoError::Fsync)?;
          } else {
@@ -357,19 +369,7 @@ index 64661a0..adb81cf 100644
          }
  
          Ok(())
-@@ -231,6 +247,11 @@ impl AsyncIo for RawFileAsync {
-         true
-     }
- 
-+    #[cfg(test)]
-+    fn flush_kind(&self) -> Flush {
-+        self.flush
-+    }
-+
-     fn submit_batch_requests(&mut self, batch_request: &[BatchRequest]) -> AsyncIoResult<()> {
-         if !self.batch_requests_enabled() {
-             return Ok(());
-@@ -491,6 +512,65 @@ mod tests {
+@@ -491,6 +512,73 @@ mod tests {
          assert!(a.iter().all(|&x| x == 0x22));
      }
  
@@ -403,12 +403,20 @@ index 64661a0..adb81cf 100644
 +        assert_ne!(data, before);
 +    }
 +
++    /// The SQE a backend's fsync() pushes for the guest's FLUSH: no flag on a new backend (as before),
++    /// IORING_FSYNC_DATASYNC once told Data.
 +    #[test]
-+    fn a_backend_flushes_in_full_unless_told_otherwise() {
++    fn a_backends_flush_sqe_follows_its_setting() {
++        const IORING_FSYNC_DATASYNC: u32 = 1;
 +        let file = TempFile::new().unwrap().into_file();
-+        let Some(io) = ring_or_skip(file.as_raw_fd()) else { return };
-+        assert_eq!(io.flush, Flush::Full);
-+        assert_eq!(io.with_flush(Flush::Data).flush, Flush::Data);
++        let fd = file.as_raw_fd();
++        let Some(io) = ring_or_skip(fd) else { return };
++        assert_eq!(sqe_fsync_fields(&sqe_bytes(io.flush_entry(9))), (opcode::Fsync::CODE, fd, 0, 9));
++        let io = io.with_flush(Flush::Data);
++        assert_eq!(
++            sqe_fsync_fields(&sqe_bytes(io.flush_entry(9))),
++            (opcode::Fsync::CODE, fd, IORING_FSYNC_DATASYNC, 9)
++        );
 +    }
 +
 +    /// The kernel takes the datasync flush: it completes with 0 under the request's key, and the
@@ -436,7 +444,7 @@ index 64661a0..adb81cf 100644
      fn full_or_eio_only_changes_a_partial_count() {
          assert_eq!(full_or_eio(512, 512), 512);
 diff --git a/block/src/raw_async_aio.rs b/block/src/raw_async_aio.rs
-index 3636fd7..c9c01ce 100644
+index 3636fd7..f1b3d85 100644
 --- a/block/src/raw_async_aio.rs
 +++ b/block/src/raw_async_aio.rs
 @@ -15,6 +15,7 @@ use vmm_sys_util::eventfd::EventFd;
@@ -506,19 +514,7 @@ index 3636fd7..c9c01ce 100644
          }
  
          Ok(())
-@@ -132,6 +147,11 @@ impl AsyncIo for RawFileAsyncAio {
-         self.completion_list.pop_front()
-     }
- 
-+    #[cfg(test)]
-+    fn flush_kind(&self) -> Flush {
-+        self.flush
-+    }
-+
-     fn punch_hole(&mut self, offset: u64, length: u64, user_data: u64) -> AsyncIoResult<()> {
-         // Linux AIO has no IOCB command for fallocate, so perform the operation
-         // synchronously and signal completion via the completion list, matching
-@@ -215,4 +235,42 @@ mod unit_tests {
+@@ -215,4 +230,42 @@ mod unit_tests {
          let mut async_io = RawFileAsyncAio::new(file.as_raw_fd(), 128).unwrap();
          raw_async_io_tests::test_punch_hole_multiple_operations(&mut async_io, &mut file);
      }
@@ -562,7 +558,7 @@ index 3636fd7..c9c01ce 100644
 +    }
  }
 diff --git a/block/src/raw_disk.rs b/block/src/raw_disk.rs
-index fd95547..8ea5603 100644
+index fd95547..91a702b 100644
 --- a/block/src/raw_disk.rs
 +++ b/block/src/raw_disk.rs
 @@ -11,6 +11,7 @@ use log::warn;
@@ -637,7 +633,7 @@ index fd95547..8ea5603 100644
          };
          if self.zero_punch {
              return Ok(Box::new(crate::zero_punch::ZeroPunch::new(io)));
-@@ -284,6 +305,100 @@ mod unit_tests {
+@@ -284,6 +305,141 @@ mod unit_tests {
          // Sparse file: physical size is less than logical size.
          assert!(disk.physical_size().unwrap() < disk.logical_size().unwrap());
      }
@@ -648,35 +644,37 @@ index fd95547..8ea5603 100644
 +        assert_eq!(disk.with_flush(Flush::Data).flush, Flush::Data);
 +    }
 +
-+    /// Every backend a disk makes, a clone's backends, and the zero-punch layer over one, flush as the
-+    /// disk was told: the setting reaches the operation each backend sends.
-+    #[test]
-+    fn every_backend_and_clone_flushes_as_its_disk() {
-+        #[allow(unused_mut)]
-+        let mut backends = vec![RawBackend::Sync, RawBackend::Aio];
-+        #[cfg(feature = "io_uring")]
-+        backends.push(RawBackend::IoUring);
-+        for b in backends {
-+            for f in [Flush::Full, Flush::Data] {
-+                let disk = RawDisk::new(make_raw_file(), b).with_flush(f);
-+                assert_eq!(disk.create_async_io(8).unwrap().flush_kind(), f, "{b:?} {f:?}");
-+                let clone = disk.try_clone().unwrap();
-+                assert_eq!(clone.create_async_io(8).unwrap().flush_kind(), f, "clone {b:?} {f:?}");
-+                let zp = crate::zero_punch::ZeroPunch::new(disk.create_async_io(8).unwrap());
-+                assert_eq!(zp.flush_kind(), f, "zero punch over {b:?} {f:?}");
-+            }
++    thread_local! {
++        /// The flush system calls this thread made under flush_syscalls_of, recorded by on_sigsys.
++        static SEEN: std::cell::Cell<[i64; 8]> = const { std::cell::Cell::new([-1; 8]) };
++        static SEEN_N: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++    }
++
++    /// SIGSYS from the trap filter below: record the system call it stopped (siginfo's si_syscall, the
++    /// int after si_call_addr in the _sigsys member at offset 16 on 64-bit Linux). The call itself is
++    /// skipped and returns its own number, which the backends read as success.
++    extern "C" fn on_sigsys(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
++        // SAFETY: the kernel hands a SIGSYS siginfo; the read stays inside it.
++        let nr = unsafe {
++            *((info as *const u8).add(16 + std::mem::size_of::<*mut libc::c_void>()) as *const libc::c_int)
++        };
++        let n = SEEN_N.get();
++        if n < 8 {
++            let mut seen = SEEN.get();
++            seen[n] = nr as i64;
++            SEEN.set(seen);
++            SEEN_N.set(n + 1);
 +        }
 +    }
 +
-+    /// Runs `f` in a new thread whose seccomp filter fails fsync(2) with EXDEV and fdatasync(2) with
-+    /// ENOTTY (every other call is allowed), and returns what `f` returned. The filter dies with the
-+    /// thread.
-+    fn with_flush_syscalls_failing<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-+        const BPF_LD_W_ABS: u16 = 0x00 | 0x00 | 0x20;
-+        const BPF_JEQ_K: u16 = 0x05 | 0x10 | 0x00;
-+        const BPF_RET_K: u16 = 0x06 | 0x00;
++    /// Runs `f` in a new thread whose seccomp filter traps fsync(2) and fdatasync(2) (every other call
++    /// is allowed) and returns, in order, the flush system calls `f` made. The filter dies with the thread.
++    fn flush_syscalls_of(f: impl FnOnce() + Send + 'static) -> Vec<i64> {
++        const BPF_LD_W_ABS: u16 = 0x20;
++        const BPF_JEQ_K: u16 = 0x05 | 0x10;
++        const BPF_RET_K: u16 = 0x06;
 +        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
++        const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
 +        const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
 +        #[cfg(target_arch = "x86_64")]
 +        const AUDIT_ARCH: u32 = 0xc000_003e;
@@ -684,17 +682,29 @@ index fd95547..8ea5603 100644
 +        const AUDIT_ARCH: u32 = 0xc000_00b7;
 +        #[cfg(target_arch = "riscv64")]
 +        const AUDIT_ARCH: u32 = 0xc000_00f3;
++        static HANDLER: std::sync::Once = std::sync::Once::new();
++        HANDLER.call_once(|| {
++            // SAFETY: a plain SA_SIGINFO handler for SIGSYS, which only a trap filter raises here.
++            unsafe {
++                let mut sa: libc::sigaction = std::mem::zeroed();
++                type Handler = extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void);
++                sa.sa_sigaction = on_sigsys as Handler as usize;
++                sa.sa_flags = libc::SA_SIGINFO;
++                libc::sigemptyset(&mut sa.sa_mask);
++                assert_eq!(libc::sigaction(libc::SIGSYS, &sa, std::ptr::null_mut()), 0);
++            }
++        });
 +        let ins = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
 +        std::thread::spawn(move || {
++            SEEN_N.set(0);
 +            let mut prog = [
 +                ins(BPF_LD_W_ABS, 0, 0, 4), // seccomp_data.arch
 +                ins(BPF_JEQ_K, 1, 0, AUDIT_ARCH),
 +                ins(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
 +                ins(BPF_LD_W_ABS, 0, 0, 0), // seccomp_data.nr
-+                ins(BPF_JEQ_K, 0, 1, libc::SYS_fsync as u32),
-+                ins(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | libc::EXDEV as u32),
++                ins(BPF_JEQ_K, 1, 0, libc::SYS_fsync as u32),
 +                ins(BPF_JEQ_K, 0, 1, libc::SYS_fdatasync as u32),
-+                ins(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | libc::ENOTTY as u32),
++                ins(BPF_RET_K, 0, 0, SECCOMP_RET_TRAP),
 +                ins(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
 +            ];
 +            let fprog = libc::sock_fprog { len: prog.len() as u16, filter: prog.as_mut_ptr() };
@@ -708,38 +718,65 @@ index fd95547..8ea5603 100644
 +                    std::io::Error::last_os_error()
 +                );
 +            }
-+            f()
++            f();
++            SEEN.get()[..SEEN_N.get()].to_vec()
 +        })
 +        .join()
 +        .unwrap()
 +    }
 +
-+    /// The errno a flush of `disk`'s synchronous backend got, with a completion (the guest's FLUSH)
-+    /// and without one (the writethrough flush after a write), under with_flush_syscalls_failing.
-+    fn flush_errnos(disk: RawDisk) -> (i32, i32) {
-+        let errno = |r: crate::async_io::AsyncIoResult<()>| match r {
-+            Err(crate::async_io::AsyncIoError::Fsync(e)) => e.raw_os_error().unwrap_or(0),
-+            other => panic!("the filter fails every flush, got {other:?}"),
-+        };
-+        let mut io = disk.create_async_io(8).unwrap();
-+        with_flush_syscalls_failing(move || (errno(io.fsync(Some(1))), errno(io.fsync(None))))
++    /// The backend `disk` makes, or None (said loudly) where io_uring is refused.
++    fn io_or_skip(disk: &dyn AsyncDiskFile) -> Option<Box<dyn AsyncIo>> {
++        match disk.create_async_io(8) {
++            Ok(io) => Some(io),
++            Err(e) => {
++                eprintln!("SKIPPED: this backend is unavailable here ({e:?})");
++                None
++            }
++        }
 +    }
 +
-+    /// PT_CH_FLUSH_DATASYNC seen at the system call: off, a guest flush of a raw disk is fsync(2),
-+    /// as before; on, it is fdatasync(2).
++    /// PT_CH_FLUSH_DATASYNC seen at the system call, through every backend a RawDisk makes, a clone's
++    /// backend and the zero-punch layer over one: off, the writethrough flush after a write (every
++    /// backend) and the guest's FLUSH (the synchronous backend) are fsync(2), as before; on, fdatasync(2).
++    /// io_uring and AIO send the guest's FLUSH as a ring or iocb operation with no system call to see:
++    /// raw_async.rs and raw_async_aio.rs test the operation each of those backends builds from its setting.
 +    #[test]
-+    fn a_guest_flush_is_fsync_off_and_fdatasync_on() {
-+        let off = RawDisk::new(make_raw_file(), RawBackend::Sync);
-+        assert_eq!(flush_errnos(off), (libc::EXDEV, libc::EXDEV), "off: fsync(2)");
-+        let on = RawDisk::new(make_raw_file(), RawBackend::Sync).with_flush(Flush::Data);
-+        assert_eq!(flush_errnos(on), (libc::ENOTTY, libc::ENOTTY), "on: fdatasync(2)");
++    fn a_flush_is_fsync_off_and_fdatasync_on_at_the_system_call() {
++        #[allow(unused_mut)]
++        let mut backends = vec![RawBackend::Sync, RawBackend::Aio];
++        #[cfg(feature = "io_uring")]
++        backends.push(RawBackend::IoUring);
++        for b in backends {
++            for (f, nr) in [(Flush::Full, libc::SYS_fsync), (Flush::Data, libc::SYS_fdatasync)] {
++                let disk = RawDisk::new(make_raw_file(), b).with_flush(f);
++                let clone = disk.try_clone().unwrap();
++                let (Some(mut io), Some(mut cloned), Some(under)) =
++                    (io_or_skip(&disk), io_or_skip(clone.as_ref()), io_or_skip(&disk))
++                else {
++                    continue;
++                };
++                let mut zp = crate::zero_punch::ZeroPunch::new(under);
++                let sync = b == RawBackend::Sync;
++                let seen = flush_syscalls_of(move || {
++                    if sync {
++                        io.fsync(Some(1)).unwrap();
++                    }
++                    io.fsync(None).unwrap();
++                    cloned.fsync(None).unwrap();
++                    zp.fsync(None).unwrap();
++                });
++                let want = vec![nr; if sync { 4 } else { 3 }];
++                assert_eq!(seen, want, "{b:?} {f:?}: fsync is {}, fdatasync {}", libc::SYS_fsync, libc::SYS_fdatasync);
++            }
++        }
 +    }
 +
      #[test]
      fn a_disk_not_allowed_to_punch_never_does() {
          // sparse=off or read-only (factory::open_raw): whatever the host asked for.
 diff --git a/block/src/raw_sync.rs b/block/src/raw_sync.rs
-index 659693f..040ebc6 100644
+index 659693f..94cf41e 100644
 --- a/block/src/raw_sync.rs
 +++ b/block/src/raw_sync.rs
 @@ -10,12 +10,15 @@ use vmm_sys_util::eventfd::EventFd;
@@ -784,31 +821,3 @@ index 659693f..040ebc6 100644
          if result < 0 {
              return Err(AsyncIoError::Fsync(std::io::Error::last_os_error()));
          }
-@@ -107,6 +116,11 @@ impl AsyncIo for RawFileSync {
-         self.completion_list.pop_front()
-     }
- 
-+    #[cfg(test)]
-+    fn flush_kind(&self) -> Flush {
-+        self.flush
-+    }
-+
-     fn punch_hole(&mut self, offset: u64, length: u64, user_data: u64) -> AsyncIoResult<()> {
-         let mode = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
- 
-diff --git a/block/src/zero_punch.rs b/block/src/zero_punch.rs
-index 56ee51d..12bb4d6 100644
---- a/block/src/zero_punch.rs
-+++ b/block/src/zero_punch.rs
-@@ -187,6 +187,11 @@ impl AsyncIo for ZeroPunch {
-         self.inner.batch_requests_enabled()
-     }
- 
-+    #[cfg(test)]
-+    fn flush_kind(&self) -> crate::flush_datasync::Flush {
-+        self.inner.flush_kind()
-+    }
-+
-     fn submit_batch_requests(&mut self, batch_request: &[BatchRequest]) -> AsyncIoResult<()> {
-         // The requests that are not punched go to the backend as sub-slices of the caller's
-         // own batch, in order: no copy, and their iovec arrays live exactly as long as they
