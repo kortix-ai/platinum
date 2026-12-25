@@ -1959,7 +1959,8 @@ app.use('/api/auth/organization/*', async (c: any, next: any) => {
     try { return decodeURIComponent(new URL(c.req.url).pathname).split('/').filter(Boolean); }
     catch { return new URL(c.req.url).pathname.split('/').filter(Boolean); }
   })();
-  if ((m === 'GET' || m === 'HEAD') && normSegs.at(-2) === 'organization' && normSegs.at(-1) === 'list-invitations') {
+  const pathname = '/' + normSegs.join('/');
+  if ((m === 'GET' || m === 'HEAD') && pathname.endsWith('/organization/list-invitations')) {
     try {
       const a = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
       const orgId = c.req.query('organizationId') || a?.orgId;

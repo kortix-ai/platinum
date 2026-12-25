@@ -34,8 +34,8 @@ import (
 	"unicode"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
-	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 )
 
 // redactSecrets best-effort masks credentials that podman / docker / git

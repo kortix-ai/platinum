@@ -896,14 +896,14 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, co
 	// then its writes block (the old agent's clone-hygiene identity step, a
 	// write, waits out its own ~25 s budget first). Recapture those templates,
 	// or roll forward, after such a rollback.
+	if err := verifySocketInJail(v.jailDir, "api.sock"); err != nil {
+		return nil, fmt.Errorf("template snapshot api socket check: %w", err)
+	}
 	fsFrozen := templateCaptureQuiesce(sandboxID, templateName,
 		func() (stopQuiesce, error) { return freezeGuestForStopSnapshot(sandboxID) },
 		func() error { return thawGuestFS(sandboxID) })
 
 	start := time.Now()
-	if err := verifySocketInJail(v.jailDir, "api.sock"); err != nil {
-		return nil, fmt.Errorf("template snapshot api socket check: %w", err)
-	}
 	if out, perr := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); perr != nil {
 		return nil, fmt.Errorf("pause: %w: %s", perr, out)
 	}

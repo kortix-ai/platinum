@@ -3133,7 +3133,7 @@ func volPrepareForRestore(ctx context.Context, sandboxID, snapDir string) (coldB
 		}
 	}
 	for i, m := range metas {
-		if validateIdentifier("mountId", m.Mount.MountID) != nil || validateIdentifier("volumeId", m.Mount.VolumeID) != nil || (m.Mount.OrgID != "" && validateIdentifier("orgId", m.Mount.OrgID) != nil) {
+		if validateIdentifier("mountId", m.Mount.MountID) != nil || (m.Mount.VolumeID != "" && validateIdentifier("volumeId", m.Mount.VolumeID) != nil) || (m.Mount.OrgID != "" && validateIdentifier("orgId", m.Mount.OrgID) != nil) {
 			return true, fmt.Sprintf("volume mount metadata contains invalid identifier")
 		}
 		if hasPendingStart {

@@ -1669,6 +1669,7 @@ Wants=network-online.target
 ConditionPathExists=/etc/platinum/cache-enroll-token
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 # Bounded, not unbounded: up to 60 minutes of plan polling (enforced inside
 # the script, not by systemd) plus a generous margin for disk formatting and
@@ -1718,6 +1719,7 @@ StartLimitIntervalSec=300
 StartLimitBurst=10
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=notify
 NotifyAccess=main
 # Large disposable indexes can take minutes to rebuild. The loopback
@@ -1784,6 +1786,7 @@ Description=Platinum regional cache-agent failure alert
 # Storage, so it needs the same explicit signal as host-agent and edge-proxy.
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 EnvironmentFile=-/etc/platinum/cache-agent-alert.env
 ExecStart=/bin/sh /usr/local/libexec/platinum-onfailure-alert platinum-cache-agent
@@ -1812,6 +1815,7 @@ Description=Platinum cache data mount is missing
 ConditionPathIsMountPoint=!$DATA_ROOT
 
 [Service]
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 Type=oneshot
 EnvironmentFile=-/etc/platinum/cache-agent-alert.env
 ExecStart=/bin/sh $ALERT_SCRIPT_DEST cache-mount-missing

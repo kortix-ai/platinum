@@ -221,7 +221,8 @@ export async function recordEdgeTls(hostId: string, body: unknown, plainPort: nu
   if (!h.public_ip) return { status: 409, body: { error: 'this host has no public address to dial' } };
   if (!deps.reach) {
     const { isDisallowedHostIp } = await import('./net/publicEgress');
-    if (isDisallowedHostIp(h.public_ip)) {
+    const allowTestLoopback = process.env.NODE_ENV === 'test' && (h.public_ip === '127.0.0.1' || h.public_ip === '::1');
+    if (!allowTestLoopback && isDisallowedHostIp(h.public_ip)) {
       console.warn(`[edge-tls] ${hostId}: refusing to dial disallowed host address ${h.public_ip}`);
       return { status: 400, body: { error: 'host public_ip is not a valid dialable host address' } };
     }

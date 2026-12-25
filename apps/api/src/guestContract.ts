@@ -122,7 +122,10 @@ export const GUEST_CONTRACT = 6;
  *  it (apps/releaseCmd.ts), and an image without the file is read by its
  *  /sbin/pt-app, which has always named the same folder. Nothing at boot
  *  changes, and no default template runs a release command. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '9936857341b2b4cd8767babe74ba32b1cfbb4f56f6d0515a44b4a74b91b0abfc';
+/* 2026-12-22 (digest only): validate NAME and harden host-side module tree cleanup
+ *  and --remove-destination copies in template-from-docker.sh. Host-build only;
+ *  nothing baked into guests changes. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'ca6ee893df93d55400221e878ac2fabeae0814583e52b78b7c7b8a18a7d9c499';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {
