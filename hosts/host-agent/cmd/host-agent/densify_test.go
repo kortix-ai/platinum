@@ -359,6 +359,28 @@ func TestDensifyFloorCountsTheWholeCopy(t *testing.T) {
 	}
 }
 
+// A compact copy goes ahead where the dense floor (20%) would refuse it, down to its own 10% floor: prod OVH
+// 2026-12-25 skipped every node22-us compaction at 83% used, and the burst queued on 1,810-extent images.
+func TestCompactUsesItsOwnLowerFloor(t *testing.T) {
+	if densifyCompactMinFreeFrac >= densifyMinFreeFrac {
+		t.Fatalf("the compact floor (%v) must be below the dense floor (%v)", densifyCompactMinFreeFrac, densifyMinFreeFrac)
+	}
+	useTestDensifySeams(t, 15<<30) // 15 GiB free of 100 GiB: under the dense floor, over the compact one
+	checkCompacts(t, compactTemplateRootfs)
+}
+
+func TestCompactStillStopsAtItsFloor(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rootfs-template.ext4")
+	writeFragmentedRootfs(t, path, 64<<20)
+	useTestDensifySeams(t, (10<<30)-(1<<20)) // just under 10% of 100 GiB before the copy
+	copied := false
+	densifyCopy = func(src, dst string) ([]byte, error) { copied = true; return nil, errors.New("stub copy") }
+	if swapped, err := compactTemplateRootfs("stateful-tpl_test", path); swapped || err != nil || copied {
+		t.Fatalf("a compact copy that would leave the data root under its floor went ahead (copied=%v swapped=%v err=%v)", copied, swapped, err)
+	}
+}
+
 // The dense copy reads a private reflink of the rootfs, never the live file: a
 // fork's reflink of the rootfs waits out every in-flight read of its inode.
 func TestDensifyCopiesFromAPrivateReflink(t *testing.T) {
