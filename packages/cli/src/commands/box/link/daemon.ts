@@ -6,13 +6,17 @@
 // user chose at onboarding. Transport: the box's private preview URL for its
 // link agent, plus a per-link secret.
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { homedir, hostname, platform, userInfo } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
+import { ApiError } from '../../../client';
+import { termLines, termSafe } from '../../../output';
 import type { Ctx } from '../../../context';
+import { browserLink, launch, shownLink } from '../../../browser';
 import { type Box, exec, getBox, wake } from '../api';
+import { BOX_PREFIX } from '../spec';
 import { AGENT_PORT, DEFAULT_POLICY, SECRET_PATH, type LinkPolicy, type LinkRequest } from './protocol';
 
 const home = () => process.env.HOME || homedir();
@@ -92,14 +96,16 @@ export async function answer(policy: LinkPolicy, q: LinkRequest, portMap: Map<nu
     }
     case 'open': {
       if (!policy.open) throw new Error('opening links on this computer is not allowed');
-      let url = String(a.url ?? '');
-      if (!/^(https?|mailto):/i.test(url)) throw new Error('only http(s) and mailto links open');
+      // What a box may open here, on purpose: any web page, also over http, which a dev server on the box speaks, and a mail.
+      let url = browserLink(a.url, ['http:', 'mailto:']);
+      if (!url) throw new Error(`only http(s) and mailto links open, without a name or password in them: ${shownLink(a.url)}`);
       // A box's localhost:N is this computer's forwarded port.
       url = url.replace(/^(https?:\/\/)(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])(?::(\d+))?/i, (_m, s, _h, port) => {
         const p = Number(port || (s.toLowerCase() === 'https://' ? 443 : 80));
         return `${s}localhost:${portMap.get(p) ?? p}`;
       });
-      spawn(platform() === 'darwin' ? 'open' : 'xdg-open', [url], { stdio: 'ignore', detached: true }).unref();
+      // An error, not a field of the answer: a box with an older CLI prints it too.
+      if (await launch(url) !== 'opened') throw new Error(`no browser on your computer opened the link: ${shownLink(url)}`);
       return { url };
     }
     case 'clipboard.copy':
@@ -130,17 +136,97 @@ export function notify(title: string, body: string): void {
 
 // ── the daemon ───────────────────────────────────────────────────────────────
 
-export function pidFile(name: string): string { return join(cfgDir(), `link-${name}.pid`); }
-export function linkRunning(name: string): boolean {
-  try { process.kill(Number(readFileSync(pidFile(name), 'utf8')), 0); return true; } catch { return false; }
+type Where = Pick<Ctx, 'profile' | 'apiUrl'>;
+type Linked = Pick<Box, 'id' | 'name'>;
+
+/** The pid of a box's link. Named by API address and box id: two profiles can each have a box called `main`. */
+export function pidFile(apiUrl: string, id: string): string {
+  const api = createHash('sha256').update(apiUrl.replace(/\/+$/, '')).digest('hex').slice(0, 12);
+  return join(cfgDir(), `box-link-${api}-${id}.pid`);
+}
+/** The live process a pid file names. */
+function livePid(file: string): number | undefined {
+  try {
+    const pid = Number(readFileSync(file, 'utf8'));
+    if (!Number.isInteger(pid) || pid <= 1) return undefined;
+    process.kill(pid, 0);
+    return pid;
+  } catch { return undefined; }
 }
 
-/** Starts `ptxp link <name>` in the background unless one runs. */
-export function ensureLinkDaemon(name: string): void {
-  if (linkRunning(name)) return;
+/** The command line of a process, or undefined when this computer does not show it. */
+function commandOf(pid: number): string | undefined {
+  try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ').trim() || undefined; } catch { /* no /proc here */ }
+  return spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout?.trim() || undefined;
+}
+
+/** What a link's command line looks like, first match wins, and what names its box there. Anything else is not a link. */
+const FORMS: [RegExp, 'id' | 'name' | 'ptxp'][] = [
+  [/ box link (?:.* )?(sbx_\w+)/, 'id'],         // what attach starts
+  [/ box link(?= |$)(.*)/, 'name'],              // typed, and all that earlier versions start
+  [/ptxp\S*(?: .*)? link (\S+)/, 'ptxp'],        // records the id of its box in link-<name>.id
+];
+const FLAGS_WITH_VALUE = / (?:--(?:profile|api-url|apiUrl|output|allow-files|allowFiles)|-o)[ =]\S+/g;
+/** The box a command line's link is for; an empty one when it names none. A name can have spaces, which a command line does
+ *  not tell from the ones between words, so a name is all of the words up to a flag. */
+export function linkOf(cmd: string): { by: 'id' | 'name' | 'ptxp'; box: string } | undefined {
+  for (const [form, by] of FORMS) {
+    const m = form.exec(cmd);
+    if (m) return { by, box: by === 'name' ? m[1]!.replace(FLAGS_WITH_VALUE, '').replace(/^( -\S+)+/, '').replace(/ -.*/, '').trim() : m[1]! };
+  }
+}
+
+/** A link that serves this box (`this`), one that an earlier version of this CLI started for a box of this name without
+ *  recording which (`older`), or a live process whose command cannot be read or does not settle it (`unknown`). */
+export interface Link { pid: number; file: string; serves: 'this' | 'older' | 'unknown' }
+
+/** The links that serve this box, or can. Earlier versions, and `ptxp`, name the file by the box's name alone. A link that
+ *  ended leaves its file, and its number can belong to any process by now: a file whose process is not a link of this
+ *  box is removed. */
+export function links(apiUrl: string, box: Linked, command = commandOf): Link[] {
+  const own = pidFile(apiUrl, box.id), named = join(cfgDir(), `link-${box.name}.pid`);
+  return [own, named].flatMap((file): Link[] => {
+    const pid = livePid(file);
+    if (!pid) return [];
+    const cmd = command(pid);
+    if (cmd === undefined) return livePid(file) ? [{ pid, file, serves: 'unknown' }] : [];
+    const l = linkOf(cmd);
+    if (l?.by === 'id' && l.box === box.id) return [{ pid, file, serves: 'this' }];
+    if (l?.by === 'name' && ['', box.name, BOX_PREFIX + box.name].includes(l.box)) return [{ pid, file, serves: file === own ? 'this' : 'older' }];
+    // Its name is among other words: a second word that was ignored, or a name with a dash. That cannot be told apart.
+    if (l?.by === 'name' && `${cmd} `.includes(` ${box.name} `, cmd.indexOf(' box link') + 9)) return [{ pid, file, serves: 'unknown' }];
+    if (l?.by === 'ptxp' && file === named) {   // its own file, which it keeps
+      try { if (readFileSync(join(cfgDir(), `link-${box.name}.id`), 'utf8').trim() === box.id) return [{ pid, file, serves: 'this' }]; } catch { /* not known to be this box's */ }
+      return [];
+    }
+    if (livePid(file) === pid) rmSync(file, { force: true });
+    return [];
+  });
+}
+/** Stops a link; one that is not known to be this box's is left alone. */
+export function stopLink(l: Link): void {
+  if (l.serves === 'unknown') return;
+  process.kill(l.pid);
+  // Its own file only: ptxp locks and keeps the one named by the box's name.
+  if (l.serves === 'older' || l.file.includes('box-link-')) rmSync(l.file, { force: true });
+}
+/** The link that keeps another from starting for this box. An older one that may serve another box is stopped instead:
+ *  two links to one box take its secret from each other. The other box's next attach starts its own. */
+export function linkInPlace(apiUrl: string, box: Linked): Link | undefined {
+  const all = links(apiUrl, box), stays = all.find((l) => l.serves === 'this') ?? all.find((l) => l.serves === 'unknown');
+  if (!stays) for (const l of all) stopLink(l);
+  return stays;
+}
+export const unknownLink = (l: Link) => `cannot tell whether process ${l.pid}, named in ${termSafe(l.file)}, is this box's link; if it is not, remove that file`;
+
+/** Starts `pt box link <id>` in the background unless one runs, with the profile and API of this command. */
+export function ensureLinkDaemon(ctx: Where, box: Linked): void {
+  const stays = linkInPlace(ctx.apiUrl, box);
+  if (stays?.serves === 'unknown') process.stderr.write(`${unknownLink(stays)}. No link was started\n`);
+  if (stays) return;
   mkdirSync(cfgDir(), { recursive: true });
-  const child = spawn(process.execPath, [...process.execArgv, process.argv[1], 'box', 'link', name], {
-    detached: true, stdio: ['ignore', 'ignore', 'ignore'], env: { ...process.env, PT_LINK_DAEMON: '1' },
+  const child = spawn(process.execPath, [...process.execArgv, process.argv[1], 'box', 'link', box.id], {
+    detached: true, stdio: ['ignore', 'ignore', 'ignore'], env: { ...process.env, PLATINUM_PROFILE: ctx.profile, PLATINUM_API_URL: ctx.apiUrl, PT_LINK_DAEMON: '1' },
   });
   child.unref();
 }
@@ -164,10 +250,21 @@ async function prepare(ctx: Ctx, box: Box): Promise<Transport> {
   return { base: String(e.url).replace(/\?.*$/, '').replace(/\/+$/, '').replace(/^http/, 'ws'), token: String(e.token), secret };
 }
 
+/** The API's own answer that this box is deleted, to a read of the box. Not another 404, a refused key, an outage or a
+ *  network error: the box can be there behind those. */
+export function boxGone(e: unknown, id: string): boolean {
+  return e instanceof ApiError && e.status === 404 && e.code === 'sandbox_not_found' && !!e.path?.endsWith(`/v1/sandboxes/${id}`);
+}
+
 export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
   const { default: WebSocket } = await import('ws');
-  writeFileSync(pidFile(box0.name), String(process.pid));
+  mkdirSync(cfgDir(), { recursive: true });
+  // Recorded before the box is woken (by the first channel), which can take minutes: a second terminal then finds this link.
+  const record = pidFile(ctx.apiUrl, box0.id);
+  writeFileSync(record, String(process.pid));
   let box = box0;
+  let end!: () => void;
+  const deleted = new Promise<void>((r) => { end = r; });
   const policy = () => readPolicy();
   const portMap = new Map<number, number>();             // box port → local port
   const listeners = new Map<number, Server[]>();          // box port → servers
@@ -177,9 +274,10 @@ export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
   const forward = (boxPort: number) => {
     if (listeners.has(boxPort)) return;
     const onConn = (sock: Socket) => {
+      if (!t) { sock.destroy(); return; }   // between two connections to the box
       sock.setNoDelay(true);
       sock.pause();
-      const ws = new WebSocket(`${t!.base}/tcp?port=${boxPort}`, { headers: headers(), perMessageDeflate: false });
+      const ws = new WebSocket(`${t.base}/tcp?port=${boxPort}`, { headers: headers(), perMessageDeflate: false });
       ws.on('open', () => { sock.resume(); });
       sock.on('data', (d) => { if (ws.readyState === WebSocket.OPEN) ws.send(d); else ws.once('open', () => ws.send(d)); });
       ws.on('message', (d: Buffer) => sock.write(d));
@@ -211,24 +309,33 @@ export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
     log(`stopped forwarding box port ${boxPort}`);
   };
 
+  // One at a time: the channels share it, and a second secret would shut out the first.
+  let connecting: Promise<void> | undefined;
+  const connect = () => connecting ??= (async () => { box = await wake(ctx, await getBox(ctx, box.id)); t = await prepare(ctx, box); })().finally(() => { connecting = undefined; });
+
   // Each socket reconnects on its own; a refusal (expired token, new box host) re-prepares.
   const channel = (path: string, onMsg: (d: Buffer, ws: InstanceType<typeof WebSocket>) => void) => {
     let tries = 0;
     const open = async () => {
       try {
-        if (!t) { box = await wake(ctx, await getBox(ctx, box.id)); t = await prepare(ctx, box); }
+        if (!t) await connect();
       } catch (e: any) {
-        log(`link: ${e?.message ?? e}`);
+        log(`link: ${termLines(e?.message ?? e)}`);
+        if (boxGone(e, box.id)) return end();
         setTimeout(open, Math.min(30_000, 1000 * 2 ** Math.min(tries++, 5)));
         return;
       }
-      const ws = new WebSocket(`${t.base}${path}`, { headers: headers(), perMessageDeflate: false });
+      const ws = new WebSocket(`${t!.base}${path}`, { headers: headers(), perMessageDeflate: false });
       let opened = false;
       ws.on('open', () => { opened = true; tries = 0; log(`${path} connected`); });
       ws.on('message', (d: Buffer) => onMsg(d, ws));
-      ws.on('unexpected-response', (_req: unknown, res: { statusCode?: number }) => { log(`${path}: ${res.statusCode}`); if (res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 404) t = null; });
+      ws.on('unexpected-response', (_req: unknown, res: { statusCode?: number }) => {
+        log(`${path}: ${res.statusCode}`);
+        if (res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 404) t = null;
+        ws.terminate();   // ws leaves a refused handshake open once this is listened to: `close` never came
+      });
       ws.on('error', () => { /* close follows */ });
-      ws.on('close', () => {
+      ws.once('close', () => {
         if (!opened && tries > 2) t = null;
         setTimeout(open, Math.min(30_000, 500 * 2 ** Math.min(tries++, 6)));
       });
@@ -252,7 +359,10 @@ export async function runLinkDaemon(ctx: Ctx, box0: Box): Promise<void> {
     );
   });
 
-  log(`link to ${box.name} (${box.id})`);
-  await new Promise(() => {});
+  log(`link to ${termSafe(box.name)} (${box.id})`);
+  await deleted;
+  if (livePid(record) === process.pid) rmSync(record, { force: true });
+  log(`${termSafe(box.name)} was deleted: the link has ended`);
+  process.exit(0);   // frees the forwarded ports, and the other channel's retry
 }
 

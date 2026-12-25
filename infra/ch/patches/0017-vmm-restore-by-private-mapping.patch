@@ -1,0 +1,999 @@
+From: Platinum <platinum@kortix.ai>
+Subject: [PATCH] vmm: a restore can map the snapshot's memory privately instead of copying it (restore-mmap)
+
+An ondemand restore copies the snapshot's memory-ranges into the VM's own
+guest RAM: userfaultfd serves the faults and the background prefault
+(0004/0007/0014) copies every data page, ~275 MiB for a node22 template.
+In a burst of restores of one template that copy is most of the host's
+CPU, and every clone holds its own copy of the same bytes.
+
+When the host leaves "restore-mmap" beside the clone's memory-ranges (for
+that restore only: a file beside the image it points at is ignored, so it
+never turns on for every clone), each guest RAM region maps its range of the file
+MAP_PRIVATE (copy-on-write) instead: the guest reads the page cache of the
+image, shared by every VM restored from it, and a page is copied only
+when the guest writes it. No userfaultfd, no prefault. "populate" in the
+marker also maps the image's data pages in at restore
+(MADV_POPULATE_READ over its SEEK_DATA extents, no copy). CH then logs
+"UFFD handler: prefault done in 0ms: guest RAM maps <image> privately
+(restore-mmap), nothing copied", so a host that gates snapshots and
+kills on that line reads the restore as complete, which it is.
+
+Only where nothing needs guest RAM as a shared file: vm.rs refuses it
+for a VM with virtio-fs, vhost-user (net, block, generic), VFIO, user
+devices, vDPA, hugepages, a virtio-mem hotplug region or memory zones
+with files, hugepages or hotplug; restore_mmap_layout for a table that is
+not one whole range per guest RAM region, page aligned, inside the file.
+Any refusal restores by copy, as without the marker, and is logged.
+
+Nothing may write the image through the VM:
+- the snapshot of such a VM (send()) writes each page from the guest's
+  own copy where /proc/self/pagemap says it has one (anonymous: present
+  or swapped, not file-backed), else from the image where the image has
+  data, and leaves a hole where both are holes, so a hole never pulls a
+  page into the page cache (write_private_region_sparse). The VM is
+  paused, so nothing changes under it. The dense path through the mapping
+  is used only where the file system cannot report holes;
+- the balloon's free page reporting and virtio-mem's unplug never punch a
+  region's file that was opened read-only, which the image is
+  (virtio-devices punchable_file_offset); they madvise as before;
+- vhost-user's memory table and add_memory_region refuse a privately
+  mapped region instead of handing its file to a backend that maps it
+  shared (backend_region_fd);
+- local migration (send_memory_fds) refuses a VM restored this way
+  (refuse_local_migration);
+- the new snapshot writer is used only in a VM restored this way
+  (private_snapshot_route), so a shared=off VM keeps its old path.
+The image itself must not change in place while such a VM runs: the host
+only ever removes a template and writes a new one, or punches zero pages
+into holes (which reads back the same).
+
+Measured on a local nested KVM (2 vCPU / 512 MiB node22 guest, a 512 MiB
+image with 274 MiB of data on XFS reflink=1, 50 restores at once, the
+image in page cache; restore = CH start to vm.resume answered, first
+answer = the guest's first console line after the resume, CPU = the
+whole box's busy time over the storm, divided by 50), each mode twice:
+  copy (ondemand + prefault): restore p50 169-195 ms, p90 441-495 ms;
+    first answer p50 3.6-3.7 s, p90 4.2-4.3 s; 2.0 CPU-s per restore;
+    275 MiB shmem per VM.
+  restore-mmap: restore p50 107-161 ms, p90 168-247 ms; first answer
+    p50 4.9-5.3 s, p90 5.5-5.8 s; 3.0 CPU-s per restore; 7-8 MiB anon
+    and 41 MiB of the image mapped per VM.
+  restore-mmap populate: restore p50 154-157 ms, p90 272-297 ms; first
+    answer p50 5.1 s; 3.1 CPU-s per restore.
+With the guest's real work after the restore (each guest verifies 96 MiB
+of memory and an 8 MiB file from before the snapshot, writes its own
+pattern to both and reads them back, 50 at once): copy p50 79 s, 40
+CPU-s per restore, 300 MiB shmem per VM; restore-mmap p50 253 s, 130
+CPU-s per restore, 142 MiB anon and 61 MiB of the image mapped per VM.
+Under nested KVM every first touch of a page is an EPT violation handled
+through the outer hypervisor, and a guest write to an image page here
+takes a second one plus a host copy on write that the prefault took
+earlier in bulk. The restore itself is faster and the memory shared, but
+the guest's first steps, its writes and the box's CPU are much worse in
+this environment. A private file mapping is also never backed by
+transparent huge pages, where a copied shmem guest RAM can be (thp=on
+with shmem_enabled=advise). This mode is off by default and stays off
+until it is measured on a real host.
+
+Correctness, same harness: in every run all 50 guests (and 8 more whose
+own snapshot was restored by mapping too) found their memory and file
+from before the snapshot intact, wrote and read back their own pattern
+(50 distinct), and the image's sha256 and mtime never changed; 5 per run
+were paused and resumed, then snapshotted, killed and restored from their
+own snapshot (by copy, and by mapping), each still holding its own
+pattern; a VM's own snapshot keeps holes (300-306 MiB allocated of 512).
+
+Tests: restore_mmap_requested and its populate flag (the file beside the
+clone's memory-ranges only, never one beside the image, never a symlink);
+private_memory_mapping_allowed refuses each of virtio-fs, VFIO, vDPA, a
+user device, generic vhost-user, a vhost-user net or disk, hugepages,
+virtio-mem and a zone with a file, and allows disks and a tap;
+private_snapshot_route and refuse_local_migration; in virtio-devices a
+read-only image is never punched nor given to a backend, and a writable
+guest file still is (each of these fails when its guard is removed); restore_mmap_layout takes two
+whole regions and refuses a table past the file, a virtio-mem region, a
+region in two ranges, a range that is no region and an unaligned range;
+write_private_region_sparse on a real private mapping writes the guest's
+rewritten data page, its written hole and its zeroed hole from the
+mapping, the image's data from the image, keeps the other holes, and
+leaves the image unchanged; populate_private_region maps exactly the
+data. Run by hand: cargo test -p vmm --features kvm,io_uring --lib
+memory_manager::unit_tests (31 pass), config::unit_tests::private_memory
+and -p virtio-devices --lib region_fd_tests.
+---
+diff --git a/virtio-devices/src/balloon.rs b/virtio-devices/src/balloon.rs
+index a1e6244..4708386 100644
+--- a/virtio-devices/src/balloon.rs
++++ b/virtio-devices/src/balloon.rs
+@@ -213,7 +213,10 @@ impl BalloonEpollHandler {
+             return Ok(());
+         }
+ 
+-        if let Some(f_off) = region.file_offset() {
++        // A region's file opened read-only is a snapshot image other VMs map (restore-mmap): it is never
++        // punched (crate::punchable_file_offset). madvise below drops the guest's own copies, which then
++        // read the image again.
++        if let Some(f_off) = crate::punchable_file_offset(region) {
+             // SAFETY: FFI call with valid arguments
+             let res = unsafe {
+                 libc::fallocate64(
+diff --git a/virtio-devices/src/lib.rs b/virtio-devices/src/lib.rs
+index 6ac3977..c67b4fb 100644
+--- a/virtio-devices/src/lib.rs
++++ b/virtio-devices/src/lib.rs
+@@ -60,6 +60,79 @@ pub use self::watchdog::Watchdog;
+ 
+ type GuestMemoryMmap = vm_memory::GuestMemoryMmap<AtomicBitmap>;
+ type GuestRegionMmap = vm_memory::GuestRegionMmap<AtomicBitmap>;
++
++/// Whether `f` was opened read-only (O_ACCMODE of its file status flags).
++pub(crate) fn file_opened_read_only(f: &std::fs::File) -> bool {
++    use std::os::fd::AsRawFd;
++    // SAFETY: F_GETFL on a valid, owned descriptor.
++    let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
++    flags >= 0 && (flags & libc::O_ACCMODE) == libc::O_RDONLY
++}
++
++/// The file a device may punch holes in to give a region's memory back (balloon free page
++/// reporting, virtio-mem unplug): the region's own file, unless that was opened read-only. A
++/// restore by private mapping (restore-mmap) maps the snapshot image, which every clone of it
++/// reads, opened read-only: it is never punched, and madvise alone drops the guest's copies.
++pub(crate) fn punchable_file_offset(region: &GuestRegionMmap) -> Option<&vm_memory::FileOffset> {
++    use vm_memory::GuestMemoryRegion;
++    region.file_offset().filter(|fo| !file_opened_read_only(fo.file()))
++}
++
++/// The (fd, offset) a vhost-user backend maps a region from, shared: none for a private mapping,
++/// whose file is not the guest's memory (a restore-mmap image would be written by the backend).
++pub(crate) fn backend_region_fd(region: &GuestRegionMmap) -> Option<(std::os::fd::RawFd, u64)> {
++    use std::os::fd::AsRawFd;
++    use vm_memory::GuestMemoryRegion;
++    if (region.flags() & libc::MAP_PRIVATE) == libc::MAP_PRIVATE {
++        return None;
++    }
++    region.file_offset().map(|fo| (fo.file().as_raw_fd(), fo.start()))
++}
++
++#[cfg(test)]
++mod region_fd_tests {
++    use std::io::Write;
++
++    use vm_memory::{FileOffset, GuestAddress, MmapRegion};
++
++    use super::{GuestRegionMmap, backend_region_fd, file_opened_read_only, punchable_file_offset};
++
++    fn region(file: std::fs::File, flags: i32) -> GuestRegionMmap {
++        let r = MmapRegion::build(Some(FileOffset::new(file, 0)), 1 << 20, libc::PROT_READ | libc::PROT_WRITE, flags).unwrap();
++        GuestRegionMmap::new(r, GuestAddress(0)).unwrap()
++    }
++
++    fn image() -> vmm_sys_util::tempfile::TempFile {
++        let t = vmm_sys_util::tempfile::TempFile::new().unwrap();
++        t.as_file().write_all(&vec![7u8; 1 << 20]).unwrap();
++        t
++    }
++
++    #[test]
++    fn a_read_only_image_is_never_punched_or_handed_to_a_backend() {
++        let t = image();
++        let ro = std::fs::File::open(t.as_path()).unwrap();
++        assert!(file_opened_read_only(&ro));
++        let r = region(ro, libc::MAP_PRIVATE | libc::MAP_NORESERVE);
++        assert!(punchable_file_offset(&r).is_none(), "balloon/virtio-mem would punch the image");
++        assert!(backend_region_fd(&r).is_none(), "a vhost-user backend would map the image shared");
++    }
++
++    #[test]
++    fn a_writable_guest_file_is_punched_and_shared_as_before() {
++        let t = image();
++        let rw = std::fs::OpenOptions::new().read(true).write(true).open(t.as_path()).unwrap();
++        assert!(!file_opened_read_only(&rw));
++        let r = region(rw, libc::MAP_SHARED | libc::MAP_NORESERVE);
++        assert!(punchable_file_offset(&r).is_some());
++        assert!(backend_region_fd(&r).is_some());
++        // A private mapping of a writable file (shared=off memfd): punched as before, never shared with a backend.
++        let rw2 = std::fs::OpenOptions::new().read(true).write(true).open(t.as_path()).unwrap();
++        let p = region(rw2, libc::MAP_PRIVATE | libc::MAP_NORESERVE);
++        assert!(punchable_file_offset(&p).is_some());
++        assert!(backend_region_fd(&p).is_none());
++    }
++}
+ type MmapRegion = vm_memory::MmapRegion<AtomicBitmap>;
+ 
+ const DEVICE_INIT: u32 = 0x00;
+diff --git a/virtio-devices/src/mem.rs b/virtio-devices/src/mem.rs
+index 49ff680..9b02253 100644
+--- a/virtio-devices/src/mem.rs
++++ b/virtio-devices/src/mem.rs
+@@ -794,9 +794,8 @@ impl Mem {
+             (avail_features, 0, config, false)
+         };
+ 
+-        let host_fd = region
+-            .file_offset()
+-            .map(|f_offset| f_offset.file().as_raw_fd());
++        // Never a read-only file (a restore-mmap image other VMs map): crate::punchable_file_offset.
++        let host_fd = crate::punchable_file_offset(&region).map(|f_offset| f_offset.file().as_raw_fd());
+ 
+         Ok(Mem {
+             common: VirtioCommon {
+diff --git a/virtio-devices/src/vhost_user/vu_common_ctrl.rs b/virtio-devices/src/vhost_user/vu_common_ctrl.rs
+index 23a37c3..af4f90d 100644
+--- a/virtio-devices/src/vhost_user/vu_common_ctrl.rs
++++ b/virtio-devices/src/vhost_user/vu_common_ctrl.rs
+@@ -68,8 +68,9 @@ impl VhostUserHandle {
+     pub fn update_mem_table(&mut self, mem: &GuestMemoryMmap) -> Result<()> {
+         let mut regions: Vec<VhostUserMemoryRegionInfo> = Vec::new();
+         for region in mem.iter() {
+-            let (mmap_handle, mmap_offset) = match region.file_offset() {
+-                Some(_file_offset) => (_file_offset.file().as_raw_fd(), _file_offset.start()),
++            // A backend maps the file shared: never a private mapping's (crate::backend_region_fd).
++            let (mmap_handle, mmap_offset) = match crate::backend_region_fd(region) {
++                Some(fd_off) => fd_off,
+                 None => {
+                     return Err(Error::VhostUserMemoryRegion(
+                         MmapError::InvalidGuestAddress(region.start_addr()),
+@@ -96,8 +97,8 @@ impl VhostUserHandle {
+     }
+ 
+     pub fn add_memory_region(&mut self, region: &Arc<GuestRegionMmap>) -> Result<()> {
+-        let (mmap_handle, mmap_offset) = match region.file_offset() {
+-            Some(file_offset) => (file_offset.file().as_raw_fd(), file_offset.start()),
++        let (mmap_handle, mmap_offset) = match crate::backend_region_fd(region) {
++            Some(fd_off) => fd_off,
+             None => return Err(Error::MissingRegionFd),
+         };
+ 
+diff --git a/vmm/src/config.rs b/vmm/src/config.rs
+index 00bf251..7813bd5 100644
+--- a/vmm/src/config.rs
++++ b/vmm/src/config.rs
+@@ -3582,6 +3582,33 @@ impl VmConfig {
+     }
+ }
+ 
++impl VmConfig {
++    /// Whether a restore may map the snapshot's memory privately (restore-mmap, memory_manager.rs):
++    /// nothing in the VM may need guest RAM as a shared file another process maps (virtio-fs and
++    /// vhost-user devices, vDPA, VFIO and user devices pin or share it), and the memory has no
++    /// hugepages, no virtio-mem hotplug region and no zones with files, hugepages or hotplug.
++    pub fn private_memory_mapping_allowed(&self) -> bool {
++        let empty = |n: Option<usize>| n.unwrap_or(0) == 0;
++        let vhost_user_nets = self.net.as_ref().is_some_and(|v| v.iter().any(|n| n.vhost_user));
++        let vhost_user_disks = self.disks.as_ref().is_some_and(|v| v.iter().any(|d| d.vhost_user));
++        let virtio_mem = self.memory.hotplug_method == HotplugMethod::VirtioMem
++            && self.memory.hotplug_size.is_some_and(|s| s > 0);
++        let zones_bad = self.memory.zones.as_ref().is_some_and(|z| {
++            z.iter().any(|z| z.hugepages || z.file.is_some() || z.hotplug_size.is_some_and(|s| s > 0))
++        });
++        empty(self.fs.as_ref().map(|v| v.len()))
++            && empty(self.devices.as_ref().map(|v| v.len()))
++            && empty(self.user_devices.as_ref().map(|v| v.len()))
++            && empty(self.vdpa.as_ref().map(|v| v.len()))
++            && empty(self.generic_vhost_user.as_ref().map(|v| v.len()))
++            && !vhost_user_nets
++            && !vhost_user_disks
++            && !self.memory.hugepages
++            && !virtio_mem
++            && !zones_bad
++    }
++}
++
+ impl Clone for VmConfig {
+     fn clone(&self) -> Self {
+         VmConfig {
+@@ -4798,6 +4825,85 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
+         );
+     }
+ 
++    fn bare_vm_config() -> VmConfig {
++        VmConfig {
++            cpus: CpusConfig::default(),
++            memory: MemoryConfig::default(),
++            payload: None,
++            rate_limit_groups: None,
++            disks: None,
++            rng: RngConfig::default(),
++            generic_vhost_user: None,
++            balloon: None,
++            fs: None,
++            pmem: None,
++            serial: SerialConfig::default(),
++            console: ConsoleConfig::default(),
++            #[cfg(target_arch = "x86_64")]
++            debug_console: DebugConsoleConfig::default(),
++            devices: None,
++            user_devices: None,
++            vdpa: None,
++            vsock: None,
++            #[cfg(feature = "pvmemcontrol")]
++            pvmemcontrol: None,
++            pvpanic: false,
++            iommu: false,
++            numa: None,
++            watchdog: false,
++            #[cfg(feature = "guest_debug")]
++            gdb: false,
++            pci_segments: None,
++            platform: None,
++            tpm: None,
++            preserved_fds: None,
++            net: None,
++            landlock_enable: false,
++            landlock_rules: None,
++            #[cfg(feature = "ivshmem")]
++            ivshmem: None,
++        }
++    }
++
++    /// restore-mmap's fallback list: a VM with anything that maps or pins guest RAM as a shared file is
++    /// restored by copy. Each of these must refuse, and a VM with plain RAM, disks and a tap must not.
++    #[test]
++    fn private_memory_mapping_is_refused_for_every_shared_memory_user() {
++        // VmConfig implements Drop, so each case edits a fresh bare config.
++        let with = |f: &dyn Fn(&mut VmConfig)| {
++            let mut c = bare_vm_config();
++            f(&mut c);
++            c
++        };
++        let plain = with(&|c| {
++            c.disks = Some(vec![disk_fixture()]);
++            c.net = Some(vec![net_fixture()]);
++        });
++        assert!(plain.private_memory_mapping_allowed(), "disks and a tap");
++        let refused: Vec<(&str, VmConfig)> = vec![
++            ("virtio-fs", with(&|c| c.fs = Some(vec![fs_fixture()]))),
++            ("VFIO", with(&|c| c.devices = Some(vec![device_fixture()]))),
++            ("vDPA", with(&|c| c.vdpa = Some(vec![vdpa_fixture()]))),
++            ("user device", with(&|c| c.user_devices = Some(vec![UserDeviceConfig::parse("socket=/tmp/u.sock").unwrap()]))),
++            ("generic vhost-user", with(&|c| {
++                c.generic_vhost_user = Some(vec![GenericVhostUserConfig::parse("virtio_id=26,socket=/tmp/g.sock,queue_sizes=[256]").unwrap()])
++            })),
++            ("vhost-user net", with(&|c| c.net = Some(vec![NetConfig { vhost_user: true, ..net_fixture() }]))),
++            ("vhost-user disk", with(&|c| c.disks = Some(vec![DiskConfig { vhost_user: true, ..disk_fixture() }]))),
++            ("hugepages", with(&|c| c.memory.hugepages = true)),
++            ("virtio-mem", with(&|c| {
++                c.memory.hotplug_method = HotplugMethod::VirtioMem;
++                c.memory.hotplug_size = Some(1 << 30);
++            })),
++            ("zone with a file", with(&|c| {
++                c.memory.zones = Some(vec![MemoryZoneConfig { id: "z".into(), size: 1 << 30, file: Some("/tmp/f".into()), ..Default::default() }])
++            })),
++        ];
++        for (what, c) in refused {
++            assert!(!c.private_memory_mapping_allowed(), "{what} must restore by copy");
++        }
++    }
++
+     #[test]
+     fn test_restore_config_validation() {
+         // interested in only VmConfig.net, so set rest to default values
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index 9e8f694..c49217c 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -41,7 +41,7 @@ use vm_memory::guest_memory::{Error as MmapError, FileOffset};
+ use vm_memory::mmap::MmapRegionError;
+ use vm_memory::{
+     Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemory, GuestMemoryAtomic,
+-    GuestMemoryError, GuestMemoryRegion, GuestUsize, MmapRegion,
++    GuestMemoryError, GuestMemoryRegion, GuestUsize, MemoryRegionAddress, MmapRegion,
+ };
+ use vm_migration::protocol::{MemoryRange, MemoryRangeTable};
+ use vm_migration::{
+@@ -376,6 +376,82 @@ fn parse_prefault_threads(text: &str) -> Option<usize> {
+ /// How many threads the host asks the prefault to run on (see
+ /// PREFAULT_THREADS_FILENAME): 1, as before, without the file or with one
+ /// that does not hold a number from 1 up.
++/// The host asks for a restore by private mapping of memory-ranges by creating this file
++/// beside the clone's memory-ranges, for that restore only. Each guest RAM region then maps its range of the file MAP_PRIVATE:
++/// the guest reads the host's page cache of the image, shared by every VM restored from it, and
++/// a page is copied only when the guest writes it. No userfaultfd, no prefault. The image must
++/// not change while such a VM runs: it is only ever replaced (a new file renamed over it), never
++/// written in place.
++const RESTORE_MMAP_FILENAME: &str = "restore-mmap";
++
++/// Whether the marker asks for the data pages to be mapped in at restore ("populate" in it).
++fn restore_mmap_populate_requested(file_path: &Path) -> bool {
++    std::fs::read_to_string(file_path.with_file_name(RESTORE_MMAP_FILENAME)).is_ok_and(|t| t.contains("populate"))
++}
++
++/// MADV_POPULATE_READ over the data extents of `file` (SEEK_DATA) behind a private mapping at `ptr`:
++/// the pages are mapped read-only from the page cache, nothing is copied, holes are left alone.
++fn populate_private_region(ptr: *mut u8, file: &File, file_offset: u64, len: u64) -> io::Result<u64> {
++    const MADV_POPULATE_READ: libc::c_int = 22;
++    let end = file_offset + len;
++    let mut bytes = 0;
++    let mut next = next_data_extent(file.as_fd(), file_offset, end)?;
++    while let Some((at, n)) = next {
++        // SAFETY: [at, at + n) lies inside the mapping of [file_offset, end) at ptr.
++        let ret = unsafe { libc::madvise(ptr.add((at - file_offset) as usize).cast(), n as usize, MADV_POPULATE_READ) };
++        if ret != 0 {
++            return Err(io::Error::last_os_error());
++        }
++        bytes += n;
++        next = next_data_extent(file.as_fd(), at + n, end)?;
++    }
++    Ok(bytes)
++}
++
++fn restore_mmap_requested(file_path: &Path) -> bool {
++    // Only the marker the host leaves for this restore, beside the clone's own memory-ranges: never one beside
++    // the image it points at, which would turn the mode on for every restore of that image.
++    std::fs::symlink_metadata(file_path.with_file_name(RESTORE_MMAP_FILENAME)).is_ok_and(|m| m.is_file())
++}
++
++/// Whether `data`'s memory can be restored by mapping `file_path` privately, and the file to map
++/// (memory-ranges resolved, so the mapping holds the image's own inode). Every guest RAM mapping
++/// must be ordinary RAM (no virtio-mem) covered by exactly one range of the table, page aligned,
++/// and inside the file: anything else is restored by copy, as without this.
++fn restore_mmap_layout(file_path: &Path, data: &MemoryManagerSnapshotData) -> Result<PathBuf, String> {
++    let path = std::fs::canonicalize(file_path).map_err(|e| format!("{}: {e}", file_path.display()))?;
++    let len = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.len();
++    let page = 4096u64;
++    let mut cursor = 0u64;
++    let mut by_gpa = HashMap::new();
++    for r in data.memory_ranges.regions() {
++        if r.gpa % page != 0 || r.length % page != 0 {
++            return Err(format!("range at {:#x} is not page aligned", r.gpa));
++        }
++        by_gpa.insert(r.gpa, (cursor, r.length));
++        cursor += r.length;
++    }
++    if cursor > len {
++        return Err(format!("{} holds {len} bytes, the table {cursor}", path.display()));
++    }
++    if data.guest_ram_mappings.is_empty() {
++        return Err("no guest RAM mappings".into());
++    }
++    for m in &data.guest_ram_mappings {
++        if m.virtio_mem {
++            return Err("a virtio-mem region".into());
++        }
++        match by_gpa.get(&m.gpa) {
++            Some(&(_, length)) if length == m.size => {}
++            _ => return Err(format!("the region at {:#x} is not one whole range of the table", m.gpa)),
++        }
++    }
++    if by_gpa.len() != data.guest_ram_mappings.len() {
++        return Err("the table has ranges that are not guest RAM regions".into());
++    }
++    Ok(path)
++}
++
+ fn prefault_threads_requested(file_path: &Path) -> usize {
+     let read = |p: &Path| std::fs::read_to_string(p.with_file_name(PREFAULT_THREADS_FILENAME));
+     let text = match read(file_path) {
+@@ -687,6 +763,8 @@ pub struct MemoryManager {
+     // slots that the mapping is created in.
+     guest_ram_mappings: Vec<GuestRamMapping>,
+     uffd_handler: Option<UffdHandler>,
++    /// Guest RAM maps a snapshot image MAP_PRIVATE (restore-mmap).
++    restored_by_private_mapping: bool,
+     // The guest's wake-up pages from its last on-demand restore (HOT_FILENAME),
+     // written by send() into the next snapshot.
+     uffd_hot_pages: Arc<Mutex<Vec<u64>>>,
+@@ -1193,9 +1271,28 @@ impl MemoryManager {
+         prefault: Option<bool>,
+         mut existing_memory_files: HashMap<u32, File>,
+         thp: bool,
++        private_backing: Option<(&Path, &MemoryRangeTable)>,
+     ) -> Result<(Vec<Arc<GuestRegionMmap>>, MemoryZones), Error> {
+         let mut memory_regions = Vec::new();
+         let mut memory_zones = HashMap::new();
++        // Restore by private mapping: each region maps its own range of the snapshot file
++        // MAP_PRIVATE (copy-on-write), read-only on the host side. restore_mmap_layout has
++        // already checked that every mapping is one whole range and lies inside the file.
++        let private_offsets: HashMap<u64, u64> = match private_backing {
++            Some((_, ranges)) => {
++                let mut cursor = 0u64;
++                ranges
++                    .regions()
++                    .iter()
++                    .map(|r| {
++                        let at = (r.gpa, cursor);
++                        cursor += r.length;
++                        at
++                    })
++                    .collect()
++            }
++            None => HashMap::new(),
++        };
+ 
+         for zone_config in zones_config {
+             let zone_page_size = memory_zone_get_align_size(zone_config)?;
+@@ -1213,6 +1310,29 @@ impl MemoryManager {
+         for guest_ram_mapping in guest_ram_mappings {
+             for zone_config in zones_config {
+                 if guest_ram_mapping.zone_id == zone_config.id {
++                    if let Some((path, _)) = private_backing {
++                        let offset = *private_offsets
++                            .get(&guest_ram_mapping.gpa)
++                            .ok_or(Error::InvalidMemoryParameters)?;
++                        let region = MemoryManager::create_ram_region(
++                            &Some(path.to_path_buf()),
++                            offset,
++                            GuestAddress(guest_ram_mapping.gpa),
++                            guest_ram_mapping.size as usize,
++                            false,
++                            false,
++                            false,
++                            None,
++                            zone_config.host_numa_node,
++                            None,
++                            thp,
++                        )?;
++                        memory_regions.push(Arc::clone(&region));
++                        if let Some(memory_zone) = memory_zones.get_mut(&guest_ram_mapping.zone_id) {
++                            memory_zone.regions.push(region);
++                        }
++                        continue;
++                    }
+                     let region = MemoryManager::create_ram_region(
+                         if guest_ram_mapping.virtio_mem {
+                             &None
+@@ -2791,6 +2911,9 @@ impl MemoryManager {
+                 prefault,
+                 existing_memory_files,
+                 config.thp,
++                data.restore_backing
++                    .as_deref()
++                    .map(|p| (p, &data.memory_ranges)),
+             )?;
+             let guest_memory =
+                 GuestMemoryMmap::from_arc_regions(regions).map_err(Error::GuestRegionCollection)?;
+@@ -2987,6 +3110,7 @@ impl MemoryManager {
+             memory_zones,
+             guest_ram_mappings: Vec::new(),
+             uffd_handler: None,
++            restored_by_private_mapping: false,
+             uffd_hot_pages: Arc::new(Mutex::new(Vec::new())),
+             acpi_address,
+             log_dirty: dynamic, // Cannot log dirty pages on a TD
+@@ -3011,6 +3135,7 @@ impl MemoryManager {
+         memory_restore_mode: MemoryRestoreMode,
+         phys_bits: u8,
+         exit_evt: &EventFd,
++        private_mapping_allowed: bool,
+     ) -> Result<Arc<Mutex<MemoryManager>>, Error> {
+         if let Some(source_url) = source_url {
+             let mut memory_file_path = url_to_path(source_url).map_err(Error::Restore)?;
+@@ -3019,6 +3144,61 @@ impl MemoryManager {
+             let mem_snapshot: MemoryManagerSnapshotData =
+                 snapshot.to_state().map_err(Error::Restore)?;
+ 
++            if memory_restore_mode == MemoryRestoreMode::OnDemand
++                && restore_mmap_requested(&memory_file_path)
++            {
++                let layout = if private_mapping_allowed {
++                    restore_mmap_layout(&memory_file_path, &mem_snapshot)
++                } else {
++                    Err("the VM has a device that needs shared guest memory (vhost-user, VFIO, vDPA, virtio-mem, hugepages)".to_string())
++                };
++                match layout {
++                    Ok(path) => {
++                        let t = std::time::Instant::now();
++                        let mut data = mem_snapshot.clone();
++                        data.restore_backing = Some(path.clone());
++                        let mm = MemoryManager::new(
++                            vm,
++                            config,
++                            Some(false),
++                            phys_bits,
++                            #[cfg(feature = "tdx")]
++                            false,
++                            Some(&data),
++                            Default::default(),
++                        )?;
++                        mm.lock().unwrap().restored_by_private_mapping = true;
++                        // "populate" in the marker: map the image's data pages into this process's page tables now
++                        // (MADV_POPULATE_READ, no copy), so a guest read of them takes no host page fault.
++                        if restore_mmap_populate_requested(&memory_file_path) {
++                            let tp = std::time::Instant::now();
++                            let mut bytes = 0u64;
++                            let mm_l = mm.lock().unwrap();
++                            for region in mm_l.guest_memory.memory().iter() {
++                                if (region.flags() & libc::MAP_PRIVATE) == libc::MAP_PRIVATE
++                                    && let Some(fo) = region.file_offset()
++                                {
++                                    match populate_private_region(region.as_ptr(), fo.file(), fo.start(), region.len()) {
++                                        Ok(b) => bytes += b,
++                                        Err(e) => warn!("{RESTORE_MMAP_FILENAME}: populate stopped: {e}"),
++                                    }
++                                }
++                            }
++                            info!("{RESTORE_MMAP_FILENAME}: populated {} MiB of the image's data in {}ms", bytes >> 20, tp.elapsed().as_millis());
++                        }
++                        // Nothing is left to fault in: the agent's snapshot and kill gates wait for this line
++                        // ("prefault done"), and a snapshot taken from now on reads the mapping (send()).
++                        info!(
++                            "UFFD handler: prefault done in {}ms: guest RAM maps {} privately (restore-mmap), nothing copied",
++                            t.elapsed().as_millis(),
++                            path.display()
++                        );
++                        return Ok(mm);
++                    }
++                    Err(why) => warn!("{RESTORE_MMAP_FILENAME} asked for, restoring by copy instead: {why}"),
++                }
++            }
++
+             let mm = MemoryManager::new(
+                 vm,
+                 config,
+@@ -3826,6 +4006,7 @@ impl MemoryManager {
+ 
+     pub fn snapshot_data(&self) -> MemoryManagerSnapshotData {
+         MemoryManagerSnapshotData {
++            restore_backing: None,
+             memory_ranges: self.snapshot_memory_ranges.clone(),
+             guest_ram_mappings: self.guest_ram_mappings.clone(),
+             start_of_device_area: self.start_of_device_area.0,
+@@ -3839,6 +4020,12 @@ impl MemoryManager {
+         }
+     }
+ 
++    /// Whether a guest RAM region maps a file privately (a restore by private mapping): its file is a
++    /// snapshot image shared with other VMs, which nothing may write or hand out.
++    pub fn has_private_file_regions(&self) -> bool {
++        self.restored_by_private_mapping
++    }
++
+     pub fn memory_slot_fds(&self) -> HashMap<u32, RawFd> {
+         let mut memory_slot_fds = HashMap::new();
+         for guest_ram_mapping in &self.guest_ram_mappings {
+@@ -4284,6 +4471,10 @@ impl Drop for MemoryManager {
+ 
+ #[derive(Clone, Serialize, Deserialize)]
+ pub struct MemoryManagerSnapshotData {
++    /// Set only on a restore by private mapping (restore_mmap_layout): the snapshot's
++    /// memory-ranges file, which each guest RAM region then maps MAP_PRIVATE. Never saved.
++    #[serde(skip)]
++    restore_backing: Option<PathBuf>,
+     memory_ranges: MemoryRangeTable,
+     guest_ram_mappings: Vec<GuestRamMapping>,
+     start_of_device_area: u64,
+@@ -4326,6 +4517,118 @@ impl Snapshottable for MemoryManager {
+ /// caller. Returns `Ok(true)` if the region was written sparsely, or
+ /// `Ok(false)` if `SEEK_HOLE` is unsupported on the source fd (caller
+ /// should fall back to dense write).
++/// Write `len` bytes of a MAP_PRIVATE mapping of `backing` (at `ptr`, mapping `backing_offset`)
++/// to `dst` at `dst_offset`, sparse. A page the process has its own copy of (anonymous in
++/// /proc/self/pagemap: present or swapped, not file-backed) is written from the mapping; any
++/// other page still reads the file, so it is copied from the file where the file has data and
++/// left a hole where it has none. Nothing is read through the mapping that the guest did not
++/// write, so a hole never pulls a page into the page cache. Returns false (the caller writes
++/// densely) when the file system cannot tell holes or pagemap cannot be read. The VM is paused.
++/// Whether a region's snapshot is written by write_private_region_sparse: only in a VM restored by
++/// private mapping, for a region that maps a file MAP_PRIVATE (the image). Every other region takes the
++/// paths it took before (the shared file's sparse copy, or the dense copy through the mapping).
++fn private_snapshot_route(restored_by_private_mapping: bool, flags: i32, has_file: bool) -> bool {
++    restored_by_private_mapping && has_file && (flags & libc::MAP_PRIVATE) == libc::MAP_PRIVATE && (flags & libc::MAP_SHARED) == 0
++}
++
++/// Local migration hands each guest RAM file to the receiver, which maps it shared: never the image of a
++/// VM restored by private mapping (other VMs map it, and the receiver would write it).
++pub(crate) fn refuse_local_migration(restored_by_private_mapping: bool) -> Result<(), String> {
++    if restored_by_private_mapping {
++        return Err("local migration of a VM restored by private mapping (restore-mmap) is not supported".into());
++    }
++    Ok(())
++}
++
++fn write_private_region_sparse(
++    ptr: *const u8,
++    backing: &File,
++    backing_offset: u64,
++    dst: &File,
++    dst_offset: u64,
++    len: u64,
++) -> io::Result<bool> {
++    const PAGE: u64 = 4096;
++    const WINDOW: u64 = 512; // pages of pagemap read at once (2 MiB)
++    if (ptr as u64) % PAGE != 0 || backing_offset % PAGE != 0 || len % PAGE != 0 {
++        return Ok(false);
++    }
++    let end = backing_offset + len;
++    // The file's data extents over the range; a file system without SEEK_DATA takes the dense path.
++    let mut extents = Vec::new();
++    let mut next = match next_data_extent(backing.as_fd(), backing_offset, end) {
++        Ok(n) => n,
++        Err(_) => return Ok(false),
++    };
++    while let Some((at, n)) = next {
++        extents.push((at - backing_offset, at - backing_offset + n));
++        next = next_data_extent(backing.as_fd(), at + n, end)?;
++    }
++    let pagemap = match File::open("/proc/self/pagemap") {
++        Ok(f) => f,
++        Err(_) => return Ok(false),
++    };
++    let mut ext = 0usize; // first extent that may still hold the next page (pages go in order)
++    let mut kinds = vec![0u8; WINDOW as usize];
++    let mut entries = vec![0u8; (WINDOW * 8) as usize];
++    let mut buf = vec![0u8; (WINDOW * PAGE) as usize];
++    let pages = len / PAGE;
++    let mut p = 0u64;
++    while p < pages {
++        let n = WINDOW.min(pages - p);
++        let vpage = (ptr as u64) / PAGE + p;
++        let got = pagemap.read_at(&mut entries[..(n * 8) as usize], vpage * 8)?;
++        if got != (n * 8) as usize {
++            return Ok(false);
++        }
++        // Each page's source: 0 a hole, 1 the file, 2 the mapping (the guest's own copy).
++        for i in 0..n {
++            let e = u64::from_le_bytes(entries[(i * 8) as usize..(i * 8 + 8) as usize].try_into().unwrap());
++            let present = e >> 63 & 1 == 1;
++            let swapped = e >> 62 & 1 == 1;
++            let file_or_shared = e >> 61 & 1 == 1;
++            let off = (p + i) * PAGE;
++            while ext < extents.len() && extents[ext].1 <= off {
++                ext += 1;
++            }
++            kinds[i as usize] = if (present && !file_or_shared) || swapped {
++                2
++            } else if ext < extents.len() && extents[ext].0 <= off {
++                1
++            } else {
++                0
++            };
++        }
++        let mut i = 0u64;
++        while i < n {
++            let kind = kinds[i as usize];
++            let mut j = i + 1;
++            while j < n && kinds[j as usize] == kind {
++                j += 1;
++            }
++            let off = (p + i) * PAGE;
++            let bytes = ((j - i) * PAGE) as usize;
++            match kind {
++                2 => {
++                    // SAFETY: the range is inside the guest RAM mapping the caller passed, and the
++                    // VM is paused, so these pages are not changing under the read.
++                    let src = unsafe { std::slice::from_raw_parts(ptr.add(off as usize), bytes) };
++                    dst.write_all_at(src, dst_offset + off)?;
++                }
++                1 => {
++                    let b = &mut buf[..bytes];
++                    backing.read_exact_at(b, backing_offset + off)?;
++                    dst.write_all_at(b, dst_offset + off)?;
++                }
++                _ => {}
++            }
++            i = j;
++        }
++        p += n;
++    }
++    Ok(true)
++}
++
+ fn write_region_sparse(
+     src: &File,
+     src_offset: u64,
+@@ -4430,6 +4733,29 @@ impl Transportable for MemoryManager {
+         for range in self.snapshot_memory_ranges.regions() {
+             let mut wrote_sparse = false;
+             if sparse_layout
++                && let Some(region) = guest_memory.find_region(GuestAddress(range.gpa))
++                && private_snapshot_route(self.restored_by_private_mapping, region.flags(), region.file_offset().is_some())
++                && let Some(file_offset) = region.file_offset()
++            {
++                // A region restored by private mapping (restore_mmap_layout): each page is the
++                // guest's own copy where it wrote, else the image's byte. Holes stay holes.
++                let in_region = range
++                    .gpa
++                    .checked_sub(region.start_addr().raw_value())
++                    .expect("range outside its region");
++                let ptr = region
++                    .get_host_address(MemoryRegionAddress(in_region))
++                    .map_err(|e| MigratableError::MigrateSend(anyhow!("{e:?}")))?;
++                wrote_sparse = write_private_region_sparse(
++                    ptr as *const u8,
++                    file_offset.file(),
++                    file_offset.start() + in_region,
++                    &memory_file,
++                    file_cursor,
++                    range.length,
++                )
++                .map_err(|e| MigratableError::MigrateSend(e.into()))?;
++            } else if sparse_layout
+                 && let Some(region) = guest_memory.find_region(GuestAddress(range.gpa))
+                 && (region.flags() & libc::MAP_SHARED) == libc::MAP_SHARED
+                 && let Some(file_offset) = region.file_offset()
+@@ -5513,4 +5839,155 @@ mod unit_tests {
+         assert!(restored[4096 * 26..4096 * 30].iter().all(|&b| b == 0xBB));
+         assert!(restored[4096 * 30..].iter().all(|&b| b == 0));
+     }
++
++    fn snapshot_data_with(ranges: &[(u64, u64)], mappings: &[(u64, u64, bool)]) -> super::MemoryManagerSnapshotData {
++        let mut table = super::MemoryRangeTable::default();
++        for &(gpa, length) in ranges {
++            table.push(super::MemoryRange { gpa, length });
++        }
++        super::MemoryManagerSnapshotData {
++            restore_backing: None,
++            memory_ranges: table,
++            guest_ram_mappings: mappings
++                .iter()
++                .enumerate()
++                .map(|(i, &(gpa, size, virtio_mem))| super::GuestRamMapping {
++                    slot: i as u32,
++                    gpa,
++                    size,
++                    zone_id: "mem0".into(),
++                    virtio_mem,
++                    file_offset: 0,
++                })
++                .collect(),
++            start_of_device_area: 0,
++            boot_ram: 0,
++            current_ram: 0,
++            arch_mem_regions: Vec::new(),
++            hotplug_slots: Vec::new(),
++            next_memory_slot: 0,
++            selected_slot: 0,
++            next_hotplug_slot: 0,
++        }
++    }
++
++    #[test]
++    fn restore_mmap_is_asked_for_by_a_file_beside_memory_ranges() {
++        use super::{RESTORE_MMAP_FILENAME, restore_mmap_populate_requested, restore_mmap_requested};
++        let dir = std::env::temp_dir().join(format!("pt-rmmap-ask-{}", std::process::id()));
++        let (image, clone) = (dir.join("image"), dir.join("clone"));
++        std::fs::create_dir_all(&image).unwrap();
++        std::fs::create_dir_all(&clone).unwrap();
++        std::fs::write(image.join("memory-ranges"), b"x").unwrap();
++        std::os::unix::fs::symlink(image.join("memory-ranges"), clone.join("memory-ranges")).unwrap();
++        let ranges = clone.join("memory-ranges");
++        assert!(!restore_mmap_requested(&ranges), "off unless asked");
++        std::fs::write(clone.join(RESTORE_MMAP_FILENAME), b"").unwrap();
++        assert!(restore_mmap_requested(&ranges) && !restore_mmap_populate_requested(&ranges));
++        std::fs::write(clone.join(RESTORE_MMAP_FILENAME), b"populate\n").unwrap();
++        assert!(restore_mmap_populate_requested(&ranges));
++        std::fs::remove_file(clone.join(RESTORE_MMAP_FILENAME)).unwrap();
++        std::fs::write(image.join(RESTORE_MMAP_FILENAME), b"populate").unwrap();
++        assert!(!restore_mmap_requested(&ranges), "a file beside the image never turns it on for every clone");
++        assert!(!restore_mmap_populate_requested(&ranges));
++        std::os::unix::fs::symlink(image.join(RESTORE_MMAP_FILENAME), clone.join(RESTORE_MMAP_FILENAME)).unwrap();
++        assert!(!restore_mmap_requested(&ranges), "a symlink is not the host's marker");
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++
++    /// The snapshot writer for private regions is used only in a VM restored by private mapping, only for a
++    /// region that maps a file privately; local migration refuses such a VM.
++    #[test]
++    fn private_snapshot_route_and_local_migration_refusal() {
++        use super::{private_snapshot_route, refuse_local_migration};
++        let private = libc::MAP_PRIVATE | libc::MAP_NORESERVE;
++        let shared = libc::MAP_SHARED | libc::MAP_NORESERVE;
++        assert!(private_snapshot_route(true, private, true));
++        assert!(!private_snapshot_route(false, private, true), "a shared=off VM keeps its old path");
++        assert!(!private_snapshot_route(true, shared, true));
++        assert!(!private_snapshot_route(true, private, false));
++        assert!(refuse_local_migration(true).is_err());
++        assert!(refuse_local_migration(false).is_ok());
++    }
++
++    #[test]
++    fn restore_mmap_layout_takes_whole_regions_inside_the_file_only() {
++        use super::restore_mmap_layout;
++        let tmp = tempfile::NamedTempFile::new().unwrap();
++        let g = 1u64 << 30;
++        tmp.as_file().set_len(4 * g).unwrap();
++        let p = tmp.path();
++        let two = snapshot_data_with(&[(0, 3 * g), (4 * g, g)], &[(0, 3 * g, false), (4 * g, g, false)]);
++        assert_eq!(restore_mmap_layout(p, &two).unwrap(), std::fs::canonicalize(p).unwrap());
++        let short = snapshot_data_with(&[(0, 3 * g), (4 * g, 2 * g)], &[(0, 3 * g, false), (4 * g, 2 * g, false)]);
++        assert!(restore_mmap_layout(p, &short).unwrap_err().contains("holds"), "a table past the file's end");
++        let vmem = snapshot_data_with(&[(0, g)], &[(0, g, false), (4 * g, g, true)]);
++        assert!(restore_mmap_layout(p, &vmem).unwrap_err().contains("virtio-mem"));
++        let split = snapshot_data_with(&[(0, g), (g, g)], &[(0, 2 * g, false)]);
++        assert!(restore_mmap_layout(p, &split).is_err(), "a region in two ranges");
++        let extra = snapshot_data_with(&[(0, g), (2 * g, g)], &[(0, g, false)]);
++        assert!(restore_mmap_layout(p, &extra).is_err(), "a range that is no region");
++        let odd = snapshot_data_with(&[(0, g + 512)], &[(0, g + 512, false)]);
++        assert!(restore_mmap_layout(p, &odd).is_err(), "not page aligned");
++    }
++
++    /// The snapshot of a privately mapped region: the guest's own pages from the mapping, the
++    /// image's data from the image, holes where both are holes; the image never changes.
++    #[test]
++    fn private_region_snapshot_keeps_guest_pages_image_data_and_holes() {
++        use super::{next_data_extent, populate_private_region, write_private_region_sparse};
++        const P: usize = 4096;
++        let pages = 32usize;
++        let img = tempfile::NamedTempFile::new().unwrap();
++        let f = img.as_file();
++        f.set_len((pages * P + 8 * P) as u64).unwrap();
++        // The region starts 8 pages into the image; its pages 0-7 and 16-23 have data.
++        let base = 8 * P;
++        for pg in (0..8).chain(16..24) {
++            f.write_all_at(&vec![b'A' + pg as u8; P], (base + pg * P) as u64).unwrap();
++        }
++        let before = std::fs::read(img.path()).unwrap();
++        let file = std::fs::File::open(img.path()).unwrap();
++        // SAFETY: a fresh private, writable mapping of a file we own.
++        let ptr = unsafe {
++            libc::mmap(std::ptr::null_mut(), pages * P, libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_PRIVATE | libc::MAP_NORESERVE, file.as_raw_fd(), base as libc::off_t)
++        } as *mut u8;
++        assert_ne!(ptr as *mut libc::c_void, libc::MAP_FAILED);
++        assert_eq!(populate_private_region(ptr, &file, base as u64, (pages * P) as u64).unwrap(), (16 * P) as u64);
++        // SAFETY: inside the mapping.
++        unsafe {
++            std::ptr::write_bytes(ptr.add(2 * P), b'W', P); // a data page the guest rewrote
++            std::ptr::write_bytes(ptr.add(9 * P), b'X', P); // a hole the guest wrote
++            std::ptr::write_bytes(ptr.add(26 * P), 0, P); // a hole the guest wrote zeroes to
++            let _ = std::ptr::read_volatile(ptr.add(17 * P)); // a data page only read
++        }
++        let dst = tempfile::NamedTempFile::new().unwrap();
++        dst.as_file().set_len((pages * P) as u64).unwrap();
++        assert!(write_private_region_sparse(ptr, &file, base as u64, dst.as_file(), 0, (pages * P) as u64).unwrap());
++        let got = std::fs::read(dst.path()).unwrap();
++        // SAFETY: the whole mapping.
++        let mapped = unsafe { std::slice::from_raw_parts(ptr, pages * P) };
++        assert!(got == mapped, "the snapshot holds what the guest sees");
++        // Holes: pages 8, 10-15 (image holes, never written) and 24-25, 27-31 stay holes.
++        let fd = dst.as_file().as_fd();
++        let data: Vec<(u64, u64)> = {
++            let mut v = vec![];
++            let mut next = next_data_extent(fd, 0, (pages * P) as u64).unwrap();
++            while let Some((a, n)) = next {
++                v.push((a / P as u64, (a + n) / P as u64));
++                next = next_data_extent(fd, a + n, (pages * P) as u64).unwrap();
++            }
++            v
++        };
++        let is_data = |pg: u64| data.iter().any(|&(a, b)| pg >= a && pg < b);
++        for pg in 0..pages as u64 {
++            let want = pg < 8 || pg == 9 || (16..24).contains(&pg) || pg == 26;
++            assert_eq!(is_data(pg), want, "page {pg}: data extents {data:?}");
++        }
++        assert!(std::fs::read(img.path()).unwrap() == before, "the image is unchanged");
++        // SAFETY: the mapping made above.
++        unsafe { libc::munmap(ptr.cast(), pages * P) };
++    }
++
+ }
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index 1c3baf8..5c1fffd 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -542,6 +542,8 @@ pub struct Vm {
+     load_payload_handle: Option<thread::JoinHandle<Result<EntryPoint>>>,
+ }
+ 
++
++
+ impl Vm {
+     pub const HANDLED_SIGNALS: [i32; 1] = [SIGWINCH];
+ 
+@@ -1384,6 +1386,7 @@ impl Vm {
+ 
+         let memory_manager =
+             if let Some(snapshot) = snapshot_from_id(snapshot, MEMORY_MANAGER_SNAPSHOT_ID) {
++                let private_mapping_allowed = vm_config.lock().unwrap().private_memory_mapping_allowed();
+                 MemoryManager::new_from_snapshot(
+                     snapshot,
+                     vm.clone(),
+@@ -1393,6 +1396,7 @@ impl Vm {
+                     memory_restore_mode.unwrap_or_default(),
+                     phys_bits,
+                     &exit_evt,
++                    private_mapping_allowed,
+                 )
+                 .map_err(Error::MemoryManager)?
+             } else {
+@@ -3035,6 +3039,9 @@ impl Vm {
+         &mut self,
+         socket: &mut UnixStream,
+     ) -> std::result::Result<(), MigratableError> {
++        // A region restored by private mapping is a snapshot image the receiver would map shared and write.
++        crate::memory_manager::refuse_local_migration(self.memory_manager.lock().unwrap().has_private_file_regions())
++            .map_err(|e| MigratableError::MigrateSend(anyhow!(e)))?;
+         for (slot, fd) in self
+             .memory_manager
+             .lock()

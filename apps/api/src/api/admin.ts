@@ -667,6 +667,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ pid: process.pid, ...dbWakeSnapshot() });
   })
 
+  // GET /internal/admin/snapshot-resolve — whether this colour holds the region
+  // lease, whether its follower loop resolves warm snapshots
+  // (flags.snapshot_resolve_followers, seedBaker.ts) and how many configs it holds.
+  // Counts only: a stateful config carries its template's capture env.
+  .get('/snapshot-resolve', async (c) => {
+    const [{ snapshotResolveStatus }, { regionLeader }] = await Promise.all([import('../seedBaker'), import('../leader')]);
+    return c.json({ pid: process.pid, ...snapshotResolveStatus(regionLeader.isLeader()) });
+  })
+
   .get('/commands.json', async (c) => {
     const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 500);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);

@@ -59,7 +59,7 @@ import {
 } from '../orgSecrets/lease';
 import { KeyEvents, recordKeyEvents } from '../orgSecrets/keyFailover';
 import { egressPayload } from './network';
-import { armWork, waitsDisabled, wakeHost } from '../commandWake';
+import { armWork, markAnswered, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
@@ -2700,7 +2700,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           for (const e of body.chStuckExits) {
             if (prev.has(e.pid)) continue;
             recordHostEvent({
-              hostId: id, sandboxId: e.sandboxId, kind: 'ch_stuck_exit', severity: 'error',
+              // Non-paging on first report: vold's orphan reaper usually frees
+              // the held I/O within a minute, and alert-cron pages only once a
+              // stuck exit stays past CH_STUCK_EXIT_CRIT_MIN (KRTX-6012).
+              hostId: id, sandboxId: e.sandboxId, kind: 'ch_stuck_exit', severity: 'warn',
               message: `cloud-hypervisor pid ${e.pid} has not exited since ${e.since} (${e.threadsInD} threads in D, wchan ${e.wchan}); its box starts elsewhere`,
               context: e, dedupeWithinMinutes: 24 * 60,
             });
@@ -3476,6 +3479,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       rootDiskDirect: cfgBool(K.ROOT_DISK_DIRECT),
       // flags.net_locks_create_first: VM starts go ahead of queued TAP teardowns on the host's network locks.
       netLocksCreateFirst: cfgBool(K.NET_LOCKS_CREATE_FIRST),
+      // flags.restore_attach_fast: a restore's relay firewall check reads the ruleset once, and its bridge join is native rtnetlink.
+      restoreAttachFast: cfgBool(K.RESTORE_ATTACH_FAST),
+      // flags.l2_bind_group_commit: queued VM starts commit their TAP bindings in one nftables transaction per round.
+      l2BindGroupCommit: cfgBool(K.L2_BIND_GROUP_COMMIT),
+      // flags.meter_bind_group_commit: queued VM starts create their egress meter bindings in one nftables transaction per round.
+      meterBindGroupCommit: cfgBool(K.METER_BIND_GROUP_COMMIT),
       // flags.guest_tmp_no_flush: a guest's /tmp (an ephemeral loop-backed ext4) skips device flushes on fsync.
       guestTmpNoFlush: cfgBool(K.GUEST_TMP_NO_FLUSH),
       // flags.restore_net_fast_verify: a warm fork's IP verify probes for the new address and its link settle starts at the reconfigure.
@@ -3611,6 +3620,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // in-process, so a command enqueued by the other blue-green colour never signals
           // us. The timeout IS the correctness backstop; the wakeup is only the fast path.
           const out = c.req.raw.signal?.aborted ? [] : await claim();
+          // The agent asks again the moment this answer lands: count it as polling
+          // from now (the claim above can take a while), not from when the wait ended.
+          if (!c.req.raw.signal?.aborted) markAnswered(id);
           controller.enqueue(new TextEncoder().encode(answer(out as any[], true)));
         } catch {
           // Any failure mid-wait yields an empty batch rather than a torn body: the agent
@@ -4100,11 +4112,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await flushReapedResidual([dead as ReapedRow], 'synthetic CH-death');
         await releaseCapacity(hostId, dead.cpu, dead.ram_mb, dead.disk_gb, dead.gpus ?? 0).catch(() => {});
         const { recordHostEvent } = await import('../hostEvents');
+        // A clean exit status 0 means the guest powered itself off; release
+        // and failed-start stay the same, but it is not a crash to page on.
+        const cleanExit = body.result?.cleanExit === true;
         recordHostEvent({
           hostId,
           sandboxId: u.sandboxId,
           kind: 'ch_died',
-          severity: 'error',
+          severity: cleanExit ? 'warn' : 'error',
           message: u.errorMessage ?? 'CH process exited unexpectedly',
           // Only this synthetic report uses chExit. Other command results,
           // old agents and malformed optional evidence keep the old context.

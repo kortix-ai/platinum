@@ -1471,3 +1471,43 @@ def admin_runners_images(ctx):
     status, ov2, _ = _req(ctx, "GET", f"{base}/images.json", token=admin)
     if status != 200 or len(ov2.get("requests", [])) > pending:
         raise Fail("a refused request queued a rebuild")
+
+
+@check("runners.job_log_tail", "meta", kind="correctness", cost="light")
+def runners_job_log_tail(ctx):
+    """A finished job's log says which part of it an answer holds, and ?tail=1 holds its last line. Where Runners is
+    off (the load lane: 503 runners_unconfigured) the log route, ?tail included, answers the same refusal as every
+    runner route: the new parameter is read behind the switch, never past it."""
+    code, b, _ = ctx.req("GET", "/v1/runners/runs?view=jobs&range=7d&limit=50")
+    if _switched_off(code, b) or (code == 503 and b.get("code") == "runners_unconfigured"):
+        off = (code, b.get("code"))
+        for q in ("?tail=1", "?tail=yes", ""):
+            lcode, lb, _ = ctx.req("GET", f"/v1/runners/jobs/1/logs{q}")
+            got = (lcode, lb.get("code") if isinstance(lb, dict) else None)
+            if got != off:
+                raise Fail(f"Runners is off ({off[0]} {off[1]}) but GET /v1/runners/jobs/1/logs{q} -> {got[0]} {got[1]}")
+        ctx.metric("runner_log_route_off", 1)
+        ctx.note(f"Runners is off on this target ({off[0]} {off[1]}): the job log route, ?tail included, answers the same")
+        return
+    if code != 200:
+        raise Fail(f"GET /v1/runners/runs -> {code}: {str(b)[:200]}")
+    code, r, _ = ctx.req("GET", "/v1/runners/jobs/1/logs?tail=yes")
+    if (code, r.get("code")) != (400, "bad_request"):
+        raise Fail(f"?tail=yes is not refused: {code} {r.get('code')}")
+    for job in [r for r in b["rows"] if r["state"] in ("ok", "fail")][:10]:
+        path = f"/v1/runners/jobs/{job['id']}/logs"
+        code, head, _ = ctx.req("GET", path)
+        if code in (404, 409, 410):
+            continue   # GitHub has no log of this job any more, or its repository was unlinked
+        tcode, tail, _ = ctx.req("GET", path + "?tail=1")
+        if (code, tcode) != (200, 200):
+            raise Fail(f"GET {path} -> {code}, with ?tail=1 {tcode}: {head.get('code')}, {tail.get('code')}")
+        want = ("head", "tail") if head["truncated"] else ("all", "all")
+        if (head.get("kept"), tail.get("kept")) != want or tail["truncated"] != head["truncated"]:
+            raise Fail(f"job {job['id']}: kept is {head.get('kept')} and {tail.get('kept')}, want {want}")
+        if not head["truncated"] and head["text"] != tail["text"]:
+            raise Fail(f"job {job['id']}: a whole log differs with ?tail=1")
+        ctx.metric("runner_log_kept", tail["kept"])
+        ctx.metric("runner_log_bytes", tail["bytes"])   # never the log's own text
+        return
+    ctx.note("no finished job with a log in the last 7 days")

@@ -12,6 +12,8 @@ import * as dbClient from './db/client';
 import { db } from './db/client';
 import { STATUS_DB_MAX } from './db/poolSize';
 import { onRequestPool } from './db/lane';
+import { requestScope } from './db/backgroundStatements';
+import { isDatabaseUnavailableError } from './dbErrors';
 import { sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { hostHealthGate, ramAllocRatioSql } from './scheduler';
@@ -50,7 +52,15 @@ export const COUNTED_HOST = sql`state NOT IN ('gone', 'installing', 'verifying')
  *  that were not ready. Logged and alerted by the sampler, never served (the public page must not
  *  leak fleet inventory). */
 export type StatusDiag = { apiMs?: number; apiRecheckMs?: number; notReady?: { id: string; state: string; heartbeatAgeS: number | null }[];
-  computeFirst?: Fleet };
+  computeFirst?: Fleet;
+  /** A slow first probe's twin on the status page's own pool, sent beside the re-check: a request pool waiting
+   *  for a connection is slow there and fast here; a stalled database or network is slow on both. */
+  apiStatusPoolMs?: number;
+  /** The largest event-loop delay since the previous sample (loopLagMonitor): a blocked loop delays every probe. */
+  loopLagMs?: number;
+  /** With db.stall_overflow on and the request pool slow or failing: a SELECT 1 sent the way a request's statement
+   *  goes now (the stall overflow while the pool is stalled). The verdict follows it; apiMs stays the pool's. */
+  apiServedMs?: number };
 
 /** The API component from its liveness probe: degraded only when the probe AND one immediate re-check
  *  both take over API_SLOW_MS. One slow SELECT 1 followed by a fast one is a momentary stall (a pooled
@@ -83,6 +93,19 @@ export async function settledFleet(count: () => Promise<Fleet>, recheckMs: numbe
   return { fleet: await count(), first };
 }
 
+/** A SELECT 1 sent the way a request's statement goes now (requestScope: the stall overflow while the request pool is
+ *  stalled), in ms. Refused there too (53300: the pool stalled and no overflow room, or too many clients), users get
+ *  503s that a retry may clear: slow, not an outage. null: it failed some other way, so the pool's verdict stands. */
+export async function requestsPathMs(run: () => Promise<unknown> = () => requestScope.run(true, () => onRequestPool(() => db.execute(sql`SELECT 1`)))): Promise<number | null> {
+  const t0 = performance.now();
+  try {
+    await run();
+  } catch (e) {
+    return isDatabaseUnavailableError(e) ? Math.max(performance.now() - t0, API_SLOW_MS + 1) : null;
+  }
+  return performance.now() - t0;
+}
+
 export async function computeComponents(diag?: StatusDiag, opts: { recheckMs?: number } = {}): Promise<Component[]> {
   // 1) Control plane + DB. If this query runs, both are up; latency is the
   //    only thing that degrades silently. (If the CP is down the page won't
@@ -102,10 +125,28 @@ export async function computeComponents(diag?: StatusDiag, opts: { recheckMs?: n
       return performance.now() - t0;
     };
     const firstMs = await probe();
-    const recheckMs = firstMs > API_SLOW_MS ? await probe() : null;
+    let recheckMs: number | null = null;
+    if (firstMs > API_SLOW_MS) {
+      // Beside the re-check, the same SELECT 1 on the status page's own pool: diagnosis only, never the verdict.
+      const twin = (async (): Promise<number | null> => {
+        const t0 = performance.now();
+        try { await statusDb().execute(sql`SELECT 1`); return performance.now() - t0; } catch { return null; }
+      })();
+      [recheckMs] = await Promise.all([probe(), twin.then((ms) => { if (diag && ms !== null) diag.apiStatusPoolMs = Math.round(ms); })]);
+    }
     if (diag) { diag.apiMs = Math.round(firstMs); if (recheckMs !== null) diag.apiRecheckMs = Math.round(recheckMs); }
     ({ status: api, detail: apiDetail } = apiLatencyStatus(firstMs, recheckMs));
   } catch { api = 'major_outage'; apiDetail = 'unavailable'; }
+  // db.stall_overflow on and the pool slow or failing: what a request's statement gets now. The probes above stay on the
+  // request pool, outside any request, so their timings (the stall record, the alert lines) are the pool's and their
+  // answers end its stall; this one goes the way a request goes and decides the public verdict.
+  if (api !== 'operational' && (dbClient as { stallOverflowEnabled?: () => boolean }).stallOverflowEnabled?.() === true) {
+    const served = await requestsPathMs();
+    if (served !== null) {
+      if (diag) diag.apiServedMs = Math.round(served);
+      ({ status: api, detail: apiDetail } = apiLatencyStatus(served, null));
+    }
+  }
 
   // 2) Per-region compute. ready = state ready + fresh heartbeat; placeable =
   //    ready AND headroom under the refuse threshold (the real "can we put a
@@ -225,7 +266,7 @@ export function sampleFindings(components: Component[], diag: StatusDiag): { key
     if (c.status === 'operational') continue;
     let why = c.detail;
     if (c.key === 'api' && diag.apiMs !== undefined) {
-      why += ` (SELECT 1 ${diag.apiMs} ms${diag.apiRecheckMs !== undefined ? `, re-check ${diag.apiRecheckMs} ms` : ''})`;
+      why += ` (SELECT 1 ${diag.apiMs} ms${diag.apiRecheckMs !== undefined ? `, re-check ${diag.apiRecheckMs} ms` : ''}${apiCauseSuffix(diag)})`;
     }
     if (c.key === 'compute' && diag.notReady?.length) {
       why += ` (not ready: ${diag.notReady.map((h) => `${h.id} ${h.state} hb ${h.heartbeatAgeS ?? '?'}s`).join(', ')})`;
@@ -233,6 +274,13 @@ export function sampleFindings(components: Component[], diag: StatusDiag): { key
     out.push({ key: c.key, status: c.status, line: `${c.key} ${c.status}: ${why}` });
   }
   return out;
+}
+
+/** ", status pool N ms, event loop lag N ms, requests' path N ms" for the fields a slow probe measured; "" when none. */
+export function apiCauseSuffix(diag: StatusDiag): string {
+  return (diag.apiStatusPoolMs !== undefined ? `, status pool ${diag.apiStatusPoolMs} ms` : '')
+    + (diag.loopLagMs !== undefined ? `, event loop lag ${diag.loopLagMs} ms` : '')
+    + (diag.apiServedMs !== undefined ? `, requests' path (stall overflow) ${diag.apiServedMs} ms` : '');
 }
 
 export function overall(components: Component[]): Level {
@@ -354,6 +402,10 @@ export function buildPerformance(rows: any[], firstBucket: number, list: readonl
  * good result in the meantime (staleWhileRevalidate below).
  */
 let statusClient: typeof db | null = null;
+// The stall overflow's room on the database is read here, on this client (db/stallOverflowRoom.ts): it answered through
+// the 2026-12-25 stall while the request pool did not. Read only while db.stall_overflow is on and the pool is stalled.
+(dbClient as { setStallOverflowRoomReader?: (read: (q: string) => Promise<unknown>) => void })
+  .setStallOverflowRoomReader?.(async (q) => ((await statusDb().execute(sql.raw(q))) as any[])[0]);
 function statusDb(): typeof db {
   if (!statusClient) {
     // A test's partial stub of db/client has no makeClient: share its db.
@@ -725,6 +777,48 @@ let started = false;
 let tick = 0;
 let stopping = false;
 
+/** Largest event-loop delay since it was last read: a 100 ms timer that fires late by the delay. Started by the
+ *  sampler; read (and reset) once per sample. */
+export const LOOP_LAG_TICK_MS = 100;
+let loopLagMax = 0;
+let loopLagLast = 0;
+function startLoopLagMonitor(): void {
+  loopLagLast = performance.now();
+  setInterval(() => {
+    const now = performance.now();
+    loopLagMax = Math.max(loopLagMax, now - loopLagLast - LOOP_LAG_TICK_MS);
+    loopLagLast = now;
+  }, LOOP_LAG_TICK_MS).unref?.();
+}
+function takeLoopLag(): number | undefined {
+  if (!started) return undefined;
+  const v = Math.max(0, Math.round(loopLagMax));
+  loopLagMax = 0;
+  return v;
+}
+
+/** region_state key holding the last API_STALL_KEEP slow API probes, newest first. The public sample has no detail
+ *  and the journal is on the control plane; this row is what anyone with the database can read. */
+export const API_STALL_KEY = 'status.api_stalls';
+export const API_STALL_KEEP = 50;
+export type ApiStall = { at: string; status: Level; apiMs: number; recheckMs: number | null; statusPoolMs: number | null; loopLagMs: number | null;
+  /** The requests' path (db.stall_overflow) when it was probed: a stall users were served through still has its pool timings here. */
+  servedMs?: number };
+export function apiStallEntry(at: string, status: Level, diag: StatusDiag): ApiStall | null {
+  if (diag.apiMs === undefined || diag.apiMs <= API_SLOW_MS) return null;
+  return { at, status, apiMs: diag.apiMs, recheckMs: diag.apiRecheckMs ?? null, statusPoolMs: diag.apiStatusPoolMs ?? null, loopLagMs: diag.loopLagMs ?? null,
+    ...(diag.apiServedMs !== undefined ? { servedMs: diag.apiServedMs } : {}) };
+}
+export async function recordApiStall(entry: ApiStall): Promise<void> {
+  await db.execute(sql`
+    INSERT INTO region_state (key, value, updated_by, updated_at)
+    VALUES (${API_STALL_KEY}, jsonb_build_array(${JSON.stringify(entry)}::jsonb), 'status-sampler', now())
+    ON CONFLICT (key) DO UPDATE SET
+      value = jsonb_path_query_array(EXCLUDED.value || CASE WHEN jsonb_typeof(region_state.value) = 'array' THEN region_state.value ELSE '[]'::jsonb END,
+                                     ${`$[0 to ${API_STALL_KEEP - 1}]`}::jsonpath),
+      updated_by = EXCLUDED.updated_by, updated_at = now()`);
+}
+
 /**
  * Stop sampling: called first thing in the control plane's shutdown (server.ts).
  * A process shutting down probes an API it has stopped serving and a pool it is
@@ -804,6 +898,8 @@ type SampleDeps = {
   warn: (line: string) => void;
   /** Alerting's dead-man's switch (checkAlertCron); optional so a test can leave it out. */
   alertCron?: () => Promise<unknown>;
+  /** Keeps a slow API probe's measurements where the database can be read (region_state API_STALL_KEY). */
+  recordStall?: (e: ApiStall) => Promise<void>;
 };
 const sampleDeps: SampleDeps = {
   compute: (diag) => computeComponents(diag, { recheckMs: COMPUTE_RECHECK_MS }),
@@ -816,6 +912,7 @@ const sampleDeps: SampleDeps = {
     capabilityLost(`status.${key}`, `public status sample ${line}`, { component, status }, status === 'degraded' ? 'warning' : 'error'),
   warn: (line) => console.warn(line),
   alertCron: () => checkAlertCron(),
+  recordStall: (e) => recordApiStall(e),
 };
 
 /**
@@ -830,13 +927,21 @@ export async function sampleOnce(deps: SampleDeps = sampleDeps): Promise<'stored
   const diag: StatusDiag = {};
   const comps = await deps.compute(diag);
   if (stopping) return 'stopping';
+  const lag = takeLoopLag();
+  if (lag !== undefined) diag.loopLagMs = lag;
   noteSampledComponents(comps);
   await deps.store(comps);
+  // After the public sample is stored, and never able to delay or fail it.
+  const stall = apiStallEntry(new Date().toISOString(), comps.find((c) => c.key === 'api')?.status ?? 'operational', diag);
+  if (stall && deps.recordStall) await deps.recordStall(stall).catch((e: any) => console.warn(`[status] api stall record failed: ${e?.message ?? e}`));
   for (const f of sampleFindings(comps, diag)) deps.alert(f.key, f.line, f.key, f.status);
   // After the public sample is stored: a slow heartbeat read must never delay or fail it.
   if (deps.alertCron) await deps.alertCron().catch(() => {});
   if (diag.apiMs !== undefined && diag.apiMs > API_SLOW_MS && diag.apiRecheckMs !== undefined && diag.apiRecheckMs <= API_SLOW_MS) {
-    deps.warn(`[status] api probe stalled once: SELECT 1 ${diag.apiMs} ms, re-check ${diag.apiRecheckMs} ms (sample stays operational)`);
+    deps.warn(`[status] api probe stalled once: SELECT 1 ${diag.apiMs} ms, re-check ${diag.apiRecheckMs} ms${apiCauseSuffix(diag)} (sample stays operational)`);
+  } else if (diag.apiServedMs !== undefined && comps.find((c) => c.key === 'api')?.status === 'operational') {
+    // The pool stalled and requests were served through the stall overflow: green publicly, never silent here.
+    deps.warn(`[status] request pool stalled: SELECT 1 ${diag.apiMs ?? 'failed'}${diag.apiMs !== undefined ? ' ms' : ''}${diag.apiRecheckMs !== undefined ? `, re-check ${diag.apiRecheckMs} ms` : ''}${apiCauseSuffix(diag)} (sample operational: requests were served)`);
   }
   const cf = diag.computeFirst;
   if (cf && comps.find((c) => c.key === 'compute')?.status === 'operational') {
@@ -873,6 +978,7 @@ export function startStatusSampler(): void {
   if (started) return;
   started = true;
   console.log('[status] sampler starting (60s)');
+  startLoopLagMonitor();
   (async () => {
     while (!stopping) {
       try {

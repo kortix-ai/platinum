@@ -722,6 +722,27 @@ func TestCHPerVMBootScrub(t *testing.T) {
 	}
 }
 
+// A template's per-org images (restore_mmap.go) lose a dead uid's ACL entry at boot like its memory-ranges.
+func TestCHPerVMBootScrubCoversPerOrgImages(t *testing.T) {
+	h := newPerVMHarness(t)
+	src := h.template("tpl")
+	img := filepath.Join(src, orgImagePrefix+"org_A")
+	if err := os.WriteFile(img, []byte("image"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dead, live := chPerVMUIDBase+20, chPerVMUIDBase+21
+	h.acls[img] = aclFromMode(0o600).withUser(uint32(dead), aclPermR).withUser(uint32(live), aclPermR)
+	h.procs[live] = []chUIDProc{{PID: 19, CH: true, Sandbox: "sbx_live"}}
+	h.jail("sbx_live")
+	chUIDStartup()
+	if _, ok := h.acls[img].userPerm(uint32(dead)); ok {
+		t.Fatal("boot scrub kept a dead uid's ACL entry on a per-org image")
+	}
+	if h.acls[img].effectiveUserPerm(uint32(live)) != aclPermR {
+		t.Fatal("boot scrub removed a live uid's ACL entry from a per-org image")
+	}
+}
+
 // A jail arriving from another host (or leaving for one) carries uid numbers
 // that may be a live VM's here: in-range owners no live VM holds go to root.
 func TestCHUIDNormalizeTree(t *testing.T) {

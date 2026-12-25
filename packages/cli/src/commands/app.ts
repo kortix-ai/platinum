@@ -2,12 +2,11 @@ import { posix } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
-import { render, paint, type Column } from '../output';
-import { openUrl } from '../browser';
+import { render, paint, termLines, type Column } from '../output';
+import { openUrl, shownLink } from '../browser';
+import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
-import { getToken } from '../auth';
-import { resolveSettings } from '../config';
-import { readCommand, type Typed } from '../flags';
+import { listing, readStrict, type Typed } from '../flags';
 import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
@@ -285,7 +284,7 @@ const deploy = defineCommand({
 });
 const ENV_ARGS = {
   set: { type: 'string', repeatable: true, description: '"K=V,K2=V2". Repeatable' },
-  secret: { type: 'string', repeatable: true, description: 'Secrets "K=V,K2=V2" (never shown again). Repeatable' },
+  secret: { type: 'string', repeatable: true, description: 'A secret (never shown again): KEY asks for its value, or reads it from a pipe. Or "K=V,K2=V2". Repeatable' },
   unset: { type: 'string', repeatable: true, description: '"K,K2". Repeatable' },
 } as const;
 const env = defineCommand({
@@ -297,12 +296,19 @@ const env = defineCommand({
   },
   run: handler(async (ctx, args) => {
     // Read before the API is asked: what is mistyped changes nothing.
-    const set = parseEnv(args.set, 'set'), secret = parseEnv(args.secret, 'secret', true);
+    const secrets: string[] = args.secret ?? [], toRead = entriesOf(secrets.filter((s) => !s.includes('=')), 'secret');
+    const set = parseEnv(args.set, 'set'), secret = parseEnv(secrets.filter((s) => s.includes('=')), 'secret', true);
     const gone = Object.fromEntries(entriesOf(args.unset, 'unset').map((k) => [k, null]));
-    const app = await ctx.client.get(`/v1/apps/${args.id}`);
-    if (!args.set && !args.secret && !args.unset) return render(app.runtime_env, ctx.output);
-    const kept = Object.fromEntries(Object.keys(app.runtime_env ?? {}).map((k) => [k, { keep: true }]));
-    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { runtime_env: { ...kept, ...set, ...secret, ...gone } });
+    if (toRead.length > 1) throw new CliError('--secret: only one value can be read at a time', 'run the command once for each KEY');
+    for (const key of toRead) {
+      checkSettings({ runtime_env: parseEnv(`${key}=`, 'secret') });   // its name, before its value is asked for
+      if ([set, secret, gone].some((named) => Object.hasOwn(named, key))) throw new CliError('--secret: the variable to read a value for is named twice', 'name it once');
+      secret[key] = { value: await readSecretValue(ctx, 'app env APP_ID --secret KEY'), secret: true };
+      checkSettings({ runtime_env: secret });
+    }
+    if (!args.set && !args.secret && !args.unset) return render((await ctx.client.get(`/v1/apps/${args.id}`)).runtime_env, ctx.output);
+    // Only what is named is sent, and the API keeps the rest: a list read here first would remove what someone else adds meanwhile.
+    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { env_mode: 'merge', runtime_env: { ...set, ...secret, ...gone } });
     await queued(ctx, args, args.id, r.deployment, 'saved, deploying');
   }),
 });
@@ -447,7 +453,7 @@ const exec = defineCommand({
     if (r.stderr) process.stderr.write(r.stderr);
     if (r.truncated) process.stderr.write(paint.yellow('•') + ' output cut at 1 MiB per stream; write it to a file to read it all\n');
     if (r.timed_out) process.stderr.write(paint.red('✗ ') + `command timed out after ${Number(args.timeout ?? EXEC_TIMEOUT_S)}s\n`);
-    else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + r.error + '\n');
+    else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + termLines(r.error) + '\n');
     sayWhichVm(ctx, args, r);
   }, { resourceIds: false })(c),
 });
@@ -458,8 +464,8 @@ const open = defineCommand({
   run: handler(async (ctx, args) => {
     const app = await ctx.client.get(`/v1/apps/${args.id}`);
     if (!app.url) throw new CliError('app has no URL yet', 'deploy it first, or check `pt app get`');
-    note(ctx, paint.dim('opening ') + app.url);
-    openUrl(app.url);
+    note(ctx, paint.dim('opening ') + shownLink(app.url));
+    openUrl(app.url, { quiet: ctx.quiet });
   }),
 });
 const rm = defineCommand({
@@ -486,7 +492,7 @@ function sayDns(ctx: Ctx, app: string, d: { id?: string; dns_instructions?: Dns 
   if (!i) return;
   note(ctx, 'Add these records at your DNS provider:');
   for (const l of dnsLines(i)) note(ctx, l);
-  if (i.is_apex && i.apex_note) note(ctx, paint.yellow('•') + ` ${i.apex_note}`);
+  if (i.is_apex && i.apex_note) note(ctx, paint.yellow('•') + ` ${termLines(i.apex_note)}`);
   if (d.id) note(ctx, paint.dim(`then: pt app domain verify ${app} ${d.id}`));
 }
 const DOMAIN_COLS: Column[] = [
@@ -572,20 +578,6 @@ export const appCommand = defineCommand({
   },
 });
 
-/** `app` in the list of `pt`'s commands, and no more than that. citty reads the other commands' lines, and must never
- *  run one of these: a line that readApp did not take to be ours is refused here, whatever it says. */
-export const appListing = defineCommand({
-  meta: appCommand.meta,
-  run() { throw new CliError('this pt app line could not be read', 'write it as pt app COMMAND …; see pt app --help'); },
-});
-
-const FORMATS = ['table', 'json', 'yaml'];
+export const appListing = listing('app', appCommand);
 /** The `pt app` command a line names, ready to run; null when the line is for another command (../flags.ts). */
-export function readApp(words: string[], others: string[]): Typed | null {
-  const t = readCommand(words, 'app', appCommand, others, GLOBAL_ARGS);
-  if (!t?.args) return t;
-  const { profile, output } = resolveSettings({ profile: t.args.profile, output: t.args.output });
-  if (!FORMATS.includes(output)) throw new CliError(`${t.args.output ? '--output' : 'the default output'} is not table, json or yaml`, t.args.output ? undefined : 'it comes from PLATINUM_OUTPUT or the profile');
-  if (!getToken(profile)) throw new CliError(`not authenticated${t.args.profile ? ' for the profile given with --profile' : ''}`, 'run `pt login` to sign in, or set PLATINUM_API_KEY');
-  return t;
-}
+export const readApp = (words: string[], others: string[]): Typed | null => readStrict(words, 'app', appCommand, others);

@@ -2,7 +2,7 @@
 // routes, with a real git repository behind a real ref advertisement
 // (apps/testRig.ts for the rest). Run: bun test src/apps/git.int.test.ts
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, spyOn } from 'bun:test';
-import { createHmac } from 'node:crypto';
+import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,6 +23,8 @@ const commit = (text: string) => { git('commit', '-q', '--allow-empty', '-m', te
 let server: ReturnType<typeof Bun.serve>;
 let repo = '';
 const TOKEN = 'tok3n';
+/** The credentials the repositories' server was sent. */
+const sent: string[] = [];
 /** What /slow waits for before it answers, and who to tell that it was asked. */
 let slow = Promise.resolve(), slowAsked = () => {};
 /** /slow does not answer until `answer`; `asked` is when it has been asked. */
@@ -40,7 +42,8 @@ beforeAll(async () => {
   git('tag', '-a', 'v1', '-m', 'annotated'); git('tag', 'light');
   commit('after the tags'); git('checkout', '-q', 'trunk');
   server = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
-    const u = new URL(req.url);
+    const u = new URL(req.url), auth = req.headers.get('authorization');
+    if (auth) sent.push(auth);
     if (u.pathname === '/old/info/refs') return Response.redirect(`${u.origin}/repo/info/refs${u.search}`, 301);
     if (u.pathname === '/private/info/refs' && req.headers.get('authorization') !== `Basic ${btoa(`x-access-token:${TOKEN}`)}`) return new Response('', { status: 401 });
     if (u.pathname === '/broken/info/refs') return new Response('', { status: 503 });
@@ -82,6 +85,46 @@ describe('reading a ref', () => {
       expect(r.body.error).toContain(says);
     }
     expect(await pg`SELECT 1 FROM apps WHERE org_id = ${rig.org}`).toHaveLength(0);
+  });
+
+  dbTest('a GitHub connection\'s token goes to GitHub alone, whatever address the app names', async () => {
+    const { encryptJson } = await import('../secrets');
+    const id = `gc_${rig.org}`;
+    await pg`INSERT INTO git_connections (id, org_id, provider, kind, token_enc) VALUES (${id}, ${rig.org}, 'github', 'pat', ${pg.json(encryptJson({ pat: TOKEN }) as any)})`;
+    try {
+      sent.length = 0;
+      for (const at of [`${repo}/private`, 'http://github.com/acme/web', 'https://github.com.example.net/acme/web']) {
+        const r = await rig.call('POST', '/', { slug: rig.slug(), port: 80, source: { kind: 'git', repo: at, connection_id: id } });
+        expect([at, r.status, r.body.code, r.body.hint]).toEqual([at, 400, 'bad_source', expect.stringContaining('source.token')]);
+      }
+      expect(sent).toEqual([]);
+    } finally { await pg`DELETE FROM git_connections WHERE id = ${id}`; }
+  });
+
+  dbTest('a connection GitHub no longer accepts is the caller\'s to fix; GitHub failing is not', async () => {
+    const { K, setConfig, resetConfig } = await import('../config');
+    const id = `gc_${rig.org}`, key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+    await setConfig(K.GITHUB_APP_ID, '4242', 'apps-git'); await setConfig(K.GITHUB_APP_PRIVATE_KEY, key, 'apps-git');
+    await pg`INSERT INTO git_connections (id, org_id, provider, kind, installation_id) VALUES (${id}, ${rig.org}, 'github', 'github_app_installation', 987654)`;
+    const real = globalThis.fetch;
+    let answer: [number, string] = [404, 'Not Found'];
+    const spy = spyOn(globalThis, 'fetch').mockImplementation(((to: any, init: any) => String(to) === 'https://api.github.com/app/installations/987654/access_tokens'
+      ? Promise.resolve(Response.json({ message: answer[1] }, { status: answer[0] })) : real(to, init)) as any);
+    try {
+      for (const [says, status, code] of [
+        [[404, 'Not Found'], 400, 'bad_source'], [[403, 'This installation has been suspended'], 400, 'bad_source'],
+        [[403, 'API rate limit exceeded'], 502, 'git_unreachable'], [[503, 'unavailable'], 502, 'git_unreachable'],
+      ] as const) {
+        answer = [...says];
+        const r = await rig.call('POST', '/', { slug: rig.slug(), port: 80, source: { kind: 'git', repo: 'https://github.com/acme/web', connection_id: id } });
+        expect([says[1], r.status, r.body.code]).toEqual([says[1], status, code]);
+        if (status === 400) expect(r.body.hint).toContain('Connect GitHub again');
+      }
+    } finally {
+      spy.mockRestore();
+      await pg`DELETE FROM git_connections WHERE id = ${id}`;
+      await resetConfig(K.GITHUB_APP_ID, 'apps-git'); await resetConfig(K.GITHUB_APP_PRIVATE_KEY, 'apps-git');
+    }
   });
 
   dbTest('a stored token is kept for its own repository and never goes to another', async () => {

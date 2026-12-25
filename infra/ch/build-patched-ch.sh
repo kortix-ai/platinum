@@ -55,6 +55,24 @@ set -euo pipefail
 # host asks; rebuilding 0001-0012 with these pins gave 2df2a737… again):
 # 0001-0008 + 0010 + 0012 + 0013 build sha256
 # 93f18628b419aa8537ec3d7b908451381a7b541ad65edb9a0b6d91364690a1b0.
+# patches/0014 (2026-12-24, the prefault on several threads when the host
+# asks; rebuilding 0001-0013 with these pins gave 93f18628… again):
+# 0001-0008 + 0010 + 0012 + 0013 + 0014 build sha256
+# d547f9376a7b7cad1b1553514ff3a36f3e3b959dcc14270529b28c85800766f5.
+# patches/0016 (2026-12-24, the io_uring backend keeps each read/write's
+# iovec array until its completion is reaped, and a read or write that moved
+# fewer bytes than it asked for fails with EIO instead of looking done):
+# 0001-0008 + 0010 + 0012 + 0013 + 0014 + 0016 build sha256
+# 4a0653075198c50f52b84fc9783a4fd459344150007affd73e9ded7fa69da177.
+# patches/0015 (2026-12-24, a write of at least 64 KiB of whole zero blocks
+# becomes a hole punch when the VMM's environment has PT_CH_ZERO_PUNCH=1):
+# 0001-0008 + 0010 + 0012 + 0013 + 0014 + 0015 + 0016 build sha256
+# ec5b4ad0471fda1681433bf66d98556cf4083286e41077e18e0525f269f86d11.
+# patches/0017 (2026-12-25, a restore can map the snapshot's memory privately
+# instead of copying it when the host leaves "restore-mmap" beside it; the
+# balloon, virtio-mem, vhost-user and local migration never write such a
+# region's file): 0001-0008 + 0010 + 0012 + 0013 + 0014 + 0015 + 0016 + 0017
+# build sha256 fc4e245ba7d723e216f6d7051bbf7ee595ee82ebc6a90704ee70cc07d5898636.
 CH_REPO="${CH_REPO:-https://github.com/kortix-ai/cloud-hypervisor.git}"
 # A full 40-hex commit. A branch or tag name is refused (it can move).
 CH_REF="${CH_REF:-ae713bdeffdef73d32fc586b842767b8a10260bf}"
@@ -140,6 +158,32 @@ grep -q "Eq, UFFDIO_UNREGISTER" "$WORK/vmm/src/seccomp_filters.rs" 2>/dev/null \
 # a checksum offload that overwrites an IPv4 header (CVE-2026-99999, PwnEscape).
 grep -q "tx_guard::check" "$WORK/net_util/src/queue_pair.rs" 2>/dev/null \
   || { echo "[!] FATAL: net_util TX checksum guard (0006) absent after reconciliation"; exit 2; }
+# HARD gate: patches/0016 MUST be present, or a direct-I/O disk (every attached
+# volume, and the root disk under flags.root_disk_direct) can report a write the
+# kernel never made as done: the io_uring backend's SQEs pointed at a freed iovec
+# array, and a short or empty transfer looked complete to the guest.
+grep -q "fn full_or_eio" "$WORK/block/src/raw_async.rs" 2>/dev/null \
+  || { echo "[!] FATAL: io_uring iovec lifetime + short-transfer fix (0016) absent after reconciliation"; exit 2; }
+# HARD gate: patches/0015 MUST be present: a host that sets PT_CH_ZERO_PUNCH=1
+# expects zero writes to be punched, and its giga check fails a CH without it.
+grep -q "pub struct ZeroPunch" "$WORK/block/src/zero_punch.rs" 2>/dev/null \
+  && grep -q "with_zero_punch(zero_punch)" "$WORK/block/src/factory.rs" 2>/dev/null \
+  || { echo "[!] FATAL: zero-punch (0015) absent after reconciliation"; exit 2; }
+# HARD gate: patches/0017 MUST be present with every guard that keeps a template
+# image unwritten: a host that sets PT_CH_RESTORE_MMAP maps images privately, and
+# the balloon, virtio-mem, vhost-user, local migration and the snapshot writer must
+# never write or hand out such a region's file.
+for g in "vmm/src/memory_manager.rs:fn restore_mmap_layout" \
+         "vmm/src/memory_manager.rs:private_snapshot_route(self.restored_by_private_mapping" \
+         "vmm/src/config.rs:pub fn private_memory_mapping_allowed" \
+         "vmm/src/vm.rs:refuse_local_migration(" \
+         "virtio-devices/src/lib.rs:fn punchable_file_offset" \
+         "virtio-devices/src/balloon.rs:crate::punchable_file_offset(region)" \
+         "virtio-devices/src/mem.rs:crate::punchable_file_offset(&region)" \
+         "virtio-devices/src/vhost_user/vu_common_ctrl.rs:crate::backend_region_fd(region)"; do
+  grep -qF -- "${g#*:}" "$WORK/${g%%:*}" 2>/dev/null \
+    || { echo "[!] FATAL: restore-mmap (0017) guard absent after reconciliation: ${g%%:*} lacks '${g#*:}'"; exit 2; }
+done
 
 # Build env quirk: the host/container cargo may reject workspace `resolver = "3"`
 # ("valid options are 1 or 2"). resolver 2 vs 3 only changes feature unification —

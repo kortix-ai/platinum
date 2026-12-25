@@ -84,3 +84,50 @@ def deepagents_backend(ctx):
     if errs:
         raise Fail("; ".join(errs))
     ctx.note(f"{len(created)} sandbox; execute {result['execute_ms']} ms; {len(result.get('agent_tool_outputs') or [])} agent tool outputs")
+
+
+CLI_FLOW = os.path.join(HERE, "compat_deepagents_cli_flow.py")
+
+
+def cli_flow_errors(r: dict, run_id: str) -> list[str]:
+    """What the CLI provider flow observed that a correct provider would not."""
+    errs = []
+    ex = r.get("execute") or {}
+    if ex.get("exit_code") != 3 or ex.get("output") != f"{r.get('workdir')}\n":
+        errs.append(f"execute: wanted the CLI working directory {r.get('workdir')!r} and exit 3, got {ex}")
+    at = r.get("attached") or {}
+    if not at.get("same_id") or at.get("output") != f"{run_id}\n":
+        errs.append(f"an attach by sandbox id did not reach the same sandbox: {at}")
+    if r.get("state_after_delete") not in ("not_found", "deleted"):
+        errs.append(f"delete did not delete the sandbox (state {r.get('state_after_delete')!r})")
+    return errs
+
+
+@check("compat.deepagents_cli_provider", "compat", kind="correctness", cost="light")
+def deepagents_cli_provider(ctx):
+    """The Deep Agents CLI provider (`dcode --sandbox platinum`): get_or_create with params, execute in the CLI
+    working directory, attach by sandbox id, delete."""
+    py = deepagents_python()
+    if not os.path.exists(py):
+        raise Skip(f"no Deep Agents venv at {py} (see this module's docstring)")
+    ctx.reserve(1)
+    env = {**os.environ, "GIGA_SDK_PY": SDK_PY, "GIGA_API": ctx.t.api, "GIGA_KEY": ctx.t.key,
+           "GIGA_TEMPLATE": ctx.t.template, "GIGA_SHAPE": json.dumps(list(ctx.t.shape)), "GIGA_RUN": ctx.run_id}
+    try:
+        p = subprocess.run([py, "-I", CLI_FLOW], env=env, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired as e:
+        created, _ = parse_flow(e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or ""))
+        for sid in created:
+            ctx.adopt(sid)
+        raise Fail("the CLI provider flow ran past 300 s")
+    created, result = parse_flow(p.stdout)
+    for sid in created:
+        ctx.adopt(sid)  # giga deletes whatever the flow did not
+    if p.returncode != 0 or result is None:
+        tail = (p.stderr or p.stdout).strip().splitlines()[-3:]
+        raise Fail(f"CLI provider flow exit {p.returncode}: {' | '.join(tail)[:400]}")
+    ctx.time("deepagents_cli_execute", result.get("execute_ms", 0))
+    errs = cli_flow_errors(result, ctx.run_id)
+    if errs:
+        raise Fail("; ".join(errs))
+    ctx.note(f"{len(created)} sandbox; create {result['create_ms']} ms; execute {result['execute_ms']} ms")

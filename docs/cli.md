@@ -70,6 +70,8 @@ Every command takes these flags.
 
 A flag wins over a variable, a variable wins over the profile, and the profile wins over the default.
 
+The key in the environment wins over the stored one. When you pass `--profile` for a profile that has a different key of its own, the command is refused before it sends anything. Unset `PLATINUM_API_KEY` to use the profile's key, or drop `--profile` to use the key in the environment. `pt login`, `pt logout`, `pt configure` and `pt config` are not affected.
+
 A profile keeps its own key, API URL, dashboard URL, region and output format. Use one profile for each organization.
 
 | Command | What it does |
@@ -109,6 +111,9 @@ See [Sandboxes](sandboxes.md).
 | `pt sandbox exec <id> '<cmd>' [--timeout s]` | Runs a command and prints its output. The exit code is the command's. The default deadline is 30 s, and a timeout exits `124` |
 | `pt sandbox exec <id> -- <program> <args…>` | Runs a program with arguments, without a shell |
 | `pt sandbox run-code <id> '<code>' [--lang l] [--file f]` | Runs a snippet. `--lang` is `python` (default), `node`, `bash` or `sh`. Reads stdin when you give no code |
+| `pt sandbox ps <id>` | Lists the [background processes](processes.md) of a running sandbox. One that exited normally stays for 10 minutes, less when many are started. Commands are shown as they were started, so pass secrets in the environment, not as arguments |
+| `pt sandbox logs <id> --process <handle> [--tail N] [--follow]` | Prints what a background process wrote, stdout and stderr apart. The sandbox keeps the last 256 KiB of each. `--follow` keeps printing until the process exits, and Ctrl-C leaves it running. When it writes into a pipe and the reader leaves, it ends at the next output |
+| `pt sandbox logs <id> [--source s] [--tail N]` | Prints what the command the sandbox starts at boot (its template's `entrypoint`) wrote, stdout and stderr together (default 200 lines, max 2000) |
 | `pt sandbox ssh <id>` | Opens an interactive shell in a running sandbox. No SSH key is needed |
 | `pt shell [-v NAME[:/mount][:ro]] [-t template] [--keep]` | Opens a shell in a new sandbox, with volumes at `/mnt/NAME`. The sandbox is deleted on exit unless you pass `--keep` |
 
@@ -226,12 +231,13 @@ pt vol log data                              # history, newest first
 | `pt browser create --start-url <url>` | Opens an http(s) URL in the browser's start tab before it prints the CDP URL. See [Open a page at create](browsers.md#open-a-page-at-create) |
 | `pt browser create --web-bot-auth` / `--web-bot-auth-key <key-id>` | Signs every request under the platform's key / one of your signing keys. See [Web Bot Auth](browsers-identity.md#sign-requests-with-web-bot-auth) |
 | `pt browser create --record` / `--viewport WIDTHxHEIGHT` | [Records](browsers-recordings.md) the tab the agent is on while the browser runs / sets a headless browser's [page viewport](browsers.md#set-the-viewport) |
+| `pt browser create --extension bex_…` / `--credential name` | Loads up to 5 of your [extensions](browsers-extensions.md) / lets the browser sign in with saved logins, by name or id, and restricts its CDP. Both take a comma-separated list or repeat |
 | `pt browser list [--limit n] [--offset n] [--metadata key=value]` / `pt browser get <id>` | Lists browsers, only those tagged with every pair when `--metadata` is given / shows one |
 | `pt browser pause <id>` / `pt browser resume <id>` | Pauses (closes every CDP connection) / resumes and prints a fresh CDP URL |
 | `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mints a CDP URL (60 to 86400 s, default 3600). `--rotate` stops every earlier URL and live link |
 | `pt browser live-url <id> [--mode view\|control\|drive] [--ttl seconds] [--cdp\|--screen]` | Prints a [live link](browsers-manage.md#share-a-live-view)'s page, its CDP URL with `--cdp`, or a headful browser's display stream with `--screen` |
 | `pt browser revoke-live-url <id> <link-id>` | Revokes one live link. Open connections on it close |
-| `pt browser handoff start <id> [--instructions text] [--timeout seconds] [--block input\|all]` / `status <id>` / `complete <id> [--failed] [--note text]` | [Hands the browser to a person](browsers-manage.md#hand-off-to-a-person) and back. `start` prints their control link |
+| `pt browser handoff start <id> [--instructions text] [--timeout seconds] [--block input\|all] [--mode control\|drive]` / `status <id>` / `complete <id> [--failed] [--note text]` | [Hands the browser to a person](browsers-manage.md#hand-off-to-a-person) and back. `start` prints their live link |
 | `pt browser rm <id>` | Deletes the browser and its profile |
 | `pt browser recording list <id>` / `get <id> <recording-id>` / `download <id> <recording-id> [--out file]` / `rm <id> <recording-id>` | Lists a browser's [recordings](browsers-recordings.md) / prints one's MP4 URL / writes its MP4 to a file (mode 0600; `-` for stdout) / deletes it |
 | `pt browser save-profile <id> <profile-id> [--require-origins o1,o2] [--min-cookies n]` | Saves the browser's cookies and localStorage into a [saved profile](browsers-profiles.md). Prints the cookie count and origins, never values. `--require-origins` makes it a [guarded save](browsers-profiles.md#guard-a-save): refused, and the profile kept, when the browser holds no cookie for an origin (fewer than `--min-cookies`) |
@@ -242,6 +248,13 @@ pt vol log data                              # history, newest first
 | `pt browser profile upload <id> <file.json>` / `download <id> [file]` | Replaces a profile with a Playwright `storageState` file / writes its state to a file (mode 0600) or stdout. The state holds live session cookies |
 | `pt browser signing-key create [--name n] [--signature-agent url] [--private-key-file file]` | Creates a [Web Bot Auth signing key](browsers-identity.md#create-a-signing-key), generated or uploaded (`-` reads stdin). Never prints the private key |
 | `pt browser signing-key list` / `get <id>` / `rotate <id> [--overlap seconds] [--private-key-file file]` / `rm <id>` | Lists, shows, rotates or deletes signing keys |
+| `pt browser extension upload <file> [--name n] [--allow-permissions p1,p2]` | Uploads a [Chrome extension](browsers-extensions.md#upload-an-extension): a CRX, or a zip of its folder. `--allow-permissions` allows a dangerous permission by name, such as `debugger`. The file is at most 10 MiB, and not a symbolic link |
+| `pt browser extension list [--limit n] [--offset n]` / `get <id>` | Lists (`--limit` 1 to 200) or shows extensions. `get` says why a [restricted browser](browsers-extensions.md#restricted-cdp-and-sealed-profiles) would refuse one |
+| `pt browser extension rm <id> [--yes]` | Deletes an extension. Asks first; without a terminal it needs `--yes`. Browsers created with it keep their copy, but can no longer load a sealed profile or save into one, and one that persists into a sealed profile stops without saving |
+| `pt browser credential create <name> --origin https://example.com [--username u] [--login-url url] [--totp]` | Saves a login your browsers sign in with. Asks for the password without showing it, or reads it from a pipe. `--totp` also asks for the TOTP secret of its 2FA codes; a pipe then holds two lines, the password first. Saved logins are turned on per organization |
+| `pt browser credential list [--limit n] [--offset n]` / `get <name>` | Lists (`--limit` 1 to 200) or shows saved logins, by name or id. The username, the password and the TOTP secret are never shown |
+| `pt browser credential update <name> [--name n] [--origin url] [--username u\|--clear-username] [--login-url url\|--clear-login-url] [--password] [--totp\|--clear-totp]` | Changes only what you name. `--password` and `--totp` take no value: each is asked for, or read from a pipe |
+| `pt browser credential rm <name> [--yes]` | Deletes a saved login. Asks first; without a terminal it needs `--yes`. No browser can sign in with it any more, including those created with it. Browsers it already signed in are not signed out |
 
 ## Run CI work on runner VMs
 
@@ -260,6 +273,21 @@ pt vol log data                              # history, newest first
 id=$(pt runner create --size 4vcpu --cache npm:/root/.npm)
 if pt runner run "$id" -- 'cd /src && npm ci && npm test'; then pt runner finish "$id" --success; else pt runner finish "$id" --failure; fi
 ```
+
+### See what GitHub Actions jobs did
+
+These commands read the [GitHub Actions jobs](runners.md) that ran on Platinum Runners. `<job>` is a GitHub job id or its `https://github.com/…/actions/runs/<run>/job/<job>` URL. A URL is checked: a job or run that is on record in another repository or run is refused.
+
+| Command | What it does |
+| --- | --- |
+| `pt runner runs [--status ok\|fail\|cancelled\|running\|queued] [--repo owner/name] [--branch b] [--workflow w] [--label l] [--search text] [--range 1h\|2h\|4h\|12h\|1d\|2d\|7d] [--jobs] [--limit n] [--cursor c]` | Lists workflow runs, newest first, from the last day unless `--range` says otherwise. `--jobs` lists single jobs. `--status`, `--repo`, `--branch`, `--workflow` and `--label` repeat. With `-o json`, `next` is the `--cursor` of the next page. When GitHub did not report the runs of enough jobs of the last 7 days, the API lists single jobs instead, and a warning says so (`view` is `jobs`) |
+| `pt runner runs <run>` | Shows one run and its jobs, each with its id, machine, queue time and duration. Takes a GitHub run id, or the URL of a run or of one of its jobs. Only a run's latest attempt is shown, and a URL of an earlier one is refused |
+| `pt runner tests summary [--repo owner/name] [--days n]` | Shows the tests that ran over the last 1 to 90 days (default 14), their results and the failed ones, and the tests that failed most. Flaky and quarantined tests are counted as they are now, not for those days |
+| `pt runner tests flaky [--repo owner/name]` / `quarantined [--repo owner/name]` | Lists the 20 flakiest tests with their ids / the quarantined ones |
+| `pt runner tests quarantine <id>` / `unquarantine <id>` | Sets or takes away a test's quarantine mark, and prints its repository and name. Needs an owner or admin. The test still runs: the mark is for your workflows to read |
+| `pt runner logs <job> [--grep text] [-i]` | Prints a finished job's log, without colors. `--grep` keeps the lines that contain a text (not a pattern), and `-i` ignores case. Of a log over 8 MiB only the last 8 MiB are read, with a warning on stderr. `--grep` exits 1 when no line matches, and 2 when no line matches in a log that was not searched whole. `-o json` carries `truncated` and `kept` (`all`, `tail` or `head`) |
+| `pt runner resources <job>` | Shows a job's peak CPU, memory and disk, and whether its machine fits. Memory includes the page cache, so it reads high. With `-o json`, `points` has every sample, one each 30 seconds. Samples are kept for 14 days |
+| `pt runner rightsize [--days n]` | Compares the peak of every job over the last 1 to 14 days (default 14) with its machine, and suggests a label. `a month` is what the change would cost (`+`) or save (`-`) at the same number of runs. The table has the largest saving first, and `-o json` keeps the API's order, the job that ran last first. The API returns at most 200 jobs, those that ran last; at 200 a warning says that bigger savings may be missing |
 
 ## Manage secrets
 
@@ -285,6 +313,16 @@ pt sandbox create -t pt-base --secret search-api
 
 A change to `--allow`, `--header` or `--on-echo` needs the `secrets:use` scope as well as `secrets:write`.
 
+## Manage organizations
+
+A key acts in one organization. To use another, log in with `pt login --org <org> --profile <name>`.
+
+| Command | What it does |
+| --- | --- |
+| `pt org list` | Lists the organizations you belong to, with your role. `*` marks the one the key acts in. The key needs the `*` scope |
+| `pt org current` | Shows the organization the key acts in, and your role there |
+| `pt org rename "<name>"` | Renames the organization the key acts in. Owners and admins only. The key needs the `*` scope. The slug does not change. A name that starts with a dash goes after `--`: `pt org rename -- "-Name"` |
+
 ## Manage keys, webhooks, billing and audit
 
 | Command | What it does |
@@ -296,11 +334,28 @@ A change to `--allow`, `--header` or `--on-echo` needs the `secrets:use` scope a
 | `pt webhook test <id>` / `pt webhook deliveries <id> [--status s]` / `pt webhook retry <id> <delivery>` | Sends a test event / lists deliveries / retries one |
 | `pt webhook list` / `pt webhook rm <id>` | Lists / deletes webhooks |
 | `pt billing account` / `usage` / `ledger [--limit n]` | Shows the account, the usage of this period, or the credit ledger |
+| `pt billing invoices [--limit n] [--offset n]` / `pt billing invoice-pdf <id> [--out file]` | Lists invoices / saves one as a new PDF file. On macOS and Linux only you can read it. On Windows the folder decides that, so save it into a private folder. A file that exists already is never replaced. Owners and admins only |
 | `pt billing limits [--limit USD] [--alert USD]` | Shows the limits, or sets the monthly limit and the alert. An empty value clears one |
+| `pt billing auto-topup [--threshold USD --target USD] [--off] [--yes]` | Shows auto top-up, turns it on after asking, or turns it off. When it is on, the card it shows may be charged with nobody there |
+| `pt billing packs` / `pt billing buy --pack <id>` / `pt billing buy --amount USD` | Lists credit packs / prints a link to a checkout page where a person pays. Charges nothing itself. Each run makes another link, and only the links that are paid are charged |
+| `pt billing checkout <cs_id>` | Shows whether that checkout was paid. `pt billing buy` prints the id. Every known state exits 0, so a script must look for state `granted` with `-o json` |
 | `pt audit list [--action prefix] [--actor id] [--status s] [--limit n]` | Lists audit-log events. Owners and admins only |
 | `pt regions` | Lists the regions you can pass to `--region` |
 
 See [API keys](api-keys.md), [Webhooks](webhooks.md), [Billing](billing.md) and [Audit log](audit.md).
+
+## Manage your team
+
+| Command | What it does |
+| --- | --- |
+| `pt member list` | Lists the members of your organization with their role and user id |
+| `pt member invite <email> [--role admin]` | Emails an invitation. The default role is `member`, and only an owner can invite an admin. If a new invitation could not be emailed, it prints the link to pass on. An address that already has an invitation gets no second email or link |
+| `pt member role <email\|user-id> <owner\|admin\|member> [--yes]` | Changes a member's role. Owners only. It asks before making an owner, as `rm` does |
+| `pt member rm <email\|user-id> [--yes]` | Removes a member and revokes their API keys for the organization. It asks first, and needs `--yes` without a terminal |
+| `pt member invites revoke <email> [--yes]` | Takes back every pending invitation of the address. It asks first, as `rm` does, with how many there are and their roles. It then says how many were revoked and how many were already gone, and exits 1 if one could not be revoked |
+| `pt member invites list` | Lists the invitations it sent. Owners and admins only. The table shows a pending invitation past its end as `expired`; `-o json` and `-o yaml` keep the API's `pending`, with its `expiresAt`. It never prints an invitation's id, because the id is the code that accepts it |
+
+An API key needs the `*` scope for these commands. Owners and admins can invite, revoke and remove, but only an owner can remove an owner or another admin. The person invited accepts in the dashboard.
 
 ## Connect an AI agent
 

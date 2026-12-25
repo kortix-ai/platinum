@@ -35,6 +35,7 @@ import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVe
 import { SERVING, announceSuspended, checkDns, holderOf, isServing, proven, recordCheck, suspended, type DomainRow } from '../apps/domainChecks';
 import { redact } from '../apps/redact';
 import { GitSourceError, resolveCommit } from '../apps/git';
+import { GitHubError } from '../github/client';
 import { carryOut, markLive, markRestarting, markUnknown, metricPoints, replace, serving, type Vm } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
@@ -53,7 +54,7 @@ import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
-import { audit as writeAudit } from '../audit';
+import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
 import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
@@ -191,15 +192,22 @@ export async function handleGithubCallback(c: any): Promise<Response> {
     return c.html('<p>That GitHub installation is not one your GitHub account can access. Connect again from Platinum.</p>', 403);
   }
   const acct = await installationAccount(installationId).catch(() => null);
-  // One connection per (org, installation) — reuse if it already exists.
-  const [existing] = await db.select().from(gitConnections)
-    .where(and(eq(gitConnections.orgId, orgId), eq(gitConnections.installationId, installationId), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
-  if (!existing) {
-    await db.insert(gitConnections).values({
-      id: `gc_${ulid()}`, orgId, provider: 'github', kind: 'github_app_installation',
+  // One connection per (org, installation): reused if it already exists, also when two windows finish together.
+  const id = `gc_${ulid()}`;
+  const created = await db.transaction(async (tx) => {
+    await tx.execute(sqlExpr`SELECT pg_advisory_xact_lock(hashtext(${`github-connect:${orgId}:${installationId}`}))`);
+    const [existing] = await tx.select({ id: gitConnections.id }).from(gitConnections)
+      .where(and(eq(gitConnections.orgId, orgId), eq(gitConnections.installationId, installationId), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
+    if (existing) return false;
+    await tx.insert(gitConnections).values({
+      id, orgId, provider: 'github', kind: 'github_app_installation',
       name: acct?.login ? `${acct.login} · GitHub` : 'GitHub', accountLogin: acct?.login ?? null,
-      installationId, tokenEnc: null, createdBy: null,
+      installationId, tokenEnc: null, createdBy: st.userId,
     });
+    return true;
+  });
+  if (created) {
+    await auditAs(caller!, c.req.raw.headers, 'git_connection.create', { resourceType: 'app', resourceId: id, sync: true });
   }
   return c.html('<p>✓ GitHub connected. You can close this window.</p><script>setTimeout(()=>window.close(),400)</script>');
 }
@@ -678,6 +686,7 @@ async function refusals(c: any, work: () => Promise<Response>): Promise<Response
   catch (e) {
     if (e instanceof GitSourceError) return c.json({ error: e.message, code: e.code }, e.status);
     if (e instanceof Refused) return c.json({ error: e.message, code: 'bad_source', hint: e.hint }, 400);
+    if (e instanceof GitHubError) return c.json({ error: `could not read the repository: ${e.message}`, code: 'git_unreachable' }, 502);
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
     if (e instanceof AppStopped) return c.json({ error: e.message, code: 'app_stopped' }, 409);
     if (e instanceof SourceMoving) return c.json({ error: e.message, code: 'source_changed' }, 409);
@@ -882,14 +891,18 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id: cid, deleted: true });
   })
 
-  // Repo picker: list what this connection can reach.
+  // Repo picker: what this connection can reach, a page at a time. `q` keeps the names that hold it.
   .get('/connections/:cid/repos', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     const cid = c.req.param('cid');
     const [conn] = await db.select().from(gitConnections).where(and(eq(gitConnections.id, cid), orgScope(auth, gitConnections), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
     if (!conn) return c.json({ error: 'connection not found' }, 404);
-    try { return c.json({ repos: await connectionRepos(conn) }); }
+    const ask = z.object({ q: z.string().trim().optional(), cursor: z.coerce.number().int().min(1).max(100_000).optional() }).parse(c.req.query());
+    try {
+      const { repos, next } = await connectionRepos(conn, ask);
+      return c.json({ repos, next_cursor: next && String(next) });
+    }
     catch (e: any) { return c.json({ error: `could not list repos: ${String(e?.message ?? e)}`, code: 'github_error' }, 502); }
   })
 

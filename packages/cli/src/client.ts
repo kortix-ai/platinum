@@ -1,6 +1,7 @@
 // Thin, spec-aware HTTP client. Every command (porcelain + `pt api`) goes
 // through this one authed fetch wrapper, so retries/errors/debug-logging live in
 // one place. Errors surface as ApiError with the server's { error, code }.
+import { termSafe } from './output';
 import { VERSION } from './version';
 
 export class ApiError extends Error {
@@ -46,6 +47,18 @@ const redact = (t?: string) => (t ? t.slice(0, 12) + '…' : '(none)');
 // debugging signal. A body that is not JSON cannot be inspected, so only its
 // size is logged.
 const REDACTED = '[redacted]';
+
+/** A pattern for `text` in a path, plain or with any of its characters URL-encoded, once or more. */
+const inPath = (text: string) => [...text].map((c) => `(?:${c}|%(?:25)*${c.charCodeAt(0).toString(16)})`).join('');
+/** Where the API serves invitations, behind whatever prefix: /v1/orgs is redirected to /v1/auth/orgs. */
+const INVITES = `${inPath('/v1')}(?:${inPath('/auth')})?${inPath('/orgs/invites')}(?:${inPath('/')})+`;
+// What follows is one segment: up to a plain delimiter, or an encoded / ? # " ' or space when it is not the first.
+const INVITE_ID = new RegExp(`(${INVITES})(?!(?:${inPath('received')}|${inPath('accept')})(?![\\w-]))[^/?#\\s"'\`<>()[\\],;](?:(?!%(?:25)*(?:2f|3f|23|22|27|20))[^/?#\\s"'\`<>()[\\],;])*`, 'gi');
+const ACCEPTS_INVITE = new RegExp(`${INVITES}${inPath('accept')}(?:${inPath('/')})*$`, 'i');
+
+/** Takes the id of an invitation out of any path in `s`: the id is the code that accepts the invitation, and what a
+ *  server, a proxy or fetch says can repeat the path. */
+const hideInviteIds = (s: string) => s.replace(INVITE_ID, `$1${REDACTED}`);
 const ENV_MAP_KEYS = new Set(['env', 'envs', 'envvars', 'runtimeenv', 'environment']);
 const SECRET_KEY = /token|secret|password|passwd|passphrase|apikey|privatekey|accesskey|credential|cookie|authorization/;
 const IDENTIFIER_KEY = /(id|ids|name|names)$/;
@@ -70,12 +83,14 @@ function redactTree(v: unknown): unknown {
 }
 
 /** What `--debug` may print for a JSON-or-string request body. Exported for tests. */
-export function debugBody(body: unknown): string {
+export function debugBody(body: unknown, path = ''): string {
   let tree: unknown = body;
   if (typeof body === 'string') {
     try { tree = JSON.parse(body); } catch { return `<${body.length} chars, not JSON>`; }
   }
-  return JSON.stringify(redactTree(tree)).slice(0, 500);
+  const shown = redactTree(tree) as any;
+  if (ACCEPTS_INVITE.test(path) && shown && typeof shown === 'object' && 'code' in shown) shown.code = REDACTED;
+  return JSON.stringify(shown).slice(0, 500);
 }
 const SAFE_CUSTOM_HEADERS = new Set(['idempotency-key', 'x-pt-operator']);
 
@@ -120,7 +135,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
         + `Pass a path (pt api /v1/…), or point the CLI at that control plane with --api-url ${url.origin}.`);
     }
     for (const [k, v] of Object.entries(o.query ?? {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
-    const headers: Record<string, string> = { 'user-agent': `platinum-cli/${VERSION}`, accept: o.raw === 'buffer' ? '*/*' : 'application/json' };
+    const headers: Record<string, string> = { 'user-agent': `platinum-cli/${VERSION}`, accept: typeof o.raw === 'string' ? '*/*' : 'application/json' };
     if (opts.token) headers.authorization = `Bearer ${opts.token}`;
     Object.assign(headers, safeHeaders(o.headers));
 
@@ -140,10 +155,10 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
       } else {
         headers['content-type'] = 'application/json';
         bodyInit = typeof o.body === 'string' ? o.body : JSON.stringify(o.body);
-        if (debug) bodyLog = debugBody(o.body);
+        if (debug) bodyLog = debugBody(o.body, url.pathname);
       }
     }
-    if (debug) process.stderr.write(`\x1b[2m[debug] → ${method} ${url}  auth=${redact(opts.token)}${bodyLog ? `  body=${bodyLog}` : ''}\x1b[0m\n`);
+    if (debug) process.stderr.write(`\x1b[2m[debug] → ${termSafe(`${method} ${hideInviteIds(String(url))}  auth=${redact(opts.token)}${bodyLog ? `  body=${bodyLog}` : ''}`)}\x1b[0m\n`);
     const t0 = Date.now();
     let res: Response;
     const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -151,7 +166,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
       try {
         res = await (opts.fetch ?? fetch)(url, { method, headers, body: bodyInit });
       } catch (e: any) {
-        throw new ApiError(0, `network error reaching ${base}: ${e?.message ?? e}`, 'network');
+        throw new ApiError(0, hideInviteIds(`network error reaching ${base}: ${e?.message ?? e}`), 'network');
       }
       if (res.status !== 429 || o.retry429 === false || attempt >= RATE_LIMIT_RETRIES) break;
       const wait = rateLimitWaitMs(attempt + 1, res.headers.get('retry-after'));
@@ -159,14 +174,14 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
       if (debug) process.stderr.write(`\x1b[2m[debug] ← 429, retry ${attempt + 1}/${RATE_LIMIT_RETRIES} in ${wait}ms\x1b[0m\n`);
       await sleep(wait);
     }
-    if (debug) process.stderr.write(`\x1b[2m[debug] ← ${res.status} ${res.statusText} (${Date.now() - t0}ms)\x1b[0m\n`);
+    if (debug) process.stderr.write(`\x1b[2m[debug] ← ${res.status} ${termSafe(hideInviteIds(res.statusText))} (${Date.now() - t0}ms)\x1b[0m\n`);
 
     if (o.raw === 'response') {
       if (!res.ok) {
         const text = await res.text();
         let msg = `HTTP ${res.status} ${res.statusText}`, code: string | undefined;
         try { const j = JSON.parse(text); msg = j.error || j.message || msg; code = j.code; } catch {}
-        throw new ApiError(res.status, String(msg), code, undefined, url.pathname);
+        throw new ApiError(res.status, hideInviteIds(String(msg)), code, undefined, hideInviteIds(url.pathname));
       }
       return res;
     }
@@ -176,7 +191,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
       if (!res.ok) {
         let msg = `HTTP ${res.status} ${res.statusText}`, code: string | undefined;
         try { const j = JSON.parse(buf.toString('utf8')); msg = j.error || j.message || msg; code = j.code; } catch {}
-        throw new ApiError(res.status, String(msg), code, undefined, url.pathname);
+        throw new ApiError(res.status, hideInviteIds(String(msg)), code, undefined, hideInviteIds(url.pathname));
       }
       return buf;
     }
@@ -186,7 +201,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
     try { json = text ? JSON.parse(text) : undefined; } catch { json = text; }
     if (!res.ok) {
       const msg = (json && typeof json === 'object' && (json.error || json.message)) || `HTTP ${res.status} ${res.statusText}`;
-      throw new ApiError(res.status, String(msg), json?.code, json, url.pathname);
+      throw new ApiError(res.status, hideInviteIds(String(msg)), json?.code, json, hideInviteIds(url.pathname));
     }
     return o.raw ? text : json;
   }

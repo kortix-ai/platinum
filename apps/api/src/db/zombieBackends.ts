@@ -21,9 +21,11 @@
 // (db/lostBackends.ts). This pass is the backstop, and it covers what no client
 // saw: a process that died, a socket that stayed open with nothing on it.
 //
-// Only backends whose application_name starts with platinum-cp (every pool in
-// db/client.ts names itself so): never a migration, an operator's psql, or
-// another service.
+// Only backends whose application_name starts with platinum-cp: every pool in
+// db/client.ts names itself so and closes a connection after 30 s idle. A
+// connection that legitimately stays idle by design must not carry that prefix
+// (the db-wake LISTEN session in dbWake.ts is platinum-listen). Never a
+// migration, an operator's psql, or another service.
 //
 // Two live switches, read on every pass so neither needs a restart:
 //   db.zombie_reaper_enabled (default on): the whole reaper.
