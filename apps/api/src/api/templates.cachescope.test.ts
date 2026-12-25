@@ -108,9 +108,10 @@ test('Railpack is said for an app\'s build that names no Dockerfile, on a host t
   // Outside the clone from any subdir a build may name: what a host agent that does not know `builder` refuses it for.
   for (const subdir of ['', 'a', 'a/'.repeat(100)]) expect(buildPathError(RAILPACK_FENCE, subdir)).not.toBeNull();
   const said = async (path: string, body: Record<string, unknown>, railpack?: boolean, can = true) => {
-    host.railpack = can; appBuild = railpack === undefined ? undefined : { appId: 'app_a', commit: null, env: {}, envKey: '', railpack };
+    host.railpack = can; appBuild = railpack === undefined ? undefined : { appId: 'app_a', commit: null, env: {}, envKey: '', secrets: [], railpack };
     try {
       const { payload } = (await post(ORG, path, body)).cmd;
+      expect(payload.noDockerfile).toBe(railpack || undefined);
       return [payload.builder, payload.dockerfile];
     } finally { host.railpack = false; appBuild = undefined; }
   };

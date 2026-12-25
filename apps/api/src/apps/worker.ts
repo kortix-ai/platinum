@@ -35,6 +35,7 @@
 import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
+import { NO_RAILPACK_HOST } from '../buildRetry';
 import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
@@ -418,8 +419,8 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   }
   if (late) return end(c, 'failed', { code: 'build_failed', message: `the build did not finish in ${Math.round(TUNING.buildMaxMs / 60_000)} minutes` }, close);
   const why = secrets && b.state !== 'gone' ? buildFailure(endedLog(b.logs, secrets)) : null;
-  if (why && NO_DOCKERFILE.test(why) && !(c.d.source as { dockerfile?: string }).dockerfile) {
-    return end(c, 'failed', { code: 'build_failed', message: 'the app has no Dockerfile, and the host that took the build cannot build without one yet', hint: 'Add a Dockerfile to deploy now, or deploy again later.' }, close);
+  if (why?.startsWith(NO_RAILPACK_HOST)) {
+    return end(c, 'failed', { code: 'build_failed', message: 'the app has no Dockerfile, and no host can build without one yet', hint: 'Add a Dockerfile to deploy now, or deploy again later.' }, close);
   }
   return end(c, 'failed', {
     code: 'build_failed',
@@ -427,9 +428,6 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
     hint: 'The build log shows the command that failed.',
   }, close);
 }
-
-/** What a host without Railpack says of an app with no Dockerfile (host-agent missingDockerfile). One with Railpack builds it. */
-const NO_DOCKERFILE = /^Containerfile refused: there is no "[^"]*Dockerfile" in the (repository|uploaded context)/;
 
 /** What a running build's output was when this process last looked. In memory only: it is not redacted. */
 const lastLook = new Map<string, string>();
