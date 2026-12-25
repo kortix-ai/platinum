@@ -15,10 +15,11 @@ import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { hostsRoute } from './hosts';
+import { hostsRoute, oneTripCompletionCounts } from './hosts';
 import { sandboxesRoute } from './sandboxes';
 import { K, __setConfigValueForTest } from '../config';
 import { reconcileHostCapacity } from '../scheduler';
+import { noteBoot } from '../bootOrgHint';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
@@ -375,5 +376,132 @@ describe('the delete', () => {
     await userApp.request(`/v1/sandboxes/${id}`, { method: 'DELETE' });
     const del = await claim(id, 'sandbox.delete');
     expect(del.payload).toMatchObject({ capacityFreed: true });
+  });
+});
+
+describe('the fixes after the first review', () => {
+  dbTest('an end report that overtakes the pause\'s own completion is answered pending, and ends it once that lands', async () => {
+    const id = await runningBox();
+    const resP = userApp.request(`/v1/sandboxes/${id}/pause?wait_for_state=stopped&wait_timeout_ms=5000`, { method: 'POST' });
+    const cmd = await claim(id, 'sandbox.stop');
+    // The host's window ran out and its stop ran; its completion of the pause has not landed yet.
+    expect(await (await ended(id, { captureToken: cmd.id, memorySaved: true })).json()).toMatchObject({ ok: true, ended: false, pending: true });
+    await complete({ commandId: cmd.id, status: 'done', result: HOT(30), sandboxStateUpdate: { sandboxId: id, state: 'stopped', snapCaptureToken: cmd.id } });
+    expect((await resP).status).toBe(200);
+    expect((await row(id)).hot_paused_until).not.toBeNull();
+    // Sent again: it ends the pause now.
+    expect(await (await ended(id, { captureToken: cmd.id, memorySaved: true })).json()).toMatchObject({ ended: true, released: true });
+    expect((await row(id)).hot_paused_until).toBeNull();
+    expect(await hostRam()).toBe(0);
+    // A report for a pause that is over (or never was) is final, not pending.
+    const r = await (await ended(id, { captureToken: cmd.id, memorySaved: true })).json() as any;
+    expect(r).toMatchObject({ ended: false });
+    expect(r.pending).toBeUndefined();
+  });
+
+  dbTest('a start that comes back with its hot pause kept leaves the box stopped and hot: mark, hold and room stay', async () => {
+    const id = await runningBox();
+    await pause(id, 30);
+    const resP = userApp.request(`/v1/sandboxes/${id}/resume`, { method: 'POST' });
+    const start = await claim(id, 'sandbox.start');
+    await resP;
+    const msg = 'the sandbox\'s hot pause could not be stopped now (its stop rolled back); it is paused in place again with its memory, try again';
+    const res = await complete({
+      commandId: start.id, status: 'failed', errorMessage: msg, result: { hotPauseKept: true },
+      sandboxStateUpdate: { sandboxId: id, state: 'stopped', errorMessage: msg },
+    });
+    expect(res.status).toBe(200);
+    const r = await row(id);
+    expect(r.state).toBe('stopped');
+    expect(r.hot_paused_until).not.toBeNull();
+    expect((await holds()).map((h) => h.ram_mb)).toEqual([512]);
+    expect(await hostRam()).toBe(512);
+  });
+
+  dbTest('a start that lands through the one-trip completion after the host\'s stop drops the hold too', async () => {
+    const id = await runningBox();
+    await pause(id, 30);
+    expect(await holds()).toHaveLength(1);
+    __setConfigValueForTest(K.COMPLETE_PIPELINED, true);
+    try {
+      const resP = userApp.request(`/v1/sandboxes/${id}/resume`, { method: 'POST' });
+      const start = await claim(id, 'sandbox.start');
+      await resP;
+      noteBoot(id, orgId, start.id);
+      const before = oneTripCompletionCounts.committed;
+      // The host had stopped it (the window ran out; its end report is still on its way): an ordinary restore.
+      const res = await complete({
+        commandId: start.id, status: 'done', result: { restore: 'memory', ramRestored: true },
+        sandboxStateUpdate: { sandboxId: id, state: 'running' },
+      });
+      expect(res.status).toBe(200);
+      expect(oneTripCompletionCounts.committed).toBe(before + 1);
+      expect((await row(id)).state).toBe('running');
+      expect((await row(id)).hot_paused_until).toBeNull();
+      expect(await holds()).toEqual([]);
+    } finally {
+      __setConfigValueForTest(K.COMPLETE_PIPELINED, undefined);
+    }
+  });
+
+  dbTest('/resume decides on the mark its claim reads: an end report that landed first has the room checked', async () => {
+    const id = await runningBox();
+    await pause(id, 30);
+    // The end report lands between /resume's load and its claim: the mark is gone and the room given back by
+    // the time the claim locks the row (a trigger stands in for that commit). The host is full meanwhile.
+    await pg!.unsafe(`CREATE OR REPLACE FUNCTION pg_temp_hp_clear() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF OLD.state = 'stopped' AND NEW.state = 'starting' THEN NEW.hot_paused_until := NULL; END IF; RETURN NEW; END $$`);
+    await pg!.unsafe(`CREATE TRIGGER hp_clear_${process.pid} BEFORE UPDATE ON sandboxes FOR EACH ROW WHEN (NEW.id = '${id}') EXECUTE FUNCTION pg_temp_hp_clear()`);
+    try {
+      await pg!`UPDATE hosts SET ram_allocated_mb = ram_total_mb WHERE id = ${hostId}`;
+      const res = await userApp.request(`/v1/sandboxes/${id}/resume`, { method: 'POST' });
+      const starts = await pg!`SELECT host_id FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.start'` as any[];
+      // Not resumed onto the full host as if its room were still booked.
+      expect(starts.filter((s) => s.host_id === hostId)).toEqual([]);
+      expect(res.status).not.toBe(200);
+    } finally {
+      await pg!.unsafe(`DROP TRIGGER IF EXISTS hp_clear_${process.pid} ON sandboxes`);
+      await pg!.unsafe(`DROP FUNCTION IF EXISTS pg_temp_hp_clear()`);
+    }
+  });
+
+  dbTest('a resize of a hot-paused box that comes back with its hot pause kept is reverted, stopped and still hot', async () => {
+    const id = await runningBox();
+    await pause(id, 30);
+    expect(await hostRam()).toBe(512);
+    const rz = await userApp.request(`/v1/sandboxes/${id}/resize`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cpu: 2, ram_mb: 1024 }),
+    });
+    expect(rz.status).toBeLessThan(300);
+    const cmd = await claim(id, 'sandbox.resize_boot');
+    expect(await hostRam()).toBe(512 + 1024); // the resize booked its new size
+    const msg = 'the sandbox\'s hot pause could not be stopped now (its stop rolled back); it is paused in place again with its memory, try again';
+    expect((await complete({
+      commandId: cmd.id, status: 'failed', errorMessage: msg, result: { hotPauseKept: true },
+      sandboxStateUpdate: { sandboxId: id, state: 'stopped', errorMessage: msg },
+    })).status).toBe(200);
+    const r = (await pg!`SELECT state, cpu, ram_mb, hot_paused_until, metadata FROM sandboxes WHERE id = ${id}`)[0] as any;
+    expect(r.state).toBe('stopped');
+    expect([r.cpu, r.ram_mb]).toEqual([1, 512]); // the paused VM's size
+    expect(r.hot_paused_until).not.toBeNull();
+    expect(r.metadata.resize_prev).toBeUndefined();
+    expect((await holds()).map((h) => h.ram_mb)).toEqual([512]);
+    expect(await hostRam()).toBe(512); // the resize's booking went, the paused VM's stayed
+  });
+
+  dbTest('a pause completion that lands after the control plane timed its stop out marks nothing hot', async () => {
+    const id = await runningBox();
+    const resP = userApp.request(`/v1/sandboxes/${id}/pause?wait_for_state=stopped&wait_timeout_ms=3000`, { method: 'POST' });
+    const cmd = await claim(id, 'sandbox.stop');
+    // The reaper timed the stop out; the host's end report is answered for good meanwhile.
+    await pg!`UPDATE host_commands SET status = 'failed', finished_at = now() WHERE id = ${cmd.id}`;
+    const fin = await (await ended(id, { captureToken: cmd.id, memorySaved: true })).json() as any;
+    expect(fin.pending).toBeUndefined();
+    await complete({ commandId: cmd.id, status: 'done', result: HOT(30), sandboxStateUpdate: { sandboxId: id, state: 'stopped', snapCaptureToken: cmd.id } });
+    await resP;
+    const r = await row(id);
+    expect(r.state).toBe('stopped');
+    expect(r.hot_paused_until).toBeNull();
+    expect(await holds()).toEqual([]);
   });
 });

@@ -892,7 +892,7 @@ def _run_age_min(run):
 
 
 def cmd_sweep(a):
-    """Delete sandboxes giga runs left behind, in EVERY org giga holds a key for on the target:
+    """Delete sandboxes giga runs left behind, each with its snapshots, in EVERY org giga holds a key for on the target:
     its own key, meta.org_key_files and meta.other_key_file (a Load Lab run spreads its boxes over
     all of them), plus any --key-file. Only boxes that belong to a giga run are touched: tagged
     metadata.giga_run, named after a run id (every Load Lab box is <ll id>-<hex>), or forked from
@@ -924,7 +924,20 @@ def cmd_sweep(a):
                 if r.get("id") not in seen:
                     seen.add(r.get("id"))
                     found.append((label, c, r.get("id"), a.run or run, r.get("state")))
+    snaps_found = snaps_deleted = 0
     for label, c, sid, run, st in found:
+        # Its snapshots first: in an org with durable snapshots they outlive the box, still count
+        # against the org's snapshot cap, and no list shows them once the box is deleted. A box
+        # whose snapshots could not be listed is kept for the next sweep (and counted as left).
+        snaps, code = _box_snapshots(c, sid)
+        if snaps is None:
+            print(f"kept {sid} (run {run}, {st}, org {label}): its snapshot list -> HTTP {code}")
+            continue
+        for snap in snaps:
+            code, _, _ = c.req("DELETE", f"/v1/sandboxes/{sid}/snapshots/{snap}", timeout=60)
+            snaps_found += 1
+            snaps_deleted += code in lk.GONE
+            print(f"swept snapshot {snap} of {sid} (run {run}, org {label}) -> HTTP {code}")
         code, _, _ = c.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
         deleted += code in lk.GONE
         print(f"swept {sid} (run {run}, {st}, org {label}) -> HTTP {code}")
@@ -933,8 +946,21 @@ def cmd_sweep(a):
         gone = gutil.sweep_stale_volumes(core.Ctx(target, "sweep"), older_min=max(a.older_min, gutil.STALE_VOLUME_MIN), once=False)
         print(f"{target.name}: {len(gone)} stale giga volumes swept" + (f" ({', '.join(gone)})" if gone else ""))
     print(f"{target.name}: {len(found)} giga sandboxes left behind in {len(orgs)} org(s), {deleted} deleted"
+          + (f"; {snaps_found} of their snapshots, {snaps_deleted} deleted" if snaps_found else "")
           + (f", {bad_lists} org list(s) failed" if bad_lists else ""))
-    return 1 if len(found) != deleted or bad_lists else 0
+    return 1 if len(found) != deleted or snaps_found != snaps_deleted or bad_lists else 0
+
+
+def _box_snapshots(c, sid):
+    """(snapshot ids, HTTP code) of GET /v1/sandboxes/:id/snapshots for one box the sweep is about
+    to delete. A sealed browser's box refuses every snapshot route (403 profile_sealed), so it never
+    had one taken: none. Any other failure, ids None: the box must not be deleted yet."""
+    code, rows, _ = c.req("GET", f"/v1/sandboxes/{sid}/snapshots", timeout=60)
+    if code == 403 and isinstance(rows, dict) and rows.get("code") == "profile_sealed":
+        return [], code
+    if code != 200 or not isinstance(rows, list):
+        return None, code
+    return [str(r["id"]) for r in rows if isinstance(r, dict) and str(r.get("id") or "").startswith("snap_")], code
 
 
 def main():

@@ -78,7 +78,12 @@ type Executor = { execute: (q: any) => Promise<any> };
  * transaction, after the sandbox row is locked.
  */
 export async function countUserSnapshots(tx: Executor, sandboxId: string, orgId: string): Promise<{ sandbox: number; org: number }> {
-  const rows = await tx.execute(sql`
+  return userSnapshotCounts(await tx.execute(userSnapshotCountQuery(sandboxId, orgId)));
+}
+
+/** countUserSnapshots' statement, for a caller that sends it in order behind the row lock (inOrder). */
+export function userSnapshotCountQuery(sandboxId: string, orgId: string) {
+  return sql`
     SELECT
       (SELECT count(*) FROM snapshots WHERE sandbox_id = ${sandboxId} AND kind = 'user')
       + (SELECT count(*) FROM host_commands
@@ -87,7 +92,11 @@ export async function countUserSnapshots(tx: Executor, sandboxId: string, orgId:
       -- A durable snapshot outlives its sandbox (snapshotsDurable.ts) and still
       -- holds disk and a bill, so it counts until it is deleted itself.
       (SELECT count(*) FROM snapshots s JOIN sandboxes sb ON sb.id = s.sandbox_id
-          WHERE sb.org_id = ${orgId} AND (sb.deleted_at IS NULL OR s.durable) AND s.kind = 'user') AS org_used`) as any;
+          WHERE sb.org_id = ${orgId} AND (sb.deleted_at IS NULL OR s.durable) AND s.kind = 'user') AS org_used`;
+}
+
+/** The counts in userSnapshotCountQuery's answer. */
+export function userSnapshotCounts(rows: any): { sandbox: number; org: number } {
   const r = (Array.isArray(rows) ? rows[0] : rows?.rows?.[0]) ?? {};
   return { sandbox: Number(r.sandbox_used ?? 0), org: Number(r.org_used ?? 0) };
 }

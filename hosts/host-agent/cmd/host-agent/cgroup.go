@@ -322,6 +322,9 @@ func vmScopeArgs(unitName string, cpu, ramMb int) []string {
 	return vmScopeArgsCap(unitName, cpu, cpu, ramMb)
 }
 
+// hostAgentUnit is this agent's systemd unit (infra/systemd).
+const hostAgentUnit = "platinum-host-agent.service"
+
 // vmScopeArgsCap is vmScopeArgs for a VM that may run more vCPU threads (cpuMax)
 // than it is charged for (cpu): CPUWeight is its charge's, CPUQuota its threads'
 // (cpu_burst.go). cpuMax at or below cpu is a VM of its charge, as vmScopeArgs.
@@ -338,6 +341,11 @@ func vmScopeArgsCap(unitName string, cpu, cpuMax, ramMb int) []string {
 		"--scope", "--quiet", "--collect",
 		"--unit=" + unitName,
 		"--slice=pt-vms.slice",
+		// Stopped only after the agent when the host goes down (stop order is
+		// the reverse of Before=): a hot-paused VM's memory is in it alone, and
+		// the agent spills it on its way out (hot_pause.go
+		// hotSpillAllIfSystemStopping). A plain agent restart stops no scope.
+		"--property=Before=" + hostAgentUnit,
 		fmt.Sprintf("--property=CPUWeight=%d", weight),
 		fmt.Sprintf("--property=CPUQuota=%d%%", cpuQuotaPct),
 		"--property=IOWeight=100",

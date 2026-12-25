@@ -114,4 +114,14 @@ out=$(bash "$SCRIPT" prev h 2>&1) || true
 out=$(bash "$SCRIPT" verify h 2>&1) || true
 echo "$out" | grep -q "cloud-hypervisor v52.0.0 sha=${OLD:0:12}" && pass "verify reports version and sha" || fail "verify" "$out"
 
+# 2026-12-25: lane-roll's bench cache held CH as 0644; scp kept the mode, the staged copy could not run its
+# own --version, and every pre-prod gate's roll was refused as "Permission denied is not v52".
+mkbin "$T/new644" v52.0.0 "${ALL[@]}" "build 3"
+chmod 0644 "$T/new644"
+N644=$(sha "$T/new644")
+out=$(bash "$SCRIPT" patched h "$T/new644" 2>&1) && rc=0 || rc=$?
+[ "$rc" = 0 ] && [ "$(sha "$CUR")" = "$N644" ] && [ -x "$CUR" ] && echo "$out" | grep -q "installed: .*cloud-hypervisor v52.0.0" \
+  && pass "a 0644 binary is version-checked and installed executable" || fail "0644 staged binary" "rc=$rc $out"
+ls "$ROOT/tmp" | grep -q . && fail "staging after 0644 install" "a staged binary was left in /tmp" || pass "the 0644 staged copy is removed"
+
 exit $FAILED
