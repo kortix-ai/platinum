@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "stop-complete-pipelined",
   "pr": 4971,
-  "commit": "f80f21f7aeb8104cc305057a00d888228b2e56f4",
+  "commit": "6bc1df7b1e5647a9e51cb2a47427b960065e97d8",
   "claim": "With hosts.complete_pipelined_stop on, the host's report that a /stop or /pause stopped its sandbox commits in 2 database round trips instead of 10 before the stop's waiter is woken.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 2,
       "n": 3,
       "where": "local",
-      "source": "cd apps/api && DATABASE_URL=$LOOPBACK_PG NODE_ENV=test CPRT_ONLY=stop CPRT_ITERATIONS=3 bun scripts/cp-roundtrips.ts (before: prod app_config; after: CPRT_APP_CONFIG='{\"hosts.complete_pipelined_stop\": true}'); a loopback migrated Postgres 16"
+      "source": "cd apps/api && for v in false true; do CPRT_APP_CONFIG=\"{\\\"hosts.complete_pipelined_stop\\\": $v}\" DATABASE_URL=$FRESH_LOOPBACK_PG NODE_ENV=test CPRT_ONLY=stop CPRT_ITERATIONS=3 bun scripts/cp-roundtrips.ts; done (one freshly migrated Postgres 16; the flag written explicitly in BOTH arms, and app_config read back false then true after each arm, since cp-roundtrips keeps what CPRT_APP_CONFIG writes)"
     },
     {
       "name": "statements of the host's stop report before the waiting /stop is woken (stop_complete_db_stmts)",
@@ -21,7 +21,7 @@
       "after": 20,
       "n": 3,
       "where": "local",
-      "source": "cd apps/api && DATABASE_URL=$LOOPBACK_PG NODE_ENV=test CPRT_ONLY=stop CPRT_ITERATIONS=3 bun scripts/cp-roundtrips.ts (same two runs)"
+      "source": "cd apps/api && for v in false true; do CPRT_APP_CONFIG=\"{\\\"hosts.complete_pipelined_stop\\\": $v}\" DATABASE_URL=$FRESH_LOOPBACK_PG NODE_ENV=test CPRT_ONLY=stop CPRT_ITERATIONS=3 bun scripts/cp-roundtrips.ts; done (one freshly migrated Postgres 16; the flag written explicitly in BOTH arms, and app_config read back false then true after each arm, since cp-roundtrips keeps what CPRT_APP_CONFIG writes)"
     },
     {
       "name": "sequential DB round trips of POST /v1/sandboxes/:id/stop?wait_for_state=stopped itself (stop_db_rt, unchanged)",
@@ -30,7 +30,7 @@
       "after": 3,
       "n": 3,
       "where": "local",
-      "source": "cd apps/api && DATABASE_URL=$LOOPBACK_PG NODE_ENV=test CPRT_ONLY=stop CPRT_ITERATIONS=3 bun scripts/cp-roundtrips.ts (same two runs)"
+      "source": "cd apps/api && for v in false true; do CPRT_APP_CONFIG=\"{\\\"hosts.complete_pipelined_stop\\\": $v}\" DATABASE_URL=$FRESH_LOOPBACK_PG NODE_ENV=test CPRT_ONLY=stop CPRT_ITERATIONS=3 bun scripts/cp-roundtrips.ts; done (one freshly migrated Postgres 16; the flag written explicitly in BOTH arms, and app_config read back false then true after each arm, since cp-roundtrips keeps what CPRT_APP_CONFIG writes)"
     },
     {
       "name": "sequential DB round trips of one stop report, test harness (apps/api/src/test/roundTrips.ts, accumulators billing)",
@@ -44,7 +44,7 @@
   ],
   "tests": [
     {
-      "id": "apps/api/src/api/hosts.complete-stop-two-trips.int.test.ts: twin fixtures setting off/on leave identical rows, billing (watermark instants included) and events; the 2026-09-15 late stop and its race with the reconciler still apply; 10 -> 2 round trips",
+      "id": "apps/api/src/api/hosts.complete-stop-two-trips.int.test.ts: twins setting off/on leave identical rows, billing and events; a hot pause stays on the ordinary path; the 2026-09-15 late stop and its race still apply; 10 -> 2 round trips",
       "kind": "integration",
       "command": "cd apps/api && DATABASE_URL=... NODE_ENV=test bun test ./src/api/hosts.complete-stop-two-trips.int.test.ts",
       "result": "pass",
@@ -84,9 +84,9 @@
     },
     {
       "kind": "ci",
-      "commit": "f80f21f7aeb8104cc305057a00d888228b2e56f4",
+      "commit": "6bc1df7b1e5647a9e51cb2a47427b960065e97d8",
       "result": "pass",
-      "detail": "local CI-equivalent runs (Bun 1.4.2, Postgres 16): the new int (15) and unit (3, 6) files; 26 neighbouring completion and billing int suites one file per process with the setting off and with its default forced on (hosts.late-stop-completion, hosts.complete-one-trip, hosts.stop-causal, sandboxes.stop-memory-saved, billingLifecycleHoles, capacityReleaseOnce, billingFlush*, billingAccumulator and 18 more; 296 tests each, 0 fail); tsc --noEmit exit 0",
+      "detail": "local runs on the merge with main (hot pause #4846 in), Bun 1.4.2, Postgres 16: the new int file (17 tests) and unit files; 30 neighbouring files one per process (326 tests: late-stop, one-trip, stop-causal, stop-memory-saved, hot-pause, hotPause, billing flush and accumulator suites, importOnce) pass with the setting off; forced on, all but the flag test's 'off by default' assertions pass; tsc exit 0",
       "source": "cd apps/api && for f in $NEIGHBOUR_SUITES; do DATABASE_URL=... NODE_ENV=test bun test ./$f; done (once as committed, once with hosts.complete_pipelined_stop's default set to true)"
     }
   ],
