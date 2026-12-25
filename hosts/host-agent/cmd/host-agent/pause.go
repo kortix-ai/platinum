@@ -1437,6 +1437,10 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// is already wedged that way, and gets the disk-only stop that clears it.
 	// Last guest-side action before the pause, after every other quiesce, so
 	// nothing above has to write into a frozen filesystem.
+	if pf := preflushGuestForStop(sandboxID); pf.Outcome != "skipped" {
+		log.Printf("[host-agent] sandbox %s: stop pre-flush %s in %dms (guest dirty+writeback %d MiB -> %d MiB)",
+			sandboxID, pf.Outcome, pf.Elapsed.Milliseconds(), pf.DirtyBefore>>20, pf.DirtyAfter>>20)
+	}
 	quiesce, qerr := freezeGuestForStopSnapshot(sandboxID)
 	fsFrozen := quiesce == stopQuiesceFrozen
 	switch quiesce {
