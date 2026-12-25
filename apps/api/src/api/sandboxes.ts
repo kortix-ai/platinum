@@ -121,6 +121,8 @@ import { agentProfilesEnabled, agentRunsEnabled, completePipelinedEnabled, files
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
+import { completePipelinedSnapshotEnabled } from '../config';
+import { noteSnapshotCapture } from '../snapshotCaptureHint';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
@@ -12938,6 +12940,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     wakeHost(capture.hostId);
     const cmdId = capture.cmdId;
+    // hosts.complete_pipelined_snapshot: its report may commit in one round trip (snapshotCaptureHint.ts).
+    if (completePipelinedSnapshotEnabled(sbx.orgId)) noteSnapshotCapture(cmdId, { sandboxId: id, snapshotId: snapId, hostId: capture.hostId, orgId: sbx.orgId, kind: 'user', durable: capturedDurable });
 
     // Synchronous-ish: poll for completion. Kortix 8 GiB snapshots clock
     // 80-90 s in practice (memory dump + reflink + manifest hash); we
