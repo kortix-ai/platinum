@@ -1,0 +1,151 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "railpack-default",
+  "pr": 4987,
+  "commit": "3e45273c24bfc798ec81c7844b7da1b19b626cc6",
+  "claim": "Every app without a Dockerfile, existing or new, git or folder, is built by Railpack on 1 host that has it; a host that lacks it refuses at no charge, and 0 are built by nixpacks.",
+  "metrics": [
+    {
+      "name": "deploys of 1 existing app, enrolled nowhere, built by Railpack that went live: before and after its host was rolled",
+      "unit": "deploys",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "the app made on the agent of e51c499b9 (its log says Nixpacks), then POST /v1/apps/:id/deploy after the agent of this stack registered (its log says Railpack)"
+    },
+    {
+      "name": "builds billed to the customer, of 1 refused by a host without Railpack",
+      "unit": "builds",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test --timeout 60000 src/buildMetering.int.test.ts; before: the same test with hostLacksRailpack answering false"
+    },
+    {
+      "name": "Node repository, build variables, a cancel mid-build: the whole check",
+      "unit": "s",
+      "after": 148.4,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_RAILPACK_REF=feat/apps-railpack-default python3 giga.py run --target lab --check apps.railpack_builds, run 20261225T223709-6e0945"
+    },
+    {
+      "name": "Flask, FastAPI, Go and Spring Boot from repositories, 4 releases: the whole check",
+      "unit": "s",
+      "after": 416.7,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_RAILPACK_REF=feat/apps-railpack-default python3 giga.py run --target lab --check apps.railpack_languages, run 20261225T223012-42d7ab"
+    },
+    {
+      "name": "Next.js, Poetry, a mixed app, and Spring Boot with Gradle in a module and in none, 5 releases, Gradle on port 9191: the whole check",
+      "unit": "s",
+      "after": 716.0,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_RAILPACK_REF=feat/apps-railpack-default python3 giga.py run --target lab --check apps.railpack_layouts, run 20261225T221815-976637"
+    },
+    {
+      "name": "folder built, one with nixpacks.toml refused, one with a Dockerfile built from it: the whole check",
+      "unit": "s",
+      "after": 141.9,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_RAILPACK_REF=feat/apps-railpack-default python3 giga.py run --target lab --check apps.railpack_folder, run 20261225T223937-b78ae6"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_railpack.py::apps.railpack_builds",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_RAILPACK_REF=feat/apps-railpack-default python3 giga.py run --target lab --check apps.railpack_builds",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_apps_railpack.py::apps.railpack_languages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_RAILPACK_REF=feat/apps-railpack-default python3 giga.py run --target lab --check apps.railpack_languages",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_apps_railpack.py::apps.railpack_layouts",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_RAILPACK_REF=feat/apps-railpack-default python3 giga.py run --target lab --check apps.railpack_layouts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_apps_railpack.py::apps.railpack_folder",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_RAILPACK_REF=feat/apps-railpack-default python3 giga.py run --target lab --check apps.railpack_folder",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/hosts.retryid.int.test.ts and buildMetering.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 60000 src/api/hosts.retryid.int.test.ts src/buildMetering.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with hostLacksRailpack answering false, 2 of 18 fail: a build its host refused for want of Railpack is billed, and it ends on that host with the internal path in its error"
+    },
+    {
+      "id": "apps/api/src/buildScheduler.int.test.ts and reconciler.buildhostloss.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 60000 src/buildScheduler.int.test.ts src/reconciler.buildhostloss.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with host choice ignoring railpackV, 2 of 24 fail: an app's build goes to a host that has Railpack and stays on such hosts; a build whose host was lost is taken over only by a host that has Railpack"
+    },
+    {
+      "id": "apps/api/src/buildHostPick.test.ts register drops railpackV",
+      "kind": "unit",
+      "command": "cd apps/api && bun test --timeout 60000 src/buildHostPick.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the key kept on register, 1 of 5 fails: register drops railpackV, so an agent rolled back below it is no longer sent Railpack builds"
+    },
+    {
+      "id": "apps/api/src/apps/git.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 60000 src/apps/git.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/templates.cachescope.test.ts, buildRetry.test.ts and apps/log.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test --timeout 60000 src/api/templates.cachescope.test.ts src/buildRetry.test.ts src/apps/log.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "3e45273c24bfc798ec81c7844b7da1b19b626cc6",
+      "result": "pass",
+      "detail": "4 of 4 apps.railpack checks passed over HTTP in an isolated KVM lab with 1 host. Agent swaps: with the host agent of e51c499b9 or of the parent of #4844, 6 of 6 deploys without a Dockerfile, and 4 of 4 queued for Railpack before the agent was rolled back, ended saying no host can build one yet; after the roll 3 of 3 went live by Railpack; an unnamed Dockerfile built on every agent.",
+      "source": "the commands in tests[]; the agents of e51c499b9, of the parent of #4844 and of this stack swapped in one VM"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "2 hosts of which 1 is rolled, with a real build on each",
+      "why": "the lab has 1 host; the choice between hosts and the retry on the other one are covered by buildScheduler.int.test.ts and hosts.retryid.int.test.ts against a real database"
+    },
+    {
+      "what": "production hosts and the pre-prod gate",
+      "why": "nothing was deployed; on a lane whose hosts are not rolled the 4 checks Skip and say so"
+    },
+    {
+      "what": "Ruby, PHP, Rust, Elixir, Deno and .NET apps",
+      "why": "no real build of them was run"
+    }
+  ],
+  "rollback": "Revert the commit: apps are planned by nixpacks again where a host has it. No migration."
+}
