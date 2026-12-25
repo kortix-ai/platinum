@@ -79,6 +79,9 @@ patched)
   [ -s "$new" ] || { echo "no staged binary at $new"; exit 3; }
   got=$(sha "$new")
   [ "$got" = "$want" ] || { echo "sha mismatch after transfer: $got != $want"; rm -f "$new"; exit 4; }
+  # scp gives the staged copy its source's mode. 2026-12-25: a 0644 copy (lane-roll's bench cache) could not
+  # run its own --version, so every lane roll was refused as "Permission denied is not v52".
+  chmod 0755 "$new" || { echo "cannot make the staged binary $new executable"; rm -f "$new"; exit 9; }
   "$new" --version 2>&1 | grep -q 'v52' || { echo "refused: $("$new" --version 2>&1 | head -1) is not v52"; rm -f "$new"; exit 5; }
   markers_ok "$new" || { echo "refused: the binary lacks a required patch"; rm -f "$new"; exit 6; }
   if [ -x "$cur" ] && [ "$(sha "$cur")" = "$want" ]; then
