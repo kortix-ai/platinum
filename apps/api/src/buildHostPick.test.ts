@@ -6,6 +6,8 @@
 // Kortix saw 6 in 14 days and read them as "Platinum build capacity runs out" —
 // there is no capacity check in that path at all.
 import { test, expect, describe } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { BUILD_HOST_FRESH_S, BUILD_HOST_TOLERANCE_S } from './api/templates';
 
 // Mirrors reconciler.ts's HOST_LOST_GRACE_MS. Kept as a literal on purpose: if
@@ -36,4 +38,10 @@ describe('build host liveness tiers', () => {
     // without reaching into host-lost territory.
     expect(BUILD_HOST_TOLERANCE_S).toBeGreaterThanOrEqual(120);
   });
+});
+
+test('register drops railpackV, so an agent rolled back below it is no longer sent Railpack builds', () => {
+  const src = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
+  const reg = src.slice(src.indexOf('const registrationMetadataUpdate')).slice(0, 500);
+  expect(reg.match(/- 'railpackV'/g)?.length).toBe(2);
 });

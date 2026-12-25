@@ -143,6 +143,9 @@ export function qualifyImageRef(ref: string): string {
 export const BUILD_HOST_FRESH_S = 60;
 export const BUILD_HOST_TOLERANCE_S = 300;
 
+/** hosts.metadata.railpackV: its agent builds an app without a Dockerfile (host-agent build_railpack.go). */
+const HOST_HAS_RAILPACK_SQL = sqlExpr`(CASE WHEN jsonb_typeof(hosts.metadata->'railpackV') = 'number' THEN (hosts.metadata->>'railpackV')::numeric >= 1 ELSE false END)`;
+
 export async function pickHealthyBuildHost(
   region?: string | null,
   excludeHostId?: string | null,
@@ -152,8 +155,12 @@ export async function pickHealthyBuildHost(
   // with a free slot. The cordon stays first and nothing is filtered, so a move
   // never leaves a live host's queue for a cordoned or stale host because the
   // healthy ones are full.
-  opts: { avoidHostIds?: readonly string[]; forMove?: boolean } = {},
-): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; stale: boolean } | null> {
+  // `railpack`: an app's build that names no Dockerfile. `prefer` puts the hosts
+  // that can build one first among the hosts not cordoned; while a fleet is rolled
+  // the answer may still be one that cannot. `require` is for a build whose command
+  // says Railpack already: it runs on no other host.
+  opts: { avoidHostIds?: readonly string[]; forMove?: boolean; railpack?: 'prefer' | 'require' } = {},
+): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; railpack: boolean; stale: boolean } | null> {
   const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
   if (region && (!dcs || dcs.length === 0)) return null;
@@ -217,7 +224,8 @@ export async function pickHealthyBuildHost(
   const pick = async (withinSeconds: number) => {
     const rows = await db.execute(sqlExpr`
       SELECT hosts.id, hosts.region, (${HOST_BUILD_SLOTS_SQL} - load.open)::int AS "freeSlots",
-             (COALESCE(hosts.metadata->>'cordoned','') = 'true') AS cordoned
+             (COALESCE(hosts.metadata->>'cordoned','') = 'true') AS cordoned,
+             ${HOST_HAS_RAILPACK_SQL} AS railpack
         FROM hosts
         CROSS JOIN LATERAL (
           SELECT count(*)::int AS open FROM host_commands hc
@@ -229,8 +237,10 @@ export async function pickHealthyBuildHost(
          AND hosts.pool = ${GENERAL_POOL}
          AND hosts.last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
          ${excludeHostId ? sqlExpr`AND hosts.id <> ${excludeHostId}` : sqlExpr``}
+         ${opts.railpack === 'require' ? sqlExpr`AND ${HOST_HAS_RAILPACK_SQL}` : sqlExpr``}
          AND ${dcs ? sqlExpr`hosts.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
        ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
+                ${opts.railpack ? sqlExpr`${HOST_HAS_RAILPACK_SQL} DESC,` : sqlExpr``}
                 ${avoid.length ? sqlExpr`(hosts.id = ANY(ARRAY[${sqlExpr.join(avoid.map((h) => sqlExpr`${h}`), sqlExpr`, `)}]::text[])) ASC,` : sqlExpr``}
                 ${opts.forMove ? sqlExpr`` : sqlExpr`(hosts.gpu_total > 0) ASC,`}
                 (${HOST_BUILD_SLOTS_SQL} - load.open > 0) DESC,
@@ -338,9 +348,9 @@ async function buildCreditGate(c: Context, auth: AuthCtx): Promise<Response | nu
 // Returns either the build host row or a Response to short-circuit the handler.
 async function pickBuildHost(
   auth: AuthCtx,
-  args: { name: string; version: string; image: string; sizeMb: number; region?: string },
+  args: { name: string; version: string; image: string; sizeMb: number; region?: string; railpack?: boolean },
   c?: Context,
-): Promise<{ id: string; region: string | null } | Response> {
+): Promise<{ id: string; region: string | null; railpack: boolean } | Response> {
   if (c) {
     const regional = await regionalCreate(c, args.region, true);
     if (regional) return regional;
@@ -389,6 +399,7 @@ async function pickBuildHost(
   // pickHealthyBuildHost (above) for the actual selection query.
   const host = await pickHealthyBuildHost(args.region, null, {
     avoidHostIds: await lineageAvoidHosts(auth.orgId, args.name),
+    railpack: args.railpack ? 'prefer' : undefined,
   });
   if (!host) {
     // Retry-After: this is a liveness condition, not a permanent rejection —
@@ -1028,28 +1039,29 @@ export function templateDirName(orgId: string | null, name: string): string {
  * What an app's deploy adds to a build (apps/platform.ts), on the in-process
  * request only: no request body can set it. `env` reaches the build's RUN steps
  * and is never in the image; `envKey` changes whenever it does (host-agent
- * build_env.go).
+ * build_env.go). `railpack`: the app names no Dockerfile, so its source may have none.
  */
-export type AppBuild = { appId: string; commit: string | null; env: Record<string, string>; envKey: string };
+export type AppBuild = { appId: string; commit: string | null; env: Record<string, string>; envKey: string; railpack: boolean };
 const appBuildPayload = (b: AppBuild | undefined) => (b
   ? { appId: b.appId, ...(Object.keys(b.env).length ? { buildEnv: b.env, buildEnvKey: b.envKey } : {}) } : {});
 
 /**
- * Apps whose git builds are planned by Railpack instead of nixpacks, where the
- * host finds the source is one for it (host-agent build_railpack.go). A trial:
- * app ids in PT_RAILPACK_TRIAL_APPS, none by default. Said here and not by the
- * host, so an app gets the same builder wherever its build is placed.
- *
- * `dockerfile` is RAILPACK_FENCE, a path outside the clone from any subdir. A
- * host agent that knows `builder` ignores it. An older one refuses the path
- * before it looks for a framework, so an enrolled app is never built with
- * nixpacks by a host that was not rolled: not at first, nor when the build is
- * retried on or moved to one. An app that names its own Dockerfile has nothing to
- * plan and is not in the trial.
+ * Whether an app's build on `host` is Railpack's when the source has no Dockerfile,
+ * which its host finds out (host-agent build_railpack.go): it is on every host that
+ * can. On one that was not rolled yet the build is as it was before Railpack. Said
+ * here, once, and in the command: its retries and moves stay on hosts that can
+ * (buildScheduler.ts buildMoveTarget).
+ */
+const railpackBuild = (b: AppBuild | undefined, host: { railpack: boolean }): boolean => !!b?.railpack && host.railpack;
+
+/**
+ * The Dockerfile a git build of Railpack's names: a path outside the clone from any
+ * subdir. A host agent that knows `builder` ignores it. An older one refuses the path
+ * before it looks for a framework, so a build that was queued on a host when its agent
+ * was rolled back is never built with nixpacks. A context build needs none: such an
+ * agent refuses a folder without a Dockerfile.
  */
 export const RAILPACK_FENCE = `${'../'.repeat(101)}this-host-agent-cannot-build-with-railpack`;
-export const railpackTrial = (b: AppBuild | undefined, dockerfile: string | undefined, apps = process.env.PT_RAILPACK_TRIAL_APPS): { builder?: 'railpack'; dockerfile?: string } =>
-  (b?.appId && !dockerfile && (apps ?? '').split(',').some((id) => id.trim() === b.appId) ? { builder: 'railpack', dockerfile: RAILPACK_FENCE } : {});
 
 /**
  * End every build of a template that is queued or runs, and have its host kill
@@ -1658,7 +1670,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
 
     // sizeMb 0 when omitted → the host auto-sizes; pickBuildHost's cap check is
     // a no-op for 0 (the host enforces maxSizeMb against the computed size).
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `build:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c);
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `build:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region, railpack: c.get('appBuild')?.railpack }, c);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -1702,6 +1714,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
         // RUN --mount=type=cache sees only this org's caches (buildCacheScope.ts).
         cacheScope: buildCacheScope(scope.orgId),
         ...appBuildPayload(c.get('appBuild')),
+        ...(railpackBuild(c.get('appBuild'), host) ? { builder: 'railpack' } : {}),
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
@@ -1714,7 +1727,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
 
   // POST /v1/templates/from-git — clone a PUBLIC git repo on a build host and
   // build it: a Dockerfile if present (or the given path), else nixpacks
-  // framework auto-detect. Mirrors /from-build, minus the S3 context upload.
+  // framework auto-detect, or Railpack for an app (railpackBuild). Mirrors /from-build, minus the S3 context upload.
   // Powers apps' `source:{kind:'git'}` but is a general template primitive.
   .post('/from-git', async (c) => {
     const auth = c.get('auth');
@@ -1747,7 +1760,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       if (df) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['dockerfile'], message: df });
     }).parse(await c.req.json());
 
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c);
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region, railpack: c.get('appBuild')?.railpack }, c);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -1793,7 +1806,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
         cacheScope: buildCacheScope(scope.orgId),
         commit: c.get('appBuild')?.commit ?? '',
         ...appBuildPayload(c.get('appBuild')),
-        ...railpackTrial(c.get('appBuild'), body.dockerfile),
+        ...(railpackBuild(c.get('appBuild'), host) ? { builder: 'railpack', dockerfile: RAILPACK_FENCE } : {}),
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,

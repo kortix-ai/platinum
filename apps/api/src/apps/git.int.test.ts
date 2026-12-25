@@ -168,6 +168,32 @@ describe('what is built', () => {
   });
 });
 
+describe('who builds it', () => {
+  dbTest('Railpack, with the build variables, unless the app names a Dockerfile or the host was not rolled', async () => {
+    const { RAILPACK_FENCE } = await import('../api/templates');
+    const rolled = (yes: boolean) => pg`UPDATE hosts SET metadata = (metadata - 'railpackV') || ${pg.json(yes ? { railpackV: 1 } : {})} WHERE id = ${rig.host}`;
+    const sent = (d: any) => { const p = rig.built.get(d.template_id); return [p.op, p.builder, p.dockerfile, p.buildEnv]; };
+    const build_env = { MODE: { value: 'prod' } }, env = { MODE: 'prod' };
+    await rolled(true);
+    try {
+      const a = await rig.create('unused', 'rp', { source: { kind: 'git', repo: `${repo}/repo` }, build_env });
+      expect(sent(await rig.ended(a.d))).toEqual(['template.build_from_git', 'railpack', RAILPACK_FENCE, env]);
+      const deploy = async (source: Record<string, unknown>) => {
+        const r = await rig.call('PATCH', `/${a.id}`, { source });
+        return sent(await rig.ended((r.body.deployment ?? (await rig.call('POST', `/${a.id}/deploy`)).body.deployment).id));
+      };
+      expect(await deploy({ kind: 'git', repo: `${repo}/repo`, dockerfile: 'deploy/Dockerfile' })).toEqual(['template.build_from_git', undefined, 'deploy/Dockerfile', env]);
+      const context_s3_key = 'build-contexts/01M8KNMSHBBP55RPEQV5ZTCJDK.tar.gz';
+      expect(await deploy({ kind: 'source', context_s3_key })).toEqual(['template.build_from_context', 'railpack', 'Dockerfile', env]);
+      expect(await deploy({ kind: 'source', context_s3_key, dockerfile: 'Dockerfile' })).toEqual(['template.build_from_context', undefined, 'Dockerfile', env]);
+      // The same app on a host whose agent was rolled back.
+      await rolled(false);
+      expect(await deploy({ kind: 'git', repo: `${repo}/repo` })).toEqual(['template.build_from_git', undefined, '', env]);
+      await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+    } finally { await rolled(false); }
+  });
+});
+
 describe('the commit is of the source that is deployed', () => {
   dbTest('a deploy that waited for a repository the app no longer uses deploys what it uses now', async () => {
     const a = await rig.create('unused', 'slow', { source: { kind: 'git', repo: `${repo}/slow` } });

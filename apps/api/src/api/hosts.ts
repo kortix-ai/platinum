@@ -2397,13 +2397,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       registrationMetadata.agentInstanceId = body.agentInstanceId;
       registrationMetadata.agentInstanceRegisteredAt = new Date().toISOString();
     }
-    // cpuBurstV (host-agent cpu_burst.go) and diskCloneRamV (host-agent restoreVM) are capabilities that have to
-    // be able to fall: an agent rolled back below one registers without it, and a merged key never falls. Dropped
-    // here, so only the registering agent's own body sets them (seedBaker.ts hostCanBurst, sandboxes.ts
-    // hostBootsDiskCopyAtRam).
+    // cpuBurstV (host-agent cpu_burst.go), diskCloneRamV (host-agent restoreVM) and railpackV (host-agent
+    // build_railpack.go) are capabilities that have to be able to fall: an agent rolled back below one registers
+    // without it, and a merged key never falls. Dropped here, so only the registering agent's own body sets them
+    // (seedBaker.ts hostCanBurst, sandboxes.ts hostBootsDiskCopyAtRam, templates.ts pickHealthyBuildHost).
     const registrationMetadataUpdate = body.agentInstanceId
-      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
-      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
+      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
+      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
@@ -4730,7 +4730,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           `) as any[];
           if (t) {
             const { buildMoveTarget } = await import('../buildScheduler');
-            movedTo = await buildMoveTarget({ orgId: t.org_id, name: t.name, region: t.region }, hostId, { sourceCanRun: true });
+            movedTo = await buildMoveTarget({ orgId: t.org_id, name: t.name, region: t.region, builder: (origCmd!.payload as any)?.builder }, hostId, { sourceCanRun: true });
           }
         } catch (e: any) {
           console.warn(`[hosts] build retry ${body.commandId}: no other host picked (${e?.message ?? e}); retrying on ${hostId}`);
