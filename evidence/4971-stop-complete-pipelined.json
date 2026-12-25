@@ -1,0 +1,109 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "stop-complete-pipelined",
+  "pr": 4971,
+  "commit": "f80f21f7aeb8104cc305057a00d888228b2e56f4",
+  "claim": "With hosts.complete_pipelined_stop on, the host's report that a /stop or /pause stopped its sandbox commits in 2 database round trips instead of 10 before the stop's waiter is woken.",
+  "metrics": [
+    {
+      "name": "sequential DB round trips of the host's stop report before the waiting /stop is woken (stop_complete_db_rt)",
+      "unit": "round trips",
+      "before": 10,
+      "after": 2,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=$LOOPBACK_PG NODE_ENV=test CPRT_ONLY=stop CPRT_ITERATIONS=3 bun scripts/cp-roundtrips.ts (before: prod app_config; after: CPRT_APP_CONFIG='{\"hosts.complete_pipelined_stop\": true}'); a loopback migrated Postgres 16"
+    },
+    {
+      "name": "statements of the host's stop report before the waiting /stop is woken (stop_complete_db_stmts)",
+      "unit": "statements",
+      "before": 21,
+      "after": 20,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=$LOOPBACK_PG NODE_ENV=test CPRT_ONLY=stop CPRT_ITERATIONS=3 bun scripts/cp-roundtrips.ts (same two runs)"
+    },
+    {
+      "name": "sequential DB round trips of POST /v1/sandboxes/:id/stop?wait_for_state=stopped itself (stop_db_rt, unchanged)",
+      "unit": "round trips",
+      "before": 3,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=$LOOPBACK_PG NODE_ENV=test CPRT_ONLY=stop CPRT_ITERATIONS=3 bun scripts/cp-roundtrips.ts (same two runs)"
+    },
+    {
+      "name": "sequential DB round trips of one stop report, test harness (apps/api/src/test/roundTrips.ts, accumulators billing)",
+      "unit": "round trips",
+      "before": 10,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test ./src/api/hosts.complete-stop-two-trips.int.test.ts -t 'round trips before the answer'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/hosts.complete-stop-two-trips.int.test.ts: twin fixtures setting off/on leave identical rows, billing and events; the 2026-09-15 late stop and its race with the reconciler still apply; 10 -> 2 round trips",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=... NODE_ENV=test bun test ./src/api/hosts.complete-stop-two-trips.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "two-trip dispatch disabled: 11 of 15 fail (path and round-trip assertions, round trips 10/10); the two-trip finalize without its finished_at IS NULL guard: both 2026-09-15 late-stop tests fail (the timed-out command was overwritten done instead of the ordinary lateStop path)"
+    },
+    {
+      "id": "apps/api/src/completePipelinedStopFlag.test.ts: off by default, the org override wins both ways, patchable and boolean",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/completePipelinedStopFlag.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_stop_complete_pipelined.py::sandbox.stop_pipelined_contract",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check sandbox.stop_pipelined_contract",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/test_stop_complete_pipelined.py: the check restores the override after a failure, and never Skips without a key or on an API without the override",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_stop_complete_pipelined",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "f80f21f7aeb8104cc305057a00d888228b2e56f4",
+      "result": "pass",
+      "detail": "sandbox.stop_pipelined_contract on Development (main API, override not set: no operator key on this box): a waited /stop answers stopped with memory_saved, GET agrees, a waited /start restores memory with the counter still counting and the file kept; the same through /pause and /resume; run 20261225T165532-71e4a6, 7.2 s",
+      "source": "GIGA_TARGETS=$SCRATCH_DEV_TARGETS (dev target, key_file ~/.config/pt-climb/dev.key) python3 verify/giga/giga.py run --target dev --check sandbox.stop_pipelined_contract"
+    },
+    {
+      "kind": "ci",
+      "commit": "f80f21f7aeb8104cc305057a00d888228b2e56f4",
+      "result": "pass",
+      "detail": "local CI-equivalent runs (Bun 1.4.2, Postgres 16): the new int (15) and unit (3, 6) files; 26 neighbouring completion and billing int suites one file per process with the setting off and with its default forced on (hosts.late-stop-completion, hosts.complete-one-trip, hosts.stop-causal, sandboxes.stop-memory-saved, billingLifecycleHoles, capacityReleaseOnce, billingFlush*, billingAccumulator and 18 more; 296 tests each, 0 fail); tsc --noEmit exit 0",
+      "source": "cd apps/api && for f in $NEIGHBOUR_SUITES; do DATABASE_URL=... NODE_ENV=test bun test ./$f; done (once as committed, once with hosts.complete_pipelined_stop's default set to true)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head with every merged change; this PR is admitted on CI and gated with the next release, where sandbox.stop_pipelined_contract runs with the override set (the lane has an operator key)"
+    },
+    {
+      "what": "prod ms effect of a waited /stop",
+      "why": "the setting ships off; measured after the release with completePipelinedStop on for one org (client /stop?wait_for_state=stopped minus the host's stop time)"
+    }
+  ],
+  "rollback": "PATCH /internal/admin/org-overrides/:orgId {\"unset\":[\"completePipelinedStop\"]} or PUT /internal/admin/config/hosts.complete_pipelined_stop {\"value\":false}: every stop completes the ordinary way at once; or revert this PR's commit (no migration).",
+  "links": [
+    "apps/api/src/api/hosts.ts",
+    "apps/api/src/stopCompletionHint.ts",
+    "apps/api/src/billingFinalize.ts",
+    "apps/api/src/api/hosts.late-stop-completion.int.test.ts"
+  ]
+}
