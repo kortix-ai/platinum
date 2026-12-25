@@ -1,0 +1,82 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "snapshot-complete-pipelined",
+  "pr": 4974,
+  "commit": "5063dc6b3f1a7e1b5e51b9d7f738d9cfe67079cd",
+  "claim": "With hosts.complete_pipelined_snapshot on, a user snapshot's done report commits in 1 database round trip instead of 4 before POST /:id/snapshot is woken.",
+  "metrics": [
+    {
+      "name": "snapshot_complete_db_rt: host report round trips up to the commit that wakes POST /:id/snapshot",
+      "unit": "round trips",
+      "before": 4,
+      "after": 1,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32881/platinum_test NODE_ENV=test CPRT_ONLY=snapshot CPRT_ITERATIONS=3 CPRT_APP_CONFIG='{\"hosts.complete_pipelined_snapshot\": false}' bun scripts/cp-roundtrips.ts (Bun 1.4.2; a throwaway Postgres 16 migrated with bun run db:migrate and migrations/*.sql) ; after: the same with true"
+    },
+    {
+      "name": "snapshot_complete_db_stmts: the host report's statements up to that commit (now sent in one flight)",
+      "unit": "statements",
+      "before": 5,
+      "after": 8,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32881/platinum_test NODE_ENV=test CPRT_ONLY=snapshot CPRT_ITERATIONS=3 CPRT_APP_CONFIG='{\"hosts.complete_pipelined_snapshot\": false}' bun scripts/cp-roundtrips.ts (Bun 1.4.2; a throwaway Postgres 16 migrated with bun run db:migrate and migrations/*.sql) ; after: the same with true"
+    },
+    {
+      "name": "snapshot_db_rt: the route's own round trips, which this change leaves as they were",
+      "unit": "round trips",
+      "before": 12,
+      "after": 12,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32881/platinum_test NODE_ENV=test CPRT_ONLY=snapshot CPRT_ITERATIONS=3 CPRT_APP_CONFIG='{\"hosts.complete_pipelined_snapshot\": false}' bun scripts/cp-roundtrips.ts (Bun 1.4.2; a throwaway Postgres 16 migrated with bun run db:migrate and migrations/*.sql) ; after: the same with true"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/hosts.snapshot-one-trip.int.test.ts: twin fixtures flag off/on leave the same command row, signed snapshots row, audit row, snapshot.created and waiter events; mismatched hints, a duplicate, a race and a late report fall back; 4 -> 1 round trips; the route notes its command",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32879/platinum_test NODE_ENV=test bun test ./src/api/hosts.snapshot-one-trip.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the one-trip dispatch disabled in /commands/complete: 8 of 11 tests fail; paths read not-tried instead of one-trip or fell-back, the commit sits at depth 4 instead of 1, and a route-noted report commits in one trip 0 times instead of 1"
+    },
+    {
+      "id": "apps/api/src/completePipelinedSnapshotFlag.test.ts: off by default, per-org override patchable and boolean, the hint taken once with TTL and cap, the in-process row note",
+      "kind": "unit",
+      "command": "cd apps/api && NODE_ENV=test bun test ./src/completePipelinedSnapshotFlag.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "5063dc6b3f1a7e1b5e51b9d7f738d9cfe67079cd",
+      "result": "pass",
+      "detail": "local CI-equivalent runs on this commit (Bun 1.4.2, Postgres 16): the new integration file 11 pass, the new unit file 5 pass; neighbours hosts.snapshot-finalize.int 7, hosts.complete-one-trip.int 33, sandboxes.durable-snapshots.int 16, hosts.late-stop-completion.int 4, orgOverridePatch.int 11 pass; 63 source-guard unit files pass one per process; tsc exit 0",
+      "source": "cd apps/api && bun test ./src/api/hosts.snapshot-one-trip.int.test.ts ./src/completePipelinedSnapshotFlag.test.ts && bun x tsc --noEmit -p ."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "giga run of snapshot.pipelined_contract on Dev",
+      "why": "the Dev giga eval org holds 256 snapshots, its cap, left by earlier runs: every POST /:id/snapshot there answers 409 snapshot_limit, the existing snapshot.list_and_delete included (run 20261225T171318-5efe46). Rerun once that org is cleaned."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head with every merged change; this PR is admitted on CI and gated with the next release"
+    },
+    {
+      "what": "milliseconds on prod or the lane",
+      "why": "off by default; measured after the release with completePipelinedSnapshot on for one org (client snapshot latency and the CP share around the host's time)"
+    }
+  ],
+  "rollback": "PUT /internal/admin/config/hosts.complete_pipelined_snapshot {\"value\": false} or unset limits.org_overrides[org].completePipelinedSnapshot; or revert the commit. No schema or data shape change.",
+  "links": [
+    "apps/api/src/api/hosts.ts",
+    "apps/api/src/snapshotCaptureHint.ts",
+    "apps/api/scripts/cp-roundtrips.ts"
+  ]
+}
