@@ -218,7 +218,8 @@ export const platform = {
     const region = cfg.region ?? undefined;
     const src = d.source;
     const env = decryptEnv(d.buildEnv);
-    const appBuild: AppBuild = { appId: app.id, commit: d.commit?.sha ?? null, env, envKey: buildEnvKey(env), railpack: !src.dockerfile };
+    const appBuild: AppBuild = { appId: app.id, commit: d.commit?.sha ?? null, env, envKey: buildEnvKey(env),
+      railpack: (src.kind === 'git' || src.kind === 'source') && !src.dockerfile };
     // A template's default size is also the least a VM of it may have. Its own is 512 MB, which
     // a smaller app was refused for; the app's size is the VM's to say (vmCreateBody).
     const min = smallest();
