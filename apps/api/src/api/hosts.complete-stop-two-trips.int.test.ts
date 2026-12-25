@@ -328,10 +328,17 @@ dbTest('a hot pause (#4846: payload hotPauseSec, result hotPause): never tried; 
   expect(r.on.holds).toBe(1);
 }, 30_000);
 
-dbTest('a stop of a row still carrying a hot pause mark: falls back, and the ordinary path ends the mark', async () => {
-  const r = await twin('hotmark', stop('stopping', { sbx: { hotPausedUntil: new Date(Date.now() + 60_000) } }));
+dbTest('a stop of a row still carrying a hot pause mark and hold: falls back, and the ordinary path ends both', async () => {
+  const r = await twin('hotmark', async (tag) => {
+    const f = await stop('stopping', { sbx: { hotPausedUntil: new Date(Date.now() + 60_000) } })(tag);
+    // The pause's capacity hold (hotPause.ts holdHotPauseCapacity) on its host.
+    await pg!`INSERT INTO host_recent_reservations (host_id, sandbox_id, cpu, ram_mb, disk_gb, gpus, at)
+              VALUES (${f.hostId}, ${f.sbxId}, 1, 512, 2, 0, clock_timestamp() + interval '10 minutes')`;
+    return f;
+  });
   expect(r.path).toBe('fell-back');
   expect(r.on.sbx).toMatchObject({ state: 'stopped', hot_paused: false });
+  expect(r.on.holds).toBe(0);
 }, 30_000);
 
 dbTest('a capture token that is not the stop\'s own still answers 400, and is never tried', async () => {

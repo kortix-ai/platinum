@@ -137,7 +137,10 @@ def stop_pipelined_contract(ctx):
     finally:
         if restore:
             try:
-                _override(ctx, admin, org, restore)
+                # Past a deadline or a cancel the case guard refuses every request (Ctx.req): the put-back runs in
+                # the bounded teardown phase it permits.
+                with ctx.cleanup_phase():
+                    _override(ctx, admin, org, restore)
             except BaseException as e:  # a failed restore is the failure only when the check itself passed
                 ctx.metric("restore_failed", str(e)[:200])
                 if failed is None:

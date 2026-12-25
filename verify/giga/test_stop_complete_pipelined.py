@@ -49,11 +49,32 @@ class Check(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def ctx(self, api, admin=True, create=None):
+        """A ctx whose requests, once its case guard has expired (`expired`), raise Incomplete as Ctx.req does,
+        except inside cleanup_phase (core.py), which permits a bounded teardown."""
+        import contextlib
+        import dynamic_cases
+
         def no_capacity():
             raise core.Fail("no capacity for the check's sandbox")
-        return types.SimpleNamespace(
+        ctx = types.SimpleNamespace(
             t=types.SimpleNamespace(meta={"admin_key_file": self.key} if admin else {}), run_id="r1",
-            req=api.req, create=create or no_capacity, metric=self.metrics.__setitem__, note=self.notes.append)
+            create=create or no_capacity, metric=self.metrics.__setitem__, note=self.notes.append,
+            expired=False, in_cleanup=False)
+
+        def req(*a, **k):
+            if ctx.expired and not ctx.in_cleanup:
+                raise dynamic_cases.Incomplete("deadline")
+            return api.req(*a, **k)
+
+        @contextlib.contextmanager
+        def cleanup_phase(timeout=None):
+            ctx.in_cleanup = True
+            try:
+                yield
+            finally:
+                ctx.in_cleanup = False
+        ctx.req, ctx.cleanup_phase = req, cleanup_phase
+        return ctx
 
     def test_nothing_stored_is_put_back_as_nothing_after_a_failure(self):
         api = Api(stored=None)
@@ -103,6 +124,7 @@ class Check(unittest.TestCase):
         api = Api(stored=None)
 
         def deadline(ctx, s):
+            ctx.expired = True  # from here the guard refuses every request outside the teardown phase
             raise dynamic_cases.Incomplete("deadline")
         with mock.patch.object(sc, "request_pause", deadline):
             with self.assertRaises(dynamic_cases.Incomplete):

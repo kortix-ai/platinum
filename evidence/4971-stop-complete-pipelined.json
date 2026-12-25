@@ -71,7 +71,7 @@
       "command": "cd verify/giga && python3 -m unittest test_stop_complete_pipelined",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "against the check as first written (the set and its settle pause outside the restoring try/finally): the deadline test and the lost-answer test fail, the override completePipelinedStop is left set"
+      "without_change": "against the check as first written (the set and its settle pause outside the restoring try/finally): the deadline and lost-answer tests fail; without cleanup_phase around the put-back, the deadline test fails (the expired guard refuses it)"
     }
   ],
   "eval": [
