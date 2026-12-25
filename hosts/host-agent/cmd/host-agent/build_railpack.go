@@ -1,15 +1,13 @@
 package main
 
-// Railpack builds, for apps enrolled in a trial.
+// Railpack builds: an app's repository or folder that has no Dockerfile.
 //
-// A git build whose repo has no Dockerfile is planned by nixpacks. Upstream put
-// nixpacks in maintenance mode and names Railpack as its successor, so this is
-// the way over, one enrolled app at a time. Nothing here runs unless the control
-// plane says "builder": "railpack" for an app's build (templates.ts
-// appBuildPayload), and then only for a source railpackSuits accepts. That is
-// decided once, from the files of the clone, before anything runs. A Railpack
-// build that fails is a failed build: it is never tried again with nixpacks, or
-// an app would change builders with the state of the network.
+// The control plane says "builder": "railpack" for an app's build that names no
+// Dockerfile, on a host that says it can (railpackCapability). A Dockerfile in
+// the source goes first. Without one Railpack builds it, or the build is refused
+// with what Railpack would have left out of it (railpackRefusal). nixpacks never
+// builds it instead, neither for a source Railpack does not take nor after a
+// build that failed: it plans plain template builds from git, and only those.
 //
 // Railpack plans in Go but builds only on BuildKit. Each build gets its own:
 //
@@ -76,8 +74,10 @@ const (
 // railpackBuildScript runs in the BuildKit container, with the app's directory
 // as $1. The app is /src/<subdir> there, never part of an option: buildctl and
 // podman both split those.
+// $2... are buildctl's options for the build's variables.
 const railpackBuildScript = `set -eu
 cd "$1"
+shift
 export HOME=/tmp
 a=unix:///tmp/buildkit.sock
 buildkitd --root /var/lib/buildkit --addr "$a" >/tmp/buildkitd.log 2>&1 &
@@ -88,47 +88,106 @@ until buildctl --addr "$a" debug workers >/dev/null 2>&1; do
   sleep 0.1
 done
 exec buildctl --addr "$a" build --progress plain --frontend gateway.v0 --opt "source=$FRONTEND" \
-  --local context=. --local dockerfile=/plan --output type=oci,compression=uncompressed,dest=/out/image.tar`
+  --local context=. --local dockerfile=/plan --output type=oci,compression=uncompressed,dest=/out/image.tar "$@"`
 
-// railpackLegacyFiles keep a source on nixpacks, whichever else it has: files
-// only nixpacks reads (its own config), that the two read differently (a
-// Procfile's release line, Gradle), that buildah alone honours, or a second
-// language, which nixpacks builds along with the first.
-var railpackLegacyFiles = []string{
-	"nixpacks.toml", "nixpacks.json", "Procfile", ".containerignore",
-	"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "pom.xml",
-	"Gemfile", "composer.json", "index.php", "go.mod", "go.work", "Cargo.toml", "mix.exs",
-	"deno.json", "deno.jsonc", "pyproject.toml", "Pipfile", "setup.py", "environment.yml",
+// railpackPlanScript puts the build's variables in the planner's environment, from
+// a file: an argv is anyone's to read on the host.
+const railpackPlanScript = `set -eu
+. /env/vars
+exec /railpack "$@"`
+
+// railpackWireVersion is metadata.railpackV: this agent builds an app that has no
+// Dockerfile with Railpack, from git and from an uploaded folder, with its build
+// variables, or refuses it. The control plane sends "builder" to no other host
+// (templates.ts pickHealthyBuildHost) and drops the key at every register, so an
+// agent rolled back below it stops being sent such builds.
+const railpackWireVersion = 1
+
+// railpackCapability is railpackWireVersion on a host set up for it, else 0. That
+// the guard's chains are in the kernel is asked by every build
+// (requireBuildEgressGuard): they may not be yet when the agent registers.
+func railpackCapability() int {
+	if g, _ := buildGuardConfig(); !buildRootless() || !useBuildSlice() || g.Mode != l2iso.ModeEnforce {
+		return 0
+	}
+	return railpackWireVersion
 }
 
-// railpackSuits says why the app at dir, which has no Dockerfile, is not one to
-// build with Railpack, or "" when it is: a Node or a Python app at the top of
-// its directory, with no build variables. It looks at names only, so the same
+// railpackLanguages are the files that say what an app is written in. Railpack
+// builds one language: the first of its own list that it finds.
+var railpackLanguages = []struct {
+	name  string
+	files []string
+}{
+	{"Node", []string{"package.json"}},
+	{"Python", []string{"requirements.txt", "pyproject.toml", "Pipfile", "setup.py", "environment.yml"}},
+	{"Go", []string{"go.mod", "go.work"}},
+	{"Java", []string{"pom.xml", "build.gradle", "build.gradle.kts"}},
+	{"PHP", []string{"composer.json", "index.php"}},
+	{"Ruby", []string{"Gemfile"}},
+	{"Rust", []string{"Cargo.toml"}},
+	{"Elixir", []string{"mix.exs"}},
+	{"Deno", []string{"deno.json", "deno.jsonc"}},
+}
+
+var procfileRelease = regexp.MustCompile(`(?m)^\s*release\s*:`)
+
+// railpackRefusal says what Railpack would leave out of the app at dir without a
+// word, and what to do about it, or "" when there is nothing. The app's own
+// railpack.json settles what its files leave open. What Railpack cannot plan it
+// says itself. It looks at the source and the variables' names only, so the same
 // commit gets the same answer on every host.
-func railpackSuits(dir string, env buildEnv) string {
-	if len(env.Vars) > 0 {
-		return "it has build variables"
+func railpackRefusal(dir string, env buildEnv) string {
+	for _, name := range slices.Sorted(maps.Keys(env.Vars)) {
+		if strings.HasPrefix(name, "NIXPACKS_") {
+			return "the build variable " + name + " is for Nixpacks, which no longer builds apps. Remove it, and set what Railpack has for it (https://railpack.com/config/environment-variables)"
+		}
 	}
 	has := func(name string) bool {
 		_, err := os.Lstat(filepath.Join(dir, name))
 		return !os.IsNotExist(err) // unreadable is not absent
 	}
-	for _, name := range railpackLegacyFiles {
+	if has("railpack.json") {
+		return ""
+	}
+	const orConfig = ", or add a railpack.json or a Dockerfile"
+	for _, name := range []string{"nixpacks.toml", "nixpacks.json"} {
 		if has(name) {
-			return "it has a " + name
+			return "Nixpacks no longer builds apps, and Railpack does not read " + name + ". Move what it says to a railpack.json (https://railpack.com/config/file), or add a Dockerfile"
 		}
 	}
-	node, python := has("package.json"), has("requirements.txt")
-	switch {
-	case node && python:
-		return "it has both a package.json and a requirements.txt"
-	case !node && !python:
-		return "it has neither a package.json nor a requirements.txt"
+	if has(".containerignore") && !has(".dockerignore") {
+		return "Railpack does not read .containerignore. Name it .dockerignore" + orConfig
+	}
+	if has("Procfile") {
+		b, err := readRegularNoFollow(filepath.Join(dir, "Procfile"), 1<<20)
+		if err != nil {
+			return "its Procfile cannot be read: " + err.Error()
+		}
+		if procfileRelease.Match(b) {
+			return "Railpack does not run the release line of a Procfile. Set it as the app's release command and take it out" + orConfig
+		}
+	}
+	var found, names []string
+	for _, l := range railpackLanguages {
+		if i := slices.IndexFunc(l.files, has); i >= 0 {
+			found, names = append(found, l.files[i]), append(names, l.name)
+		}
+	}
+	// PHP, Ruby and Elixir apps have their package.json built with them.
+	if len(names) == 2 && names[0] == "Node" && slices.Contains([]string{"PHP", "Ruby", "Elixir"}, names[1]) {
+		names = names[1:]
+	}
+	if len(names) > 1 {
+		return "it has a " + strings.Join(found, " and a ") + ", and Railpack builds one language. Deploy the directory of one" + orConfig
+	}
+	if len(names) == 1 && names[0] == "Python" && !slices.ContainsFunc([]string{"requirements.txt", "uv.lock", "poetry.lock", "pdm.lock", "Pipfile"}, has) {
+		return "Railpack installs what a requirements.txt or a lock file names, not a " + found[0] + " alone. Commit one (uv lock)" + orConfig
 	}
 	return ""
 }
 
-// railpackBuild is an enrolled app's build, from before it waits for a slot to
+// railpackBuild is an app's build, from before it waits for a slot to
 // after its rootfs is uploaded.
 type railpackBuild struct {
 	leaf string // cgroup, made by the first podman in it
@@ -145,18 +204,18 @@ type railpackBuild struct {
 // quiet step is a stalled build to buildMadeProgress.
 var railpackBuilds sync.Map
 
-// railpackFence is the Dockerfile an enrolled app's build names, here and in the
-// control plane's templates.ts. It is outside the clone from any subdir (200
-// characters at most). An agent that does not know "builder" refuses it for that
-// before it looks for a framework, so on such a host the build fails and is not
-// nixpacks'.
+// railpackFence is the Dockerfile such a git build names, here and in the control
+// plane's templates.ts. It is outside the clone from any subdir (200 characters
+// at most). An agent that does not know "builder" refuses it for that before it
+// looks for a framework: a build that was queued here when the agent was rolled
+// back fails, and is not nixpacks'.
 var railpackFence = strings.Repeat("../", 101) + "this-host-agent-cannot-build-with-railpack"
 
 var errBuildCancelled = errors.New("the build was cancelled")
 
-// startGitBuilder registers templateID's build if builder is Railpack; done
-// forgets it. b is nil for any other git build, and its methods below take that.
-func startGitBuilder(ctx context.Context, templateID, builder string) (b *railpackBuild, done func(), err error) {
+// startBuilder registers templateID's build if builder is Railpack; done
+// forgets it. b is nil for any other build, and its methods below take that.
+func startBuilder(ctx context.Context, templateID, builder string) (b *railpackBuild, done func(), err error) {
 	switch builder {
 	case "":
 		return nil, func() {}, nil
@@ -180,9 +239,9 @@ func (b *railpackBuild) err() error {
 	return nil
 }
 
-// finishGitBuild boot-tests the rootfs buildTemplateFromGit made and uploads it.
+// finishBuild boot-tests the rootfs a git or a context build made and uploads it.
 // A cancelled build stops at the next of the two, and in the middle of an upload.
-func finishGitBuild(ctx context.Context, railpack *railpackBuild, templateID, rootfsPath, buildLogs string) (result map[string]any, err error) {
+func finishBuild(ctx context.Context, railpack *railpackBuild, templateID, rootfsPath, buildLogs string) (result map[string]any, err error) {
 	result = map[string]any{"templateId": templateID, "buildLogs": buildLogs}
 	// It may have come while the build cleaned up after itself.
 	if err := railpack.err(); err != nil {
@@ -292,39 +351,71 @@ func (r railpackRun) run(args ...string) ([]byte, error) {
 	return runLowPrioBuildTemplate(r.templateID, r.sink, lowPrioBuildCommand(r.podman(args...)...))
 }
 
-// railpackPlanArgs plans with nothing but the source, read-only, and a
-// directory for the plan: it reads the repo's config and runs a version manager
-// against it.
-func railpackPlanArgs(name, repoDir, planDir, app string) []string {
-	return []string{
+// railpackEnv writes the build's variables below a new dir, as /env of both
+// containers has them: vars, which a shell reads, and one file each in secrets/.
+// It returns their names. Railpack's plan names them, and each step has them in
+// its environment as BuildKit secrets, which no layer keeps.
+func railpackEnv(dir string, env buildEnv) ([]string, error) {
+	names, err := env.names()
+	if err != nil {
+		return nil, err
+	}
+	secrets := filepath.Join(dir, "secrets")
+	if err := os.MkdirAll(secrets, 0o700); err != nil {
+		return nil, err
+	}
+	for _, k := range names {
+		if err := os.WriteFile(filepath.Join(secrets, k), []byte(env.Vars[k]), 0o600); err != nil {
+			return nil, err
+		}
+	}
+	return names, os.WriteFile(filepath.Join(dir, "vars"), []byte(env.shell(names)), 0o600)
+}
+
+// railpackPlanArgs plans with nothing but the source, read-only, the build's
+// variables, and a directory for the plan: it reads the repo's config and runs a
+// version manager against it.
+func railpackPlanArgs(name, repoDir, planDir, envDir, app string, vars []string) []string {
+	args := []string{
 		"run", "--rm", "--name", name, "--label", railpackLabel,
 		"--network=host", "--cgroups=disabled", "--log-driver=none",
 		"--cap-drop=all", "--security-opt=no-new-privileges", "--read-only", "--tmpfs", "/tmp:exec",
-		"-v", repoDir + ":/src:ro", "-v", planDir + ":/plan",
-		"--entrypoint", "/railpack", railpackImage,
+		"-v", repoDir + ":/src:ro", "-v", planDir + ":/plan", "-v", envDir + ":/env:ro",
+		"--entrypoint", "sh", railpackImage, "-c", railpackPlanScript, "sh",
 		"prepare", "--error-missing-start",
-		"--plan-out", "/plan/railpack-plan.json", "--info-out", "/plan/info.json", app,
+		"--plan-out", "/plan/railpack-plan.json", "--info-out", "/plan/info.json",
 	}
+	for _, k := range vars { // the name alone: the value is the environment's
+		args = append(args, "--env", k)
+	}
+	return append(args, app)
 }
 
 // railpackBuildArgs runs BuildKit. SYS_ADMIN and the unmasked /proc are for the
 // mounts of its steps, in pt-builder's user namespace; the other capabilities
 // are those it hands a step. podman's seccomp profile stays on, and so does
 // BuildKit's own process sandbox.
-func railpackBuildArgs(name, repoDir, planDir, outDir, app string) []string {
-	return []string{
+func railpackBuildArgs(name, repoDir, planDir, envDir, outDir, app string, vars []string) []string {
+	args := []string{
 		"run", "--rm", "--name", name, "--label", railpackLabel,
 		"--network=host", "--cgroups=disabled", "--log-driver=none",
 		"--cap-add=SYS_ADMIN,MKNOD,NET_RAW,AUDIT_WRITE", "--security-opt=unmask=ALL", "--security-opt=apparmor=unconfined",
-		"-v", repoDir + ":/src:ro", "-v", planDir + ":/plan:ro", "-v", outDir + ":/out", "-v", name + ":/var/lib/buildkit",
+		"-v", repoDir + ":/src:ro", "-v", planDir + ":/plan:ro", "-v", envDir + ":/env:ro", "-v", outDir + ":/out", "-v", name + ":/var/lib/buildkit",
 		"-e", "FRONTEND=" + railpackImage,
 		"--entrypoint", "sh", railpackBuildkitImage, "-c", railpackBuildScript, "sh", app,
 	}
+	for _, k := range vars {
+		args = append(args, "--secret", "id="+k+",src=/env/secrets/"+k)
+	}
+	return args
 }
 
 // buildWithRailpack builds the app at repoDir/subdir into the image tag of
 // pt-builder's store. work is the build's own directory.
-func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag string, sink func([]byte)) (logs string, err error) {
+func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag string, env buildEnv, sink func([]byte)) (logs string, err error) {
+	if why := railpackRefusal(filepath.Join(repoDir, subdir), env); why != "" {
+		return "", fmt.Errorf("%s: %s", railpackFailedPrefix, why)
+	}
 	if !buildRootless() || !useBuildSlice() {
 		return "", fmt.Errorf("railpack: this host does not build rootless in its own slice (%s=1); refusing to run BuildKit", buildRootlessEnv)
 	}
@@ -332,11 +423,15 @@ func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag 
 	if err != nil {
 		return "", err
 	}
-	planDir, outDir := filepath.Join(work, "railpack-plan"), filepath.Join(work, "railpack-out")
+	planDir, outDir, envDir := filepath.Join(work, "railpack-plan"), filepath.Join(work, "railpack-out"), filepath.Join(work, "railpack-env")
 	for _, d := range []string{planDir, outDir} {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			return "", err
 		}
+	}
+	vars, err := railpackEnv(envDir, env)
+	if err != nil {
+		return "", fmt.Errorf("railpack: %w", err)
 	}
 	if err := chownForRootlessBuild(work); err != nil {
 		return "", fmt.Errorf("hand the build context to %s: %w", rootlessBuildUser, err)
@@ -344,9 +439,9 @@ func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag 
 	r := railpackRun{b, templateID, launcher, railpackLabel + "-" + filepath.Base(b.leaf), sink}
 	defer r.end()
 	app := path.Join("/src", filepath.ToSlash(subdir))
-	log.Printf("[host-agent] git-build: railpack for %s (%s)", templateID, r.name)
+	log.Printf("[host-agent] railpack build of %s (%s)", templateID, r.name)
 
-	out, err := r.run(railpackPlanArgs(r.name, repoDir, planDir, app)...)
+	out, err := r.run(railpackPlanArgs(r.name, repoDir, planDir, envDir, app, vars)...)
 	logs = "\n---- railpack (plan) ----\n" + redactSecrets(string(out))
 	if err != nil {
 		return logs, railpackPlanError(err, filepath.Join(planDir, "info.json"))
@@ -354,7 +449,7 @@ func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag 
 	if out, err = r.podmanQuiet("volume", "create", "--label", railpackLabel, r.name); err != nil {
 		return logs, fmt.Errorf("railpack: state volume: %w: %s", err, out)
 	}
-	out, err = r.run(railpackBuildArgs(r.name, repoDir, planDir, outDir, app)...)
+	out, err = r.run(railpackBuildArgs(r.name, repoDir, planDir, envDir, outDir, app, vars)...)
 	logs += "\n---- railpack (build) ----\n" + redactSecrets(string(out))
 	if err != nil {
 		return logs, railpackBuildError(err, logs)

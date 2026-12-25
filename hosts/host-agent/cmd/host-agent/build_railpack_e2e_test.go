@@ -68,14 +68,14 @@ func TestRailpackE2E(t *testing.T) {
 		}
 		return "file://" + dir
 	}
-	build := func(id, repo, subdir string) (string, error) {
+	buildWith := func(id, repo, subdir string, env buildEnv) (string, error) {
 		rootfs := filepath.Join(dataRoot, "templates", id, "rootfs.ext4")
-		railpack, done, err := startGitBuilder(context.Background(), id, railpackBuilder)
+		railpack, done, err := startBuilder(context.Background(), id, railpackBuilder)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer done()
-		logs, err := buildTemplateFromGit(context.Background(), id, "", id, repo, "", "", subdir, railpackFence, "", railpack, buildEnv{}, 0, 0, rootfs)
+		logs, err := buildTemplateFromGit(context.Background(), id, "", id, repo, "", "", subdir, railpackFence, "", railpack, env, 0, 0, rootfs)
 		if err == nil {
 			if st, serr := os.Stat(rootfs); serr != nil || st.Size() == 0 {
 				t.Errorf("%s: no rootfs: %v", id, serr)
@@ -83,6 +83,7 @@ func TestRailpackE2E(t *testing.T) {
 		}
 		return logs, err
 	}
+	build := func(id, repo, subdir string) (string, error) { return buildWith(id, repo, subdir, buildEnv{}) }
 	node := func(script string) map[string]string {
 		return map[string]string{
 			"package.json": `{"name":"a","version":"1.0.0","engines":{"node":"22.x"},"scripts":{"build":"` + script + `","start":"node index.js"}}`,
@@ -110,6 +111,53 @@ func TestRailpackE2E(t *testing.T) {
 			}()
 		}
 		wg.Wait()
+		if l := left(); l != "" {
+			t.Errorf("left: %s", l)
+		}
+	})
+	t.Run("build variables reach the steps and stay out of the image, the log and every argv", func(t *testing.T) {
+		const secret = "s3cr3t-it's-9f2c"
+		files := node("node check.js && sleep 3")
+		files["check.js"] = `const {TOKEN,EMPTY}=process.env;require("fs").writeFileSync("seen",TOKEN.length+" "+(EMPTY===""));console.log("CHECKED")`
+		stop, leaked := make(chan struct{}), make(chan string, 1)
+		go func() {
+			defer close(leaked)
+			for {
+				select {
+				case <-stop:
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+				procs, _ := filepath.Glob("/proc/[0-9]*/cmdline")
+				for _, p := range procs {
+					if b, _ := os.ReadFile(p); strings.Contains(string(b), secret) {
+						select {
+						case leaked <- string(b):
+						default:
+						}
+					}
+				}
+			}
+		}()
+		logs, err := buildWith("rp-env", repo(t, files), "", buildEnv{Vars: map[string]string{"TOKEN": secret, "EMPTY": ""}})
+		close(stop)
+		for l := range leaked {
+			t.Errorf("a value was in an argv: %q", l)
+		}
+		if err != nil || !strings.Contains(logs, "CHECKED") || strings.Contains(logs, secret) {
+			t.Fatalf("%v\n%s", err, logs)
+		}
+		root := t.TempDir()
+		if out, err := exec.Command("mount", "-o", "ro,loop,noload", filepath.Join(dataRoot, "templates", "rp-env", "rootfs.ext4"), root).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		defer func() { _ = exec.Command("umount", root).Run() }()
+		if b, err := os.ReadFile(filepath.Join(root, "app/seen")); err != nil || string(b) != fmt.Sprintf("%d true", len(secret)) {
+			t.Errorf("the step saw %q, %v", b, err)
+		}
+		if out, err := exec.Command("grep", "-rlF", secret, root).CombinedOutput(); err == nil {
+			t.Errorf("the value is in the image: %s", out)
+		}
 		if l := left(); l != "" {
 			t.Errorf("left: %s", l)
 		}
