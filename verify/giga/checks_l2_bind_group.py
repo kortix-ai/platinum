@@ -23,7 +23,9 @@ BURST = 8           # under the per-IP spawn burst of 20
 BAKE_WAIT_S = 600   # a stateful template's capture reaches a host within minutes of the build
 FLAG_SETTLE_S = 60  # app_config refreshes every ~20 s on each control plane; the hosts read it on their next heartbeat
 ROUND_LINE = re.compile(r"\[perf\] l2iso bind-round taps=(\d+) took=(\d+)ms")
-BAD_LINES = ("l2iso: batched bindings of", "reporting UNCOVERED")
+BAD_LINES = ("l2iso: batched bindings of", "reporting UNCOVERED", "anti-spoof EXEMPTS", "anti-spoof DISARMED")
+# The agent's line when the heartbeat turns the flag on (l2_bind_group.go noteL2BindGroupCommit).
+ON_LINE = "committed as one batch per round = true"
 # debian:12-slim has no iproute2; hostname (essential) lists the guest's addresses.
 IP_PROBE = "hostname -I | tr ' ' '\\n' | grep -E '^[0-9]+[.]' | head -n 1"
 
@@ -87,10 +89,11 @@ def l2_bind_group_commit(ctx):
     tid = (b or {}).get("id") if isinstance(b, dict) else None
     if code not in (200, 202) or not tid:
         raise Fail(f"from-spec -> {code}: {str(b)[:200]}")
-    was_set, old = _stored(ctx, admin)
+    was_set, old = False, None
     flag_set = False
     ids = []
     try:
+        was_set, old = _stored(ctx, admin)
         st = wait_template(ctx, tid, 900)
         if st != "ready":
             raise Fail(f"from-spec build ended {st}")
@@ -103,10 +106,10 @@ def l2_bind_group_commit(ctx):
             if clock() - ready_at > BAKE_WAIT_S:
                 raise Fail(f"no create of {name} came up via restore in {BAKE_WAIT_S} s after the template was ready")
             time.sleep(20)
+        since = int(time.time()) - 5  # before the PUT: the agents' "= true" line must fall in the window
         _put(ctx, admin, True)
         flag_set = True
         request_pause(ctx, FLAG_SETTLE_S)
-        since = int(time.time()) - 5
         body = {"template": name, "wait": True, "metadata": {"giga_run": ctx.run_id}}
 
         def one(_):
@@ -137,7 +140,11 @@ def l2_bind_group_commit(ctx):
         if unbound:
             raise Fail(f"{len(unbound)} of {len(addrs)} sandboxes have no tap_ip binding on any host: {unbound[:3]}")
         logs = _on_hosts(ctx, f"sudo -n journalctl -u platinum-host-agent --since @{since} --no-pager -o cat | "
-                              f"grep -E {shlex.quote('l2iso bind-round|' + '|'.join(BAD_LINES))} || true")
+                              f"grep -F -e {shlex.quote('l2iso bind-round')} -e {shlex.quote(ON_LINE)} "
+                              + " ".join(f"-e {shlex.quote(b)}" for b in BAD_LINES) + " || true")
+        if not (was_set and old is True) and not any(ON_LINE in out for out in logs.values()):
+            raise Fail(f"no host logged '{ON_LINE}' after the PUT: the flag never reached an agent, so the burst "
+                       "proved nothing about grouped commits")
         for host, out in logs.items():
             for line in out.splitlines():
                 if any(b in line for b in BAD_LINES):

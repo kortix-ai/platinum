@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
+	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -75,6 +76,7 @@ func TestGroupedStagingDeclaresAndBindsBeforeReturningUnderConcurrency(t *testin
 	}
 	tryNativeTapBindings = func(tap string, adds []tapBindingAdd) error {
 		txns.Add(1)
+		time.Sleep(2 * time.Millisecond) // a lone start's commit takes a while too
 		mu.Lock()
 		committed[tap] += len(adds)
 		mu.Unlock()
@@ -115,13 +117,15 @@ func TestGroupedStagingDeclaresAndBindsBeforeReturningUnderConcurrency(t *testin
 			tap := fmt.Sprintf("pt-g%d", i)
 			<-start
 			stageTapBindings(tap, l2iso.Binding{IP: fmt.Sprintf("10.42.%d.%d", 1+i/200, 2+i%200), MAC: fmt.Sprintf("02:42:0a:2a:%02x:%02x", 1+i/200, 2+i%200)})
-			// Returned: declared and bound, before the caller could join the bridge.
-			l2Mu.Lock()
-			_, declared := managedTaps[tap]
-			l2Mu.Unlock()
+			// Returned: declared and bound, before the caller could join the bridge. The elements are read FIRST,
+			// without l2Mu: a start woken before its round committed would see them missing here (taking l2Mu
+			// first would wait for that round and hide it).
 			mu.Lock()
 			got := committed[tap]
 			mu.Unlock()
+			l2Mu.Lock()
+			_, declared := managedTaps[tap]
+			l2Mu.Unlock()
 			if !declared || got != 3 {
 				early <- fmt.Sprintf("%s returned declared=%v elements=%d", tap, declared, got)
 			}
@@ -314,5 +318,163 @@ func TestBatchedBindingsCommitInTheKernel(t *testing.T) {
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("timed out")
+	}
+}
+
+// A round takes requests from the front (the leader first), at most l2BindRoundMaxReqs and l2BindRoundMaxAdds
+// elements, at least one; the rest stay queued in order.
+func TestL2BindRoundIsCapped(t *testing.T) {
+	mk := func(n, adds int) []*l2BindReq {
+		q := make([]*l2BindReq, n)
+		for i := range q {
+			q[i] = &l2BindReq{tap: fmt.Sprintf("pt-c%d", i), adds: adds}
+		}
+		return q
+	}
+	for _, c := range []struct{ n, adds, want int }{
+		{1000, 1, l2BindRoundMaxReqs},     // one element each: the request cap
+		{1000, 3, l2BindRoundMaxAdds / 3}, // one address (ip, mac, ip6): the element cap
+		{1000, 6, l2BindRoundMaxAdds / 6}, // new + baked address
+		{10, 6, 10},                       // a small queue: all of it
+		{3, l2BindRoundMaxAdds + 5, 1},    // one oversized request still goes, alone
+	} {
+		q := mk(c.n, c.adds)
+		first := q[0]
+		batch := takeL2BindRound(&q)
+		if len(batch) != c.want || batch[0] != first || len(q) != c.n-c.want {
+			t.Fatalf("%d requests of %d elements: took %d (want %d), first is the leader %v, %d left", c.n, c.adds, len(batch), c.want, batch[0] == first, len(q))
+		}
+		if len(q) > 0 && q[0].tap != fmt.Sprintf("pt-c%d", c.want) {
+			t.Fatalf("the rest are out of order: %s next", q[0].tap)
+		}
+	}
+}
+
+// The largest set a capped round can send stays well inside one netlink attribute (16-bit length): every element of
+// the round in one set, at the tap_ip6 element's encoded size (the largest key), as google/nftables encodes it.
+func TestL2BindRoundFitsOneNetlinkAttribute(t *testing.T) {
+	gs, err := nativeBindingGroups("pt-clo-255-abcd", []tapBindingAdd{{l2iso.SetTapIP6, "fd11:17ec:184c::a2a:707"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	val, _ := netlink.MarshalAttributes([]netlink.Attribute{{Type: unix.NFTA_DATA_VALUE, Data: gs[0].elems[0].Key}})
+	key, _ := netlink.MarshalAttributes([]netlink.Attribute{{Type: unix.NFTA_SET_ELEM_KEY | unix.NLA_F_NESTED, Data: val}})
+	one, _ := netlink.MarshalAttributes([]netlink.Attribute{{Type: unix.NFTA_LIST_ELEM | unix.NLA_F_NESTED, Data: key}})
+	if size := l2BindRoundMaxAdds * len(one); size > 65535/2 {
+		t.Fatalf("a capped round can send %d bytes of one set's elements (%d x %d), over half of 65,535", size, l2BindRoundMaxAdds, len(one))
+	}
+}
+
+// With flags.net_locks_create_first, a grouped start counts as a queued start from the moment it queues: a teardown
+// waiting behind starts (LockBehindStarts) gets l2Mu only after every queued start's round, never at a round boundary.
+func TestQueuedGroupedStartsHoldOffTeardowns(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	withL2BindGroup(t, true)
+	oldFirst, oldYield := netLocksCreateFirst.Load(), netLockMaxYield
+	netLocksCreateFirst.Store(true)
+	netLockMaxYield = 10 * time.Second
+	t.Cleanup(func() { netLocksCreateFirst.Store(oldFirst); netLockMaxYield = oldYield })
+	// committedN counts TAPs whose elements were committed: the critical section a queued start waits for.
+	var committedN atomic.Int32
+	tryNativeTapBindingsBatch = func(groups []nativeBindingGroup) error {
+		time.Sleep(time.Millisecond)
+		committedN.Add(int32(len(committedTaps(groups))))
+		return nil
+	}
+	tryNativeTapBindings = func(string, []tapBindingAdd) error { time.Sleep(time.Millisecond); committedN.Add(1); return nil }
+	for trial := 0; trial < 20; trial++ {
+		committedN.Store(0)
+		l2Mu.Lock() // a holder the starts queue behind
+		const n = 6
+		var started, finished atomic.Int32
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				started.Add(1)
+				stageTapBindings(fmt.Sprintf("pt-q%d-%d", trial, i), l2iso.Binding{IP: fmt.Sprintf("10.42.9.%d", 10+i)})
+				finished.Add(1)
+			}(i)
+		}
+		for started.Load() < n {
+			runtime.Gosched()
+		}
+		time.Sleep(5 * time.Millisecond) // every start queued (and counted)
+		var teardownSaw atomic.Int32
+		td := make(chan struct{})
+		go func() {
+			l2Mu.LockBehindStarts()
+			teardownSaw.Store(committedN.Load())
+			l2Mu.Unlock()
+			close(td)
+		}()
+		time.Sleep(2 * time.Millisecond)
+		l2Mu.Unlock()
+		wg.Wait()
+		<-td
+		if got := teardownSaw.Load(); got != n {
+			t.Fatalf("trial %d: the teardown took l2Mu with %d of %d queued starts committed", trial, got, n)
+		}
+		if q, _ := l2Mu.queuedStarts(); q != 0 {
+			t.Fatalf("trial %d: %d starts still counted after the burst", trial, q)
+		}
+	}
+}
+
+// Against the kernel, the whole test process in a network namespace of its own: 300 starts at once with the flag
+// bind every one of their TAPs in all three sets, over more than one (capped) round.
+func TestGroupedStagingBindsEveryTapInTheKernel(t *testing.T) {
+	if _, err := exec.LookPath("nft"); err != nil {
+		t.Skip("no nft binary")
+	}
+	if os.Getenv("PT_TEST_IN_NETNS") != "1" {
+		args := []string{"-rn"}
+		if os.Geteuid() == 0 {
+			args = []string{"-n"}
+		}
+		cmd := exec.Command("unshare", append(args, os.Args[0], "-test.run", "^TestGroupedStagingBindsEveryTapInTheKernel$", "-test.v")...)
+		cmd.Env = append(os.Environ(), "PT_TEST_IN_NETNS=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil && !strings.Contains(string(out), "--- FAIL") {
+			t.Skipf("no network namespace here (%v): %s", err, strings.TrimSpace(string(out)))
+		}
+		if err != nil || !strings.Contains(string(out), "--- PASS: TestGroupedStagingBindsEveryTapInTheKernel") {
+			t.Fatalf("in a network namespace: %v\n%s", err, out)
+		}
+		return
+	}
+	cmd := exec.Command("nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(l2iso.L2Ruleset())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("load %s: %v %s", l2iso.BridgeTable, err, out)
+	}
+	withL2BindGroup(t, true)
+	rounds0 := l2BindRounds.Load()
+	const n = 300
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			stageTapBindings(fmt.Sprintf("pt-k%03d", i), l2iso.Binding{IP: fmt.Sprintf("10.42.%d.%d", 30+i/200, 2+i%200), MAC: fmt.Sprintf("02:42:0a:2a:%02x:%02x", 30+i/200, 2+i%200)})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for _, set := range []string{l2iso.SetTapIP, l2iso.SetTapMAC, l2iso.SetTapIP6} {
+		out, err := exec.Command("nft", "list", "set", "bridge", l2iso.BridgeTable, set).CombinedOutput()
+		if err != nil {
+			t.Fatalf("list %s: %v %s", set, err, out)
+		}
+		if got := strings.Count(string(out), "pt-k"); got != n {
+			t.Fatalf("%s holds %d of %d TAPs", set, got, n)
+		}
+	}
+	if rounds := l2BindRounds.Load() - rounds0; rounds < 2 {
+		t.Fatalf("%d starts in %d round(s): the cap did not split them", n, rounds)
 	}
 }

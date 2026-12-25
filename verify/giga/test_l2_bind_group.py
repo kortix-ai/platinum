@@ -31,8 +31,11 @@ class L2BindGroupCheck(unittest.TestCase):
         m = c.ROUND_LINE.search(fmt.replace("%d", "7", 1).replace("%d", "12", 1))
         self.assertEqual(m.groups(), ("7", "12"))
         self.assertIn(c.BAD_LINES[0], src)
+        self.assertIn(c.ON_LINE.replace("= true", "= %v"), src)
         with open(L2ISO_GO) as f:
-            self.assertIn(c.BAD_LINES[1], f.read())
+            l2 = f.read()
+        for bad in c.BAD_LINES[1:]:
+            self.assertIn(bad, l2)
 
 
 if __name__ == "__main__":

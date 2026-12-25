@@ -54,11 +54,24 @@ func noteL2BindGroupCommit(v *bool) {
 
 // l2BindReq is one start's staging, queued for a round.
 type l2BindReq struct {
-	tap   string
-	binds []l2iso.Binding
-	done  chan struct{} // closed once its TAP is declared and its elements committed (or tried, as before)
-	lead  chan struct{} // closed when it is to lead the next round
+	tap     string
+	binds   []l2iso.Binding
+	adds    int           // its elements (tapBindingAdds), for the round's cap
+	counted bool          // counted as a queued start on l2Mu (netlocks_create_first.go)
+	done    chan struct{} // closed once its TAP is declared and its elements committed (or tried, as before)
+	lead    chan struct{} // closed when it is to lead the next round
 }
+
+// A round takes at most l2BindRoundMaxReqs requests and l2BindRoundMaxAdds
+// elements; the rest wait for the next round. A set's elements travel in one
+// netlink attribute whose length is 16 bits: ~1,489 tap_ip6 elements fill it,
+// and past that the kernel committed a silently short set (1,600 TAPs bound
+// 110 tap_ip6, review of #4964). 512 elements in all is at most 512 in one set,
+// ~22 KB at 44 bytes each: a third of the attribute.
+const (
+	l2BindRoundMaxReqs = 256
+	l2BindRoundMaxAdds = 512
+)
 
 // l2BindQ holds the requests no round has taken yet, and whether a round is
 // running or handed on (leading).
@@ -73,7 +86,10 @@ var l2BindQ struct {
 var l2BindRounds, l2BindBatched atomic.Int64
 
 func stageTapBindingsGrouped(tap string, binds []l2iso.Binding) {
-	r := &l2BindReq{tap: tap, binds: binds, done: make(chan struct{}), lead: make(chan struct{})}
+	r := &l2BindReq{tap: tap, binds: binds, adds: len(tapBindingAdds(binds)), done: make(chan struct{}), lead: make(chan struct{})}
+	// Counted as a start from now until its round holds l2Mu, so a teardown
+	// cannot slip in at a round boundary ahead of it.
+	r.counted = l2Mu.queueStart()
 	l2BindQ.Lock()
 	l2BindQ.pending = append(l2BindQ.pending, r)
 	leadNow := !l2BindQ.leading
@@ -94,18 +110,35 @@ func stageTapBindingsGrouped(tap string, binds []l2iso.Binding) {
 // their TAPs and commits their elements, then hands the lead to the first
 // request queued meanwhile, or stands down.
 func l2BindRound() {
-	l2Mu.LockStart()
+	// Its requests are counted starts already (queueStart): a plain Lock, then
+	// the round's requests stop counting.
+	l2Mu.Lock()
 	t0 := time.Now()
 	l2BindQ.Lock()
-	batch := l2BindQ.pending
-	l2BindQ.pending = nil
+	batch := takeL2BindRound(&l2BindQ.pending)
 	l2BindQ.Unlock()
+	counted := 0
 	for _, r := range batch {
-		managedTaps[r.tap] = struct{}{}
+		if r.counted {
+			counted++
+		}
 	}
-	commitTapBindings(batch)
-	// The new TAPs' addresses are pinned now: the flood guard can drop for them.
-	wakeFloodPin()
+	l2Mu.unqueueStarts(counted)
+	func() {
+		// A panic in the commit must not leave l2Mu held by a dead goroutine.
+		defer func() {
+			if p := recover(); p != nil {
+				l2Mu.Unlock()
+				panic(p)
+			}
+		}()
+		for _, r := range batch {
+			managedTaps[r.tap] = struct{}{}
+		}
+		commitTapBindings(batch)
+		// The new TAPs' addresses are pinned now: the flood guard can drop for them.
+		wakeFloodPin()
+	}()
 	l2Mu.Unlock()
 	l2BindRounds.Add(1)
 	l2BindBatched.Add(int64(len(batch)))
@@ -122,6 +155,21 @@ func l2BindRound() {
 		l2BindQ.leading = false
 	}
 	l2BindQ.Unlock()
+}
+
+// takeL2BindRound removes and returns the next round's requests from
+// *pending: from the front (the leader is pending[0]), at most
+// l2BindRoundMaxReqs of them and l2BindRoundMaxAdds elements, at least one.
+func takeL2BindRound(pending *[]*l2BindReq) []*l2BindReq {
+	q := *pending
+	n, adds := 0, 0
+	for n < len(q) && n < l2BindRoundMaxReqs && (n == 0 || adds+q[n].adds <= l2BindRoundMaxAdds) {
+		adds += q[n].adds
+		n++
+	}
+	batch := append([]*l2BindReq(nil), q[:n]...)
+	*pending = append([]*l2BindReq(nil), q[n:]...)
+	return batch
 }
 
 // commitTapBindings commits a round's elements: one request alone the way it
