@@ -151,6 +151,7 @@ func TestRailpackE2E(t *testing.T) {
 		const secret = "s3cr3t-it's-9f2c"
 		files := node("node check.js && sleep 3")
 		files["check.js"] = `const {TOKEN,EMPTY}=process.env;require("fs").writeFileSync("seen",TOKEN.length+" "+(EMPTY===""));console.log("CHECKED")`
+		files[".containerignore"], files["private.txt"] = "private.txt\n", "kept out" // honoured, by the name Railpack reads
 		stop, leaked := make(chan struct{}), make(chan string, 1)
 		go func() {
 			defer close(leaked)
@@ -186,6 +187,9 @@ func TestRailpackE2E(t *testing.T) {
 		defer func() { _ = exec.Command("umount", root).Run() }()
 		if b, err := os.ReadFile(filepath.Join(root, "app/seen")); err != nil || string(b) != fmt.Sprintf("%d true", len(secret)) {
 			t.Errorf("the step saw %q, %v", b, err)
+		}
+		if _, err := os.Lstat(filepath.Join(root, "app/private.txt")); !os.IsNotExist(err) {
+			t.Errorf("what .containerignore leaves out is in the image: %v", err)
 		}
 		if out, err := exec.Command("grep", "-rlF", secret, root).CombinedOutput(); err == nil {
 			t.Errorf("the value is in the image: %s", out)
