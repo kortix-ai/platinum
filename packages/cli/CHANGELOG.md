@@ -46,6 +46,9 @@
   It writes a new file and never replaces one. On macOS and Linux only you can read it; on Windows, save it into a private folder.
 - `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
+- `pt runner usage` shows the minutes and cost of GitHub Actions jobs by repository, label or workflow, for a range or a month.
+  `pt runner repos ls|sync|enable|disable` lists the repositories, reads them from GitHub again
+  (which turns on what is newly granted and off what no longer is) and turns one on or off. `disable` asks first; `--yes` does not.
 - `pt browser extension upload FILE [--name] [--allow-permissions]`, `list`, `get` and `rm` manage the Chrome extensions of your
   organization. `rm` asks first (`--yes` in a script).
 - `pt browser credential create NAME --origin URL --username U [--login-url] [--totp]`, `list`, `get`, `update` and `rm` manage

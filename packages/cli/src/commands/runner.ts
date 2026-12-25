@@ -25,6 +25,7 @@ import { GLOBAL_ARGS, handler, note, parseTtl, resourceIdSegment, sdk, spinner, 
 import { paint, render, termSafe, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
 import { readStrict, type Typed } from '../flags';
+import { repos, usage } from './runnerUsage';
 import { openTerminal, execCommand } from './sandbox';
 import { tests } from './runnerTests';
 import { repeated } from './volume';
@@ -334,6 +335,7 @@ const caches = defineCommand({
  *  not know and reads `-dry-run` as `-y`. The runner VM commands above are still citty's. */
 const strict = {
   // Runs and jobs.
+  repos, usage,
   runs,
   tests,
   logs,
