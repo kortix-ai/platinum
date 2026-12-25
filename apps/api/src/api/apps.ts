@@ -53,7 +53,7 @@ import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED, accessRule, fitsHead
 import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
-import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
+import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
 import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
@@ -452,6 +452,12 @@ async function commitOfPush(app: AppRow, payload: any, branch: string): Promise<
   return !now || now.sha === said?.sha || now.sha === payload.before ? said : now;
 }
 
+/** Whether GitHub signed the delivery with the secret `hmacHex` was made with. */
+function signedAs(c: any, hmacHex: string): boolean {
+  const got = Buffer.from(c.req.header('x-hub-signature-256') || ''), want = Buffer.from(`sha256=${hmacHex}`);
+  return got.length === want.length && timingSafeEqual(got, want);
+}
+
 const gitPushTooLarge = (c: any) =>
   c.json({ error: 'request body too large', code: 'payload_too_large', max_bytes: GIT_PUSH_MAX_BYTES }, 413);
 
@@ -465,10 +471,7 @@ export async function handleGitPush(c: any): Promise<Response> {
   if (!app || !appsEnabled(app.orgId) || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
   const read = await readGitPushBody(c.req.raw, gitWebhookSecret(app));
   if (!read.ok) return gitPushTooLarge(c);
-  const sig = c.req.header('x-hub-signature-256') || '';
-  const expected = 'sha256=' + read.hmacHex;
-  const a = Buffer.from(sig), b = Buffer.from(expected);
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return c.json({ error: 'bad signature' }, 401);
+  if (!signedAs(c, read.hmacHex)) return c.json({ error: 'bad signature' }, 401);
   const event = c.req.header('x-github-event') || 'push';
   if (event === 'ping') return c.json({ ok: true, pong: true });
   if (event !== 'push') return c.json({ ok: true, ignored: event });
@@ -483,6 +486,11 @@ export async function handleGitPush(c: any): Promise<Response> {
     if (ref === null) return gitPushTooLarge(c);
     payload = { ref };
   }
+  return deployPush(c, app, payload, true);
+}
+
+/** Deploy what a verified push delivery moved, if the app follows that branch. `itsMounts`: the signature was over the mounts the app had. */
+async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean): Promise<Response> {
   const push = pushTo(app, payload);
   if (push.ignored) return c.json({ ok: true, ignored: push.ignored });
   const branch = push.branch!;
@@ -497,10 +505,62 @@ export async function handleGitPush(c: any): Promise<Response> {
     const now = pushTo(x.app, payload, app.source);
     if (now.ignored) return c.json({ ok: true, ignored: now.ignored });
     // Its signature covers the mounts the app had, and no others.
-    if (!sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
+    if (itsMounts && !sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
     if (commit && await alreadyShips(x, commit)) return c.json({ ok: true, ignored: `commit ${commit.sha.slice(0, 7)} is deployed already` });
     return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ by: null, trigger: 'push', createdBy: null, commit })) });
   }));
+}
+
+/**
+ * A delivery's payload. Of one longer than is kept, what comes before its commits: the ref, both ends of the push, the
+ * repository, and not its message. (Inside a string the quotes would be escaped, so the first match is the key.)
+ */
+export function pushPayload(read: { head: string; complete: boolean }): any {
+  const cut = read.complete ? -1 : read.head.indexOf('"commits":[');
+  if (!read.complete && cut < 0) return null;
+  try { return JSON.parse(read.complete ? read.head : `${read.head.slice(0, cut).replace(/,\s*$/, '')}}`); } catch { return null; }
+}
+
+/** owner/name of a github.com address, as GitHub compares them. */
+const gitHubName = (repo: string): string | null => /^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?\/*$/i.exec(repo)?.[1]?.toLowerCase() ?? null;
+
+/** The apps built from this repository through this installation: one in a monorepo has several, and so can other orgs. */
+async function appsOfPush(installationId: number, fullName: string): Promise<AppRow[]> {
+  const rows = await db.select({ app: apps }).from(apps).innerJoin(gitConnections, and(
+    eq(gitConnections.id, sqlExpr`${apps.source}->>'connection_id'`), eq(gitConnections.orgId, apps.orgId),
+  )).where(and(isNull(apps.deletedAt), isNull(gitConnections.deletedAt), eq(gitConnections.kind, 'github_app_installation'), eq(gitConnections.installationId, installationId)));
+  return rows.map((r) => r.app).filter((a) => a.source.kind === 'git' && gitHubName(a.source.repo) === fullName.toLowerCase() && appsEnabled(a.orgId));
+}
+
+// PUBLIC, like handleGitPush: the GitHub App's own webhook. GitHub sends it the pushes to every repository the App was
+// given, so an app connected that way deploys on push with nothing to set up in the repository. Signed with
+// github.webhook_secret. An app that no push can be queued for does not keep the others from theirs.
+export async function handleGithubAppWebhook(c: any): Promise<Response> {
+  if (!cfgBool(K.APPS_ENABLED)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
+  const secret = githubWebhookSecret();
+  if (!secret) return c.json({ error: 'set github.webhook_secret to receive the GitHub App\'s pushes', code: 'github_app_unconfigured' }, 503);
+  const read = await readGitPushBody(c.req.raw, secret);
+  if (!read.ok) return gitPushTooLarge(c);
+  if (!signedAs(c, read.hmacHex)) return c.json({ error: 'bad signature', code: 'bad_signature' }, 401);
+  const event = c.req.header('x-github-event') || '';
+  if (event === 'ping') return c.json({ ok: true, pong: true });
+  if (event !== 'push') return c.json({ ok: true, ignored: event });
+  const payload = pushPayload(read);
+  const installation = Number(payload?.installation?.id), repo = payload?.repository?.full_name;
+  if (!Number.isSafeInteger(installation) || typeof repo !== 'string') {
+    return read.complete ? c.json({ error: 'the delivery names no installation or no repository', code: 'bad_request' }, 400) : gitPushTooLarge(c);
+  }
+  const results = await Promise.all((await appsOfPush(installation, repo)).map(async (app) => {
+    try {
+      const r = await deployPush(c, app, payload, false);
+      return { app: app.id, status: r.status, ...await r.json() as object };
+    } catch (e: any) {
+      console.error(`[apps] push to ${app.id}: ${e?.message ?? e}`);
+      return { app: app.id, status: 500, error: 'the push could not be applied: redeliver it' };
+    }
+  }));
+  // Marked failed on GitHub when it was our fault. Sent again, it deploys only the apps that missed it.
+  return c.json({ ok: results.every((r) => r.status < 500), apps: results }, results.some((r) => r.status >= 500) ? 500 : 200);
 }
 
 /** Whether a push (to the repository of `from`) deploys the app, and which branch it moved. */

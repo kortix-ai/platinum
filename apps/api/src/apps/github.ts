@@ -17,6 +17,8 @@ const UA = 'Platinum-Apps';
 export function githubAppConfigured(): boolean {
   return !!cfgString(K.GITHUB_APP_ID) && !!cfgString(K.GITHUB_APP_PRIVATE_KEY);
 }
+/** What GitHub signs the App's own webhook with; empty = none is received (api/apps.ts handleGithubAppWebhook). */
+export const githubWebhookSecret = (): string => cfgString(K.GITHUB_WEBHOOK_SECRET);
 export function githubAppSlug(): string { return cfgString(K.GITHUB_APP_SLUG); }
 
 const callGitHub = (path: string, token: string, opts: { method?: string; body?: any; onResponse?: (h: Headers) => void } = {}): Promise<any> =>
