@@ -5931,9 +5931,14 @@ func handle(ctx context.Context, c hostCommand) {
 			HotRefine int `json:"hotRefine,omitempty"`
 			// The org the sandbox is for: a mapped restore maps that org's own image (restore_mmap.go).
 			OrgID string `json:"orgId,omitempty"`
+			// The org's one-trip restore (CP restoreOneTripPayload): the guest's
+			// reseed, network move, env and identity in one restore_init, the move
+			// without a link bounce (restore_one_trip.go). Absent = false = the
+			// requests as before.
+			OneTrip bool `json:"oneTrip,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine, p.OrgID)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine, p.OrgID, p.OneTrip)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
