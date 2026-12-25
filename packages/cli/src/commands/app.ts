@@ -8,7 +8,7 @@ import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
 import { listing, readStrict, type Typed } from '../flags';
 import { ApiError } from '../client';
-import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, pack, packStatic, slugOf } from './appFolder';
+import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, mustBeSent, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
 import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting, type Mounts } from './appSettings';
 
