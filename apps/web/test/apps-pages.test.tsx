@@ -392,12 +392,15 @@ test('a static site\'s pages show nothing that needs a VM, and offer to roll it 
   assert.deepEqual((await seen(image)).tabs, ['Overview', 'Deployments', 'Logs', 'Variables', 'Settings']);
 });
 
-test('an app whose pushes GitHub sends by itself shows no webhook to add; any other does', async () => {
+test('an app the GitHub App is set up for is not asked for a webhook, and can still add one; any other is asked', async () => {
   const git = { ...APP, source: { kind: 'git', repo: 'https://github.com/acme/web' }, auto_deploy: true } as App, hook = { path: '/v1/apps/app_1/git-push', secret: 's3cret' };
-  for (const automatic of [true, false, undefined]) {
-    await mount({ get: reads(() => ({ ...git, git_webhook: { ...hook, automatic } })) }, page('settings'), async ({ node }) => {
-      assert.equal(/Payload URL/.test(node.textContent), !automatic);
-      assert.equal(/GitHub sends the pushes/.test(node.textContent), !!automatic);
+  for (const via_github_app of [true, false, undefined]) {
+    await mount({ get: reads(() => ({ ...git, git_webhook: { ...hook, via_github_app } })) }, page('settings'), async ({ node, press }) => {
+      assert.equal(/Payload URL/.test(node.textContent), !via_github_app);
+      assert.equal(/The GitHub App is set up to send/.test(node.textContent), !!via_github_app);
+      if (!via_github_app) return;
+      await press(/^Add a webhook instead$/);
+      assert.match(node.textContent, /Payload URL/);
     });
   }
 });
