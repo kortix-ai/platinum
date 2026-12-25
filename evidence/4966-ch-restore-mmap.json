@@ -1,0 +1,126 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "ch-restore-mmap",
+ "pr": 4966,
+ "commit": "8f8701225dcc059d5018eb8e50f801687393647e",
+ "claim": "PT_CH_RESTORE_MMAP + CH 0017: 50 clones share one image; restore p90 441-495 -> 168-247 ms, but nested-KVM guest work slower. Off until bare metal.",
+ "metrics": [
+  {
+   "name": "50 concurrent restores (nested KVM), CH start to resume answered, p90: copy vs restore-mmap",
+   "unit": "ms",
+   "before": 495,
+   "after": 247,
+   "n_before": 2,
+   "n_after": 2,
+   "where": "local",
+   "source": "/var/tmp/zp/mm/storm.py LIGHT=1, storm50-light.txt + storm50-b.txt: copy p50 169-204 p90 441-495; mmap p50 84-161 p90 156-247; populate p50 154-157 p90 272-297"
+  },
+  {
+   "name": "Guest's first console answer after resume, p50, 50 concurrent (nested KVM): copy vs restore-mmap",
+   "unit": "ms",
+   "before": 3713,
+   "after": 5226,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "same runs: copy 3615-3793, mmap 4939-5335, populate 5056-5145 (worse under nested KVM)"
+  },
+  {
+   "name": "Box CPU-seconds per restore, 50 concurrent, light guest: copy vs restore-mmap",
+   "unit": "CPU-s",
+   "before": 1.99,
+   "after": 3.04,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "same runs: copy 1.98-2.14, mmap 2.94-3.07, populate 3.08-3.15"
+  },
+  {
+   "name": "Guest RAM held per VM after the light storm: copy shmem vs restore-mmap anon",
+   "unit": "MiB",
+   "before": 275,
+   "after": 8,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "/proc/PID/status of each CH: copy RssShmem 274-275; mmap RssAnon 7-8 plus RssFile 41 of the shared image (populate: 275 shared)"
+  },
+  {
+   "name": "Real guest work after restore (96 MiB verify + rewrite, 8 MiB file), p50, 50 concurrent",
+   "unit": "ms",
+   "before": 78586,
+   "after": 253303,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "local",
+   "source": "full-uffd.txt / full-mmap.txt: copy 40.5 CPU-s per restore, mmap 129.9 (every COW and first touch is a nested EPT exit)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "infra/ch/patches/0017-vmm-restore-by-private-mapping.patch",
+   "kind": "unit",
+   "command": "pinned fork + 0001-0017: docker run --security-opt seccomp=unconfined ... cargo test --locked -p vmm --features kvm,io_uring --lib memory_manager::unit_tests (30 pass, 3 new)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On 0001-0016 restore_mmap_layout, write_private_region_sparse and populate_private_region do not exist; a private region's snapshot takes the dense path through the mapping and reads every hole."
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/restore_mmap_test.go",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go vet ./cmd/host-agent/ && go test -count=1 -run 'TestRestoreMmap' ./cmd/host-agent/ (3 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Without restore_mmap.go no marker is ever written: 'marker exists=false, want true'."
+  },
+  {
+   "id": "infra/test/host-install-hardening-carry.test.sh",
+   "kind": "shell",
+   "command": "cd infra && bash test/host-install-hardening-carry.test.sh (27 passed); ch-patches, ch-supply-pins, deploy-ch pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Without PT_CH_RESTORE_MMAP in host-install's carry list: 'PT_CH_RESTORE_MMAP lost on reinstall'."
+  },
+  {
+   "id": "verify/giga/checks_lifecycle_restore_mmap.py::lifecycle.restore_mmap",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 -m unittest test_lifecycle_restore_mmap test_browsers_on_serial test_browsers_create_needs_on (11 pass): on and mapped, on with a logged fallback, off and not mapped, no host view pass; on but silent, mapped while off, bad guest data fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main the check does not exist."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "bench",
+   "commit": "8f8701225dcc059d5018eb8e50f801687393647e",
+   "detail": "Local nested KVM harness /var/tmp/zp/mm (node22 guest, XFS reflink, CH 0001-0017 as built here): 6 light storms of 50 restores (copy, mmap, populate), 2 full correctness storms of 50 (copy, mmap) and one of 8 whose own snapshots were restored by mapping: every guest correct, 50 distinct patterns, the image's sha256 and mtime unchanged, 5 per run paused/resumed and snapshot-restored intact.",
+   "result": "pass",
+   "source": "/var/tmp/zp/mm (storm.py, guest.js, tpl.sh, *.txt) on the PTXP box"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "bare-metal cost (a Dev host or one prod host)",
+   "why": "nested KVM makes every first touch and COW an exit through the outer hypervisor, so its guest-side and CPU numbers do not carry over; the mode stays off until an A/B on a real host (c100 TTI, cpu and fs benches, THP effect)"
+  },
+  {
+   "what": "guest compute speed without huge pages",
+   "why": "a private file mapping is never THP-backed, while copied shmem guest RAM can be on prod (thp=on, shmem_enabled=advise); this box has shmem THP off, so the harness cannot show it"
+  },
+  {
+   "what": "lifecycle.restore_mmap with the setting on",
+   "why": "the lane's hosts run without PT_CH_RESTORE_MMAP and a CH without 0017; on the lane the check proves the off side and the data"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "not run by hand; the gate runs at release on the candidate"
+  }
+ ],
+ "rollback": "Remove PT_CH_RESTORE_MMAP from /etc/platinum/host.env and restart platinum-host-agent: the next restores copy as before (running VMs keep their mapping until they stop). deploy-hosts ch=prev restores the previous CH; git revert removes the patch, the agent wiring and the check.",
+ "links": [
+  "infra/ch/patches/0017-vmm-restore-by-private-mapping.patch",
+  "hosts/host-agent/cmd/host-agent/restore_mmap.go",
+  "verify/giga/checks_lifecycle_restore_mmap.py"
+ ]
+}
