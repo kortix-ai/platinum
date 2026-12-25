@@ -214,6 +214,59 @@ describe('the commit is of the source that is deployed', () => {
   });
 });
 
+describe('one push, one deploy', () => {
+  /** An app on trunk, live, and a way to deliver pushes to it. */
+  async function pushed() {
+    const { handleGitPush } = await import('../api/apps');
+    const a = await rig.create('unused', 'once', { source: { kind: 'git', repo: `${repo}/repo`, ref: 'trunk' } });
+    await rig.ended(a.d);
+    const secret = (await rig.call('GET', `/${a.id}`)).body.git_webhook.secret;
+    const push = async (before: string, after: string) => {
+      const raw = JSON.stringify({ ref: 'refs/heads/trunk', before, after });
+      return await (await new Hono().post('/:id', handleGitPush).request(`/${a.id}`, {
+        method: 'POST', body: raw, headers: { 'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}` },
+      })).json() as any;
+    };
+    const shas = async () => (await pg`SELECT commit->>'sha' AS sha FROM app_deployments WHERE app_id = ${a.id} ORDER BY seq`).map((r) => r.sha);
+    return { a, push, shas, end: async () => { await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id); } };
+  }
+
+  dbTest('a push delivered again, while it builds, once it is live, or by two webhooks at once, deploys nothing more', async () => {
+    const t = await pushed(), was = git('rev-parse', 'trunk'), now = commit('one push');
+    const both = await Promise.all([t.push(was, now), t.push(was, now)]);
+    const said = { ok: true, ignored: `commit ${now.slice(0, 7)} is deployed already` };
+    expect(both.filter((r) => r.deploying)).toHaveLength(1);
+    expect(both.filter((r) => r.ignored)).toEqual([said]);
+    const d = await rig.ended(both.find((r) => r.deploying).deployment.id);
+    expect([d.status, rig.built.get(d.template_id).commit]).toEqual(['live', now]);
+    expect(await t.push(was, now)).toEqual(said);
+    expect(await t.shas()).toEqual([was, now]);
+    await t.end();
+  });
+
+  dbTest('an older push that arrives last does not take the app back, and one that was missed is caught up with', async () => {
+    const t = await pushed(), one = git('rev-parse', 'trunk'), two = commit('two'), three = commit('three');
+    // `two` never arrived: `three` does not start from what the app runs, and is what the branch holds.
+    await rig.ended((await t.push(two, three)).deployment.id);
+    expect((await t.push(one, two)).ignored).toBe(`commit ${three.slice(0, 7)} is deployed already`);
+    expect(await t.shas()).toEqual([one, three]);
+    // The branch put back on purpose starts from what the app runs, and is followed.
+    git('reset', '-q', '--hard', two);
+    await rig.ended((await t.push(three, two)).deployment.id);
+    expect(await t.shas()).toEqual([one, three, two]);
+    await t.end();
+  });
+
+  dbTest('a push whose deploy failed can be delivered again', async () => {
+    const t = await pushed(), was = git('rev-parse', 'trunk'), now = commit('fails at first');
+    rig.builds.set('*', { fail: 'the registry was away' });
+    try { expect((await rig.ended((await t.push(was, now)).deployment.id)).status).toBe('failed'); } finally { rig.builds.delete('*'); }
+    expect((await rig.ended((await t.push(was, now)).deployment.id)).status).toBe('live');
+    expect(await t.shas()).toEqual([was, now, now]);
+    await t.end();
+  });
+});
+
 describe('a stop while a request waits', () => {
   for (const what of ['a deploy', 'a source edit', 'a rollback'] as const) {
     dbTest(`${what} does not undo it, and writes nothing`, async () => {

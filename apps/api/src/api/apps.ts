@@ -27,8 +27,8 @@ import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
-  AppGone, RestoreRefused, SourceMoving, act, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
-  maskSource, mustNotRestore, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
+  AppGone, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
+  maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
 import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVerificationToken, normalizeCustomDomain, type DnsVerdict } from '../apps/domains';
@@ -434,6 +434,24 @@ function pushCommit(payload: any, branch: string): DeployCommit | null {
 }
 const clip = (v: unknown, n: number): string | null => (typeof v === 'string' && v ? v.slice(0, n) : null);
 
+/** GitHub waits 10 s for an answer; the repository gets half of it. */
+const ASK_BRANCH_MS = 5_000;
+/**
+ * The commit a push deploys. Deliveries come late, out of order, and again when someone redelivers one, so a push that
+ * does not start from the app's newest release may be an old one: then the branch itself is asked what it holds. Null =
+ * neither says, and the build takes the branch as it finds it.
+ */
+async function commitOfPush(app: AppRow, payload: any, branch: string): Promise<DeployCommit | null> {
+  const said = pushCommit(payload, branch);
+  if (said) {
+    const last = (await newestRelease(app.id, db))?.commit?.sha;
+    if (!last || last === said.sha || last === payload.before) return said;
+  }
+  const now = await Promise.race([resolveCommit(app.orgId, app.source).catch(() => null), Bun.sleep(ASK_BRANCH_MS).then(() => null)]);
+  // Still where the push started: the git server has yet to catch up with its own webhook.
+  return !now || now.sha === said?.sha || now.sha === payload.before ? said : now;
+}
+
 const gitPushTooLarge = (c: any) =>
   c.json({ error: 'request body too large', code: 'payload_too_large', max_bytes: GIT_PUSH_MAX_BYTES }, 413);
 
@@ -473,15 +491,14 @@ export async function handleGitPush(c: any): Promise<Response> {
     console.warn(`[apps] webhook redeploy ${app.id} refused for org ${app.orgId}: ${refused.body.code}`);
     return c.json(refused.body, refused.status);
   }
-  // A delivery too long to keep does not say which commit: ask the repository,
-  // and failing that the build takes the branch as it finds it.
-  const commit = pushCommit(payload, branch) ?? await resolveCommit(app.orgId, app.source).catch(() => null);
+  const commit = await commitOfPush(app, payload, branch);
   return refusals(c, () => act(app.id, async (x) => {
     // The commit is of the repository that was pushed to.
     const now = pushTo(x.app, payload, app.source);
     if (now.ignored) return c.json({ ok: true, ignored: now.ignored });
     // Its signature covers the mounts the app had, and no others.
     if (!sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
+    if (commit && await alreadyShips(x, commit)) return c.json({ ok: true, ignored: `commit ${commit.sha.slice(0, 7)} is deployed already` });
     return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ by: null, trigger: 'push', createdBy: null, commit })) });
   }));
 }
