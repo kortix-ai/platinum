@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"os"
@@ -242,15 +243,16 @@ func TestGitBuildPicksItsBuilder(t *testing.T) {
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	t.Setenv(buildRootlessEnv, "")
 	for _, c := range []struct {
-		name, builder string
-		files         []string
-		env           buildEnv
-		want          string
+		name, builder, fence string
+		files                []string
+		env                  buildEnv
+		want                 string
 	}{
 		{name: "a plain template", files: []string{"package.json"}, want: "nixpacks"},
 		{name: "a plain template, with a railpack.json", files: []string{"package.json", "railpack.json"}, want: "nixpacks"},
 		{name: "a builder this host does not know", builder: "other", files: []string{"package.json"}, want: "none"},
 		{name: "an app", builder: "railpack", files: []string{"package.json"}, want: "railpack"},
+		{name: "an app, from the control plane of the trial", builder: "railpack", fence: railpackTrialFence, files: []string{"package.json"}, want: "railpack"},
 		{name: "an app with build variables", builder: "railpack", files: []string{"package.json"}, env: buildEnv{Vars: map[string]string{"A": "b"}}, want: "railpack"},
 		{name: "an app with a nixpacks.toml", builder: "railpack", files: []string{"package.json", "nixpacks.toml"}, want: "refused"},
 		{name: "an app with a Dockerfile", builder: "railpack", files: []string{"package.json", "Dockerfile"}, want: "podman"},
@@ -271,7 +273,7 @@ func TestGitBuildPicksItsBuilder(t *testing.T) {
 		}
 		dockerfile := ""
 		if c.builder == railpackBuilder {
-			dockerfile = railpackFence // as the control plane sends it
+			dockerfile = cmp.Or(c.fence, railpackFence) // as the control plane sends it
 		}
 		railpack, done, err := startBuilder(context.Background(), "", c.builder)
 		var logs string
