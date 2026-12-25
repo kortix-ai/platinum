@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "db-stall-overflow",
   "pr": 4965,
-  "commit": "7811619d89ef2d0e71ba1d9d8dc40f0692cb0c14",
+  "commit": "524dcc11f53a6a3d330d6724458a39c732af22c8",
   "claim": "With db.stall_overflow on, a new request statement during a request-pool stall runs on a 4-connection overflow pool in under 300 ms instead of a 53300/503.",
   "metrics": [
     {
@@ -78,7 +78,7 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "7811619d89ef2d0e71ba1d9d8dc40f0692cb0c14",
+      "commit": "524dcc11f53a6a3d330d6724458a39c732af22c8",
       "result": "pass",
       "detail": "On this commit: apps/api tsc --noEmit exit 0; overflow unit 8/8, overflow integration 2/2, acquireDeadline.int, status, status.sampler, status.stall, statusApiProbe.int, statusApiStall.int, statusOwnConnection.int, poolSizing, spawnAdmission, policyApplyGate, deleteSettleAfterAnswer metricsText and alert-cron suites pass; giga test_db_stall_overflow 6/6. Three sandboxes.*.int suites fail identically with and without this change (column \"expected\" missing in the local test DB).",
       "source": "local runs in the PR worktree against a throwaway Postgres container, 2026-12-25"
