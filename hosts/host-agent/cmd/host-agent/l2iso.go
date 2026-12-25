@@ -304,6 +304,15 @@ func ignoreGuestRouterAdverts() {
 // 60s. Called BEFORE the TAP joins the bridge so no unprotected frame ever
 // reaches the segment.
 func addTapBindings(tap string, binds ...l2iso.Binding) {
+	adds := tapBindingAdds(binds)
+	if len(adds) == 0 {
+		return
+	}
+	addTapBindingAdds(tap, adds)
+}
+
+// tapBindingAdds is the set elements a TAP's bindings ask for.
+func tapBindingAdds(binds []l2iso.Binding) []tapBindingAdd {
 	var adds []tapBindingAdd
 	for _, b := range binds {
 		if b.IP != "" {
@@ -319,9 +328,12 @@ func addTapBindings(tap string, binds ...l2iso.Binding) {
 			adds = append(adds, tapBindingAdd{l2iso.SetTapIP6, v6})
 		}
 	}
-	if len(adds) == 0 {
-		return
-	}
+	return adds
+}
+
+// addTapBindingAdds commits one TAP's elements: native, then one nft script,
+// then element by element.
+func addTapBindingAdds(tap string, adds []tapBindingAdd) {
 	if err := tryNativeTapBindings(tap, adds); err == nil {
 		return
 	}
@@ -350,6 +362,10 @@ func addTapBindings(tap string, binds ...l2iso.Binding) {
 // TAP without an IP binding, disarm anti-spoof, and withdraw secretPolicyV2.
 func stageTapBindings(tap string, binds ...l2iso.Binding) {
 	if tap == "" {
+		return
+	}
+	if l2BindGroupCommit.Load() {
+		stageTapBindingsGrouped(tap, binds) // l2_bind_group.go: the same critical section, shared by a round
 		return
 	}
 	l2Mu.LockStart()
