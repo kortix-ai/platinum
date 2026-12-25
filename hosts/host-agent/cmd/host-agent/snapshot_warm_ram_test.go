@@ -222,6 +222,15 @@ func TestAnEvictedWarmImageIsNeverRestored(t *testing.T) {
 	if _, used, why, _ := warmSnapshotClone("sbx_C2", r.src, r.snap, "/k/vmlinux", 512, nil); used || why != "no warm image" {
 		t.Fatalf("after the eviction: used=%v why=%q", used, why)
 	}
+	// An eviction between a restore's unlocked reads of the image and its hold:
+	// a miss, never a restore of what is being removed.
+	r.publishWarm(warmMeta{V: warmMetaVersion, Cpu: 1, RamMb: 512, Kernel: "/k/vmlinux", FsFrozen: true,
+		GuestIP: encodeIP(warmBuilderIPIdx()), GuestMac: guestMAC(warmBuilderIPIdx())})
+	evicted := false
+	warmBeforeHold = func(snapDir string) { evicted = unpublishWarmImage(snapDir) }
+	if _, used, why, _ := warmSnapshotClone("sbx_C3", r.src, r.snap, "/k/vmlinux", 512, nil); !evicted || used || why != "warm image evicted" {
+		t.Fatalf("an eviction before the hold: evicted=%v used=%v why=%q", evicted, used, why)
+	}
 }
 
 // THE DISK A RESTORE GETS. The image's memory caches pages of exactly one disk:
@@ -281,11 +290,18 @@ func TestWarmImageCarriesTheDiskItsPageCacheBelongsTo(t *testing.T) {
 	}
 }
 
-func TestDiskPressureEvictsWarmImagesFirst(t *testing.T) {
+func TestDiskPressureEvictsWarmImagesAfterGarbageBeforeCaches(t *testing.T) {
 	body := funcBody(t, readSource(t, "disk_reclaim.go"), "func reclaimUnderDiskPressure(")
-	w, s := strings.Index(body, "evictWarmImagesUnderPressure()"), strings.Index(body, "evictPushedStopSnaps(")
-	if w < 0 || s < 0 || w > s {
-		t.Fatal("the disk-pressure valve must evict warm images before anything that costs a re-pull")
+	w := strings.Index(body, "evictWarmImagesUnderPressure()")
+	for _, garbage := range []string{"snapshotOrphanSweep()", "evictDeprecatedTemplateRootfs()", "casGC(false)"} {
+		if g := strings.Index(body, garbage); w < 0 || g < 0 || g > w {
+			t.Fatalf("the valve must evict warm images after %s, which frees only garbage", garbage)
+		}
+	}
+	for _, live := range []string{"evictScratchUnderPressure()", "evictCachesUnderPressure()"} {
+		if l := strings.Index(body, live); l < 0 || w > l {
+			t.Fatalf("the valve must evict warm images before %s", live)
+		}
 	}
 	main := readSource(t, "main.go")
 	snap := main[strings.Index(main, `case "sandbox.snapshot":`):]

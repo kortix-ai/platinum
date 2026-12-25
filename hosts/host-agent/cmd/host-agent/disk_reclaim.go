@@ -340,11 +340,6 @@ func reclaimUnderDiskPressure() {
 	}
 	log.Printf("[disk-reclaim] data disk at %d%% (>= %d%% high-water) — running aggressive reclaim NOW", usedPct, diskPressureHighWaterPct)
 
-	// 0a) Warm images of user snapshots (snapshot_warm.go), oldest first: a
-	//     cache of a cold boot, rebuilt by nothing and needed by nothing but a
-	//     faster create. They go before anything that costs a re-pull.
-	evictWarmImagesUnderPressure()
-
 	// 0) FIRST, before templates and chunks: pushed memory images of stopped
 	//    sandboxes. They are the bulk of a full disk on this fleet, they are
 	//    already in S3, and unlike the chunk cache nothing re-pulls them until a
@@ -372,6 +367,15 @@ func reclaimUnderDiskPressure() {
 		}
 	} else {
 		log.Printf("[disk-reclaim] S3 not configured — skipping casGC (chunks can't be safely GC'd without the live manifest set)")
+	}
+
+	// 3a) Warm images of user snapshots (snapshot_warm.go), oldest first, down
+	//     to diskPressureTargetPct: a cache of a cold boot, needed by nothing
+	//     but a faster create from its snapshot. After the steps above, which
+	//     free only garbage (a disk they bring back under the mark keeps every
+	//     image); before scratch disks and the caches every sandbox reads.
+	if usedPct, ok := dataDiskUsedPct(); ok && usedPct >= diskPressureHighWaterPct {
+		evictWarmImagesUnderPressure()
 	}
 
 	// 3b) Stopped sandboxes' scratch disks, oldest stop first (scratch_disk.go):

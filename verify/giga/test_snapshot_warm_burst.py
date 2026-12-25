@@ -1,7 +1,9 @@
 """snapshot.warm_restore_burst_ram run end to end against a fake control plane: an agent that captures the warm image
 at the RAM the creates boot at passes; one that captures at the snapshot's burst RAM (every create cold-boots), one
 whose restores' page cache disagrees with their disk, one that leaks a write made after the snapshot and one that
-boots the copy at the burst RAM fail. The flag, the grant and the template are put back or removed either way."""
+boots the copy at the burst RAM fail, as do restores whose inode cache disagrees with their disk or whose kernel logged
+an ext4 error. The flag, the grant (as read before the check, also when the PATCH's answer is lost) and the template are
+put back or removed either way; hosts that predate diskCloneRamV and a default-template-only grant Skip untouched."""
 import contextlib
 import os
 import re
@@ -24,15 +26,20 @@ class FakeCtx:
     """A control plane, and a host whose agent is `agent`: "ask" (this change: the image captured at the RAM its
     creates boot at), "burst" (captured at the snapshot's burst RAM: every create misses and cold-boots), "stale"
     (a restore's page cache is not its disk's), "leak" (a restore reads the file as changed after the snapshot),
-    "fat" (the copy boots at the burst RAM)."""
+    "fat" (the copy boots at the burst RAM), "meta" (its inode cache is not its disk's), "ext4" (its kernel logged
+    an ext4 error). `entry`: the org's overrides before the check; `copies_at_ask`: every host has diskCloneRamV;
+    `lose_grant_answer`: the grant's PATCH commits but its answer is lost."""
 
-    def __init__(self, admin_file, agent, journal=False):
+    def __init__(self, admin_file, agent, journal=False, entry=None, copies_at_ask=True, lose_grant_answer=False):
         self.t = type("T", (), {"meta": {"admin_key_file": admin_file}, "api": "https://api-dev.example", "name": "dev",
                                 "budget_sandboxes": 40})()
         self.run_id = "RUN1"
         self.agent, self.journal = agent, journal
         self.created, self.sandboxes, self.n = 0, [], 0
-        self.flag, self.grant, self.template = None, None, None
+        self.entry = dict(entry or {})
+        self.grant = self.entry.get(s.FIELD)
+        self.copies_at_ask, self.lose_grant_answer = copies_at_ask, lose_grant_answer
+        self.flag, self.template = None, None
         self.calls, self.notes, self.metrics, self.times = [], [], {}, {}
         self.marker = None
 
@@ -49,10 +56,19 @@ class FakeCtx:
         if method == "DELETE" and path == "/v1/templates/tpl_T":
             self.template = None
             return 200, {}, 5
+        if path == "/internal/admin/config.json":
+            return 200, {"config": [{"key": "limits.org_overrides", "value": {"org_X": {**self.entry, s.FIELD: self.grant}}}]}, 5
+        if path == "/v1/admin/hosts":
+            meta = {"diskCloneRamV": 1} if self.copies_at_ask else {}
+            return 200, [{"state": "ready", "metadata": meta}], 5
         if path == "/internal/admin/org-overrides/org_X":
-            old = {s.FIELD: self.grant} if self.grant is not None else {}
-            self.grant = (body.get("set") or {}).get(s.FIELD)
-            return 200, {"old": old}, 5
+            if s.FIELD in (body.get("set") or {}):
+                self.grant = body["set"][s.FIELD]
+            if s.FIELD in (body.get("unset") or []):
+                self.grant = None
+            if self.lose_grant_answer and self.grant == s.BURST_MB:
+                return 0, None, 5
+            return 200, {"ok": True}, 5
         if path == f"/internal/admin/config/{w.FLAG}":
             if method == "PUT":
                 self.flag = body["value"]
@@ -60,7 +76,7 @@ class FakeCtx:
             self.flag = None
             return 200, {}, 5
         if method == "POST" and path == "/v1/sandboxes":
-            return 201, {"id": "sbx_SRC", "state": "running"}, 5
+            return 202, {"id": "sbx_SRC", "state": "starting", "wait_timed_out": True}, 5
         if method == "GET" and path.startswith("/v1/sandboxes/sbx_"):
             sid = path.rsplit("/", 1)[1]
             burst = s.BURST_MB if sid == "sbx_SRC" or (sid.startswith("sbx_R") and self.agent == "fat") else None
@@ -90,13 +106,19 @@ class FakeCtx:
             return SHA + "\n", 0, 5.0
         if cmd == s.COHERENCE:
             disk = "d" * 64 if self.agent == "stale" else "c" * 64
+            metad = "f" * 64 if self.agent == "meta" else "e" * 64
             big = "b" * 64 if self.agent == "leak" else SHA
             mem = 1990 if self.agent == "fat" else 459
-            return f"cached={'c' * 64}\nbigc={big}\ndisk={disk}\nbigd={big}\nmem={mem}\n", 0, 5.0
+            err = 2 if self.agent == "ext4" else 0
+            return (f"cached={'c' * 64}\nmetac={'e' * 64}\nbigc={big}\ndisk={disk}\nmetad={metad}\nbigd={big}\n"
+                    f"ext4err={err}\nmem={mem}\n"), 0, 5.0
         return "started\n", 0, 5.0
 
     def reserve(self, n=1):
         pass
+
+    def wait_state(self, sid, states, timeout=300):
+        self.waited = getattr(self, "waited", []) + [sid]
 
     def adopt(self, sid):
         self.sandboxes.append(sid)
@@ -132,9 +154,9 @@ class EndToEnd(unittest.TestCase):
         s.g.until = lambda fn, *a, **kw: fn()
         w._host_journal = lambda ctx, sid, since, pattern: None
 
-    def assert_put_back(self, ctx):
+    def assert_put_back(self, ctx, grant=None):
         self.assertIsNone(ctx.flag, "the flag stayed on")
-        self.assertIsNone(ctx.grant, "the burst RAM grant stayed on")
+        self.assertEqual(ctx.grant, grant, "the burst RAM grant is not what the org had")
         self.assertIsNone(ctx.template, "the template was not removed")
         self.assertEqual(ctx.sandboxes, [])
 
@@ -143,11 +165,30 @@ class EndToEnd(unittest.TestCase):
         out = s.snapshot_warm_restore_burst_ram(ctx)
         self.assertEqual(out["restores"], w.RESTORES)
         self.assertEqual((ctx.spec["default_ram_mb"], ctx.spec["capture"]), (s.ASK_MB, "stateful"))
+        self.assertEqual(ctx.waited, ["sbx_SRC"], "a create answered before running was used without its wait")
         self.assert_put_back(ctx)
+
+    def test_a_grant_the_org_had_is_put_back_even_when_the_patch_answer_is_lost(self):
+        ctx = FakeCtx(self.key, "ask", entry={s.FIELD: 4096}, lose_grant_answer=True)
+        with self.assertRaises(Fail):
+            s.snapshot_warm_restore_burst_ram(ctx)
+        self.assert_put_back(ctx, grant=4096)
+        ctx = FakeCtx(self.key, "ask", lose_grant_answer=True)
+        with self.assertRaises(Fail):
+            s.snapshot_warm_restore_burst_ram(ctx)
+        self.assert_put_back(ctx)
+
+    def test_skips_where_no_copy_boots_at_the_ask_or_the_grant_never_reaches_its_template(self):
+        for kw in ({"copies_at_ask": False}, {"entry": {s.SCOPE: True}}):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                ctx = FakeCtx(self.key, "ask", **kw)
+                with self.assertRaises(Skip):
+                    s.snapshot_warm_restore_burst_ram(ctx)
+                self.assertEqual([c for c in ctx.calls if c[0] not in ("GET",)], [], "a Skip changed something")
 
     def test_every_broken_agent_fails_and_everything_is_put_back(self):
         for agent, want in (("burst", "booted separately"), ("stale", "page cache"), ("leak", "the snapshot held"),
-                            ("fat", "MemTotal")):
+                            ("fat", "MemTotal"), ("meta", "inode cache"), ("ext4", "ext4 error")):
             with self.subTest(agent=agent):
                 ctx = FakeCtx(self.key, agent)
                 with self.assertRaises(Fail) as e:
@@ -206,7 +247,9 @@ class Sources(unittest.TestCase):
         self.assertLess(c.index("cached="), c.index("drop_caches"))
         self.assertLess(c.index("sync"), c.index("drop_caches"))
         self.assertLess(c.index("drop_caches"), c.index("disk="))
-        for f in s.BOOT_READ:
+        self.assertLess(c.index("metac="), c.index("drop_caches"))
+        self.assertLess(c.index("drop_caches"), c.index("metad="))
+        for f in s.BOOT_READ + s.META_DIRS:
             self.assertIn(f, c)
 
 

@@ -44,7 +44,12 @@ func newWarmRig(t *testing.T) *warmRig {
 	usedIPs, templateIPClaims, stopClaims = map[int]bool{}, map[int]bool{}, map[int]map[string]struct{}{}
 	ipMu.Unlock()
 	oldQuiesce := warmQuiesceWait
+	// A capture skips a nearly full data disk: the rig's disk is half used,
+	// whatever the machine's temp filesystem holds.
+	oldDisk, oldHold := dataDiskUsage, warmBeforeHold
+	dataDiskUsage = func() (int, bool) { return 50, true }
 	t.Cleanup(func() {
+		dataDiskUsage, warmBeforeHold = oldDisk, oldHold
 		dataRoot, warmOps = oldRoot, oldOps
 		snapshotWarmCapture.Store(oldFlag)
 		warmRestoreWait, warmRestoreFn, warmQuiesceWait = oldWait, oldRestore, oldQuiesce

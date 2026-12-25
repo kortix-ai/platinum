@@ -922,6 +922,11 @@ func ipIndexOf(ip string) (int, bool) {
 // warmRestoreFn is the restore a fitting warm image gets (a test seam).
 var warmRestoreFn = restoreCloneFrom
 
+// warmBeforeHold runs in warmSnapshotClone after its unlocked reads of the
+// image and before it takes warmMu for its hold (a test seam: an eviction in
+// that window).
+var warmBeforeHold = func(string) {}
+
 // guestSRSOAsked: the control plane asked for this sandbox's cold boot to use
 // the guest SRSO mode.
 func guestSRSOAsked(id string) bool {
@@ -981,13 +986,16 @@ func warmSnapshotClone(childID, sourceID, snapshotID, kernel string, wantRamMb i
 	if !warmBakedAddressFree(m.GuestIP) {
 		return "", false, fmt.Sprintf("its baked address %s is held", m.GuestIP), nil
 	}
+	warmBeforeHold(snapDir)
 	warmMu.Lock()
 	if warmClosingLocked(snapDir) {
 		warmMu.Unlock()
 		return "", false, "the snapshot is being deleted", nil
 	}
 	// Under warmMu, where an eviction unpublishes an image (unpublishWarmImage):
-	// still published here, it stays until this restore lets go of it.
+	// still published here, it stays until this restore lets go of it. An
+	// eviction between the reads above and here is a miss, not a restore of a
+	// half-removed image.
 	if _, err := os.Stat(filepath.Join(warmDir, warmMetaName)); err != nil {
 		warmMu.Unlock()
 		return "", false, "warm image evicted", nil
@@ -1018,13 +1026,19 @@ func warmSnapshotClone(childID, sourceID, snapshotID, kernel string, wantRamMb i
 
 // ── disk pressure ──────────────────────────────────────────────────────────
 
-// evictWarmImagesUnderPressure is the first step of the disk-pressure valve
-// (reclaimUnderDiskPressure): it removes warm images, oldest first, until the
-// data disk is under diskPressureTargetPct. An image is a cache of a cold boot,
-// the cheapest bytes on the host to lose: its snapshot cold-boots from then on,
+// evictWarmImagesUnderPressure is a step of the disk-pressure valve
+// (reclaimUnderDiskPressure), after the steps that free only garbage and before
+// scratch disks and the caches every sandbox reads: it removes warm images,
+// oldest first, until the data disk is under diskPressureTargetPct. An image is
+// a cache of a cold boot, cheap to lose: its snapshot cold-boots from then on,
 // as without the flag. An image a capture is still finishing or a restore is
 // reading is left for the next pass. Flag on or off: images captured while it
 // was on stay until their snapshot goes or this evicts them.
+//
+// It may evict more than the target needs: a removed image's blocks come back
+// only once nothing holds them (a warm clone's CH can keep memory-ranges open
+// for its on-demand faults), so the disk can read over the mark after enough
+// is already gone. For a cache that is a slower create, never lost data.
 func evictWarmImagesUnderPressure() int {
 	images, _ := filepath.Glob(filepath.Join(dataRoot, "snapshots", "*", "*", warmDirName))
 	if len(images) == 0 {
@@ -1064,7 +1078,7 @@ func evictWarmImagesUnderPressure() int {
 // removes it, unless a capture of the snapshot is still running or a restore
 // holds it (false: left as it is). The rename happens under warmMu, where a
 // restore takes its hold (warmSnapshotClone), so no restore starts on an image
-// that is going. It renames to warm.partial/, the name no restore reads and
+// that is going; only that rename runs under the lock, the removal after it. It renames to warm.partial/, the name no restore reads and
 // every sweep removes (captureWarmImage, sweepWarmLeftovers), so a removal cut
 // short leaves nothing a create could use.
 func unpublishWarmImage(snapDir string) bool {
