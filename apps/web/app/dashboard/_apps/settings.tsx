@@ -105,7 +105,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         <Textarea aria-label="Release command" className="ap-cmd" rows={Math.min(8, d.release.split('\n').length)} value={d.release} placeholder="npm run migrate" spellCheck={false} autoComplete="off" autoCapitalize="off" onChange={(e) => change({ release: e.target.value })} /></section>}
       {hasVm && app.volumes !== undefined && <section><h2 className="ap-h">Volumes</h2>
         <VolumesEditor rows={d.volumes} org={org} onChange={(volumes) => change({ volumes })} />
-        {isGit && body.volumes !== undefined && <p className="ap-sub" role="status">The push webhook’s secret changes with the mounts. After saving, update the secret in the repository’s webhook settings.</p>}</section>}
+        {isGit && body.volumes !== undefined && !app.git_webhook?.automatic && <p className="ap-sub" role="status">The push webhook’s secret changes with the mounts. After saving, update the secret in the repository’s webhook settings.</p>}</section>}
       {hasVm && app.sleep_after_minutes !== undefined && <section><h2 className="ap-h">Sleep when idle</h2>
         <SleepFields key={resets} value={d.sleep} onChange={(sleep) => change({ sleep })} /></section>}
       {app.access_mode !== undefined && <section><h2 className="ap-h">Who can open it</h2>
@@ -236,6 +236,7 @@ function KindMark({ kind }: { kind: SourceForm['kind'] }) {
 function Webhook({ hook }: { hook: NonNullable<App['git_webhook']> }) {
   const { ui } = useApps();
   const [show, setShow] = useState(false);
+  if (hook.automatic) return <p className="ap-sub">GitHub sends the pushes. There is nothing to set up in the repository.</p>;
   const url = window.location.origin + hook.path;
   const copy = (v: string, what: string) => navigator.clipboard.writeText(v).then(() => ui.toast.success(`${what} copied`)).catch(() => {});
   const row = (label: string, value: string, shown: ReactNode, more?: ReactNode) => (

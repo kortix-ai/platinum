@@ -37,7 +37,8 @@ export type App = {
   buildEnv?: Record<string, string | { value?: string }>; build_env?: EnvMask; runtime_env?: EnvMask;
   currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
   auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];
-  git_webhook?: { path: string; secret: string | null } | null;
+  /** automatic: the GitHub App sends the pushes, and there is no webhook to add. An older API leaves it out. */
+  git_webhook?: { path: string; secret: string | null; automatic?: boolean } | null;
   /** Minutes with no requests before the app sleeps; null: always on. An older API leaves it out. */
   sleep_after_minutes?: number | null;
   volumes?: Record<string, AppVolumeMount> | null;

@@ -53,7 +53,7 @@ import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED, accessRule, fitsHead
 import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
-import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
+import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, pushesArrive, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
 import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
@@ -312,6 +312,15 @@ function gitWebhookSecret(a: Pick<AppRow, 'id' | 'volumes'>): string {
 function gitWebhookInfo(a: typeof apps.$inferSelect) {
   if ((a.source as AppSource)?.kind !== 'git') return undefined;
   return { path: `/v1/apps/${a.id}/git-push`, secret: gitWebhookSecret(a), content_type: 'application/json', events: ['push'] };
+}
+
+/** Whether the app's pushes come through the GitHub App, so that its own webhook need not be added to the repository. */
+async function pushesByApp(a: AppRow): Promise<boolean> {
+  const repo = a.source.kind === 'git' && a.source.connection_id ? gitHubName(a.source.repo) : null;
+  if (!repo || a.source.kind !== 'git') return false;
+  const [conn] = await db.select().from(gitConnections)
+    .where(and(eq(gitConnections.id, a.source.connection_id!), eq(gitConnections.orgId, a.orgId), isNull(gitConnections.deletedAt))).limit(1);
+  return !!conn && pushesArrive(conn, repo);
 }
 
 // The spend gates a push must pass, because nothing else on its path asks them
@@ -1008,7 +1017,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The secret signs a redeploy, so a credential that cannot write apps (an
     // apps:read key or OAuth token) gets the path without it. A session (no
     // scopes) and an apps:write key still see it.
-    const hook = gitWebhookInfo(app);
+    // `automatic`: GitHub sends the pushes by itself, and there is nothing to add.
+    const info = gitWebhookInfo(app), hook = info && { ...info, automatic: await pushesByApp(app) };
     const auth = c.get('auth') as AuthCtx;
     // A push deploys the app's mounts: the secret also needs the scope to mount them.
     const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);

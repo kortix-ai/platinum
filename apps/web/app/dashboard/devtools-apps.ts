@@ -416,7 +416,7 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
   const base = appView(a, now);
   const rows = [...a.dpls].reverse().map((d) => view(a, d, now));
   if (!m[2]) {
-    const hook = a.source.kind === 'git' ? { path: `/v1/apps/${a.id}/git-push`, secret: 'mock-webhook-secret', content_type: 'application/json', events: ['push'] } : undefined;
+    const hook = a.source.kind === 'git' ? { path: `/v1/apps/${a.id}/git-push`, secret: 'mock-webhook-secret', content_type: 'application/json', events: ['push'], automatic: a.source.connection_id === 'gc_dev1' } : undefined;
     return { ...base, deployments: rows, git_webhook: hook };
   }
   if (m[2] === 'metrics') return metrics(a, url.searchParams.get('range') || '1h', now);
