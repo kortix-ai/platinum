@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -1385,5 +1386,54 @@ func TestPostHotPauseEndedReadsTheAnswer(t *testing.T) {
 		if got := postHotPauseEnded("sbx_hotP", rep); got != c.want {
 			t.Fatalf("%d %v: outcome %v, want %v", c.status, c.answer, got, c.want)
 		}
+	}
+}
+
+// Only systemd's exact "stopping", answered in time, means the host is going
+// down. Every other state, an error with no state, and a timeout keep the
+// paused VMs for the next agent: this is what keeps a roll's restart from
+// spilling every hot pause on the host.
+func TestSystemIsStoppingOnlyOnAnExactStopping(t *testing.T) {
+	exit1 := errors.New("exit status 1") // is-system-running exits non-zero for every state but running
+	for _, c := range []struct {
+		name  string
+		out   string
+		err   error
+		block bool
+		want  bool
+	}{
+		{"stopping", "stopping\n", exit1, false, true},
+		{"running", "running\n", nil, false, false},
+		{"degraded", "degraded\n", exit1, false, false},
+		{"starting", "starting\n", exit1, false, false},
+		{"initializing", "initializing\n", exit1, false, false},
+		{"maintenance", "maintenance\n", exit1, false, false},
+		{"offline", "offline\n", exit1, false, false},
+		{"unknown", "unknown\n", exit1, false, false},
+		{"no systemd", "", errors.New("exec: systemctl: not found"), false, false},
+		{"a stopping that came too late", "stopping\n", nil, true, false},
+	} {
+		state := func(ctx context.Context) (string, error) {
+			if c.block {
+				<-ctx.Done()
+				return c.out, ctx.Err()
+			}
+			return c.out, c.err
+		}
+		if got := systemIsStopping(state, 50*time.Millisecond); got != c.want {
+			t.Errorf("%s: systemIsStopping = %v, want %v", c.name, got, c.want)
+		}
+	}
+	// And the shutdown path reads it: a degraded host restarting its agent keeps its hot pauses.
+	r := newHotRig(t)
+	r.vm("sbx_hotSS")
+	if err := hotPauseVM("sbx_hotSS", "cmd_pSS", 30*time.Second, false, noRefusal); err != nil {
+		t.Fatal(err)
+	}
+	prevState := hotSystemState
+	t.Cleanup(func() { hotSystemState = prevState })
+	hotSystemState = func(context.Context) (string, error) { return "degraded\n", exit1 }
+	if n := hotSpillAllIfSystemStopping(); n != 0 || !isHotPaused("sbx_hotSS") {
+		t.Fatalf("a degraded host's restart spilled %d hot pause(s)", n)
 	}
 }

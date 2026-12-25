@@ -45,10 +45,10 @@ package main
 //	                           after the agent (cgroup.go vmScopeArgsCap). A
 //	                           spill the drain does not wait for is lost with
 //	                           the host, as below.
-//	agent restart (a roll)     nothing spills: the paused VMs stay paused for
-//	                           the next agent.
-//	agent restart              the marker (<jail>/hot-pause.json) is read at
-//	                           startup: a VM recovery adopted is adopted again
+//	agent restart (a roll)     nothing spills on the way out: the paused VMs
+//	                           stay paused. The next agent reads the marker
+//	                           (<jail>/hot-pause.json) at startup: a VM
+//	                           recovery adopted is adopted again
 //	                           with what is left of its window (spilled at once
 //	                           when none is left); a VM that is gone leaves a
 //	                           disk-only stop, so the next start cold-boots the
@@ -1149,13 +1149,30 @@ func postHotPauseEnded(sandboxID string, r hotEndReport) hotEndOutcome {
 // hotSystemStopping reports whether the whole host is going down (systemd's
 // state is "stopping": a reboot or a poweroff), not just this agent (a roll's
 // systemctl restart, which keeps the paused VMs for the next agent to adopt).
-var hotSystemStopping = func() bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+var hotSystemStopping = func() bool { return systemIsStopping(hotSystemState, hotSystemStateTimeout) }
+
+// hotSystemState is systemd's answer to is-system-running (a seam for the tests).
+var (
+	hotSystemState = func(ctx context.Context) (string, error) {
+		out, err := exec.CommandContext(ctx, "systemctl", "is-system-running").Output()
+		return string(out), err
+	}
+	hotSystemStateTimeout = 2 * time.Second
+)
+
+// systemIsStopping is true only for an exact "stopping" answered in time. Every
+// other state (running, degraded, starting, maintenance, ...), no answer and a
+// timeout read as "not going down": the guard that keeps every roll's restart
+// from spilling. is-system-running exits non-zero for every state but
+// "running", so its exit status says nothing; the state is on stdout.
+func systemIsStopping(state func(context.Context) (string, error), timeout time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	// is-system-running exits non-zero for every state but "running"; the
-	// state is on stdout either way.
-	out, _ := exec.CommandContext(ctx, "systemctl", "is-system-running").Output()
-	return strings.TrimSpace(string(out)) == "stopping"
+	out, _ := state(ctx)
+	if ctx.Err() != nil {
+		return false
+	}
+	return strings.TrimSpace(out) == "stopping"
 }
 
 // hotSpillAllIfSystemStopping is the agent's graceful stop: when the host
