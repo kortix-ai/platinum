@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "ch-restore-mmap",
  "pr": 4966,
- "commit": "8f8701225dcc059d5018eb8e50f801687393647e",
+ "commit": "53e2bcde747feb115fef7270a45a215b34924d88",
  "claim": "PT_CH_RESTORE_MMAP + CH 0017, per-org images: same-org clones share the image's pages, two orgs share none; restore p90 halved in nested KVM. Off.",
  "metrics": [
   {
@@ -113,7 +113,7 @@
  "eval": [
   {
    "kind": "bench",
-   "commit": "8f8701225dcc059d5018eb8e50f801687393647e",
+   "commit": "53e2bcde747feb115fef7270a45a215b34924d88",
    "detail": "Nested KVM harness /var/tmp/zp/mm, CH 0001-0017: light storms of 50 (copy, mmap, populate), full correctness storms of 50 and 10, own snapshots restored by copy and by mapping: every guest correct, 50 distinct patterns, the image's sha256 and mtime unchanged; per-org images: same-org clones share pages, cross-org pairs share none (pagemap PFNs).",
    "result": "pass",
    "source": "/var/tmp/zp/mm (storm.py, guest.js, tpl.sh, *.txt) on the PTXP box"
