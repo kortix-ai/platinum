@@ -478,3 +478,67 @@ func TestGroupedStagingBindsEveryTapInTheKernel(t *testing.T) {
 		t.Fatalf("%d starts in %d round(s): the cap did not split them", n, rounds)
 	}
 }
+
+// The round boundary itself: a start queues while a slow first round holds l2Mu, then a teardown waits behind
+// starts. When the first round ends, the queued start's round must take l2Mu before the teardown does: the queued
+// start is counted as a start from the moment it queues (queueStart), so LockBehindStarts keeps waiting for it.
+// Without the count the teardown, already waiting on the mutex, takes it at the boundary.
+func TestTeardownWaitsForAQueuedStartAtTheRoundBoundary(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	withL2BindGroup(t, true)
+	oldFirst, oldYield := netLocksCreateFirst.Load(), netLockMaxYield
+	netLocksCreateFirst.Store(true)
+	netLockMaxYield = 10 * time.Second
+	t.Cleanup(func() { netLocksCreateFirst.Store(oldFirst); netLockMaxYield = oldYield })
+	for trial := 0; trial < 10; trial++ {
+		inFirst, releaseFirst := make(chan struct{}), make(chan struct{})
+		var bCommitted atomic.Bool
+		tryNativeTapBindings = func(tap string, _ []tapBindingAdd) error {
+			if strings.HasPrefix(tap, "pt-slow") {
+				close(inFirst)
+				<-releaseFirst // the first round's commit, holding l2Mu
+			}
+			if strings.HasPrefix(tap, "pt-next") {
+				bCommitted.Store(true)
+			}
+			return nil
+		}
+		tryNativeTapBindingsBatch = func([]nativeBindingGroup) error { return errors.New("one request per round here") }
+		aDone, bDone := make(chan struct{}), make(chan struct{})
+		go func() {
+			stageTapBindings(fmt.Sprintf("pt-slow%d", trial), l2iso.Binding{IP: "10.42.9.1"})
+			close(aDone)
+		}()
+		<-inFirst // round one holds l2Mu, alone
+		go func() {
+			stageTapBindings(fmt.Sprintf("pt-next%d", trial), l2iso.Binding{IP: "10.42.9.2"})
+			close(bDone)
+		}()
+		for {
+			l2BindQ.Lock()
+			queued := len(l2BindQ.pending)
+			l2BindQ.Unlock()
+			if queued == 1 {
+				break
+			}
+			runtime.Gosched()
+		}
+		var tdSawB atomic.Bool
+		tdDone := make(chan struct{})
+		go func() {
+			l2Mu.LockBehindStarts()
+			tdSawB.Store(bCommitted.Load())
+			l2Mu.Unlock()
+			close(tdDone)
+		}()
+		time.Sleep(10 * time.Millisecond) // the teardown is waiting (on the count, or on the mutex)
+		close(releaseFirst)
+		<-aDone
+		<-bDone
+		<-tdDone
+		if !tdSawB.Load() {
+			t.Fatalf("trial %d: the teardown took l2Mu at the round boundary, before the queued start's round", trial)
+		}
+	}
+}
