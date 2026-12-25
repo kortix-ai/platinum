@@ -1504,6 +1504,9 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// The prefault on more than one thread when this host asks (prefault_threads.go),
 	// never for a restore that records the template's list or its misses. Never fails the restore.
 	prefaultThreadsPrepare(sandboxID, jailDir, "snap", hot.Mode == "record" || hot.Refine)
+	// The guest's RAM mapped from the image instead of copied when this host asks (restore_mmap.go),
+	// never for a restore that records the template's list or its misses. Never fails the restore.
+	restoreMmapPrepare(sandboxID, jailDir, "snap", hot.Mode == "record" || hot.Refine)
 	// Provenance for the kill gate, written before the guest can fault.
 	if werr := os.WriteFile(uffdSessionMarkerPath(jailDir), nil, 0644); werr != nil {
 		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)

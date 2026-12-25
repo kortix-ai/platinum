@@ -12,7 +12,7 @@ awk '/^carry_keys\(\) \{/{p=1} p{print} p&&/^EDGE_CARRY=/{exit}' scripts/host-in
 sed -e "s|/etc/platinum/host.env|$W/host.env|g" -e "s|/etc/platinum/edge-proxy.env|$W/edge-proxy.env|g" "$W/block.sh" > "$W/run.sh"
 printf 'echo "HOST<<$HOST_CARRY>>"\necho "EDGE<<$EDGE_CARRY>>"\n' >> "$W/run.sh"
 run() { env -u PT_BUILD_USERNS -u PT_BUILD_ROOTLESS -u PT_CH_PRIVDROP -u PT_CH_UID -u PT_CH_UID_PER_VM -u PT_VM_NET_MBPS -u PT_VM_DISK_MBPS -u PT_VM_DISK_IOPS -u EDGE_PEER_GATE -u EDGE_TRUSTED_PEERS \
-  -u PT_GUEST_RAM_THP -u PT_GUEST_CMDLINE_EXTRA -u PT_TEMPLATE_COMPACTION -u PT_RESUME_SYNC_WARM_HOT -u PT_RESUME_READAHEAD_AFTER_READY -u PT_RESTORE_PRELAUNCH -u PT_CH_PREFAULT_THREADS -u PT_CH_ZERO_PUNCH -u PT_FLEET_PROFILE \
+  -u PT_GUEST_RAM_THP -u PT_GUEST_CMDLINE_EXTRA -u PT_TEMPLATE_COMPACTION -u PT_RESUME_SYNC_WARM_HOT -u PT_RESUME_READAHEAD_AFTER_READY -u PT_RESTORE_PRELAUNCH -u PT_CH_PREFAULT_THREADS -u PT_CH_ZERO_PUNCH -u PT_CH_RESTORE_MMAP -u PT_FLEET_PROFILE \
   "$@" bash -euo pipefail "$W/run.sh"; }
 # The carry rules on their own, without the fleet profile filling the gaps (cases 2-4).
 run0() { run PT_FLEET_PROFILE=0 "$@"; }
@@ -85,6 +85,12 @@ grep -qF 'PT_CH_ZERO_PUNCH' <<<"$out" && fail "zero punching is not in the fleet
 printf 'ADMIN_TOKEN=t\nPT_CH_ZERO_PUNCH=1\n' > "$W/host.env"
 out=$(run0)
 grep -qxF 'HOST<<PT_CH_ZERO_PUNCH=1>>' <<<"$out" && pass "a reinstall keeps a host's PT_CH_ZERO_PUNCH" || fail "PT_CH_ZERO_PUNCH lost on reinstall: $out"
+rm -f "$W/host.env"
+out=$(run)
+grep -qF 'PT_CH_RESTORE_MMAP' <<<"$out" && fail "restore-mmap is not in the fleet profile (off by default, on per host)" || pass "restore-mmap stays off on a new host"
+printf 'ADMIN_TOKEN=t\nPT_CH_RESTORE_MMAP=populate\n' > "$W/host.env"
+out=$(run0)
+grep -qxF 'HOST<<PT_CH_RESTORE_MMAP=populate>>' <<<"$out" && pass "a reinstall keeps a host's PT_CH_RESTORE_MMAP" || fail "PT_CH_RESTORE_MMAP lost on reinstall: $out"
 rm -f "$W/host.env"
 out=$(run)
 grep -qxF 'EDGE<<>>' <<<"$out" && pass "the edge keys have no fleet default (trusted peers are per lane)" || fail "edge got a default: $out"
