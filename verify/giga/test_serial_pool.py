@@ -54,7 +54,7 @@ LAUNCH_OVERRIDES = {"browsers.bfcache": "browserBackForwardCache", "browsers.lea
                     "browsers.unlocked": "browserUnlocked"}
 # The platform chain's switches: POST /v1/sandboxes/:id/fork {"memory": true}, the agents' stub model, and the warm
 # page cache list (keyed by template id: the check lists only the template it built).
-PLATFORM_KEYS = frozenset({"flags.memory_clone", "agents.test_model_enabled", "flags.restore_attach_fast", "flags.meter_bind_group_commit", "templates.page_cache_warm"})
+PLATFORM_KEYS = frozenset({"flags.memory_clone", "agents.test_model_enabled", "flags.restore_attach_fast", "flags.l2_bind_group_commit", "flags.meter_bind_group_commit", "templates.page_cache_warm"})
 # Read for a plain sandbox's stop, an inline image's template and the org's own template captures: never for a browser.
 PLATFORM_OVERRIDES = frozenset({"stopKeepsForkMemory", "inlineStateful", "templateCompact", "templateDensify",
                                 "templateZeroHoles", "guestSrsoMicrocode"})

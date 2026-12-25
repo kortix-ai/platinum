@@ -361,7 +361,7 @@ SERIAL_CHAINS = {
         "volume.shared.persists_stop_start", "volume.shared.private_cap_ignores_shared",
         "volume.shared.xattrs_listing_and_cross_host_rm", "volume.shared.sqlite_two_hosts",
         "template.stateful_stop_keeps_memory", "template.stateful_compact_rootfs", "template.stateful_compact_only_rootfs",
-        "sandbox.restore_attach_fast", "sandbox.meter_bind_group_commit",
+        "sandbox.restore_attach_fast", "sandbox.l2_bind_group_commit", "sandbox.meter_bind_group_commit",
         "template.stateful_page_cache_warm",
         "sandbox.inline_stateful", "guest.srso_org_override", "agents.session_roundtrip",
     }),

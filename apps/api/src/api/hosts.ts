@@ -3476,6 +3476,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       netLocksCreateFirst: cfgBool(K.NET_LOCKS_CREATE_FIRST),
       // flags.restore_attach_fast: a restore's relay firewall check reads the ruleset once, and its bridge join is native rtnetlink.
       restoreAttachFast: cfgBool(K.RESTORE_ATTACH_FAST),
+      // flags.l2_bind_group_commit: queued VM starts commit their TAP bindings in one nftables transaction per round.
+      l2BindGroupCommit: cfgBool(K.L2_BIND_GROUP_COMMIT),
       // flags.meter_bind_group_commit: queued VM starts create their egress meter bindings in one nftables transaction per round.
       meterBindGroupCommit: cfgBool(K.METER_BIND_GROUP_COMMIT),
       // flags.guest_tmp_no_flush: a guest's /tmp (an ephemeral loop-backed ext4) skips device flushes on fsync.

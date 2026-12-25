@@ -217,7 +217,7 @@ Your tier also caps how much your organization runs at once. See [Sandbox limits
 
 ## Errors
 
-A failed call changes nothing.
+A failed call changes nothing. To retry a create whose answer was lost without creating a second sandbox, send an `Idempotency-Key`: see [Retries and idempotency](idempotency.md).
 
 | Status | `code` | Fix |
 |---|---|---|
