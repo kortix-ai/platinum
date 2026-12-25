@@ -96,5 +96,38 @@ class Bursts(unittest.TestCase):
         self.assertEqual(seen, [1])
 
 
+class SandboxBudget(unittest.TestCase):
+    def test_the_capture_wait_stops_at_what_the_bursts_leave(self):
+        self.assertEqual(c.probe_budget(40, 0), 40 - c.BURST * c.MAX_BURSTS)
+        made = []
+
+        def never():
+            made.append(1)
+            return "cold-boot"
+
+        with self.assertRaises(c.Fail) as e:
+            c.wait_for_restore(never, c.probe_budget(40, 0), timeout=10**9, sleep=lambda s: None)
+        self.assertEqual(len(made), 40 - c.BURST * c.MAX_BURSTS)
+        self.assertIn("budget", str(e.exception))
+        # A restore within the limit returns how many creates it took.
+        seq = iter(["cold-boot", "cold-boot", "restore"])
+        self.assertEqual(c.wait_for_restore(lambda: next(seq), 5, timeout=10**9, sleep=lambda s: None), 3)
+        # Nothing left for probes: fails before any create.
+        with self.assertRaises(c.Fail):
+            c.wait_for_restore(never, 0, sleep=lambda s: None)
+
+    def test_the_capture_wait_still_times_out(self):
+        t = iter([0, 5, 700, 700])
+        with self.assertRaises(c.Fail) as e:
+            c.wait_for_restore(lambda: "cold-boot", 100, timeout=600, now=lambda: next(t), sleep=lambda s: None)
+        self.assertIn("600 s", str(e.exception))
+
+    def test_a_burst_starts_only_when_all_its_creates_fit(self):
+        c.check_burst_budget(40 - c.BURST, 40, 1)
+        with self.assertRaises(c.Fail) as e:
+            c.check_burst_budget(40 - c.BURST + 1, 40, 3)
+        self.assertIn("burst 3", str(e.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

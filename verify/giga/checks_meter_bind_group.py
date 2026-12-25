@@ -104,6 +104,34 @@ def metered(state, sid, ip):
     return bool(m) and re.search(r"counter " + re.escape(m.group(1)) + r"\b", state) is not None
 
 
+def probe_budget(budget, created):
+    """How many single creates the wait for a restorable capture may make: what the budget leaves after every burst."""
+    return budget - created - BURST * MAX_BURSTS
+
+
+def wait_for_restore(create_once, max_probes, timeout=BAKE_WAIT_S, step=20, now=None, sleep=time.sleep):
+    """Creates one sandbox at a time (create_once() -> its "via", the sandbox already deleted) until one restores.
+    Fails once it has made max_probes creates (the rest of the budget is the bursts') or after timeout seconds."""
+    now = now or clock
+    t0, probes = now(), 0
+    while True:
+        if probes >= max_probes:
+            raise Fail(f"no create came up via restore in {probes} single creates, the most the sandbox budget leaves "
+                       f"beside {MAX_BURSTS} bursts of {BURST}: the template's capture did not reach a host")
+        probes += 1
+        if create_once() == "restore":
+            return probes
+        if now() - t0 > timeout:
+            raise Fail(f"no create came up via restore in {timeout} s after the template was ready ({probes} creates)")
+        sleep(step)
+
+
+def check_burst_budget(created, budget, i):
+    """A burst may start only when all BURST of its creates fit the sandbox budget."""
+    if created + BURST > budget:
+        raise Fail(f"burst {i}: {BURST} more creates would take the check past its sandbox budget ({created} of {budget} made)")
+
+
 def run_bursts(burst, max_bursts=MAX_BURSTS):
     """Runs burst(1), burst(2), ... until one returns a grouped round for its sandboxes, at most max_bursts: (rounds,
     bursts run). Whether a burst's starts share a round is timing, not correctness, so only a burst that finds none is
@@ -143,15 +171,13 @@ def meter_bind_group_commit(ctx):
         st = wait_template(ctx, tid, 900)
         if st != "ready":
             raise Fail(f"from-spec build ended {st}")
-        ready_at = clock()
-        while True:  # until a host holds the capture: one create restores
+        def probe():  # one create of the template, deleted at once: did it restore?
             sid, sb = create_bare(ctx, name)
             ctx.delete(sid)
-            if sb.get("via") == "restore":
-                break
-            if clock() - ready_at > BAKE_WAIT_S:
-                raise Fail(f"no create of {name} came up via restore in {BAKE_WAIT_S} s after the template was ready")
-            time.sleep(20)
+            return sb.get("via")
+
+        # Until a host holds the capture, within what the budget leaves beside the bursts.
+        wait_for_restore(probe, probe_budget(ctx.t.budget_sandboxes, ctx.created))
         since = int(time.time()) - 5  # before the PUT: the agents' "= true" line must fall in the window
         flag_set = True  # before the PUT: one that lands and then errors is still put back
         _put(ctx, admin, True)
@@ -175,6 +201,7 @@ def meter_bind_group_commit(ctx):
                 code, b, _ = ctx.req("POST", "/v1/sandboxes", body, timeout=180)
                 return code, b if isinstance(b, dict) else {}
 
+            check_burst_budget(ctx.created, ctx.t.budget_sandboxes, i)
             started = int(time.time()) - 5
             mine = []
             try:
