@@ -30,6 +30,7 @@ import { openTerminal, execCommand } from './sandbox';
 import { tests } from './runnerTests';
 import { repeated } from './volume';
 import { checkRef, jobRef } from './runnerRef';
+import { disks } from './runnerDisks';
 import { logs, runs } from './runnerRuns';
 import { resources, rightsize } from './runnerSize';
 
@@ -334,6 +335,7 @@ const caches = defineCommand({
 /** What GitHub Actions jobs did, and the commands for them. Read strictly (../flags.ts): citty drops a flag it does
  *  not know and reads `-dry-run` as `-y`. The runner VM commands above are still citty's. */
 const strict = {
+  disks,
   // Runs and jobs.
   repos, usage,
   runs,
