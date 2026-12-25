@@ -59,6 +59,14 @@ type req struct {
 	IP6      string `json:"ip6,omitempty"`       // cidr, e.g. fd11:17ec:184c::a2a:105/64
 	Gateway6 string `json:"gateway6,omitempty"`  // on-link next hop
 	ClearIP6 bool   `json:"clear_ip6,omitempty"` // drop any global IPv6 (a clone the host gives none)
+	// LiveMAC: change the MAC on the running link, no bounce (netmove.go).
+	// Sent by a host with flags.restore_one_trip only; absent, the move is
+	// netconfApply's, as before.
+	LiveMAC bool `json:"live_mac,omitempty"`
+	// restore_init (restoreinit.go): the /etc/pt-env body to land, and the
+	// guest guard's kind ("browser") to record beside it.
+	EnvFile   []byte `json:"env_file,omitempty"`
+	GuardKind string `json:"guard_kind,omitempty"`
 	// file ops
 	Path    string `json:"path,omitempty"`
 	Size    int64  `json:"size,omitempty"`
@@ -256,6 +264,12 @@ type resp struct {
 	ClockStepped  *bool `json:"clock_stepped,omitempty"`
 	// reseed (identity.go): what the reseed and the identity step did.
 	Reseed *reseedResult `json:"reseed,omitempty"`
+	// reconfigure_net with live_mac: this agent moves without a link bounce.
+	LiveMAC bool `json:"live_mac,omitempty"`
+	// restore_init (restoreinit.go): the network move as the kernel now has it
+	// (the first reply), and the env and guard writes (the second).
+	Move *moveReport `json:"move,omitempty"`
+	Init *initReport `json:"init,omitempty"`
 	// run_env: the keys refused because they are not POSIX names.
 	Rejected []string `json:"rejected,omitempty"`
 
@@ -594,6 +608,16 @@ func handle(c net.Conn) {
 			}
 			if commit != nil {
 				commit() // execve; only returns if the handover failed
+			}
+			continue
+		}
+		// restore_init answers twice on this connection: once the guest is
+		// reseeded and moved, then once its env and identity are in place
+		// (restoreinit.go).
+		if r.Op == "restore_init" {
+			if err := handleRestoreInit(c, r); err != nil {
+				log.Printf("[invm-agent] restore_init write: %v", err)
+				return
 			}
 			continue
 		}
@@ -1067,36 +1091,50 @@ func binPath(name string) string {
 // reconfigureNetMu serialises reconfigure_net's network changes (see its goroutine).
 var reconfigureNetMu sync.Mutex
 
-func doReconfigureNet(r req) resp {
-	iface := r.Iface
+// netReqValid checks reconfigure_net's (and restore_init's) network fields and
+// answers the interface and prefix length to apply, or what is wrong.
+func netReqValid(r req) (iface string, mask int, bad string) {
+	iface = r.Iface
 	if iface == "" {
 		iface = "eth0"
 	}
 	if !ifaceRe.MatchString(iface) {
-		return resp{OK: false, Error: "invalid iface"}
+		return "", 0, "invalid iface"
 	}
-	mask := r.Mask
+	mask = r.Mask
 	if mask == 0 {
 		mask = 24
 	}
 	if mask < 0 || mask > 32 {
-		return resp{OK: false, Error: "invalid mask"}
+		return "", 0, "invalid mask"
 	}
 	if r.IP == "" {
-		return resp{OK: false, Error: "ip required"}
+		return "", 0, "ip required"
 	}
 	if ip := net.ParseIP(r.IP); ip == nil || ip.To4() == nil {
-		return resp{OK: false, Error: "invalid ip"}
+		return "", 0, "invalid ip"
 	}
 	if r.Gateway != "" {
 		if gw := net.ParseIP(r.Gateway); gw == nil || gw.To4() == nil {
-			return resp{OK: false, Error: "invalid gateway"}
+			return "", 0, "invalid gateway"
 		}
 	}
 	if r.Mac != "" {
 		if _, err := net.ParseMAC(r.Mac); err != nil {
-			return resp{OK: false, Error: "invalid mac"}
+			return "", 0, "invalid mac"
 		}
+	}
+	return iface, mask, ""
+}
+
+func doReconfigureNet(r req) resp {
+	iface, mask, bad := netReqValid(r)
+	if bad != "" {
+		return resp{OK: false, Error: bad}
+	}
+	if r.LiveMAC {
+		go reconfigureNetLive(iface, mask, r)
+		return resp{OK: true, LiveMAC: true}
 	}
 
 	steps := [][]string{}
@@ -1158,6 +1196,51 @@ func doReconfigureNet(r req) resp {
 		_ = exec.Command(binPath("arping"), "-q", "-c", "1", "-A", "-I", iface, r.IP).Run()
 	}()
 	return resp{OK: true}
+}
+
+// reconfigureNetLive is reconfigure_net with live_mac (netmove.go): the move
+// without a link bounce, at once (the reply travels over vsock, which the move
+// does not touch), with its gratuitous ARP sent by the agent itself. The ip(8)
+// fallback still has to bounce (its MAC step takes the link down on every
+// driver), so it settles the link in-process before it adds the IPv4 address:
+// the address the host verifies is still the last change.
+func reconfigureNetLive(iface string, mask int, r req) {
+	reconfigureNetMu.Lock()
+	defer reconfigureNetMu.Unlock()
+	v6 := false
+	rep, err := netconfApplyLive(iface, r.IP, mask, r.Gateway, r.Mac, func() { netconf6Reconfigure(iface, r); v6 = true })
+	if err == nil {
+		log.Printf("[reconfigure_net] live move: mac %s live=%t bounced=%t link-local=%s garp=%t %dus", rep.MAC, rep.Live, rep.Bounced, rep.LinkLocal, rep.GARP, rep.TookUs)
+		return
+	}
+	log.Printf("[reconfigure_net] native live move failed (%v) — falling back to ip(8)", err)
+	run := func(s ...string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		out, err := exec.CommandContext(ctx, binPath(s[0]), s[1:]...).CombinedOutput()
+		cancel()
+		if err != nil {
+			log.Printf("[reconfigure_net] %s failed: %v: %s", strings.Join(s, " "), err, string(out))
+		}
+	}
+	if r.Mac != "" {
+		run("ip", "link", "set", iface, "down")
+		run("ip", "link", "set", iface, "address", r.Mac)
+	}
+	run("ip", "-4", "addr", "flush", "dev", iface)
+	run("ip", "link", "set", iface, "up")
+	if r.Mac != "" {
+		waitLinkSettled(iface)
+	}
+	if !v6 || r.Mac != "" {
+		netconf6Reconfigure(iface, r)
+	}
+	run("ip", "addr", "add", fmt.Sprintf("%s/%d", r.IP, mask), "dev", iface)
+	if r.Gateway != "" {
+		run("ip", "route", "replace", "default", "via", r.Gateway, "dev", iface)
+	}
+	if ifi, ierr := net.InterfaceByName(iface); ierr == nil {
+		_ = nlSendGARP(ifi.Index, net.ParseIP(r.IP), ifi.HardwareAddr)
+	}
 }
 
 func writeJSON(c net.Conn, v any) error {

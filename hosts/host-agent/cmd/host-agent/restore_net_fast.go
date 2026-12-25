@@ -103,7 +103,7 @@ func neighResolved(last string) bool {
 
 // fastVerifyResult is what one fast verify did, for the restore's log line.
 type fastVerifyResult struct {
-	how     string // "dial" (the guest answered) or "neigh" (a resolved entry)
+	how     string // "dial" (the guest answered), "neigh" (a resolved entry) or "garp" (its announcement, restore_one_trip.go)
 	dials   int
 	probes  int
 	resends int
@@ -114,6 +114,23 @@ type fastVerifyResult struct {
 // milliseconds while the dial waits, and no sleep between rounds (file comment).
 // The proof and the deadline are verifyGuestOnIP's.
 func verifyGuestOnIPFast(sandboxID, tapName, newIP, newMac string, refuseIP6 bool, deadline time.Duration) (res fastVerifyResult, err error) {
+	return verifyGuestOnIPFastOpts(sandboxID, tapName, newIP, newMac, refuseIP6, deadline, fastVerifyOpts{})
+}
+
+// fastVerifyOpts are flags.restore_one_trip's additions to the fast verify
+// (restore_one_trip.go). The zero value is verifyGuestOnIPFast.
+type fastVerifyOpts struct {
+	// announced is closed once the guest's own ARP for newIP from newMac was
+	// seen on its TAP (garpWatch): the verify passes then ("garp"), as it
+	// does on a dial the guest answered.
+	announced <-chan struct{}
+	// liveMAC: a re-send asks for the move without a link bounce
+	// (reconfigure_net live_mac), as the one-trip move was made.
+	liveMAC bool
+}
+
+// verifyGuestOnIPFastOpts is verifyGuestOnIPFast with o.
+func verifyGuestOnIPFastOpts(sandboxID, tapName, newIP, newMac string, refuseIP6 bool, deadline time.Duration, o fastVerifyOpts) (res fastVerifyResult, err error) {
 	start := time.Now()
 	defer func() { res.took = time.Since(start) }()
 	end := start.Add(deadline)
@@ -129,6 +146,12 @@ func verifyGuestOnIPFast(sandboxID, tapName, newIP, newMac string, refuseIP6 boo
 	lastSend := start
 	var last string
 	for time.Now().Before(end) {
+		select {
+		case <-o.announced:
+			res.how = "garp"
+			return res, nil
+		default:
+		}
 		res.dials++
 		done := make(chan error, 1)
 		go func() {
@@ -148,6 +171,12 @@ func verifyGuestOnIPFast(sandboxID, tapName, newIP, newMac string, refuseIP6 boo
 			case derr = <-done:
 				tick.Stop()
 				break wait
+			case <-o.announced:
+				// The guest announced newIP itself; the dial left behind ends on
+				// its own timeout.
+				tick.Stop()
+				res.how = "garp"
+				return res, nil
 			case <-tick.C:
 				if probe() == nil {
 					res.probes++
@@ -171,7 +200,11 @@ func verifyGuestOnIPFast(sandboxID, tapName, newIP, newMac string, refuseIP6 boo
 		// than the old rounds did (a duplicate the guest serialises behind the
 		// first one only costs it a vsock round trip).
 		if time.Since(lastSend) >= fastVerifyResendGap {
-			verifyResend(sandboxID, newIP, newMac, refuseIP6)
+			if o.liveMAC {
+				verifyResendLive(sandboxID, newIP, newMac, refuseIP6)
+			} else {
+				verifyResend(sandboxID, newIP, newMac, refuseIP6)
+			}
 			res.resends++
 			lastSend = time.Now()
 		}

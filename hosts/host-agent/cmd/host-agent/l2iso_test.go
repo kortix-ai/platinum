@@ -705,9 +705,11 @@ func TestClonePathBindsBakedAndNewAddress(t *testing.T) {
 	if i < 0 {
 		t.Fatal("clone attach must bind the new address")
 	}
-	tail := src[i : i+600]
-	if !strings.Contains(tail, "l2iso.MACToIP(img.bakedMac); ok && img.bindBaked") || !strings.Contains(tail, "attachTAPBridge(tapName, binds...)") {
-		t.Fatalf("clone attach must also bind the snapshot's baked address when the image has no live owner (bindBaked):\n%s", tail)
+	tail := src[i : i+900]
+	// A one-trip guest (restore_one_trip.go) has left the baked pair before the
+	// attach, so only it skips that binding.
+	if !strings.Contains(tail, "l2iso.MACToIP(img.bakedMac); ok && img.bindBaked && !moved {") || !strings.Contains(tail, "attachTAPBridge(tapName, binds...)") {
+		t.Fatalf("clone attach must also bind the snapshot's baked address when the image has no live owner (bindBaked) and the guest has not moved yet:\n%s", tail)
 	}
 	if !strings.Contains(src, "l2iso.MACToIP(oldMac)") {
 		t.Fatal("the fork path must bind the parent snapshot's baked address too")
