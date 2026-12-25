@@ -187,6 +187,11 @@ func nativeVMScopeProperties(pid, cpu, cpuMax, ramMb int) ([]nativeScopeProperty
 			continue
 		}
 		name, value, _ := strings.Cut(strings.TrimPrefix(arg, "--property="), "=")
+		if name == "Before" {
+			// An ordering dependency, not a limit: the unit names it orders before.
+			p = append(p, prop(name, strings.Fields(value)))
+			continue
+		}
 		scale := uint64(1)
 		switch name {
 		case "CPUWeight", "IOWeight", "TasksMax":

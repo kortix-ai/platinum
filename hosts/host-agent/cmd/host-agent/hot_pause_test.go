@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
 )
 
 // hotRig drives hot_pause.go without a hypervisor: ch-remote, the timer, the
@@ -26,6 +30,13 @@ type hotRig struct {
 	pressure float64
 	stopErr  error
 	tracked  []string // tokens of spills counted as stops in flight
+	// quiesceErr: what the guest sync before a pause answers.
+	quiesceErr error
+	// pendingPosts: how many end reports the control plane answers pending
+	// first; posts counts every try.
+	pendingPosts, posts int
+	// pauseFails: how many ch-remote pauses fail next.
+	pauseFails int
 }
 
 type hotReport struct {
@@ -43,12 +54,21 @@ func newHotRig(t *testing.T) *hotRig {
 		after    func(time.Duration, func()) *time.Timer
 		stop     func(string, string, bool) error
 		diskOnly func(string, *vmEntry, string, string) error
-		report   func(string, string, bool, bool, string)
+		report   func(string, hotEndReport) hotEndOutcome
 		pressure func() (float64, bool)
 		gap      time.Duration
 		clock    func(string)
-	}{hotCHRemote, hotAfterFunc, hotStop, hotStopDiskOnly, hotReportEnded, hotMemPressure, hotPressureGap, hotSyncClock}
+	}{hotCHRemote, hotAfterFunc, hotStop, hotStopDiskOnly, hotPostEnded, hotMemPressure, hotPressureGap, hotSyncClock}
 	hotSyncClock = func(string) {}
+	prevQuiesce, prevSleep := hotQuiesce, hotSleep
+	hotQuiesce = func(id string) error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.ch = append(r.ch, "sync "+id)
+		return r.quiesceErr
+	}
+	hotSleep = func(time.Duration) {}
+	t.Cleanup(func() { hotQuiesce, hotSleep = prevQuiesce, prevSleep })
 	prevAfterResume, prevTrack, prevNeedsGuest := hotAfterResume, hotTrackSpill, hotEgressNeedsGuest
 	hotAfterResume = func(id string) {
 		r.mu.Lock()
@@ -76,6 +96,10 @@ func newHotRig(t *testing.T) *hotRig {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		r.ch = append(r.ch, args[0]+" "+filepath.Base(filepath.Dir(apiSock)))
+		if args[0] == "pause" && r.pauseFails > 0 {
+			r.pauseFails--
+			return []byte("Error pausing VM"), errors.New("exit status 1")
+		}
 		return nil, nil
 	}
 	hotAfterFunc = func(d time.Duration, f func()) *time.Timer {
@@ -120,10 +144,16 @@ func newHotRig(t *testing.T) *hotRig {
 		vmsMu.Unlock()
 		return writeDiskOnlyStopMeta(sandboxID, v, filepath.Join(v.jailDir, "stop-snap"), 2, 1024, token)
 	}
-	hotReportEnded = func(sandboxID, token string, saved, known bool, _ string) {
+	hotPostEnded = func(sandboxID string, rep hotEndReport) hotEndOutcome {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		r.reports = append(r.reports, hotReport{sandboxID, token, saved, known})
+		r.posts++
+		if r.pendingPosts > 0 {
+			r.pendingPosts--
+			return hotEndRetry
+		}
+		r.reports = append(r.reports, hotReport{sandboxID, rep.Token, rep.Saved, rep.Known})
+		return hotEndDone
 	}
 	hotMemPressure = func() (float64, bool) {
 		r.mu.Lock()
@@ -132,7 +162,12 @@ func newHotRig(t *testing.T) *hotRig {
 	}
 	hotPressureGap = time.Hour // the loop never ticks; hotRelievePressure is called directly
 	t.Cleanup(func() {
-		hotCHRemote, hotAfterFunc, hotStop, hotStopDiskOnly, hotReportEnded, hotMemPressure, hotPressureGap, hotSyncClock =
+		// The end report senders still running read the jails: they finish first.
+		r.mu.Lock()
+		r.pendingPosts = 0
+		r.mu.Unlock()
+		hotSendersWG.Wait()
+		hotCHRemote, hotAfterFunc, hotStop, hotStopDiskOnly, hotPostEnded, hotMemPressure, hotPressureGap, hotSyncClock =
 			prev.ch, prev.after, prev.stop, prev.diskOnly, prev.report, prev.pressure, prev.gap, prev.clock
 		hotMu.Lock()
 		for id, e := range hotEntries {
@@ -226,7 +261,7 @@ func TestHotPauseThenResumeRunsTheSameVMWithoutAStop(t *testing.T) {
 		t.Fatalf("a redelivered stop: %v", err)
 	}
 	applied := false
-	ip, resumed := hotResume("sbx_hot1", func() error { applied = true; return nil })
+	ip, resumed, _ := hotResume("sbx_hot1", func() error { applied = true; return nil })
 	if !resumed || ip != v.ip {
 		t.Fatalf("hotResume = %q, %v; want %q, true", ip, resumed, v.ip)
 	}
@@ -237,8 +272,8 @@ func TestHotPauseThenResumeRunsTheSameVMWithoutAStop(t *testing.T) {
 	// Once it runs, the start does what startVMAt does for a booted guest: the
 	// lease loop (and the peer reconcile) is woken, so credentials the control
 	// plane withheld while the box read stopped come back at once.
-	if strings.Join(ch, ",") != "pause sbx_hot1,resume sbx_hot1,after-resume sbx_hot1" {
-		t.Fatalf("ch-remote calls = %v; want pause, resume, then the wakes", ch)
+	if strings.Join(ch, ",") != "sync sbx_hot1,pause sbx_hot1,resume sbx_hot1,after-resume sbx_hot1" {
+		t.Fatalf("ch-remote calls = %v; want the guest synced, paused, resumed, then the wakes", ch)
 	}
 	if len(stops) != 0 || len(reports) != 0 {
 		t.Fatalf("a resume inside the window must not stop the VM: stops=%v reports=%v", stops, reports)
@@ -250,7 +285,7 @@ func TestHotPauseThenResumeRunsTheSameVMWithoutAStop(t *testing.T) {
 		t.Fatalf("marker left after the resume: %v", err)
 	}
 	// A second start finds nothing hot: it starts as before.
-	if _, again := hotResume("sbx_hot1", nil); again {
+	if _, again, _ := hotResume("sbx_hot1", nil); again {
 		t.Fatal("a sandbox that is not hot-paused must start as before")
 	}
 }
@@ -270,7 +305,7 @@ func TestHotPauseWindowEndRunsTodaysStopWithThePausesToken(t *testing.T) {
 	}
 	fire()
 	ch, stops, _ := r.snapshot()
-	if strings.Join(ch, ",") != "pause sbx_hot2,await sbx_hot2,resume sbx_hot2" || strings.Join(stops, ",") != "cmd_p2" {
+	if strings.Join(ch, ",") != "sync sbx_hot2,pause sbx_hot2,await sbx_hot2,resume sbx_hot2" || strings.Join(stops, ",") != "cmd_p2" {
 		t.Fatalf("ch=%v stops=%v; want the prior stop waited out with the VM paused, then the VM resumed, then one stop under cmd_p2", ch, stops)
 	}
 	rep := r.waitReports(1)
@@ -284,7 +319,7 @@ func TestHotPauseWindowEndRunsTodaysStopWithThePausesToken(t *testing.T) {
 		t.Fatal("marker left after the spill")
 	}
 	// A start after the spill starts as before (from the stop's image).
-	if _, resumed := hotResume("sbx_hot2", nil); resumed {
+	if _, resumed, _ := hotResume("sbx_hot2", nil); resumed {
 		t.Fatal("a spilled sandbox must not resume in place")
 	}
 }
@@ -317,9 +352,9 @@ func TestHotPauseStartDuringItsStopWaitsForTheStop(t *testing.T) {
 		ok bool
 	}
 	started := make(chan res, 1)
-	go func() { ip, ok := hotResume("sbx_hot7", nil); started <- res{ip, ok} }()
+	go func() { ip, ok, _ := hotResume("sbx_hot7", nil); started <- res{ip, ok} }()
 	deleted := make(chan struct{})
-	go func() { hotBeforeCommand("sandbox.delete", "sbx_hot7", "cmd_d7"); close(deleted) }()
+	go func() { _ = hotBeforeCommand("sandbox.delete", "sbx_hot7", "cmd_d7"); close(deleted) }()
 	select {
 	case got := <-started:
 		t.Fatalf("the start went on during the stop: %+v", got)
@@ -335,7 +370,7 @@ func TestHotPauseStartDuringItsStopWaitsForTheStop(t *testing.T) {
 		t.Fatal("a start after the stop resumed in place a VM that stop had stopped")
 	}
 	ch, stops, _ := r.snapshot()
-	if strings.Join(ch, ",") != "pause sbx_hot7,await sbx_hot7,resume sbx_hot7" || strings.Join(stops, ",") != "cmd_p7" {
+	if strings.Join(ch, ",") != "sync sbx_hot7,pause sbx_hot7,await sbx_hot7,resume sbx_hot7" || strings.Join(stops, ",") != "cmd_p7" {
 		t.Fatalf("ch=%v stops=%v; want only the stop's own resume and one stop", ch, stops)
 	}
 	if isHotPaused("sbx_hot7") {
@@ -376,7 +411,7 @@ func TestHotPauseStaleTimerLeavesTheNextPauseAlone(t *testing.T) {
 	}
 	fireA := r.timers["sbx_hot6"]
 	delete(r.timers, "sbx_hot6")
-	if _, ok := hotResume("sbx_hot6", nil); !ok {
+	if _, ok, _ := hotResume("sbx_hot6", nil); !ok {
 		t.Fatal("resume failed")
 	}
 	if err := hotPauseVM("sbx_hot6", "cmd_b", 5*time.Second, false, noRefusal); err != nil {
@@ -395,29 +430,138 @@ func TestHotPauseStaleTimerLeavesTheNextPauseAlone(t *testing.T) {
 	}
 }
 
-// A spill whose stop gave up (pauseAndSave's rollback leaves the VM running)
-// still ends stopped: the control plane has held it stopped since the pause.
-func TestHotPauseSpillWhoseStopFailedStopsDiskOnly(t *testing.T) {
+// A command that needs the sandbox stopped, whose spill's stop rolls back
+// (today's stop would answer "running" and keep the memory), fails and leaves
+// the VM paused in place with its memory: no disk-only stop, no end report, its
+// marker kept. The next try, whose stop works, saves the memory.
+func TestHotPauseCommandWhoseSpillRollsBackFailsAndKeepsTheMemory(t *testing.T) {
 	r := newHotRig(t)
-	r.vm("sbx_hot3")
+	v := r.vm("sbx_hot3")
 	if err := hotPauseVM("sbx_hot3", "cmd_p3", 5*time.Second, false, noRefusal); err != nil {
 		t.Fatal(err)
 	}
 	r.stopErr = errors.New("snapshot: disk full")
-	hotSpill("sbx_hot3", "test")
-	_, stops, _ := r.snapshot()
-	if strings.Join(stops, ",") != "cmd_p3,disk-only cmd_p3" {
-		t.Fatalf("stops = %v", stops)
+	err := hotBeforeCommand("sandbox.snapshot", "sbx_hot3", "cmd_x")
+	if !errors.Is(err, errHotSpillRolledBack) {
+		t.Fatalf("err = %v, want the command failed with the VM paused again", err)
 	}
-	rep := r.waitReports(1)
-	if rep[0] != (hotReport{"sbx_hot3", "cmd_p3", false, true}) {
-		t.Fatalf("report = %+v; the disk-only stop saved no memory", rep[0])
+	if !isHotPaused("sbx_hot3") || hotPauseToken("sbx_hot3") != "cmd_p3" {
+		t.Fatal("the pause must stay in force")
+	}
+	if _, ok := readHotMarker(v.jailDir); !ok {
+		t.Fatal("the marker went")
+	}
+	ch, stops, rep := r.snapshot()
+	if strings.Contains(strings.Join(stops, ","), "disk-only") || len(rep) != 0 {
+		t.Fatalf("stops=%v reports=%v; a command's rolled-back spill must not stop disk-only", stops, rep)
+	}
+	if n := strings.Count(strings.Join(ch, ","), "pause sbx_hot3"); n != 2 {
+		t.Fatalf("ch = %v; want the VM paused again after the rolled-back stop", ch)
+	}
+	r.mu.Lock()
+	r.stopErr = nil
+	r.mu.Unlock()
+	if err := hotBeforeCommand("sandbox.snapshot", "sbx_hot3", "cmd_y"); err != nil {
+		t.Fatal(err)
+	}
+	if rep := r.waitReports(1); rep[0] != (hotReport{"sbx_hot3", "cmd_p3", true, true}) {
+		t.Fatalf("report = %+v; the stop that worked saved the memory", rep[0])
 	}
 }
 
-// Every other command settles the pause first: a delete unpauses it (no stop,
-// no report), the egress ops act on the kept TAP, the pause's own stop
-// redelivered is left alone, anything else spills before it runs.
+// Commands (a client, the edge's auto-resume) retrying faster than the gaps
+// cannot keep a VM paused for good: every rolled-back stop counts as one of
+// the window's retries, none moves the next try later than it was, and once
+// they are spent the sandbox is stopped disk-only and the command goes on. The
+// control plane's hold then never outlives the VM it books.
+func TestHotPauseRepeatedCommandRollbacksEndInADiskOnlyStop(t *testing.T) {
+	r := newHotRig(t)
+	r.vm("sbx_hotRR")
+	var gaps []time.Duration
+	after := hotAfterFunc
+	hotAfterFunc = func(d time.Duration, f func()) *time.Timer {
+		gaps = append(gaps, d)
+		return after(d, f)
+	}
+	if err := hotPauseVM("sbx_hotRR", "cmd_pRR", 30*time.Second, false, noRefusal); err != nil {
+		t.Fatal(err)
+	}
+	r.stopErr = errors.New("stop capture marker: input/output error")
+	ops := []string{"sandbox.snapshot", "sandbox.clone", "sandbox.archive", "sandbox.resize_boot", "sandbox.push_snap", "sandbox.delete_dir"}
+	for i, op := range ops[:len(hotSpillRetryGaps)] {
+		if err := hotBeforeCommand(op, "sbx_hotRR", "cmd_x"); !errors.Is(err, errHotSpillRolledBack) {
+			t.Fatalf("try %d (%s): err = %v, want the command failed with the VM paused again", i+1, op, err)
+		}
+	}
+	// Armed: the window (30 s), then the first gap (10 s, earlier than the
+	// window's end), then never later than that.
+	if len(gaps) != 1+len(hotSpillRetryGaps) || gaps[1] > hotSpillRetryGaps[0] || gaps[2] > gaps[1] {
+		t.Fatalf("timers armed for %v; a command's rollback must never move the next try later", gaps)
+	}
+	if err := hotBeforeCommand(ops[len(hotSpillRetryGaps)], "sbx_hotRR", "cmd_x"); err != nil {
+		t.Fatalf("err = %v; the retries are spent: the sandbox is stopped disk-only and the command goes on", err)
+	}
+	_, stops, _ := r.snapshot()
+	want := strings.Repeat("cmd_pRR,", 1+len(hotSpillRetryGaps)) + "disk-only cmd_pRR"
+	if strings.Join(stops, ",") != want {
+		t.Fatalf("stops = %v, want %s", stops, want)
+	}
+	if isHotPaused("sbx_hotRR") {
+		t.Fatal("still hot-paused after its retries were spent")
+	}
+	if rep := r.waitReports(1); rep[0] != (hotReport{"sbx_hotRR", "cmd_pRR", false, true}) {
+		t.Fatalf("report = %+v", rep[0])
+	}
+}
+
+// Disk-only only when the VM cannot be paused again after its stop rolled back:
+// the control plane has it stopped, so it may not keep running.
+func TestHotPauseRolledBackSpillThatCannotPauseAgainStopsDiskOnly(t *testing.T) {
+	r := newHotRig(t)
+	r.vm("sbx_hot3b")
+	if err := hotPauseVM("sbx_hot3b", "cmd_p3b", 5*time.Second, false, noRefusal); err != nil {
+		t.Fatal(err)
+	}
+	r.stopErr = errors.New("snapshot: disk full")
+	r.pauseFails = 1
+	if err := hotBeforeCommand("sandbox.snapshot", "sbx_hot3b", "cmd_x"); err != nil {
+		t.Fatalf("err = %v; a VM that cannot pause again stops disk-only and the command goes on", err)
+	}
+	_, stops, _ := r.snapshot()
+	if strings.Join(stops, ",") != "cmd_p3b,disk-only cmd_p3b" {
+		t.Fatalf("stops = %v", stops)
+	}
+	if rep := r.waitReports(1); rep[0] != (hotReport{"sbx_hot3b", "cmd_p3b", false, true}) {
+		t.Fatalf("report = %+v", rep[0])
+	}
+}
+
+// A start whose in-place resume cannot go on spills; when that spill's stop
+// rolls back, the start fails with the VM paused in place again (its memory
+// whole) instead of a disk-only stop.
+func TestHotPauseStartWhoseSpillRollsBackFails(t *testing.T) {
+	r := newHotRig(t)
+	r.vm("sbx_hotSR")
+	if err := hotPauseVM("sbx_hotSR", "cmd_pSR", 30*time.Second, false, noRefusal); err != nil {
+		t.Fatal(err)
+	}
+	r.stopErr = errors.New("stop capture marker: input/output error")
+	ip, resumed, err := hotResume("sbx_hotSR", func() error { return errHotEgressNeedsGuest })
+	if !errors.Is(err, errHotSpillRolledBack) || resumed || ip != "" {
+		t.Fatalf("hotResume = %q, %v, %v; want the start failed with the VM paused again", ip, resumed, err)
+	}
+	if !isHotPaused("sbx_hotSR") {
+		t.Fatal("the pause must stay in force")
+	}
+	if _, stops, rep := r.snapshot(); strings.Contains(strings.Join(stops, ","), "disk-only") || len(rep) != 0 {
+		t.Fatalf("stops=%v reports=%v", stops, rep)
+	}
+}
+
+// Every other command settles the pause first: a delete ends it with the guest
+// still paused (the delete kills the paused hypervisor; no stop, no report, the
+// guest never runs again), the egress ops act on the kept TAP, the pause's own
+// stop redelivered is left alone, anything else spills before it runs.
 func TestHotPauseCommandsSettleThePauseFirst(t *testing.T) {
 	r := newHotRig(t)
 	for _, id := range []string{"sbx_hotA", "sbx_hotB", "sbx_hotC"} {
@@ -426,17 +570,30 @@ func TestHotPauseCommandsSettleThePauseFirst(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	hotBeforeCommand("sandbox.start", "sbx_hotA", "cmd_s")
-	hotBeforeCommand("sandbox.egress_policy", "sbx_hotA", "cmd_e")
-	hotBeforeCommand("sandbox.stop", "sbx_hotA", "cmd_sbx_hotA")
+	for _, op := range []string{"sandbox.start", "sandbox.egress_policy", "sandbox.stop"} {
+		cmd := "cmd_x"
+		if op == "sandbox.stop" {
+			cmd = "cmd_sbx_hotA"
+		}
+		if err := hotBeforeCommand(op, "sbx_hotA", cmd); err != nil {
+			t.Fatalf("%s: %v", op, err)
+		}
+	}
 	if !isHotPaused("sbx_hotA") {
 		t.Fatal("start, egress policy and the pause's own stop must leave the pause in force")
 	}
-	hotBeforeCommand("sandbox.delete", "sbx_hotB", "cmd_d")
+	if err := hotBeforeCommand("sandbox.delete", "sbx_hotB", "cmd_d"); err != nil {
+		t.Fatal(err)
+	}
 	if isHotPaused("sbx_hotB") {
 		t.Fatal("a delete must end the pause")
 	}
-	hotBeforeCommand("sandbox.snapshot", "sbx_hotC", "cmd_snap")
+	if _, ok := readHotMarker(jailDirFor("sbx_hotB")); ok {
+		t.Fatal("the delete left the marker")
+	}
+	if err := hotBeforeCommand("sandbox.snapshot", "sbx_hotC", "cmd_snap"); err != nil {
+		t.Fatal(err)
+	}
 	if isHotPaused("sbx_hotC") {
 		t.Fatal("a snapshot must find the stopped sandbox")
 	}
@@ -444,7 +601,9 @@ func TestHotPauseCommandsSettleThePauseFirst(t *testing.T) {
 	if strings.Join(stops, ",") != "cmd_sbx_hotC" {
 		t.Fatalf("stops = %v; only the snapshot's sandbox is stopped (with its pause's token)", stops)
 	}
-	want := map[string]bool{"resume sbx_hotB": true, "resume sbx_hotC": true}
+	// Only the snapshot's spill lets its guest run (for its stop's gates); the
+	// deleted guest stays paused until the delete kills it.
+	want := map[string]bool{"resume sbx_hotC": true}
 	for _, c := range ch {
 		if strings.HasPrefix(c, "resume ") && !want[c] {
 			t.Fatalf("unexpected %q in %v", c, ch)
@@ -497,7 +656,7 @@ func TestHotPauseVMGoneLeavesADiskOnlyStop(t *testing.T) {
 	vmsMu.Lock()
 	delete(vms, "sbx_hot5")
 	vmsMu.Unlock()
-	if _, resumed := hotResume("sbx_hot5", nil); resumed {
+	if _, resumed, _ := hotResume("sbx_hot5", nil); resumed {
 		t.Fatal("a gone VM cannot resume in place")
 	}
 	b, err := os.ReadFile(filepath.Join(old, "stop-meta.json"))
@@ -625,8 +784,14 @@ func TestHotPauseIsWiredIntoTheHandlers(t *testing.T) {
 		t.Fatal("sandbox.start must resume a hot-paused VM before anything else")
 	}
 	h := funcBody(t, src, "func handle(ctx context.Context, c hostCommand) {")
-	if b, s := strings.Index(h, "hotBeforeCommand(c.Op, sbxLabel, c.ID)"), strings.Index(h, "switch c.Op {"); b < 0 || b > s {
-		t.Fatal("handle() must settle a hot pause before any command runs")
+	if b, s := strings.Index(h, "hotSettleErr = hotBeforeCommand(c.Op, sbxLabel, c.ID)"), strings.Index(h, "switch hotDispatchOp(c.Op, hotSettleErr) {"); b < 0 || s < 0 || b > s {
+		t.Fatal("handle() must settle a hot pause before any command runs, and dispatch on the outcome")
+	}
+	if f := h[strings.Index(h, "case hotSettleFailedOp:"):]; !strings.HasPrefix(strings.TrimSpace(f[len("case hotSettleFailedOp:"):]), "errMsg = hotSettleErr.Error()") {
+		t.Fatal("a command whose hot pause could not be settled must fail")
+	}
+	if hotDispatchOp("sandbox.snapshot", nil) != "sandbox.snapshot" || hotDispatchOp("sandbox.snapshot", errHotSpillRolledBack) != hotSettleFailedOp {
+		t.Fatal("hotDispatchOp")
 	}
 	if !strings.Contains(funcBody(t, src, "func heartbeatLoop("), "if isHotPaused(id) {") {
 		t.Fatal("the heartbeat must not probe a hot-paused guest")
@@ -634,6 +799,24 @@ func TestHotPauseIsWiredIntoTheHandlers(t *testing.T) {
 	m := funcBody(t, src, "func main() {")
 	if a, p := strings.Index(m, "hotPauseAdoptAtStartup()"), strings.Index(m, "recoverRunningVMs()"); a < 0 || a < p {
 		t.Fatal("main must adopt hot pauses after recovering the VMs")
+	}
+	if sp, d := strings.Index(m, "hotSpillAllIfSystemStopping()"), strings.Index(m, "drainInFlightCommands(inflightDrainTimeout)"); sp < 0 || d < 0 || sp > d {
+		t.Fatal("main must spill every hot pause when the host goes down, before the drain that waits for them")
+	}
+	if strings.Contains(m, "hotSpillAllForShutdown()") {
+		t.Fatal("main must not spill on every stop: a roll's restart keeps the paused VMs for the next agent")
+	}
+	kept := h[strings.Index(h, "case hotSettleFailedOp:"):]
+	kept = kept[:strings.Index(kept, `case "sandbox.create":`)]
+	if !strings.Contains(kept, "hotKeptOps[c.Op]") || !strings.Contains(kept, `result = map[string]any{"hotPauseKept": true}`) ||
+		!strings.Contains(kept, `"state": "stopped"`) {
+		t.Fatal("a boot of the box whose hot pause could not be stopped must report it stopped and still hot")
+	}
+	if !hotKeptOps["sandbox.resize_boot"] || !hotKeptOps["sandbox.restore"] || hotKeptOps["sandbox.snapshot"] {
+		t.Fatal("hotKeptOps: the ops that boot the box")
+	}
+	if !strings.Contains(start, `result = map[string]any{"hotPauseKept": true}`) {
+		t.Fatal("a start whose spill rolled back must say the box is still hot-paused")
 	}
 }
 
@@ -807,7 +990,7 @@ func TestHotPauseStartWhosePolicyNeedsTheGuestSpills(t *testing.T) {
 	hotApplyEgress = func(string, egresspolicy.Wire) error { applied = true; return nil }
 	t.Cleanup(func() { hotApplyEgress = prevApply })
 	w := egresspolicy.Wire{V: 2, Proxy: true, Rules: []egresspolicy.Rule{{Host: "api.example.com", Headers: map[string]string{"X-H": "v"}}}}
-	if _, resumed := hotResume("sbx_hotCA", hotStartEgress("sbx_hotCA", &w)); resumed {
+	if _, resumed, _ := hotResume("sbx_hotCA", hotStartEgress("sbx_hotCA", &w)); resumed {
 		t.Fatal("resumed in place a guest whose policy needs it to run first")
 	}
 	if applied {
@@ -871,7 +1054,7 @@ func TestHotPauseResumeDoesNotWaitForAStopsStaging(t *testing.T) {
 	up.Lock()
 	defer up.Unlock()
 	done := make(chan bool, 1)
-	go func() { _, ok := hotResume("sbx_hotF", nil); done <- ok }()
+	go func() { _, ok, _ := hotResume("sbx_hotF", nil); done <- ok }()
 	select {
 	case ok := <-done:
 		if !ok {
@@ -882,5 +1065,375 @@ func TestHotPauseResumeDoesNotWaitForAStopsStaging(t *testing.T) {
 	}
 	if _, ok := readHotMarker(v.jailDir); ok {
 		t.Fatal("marker left after the resume")
+	}
+}
+
+// The guest's disk is synced before its vCPUs pause, so a host reboot or a
+// hypervisor crash inside the window loses its memory but not ~30 s of writes
+// its page cache held. A guest that cannot sync in time is not hot-paused: the
+// stop runs as before.
+func TestHotPauseSyncsTheGuestDiskFirstAndRefusesWhenItCannot(t *testing.T) {
+	r := newHotRig(t)
+	r.vm("sbx_hotQ")
+	r.quiesceErr = errors.New("fs_freeze: guest did not answer within 5s")
+	err := hotPauseVM("sbx_hotQ", "cmd_pQ", 30*time.Second, false, noRefusal)
+	if !errors.Is(err, errHotPauseRefused) || !strings.Contains(err.Error(), "synced") {
+		t.Fatalf("err = %v; a guest that cannot sync must stop as before", err)
+	}
+	if ch, _, _ := r.snapshot(); strings.Join(ch, ",") != "sync sbx_hotQ" || isHotPaused("sbx_hotQ") {
+		t.Fatalf("ch = %v hot=%v; nothing paused after a failed sync", ch, isHotPaused("sbx_hotQ"))
+	}
+	r.quiesceErr = nil
+	if err := hotPauseVM("sbx_hotQ", "cmd_pQ2", 30*time.Second, false, noRefusal); err != nil {
+		t.Fatal(err)
+	}
+	if ch, _, _ := r.snapshot(); strings.Join(ch, ",") != "sync sbx_hotQ,sync sbx_hotQ,pause sbx_hotQ" {
+		t.Fatalf("ch = %v; want the sync before the pause", ch)
+	}
+}
+
+// The end report is kept on disk before the pause's marker goes, sent again
+// while the control plane answers pending (the pause's own completion has not
+// landed yet), removed once answered, and an agent that went down before the
+// answer leaves it for the next one to send at startup.
+func TestHotPauseEndReportIsDurableUntilAnswered(t *testing.T) {
+	r := newHotRig(t)
+	v := r.vm("sbx_hotD")
+	if err := hotPauseVM("sbx_hotD", "cmd_pD", 5*time.Second, false, noRefusal); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.pendingPosts = 1 << 30 // the control plane answers pending for now
+	r.mu.Unlock()
+	r.timers["sbx_hotD"]()
+	if _, ok := readHotMarker(v.jailDir); ok {
+		t.Fatal("marker left after the spill")
+	}
+	for i := 0; ; i++ {
+		r.mu.Lock()
+		posts := r.posts
+		r.mu.Unlock()
+		if posts >= 3 {
+			break
+		}
+		if i > 400 {
+			t.Fatalf("the pending report was sent %d times, want it sent again", posts)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	rep, ok := readHotEndReport("sbx_hotD")
+	if !ok || rep.Token != "cmd_pD" || !rep.Saved || !rep.Known {
+		t.Fatalf("end report on disk = %+v, %v; want it kept until answered", rep, ok)
+	}
+	// The agent goes down with the report unanswered: its sender is gone, the
+	// file stays. (Stopped here by taking the file away until the sender has
+	// exited, then putting it back as the dead agent left it.)
+	kept, err := os.ReadFile(hotEndReportPath("sbx_hotD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(hotEndReportPath("sbx_hotD"))
+	hotSendersWG.Wait()
+	if err := os.WriteFile(hotEndReportPath("sbx_hotD"), kept, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.pendingPosts = 0
+	before := len(r.reports)
+	r.mu.Unlock()
+	if before != 0 {
+		t.Fatalf("answered before the restart: %v", r.reports)
+	}
+	// The next agent sends it at startup, and the control plane answers it.
+	hotPauseAdoptAtStartup()
+	if got := r.waitReports(1); got[0] != (hotReport{"sbx_hotD", "cmd_pD", true, true}) {
+		t.Fatalf("report = %+v", got[0])
+	}
+	for i := 0; i < 400; i++ {
+		if _, ok := readHotEndReport("sbx_hotD"); !ok {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("the answered report is still on disk")
+}
+
+// Recovery's own ghost check (recovery.IsGhost on the jail's real files, as
+// killIfGhost reads them) adopts a hot-paused VM after an agent restart: it is
+// Paused, but no stop-meta postdates its hypervisor. A rolled-back spill's
+// leftover stop-meta would make it a ghost and get it killed, memory and all:
+// the re-pause clears it. And a VM reaped as a ghost because its spill's stop
+// HAD finished keeps that stop.
+func TestHotPauseAgentRestartAgainstTheRecoveryGhostCheck(t *testing.T) {
+	r := newHotRig(t)
+	v := r.vm("sbx_hotGh")
+	if err := os.WriteFile(v.apiSock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(v.apiSock, old, old); err != nil {
+		t.Fatal(err)
+	}
+	ghost := func() bool {
+		return recovery.IsGhost("Paused", mtimeOf(filepath.Join(v.jailDir, "stop-snap", "stop-meta.json")), mtimeOf(v.apiSock))
+	}
+	if err := hotPauseVM("sbx_hotGh", "cmd_pGh", 5*time.Second, false, noRefusal); err != nil {
+		t.Fatal(err)
+	}
+	if ghost() {
+		t.Fatal("a hot-paused VM reads as a ghost: recovery would kill it at the next agent start")
+	}
+	// A spill whose stop wrote its stop-meta, then rolled back.
+	prevStop := hotStop
+	hotStop = func(id, token string, keep bool) error {
+		snap := filepath.Join(v.jailDir, "stop-snap")
+		_ = os.MkdirAll(snap, 0o755)
+		b, _ := json.Marshal(stopSnapMeta{Cpu: 2, RamMb: 1024})
+		_ = os.WriteFile(filepath.Join(snap, "stop-meta.json"), b, 0o644)
+		return errors.New("write stop capture identity: input/output error")
+	}
+	r.timers["sbx_hotGh"]()
+	hotStop = prevStop
+	if !isHotPaused("sbx_hotGh") {
+		t.Fatal("not paused again after the rolled-back stop")
+	}
+	if ghost() {
+		t.Fatal("after a rolled-back spill the paused VM reads as a ghost: an agent restart would kill it")
+	}
+	// The agent restarts: the VM is adopted with its pause.
+	hotMu.Lock()
+	delete(hotEntries, "sbx_hotGh")
+	hotMu.Unlock()
+	hotPauseAdoptAtStartup()
+	if !isHotPaused("sbx_hotGh") {
+		t.Fatal("not adopted after the restart")
+	}
+	// Its spill's stop finishes (stop-meta and capture under the pause's token)
+	// but the agent goes before it kills the VM: recovery reaps it as a ghost,
+	// and the stop it finished is kept, memory and all.
+	snap := filepath.Join(v.jailDir, "stop-snap")
+	_ = os.MkdirAll(snap, 0o755)
+	b, _ := json.Marshal(stopSnapMeta{Cpu: 2, RamMb: 1024})
+	if err := os.WriteFile(filepath.Join(snap, "stop-meta.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLocalStopCapture(snap, "cmd_pGh"); err != nil {
+		t.Fatal(err)
+	}
+	if !ghost() {
+		t.Fatal("a finished stop's leftover must read as a ghost")
+	}
+	hotMu.Lock()
+	delete(hotEntries, "sbx_hotGh")
+	hotMu.Unlock()
+	vmsMu.Lock()
+	delete(vms, "sbx_hotGh") // killIfGhost killed it
+	vmsMu.Unlock()
+	hotPauseAdoptAtStartup()
+	if got := r.waitReports(1); got[0] != (hotReport{"sbx_hotGh", "cmd_pGh", true, true}) {
+		t.Fatalf("report = %+v; the finished stop's memory is kept", got[0])
+	}
+}
+
+// A graceful agent stop spills every hot pause in force, each counted in
+// flight for the drain; one whose stop rolls back stays paused for the next
+// agent.
+func TestHotPauseShutdownSpillsEveryPause(t *testing.T) {
+	r := newHotRig(t)
+	for _, id := range []string{"sbx_hotS1", "sbx_hotS2x"} {
+		r.vm(id)
+		if err := hotPauseVM(id, "cmd_"+id, 30*time.Second, false, noRefusal); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := hotSpillAllForShutdown(); n != 2 {
+		t.Fatalf("spilled %d, want 2", n)
+	}
+	got := r.waitReports(2)
+	saw := map[string]bool{}
+	for _, g := range got {
+		saw[g.sandbox] = g.saved
+	}
+	if !saw["sbx_hotS1"] || !saw["sbx_hotS2x"] {
+		t.Fatalf("reports = %+v; want both stopped with their memory", got)
+	}
+	r.mu.Lock()
+	tracked := strings.Join(r.tracked, ",")
+	r.mu.Unlock()
+	if !strings.Contains(tracked, "cmd_sbx_hotS1") || !strings.Contains(tracked, "cmd_sbx_hotS2x") {
+		t.Fatalf("tracked = %q; each shutdown spill must count as a stop in flight", tracked)
+	}
+}
+
+// Only a host that is going down spills its hot pauses on the agent's way out;
+// a plain restart (a roll's systemctl restart) leaves them paused for the next
+// agent to adopt.
+func TestHotPauseShutdownSpillsOnlyWhenTheHostGoesDown(t *testing.T) {
+	r := newHotRig(t)
+	r.vm("sbx_hotSD")
+	if err := hotPauseVM("sbx_hotSD", "cmd_pSD", 30*time.Second, false, noRefusal); err != nil {
+		t.Fatal(err)
+	}
+	prev := hotSystemStopping
+	t.Cleanup(func() { hotSystemStopping = prev })
+	asked := 0
+	hotSystemStopping = func() bool { asked++; return false }
+	if n := hotSpillAllIfSystemStopping(); n != 0 || !isHotPaused("sbx_hotSD") {
+		t.Fatalf("spilled %d on a plain restart; the next agent adopts it", n)
+	}
+	if asked != 1 {
+		t.Fatalf("asked systemd %d times", asked)
+	}
+	hotSystemStopping = func() bool { return true }
+	if n := hotSpillAllIfSystemStopping(); n != 1 {
+		t.Fatalf("spilled %d with the host going down, want 1", n)
+	}
+	if rep := r.waitReports(1); rep[0] != (hotReport{"sbx_hotSD", "cmd_pSD", true, true}) {
+		t.Fatalf("report = %+v", rep[0])
+	}
+}
+
+// Every VM scope is ordered to stop after the agent when the host goes down,
+// through systemd-run and the native D-Bus path alike, so the agent spills a
+// hot-paused VM before its scope is stopped.
+func TestVMScopesStopAfterTheAgent(t *testing.T) {
+	args := strings.Join(vmScopeArgsCap("pt-vm-x-1", 2, 2, 1024), " ")
+	if !strings.Contains(args, "--property=Before=platinum-host-agent.service") {
+		t.Fatalf("scope args %q order nothing after the agent", args)
+	}
+	props, err := nativeVMScopeProperties(1, 2, 2, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range props {
+		if p.Name == "Before" {
+			if v, ok := p.Value.Value().([]string); ok && len(v) == 1 && v[0] == hostAgentUnit {
+				return
+			}
+		}
+	}
+	t.Fatal("the native scope carries no Before= of the agent")
+}
+
+// The guest sync before a pause is bounded as a whole, never per call: a guest
+// agent without fs_freeze that answers slowly cannot hold a pause for the
+// legacy fallback's ~30 s.
+func TestHotQuiesceIsBoundedAsAWhole(t *testing.T) {
+	prevBudget, prevSend, prevSync := hotQuiesceBudget, hotGuestSend, hotGuestSync
+	t.Cleanup(func() { hotQuiesceBudget, hotGuestSend, hotGuestSync = prevBudget, prevSend, prevSync })
+	hotQuiesceBudget = 300 * time.Millisecond
+	hotGuestSend = func(_ string, p map[string]any, timeout time.Duration) error {
+		time.Sleep(200 * time.Millisecond)
+		return errors.New("unknown op fs_freeze")
+	}
+	var syncGot time.Duration
+	hotGuestSync = func(_ string, timeout time.Duration) error {
+		syncGot = timeout
+		time.Sleep(timeout)
+		return errors.New("sync: timed out")
+	}
+	t0 := time.Now()
+	err := hotQuiesceGuest("sbx_hotQB")
+	if err == nil {
+		t.Fatal("a sync that ran out of time must refuse the hot pause")
+	}
+	if took := time.Since(t0); took > 450*time.Millisecond {
+		t.Fatalf("the quiesce took %s against a %s budget", took, hotQuiesceBudget)
+	}
+	if syncGot <= 0 || syncGot > 150*time.Millisecond {
+		t.Fatalf("the sync was given %s, want what was left of the budget", syncGot)
+	}
+	// A guest with fs_freeze: freeze, then thaw.
+	var ops []string
+	hotGuestSend = func(_ string, p map[string]any, timeout time.Duration) error {
+		ops = append(ops, p["op"].(string))
+		return nil
+	}
+	if err := hotQuiesceGuest("sbx_hotQB"); err != nil || strings.Join(ops, ",") != "fs_freeze,fs_thaw" {
+		t.Fatalf("err=%v ops=%v", err, ops)
+	}
+}
+
+// One try at the end report: pending (the pause's own completion has not
+// landed) is sent again, a final answer or a 4xx is done, a 5xx is sent again.
+func TestPostHotPauseEndedReadsTheAnswer(t *testing.T) {
+	answer := map[string]any{}
+	status := 200
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/sandboxes/sbx_hotP/hot-pause-ended") {
+			t.Errorf("path %s", r.URL.Path)
+		}
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(answer)
+	}))
+	defer srv.Close()
+	prevURL, prevHost := cpURL, hostID
+	cpURL, hostID = srv.URL, "host_t"
+	t.Cleanup(func() { cpURL, hostID = prevURL, prevHost })
+	rep := hotEndReport{Token: "cmd_p", Saved: true, Known: true}
+	for _, c := range []struct {
+		status int
+		answer map[string]any
+		want   hotEndOutcome
+	}{
+		{200, map[string]any{"ok": true, "ended": false, "released": false, "pending": true}, hotEndRetry},
+		{200, map[string]any{"ok": true, "ended": true, "released": true}, hotEndDone},
+		{200, map[string]any{"ok": true, "ended": false, "released": false}, hotEndDone},
+		{400, map[string]any{"error": "captureToken"}, hotEndDone},
+		{503, map[string]any{"error": "busy"}, hotEndRetry},
+	} {
+		status, answer = c.status, c.answer
+		if got := postHotPauseEnded("sbx_hotP", rep); got != c.want {
+			t.Fatalf("%d %v: outcome %v, want %v", c.status, c.answer, got, c.want)
+		}
+	}
+}
+
+// Only systemd's exact "stopping", answered in time, means the host is going
+// down. Every other state, an error with no state, and a timeout keep the
+// paused VMs for the next agent: this is what keeps a roll's restart from
+// spilling every hot pause on the host.
+func TestSystemIsStoppingOnlyOnAnExactStopping(t *testing.T) {
+	exit1 := errors.New("exit status 1") // is-system-running exits non-zero for every state but running
+	for _, c := range []struct {
+		name  string
+		out   string
+		err   error
+		block bool
+		want  bool
+	}{
+		{"stopping", "stopping\n", exit1, false, true},
+		{"running", "running\n", nil, false, false},
+		{"degraded", "degraded\n", exit1, false, false},
+		{"starting", "starting\n", exit1, false, false},
+		{"initializing", "initializing\n", exit1, false, false},
+		{"maintenance", "maintenance\n", exit1, false, false},
+		{"offline", "offline\n", exit1, false, false},
+		{"unknown", "unknown\n", exit1, false, false},
+		{"no systemd", "", errors.New("exec: systemctl: not found"), false, false},
+		{"a stopping that came too late", "stopping\n", nil, true, false},
+	} {
+		state := func(ctx context.Context) (string, error) {
+			if c.block {
+				<-ctx.Done()
+				return c.out, ctx.Err()
+			}
+			return c.out, c.err
+		}
+		if got := systemIsStopping(state, 50*time.Millisecond); got != c.want {
+			t.Errorf("%s: systemIsStopping = %v, want %v", c.name, got, c.want)
+		}
+	}
+	// And the shutdown path reads it: a degraded host restarting its agent keeps its hot pauses.
+	r := newHotRig(t)
+	r.vm("sbx_hotSS")
+	if err := hotPauseVM("sbx_hotSS", "cmd_pSS", 30*time.Second, false, noRefusal); err != nil {
+		t.Fatal(err)
+	}
+	prevState := hotSystemState
+	t.Cleanup(func() { hotSystemState = prevState })
+	hotSystemState = func(context.Context) (string, error) { return "degraded\n", exit1 }
+	if n := hotSpillAllIfSystemStopping(); n != 0 || !isHotPaused("sbx_hotSS") {
+		t.Fatalf("a degraded host's restart spilled %d hot pause(s)", n)
 	}
 }

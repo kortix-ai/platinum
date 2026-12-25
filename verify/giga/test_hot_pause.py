@@ -18,6 +18,7 @@ class FakeCP:
     `spill_saved`: what the stop at the window's end saves; `gets_to_spill`: GETs until the host reports it."""
 
     def __init__(self, *, flag=None, window=None, hot=True, miss=0, spill_saved=True, has_flag=True,
+                 patch_answer_old=None, patch_fails_after=False, runs_on_delete=False, overrides_hidden=False,
                  hot_resume=True, wrong_restore=False, delete_fails=False, key=True, gets_to_spill=3):
         f = tempfile.NamedTemporaryFile("w", delete=False)
         f.write("operator-key")
@@ -28,6 +29,11 @@ class FakeCP:
         self.hot, self.miss, self.spill_saved, self.has_flag = hot, miss, spill_saved, has_flag
         self.hot_resume, self.wrong_restore, self.delete_fails = hot_resume, wrong_restore, delete_fails
         self.gets_to_spill = gets_to_spill
+        # patch_answer_old: what the PATCH answers as "old" (None: the truth); patch_fails_after: the window PATCH
+        # lands and then answers 500; runs_on_delete: a delete that lets the guest run again first.
+        self.patch_answer_old, self.patch_fails_after = patch_answer_old, patch_fails_after
+        self.runs_on_delete, self.overrides_hidden = runs_on_delete, overrides_hidden
+        self.patches = 0
         self.box = {}
         self.calls, self.times, self.metrics, self.notes = [], {}, {}, []
         self.pauses = self.counter = 0
@@ -42,6 +48,9 @@ class FakeCP:
             rows = [{"key": "flags.other", "value": 1, "source": "default"}]
             if self.has_flag:
                 rows.append({"key": c.FLAG, "value": bool(self.flag), "source": "db" if self.flag is not None else "default"})
+            if not self.overrides_hidden:
+                rows.append({"key": c.OVERRIDES, "value": {ORG: dict(self.entry), "org_other": {c.FIELD: 9}} if self.entry
+                             else {"org_other": {c.FIELD: 9}}, "source": "db"})
             return 200, {"config": rows}, 3
         if base == f"/internal/admin/config/{c.FLAG}":
             if method == "PUT":
@@ -52,16 +61,27 @@ class FakeCP:
             self.flag = None
             return 200, {"ok": True}, 3
         if base == f"/internal/admin/org-overrides/{ORG}":
+            self.patches += 1
             old = dict(self.entry)
             for k, v in (body.get("set") or {}).items():
                 self.entry[k] = v
             for k in body.get("unset") or []:
                 self.entry.pop(k, None)
-            return 200, {"ok": True, "old": old, "entry": dict(self.entry)}, 3
+            if self.patch_fails_after and self.patches == 1:
+                return 500, {"error": "the write landed, the answer did not"}, 3
+            return 200, {"ok": True, "old": old if self.patch_answer_old is None else self.patch_answer_old,
+                         "entry": dict(self.entry)}, 3
         sid = base.split("/")[3] if base.startswith("/v1/sandboxes/") else None
         b = self.box.get(sid)
-        if b is None:
+        if b is None or b.get("deleted"):
             return 404, {"error": "not found"}, 3
+        if method == "DELETE" and base == f"/v1/sandboxes/{sid}":
+            if self.runs_on_delete:
+                b.update(state="running", hot=False)
+                b["deleting"] = True
+                return 202, {"id": sid}, 30
+            b.update(deleted=True)
+            return 200, {"id": sid, "state": "deleted"}, 30
         if base.endswith("/pause"):
             self.pauses += 1
             granted = self.flag is True and (self.entry.get(c.FIELD) or 0) > 0
@@ -177,15 +197,48 @@ class HotPauseCheck(unittest.TestCase):
             run(FakeCP(hot_resume=False))
         self.assertIn("hot_resume", str(e.exception))
 
-    def test_a_disk_only_spill_resumes_disk_only(self):
+    def test_a_spill_that_saved_no_memory_fails(self):
         cp = FakeCP(spill_saved=False)
-        run(cp)
-        self.assertEqual(cp.metrics["spilled_restore"], "disk_only")
+        with self.assertRaises(Fail) as e:
+            run(cp)
+        self.assertIn("must save the memory", str(e.exception))
+        self.assertIsNone(cp.flag)
+        self.assertEqual(cp.entry, {})
 
-    def test_a_resume_that_disagrees_with_the_spill_fails(self):
+    def test_a_resume_that_does_not_restore_the_saved_memory_fails(self):
         with self.assertRaises(Fail) as e:
             run(FakeCP(wrong_restore=True))
-        self.assertIn("memory_saved", str(e.exception))
+        self.assertIn("the resume restored", str(e.exception))
+
+    def test_the_window_before_is_read_first_not_taken_from_the_patch_answer(self):
+        # The PATCH answers a wrong "old" ({}): the window that was there is put back all the same.
+        cp = FakeCP(window=30, patch_answer_old={})
+        run(cp)
+        self.assertEqual(cp.entry, {c.FIELD: 30, "inflight": 5})
+
+    def test_a_patch_that_lands_then_errors_still_puts_the_window_back(self):
+        cp = FakeCP(window=30, patch_fails_after=True)
+        with self.assertRaises(Fail):
+            run(cp)
+        self.assertEqual(cp.entry, {c.FIELD: 30, "inflight": 5})
+
+    def test_unreadable_overrides_change_nothing(self):
+        cp = FakeCP(window=30, overrides_hidden=True)
+        with self.assertRaises(Fail):
+            run(cp)
+        self.assertFalse([x for x in cp.calls if x[0] in ("PUT", "PATCH", "DELETE")])
+
+    def test_a_delete_while_hot_paused_ends_the_box(self):
+        cp = FakeCP()
+        run(cp)
+        sid = next(iter(cp.box))
+        self.assertTrue(cp.box[sid].get("deleted"))
+        self.assertIn(("DELETE", f"/v1/sandboxes/{sid}", None), cp.calls)
+
+    def test_a_delete_that_lets_the_guest_run_again_fails(self):
+        with self.assertRaises(Fail) as e:
+            run(FakeCP(runs_on_delete=True))
+        self.assertIn("ran again", str(e.exception))
 
     def test_a_window_never_reported_fails(self):
         mono = [0.0]
