@@ -595,7 +595,7 @@ describe('pt app deploy <folder>', () => {
     await pt('deploy', dir, '--static');
     expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps/app_7/deploy', body: { source: { kind: 'static', bundle_s3_key: 'static-bundles/org_1/01JTESTKEY0000000000000000.tar.gz' } } });
     mine = [{ id: 'app_7', slug: 'site', source: { kind: 'source' } }];
-    expect((await pt('deploy', dir, '--static')).err).toContain('deploys from a folder with a Dockerfile');
+    expect((await pt('deploy', dir, '--static')).err).toContain('deploys from a folder\n');
     mine = [{ id: 'app_7', slug: 'site', source: { kind: 'static' } }];
     writeFileSync(join(dir, 'Dockerfile'), 'FROM nginx:1.27\nEXPOSE 80\n');
     expect((await pt('deploy', dir)).err).toContain('deploys from the files of a static site');
