@@ -161,6 +161,19 @@ dbTest('connect, pick a repository, push: the pushed commit is live, once', asyn
   const byHand = await new Hono().post('/:id', handleGitPush).request(`/${a.id}`, { method: 'POST', body: raw, headers: { 'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}` } });
   expect(((await byHand.json()) as any).ignored).toContain('deployed already');
 
+  // The check a person runs against a real GitHub App says the same of this one (verify/apps_github_live.py).
+  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: web.fetch });
+  const check = async (...args: string[]) => {
+    const p = Bun.spawn(['python3', join(import.meta.dir, '../../../../verify/apps_github_live.py'), '--api', `http://127.0.0.1:${server.port}`, '--app', a.id, ...args], { env: { ...process.env, PT_API_KEY: 'k' }, stdout: 'pipe', stderr: 'pipe' });
+    const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+    return [await p.exited, (out + err).trim().split('\n').at(-1)];
+  };
+  try {
+    expect(await Promise.all([check('setup'), check('push', '--sha', pushed, '--quiet-s', '0'), check('push', '--sha', first, '--arrive-s', '0')])).toEqual([
+      [0, 'ok   GitHub sends its pushes here'], [0, 'ok   one push, one deployment'], [1, `FAIL no deployment of ${first.slice(0, 7)} by a push after 0 s`],
+    ]);
+  } finally { server.stop(true); }
+
   // Not theirs: another repository, another installation, a branch nobody follows, a deleted branch.
   expect((await deliver(pushOf('main', first, pushed, { repository: { full_name: 'acme/other' } }))).body).toEqual({ ok: true, apps: [] });
   expect((await deliver(pushOf('main', first, pushed, { installation: { id: 1 } }))).body).toEqual({ ok: true, apps: [] });
