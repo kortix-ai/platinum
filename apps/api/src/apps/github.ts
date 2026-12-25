@@ -54,7 +54,7 @@ export async function installationAccount(installationId: number): Promise<{ log
 }
 
 /** Where GitHub sends the App's pushes (server.ts). */
-const APP_WEBHOOK_PATH = '/v1/apps/github/webhook';
+export const APP_WEBHOOK_PATH = '/v1/apps/github/webhook';
 /** Its whole address on this control plane, or null when that has not been told its own (PT_PUBLIC_API_URL). */
 function appWebhookUrl(): string | null {
   try { return new URL(APP_WEBHOOK_PATH, configuredPublicApiUrl()).href; } catch { return null; }
