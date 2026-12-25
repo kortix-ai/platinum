@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+- `browsers.handoff.start(id, { mode: 'drive' })`: the person's live page also has an address bar and opens and closes tabs.
+  The default stays `control`.
+
 ### Fixed
 - `process.stream()` on a sandbox whose runtime has no processes throws the API's `runtime_capability_unsupported` (501) at
   once. It used to reconnect five times and then say that the stream kept dropping. Other 5xx answers are still retried.

@@ -55,9 +55,9 @@ SUITES = {
                      "include": ["apps/edge/", "apps/runner-cache/", "apps/api/", "packages/", "tests/"]},
             # Of apps/api the packages read only the spec (mcp's fragment test, sdk-ts's
             # generator); cli reads skills/ and ptxp/, compat-matrix.json names verify/ and docs/.
-            # mastra reads only packages/ (sdk-ts and its own).
+            # mastra reads only packages/ (sdk-ts and its own). cli runs through api's test-files.sh.
             "sdk": {"jobs": ["sdk", "mcp", "cli", "mastra", "ci-gitlab", "ci-buildkite"],
-                    "include": ["packages/", "apps/api/openapi.codegen.json", "ptxp/", "skills/", "docs/", "verify/"]},
+                    "include": ["packages/", "apps/api/openapi.codegen.json", "apps/api/scripts/test-files.sh", "ptxp/", "skills/", "docs/", "verify/"]},
             # apps/web imports nothing outside itself; its tests read ptxp/ and docs/.
             "web": {"jobs": ["web-unit"],
                     "include": ["apps/web/", "packages/", "ptxp/", "docs/", "scripts/"]},

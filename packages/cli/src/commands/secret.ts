@@ -75,7 +75,7 @@ export function rejectValueFlag(args: Record<string, unknown>): void {
 }
 
 /** Hidden prompt on a TTY, stdin otherwise. Never an argument. */
-export async function readSecretValue(ctx: Ctx, command: string): Promise<string> {
+export async function readSecretValue(ctx: Ctx, command: string, what = 'value'): Promise<string> {
   let value: string;
   if (process.stdin.isTTY) {
     if (ctx.noInput) {
@@ -84,7 +84,7 @@ export async function readSecretValue(ctx: Ctx, command: string): Promise<string
         'pipe it: printf %s "$TOKEN" | pt ' + command,
       );
     }
-    value = await promptHidden(paint.dim('value (not echoed): '));
+    value = await promptHidden(paint.dim(`${what} (not echoed): `));
   } else {
     // fd 0 = stdin. Strip ONE trailing newline (the one `echo` adds) and
     // nothing else — trailing whitespace can be part of a credential.

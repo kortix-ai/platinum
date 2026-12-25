@@ -13,6 +13,7 @@
     "snapshots",
     "sandboxes-children",
     "sandboxes-events",
+    "idempotency",
     "networking",
     "egress",
     "secrets",

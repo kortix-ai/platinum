@@ -57,7 +57,7 @@ mkbin() {  # mkbin <file> <version> <markers...>
   { printf '#!/bin/sh\necho "cloud-hypervisor %s"\n' "$v"; for m in "$@"; do printf '# %s\n' "$m"; done; } > "$f"
   chmod +x "$f"
 }
-ALL=("prefault done" "no SEEK_HOLE" "UFFD handler: unregister " "checksum offload is unsafe")
+ALL=("prefault done" "no SEEK_HOLE" "UFFD handler: unregister " "checksum offload is unsafe" "io_uring transfer moved ")
 CUR="$ROOT/usr/local/bin/cloud-hypervisor"
 mkbin "$CUR" v52.0.0 "prefault done" "no SEEK_HOLE"          # the fleet today: 0003+0004, no 0005
 echo cap_net_admin=ep > "$CUR.caps"
@@ -90,6 +90,11 @@ out=$(bash "$SCRIPT" patched h "$T/nocsum" 2>&1) && rc=0 || rc=$?
 [ "$rc" != 0 ] && [ "$(sha "$CUR")" = "$NEW" ] && echo "$out" | grep -q "missing patch marker 'checksum offload is unsafe'" \
   && pass "a build without patch 0006 (CVE-2026-99999) is refused before any host is touched" || fail "csum marker gate" "rc=$rc $out"
 
+mkbin "$T/noiovec" v52.0.0 "prefault done" "no SEEK_HOLE" "UFFD handler: unregister " "checksum offload is unsafe"
+out=$(bash "$SCRIPT" patched h "$T/noiovec" 2>&1) && rc=0 || rc=$?
+[ "$rc" != 0 ] && [ "$(sha "$CUR")" = "$NEW" ] && echo "$out" | grep -q "missing patch marker 'io_uring transfer moved '" \
+  && pass "a build without patch 0016 (lost direct-I/O writes) is refused before any host is touched" || fail "iovec marker gate" "rc=$rc $out"
+
 mkbin "$T/v51" v51.1.0 "${ALL[@]}"
 out=$(bash "$SCRIPT" patched h "$T/v51" 2>&1) && rc=0 || rc=$?
 [ "$rc" != 0 ] && [ "$(sha "$CUR")" = "$NEW" ] && echo "$out" | grep -q "not v52" \
@@ -108,5 +113,15 @@ out=$(bash "$SCRIPT" prev h 2>&1) || true
 
 out=$(bash "$SCRIPT" verify h 2>&1) || true
 echo "$out" | grep -q "cloud-hypervisor v52.0.0 sha=${OLD:0:12}" && pass "verify reports version and sha" || fail "verify" "$out"
+
+# 2026-12-25: lane-roll's bench cache held CH as 0644; scp kept the mode, the staged copy could not run its
+# own --version, and every pre-prod gate's roll was refused as "Permission denied is not v52".
+mkbin "$T/new644" v52.0.0 "${ALL[@]}" "build 3"
+chmod 0644 "$T/new644"
+N644=$(sha "$T/new644")
+out=$(bash "$SCRIPT" patched h "$T/new644" 2>&1) && rc=0 || rc=$?
+[ "$rc" = 0 ] && [ "$(sha "$CUR")" = "$N644" ] && [ -x "$CUR" ] && echo "$out" | grep -q "installed: .*cloud-hypervisor v52.0.0" \
+  && pass "a 0644 binary is version-checked and installed executable" || fail "0644 staged binary" "rc=$rc $out"
+ls "$ROOT/tmp" | grep -q . && fail "staging after 0644 install" "a staged binary was left in /tmp" || pass "the 0644 staged copy is removed"
 
 exit $FAILED

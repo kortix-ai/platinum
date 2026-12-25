@@ -1292,6 +1292,8 @@ export interface BrowserHandoffOptions {
   timeoutSeconds?: number;
   /** What connections made with the browser's CDP URL (the agent's) lose meanwhile (default `input`). */
   block?: 'input' | 'all';
+  /** The person's live link (default `control`). `drive`: they can also go to an address, and open and close tabs. */
+  mode?: 'control' | 'drive';
 }
 
 /** A CDP URL is a credential: it carries a token and expires. */
@@ -2669,13 +2671,14 @@ export class Platinum {
       this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/live-url/${resourceIdSegment(linkId, 'live link id')}`),
     /** A person takes the browser for a while (2FA, a CAPTCHA), then hands it back. */
     handoff: {
-      /** POST /v1/browsers/:id/handoff — a control link for the person; the agent's CDP
+      /** POST /v1/browsers/:id/handoff — a live link for the person; the agent's CDP
        *  connections are held (`block`) until it ends. One at a time (409 handoff_active). */
       start: async (id: string, opts?: BrowserHandoffOptions): Promise<BrowserLiveUrl & { handoff: BrowserHandoff }> => {
         const body: Record<string, unknown> = {};
         if (opts?.instructions !== undefined) body.instructions = opts.instructions;
         if (opts?.timeoutSeconds !== undefined) body.timeout_seconds = opts.timeoutSeconds;
         if (opts?.block !== undefined) body.block = opts.block;
+        if (opts?.mode !== undefined) body.mode = opts.mode;
         return this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/handoff`, body);
       },
       /** The browser's `handoff` (GET /v1/browsers/:id): the active one, or the last to end; null when none. */

@@ -203,7 +203,7 @@ func TestEveryGuestDiskPathUsesTheSandboxsLimits(t *testing.T) {
 	}
 	h := funcBody(t, srcOf(t, "main.go"), "func handle(")
 	note := strings.Index(h, "if vmLifecycleOps[c.Op] {\n\t\tnoteSandboxDiskLimits(c.Op, sbxLabel, c.Payload)")
-	sw := strings.Index(h, "switch c.Op {")
+	sw := strings.Index(h, "switch hotDispatchOp(c.Op, hotSettleErr) {")
 	if note < 0 || sw < 0 || note > sw {
 		t.Errorf("handle() must record a lifecycle command's diskLimits before dispatching it (note=%d switch=%d)", note, sw)
 	}

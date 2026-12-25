@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { REGISTRY } from '../config';
 import { flushSentry, initObservability } from '../observability';
 import { reapZombieBackends } from './zombieBackends';
+import { LISTEN_APP_NAME } from '../dbWake';
 
 // Exercise the real reaper -> captureException -> Sentry transport boundary.
 // Only the database is a fixture; no module under test is mocked.
@@ -79,4 +80,12 @@ test('evidence retains at most 20 backends and gives the omitted count; toggling
 
 test('a pass with no stuck backends sends no exception', async () => {
   expect(await reap([], true)).toEqual([]);
+});
+
+test('the long-lived db-wake LISTEN connection is outside the pool prefix the reaper owns', () => {
+  // The idle rule assumes every platinum-cp* connection is a pool connection
+  // that closes after 30 s idle. The LISTEN session stays idle for the life of
+  // the process, so it must not match that prefix or every reaper pass kills it.
+  expect(LISTEN_APP_NAME.startsWith('platinum-cp')).toBe(false);
+  expect(LISTEN_APP_NAME.startsWith('platinum')).toBe(true);
 });

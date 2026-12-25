@@ -2535,6 +2535,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       instructions: { type: 'string', maxLength: 2000, description: 'What the person should do, shown on the live page.' },
       timeout_seconds: { type: 'integer', minimum: 30, maximum: 3600, default: 600, description: 'The handoff ends by itself (timeout) after this.' },
       block: { type: 'string', enum: ['input', 'all'], default: 'input', description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose meanwhile.' },
+      mode: { type: 'string', enum: ['control', 'drive'], default: 'control', description: 'The person\'s live link. drive: they can also go to an address, and open and close tabs (the public web only).' },
     },
   },
   'POST /v1/browsers/{id}/handoff/complete': {

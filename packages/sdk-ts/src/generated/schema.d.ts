@@ -11683,6 +11683,12 @@ export interface operations {
                      * @enum {string}
                      */
                     block?: "input" | "all";
+                    /**
+                     * @description The person's live link. drive: they can also go to an address, and open and close tabs (the public web only).
+                     * @default control
+                     * @enum {string}
+                     */
+                    mode?: "control" | "drive";
                 };
             };
         };

@@ -20,7 +20,7 @@
 // host, path SCREEN_PATH (`screen_url`). The relay takes it as it takes the CDP link, and filters
 // RFB to the link's mode instead of CDP. A browser's CDP URL never opens it through a control plane.
 //
-// The handoff: a person takes the browser for a while. POST /handoff mints a control link bound
+// The handoff: a person takes the browser for a while. POST /handoff mints a control (or drive) link bound
 // to it, and until it ends (complete, or its timeout) the connections made with the browser's CDP
 // URL (the agent's) lose what would race the person (liveScope.ts handoffRefuses). Its state is
 // one region_state row per browser sandbox, `browser.handoff.<sandbox id>`, which every
@@ -428,7 +428,7 @@ async function fittedHandoff(sandboxId: string, handoffId: string | null): Promi
   return typeof r[0]?.id === 'string' ? r[0].id : null;
 }
 
-export type HandoffInput = { instructions?: string; timeout_seconds: number; block: HandoffBlock };
+export type HandoffInput = { instructions?: string; timeout_seconds: number; block: HandoffBlock; mode?: 'control' | 'drive' };
 
 /** A person takes the browser: one active handoff per browser, 409 handoff_active otherwise. */
 export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInput): Promise<{ handoff: HandoffView } & LiveUrl> {
@@ -445,7 +445,7 @@ export async function startHandoff(auth: AuthCtx, id: string, input: HandoffInpu
   const started = new Date();
   const expiresAt = Math.floor(started.getTime() / 1000) + input.timeout_seconds;
   // The link first: a create that fails leaves no handoff without a way in.
-  const link = await createLiveUrl(auth, id, 'control', input.timeout_seconds, { id: hid, expiresAt });
+  const link = await createLiveUrl(auth, id, input.mode ?? 'control', input.timeout_seconds, { id: hid, expiresAt });
   const rec: HandoffRecord = {
     id: hid, browser_id: row.id, org_id: row.orgId, sandbox_id: sid, status: 'active', block: input.block,
     instructions: input.instructions?.trim() || null, link_id: link.id,
