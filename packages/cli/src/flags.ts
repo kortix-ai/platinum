@@ -17,14 +17,23 @@ export type FlagDef = {
   type?: string; alias?: string | string[]; required?: boolean;
   /** May be given more than once: always read as a list, in the order typed. */
   repeatable?: boolean;
-  /** `--x ""` says something (it clears the field) instead of being a value that went missing. */
+  /** `--x ""` is taken instead of being a value that went missing: the command clears the field with it, or reads it as
+   *  not given (`--cursor "$next"` on a first page). */
   empty?: boolean;
   /** The last positional, when it is a command line to pass on: takes every word that is left (they are in `_`), and
    *  after `--` even `--help` is that command's. */
   rest?: boolean;
+  /** A flag that is on or off and has its command ask for a secret: a word typed after it can be that secret, and is refused. */
+  asks?: boolean;
 };
 export type FlagDefs = Record<string, FlagDef>;
 export type Flags = Record<string, any> & { _: string[] };
+
+/** Something on a line that its command does not take. `plain`: the message without what was typed, for a command whose
+ *  line can have a secret in the wrong place. */
+export class Unexpected extends CliError {
+  constructor(message: string, hint?: string, readonly plain = message) { super(message, hint); }
+}
 
 const isFlag = (word: string) => word.startsWith('-') && word !== '-';
 /** The flag a word names, without the value written onto it. */
@@ -44,9 +53,9 @@ function ungroup(defs: FlagDefs, word: string): string[] | CliError {
   const named = names(defs), eq = word.indexOf('='), letters = [...word.slice(1, eq < 0 ? undefined : eq)], out: string[] = [];
   for (const [i, l] of letters.entries()) {
     const key = named.get(l), last = i === letters.length - 1;
-    if (key === undefined) return new CliError(`unknown flag -${l}`, 'a flag of more than one letter takes two dashes; see --help');
+    if (key === undefined) return new Unexpected(`unknown flag -${l}`, 'a flag of more than one letter takes two dashes; see --help', 'unknown flag');
     if (defs[key]!.type === 'boolean') {
-      if (last && eq >= 0) return new CliError(`-${l} is on or off: it takes no value here`);
+      if (last && eq >= 0) return new Unexpected(`-${l} is on or off: it takes no value here`);
       out.push(`-${l}=true`);   // with its value on it: a `false` after the group is a word of its own
     } else if (last) out.push(`-${l}${eq < 0 ? '' : word.slice(eq)}`);
     else return new CliError(`write -${l} on its own, with its value after it`);
@@ -80,15 +89,16 @@ export function readFlags(defs: FlagDefs, words: string[]): Flags {
     const name = long ? kebab(typed.slice(2)) : typed.slice(1);
     const off = long && turnsOff(defs, name);
     const key = long && name.length === 1 ? undefined : off ? name.slice(3) : named.get(name);
-    if (key === undefined) throw new CliError(`unknown flag ${typed}`, 'see --help');
+    if (key === undefined) throw new Unexpected(`unknown flag ${typed}`, 'see --help', 'unknown flag');
     if (off) {
-      if (given !== undefined) throw new CliError(`${typed} takes no value`, `${typed} turns it off; --${key} turns it on`);
+      if (given !== undefined) throw new Unexpected(`${typed} takes no value`, `${typed} turns it off; --${key} turns it on`);
       give(key, typed, false, true);
     } else if (defs[key]!.type === 'boolean') {
       // `--wait false` as two words, as citty reads it. No other word is a flag's: it stays an argument.
+      if (defs[key]!.asks && given === undefined && next !== undefined && !isFlag(next)) throw new Unexpected(`${typed} takes no value`, 'a name goes before the flags');
       const apart = given === undefined && (next === 'true' || next === 'false');
       const value = apart ? words[++i] : given ?? 'true';
-      if (value !== 'true' && value !== 'false') throw new CliError(`${typed} is on or off`, `${typed} turns it on, ${typed}=false leaves it off`);
+      if (value !== 'true' && value !== 'false') throw new Unexpected(`${typed} is on or off`, `${typed} turns it on, ${typed}=false leaves it off`);
       give(key, typed, value === 'true');
     } else if (given !== undefined) give(key, typed, given);
     else if (next === undefined || isFlag(next)) throw new CliError(`${typed} needs a value`, next && next !== '--' ? `if the value starts with a dash, write ${typed}=VALUE` : undefined);
@@ -102,7 +112,7 @@ export function readFlags(defs: FlagDefs, words: string[]): Flags {
     else if (d.required !== false) throw new CliError(`${key.toUpperCase()} is missing`, 'see --help');
   });
   if (out._.length > places.length && !places.at(-1)?.[1].rest) {
-    throw new CliError(places.length ? `too many words: only ${places.map(([k]) => k.toUpperCase()).join(' and ')} is expected` : 'too many words: none is expected', 'quote a value that has spaces; see --help');
+    throw new Unexpected(places.length ? `too many words: only ${places.map(([k]) => k.toUpperCase()).join(' and ')} is expected` : 'too many words: none is expected', 'quote a value that has spaces; see --help');
   }
   for (const [key, d] of Object.entries(defs)) if (d.type !== 'positional' && d.required && !Object.hasOwn(out, key)) throw new CliError(`--${key} is missing`, 'see --help');
   return out;
@@ -146,10 +156,10 @@ function readLead(lead: string[], globals: FlagDefs, path: string): string[] {
   for (let i = 0; i < lead.length; i++) {
     const w = lead[i]!;
     if (takesNext(globals, w)) { i++; continue; }
-    if (!isFlag(w)) throw new CliError('a word is in the wrong place', `only the flags every command has go in front: ${path} …`);
+    if (!isFlag(w)) throw new Unexpected('a word is in the wrong place', `only the flags every command has go in front: ${path} …`);
     const long = w.startsWith('--'), typed = w.split('=')[0]!, n = long ? kebab(typed.slice(2)) : typed.slice(1);
     if (!(known.has(n) || turnsOff(globals, n)) || long !== n.length > 1) {
-      throw new CliError(`${nameOf(w)} is in the wrong place`, `flags of a command go after it: ${path} …`);
+      throw new Unexpected(`${nameOf(w)} is in the wrong place`, `flags of a command go after it: ${path} …`, 'a flag is in the wrong place');
     }
   }
   readFlags(globals, lead);
@@ -177,7 +187,10 @@ export function readCommand(words: string[], name: string, top: Command, others:
     while (help && i < own.length && isFlag(own[i]!)) { over ||= !helps(own[i]!); i += takesNext(globals, own[i]!) ? 2 : 1; }
     const w = line[i];
     if (w === undefined || (help && i >= own.length)) return { cmd, parent, path };
-    if (isFlag(w)) throw new CliError(`${w === '--' ? w : nameOf(w)} is in the wrong place`, `flags go after the command: ${path.join(' ')} COMMAND …`);
+    if (isFlag(w)) {
+      const flag = nameOf(w), declared = w === '--' || [...names(globals).keys()].some((n) => flag === (n.length === 1 ? `-${n}` : `--${n}`));
+      throw new Unexpected(`${flag} is in the wrong place`, `flags go after the command: ${path.join(' ')} COMMAND …`, declared ? undefined : 'a flag is in the wrong place');
+    }
     if (!Object.hasOwn(subs, w)) return over ? { cmd, parent, path } : { cmd, parent, path, badToken: w };
     parent = cmd; cmd = subs[w]!; path.push(w);
   }

@@ -322,6 +322,9 @@ func vmScopeArgs(unitName string, cpu, ramMb int) []string {
 	return vmScopeArgsCap(unitName, cpu, cpu, ramMb)
 }
 
+// hostAgentUnit is this agent's systemd unit (infra/systemd).
+const hostAgentUnit = "platinum-host-agent.service"
+
 // vmScopeArgsCap is vmScopeArgs for a VM that may run more vCPU threads (cpuMax)
 // than it is charged for (cpu): CPUWeight is its charge's, CPUQuota its threads'
 // (cpu_burst.go). cpuMax at or below cpu is a VM of its charge, as vmScopeArgs.
@@ -338,6 +341,11 @@ func vmScopeArgsCap(unitName string, cpu, cpuMax, ramMb int) []string {
 		"--scope", "--quiet", "--collect",
 		"--unit=" + unitName,
 		"--slice=pt-vms.slice",
+		// Stopped only after the agent when the host goes down (stop order is
+		// the reverse of Before=): a hot-paused VM's memory is in it alone, and
+		// the agent spills it on its way out (hot_pause.go
+		// hotSpillAllIfSystemStopping). A plain agent restart stops no scope.
+		"--property=Before=" + hostAgentUnit,
 		fmt.Sprintf("--property=CPUWeight=%d", weight),
 		fmt.Sprintf("--property=CPUQuota=%d%%", cpuQuotaPct),
 		"--property=IOWeight=100",
@@ -436,11 +444,18 @@ func verifyLaunchScopeAccepted() error {
 // deliberately tiny ambient environment. The host agent carries control-plane,
 // CAS, vsock and provider credentials in its systemd EnvironmentFiles; a nil
 // cmd.Env would hand all of them to the guest VMM. The allowlist covers
-// executable lookup, locale, time zone, temporary files and TLS trust stores.
+// executable lookup, locale, time zone, temporary files and TLS trust stores,
+// plus the host's own Cloud Hypervisor switches that carry no secret:
+// PT_CH_ZERO_PUNCH=1 (infra/ch/patches/0015) makes a raw disk turn a write of
+// whole zero blocks into a hole punch; PT_CH_FLUSH_DATASYNC=1 (patches/0018,
+// flush_datasync.go) makes a guest flush an fdatasync of the image instead of an
+// fsync. Each is off unless /etc/platinum/host.env sets it; a CH without the
+// patch ignores it.
 func sandboxChildProcessEnv() []string {
 	allowed := map[string]bool{
 		"PATH": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true,
 		"TZ": true, "TMPDIR": true, "SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+		"PT_CH_ZERO_PUNCH": true, "PT_CH_FLUSH_DATASYNC": true,
 	}
 	env := make([]string, 0, len(allowed))
 	for _, entry := range os.Environ() {

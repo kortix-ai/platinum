@@ -285,7 +285,7 @@ func TestGPUClaimEndsWithTheVMEntry(t *testing.T) {
 	setBootRetrying("sbx_retry", true)
 	t.Cleanup(func() { setBootRetrying("sbx_retry", false) })
 	done := make(chan struct{})
-	go func() { releaseDeadVM("sbx_retry", "test", 1); close(done) }()
+	go func() { releaseDeadVM("sbx_retry", "test", false, 1); close(done) }()
 	for gone := false; !gone; { // the instant the next attempt could start
 		vmsMu.Lock()
 		if gone = vms["sbx_retry"] == nil; gone && gpusOf("sbx_retry") != 0 {

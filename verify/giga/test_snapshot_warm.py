@@ -97,6 +97,9 @@ class FakeCtx:
         if method == "POST" and path.startswith("/v1/sandboxes/from-snapshot"):
             self.n += 1
             return 201, {"id": f"sbx_R{self.n}", "state": "running", "snapshot_id": "snap_1"}, 5
+        if method == "POST" and path == "/v1/sandboxes":
+            self.created_with = body
+            return 201, {"id": "sbx_SRC", "state": "running"}, 300
         if method == "DELETE" and path == "/v1/sandboxes/snapshots/snap_1":
             self.snap_deleted += 1
             return 200, {}, 5
@@ -108,6 +111,9 @@ class FakeCtx:
         return "sbx_SRC", 300
 
     def reserve(self, n=1):
+        pass
+
+    def wait_state(self, sid, states, timeout=300):
         pass
 
     def adopt(self, sid):
@@ -173,9 +179,11 @@ class EndToEnd(unittest.TestCase):
     def test_source_fits_a_warm_builder(self):
         # The host skips the capture of a sandbox above warmCaptureMaxRamMb (4096, snapshot_warm.go), and the lane's
         # default shape has 8 GiB: a source created at the default made every gate fail "not captured".
+        # And the lane's template has a minimum of 8 GiB that create_body enforces: the source is a small inline image.
         ctx, _ = self.run_check("warm")
-        cpu, ram_mb, _disk = ctx.created_with["shape"]
-        self.assertLessEqual(ram_mb, 4096)
+        self.assertLessEqual(ctx.created_with["ram_mb"], 4096)
+        self.assertIn("image", ctx.created_with)
+        self.assertNotIn("template", ctx.created_with)
 
     def test_flag_that_was_on_stays_on(self):
         ctx, _ = self.run_check("warm", old=True)

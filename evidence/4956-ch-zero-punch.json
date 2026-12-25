@@ -1,0 +1,150 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "ch-zero-punch",
+ "pr": 4956,
+ "commit": "ff0c8fdaf78c8b19a9fa699d09d1466a0f9e8277",
+ "claim": "PT_CH_ZERO_PUNCH=1 + CH 0015: mixed guest workload 8.1 -> 5.5 s, 256 MiB zero write + fsync 673-767 -> 58-69 ms, every byte read back intact.",
+ "metrics": [
+  {
+   "name": "Real guest, nested KVM, mixed workload (3,000 random writes, a third zero), direct=on: off vs on",
+   "unit": "ms",
+   "before": 8115.4,
+   "after": 5497.2,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "/var/tmp/zp/mixed (init.c, run.sh, results.txt), CH 0001-0016 + 0015: direct=on off 8115.4/8114.5/8127.3 on 5497.2/6153.4/5455.1; direct=off off 7740.3/7838.2/7724.7 on 5424.7/5380.2/5462.2; every run 0 write errors, 0 bad live O_DIRECT reads, 0 bad MiB in the final 256 MiB read-back against a shadow copy (2026-12-24)"
+  },
+  {
+   "name": "Real guest, nested KVM, 256 MiB zero write + fsync over allocated blocks, direct=on: off vs on",
+   "unit": "ms",
+   "before": 755.2,
+   "after": 60.3,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "/var/tmp/zp/run.sh 0|1 on, guest 2 vCPU / 1 GiB, static init writing through the page cache to /dev/vda, ch sha256 d461126065f1: off 673.2/755.2/766.7, on 58.2/60.3/68.6 (2026-12-24)"
+  },
+  {
+   "name": "The same guest, 256 MiB of zeroes over a flushed 0x5a range + fsync (a zero overwrite of data)",
+   "unit": "ms",
+   "before": 1334.9,
+   "after": 70.5,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "same runs: off 1330.8-1336.7, on 70.2-80.1"
+  },
+  {
+   "name": "Host image allocation after the guest's 512 MiB of writes ending in zeroes",
+   "unit": "KiB",
+   "before": 524296,
+   "after": 8,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "du -k of the sparse 1 GiB raw image after each run"
+  },
+  {
+   "name": "CH release build, 256 x 1 MiB zero writes into a 256 MiB file + flush (synchronous backend): written vs punched",
+   "unit": "ms",
+   "before": 455.6,
+   "after": 26.9,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "cargo test --release -p block --lib zero_punch::tests::timing -- --ignored (volatile scan): written 527.1/428.1/455.6, punched 24.8/27.1/26.9"
+  },
+  {
+   "name": "Prod us-east guest on the OVH host: 256 MiB of zeroes, page-cache fill then sync (the before on Prod)",
+   "unit": "ms",
+   "before": 155.0,
+   "after": null,
+   "n_before": 3,
+   "n_after": 0,
+   "where": "prod",
+   "source": "bench-lab sandbox, head -c 268435456 /dev/zero > f then sync: fill 87/96/75 ms, sync 152/152/166 ms (2026-12-24 ~17:15Z); after needs a host with 0015 and the setting"
+  }
+ ],
+ "tests": [
+  {
+   "id": "infra/ch/patches/0015-block-zero-writes-become-hole-punches.patch",
+   "kind": "unit",
+   "command": "build-patched-ch.sh's pins, 0001-0016 applied: docker run --security-opt seccomp=unconfined ... cargo test --locked -p block --lib zero_punch raw_disk (zero_punch 8 pass + timing ignored; raw_disk 8 pass incl. sparse=off)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On 0001-0014 the zero_punch module and its tests do not exist; a zero write reaches write_vectored and allocates its blocks."
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/ch_zero_punch_env_test.go",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go vet ./cmd/host-agent/ && go test -count=1 -run TestCHChildEnv ./cmd/host-agent/ (2 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Without PT_CH_ZERO_PUNCH in sandboxChildProcessEnv's allow-list: 'PT_CH_ZERO_PUNCH=1 missing'."
+  },
+  {
+   "id": "infra/test/host-install-hardening-carry.test.sh",
+   "kind": "shell",
+   "command": "cd infra && bash test/host-install-hardening-carry.test.sh (25 passed); ch-patches, ch-supply-pins, deploy-ch pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Without PT_CH_ZERO_PUNCH in host-install.sh's carry list: 'PT_CH_ZERO_PUNCH lost on reinstall'."
+  },
+  {
+   "id": "verify/giga/checks_storage_zero_punch.py::storage.zero_punch",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 -m unittest test_storage_zero_punch test_browsers_on_serial test_browsers_create_needs_on: the check's probes run on this machine end to end; with a host view, a zero file that is a hole passes only when the VM's CH is patched and has PT_CH_ZERO_PUNCH=1, and one that is data passes only when it does not; the host probe's SEEK_DATA count is checked on a sparse file",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main the check does not exist."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "bench",
+   "commit": "ff0c8fdaf78c8b19a9fa699d09d1466a0f9e8277",
+   "detail": "CH built by infra/ch/build-patched-ch.sh with its pins (0001-0015, sha256 d461126065f1), 42 boots of a real guest on a local nested KVM writing 256 MiB zero, data and zero-over-data phases through the guest page cache with fsync and reading the whole disk back with O_DIRECT: with the setting on, every byte read back as written in every boot and the image allocated 8 KiB.",
+   "result": "pass",
+   "source": "/var/tmp/zp (run.sh, init.c, results.txt, final/) on the PTXP box"
+  },
+  {
+   "kind": "ci",
+   "commit": "ff0c8fdaf78c8b19a9fa699d09d1466a0f9e8277",
+   "detail": "CH unit tests, host-agent tests and go vet, infra ch-patches/ch-supply-pins/deploy-ch/host-install carry, the giga offline tests.",
+   "result": "pass",
+   "source": "local runs on the PR head before push"
+  },
+  {
+   "kind": "bench",
+   "commit": "ff0c8fdaf78c8b19a9fa699d09d1466a0f9e8277",
+   "detail": "Final pinned build of this branch merged with main (0001-0016, sha256 ec5b4ad0471f) in the same harness, direct=on: 256 MiB zero write + fsync off 761.0/764.9 ms vs on 69.2/70.0 ms (8 KiB allocated); mixed workload off 8107.9/11902.4 ms vs on 6666.9/6253.7 ms; 0 write errors and 0 bad bytes in all 8 boots.",
+   "result": "pass",
+   "source": "/var/tmp/zp/final2/results.txt on the PTXP box"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the effect on a Prod or Dev host",
+   "why": "it needs deploy-hosts ch=patched with 0015 and PT_CH_ZERO_PUNCH=1 in that host's host.env, host changes for the operator; the Prod before is above"
+  },
+  {
+   "what": "storage.zero_punch live with the setting on",
+   "why": "the lane's hosts run their CH with the setting off, so on the lane the check proves the off side (the zero file is data in the image) and the data path; the on side is proven by the local KVM runs, the unit tests and the offline check run"
+  },
+  {
+   "what": "XFS reflink clones (the Prod data root)",
+   "why": "the local runs used a sparse raw file on ext4; the punch is the same fallocate call, and on a reflinked extent XFS unshares it"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "not run by hand; the gate runs at release on the candidate"
+  }
+ ],
+ "rollback": "Remove PT_CH_ZERO_PUNCH from /etc/platinum/host.env and restart platinum-host-agent: VMs started after that write zeroes as before (running VMs keep their mode until they restart). deploy-hosts ch=prev restores the previous CH; git revert removes the patch, the env pass-through and the check.",
+ "links": [
+  "infra/ch/patches/0015-block-zero-writes-become-hole-punches.patch",
+  "hosts/host-agent/cmd/host-agent/cgroup.go",
+  "verify/giga/checks_storage_zero_punch.py"
+ ]
+}

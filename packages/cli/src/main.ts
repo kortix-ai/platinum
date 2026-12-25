@@ -30,9 +30,7 @@ import { keyCommand } from './commands/key';
 import { orgListing, readOrg } from './commands/org';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
-import { browserCommand } from './commands/browser';
-import { readBrowser, strictListings } from './commands/browserStrict';
-import { browserEventsCommand } from './commands/browserEvents';
+import { browserListing, readBrowser } from './commands/browserStrict';
 import { readRunner, runnerCommand } from './commands/runner';
 import { authCommand } from './commands/auth';
 import { billingListing, readBilling } from './commands/billing';
@@ -68,8 +66,7 @@ const main = defineCommand({
     org: orgListing,
     secret: secretCommand,
     webhook: webhookCommand,
-    // `pt browser events` (commands/browserEvents.ts) and those runStrict reads (commands/browserStrict.ts) beside the commands in commands/browser.ts.
-    browser: { ...browserCommand, subCommands: { ...(browserCommand.subCommands as Record<string, CommandDef<any>>), events: browserEventsCommand, ...strictListings } },
+    browser: browserListing,
     runner: runnerCommand,
     auth: authCommand,
     billing: billingListing,
@@ -152,6 +149,7 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt runner runs --status fail --range 7d', 'the GitHub Actions runs that failed this week'],
     ['pt runner runs <run>', "one run's jobs, with their ids"],
     ['pt runner logs <job> --grep error', "the lines of a job's log with this text"],
+    ['pt runner rightsize', 'the size each job should ask for, by what it used'],
   ],
   'pt auth': [
     ['pt auth oidc exchange --token "$CI_JOB_JWT_V2"', "store a short-lived key minted from the CI job's OIDC token"],
@@ -253,8 +251,11 @@ function unknownCommand(w: Walked): never {
     .filter(([, d]) => d <= 2)
     .sort((a, b) => a[1] - b[1])
     .map(([s]) => s);
-  process.stderr.write(paint.red('✗ ') + `unknown command "${w.badToken}" for "${here}"\n`);
+  // Under `pt browser` the word can be a secret in the wrong place (commands/browserStrict.ts): it is not repeated.
+  const plain = w.path[1] === 'browser';
+  process.stderr.write(paint.red('✗ ') + (plain ? `unknown ${here} command` : `unknown command "${w.badToken}" for "${here}"`) + '\n');
   if (near.length) process.stderr.write('  ' + paint.dim('→ did you mean ') + near.map((s) => paint.cyan(`${here} ${s}`)).join(paint.dim(' or ')) + paint.dim('?') + '\n');
+  else if (plain) process.stderr.write('  ' + paint.dim('→ one of ') + subs.join(', ') + '\n');
   process.stderr.write('  ' + paint.dim(`→ run \`${here} --help\` for the full command list`) + '\n');
   process.exit(1);
 }

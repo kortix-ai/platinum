@@ -113,10 +113,12 @@ export const LIVE_POLL_DB_MAX = 2;
  * held the equivalent of 12, in cold reads, half the request pool. Counted in the
  * server budget like the others. PT_DB_CATALOG_MAX=0 shares the request pool.
  */
-export const CATALOG_DB_MAX = (() => {
-  const n = parseInt(process.env.PT_DB_CATALOG_MAX ?? '6', 10);
+export function catalogDbMax(env: Record<string, string | undefined> = process.env): number {
+  const n = parseInt(env.PT_DB_CATALOG_MAX ?? '6', 10);
   return Number.isFinite(n) && n >= 0 ? n : 6;
-})();
+}
+
+export const CATALOG_DB_MAX = catalogDbMax();
 
 /**
  * Connections of the volume reapers' client (vol/gc.ts volLoopDb): the minute
@@ -137,6 +139,51 @@ export const VOL_LOOP_DB_MAX = 2;
  * Created only when the flag is on; counted in the server budget like the others.
  */
 export const BACKGROUND_DB_MAX = 4;
+
+/**
+ * Connections of the request-settlement client (requestSettlementDb.ts): a
+ * single slot for the settlement transaction, independent of the request pool
+ * so a closing request cannot wait behind a busy pool.
+ */
+export const REQUEST_SETTLEMENT_DB_MAX = 1;
+
+/**
+ * Connections of the blocker inspector's client (dbBlockers.ts): one slot for
+ * pg_stat_activity diagnostics, never on the request pool.
+ */
+export const BLOCKERS_DB_MAX = 1;
+
+function envPositiveInt(raw: string | undefined, fallback: number): number {
+  const n = parseInt(raw ?? '', 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/**
+ * Every connection one control-plane process opens OUTSIDE its request pool
+ * and control pool: the dedicated clients it owns (request settlement, blocker
+ * inspector, sweep, status, billing read, admin read, prewarm, catalog, usage
+ * read, spend guard, retention, volume reapers, live relay, background lane).
+ *
+ * Derived from the same constants db/client.ts uses to clamp its pool, so the
+ * server budget and the alert threshold cannot disagree when a pool is added.
+ */
+export function controlPlaneFixedDbMax(env: Record<string, string | undefined> = process.env): number {
+  return REQUEST_SETTLEMENT_DB_MAX + BLOCKERS_DB_MAX + SWEEP_DB_MAX + STATUS_DB_MAX
+    + BILLING_READ_DB_MAX + ADMIN_READ_DB_MAX + PREWARM_READ_DB_MAX + catalogDbMax(env)
+    + USAGE_READ_DB_MAX + SPEND_GUARD_DB_MAX + RETENTION_DB_MAX + VOL_LOOP_DB_MAX
+    + LIVE_POLL_DB_MAX + BACKGROUND_DB_MAX;
+}
+
+/**
+ * `db_conn_leak`'s per-colour budget: every pool a control-plane colour can
+ * open (its request pool, control pool and every dedicated client). The alert
+ * fires only when connections exceed two full colours (a blue-green swap), so
+ * this number must track the real pool architecture — in 2026-12 the dedicated
+ * clients had grown one colour from 16 to 46 while the alert still assumed 16.
+ */
+export function controlPlaneDbConnections(env: Record<string, string | undefined> = process.env): number {
+  return envPositiveInt(env.PT_DB_POOL_MAX, 8) + envPositiveInt(env.PT_DB_POOL_CONTROL_MAX, 8) + controlPlaneFixedDbMax(env);
+}
 
 export function publishRequestPoolMax(n: number): void {
   if (Number.isFinite(n) && n > 0) poolMax = n;

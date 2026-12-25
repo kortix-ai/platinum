@@ -1,6 +1,11 @@
 [Unit]
 Description=Platinum host agent
 After=network-online.target
+# Stopped before the VM slice when the host goes down (stop order reverses
+# After=), and every VM scope is Before= this unit (host-agent cgroup.go
+# vmScopeArgsCap): the agent spills each hot-paused VM's memory before its
+# scope is stopped. A plain restart of this unit stops no VM.
+After=pt-vms.slice
 Wants=network-online.target
 # Fire a failure alert if the agent crash-loops into the failed state.
 # The referenced unit is a no-op unless PT_ONFAILURE_URL is set in host.env.

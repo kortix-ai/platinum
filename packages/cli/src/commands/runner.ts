@@ -27,9 +27,11 @@ import { CliError, type Ctx } from '../context';
 import { readStrict, type Typed } from '../flags';
 import { repos, usage } from './runnerUsage';
 import { openTerminal, execCommand } from './sandbox';
+import { tests } from './runnerTests';
 import { repeated } from './volume';
 import { checkRef, jobRef } from './runnerRef';
 import { logs, runs } from './runnerRuns';
+import { resources, rightsize } from './runnerSize';
 
 export type RunnerVm = { sandbox_id: string | null; job_id: number | string | null; state: string; repo: string; label: string };
 
@@ -335,7 +337,9 @@ const strict = {
   // Runs and jobs.
   repos, usage,
   runs,
+  tests,
   logs,
+  resources, rightsize,
 };
 
 const meta = { name: 'runner', description: 'Platinum Runners: CI runner VMs on demand, and the GitHub Actions jobs that ran on them.' };

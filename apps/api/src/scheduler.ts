@@ -1732,7 +1732,7 @@ function placementArgs(req: ScheduleRequest) {
   // Snapshot once per placement (read before the query; a stale ms is harmless —
   // placement only reorders on it). Flag default off → null → inert. See the
   // ORDER BY key and placement.prefer_polling_hosts in config.ts.
-  const pollingHostIds = cfgBool(K.PREFER_POLLING_HOSTS) ? waitingHostIds() : null;
+  const pollingHostIds = cfgBool(K.PREFER_POLLING_HOSTS) ? waitingHostIds(cfgNumber(K.REPOLL_GRACE_MS)) : null;
   const preferRamLine = req.preferYieldsAtRamLine ? cfgNumber(K.VOLUME_AFFINITY_RAM_LINE_PCT) / 100 : null;
   return {
     gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured,
@@ -2493,14 +2493,19 @@ export async function releaseRamAboveLive(hostId: string, ramMb: number): Promis
 }
 
 export async function releaseCapacity(hostId: string, cpu: number, ramMb: number, diskGb: number, gpus = 0, tx?: DBOrTx) {
-  await (tx ?? db).execute(sql`
+  await (tx ?? db).execute(releaseCapacitySql(hostId, cpu, ramMb, diskGb, gpus));
+}
+
+/** releaseCapacity's statement, for a caller that sends it in a batch of its own (api/hosts.ts completeStopInTwoTrips). */
+export function releaseCapacitySql(hostId: string, cpu: number, ramMb: number, diskGb: number, gpus = 0) {
+  return sql`
     UPDATE ${hosts}
        SET cpu_allocated = GREATEST(cpu_allocated - ${cpu}, 0),
            ram_allocated_mb = GREATEST(ram_allocated_mb - ${ramMb}, 0),
            disk_allocated_gb = GREATEST(disk_allocated_gb - ${diskGb}, 0),
            gpu_allocated = GREATEST(gpu_allocated - ${gpus}, 0)
      WHERE id = ${hostId}
-  `);
+  `;
 }
 
 // True when `e` is a unique-violation on the per-host vsock-cid index

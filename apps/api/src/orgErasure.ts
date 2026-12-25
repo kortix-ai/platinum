@@ -1145,6 +1145,10 @@ async function eraseOrgOnce(orgId: string, archivedAt: Date, mode: 'dry_run' | '
       return out;
     }
 
+    // A paused create must be fenced out BEFORE inventory/deletion. Unlike
+    // ordinary erasure steps, a failed closure aborts the entire pass.
+    const { closeNativeCreatesForErasure } = await import('./fencedNativeCreate');
+    await closeNativeCreatesForErasure(orgId, home);
     const firstPass = claimed.state !== 'erasing';
     const startedAt = claimed.startedAt ?? new Date();
     if (firstPass) {

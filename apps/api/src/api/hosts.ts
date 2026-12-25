@@ -11,11 +11,12 @@ import { pipelinedTransaction, refuseWhen, refusalDetail } from '../db/pipeline'
 import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from '../db/global';
 import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { templateHotHours } from '../templateHot';
-import { hosts, hosts as hostsTable, hostCommands, sandboxes, snapshots, auditEvents, apiKeys, orgSuspensions, orgTombstones, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
+import { hosts, hosts as hostsTable, hostCommands, hostRecentReservations, sandboxes, snapshots, auditEvents, apiKeys, orgSuspensions, orgTombstones, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, notInArray, gt, lt, getTableColumns } from 'drizzle-orm';
 import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
-import { GUEST_RAM_SQL, releaseCapacity } from '../scheduler';
+import { GUEST_RAM_SQL, releaseCapacity, releaseCapacitySql } from '../scheduler';
+import { HOT_PAUSE_KEPT_OPS, dropHotPauseHold, endHotPause, holdHotPauseCapacity, hotPauseFromResult, hotPausedUntilSql } from '../hotPause';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
@@ -33,6 +34,7 @@ import { CasTierTotalsBody, ingestHostCasTierTotals } from '../hostCasTierStats'
 import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
+import { noteSnapshotRecorded } from '../snapshotRecorded';
 import { recordExt4Features } from '../vol/ext4Features';
 import { HOST_REPORTED_TRANSITIONS, effectiveHostState, stateOnHeartbeat, transitionHost } from '../hostState';
 import {
@@ -58,7 +60,7 @@ import {
 } from '../orgSecrets/lease';
 import { KeyEvents, recordKeyEvents } from '../orgSecrets/keyFailover';
 import { egressPayload } from './network';
-import { armWork, waitsDisabled, wakeHost } from '../commandWake';
+import { armWork, markAnswered, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
@@ -77,6 +79,8 @@ import { VOL_GRANT_PURPOSE } from '../vol/gateway';
 import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled, completePipelinedEnabled, completePipelinedCloneEnabled, completePipelinedOrgs } from '../config';
 import { templatePresenceSql } from '../hostTemplatePresence';
 import { takeBootHint } from '../bootOrgHint';
+import { takeStopCommand } from '../stopCompletionHint';
+import { completePipelinedStopEnabled, billingSinks } from '../config';
 import type { ExecRoutePrime } from './sandboxes';
 import { importOnce } from '../importOnce';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
@@ -85,6 +89,8 @@ import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostReports, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, mountLandedStatements, recordSyncedHead, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { handLandedMount, markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
+import { completePipelinedSnapshotEnabled } from '../config';
+import { takeSnapshotCapture, type SnapshotCaptureHint } from '../snapshotCaptureHint';
 import { hostReportFromStates } from '../sandboxState';
 import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
 import { gitMirrorSource } from '../runners/caches';
@@ -957,6 +963,160 @@ function commandSandboxId(cmd: { sandboxId: string | null; payload: unknown }): 
   return typeof p === 'string' && p ? p : null;
 }
 
+// ── A USER SNAPSHOT'S REPORT IN ONE ROUND TRIP (hosts.complete_pipelined_snapshot) ──
+//
+// The ordinary completion of a done sandbox.snapshot waits four sequential round trips before POST
+// /v1/sandboxes/:id/snapshot, parked on its command, hears: it reads the command, opens a transaction that
+// finalizes it, inserts the snapshot's row (in that transaction, so no reader sees the command done without
+// it: the 2026-11-12 note below), then COMMITs. The route that enqueued the snapshot knew everything that
+// read was for (snapshotCaptureHint.ts), so for an org with the setting the completion of that very command
+// goes out as ONE pipelined batch on one connection:
+//
+//   BEGIN
+//   1. UPDATE host_commands  finalize: only this host's command, unfinished, op sandbox.snapshot, issued for
+//                            the hint's sandbox with the hint's snapshot id, kind and durability (the payload
+//                            the route wrote); its RETURNING sets this call's marker
+//   2. INSERT snapshots      the row the ordinary path inserts, signed the same way from the same facts, only
+//                            when (1) set the marker; ON CONFLICT DO NOTHING
+//   3. SELECT refusal        fails the batch unless (1) finalized
+//   SELECT set_config(audit token); COMMIT
+//   then, on the same connection, the host.sandbox.snapshot.done audit row, only if that COMMIT did
+//
+// Anything that does not hold (a duplicate or late report, a command row that says otherwise, no such
+// command) fails (3): nothing is kept and the ordinary path runs, one round trip later than it would have.
+// After the COMMIT, what the ordinary path does after its own, in its order.
+
+/** How often a snapshot report committed in one round trip, and how often it was handed to the ordinary path after
+ *  trying. For tests and logs. */
+export const snapshotOneTripCounts = { committed: 0, fellBack: 0 };
+
+/** May this report try the one-trip path? From its body alone: a 'done' report that names no sandbox state
+ *  and carries none of what the ordinary path handles on its own (mount reports, a guest's volume caps or a
+ *  volume refusal, a delete's unflushed mounts). Which command it completes is checked in SQL. */
+export function snapshotOneTripEligible(body: z.infer<typeof CompleteBody>): boolean {
+  if (body.status !== 'done' || body.sandboxStateUpdate || body.commandId.startsWith('synthetic-')) return false;
+  const r = body.result as Record<string, unknown> | null | undefined;
+  if (r && typeof r === 'object') {
+    if (Array.isArray(r.volMounted) || Array.isArray(r.guestCaps) || r.code === 'template_lacks_volume_support'
+      || r.volumeMountFailed === true || Array.isArray(r.volUnflushed)) return false;
+  }
+  return true;
+}
+
+/** The one-trip snapshot report (see above). The host's answer, or null when the ordinary path must take it
+ *  (nothing was kept). */
+async function completeSnapshotInOneTrip(c: any, hostId: string, body: z.infer<typeof CompleteBody>, hint: SnapshotCaptureHint): Promise<Response | null> {
+  if (hint.hostId !== hostId) return null;
+  const r = (body.result ?? {}) as any;
+  // The row the ordinary path builds from the command it reads, built from the route's facts instead. The
+  // statement below writes it only when the command row says the same.
+  const { sign: sigSign } = await import('../snapshotSig');
+  const { snapshotMeterFields } = await import('../snapshotMetering');
+  const { snapshotPlacementFields } = await import('../snapshotsDurable');
+  const manifestHash = String(r.manifestHash ?? '');
+  const sizeBytes = r.sizeBytes ?? 0;
+  const envelope = manifestHash
+    ? sigSign({
+        v: 1, sandbox_id: hint.sandboxId, snapshot_id: hint.snapshotId,
+        manifest_hash: manifestHash, size_bytes: sizeBytes,
+        ts: Math.floor(Date.now() / 1000),
+      })
+    : null;
+  const row = {
+    id: hint.snapshotId,
+    sandboxId: hint.sandboxId,
+    manifestKey: r.path ?? `local://${hint.sandboxId}/${hint.snapshotId}`,
+    manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
+    sizeBytes,
+    ...snapshotMeterFields(r, hint.kind === 'user'),
+    ...snapshotPlacementFields(hostId, hint.kind === 'user' && hint.durable),
+  };
+  const finishedAt = new Date();
+  // Set by statement 1's RETURNING only when IT finalized the command (session-level, so the audit row behind
+  // the COMMIT can read it; a rollback undoes it).
+  const finalized = crypto.randomUUID();
+  const landed = sql`current_setting('pt.snapshot_finalized', true) = ${finalized}`;
+  const auditId = `aud_${ulid()}`;
+  const auditToken = crypto.randomUUID();
+  const auditTail = GLOBAL_DB_IS_SEPARATE ? null : sql`INSERT INTO ${auditEvents}
+      (id, org_id, api_key_id, action, resource_type, resource_id, metadata, ip, actor_type, status)
+    SELECT ${auditId}, s.org_id, NULL, 'host.' || hc.op || '.' || ${body.status}::text, 'sandbox', hc.sandbox_id,
+           jsonb_build_object('hostId', ${hostId}::text, 'commandId', hc.id, 'op', hc.op, 'errorMessage', ${body.errorMessage ?? null}::text),
+           NULL, 'system', 'ok'
+      FROM ${hostCommands} hc LEFT JOIN ${sandboxes} s ON s.id = hc.sandbox_id
+     WHERE hc.id = ${body.commandId} AND ${landed}
+       AND current_setting('pt.committed_audit', true) = ${auditToken}
+    ON CONFLICT (id) DO NOTHING`;
+  let tail: Promise<PromiseSettledResult<any>[]> | null = null;
+  let answers: any[];
+  try {
+    answers = await pipelinedTransaction(db, async (tx) => {
+      tail = auditTail ? tx.setCommitTail(auditToken, [auditTail]) : null;
+      tail?.catch(() => {});
+      return tx.send([
+        tx.update(hostCommands).set({
+          status: body.status, result: body.result, errorMessage: body.errorMessage, finishedAt,
+          attempts: sql`${hostCommands.attempts} + 1`,
+        }).where(and(
+          eq(hostCommands.id, body.commandId),
+          eq(hostCommands.hostId, hostId),
+          sql`${hostCommands.finishedAt} IS NULL`,
+          eq(hostCommands.op, 'sandbox.snapshot'),
+          eq(hostCommands.sandboxId, hint.sandboxId),
+          sql`${hostCommands.payload} ->> 'snapshotId' = ${hint.snapshotId}`,
+          sql`(${hostCommands.payload} ->> 'snapshotKind') IS NOT DISTINCT FROM ${hint.kind}::text`,
+          sql`(COALESCE(${hostCommands.payload} -> 'durable', 'false'::jsonb) = 'true'::jsonb) = ${hint.durable}::boolean`,
+        )).returning({ ...COMPLETION_COMMAND_COLUMNS, __finalized: sql<string>`set_config('pt.snapshot_finalized', ${finalized}, false)` }),
+        sql`INSERT INTO ${snapshots} (id, sandbox_id, manifest_key, manifest_signature, size_bytes, unique_bytes, kind, durable, host_id)
+            SELECT ${row.id}::text, ${row.sandboxId}::text, ${row.manifestKey}::text, ${row.manifestSignature}::text,
+                   ${row.sizeBytes}::bigint, ${row.uniqueBytes}::bigint, ${row.kind}::text, ${row.durable}::boolean, ${row.hostId}::text
+             WHERE ${landed}
+            ON CONFLICT (id) DO NOTHING RETURNING id`,
+        // Reads the command's row: the detail must not be a constant, or the planner folds the refusal's cast and
+        // raises it whatever the condition. No such command: no row, nothing refused, nothing written (below).
+        sql`SELECT ${refuseWhen(sql`coalesce(current_setting('pt.snapshot_finalized', true), '') <> ${finalized}`, sql`hc.id`)} AS refused
+              FROM ${hostCommands} hc WHERE hc.id = ${body.commandId}`,
+      ], { commit: true });
+    });
+  } catch (e) {
+    if (refusalDetail(e) === null) throw e;
+    snapshotOneTripCounts.fellBack++;
+    return null;
+  }
+  const [finalizedRows, insertedRows] = answers as [any[], any[]];
+  if (!finalizedRows.length) { snapshotOneTripCounts.fellBack++; return null; }
+  snapshotOneTripCounts.committed++;
+  const { __finalized: _finalized, ...finalizedRow } = finalizedRows[0] as typeof hostCommands.$inferSelect & { __finalized?: string };
+  const inserted = insertedRows.length > 0;
+
+  // After the COMMIT: what the ordinary path does after its own, in its order. The route waiting on this command
+  // may skip its own insert of the row this commit wrote (snapshotRecorded.ts).
+  noteSnapshotRecorded(body.commandId);
+  notifyCommand(body.commandId, finalizedRow);
+  notifySandbox(hint.sandboxId, undefined);
+  // The audit row: written behind the COMMIT, or (regional control plane, or a tail that did not write it) as the
+  // ordinary path writes it, under the same id, so it lands once.
+  const tailReplies = tail as Promise<PromiseSettledResult<any>[]> | null;
+  const tailReply = tailReplies ? (await tailReplies)[0] : undefined;
+  if (!(tailReply?.status === 'fulfilled' && tailReply.value?.count === 1)) {
+    const [owner] = await db.select({ orgId: sandboxes.orgId }).from(sandboxes).where(eq(sandboxes.id, hint.sandboxId)).limit(1);
+    dbGlobal.insert(auditEvents).values({
+      id: auditId, orgId: owner?.orgId ?? null, apiKeyId: null,
+      action: `host.${finalizedRow.op}.${body.status}`, resourceType: 'sandbox', resourceId: finalizedRow.sandboxId ?? null,
+      metadata: { hostId, commandId: finalizedRow.id, op: finalizedRow.op, errorMessage: body.errorMessage ?? null },
+      ip: null, actorType: 'system', status: 'ok',
+    }).onConflictDoNothing({ target: auditEvents.id }).catch(() => {});
+  }
+  // snapshot.created only when this statement wrote the row, as the ordinary path fires it.
+  if (inserted) {
+    const payload = finalizedRow.payload;
+    import('../snapshotWebhooks').then(({ fireSnapshotCreated, snapshotViaFromPayload }) =>
+      fireSnapshotCreated({ snapshotId: row.id, sandboxId: row.sandboxId, sizeBytes: row.sizeBytes, durable: row.durable === true,
+        via: snapshotViaFromPayload(payload) })).catch(() => {});
+  }
+  return c.json({ ok: true });
+}
+
 /** The ops whose completion may report their sandbox 'deleted' (host-agent
  * main.go: the delete itself, and a template snapshot that consumes its source).
  * The template snapshot is `template.snapshot` (main.go `case "template.snapshot"`
@@ -1059,6 +1219,8 @@ export function oneTripCompletionEligible(body: CompleteBodyT): boolean {
     if (Array.isArray(r.volMounted) && r.volMounted.length > 0) return false;
     if (Array.isArray(r.guestCaps) || r.code === 'template_lacks_volume_support' || r.volumeMountFailed === true
       || Array.isArray(r.volUnflushed)) return false;
+    // A hot pause's resume (hotPause.ts): the ordinary path also takes the pause's capacity hold away.
+    if (r.hotPause === true) return false;
   }
   return true;
 }
@@ -1117,6 +1279,8 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
     stopKernelRelease: null,
     relocationOriginHostId: null,
     errorMessage: null,
+    // Running again ends a hot pause's mark (hotPause.ts), as on the ordinary path.
+    hotPausedUntil: null,
   };
   const auditId = `aud_${ulid()}`;
   const auditToken = crypto.randomUUID();
@@ -1171,6 +1335,11 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
           __hasMounts: sql<boolean>`EXISTS (SELECT 1 FROM volume_mounts vm WHERE vm.sandbox_id = "sandboxes"."id" AND vm.unmounted_at IS NULL)`,
           __oneTrip: sql<string>`set_config('pt.complete_one_trip', ${marker}, true)`,
         }),
+        // Running again ends a hot pause, mark and hold alike (hotPause.ts), as on the ordinary path: a start
+        // after the host's stop of the pause, whose end report has not landed yet, would otherwise leave the box
+        // counted twice until the hold's bound. Only when this statement's transition landed.
+        sql`DELETE FROM ${hostRecentReservations} WHERE host_id = ${hostId} AND sandbox_id = ${sbxId}
+              AND current_setting('pt.complete_one_trip', true) = ${marker}`,
         sql`SELECT ${refuseWhen(sql`coalesce(current_setting('pt.complete_one_trip', true), '') <> ${marker}`, sql`hc.id`)} AS refused
               FROM ${hostCommands} hc WHERE hc.id = ${body.commandId}`,
       ], { commit: true });
@@ -1263,6 +1432,286 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
       const { fireWebhook } = await webhookEmitterModule();
       fireWebhook(webhookSbxRow.orgId, 'sandbox.state_updated', {
         sandbox_id: sbxId, state: u.state, internal_ip: u.internalIp,
+      });
+    } catch {}
+  }
+  return c.json({ ok: true });
+}
+
+// ── A STOP'S REPORT IN TWO ROUND TRIPS (hosts.complete_pipelined_stop) ─────────
+//
+// The ordinary completion of a stop waits ten sequential round trips before it
+// can wake the stop's waiter (cp-roundtrips stop_complete_db_rt): it reads the
+// command, finalizes it beside the sandbox row's lock, opens the billing
+// settlement's SAVEPOINT, reads the settlement's facts, claims the interval,
+// writes the segment, closes it beside the outbox rows, gives the host its
+// capacity back, writes the stopped row, and COMMITs (~7 ms each from the
+// us-east control plane). The report of a stop a /stop or /pause of THIS
+// control plane sent for an org with the setting (stopCompletionHint.ts) goes
+// out in two instead, on one connection:
+//
+//   BEGIN
+//   1. UPDATE host_commands  finalize: only this host's command, unfinished, a
+//                            sandbox.stop issued for the reported sandbox
+//                            (RETURNING the row its waiters are handed)
+//   2. SELECT sandboxes ... FOR UPDATE   the row the ordinary path locks, in the
+//                            same order (command, then sandbox)
+//   3. the billing settlement's reads (billingFinalize.ts intervalReads): its
+//                            config lock, the watermark FOR UPDATE, the row's
+//                            billing facts, the boundary, the open segments
+//   -- one round trip. Then, on the locked row, every predicate the ordinary
+//   path decides there, and the settlement's plan.
+//   4. the settlement's writes (accumulators: the claim guarded on the server,
+//      the segment plan, the close, the outbox), the host's capacity given
+//      back, the stopped row (the ordinary path's SET and WHERE), a refusal
+//      unless it applied; COMMIT
+//   -- the second. After the COMMIT, what the ordinary path does after its
+//   own, in its order: the waiters are woken first.
+//
+// Never tried: a report that is not done + stopped + its own capture token (a
+// mismatched token is the ordinary path's 400), a result or command payload
+// with a key this path does not know (a newer kind of stop keeps the ordinary
+// path until this one learns it), a stop no route here noted. Any guard that
+// does not hold rolls the WHOLE transaction back and the ordinary completion
+// runs exactly as without the flag, one round trip later: no unfinished command
+// (a duplicate, or a LATE stop the reconciler already timed out, which the
+// ordinary path still applies by its lateStop rule: prod 2026-09-15, node-4), a
+// row that moved on, a billing refusal or error. The ordinary path settles
+// under a SAVEPOINT so a failed settlement cannot fail the stop; falling back
+// keeps exactly that.
+
+const billingFinalizeModule = importOnce(() => import('../billingFinalize'));
+const billingGuardModule = importOnce(() => import('../billingGuard'));
+
+/** What a stop's result may carry and still take the two-trip path (host-agent stop_memory.go). A hot pause's
+ *  result (hotPause) is not one of them. */
+const STOP_TWO_TRIP_RESULT_KEYS = new Set(['ok', 'memorySaved', 'stopPath', 'saved']);
+/** What a /stop or /pause command's payload may carry (sandboxStopAdmission.ts). Anything else, the ordinary path:
+ *  a hot pause's hotPauseSec (hotPause.ts books its room instead of giving it back, and marks the row). */
+const STOP_TWO_TRIP_PAYLOAD_KEYS = new Set(['sandboxId', 'runtime', 'guestHung', 'discardMemory', 'keepForkMemory']);
+/** The states a stop's report may move to stopped (the ordinary path's stopCausalGuard). */
+const STOP_TWO_TRIP_FROM = ['stopping', 'migrating'];
+
+/** How often a stop's report committed in two round trips, and how often it was handed to the ordinary path
+ *  after trying. For tests and logs. */
+export const stopTwoTripCounts = { committed: 0, fellBack: 0, unapplied: 0 };
+
+/** Test seams only (hosts.complete-stop-two-trips.int.test.ts): never set outside tests. `skipRowChecks` sends
+ *  the tail without the checks on the locked row, so the stopped row's own WHERE must hold the line;
+ *  `skipRefusal` and `neverApply` reach the committed-but-unapplied case the refusal keeps unreachable. */
+export const stopTwoTripTestSeams = { skipRowChecks: false, skipRefusal: false, neverApply: false };
+
+/** The audit metadata a two-trip stop's host.sandbox.stop.done row carries (checks_stop_complete_pipelined.py
+ *  reads it, per command, through the operator's audit read). */
+export const STOP_TWO_TRIP_AUDIT = { completedIn: 'two-trip' } as const;
+
+/** May this report try the two-trip path? From its body alone, before any read: a 'done' stop that reached
+ *  'stopped' under its own capture token, with a result this path knows. Which command it completes is checked
+ *  in SQL. */
+export function stopTwoTripEligible(body: CompleteBodyT): boolean {
+  const u = body.sandboxStateUpdate;
+  if (body.status !== 'done' || !u || u.state !== 'stopped' || !u.sandboxId) return false;
+  if (body.commandId.startsWith('synthetic-') || u.snapCaptureToken !== body.commandId) return false;
+  const r = body.result as unknown;
+  if (r === undefined || r === null) return true;
+  if (typeof r !== 'object' || Array.isArray(r)) return false;
+  return Object.keys(r).every((k) => STOP_TWO_TRIP_RESULT_KEYS.has(k));
+}
+
+/** The org of a stop a route here noted (taken once), when the org has the setting; else null. */
+function stopTwoTripWanted(body: CompleteBodyT): string | null {
+  const orgId = takeStopCommand(body.commandId, body.sandboxStateUpdate!.sandboxId);
+  return orgId && completePipelinedStopEnabled(orgId) ? orgId : null;
+}
+
+/** A guard of the two-trip path that does not hold: roll back, and complete the ordinary way. */
+class StopTwoTripMiss extends Error {}
+
+/** The columns of the locked row the two-trip stop reads: the predicates, the settlement, the capacity, the
+ *  after-commit work. The lock is the same with these as with the ordinary path's whole row. */
+const STOP_TWO_TRIP_LOCKED = {
+  id: sandboxes.id, orgId: sandboxes.orgId, createdBy: sandboxes.createdBy, hostId: sandboxes.hostId,
+  state: sandboxes.state, deletedAt: sandboxes.deletedAt, cpu: sandboxes.cpu, ramMb: sandboxes.ramMb,
+  diskGb: sandboxes.diskGb, gpus: sandboxes.gpus, runtime: sandboxes.runtime, hotPausedUntil: sandboxes.hotPausedUntil,
+};
+
+/**
+ * What a stop that reached `stopped` writes onto its row besides its state: the CPU and kernel its memory image
+ * was taken on, and the metadata.last_stop record (what it saved). Shared by the ordinary completion and
+ * completeStopInTwoTrips, so both write the same. Mutates `upd`.
+ */
+function stopRecordInto(upd: Record<string, any>, u: { snapCaptureToken?: string }, result: unknown, commandId: string, hostId: string) {
+  const stopMemorySaved = stopMemorySavedFromResult(result);
+  // The CPU this stop's memory image was taken on: what a memory resume
+  // elsewhere is placed by (cpuFeatures.ts), whatever this host reports
+  // after a later kernel upgrade. Only a stop that captured (its token
+  // is the new stop epoch); an "already stopped" reply leaves the record
+  // of the capture it describes, and a disk-only stop has no image.
+  if (u.snapCaptureToken) {
+    upd.stopCpuFeatures = stopMemorySaved === false ? null
+      : sql`(SELECT metadata->'cpuFeatures' FROM ${hosts} WHERE id = ${hostId})`;
+    upd.stopKernelRelease = stopMemorySaved === false ? null
+      : sql`(SELECT metadata->>'kernelRelease' FROM ${hosts} WHERE id = ${hostId})`;
+  }
+  const meta = upd.metadata ?? sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb)`;
+  const stopRec = stopMemorySaved === null ? null : lastStopRecord(stopMemorySaved, commandId);
+  upd.metadata = stopRec === null
+    ? sql`(${meta}) - ${LAST_STOP_KEY}::text`
+    : sql`jsonb_set(${meta}, ${'{' + LAST_STOP_KEY + '}'}::text[], ${JSON.stringify(stopRec)}::jsonb)`;
+  return { stopMemorySaved, stopRec };
+}
+
+/**
+ * The two-trip stop completion (see above). Answers the host's response, or null when the report must go through
+ * the ordinary path (nothing was kept).
+ */
+async function completeStopInTwoTrips(c: any, hostId: string, body: CompleteBodyT, orgId: string): Promise<Response | null> {
+  const u = body.sandboxStateUpdate!;
+  const sbxId = u.sandboxId;
+  const fallBack = () => { stopTwoTripCounts.fellBack++; return null; };
+  const billing = await billingFinalizeModule();
+  // Resolved before the transaction opens, as finalizeInterval resolves them (a statement that errors inside it
+  // poisons it). Without the ledger's replay guard the ordinary path defers the settlement: it takes this report.
+  let enforced: boolean;
+  try {
+    enforced = await billing.debitEnabledFor(orgId);
+    if (enforced && !(await (await billingGuardModule()).ledgerDedupReady())) return fallBack();
+  } catch { return fallBack(); }
+  const finishedAt = new Date();
+  const stoppedAt = new Date();
+  // The ordinary path's transition for a stop's report, built the same way (stopRecordInto).
+  // Not a hot pause (its payload key and result key never get here): the ordinary path's every other transition
+  // ends any hot pause mark (hotPause.ts), and so does this one.
+  const upd: Record<string, any> = { state: 'stopped', hotPausedUntil: null };
+  if (u.internalIp) upd.internalIp = u.internalIp;
+  if (u.errorMessage) upd.errorMessage = u.errorMessage;
+  const { stopMemorySaved, stopRec } = stopRecordInto(upd, u, body.result, body.commandId, hostId);
+  // The async S3 publisher presents this exact command id: the stop epoch (as the ordinary path).
+  upd.snapCaptureToken = u.snapCaptureToken;
+  upd.stoppedAt = stoppedAt;
+  const marker = crypto.randomUUID();
+  const cachedSinks = billingSinks();
+  let done: { cmd: any; locked: any; applied: any; flush: Awaited<ReturnType<typeof billing.finalizeStopInOwnedTransaction>>['result'] };
+  try {
+    done = await pipelinedTransaction(db, async (tx) => {
+      // 1 and 2 in order, then the settlement's reads behind them on the same connection: one flight.
+      const first = tx.send([
+        tx.update(hostCommands).set({
+          status: body.status, result: body.result, errorMessage: body.errorMessage, finishedAt,
+          attempts: sql`${hostCommands.attempts} + 1`,
+        }).where(and(
+          eq(hostCommands.id, body.commandId),
+          eq(hostCommands.hostId, hostId),
+          sql`${hostCommands.finishedAt} IS NULL`,
+          eq(hostCommands.op, 'sandbox.stop'),
+          eq(hostCommands.sandboxId, sbxId),
+        )).returning(COMPLETION_COMMAND_COLUMNS),
+        tx.select(STOP_TWO_TRIP_LOCKED).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('update'),
+      ]);
+      const reads = billing.stopIntervalReads(tx, sbxId);
+      const [sent, read] = await Promise.allSettled([first, reads]);
+      if (sent.status === 'rejected') throw sent.reason;
+      if (read.status === 'rejected') throw read.reason;
+      const [finalizedRows, lockedRows] = sent.value as [any[], any[]];
+      const cmd = finalizedRows[0], locked = lockedRows[0];
+      if (!cmd || !locked) throw new StopTwoTripMiss('no unfinished stop of this sandbox on this host');
+      const payload = (cmd.payload ?? {}) as Record<string, unknown>;
+      if (Object.keys(payload).some((k) => !STOP_TWO_TRIP_PAYLOAD_KEYS.has(k))) throw new StopTwoTripMiss('a payload this path does not know');
+      // What the ordinary path decides on the same locked row (sandboxStateUpdateCausallyOwned): placement-owned
+      // by this host, live, and still waiting for this stop.
+      if (!stopTwoTripTestSeams.skipRowChecks && (locked.hostId !== hostId || locked.deletedAt || locked.orgId !== orgId
+        || !STOP_TWO_TRIP_FROM.includes(locked.state) || !(hostReportFromStates('stopped') ?? []).includes(locked.state))) {
+        throw new StopTwoTripMiss(`the row is ${locked.state} on ${locked.hostId}`);
+      }
+      // A row still marked by a hot pause: the ordinary path also takes that pause's capacity hold away.
+      if (!stopTwoTripTestSeams.skipRowChecks && locked.hotPausedUntil) throw new StopTwoTripMiss('the row carries a hot pause mark');
+      const tail = [
+        // A /stop's room goes back to its host (no capacityFreed: that payload never gets here).
+        releaseCapacitySql(hostId, locked.cpu, locked.ramMb, locked.diskGb, locked.gpus ?? 0),
+        tx.update(sandboxes).set(upd).where(and(
+          eq(sandboxes.id, sbxId),
+          eq(sandboxes.hostId, hostId),
+          inArray(sandboxes.state, STOP_TWO_TRIP_FROM),
+          sql`${sandboxes.deletedAt} IS NULL`,
+          inArray(sandboxes.state, hostReportFromStates('stopped') ?? []),
+          ...(stopTwoTripTestSeams.neverApply ? [sql`false`] : []),
+        )).returning({
+          id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state,
+          pendingPolicy: sql<boolean>`coalesce(jsonb_typeof(${sandboxes.metadata}->'network'->'applied_at') = 'null', false)`,
+          pooled: sql<boolean>`coalesce(${sandboxes.metadata}->>'pool' = 'true', false)`,
+          __stopped: sql<string>`set_config('pt.complete_stop', ${marker}, true)`,
+        }),
+        // The stopped row applied, or nothing this transaction did is kept: the settlement and the capacity it
+        // gave back belong to that transition.
+        stopTwoTripTestSeams.skipRefusal ? sql`SELECT 1 AS refused`
+          : sql`SELECT ${refuseWhen(sql`coalesce(current_setting('pt.complete_stop', true), '') <> ${marker}`, sql`hc.id`)} AS refused
+              FROM ${hostCommands} hc WHERE hc.id = ${body.commandId}`,
+      ];
+      const flush = await billing.finalizeStopInOwnedTransaction({
+        spec: { sandboxId: sbxId, orgId: locked.orgId, userId: locked.createdBy ?? null,
+                cpu: locked.cpu, ramMb: locked.ramMb, diskGb: locked.diskGb },
+        endAt: stoppedAt,
+        computeUntil: billing.isComputeState(locked.state),
+      }, { tx, initial: read.value, enforced, cachedSinks, tail });
+      // A settlement that sent nothing (nothing owed, deferred, a lost claim): the tail goes with our COMMIT.
+      const answers = flush.tailAnswers ?? await tx.send(tail, { commit: true });
+      // COMMITTED from here: whatever is found is answered here, never handed to the ordinary path.
+      const applied = ((answers[answers.length - 2] as any[])[0] ?? null) as Record<string, any> | null;
+      return { cmd, locked, applied, flush: flush.result };
+    });
+  } catch (e: any) {
+    if (!(e instanceof StopTwoTripMiss) && refusalDetail(e) === null) {
+      console.warn(`[hosts] two-trip stop ${body.commandId} of ${sbxId}: ${String(e?.message ?? e).slice(0, 200)}; completing it the ordinary way`);
+    }
+    return fallBack();
+  }
+  const { cmd, locked, applied, flush } = done;
+  if (!applied) {
+    // Unreachable while the refusal stands: committed, the settlement and the capacity given back, but no stopped
+    // row. Running the ordinary path now would settle and give back a second time. Fail closed, loudly: the host
+    // is answered (it must not resend into the ordinary path), the command's waiters woken, an operator paged.
+    stopTwoTripCounts.unapplied++;
+    console.error(`[hosts] two-trip stop ${body.commandId} of ${sbxId} COMMITTED without its stopped row: settlement and `
+      + 'capacity release kept, the row not moved; not completed again');
+    recordHostEvent({
+      hostId, sandboxId: sbxId, kind: 'stop_two_trip_unapplied', severity: 'error',
+      message: `two-trip stop ${body.commandId} committed its settlement and capacity release without the stopped row`,
+      context: { commandId: body.commandId, op: cmd.op, rowState: locked.state },
+    });
+    notifyCommand(body.commandId, cmd);
+    notifySandbox(sbxId);
+    return c.json({ ok: true, applied: false });
+  }
+  stopTwoTripCounts.committed++;
+  // The ordinary path says these inside its transaction, right after the settlement.
+  if (flush.deferred) billing.noteDeferredSettlement(sbxId, 'stop');
+  else if (flush.billed) {
+    console.log(`[billing] stop flush ${sbxId} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+  }
+  const { __stopped: _marker, ...appliedStateRow } = applied;
+  // After the COMMIT: what the ordinary path does after its own, in its order.
+  notifyCommand(body.commandId, cmd);
+  // flags.exec_route_prime: a report that moved the sandbox off running drops what a prime stored for it.
+  if (execRoutePrimeEnabled(locked.orgId)) {
+    const routes = await sandboxesModule();
+    routes.dropExecRoute(sbxId);
+  }
+  notifySandbox(sbxId, { ...appliedStateRow, lastStop: stopRec });
+  if (locked.runtime === 'cell') resetPeerGroupCache();
+  // Volume mounts follow the sandbox: parked on its stop.
+  void onVolCommandComplete(cmd, body, { sandboxId: sbxId, state: appliedStateRow.state });
+  dbGlobal.insert(auditEvents).values({
+    id: `aud_${ulid()}`, orgId: locked.orgId, apiKeyId: null,
+    action: `host.${cmd.op}.${body.status}`, resourceType: 'sandbox', resourceId: cmd.sandboxId ?? null,
+    metadata: { hostId, commandId: cmd.id, op: cmd.op, errorMessage: body.errorMessage ?? null, ...STOP_TWO_TRIP_AUDIT },
+    ip: null, actorType: 'system', status: 'ok',
+  }).catch(() => {});
+  if (!appliedStateRow.pooled && appliedStateRow.orgId !== 'org_pool_warm_internal') {
+    try {
+      const { fireWebhook } = await webhookEmitterModule();
+      fireWebhook(appliedStateRow.orgId, 'sandbox.state_updated', {
+        sandbox_id: sbxId, state: u.state, internal_ip: u.internalIp, memory_saved: stopMemorySaved,
       });
     } catch {}
   }
@@ -2695,7 +3144,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           for (const e of body.chStuckExits) {
             if (prev.has(e.pid)) continue;
             recordHostEvent({
-              hostId: id, sandboxId: e.sandboxId, kind: 'ch_stuck_exit', severity: 'error',
+              // Non-paging on first report: vold's orphan reaper usually frees
+              // the held I/O within a minute, and alert-cron pages only once a
+              // stuck exit stays past CH_STUCK_EXIT_CRIT_MIN (KRTX-6012).
+              hostId: id, sandboxId: e.sandboxId, kind: 'ch_stuck_exit', severity: 'warn',
               message: `cloud-hypervisor pid ${e.pid} has not exited since ${e.since} (${e.threadsInD} threads in D, wchan ${e.wchan}); its box starts elsewhere`,
               context: e, dedupeWithinMinutes: 24 * 60,
             });
@@ -3471,6 +3923,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       rootDiskDirect: cfgBool(K.ROOT_DISK_DIRECT),
       // flags.net_locks_create_first: VM starts go ahead of queued TAP teardowns on the host's network locks.
       netLocksCreateFirst: cfgBool(K.NET_LOCKS_CREATE_FIRST),
+      // flags.restore_attach_fast: a restore's relay firewall check reads the ruleset once, and its bridge join is native rtnetlink.
+      restoreAttachFast: cfgBool(K.RESTORE_ATTACH_FAST),
+      // flags.l2_bind_group_commit: queued VM starts commit their TAP bindings in one nftables transaction per round.
+      l2BindGroupCommit: cfgBool(K.L2_BIND_GROUP_COMMIT),
+      // flags.meter_bind_group_commit: queued VM starts create their egress meter bindings in one nftables transaction per round.
+      meterBindGroupCommit: cfgBool(K.METER_BIND_GROUP_COMMIT),
       // flags.guest_tmp_no_flush: a guest's /tmp (an ephemeral loop-backed ext4) skips device flushes on fsync.
       guestTmpNoFlush: cfgBool(K.GUEST_TMP_NO_FLUSH),
       // flags.restore_net_fast_verify: a warm fork's IP verify probes for the new address and its link settle starts at the reconfigure.
@@ -3606,6 +4064,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // in-process, so a command enqueued by the other blue-green colour never signals
           // us. The timeout IS the correctness backstop; the wakeup is only the fast path.
           const out = c.req.raw.signal?.aborted ? [] : await claim();
+          // The agent asks again the moment this answer lands: count it as polling
+          // from now (the claim above can take a while), not from when the wait ended.
+          if (!c.req.raw.signal?.aborted) markAnswered(id);
           controller.enqueue(new TextEncoder().encode(answer(out as any[], true)));
         } catch {
           // Any failure mid-wait yields an empty batch rather than a torn body: the agent
@@ -3974,10 +4435,26 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const parsedBody = CompleteBody.safeParse(read.value);
     if (!parsedBody.success) return c.json({ error: 'invalid completion request body' }, 400);
     const body = parsedBody.data;
+    // hosts.complete_pipelined_stop: a /stop or /pause's report in two round trips (completeStopInTwoTrips).
+    // Null: nothing was kept, and the ordinary path below takes it (a late stop included).
+    if (stopTwoTripEligible(body)) {
+      const stopOrg = stopTwoTripWanted(body);
+      if (stopOrg) {
+        const answered = await completeStopInTwoTrips(c, hostId, body, stopOrg);
+        if (answered) return answered;
+      }
+    }
     // hosts.complete_pipelined: a running report of a create, restore or start in one round trip
     // (completeRunningInOneTrip). Null: nothing was kept, and the ordinary path below takes it.
     if (oneTripCompletionEligible(body) && oneTripWanted(body.sandboxStateUpdate!.sandboxId, body.commandId)) {
       const answered = await completeRunningInOneTrip(c, hostId, body);
+      if (answered) return answered;
+    }
+    // hosts.complete_pipelined_snapshot: the done report of a user snapshot this control plane enqueued, in one
+    // round trip (completeSnapshotInOneTrip). The hint is taken by any report of its command: it is tried once.
+    const snapshotHint = takeSnapshotCapture(body.commandId);
+    if (snapshotHint && snapshotOneTripEligible(body) && completePipelinedSnapshotEnabled(snapshotHint.orgId)) {
+      const answered = await completeSnapshotInOneTrip(c, hostId, body, snapshotHint);
       if (answered) return answered;
     }
     // Capture the original command so the audit row knows what op finished
@@ -4095,11 +4572,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await flushReapedResidual([dead as ReapedRow], 'synthetic CH-death');
         await releaseCapacity(hostId, dead.cpu, dead.ram_mb, dead.disk_gb, dead.gpus ?? 0).catch(() => {});
         const { recordHostEvent } = await import('../hostEvents');
+        // A clean exit status 0 means the guest powered itself off; release
+        // and failed-start stay the same, but it is not a crash to page on.
+        const cleanExit = body.result?.cleanExit === true;
         recordHostEvent({
           hostId,
           sandboxId: u.sandboxId,
           kind: 'ch_died',
-          severity: 'error',
+          severity: cleanExit ? 'warn' : 'error',
           message: u.errorMessage ?? 'CH process exited unexpectedly',
           // Only this synthetic report uses chExit. Other command results,
           // old agents and malformed optional evidence keep the old context.
@@ -4791,6 +5271,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const upd: any = { state: u.state };
         committedLastStart = undefined;
         committedLastStop = undefined;
+        // A hot pause (hotPause.ts): the host paused the VM in place for this
+        // window, and only a stop that asked for one counts as one. It marks the
+        // row and keeps the host booked below; every other transition ends any
+        // such mark (a resume, a delete, a move) and takes its hold away.
+        // Not on the late path: a pause completion the control plane had already timed out lands after the host's
+        // end report was answered for good, and its mark and hold would stay for the hold's whole bound.
+        const hot = u.state === 'stopped' && origCmd?.op === 'sandbox.stop' && !lateStop ? hotPauseFromResult(body.result, origCmd.payload) : null;
+        // A boot of a hot-paused box (a start, a resize, an in-place restore) that could not go on, and whose stop
+        // then rolled back on the host: the VM is paused in place again. The box goes back to stopped and stays
+        // hot: its mark and its hold stay, and its room is not given back below (hotPause.ts HOT_PAUSE_KEPT_OPS).
+        const keptHot = u.state === 'stopped' && !!origCmd && HOT_PAUSE_KEPT_OPS.has(origCmd.op)
+          && (body.result as any)?.hotPauseKept === true && !!lockedSandbox?.hotPausedUntil;
+        if (!keptHot) upd.hotPausedUntil = hot ? hotPausedUntilSql(hot.windowS) : null;
+        if (!hot && !keptHot && lockedSandbox?.hotPausedUntil && lockedSandbox.hostId) await dropHotPauseHold(tx, lockedSandbox.hostId, lockedSandbox.id);
         if (u.internalIp) upd.internalIp = u.internalIp;
         if (u.errorMessage) upd.errorMessage = u.errorMessage;
         // Recoverable resize failure. A failed sandbox.resize_boot would otherwise
@@ -4801,7 +5295,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // 'stopped' here lets the existing logic below release the (new)
         // capacity. Gated on the resize_boot op → zero effect on
         // create/start/stop/delete/archive failures.
-        if (u.state === 'failed-start' && origCmd?.op === 'sandbox.resize_boot') {
+        // A resize that came back with its hot pause kept is reverted the same way: the paused VM is the old size.
+        if ((u.state === 'failed-start' || keptHot) && origCmd?.op === 'sandbox.resize_boot') {
           const [pre] = await tx.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
           const prev = (pre?.metadata as any)?.resize_prev;
           if (prev && typeof prev.cpu === 'number') {
@@ -4833,24 +5328,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // it. A host that does not say (an older agent) leaves no record, which
         // reads as unknown: never as disk-only, and never as an earlier stop's.
         if (u.state === 'stopped' && origCmd?.op === 'sandbox.stop') {
-          stopMemorySaved = stopMemorySavedFromResult(body.result);
-          // The CPU this stop's memory image was taken on: what a memory resume
-          // elsewhere is placed by (cpuFeatures.ts), whatever this host reports
-          // after a later kernel upgrade. Only a stop that captured (its token
-          // is the new stop epoch); an "already stopped" reply leaves the record
-          // of the capture it describes, and a disk-only stop has no image.
-          if (u.snapCaptureToken) {
-            upd.stopCpuFeatures = stopMemorySaved === false ? null
-              : sql`(SELECT metadata->'cpuFeatures' FROM ${hosts} WHERE id = ${hostId})`;
-            upd.stopKernelRelease = stopMemorySaved === false ? null
-              : sql`(SELECT metadata->>'kernelRelease' FROM ${hosts} WHERE id = ${hostId})`;
-          }
-          const meta = upd.metadata ?? sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb)`;
-          const stopRec = stopMemorySaved === null ? null : lastStopRecord(stopMemorySaved, body.commandId);
-          committedLastStop = stopRec;
-          upd.metadata = stopRec === null
-            ? sql`(${meta}) - ${LAST_STOP_KEY}::text`
-            : sql`jsonb_set(${meta}, ${'{' + LAST_STOP_KEY + '}'}::text[], ${JSON.stringify(stopRec)}::jsonb)`;
+          const rec = stopRecordInto(upd, u, body.result, body.commandId, hostId);
+          stopMemorySaved = rec.stopMemorySaved;
+          committedLastStop = rec.stopRec;
         }
         // Running again ends the stop that record describes.
         if (u.state === 'running' && (lockedSandbox?.metadata as any)?.[LAST_STOP_KEY] !== undefined) {
@@ -5026,7 +5506,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           }
           // Not twice: a sandbox deleted after its stop gave its room back at the stop, and it can be another's by now.
           const freed = (origCmd?.payload as any)?.capacityFreed === true;
-          if (sbx?.hostId && !freed) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
+          // A hot-paused VM still holds its RAM: its room stays booked until the
+          // host reports its stop ran (hotPause.ts endHotPause), and a hold keeps
+          // the recomputes from taking it back before then.
+          if (sbx?.hostId && !freed && hot) await holdHotPauseCapacity(tx, sbx.hostId, sbx, hot.windowS);
+          // A kept hot pause keeps its room; a resize's own booking at the new size (/resize reserved it) goes.
+          else if (sbx?.hostId && !freed && (!keptHot || origCmd?.op === 'sandbox.resize_boot')) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
         // state='deleted' becomes a tombstone here, with no RESTORABLE check. It
@@ -5175,6 +5660,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The transaction above is COMMITTED. Anyone holding a request open for
     // this command (waitForCommand) or for this sandbox's state (maybeWait)
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.
+    // A snapshot's row went in with that commit: POST /:id/snapshot waiting on
+    // it here need not insert it again (snapshotRecorded.ts).
+    if (snapshotRow && finalizedRow) noteSnapshotRecorded(body.commandId);
     notifyCommand(body.commandId, finalizedRow);
     const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
     // flags.exec_route_prime: a report that moved the sandbox off running drops
@@ -5943,6 +6431,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       context: { cause, ramMb, budgetS, waitedS },
     });
     return c.json({ ok: true, recorded: true });
+  })
+
+  // A hot pause ended with the box stopped (hotPause.ts; host hot_pause.go): its
+  // window ran out, or the host needed the memory, restarted its agent, or got
+  // another command for it, and it ran the stop the pause would have been (or
+  // its VM was gone and it left a disk-only stop). The mark is cleared, the stop's
+  // memory_saved recorded, and the capacity the pause kept booked given back
+  // while the row is still stopped under the pause's capture.
+  .post('/:id/sandboxes/:sbxId/hot-pause-ended', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const sbxId = c.req.param('sbxId');
+    const body = (await c.req.json().catch(() => null)) as null | { captureToken?: unknown; memorySaved?: unknown };
+    const token = body?.captureToken;
+    if (typeof token !== 'string' || !/^cmd_[A-Za-z0-9_]{1,80}$/.test(token)) {
+      return c.json({ error: 'captureToken (the pause\'s sandbox.stop command id) is required' }, 400);
+    }
+    const saved = typeof body?.memorySaved === 'boolean' ? body.memorySaved : null;
+    // Scoped to THIS host's own sandbox (endHotPause matches host_id too).
+    const r = await endHotPause(hostId, sbxId, token, saved);
+    if (r.ended) (await sandboxesModule()).invalidateSbx(sbxId);
+    return c.json({ ok: true, ...r });
   })
 
   // The guest addresses claimed on this host by any resumable row, including
