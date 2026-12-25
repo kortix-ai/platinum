@@ -171,11 +171,12 @@ const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'env', 'secret', 'build
 const UNUSED_PORT = 80;
 /** What an app deploys from, for a refusal to replace it. */
 const deploysFrom = (app: any): string =>
-  ({ git: 'a repository', source: 'a folder with a Dockerfile', static: 'the files of a static site' } as Record<string, string>)[app.source?.kind] ?? 'an image';
+  ({ git: 'a repository', source: 'a folder', static: 'the files of a static site' } as Record<string, string>)[app.source?.kind] ?? 'an image';
 
 /** Pack the folder, upload it and deploy it: to the app it names, which the first deploy creates. The settings are what
  *  its platinum.toml says and the flags say over it; a later deploy changes what differs in the app, in the one release.
- *  With --static the folder's files are the site, served as they are with no VM: no Dockerfile, no port. */
+ *  With --static the folder's files are the site, served as they are with no VM: no Dockerfile, no port. Without a
+ *  Dockerfile Railpack plans the build, from the language's own files. */
 async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): Promise<void> {
   if (flags.image || flags.repo || flags.branch || flags.subdir || flags.connection) throw new CliError('a folder is the source; leave --image, --repo and their options out');
   if (flags.spa && !flags.static) throw new CliError('--spa goes with --static', 'to serve this folder\'s files as a single-page app: --static --spa');
@@ -186,7 +187,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   const slug = args.app ?? slugOf(dir);
   if (args.static) {
     const [given] = NOT_STATIC.filter((k) => args[k] !== undefined || (k === 'env' && Object.keys(file.env).length));
-    if (given) throw new CliError(`${written(given) || '--'}${given}: a static site runs no process`, 'leave it out, or deploy a folder with a Dockerfile');
+    if (given) throw new CliError(`${written(given) || '--'}${given}: a static site runs no process`, 'leave it out, or deploy the folder without --static');
   }
   const dockerfile = args.static ? '' : dockerfileOf(dir, args.dockerfile, written('dockerfile'));
   // What it deploys from: all that will be sent of it but the upload's key.
@@ -214,8 +215,8 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
       delete settings.access_secret;
     }
   }
-  const port = args.static ? UNUSED_PORT : exposedPort(dockerfile);
-  if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', 'give --port 3000, or add EXPOSE to the Dockerfile');
+  const port = args.static ? UNUSED_PORT : exposedPort(dockerfile ?? '');
+  if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', dockerfile === null ? 'give --port 3000' : 'give --port 3000, or add EXPOSE to the Dockerfile');
   if (isProtected(settings.access_mode) && settings.access_secret === undefined && process.stdin.isTTY && !ctx.noInput) {
     settings.access_secret = await promptHidden(paint.dim(`the ${settings.access_mode} that opens ${slug} (not echoed): `));
   }
@@ -228,6 +229,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   const said = moved ? [...names, 'dockerfile'] : names;
   if (said.length) note(ctx, paint.yellow('•') + ` this deploy also changes ${said.join(', ')}`);
 
+  if (dockerfile === null) note(ctx, paint.yellow('•') + ' no Dockerfile here: Railpack builds the folder from what it finds in it');
   const site = args.static ? await packStatic(dir) : null, packed = site ?? await pack(dir);
   if (packed.left.length) note(ctx, paint.yellow('•') + ` left out ${packed.left.join(', ')}; ${site ? `env files and ${APP_FILE} are never served` : 'set them with --secret or `pt app env`'}`);
   if (site?.links.length) note(ctx, paint.yellow('•') + ` left out ${site.links.join(', ')}; links are not served, copy the file in instead`);
@@ -264,7 +266,7 @@ const deploy = defineCommand({
       + 'A flag wins over the file; what neither says stays as it is on the app. Only folder deploys read the file so far, not builds from a repository.',
   },
   args: {
-    ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'A folder (with a Dockerfile, or --static), or an app id' }, ...SOURCE_ARGS,
+    ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'A folder (with a Dockerfile or without, or --static), or an app id' }, ...SOURCE_ARGS,
     app: { type: 'string', description: `Folder only: the app to deploy to (default: the name in ${APP_FILE}, else the folder's); created if there is none` },
     port: { type: 'string', description: 'Folder only: port the app listens on (default for a new app: the Dockerfile\'s EXPOSE)' },
     static: { type: 'boolean', description: 'Folder only: serve its files as a static site, with no Dockerfile and no VM' },

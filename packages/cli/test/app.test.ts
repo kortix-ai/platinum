@@ -553,8 +553,18 @@ describe('pt app deploy <folder>', () => {
     expect((await pt('deploy', dir, '--app', 'again')).code).toBe(0);
   });
 
-  test('no Dockerfile, no port, or a setting the API would refuse is said before anything is uploaded', async () => {
-    expect((await pt('deploy', folder('bare', { 'a.txt': 'a' }))).err).toContain('there is no Dockerfile');
+  test('a folder with no Dockerfile is sent as it is, for Railpack to build, and says so', async () => {
+    const r = await pt('deploy', folder('plain', { 'package.json': '{}' }), '--port', '3000');
+    expect([r.code, r.err.includes('Railpack builds the folder')]).toEqual([0, true]);
+    expect(sent()).toEqual(['package.json']);
+    expect(calls.at(-1)).toMatchObject({ method: 'POST', body: { port: 3000, source: { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' } } });
+    expect(calls.at(-1)!.body.source).not.toHaveProperty('dockerfile');
+  });
+
+  test('no port, a Dockerfile that is not there, or a setting the API would refuse is said before anything is uploaded', async () => {
+    const bare = folder('bare', { 'a.txt': 'a' });
+    expect((await pt('deploy', bare)).err).toContain('which port');
+    for (const named of ['Dockerfile', 'deploy/Dockerfile']) expect((await pt('deploy', bare, '--port', '80', '--dockerfile', named)).err).toContain('names a file that is not in the folder');
     expect((await pt('deploy', folder('portless', { Dockerfile: 'FROM nginx:1.27\n' }))).err).toContain('which port');
     // The values as they would be sent: a path once it has its slash, a port once the Dockerfile gave it.
     const bad = { ...APP, Dockerfile: 'FROM nginx:1.27\nEXPOSE 99999\n' };

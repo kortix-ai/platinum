@@ -30,10 +30,13 @@ export function mustBeFolder(dir: string): void {
   if (!isFolderHere(dir)) throw new CliError(`${dir} is not a folder`);
 }
 
-/** The Dockerfile's text. The build needs one: a folder is not looked at for a framework. `at`: where platinum.toml names it. */
-export function dockerfileOf(dir: string, file = 'Dockerfile', at = ''): string {
-  const path = join(dir, file);
-  if (!existsSync(path)) throw new CliError(file === 'Dockerfile' ? `there is no Dockerfile in ${resolve(dir)}` : `${at || '--'}dockerfile names a file that is not in the folder`, 'add one (a coding agent can write it), or name another with --dockerfile');
+/** The Dockerfile's text, or null: with none, and none named, Railpack plans the build. `at`: where platinum.toml names it. */
+export function dockerfileOf(dir: string, file?: string, at = ''): string | null {
+  const path = join(dir, file ?? 'Dockerfile');
+  if (!existsSync(path)) {
+    if (file === undefined) return null;
+    throw new CliError(`${at || '--'}dockerfile names a file that is not in the folder`, 'name one that is, or leave it out to deploy without a Dockerfile');
+  }
   return readFileSync(path, 'utf8');
 }
 
