@@ -1657,6 +1657,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'browsers.answer_at_restore': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: a POST /v1/browsers with a managed proxy whose browser was restored from the template image answers once its sandbox runs and its CDP proxy listens, as a create with no proxy already does, instead of after the exit check (browsers/service.ts; Dev 2026-12-04: the exit check is 1.2-1.5 s of the create). The CDP proxy holds every client connection until the check has passed (and Chromium answers), at most 30 s, so no client reaches a browser whose exit is unchecked. The answer then reads status "starting" and no exit_ip; GET shows running and the exit once the check is done. A dead or out-of-country exit is no longer the create\'s error: held connections are refused (the edge answers 502), the browser becomes failed with the reason in last_error, and its sandbox is deleted. Off by default. Per-org: limits.org_overrides[orgId].browserAnswerAtRestore = true turns one org on while this is off, false turns one org off.' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   'flags.durable_snapshots': { type: 'boolean', default: false, category: 'flags', description: 'User snapshots outlive their sandbox: deleting a sandbox keeps its snapshots (still billed as snapshot storage) until each is deleted, and POST /v1/sandboxes/from-snapshot creates sandboxes from them. Off by default; an org\'s own durableSnapshots wins either way (durableSnapshotsEnabled).' },
+  'flags.snapshot_route_fast': { type: 'boolean', default: false, category: 'flags', description: 'PERF: POST /v1/sandboxes/:id/snapshot waits fewer database round trips: its reads before the capture (the sandbox row, the credit gate, the root-volume and exclusive-mount checks) go out together (an org with durable snapshots still reads its host after them), the capture\'s count of held snapshots rides with its row lock, the snapshots row the host\'s completion already committed with the done is not inserted again (snapshotRecorded.ts; a completion handled by another control plane still gets the insert), and the sandbox.snapshot audit row\'s INSERT starts as the answer leaves instead of before it (as /expose writes its row: a crash between the 200 and that INSERT loses the row). Every refusal and answer is as before. OFF (default) = the route exactly as before. Per org: limits.org_overrides[org].snapshotRouteFast (true/false) wins over this for that org.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
   // launch. Flip on to open public redemption.
@@ -2285,6 +2286,7 @@ export const K = {
   BROWSERS_CAMO_WAVE4: 'browsers.camo_wave4',
   INFERENCE_ENABLED: 'flags.inference_enabled',
   DURABLE_SNAPSHOTS: 'flags.durable_snapshots',
+  SNAPSHOT_ROUTE_FAST: 'flags.snapshot_route_fast',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_GIT_DRAIN:    'flags.vol_git_drain_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
@@ -4074,6 +4076,23 @@ export function durableSnapshotsEnabled(orgId: string): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.DURABLE_SNAPSHOTS);
+}
+
+/**
+ * Does this org's POST /v1/sandboxes/:id/snapshot take its fewer-round-trips path (flags.snapshot_route_fast,
+ * api/sandboxes.ts)? The org's own `snapshotRouteFast` override (true/false), else the flag (default off).
+ * Never throws.
+ */
+ORG_BOOL_FIELDS.add('snapshotRouteFast');
+ORG_OVERRIDE_PATCH_FIELDS.add('snapshotRouteFast');
+export function snapshotRouteFastEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { snapshotRouteFast?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.snapshotRouteFast; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.SNAPSHOT_ROUTE_FAST); } catch { return false; }
 }
 
 /**

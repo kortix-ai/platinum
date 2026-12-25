@@ -34,6 +34,7 @@ import { CasTierTotalsBody, ingestHostCasTierTotals } from '../hostCasTierStats'
 import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
+import { noteSnapshotRecorded } from '../snapshotRecorded';
 import { recordExt4Features } from '../vol/ext4Features';
 import { HOST_REPORTED_TRANSITIONS, effectiveHostState, stateOnHeartbeat, transitionHost } from '../hostState';
 import {
@@ -5206,6 +5207,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The transaction above is COMMITTED. Anyone holding a request open for
     // this command (waitForCommand) or for this sandbox's state (maybeWait)
     // can re-read now instead of on their next poll tick — sandboxEvents.ts.
+    // A snapshot's row went in with that commit: POST /:id/snapshot waiting on
+    // it here need not insert it again (snapshotRecorded.ts).
+    if (snapshotRow && finalizedRow) noteSnapshotRecorded(body.commandId);
     notifyCommand(body.commandId, finalizedRow);
     const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
     // flags.exec_route_prime: a report that moved the sandbox off running drops
