@@ -225,12 +225,13 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   const body = checkSettings(app ? { ...settings, source: from } : { slug, port, ...settings, source: from }, (k) => written(FLAG[k] ?? k));
   if (settings.volumes) settings.volumes = (body as Record<string, unknown>).volumes = await keptMounts(ctx, settings.volumes as Mounts, written('volume'));
   const { edit, names } = app ? changesTo(app, settings) : { edit: {}, names: [] };
-  const moved = !args.static && app?.source?.kind === 'source' && (app.source.dockerfile ?? 'Dockerfile') !== (args.dockerfile ?? 'Dockerfile');
+  // One that is named and one that is not differ even when both are `Dockerfile`: only the second may be missing.
+  const moved = !args.static && app?.source?.kind === 'source' && (app.source.dockerfile ?? null) !== (args.dockerfile ?? null);
   const said = moved ? [...names, 'dockerfile'] : names;
   if (said.length) note(ctx, paint.yellow('•') + ` this deploy also changes ${said.join(', ')}`);
 
   if (dockerfile === null) note(ctx, paint.yellow('•') + ' no Dockerfile here: Railpack builds the folder from what it finds in it');
-  const site = args.static ? await packStatic(dir) : null, packed = site ?? await pack(dir);
+  const site = args.static ? await packStatic(dir) : null, packed = site ?? await pack(dir, (files) => { if (dockerfile !== null) mustBeSent(files, args.dockerfile); });
   if (packed.left.length) note(ctx, paint.yellow('•') + ` left out ${packed.left.join(', ')}; ${site ? `env files and ${APP_FILE} are never served` : 'set them with --secret or `pt app env`'}`);
   if (site?.links.length) note(ctx, paint.yellow('•') + ` left out ${site.links.join(', ')}; links are not served, copy the file in instead`);
   const upload = async () => {

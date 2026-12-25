@@ -1,9 +1,9 @@
 // `pt app deploy .`: what of a folder is sent, and what its Dockerfile says about it.
 import { spawn } from 'node:child_process';
-import { constants, existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
+import { constants, lstatSync, readFileSync, statSync } from 'node:fs';
 import { mkdtemp, open, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, join, posix, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { CliError } from '../context';
@@ -32,12 +32,21 @@ export function mustBeFolder(dir: string): void {
 
 /** The Dockerfile's text, or null: with none, and none named, Railpack plans the build. `at`: where platinum.toml names it. */
 export function dockerfileOf(dir: string, file?: string, at = ''): string | null {
-  const path = join(dir, file ?? 'Dockerfile');
-  if (!existsSync(path)) {
+  const name = file ?? 'Dockerfile', path = join(dir, name);
+  if (!lstatSync(path, { throwIfNoEntry: false })) {
     if (file === undefined) return null;
     throw new CliError(`${at || '--'}dockerfile names a file that is not in the folder`, 'name one that is, or leave it out to deploy without a Dockerfile');
   }
+  // It is there, and no Dockerfile: not a folder without one.
+  const what = statSync(path, { throwIfNoEntry: false });
+  if (!what?.isFile()) throw new CliError(`${name} is ${what?.isDirectory() ? 'a folder' : what ? 'no regular file' : 'a link to nothing'}, not a Dockerfile`, 'rename it, or name another file with --dockerfile');
   return readFileSync(path, 'utf8');
+}
+
+/** The Dockerfile must be among the files that are sent: without it something else would build the folder, or nothing. */
+export function mustBeSent(files: string[], file = 'Dockerfile'): void {
+  const name = posix.normalize(file);
+  if (!files.includes(name)) throw new CliError(`${name} is in the folder but not among the files that are sent`, 'git ignores it, or spells its name another way: `git check-ignore -v` says which rule. Take it out of .gitignore');
 }
 
 /** The port of the last EXPOSE that is a number (`3000`, `3000/tcp`, the first of `3000-3010`). In range or not is for the check of what is sent. */
@@ -87,9 +96,10 @@ export async function filesOf(dir: string): Promise<{ files: string[]; left: str
 }
 
 /** The folder as the .tar.gz a build reads. */
-export async function pack(dir: string): Promise<{ bytes: Buffer; files: number; left: string[] }> {
+export async function pack(dir: string, check: (files: string[]) => void = () => {}): Promise<{ bytes: Buffer; files: number; left: string[] }> {
   const { files, left } = await filesOf(dir);
   if (!files.length) throw new CliError(`there is nothing to deploy in ${resolve(dir)}`);
+  check(files);
   const tmp = await mkdtemp(join(tmpdir(), 'pt-app-'));
   try {
     const out = join(tmp, 'context.tar.gz');
