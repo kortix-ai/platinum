@@ -5,8 +5,9 @@ With the target's operator key, it reads the switch's row in /internal/admin/con
 default) and the process's own platinum_db_stall_overflow_enabled and platinum_db_stall_overflow_max from
 /metrics: the gauge must match the switch within one config refresh, and the cap must be 4. Off production,
 it then turns the switch on (the undo is made before the PUT and runs pass or fail), waits for the gauge to say
-1, sends a burst of request reads that must all answer 200, puts the switch back and waits for the gauge to
-follow. On production it never changes the switch. Without the operator key, it sends the burst as-is.
+1, sends a burst of request reads that must all answer 200, puts the switch back (three tries, backing off) and waits
+for the gauge to follow. On production it never changes the switch. Without the operator key it fails: nothing it
+asserts can be read without it, and a burst of reads would pass on an API that has no switch at all.
 
 A real stall is not induced here: it is per connection and provider-side, and blocking the lane's request pool
 would stall every concurrent check. apps/api/src/db/acquireDeadline.overflow.int.test.ts blocks a real
@@ -25,6 +26,7 @@ KEY = "db.stall_overflow"
 CAP = 4              # STALL_OVERFLOW_DB_MAX (apps/api/src/db/poolSize.ts)
 SETTLE_S = 60        # app_config refreshes every 20 s on every control-plane node
 BURST = 16
+RESTORE_TRIES = 3
 
 
 def _admin(ctx):
@@ -62,7 +64,7 @@ def _gauges(ctx, admin):
         raise Fail(f"GET /metrics -> {code}")
     en = re.search(r"^platinum_db_stall_overflow_enabled (\d+)$", text, re.M)
     cap = re.search(r"^platinum_db_stall_overflow_max (\d+)$", text, re.M)
-    ov = re.search(r'^platinum_db_acquire_statements_total\{outcome="overflowed"\} (\d+)$', text, re.M)
+    ov = re.search(r'^platinum_db_acquire_statements_total\{pool="request",outcome="overflowed"\} (\d+)$', text, re.M)
     if not (en and cap and ov):
         raise Fail("/metrics has no platinum_db_stall_overflow_enabled / _max / acquire_statements_total samples")
     return int(en.group(1)), int(cap.group(1)), int(ov.group(1))
@@ -102,8 +104,8 @@ def stall_overflow_switch(ctx):
     connections; with it on (off production), request reads all answer, and it goes back as it was."""
     admin = _admin(ctx)
     if not admin:
-        ctx.metric("burst_max_ms", round(_burst(ctx)))
-        return
+        raise Fail("no operator credential for this target (meta.admin_key_file): the switch, its gauge and its cap "
+                   "cannot be read, and request reads alone pass on an API without the switch")
     row = _config_row(ctx, admin)
     if row.get("type") != "boolean" or row.get("default") is not False:
         raise Fail(f"{KEY}: type {row.get('type')!r}, default {row.get('default')!r}; wanted a boolean, off by default")
@@ -115,13 +117,24 @@ def stall_overflow_switch(ctx):
     stored = row.get("value") if row.get("source") == "db" else None
 
     def undo():
-        if stored is None:
-            c2, b2, _ = ctx.req("DELETE", f"/internal/admin/config/{KEY}", timeout=30, retry_503=False, headers=_as(admin))
-        else:
-            c2, b2, _ = ctx.req("PUT", f"/internal/admin/config/{KEY}", {"value": stored}, timeout=30,
-                                retry_503=False, headers=_as(admin))
-        if c2 != 200:
-            raise Fail(f"restoring {KEY} -> {c2}: {str(b2)[:160]}")
+        last = None
+        for attempt in range(RESTORE_TRIES):
+            if attempt:
+                time.sleep(2 ** attempt)
+            try:
+                if stored is None:
+                    c2, b2, _ = ctx.req("DELETE", f"/internal/admin/config/{KEY}", timeout=30, retry_503=False,
+                                        headers=_as(admin))
+                else:
+                    c2, b2, _ = ctx.req("PUT", f"/internal/admin/config/{KEY}", {"value": stored}, timeout=30,
+                                        retry_503=False, headers=_as(admin))
+            except Exception as e:  # a dropped connection is retried like a refusal
+                c2, b2 = None, e
+            if c2 == 200:
+                return
+            last = f"{c2}: {str(b2)[:160]}"
+        raise Fail(f"restoring {KEY} failed {RESTORE_TRIES} times (last {last}); put it back by hand: "
+                   f"DELETE /internal/admin/config/{KEY}")
 
     try:
         code, b, _ = ctx.req("PUT", f"/internal/admin/config/{KEY}", {"value": True}, timeout=30, retry_503=False,

@@ -37,7 +37,7 @@ class FakeApi:
                 return 200, b"aec_hosts_total 2\n", 5
             text = (f"platinum_db_stall_overflow_enabled {int(self.applied)}\n"
                     f"platinum_db_stall_overflow_max 4\n"
-                    'platinum_db_acquire_statements_total{outcome="overflowed"} 0\n')
+                    'platinum_db_acquire_statements_total{pool="request",outcome="overflowed"} 0\n')
             return 200, text.encode(), 5
         if path == f"/internal/admin/config/{m.KEY}":
             if method == "PUT":
@@ -108,12 +108,43 @@ class StallOverflowSwitch(unittest.TestCase):
         self.assertFalse([c for c in api.calls if c[0] in ("PUT", "DELETE")])
         self.assertTrue(api.stored)
 
-    def test_without_the_operator_key_the_burst_runs_as_is(self):
+    def test_without_the_operator_key_it_fails_and_sends_nothing(self):
         api = FakeApi()
-        ctx = ctx_for(self, api, admin=False)
+        with self.assertRaises(Fail):
+            m.stall_overflow_switch(ctx_for(self, api, admin=False))
+        self.assertEqual(api.calls, [])
+
+    def test_a_refused_restore_is_retried(self):
+        api = FakeApi()
+        real = api.req
+        fails = [2]
+
+        def flaky(method, path, *a, **k):
+            if method == "DELETE" and fails[0] > 0:
+                fails[0] -= 1
+                api.calls.append((method, path, None))
+                return 503, {"error": "busy"}, 5
+            return real(method, path, *a, **k)
+        ctx = ctx_for(self, api)
+        ctx.req = flaky
         m.stall_overflow_switch(ctx)
-        self.assertEqual({c[1] for c in api.calls}, {"/v1/sandboxes?limit=1"})
-        self.assertIn("burst_max_ms", ctx.metrics)
+        self.assertEqual([c[0] for c in api.calls if c[1] == f"/internal/admin/config/{m.KEY}"],
+                         ["PUT", "DELETE", "DELETE", "DELETE"])
+        self.assertIsNone(api.stored)
+
+    def test_a_restore_refused_every_time_fails_naming_the_undo(self):
+        api = FakeApi()
+        real = api.req
+
+        def refuse_delete(method, path, *a, **k):
+            if method == "DELETE":
+                return 503, {"error": "busy"}, 5
+            return real(method, path, *a, **k)
+        ctx = ctx_for(self, api)
+        ctx.req = refuse_delete
+        with self.assertRaises(Fail) as e:
+            m.stall_overflow_switch(ctx)
+        self.assertIn("put it back by hand", str(e.exception))
 
 
 if __name__ == "__main__":

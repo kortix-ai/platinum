@@ -128,15 +128,14 @@ describe('control-plane connection budget', () => {
   test('one colour is request + control + every dedicated client', () => {
     // request 8 + control 8 + settlement 1 + blockers 1 + sweep 4 + status 2 +
     // billing 2 + admin 1 + prewarm 1 + catalog 6 + usage 2 + spend guard 1 +
-    // retention 1 + vol loops 2 + live poll 2 + background 4 + stall overflow 4 = 50.
-    // 34 = 30 + the stall overflow's 4 (STALL_OVERFLOW_DB_MAX, db.stall_overflow): counted whether or not the switch is on.
-    expect(controlPlaneFixedDbMax({})).toBe(34);
-    expect(controlPlaneDbConnections({})).toBe(50);
+    // retention 1 + vol loops 2 + live poll 2 + background 4 = 46.
+    expect(controlPlaneFixedDbMax({})).toBe(30);
+    expect(controlPlaneDbConnections({})).toBe(46);
   });
 
   test('it follows the environment the pools follow', () => {
-    expect(controlPlaneDbConnections({ PT_DB_POOL_MAX: '16', PT_DB_POOL_CONTROL_MAX: '4' })).toBe(16 + 4 + 34);
-    expect(controlPlaneDbConnections({ PT_DB_CATALOG_MAX: '0' })).toBe(44);
-    expect(controlPlaneDbConnections({ PT_DB_POOL_MAX: 'nonsense' })).toBe(50);
+    expect(controlPlaneDbConnections({ PT_DB_POOL_MAX: '16', PT_DB_POOL_CONTROL_MAX: '4' })).toBe(16 + 4 + 30);
+    expect(controlPlaneDbConnections({ PT_DB_CATALOG_MAX: '0' })).toBe(40);
+    expect(controlPlaneDbConnections({ PT_DB_POOL_MAX: 'nonsense' })).toBe(46);
   });
 });

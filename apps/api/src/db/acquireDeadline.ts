@@ -39,33 +39,78 @@
 // its own with this same deadline: if it answers nothing either, the statement
 // fails 53300 exactly as before. Rule 1 and statements already sent are
 // unchanged, and nothing outside a request is ever routed.
+//
+// RECOVERY PROBE. The stall ends when the pool answers something. With every
+// request statement routed away (or refused) and its queued ones expiring, a
+// pool whose connections hang on connect (prod: 5.1 s) may be sent nothing it
+// could answer, and the routing would never end. So while the overflow is on
+// and this pool is stalled, it sends ONE `SELECT 1` of its own per deadline,
+// from outside any request: unsent after the deadline it is withdrawn, never
+// counted as a request statement, and its answer ends the stall. The overflow
+// pool probes itself the same way (probe: true), so an overflow whose first
+// connect hung does not refuse forever either.
 import { requestScope } from './backgroundStatements';
 
-export const acquireStats = { shed: 0, expired: 0, overflowed: 0 };
+/** Request statements a pool's acquire deadline refused unsent at a stall (shed), expired unsent (expired), or sent to
+ *  the overflow (overflowed); probes are the recovery SELECT 1s it sent of its own (none of them a request's). */
+export type AcquireCounters = { shed: number; expired: number; overflowed: number; probes: number };
+/** The request pool's (and any pool wrapped without counters of its own). */
+export const acquireStats: AcquireCounters = { shed: 0, expired: 0, overflowed: 0, probes: 0 };
+/** The stall overflow pool's own: its refusals are not the request pool's. */
+export const overflowAcquireStats: AcquireCounters = { shed: 0, expired: 0, overflowed: 0, probes: 0 };
+/** Connections the stall overflow pool may open (db/client.ts stallOverflowClient). Not in the boot budget
+ *  (db/poolSize.ts): it opens only when the database reports the room for it (db/stallOverflowRoom.ts). */
+export const STALL_OVERFLOW_DB_MAX = 4;
 
 /**
- * /metrics lines for the acquire deadline and the stall overflow (server.ts). The counters are
- * this process's, across every client wrapped here: shed = refused unsent at a stall, expired =
- * unsent past the deadline, overflowed = routed to the overflow pool (db.stall_overflow).
+ * /metrics lines for the acquire deadline and the stall overflow (server.ts): this process's counters, the request
+ * pool's and the overflow pool's apart, plus the overflow's refusals for want of room on the database.
  */
-export function acquireMetricsLines(overflowEnabled: boolean, overflowMax: number): string[] {
+export function acquireMetricsLines(overflowEnabled: boolean, overflowMax: number, noRoom = 0): string[] {
+  const rows = (pool: string, c: AcquireCounters) => [
+    `platinum_db_acquire_statements_total{pool="${pool}",outcome="shed"} ${c.shed}`,
+    `platinum_db_acquire_statements_total{pool="${pool}",outcome="expired"} ${c.expired}`,
+    ...(pool === 'request' ? [`platinum_db_acquire_statements_total{pool="${pool}",outcome="overflowed"} ${c.overflowed}`] : []),
+  ];
   return [
     `# HELP platinum_db_stall_overflow_enabled 1 when db.stall_overflow sends new request statements to the overflow pool while the request pool is stalled (db/acquireDeadline.ts), as this process applied it.`,
     `# TYPE platinum_db_stall_overflow_enabled gauge`,
     `platinum_db_stall_overflow_enabled ${overflowEnabled ? 1 : 0}`,
-    `# HELP platinum_db_stall_overflow_max Connections the stall overflow pool may open (STALL_OVERFLOW_DB_MAX, counted in the connection budget whether or not it is on).`,
+    `# HELP platinum_db_stall_overflow_max Connections the stall overflow pool may open (STALL_OVERFLOW_DB_MAX); it opens them only when the database reports room (db/stallOverflowRoom.ts).`,
     `# TYPE platinum_db_stall_overflow_max gauge`,
     `platinum_db_stall_overflow_max ${overflowMax}`,
-    `# HELP platinum_db_acquire_statements_total Request statements the acquire deadline refused unsent at a stall (shed), expired unsent past the deadline (expired) or routed to the stall overflow pool (overflowed).`,
+    `# HELP platinum_db_acquire_statements_total Request statements the acquire deadline refused unsent at a stall (shed), expired unsent past the deadline (expired) or sent to the stall overflow (overflowed), by pool: request = the request pool, overflow = the overflow pool's own refusals.`,
     `# TYPE platinum_db_acquire_statements_total counter`,
-    `platinum_db_acquire_statements_total{outcome="shed"} ${acquireStats.shed}`,
-    `platinum_db_acquire_statements_total{outcome="expired"} ${acquireStats.expired}`,
-    `platinum_db_acquire_statements_total{outcome="overflowed"} ${acquireStats.overflowed}`,
+    ...rows('request', acquireStats),
+    ...rows('overflow', overflowAcquireStats),
+    `# HELP platinum_db_stall_overflow_no_room_total Request statements refused 53300 at a stall because the database's last reading showed too few free connections for the overflow.`,
+    `# TYPE platinum_db_stall_overflow_no_room_total counter`,
+    `platinum_db_stall_overflow_no_room_total ${noRoom}`,
+    `# HELP platinum_db_stall_probes_total Recovery SELECT 1s a stalled pool sent of its own, from outside any request, at most one per deadline.`,
+    `# TYPE platinum_db_stall_probes_total counter`,
+    `platinum_db_stall_probes_total{pool="request"} ${acquireStats.probes}`,
+    `platinum_db_stall_probes_total{pool="overflow"} ${overflowAcquireStats.probes}`,
   ];
 }
 
-/** Where a request statement goes while this pool is stalled: the overflow client, or null to fail it as before. */
-export type StallOverflow = { client: () => any | null };
+/** Where a request statement goes while this pool is stalled. enabled: the switch (no client is made when it is
+ *  off); client: the overflow, or null to fail the statement as before (e.g. no room on the database). */
+export type StallOverflow = { enabled: () => boolean; client: () => any | null };
+export type AcquireOptions = {
+  /** Route new request statements here while stalled (the request pool). */
+  overflow?: StallOverflow;
+  /** Send the recovery SELECT 1 while stalled even without an overflow (the overflow pool itself). */
+  probe?: boolean;
+  /** Counters to keep; acquireStats by default. */
+  stats?: AcquireCounters;
+};
+
+/** A tagged-template call (sql`...`): a statement. Any other call of the client builds a helper (sql(rows),
+ *  sql('name')), which holds no connection, so it is never routed or counted. */
+function isStatementCall(args: unknown[]): boolean {
+  const a = args[0] as { raw?: unknown } | undefined;
+  return Array.isArray(a) && Array.isArray(a.raw);
+}
 
 export class PoolStalledError extends Error {
   code = '53300';
@@ -76,7 +121,9 @@ export class PoolStalledError extends Error {
 
 type Waiter = { q: any; at: number };
 
-export function withAcquireDeadline<T extends object>(client: T, ms: number, now: () => number = Date.now, overflow?: StallOverflow): T {
+export function withAcquireDeadline<T extends object>(client: T, ms: number, now: () => number = Date.now, opts: AcquireOptions = {}): T {
+  const overflow = opts.overflow;
+  const stats = opts.stats ?? acquireStats;
   const waiting = new Set<Waiter>();
   let answeredAt = now();
   // A statement failed for waiting past the deadline since the last answer.
@@ -88,16 +135,39 @@ export function withAcquireDeadline<T extends object>(client: T, ms: number, now
     for (const w of waiting) if (!w.q.active && t - w.at >= ms) return true;
     return false;
   };
+  // The recovery probe: while stalled, one SELECT 1 per deadline on this pool itself, from outside any request.
+  let probedAt = -Infinity;
+  const probing = (): boolean => opts.probe === true || (overflow !== undefined && overflow.enabled());
+  const probe = (): void => {
+    const t = now();
+    if (!probing() || t - probedAt < ms) return;
+    probedAt = t;
+    let q: any;
+    try { q = requestScope.exit(() => (client as any)`SELECT 1`); } catch { return; }
+    if (!q || typeof q.then !== 'function') return;
+    stats.probes++;
+    let done = false;
+    // Only a row is an answer: a connect error or a timeout of ours says nothing about the pool answering.
+    q.then(() => { done = true; answeredAt = now(); expiredSinceAnswer = false; }, () => { done = true; });
+    const timer = setTimeout(() => {
+      // Still in the pool's queue: withdrawn, so a stall that lasts never piles probes up in it.
+      if (!done && !q.state && !q.active) { try { q.cancel(); } catch { /* it left the queue meanwhile */ } }
+    }, ms);
+    (timer as any).unref?.();
+  };
   // A request statement while this pool is stalled: the overflow client when one is on, else null (refused below).
-  const overflowFor = (): any | null => {
-    if (!overflow || requestScope.getStore() !== true || !stalled()) return null;
+  const overflowFor = (args?: unknown[]): any | null => {
+    if (!overflow || requestScope.getStore() !== true || (args && !isStatementCall(args)) || !stalled()) return null;
+    if (!overflow.enabled()) return null;
+    probe();
     let o: any = null;
     try { o = overflow.client(); } catch { o = null; }
-    if (o) acquireStats.overflowed++;
+    if (o) stats.overflowed++;
     return o;
   };
   const refuse = (q: any): any => {
-    acquireStats.shed++;
+    probe();
+    stats.shed++;
     // Marked executed so awaiting it never sends it.
     q.executed = true;
     q.reject(new PoolStalledError(ms));
@@ -126,7 +196,7 @@ export function withAcquireDeadline<T extends object>(client: T, ms: number, now
       timer = setTimeout(() => {
         // Still in the pool's queue (no connection took it): never sent.
         if (!settled && q.executed && !q.state && !q.active) {
-          acquireStats.expired++;
+          stats.expired++;
           expiredSinceAnswer = true;
           q.reject(new PoolStalledError(ms));
           try { q.cancel(); } catch { /* it left the queue meanwhile */ }
@@ -139,7 +209,7 @@ export function withAcquireDeadline<T extends object>(client: T, ms: number, now
   return new Proxy(client, {
     apply(target, thisArg, args) {
       // Decided before the statement exists: one routed to the overflow is never created on this pool.
-      const o = overflowFor();
+      const o = overflowFor(args);
       if (o) return Reflect.apply(o, thisArg, args);
       return watch(Reflect.apply(target as any, thisArg, args));
     },
@@ -159,7 +229,8 @@ export function withAcquireDeadline<T extends object>(client: T, ms: number, now
             // The whole transaction on the overflow's one connection, or refused as before.
             const o = overflowFor();
             if (o) return o.begin(...args);
-            acquireStats.shed++;
+            probe();
+            stats.shed++;
             return Promise.reject(new PoolStalledError(ms));
           }
           // A transaction waits for a connection of its own: one not granted
@@ -179,7 +250,7 @@ export function withAcquireDeadline<T extends object>(client: T, ms: number, now
               if (started) return;
               expired = true;
               expiredSinceAnswer = true;
-              acquireStats.expired++;
+              stats.expired++;
               p.catch(() => { /* answered already */ });
               reject(new PoolStalledError(ms));
             }, ms);

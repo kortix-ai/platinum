@@ -2,26 +2,73 @@
 // slow statement, the shape of prod's stalls (EU 2026-12-25 10:50:03: the request pool's SELECT 1 took 5,556 ms
 // while a fresh client answered in 131 ms). A request statement queued behind it expires and is never sent; the
 // next one goes to a fresh connection and answers inside the deadline; nothing is written twice.
+// The expire-only stall (prod: a 5.1 s connect hang): a pool behind a front that accepts connections and never answers
+// them. Every queued statement expires and nothing could ever answer; the pool's own recovery probe ends the routing
+// once its connections come up again. The overflow probes itself the same way when its own connect hangs.
+import net from 'node:net';
 import { afterAll, beforeAll, expect } from 'bun:test';
 import postgres from 'postgres';
 import { dbTest } from '../test/integration';
 import { url } from './client';
 import { requestScope } from './backgroundStatements';
-import { PoolStalledError, withAcquireDeadline } from './acquireDeadline';
+import { PoolStalledError, withAcquireDeadline, type AcquireCounters } from './acquireDeadline';
+import { ROOM_SQL, freeConnections, roomFromRow } from './stallOverflowRoom';
 
 const DEADLINE = 300;
 const opts = { connect_timeout: 5, idle_timeout: 5, onnotice: () => {} };
 const admin = postgres(url, { max: 1, ...opts });
 const overflowRaw = postgres(url, { max: 2, ...opts });
-const overflow: any = withAcquireDeadline(overflowRaw, DEADLINE);
+const overflow: any = withAcquireDeadline(overflowRaw, DEADLINE, Date.now, { probe: true });
 const T = 'stall_overflow_probe_int';
 const inRequest = <T>(fn: () => Promise<T>): Promise<T> => requestScope.run(true, fn);
 const ends: Array<{ end: (o: { timeout: number }) => Promise<void> }> = [admin, overflowRaw];
+const fronts: Array<{ close: () => void }> = [];
 /** A FRESH one-connection pool: statements sent while its connection opens wait unsent, the queue a stall builds. */
 function stallingPool(overflowOn: () => boolean) {
   const raw = postgres(url, { max: 1, ...opts });
   ends.push(raw);
-  return withAcquireDeadline(raw, DEADLINE, Date.now, { client: () => (overflowOn() ? overflow : null) }) as any;
+  return withAcquireDeadline(raw, DEADLINE, Date.now, { overflow: { enabled: overflowOn, client: () => overflow } }) as any;
+}
+
+/** A front for the database that accepts connections and answers none of them (a hung connect, the 5.1 s on prod)
+ *  until released; from then on each NEW connection is passed through. Held ones stay hung until their client gives up. */
+async function hangingFront() {
+  const target = new URL(url);
+  let hang = true;
+  const held = new Set<net.Socket>();
+  const server = net.createServer((c) => {
+    c.on('error', () => {});
+    if (hang) { held.add(c); c.on('close', () => held.delete(c)); return; }
+    const up = net.connect(Number(target.port || 5432), target.hostname);
+    up.on('error', () => c.destroy());
+    c.on('close', () => up.destroy());
+    up.on('close', () => c.destroy());
+    c.pipe(up); up.pipe(c);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const front = { port: (server.address() as net.AddressInfo).port, release: () => { hang = false; },
+    close: () => { for (const s of held) s.destroy(); server.close(); } };
+  fronts.push(front);
+  return front;
+}
+/** A pool reached through a hanging front: its connect hangs and times out after 1 s, then it tries again. */
+function poolBehind(port: number, app: string, max = 1) {
+  const raw = postgres(url, { ...opts, host: '127.0.0.1', port, max, connect_timeout: 1, connection: { application_name: app } as any });
+  ends.push(raw);
+  return raw;
+}
+const appOf = async (sql: any): Promise<string> => (await inRequest(async () => sql`SELECT current_setting('application_name') AS app`))[0].app;
+/** Request statements every 100 ms until one answers from `app`; the ms it took, or null after `withinMs`. A pool
+ *  whose connects failed waits out postgres.js's reconnect backoff first ((0.5-1) x min(3^failures / 100, 20) s), so the
+ *  bound is that cap and not the 0.4 s it takes when only one connect failed. */
+const RECOVERY_BOUND_MS = 25_000;
+async function untilAnsweredBy(sql: any, app: string, withinMs: number): Promise<number | null> {
+  const t0 = Date.now();
+  while (Date.now() - t0 < withinMs) {
+    try { if (await appOf(sql) === app) return Date.now() - t0; } catch { /* refused or expired: still stalled */ }
+    await Bun.sleep(100);
+  }
+  return null;
 }
 
 beforeAll(async () => {
@@ -29,6 +76,7 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   try { await admin.unsafe(`DROP TABLE IF EXISTS ${T}`); } catch { /* no DB */ }
+  for (const f of fronts) f.close();
   for (const c of ends) await c.end({ timeout: 2 });
 });
 
@@ -77,3 +125,63 @@ dbTest('with the overflow off the same stall fails the request 53300 at once, as
   expect(Date.now() - t0).toBeLessThan(100);
   expect(await slow).toBe('slow');
 }, 20_000);
+
+dbTest('EXPIRE-ONLY STALL: a pool whose connect hangs answers nothing; requests go to the overflow until its own probe answers', async () => {
+  const front = await hangingFront();
+  const stats: AcquireCounters = { shed: 0, expired: 0, overflowed: 0, probes: 0 };
+  const sql: any = withAcquireDeadline(poolBehind(front.port, 'stall-int-main'), DEADLINE, Date.now,
+    { overflow: { enabled: () => true, client: () => overflow }, stats });
+  // The pool's connection hangs on connect: the statement waits unsent and expires; nothing has answered since.
+  const queued = await inRequest(async () => sql`SELECT 'queued'`).catch((e) => e);
+  expect(queued).toBeInstanceOf(PoolStalledError);
+  expect(stats.expired).toBe(1);
+  // Users are served by the overflow inside the deadline, and written once.
+  const t0 = Date.now();
+  await inRequest(async () => sql.unsafe(`INSERT INTO ${T} VALUES (10)`));
+  expect(Date.now() - t0).toBeLessThan(DEADLINE);
+  expect(await appOf(sql)).not.toBe('stall-int-main');
+  // Still hung: no answer, so the routing goes on (a probe went out, nothing answered it).
+  await Bun.sleep(DEADLINE + 50);
+  expect(await appOf(sql)).not.toBe('stall-int-main');
+  expect(stats.probes).toBeGreaterThanOrEqual(1);
+  // The database is reachable again: the next probe's fresh connection answers, and requests are the pool's again.
+  front.release();
+  const tookMs = await untilAnsweredBy(sql, 'stall-int-main', RECOVERY_BOUND_MS);
+  expect(tookMs).not.toBeNull();
+  // At most one probe per deadline the whole time.
+  const elapsed = Date.now() - t0;
+  expect(stats.probes).toBeLessThanOrEqual(Math.ceil(elapsed / DEADLINE) + 1);
+  const rows = await admin.unsafe(`SELECT id FROM ${T} WHERE id >= 10 ORDER BY id`);
+  expect(rows.map((r: any) => r.id)).toEqual([10]);
+}, 45_000);
+
+dbTest('OVERFLOW ALSO STALLS: refused 53300 fast while its connect hangs, served again once it comes up (it probes itself)', async () => {
+  const mainFront = await hangingFront();
+  const overFront = await hangingFront();
+  const overStats: AcquireCounters = { shed: 0, expired: 0, overflowed: 0, probes: 0 };
+  const hungOverflow = withAcquireDeadline(poolBehind(overFront.port, 'stall-int-over', 2), DEADLINE, Date.now, { probe: true, stats: overStats });
+  const sql: any = withAcquireDeadline(poolBehind(mainFront.port, 'stall-int-main2'), DEADLINE, Date.now,
+    { overflow: { enabled: () => true, client: () => hungOverflow } });
+  expect(await inRequest(async () => sql`SELECT 'queued'`).catch((e) => e)).toBeInstanceOf(PoolStalledError);
+  // Routed to the overflow, whose connect hangs too: expires at its deadline.
+  expect(await inRequest(async () => sql`SELECT 'on overflow'`).catch((e) => e)).toBeInstanceOf(PoolStalledError);
+  expect(overStats.expired).toBe(1);
+  // Now the overflow is stalled as well: refused at once, never sent.
+  const t0 = Date.now();
+  expect(await inRequest(async () => sql`SELECT 'refused'`).catch((e) => e)).toBeInstanceOf(PoolStalledError);
+  expect(Date.now() - t0).toBeLessThan(100);
+  expect(overStats.shed).toBeGreaterThanOrEqual(1);
+  expect(overStats.probes).toBeGreaterThanOrEqual(1);
+  // The overflow's database comes back (the pool's does not): its probe answers and requests are served there.
+  overFront.release();
+  expect(await untilAnsweredBy(sql, 'stall-int-over', RECOVERY_BOUND_MS)).not.toBeNull();
+}, 45_000);
+
+dbTest('the room reading: max_connections, the reserved slots and the backends in use, from a real server', async () => {
+  const room = roomFromRow((await admin.unsafe(ROOM_SQL))[0]);
+  expect(room).not.toBeNull();
+  expect(room!.max).toBeGreaterThan(0);
+  expect(room!.reserved).toBeGreaterThanOrEqual(0);
+  expect(room!.used).toBeGreaterThanOrEqual(1); // this connection at least
+  expect(freeConnections(room!)).toBeLessThan(room!.max);
+});

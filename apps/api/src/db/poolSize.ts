@@ -153,14 +153,6 @@ export const REQUEST_SETTLEMENT_DB_MAX = 1;
  */
 export const BLOCKERS_DB_MAX = 1;
 
-/**
- * Connections of the request pool's stall overflow (db/client.ts stallOverflowClient, db.stall_overflow): fresh
- * connections a NEW request statement takes while the request pool is stalled (db/acquireDeadline.ts). Opened only
- * while the switch is on and a stall is under way, closed after 5 s idle. Counted in the server budget like the
- * others, whether or not the switch is on: the clamp is decided at boot, the switch at every config refresh.
- */
-export const STALL_OVERFLOW_DB_MAX = 4;
-
 function envPositiveInt(raw: string | undefined, fallback: number): number {
   const n = parseInt(raw ?? '', 10);
   return Number.isFinite(n) && n > 0 ? n : fallback;
@@ -170,8 +162,7 @@ function envPositiveInt(raw: string | undefined, fallback: number): number {
  * Every connection one control-plane process opens OUTSIDE its request pool
  * and control pool: the dedicated clients it owns (request settlement, blocker
  * inspector, sweep, status, billing read, admin read, prewarm, catalog, usage
- * read, spend guard, retention, volume reapers, live relay, background lane,
- * stall overflow).
+ * read, spend guard, retention, volume reapers, live relay, background lane).
  *
  * Derived from the same constants db/client.ts uses to clamp its pool, so the
  * server budget and the alert threshold cannot disagree when a pool is added.
@@ -180,7 +171,7 @@ export function controlPlaneFixedDbMax(env: Record<string, string | undefined> =
   return REQUEST_SETTLEMENT_DB_MAX + BLOCKERS_DB_MAX + SWEEP_DB_MAX + STATUS_DB_MAX
     + BILLING_READ_DB_MAX + ADMIN_READ_DB_MAX + PREWARM_READ_DB_MAX + catalogDbMax(env)
     + USAGE_READ_DB_MAX + SPEND_GUARD_DB_MAX + RETENTION_DB_MAX + VOL_LOOP_DB_MAX
-    + LIVE_POLL_DB_MAX + BACKGROUND_DB_MAX + STALL_OVERFLOW_DB_MAX;
+    + LIVE_POLL_DB_MAX + BACKGROUND_DB_MAX;
 }
 
 /**

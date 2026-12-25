@@ -171,6 +171,22 @@ export function dbConnLeakThreshold(env: Record<string, string | undefined> = pr
   return 2 * controlPlaneDbConnections(env) + 2;
 }
 
+/**
+ * Connections the database keeps from our control plane even at a leak: the provider's own processes hold 16 at rest
+ * (the ourDbConns note), 3 are reserved for superusers, and 6 are left to act on the page before the server refuses.
+ */
+export const DB_CONN_LEAK_MARGIN = 25;
+
+/**
+ * The db_conn_leak threshold this run uses: dbConnLeakThreshold, capped at the database's max_connections less
+ * DB_CONN_LEAK_MARGIN. Uncapped it was unreachable: with prod's PT_DB_POOL_MAX=24 one colour is 62 connections and
+ * the threshold 2 x 62 + 2 = 126, past EU's max_connections of 100, so a leak exhausted the server before it paged.
+ * maxConnections 0 (not read) leaves the budget's threshold as it was.
+ */
+export function dbConnLeakAt(fromBudget: number, maxConnections: number): number {
+  return maxConnections > DB_CONN_LEAK_MARGIN ? Math.min(fromBudget, maxConnections - DB_CONN_LEAK_MARGIN) : fromBudget;
+}
+
 export function readConfig(env: Record<string, string | undefined> = process.env): Config {
   const num = (k: string, d: number) => {
     const v = Number(env[k]);
@@ -395,6 +411,8 @@ export interface Metrics {
   failedCommands: number;
   fullHosts: number;
   ourDbConns: number;
+  /** The database's max_connections, read with ourDbConns (0 = not read): caps the db_conn_leak threshold. */
+  dbMaxConns: number;
   // Added after the 2026-07-21 archive storm (invisible for 90 min):
   hostErrorSpike: number;   // max error host_events on ANY single host in 5 min
   cordonedOrDiskCrit: number; // hosts CORDONED (disk is now its own metric below)
@@ -1352,7 +1370,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // swap. That is a real, actionable signal; the provider's 16 is a constant
     // we cannot do anything about.
     ['ourDbConns', sql`
-      SELECT count(*)::int AS n FROM pg_stat_activity
+      SELECT count(*)::int AS n, current_setting('max_connections')::int AS max FROM pg_stat_activity
        WHERE application_name LIKE 'platinum-cp-%'`],
     // RUNNING sandboxes with no recent off-host copy. The one check here that
     // measures an OUTCOME instead of a mechanism — see BACKUP_STALE_MIN for the
@@ -2324,7 +2342,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, unreachableReadyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volOrgsUnmeasured: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, chStuckExitsLong: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0, runnerQueueStuck: 0, runnerSpawnFailed: 0, runnerVmsLeaked: 0, runnerWebhookSilentSec: 0, runnerControllerAgeSec: 0, runnerQueueP90Sec: 0, runnerOrgsAtCap: 0 };
+  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, dbMaxConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, unreachableReadyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volOrgsUnmeasured: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, chStuckExitsLong: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0, runnerQueueStuck: 0, runnerSpawnFailed: 0, runnerVmsLeaked: 0, runnerWebhookSilentSec: 0, runnerControllerAgeSec: 0, runnerQueueP90Sec: 0, runnerOrgsAtCap: 0 };
   let diskDet = '';
   let guestEvidence: GuestProbeEvidence[] | undefined;
   let denialEvidence: DenialEvidence[] | undefined;
@@ -2378,6 +2396,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
       }
       else if (typeof n === 'number') {
         m[key as keyof Metrics] = n;
+        if (key === 'ourDbConns' && typeof (r.value as any)?.[0]?.max === 'number') m.dbMaxConns = (r.value as any)[0].max;
         if (key === 'userFacingDenials' && Array.isArray(r.value[0]?.denial_evidence)) {
           denialEvidence = r.value[0].denial_evidence;
         }
@@ -2879,9 +2898,15 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   // healthy baseline ~84%. An alert that fires on the steady state is the noise
   // that trains people to ignore the channel — which is exactly what the stale
   // 16 (and then 34) became the moment the architecture moved beneath it.
-  if (m.ourDbConns >= cfg.dbConnLeakAt)
+  //
+  // Capped at max_connections - DB_CONN_LEAK_MARGIN (dbConnLeakAt): once the
+  // pools outgrew the server, two colours' budget was past max_connections and
+  // the page could not fire before exhaustion.
+  const leakAt = dbConnLeakAt(cfg.dbConnLeakAt, m.dbMaxConns ?? 0);
+  if (m.ourDbConns >= leakAt)
     alerts.push({ key: 'db_conn_leak', severity: 'critical', count: m.ourDbConns,
-      message: `${m.ourDbConns} database connections held by OUR processes (direct :5432, so normal is ~${(cfg.dbConnLeakAt - 2) / 2}, ~${cfg.dbConnLeakAt - 2} mid-deploy). `
+      message: `${m.ourDbConns} database connections held by OUR processes (direct :5432, so normal is ~${(cfg.dbConnLeakAt - 2) / 2}, ~${cfg.dbConnLeakAt - 2} mid-deploy`
+        + `${leakAt < cfg.dbConnLeakAt ? `; paging at ${leakAt}, max_connections ${m.dbMaxConns} less ${DB_CONN_LEAK_MARGIN}` : ''}). `
         + `A colour that leaked its pools exhausts the server, and exhaustion is silent: PgBouncer loses its `
         + `auth connection and serves the READ-ONLY REPLICA, so every write fails with SQLSTATE 25006 while `
         + `pg_is_in_recovery() still says primary and /health stays green. `
