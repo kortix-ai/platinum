@@ -14,8 +14,8 @@ import (
 	"time"
 )
 
-// Nothing an app's source says is dropped without a word: Railpack honours it, or
-// the build is refused with what to do.
+// An app's own nixpacks settings are not dropped. Nothing else is refused here: not
+// a second language, and what Railpack passes over is a note in the log.
 func TestRailpackRefusal(t *testing.T) {
 	nixpacksVar := buildEnv{Vars: map[string]string{"NIXPACKS_NODE_VERSION": "20"}}
 	for _, c := range []struct {
@@ -23,14 +23,15 @@ func TestRailpackRefusal(t *testing.T) {
 		files map[string]string
 		env   buildEnv
 		want  string // of the reason; "" is Railpack
+		note  string // of the log; "" is none
 	}{
 		{name: "node", files: map[string]string{"package.json": "", "package-lock.json": ""}},
 		{name: "python", files: map[string]string{"requirements.txt": "", "app.py": ""}},
 		{name: "python, uv", files: map[string]string{"pyproject.toml": "", "uv.lock": ""}},
 		{name: "python, poetry", files: map[string]string{"pyproject.toml": "", "poetry.lock": ""}},
 		{name: "python, tool settings only", files: map[string]string{"pyproject.toml": "", "requirements.txt": ""}},
-		{name: "python with no lock", files: map[string]string{"pyproject.toml": "", "main.py": ""}, want: "pyproject.toml alone"},
-		{name: "python, setup.py", files: map[string]string{"setup.py": "", "main.py": ""}, want: "setup.py alone"},
+		{name: "python with no lock", files: map[string]string{"pyproject.toml": "", "main.py": ""}, note: "lock file"},
+		{name: "python, setup.py", files: map[string]string{"setup.py": "", "main.py": ""}, note: "lock file"},
 		{name: "go", files: map[string]string{"go.mod": "", "main.go": ""}},
 		{name: "maven", files: map[string]string{"pom.xml": ""}},
 		{name: "build variables", files: map[string]string{"package.json": ""}, env: buildEnv{Vars: map[string]string{"A": "b"}}},
@@ -41,12 +42,10 @@ func TestRailpackRefusal(t *testing.T) {
 		{name: "a nixpacks variable", files: map[string]string{"package.json": ""}, env: nixpacksVar, want: "NIXPACKS_NODE_VERSION"},
 		{name: "a nixpacks variable and a railpack.json", files: map[string]string{"package.json": "", "railpack.json": "{}"}, env: nixpacksVar, want: "NIXPACKS_NODE_VERSION"},
 		{name: "Procfile", files: map[string]string{"package.json": "", "Procfile": "web: node index.js\n"}},
-		{name: "Procfile with a release line", files: map[string]string{"package.json": "", "Procfile": "web: node index.js\nrelease: node migrate.js\n"}, want: "release line"},
-		{name: ".containerignore", files: map[string]string{"package.json": "", ".containerignore": ""}, want: ".containerignore"},
-		{name: ".containerignore beside its double", files: map[string]string{"package.json": "", ".containerignore": "", ".dockerignore": ""}},
-		{name: "two languages", files: map[string]string{"package.json": "", "requirements.txt": ""}, want: "a package.json and a requirements.txt"},
-		{name: "two languages, one chosen", files: map[string]string{"package.json": "", "go.mod": "", "railpack.json": `{"provider":"golang"}`}},
-		{name: "gradle and a frontend", files: map[string]string{"package.json": "", "build.gradle.kts": ""}, want: "one language"},
+		{name: "Procfile with a release line", files: map[string]string{"package.json": "", "Procfile": "web: node index.js\nrelease: node migrate.js\n"}, note: "release line"},
+		{name: "two languages", files: map[string]string{"package.json": "", "requirements.txt": ""}},
+		{name: "go and a frontend", files: map[string]string{"package.json": "", "go.mod": ""}},
+		{name: "gradle and a frontend", files: map[string]string{"package.json": "", "build.gradle.kts": ""}},
 		{name: "php and its frontend", files: map[string]string{"package.json": "", "composer.json": ""}},
 		{name: "only in a directory below", files: map[string]string{"go.mod": "", "web/package.json": ""}},
 	} {
@@ -63,6 +62,9 @@ func TestRailpackRefusal(t *testing.T) {
 		got := railpackRefusal(dir, c.env)
 		if (got == "") != (c.want == "") || !strings.Contains(got, c.want) {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+		if notes := strings.Join(railpackNotes(dir), "\n"); (notes == "") != (c.note == "") || !strings.Contains(notes, c.note) {
+			t.Errorf("%s: noted %q, want %q", c.name, notes, c.note)
 		}
 	}
 }
