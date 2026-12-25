@@ -52,6 +52,8 @@ type buildEnv struct {
 	Vars map[string]string
 	// Key changes whenever a variable does (the control plane's keyed hash).
 	Key string
+	// Secrets names the ones the app marked secret.
+	Secrets []string
 }
 
 // names is every variable's, in order, or an error for one no shell can export.
