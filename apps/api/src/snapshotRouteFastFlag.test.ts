@@ -44,6 +44,11 @@ test('a completion notes its row only for a route waiting in this process, which
   expectSnapshotRecord('cmd_c', 0);
   noteSnapshotRecorded('cmd_c', SNAPSHOT_RECORD_TTL_MS + 1); // the route gave up long ago
   expect(takeSnapshotRecorded('cmd_c')).toBe(false);
+  // An entry its route never took (a crash of that request) is dropped by the next one once expired.
+  __resetSnapshotRecords();
+  expectSnapshotRecord('cmd_lost', 0);
+  expectSnapshotRecord('cmd_next', SNAPSHOT_RECORD_TTL_MS + 1);
+  expect(__snapshotRecordCount()).toBe(1);
   for (let i = 0; i < SNAPSHOT_RECORD_MAX + 2; i++) expectSnapshotRecord(`cmd_${i}`);
   expect(__snapshotRecordCount()).toBe(SNAPSHOT_RECORD_MAX);
 });

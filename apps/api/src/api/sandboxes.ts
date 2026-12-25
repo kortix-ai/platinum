@@ -116,6 +116,7 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { snapshotRouteFastEnabled } from '../config';
 import { expectSnapshotRecord, takeSnapshotRecorded } from '../snapshotRecorded';
+import { userSnapshotCountQuery, userSnapshotCounts } from '../snapshotLimits';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
@@ -12928,14 +12929,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     let expecting: string | null = null;
     try {
       capture = await db.transaction(async (tx) => {
-        // flags.snapshot_route_fast: the count goes out with the lock, on this transaction's connection, so
-        // it still runs once the lock is held. The sandbox's org never changes, so the row read above names it.
+        // flags.snapshot_route_fast: the count goes out with the lock, on this transaction's connection and
+        // BEHIND it (inOrder puts them on the wire in this order; Promise.all over a lazy builder and a started
+        // tx.execute did not), so the server runs it only once the lock is held and it sees a capture another
+        // request committed while this one waited. The sandbox's org never changes: the row read above names it.
         const [[locked], counted] = ahead
-          ? await Promise.all([
+          ? await Promise.all(inOrder(tx, [
               tx.select({ deletedAt: sandboxes.deletedAt, state: sandboxes.state, hostId: sandboxes.hostId, orgId: sandboxes.orgId })
                 .from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update'),
-              countUserSnapshots(tx, id, sbx.orgId),
-            ])
+              userSnapshotCountQuery(id, sbx.orgId),
+            ])).then(([lockRows, countRows]) => [lockRows as Array<{ deletedAt: Date | null; state: string; hostId: string | null; orgId: string }>, userSnapshotCounts(countRows)] as const)
           : [await tx.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update'), null];
         if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) {
           throw new AdmissionConflictError('sandbox_not_running', 'sandbox is no longer running');
@@ -12984,12 +12987,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // still gets recorded — caller polls /v1/sandboxes/:id/snapshots
     // and finds it under the snap_id we returned.
     // flags.snapshot_route_fast: a completion in this process says when it committed the row with the done.
-    const cmd = await waitForCommand(cmdId, 180_000);
-    const recordedHere = ahead ? takeSnapshotRecorded(cmdId) : false;
+    let cmd: Awaited<ReturnType<typeof waitForCommand>>;
+    let recordedHere = false;
+    try {
+      cmd = await waitForCommand(cmdId, 180_000);
+    } finally {
+      if (ahead) recordedHere = takeSnapshotRecorded(cmdId);
+    }
     if (cmd?.status === 'done' && recordedHere) {
       // The row went in with the done that woke this wait (hosts.ts, either path): nothing to insert, and
-      // snapshot.created fired from there. The audit row is written as the answer leaves, durably (as
-      // /expose and PATCH /:id write theirs): its INSERT is not waited for.
+      // snapshot.created fired from there. The audit row's INSERT starts as the answer leaves and is not
+      // waited for, as /expose and PATCH /:id write theirs: a crash between the 200 and that INSERT loses it.
       const r = (cmd.result ?? {}) as any;
       fireForget('audit', audit(auth, 'sandbox.snapshot', id, c));
       return c.json({ id: snapId, sandbox_id: id, size_bytes: r.sizeBytes ?? 0, took_ms: r.tookMs ?? 0, signed: !!String(r.manifestHash ?? '') });

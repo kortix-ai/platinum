@@ -8,7 +8,9 @@
 // row once its commit has landed (noteSnapshotRecorded); the route takes that note (takeSnapshotRecorded)
 // and skips its insert. A completion another process handled leaves no note: the route inserts as before.
 //
-// Only commands a route is waiting on are kept, so nothing builds up when no route asks. Bounded anyway.
+// Only commands a route is waiting on are kept, so nothing builds up when no route asks. A route takes its
+// entry whatever its wait did; one lost anyway (a crash of its request) expires, and every new entry first drops
+// the expired ones from the head of the map (its age order). Bounded as well.
 
 export const SNAPSHOT_RECORD_TTL_MS = 10 * 60_000;
 export const SNAPSHOT_RECORD_MAX = 10_000;
@@ -19,6 +21,10 @@ const waiting = new Map<string, { until: number; recorded: boolean }>();
 /** A route in this process is about to wait for `commandId` (a sandbox.snapshot it enqueued). */
 export function expectSnapshotRecord(commandId: string, now = Date.now()): void {
   waiting.delete(commandId);
+  for (const [key, w] of waiting) {
+    if (now <= w.until) break;
+    waiting.delete(key);
+  }
   waiting.set(commandId, { until: now + SNAPSHOT_RECORD_TTL_MS, recorded: false });
   while (waiting.size > SNAPSHOT_RECORD_MAX) {
     const oldest = waiting.keys().next().value;

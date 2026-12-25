@@ -248,6 +248,41 @@ dbTest('refusals: unknown sandbox, not running, a root volume, an exclusive moun
   expect(capped.on).toMatchObject({ status: 409, body: { code: 'snapshot_limit', scope: 'sandbox', limit: 1, used: 1 }, commands: 0 });
 }, 60_000);
 
+// ── the cap under a capture another request has not committed yet ───────────
+
+dbTest('the cap counts a capture another request queued and committed while this one waited for the row lock', async () => {
+  // The count must run behind the lock (inOrder), not beside it: run ahead of the lock it reads the table as it
+  // was before the other capture committed, and a second capture passes a cap of 1.
+  process.env.PT_SNAPSHOTS_PER_SANDBOX_MAX = '1';
+  const outcome = async (on: boolean) => {
+    const b = await box();
+    setFlag(on);
+    const other = pg!.begin(async (tx) => {
+      // Another POST /:id/snapshot mid-capture: the row locked, its capture queued, its COMMIT 400 ms away.
+      await tx`SELECT id FROM sandboxes WHERE id = ${b.sbxId} FOR UPDATE`;
+      await tx`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, attempts, max_attempts)
+               VALUES (${`cmd_other_${b.sbxId}`}, ${b.hostId}, ${b.sbxId}, 'sandbox.snapshot',
+                       ${tx.json({ sandboxId: b.sbxId, snapshotId: `snap_other_${b.sbxId}`, snapshotKind: 'user' } as any)}, 'pending', now(), 0, 1)`;
+      await Bun.sleep(400);
+    });
+    await Bun.sleep(50);
+    const res = post(b.sbxId);
+    await other;
+    const answered = await Promise.race([res, Bun.sleep(2_000).then(() => null)]);
+    const [{ n }] = await pg!`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${b.sbxId} AND op = 'sandbox.snapshot'`;
+    // A capture that got through waits for a host that never answers: end it.
+    await pg!`UPDATE host_commands SET status = 'failed', finished_at = now(), error_message = 'test'
+              WHERE sandbox_id = ${b.sbxId} AND id <> ${`cmd_other_${b.sbxId}`}`;
+    const r = answered ?? await res;
+    const body = await r.json() as any;
+    return { status: r.status, code: body?.code, scope: body?.scope, captures: n };
+  };
+  const off = await outcome(false);
+  const on = await outcome(true);
+  expect(off).toEqual({ status: 409, code: 'snapshot_limit', scope: 'sandbox', captures: 1 });
+  expect(on).toEqual(off);
+}, 60_000);
+
 // ── round trips ───────────────────────────────────────────────────────────────
 
 dbTest('round trips the route waits for: the reads go out together, and nothing after the host is waited for, with the flag on', async () => {
