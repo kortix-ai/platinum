@@ -1,5 +1,7 @@
 ---
+icon: Braces
 title: Retries and idempotency
+sidebarTitle: Retries
 description: Send an Idempotency-Key with a sandbox create or a process start, so a retry after a lost answer never creates a second sandbox or runs a command twice.
 ---
 
