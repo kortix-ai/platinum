@@ -174,6 +174,17 @@ export async function buildMoveTarget(
   return target.id;
 }
 
+/** The host for an app's build that `hostId` refused for want of Railpack: one that has it, busy or not. */
+export async function railpackHostFor(templateId: unknown, hostId: string): Promise<string | null> {
+  if (typeof templateId !== 'string') return null;
+  const [t] = await db.execute(sql`
+    SELECT COALESCE(t.region, h.region) AS region FROM templates t, hosts h
+     WHERE t.id = ${templateId} AND h.id = ${hostId} AND t.state = 'building'`) as any[];
+  if (!t) return null;
+  const { pickHealthyBuildHost } = await import('./api/templates');
+  return (await pickHealthyBuildHost(t.region ?? undefined, null, { railpack: 'require' }))?.id ?? null;
+}
+
 /**
  * A build's command now belongs to another host. Completion re-pins the
  * template to the host that finishes it (api/hosts.ts ratify); this keeps the

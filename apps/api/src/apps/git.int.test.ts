@@ -171,13 +171,16 @@ describe('what is built', () => {
 describe('who builds it', () => {
   dbTest('Railpack, with the build variables, unless the app names a Dockerfile or the host was not rolled', async () => {
     const { RAILPACK_FENCE } = await import('../api/templates');
+    const { NO_RAILPACK_HOST } = await import('../buildRetry');
     const rolled = (yes: boolean) => pg`UPDATE hosts SET metadata = (metadata - 'railpackV') || ${pg.json(yes ? { railpackV: 1 } : {})} WHERE id = ${rig.host}`;
     const sent = (d: any) => { const p = rig.built.get(d.template_id); return [p.op, p.builder, p.dockerfile, p.buildEnv]; };
-    const build_env = { MODE: { value: 'prod' } }, env = { MODE: 'prod' };
+    const build_env = { MODE: { value: 'prod' }, KEY: { value: 'k', secret: true } }, env = { MODE: 'prod', KEY: 'k' };
     await rolled(true);
     try {
       const a = await rig.create('unused', 'rp', { source: { kind: 'git', repo: `${repo}/repo` }, build_env });
-      expect(sent(await rig.ended(a.d))).toEqual(['template.build_from_git', 'railpack', RAILPACK_FENCE, env]);
+      const first = await rig.ended(a.d);
+      expect(sent(first)).toEqual(['template.build_from_git', 'railpack', RAILPACK_FENCE, env]);
+      expect(rig.built.get(first.template_id)).toMatchObject({ buildSecrets: ['KEY'], noDockerfile: true });
       const deploy = async (source: Record<string, unknown>) => {
         const r = await rig.call('PATCH', `/${a.id}`, { source });
         return sent(await rig.ended((r.body.deployment ?? (await rig.call('POST', `/${a.id}/deploy`)).body.deployment).id));
@@ -189,9 +192,9 @@ describe('who builds it', () => {
       await rolled(false);
       expect(await deploy({ kind: 'git', repo: `${repo}/repo` })).toEqual(['template.build_from_git', undefined, 'Dockerfile', env]);
       // It has none, and the app says so in words that help: not a build step's failure.
-      rig.builds.set(`${repo}/repo`, { fail: 'Containerfile refused: there is no "Dockerfile" in the repository' });
+      rig.builds.set(`${repo}/repo`, { fail: NO_RAILPACK_HOST });
       const failed = await rig.ended((await rig.call('PATCH', `/${a.id}`, { build_env: { MODE: { value: 'x' } } })).body.deployment.id);
-      expect(failed.error).toMatchObject({ code: 'build_failed', message: expect.stringContaining('cannot build without one yet'), hint: expect.stringContaining('Add a Dockerfile') });
+      expect(failed.error).toMatchObject({ code: 'build_failed', message: 'the app has no Dockerfile, and no host can build without one yet', hint: expect.stringContaining('Add a Dockerfile') });
       await rig.call('DELETE', `/${a.id}`);
     } finally { rig.builds.delete(`${repo}/repo`); await rolled(false); }
   });

@@ -1039,18 +1039,19 @@ export function templateDirName(orgId: string | null, name: string): string {
  * What an app's deploy adds to a build (apps/platform.ts), on the in-process
  * request only: no request body can set it. `env` reaches the build's RUN steps
  * and is never in the image; `envKey` changes whenever it does (host-agent
- * build_env.go). `railpack`: the app names no Dockerfile, so its source may have none.
+ * build_env.go) and `secrets` the names marked so. `railpack`: the app names no Dockerfile, so its source may have none.
  */
-export type AppBuild = { appId: string; commit: string | null; env: Record<string, string>; envKey: string; railpack: boolean };
+export type AppBuild = { appId: string; commit: string | null; env: Record<string, string>; envKey: string; secrets: string[]; railpack: boolean };
 const appBuildPayload = (b: AppBuild | undefined) => (b
-  ? { appId: b.appId, ...(Object.keys(b.env).length ? { buildEnv: b.env, buildEnvKey: b.envKey } : {}) } : {});
+  ? { appId: b.appId, ...(Object.keys(b.env).length ? { buildEnv: b.env, buildEnvKey: b.envKey, buildSecrets: b.secrets } : {}),
+    ...(b.railpack ? { noDockerfile: true } : {}) } : {});
 
 /**
  * Whether an app's build on `host` is Railpack's when the source has no Dockerfile,
  * which its host finds out (host-agent build_railpack.go): it is on every host that
  * can. One that was not rolled yet builds the Dockerfile it finds, or refuses. Said
- * here, once, and in the command: its retries and moves stay on hosts that can
- * (buildScheduler.ts buildMoveTarget).
+ * here, and in the command: its retries and moves stay on hosts that can
+ * (buildScheduler.ts buildMoveTarget). One that refuses it for want of Railpack is not the last to try (railpackRetry).
  */
 const railpackBuild = (b: AppBuild | undefined, host: { railpack: boolean }): boolean => !!b?.railpack && host.railpack;
 
@@ -1062,6 +1063,10 @@ const railpackBuild = (b: AppBuild | undefined, host: { railpack: boolean }): bo
  * agent refuses a folder without a Dockerfile.
  */
 export const RAILPACK_FENCE = `${'../'.repeat(101)}this-host-agent-cannot-build-every-app-with-railpack`;
+
+/** What changes in an app's build command when a host refused it for want of Railpack (api/hosts.ts). */
+export const railpackRetry = (op: string): Record<string, string> =>
+  ({ builder: 'railpack', ...(op === 'template.build_from_git' ? { dockerfile: RAILPACK_FENCE } : {}) });
 
 /**
  * End every build of a template that is queued or runs, and have its host kill

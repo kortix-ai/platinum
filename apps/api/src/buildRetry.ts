@@ -326,6 +326,24 @@ const CONTAINERFILE_REFUSED = /^Containerfile refused( at line \d+)?: /;
 // The same for a Railpack build (host-agent build_railpack.go).
 const RAILPACK_FAILED = /^Railpack build failed: /;
 
+/**
+ * What a build says when its host cannot build an app without a Dockerfile: one that
+ * was not rolled yet, or was rolled back. Put in place of the host's own words
+ * (hostLacksRailpack), so it is the platform's fault wherever it is judged: not
+ * billed, and retried on a host that can.
+ */
+export const NO_RAILPACK_HOST = 'The host that took this build cannot build an app without a Dockerfile yet';
+
+/**
+ * Whether a host refused an app's build because it has no Railpack. The command says
+ * the app names no Dockerfile: for one that does, the same words are the tenant's
+ * mistake. The second form is an older agent's of a build Railpack was to do, which
+ * names a path no source has (api/templates.ts RAILPACK_FENCE).
+ */
+export const hostLacksRailpack = (payload: unknown, errorMessage?: string | null): boolean =>
+  (payload as { noDockerfile?: unknown } | null)?.noDockerfile === true
+  && /^Containerfile refused: there is no "[^"]*" in the (repository|uploaded context)|^dockerfile "[^"]*this-host-agent-cannot-build/.test(errorMessage ?? '');
+
 export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const logs = stripEchoedDockerfile(buildLogs ?? '');
   const both = `${errorMessage ?? ''}\n${logs}`;

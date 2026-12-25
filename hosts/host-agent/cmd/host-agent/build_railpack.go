@@ -33,6 +33,7 @@ package main
 
 import (
 	"archive/tar"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -90,10 +91,10 @@ done
 exec buildctl --addr "$a" build --progress plain --frontend gateway.v0 --opt "source=$FRONTEND" \
   --local context=. --local dockerfile=/plan --output type=oci,compression=uncompressed,dest=/out/image.tar "$@"`
 
-// railpackPlanScript puts the build's variables in the planner's environment, from
-// a file: an argv is anyone's to read on the host.
+// railpackPlanScript gives the planner the settings it reads (railpackPlanEnv),
+// from a file: an argv is anyone's to read on the host.
 const railpackPlanScript = `set -eu
-. /env/vars
+. /env/plan
 exec /railpack "$@"`
 
 // railpackWireVersion is metadata.railpackV: this agent builds an app that has no
@@ -124,7 +125,12 @@ func railpackRefusal(dir string, env buildEnv) string {
 			return "the build variable " + name + " is for Nixpacks, which no longer builds apps. Remove it, and set what Railpack has for it (https://railpack.com/config/environment-variables)"
 		}
 	}
-	if inRepo(dir, "railpack.json") {
+	for _, name := range env.Secrets {
+		if railpackPrints(name) && env.Vars[name] != "" {
+			return "the build variable " + name + " is marked secret, and Railpack writes its settings into the image. Set it as a plain variable. A command in it can still name a secret one, as $NAME"
+		}
+	}
+	if env.Vars["RAILPACK_CONFIG_FILE"] != "" || inRepo(dir, "railpack.json") {
 		return ""
 	}
 	for _, name := range []string{"nixpacks.toml", "nixpacks.json"} {
@@ -140,19 +146,128 @@ func inRepo(dir, name string) bool {
 	return !os.IsNotExist(err) // unreadable is not absent
 }
 
-var procfileRelease = regexp.MustCompile(`(?m)^\s*release\s*:`)
+// A Procfile's release line, as Railpack reads one (core/providers/procfile).
+var procfileRelease = regexp.MustCompile(`(?m)^[ \t]*release:.*$`)
 
-// railpackNotes is what the build log says of files Railpack passes over in silence.
-func railpackNotes(dir string) (notes []string) {
-	if b, err := readRegularNoFollow(filepath.Join(dir, "Procfile"), 1<<20); err == nil && procfileRelease.Match(b) {
-		notes = append(notes, "the release line of the Procfile is not run. Set it as the app's release command")
+// adaptForRailpack changes what Railpack would misread in the clone or the
+// unpacked folder, before anything of the build runs. The files are the
+// tenant's: os.Root keeps a link in them from leading out of the source.
+func adaptForRailpack(repoDir, subdir string) (notes []string, err error) {
+	repo, err := os.OpenRoot(repoDir)
+	if err != nil {
+		return nil, err
 	}
-	has := func(name string) bool { return inRepo(dir, name) }
-	if slices.ContainsFunc([]string{"pyproject.toml", "setup.py", "environment.yml"}, has) &&
-		!slices.ContainsFunc([]string{"requirements.txt", "uv.lock", "poetry.lock", "pdm.lock", "Pipfile"}, has) {
+	defer repo.Close()
+	app, err := repo.OpenRoot(cmp.Or(subdir, "."))
+	if err != nil {
+		return nil, err
+	}
+	defer app.Close()
+
+	// podman reads .containerignore, and before .dockerignore. Railpack knows only
+	// the second, and what the first leaves out may be a secret.
+	if st, err := app.Lstat(".containerignore"); err == nil {
+		if !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s: .containerignore is not a regular file. Make it one, or name it .dockerignore", railpackFailedPrefix)
+		}
+		if err := app.Rename(".containerignore", ".dockerignore"); err != nil {
+			return nil, err
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+
+	// Without a web or worker line Railpack starts the app with the first one there
+	// is: a migration, when that is the release line.
+	if st, err := app.Stat("Procfile"); err == nil && st.Mode().IsRegular() && st.Size() <= 1<<20 {
+		b, err := app.ReadFile("Procfile")
+		if err != nil {
+			return nil, err
+		}
+		if procfileRelease.Match(b) {
+			if err := app.Remove("Procfile"); err != nil { // the name, when it is a link
+				return nil, err
+			}
+			if err := app.WriteFile("Procfile", procfileRelease.ReplaceAll(b, nil), 0o644); err != nil {
+				return nil, err
+			}
+			notes = append(notes, "the release line of the Procfile is not run. Set it as the app's release command")
+		}
+	}
+
+	if subdir != "" {
+		locks := []string{"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "uv.lock", "go.work"}
+		there := func(root *os.Root) func(string) bool {
+			return func(name string) bool { _, err := root.Lstat(name); return err == nil }
+		}
+		if i := slices.IndexFunc(locks, there(repo)); i >= 0 && !slices.ContainsFunc(locks, there(app)) {
+			notes = append(notes, "only "+subdir+" is built, without the "+locks[i]+" above it. An app that needs its workspace is built from the root, with RAILPACK_BUILD_CMD and RAILPACK_START_CMD")
+		}
+	}
+	return notes, nil
+}
+
+// sayNotes sends the notes to whoever follows the build, if anyone, and returns
+// them for its log.
+func sayNotes(sink func([]byte), notes []string) (logs string) {
+	for _, n := range notes {
+		logs += "\x1b[33mNote:\x1b[0m " + n + "\n"
+	}
+	if sink != nil && logs != "" {
+		sink([]byte(logs))
+	}
+	return logs
+}
+
+// Railpack's start command for a Gradle build. It misses the jar of a project
+// that is not split in modules (build/libs), and gives Spring Boot the app's port
+// only when the root's build file names it.
+var railpackGradleStart = regexp.MustCompile(`^java \$JAVA_OPTS -jar .*\$\(ls -1 \*/build/libs/\*jar \| grep -v plain\)$`)
+
+const gradleStart = `java $JAVA_OPTS -Dserver.port=$PORT -jar "$(ls -1 build/libs/*.jar */build/libs/*.jar 2>/dev/null | grep -v -e '-plain\.jar$' | head -n 1)"`
+
+// reviewRailpackPlan is what is left to do and to say once Railpack picked the
+// language: guessing it here would say things of files it did not use.
+func reviewRailpackPlan(planDir, app string, env buildEnv) (notes []string, err error) {
+	var info struct{ DetectedProviders []string }
+	b, err := readRegularNoFollow(filepath.Join(planDir, "info.json"), 16<<20)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, &info); err != nil {
+		return nil, err
+	}
+	picked := func(name string) bool { return slices.Contains(info.DetectedProviders, name) }
+	has := func(name string) bool { return inRepo(app, name) }
+
+	if picked("python") && env.Vars["RAILPACK_INSTALL_CMD"] == "" && env.Vars["RAILPACK_CONFIG_FILE"] == "" &&
+		slices.ContainsFunc([]string{"pyproject.toml", "setup.py", "environment.yml"}, has) &&
+		!slices.ContainsFunc([]string{"requirements.txt", "uv.lock", "poetry.lock", "pdm.lock", "Pipfile", "railpack.json"}, has) {
 		notes = append(notes, "Python packages are installed from a requirements.txt, a Pipfile or a lock file (uv, Poetry, PDM), and there is none")
 	}
-	return notes
+	if picked("java") {
+		const name = "railpack-plan.json"
+		b, err := readRegularNoFollow(filepath.Join(planDir, name), 16<<20)
+		if err != nil {
+			return nil, err
+		}
+		var plan map[string]any
+		if err := json.Unmarshal(b, &plan); err != nil {
+			return nil, err
+		}
+		deploy, _ := plan["deploy"].(map[string]any)
+		if start, _ := deploy["startCommand"].(string); railpackGradleStart.MatchString(start) {
+			deploy["startCommand"] = gradleStart
+			if b, err = json.Marshal(plan); err != nil {
+				return nil, err
+			}
+			if err := writeContextFileNoFollow(planDir, name, b); err != nil {
+				return nil, err
+			}
+			notes = append(notes, "the app starts with the first jar in build/libs, or in a module's. Set RAILPACK_START_CMD to start another")
+		}
+	}
+	return notes, nil
 }
 
 // railpackBuild is an app's build, from before it waits for a slot to
@@ -323,44 +438,71 @@ func (r railpackRun) run(args ...string) ([]byte, error) {
 	return runLowPrioBuildTemplate(r.templateID, r.sink, lowPrioBuildCommand(r.podman(args...)...))
 }
 
-// railpackEnv writes the build's variables below a new dir, as /env of both
-// containers has them: vars, which a shell reads, and one file each in secrets/.
-// It returns their names. Railpack's plan names them, and each step has them in
-// its environment as BuildKit secrets, which no layer keeps.
-func railpackEnv(dir string, env buildEnv) ([]string, error) {
-	names, err := env.names()
-	if err != nil {
-		return nil, err
+// railpackPrints is whether Railpack puts a variable's value in its plan, which
+// the build log and the image's metadata show.
+func railpackPrints(name string) bool {
+	return strings.HasPrefix(name, "RAILPACK_") || name == "TURBO_CACHE_DIR"
+}
+
+// railpackPlanEnv is the variables as the planner gets them: the file it sources,
+// and its --env flags. It needs every name, as a step only gets the ones the plan
+// lists, and the value of the few it reads (v0.46.2). Any other value stays out of
+// its process, where a PATH or an LD_PRELOAD meant for the app would act on it.
+func railpackPlanEnv(names []string, env buildEnv) (file string, flags []string) {
+	read := buildEnv{Vars: map[string]string{}}
+	for _, k := range names {
+		v := env.Vars[k]
+		switch k {
+		case "REDIS_HOST", "REDIS_URL": // only whether it is set
+			if v != "" {
+				v = "set"
+			}
+		case "CGO_ENABLED", "DB_CONNECTION", "CACHE_DRIVER", "SESSION_DRIVER", "QUEUE_CONNECTION":
+		default:
+			if !railpackPrints(k) {
+				flags = append(flags, "--env", k+"=set")
+				continue
+			}
+		}
+		read.Vars[k] = v
+		flags = append(flags, "--env", k) // the name alone: the value is the environment's
+	}
+	return read.shell(slices.Sorted(maps.Keys(read.Vars))), flags
+}
+
+// railpackEnv writes the build's variables to dir: a file each for the steps, as
+// build secrets, and one for the planner. It returns their names and the planner's flags.
+func railpackEnv(dir string, env buildEnv) (names, planFlags []string, err error) {
+	if names, err = env.names(); err != nil {
+		return nil, nil, err
 	}
 	secrets := filepath.Join(dir, "secrets")
 	if err := os.MkdirAll(secrets, 0o700); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, k := range names {
 		if err := os.WriteFile(filepath.Join(secrets, k), []byte(env.Vars[k]), 0o600); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return names, os.WriteFile(filepath.Join(dir, "vars"), []byte(env.shell(names)), 0o600)
+	file, planFlags := railpackPlanEnv(names, env)
+	return names, planFlags, os.WriteFile(filepath.Join(dir, "plan"), []byte(file), 0o600)
 }
 
 // railpackPlanArgs plans with nothing but the source, read-only, the build's
 // variables, and a directory for the plan: it reads the repo's config and runs a
 // version manager against it.
-func railpackPlanArgs(name, repoDir, planDir, envDir, app string, vars []string) []string {
+func railpackPlanArgs(name, repoDir, planDir, envDir, app string, envFlags []string) []string {
 	args := []string{
 		"run", "--rm", "--name", name, "--label", railpackLabel,
 		"--network=host", "--cgroups=disabled", "--log-driver=none",
 		"--cap-drop=all", "--security-opt=no-new-privileges", "--read-only", "--tmpfs", "/tmp:exec",
-		"-v", repoDir + ":/src:ro", "-v", planDir + ":/plan", "-v", envDir + ":/env:ro",
+		"-v", repoDir + ":/src:ro", "-v", planDir + ":/plan", "-v", filepath.Join(envDir, "plan") + ":/env/plan:ro",
 		"--entrypoint", "sh", railpackImage, "-c", railpackPlanScript, "sh",
 		"prepare", "--error-missing-start",
 		"--plan-out", "/plan/railpack-plan.json", "--info-out", "/plan/info.json",
 	}
-	for _, k := range vars { // the name alone: the value is the environment's
-		args = append(args, "--env", k)
-	}
-	return append(args, app)
+	return append(append(args, envFlags...), app)
 }
 
 // railpackBuildArgs runs BuildKit. SYS_ADMIN and the unmasked /proc are for the
@@ -401,22 +543,15 @@ func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag 
 			return "", err
 		}
 	}
-	vars, err := railpackEnv(envDir, env)
+	vars, planFlags, err := railpackEnv(envDir, env)
 	if err != nil {
 		return "", fmt.Errorf("railpack: %w", err)
 	}
-	// Railpack reads only the second of the two names a podman build knows, and
-	// what it leaves out may be a secret.
-	if app := filepath.Join(repoDir, subdir); inRepo(app, ".containerignore") && !inRepo(app, ".dockerignore") {
-		if err := os.Rename(filepath.Join(app, ".containerignore"), filepath.Join(app, ".dockerignore")); err != nil {
-			return "", fmt.Errorf("railpack: %w", err)
-		}
+	notes, err := adaptForRailpack(repoDir, subdir)
+	if err != nil {
+		return "", err
 	}
-	for _, note := range railpackNotes(filepath.Join(repoDir, subdir)) {
-		line := "\x1b[33mNote:\x1b[0m " + note + "\n"
-		sink([]byte(line))
-		logs += line
-	}
+	logs += sayNotes(sink, notes)
 	if err := chownForRootlessBuild(work); err != nil {
 		return logs, fmt.Errorf("hand the build context to %s: %w", rootlessBuildUser, err)
 	}
@@ -425,10 +560,17 @@ func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag 
 	app := path.Join("/src", filepath.ToSlash(subdir))
 	log.Printf("[host-agent] railpack build of %s (%s)", templateID, r.name)
 
-	out, err := r.run(railpackPlanArgs(r.name, repoDir, planDir, envDir, app, vars)...)
+	out, err := r.run(railpackPlanArgs(r.name, repoDir, planDir, envDir, app, planFlags)...)
 	logs += "\n---- railpack (plan) ----\n" + redactSecrets(string(out))
 	if err != nil {
 		return logs, railpackPlanError(err, filepath.Join(planDir, "info.json"))
+	}
+	if notes, err = reviewRailpackPlan(planDir, filepath.Join(repoDir, subdir), env); err != nil {
+		return logs, fmt.Errorf("railpack: read the plan: %w", err)
+	}
+	logs += sayNotes(sink, notes)
+	if err := chownForRootlessBuild(planDir); err != nil {
+		return logs, fmt.Errorf("railpack: %w", err)
 	}
 	if out, err = r.podmanQuiet("volume", "create", "--label", railpackLabel, r.name); err != nil {
 		return logs, fmt.Errorf("railpack: state volume: %w: %s", err, out)

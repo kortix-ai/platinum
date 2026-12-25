@@ -5563,8 +5563,9 @@ func handle(ctx context.Context, c hostCommand) {
 			RootfsPath   string `json:"rootfsPath"`
 			CacheScope   string `json:"cacheScope"` // the org's RUN --mount=type=cache dir (build_cache.go)
 			// The build's variables and their fingerprint (build_env.go).
-			BuildEnv    map[string]string `json:"buildEnv"`
-			BuildEnvKey string            `json:"buildEnvKey"`
+			BuildEnv     map[string]string `json:"buildEnv"`
+			BuildEnvKey  string            `json:"buildEnvKey"`
+			BuildSecrets []string          `json:"buildSecrets"` // the names marked secret
 			// "railpack" for an app that names no Dockerfile (build_railpack.go).
 			Builder string `json:"builder"`
 		}
@@ -5578,7 +5579,7 @@ func handle(ctx context.Context, c hostCommand) {
 		defer done()
 		var logs string
 		if err == nil {
-			logs, err = buildTemplateFromContext(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			logs, err = buildTemplateFromContext(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 		}
 		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
 		if err == nil {
@@ -5609,8 +5610,9 @@ func handle(ctx context.Context, c hostCommand) {
 			RootfsPath   string `json:"rootfsPath"`
 			CacheScope   string `json:"cacheScope"` // the org's RUN --mount=type=cache dir (build_cache.go)
 			// The build's variables and their fingerprint (build_env.go).
-			BuildEnv    map[string]string `json:"buildEnv"`
-			BuildEnvKey string            `json:"buildEnvKey"`
+			BuildEnv     map[string]string `json:"buildEnv"`
+			BuildEnvKey  string            `json:"buildEnvKey"`
+			BuildSecrets []string          `json:"buildSecrets"` // the names marked secret
 			// "railpack" for an app that names no Dockerfile (build_railpack.go).
 			Builder string `json:"builder"`
 		}
@@ -5619,7 +5621,7 @@ func handle(ctx context.Context, c hostCommand) {
 		defer done()
 		var logs string
 		if err == nil {
-			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, p.Token, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, p.Token, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 		}
 		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
 		if err == nil {

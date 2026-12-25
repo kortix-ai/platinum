@@ -23,7 +23,7 @@ import { newestLifecycleCommand } from '../lifecycleLookup';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
 import { redactError } from '../apps/redact';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, hostLacksRailpack, NO_RAILPACK_HOST, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { orphanTemplateDirs, templateManifestsFor } from '../hostTemplateDirs';
@@ -4657,6 +4657,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // visibility-timeout reaper can't re-enqueue a build that's merely PAUSED-for-boots
     // and STILL RUNNING → two builds racing one rootfs write.
     const isBuild = isBuildOp(origCmd?.op);
+    // Said in our words before anything judges, bills or keeps it (buildRetry.ts).
+    const lacksRailpack = isBuild && body.status === 'failed' && hostLacksRailpack(origCmd!.payload, body.errorMessage);
+    if (lacksRailpack) {
+      const said = body.errorMessage!, r = (body.result ?? {}) as { buildLogs?: unknown };
+      if (typeof r.buildLogs === 'string') r.buildLogs = r.buildLogs.replaceAll(said, NO_RAILPACK_HOST);
+      body.errorMessage = NO_RAILPACK_HOST;
+    }
     // An app's build can print what it was given. All of it, plain variables too,
     // stays out of what is told on from here (events, alerts, this log): nothing
     // can take it out of those later. What stays in the build's own rows is masked
@@ -4689,8 +4696,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // cmd_failed noise the benign classifier exists to suppress.
     const benignFailure = body.status === 'failed'
       && isBenignCommandFailure(origCmd?.op, body.errorMessage);
+    // Such a build is only worth another attempt on a host that has it: this one, if
+    // it was rolled since. It waits there for a slot, as on any host it is given.
+    const railpackHost = lacksRailpack && attemptsAfter < effMaxAttempts
+      ? await import('../buildScheduler').then((m) => m.railpackHostFor((origCmd!.payload as any)?.templateId, hostId)).catch((e: any) => {
+        console.warn(`[hosts] build ${body.commandId}: no host with Railpack picked (${e?.message ?? e})`);
+        return null;
+      }) : null;
     const willRetry = body.status === 'failed' && !!origCmd
-      && attemptsAfter < effMaxAttempts && !buildTerminal && !benignFailure;
+      && attemptsAfter < effMaxAttempts && !buildTerminal && !benignFailure && (!lacksRailpack || !!railpackHost);
     let staleSnapshotStartCompletion = false;
     // The restore's sandbox was deleted, re-placed or otherwise moved on: no
     // cold boot. The completion then finalizes like any other failure.
@@ -4719,9 +4733,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // middle attempt stays to reuse this host's layer cache. Safe to move: the
       // host reported 'failed', so its build has exited, and the payload names no
       // host. A failed pick keeps the retry here.
-      let movedTo: string | null = null;
+      let movedTo: string | null = railpackHost && railpackHost !== hostId ? railpackHost : null;
       const movedTemplateId = isBuild ? (origCmd!.payload as any)?.templateId : null;
-      if (isBuild && attemptsAfter === effMaxAttempts - 1 && typeof movedTemplateId === 'string') {
+      if (isBuild && !lacksRailpack && attemptsAfter === effMaxAttempts - 1 && typeof movedTemplateId === 'string') {
         try {
           const [t] = await db.execute(sql`
             SELECT t.org_id, t.name, COALESCE(t.region, h.region) AS region
@@ -4736,6 +4750,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           console.warn(`[hosts] build retry ${body.commandId}: no other host picked (${e?.message ?? e}); retrying on ${hostId}`);
         }
       }
+      const asRailpack = railpackHost ? (await import('./templates')).railpackRetry(origCmd!.op) : null;
       const rotated = await db.transaction(async (tx) => {
         // Match terminal completion's command -> sandbox lock order. Two
         // contradictory completion posts can race, but neither can deadlock
@@ -4809,7 +4824,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ...(restoreColdPayload ? { op: 'sandbox.create', payload: restoreColdPayload } : {}),
           // The row now ends on the target, so lineage health (buildScheduler.ts)
           // reads the source's failure from here. The host ignores the field.
-          ...(movedTo ? {
+          ...(railpackHost ? {
+            hostId: railpackHost,
+            payload: sql`${hostCommands.payload} || ${JSON.stringify(asRailpack)}::jsonb`,
+          } : movedTo ? {
             hostId: movedTo,
             payload: sql`${hostCommands.payload} || ${JSON.stringify({
               retryMovedFrom: { hostId, err: String(body.errorMessage ?? '').slice(0, 300) },
