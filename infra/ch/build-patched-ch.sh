@@ -73,6 +73,11 @@ set -euo pipefail
 # balloon, virtio-mem, vhost-user and local migration never write such a
 # region's file): 0001-0008 + 0010 + 0012 + 0013 + 0014 + 0015 + 0016 + 0017
 # build sha256 fc4e245ba7d723e216f6d7051bbf7ee595ee82ebc6a90704ee70cc07d5898636.
+# patches/0018 (2026-12-25, a guest flush of a raw disk is an fdatasync of the
+# image instead of an fsync when the VMM's environment has PT_CH_FLUSH_DATASYNC=1;
+# rebuilding 0001-0017 with these pins gave fc4e245b… again):
+# 0001-0008 + 0010 + 0012 + 0013 + 0014 + 0015 + 0016 + 0017 + 0018 build sha256
+# 3275628a582b3d52029602d3ec7fbd905db0c87beee06fddcc713099b9fccfb7.
 CH_REPO="${CH_REPO:-https://github.com/kortix-ai/cloud-hypervisor.git}"
 # A full 40-hex commit. A branch or tag name is refused (it can move).
 CH_REF="${CH_REF:-ae713bdeffdef73d32fc586b842767b8a10260bf}"
