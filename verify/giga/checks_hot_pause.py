@@ -42,7 +42,10 @@ WINDOW_S = 4
 CONFIG_SETTLE_S = 25
 PAUSE_TRIES = 3
 RETRY_GAP_S = 10
-COUNTER = "nohup sh -c 'i=0; while :; do i=$((i+1)); echo $i > /root/hp.cnt; sleep 0.05; done' >/dev/null 2>&1 & echo $!"
+# setsid: an exec's process group ends with the exec (Dev 2026-12-25: a plain `nohup ... &` counter ran ~0.3 s and was
+# gone before any pause, so every run failed "process ... is gone after its resume" with the hot pause working).
+COUNTER = ("setsid nohup sh -c 'i=0; while :; do i=$((i+1)); echo $i > /root/hp.cnt; sleep 0.05; done' "
+           ">/dev/null 2>&1 < /dev/null & echo $!")
 
 
 def _sleep(ctx, seconds):
@@ -135,6 +138,8 @@ def hot_pause(ctx, sid, since):
     for i in range(PAUSE_TRIES):
         pid = ctx.exec(sid, COUNTER)[0].strip()
         _sleep(ctx, 0.3)
+        if ctx.exec(sid, f"kill -0 {pid} && echo alive")[0].strip() != "alive":
+            raise Fail(f"the counter process {pid} died before any pause: the check's own probe, not the hot pause")
         b, ms = _pause(ctx, sid)
         if is_hot(b):
             if misses:
