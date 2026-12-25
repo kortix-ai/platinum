@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,15 +21,20 @@ func stubRestoreInit(t *testing.T, reseedErr error) (*[]string, string) {
 			t.Fatal(err)
 		}
 	}
-	savedAdd, savedReseed, savedMove, savedRoot, savedID := rngAddEntropy, rngReseed, restoreInitMove, restoreInitRoot, identityRoot
+	savedAdd, savedReseed, savedMove, savedRoot, savedID, savedV6 := rngAddEntropy, rngReseed, restoreInitMove, restoreInitRoot, identityRoot, restoreInitIPv6
 	t.Cleanup(func() {
-		rngAddEntropy, rngReseed, restoreInitMove, restoreInitRoot, identityRoot = savedAdd, savedReseed, savedMove, savedRoot, savedID
+		rngAddEntropy, rngReseed, restoreInitMove, restoreInitRoot, identityRoot, restoreInitIPv6 = savedAdd, savedReseed, savedMove, savedRoot, savedID, savedV6
 	})
+	restoreInitIPv6 = func(iface string, r req) {
+		steps = append(steps, "ipv6 "+iface+" clear="+strconv.FormatBool(r.ClearIP6))
+	}
 	rngAddEntropy = func([]byte) error { steps = append(steps, "entropy"); return reseedErr }
 	rngReseed = func() error { steps = append(steps, "reseed"); return nil }
 	restoreInitMove = func(iface, ip string, prefix int, gw, mac string, beforeIPv4 func()) (moveReport, error) {
 		steps = append(steps, "move "+iface+" "+ip+" "+mac)
-		return moveReport{MAC: mac, Live: true, LinkLocal: "swapped", GARP: true}, nil
+		beforeIPv4()
+		steps = append(steps, "v4")
+		return moveReport{MAC: mac, Live: true, Settled: true, LinkLocal: "swapped", GARP: true}, nil
 	}
 	restoreInitRoot, identityRoot = root, root
 	return &steps, root
@@ -76,7 +82,7 @@ func TestRestoreInitReseedsThenMovesThenWritesTheRest(t *testing.T) {
 	if !f1.OK || f1.Reseed == nil || !f1.Reseed.Reseeded || f1.Move == nil || !f1.Move.Live || f1.Move.MAC != "02:42:0a:2a:01:05" {
 		t.Fatalf("first answer %+v", f1)
 	}
-	if got := strings.Join(*steps, "|"); got != "entropy|reseed|move eth0 10.42.1.5 02:42:0a:2a:01:05" {
+	if got := strings.Join(*steps, "|"); got != "entropy|reseed|move eth0 10.42.1.5 02:42:0a:2a:01:05|ipv6 eth0 clear=true|v4" {
 		t.Fatalf("steps %s", got)
 	}
 	if !f2.OK || f2.Init == nil || !f2.Init.EnvWritten || f2.Init.Guard != "browser" || f2.Reseed == nil || !f2.Reseed.IdentityChanged {

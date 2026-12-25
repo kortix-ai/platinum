@@ -15,11 +15,13 @@ and makes ROUNDS sandboxes from the target's template, each with an env variable
 off comes first. In each, the guest is read: eth0's carrier_down_count, its MAC and link-local addresses, its IPv4
 address, and /etc/pt-env. What a user would see must hold either way: the env variable is in /etc/pt-env, eth0 is up
 with one IPv4 address, and its link-local address is the kernel's EUI-64 one of its own MAC (unique per clone, as
-before). What tells on from off: with host access, each restore's `restoreClone one-trip` line (live move, moved,
-verified by the guest's ARP or a dial; an agent that predates the op says so, and the check Skips: re-capture the
-template); without it, the guest's own counter: a one-trip clone's carrier went down fewer times than the control's
-(the old move takes the link down, the live one never does). When the control boots cold (the load lane's template,
-no capture there), browsers take the creates' place, each a warm fork of the browser template's capture.
+before). What tells on from off is the host: each restore's `restoreClone one-trip` line (live move, settled, moved,
+verified by the guest's ARP or a dial) and its carrier counter, which a one-trip clone keeps at the control's minus
+the old move's bounce. A round that came up cold while the control was a warm fork fails (a refused restore falls back
+to a cold boot under the same id); an agent that predates the op says so, and the check Skips (re-capture the
+template). Without host access the guest side is judged and reported, then Skip. When the control boots cold (the
+load lane's template, no capture there), browsers take the creates' place, each a warm fork of the browser template's
+capture.
 """
 import contextlib
 import os
@@ -38,14 +40,17 @@ SETTLE_S = 60  # app_config refreshes every 20 s on every control-plane node (co
 READ_OK = "__journal_read__"
 TOTAL = re.compile(r"(sbx_[0-9A-Za-z]+) restoreClone TOTAL=(\d+)ms .* reseed=(\d+)ms .* net=(\d+)ms .*newIp=([0-9.]+)")
 ONE = re.compile(r"(sbx_[0-9A-Za-z]+) restoreClone one-trip first=(\d+)ms .* live=(true|false) bounced=(true|false) "
-                 r"link_local=(\S*) garp=(true|false) moved=(true|false) verify=(\d+)ms how=(\w*) .* second=(\d+)ms")
+                 r"settled=(true|false) ip6_notified=(true|false) link_local=(\S*) garp=(true|false) moved=(true|false) "
+                 r"verify=(\d+)ms how=(\w*) .* second=(\d+)ms")
 OLD = re.compile(r"(sbx_[0-9A-Za-z]+) one-trip: the guest's agent predates restore_init")
 # eth0 as the first command sees it: carrier_down_count, operstate, MAC, then one line per address (if_inet6's
-# link-local ones, then IPv4 from the kernel's table: an image may ship without iproute2), then the env key's line.
+# link-local ones; eth0's IPv4 from `ip`, else every local address but loopback from the kernel's table, as
+# checks_restore_net_fast's ADDR: an image may ship without iproute2), then the env key's line.
 PROBE = ("d=$(cat /sys/class/net/eth0/carrier_down_count 2>/dev/null || echo -1); o=$(cat /sys/class/net/eth0/operstate);"
          " m=$(cat /sys/class/net/eth0/address); echo \"down=$d oper=$o mac=$m\";"
          " awk '$6==\"eth0\" && $1 ~ /^fe80/ {print \"ll=\" $1}' /proc/net/if_inet6 2>/dev/null;"
-         " awk '/32 host LOCAL/ {print \"v4=\" a} {a=$2}' /proc/net/fib_trie | grep -v '=127\\.' | sort -u;"
+         " if command -v ip >/dev/null 2>&1; then ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1;"
+         " else awk '/32 host LOCAL/ {print a} {a=$2}' /proc/net/fib_trie | grep -v '^127\\.' | sort -u; fi | sed 's/^/v4=/';"
          " grep -s \"^$K=\" /etc/pt-env | sed 's/^/env=/'")
 _sleep = time.sleep  # a seam for the offline run (test_restore_one_trip.py)
 
@@ -82,8 +87,8 @@ def guest_verdict(p, key, value):
         return f"/etc/pt-env has no {key}={value} (it holds {p['env'] or 'no such line'})"
     if p["oper"] not in ("up", "unknown"):
         return f"eth0 is {p['oper'] or 'unreadable'}"
-    if len(p["v4"]) != 1:
-        return f"eth0 holds {p['v4'] or 'no IPv4 address'}, want one"
+    if not any(a.startswith("10.42.") for a in p["v4"]):
+        return f"eth0 holds {p['v4'] or 'no IPv4 address'}, none on the guest network"
     if p["ll"] and p["ll"] != [eui64(p["mac"])]:
         return f"eth0's link-local addresses are {p['ll']}, want only its own MAC's ({eui64(p['mac'])})"
     return None
@@ -99,16 +104,18 @@ def parse_host(out, sid):
         m = ONE.search(line)
         if m and m.group(1) == sid:
             got["one"] = {"first_ms": int(m.group(2)), "live": m.group(3) == "true", "bounced": m.group(4) == "true",
-                          "link_local": m.group(5), "garp": m.group(6) == "true", "moved": m.group(7) == "true",
-                          "verify_ms": int(m.group(8)), "how": m.group(9), "second_ms": int(m.group(10))}
+                          "settled": m.group(5) == "true", "ip6_notified": m.group(6) == "true",
+                          "link_local": m.group(7), "garp": m.group(8) == "true", "moved": m.group(9) == "true",
+                          "verify_ms": int(m.group(10)), "how": m.group(11), "second_ms": int(m.group(12))}
         m = OLD.search(line)
         if m and m.group(1) == sid:
             got["old"] = True
     return got
 
 
-def host_verdict(h, p):
-    """What is wrong with one one-trip restore by its host's lines, or None."""
+def host_verdict(h, p, control=None):
+    """What is wrong with one one-trip restore by its host's lines (and its carrier counter against the control's,
+    an old-way warm fork of the same kind), or None."""
     if h["one"] is None:
         return "its host-agent logged no one-trip line (the override off on its host, or an agent without restore_one_trip.go?)"
     o = h["one"]
@@ -116,6 +123,10 @@ def host_verdict(h, p):
         return f"its guest did not move in restore_init ({o})"
     if o["bounced"] or not o["live"]:
         return f"its move bounced the link ({o})"
+    if p["down"] >= 0 and control is not None and control >= 0 and p["down"] >= control:
+        return f"its carrier went down {p['down']} times, the control's {control}: the link was bounced"
+    if not o["ip6_notified"]:
+        return f"an IPv6 address it added was announced after its IPv4 one, or not at all ({o})"
     if o["how"] not in ("garp", "dial", "neigh"):
         return f"its verify passed by {o['how']!r}"
     if h["total"] and h["total"][2] not in p["v4"]:
@@ -162,6 +173,15 @@ def _browser(ctx, n):
     return b["sandbox_id"], b["id"]
 
 
+def _warm(ctx, sid, p):
+    """Was sid a warm fork? Its host's TOTAL line says; without host access, a carrier that went down (the old move
+    bounces it, a cold boot's never does) stands in."""
+    try:
+        return parse_host(_host_lines(ctx, sid), sid)["total"] is not None
+    except Skip:
+        return p["down"] > 0
+
+
 def _probe(ctx, sid, key):
     out, _, _ = ctx.exec(sid, ["sh", "-c", f"K={shlex.quote(key)}; " + PROBE])
     return parse_probe(out)
@@ -195,9 +215,9 @@ def sandbox_restore_one_trip(ctx):
         # The control: the override off (as it is by default), a create of the same kind.
         sid, bid, value = make(0)
         p = _probe(ctx, sid, key)
-        if p["down"] == 0:
-            # No bounce at all: a cold boot (the lane's template has no capture). Browsers are warm forks.
-            ctx.note(f"{sid} came up with its carrier never down (a cold boot): the rounds use browsers")
+        if not _warm(ctx, sid, p):
+            # A cold boot (the lane's template has no capture). Browsers are warm forks.
+            ctx.note(f"{sid} came up cold: the rounds use browsers")
             ctx.delete(sid)
             stack.enter_context(browsers_on(ctx))
             mode = "browser"
@@ -205,9 +225,8 @@ def sandbox_restore_one_trip(ctx):
             p = _probe(ctx, sid, key)
         control = p["down"]
         ctx.metric("control_carrier_down", control)
-        if control <= 0:
-            raise Skip(f"the control {sid} ({mode}) came up with its carrier never down: no warm fork with a bounced "
-                       "move to compare with on this target")
+        if not _warm(ctx, sid, p):
+            raise Skip(f"the control {sid} ({mode}) was not a warm fork: no restore to compare with on this target")
         if bid:
             ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
         patched = _patch(ctx, admin, org, {"set": {FIELD: True}})
@@ -230,19 +249,15 @@ def sandbox_restore_one_trip(ctx):
                     raise Skip(f"{sid}: its capture's in-VM agent predates restore_init (the host went the old way): "
                                "re-capture the template on this target's hosts")
                 if h is not None and h["total"] is None:
-                    ctx.note(f"{sid} was not a warm fork (no restoreClone TOTAL line)")
-                    continue
+                    raise Fail(f"{sid} came up without a warm restore (no restoreClone TOTAL line) while the control was "
+                               "one: a refused restore falls back to a cold boot under the same id")
                 if h is not None:
-                    bad = host_verdict(h, p)
+                    bad = host_verdict(h, p, control)
                     if bad:
                         raise Fail(f"{sid}: {bad}")
                     ctx.time("restore_reseed_phase", h["one"]["first_ms"])
                     ctx.time("restore_net", h["total"][1])
                     ctx.time("restore_net_verify", h["one"]["verify_ms"])
-                elif not (0 <= p["down"] < control):
-                    raise Fail(f"{sid}: its carrier went down {p['down']} times, the control's {control}: the move "
-                               "still bounced the link (the override not on its host, or its capture's agent predates "
-                               "restore_init: re-capture)")
                 moves.append({"sid": sid, "down": p["down"], "host": (h or {}).get("one")})
             finally:
                 if bid:
@@ -260,8 +275,10 @@ def sandbox_restore_one_trip(ctx):
                 put_back = e
     if put_back:
         raise Fail(f"{FIELD} was left on for {org}: {put_back}")
+    if host_note:
+        raise Skip(f"the guests passed (env, eth0, link-local; carrier down counts {[m['down'] for m in moves]} against "
+                   f"the control's {control}), but the host side was not read ({host_note}): without the agent's "
+                   "one-trip line the setting on cannot be told from off")
     if not moves:
         raise Skip("none of the creates was a warm fork: the one-trip setup applies to restores only")
-    if host_note:
-        ctx.note(f"host side not read ({host_note}): judged by the guests' carrier counters")
     return {"via": mode, "control_carrier_down": control, "moves": moves}

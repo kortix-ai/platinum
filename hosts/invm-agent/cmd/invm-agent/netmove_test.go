@@ -21,22 +21,37 @@ func recordLiveMove(t *testing.T, mac string, have []netip.Prefix, liveErr error
 	t.Helper()
 	calls := recordNetconf(t, mac, have)
 	hw, _ := net.ParseMAC(mac)
+	cur := hw // what the kernel holds: the read-back sees each set
+	nlInterfaceByName = func(n string) (*net.Interface, error) {
+		return &net.Interface{Index: 2, Name: n, HardwareAddr: cur}, nil
+	}
+	nlSetMAC = func(n string, m net.HardwareAddr) error {
+		*calls = append(*calls, "mac "+m.String())
+		cur = m
+		return nil
+	}
 	if lls == nil {
 		lls = []netip.Addr{eui64LinkLocal(hw)}
 	}
-	saved := []any{nlSetMACLive, nlLinkLocalAddrs, nlAddLinkLocal, nlDelAddrRaw, nlSendGARP}
+	saved := []any{nlSetMACLive, nlLinkLocalAddrs, nlAddLinkLocal, nlDelAddrRaw, nlSendGARP, nlIP6Watch, nlAllAddrs6}
 	t.Cleanup(func() {
 		nlSetMACLive = saved[0].(func(string, net.HardwareAddr) error)
 		nlLinkLocalAddrs = saved[1].(func(int) ([][]byte, []netip.Addr, error))
 		nlAddLinkLocal = saved[2].(func(int, netip.Addr) error)
 		nlDelAddrRaw = saved[3].(func([]byte) error)
 		nlSendGARP = saved[4].(func(int, net.IP, net.HardwareAddr) error)
+		nlIP6Watch = saved[5].(func() (ip6Watch, error))
+		nlAllAddrs6 = saved[6].(func(int) ([][]byte, []netip.Addr, error))
 	})
+	// The IPv6 addresses the link holds: the link-local ones, as the swap leaves them.
+	nlAllAddrs6 = func(int) ([][]byte, []netip.Addr, error) { return nil, lls, nil }
+	nlIP6Watch = func() (ip6Watch, error) { return fakeIP6Watch{calls: calls, ok: true}, nil }
 	nlSetMACLive = func(_ string, m net.HardwareAddr) error {
 		if liveErr != nil {
 			return liveErr
 		}
 		*calls = append(*calls, "live-mac "+m.String())
+		cur = m
 		return nil
 	}
 	nlLinkLocalAddrs = func(int) ([][]byte, []netip.Addr, error) {
@@ -46,14 +61,44 @@ func recordLiveMove(t *testing.T, mac string, have []netip.Prefix, liveErr error
 		}
 		return raws, lls, nil
 	}
-	nlAddLinkLocal = func(_ int, a netip.Addr) error { *calls = append(*calls, "ll+ "+a.String()); return nil }
-	nlDelAddrRaw = func(raw []byte) error { *calls = append(*calls, "ll- "+string(raw)); return nil }
+	nlAddLinkLocal = func(_ int, a netip.Addr) error {
+		*calls = append(*calls, "ll+ "+a.String())
+		lls = append(lls, a)
+		return nil
+	}
+	nlDelAddrRaw = func(raw []byte) error {
+		*calls = append(*calls, "ll- "+string(raw))
+		for i, a := range lls {
+			if a.String() == string(raw) {
+				lls = append(lls[:i:i], lls[i+1:]...)
+				break
+			}
+		}
+		return nil
+	}
 	nlSendGARP = func(_ int, ip net.IP, m net.HardwareAddr) error {
 		*calls = append(*calls, "garp "+ip.String()+" "+m.String())
 		return nil
 	}
 	return calls
 }
+
+// fakeIP6Watch records what the move waited to see announced.
+type fakeIP6Watch struct {
+	calls *[]string
+	ok    bool
+}
+
+func (f fakeIP6Watch) waitAnnounced(_ int, addrs []netip.Addr, _ time.Duration) bool {
+	var s []string
+	for _, a := range addrs {
+		s = append(s, a.String())
+	}
+	*f.calls = append(*f.calls, "announced "+strings.Join(s, ","))
+	return f.ok
+}
+
+func (fakeIP6Watch) close() {}
 
 // The move without a bounce: the MAC on the running link, the new MAC's link-local
 // address in place of the old one, IPv6, then IPv4 and the route last, then the
@@ -65,11 +110,11 @@ func TestNetconfApplyLiveMovesWithoutABounce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "live-mac 02:42:0a:2a:01:05|ll+ fe80::42:aff:fe2a:105|ll- fe80::42:ff:fe00:d70f|flush|up lo|up eth0|ipv6|v4 10.42.1.5|route 10.42.0.1|garp 10.42.1.5 02:42:0a:2a:01:05"
+	want := "live-mac 02:42:0a:2a:01:05|ll+ fe80::42:aff:fe2a:105|ll- fe80::42:ff:fe00:d70f|flush|up lo|up eth0|ipv6|announced fe80::42:aff:fe2a:105|v4 10.42.1.5|route 10.42.0.1|garp 10.42.1.5 02:42:0a:2a:01:05"
 	if got := strings.Join(*calls, "|"); got != want {
 		t.Fatalf("calls:\n%s\nwant:\n%s", got, want)
 	}
-	if !rep.Live || rep.Bounced || rep.LinkLocal != "swapped" || !rep.GARP || rep.MAC != "02:42:0a:2a:01:05" {
+	if !rep.Live || rep.Bounced || !rep.Settled || !rep.IP6Notified || rep.LinkLocal != "swapped" || !rep.GARP || rep.MAC != "02:42:0a:2a:01:05" {
 		t.Fatalf("report %+v", rep)
 	}
 	for _, k := range []string{"mac", "ll", "v4flush", "ip6", "v4", "route", "garp"} {
@@ -79,6 +124,16 @@ func TestNetconfApplyLiveMovesWithoutABounce(t *testing.T) {
 	}
 	if _, ok := rep.StepsUs["settle"]; ok {
 		t.Fatal("a live move waited for a settle")
+	}
+}
+
+// An announcement that never comes within the wait is reported, not hidden.
+func TestNetconfApplyLiveReportsAnUnannouncedIPv6Address(t *testing.T) {
+	calls := recordLiveMove(t, "02:42:00:00:d7:0f", nil, nil)
+	nlIP6Watch = func() (ip6Watch, error) { return fakeIP6Watch{calls: calls, ok: false}, nil }
+	rep, err := netconfApplyLive("eth0", "10.42.1.5", 16, "", "02:42:0a:2a:01:05", nil)
+	if err != nil || rep.IP6Notified {
+		t.Fatalf("report %+v err %v", rep, err)
 	}
 }
 
@@ -94,8 +149,15 @@ func TestNetconfApplyLiveBouncesADriverThatNeedsTheLinkDown(t *testing.T) {
 	if got := strings.Join(*calls, "|"); got != want {
 		t.Fatalf("calls:\n%s\nwant:\n%s", got, want)
 	}
-	if rep.Live || !rep.Bounced {
+	if rep.Live || !rep.Bounced || !rep.Settled || rep.MAC != "02:42:0a:2a:01:05" {
 		t.Fatalf("report %+v", rep)
+	}
+	// A bounced link that does not settle in time is reported so, and the host
+	// settles it the old way.
+	recordLiveMove(t, "02:42:00:00:d7:0f", nil, syscall.EBUSY)
+	nlLinkSettle = func(string) bool { return false }
+	if rep, err := netconfApplyLive("eth0", "10.42.1.5", 16, "", "02:42:0a:2a:01:05", nil); err != nil || rep.Settled {
+		t.Fatalf("unsettled bounce reported %+v %v", rep, err)
 	}
 	// Any other refusal is the move's failure, not a bounce.
 	recordLiveMove(t, "02:42:00:00:d7:0f", nil, syscall.EADDRNOTAVAIL)
@@ -224,9 +286,36 @@ func TestNetconfApplyLiveAgainstTheKernelKeepsTheCarrier(t *testing.T) {
 		t.Fatalf("fixture's link-local: %v", got)
 	}
 	c0 := changes()
+	// The order of the kernel's address events, as they happen.
+	mon := exec.Command(ipBin, "-o", "monitor", "address", "dev", "eth9")
+	var events bytes.Buffer
+	mon.Stdout = &events
+	if err := mon.Start(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // the monitor's subscription
 	rep, err := netconfApplyLive("eth9", "10.42.1.5", 16, "", "02:42:0a:2a:01:05", nil)
 	if err != nil {
 		t.Fatalf("netconfApplyLive: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond) // anything late would show here
+	_ = mon.Process.Kill()
+	_ = mon.Wait()
+	ev := strings.Split(strings.TrimSpace(events.String()), "\n")
+	at := func(sub string) int {
+		for i, l := range ev {
+			if strings.Contains(l, sub) {
+				return i
+			}
+		}
+		return -1
+	}
+	newLL, oldLL, v4 := at("inet6 fe80::42:aff:fe2a:105/64"), at("Deleted"), at("inet 10.42.1.5/16")
+	if newLL < 0 || v4 < 0 || newLL > v4 || v4 != len(ev)-1 {
+		t.Fatalf("address events (want the new link-local before IPv4, and IPv4 last):\n%s", events.String())
+	}
+	if oldLL < 0 || oldLL > v4 {
+		t.Fatalf("the old link-local was not removed before IPv4:\n%s", events.String())
 	}
 	if c := changes(); c != c0 || !rep.Live || rep.Bounced {
 		t.Fatalf("carrier changes %d -> %d, report %+v: the live move bounced the link", c0, c, rep)

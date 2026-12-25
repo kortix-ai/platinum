@@ -36,6 +36,16 @@ package main
 //
 // A driver that refuses the change on a running link (EBUSY: no
 // IFF_LIVE_ADDR_CHANGE) is bounced and settled, as netconfApply does.
+//
+// One more wait keeps that order where listeners see it. The kernel announces
+// a new IPv6 address (RTM_NEWADDR to RTNLGRP_IPV6_IFADDR, what Chromium's
+// address tracker reads) from addrconf's DAD work, a workqueue item, even for
+// a NODAD address: the RTM_NEWADDR request is acknowledged before the
+// announcement goes out, and an IPv4 address added right after is announced
+// first (a veth on 6.8.0-88: the new link-local's RTM_NEWADDR after the IPv4
+// one). So the move subscribes to those announcements before its IPv6 steps
+// and adds IPv4 only once every IPv6 address it added has been announced
+// (ip6Notified), within ip6NotifyWait.
 
 import (
 	"encoding/binary"
@@ -169,6 +179,9 @@ func linkLocalSwap(index int, oldMAC, newMAC net.HardwareAddr) (string, error) {
 // The live move's own kernel operations, as variables so a test can record
 // their order (netconfApply's are in netconf.go).
 var (
+	nlIP6Watch       = openIP6Watch
+	nlAllAddrs6      = allAddrs6
+	ip6NotifyWait    = 500 * time.Millisecond
 	nlSetMACLive     = ifSetMACLive
 	nlLinkLocalAddrs = linkLocalAddrs6
 	nlAddLinkLocal   = addLinkLocal6
@@ -182,14 +195,18 @@ var (
 // first reply's account of the guest's network, which the host logs and
 // trusts in place of its old settle wait.
 type moveReport struct {
-	MAC       string           `json:"mac,omitempty"`        // eth0's address after the move, read back
-	Live      bool             `json:"live"`                 // the MAC changed on the running link
-	Bounced   bool             `json:"bounced"`              // the link went down and up (EBUSY), and was settled
-	LinkLocal string           `json:"link_local,omitempty"` // linkLocalSwap's answer, or "bounced"
-	GARP      bool             `json:"garp"`                 // the announcement for the new address went out
-	Error     string           `json:"error,omitempty"`      // the move failed; the host moves the guest the old way
-	StepsUs   map[string]int64 `json:"steps_us,omitempty"`   // each step's time: mac ll v4flush up settle ip6 v4 route garp
-	TookUs    int64            `json:"took_us"`
+	MAC string `json:"mac,omitempty"` // eth0's address after the move, read back from the kernel
+	// IP6Notified: every IPv6 address the move added was announced to
+	// netlink listeners before IPv4 went on (false: the wait ran out).
+	IP6Notified bool             `json:"ip6_notified"`
+	Live        bool             `json:"live"`                 // the MAC changed on the running link
+	Bounced     bool             `json:"bounced"`              // the link went down and up (EBUSY)
+	Settled     bool             `json:"settled"`              // no bounce, or a bounced link that settled before IPv4
+	LinkLocal   string           `json:"link_local,omitempty"` // linkLocalSwap's answer, or "bounced"
+	GARP        bool             `json:"garp"`                 // the announcement for the new address went out
+	Error       string           `json:"error,omitempty"`      // the move failed; the host moves the guest the old way
+	StepsUs     map[string]int64 `json:"steps_us,omitempty"`   // each step's time: mac ll v4flush up settle ip6 v4 route garp
+	TookUs      int64            `json:"took_us"`
 }
 
 // netconfApplyLive is netconfApply without the link bounce: the MAC set on the
@@ -229,6 +246,12 @@ func netconfApplyLive(iface, ipStr string, prefix int, gwStr, macStr string, bef
 	}
 	want := netip.PrefixFrom(netip.AddrFrom4([4]byte(ip.To4())), prefix)
 	rep.MAC = ifi.HardwareAddr.String()
+	// Subscribed before any IPv6 change, so no announcement is missed.
+	w6, werr := nlIP6Watch()
+	if werr == nil {
+		defer w6.close()
+	}
+	_, before6, _ := nlAllAddrs6(ifi.Index)
 	if macStr != "" {
 		mac, merr := net.ParseMAC(macStr)
 		if merr != nil {
@@ -281,13 +304,19 @@ func netconfApplyLive(iface, ipStr string, prefix int, gwStr, macStr string, bef
 		return rep, fmt.Errorf("link up: %w", err)
 	}
 	step("up")
+	rep.Settled = true
 	if rep.Bounced {
-		nlLinkSettle(iface)
+		// A link that did not settle in time is reported so: the host then
+		// settles the old way, after its verify.
+		rep.Settled = nlLinkSettle(iface)
 		step("settle")
 	}
 	if beforeIPv4 != nil {
 		beforeIPv4()
 	}
+	_, after6, _ := nlAllAddrs6(ifi.Index)
+	added := newAddrs(before6, after6)
+	rep.IP6Notified = len(added) == 0 || (werr == nil && w6.waitAnnounced(ifi.Index, added, ip6NotifyWait))
 	step("ip6")
 	if !keep {
 		if err := nlAddrAdd(ifi.Index, ip, prefix); err != nil {
@@ -301,6 +330,10 @@ func netconfApplyLive(iface, ipStr string, prefix int, gwStr, macStr string, bef
 		}
 	}
 	step("route")
+	// What the kernel now has, not what was asked for.
+	if now, err := nlInterfaceByName(iface); err == nil {
+		rep.MAC = now.HardwareAddr.String()
+	}
 	// The announcement the host's verify listens for on the clone's TAP. Best
 	// effort: without it the host asks for the address itself.
 	if hw, perr := net.ParseMAC(rep.MAC); perr == nil {
@@ -350,3 +383,125 @@ func sendGARP(index int, ip net.IP, mac net.HardwareAddr) error {
 }
 
 func htons(v uint16) uint16 { return v<<8 | v>>8 }
+
+// newAddrs is what after holds that before did not.
+func newAddrs(before, after []netip.Addr) []netip.Addr {
+	var out []netip.Addr
+	for _, a := range after {
+		seen := false
+		for _, b := range before {
+			if a == b {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// allAddrs6 lists iface index's IPv6 addresses, every scope.
+func allAddrs6(index int) ([][]byte, []netip.Addr, error) {
+	tab, err := syscall.NetlinkRIB(syscall.RTM_GETADDR, syscall.AF_INET6)
+	if err != nil {
+		return nil, nil, err
+	}
+	msgs, err := syscall.ParseNetlinkMessage(tab)
+	if err != nil {
+		return nil, nil, err
+	}
+	var raws [][]byte
+	var addrs []netip.Addr
+	for _, m := range msgs {
+		if a, ok := addr6Of(m, index); ok {
+			addrs = append(addrs, a)
+			raws = append(raws, m.Data)
+		}
+	}
+	return raws, addrs, nil
+}
+
+// addr6Of is an RTM_NEWADDR message's IPv6 address on interface index.
+func addr6Of(m syscall.NetlinkMessage, index int) (netip.Addr, bool) {
+	if m.Header.Type != syscall.RTM_NEWADDR || len(m.Data) < 8 || m.Data[0] != syscall.AF_INET6 ||
+		binary.LittleEndian.Uint32(m.Data[4:8]) != uint32(index) {
+		return netip.Addr{}, false
+	}
+	attrs, err := syscall.ParseNetlinkRouteAttr(&m)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	for _, a := range attrs {
+		if a.Attr.Type == syscall.IFA_ADDRESS && len(a.Value) == 16 {
+			return netip.AddrFrom16([16]byte(a.Value)), true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// ip6Watch is a netlink socket subscribed to the kernel's IPv6 address
+// announcements (RTNLGRP_IPV6_IFADDR), the ones an address tracker reads.
+type ip6Watch interface {
+	waitAnnounced(index int, addrs []netip.Addr, within time.Duration) bool
+	close()
+}
+
+type nlIP6Sock struct{ fd int }
+
+const rtmgrpIPv6IfAddr = 0x100 // RTMGRP_IPV6_IFADDR
+
+func openIP6Watch() (ip6Watch, error) {
+	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, syscall.NETLINK_ROUTE)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Bind(fd, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK, Groups: rtmgrpIPv6IfAddr}); err != nil {
+		syscall.Close(fd)
+		return nil, err
+	}
+	return &nlIP6Sock{fd: fd}, nil
+}
+
+func (s *nlIP6Sock) close() { syscall.Close(s.fd) }
+
+// waitAnnounced reads announcements until every one of addrs on index has
+// been announced, or within passes.
+func (s *nlIP6Sock) waitAnnounced(index int, addrs []netip.Addr, within time.Duration) bool {
+	left := append([]netip.Addr(nil), addrs...)
+	end := time.Now().Add(within)
+	buf := make([]byte, 16384)
+	for len(left) > 0 {
+		d := time.Until(end)
+		if d <= 0 {
+			return false
+		}
+		tv := syscall.NsecToTimeval(d.Nanoseconds())
+		_ = syscall.SetsockoptTimeval(s.fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
+		n, _, err := syscall.Recvfrom(s.fd, buf, 0)
+		if err != nil {
+			if err == syscall.EINTR {
+				continue
+			}
+			return false
+		}
+		msgs, err := syscall.ParseNetlinkMessage(buf[:n])
+		if err != nil {
+			continue
+		}
+		for _, m := range msgs {
+			a, ok := addr6Of(m, index)
+			if !ok {
+				continue
+			}
+			for i, x := range left {
+				if x == a {
+					left = append(left[:i], left[i+1:]...)
+					break
+				}
+			}
+		}
+	}
+	return true
+}

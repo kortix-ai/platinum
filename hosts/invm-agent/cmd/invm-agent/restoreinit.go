@@ -16,12 +16,12 @@ package main
 //  2. The network move, synchronously and without a link bounce
 //     (netmove.go), with a gratuitous ARP for the new address once IPv4 is
 //     on. reconfigure_net's own requests wait for it (reconfigureNetMu).
-//     -> The first reply: the reseed, what the identity step will find
-//     (marker, RSA host key size), and the move as the kernel now has it.
+//     -> The first reply: the reseed, and the move as the kernel now has it.
 //  3. /etc/pt-env, by rename, and the browser guard's kind beside it, as the
 //     host's env-write exec did (guestEnvWriteScript).
 //  4. The identity (machine-id, SSH host keys), when asked.
-//     -> The second reply.
+//     -> The second reply, with what the identity step found (marker, RSA host
+//     key size).
 //
 // The host attaches the clone's TAP after the first reply and verifies while
 // steps 3 and 4 run; it reports the sandbox running only after the second.
@@ -52,9 +52,10 @@ type initReport struct {
 // in tests.
 var restoreInitRoot = ""
 
-// Seams for tests: the move and the /run/pt mount.
+// Seams for tests: the move, its IPv6 half and the /run/pt mount.
 var (
 	restoreInitMove = netconfApplyLive
+	restoreInitIPv6 = netconf6ReconfigureLive
 	mountRunPT      = func(dir string) error {
 		return syscall.Mount("pt-run", dir, "tmpfs", 0, "size=16m,mode=0755")
 	}
@@ -64,7 +65,15 @@ var (
 // reseed or its request failed, else two.
 func handleRestoreInit(c net.Conn, r req) error {
 	first, ok := restoreInitFirst(r)
-	if err := writeJSON(c, first); err != nil || !ok {
+	err := writeJSON(c, first)
+	// The log after the answer: the agent's output may be a serial console.
+	if m := first.Move; m != nil && m.Error != "" {
+		log.Printf("[restore_init] move: %s (the host moves this guest the old way)", m.Error)
+	} else if m != nil {
+		log.Printf("[restore_init] reseeded in %dus, moved in %dus: mac %s live=%t bounced=%t link-local=%s garp=%t",
+			first.Reseed.TookUs, m.TookUs, m.MAC, m.Live, m.Bounced, m.LinkLocal, m.GARP)
+	}
+	if err != nil || !ok {
 		return err
 	}
 	return writeJSON(c, restoreInitSecond(r))
@@ -83,18 +92,10 @@ func restoreInitFirst(r req) (out resp, ok bool) {
 	if err := crngReseed(r.Entropy); err != nil {
 		return resp{OK: false, Error: "reseed: " + err.Error(), Reseed: &reseedResult{}}, false
 	}
-	res := &reseedResult{Reseeded: true}
-	res.Marker, res.RSAHostBits = identityFacts()
-	res.TookUs = time.Since(t0).Microseconds()
+	res := &reseedResult{Reseeded: true, TookUs: time.Since(t0).Microseconds()}
 	reconfigureNetMu.Lock()
-	move, err := restoreInitMove(iface, r.IP, mask, r.Gateway, r.Mac, func() { netconf6Reconfigure(iface, r) })
+	move, _ := restoreInitMove(iface, r.IP, mask, r.Gateway, r.Mac, func() { restoreInitIPv6(iface, r) })
 	reconfigureNetMu.Unlock()
-	if err != nil {
-		log.Printf("[restore_init] move: %v (the host moves this guest the old way)", err)
-	} else {
-		log.Printf("[restore_init] reseeded in %dus, moved in %dus: mac %s live=%t bounced=%t link-local=%s garp=%t",
-			res.TookUs, move.TookUs, move.MAC, move.Live, move.Bounced, move.LinkLocal, move.GARP)
-	}
 	return resp{OK: true, Reseed: res, Move: &move}, true
 }
 
@@ -114,6 +115,9 @@ func restoreInitSecond(r req) resp {
 		}
 	}
 	res := &reseedResult{Reseeded: true}
+	// What the identity step finds, before it changes it: the host brings a
+	// pre-generated RSA host key to the next restore of an image that has one.
+	res.Marker, res.RSAHostBits = identityFacts()
 	if r.Identity != "" {
 		t1 := time.Now()
 		if err := applyIdentity(res, r.Identity, r.NewIdentity, r.SSHHostKeys); err != nil {

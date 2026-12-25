@@ -1805,7 +1805,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		// The same gate, passed by the guest's own announcement when it was seen,
 		// else by the fast verify's dial and probes. No settle (above).
 		oneTripVerify, err = verifyGuestOnIPFastOpts(sandboxID, tapName, newIP, newMac, egressRefusesIP6(egress), 8*time.Second,
-			fastVerifyOpts{announced: garp.Seen(), liveMAC: true})
+			fastVerifyOpts{announced: garp.Seen(), portReady: func() bool { return tapForwarding(tapName) }, liveMAC: true})
 		if err != nil {
 			stopVM(sandboxID)
 			return "", fmt.Errorf("restoreClone IP verify: %w", err)

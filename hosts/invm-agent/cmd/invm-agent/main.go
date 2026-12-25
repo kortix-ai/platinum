@@ -1200,17 +1200,19 @@ func doReconfigureNet(r req) resp {
 
 // reconfigureNetLive is reconfigure_net with live_mac (netmove.go): the move
 // without a link bounce, at once (the reply travels over vsock, which the move
-// does not touch), with its gratuitous ARP sent by the agent itself. The ip(8)
-// fallback still has to bounce (its MAC step takes the link down on every
-// driver), so it settles the link in-process before it adds the IPv4 address:
-// the address the host verifies is still the last change.
+// does not touch), with its gratuitous ARP sent by the agent itself. The host
+// sends it only as a verify's re-send after restore_init, to a guest that has
+// usually moved already, so every step is one the guest still needs: the
+// ip(8) fallback bounces only a MAC that is still wrong (with DAD off, and the
+// link settled before IPv4), and touches IPv4 only when the address is not
+// there. The address the host verifies stays the last change.
 func reconfigureNetLive(iface string, mask int, r req) {
 	reconfigureNetMu.Lock()
 	defer reconfigureNetMu.Unlock()
 	v6 := false
-	rep, err := netconfApplyLive(iface, r.IP, mask, r.Gateway, r.Mac, func() { netconf6Reconfigure(iface, r); v6 = true })
+	rep, err := netconfApplyLive(iface, r.IP, mask, r.Gateway, r.Mac, func() { netconf6ReconfigureLive(iface, r); v6 = true })
 	if err == nil {
-		log.Printf("[reconfigure_net] live move: mac %s live=%t bounced=%t link-local=%s garp=%t %dus", rep.MAC, rep.Live, rep.Bounced, rep.LinkLocal, rep.GARP, rep.TookUs)
+		log.Printf("[reconfigure_net] live move: mac %s live=%t bounced=%t settled=%t link-local=%s garp=%t %dus", rep.MAC, rep.Live, rep.Bounced, rep.Settled, rep.LinkLocal, rep.GARP, rep.TookUs)
 		return
 	}
 	log.Printf("[reconfigure_net] native live move failed (%v) — falling back to ip(8)", err)
@@ -1222,19 +1224,29 @@ func reconfigureNetLive(iface string, mask int, r req) {
 			log.Printf("[reconfigure_net] %s failed: %v: %s", strings.Join(s, " "), err, string(out))
 		}
 	}
+	bounce := false
 	if r.Mac != "" {
-		run("ip", "link", "set", iface, "down")
-		run("ip", "link", "set", iface, "address", r.Mac)
+		if ifi, ierr := net.InterfaceByName(iface); ierr != nil || !strings.EqualFold(ifi.HardwareAddr.String(), r.Mac) {
+			bounce = true
+			dadOff(iface)
+			run("ip", "link", "set", iface, "down")
+			run("ip", "link", "set", iface, "address", r.Mac)
+		}
 	}
-	run("ip", "-4", "addr", "flush", "dev", iface)
+	has := hasIPv4(iface, r.IP)
+	if !has {
+		run("ip", "-4", "addr", "flush", "dev", iface)
+	}
 	run("ip", "link", "set", iface, "up")
-	if r.Mac != "" {
+	if bounce {
 		waitLinkSettled(iface)
 	}
-	if !v6 || r.Mac != "" {
-		netconf6Reconfigure(iface, r)
+	if !v6 || bounce {
+		netconf6ReconfigureLive(iface, r)
 	}
-	run("ip", "addr", "add", fmt.Sprintf("%s/%d", r.IP, mask), "dev", iface)
+	if !has {
+		run("ip", "addr", "add", fmt.Sprintf("%s/%d", r.IP, mask), "dev", iface)
+	}
 	if r.Gateway != "" {
 		run("ip", "route", "replace", "default", "via", r.Gateway, "dev", iface)
 	}

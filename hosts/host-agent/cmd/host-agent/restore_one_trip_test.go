@@ -54,7 +54,7 @@ func testImage(t *testing.T) cloneImage {
 func okFirst(mac string) map[string]any {
 	return map[string]any{"ok": true,
 		"reseed": map[string]any{"reseeded": true, "took_us": 40},
-		"move":   map[string]any{"mac": mac, "live": true, "link_local": "swapped", "garp": true, "took_us": 600}}
+		"move":   map[string]any{"mac": mac, "live": true, "settled": true, "ip6_notified": true, "link_local": "swapped", "garp": true, "took_us": 600}}
 }
 
 // One request carries the whole setup: the reseed's entropy and the sandbox's
@@ -132,11 +132,11 @@ func TestStartRestoreInitFallsBackForAnOldAgent(t *testing.T) {
 // restore must never join a clone to the network on its template's CRNG.
 func TestStartRestoreInitRefusesAGuestThatDidNotReseed(t *testing.T) {
 	for name, first := range map[string]any{
-		"reseed failed":   map[string]any{"ok": false, "error": "reseed: RNDADDENTROPY: operation not permitted", "reseed": map[string]any{}},
-		"no reseed":       map[string]any{"ok": true, "move": map[string]any{"mac": "02:42:0a:2a:01:07", "live": true}},
-		"not reseeded":    map[string]any{"ok": true, "reseed": map[string]any{"reseeded": false}},
-		"bad request":     map[string]any{"ok": false, "error": "restore_init: invalid mac"},
-		"no answer (EOF)": nil,
+		"reseed failed":       map[string]any{"ok": false, "error": "reseed: RNDADDENTROPY: operation not permitted", "reseed": map[string]any{}},
+		"no reseed":           map[string]any{"ok": true, "move": map[string]any{"mac": "02:42:0a:2a:01:07", "live": true}},
+		"not reseeded":        map[string]any{"ok": true, "reseed": map[string]any{"reseeded": false}},
+		"bad request":         map[string]any{"ok": false, "error": "restore_init: invalid mac"},
+		"no answer (timeout)": nil,
 	} {
 		t.Run(name, func(t *testing.T) {
 			var got map[string]any
@@ -161,9 +161,10 @@ func TestStartRestoreInitRefusesAGuestThatDidNotReseed(t *testing.T) {
 // moved: the restore moves the guest the old way (reconfigure_net, verify, settle).
 func TestStartRestoreInitMovedOnlyOnTheNewMAC(t *testing.T) {
 	for name, move := range map[string]map[string]any{
-		"failed":    {"mac": "02:42:0a:2a:01:08", "error": "addr add: file exists"},
-		"other mac": {"mac": "02:42:00:00:00:07", "live": true},
-		"no report": nil,
+		"failed":             {"mac": "02:42:0a:2a:01:08", "error": "addr add: file exists"},
+		"other mac":          {"mac": "02:42:00:00:00:07", "live": true, "settled": true},
+		"bounced, unsettled": {"mac": "02:42:0a:2a:01:08", "bounced": true, "settled": false},
+		"no report":          nil,
 	} {
 		t.Run(name, func(t *testing.T) {
 			first := map[string]any{"ok": true, "reseed": map[string]any{"reseeded": true}}
@@ -183,9 +184,9 @@ func TestStartRestoreInitMovedOnlyOnTheNewMAC(t *testing.T) {
 	}
 }
 
-// The first answer says what the identity step found. An image with a 3072-bit RSA
-// host key gets a pre-generated one in its next restore's request, so its guest
-// does not search for primes on its one vCPU (clone_hygiene.go's pool).
+// The second answer says what the identity step found. An image with a 3072-bit
+// RSA host key gets a pre-generated one in its next restore's request, so its
+// guest does not search for primes on its one vCPU (clone_hygiene.go's pool).
 func TestStartRestoreInitBringsAnRSAKeyOnceTheImageHasOne(t *testing.T) {
 	prev := rsaHostKeys
 	rsaHostKeys = &hostKeyPool{size: 1, gen: func() (providedKey, error) {
@@ -194,14 +195,17 @@ func TestStartRestoreInitBringsAnRSAKeyOnceTheImageHasOne(t *testing.T) {
 	t.Cleanup(func() { rsaHostKeys = prev })
 	rsaHostKeys.take() // start the fill
 	img := testImage(t)
-	first := okFirst("02:42:0a:2a:01:09")
-	first["reseed"].(map[string]any)["rsa_host_bits"] = rsaHostKeyBits
+	second := map[string]any{"ok": true, "reseed": map[string]any{"reseeded": true, "rsa_host_bits": rsaHostKeyBits}}
 	var got map[string]any
-	if _, err := startRestoreInit("sbx_rsa1", fakeInitGuest(t, &got, first), img, "10.42.1.9", "02:42:0a:2a:01:09", false, nil); err != nil {
+	ot, err := startRestoreInit("sbx_rsa1", fakeInitGuest(t, &got, okFirst("02:42:0a:2a:01:09"), second), img, "10.42.1.9", "02:42:0a:2a:01:09", false, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if got["ssh_host_keys"] != nil {
 		t.Fatal("a key was brought before the image was known to have an RSA host key")
+	}
+	if _, err := ot.wait(); err != nil {
+		t.Fatal(err)
 	}
 	time.Sleep(20 * time.Millisecond) // the pool's fill
 	if _, err := startRestoreInit("sbx_rsa2", fakeInitGuest(t, &got, okFirst("02:42:0a:2a:01:0a")), img, "10.42.1.10", "02:42:0a:2a:01:0a", false, nil); err != nil {
@@ -222,6 +226,27 @@ func TestRestoreInitEnvOnlyForAPlainEnv(t *testing.T) {
 	b, g := restoreInitEnv("sbx_x", map[string]string{"A": "1"})
 	if string(b) != buildPtEnvFile(map[string]string{"A": "1"}) || g != "" {
 		t.Fatalf("plain env: %q %q", b, g)
+	}
+}
+
+func TestTapForwarding(t *testing.T) {
+	root := t.TempDir()
+	prev := sysClassNet
+	sysClassNet = root
+	t.Cleanup(func() { sysClassNet = prev })
+	if tapForwarding("pt-clo-9") {
+		t.Fatal("a TAP that is no bridge port forwards")
+	}
+	if err := os.MkdirAll(filepath.Join(root, "pt-clo-9", "brport"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for state, want := range map[string]bool{"3\n": true, "0\n": false, "4\n": false, "2\n": false} {
+		if err := os.WriteFile(filepath.Join(root, "pt-clo-9", "brport", "state"), []byte(state), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := tapForwarding("pt-clo-9"); got != want {
+			t.Fatalf("state %q: %v", state, got)
+		}
 	}
 }
 
@@ -266,10 +291,20 @@ func TestFastVerifyPassesOnTheGuestsAnnouncement(t *testing.T) {
 		t.Fatalf("passed by %q after %v", vr.how, time.Since(g.start))
 	}
 	// Seen before the verify starts (the guest announced while its TAP was off
-	// the bridge): no dial at all.
-	vr, err = verifyGuestOnIPFastOpts("sbx_garp", "pt-clo-1", "10.42.1.2", "02:42:00:00:01:02", false, 2*time.Second, fastVerifyOpts{announced: seen})
+	// the bridge): no dial at all, once the port forwards.
+	vr, err = verifyGuestOnIPFastOpts("sbx_garp", "pt-clo-1", "10.42.1.2", "02:42:00:00:01:02", false, 2*time.Second,
+		fastVerifyOpts{announced: seen, portReady: func() bool { return true }})
 	if err != nil || vr.how != "garp" || vr.dials != 0 {
 		t.Fatalf("how=%q dials=%d err=%v", vr.how, vr.dials, err)
+	}
+	// A port that does not forward: the announcement proves nothing about the
+	// bridge, and the verify still needs the guest's answer through it.
+	g2 := &arpGuest{start: time.Now(), landAt: 30 * time.Millisecond, kernelEvery: 600 * time.Millisecond, dialTimeout: 800 * time.Millisecond}
+	stubFastVerify(t, g2, "")
+	vr, err = verifyGuestOnIPFastOpts("sbx_garp", "pt-clo-1", "10.42.1.2", "02:42:00:00:01:02", false, 2*time.Second,
+		fastVerifyOpts{announced: seen, portReady: func() bool { return false }})
+	if err != nil || vr.how != "dial" {
+		t.Fatalf("a blocked port passed by %q (err %v)", vr.how, err)
 	}
 }
 
@@ -314,7 +349,7 @@ func TestRestoreCloneOneTripOrder(t *testing.T) {
 	old := at("finishHygiene, nativeAgent, err = startCloneHygiene(sandboxID, hygieneSharedImage)")
 	gate := at("if !moved {\n\t\tif !(img.fastNet && nativeAgent) {")
 	attach := at("attachTAPBridge(tapName, binds...)")
-	verify := at("fastVerifyOpts{announced: garp.Seen(), liveMAC: true}")
+	verify := at("fastVerifyOpts{announced: garp.Seen(), portReady: func() bool { return tapForwarding(tapName) }, liveMAC: true}")
 	env := at("if ot == nil || !ot.envSent || !ot.envWritten() {")
 	if !(ready < flag && flag < watch && watch < req && req < refuse && refuse < old && old < gate && gate < attach && attach < verify && verify < env) {
 		t.Fatal("restoreCloneFrom's one-trip steps are out of order")

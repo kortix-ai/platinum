@@ -124,6 +124,10 @@ type fastVerifyOpts struct {
 	// seen on its TAP (garpWatch): the verify passes then ("garp"), as it
 	// does on a dial the guest answered.
 	announced <-chan struct{}
+	// portReady, when set, must hold for an announcement to count (the TAP's
+	// bridge port forwards: tapForwarding); until it does the verify goes on
+	// with its dial and probes.
+	portReady func() bool
 	// liveMAC: a re-send asks for the move without a link bounce
 	// (reconfigure_net live_mac), as the one-trip move was made.
 	liveMAC bool
@@ -148,8 +152,11 @@ func verifyGuestOnIPFastOpts(sandboxID, tapName, newIP, newMac string, refuseIP6
 	for time.Now().Before(end) {
 		select {
 		case <-o.announced:
-			res.how = "garp"
-			return res, nil
+			if o.portReady == nil || o.portReady() {
+				res.how = "garp"
+				return res, nil
+			}
+			o.announced = nil // the port does not forward: prove it by a dial
 		default:
 		}
 		res.dials++
@@ -172,6 +179,10 @@ func verifyGuestOnIPFastOpts(sandboxID, tapName, newIP, newMac string, refuseIP6
 				tick.Stop()
 				break wait
 			case <-o.announced:
+				if o.portReady != nil && !o.portReady() {
+					o.announced = nil // the port does not forward: prove it by a dial
+					continue
+				}
 				// The guest announced newIP itself; the dial left behind ends on
 				// its own timeout.
 				tick.Stop()

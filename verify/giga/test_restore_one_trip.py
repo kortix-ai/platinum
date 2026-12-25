@@ -18,7 +18,8 @@ TOTAL = (f"2026/12/25 22:30:01 [perf] {SID} restoreClone TOTAL=212ms ch=36ms clo
          "attach=3ms net=4ms env=6ms ca=0ms scope=classic netlocks=first (oldIp=10.42.220.50 newIp=10.42.215.15 "
          "tap=pt-clo-8091)")
 ONE = (f"2026/12/25 22:30:01 [perf] {SID} restoreClone one-trip first=9ms guest_reseed=40us guest_move=675us "
-       "steps=mac:139,ll:145,v4flush:156,up:43,ip6:0,v4:44,route:54,garp:91 live=true bounced=false link_local=swapped "
+       "steps=mac:139,ll:145,v4flush:156,up:43,ip6:0,v4:44,route:54,garp:91 live=true bounced=false settled=true "
+       "ip6_notified=true link_local=swapped "
        "garp=true moved=true verify=1ms how=garp dials=0 probes=0 resends=0 second=15ms")
 # A Dev guest's eth0 (sbx_01MAQKXC4ZEYWT9VRWT6KE0FM9, 2026-12-25), as PROBE prints it.
 PROBE_OUT = ("down=0 oper=up mac=02:42:00:00:d7:0f\nll=fe80000000000000004200fffe00d70f\nv4=10.42.215.15\n"
@@ -44,8 +45,8 @@ class OneTripCheck(unittest.TestCase):
         fmt = re.search(r'log\.Printf\("\[perf\] %s (restoreClone one-trip [^"]*)"', src).group(1)
         self.assertEqual(fmt, re.sub(r"\d+(?=ms|us)", "%d", ONE.split(f"{SID} ", 1)[1])
                          .replace("steps=mac:139,ll:145,v4flush:156,up:43,ip6:0,v4:44,route:54,garp:91", "steps=%s")
-                         .replace("live=true bounced=false link_local=swapped garp=true moved=true",
-                                  "live=%t bounced=%t link_local=%s garp=%t moved=%t")
+                         .replace("live=true bounced=false settled=true ip6_notified=true link_local=swapped garp=true moved=true",
+                                  "live=%t bounced=%t settled=%t ip6_notified=%t link_local=%s garp=%t moved=%t")
                          .replace("how=garp dials=0 probes=0 resends=0", "how=%s dials=%d probes=%d resends=%d"))
         self.assertIn("errRestoreInitOld = errors.New(\"the guest's agent predates restore_init\")", src)
         with open(SNAPSHOT_GO) as f:
@@ -56,8 +57,9 @@ class OneTripCheck(unittest.TestCase):
     def test_parse_host(self):
         h = c.parse_host(TOTAL + "\n" + ONE + "\n", SID)
         self.assertEqual(h["total"], (9, 4, "10.42.215.15"))
-        self.assertEqual(h["one"], {"first_ms": 9, "live": True, "bounced": False, "link_local": "swapped", "garp": True,
-                                    "moved": True, "verify_ms": 1, "how": "garp", "second_ms": 15})
+        self.assertEqual(h["one"], {"first_ms": 9, "live": True, "bounced": False, "settled": True, "ip6_notified": True,
+                                    "link_local": "swapped", "garp": True, "moved": True, "verify_ms": 1, "how": "garp",
+                                    "second_ms": 15})
         self.assertFalse(h["old"])
         self.assertEqual(c.parse_host(TOTAL, "sbx_other"), {"total": None, "one": None, "old": False})
 
@@ -73,7 +75,8 @@ class OneTripCheck(unittest.TestCase):
         self.assertIsNone(c.guest_verdict(p, "PT_GIGA_ONE_TRIP", None))
         self.assertIn("/etc/pt-env has no", c.guest_verdict(p, "PT_GIGA_ONE_TRIP", "zzz"))
         self.assertIn("want only its own MAC's", c.guest_verdict({**p, "ll": ["fe80000000000000004200fffe00aaaa"]}, "PT_GIGA_ONE_TRIP", None))
-        self.assertIn("want one", c.guest_verdict({**p, "v4": []}, "PT_GIGA_ONE_TRIP", None))
+        self.assertIn("none on the guest network", c.guest_verdict({**p, "v4": []}, "PT_GIGA_ONE_TRIP", None))
+        self.assertIsNone(c.guest_verdict({**p, "v4": ["172.17.0.1", "10.42.215.15"]}, "PT_GIGA_ONE_TRIP", None))
         self.assertIn("eth0 is down", c.guest_verdict({**p, "oper": "down"}, "PT_GIGA_ONE_TRIP", None))
 
     def test_host_verdict(self):
@@ -83,7 +86,10 @@ class OneTripCheck(unittest.TestCase):
         self.assertIn("no one-trip line", c.host_verdict(c.parse_host(TOTAL, SID), p))
         self.assertIn("did not move", c.host_verdict(c.parse_host(TOTAL + "\n" + ONE.replace("moved=true", "moved=false"), SID), p))
         self.assertIn("bounced the link", c.host_verdict(c.parse_host(TOTAL + "\n" + ONE.replace("bounced=false", "bounced=true"), SID), p))
+        self.assertIn("announced after", c.host_verdict(c.parse_host(TOTAL + "\n" + ONE.replace("ip6_notified=true", "ip6_notified=false"), SID), p))
         self.assertIn("host routes 10.42.215.15", c.host_verdict(h, {**p, "v4": ["10.42.0.9"]}))
+        self.assertIsNone(c.host_verdict(h, p, control=2))
+        self.assertIn("the link was bounced", c.host_verdict(h, {**p, "down": 2}, control=2))
 
 
 class FakeCtx:
@@ -154,14 +160,11 @@ class OneTripCheckRun(unittest.TestCase):
         except Exception as e:  # noqa: BLE001 - the verdict under test
             return ctx, None, e
 
-    def test_without_host_access_the_guests_counter_judges(self):
-        ctx, out, err = self.run_with(lambda n: 2 if n == 0 else 1)
-        self.assertIsNone(err)
-        self.assertEqual(len(out["moves"]), 3)
+    def test_without_host_access_it_skips_after_judging_the_guests(self):
+        ctx, _, err = self.run_with(lambda n: 2 if n == 0 else 1)
+        self.assertIsInstance(err, c.Skip)
+        self.assertIn("the guests passed", str(err))
         self.assertEqual(ctx.patches, [{"set": {"restoreOneTrip": True}}, {"unset": ["restoreOneTrip"]}])
-        _, _, err = self.run_with(lambda n: 2)
-        self.assertIsInstance(err, c.Fail)
-        self.assertIn("still bounced the link", str(err))
 
     def test_with_host_access_the_line_judges(self):
         line = lambda sid: (TOTAL + "\n" + ONE).replace(SID, sid)
@@ -171,6 +174,15 @@ class OneTripCheckRun(unittest.TestCase):
         _, _, err = self.run_with(lambda n: 2 if n == 0 else 1, lambda sid: TOTAL.replace(SID, sid))
         self.assertIsInstance(err, c.Fail)
         self.assertIn("no one-trip line", str(err))
+        # A round that came up cold (a refused restore falls back to a cold boot) fails.
+        cold = lambda sid: "" if sid != "sbx_T0" else TOTAL.replace(SID, sid)
+        _, _, err = self.run_with(lambda n: 2 if n == 0 else 0, cold)
+        self.assertIsInstance(err, c.Fail)
+        self.assertIn("came up without a warm restore", str(err))
+        # A round whose carrier went down as often as the control's bounced.
+        _, _, err = self.run_with(lambda n: 2, line)
+        self.assertIsInstance(err, c.Fail)
+        self.assertIn("the link was bounced", str(err))
 
     def test_an_old_capture_skips(self):
         old = lambda sid: (TOTAL.replace(SID, sid) + f"\n[host-agent] {sid} one-trip: the guest's agent predates "
@@ -181,11 +193,12 @@ class OneTripCheckRun(unittest.TestCase):
         self.assertEqual(ctx.patches[-1], {"unset": ["restoreOneTrip"]})
 
     def test_a_cold_control_moves_to_browsers_or_skips(self):
-        # The template's control never bounced (a cold boot); the browser's control did.
-        ctx, out, err = self.run_with(lambda n: 0 if n == 0 else (2 if n == 2 else 1))  # sbx_B2 is the browser control
+        # The template's control was a cold boot (no TOTAL line); the browser's control and rounds are warm forks.
+        warm = lambda sid: "" if sid == "sbx_T0" else (TOTAL + "\n" + ONE).replace(SID, sid)
+        ctx, out, err = self.run_with(lambda n: 0 if n == 0 else (2 if n == 2 else 1), warm)  # sbx_B2: browser control
         self.assertIsNone(err, err)
         self.assertEqual(out["via"], "browser")
-        _, _, err = self.run_with(lambda n: 0)
+        _, _, err = self.run_with(lambda n: 0, lambda sid: "")
         self.assertIsInstance(err, c.Skip)
 
 

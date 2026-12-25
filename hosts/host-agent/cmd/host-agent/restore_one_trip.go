@@ -77,14 +77,16 @@ var restoreInitFirstWait = 30 * time.Second
 
 // guestMove is the agent's account of its move (invm-agent moveReport).
 type guestMove struct {
-	MAC       string           `json:"mac,omitempty"`
-	Live      bool             `json:"live"`
-	Bounced   bool             `json:"bounced"`
-	LinkLocal string           `json:"link_local,omitempty"`
-	GARP      bool             `json:"garp"`
-	Error     string           `json:"error,omitempty"`
-	StepsUs   map[string]int64 `json:"steps_us,omitempty"`
-	TookUs    int64            `json:"took_us"`
+	MAC         string           `json:"mac,omitempty"`
+	IP6Notified bool             `json:"ip6_notified"`
+	Live        bool             `json:"live"`
+	Bounced     bool             `json:"bounced"`
+	Settled     bool             `json:"settled"`
+	LinkLocal   string           `json:"link_local,omitempty"`
+	GARP        bool             `json:"garp"`
+	Error       string           `json:"error,omitempty"`
+	StepsUs     map[string]int64 `json:"steps_us,omitempty"`
+	TookUs      int64            `json:"took_us"`
 }
 
 // guestInit is the second answer's env and guard report (invm-agent initReport).
@@ -116,6 +118,8 @@ type oneTrip struct {
 	envSent bool
 	// guardKind: the guard kind the request carried ("browser" or "").
 	guardKind string
+	// imageKey: the capture's restoreInitRSABits key.
+	imageKey string
 
 	once       sync.Once
 	second     restoreInitReply
@@ -202,11 +206,17 @@ func startRestoreInit(sandboxID string, conn net.Conn, img cloneImage, newIP, ne
 	if ot.first.Reseed == nil || !ot.first.Reseed.Reseeded {
 		return nil, errors.New("restore_init: the guest did not confirm the CRNG reseed")
 	}
-	restoreInitRSABits.Store(key, ot.first.Reseed.RSAHostBits)
+	ot.imageKey = key
 	m := ot.first.Move
-	ot.moved = m != nil && m.Error == "" && strings.EqualFold(m.MAC, newMac)
-	if m != nil && m.Error != "" {
+	// Moved: done, on the new MAC as the guest's kernel reads it back, and a
+	// link that was bounced (a driver without live MAC changes) settled before
+	// IPv4. Anything else is moved again the old way, settle included.
+	ot.moved = m != nil && m.Error == "" && strings.EqualFold(m.MAC, newMac) && m.Settled
+	switch {
+	case m != nil && m.Error != "":
 		log.Printf("[host-agent] %s restore_init: the guest's move failed (%s); moving it the old way", sandboxID, guestText(m.Error))
+	case m != nil && !ot.moved:
+		log.Printf("[host-agent] %s restore_init: the guest's move is not complete (mac %s settled=%t); moving it the old way", sandboxID, m.MAC, m.Settled)
 	}
 	return ot, nil
 }
@@ -220,6 +230,9 @@ func (ot *oneTrip) wait() (restoreInitReply, error) {
 		ot.secondTook = time.Since(ot.t0)
 		if ot.secondErr == nil && !ot.second.OK {
 			ot.secondErr = errors.New(guestText(ot.second.Error))
+		}
+		if ot.secondErr == nil && ot.second.Reseed != nil {
+			restoreInitRSABits.Store(ot.imageKey, ot.second.Reseed.RSAHostBits)
 		}
 		ot.conn.Close()
 	})
@@ -253,7 +266,7 @@ func (ot *oneTrip) hygiene() hygieneOutcome {
 }
 
 // Per image (imageKey): an agent without the op, and the RSA host key size
-// the first answer found (rsaHostKeyBits: the next restore brings a key).
+// the second answer found (rsaHostKeyBits: the next restore brings a key).
 var restoreInitOld, restoreInitRSABits sync.Map
 
 // imageKey names one capture of snapDir: a re-capture writes a new state.json
@@ -327,11 +340,25 @@ func openGARPWatch(tapName, ip, mac string) (*garpWatch, error) {
 }
 
 func (w *garpWatch) read(ip net.IP, mac net.HardwareAddr) {
+	rc, err := w.f.SyscallConn()
+	if err != nil {
+		return
+	}
 	buf := make([]byte, 2048)
 	for {
-		n, err := w.f.Read(buf)
-		if err != nil {
-			return
+		var n int
+		var from unix.Sockaddr
+		var rerr error
+		if err := rc.Read(func(fd uintptr) bool {
+			n, from, rerr = unix.Recvfrom(int(fd), buf, unix.MSG_DONTWAIT)
+			return rerr != unix.EAGAIN
+		}); err != nil || rerr != nil {
+			return // closed, or past its deadline
+		}
+		// Only what the guest sent: a frame the host sends out to the TAP
+		// (PACKET_OUTGOING) is seen here too.
+		if ll, ok := from.(*unix.SockaddrLinklayer); ok && ll.Pkttype == unix.PACKET_OUTGOING {
+			continue
 		}
 		if arpFromSender(buf[:n], ip, mac) {
 			w.at.Store(time.Now().UnixNano())
@@ -339,6 +366,16 @@ func (w *garpWatch) read(ip net.IP, mac net.HardwareAddr) {
 			return
 		}
 	}
+}
+
+// tapForwarding reports whether tapName is a bridge port in the forwarding
+// state. The guest's announcement is seen on the TAP itself, before the bridge
+// (often before the TAP joins it): the verify takes it as proof only once the
+// port forwards, so a join that left the port blocked or disabled still fails
+// the restore as an unanswered dial did.
+func tapForwarding(tapName string) bool {
+	b, err := os.ReadFile(filepath.Join(sysClassNet, tapName, "brport", "state"))
+	return err == nil && strings.TrimSpace(string(b)) == "3" // BR_STATE_FORWARDING
 }
 
 // arpFromSender reports whether frame is an Ethernet ARP request or reply whose
@@ -396,7 +433,7 @@ func logRestoreOneTrip(ot *oneTrip, vr fastVerifyResult) {
 	if ot.first.Reseed != nil {
 		reseedUs = ot.first.Reseed.TookUs
 	}
-	log.Printf("[perf] %s restoreClone one-trip first=%dms guest_reseed=%dus guest_move=%dus steps=%s live=%t bounced=%t link_local=%s garp=%t moved=%t verify=%dms how=%s dials=%d probes=%d resends=%d second=%dms",
-		ot.sandboxID, ot.firstTook.Milliseconds(), reseedUs, m.TookUs, strings.Join(steps, ","), m.Live, m.Bounced, m.LinkLocal, m.GARP, ot.moved,
+	log.Printf("[perf] %s restoreClone one-trip first=%dms guest_reseed=%dus guest_move=%dus steps=%s live=%t bounced=%t settled=%t ip6_notified=%t link_local=%s garp=%t moved=%t verify=%dms how=%s dials=%d probes=%d resends=%d second=%dms",
+		ot.sandboxID, ot.firstTook.Milliseconds(), reseedUs, m.TookUs, strings.Join(steps, ","), m.Live, m.Bounced, m.Settled, m.IP6Notified, m.LinkLocal, m.GARP, ot.moved,
 		vr.took.Milliseconds(), vr.how, vr.dials, vr.probes, vr.resends, ot.secondTook.Milliseconds())
 }
