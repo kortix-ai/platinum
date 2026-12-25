@@ -21,49 +21,50 @@ FIELD = "completePipelinedSnapshot"
 CONFIG_SETTLE_S = 25  # every control-plane instance reads app_config again within ~20 s
 
 
-def _grant(ctx):
-    """Turn the setting on for this check's org; (admin, org, previous value) to put back, or None when it cannot."""
+def _grant(ctx, held):
+    """Turn the setting on for this check's org. `held` is filled BEFORE the PATCH goes out, so the check's
+    finally puts the org back whatever happens after (a lost answer, a deadline in the settle wait): the old
+    value when the answer said it, else the field unset."""
     admin = _operator_key(ctx)
     if not admin:
         ctx.note(f"no operator credential on this target: {FIELD} not granted, the contract is checked as the org is")
-        return None
+        return
     code, me, _ = ctx.req("GET", "/v1/me")
     org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
     if not org:
         raise Fail(f"GET /v1/me -> {code}: {str(me)[:160]}")
+    held.update(admin=admin, org=org, attempted=True)
     try:
         r = _override(ctx, admin, org, {"set": {FIELD: True}})
     except Fail as e:
-        if "not patchable" in str(e) or "unknown" in str(e).lower():
+        if "not patchable" in str(e):
+            held["attempted"] = False  # refused: nothing was written
             ctx.note(f"{FIELD} is not an org override on this API: the contract is checked without it")
-            return None
+            return
         raise
+    held["old"] = (r.get("old") or {}).get(FIELD)
     if (r.get("entry") or {}).get(FIELD) is not True:
         ctx.note(f"{FIELD} did not take on this API: the contract is checked without it")
-        return None
+        return
     ctx.metric("granted", True)
     request_pause(ctx, CONFIG_SETTLE_S)
-    return admin, org, (r.get("old") or {}).get(FIELD)
 
 
-def _put_back(ctx, granted):
-    if not granted:
+def _put_back(ctx, held):
+    if not held.get("attempted"):
         return
-    admin, org, was = granted
-    try:
-        _override(ctx, admin, org, {"set": {FIELD: was}} if isinstance(was, bool) else {"unset": [FIELD]})
-    except Fail as e:
-        ctx.note(f"the org override {FIELD} was not put back: {e}")
-        raise
+    was = held.get("old")
+    _override(ctx, held["admin"], held["org"], {"set": {FIELD: was}} if isinstance(was, bool) else {"unset": [FIELD]})
 
 
 @check("snapshot.pipelined_contract", "snapshot", kind="correctness", cost="heavy")
 def pipelined_contract(ctx):
     """With completePipelinedSnapshot granted: POST /:id/snapshot answers 200 with id, sandbox_id, size_bytes and
     signed; the list shows it with that size; a restore from it brings the snapshot-time disk back; DELETE removes it."""
-    granted = _grant(ctx)
+    held = {}
     failed = None
     try:
+        _grant(ctx, held)
         sid, _ = ctx.create()
         marker = f"pipelined-{ctx.run_id}-{int(time.time())}"
         ctx.exec(sid, f"echo {marker} > /root/keep.txt && sync")
@@ -105,7 +106,8 @@ def pipelined_contract(ctx):
         raise
     finally:
         try:
-            _put_back(ctx, granted)
-        except BaseException:
+            _put_back(ctx, held)
+        except BaseException as e:
+            ctx.note(f"the org override {FIELD} was not put back: {e}")
             if failed is None:
                 raise

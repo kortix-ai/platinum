@@ -35,12 +35,12 @@
   ],
   "tests": [
     {
-      "id": "apps/api/src/api/hosts.snapshot-one-trip.int.test.ts: twin fixtures flag off/on leave the same command row, signed snapshots row, audit row, snapshot.created and waiter events; mismatched hints, a duplicate, a race and a late report fall back; 4 -> 1 round trips; the route notes its command",
+      "id": "apps/api/src/api/hosts.snapshot-one-trip.int.test.ts: twin fixtures flag off/on leave the same command row, signed snapshots row, audit row, snapshot.created and waiter events; mismatched hints, a fork's own command, a duplicate, a race and a late report fall back; 4 -> 1 round trips; the route note",
       "kind": "integration",
       "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32879/platinum_test NODE_ENV=test bun test ./src/api/hosts.snapshot-one-trip.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "the one-trip dispatch disabled in /commands/complete: 8 of 11 tests fail; paths read not-tried instead of one-trip or fell-back, the commit sits at depth 4 instead of 1, and a route-noted report commits in one trip 0 times instead of 1"
+      "without_change": "the one-trip dispatch disabled in /commands/complete: 9 of 12 tests fail; paths read not-tried instead of one-trip or fell-back, the commit sits at depth 4 instead of 1, and a route-noted report commits in one trip 0 times instead of 1"
     },
     {
       "id": "apps/api/src/completePipelinedSnapshotFlag.test.ts: off by default, per-org override patchable and boolean, the hint taken once with TTL and cap, the in-process row note",
@@ -48,6 +48,14 @@
       "command": "cd apps/api && NODE_ENV=test bun test ./src/completePipelinedSnapshotFlag.test.ts",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/test_snapshot_pipelined.py: the giga check puts its org's override back after a settle-wait deadline, a set whose answer was lost and an answer without the field",
+      "kind": "unit",
+      "command": "python3 -c \"import sys,unittest; s=unittest.defaultTestLoader.discover('verify/giga', pattern='test_snapshot_pipelined.py'); sys.exit(not unittest.TextTestRunner().run(s).wasSuccessful())\"",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against the check before this fix (grant and settle wait outside its try): 3 of 5 fail, the override left on after the deadline, the lost answer and the answer without the field"
     },
     {
       "id": "verify/giga/checks_snapshot_pipelined.py::snapshot.pipelined_contract",

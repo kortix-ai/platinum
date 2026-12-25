@@ -10,7 +10,9 @@
 // A hint, never an authority: the one-trip statement finalizes the command only when the command row itself
 // says the same (this host, op sandbox.snapshot, the sandbox, the snapshot id, its kind and durability), and
 // anything that does not hold rolls back to the ordinary path. Entries live SNAPSHOT_HINT_TTL_MS (the route
-// waits 180 s, the command's visibility timeout is minutes); past SNAPSHOT_HINT_MAX the oldest go first.
+// waits 180 s, the command's visibility timeout is minutes): a note whose report went to another control
+// plane is never taken, so every note first drops the expired ones from the head of the map (its age order);
+// past SNAPSHOT_HINT_MAX the oldest go first.
 
 export const SNAPSHOT_HINT_TTL_MS = 30 * 60_000;
 export const SNAPSHOT_HINT_MAX = 100_000;
@@ -32,6 +34,10 @@ const hints = new Map<string, SnapshotCaptureHint & { at: number }>();
 export function noteSnapshotCapture(commandId: string | null | undefined, h: SnapshotCaptureHint, now = Date.now()): void {
   if (!commandId || !h.sandboxId || !h.snapshotId || !h.hostId || !h.orgId) return;
   hints.delete(commandId); // re-inserted last: the Map's order is the age order
+  for (const [key, old] of hints) {
+    if (now - old.at <= SNAPSHOT_HINT_TTL_MS) break;
+    hints.delete(key);
+  }
   hints.set(commandId, { ...h, at: now });
   while (hints.size > SNAPSHOT_HINT_MAX) {
     const oldest = hints.keys().next().value;

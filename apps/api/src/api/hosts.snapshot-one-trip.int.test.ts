@@ -223,6 +223,13 @@ dbTest('a hint the command row does not bear out (another snapshot id, kind or d
   }
 }, 60_000);
 
+dbTest("a fork's own snapshot (no snapshotKind) completed against a user hint: rolled back, the ordinary path writes its unmetered row", async () => {
+  const r = await twin('forkcmd', (t) => fixture(t, { kind: null }), (f) => noted(f, { kind: 'user' }));
+  expect(r.path).toBe('fell-back');
+  expect(r.on.snaps).toEqual([expect.objectContaining({ id: '<3>', kind: null, durable: false })]);
+  expect(r.on.webhooks).toEqual([{ event: 'snapshot.created', payload: { snapshot_id: '<3>', sandbox_id: '<1>', size_bytes: 536870912, via: 'fork' } }]);
+}, 30_000);
+
 dbTest('a hint naming another host: not tried, the ordinary path answers', async () => {
   const r = await twin('otherhost', (t) => fixture(t), (f) => noted(f, { hostId: 'host_not_this_one' }));
   expect(r.path).toBe('not-tried');

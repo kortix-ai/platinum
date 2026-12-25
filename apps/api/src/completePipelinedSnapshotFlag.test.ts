@@ -46,9 +46,16 @@ test('a noted command is taken once, by its own id; an incomplete note is not ke
   expect(__snapshotHintCount()).toBe(0);
 });
 
-test('a note expires, and the oldest go first past the cap', () => {
+test('a note expires, an expired note is dropped by the next one, and the oldest go first past the cap', () => {
   noteSnapshotCapture('cmd_old', hint(1), 0);
   expect(takeSnapshotCapture('cmd_old', SNAPSHOT_HINT_TTL_MS + 1)).toBeUndefined();
+  // A note never taken (its report went to another control plane) does not wait for the cap.
+  noteSnapshotCapture('cmd_elsewhere', hint(2), 0);
+  noteSnapshotCapture('cmd_young', hint(3), 10);
+  noteSnapshotCapture('cmd_new', hint(4), SNAPSHOT_HINT_TTL_MS + 5);
+  expect(__snapshotHintCount()).toBe(2);
+  expect(takeSnapshotCapture('cmd_young', SNAPSHOT_HINT_TTL_MS + 6)).toEqual(hint(3));
+  __resetSnapshotHints();
   for (let i = 0; i < SNAPSHOT_HINT_MAX + 3; i++) noteSnapshotCapture(`cmd_${i}`, hint(i));
   expect(__snapshotHintCount()).toBe(SNAPSHOT_HINT_MAX);
   expect(takeSnapshotCapture('cmd_0')).toBeUndefined();
@@ -67,6 +74,11 @@ test('a completion notes its row only for a route waiting in this process, which
   expectSnapshotRecord('cmd_c', 0);
   noteSnapshotRecorded('cmd_c', SNAPSHOT_RECORD_TTL_MS + 1); // the route gave up long ago
   expect(takeSnapshotRecorded('cmd_c')).toBe(false);
+  // An entry its route never took (a crash of that request) is dropped by the next one once expired.
+  __resetSnapshotRecords();
+  expectSnapshotRecord('cmd_lost', 0);
+  expectSnapshotRecord('cmd_next', SNAPSHOT_RECORD_TTL_MS + 1);
+  expect(__snapshotRecordCount()).toBe(1);
   for (let i = 0; i < SNAPSHOT_RECORD_MAX + 2; i++) expectSnapshotRecord(`cmd_${i}`);
   expect(__snapshotRecordCount()).toBe(SNAPSHOT_RECORD_MAX);
 });
