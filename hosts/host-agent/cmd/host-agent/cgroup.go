@@ -439,13 +439,15 @@ func verifyLaunchScopeAccepted() error {
 // executable lookup, locale, time zone, temporary files and TLS trust stores,
 // plus the host's own Cloud Hypervisor switches that carry no secret:
 // PT_CH_ZERO_PUNCH=1 (infra/ch/patches/0015) makes a raw disk turn a write of
-// whole zero blocks into a hole punch. Off unless /etc/platinum/host.env sets it;
-// a CH without the patch ignores it.
+// whole zero blocks into a hole punch; PT_CH_FLUSH_DATASYNC=1 (patches/0018,
+// flush_datasync.go) makes a guest flush an fdatasync of the image instead of an
+// fsync. Each is off unless /etc/platinum/host.env sets it; a CH without the
+// patch ignores it.
 func sandboxChildProcessEnv() []string {
 	allowed := map[string]bool{
 		"PATH": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true,
 		"TZ": true, "TMPDIR": true, "SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
-		"PT_CH_ZERO_PUNCH": true,
+		"PT_CH_ZERO_PUNCH": true, "PT_CH_FLUSH_DATASYNC": true,
 	}
 	env := make([]string, 0, len(allowed))
 	for _, entry := range os.Environ() {
