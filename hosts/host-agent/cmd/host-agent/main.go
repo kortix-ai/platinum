@@ -1068,6 +1068,7 @@ func main() {
 		kickEdgeEnvSync()
 	}
 	reportCHCapabilities()
+	reportFlushDatasync()
 
 	// Self-heal vsock trust: re-publish our :18048 cert to the CP (idempotent).
 	// Closes the window where a failed install-time cert POST would leave us
