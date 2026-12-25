@@ -139,6 +139,9 @@ func TestAccessReadOnly(t *testing.T) {
 	if r := ro.doL(wire2.ReqL{Req: wire2.Req{Op: wire2.OLease, Ino: root}}); r.Errno != wire2.EROFS {
 		t.Fatalf("lease: errno %d, want EROFS", r.Errno)
 	}
+	if r := ro.doL(wire2.ReqL{Req: wire2.Req{Op: wire2.OLock, Ino: root}, LockType: wire2.LockWrite}); r.Errno != wire2.EROFS {
+		t.Fatalf("write lock on RO cred: errno %d, want EROFS", r.Errno)
+	}
 	ro.ok(wire2.Req{Op: wire2.OLookup, Parent: root, Name: "f"}) // still served
 	// a read-only scope never creates a volume
 	wantRefused(t, helloResult(t, e.ops, hello("vnew", "h2/vnew", testKeys.Mint("h2", "vnew", access.RO, time.Minute))), "")

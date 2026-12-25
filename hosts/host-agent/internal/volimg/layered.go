@@ -892,7 +892,7 @@ func (l *Layered) Prepare(ctx context.Context, dir string) (*ImageMap, string, [
 	}
 	raw, sha := m.Encode()
 	ups = append(ups, Upload{File: dir + "/image.json", Raw: raw})
-	rememberImage(sha, m)
+	rememberImage(l.org, sha, m)
 	st.DirtyBlocks = len(dirty)
 	st.SharedBlocks = len(assigned)
 	return m, sha, ups, st, nil

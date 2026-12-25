@@ -66,7 +66,15 @@ const chunkText = (c: any) => (Array.isArray(c?.value) ? c.value.join('') : Stri
 /** A "record" is one row per participating table, so a joined predicate can
  *  read either side by column identity rather than by merged key. */
 type Rec = Record<string, Row>;
-const readCol = (rec: Rec, col: any) => {
+const readCol = (rec: Rec, col: any): any => {
+  if (col instanceof SQL) {
+    const chunks: any[] = (col.queryChunks ?? []).flat();
+    const c = chunks.find(isColumn);
+    const text = chunks.filter((x) => !isColumn(x)).map(chunkText).join('');
+    const m = /->>\s*'([^']+)'/.exec(text);
+    if (c && m) return readCol(rec, c)?.[m[1]!] ?? null;
+    return null;
+  }
   const m = COLMETA.get(col)!;
   return rec[m.table]?.[m.key];
 };

@@ -398,7 +398,7 @@ func (c *conn) reader() {
 	}()
 	br := bufio.NewReaderSize(c.nc, 256<<10)
 	for {
-		typ, js, payload, err := wire.ReadFrame(br)
+		typ, js, payload, err := wire.ReadFrameUnverified(br)
 		if err != nil {
 			return
 		}
@@ -470,7 +470,7 @@ func (c *conn) reader() {
 		} else if req.DataLen > 0 {
 			req.Data = payload[:req.DataLen]
 		}
-		if errno, why := c.refuseOp(req.Op, req.Name2); errno != 0 { // the credential's scope (access.go)
+		if errno, why := c.refuseOp(req.Op, req.Name2, reqL.LockType); errno != 0 { // the credential's scope (access.go)
 			c.mu.Lock()
 			c.resps = append(c.resps, &wire2.RespL{Resp: wire2.Resp{ID: upID, Errno: errno, Detail: why}})
 			c.mu.Unlock()

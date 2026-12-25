@@ -428,6 +428,9 @@ static errcode_t img_zeroout(io_channel io, unsigned long long block, unsigned l
 	uint64_t left = count * (uint64_t)p->blksize;
 	errcode_t err;
 
+	if (count > 0 && (left / (uint64_t)p->blksize != count || !blocks_inside(p, block, left)))
+		return EXT2_ET_BAD_BLOCK_NUM;
+
 	if (p->cache)
 		for (uint64_t b = block; b < block + count; b++)
 			if (p->cache_tag[b % CACHE_SLOTS] == b + 1)
@@ -2000,8 +2003,13 @@ static errcode_t replay_journal(uint32_t *replayed, struct jinc *inc)
 	sb = malloc(j.bs);
 	if (!j.buf || !sb)
 		return EXT2_ET_NO_MEMORY;
-	j.total = (uint32_t)(EXT2_I_SIZE(&jinode) / j.bs);
-	j.map = calloc(j.total ? j.total : 1, sizeof(blk64_t));
+	uint64_t total = EXT2_I_SIZE(&jinode) / j.bs;
+	if (total == 0 || total > ext2fs_blocks_count(fs->super) || total > (1u << 20)) {
+		err = jfail("journal replay: journal size out of range");
+		goto out;
+	}
+	j.total = (uint32_t)total;
+	j.map = calloc(j.total, sizeof(blk64_t));
 	if (!j.map) {
 		err = EXT2_ET_NO_MEMORY;
 		goto out;
@@ -2782,10 +2790,16 @@ static errcode_t cmd_rename(struct in *r)
 			err = list_kids(x, &k, 0);
 			ext2_ino_t up = k.dotdot;
 			kids_free(&k);
-			if (err || !up)
+			if (err)
 				break;
+			if (!up) {
+				err = EXT2_ET_INVALID_ARGUMENT;
+				break;
+			}
 			x = up;
 		}
+		if (!err && x != EXT2_ROOT_INO)
+			err = EXT2_ET_INVALID_ARGUMENT;
 	}
 	if (!err)
 		err = link_expand(dparent, dname, ino, ftype_of(inode.i_mode));

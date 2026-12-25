@@ -88,7 +88,8 @@ func (a *API) hAdopt(w http.ResponseWriter, r *http.Request) {
 			fail(w, aerr(400, "bad_request", "mode must be octal permission bits"))
 			return
 		}
-		o.Mode, o.ModeSet = uint32(m), true
+		// Strip SUID/SGID bits so adopted entries cannot plant privileged binaries.
+		o.Mode, o.ModeSet = uint32(m)&0o1777, true
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 256<<20))
 	if err != nil {

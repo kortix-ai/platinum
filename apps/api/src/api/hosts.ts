@@ -4515,7 +4515,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Scrub transient secret fields inline on finalization (0 extra DB round-trips).
     // Build ops keep token/buildEnv briefly so buildLogsForCompletion / app build
     // redaction can mask them out of buildLogs before scrubbing them itself.
-    const scrubPayload = isBuildOp(origCmd.op)
+    const scrubPayload = isBuildOp(origCmd?.op)
       ? sql`${hostCommands.payload} - ARRAY['envVars','secrets','chatgptLogins']::text[]`
       : sql`${hostCommands.payload} - ARRAY['envVars','token','buildEnv','secrets','chatgptLogins','repo']::text[]`;
     const finalize = (h: Pick<typeof db, 'update'>) => h.update(hostCommands).set({
