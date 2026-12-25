@@ -114,6 +114,8 @@ import { cpuFeaturesGate, cpuFeaturesMissing, cpuFeaturesOf, type CpuFeatures } 
 import { reserveResidentStart, startAdmissionEnabled, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
+import { snapshotRouteFastEnabled } from '../config';
+import { expectSnapshotRecord, takeSnapshotRecorded } from '../snapshotRecorded';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
@@ -3872,6 +3874,24 @@ async function loadSbx(c: any) {
   const id = c.req.param('id');
   const sbx = await sandboxLiteRowById(auth, id);
   return { sbx, auth, id };
+}
+
+/**
+ * POST /:id/snapshot's reads before its capture, sent together (flags.snapshot_route_fast): its row,
+ * the caller's credit gate (a caller scoped to its own org loads only its own rows, so the payer is the
+ * caller; the route asks again for any other org), and the root-volume and exclusive-mount checks, which
+ * need only the id. The route awaits each one where it awaited its read before, in the same order, so
+ * every refusal and its precedence are as they were; a read whose answer it never reaches is never thrown.
+ */
+function snapshotReadsAhead(auth: AuthCtx, id: string) {
+  const handled = <T,>(p: Promise<T>): Promise<T> => { p.catch(() => {}); return p; };
+  const rootVolume = import('../vol/rootVolume');
+  return {
+    sbx: handled(sandboxLiteRowById(auth, id)),
+    credit: handled(creditGateBlockReason(auth.orgId)),
+    rootVolume: handled(rootVolume.then((m) => m.isRootSandbox(id))),
+    exclusiveMount: handled(rootVolume.then((m) => m.liveExclusiveMount(id))),
+  };
 }
 
 // loadSbx WITH env_vars, for the routes that hand the values to the guest.
@@ -12856,6 +12876,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (auth.role !== 'admin' && !rateAllow(`snapshot:${id}`, 1, 5)) {
       return c.json({ error: 'snapshot rate limit exceeded for this sandbox; slow down', code: 'rate_limited' }, 429);
     }
+    // flags.snapshot_route_fast: the reads below go out together, one round trip instead of four, and are
+    // read in the same order with the same refusals (snapshotReadsAhead). An admin, or a caller acting
+    // across orgs, keeps the path below as it was.
+    const ahead = auth.role !== 'admin' && !isCrossOrgActor(auth) && snapshotRouteFastEnabled(auth.orgId)
+      ? snapshotReadsAhead(auth, id) : null;
     // Optional secret scrub flags. Default: preserve everything (fork-faithful).
     // Pass {scrub_env: [...], clear_tmp: true, clear_ssh_keys: true} to wipe
     // before the memory image is taken — useful when publishing a snapshot as
@@ -12864,7 +12889,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const body = await c.req.json().catch(() => ({})) as {
       scrub_env?: string[]; clear_tmp?: boolean; clear_ssh_keys?: boolean;
     };
-    const { sbx } = await loadSbx(c);
+    const { sbx } = ahead ? { sbx: await ahead.sbx } : await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const noGpu = gpuUnsupported(sbx, 'A snapshot', 'Stop it, or back it up with POST /backup: both keep its disk.');
     if (noGpu) return c.json(noGpu, 409);
@@ -12874,7 +12899,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // reaper's grace window could otherwise keep adding stored bytes, billed
     // long after the reaper stops its boxes, for that whole hour. Gated on the
     // sandbox's org, which the snapshot bills; admin exempt, like fork.
-    const snapGate = auth.role !== 'admin' && await creditGateBlockReason(sbx.orgId);
+    const snapGate = auth.role !== 'admin' && await (ahead && sbx.orgId === auth.orgId ? ahead.credit : creditGateBlockReason(sbx.orgId));
     if (snapGate === 'org_deleted') {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
     }
@@ -12882,10 +12907,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (snapGate === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to snapshot sandboxes', code: 'insufficient_credits' }, 402);
     }
-    if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
+    if (sbx && await (ahead ? ahead.rootVolume : (await import('../vol/rootVolume')).isRootSandbox(sbx.id))) {
       return err(c, 409, 'root_volume', 'a memory snapshot is not available for a sandbox whose root disk is a volume: fork it (POST /fork) or fork its root volume');
     }
-    if (sbx && await (await import('../vol/rootVolume')).liveExclusiveMount(sbx.id)) {
+    if (sbx && await (ahead ? ahead.exclusiveMount : (await import('../vol/rootVolume')).liveExclusiveMount(sbx.id))) {
       const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('a memory snapshot', 'its restore would bring back the volume as it was then; fork or tag the volume instead');
       return err(c, e.status, e.code, e.message, e.extra);
     }
@@ -12900,9 +12925,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const capturedDurable = durableSnapshotsEnabled(sbx.orgId) && !!sbx.hostId
       && await hostKeepsDurableSnapshots(db, sbx.hostId);
     let capture: { cmdId: string; hostId: string };
+    let expecting: string | null = null;
     try {
       capture = await db.transaction(async (tx) => {
-        const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
+        // flags.snapshot_route_fast: the count goes out with the lock, on this transaction's connection, so
+        // it still runs once the lock is held. The sandbox's org never changes, so the row read above names it.
+        const [[locked], counted] = ahead
+          ? await Promise.all([
+              tx.select({ deletedAt: sandboxes.deletedAt, state: sandboxes.state, hostId: sandboxes.hostId, orgId: sandboxes.orgId })
+                .from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update'),
+              countUserSnapshots(tx, id, sbx.orgId),
+            ])
+          : [await tx.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update'), null];
         if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) {
           throw new AdmissionConflictError('sandbox_not_running', 'sandbox is no longer running');
         }
@@ -12910,7 +12944,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // under the row lock, so concurrent POSTs on this sandbox see each
         // other's queued captures. Admin exempt, like the rate limit above.
         if (auth.role !== 'admin') {
-          const over = snapshotLimitRefusal(await countUserSnapshots(tx, id, locked.orgId));
+          const over = snapshotLimitRefusal(counted ?? await countUserSnapshots(tx, id, locked.orgId));
           if (over) throw new SnapshotLimitError(over);
         }
         const cmdId = await enqueueHostCommand({
@@ -12929,9 +12963,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             clearSshKeys: body.clear_ssh_keys === true ? true : undefined,
           },
         }, tx);
+        // flags.snapshot_route_fast: before the command can be seen, so no completion can come first.
+        if (ahead) expectSnapshotRecord(expecting = cmdId);
         return { cmdId, hostId: locked.hostId };
       });
     } catch (error) {
+      if (expecting) takeSnapshotRecorded(expecting);
       if (error instanceof AdmissionConflictError) return c.json({ error: error.message, code: error.code }, 409);
       if (error instanceof SnapshotLimitError) return c.json(error.body, 409);
       throw error;
@@ -12946,7 +12983,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // (`ON CONFLICT DO NOTHING`), so if we time out here the snapshot
     // still gets recorded — caller polls /v1/sandboxes/:id/snapshots
     // and finds it under the snap_id we returned.
+    // flags.snapshot_route_fast: a completion in this process says when it committed the row with the done.
     const cmd = await waitForCommand(cmdId, 180_000);
+    const recordedHere = ahead ? takeSnapshotRecorded(cmdId) : false;
+    if (cmd?.status === 'done' && recordedHere) {
+      // The row went in with the done that woke this wait (hosts.ts, either path): nothing to insert, and
+      // snapshot.created fired from there. The audit row is written as the answer leaves, durably (as
+      // /expose and PATCH /:id write theirs): its INSERT is not waited for.
+      const r = (cmd.result ?? {}) as any;
+      fireForget('audit', audit(auth, 'sandbox.snapshot', id, c));
+      return c.json({ id: snapId, sandbox_id: id, size_bytes: r.sizeBytes ?? 0, took_ms: r.tookMs ?? 0, signed: !!String(r.manifestHash ?? '') });
+    }
     if (cmd?.status === 'done') {
       const r = (cmd.result ?? {}) as any;
       const { sign: sigSign } = await import('../snapshotSig');
@@ -12978,7 +13025,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         import('../snapshotWebhooks').then(({ fireSnapshotCreated }) =>
           fireSnapshotCreated({ snapshotId: snapId, sandboxId: id, sizeBytes, via: 'api', durable: capturedDurable })).catch(() => {});
       }
-      await audit(auth, 'sandbox.snapshot', id, c);
+      if (ahead) fireForget('audit', audit(auth, 'sandbox.snapshot', id, c));
+      else await audit(auth, 'sandbox.snapshot', id, c);
       return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
     }
     if (cmd?.status === 'failed') {
