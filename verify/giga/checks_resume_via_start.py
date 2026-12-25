@@ -55,10 +55,15 @@ def _grant(ctx):
         raise Fail("GET /v1/me named no orgId")
     try:
         r = _override(ctx, admin, org, {"set": {FIELD: True}})
-    except Fail as e:
-        if "not patchable" in str(e):
+    except BaseException as e:
+        if isinstance(e, Fail) and "not patchable" in str(e):
             ctx.note(f"{FIELD} is not an org override on this API: the contract is checked with /resume's own handler")
             return None
+        # The set may have landed with its answer lost: take it back (the field is this check's own).
+        try:
+            _restore(ctx, (admin, org, None))
+        except BaseException as undo:
+            ctx.note(f"the org override {FIELD} may be left set: {undo}")
         raise
     granted = admin, org, (r.get("old") or {}).get(FIELD)
     if (r.get("entry") or {}).get(FIELD) is not True:
