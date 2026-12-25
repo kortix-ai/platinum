@@ -48,9 +48,23 @@
       "command": "cd apps/api && NODE_ENV=test bun test ./src/completePipelinedSnapshotFlag.test.ts",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_snapshot_pipelined.py::snapshot.pipelined_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_DEV_KEY=\"$(tr -d '[:space:]' < ~/.config/pt-climb/dev.key)\" GIGA_TARGETS=targets-dev.json python3 giga.py run --target dev --check snapshot.pipelined_contract",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
+    {
+      "kind": "giga",
+      "commit": "787af713cd2f2af0ff54d0dcd65296950ff9a984",
+      "result": "pass",
+      "detail": "snapshot.pipelined_contract on Development (main, without the completePipelinedSnapshot override: no operator credential on this box, and main has no such field yet): the contract held end to end, 1 sandbox, Dev run 20261225T173636-df6d41",
+      "source": "cd verify/giga && GIGA_DEV_KEY=\"$(tr -d '[:space:]' < ~/.config/pt-climb/dev.key)\" GIGA_TARGETS=targets-dev.json python3 giga.py run --target dev --check snapshot.pipelined_contract"
+    },
     {
       "kind": "ci",
       "commit": "5063dc6b3f1a7e1b5e51b9d7f738d9cfe67079cd",
@@ -61,8 +75,8 @@
   ],
   "not_measured": [
     {
-      "what": "giga run of snapshot.pipelined_contract on Dev",
-      "why": "the Dev giga eval org holds 256 snapshots, its cap, left by earlier runs: every POST /:id/snapshot there answers 409 snapshot_limit, the existing snapshot.list_and_delete included (run 20261225T171318-5efe46). Rerun once that org is cleaned."
+      "what": "the giga check with completePipelinedSnapshot granted",
+      "why": "Dev runs main, which does not know the override until this merges, and this box holds no Dev operator credential; on the lane the check grants it with the lane's operator key and puts it back"
     },
     {
       "what": "pre-prod gate run on this head",
