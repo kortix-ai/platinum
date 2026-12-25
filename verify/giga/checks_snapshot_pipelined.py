@@ -54,7 +54,10 @@ def _put_back(ctx, held):
     if not held.get("attempted"):
         return
     was = held.get("old")
-    _override(ctx, held["admin"], held["org"], {"set": {FIELD: was}} if isinstance(was, bool) else {"unset": [FIELD]})
+    # Teardown is permitted past the case's deadline or stop on the lane; outside cleanup_phase the request
+    # itself would raise Incomplete before the PATCH went out, and the set would stay.
+    with ctx.cleanup_phase():
+        _override(ctx, held["admin"], held["org"], {"set": {FIELD: was}} if isinstance(was, bool) else {"unset": [FIELD]})
 
 
 @check("snapshot.pipelined_contract", "snapshot", kind="correctness", cost="heavy")

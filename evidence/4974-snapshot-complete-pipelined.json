@@ -50,12 +50,12 @@
       "fails_without_change": false
     },
     {
-      "id": "verify/giga/test_snapshot_pipelined.py: the giga check puts its org's override back after a settle-wait deadline, a set whose answer was lost and an answer without the field",
+      "id": "verify/giga/test_snapshot_pipelined.py: the giga check puts its org's override back, inside cleanup_phase, after a settle-wait deadline, a set whose answer was lost and an answer without the field",
       "kind": "unit",
       "command": "python3 -c \"import sys,unittest; s=unittest.defaultTestLoader.discover('verify/giga', pattern='test_snapshot_pipelined.py'); sys.exit(not unittest.TextTestRunner().run(s).wasSuccessful())\"",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "against the check before this fix (grant and settle wait outside its try): 3 of 5 fail, the override left on after the deadline, the lost answer and the answer without the field"
+      "without_change": "against the first check (grant and settle wait outside its try): 3 of 5 fail, the override left on after the deadline, the lost answer and the answer without the field; against the put-back outside cleanup_phase: the deadline test fails, its PATCH refused before it is sent"
     },
     {
       "id": "verify/giga/checks_snapshot_pipelined.py::snapshot.pipelined_contract",
