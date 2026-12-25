@@ -26,9 +26,25 @@
 // Retry-After (dbErrors.isDatabaseUnavailableError) and readOnlyRetry does not
 // retry. The deadline is the pool's connect_timeout (db/client.ts): how long a
 // request waits to get a connection, whether a new one or one of the pool's.
+//
+// OVERFLOW (db.stall_overflow, db/client.ts stallOverflowClient). The stall is
+// often a set of pooled connections the database's proxy stopped answering
+// while a NEW connection works: prod EU 2026-12-25 10:50:03, the request pool's
+// SELECT 1 took 5,556 ms and its re-check 5,008 ms while the status page's own
+// client answered in 131 ms, 33 request connections silent the minute before.
+// With an overflow client given, rule 2 sends a NEW request statement or
+// transaction to it instead of failing it: it is created there and never on
+// this pool, so nothing is sent twice, and a transaction is a transaction of
+// the overflow's (one connection, as always). The overflow is a small pool of
+// its own with this same deadline: if it answers nothing either, the statement
+// fails 53300 exactly as before. Rule 1 and statements already sent are
+// unchanged, and nothing outside a request is ever routed.
 import { requestScope } from './backgroundStatements';
 
-export const acquireStats = { shed: 0, expired: 0 };
+export const acquireStats = { shed: 0, expired: 0, overflowed: 0 };
+
+/** Where a request statement goes while this pool is stalled: the overflow client, or null to fail it as before. */
+export type StallOverflow = { client: () => any | null };
 
 export class PoolStalledError extends Error {
   code = '53300';
@@ -39,7 +55,7 @@ export class PoolStalledError extends Error {
 
 type Waiter = { q: any; at: number };
 
-export function withAcquireDeadline<T extends object>(client: T, ms: number, now: () => number = Date.now): T {
+export function withAcquireDeadline<T extends object>(client: T, ms: number, now: () => number = Date.now, overflow?: StallOverflow): T {
   const waiting = new Set<Waiter>();
   let answeredAt = now();
   // A statement failed for waiting past the deadline since the last answer.
@@ -50,6 +66,14 @@ export function withAcquireDeadline<T extends object>(client: T, ms: number, now
     if (expiredSinceAnswer) return true;
     for (const w of waiting) if (!w.q.active && t - w.at >= ms) return true;
     return false;
+  };
+  // A request statement while this pool is stalled: the overflow client when one is on, else null (refused below).
+  const overflowFor = (): any | null => {
+    if (!overflow || requestScope.getStore() !== true || !stalled()) return null;
+    let o: any = null;
+    try { o = overflow.client(); } catch { o = null; }
+    if (o) acquireStats.overflowed++;
+    return o;
   };
   const refuse = (q: any): any => {
     acquireStats.shed++;
@@ -92,14 +116,31 @@ export function withAcquireDeadline<T extends object>(client: T, ms: number, now
     return q;
   };
   return new Proxy(client, {
-    apply(target, thisArg, args) { return watch(Reflect.apply(target as any, thisArg, args)); },
+    apply(target, thisArg, args) {
+      // Decided before the statement exists: one routed to the overflow is never created on this pool.
+      const o = overflowFor();
+      if (o) return Reflect.apply(o, thisArg, args);
+      return watch(Reflect.apply(target as any, thisArg, args));
+    },
     get(target, prop, recv) {
-      if (prop === 'unsafe') return (...a: any[]) => watch((target as any).unsafe(...a));
+      if (prop === 'unsafe') {
+        return (...a: any[]) => {
+          const o = overflowFor();
+          if (o) return o.unsafe(...a);
+          return watch((target as any).unsafe(...a));
+        };
+      }
       if (prop === 'begin') {
         return (...args: any[]) => {
           const last = args.length - 1;
           if (requestScope.getStore() !== true || typeof args[last] !== 'function') return (target as any).begin(...args);
-          if (stalled()) { acquireStats.shed++; return Promise.reject(new PoolStalledError(ms)); }
+          if (stalled()) {
+            // The whole transaction on the overflow's one connection, or refused as before.
+            const o = overflowFor();
+            if (o) return o.begin(...args);
+            acquireStats.shed++;
+            return Promise.reject(new PoolStalledError(ms));
+          }
           // A transaction waits for a connection of its own: one not granted
           // within the deadline fails, and if it is granted later its body
           // never runs (the throw rolls it back).

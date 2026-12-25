@@ -12,6 +12,8 @@ import * as dbClient from './db/client';
 import { db } from './db/client';
 import { STATUS_DB_MAX } from './db/poolSize';
 import { onRequestPool } from './db/lane';
+import { requestScope } from './db/backgroundStatements';
+import { PoolStalledError } from './db/acquireDeadline';
 import { sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { hostHealthGate, ramAllocRatioSql } from './scheduler';
@@ -103,6 +105,17 @@ export async function computeComponents(diag?: StatusDiag, opts: { recheckMs?: n
   try {
     const probe = async (): Promise<number> => {
       const t0 = performance.now();
+      if ((dbClient as { stallOverflowEnabled?: () => boolean }).stallOverflowEnabled?.() === true) {
+        // db.stall_overflow on: a user's statement takes the overflow during a stall, so the probe goes the way a
+        // request goes (requestScope). Refused there too, users get 503s: slow, as the waiting probe reads today.
+        try {
+          await requestScope.run(true, () => onRequestPool(() => db.execute(sql`SELECT 1`)));
+        } catch (e) {
+          if (e instanceof PoolStalledError) return Math.max(performance.now() - t0, API_SLOW_MS + 1);
+          throw e;
+        }
+        return performance.now() - t0;
+      }
       await onRequestPool(() => db.execute(sql`SELECT 1`));
       return performance.now() - t0;
     };

@@ -1313,8 +1313,9 @@ describe('the connection-leak threshold tracks the connection ARCHITECTURE', () 
     // the dedicated clients (sweep 4, status 2, billing 2, catalog 6, live 2,
     // background 4, …) total 46 for ONE colour. The old 4×pool+2 threshold
     // knew only about request + control (16 per colour) and fired at 34.
-    expect(controlPlaneDbConnections({})).toBe(46);
-    expect(dbConnLeakThreshold({})).toBe(94);
+    // 50 since the stall overflow's 4 connections (STALL_OVERFLOW_DB_MAX) joined the per-colour budget.
+    expect(controlPlaneDbConnections({})).toBe(50);
+    expect(dbConnLeakThreshold({})).toBe(102);
     expect(leakAt(40).length).toBe(0);
     expect(leakAt(46).length).toBe(0);
   });
@@ -1333,12 +1334,12 @@ describe('the connection-leak threshold tracks the connection ARCHITECTURE', () 
     // held, every one of them a healthy pool member. Same architecture, twice
     // the pool, so twice the number.
     const threshold = dbConnLeakThreshold({ PT_DB_POOL_MAX: '16' });
-    expect(threshold).toBe(110);
+    expect(threshold).toBe(118);
     expect(leakAt(35, threshold).length).toBe(0);
-    expect(leakAt(54, threshold).length).toBe(0);
-    expect(leakAt(108, threshold).length).toBe(0);
-    expect(leakAt(110, threshold).length).toBe(1);
-    expect(leakAt(110, threshold)[0].message).toContain('normal is ~54, ~108 mid-deploy');
+    expect(leakAt(58, threshold).length).toBe(0);
+    expect(leakAt(116, threshold).length).toBe(0);
+    expect(leakAt(118, threshold).length).toBe(1);
+    expect(leakAt(118, threshold)[0].message).toContain('normal is ~58, ~116 mid-deploy');
   });
 
   test('it stays critical', () => {
