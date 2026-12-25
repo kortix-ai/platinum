@@ -125,6 +125,8 @@ export interface Config {
   volSaveStalledBytes: number;
   /** guest_unreachable: consecutive missed 30 s agent probes (3 = over 60 s). */
   guestUnreachableMisses: number;
+  /** Production only like the fleet and inference checks: dev/staging test boxes sit wedged and page every hour. */
+  guestUnreachableCheckEnabled: boolean;
   /** vol_rpo_breach: the bounded RPO (vol.rpo_target_s, M0); warn past it, page past volRpoPageX times it. */
   volRpoTargetS: number;
   volRpoPageX: number;
@@ -311,6 +313,11 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // The host probes every running guest's agent every 30 s and the CP counts
     // consecutive misses (hosts.ts). Three misses: over a minute unreachable.
     guestUnreachableMisses: num('PT_ALERT_GUEST_UNREACHABLE_MISSES', 3),
+    // Production only: dev and staging hold wedged test sandboxes nobody stops,
+    // so the same two guests paged every hour for weeks (KRTX-6011).
+    guestUnreachableCheckEnabled:
+      (env.PT_SENTRY_ENV || env.PT_ENV || env.NODE_ENV || 'dev') === 'production'
+      || env.PT_ALERT_GUEST_UNREACHABLE_FORCE === '1',
     // M0: the same 60 s as vol.rpo_target_s. Past it the host is already
     // slowing the writer and has cut without the guest; a mount still past
     // it five times over is a commit path that is down, not a burst.
@@ -3059,7 +3066,7 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + `${Math.round(m.usageExportUnprunedAgeSec / 86400)} days old — billing_usage_outbox is append-only and `
         + `nothing is removing it. limits.usage_export_retention_days is 0, which is the shipped default, so this `
         + `state is reached by enabling capture and changing nothing else. Set a retention window` });
-  if (m.guestUnreachable > 0)
+  if (cfg.guestUnreachableCheckEnabled && m.guestUnreachable > 0)
     alerts.push({ key: 'guest_unreachable', severity: 'critical', count: m.guestUnreachable,
       message: `${m.guestUnreachable} running sandbox(es) have not answered their host for over `
         + `${cfg.guestUnreachableMisses * 30}s: exec, terminals and links fail, and a root disk stops saving (its freeze needs the guest). `

@@ -57,7 +57,7 @@ mkbin() {  # mkbin <file> <version> <markers...>
   { printf '#!/bin/sh\necho "cloud-hypervisor %s"\n' "$v"; for m in "$@"; do printf '# %s\n' "$m"; done; } > "$f"
   chmod +x "$f"
 }
-ALL=("prefault done" "no SEEK_HOLE" "UFFD handler: unregister " "checksum offload is unsafe")
+ALL=("prefault done" "no SEEK_HOLE" "UFFD handler: unregister " "checksum offload is unsafe" "io_uring transfer moved ")
 CUR="$ROOT/usr/local/bin/cloud-hypervisor"
 mkbin "$CUR" v52.0.0 "prefault done" "no SEEK_HOLE"          # the fleet today: 0003+0004, no 0005
 echo cap_net_admin=ep > "$CUR.caps"
@@ -89,6 +89,16 @@ mkbin "$T/nocsum" v52.0.0 "prefault done" "no SEEK_HOLE" "UFFD handler: unregist
 out=$(bash "$SCRIPT" patched h "$T/nocsum" 2>&1) && rc=0 || rc=$?
 [ "$rc" != 0 ] && [ "$(sha "$CUR")" = "$NEW" ] && echo "$out" | grep -q "missing patch marker 'checksum offload is unsafe'" \
   && pass "a build without patch 0006 (CVE-2026-99999) is refused before any host is touched" || fail "csum marker gate" "rc=$rc $out"
+
+mkbin "$T/noiovec" v52.0.0 "prefault done" "no SEEK_HOLE" "UFFD handler: unregister " "checksum offload is unsafe"
+out=$(PT_CH_REQUIRE="prefault done|no SEEK_HOLE|UFFD handler: unregister |checksum offload is unsafe|io_uring transfer moved " \
+  bash "$SCRIPT" patched h "$T/noiovec" 2>&1) && rc=0 || rc=$?
+[ "$rc" != 0 ] && [ "$(sha "$CUR")" = "$NEW" ] && echo "$out" | grep -q "missing patch marker 'io_uring transfer moved '" \
+  && pass "a roll that requires 0016 (PT_CH_REQUIRE) refuses a build without it before any host is touched" || fail "iovec marker gate" "rc=$rc $out"
+# The default list does not require 0016 yet: the gate's lane roll checks prod's CH, which gets 0016 from this release.
+grep -q '^REQUIRE="${PT_CH_REQUIRE:-[^"]*io_uring transfer moved' "$SCRIPT" \
+  && fail "default 0016" "the default REQUIRE asks for 0016 before prod has it: every pre-prod gate's lane roll would refuse prod's CH" \
+  || pass "the default REQUIRE does not ask for 0016 until prod runs it (the lane roll checks prod's CH)"
 
 mkbin "$T/v51" v51.1.0 "${ALL[@]}"
 out=$(bash "$SCRIPT" patched h "$T/v51" 2>&1) && rc=0 || rc=$?

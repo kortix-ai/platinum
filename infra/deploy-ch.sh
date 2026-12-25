@@ -31,6 +31,12 @@
 set -euo pipefail
 
 MODE="${1:-}"; HOST="${2:-}"; BIN="${3:-}"
+# Patch 0016's marker ('io_uring transfer moved ') is NOT required here yet: the pre-prod gate's lane roll
+# (research_notes/autoeng-loop/lane-roll.sh) checks PROD's installed CH against this list, and prod gets 0016 only
+# from the release that carries it, so requiring it refused every gate (70aa685cb, 1178ac605, 2026-12-24 "CH
+# d50411522d11 lacks patch marker"). build-patched-ch.sh still refuses any patched build without 0016 (fn
+# full_or_eio). Add the marker back once every prod host runs a CH with 0016; until then a roll can require it with
+# PT_CH_REQUIRE='prefault done|no SEEK_HOLE|UFFD handler: unregister |checksum offload is unsafe|io_uring transfer moved '.
 REQUIRE="${PT_CH_REQUIRE:-prefault done|no SEEK_HOLE|UFFD handler: unregister |checksum offload is unsafe}"
 SSH="${PT_SSH:-ssh -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=8}"
 SCP="${PT_SCP:-scp -q -o ConnectTimeout=15}"

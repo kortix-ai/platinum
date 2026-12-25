@@ -1699,12 +1699,19 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// sandbox never has a route out. The policy is keyed on newIP, which the
 	// guest is in the middle of moving onto, so it has to be installed before
 	// the interface joins the segment rather than after.
+	var steps attachSteps
+	tStep := time.Now()
 	if egress != nil {
 		if err := applyEgressPolicyToTap(sandboxID, tapName, newIP, *egress); err != nil {
 			stopVM(sandboxID)
 			return "", fmt.Errorf("apply create-time network policy: %w", err)
 		}
 	}
+	steps.egress = time.Since(tStep)
+	attachTimings.Store(tapName, &steps) // attachTAPBridge fills in its bindings' and join's times
+	// The lock order this attach ran under (netlocks_create_first.go), for the
+	// TOTAL line's netlocks=.
+	netLocksAt := netLocksLabel()
 
 	binds := []l2iso.Binding{{IP: newIP, MAC: newMac}}
 	if bakedIP, _, ok := l2iso.MACToIP(img.bakedMac); ok && img.bindBaked {
@@ -1712,16 +1719,18 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	}
 	// Bound to the NEW address only: the baked one is the source sandbox's,
 	// and mapping it here would take its counter's element away.
-	// The lock order this attach ran under (netlocks_create_first.go), for the
-	// TOTAL line's netlocks=.
-	netLocksAt := netLocksLabel()
+	tStep = time.Now()
 	meterBindTap(sandboxID, tapName, newIP)
+	steps.meter, tStep = time.Since(tStep), time.Now()
 	rcRelayEnsure(sandboxID, newIP)
+	steps.relay = time.Since(tStep)
 	if err := attachTAPBridge(tapName, binds...); err != nil {
+		attachTimings.Delete(tapName)
 		stopVM(sandboxID)
 		return "", fmt.Errorf("attach tap to bridge: %w", err)
 	}
 	tAttached := time.Now()
+	log.Print(steps.line(sandboxID))
 
 	// HARD gate: confirm the guest actually owns newIP on the bridge before this
 	// spare can be claimed. reconfigure_net is fire-and-forget (replies before
