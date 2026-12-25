@@ -247,11 +247,8 @@ func netconfApplyLive(iface, ipStr string, prefix int, gwStr, macStr string, bef
 	want := netip.PrefixFrom(netip.AddrFrom4([4]byte(ip.To4())), prefix)
 	rep.MAC = ifi.HardwareAddr.String()
 	// Subscribed before any IPv6 change, so no announcement is missed.
-	w6, werr := nlIP6Watch()
-	if werr == nil {
-		defer w6.close()
-	}
-	_, before6, _ := nlAllAddrs6(ifi.Index)
+	a6 := startIP6Announce(ifi.Index)
+	defer a6.close()
 	if macStr != "" {
 		mac, merr := net.ParseMAC(macStr)
 		if merr != nil {
@@ -314,9 +311,7 @@ func netconfApplyLive(iface, ipStr string, prefix int, gwStr, macStr string, bef
 	if beforeIPv4 != nil {
 		beforeIPv4()
 	}
-	_, after6, _ := nlAllAddrs6(ifi.Index)
-	added := newAddrs(before6, after6)
-	rep.IP6Notified = len(added) == 0 || (werr == nil && w6.waitAnnounced(ifi.Index, added, ip6NotifyWait))
+	rep.IP6Notified = a6.wait()
 	step("ip6")
 	if !keep {
 		if err := nlAddrAdd(ifi.Index, ip, prefix); err != nil {
@@ -505,3 +500,53 @@ func (s *nlIP6Sock) waitAnnounced(index int, addrs []netip.Addr, within time.Dur
 	}
 	return true
 }
+
+// ip6Announce waits, before an IPv4 address goes on, until every IPv6 address
+// added since it started has been announced to netlink listeners (the file
+// comment). Opened before the IPv6 changes; wait after them.
+type ip6Announce struct {
+	index  int
+	w      ip6Watch
+	before []netip.Addr
+	err    error // the subscription or the first listing failed
+}
+
+func startIP6Announce(index int) *ip6Announce {
+	a := &ip6Announce{index: index}
+	if a.w, a.err = nlIP6Watch(); a.err != nil {
+		return a
+	}
+	_, a.before, a.err = nlAllAddrs6(index)
+	return a
+}
+
+// wait reports whether every IPv6 address added since start was announced
+// within ip6NotifyWait. When it cannot tell (no subscription, a listing that
+// failed, or the socket overran), it waits the whole window and reports
+// false: IPv4 then goes on as late as the wait allows, and the host takes the
+// move as incomplete and settles it the old way.
+func (a *ip6Announce) wait() bool {
+	end := time.Now().Add(ip6NotifyWait)
+	if a.err == nil {
+		_, after, err := nlAllAddrs6(a.index)
+		if err == nil {
+			added := newAddrs(a.before, after)
+			if len(added) == 0 || a.w.waitAnnounced(a.index, added, ip6NotifyWait) {
+				return true
+			}
+		}
+	}
+	if d := time.Until(end); d > 0 {
+		moveSleep(d)
+	}
+	return false
+}
+
+func (a *ip6Announce) close() {
+	if a.w != nil {
+		a.w.close()
+	}
+}
+
+// moveSleep is time.Sleep; a test replaces it.
+var moveSleep = time.Sleep

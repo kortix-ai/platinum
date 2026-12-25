@@ -1237,12 +1237,20 @@ func reconfigureNetLive(iface string, mask int, r req) {
 	if !has {
 		run("ip", "-4", "addr", "flush", "dev", iface)
 	}
+	var a6 *ip6Announce
+	if ifi, ierr := net.InterfaceByName(iface); ierr == nil {
+		a6 = startIP6Announce(ifi.Index)
+		defer a6.close()
+	}
 	run("ip", "link", "set", iface, "up")
 	if bounce {
 		waitLinkSettled(iface)
 	}
 	if !v6 || bounce {
 		netconf6ReconfigureLive(iface, r)
+	}
+	if a6 != nil {
+		a6.wait()
 	}
 	if !has {
 		run("ip", "addr", "add", fmt.Sprintf("%s/%d", r.IP, mask), "dev", iface)

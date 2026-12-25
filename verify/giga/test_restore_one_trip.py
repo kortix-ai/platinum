@@ -66,7 +66,8 @@ class OneTripCheck(unittest.TestCase):
     def test_probe_and_eui64(self):
         p = c.parse_probe(PROBE_OUT)
         self.assertEqual(p, {"down": 0, "oper": "up", "mac": "02:42:00:00:d7:0f", "ll": ["fe80000000000000004200fffe00d70f"],
-                             "v4": ["10.42.215.15"], "env": ["PT_GIGA_ONE_TRIP=a1b2c3"]})
+                             "v4": ["10.42.215.15"], "env": ["PT_GIGA_ONE_TRIP=a1b2c3"], "v4src": "fib"})
+        self.assertEqual(c.parse_probe("v4src=ip\n" + PROBE_OUT)["v4src"], "ip")
         self.assertEqual(c.eui64("02:42:00:00:d7:0f"), "fe80000000000000004200fffe00d70f")
 
     def test_guest_verdict(self):
@@ -89,6 +90,9 @@ class OneTripCheck(unittest.TestCase):
         self.assertIn("announced after", c.host_verdict(c.parse_host(TOTAL + "\n" + ONE.replace("ip6_notified=true", "ip6_notified=false"), SID), p))
         self.assertIn("host routes 10.42.215.15", c.host_verdict(h, {**p, "v4": ["10.42.0.9"]}))
         self.assertIsNone(c.host_verdict(h, p, control=2))
+        both = {**p, "v4src": "ip", "v4": ["10.42.215.15", "10.42.220.50"]}
+        self.assertIn("want only 10.42.215.15", c.host_verdict(h, both))
+        self.assertIsNone(c.host_verdict(h, {**p, "v4src": "ip"}))
         self.assertIn("the link was bounced", c.host_verdict(h, {**p, "down": 2}, control=2))
 
 

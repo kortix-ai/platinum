@@ -49,7 +49,7 @@ OLD = re.compile(r"(sbx_[0-9A-Za-z]+) one-trip: the guest's agent predates resto
 PROBE = ("d=$(cat /sys/class/net/eth0/carrier_down_count 2>/dev/null || echo -1); o=$(cat /sys/class/net/eth0/operstate);"
          " m=$(cat /sys/class/net/eth0/address); echo \"down=$d oper=$o mac=$m\";"
          " awk '$6==\"eth0\" && $1 ~ /^fe80/ {print \"ll=\" $1}' /proc/net/if_inet6 2>/dev/null;"
-         " if command -v ip >/dev/null 2>&1; then ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1;"
+         " if command -v ip >/dev/null 2>&1; then echo v4src=ip; ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1;"
          " else awk '/32 host LOCAL/ {print a} {a=$2}' /proc/net/fib_trie | grep -v '^127\\.' | sort -u; fi | sed 's/^/v4=/';"
          " grep -s \"^$K=\" /etc/pt-env | sed 's/^/env=/'")
 _sleep = time.sleep  # a seam for the offline run (test_restore_one_trip.py)
@@ -64,9 +64,11 @@ def eui64(mac):
 
 def parse_probe(out):
     """{'down': int, 'oper', 'mac', 'll': [...], 'v4': [...], 'env': [...]} from PROBE's output."""
-    p = {"down": -1, "oper": "", "mac": "", "ll": [], "v4": [], "env": []}
+    p = {"down": -1, "oper": "", "mac": "", "ll": [], "v4": [], "env": [], "v4src": "fib"}
     for line in (out or "").splitlines():
-        if line.startswith("down="):
+        if line.strip() == "v4src=ip":
+            p["v4src"] = "ip"
+        elif line.startswith("down="):
             kv = dict(x.split("=", 1) for x in line.split() if "=" in x)
             try:
                 p["down"] = int(kv.get("down", "-1"))
@@ -131,6 +133,8 @@ def host_verdict(h, p, control=None):
         return f"its verify passed by {o['how']!r}"
     if h["total"] and h["total"][2] not in p["v4"]:
         return f"eth0 holds {p['v4']} but the host routes {h['total'][2]}"
+    if h["total"] and p["v4src"] == "ip" and p["v4"] != [h["total"][2]]:
+        return f"eth0 holds {p['v4']}, want only {h['total'][2]} (the template's address left beside it?)"
     return None
 
 

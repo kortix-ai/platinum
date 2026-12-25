@@ -126,7 +126,9 @@ type fastVerifyOpts struct {
 	announced <-chan struct{}
 	// portReady, when set, must hold for an announcement to count (the TAP's
 	// bridge port forwards: tapForwarding); until it does the verify goes on
-	// with its dial and probes.
+	// with its dial and probes, and looks at the port again at each probe.
+	// It proves the port's state, not that the bridge's nft rules pass the
+	// guest's frames: attachTAPBridge has installed its bindings by then.
 	portReady func() bool
 	// liveMAC: a re-send asks for the move without a link bounce
 	// (reconfigure_net live_mac), as the one-trip move was made.
@@ -149,15 +151,17 @@ func verifyGuestOnIPFastOpts(sandboxID, tapName, newIP, newMac string, refuseIP6
 	// The caller sent reconfigure_net just before the attach.
 	lastSend := start
 	var last string
+	seen := false // the guest's announcement came (fastVerifyOpts.announced)
 	for time.Now().Before(end) {
 		select {
 		case <-o.announced:
-			if o.portReady == nil || o.portReady() {
-				res.how = "garp"
-				return res, nil
-			}
-			o.announced = nil // the port does not forward: prove it by a dial
+			seen = true
+			o.announced = nil
 		default:
+		}
+		if seen && (o.portReady == nil || o.portReady()) {
+			res.how = "garp"
+			return res, nil
 		}
 		res.dials++
 		done := make(chan error, 1)
@@ -179,9 +183,10 @@ func verifyGuestOnIPFastOpts(sandboxID, tapName, newIP, newMac string, refuseIP6
 				tick.Stop()
 				break wait
 			case <-o.announced:
+				seen = true
+				o.announced = nil
 				if o.portReady != nil && !o.portReady() {
-					o.announced = nil // the port does not forward: prove it by a dial
-					continue
+					continue // the port does not forward yet: the next probe looks again
 				}
 				// The guest announced newIP itself; the dial left behind ends on
 				// its own timeout.
@@ -189,6 +194,10 @@ func verifyGuestOnIPFastOpts(sandboxID, tapName, newIP, newMac string, refuseIP6
 				res.how = "garp"
 				return res, nil
 			case <-tick.C:
+				if seen && o.portReady != nil && o.portReady() {
+					res.how = "garp"
+					return res, nil
+				}
 				if probe() == nil {
 					res.probes++
 				}

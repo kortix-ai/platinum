@@ -33,8 +33,10 @@ func recordLiveMove(t *testing.T, mac string, have []netip.Prefix, liveErr error
 	if lls == nil {
 		lls = []netip.Addr{eui64LinkLocal(hw)}
 	}
-	saved := []any{nlSetMACLive, nlLinkLocalAddrs, nlAddLinkLocal, nlDelAddrRaw, nlSendGARP, nlIP6Watch, nlAllAddrs6}
+	saved := []any{nlSetMACLive, nlLinkLocalAddrs, nlAddLinkLocal, nlDelAddrRaw, nlSendGARP, nlIP6Watch, nlAllAddrs6, moveSleep}
+	moveSleep = func(time.Duration) { *calls = append(*calls, "waited the window") }
 	t.Cleanup(func() {
+		moveSleep = saved[7].(func(time.Duration))
 		nlSetMACLive = saved[0].(func(string, net.HardwareAddr) error)
 		nlLinkLocalAddrs = saved[1].(func(int) ([][]byte, []netip.Addr, error))
 		nlAddLinkLocal = saved[2].(func(int, netip.Addr) error)
@@ -127,13 +129,27 @@ func TestNetconfApplyLiveMovesWithoutABounce(t *testing.T) {
 	}
 }
 
-// An announcement that never comes within the wait is reported, not hidden.
+// An announcement that never comes within the wait is reported, not hidden; and
+// when the move cannot tell (no subscription, a listing that failed) it waits the
+// whole window and reports the same, so the host settles the old way.
 func TestNetconfApplyLiveReportsAnUnannouncedIPv6Address(t *testing.T) {
 	calls := recordLiveMove(t, "02:42:00:00:d7:0f", nil, nil)
 	nlIP6Watch = func() (ip6Watch, error) { return fakeIP6Watch{calls: calls, ok: false}, nil }
 	rep, err := netconfApplyLive("eth0", "10.42.1.5", 16, "", "02:42:0a:2a:01:05", nil)
 	if err != nil || rep.IP6Notified {
 		t.Fatalf("report %+v err %v", rep, err)
+	}
+	for name, setup := range map[string]func(){
+		"no subscription": func() { nlIP6Watch = func() (ip6Watch, error) { return nil, syscall.ENOBUFS } },
+		"listing failed":  func() { nlAllAddrs6 = func(int) ([][]byte, []netip.Addr, error) { return nil, nil, syscall.EIO } },
+	} {
+		calls := recordLiveMove(t, "02:42:00:00:d7:0f", nil, nil)
+		setup()
+		rep, err := netconfApplyLive("eth0", "10.42.1.5", 16, "", "02:42:0a:2a:01:05", nil)
+		got := strings.Join(*calls, "|")
+		if err != nil || rep.IP6Notified || !strings.Contains(got, "waited the window|v4 10.42.1.5") {
+			t.Fatalf("%s: report %+v err %v calls %s", name, rep, err, got)
+		}
 	}
 }
 

@@ -166,6 +166,7 @@ func TestStartRestoreInitMovedOnlyOnTheNewMAC(t *testing.T) {
 		"failed":             {"mac": "02:42:0a:2a:01:08", "error": "addr add: file exists"},
 		"other mac":          {"mac": "02:42:00:00:00:07", "live": true, "settled": true},
 		"bounced, unsettled": {"mac": "02:42:0a:2a:01:08", "bounced": true, "settled": false},
+		"IPv6 unannounced":   {"mac": "02:42:0a:2a:01:08", "live": true, "settled": true, "ip6_notified": false},
 		"no report":          nil,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -307,6 +308,15 @@ func TestFastVerifyPassesOnTheGuestsAnnouncement(t *testing.T) {
 		fastVerifyOpts{announced: seen, portReady: func() bool { return false }})
 	if err != nil || vr.how != "dial" {
 		t.Fatalf("a blocked port passed by %q (err %v)", vr.how, err)
+	}
+	// A port that forwards a moment after the announcement: the next probe sees it.
+	g3 := &arpGuest{start: time.Now(), landAt: 0, kernelEvery: time.Hour, dialTimeout: 800 * time.Millisecond}
+	stubFastVerify(t, g3, "")
+	readyAt := time.Now().Add(20 * time.Millisecond)
+	vr, err = verifyGuestOnIPFastOpts("sbx_garp", "pt-clo-1", "10.42.1.2", "02:42:00:00:01:02", false, 2*time.Second,
+		fastVerifyOpts{announced: seen, portReady: func() bool { return time.Now().After(readyAt) }})
+	if err != nil || vr.how != "garp" || time.Since(g3.start) > 300*time.Millisecond {
+		t.Fatalf("a port that forwards later: how=%q after %v err %v", vr.how, time.Since(g3.start), err)
 	}
 }
 

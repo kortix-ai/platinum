@@ -208,15 +208,16 @@ func startRestoreInit(sandboxID string, conn net.Conn, img cloneImage, newIP, ne
 	}
 	ot.imageKey = key
 	m := ot.first.Move
-	// Moved: done, on the new MAC as the guest's kernel reads it back, and a
-	// link that was bounced (a driver without live MAC changes) settled before
-	// IPv4. Anything else is moved again the old way, settle included.
-	ot.moved = m != nil && m.Error == "" && strings.EqualFold(m.MAC, newMac) && m.Settled
+	// Moved: done, on the new MAC as the guest's kernel reads it back, a link
+	// that was bounced (a driver without live MAC changes) settled, and every
+	// IPv6 address it added announced, before IPv4. Anything else is moved
+	// again the old way, settle included.
+	ot.moved = m != nil && m.Error == "" && strings.EqualFold(m.MAC, newMac) && m.Settled && m.IP6Notified
 	switch {
 	case m != nil && m.Error != "":
 		log.Printf("[host-agent] %s restore_init: the guest's move failed (%s); moving it the old way", sandboxID, guestText(m.Error))
 	case m != nil && !ot.moved:
-		log.Printf("[host-agent] %s restore_init: the guest's move is not complete (mac %s settled=%t); moving it the old way", sandboxID, m.MAC, m.Settled)
+		log.Printf("[host-agent] %s restore_init: the guest's move is not complete (mac %s settled=%t ip6_notified=%t); moving it the old way", sandboxID, m.MAC, m.Settled, m.IP6Notified)
 	}
 	return ot, nil
 }
