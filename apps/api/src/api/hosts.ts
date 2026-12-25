@@ -1332,7 +1332,16 @@ const STOP_TWO_TRIP_FROM = ['stopping', 'migrating'];
 
 /** How often a stop's report committed in two round trips, and how often it was handed to the ordinary path
  *  after trying. For tests and logs. */
-export const stopTwoTripCounts = { committed: 0, fellBack: 0 };
+export const stopTwoTripCounts = { committed: 0, fellBack: 0, unapplied: 0 };
+
+/** Test seams only (hosts.complete-stop-two-trips.int.test.ts): never set outside tests. `skipRowChecks` sends
+ *  the tail without the checks on the locked row, so the stopped row's own WHERE must hold the line;
+ *  `skipRefusal` and `neverApply` reach the committed-but-unapplied case the refusal keeps unreachable. */
+export const stopTwoTripTestSeams = { skipRowChecks: false, skipRefusal: false, neverApply: false };
+
+/** The audit metadata a two-trip stop's host.sandbox.stop.done row carries (checks_stop_complete_pipelined.py
+ *  reads it, per command, through the operator's audit read). */
+export const STOP_TWO_TRIP_AUDIT = { completedIn: 'two-trip' } as const;
 
 /** May this report try the two-trip path? From its body alone, before any read: a 'done' stop that reached
  *  'stopped' under its own capture token, with a result this path knows. Which command it completes is checked
@@ -1448,12 +1457,12 @@ async function completeStopInTwoTrips(c: any, hostId: string, body: CompleteBody
       if (Object.keys(payload).some((k) => !STOP_TWO_TRIP_PAYLOAD_KEYS.has(k))) throw new StopTwoTripMiss('a payload this path does not know');
       // What the ordinary path decides on the same locked row (sandboxStateUpdateCausallyOwned): placement-owned
       // by this host, live, and still waiting for this stop.
-      if (locked.hostId !== hostId || locked.deletedAt || locked.orgId !== orgId
-        || !STOP_TWO_TRIP_FROM.includes(locked.state) || !(hostReportFromStates('stopped') ?? []).includes(locked.state)) {
+      if (!stopTwoTripTestSeams.skipRowChecks && (locked.hostId !== hostId || locked.deletedAt || locked.orgId !== orgId
+        || !STOP_TWO_TRIP_FROM.includes(locked.state) || !(hostReportFromStates('stopped') ?? []).includes(locked.state))) {
         throw new StopTwoTripMiss(`the row is ${locked.state} on ${locked.hostId}`);
       }
       // A row still marked by a hot pause: the ordinary path also takes that pause's capacity hold away.
-      if (locked.hotPausedUntil) throw new StopTwoTripMiss('the row carries a hot pause mark');
+      if (!stopTwoTripTestSeams.skipRowChecks && locked.hotPausedUntil) throw new StopTwoTripMiss('the row carries a hot pause mark');
       const tail = [
         // A /stop's room goes back to its host (no capacityFreed: that payload never gets here).
         releaseCapacitySql(hostId, locked.cpu, locked.ramMb, locked.diskGb, locked.gpus ?? 0),
@@ -1463,13 +1472,17 @@ async function completeStopInTwoTrips(c: any, hostId: string, body: CompleteBody
           inArray(sandboxes.state, STOP_TWO_TRIP_FROM),
           sql`${sandboxes.deletedAt} IS NULL`,
           inArray(sandboxes.state, hostReportFromStates('stopped') ?? []),
+          ...(stopTwoTripTestSeams.neverApply ? [sql`false`] : []),
         )).returning({
           id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state,
           pendingPolicy: sql<boolean>`coalesce(jsonb_typeof(${sandboxes.metadata}->'network'->'applied_at') = 'null', false)`,
           pooled: sql<boolean>`coalesce(${sandboxes.metadata}->>'pool' = 'true', false)`,
           __stopped: sql<string>`set_config('pt.complete_stop', ${marker}, true)`,
         }),
-        sql`SELECT ${refuseWhen(sql`coalesce(current_setting('pt.complete_stop', true), '') <> ${marker}`, sql`hc.id`)} AS refused
+        // The stopped row applied, or nothing this transaction did is kept: the settlement and the capacity it
+        // gave back belong to that transition.
+        stopTwoTripTestSeams.skipRefusal ? sql`SELECT 1 AS refused`
+          : sql`SELECT ${refuseWhen(sql`coalesce(current_setting('pt.complete_stop', true), '') <> ${marker}`, sql`hc.id`)} AS refused
               FROM ${hostCommands} hc WHERE hc.id = ${body.commandId}`,
       ];
       const flush = await billing.finalizeStopInOwnedTransaction({
@@ -1480,8 +1493,8 @@ async function completeStopInTwoTrips(c: any, hostId: string, body: CompleteBody
       }, { tx, initial: read.value, enforced, cachedSinks, tail });
       // A settlement that sent nothing (nothing owed, deferred, a lost claim): the tail goes with our COMMIT.
       const answers = flush.tailAnswers ?? await tx.send(tail, { commit: true });
-      const applied = (answers[answers.length - 2] as any[])[0];
-      if (!applied) throw new StopTwoTripMiss('the stopped row did not apply');
+      // COMMITTED from here: whatever is found is answered here, never handed to the ordinary path.
+      const applied = ((answers[answers.length - 2] as any[])[0] ?? null) as Record<string, any> | null;
       return { cmd, locked, applied, flush: flush.result };
     });
   } catch (e: any) {
@@ -1490,8 +1503,24 @@ async function completeStopInTwoTrips(c: any, hostId: string, body: CompleteBody
     }
     return fallBack();
   }
-  stopTwoTripCounts.committed++;
   const { cmd, locked, applied, flush } = done;
+  if (!applied) {
+    // Unreachable while the refusal stands: committed, the settlement and the capacity given back, but no stopped
+    // row. Running the ordinary path now would settle and give back a second time. Fail closed, loudly: the host
+    // is answered (it must not resend into the ordinary path), the command's waiters woken, an operator paged.
+    stopTwoTripCounts.unapplied++;
+    console.error(`[hosts] two-trip stop ${body.commandId} of ${sbxId} COMMITTED without its stopped row: settlement and `
+      + 'capacity release kept, the row not moved; not completed again');
+    recordHostEvent({
+      hostId, sandboxId: sbxId, kind: 'stop_two_trip_unapplied', severity: 'error',
+      message: `two-trip stop ${body.commandId} committed its settlement and capacity release without the stopped row`,
+      context: { commandId: body.commandId, op: cmd.op, rowState: locked.state },
+    });
+    notifyCommand(body.commandId, cmd);
+    notifySandbox(sbxId);
+    return c.json({ ok: true, applied: false });
+  }
+  stopTwoTripCounts.committed++;
   // The ordinary path says these inside its transaction, right after the settlement.
   if (flush.deferred) billing.noteDeferredSettlement(sbxId, 'stop');
   else if (flush.billed) {
@@ -1513,7 +1542,7 @@ async function completeStopInTwoTrips(c: any, hostId: string, body: CompleteBody
   dbGlobal.insert(auditEvents).values({
     id: `aud_${ulid()}`, orgId: locked.orgId, apiKeyId: null,
     action: `host.${cmd.op}.${body.status}`, resourceType: 'sandbox', resourceId: cmd.sandboxId ?? null,
-    metadata: { hostId, commandId: cmd.id, op: cmd.op, errorMessage: body.errorMessage ?? null },
+    metadata: { hostId, commandId: cmd.id, op: cmd.op, errorMessage: body.errorMessage ?? null, ...STOP_TWO_TRIP_AUDIT },
     ip: null, actorType: 'system', status: 'ok',
   }).catch(() => {});
   if (!appliedStateRow.pooled && appliedStateRow.orgId !== 'org_pool_warm_internal') {

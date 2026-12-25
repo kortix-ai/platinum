@@ -26,7 +26,9 @@ import { roundTrips } from '../test/roundTrips';
 import { __setConfigValueForTest, K, loadConfig } from '../config';
 import { waitForCommandRow, waitForSandboxState } from '../sandboxEvents';
 import * as webhookEmitter from '../webhookEmitter';
-import { hostsRoute, stopTwoTripCounts, stopTwoTripEligible } from './hosts';
+import { hostsRoute, stopTwoTripCounts, stopTwoTripEligible, stopTwoTripTestSeams } from './hosts';
+import * as billingFinalize from '../billingFinalize';
+import * as billingGuard from '../billingGuard';
 import { noteStopCommand, takeStopCommand, __resetStopHints, __stopHintCount, STOP_HINT_MAX, STOP_HINT_TTL_MS } from '../stopCompletionHint';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -84,6 +86,7 @@ async function setMode(mode: 'accumulators' | 'dual') {
 }
 
 afterEach(() => {
+  Object.assign(stopTwoTripTestSeams, { skipRowChecks: false, skipRefusal: false, neverApply: false });
   setFlag(undefined);
   __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
   __resetStopHints();
@@ -135,11 +138,11 @@ async function sandbox(tag: string, o: { state: string; hostId: string; deleted?
   return id;
 }
 
-async function stopCommand(tag: string, o: { hostId: string; sandboxId: string; payload?: Record<string, unknown>; timedOut?: boolean }): Promise<string> {
+async function stopCommand(tag: string, o: { hostId: string; sandboxId: string; payload?: Record<string, unknown>; timedOut?: boolean; op?: string }): Promise<string> {
   const id = `cmd_cst_${RUN}_${tag}_${++seq}`;
   await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, picked_at, acked_at, attempts, max_attempts,
              finished_at, error_message)
-           VALUES (${id}, ${o.hostId}, ${o.sandboxId}, 'sandbox.stop', ${pg!.json((o.payload ?? { sandboxId: o.sandboxId, runtime: 'microvm' }) as any)},
+           VALUES (${id}, ${o.hostId}, ${o.sandboxId}, ${o.op ?? 'sandbox.stop'}, ${pg!.json((o.payload ?? { sandboxId: o.sandboxId, runtime: 'microvm' }) as any)},
                    ${o.timedOut ? 'failed' : 'in_progress'}, now() - interval '30 seconds', now(), now(), ${o.timedOut ? 1 : 0}, 1,
                    ${o.timedOut ? new Date(Date.now() - 18 * 60_000) : null},
                    ${o.timedOut ? ' [reconcile: in_progress past visibility_timeout, host-agent crash?]' : null})`;
@@ -151,13 +154,19 @@ const stopped = (cmdId: string, sbxId: string, result: unknown = { memorySaved: 
 
 /** A stop of a sandbox in `state` on its own host, reported stopped by that host. */
 function stop(state: string, opts: { sbx?: { deleted?: boolean; metadata?: Record<string, unknown>; runtime?: string; otherHost?: boolean; hotPausedUntil?: Date };
-  payload?: Record<string, unknown>; timedOut?: boolean; result?: unknown; body?: (f: Fixture) => any } = {}) {
+  payload?: Record<string, unknown>; timedOut?: boolean; result?: unknown; body?: (f: Fixture) => any;
+  /** The command was enqueued to another host / for another sandbox / as another op than the reported stop. */
+  cmdOnOtherHost?: boolean; cmdForOtherSandbox?: boolean; op?: string } = {}) {
   return async (tag: string): Promise<Fixture> => {
     const h = await host(tag);
     const placed = opts.sbx?.otherHost ? await host(`${tag}x`) : h;
     const s = await sandbox(tag, { state, hostId: placed, ...opts.sbx });
-    const cmdId = await stopCommand(tag, { hostId: h, sandboxId: s, payload: opts.payload, timedOut: opts.timedOut });
-    const f: Fixture = { tag, hostId: h, sbxId: s, cmdId, body: stopped(cmdId, s, opts.result), ids: [h, s, cmdId, ...(placed !== h ? [placed] : [])] };
+    const cmdHost = opts.cmdOnOtherHost ? await host(`${tag}c`) : h;
+    const cmdSbx = opts.cmdForOtherSandbox ? await sandbox(`${tag}o`, { state, hostId: placed }) : s;
+    const cmdId = await stopCommand(tag, { hostId: cmdHost, sandboxId: cmdSbx, payload: opts.payload ?? (opts.op ? { sandboxId: cmdSbx } : undefined),
+      timedOut: opts.timedOut, op: opts.op });
+    const f: Fixture = { tag, hostId: h, sbxId: s, cmdId, body: stopped(cmdId, s, opts.result),
+      ids: [h, s, cmdId, ...(placed !== h ? [placed] : []), ...(cmdHost !== h ? [cmdHost] : []), ...(cmdSbx !== s ? [cmdSbx] : [])] };
     if (opts.body) f.body = opts.body(f);
     return f;
   };
@@ -217,7 +226,9 @@ async function run(f: Fixture, act: Act = once): Promise<any> {
   const outbox = await pg!`SELECT kind, target, org_id, user_id, sandbox_id, micros, settles, bump_debited
                              FROM billing_settlement_outbox WHERE sandbox_id = ${f.sbxId} ORDER BY target`;
   const [events_] = await pg!`SELECT count(*)::int AS n, coalesce(sum(quantity * unit_price_micros), 0)::text AS micros FROM billing_events WHERE sandbox_id = ${f.sbxId}`;
-  const out = { answers, sbx, cmds, audits, webhooks, hostEvents, events, capacity, wm, segments, outbox, billingEvents: events_, holds: holds[0].n };
+  // The two-trip path's audit mark (STOP_TWO_TRIP_AUDIT) is read apart: it is the one difference the twins may show.
+  const auditPaths = (audits as any[]).map((a) => { const p = a.metadata?.completedIn ?? null; if (a.metadata) delete a.metadata.completedIn; return p; });
+  const out = { answers, sbx, cmds, audits, webhooks, hostEvents, events, capacity, wm, segments, outbox, billingEvents: events_, holds: holds[0].n, auditPaths };
   let text = JSON.stringify(out, (_k, v) => (v instanceof Date ? 'T' : v));
   for (const id of [...f.ids].sort((a, b) => b.length - a.length)) text = text.split(id).join(`<${f.ids.indexOf(id)}>`);
   text = text.replace(/"at":"[^"]+"/g, '"at":"T"').replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, 'T');
@@ -240,7 +251,9 @@ async function twin(name: string, make: (tag: string) => Promise<Fixture>, enabl
   const on = await run(b, act);
   const path: Path = stopTwoTripCounts.committed > before.committed ? 'two-trip'
     : stopTwoTripCounts.fellBack > before.fellBack ? 'fell-back' : 'not-tried';
-  expect(on).toEqual(off);
+  expect({ ...on, auditPaths: null }).toEqual({ ...off, auditPaths: null });
+  expect(off.auditPaths.every((p: unknown) => p === null)).toBe(true);
+  expect(on.auditPaths.includes('two-trip')).toBe(path === 'two-trip');
   return { off, on, path };
 }
 
@@ -255,6 +268,8 @@ dbTest('a /stop that saved memory: two trips, the same row, capacity, settlement
   expect(r.on.capacity).toEqual([{ id: '<0>', cpu_allocated: 3, ram_allocated_mb: 1536, disk_allocated_gb: 6, gpu_allocated: 0 }]);
   expect(r.on.cmds).toEqual([expect.objectContaining({ status: 'done', attempts: 1, finished: true })]);
   expect(r.on.audits).toEqual([expect.objectContaining({ action: 'host.sandbox.stop.done', status: 'ok', actor_type: 'system' })]);
+  // The operator-visible mark the giga check asserts (per command, whichever control plane answers the read).
+  expect(r.on.auditPaths).toEqual(['two-trip']);
   expect(r.on.webhooks).toEqual([expect.objectContaining({ event: 'sandbox.state_updated', payload: expect.objectContaining({ state: 'stopped', memory_saved: true }) })]);
   expect(r.on.events.sandbox).toEqual({ woken: true, payload: { id: '<1>', orgId: expect.any(String), state: 'stopped', pendingPolicy: false,
     pooled: false, lastStop: { memory_saved: true, command_id: '<2>', at: 'T' } } });
@@ -357,6 +372,75 @@ dbTest('a stop no route noted, or noted for an org without the setting: never tr
     noteStopCommand(f.cmdId, f.sbxId, orgId);
   });
   expect(off.path).toBe('not-tried');
+}, 30_000);
+
+// ── each guard, caught when it is removed ────────────────────────────────────
+
+dbTest('a report from a host the command was not sent to: the finalize matches nothing (host_id), the ordinary path answers duplicate', async () => {
+  const r = await twin('cmdhost', stop('stopping', { cmdOnOtherHost: true }));
+  expect(r.path).toBe('fell-back');
+  expect(r.on.answers).toEqual([{ status: 200, body: { ok: true, duplicate: true } }]);
+  expect(r.on.sbx.state).toBe('stopping');
+}, 30_000);
+
+dbTest('a stop-shaped report of a command that is not a stop: the finalize matches nothing (op), the ordinary path drops its state', async () => {
+  const r = await twin('cmdop', stop('stopping', { op: 'sandbox.start' }));
+  expect(r.path).toBe('fell-back');
+  expect(r.on.sbx.state).toBe('stopping');
+  expect(r.on.cmds.find((c: any) => c.op === 'sandbox.start')).toMatchObject({ status: 'done', finished: true });
+}, 30_000);
+
+dbTest('a report naming another sandbox than its command\'s: the finalize matches nothing (sandbox_id), the ordinary path answers 400', async () => {
+  const r = await twin('cmdsbx', stop('stopping', { cmdForOtherSandbox: true }));
+  expect(r.path).toBe('fell-back');
+  expect(r.on.answers).toEqual([{ status: 400, body: { error: 'snapshot capture token must match its sandbox.stop command' } }]);
+  expect(r.on.sbx.state).toBe('stopping');
+}, 30_000);
+
+dbTest('a debit owed while the ledger\'s replay guard is not enforcing: the ordinary path takes the report (it defers the settlement)', async () => {
+  const debit = spyOn(billingFinalize, 'debitEnabledFor').mockImplementation((async () => true) as any);
+  const guard = spyOn(billingGuard, 'ledgerDedupReady').mockImplementation((async () => false) as any);
+  try {
+    setFlag(true);
+    const f = await stop('stopping')('ledger');
+    noteStopCommand(f.cmdId, f.sbxId, orgId);
+    const before = { ...stopTwoTripCounts };
+    const out = await run(f);
+    expect({ fellBack: stopTwoTripCounts.fellBack - before.fellBack, committed: stopTwoTripCounts.committed - before.committed })
+      .toEqual({ fellBack: 1, committed: 0 });
+    expect(out.sbx.state).toBe('stopped');
+    expect(guard).toHaveBeenCalled();
+  } finally { debit.mockRestore(); guard.mockRestore(); }
+}, 30_000);
+
+dbTest('the stopped row\'s own WHERE: with the checks on the locked row bypassed, a running row is still not stopped (the refusal rolls back)', async () => {
+  const r = await twin('where', stop('running'), (f) => { noted(f); stopTwoTripTestSeams.skipRowChecks = true; });
+  expect(r.path).toBe('fell-back');
+  expect(r.on.sbx.state).toBe('running');
+  expect(r.on.capacity).toEqual([{ id: '<0>', cpu_allocated: 4, ram_allocated_mb: 2048, disk_allocated_gb: 8, gpu_allocated: 0 }]);
+}, 30_000);
+
+dbTest('committed without its stopped row (the refusal removed, a row that does not apply): failed closed, never completed twice', async () => {
+  // Unreachable while the refusal stands; with it removed, the settlement and the capacity release commit and the
+  // row stays as it was. The report must be answered and paged, not handed to the ordinary path (a second
+  // settlement and release).
+  setFlag(true);
+  const f = await stop('stopping')('unapplied');
+  noteStopCommand(f.cmdId, f.sbxId, orgId);
+  Object.assign(stopTwoTripTestSeams, { skipRefusal: true, neverApply: true });
+  const before = { ...stopTwoTripCounts };
+  const out = await run(f);
+  expect({ unapplied: stopTwoTripCounts.unapplied - before.unapplied, fellBack: stopTwoTripCounts.fellBack - before.fellBack,
+    committed: stopTwoTripCounts.committed - before.committed }).toEqual({ unapplied: 1, fellBack: 0, committed: 0 });
+  expect(out.answers).toEqual([{ status: 200, body: { ok: true, applied: false } }]);
+  expect(out.cmds).toEqual([expect.objectContaining({ status: 'done', attempts: 1 })]);   // finalized once
+  expect(out.sbx.state).toBe('stopping');
+  // One capacity release and one settlement (a second completion would release and settle again).
+  expect(out.capacity).toEqual([{ id: '<0>', cpu_allocated: 3, ram_allocated_mb: 1536, disk_allocated_gb: 6, gpu_allocated: 0 }]);
+  expect(Number(out.wm.life_cpu_secs)).toBe(90);
+  expect(out.segments.filter((s: any) => s.bill_state === 'compute' && s.ended).length).toBe(1);
+  expect(out.hostEvents).toEqual([expect.objectContaining({ kind: 'stop_two_trip_unapplied', severity: 'error' })]);
+  expect(out.audits).toEqual([]);
 }, 30_000);
 
 // ── 2026-09-15: a late stop, with the setting on and the stop noted ──────────
@@ -479,4 +563,12 @@ dbTest('the hint: taken once, only for its own sandbox, gone after its lifetime,
   expect(__stopHintCount()).toBe(STOP_HINT_MAX);
   expect(takeStopCommand('cmd_0', 'sbx_x', 2_000)).toBeUndefined();
   expect(takeStopCommand(`cmd_${STOP_HINT_MAX}`, 'sbx_x', 2_000)).toBe('org_a');
+});
+
+dbTest('the hint: notes whose stop never reported leave as soon as they expire, not at the cap', async () => {
+  __resetStopHints();
+  for (let i = 0; i < 50; i++) noteStopCommand(`cmd_old_${i}`, 'sbx_y', 'org_a', 1_000);
+  noteStopCommand('cmd_new', 'sbx_y', 'org_a', 1_000 + STOP_HINT_TTL_MS + 1);
+  expect(__stopHintCount()).toBe(1);
+  expect(takeStopCommand('cmd_new', 'sbx_y', 1_000 + STOP_HINT_TTL_MS + 2)).toBe('org_a');
 });

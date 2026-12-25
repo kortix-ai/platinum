@@ -142,6 +142,40 @@ class Check(unittest.TestCase):
                 sc.stop_pipelined_contract(self.ctx(api, create=create))
             self.assertEqual(api.patches, [{"set": {sc.FIELD: True}}, {"unset": [sc.FIELD]}])
 
+    def audit_ctx(self, pages):
+        """A ctx whose operator audit read answers `pages` in turn (the last one again)."""
+        seen = []
+
+        def req(method, path, body=None, **kw):
+            seen.append(path)
+            return 200, {"rows": pages[min(len(seen), len(pages)) - 1]}, 1.0
+        return types.SimpleNamespace(req=req), seen
+
+    @staticmethod
+    def row(sid, mark):
+        return {"action": "host.sandbox.stop.done", "resourceId": sid,
+                "metadata": {"commandId": "cmd_1", **({"completedIn": mark} if mark else {})}}
+
+    def test_two_trip_marks_pass_when_every_stop_carries_the_mark(self):
+        ctx, seen = self.audit_ctx([[self.row("sbx_a", "two-trip"), self.row("sbx_a", "two-trip"),
+                                     {"action": "sandbox.stop", "resourceId": "sbx_a"}]])
+        self.assertEqual(sc._two_trip_marks(ctx, "K", "sbx_a", 2), ["two-trip", "two-trip"])
+        self.assertIn("/internal/admin/audit.json?q=sbx_a", seen[0])
+
+    def test_a_report_that_fell_back_fails_the_check(self):
+        ctx, _ = self.audit_ctx([[self.row("sbx_a", "two-trip"), self.row("sbx_a", None)]])
+        with self.assertRaises(core.Fail) as e:
+            sc._two_trip_marks(ctx, "K", "sbx_a", 2)
+        self.assertIn("ordinary way", str(e.exception))
+
+    def test_a_missing_report_fails_after_waiting_for_it(self):
+        ctx, seen = self.audit_ctx([[], [self.row("sbx_a", "two-trip")]])
+        self.assertEqual(sc._two_trip_marks(ctx, "K", "sbx_a", 1, timeout_s=5), ["two-trip"])
+        self.assertEqual(len(seen), 2)
+        ctx, _ = self.audit_ctx([[]])
+        with self.assertRaises(core.Fail):
+            sc._two_trip_marks(ctx, "K", "sbx_a", 1, timeout_s=0)
+
     def test_never_skips(self):
         src = open(sc.__file__).read()
         self.assertNotIn("raise Skip", src)

@@ -44,12 +44,12 @@
   ],
   "tests": [
     {
-      "id": "apps/api/src/api/hosts.complete-stop-two-trips.int.test.ts: twins setting off/on leave identical rows, billing and events; a hot pause stays on the ordinary path; the 2026-09-15 late stop and its race still apply; 10 -> 2 round trips",
+      "id": "apps/api/src/api/hosts.complete-stop-two-trips.int.test.ts: 24 tests; twins off/on identical; each guard has a test; hot pause and the 2026-09-15 late stop and race stay on the ordinary path; 10 -> 2 round trips",
       "kind": "integration",
       "command": "cd apps/api && DATABASE_URL=... NODE_ENV=test bun test ./src/api/hosts.complete-stop-two-trips.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "two-trip dispatch disabled: 11 of 15 fail (path and round-trip assertions, round trips 10/10); the two-trip finalize without its finished_at IS NULL guard: both 2026-09-15 late-stop tests fail (the timed-out command was overwritten done instead of the ordinary lateStop path)"
+      "without_change": "dispatch disabled: 11 tests fail; one removed at a time, each caught by its own test: finalize finished_at (both 2026-09-15 tests), host_id, op, sandbox_id, the ledger-guard fallback, the stopped row's WHERE (row checks bypassed), the post-commit fail-closed (a second release and settlement), the hint expiry sweep"
     },
     {
       "id": "apps/api/src/completePipelinedStopFlag.test.ts: off by default, the org override wins both ways, patchable and boolean",
@@ -66,7 +66,7 @@
       "fails_without_change": false
     },
     {
-      "id": "verify/giga/test_stop_complete_pipelined.py: the check puts the override back after a failure, after a deadline or cancel during its settle pause, and after a set whose answer was lost; it never Skips without a key or on an API without the override",
+      "id": "verify/giga/test_stop_complete_pipelined.py: 11 tests; the override is put back (failure, deadline in the settle pause, lost answer) in the teardown phase; the two-trip audit mark is asserted",
       "kind": "unit",
       "command": "cd verify/giga && python3 -m unittest test_stop_complete_pipelined",
       "result": "pass",

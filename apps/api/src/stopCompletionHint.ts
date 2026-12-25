@@ -26,6 +26,12 @@ export function noteStopCommand(commandId: string | null | undefined, sandboxId:
   if (!commandId || !sandboxId || !orgId) return;
   hints.delete(commandId); // re-inserted last: the Map's order is the age order
   hints.set(commandId, { sandboxId, orgId, at: now });
+  // Expired notes go from the head, oldest first: a note whose stop never reported (its host died, its report
+  // landed on another control plane) does not wait for the cap to leave.
+  for (const [id, h] of hints) {
+    if (now - h.at <= STOP_HINT_TTL_MS) break;
+    hints.delete(id);
+  }
   while (hints.size > STOP_HINT_MAX) {
     const oldest = hints.keys().next().value;
     if (oldest === undefined) break;

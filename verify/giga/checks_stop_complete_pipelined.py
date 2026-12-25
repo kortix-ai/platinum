@@ -6,7 +6,9 @@ With the check's own org given the override (the target's operator key, meta.adm
 back after, on any failure): a sandbox runs a counter process and holds a file; a waited /stop answers stopped with
 memory_saved, GET reads stopped with the same memory_saved, and a waited /start answers running with the restore that
 memory_saved promised (memory: the counter still runs; disk only: the file is there). The same through /pause and
-/resume. Without an operator key, or on an API that has no such override, it says so and checks the same contract
+/resume. With the override set, each stop's report must have taken the two-trip path: its host.sandbox.stop.done
+audit row (the operator's audit read, per command) carries metadata.completedIn "two-trip"; a report that fell back
+to the ordinary path has none, and fails the check. Without an operator key, or on an API that has no such override, it says so and checks the same contract
 with the setting as the API has it: it never Skips (the load lane gates releases on it).
 
 Timed: stop_api, start_api, pause_api, resume_api.
@@ -46,6 +48,28 @@ def _down(ctx, sid, route):
         raise Fail(f"after {route} GET reads state={g.get('state')!r} memory_saved={g.get('memory_saved')!r}, "
                    f"the {route} answered stopped/{saved!r}")
     return saved
+
+
+def _two_trip_marks(ctx, admin, sid, stops, timeout_s=20.0):
+    """The operator's audit read of this sandbox: each of its `stops` reports (host.sandbox.stop.done) must carry the
+    two-trip path's mark (metadata.completedIn, api/hosts.ts STOP_TWO_TRIP_AUDIT). Per command, so it does not
+    matter which control-plane process answers the read; a report that fell back to the ordinary path has no mark."""
+    deadline = time.monotonic() + timeout_s
+    rows = []
+    while True:
+        code, b, _ = ctx.req("GET", f"/internal/admin/audit.json?q={g.q(sid)}&limit=100", retry_503=False, headers=_as(admin))
+        if code != 200 or not isinstance(b, dict):
+            raise Fail(f"GET /internal/admin/audit.json?q={sid} -> {code}: {str(b)[:160]}")
+        rows = [r for r in b.get("rows") or [] if isinstance(r, dict) and r.get("action") == "host.sandbox.stop.done"
+                and r.get("resourceId") == sid]
+        if len(rows) >= stops or time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
+    marks = [((r.get("metadata") or {}).get("completedIn")) for r in rows]
+    if len(rows) < stops or any(m != "two-trip" for m in marks):
+        raise Fail(f"{stops} stop report(s) of {sid} with {FIELD} on, audit marks {marks}: "
+                   "a report completed the ordinary way (the two-trip path fell back or was not tried)")
+    return marks
 
 
 def _counter(ctx, sid, marker):
@@ -101,6 +125,7 @@ def stop_pipelined_contract(ctx):
     # Put back once a set was ATTEMPTED: a PATCH whose answer was lost may still have landed, and a deadline or
     # a cancel (the load lane's case guard) can interrupt the settle pause. An unknown earlier value is unset.
     restore = None
+    on = False
     failed = None
     try:
         if admin and org:
@@ -111,6 +136,7 @@ def stop_pipelined_contract(ctx):
                 was = (r.get("old") or {}).get(FIELD)
                 if isinstance(was, bool):
                     restore = {"set": {FIELD: was}}
+                on = True
                 ctx.metric("override", "set")
                 request_pause(ctx, CONFIG_SETTLE_S)
             else:
@@ -125,12 +151,17 @@ def stop_pipelined_contract(ctx):
         sid, _ = ctx.create()
         marker = f"scp-{int(time.time() * 1000) % 10_000_000}"
         ctx.exec(sid, f"echo {marker} > /root/{marker}.txt && sync")
-        for down, up in (("stop", "start"), ("pause", "resume")):
+        for n, (down, up) in enumerate((("stop", "start"), ("pause", "resume")), 1):
             # A new counter each round: a disk-only round ends the one before it.
             _counter(ctx, sid, f"{marker}-{down}")
             saved = _down(ctx, sid, down)
             ctx.metric(f"{down}_memory_saved", str(saved))
+            # With the setting on, the report must have taken the two-trip path: a silent fallback fails here.
+            if on:
+                ctx.metric(f"{down}_path", ",".join(_two_trip_marks(ctx, admin, sid, n)))
             _up(ctx, sid, up, saved, marker, f"{marker}-{down}")
+        if not on:
+            ctx.note(f"{FIELD} was not set here: the contract is checked, the two-trip path is not asserted")
     except BaseException as e:
         failed = e
         raise
