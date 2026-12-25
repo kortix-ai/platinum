@@ -1907,6 +1907,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'hosts.poll_claim_max': { type: 'number', default: 0, min: 0, max: 64, category: 'limits', description: 'PERF: the most commands one host command poll claims (POST /internal/hosts/:id/commands/poll, hostCommandClaim.ts pollClaimLimit), in place of the host agent\'s own ?max=4; at most 64, the most ids one ack takes. The agent asks for its next batch only once the last is in, so a host took its queue 4 commands per poll round trip: prod us-east 2026-12-15, 100 creates at once on 2 hosts, each host took its ~50 restores in 12-14 polls over ~0.8 s and a create waited p50 204 ms / p90 290 ms from its commit to the poll that handed it out. A larger batch hands a host what is due in one claim. It changes how many round trips a backlog takes, not what a host holds: an agent that got commands polls again at once. Archives and builds keep their own caps inside the claim. No host roll needed: the control plane decides. An integer; 0 (default) = the host\'s ask, as before.', validate: (v) => Number.isInteger(v) ? null : `must be an integer 0-64 (0: the host\'s own ask), got ${JSON.stringify(v)}` },
   'hosts.complete_pipelined': { type: 'boolean', default: false, category: 'limits', description: 'PERF: a host\'s completion of a sandbox.create, sandbox.restore_clone or sandbox.start that reports the sandbox running (POST /internal/hosts/:id/commands/complete) commits in ONE database round trip instead of four (five for a start) (api/hosts.ts completeRunningInOneTrip): the command\'s finalize, the sandbox row\'s lock, its running transition (guarded on that finalize having landed, on the host still owning the row, on the row being live and in a state that may become running, and for a start on it being the sandbox\'s newest start) and COMMIT go out as one pipelined batch, with the host.* audit row behind the COMMIT. Anything else, or any guard that does not hold, rolls the batch back and takes the ordinary path unchanged: a duplicate or late completion, a failure, any other op or state, a mounted create, carried mount reports. The drive-sync scan after a running report runs only when the sandbox has live mounts. OFF (default) = every completion exactly as before. Per org: limits.org_overrides[org].completePipelined (true/false) wins over this for that org. Only the completion of the very command a create or start sent by this control plane for an org with the setting tries it, once (bootOrgHint.ts): any other report, a duplicate or a late completion never does, and the statement checks the row\'s org again.' },
   'hosts.complete_pipelined_clone': { type: 'boolean', default: false, category: 'limits', description: 'PERF: hosts.complete_pipelined for a sandbox.clone too: the host\'s running report of a clone or a create from a snapshot (POST /v1/sandboxes/:id/clone, POST /v1/sandboxes/from-snapshot: a cold boot of the snapshot\'s disk, api/sandboxes.ts restoreSnapshotAsNewSandbox) commits in ONE database round trip instead of four, with the same statement, guards and fallback as a create\'s (api/hosts.ts completeRunningInOneTrip). The answer of a waited from-snapshot is woken by that commit, so it comes ~3 round trips sooner (prod: ~14 ms each). Needs hosts.complete_pipelined (or its org override) as well: the statement checks that one on the row. A memory fork\'s clone is never tried. OFF (default) = every clone completion exactly as before. Per org: limits.org_overrides[org].completePipelinedClone (true/false) wins over this for that org.' },
+  'hosts.complete_pipelined_stop': { type: 'boolean', default: false, category: 'limits', description: 'PERF: the host\'s report that a POST /v1/sandboxes/:id/stop or /pause stopped its sandbox (sandbox.stop done, state stopped, its own capture token) commits in TWO database round trips instead of ten (api/hosts.ts completeStopInTwoTrips): the command finalize, the sandbox row lock and the billing settlement\'s reads go out together, then the settlement\'s writes, the host capacity given back and the stopped row go out with the COMMIT. The stop\'s waiter (?wait_for_state=stopped) is woken by that COMMIT, ~8 round trips sooner (prod us-east: ~7 ms each). Only the completion of a stop this control plane enqueued for an org with the setting, once; any guard that does not hold (a late or duplicate report, a row that moved on, a billing refusal) rolls back with nothing kept and the ordinary completion runs as before. OFF (default) = every stop completion exactly as before. Per org: limits.org_overrides[org].completePipelinedStop (true/false) wins over this for that org.' },
   'hosts.env_value_hash_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: the host command poll reads a by-reference env with every string value at or over this many bytes as its sha256, and fills those values from the control plane\'s own cache of values it has read before (hostCommandEnv.ts). One tenant\'s 117-204 KB env took 59-90 ms to come back over new PlanetScale sockets on every start and create (prod 2026-11-08) while its big values repeat. 0 = read the whole env every time (the old path).' },
   'start.env_by_ref_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: a sandbox.start whose env JSON is at least this many bytes carries a reference instead of the env, and the host command poll reads the env from the sandbox row at delivery (hostCommandEnv.ts). Writing ~166 KB of env into every start command cost 121 ms p50 of the start (prod 2026-11-03); reading it back costs one round trip. 0 = always copy the env into the command (the old path).' },
   'create.collapse_spawn_tx': { type: 'boolean', default: false, category: 'limits', description: 'PERF: collapse the spawn transaction\'s round trips. Reuses the already-read host row for the snapshot-presence check, and on the plain create path (no secret bindings, no mounts, no idempotency key) pipelines the sandbox INSERT, billing watermark and host command on the transaction\'s connection. OFF (default) = the sequential path, current behaviour.' },
@@ -2547,6 +2548,7 @@ export const K = {
   POLL_CLAIM_MAX: 'hosts.poll_claim_max',
   COMPLETE_PIPELINED: 'hosts.complete_pipelined',
   COMPLETE_PIPELINED_CLONE: 'hosts.complete_pipelined_clone',
+  COMPLETE_PIPELINED_STOP: 'hosts.complete_pipelined_stop',
   CREATE_ENV_BY_REF_MIN_BYTES: 'create.env_by_ref_min_bytes',
 } as const;
 
@@ -5006,6 +5008,25 @@ export function completePipelinedCloneEnabled(orgId: string | null | undefined):
   if (override === true) return true;
   if (override === false) return false;
   try { return cfgBool(K.COMPLETE_PIPELINED_CLONE); } catch { return false; }
+}
+
+// completePipelinedStop: a host's report that one org's /stop or /pause stopped its sandbox commits in two round
+// trips (true/false for one org), patchable through PATCH /internal/admin/org-overrides/:orgId.
+ORG_BOOL_FIELDS.add('completePipelinedStop');
+ORG_OVERRIDE_PATCH_FIELDS.add('completePipelinedStop');
+/**
+ * Does a host's report that this org's /stop or /pause stopped its sandbox commit in two round trips
+ * (hosts.complete_pipelined_stop, api/hosts.ts completeStopInTwoTrips)? The org's own `completePipelinedStop`
+ * override (true/false), else the flag (default off). Never throws.
+ */
+export function completePipelinedStopEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { completePipelinedStop?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.completePipelinedStop; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.COMPLETE_PIPELINED_STOP); } catch { return false; }
 }
 
 /**

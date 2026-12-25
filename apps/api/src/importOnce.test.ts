@@ -52,7 +52,7 @@ describe("the create path's lazy imports go through importOnce", () => {
     // sandbox.state_updated (one-trip and ordinary completion) and template.state_updated.
     expect(hosts).toContain("const webhookEmitterModule = importOnce(() => import('../webhookEmitter'));");
     expect(count(hosts, "import('../webhookEmitter')")).toBe(1);
-    expect(count(hosts, 'const { fireWebhook } = await webhookEmitterModule();')).toBe(3);
+    expect(count(hosts, 'const { fireWebhook } = await webhookEmitterModule();')).toBe(4); // and the two-trip stop's
   });
 
   test("creditGateCache.ts: a gate read takes ./billingGate from one importOnce", () => {

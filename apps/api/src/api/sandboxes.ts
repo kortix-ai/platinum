@@ -120,6 +120,8 @@ import { userSnapshotCountQuery, userSnapshotCounts } from '../snapshotLimits';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
+import { noteStopCommand } from '../stopCompletionHint';
+import { completePipelinedStopEnabled } from '../config';
 import { agentProfilesEnabled, agentRunsEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate, hotPauseSecondsFor } from '../config';
 import { HOT_PAUSE_HOLD_MAX_S, hotPauseHeld } from '../hotPause';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
@@ -11539,6 +11541,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const stopCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId!, hints: { discardMemory: memory === 'discard' } });
     if (!stopCommandId) return c.json({ error: 'stop already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id); // transaction committed before cache invalidation and host wake
+    // Its report may commit in two round trips (hosts.complete_pipelined_stop, stopCompletionHint.ts).
+    if (completePipelinedStopEnabled(sbx.orgId)) noteStopCommand(stopCommandId, id, sbx.orgId);
     await audit(auth, 'sandbox.stop', id, c);
     // ?wait_for_state=stopped holds the response until the host confirms
     // (same long-poll create has had; /stop and /start were the odd ones out
@@ -13939,6 +13943,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const pauseCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId!, hints: { discardMemory: memory === 'discard', hotPauseS } });
     if (!pauseCommandId) return c.json({ error: 'pause already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id);
+    if (completePipelinedStopEnabled(sbx.orgId)) noteStopCommand(pauseCommandId, id, sbx.orgId); // as /stop
     await audit(auth, 'sandbox.pause', id, c);
     // Same opt-in hold as /stop: ?wait_for_state=stopped (or =paused) returns
     // once the host confirms. A paused sandbox IS a stopped one.
