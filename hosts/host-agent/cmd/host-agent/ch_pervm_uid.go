@@ -764,7 +764,11 @@ func chUIDBootScrub(live map[int]bool) int {
 		n += chUIDScrubTree(root, match)
 	}
 	for _, dir := range chSnapshotSourceDirs() {
-		for _, p := range []string{dir, filepath.Join(dir, "state.json"), filepath.Join(dir, "memory-ranges")} {
+		paths := []string{dir, filepath.Join(dir, "state.json"), filepath.Join(dir, "memory-ranges")}
+		// A template's per-org images (restore_mmap.go) are restore sources too: a mapped restore's CH
+		// reads them through the clone's memory-ranges link, and gets their ACL entry the same way.
+		orgImages, _ := filepath.Glob(filepath.Join(dir, orgImagePrefix+"*"))
+		for _, p := range append(paths, orgImages...) {
 			if chUIDRevokeACL(p, match) {
 				n++
 			}
