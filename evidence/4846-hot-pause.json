@@ -2,26 +2,26 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "hot-pause",
   "pr": 4846,
-  "commit": "0bb6c9a026740a8aba0e6541974b42ff4202b039",
-  "claim": "A granted org's pause keeps the VM paused in place for up to 60 s: the hypervisor steps take 2.9 ms each instead of 4874 ms to stop and 248 ms to resume (local KVM); off for every other org.",
+  "commit": "f0f97f760e455e014026ef65c0d72feee7034859",
+  "claim": "Flag on and org granted (both off by default): a pause keeps the VM paused in place up to 60 s; host steps 3.1 ms vs 4720 ms stop and 347 ms resume (local KVM).",
   "metrics": [
     {
       "name": "host steps of a pause: ch-remote pause (hot) vs pause + snapshot + kill (today), 1 vCPU / 1 GiB guest",
       "unit": "ms",
-      "before": 4874.3,
-      "after": 2.9,
+      "before": 4720.0,
+      "after": 3.1,
       "n": 12,
       "where": "local",
-      "source": "verify/hot-pause-ch-steps.py 12 in python:3.12-alpine with /dev/kvm on the PTXP box, stock cloud-hypervisor v55.0 and the ch-release-v7.2.8-20261209 vmlinux, 2026-12-22 23:11-23:12 UTC; 256 MiB of guest RAM written; p50 per step, p90 5472.2 before and 3.0 after; the fleet's patched hypervisor, NVMe and restore mode are not in it"
+      "source": "W=$HOME/.cache/hp-ch/work; cp verify/hot-pause-ch-steps.py $W/bench.py; docker run --rm --device /dev/kvm -v $W:/w python:3.12-alpine sh -c 'apk add --no-cache busybox-static cpio >/dev/null && python3 -I /w/bench.py 12' on the PTXP box, stock cloud-hypervisor v55.0, the ch-release-v7.2.8-20261209 vmlinux, 2026-12-25 16:17-16:20 UTC; 256 MiB of guest RAM written; p50 per step, p90 6007.5 before and 3.4 after; the fleet's patched hypervisor, NVMe and restore mode are not in it (the 2026-12-22 run of the same script: 4874.3 and 2.9)"
     },
     {
       "name": "host steps of a resume: ch-remote resume (hot) vs --restore + resume (today)",
       "unit": "ms",
-      "before": 247.6,
-      "after": 2.9,
+      "before": 346.8,
+      "after": 3.1,
       "n": 12,
       "where": "local",
-      "source": "same run as above; p90 352.2 before and 3.0 after"
+      "source": "same run as above; p90 474.2 before and 3.4 after"
     },
     {
       "name": "POST /pause?wait_for_state=stopped answer, today's stop (no grant), 1 vCPU / 1 GiB, pause then resume at once",
@@ -46,42 +46,50 @@
       "after": 512,
       "n": 1,
       "where": "local",
-      "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32862/platinum_test bun test ./src/api/sandboxes.hot-pause.int.test.ts (postgres:16 migrated as tests.yml api-int does); before = the same test with this change's apps/api/src reverted: the stop released the 512 MB at once"
+      "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55432/platinum_test bun test ./src/api/sandboxes.hot-pause.int.test.ts (bun 1.4.2, postgres:16 migrated as tests.yml api-int does, 2026-12-25); before = the same test on gh/main eddce3e97 with only the flags.hot_pause key added to config.ts: the stop released the 512 MB at once"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/api/sandboxes.hot-pause.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32862/platinum_test bun test ./src/api/sandboxes.hot-pause.int.test.ts (postgres:16, migrated as tests.yml api-int does)",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55432/platinum_test bun test ./src/api/sandboxes.hot-pause.int.test.ts ./src/hotPause.test.ts (bun 1.4.2, postgres:16 migrated as tests.yml api-int does): 20 pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With apps/api/src reverted to main, all 10 tests of the first version failed: no hotPauseSec in the pause's sandbox.stop, no hot_pause_until, the host's 512 MB released at the pause, a delete carrying capacityFreed true."
+      "without_change": "gh/main eddce3e97 plus only the flags.hot_pause key: 7 of 13 fail (no hotPauseSec in the stop, no memory_in_place, hot-pause-ended 404, a held box on a full host moved off, /start releases its 512 MB, delete carries capacityFreed). The 6 that pass are where nothing changes."
     },
     {
-      "id": "hosts/host-agent/cmd/host-agent/hot_pause_test.go TestHotPause*",
+      "id": "hosts/host-agent/cmd/host-agent/hot_pause_test.go TestHotPause* TestEgressNeedsGuestCA",
       "kind": "unit",
-      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent/ -run 'TestHotPause|TestEveryResumeResyncsTheGuestClock' -count=5 -race",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test ./cmd/host-agent/ -run 'TestHotPause|TestEveryResumeResyncsTheGuestClock|TestEgressNeedsGuestCA' -count=3 -race (20 tests); the whole cmd-rest part as CI runs it: go test -race -timeout 25m -skip '^TestVol|^TestPtGuard' ./cmd/host-agent/ ok (264 s)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With main.go's wiring reverted, TestHotPauseIsWiredIntoTheHandlers failed (sandbox.stop must try the hot pause before it zeroizes and stops); with a pause dropped from the registry when its stop starts, TestHotPauseStartDuringItsStopWaitsForTheStop failed: a start would skip the wait."
+      "without_change": "Each fix removed alone: no lease wake -> resume test 'want pause, resume, then the wakes'; no retry -> 'no retry armed'; no stop-snap clear -> 'image is still there'; no own-stop check -> saved=false; no authority check -> 'resumed in place'; no tracking -> 'spills counted in flight'."
     },
     {
       "id": "apps/api/src/hotPause.test.ts",
       "kind": "unit",
-      "command": "cd apps/api && bun test ./src/hotPause.test.ts",
+      "command": "cd apps/api && bun test ./src/hotPause.test.ts (7 pass: the flag defaults off and needs the grant, the window bounds, the patch, the host result, the hold, the hot resume record, and only POST /:id/pause sends the hint)",
       "result": "pass",
       "fails_without_change": false
     },
     {
       "id": "verify/giga/checks_hot_pause.py::lifecycle.hot_pause_resume",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --target dev --check lifecycle.hot_pause_resume (needs this commit on the target and its operator credential)",
-      "result": "not_run",
-      "fails_without_change": false
+      "command": "cd verify/giga && python3 -m unittest test_hot_pause (13 pass, the check end to end against a fake control plane: flag and override put back, a pause not kept in place retried, never in place Fails after 3 tries, only no operator key or an API without the flag Skip). Live: the pre-prod gate on the lane.",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against a control plane whose pauses are never kept in place (no hot pause, or the grant ignored) the check fails after 3 tries: test_never_in_place_fails_never_skips. On gh/main the check does not exist."
     }
   ],
   "eval": [
+    {
+      "kind": "ci",
+      "commit": "f0f97f760e455e014026ef65c0d72feee7034859",
+      "result": "pass",
+      "detail": "On this commit merged with gh/main eddce3e97: apps/api tsc --noEmit clean (bun 1.4.2); the hot pause int and unit files 20 pass on postgres:16; config.validate, config.secretRedaction, importOnce, sandboxBurstRamMb, audit-coverage, orgRamOvercommit 72 pass; host-agent go vet and gofmt clean, the hot pause tests 3x under -race, the cmd-rest part of the package ok under -race; verify/giga 228 test modules pass; evidence/check.py --pr 4846 --git clean.",
+      "source": "commands in tests[] and metrics[], local runs in .worktrees/hot-pause, 2026-12-25"
+    },
     {
       "kind": "live-dev",
       "commit": "c5eb5e300f5c",
@@ -92,15 +100,15 @@
   ],
   "not_measured": [
     {
-      "what": "Development pause and resume latency with the grant",
-      "why": "This branch is not on Development (Dev runs main; no workflow dispatch was allowed) and this machine has no SSH key for the Dev hosts, so neither the calls nor the ch-remote steps could be timed there. The giga check records hot_pause_api, hot_resume_api and spilled_resume_api on its first run."
+      "what": "Pause and resume latency through the API with the grant (Development, the lane or prod)",
+      "why": "No environment runs this branch (Dev runs main; agents do not roll the lane). The check records hot_pause_api and hot_resume_api at the first gate run. Locally the control plane's own time is the same on both paths: pause p50 8.0 ms, resume 12.7 ms, n=30."
     },
     {
       "what": "Pre-prod gate run on this commit",
       "why": "The gate runs on staging's head at release; this PR is not merged."
     }
   ],
-  "rollback": "Unset limits.org_overrides[org].hotPause or turn flags.hot_pause off: new pauses stop as before, hot pauses end at their window (60 s at most). Then revert. Migrations 0282 and 0283 add one nullable column each. Wait one window after the flag before rolling host agents back.",
+  "rollback": "Turn flags.hot_pause off (or unset the org's hotPause): new pauses stop as before, hot pauses in force end at their window (60 s at most). Then revert. Migrations 0282 and 0283 add one nullable column each. Turn the flag off and wait one window before rolling host agents back.",
   "links": [
     "apps/api/src/hotPause.ts",
     "hosts/host-agent/cmd/host-agent/hot_pause.go",
