@@ -40,7 +40,7 @@
       "source": "cd verify/giga && GIGA_RAILPACK_REF=feat/apps-railpack-default python3 giga.py run --target lab --check apps.railpack_languages, run 20261225T223012-42d7ab"
     },
     {
-      "name": "Next.js, Poetry, a mixed app, and Spring Boot with Gradle in a module and in none, 5 releases, Gradle on port 9191: the whole check",
+      "name": "Next.js, Poetry, a mixed app and 2 Gradle layouts on port 9191, 5 releases: the whole check",
       "unit": "s",
       "after": 716.0,
       "n": 1,
