@@ -471,6 +471,58 @@ describe('a targeted race', () => {
     expect(raceOpts!.prefer!(a(7922))).toBeNull();
   });
 
+  test('the zone preference: an exit outside the country\'s preferred zones is held back for one in them answering later, and taken only when nothing else answered', async () => {
+    const west = await proxy(10, 200, 'u:p', lookup({ ip: '174.67.158.168', timezone: 'America/Los_Angeles', org: 'AS22773 Cox Communications Inc.' }));
+    const east = await proxy(250, 200, 'u:p', lookup({ ip: '24.0.101.62', timezone: 'America/New_York', city: 'Hightstown', region: 'New Jersey', org: 'AS7922 Comcast Cable Communications, LLC' }));
+    let raceOpts: Parameters<typeof raceExits>[1];
+    await startExitRace('org_a', BRW, { country: 'US' }, null, {
+      enabled: () => true, allowed: async () => true, hosting: () => false, zones: () => new Set(['America/New_York', 'America/Chicago']),
+      candidates: (_o, _t, keys) => ({ provider: 'iproyal', candidates: keys.map((key) => ({ key, url: `http://u:p@127.0.0.1:1/${key}` })) }),
+      race: async (c, o) => { raceOpts = o; return won(c); }, record: async () => true,
+    })!.settle('sbx_z');
+    expect(raceOpts!.target).toBe(EXIT_RACE_LOOKUP_TARGET);
+    const o = await raceExits([cand(0, west), cand(1, east)], { target: jsonTarget, country: 'us', budgetMs: 3000, probe, prefer: raceOpts!.prefer });
+    expect(o.win).toMatchObject({ index: 1, ip: '24.0.101.62', timezone: 'America/New_York' });
+    expect(o.win!.soft).toBeUndefined();
+    expect(o.seen[0]).toContain('(held back: zone America/Los_Angeles is not preferred)');
+    // Only the West-coast exit answers: it wins, marked, once every try is over (never no exit for it).
+    const only = await raceExits([cand(0, west)], { target: jsonTarget, country: 'us', budgetMs: 3000, probe, prefer: raceOpts!.prefer });
+    expect(only.win).toMatchObject({ index: 0, ip: '174.67.158.168', soft: 'zone America/Los_Angeles is not preferred', wrongCountry: false });
+    west.close(); east.close();
+  });
+
+  test('the zone preference with the quality filter: either one holds an exit back; an answer that names no zone is not held back', async () => {
+    let raceOpts: Parameters<typeof raceExits>[1];
+    await startExitRace('org_a', BRW, { country: 'US' }, null, {
+      enabled: () => true, allowed: async () => true, hosting: () => true, zones: () => new Set(['America/New_York']),
+      candidates: (_o, _t, keys) => ({ provider: 'iproyal', candidates: keys.map((key) => ({ key, url: `http://u:p@127.0.0.1:1/${key}` })) }),
+      race: async (c, o) => { raceOpts = o; return won(c); }, record: async () => true,
+    })!.settle('sbx_zh');
+    const a = (asn: number, timezone?: string): ExitAnswer => ({ ms: 1, ip: '198.51.100.9', country: 'US', asn, ...(timezone ? { timezone } : {}) });
+    expect(raceOpts!.prefer!(a(7922, 'America/New_York'))).toBeNull();
+    expect(raceOpts!.prefer!(a(7922, 'America/Denver'))).toBe('zone America/Denver is not preferred');
+    expect(raceOpts!.prefer!(a(21743, 'America/New_York'))).toContain('AS21743');
+    expect(raceOpts!.prefer!(a(7922))).toBeNull();
+  });
+
+  test('the zone preference never holds back a targeted race\'s exit (the client named the place), and is off with no zones', async () => {
+    let asked = 0;
+    let raceOpts: Parameters<typeof raceExits>[1];
+    await startExitRace('org_a', BRW, { country: 'US', target: { state: 'US-CA' } }, null, {
+      enabled: () => true, allowed: async () => true, hosting: () => false, zones: () => { asked++; return new Set(['America/New_York']); },
+      candidates: (_o, _t, keys) => ({ provider: 'iproyal', candidates: keys.map((key) => ({ key, url: `http://u:p@127.0.0.1:1/${key}` })) }),
+      race: async (c, o) => { raceOpts = o; return won(c); }, record: async () => true,
+    })!.settle('sbx_zt');
+    expect(asked).toBe(0);
+    expect(raceOpts!.prefer).toBeUndefined();
+    await startExitRace('org_a', BRW, { country: 'US' }, null, {
+      enabled: () => true, allowed: async () => true, hosting: () => false, zones: () => null,
+      candidates: (_o, _t, keys) => ({ provider: 'iproyal', candidates: keys.map((key) => ({ key, url: `http://u:p@127.0.0.1:1/${key}` })) }),
+      race: async (c, o) => { raceOpts = o; return won(c); }, record: async () => true,
+    })!.settle('sbx_z0');
+    expect(raceOpts).toEqual({ country: 'us' });
+  });
+
   test('an untargeted race is #4106\'s: the country alone to the candidates, Cloudflare\'s trace, no target check', async () => {
     let asked: unknown;
     let raceOpts: Parameters<typeof raceExits>[1];

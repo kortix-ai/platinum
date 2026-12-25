@@ -47,7 +47,7 @@ BROWSER_ONLY_OVERRIDES = frozenset({
     "browserWarmPool", "browserWarmPoolSize", "residentialTargeting", "residentialProvider",
     "browserWarmPoolSizes", "browserWarmPoolFallbackFloor", "browserFastClaim", "browserPreferHosts", "browserExitFilter",
     "browserClipboardPaste", "browserPlatformAuto", "captchaSlide", "captchaCarry", "browserBlockRecovery",
-    "browserBlockLadder", "browserBlockCloudflare", "browserBlockPerimeterX", "browserFastReady",
+    "browserBlockLadder", "browserBlockCloudflare", "browserBlockPerimeterX", "browserFastReady", "browserExitZones",
 })
 # What the launch checks switch, one each, for every browser the org creates (camoWave3: browsers.unlocked's page).
 LAUNCH_OVERRIDES = {"browsers.bfcache": "browserBackForwardCache", "browsers.lean_launch": "browserLeanLaunch",

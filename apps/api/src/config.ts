@@ -14,6 +14,7 @@
 // The cache refreshes every REFRESH_MS and immediately after a write, so a
 // change propagates fleet-wide within REFRESH_MS.
 
+import { US_PREFERRED_EXIT_ZONES } from './browsers/exitZones';
 import { db } from './db/client';
 import * as dbClientModule from './db/client';
 import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from './db/global';
@@ -267,6 +268,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // that has not been granted it.
 // browserExitFilter turns the managed exit's quality filter on or off for one org (exitHostingFilterEnabled,
 // browsers/exitQuality.ts), over browsers.exit_hosting_filter.
+// browserExitZones turns the exit race's zone preference on or off for one org (exitPreferredZones,
+// browsers/exitRace.ts), over browsers.exit_zone_preference.
 // browserBlockRecovery grants first-page block recovery to one org's browsers (blockRecoveryEnabled,
 // browsers/blockRecovery.ts): off for every org that has not been granted it. browserBlockDirect lets
 // that recovery put a blocked host on the datacenter address (blockRecoveryDirectAllowed): off unless granted.
@@ -293,7 +296,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // sandboxPreferHostsLone: one org's lone creates of any size take its sandboxPreferHosts (sandboxPreferHostsFor, sandboxPreferHosts.ts).
 // filesFastPath: one org's /files requests read the sandbox row from the exec cache (filesFastPathEnabled).
 // filesPutStreamNew: one org's plain PUT /files of a new file reaches the guest while it uploads (filesPutStreamNewEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserBlockPerimeterX', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'templateZeroHoles', 'restoreFastNet', 'restoreCpuHeadroom', 'restoreExecPriority', 'restoreHolesNative', 'restoreDeferGuestChores', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices', 'createGateBatch', 'sandboxPoolBatchClaim', 'filesFastPath', 'filesPutStreamNew']);
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserBlockPerimeterX', 'browserExitFilter', 'browserExitZones', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'templateZeroHoles', 'restoreFastNet', 'restoreCpuHeadroom', 'restoreExecPriority', 'restoreHolesNative', 'restoreDeferGuestChores', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices', 'createGateBatch', 'sandboxPoolBatchClaim', 'filesFastPath', 'filesPutStreamNew']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -472,6 +475,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserBlockPerimeterX',
   // Browsers: the managed exit's quality filter for one org (exitHostingFilterEnabled).
   'browserExitFilter',
+  // Browsers: the exit race's zone preference for one org (exitPreferredZones).
+  'browserExitZones',
   // Browsers: a warm pool of ready browsers for one org (browserWarmPoolEnabled, browsers/warmPool.ts),
   // and its own size, in place of browsers.warm_pool_size (browserWarmPoolSizeFor), and its own size of
   // single buckets, in place of either (browserWarmPoolBucketSize).
@@ -621,6 +626,17 @@ function validateCaptchaWaits(v: unknown): string | null {
   for (const [k, ms] of Object.entries(v as Record<string, unknown>)) {
     if (!/^[a-z0-9_]{1,40}$/.test(k)) return `captcha_wait_ms: ${JSON.stringify(k)} is not a CAPTCHA type`;
     if (typeof ms !== 'number' || !Number.isSafeInteger(ms) || ms < 0 || ms > 60_000) return `captcha_wait_ms[${JSON.stringify(k)}] must be whole ms in [0, 60000], got ${j(ms)}`;
+  }
+  return null;
+}
+
+/** browsers.exit_preferred_zones: {"<ISO country>": ["<IANA zone>", ...]}. */
+function validateExitPreferredZones(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT of country → zone list, got ${j(v)}`;
+  for (const [cc, zones] of Object.entries(v as Record<string, unknown>)) {
+    if (!/^[A-Z]{2}$/.test(cc)) return `exit_preferred_zones: ${JSON.stringify(cc)} is not an upper-case ISO 3166-1 alpha-2 country`;
+    if (!Array.isArray(zones) || !zones.length || zones.length > 64) return `exit_preferred_zones[${JSON.stringify(cc)}] must be a list of 1 to 64 IANA zones, got ${j(zones)}`;
+    for (const z of zones) if (typeof z !== 'string' || !/^[A-Za-z_]+(\/[A-Za-z0-9_+-]+){1,2}$/.test(z)) return `exit_preferred_zones[${JSON.stringify(cc)}]: ${j(z)} is not an IANA zone name`;
   }
   return null;
 }
@@ -1630,6 +1646,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   'browsers.captcha_wait_ms': { type: 'json', default: { turnstile: 0, turnstile_click: 6000, cloudflare_challenge: 10000, recaptcha_v2: 0, recaptcha_v3: 0, aws_waf: 3000, geetest: 1500 }, validate: validateCaptchaWaits, category: 'limits', description: 'Browsers: how long the guest\'s CAPTCHA agent waits at most, by type, for a widget to pass by itself before it asks for a (billed) solve: the ladder\'s wait rung (docs/browsers-captcha.md). reCAPTCHA v2 never passes by itself (0). Turnstile 0: where it passes by itself it does so 6.5 to 13 s after its sitekey shows (Dev, managed exit), later than a solve answers (~1.5 s); a wait of 6000 brings back the old trade (some free passes, 6 s more for every other widget). turnstile_click: where the click rung is on (captchaClick), a Turnstile widget is waited on at least this long, the window in which its checkbox gets a free click before a solve. A challenge page that shows its checkbox ends its wait at once. Read at each create.' },
   'browsers.captcha_exit_move': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA ladder\'s automatic exit move (browsers/captcha.ts moveCaptchaExit): a managed browser that a site keeps challenging is moved to another residential exit in the same country and UTC offset. Off (the default): the ladder\'s last rung is advice only (browser.captcha_failed, captcha_repeats: start a new browser on another exit), nothing is pushed or switched. A browser created from a saved profile is never moved, on or off. Per-org: limits.org_overrides[orgId].captchaExitMove = true turns one org on while this is off, false turns one org off. Known gaps to close before turning it on anywhere: the move serves traffic through exits not yet checked for country (E1), does not change the exit of a browser with an exit-race key (E2), and a page can trigger it from iframes (E3).' },
   'browsers.exit_hosting_filter': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the managed exit\'s quality filter (browsers/exitQuality.ts). On: an exit whose AS number (from the lookup every exit check already makes, ipinfo.io\'s org) is a hosting, datacenter or proxy network (the vendored data/hostingAsns.ts list and our own seed) is passed over: the create\'s exit check takes another exit within its own tries and deadline and keeps the last one, logged, once they are spent (a create never fails for it); the create\'s exit race takes such an exit only when nothing else answered; first-page block recovery\'s switches pass it over. No request of its own. Off (the default): every exit as before. Read at each create and switch. Per-org: limits.org_overrides[orgId].browserExitFilter = true turns one org on while this is off, false turns one org off.' },
+  'browsers.exit_zone_preference': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the exit race\'s zone preference (browsers/exitRace.ts startExitRace, with the exit race on: browserExitRace). An untargeted managed exit (a country, no state, city, ASN or mobile pool) whose zone is not in browsers.exit_preferred_zones for its country is held back, as the quality filter holds a hosting network\'s exit back: it wins only when nothing else from the country answered within the race. Why: a first-page block recovery switch keeps the page\'s UTC offset (blockRecovery.ts), and the managed US pool has few exits west of the Central zone, so a blocked West-coast browser often gets no other exit. Measured on Prod us-east (two benchmark orgs, managed US exits, 2026-12-23 to 12-25 21:32Z): browsers on Pacific or Mountain exits failed their page to the 120 s deadline 4 of 28 times, each a PerimeterX block whose exit switches found no exit in its zone (no_matching_exit) or only exits the site refused again; Eastern and Central 0 of 178. Each candidate is then looked up in full (its zone and AS number) instead of read from Cloudflare\'s trace, inside the same race budget. A targeted exit (the client asked for a place) is never held back. Off: the first exit from the country wins, as before. Per-org: limits.org_overrides[orgId].browserExitZones = true turns one org on while this is off, false turns one org off.' },
+  'browsers.exit_preferred_zones': { type: 'json', default: { US: [...US_PREFERRED_EXIT_ZONES] }, validate: validateExitPreferredZones, category: 'limits', description: 'Browsers: per country (ISO 3166-1 alpha-2, upper case), the IANA zones an exit race prefers where the zone preference is on (browsers.exit_zone_preference, browserExitZones). A country not named here has no preference. The default: the United States\' Eastern and Central zones. Read at each create.' },
   'browsers.captcha_click': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA ladder\'s click rung (guest/captcha-agent.cjs). A browser with captcha solve "auto" clicks, as a person would and before any (billed) solve, the checkbox of Cloudflare\'s challenge page ("Just a moment...", cf-mitigated: challenge) once it shows it, and of a Turnstile widget when it shows it within its click window (browsers.captcha_wait_ms.turnstile_click, 6 s; a later one goes to the solver at the window\'s end; the field that had the focus gets it back). Headful: the display\'s own pointer (X11 XTest input, as a mouse gives); headless: Chromium input along a human path. A pass by the click is free (browser.captcha_solved, method waited, with clicks). At most 2 clicks per page, 10 an hour per browser and 5 per site; never while a person has the browser (a handoff); never in a browser created with solve_captchas (its own solver clicks). Read at each create: a running browser keeps what it was created with. Per-org: limits.org_overrides[orgId].captchaClick = true turns one org on while this is off, false turns one org off.' },
   'browsers.captcha_slide': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA ladder\'s slide rung (guest/captcha-agent.cjs slideRung). A browser with captcha solve "auto" that meets DataDome\'s CAPTCHA of the "slide right" kind (a block page answered 403 with DataDome\'s parameters, its CAPTCHA frame on the host those parameters name, a slider with no picture) drags the slider onto its target itself, as a person drags it (Chromium input along a human path, sent to DataDome\'s own frame), and DataDome loads the page again with its clearance. Free, and nothing leaves the guest: the clearance is bound to the address it is earned from, so it is earned through the browser\'s own exit, which is never handed to anyone. One slide per page, at most 6 an hour per browser and 3 per site; never while a person has the browser (a handoff); a picture puzzle or a banned visitor (t=bv) is left to first-page block recovery. With block recovery on, a DataDome CAPTCHA gets the slide before an exit switch. A pass is a free passed row (type datadome, browser.captcha_solved method waited, rung slide); a slide the site rejects is browser.captcha_failed code slide_rejected. Read at each create: a running browser keeps what it was created with. Per-org: limits.org_overrides[orgId].captchaSlide = true turns one org on while this is off, false turns one org off.' },
   'browsers.captcha_carry': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: the CAPTCHA agent\'s carry (guest/captcha-agent.cjs CARRY_TYPES). A Turnstile or reCAPTCHA v2 token is bound to the widget\'s sitekey and the site\'s host, not to the page. With this on, a solve that answers after its page went away (the site loaded it again, or sent the tab back to the same form) is kept 8 s and goes into the same widget on the tab\'s next page of the exact same host, instead of being dropped (page_navigated) and paid for again there; the same widget is not solved a second time while that solve is in flight, one owner per widget; a reCAPTCHA v2 token waits for the response field its widget draws. A token never goes into another host\'s page: the document and the host are checked again right before it is put in, else it is dropped (page_navigated). Off: the agent drops such a solve, as before. Read at each create: a running browser keeps what it was created with. Per-org: limits.org_overrides[orgId].captchaCarry = true turns one org on while this is off, false turns one org off.' },
@@ -2259,6 +2277,8 @@ export const K = {
   CAPTCHA_CARRY: 'browsers.captcha_carry',
   BROWSERS_PLATFORM_AUTO: 'browsers.platform_auto',
   BROWSERS_EXIT_HOSTING_FILTER: 'browsers.exit_hosting_filter',
+  BROWSERS_EXIT_ZONE_PREFERENCE: 'browsers.exit_zone_preference',
+  BROWSERS_EXIT_PREFERRED_ZONES: 'browsers.exit_preferred_zones',
   BROWSER_DISPLAY_STREAM: 'flags.browser_display_stream',
   BROWSER_FAST_CDP_CONNECT: 'flags.browser_fast_cdp_connect',
   BROWSER_HUMAN_LIKE: 'flags.browser_human_like',
@@ -3334,6 +3354,28 @@ export function exitHostingFilterEnabled(orgId: string | null | undefined): bool
     if (override === false) return false;
   }
   return cfgBool(K.BROWSERS_EXIT_HOSTING_FILTER);
+}
+
+/**
+ * Browsers: the zones an untargeted exit race prefers for one org's browser in `country` (browsers/exitRace.ts): where
+ * the org's browserExitZones override, else browsers.exit_zone_preference (off), turns it on, the country's list in
+ * browsers.exit_preferred_zones; null when it is off or the country has no list (no preference).
+ */
+export function exitPreferredZones(orgId: string | null | undefined, country: string | null | undefined): ReadonlySet<string> | null {
+  let on = cfgBool(K.BROWSERS_EXIT_ZONE_PREFERENCE);
+  if (orgId) {
+    let override: unknown;
+    try { override = (cfgJson<Record<string, { browserExitZones?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserExitZones; }
+    catch { override = undefined; }
+    if (override === true) on = true;
+    if (override === false) on = false;
+  }
+  if (!on || !country) return null;
+  let zones: unknown;
+  try { zones = (cfgJson<Record<string, unknown>>(K.BROWSERS_EXIT_PREFERRED_ZONES) || {})[country.toUpperCase()]; }
+  catch { zones = undefined; }
+  const list = Array.isArray(zones) ? zones.filter((z): z is string => typeof z === 'string') : [];
+  return list.length ? new Set(list) : null;
 }
 
 /**
