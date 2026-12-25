@@ -66,6 +66,29 @@ export interface PlatinumClientOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
+/**
+ * Accept a regional api_url only when it shares the configured host or its
+ * parent domain and does not downgrade https to http (except loopback).
+ */
+export function pinnableOrigin(configured: string, candidate: string): string | null {
+  let home: URL, target: URL;
+  try { home = new URL(configured); target = new URL(candidate.trim()); } catch { return null; }
+  if (target.username || target.password) return null;
+  const host = target.hostname.toLowerCase();
+  const homeHost = home.hostname.toLowerCase();
+  const loop = (h: string) => h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1';
+  if (target.protocol === 'http:') {
+    if (!loop(host) && home.protocol !== 'http:') return null;
+  } else if (target.protocol !== 'https:') return null;
+  const o = target.origin;
+  if (host === homeHost) return o;
+  if (loop(host) && loop(homeHost)) return o;
+  if (/^[\d.]+$/.test(host) || host.includes(':') || /^[\d.]+$/.test(homeHost) || homeHost.includes(':')) return null;
+  const labels = homeHost.split('.');
+  const parent = labels.length > 2 ? labels.slice(1).join('.') : homeHost;
+  return host === parent || host.endsWith('.' + parent) ? o : null;
+}
+
 export class PlatinumClient {
   private readonly f: FetchLike;
   private readonly timeoutMs: number;
@@ -82,8 +105,10 @@ export class PlatinumClient {
   async request<T>(method: string, path: string, opts: {
     base?: string; body?: unknown; query?: Record<string, string | number>; timeoutMs?: number; headers?: Record<string, string>;
   } = {}): Promise<T> {
+    const rawBase = opts.base ?? this.o.baseUrl;
+    const safeBase = opts.base ? (pinnableOrigin(this.o.baseUrl, opts.base) ?? this.o.baseUrl) : rawBase;
     // Joined as strings: `new URL('/v1/…', base)` would drop a path prefix on base.
-    const url = new URL((opts.base ?? this.o.baseUrl).replace(/\/+$/, '') + path);
+    const url = new URL(safeBase.replace(/\/+$/, '') + path);
     for (const [k, v] of Object.entries(opts.query ?? {})) url.searchParams.set(k, String(v));
     let res: Response;
     try {
@@ -153,10 +178,11 @@ export class PlatinumClient {
       headers: { 'idempotency-key': idempotencyKey },
     });
     if (!r || typeof r.id !== 'string') throw new PlatinumApiError(0, 'bad_response', 'create returned no sandbox id', r);
+    const pinned = r.api_url ? pinnableOrigin(this.o.baseUrl, r.api_url) : null;
     return {
       id: r.id,
       state: r.state,
-      apiUrl: r.api_url || this.o.baseUrl,
+      apiUrl: pinned ?? this.o.baseUrl,
       expiresAt: r.runner?.expires_at ?? r.expires_at,
       caches: r.runner?.caches ?? [],
     };

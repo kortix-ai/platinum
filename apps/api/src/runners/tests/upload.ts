@@ -24,6 +24,8 @@ import { gunzipSync } from 'node:zlib';
 import type { Context } from 'hono';
 import { sql } from '../../db/client';
 import { runnersOn } from '../../config';
+import { isOrgTombstoned } from '../../orgTombstone';
+import { getOrgSuspension } from '../../orgSuspension';
 import { readBoundedBody } from '../../api/stripeWebhook';
 import { clientIp, rateCheck, rateIpKey, rateRefund } from '../../rateLimit';
 import { ingest } from './ingest';
@@ -57,6 +59,8 @@ export async function testsUploadHandler(c: Context): Promise<Response> {
   if (grant === 'capped') return fail(429, `this runner's upload token has made its ${UPLOADS_PER_TOKEN_MAX} uploads`, 'upload_limit');
   if (!grant) return fail(401, 'invalid or expired upload token', 'unauthorized');
   rateRefund(ipKey, REFUSED_BURST);
+  if (await isOrgTombstoned(grant.orgId)) return fail(401, 'organization has been deleted', 'organization_deleted');
+  if (await getOrgSuspension(grant.orgId)) return fail(403, 'this organization is suspended', 'organization_suspended');
   // The org comes from the verified token, never from the request.
   if (!(await testSettings(grant.orgId)).collect) return fail(403, 'test report collection is off for this org', 'collection_off');
 

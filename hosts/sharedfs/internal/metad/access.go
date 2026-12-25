@@ -400,7 +400,7 @@ func (s *Server) chunkPutAccess(w http.ResponseWriter, r *http.Request) (replica
 	case replica && (!verified || cl.Vol != peerVol):
 		why = "a replica PUT carries the peer credential"
 	case !verified || cl.Vol == peerVol:
-	case cl.ReadOnly():
+	case cl.ReadOnly() || cl.Fork():
 		why = "the credential is read-only"
 	case cl.Org != "" && r.URL.Query().Get("o") == "":
 		why = "the credential's org has its own store (?o=)"
@@ -434,7 +434,7 @@ func (s *Server) legacyBlobOK(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	return cl.Vol == peerVol || cl.Org == r.URL.Query().Get("o")
+	return cl.Vol == peerVol || (cl.Org != "" && cl.Org == r.URL.Query().Get("o"))
 }
 
 // writeCredAcks writes queued FCredOK frames (writer goroutine).

@@ -43,7 +43,7 @@ table inet platinum_filter {
     ct timeout direct_tcp4 { protocol tcp; l3proto ip; policy = { fin_wait : 5s, close_wait : 5s, last_ack : 5s, time_wait : 5s, close : 5s }; }
     ct timeout direct_tcp6 { protocol tcp; l3proto ip6; policy = { fin_wait : 5s, close_wait : 5s, last_ack : 5s, time_wait : 5s, close : 5s }; }
     chain input {
-        type filter hook input priority 0;
+        type filter hook input priority 0; policy drop;
         meta nfproto ipv4 tcp dport 443 ct state new ct timeout set "direct_tcp4" comment "pt-direct-limit c73ef859"
         meta nfproto ipv6 tcp dport 443 ct state new ct timeout set "direct_tcp6" comment "pt-direct-limit c73ef859"
         tcp dport 443 ct state established ct direction original ct label != 101 ip saddr @direct_fleet4 add @direct_fleetconn4 { ip saddr ct count over 512 } counter reject with tcp reset comment "pt-direct-limit c73ef859"
@@ -54,6 +54,7 @@ table inet platinum_filter {
         tcp dport 443 ct state established ct direction original ct label != 101 ct count over 16384 counter reject with tcp reset comment "pt-direct-limit c73ef859"
         tcp dport 443 ct state established ct direction original ct label != 101 ct label set 101 comment "pt-direct-limit c73ef859"
         ct state {established, related} accept
+        ct state invalid drop
         iifname "lo" accept
         ip protocol icmp accept
         ip6 nexthdr icmpv6 accept

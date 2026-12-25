@@ -420,15 +420,20 @@ func (h *histFlags) restoreTree(s *mcli, in *wire2.Inode, dst string, n *int) er
 		os.Remove(dst)
 		return os.Symlink(in.Target, dst)
 	case "f":
-		tmp := dst + ".sfs-restore"
-		f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(in.Mode&0o7777))
+		// Use exclusive temp file creation (O_CREATE|O_EXCL) so a pre-planted
+		// symlink in the destination cannot redirect root writes, and strip SUID/SGID.
+		f, err := os.CreateTemp(filepath.Dir(dst), ".sfs-restore-*")
 		if err != nil {
 			return err
 		}
+		tmp := f.Name()
 		bw := bufio.NewWriterSize(f, 1<<20)
 		err = h.copyFile(s, in, bw)
 		if err == nil {
 			err = bw.Flush()
+		}
+		if err == nil {
+			err = f.Chmod(os.FileMode(in.Mode & 0o1777))
 		}
 		if cerr := f.Close(); err == nil {
 			err = cerr
@@ -444,7 +449,10 @@ func (h *histFlags) restoreTree(s *mcli, in *wire2.Inode, dst string, n *int) er
 		os.Chtimes(dst, mt, mt)
 		return nil
 	}
-	if err := os.MkdirAll(dst, os.FileMode(in.Mode&0o7777)|0o700); err != nil {
+	if fi, err := os.Lstat(dst); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s: refusing to restore directory through symlink", dst)
+	}
+	if err := os.MkdirAll(dst, os.FileMode(in.Mode&0o1777)|0o700); err != nil {
 		return err
 	}
 	cur := ""
@@ -456,6 +464,9 @@ func (h *histFlags) restoreTree(s *mcli, in *wire2.Inode, dst string, n *int) er
 		for i, d := range r.Dirents {
 			if strings.HasPrefix(d.Name, wire2.TrashPrefix) {
 				continue
+			}
+			if d.Name == "" || d.Name == "." || d.Name == ".." || strings.ContainsAny(d.Name, "/\x00") {
+				return fmt.Errorf("%s: invalid entry name %q", dst, d.Name)
 			}
 			var cin *wire2.Inode
 			if i < len(r.Inodes) && r.Inodes[i].Ino == d.Ino {
@@ -476,5 +487,8 @@ func (h *histFlags) restoreTree(s *mcli, in *wire2.Inode, dst string, n *int) er
 		}
 		cur = r.Cursor
 	}
-	return os.Chmod(dst, os.FileMode(in.Mode&0o7777))
+	if fi, err := os.Lstat(dst); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s: refusing to chmod symlink", dst)
+	}
+	return os.Chmod(dst, os.FileMode(in.Mode&0o1777))
 }

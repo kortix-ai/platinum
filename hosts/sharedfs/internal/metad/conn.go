@@ -43,6 +43,7 @@ type conn struct {
 	smu      sync.Mutex
 	inflight []*flight
 	sem      chan struct{}
+	renewSem chan struct{}
 
 	// mux (hostd) connection: one recall watcher per guest session
 	sessMu sync.Mutex
@@ -235,8 +236,11 @@ func (s *Server) serveConn(nc net.Conn) {
 	s.conns.Store(nc, c) // its volume's drop finds it (drop.go dropLocalSet)
 	if c.hello.Mux {
 		c.sem = make(chan struct{}, maxInflightMux)
+		c.renewSem = make(chan struct{}, 64)
 		s.stats.muxConns.Add(1)
 		defer s.stats.muxConns.Add(-1)
+	} else {
+		c.renewSem = make(chan struct{}, 4)
 	}
 	s.stats.conns.Add(1)
 	defer s.stats.conns.Add(-1)
@@ -477,7 +481,12 @@ func (c *conn) reader() {
 			c.wake()
 			continue
 		}
-		if req.Op == wire2.ORenew { // lease fast lane: no window, no ordering (liveness.go)
+		if req.Op == wire2.ORenew { // lease fast lane: no window, no ordering (liveness.go), bounded concurrency
+			select {
+			case c.renewSem <- struct{}{}:
+			case <-c.closed:
+				return
+			}
 			go c.fastRenew(reqL, cid, ep, upID)
 			continue
 		}

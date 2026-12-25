@@ -27,6 +27,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import type { Computer } from './computer.ts';
 import { EventLog } from './eventlog.ts';
+import { resolveFilePath } from './files.ts';
 import {
   BUILTIN_TOOLS,
   COMPUTER_TOOLS,
@@ -179,6 +180,9 @@ export class WorkerRuntime {
 
     const skillsDir = join(stateDir, 'skills');
     for (const s of this.agent.skills) {
+      if (!/^[A-Za-z0-9._-]+$/.test(s.name) || s.name === '.' || s.name === '..') {
+        throw new Error(`invalid skill name: ${s.name}`);
+      }
       mkdirSync(join(skillsDir, s.name), { recursive: true });
       writeFileSync(join(skillsDir, s.name, 'SKILL.md'),
         `---\nname: ${s.name}\ndescription: ${JSON.stringify(s.description)}\n---\n\n${s.content}\n`);
@@ -543,9 +547,17 @@ export class WorkerRuntime {
           out.push({ type: 'image', ...ref });
         } else {
           if (!this.opts.computer) throw new ClientError('this session has no files to take an image from');
-          const path = posix.resolve(this.cwd, b.path);
+          let path: string;
+          try {
+            path = resolveFilePath({ cwd: this.cwd, mounts: this.opts.boot.mounts ?? [] }, b.path).path;
+          } catch (e: any) {
+            throw new ClientError(e?.message ?? `${b.path}: outside session files`, 'outside_files');
+          }
           const mime = IMAGE_TYPES[posix.extname(path).toLowerCase()];
           if (!mime) throw new ClientError(`${b.path}: an image is a .png, .jpg, .jpeg, .gif or .webp file`);
+          const st = await this.opts.computer.stat(path);
+          if (!st) throw new ClientError(`${b.path}: no such file`, 'file_not_found');
+          if (st.type === 'symlink') throw new ClientError(`${b.path}: symlinks are not allowed`, 'outside_files');
           // Read as the agent: a path the agent cannot read is refused here too.
           const bytes = await this.opts.computer.readFile(path).catch((e: any) => { throw new ClientError(`${b.path}: ${e?.code === 'EACCES' ? 'permission denied' : 'no such file'}`, 'file_not_found'); });
           out.push({ type: 'image', ...this.blobs.put(bytes, mime) });

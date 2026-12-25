@@ -288,6 +288,9 @@ func (a *API) auth(h http.HandlerFunc, write bool) http.HandlerFunc {
 			case write && cl.ReadOnly():
 				writeJSON(w, 403, map[string]string{"code": "forbidden", "error": "the access credential is read-only"})
 				return
+			case cl.Org != "" && r.URL.Query().Get("org") != "" && r.URL.Query().Get("org") != cl.Org:
+				writeJSON(w, 403, map[string]string{"code": "forbidden", "error": "the access credential does not cover this org"})
+				return
 			}
 			h(w, r)
 			return

@@ -16,7 +16,7 @@
 // 7700), PI_WORKER_MODEL_API_KEY (local runs; on Platinum the egress proxy
 // injects the key), PI_WORKER_TEST_MODEL=1 (allow the scripted test model).
 
-import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { LocalComputer, type Computer } from './computer.ts';
 import type { WorkerBoot } from './protocol.ts';
 import { Journal } from './journal.ts';
@@ -83,7 +83,14 @@ if (env.PI_WORKER_RUN_AS) {
   // So is each writable shared mount's root: a session's agent may write there.
   for (const dir of [b.computer?.cwd, ...(b.mounts ?? []).filter((m) => !m.read_only).map((m) => m.path)]) {
     if (!dir) continue;
-    const r = Bun.spawnSync(['chown', `${env.PI_WORKER_RUN_AS}:`, dir]);
+    try {
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        logger.write('error', { where: 'chown', path: dir, message: 'refusing to chown non-directory or symlink' });
+        continue;
+      }
+    } catch { continue; }
+    const r = Bun.spawnSync(['chown', '-h', '--', `${env.PI_WORKER_RUN_AS}:`, dir]);
     if (r.exitCode !== 0) logger.write('error', { where: 'chown', path: dir, message: r.stderr.toString().trim() });
   }
 }

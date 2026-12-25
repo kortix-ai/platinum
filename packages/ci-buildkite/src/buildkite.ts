@@ -60,6 +60,19 @@ export function jobTargetsQueue(rules: string[] | undefined, queue: string): boo
   return queueRules.some((r) => r.slice('queue='.length) === queue);
 }
 
+/** Linear-time iterative `*`-wildcard matcher (avoids catastrophic ReDoS backtracking). */
+export function wildcardMatch(pattern: string, text: string): boolean {
+  let pi = 0, ti = 0, star = -1, match = 0;
+  while (ti < text.length) {
+    if (pi < pattern.length && pattern[pi] === text[ti]) { pi++; ti++; }
+    else if (pi < pattern.length && pattern[pi] === '*') { star = pi++; match = ti; }
+    else if (star !== -1) { pi = star + 1; ti = ++match; }
+    else return false;
+  }
+  while (pi < pattern.length && pattern[pi] === '*') pi++;
+  return pi === pattern.length;
+}
+
 /** Would an agent with `tags` be offered a job with these query rules? Each
  *  rule is `key=value`, where value may use `*` as a wildcard; a job with no
  *  queue rule targets the `default` queue. Used in acquire mode so a scaler
@@ -76,8 +89,7 @@ export function jobMatchesAgent(rules: string[] | undefined, tags: Record<string
     const key = r.slice(0, i), want = r.slice(i + 1);
     const have = tags[key];
     if (have === undefined) return false;
-    const re = new RegExp('^' + want.split('*').map((x) => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$');
-    if (!re.test(have)) return false;
+    if (!wildcardMatch(want, have)) return false;
   }
   return true;
 }
@@ -178,7 +190,18 @@ export class BuildkiteClient {
           });
         }
       }
-      url = nextLink(res.headers.get('link'));
+      const next = nextLink(res.headers.get('link'));
+      if (next) {
+        try {
+          const nextUrl = new URL(next, url);
+          const apiOrigin = new URL(this.o.apiEndpoint).origin;
+          url = nextUrl.origin === apiOrigin ? nextUrl.toString() : undefined;
+        } catch {
+          url = undefined;
+        }
+      } else {
+        url = undefined;
+      }
     }
     // The API lists newest builds first; serve the oldest waiting job first.
     // Array.prototype.sort is stable, so jobs of one build keep their order.

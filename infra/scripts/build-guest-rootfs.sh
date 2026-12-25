@@ -131,7 +131,7 @@ pt_tmp_sweep() {
   [ "$(pt_tmp_used "$1")" -gt 80 ] 2>/dev/null || return 0
   pt_tmp_need=$(df -Pk "$1" | awk 'NR==2 {print int(($3 - $2 * 0.6) * 1024)}')
   find "$1" -xdev -mindepth 1 -type f -amin +60 -mmin +60 -cmin +60 \
-      ! -name "$(printf '*\n*')" -printf '%A@\t%b\t%p\n' \
+      ! -path "$(printf '*\n*')" -printf '%A@\t%b\t%p\n' \
     | sort -n \
     | awk -F '\t' -v need="$pt_tmp_need" 'freed >= need {exit}
         {freed += $2 * 512; sub(/^[^\t]*\t[^\t]*\t/, ""); print}' \

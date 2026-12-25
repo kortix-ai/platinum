@@ -23,6 +23,7 @@ import { evict, authCacheKey } from '../authCache';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { revokeKeyChainWhere } from '../sandboxKeys';
 import { isOrgTombstoned } from '../orgTombstone';
+import { getOrgSuspension } from '../orgSuspension';
 import type { AuthCtx } from '../auth';
 import { normalizeIssuer, trustProblem, pickTrust, trustPinsToken, claimText, type TrustRow } from './match';
 import { verifyOidcToken, decodeUnverified, OidcError, type JwtClaims } from './jwt';
@@ -317,8 +318,9 @@ export async function exchange(token: string, opts: { orgId?: string; ip?: strin
     throw new OidcError(403, 'no_matching_trust', 'no trust admits this token');
   }
   const trust = picked.trust;
-  // A deleted organization's keys authenticate as nobody; minting one would only look like success.
+  // A deleted or suspended organization must not mint fresh keys.
   if (await isOrgTombstoned(trust.orgId)) throw new OidcError(403, 'organization_deleted', 'this organization has been deleted');
+  if (await getOrgSuspension(trust.orgId)) throw new OidcError(403, 'organization_suspended', 'this organization is suspended');
   const gone = await trustCreatorRefusal(trust);
   if (gone) {
     await auditRaw({

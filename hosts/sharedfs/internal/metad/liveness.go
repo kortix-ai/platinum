@@ -391,6 +391,7 @@ func (q *keyq) unlock(k string) {
 // ordering: a connection full of slow shared ops must not delay it.
 // On a mux (hostd) connection cid/ep are the guest session's.
 func (c *conn) fastRenew(r *wire2.ReqL, cid, ep string, upID uint64) {
+	defer func() { <-c.renewSem }()
 	resp := c.v.DoL(cid, ep, c.at, r)
 	resp.ID = upID
 	if resp.Errno == 0 {

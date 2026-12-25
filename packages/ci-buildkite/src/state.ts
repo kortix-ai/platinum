@@ -2,7 +2,8 @@
 // finishes (and promotes the caches of) VMs a previous run started instead of
 // leaving them to expire by TTL. One JSON file, rewritten atomically.
 
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 export interface RunnerRecord {
@@ -88,9 +89,14 @@ export class StateStore {
     const snapshot = JSON.stringify({ runners: [...this.recs.values()], attempts: [...this.attempts.values()] }, null, 2);
     this.chain = this.chain.catch(() => {}).then(async () => {
       await mkdir(dirname(this.path), { recursive: true });
-      const tmp = `${this.path}.tmp-${process.pid}`;
-      await writeFile(tmp, snapshot, { mode: 0o600 });
-      await rename(tmp, this.path);
+      const tmp = `${this.path}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
+      try {
+        await writeFile(tmp, snapshot, { mode: 0o600, flag: 'wx' });
+        await rename(tmp, this.path);
+      } catch (e) {
+        await unlink(tmp).catch(() => {});
+        throw e;
+      }
     });
     return this.chain;
   }

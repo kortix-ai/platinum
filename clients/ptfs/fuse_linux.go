@@ -71,7 +71,7 @@ func typeBits(t string) uint32 {
 
 func fillAttr(a Attr, out *fuse.Attr) {
 	out.Ino = a.Ino
-	out.Mode = typeBits(a.Type) | a.Mode
+	out.Mode = typeBits(a.Type) | (a.Mode & 0o1777)
 	out.Size = uint64(a.Size)
 	out.Blocks = (out.Size + 511) / 512
 	out.Blksize = 4096
@@ -299,7 +299,7 @@ func mountFUSE(v *Volume, dir string, debug bool, label string, started func()) 
 	if !v.live {
 		s.timeout = 24 * 365 * time.Hour
 	}
-	opts := []string{"default_permissions"}
+	opts := []string{"nosuid", "nodev", "default_permissions"}
 	if !v.writable {
 		opts = append(opts, "ro")
 	}

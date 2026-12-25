@@ -48,7 +48,7 @@ const MODES = new Set<string>(['listed', 'auto', 'all']);
 
 export interface GitCredentials { source(t: Tenant): Promise<GitSource | null> }
 
-export const FULL_NAME = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
+export const FULL_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
 /**
  * A default branch name this cache will fetch: plain characters, no `..`,
  * `//`, `@{`, leading `-` or `.`, trailing `/`, `.` or `.lock`. Anything else
@@ -211,14 +211,21 @@ export class GitMirrors {
   }
 
   private async git(args: string[], o: { cwd?: string; env?: Record<string, string>; timeoutMs?: number; abortIf?: () => string | null; stdin?: string } = {}) {
-    const p = Bun.spawn([this.o.git, ...args], {
+    let scheme = 'https';
+    try { scheme = new URL(this.o.upstream).protocol.replace(/:$/, '').toLowerCase(); } catch { /* default https */ }
+    const hardened = ['-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never', '-c', `protocol.${scheme}.allow=always`, ...args];
+    const p = Bun.spawn([this.o.git, ...hardened], {
       cwd: o.cwd, stdin: o.stdin === undefined ? 'ignore' : new TextEncoder().encode(o.stdin), stdout: 'pipe', stderr: 'pipe',
-      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true', ...o.env },
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: '/tmp',
+        GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_PROTOCOL_FROM_USER: '0',
+        GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true', ...o.env,
+      },
     });
-    const timer = o.timeoutMs ? setTimeout(() => p.kill(), o.timeoutMs) : null;
+    const timer = o.timeoutMs ? setTimeout(() => p.kill('SIGKILL'), o.timeoutMs) : null;
     // Polled while git runs (a clone growing past the size cap): a reason kills it.
     let aborted: string | null = null;
-    const watch = o.abortIf ? setInterval(() => { if (!aborted && (aborted = o.abortIf!())) p.kill(); }, 1000) : null;
+    const watch = o.abortIf ? setInterval(() => { if (!aborted && (aborted = o.abortIf!())) p.kill('SIGKILL'); }, 1000) : null;
     const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
     if (timer) clearTimeout(timer);
     if (watch) clearInterval(watch);
@@ -324,16 +331,18 @@ export class GitMirrors {
         }
         this.counters.clones++;
       }
-      const url = `${this.o.upstream.replace(/\/+$/, '')}/${src.fullName}.git`;
+      const upstreamBase = this.o.upstream.replace(/\/+$/, '');
+      const url = `${upstreamBase}/${src.fullName}.git`;
       const env: Record<string, string> = {};
       if (src.token) {
-        // Through the environment: never on a command line (ps) or in the mirror's config.
+        // Through the environment, scoped strictly to this upstream origin so
+        // redirects never carry the installation token to another host.
         env.GIT_CONFIG_COUNT = '1';
-        env.GIT_CONFIG_KEY_0 = 'http.extraHeader';
+        env.GIT_CONFIG_KEY_0 = `http.${upstreamBase}/.extraHeader`;
         env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${Buffer.from(`x-access-token:${src.token}`).toString('base64')}`;
       }
       const abortIf = () => { const b = this.mirrorBytes(k); return b > this.o.maxRepoBytes ? String(b) : null; };
-      await this.git(['-C', dir, 'fetch', '--quiet', '--prune', '--no-tags', '--no-write-fetch-head', url,
+      await this.git(['-C', dir, 'fetch', '--quiet', '--prune', '--no-tags', '--no-write-fetch-head', '--', url,
         `+${branch}:${branch}`], { env, timeoutMs: this.o.fetchTimeoutMs, abortIf });
       // Every other ref goes (a mirror from before held every branch and tag,
       // or the default branch was renamed), and with them their objects.
@@ -363,7 +372,11 @@ export class GitMirrors {
       }
       this.counters.refreshFailures++;
       s.meta.lastFetch = Date.now();
-      s.meta.lastError = String(e).replace(/x-access-token:[^@\s]*/g, 'x-access-token:***').slice(0, 300);
+      s.meta.lastError = String(e)
+        .replace(/x-access-token:[^@\s]*/g, 'x-access-token:***')
+        .replace(/Authorization:\s*(?:Basic|Bearer)\s+\S+/gi, 'Authorization: ***')
+        .replace(/\bgh[a-z]_[A-Za-z0-9_]+/g, 'gh_***')
+        .slice(0, 300);
       this.saveMeta(k, s);
       // A first clone that failed leaves nothing a VM could use.
       if (fresh) { rmSync(dir, { recursive: true, force: true }); s.manifest = null; }
@@ -522,7 +535,7 @@ export class GitMirrors {
     const dir = this.gitDir(k);
     const branch = this.state(k).meta.branch;
     if (!existsSync(join(dir, 'HEAD')) || !branch) return null;
-    const refs = (await this.git(['-C', dir, 'for-each-ref', '--format=%(objectname) %(refname)', branch]))
+    const refs = (await this.git(['-C', dir, 'for-each-ref', '--format=%(objectname) %(refname)', '--', branch]))
       .split('\n').filter(l => REF_LINE.test(l));
     const packs = this.packs(k);
     if (!refs.length || !packs.length || this.hasLoose(k)) return null;

@@ -15,9 +15,13 @@ import { Hono } from 'hono';
 import { z, ZodError } from 'zod';
 import { audit } from '../audit';
 import { guardObjectHeaders } from './volumeS3';
+import { readBoundedBody } from './stripeWebhook';
 import { touchActivity } from '../sandboxProxy';
 import type { AuthCtx } from '../auth';
 import { agentsEnabled } from '../config';
+import { isOrgTombstoned } from '../orgTombstone';
+import { getOrgSuspension } from '../orgSuspension';
+import { isOverLimit } from '../spendLimits';
 import { updateZ } from '../agents/config';
 import { BlobMismatch, JOURNAL_MAX_EVENTS, ingestJournal, messagesChangedSince, MESSAGES_PAGE, MESSAGES_PAGE_MAX, readBlob, readEvents, readMessages, storeJournalBlob } from '../agents/history';
 import { ProvisionError } from '../agents/provisioner';
@@ -436,6 +440,8 @@ export const agentWorkerRoute = new Hono<WorkerEnv>()
     const s = await sessionForToken(token);
     // One answer for every refusal: a probe learns nothing about which sessions exist.
     if (!s || !agentsEnabled(s.orgId, false)) return c.json({ error: 'unauthorized', code: 'unauthorized' }, 401);
+    if (await isOrgTombstoned(s.orgId)) return c.json({ error: 'organization has been deleted', code: 'organization_deleted' }, 401);
+    if (await getOrgSuspension(s.orgId)) return c.json({ error: 'this organization is suspended', code: 'organization_suspended' }, 403);
     c.set('session', s);
     await next();
   })
@@ -444,23 +450,33 @@ export const agentWorkerRoute = new Hono<WorkerEnv>()
   // that is busy with no client attached (sandboxProxy.ts touchActivity).
   // The worker's journal: its events (journal.ts), then the blobs they name that we lack.
   .post('/journal', async (c) => {
-    if (Number(c.req.header('content-length') ?? 0) > JOURNAL_BODY_MAX) return c.json({ error: `a journal batch is at most ${JOURNAL_BODY_MAX} bytes`, code: 'body_too_large' }, 413);
-    const raw = await c.req.text();
-    if (raw.length > JOURNAL_BODY_MAX) return c.json({ error: `a journal batch is at most ${JOURNAL_BODY_MAX} bytes`, code: 'body_too_large' }, 413);
+    const s = c.get('session');
+    if (isOverLimit(s.orgId)) return c.json({ error: 'usage limit reached', code: 'usage_limit_reached' }, 402);
+    const read = await readBoundedBody(c, JOURNAL_BODY_MAX);
+    if (!read.ok) {
+      return read.tooLarge
+        ? c.json({ error: `a journal batch is at most ${JOURNAL_BODY_MAX} bytes`, code: 'body_too_large' }, 413)
+        : c.json({ error: 'could not read request body', code: 'invalid_request' }, 400);
+    }
     let body: any;
-    try { body = JSON.parse(raw); } catch { return c.json({ error: 'body must be JSON', code: 'invalid_request' }, 400); }
+    try { body = JSON.parse(new TextDecoder().decode(read.payload)); } catch { return c.json({ error: 'body must be JSON', code: 'invalid_request' }, 400); }
     if (!Array.isArray(body?.events) || body.events.length > JOURNAL_MAX_EVENTS) {
       return c.json({ error: `{"events": [...]} with at most ${JOURNAL_MAX_EVENTS} events`, code: 'invalid_request' }, 400);
     }
-    return c.json(await ingestJournal(c.get('session'), body.events));
+    return c.json(await ingestJournal(s, body.events));
   })
   .put('/blobs/:blob', async (c) => {
+    const s = c.get('session');
+    if (isOverLimit(s.orgId)) return c.json({ error: 'usage limit reached', code: 'usage_limit_reached' }, 402);
     const blob = c.req.param('blob');
     if (!/^sha256:[0-9a-f]{64}$/.test(blob)) return c.json({ error: 'a blob id is sha256:<64 hex>', code: 'invalid_request' }, 400);
-    if (Number(c.req.header('content-length') ?? 0) > BLOB_BODY_MAX) return c.json({ error: `a blob holds at most ${BLOB_BODY_MAX} bytes`, code: 'blob_too_large' }, 413);
-    const bytes = new Uint8Array(await c.req.arrayBuffer());
-    if (bytes.byteLength > BLOB_BODY_MAX) return c.json({ error: `a blob holds at most ${BLOB_BODY_MAX} bytes`, code: 'blob_too_large' }, 413);
-    try { await storeJournalBlob(c.get('session'), blob, bytes, c.req.header('content-type') || 'application/octet-stream'); }
+    const read = await readBoundedBody(c, BLOB_BODY_MAX);
+    if (!read.ok) {
+      return read.tooLarge
+        ? c.json({ error: `a blob holds at most ${BLOB_BODY_MAX} bytes`, code: 'blob_too_large' }, 413)
+        : c.json({ error: 'could not read request body', code: 'invalid_request' }, 400);
+    }
+    try { await storeJournalBlob(s, blob, read.payload, c.req.header('content-type') || 'application/octet-stream'); }
     catch (e) { if (e instanceof BlobMismatch) return c.json({ error: e.message, code: 'blob_mismatch' }, 400); throw e; }
     return c.json({ ok: true });
   })

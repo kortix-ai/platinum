@@ -112,6 +112,9 @@ func (s *ChunkStore) Adopt(req AdoptReq) ([]string, error) {
 	var prev uint64
 	for i, sp := range req.Spans {
 		end := sp.Off + uint64(sp.Len)
+		if end < sp.Off {
+			return nil, fmt.Errorf("span %d offset overflow", i)
+		}
 		if sp.Ref == -1 {
 			k := sp.Off / uint64(cs)
 			if s.org == "" || sp.Off%uint64(cs) != 0 || sp.RefOff != 0 || sp.Len == 0 || sp.Len > uint32(cs) || (sp.Len < uint32(cs) && end != uint64(req.Size)) ||
@@ -156,6 +159,10 @@ func (s *ChunkStore) Adopt(req AdoptReq) ([]string, error) {
 	sem := make(chan struct{}, 8)
 	for k := 0; k < n; k++ {
 		ln := int(min(cs, req.Size-int64(k)*cs))
+		if len(per[k]) == 0 && ln == volfmt.BlockSize && names[k] == "" {
+			names[k] = zeroChunk
+			continue
+		}
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(k, ln int) {

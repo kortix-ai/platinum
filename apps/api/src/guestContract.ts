@@ -125,7 +125,7 @@ export const GUEST_CONTRACT = 6;
 /* 2026-12-22 (digest only): validate NAME and harden host-side module tree cleanup
  *  and --remove-destination copies in template-from-docker.sh. Host-build only;
  *  nothing baked into guests changes. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = 'ca6ee893df93d55400221e878ac2fabeae0814583e52b78b7c7b8a18a7d9c499';
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'b853f205d55d5b6f467640818fa10693ca865c3863dcc94408d5119311a87a32';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

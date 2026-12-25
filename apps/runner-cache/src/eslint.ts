@@ -80,6 +80,10 @@ export type LintCacheOptions = {
   repoBudgetBytes?: number;
   /** The whole store (default 4 GB). */
   maxTotalBytes?: number;
+  /** Per (org, repository) file-count cap (default 4096). */
+  maxRepoFiles?: number;
+  /** Whole-store file-count cap (default 32768). */
+  maxTotalFiles?: number;
 };
 
 type LintFile = { path: string; size: number; mtime: number; pr: boolean };
@@ -92,12 +96,16 @@ export class LintCache {
   readonly idleMs: number;
   readonly repoBudgetBytes: number;
   readonly maxTotalBytes: number;
+  readonly maxRepoFiles: number;
+  readonly maxTotalFiles: number;
   stats = { hits: 0, misses: 0, saves: 0, refused: 0, evicted: 0 };
   constructor(private o: LintCacheOptions) {
     this.maxBytes = o.maxBytes ?? LINT_MAX_BYTES;
     this.idleMs = o.idleMs ?? 7 * 24 * 3600_000;
     this.repoBudgetBytes = o.repoBudgetBytes ?? 512 * 1024 * 1024;
     this.maxTotalBytes = o.maxTotalBytes ?? 4 * 1024 ** 3;
+    this.maxRepoFiles = o.maxRepoFiles ?? 4096;
+    this.maxTotalFiles = o.maxTotalFiles ?? 32768;
     mkdirSync(o.dir, { recursive: true });
   }
 
@@ -153,8 +161,8 @@ export class LintCache {
   enforceBudgets(): void {
     const repos = [...this.dirtyRepos];
     this.dirtyRepos.clear();
-    for (const d of repos) this.trim(this.files(d), this.repoBudgetBytes);
-    this.trim(this.allFiles(), this.maxTotalBytes);
+    for (const d of repos) this.trim(this.files(d), this.repoBudgetBytes, this.maxRepoFiles);
+    this.trim(this.allFiles(), this.maxTotalBytes, this.maxTotalFiles);
   }
 
   private allFiles(): LintFile[] {
@@ -182,12 +190,13 @@ export class LintCache {
     return out;
   }
 
-  private trim(files: LintFile[], budget: number) {
+  private trim(files: LintFile[], budget: number, maxFiles: number) {
     const fs = files.sort(evictionOrder);
     let total = fs.reduce((s, f) => s + f.size, 0);
+    let count = fs.length;
     for (const f of fs) {
-      if (total <= budget) break;
-      try { rmSync(f.path, { force: true }); total -= f.size; this.stats.evicted++; } catch { /* next */ }
+      if (total <= budget && count <= maxFiles) break;
+      try { rmSync(f.path, { force: true }); total -= f.size; count--; this.stats.evicted++; } catch { /* next */ }
     }
   }
 

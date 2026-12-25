@@ -257,7 +257,7 @@ var (
 		if !v.resumedOndemand && !hasUFFDRestoreMarker(v.jailDir) {
 			return false
 		}
-		b, err := os.ReadFile(filepath.Join(v.jailDir, "ch.log"))
+		b, err := readFileInJailCapped(v.jailDir, "ch.log", 2<<20)
 		return err != nil || !strings.Contains(string(b), "UFFD handler: prefault done")
 	}
 )
@@ -951,16 +951,12 @@ func writeHotMarker(jailDir string, m hotMarker) error {
 	if err != nil {
 		return err
 	}
-	tmp := hotMarkerPath(jailDir) + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, hotMarkerPath(jailDir))
+	return writeFileInJail(jailDir, hotPauseMarkerName, b, 0o600)
 }
 
 func readHotMarker(jailDir string) (hotMarker, bool) {
 	var m hotMarker
-	b, err := os.ReadFile(hotMarkerPath(jailDir))
+	b, err := readFileInJailCapped(jailDir, hotPauseMarkerName, 64<<10)
 	if err != nil || json.Unmarshal(b, &m) != nil || m.Token == "" {
 		return hotMarker{}, false
 	}
@@ -1028,7 +1024,7 @@ func hotEndReportPath(sandboxID string) string {
 
 func readHotEndReport(sandboxID string) (hotEndReport, bool) {
 	var r hotEndReport
-	b, err := os.ReadFile(hotEndReportPath(sandboxID))
+	b, err := readFileInJailCapped(jailDirFor(sandboxID), hotEndReportName, 64<<10)
 	if err != nil || json.Unmarshal(b, &r) != nil || r.Token == "" {
 		return hotEndReport{}, false
 	}
@@ -1040,7 +1036,7 @@ func readHotEndReport(sandboxID string) (hotEndReport, bool) {
 func hotRecordEnd(sandboxID, token string, saved, known bool, why string) {
 	jail := jailDirFor(sandboxID)
 	b, _ := json.Marshal(hotEndReport{Token: token, Saved: saved, Known: known, Why: why})
-	if err := writeJSONDurable(hotEndReportPath(sandboxID), json.RawMessage(b)); err != nil {
+	if err := writeFileInJail(jail, hotEndReportName, b, 0o600); err != nil {
 		log.Printf("[hot-pause] %s: the end report could not be kept on disk (%v); sent from memory", sandboxID, err)
 		removeHotMarker(jail)
 		hotSendersWG.Add(1)

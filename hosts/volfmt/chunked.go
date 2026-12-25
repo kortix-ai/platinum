@@ -144,8 +144,10 @@ func (r *Recipe) Validate() error {
 }
 
 func (c ChunkRef) validate() error {
+	const maxPackOff = uint64(1<<63 - 1)
 	if c.Raw == 0 || c.Raw > MaxChunkRaw || c.Stored == 0 || c.Stored > maxObject ||
-		c.FrameRaw == 0 || c.FrameRaw > maxFrameRaw || uint64(c.At)+uint64(c.Raw) > uint64(c.FrameRaw) {
+		c.FrameRaw == 0 || c.FrameRaw > maxFrameRaw || uint64(c.At)+uint64(c.Raw) > uint64(c.FrameRaw) ||
+		c.Off > maxPackOff || uint64(c.Stored) > maxPackOff-c.Off {
 		return errors.New("volfmt: chunk ref out of range")
 	}
 	return nil
@@ -719,7 +721,7 @@ func decodeFooter(foot []byte, start uint64) ([]ChunkRef, error) {
 		e := &out[i]
 		copy(e.Sha[:], r.take(32))
 		e.Off, e.Stored, e.FrameRaw, e.At, e.Raw = r.u64(), r.u32(), r.u32(), r.u32(), r.u32()
-		if e.Off+uint64(e.Stored) > start || e.validate() != nil {
+		if e.validate() != nil || e.Off > start || uint64(e.Stored) > start-e.Off {
 			return nil, errors.New("volfmt: pack entry out of range")
 		}
 	}
@@ -805,7 +807,7 @@ func planReads(refs []ChunkRef) []packRange {
 		end := r.Off + uint64(r.Stored)
 		if n := len(out); n > 0 {
 			last := &out[n-1]
-			if last.pack == r.Pack && r.Off <= last.end+coalesceGap && max(end, last.end)-last.off <= coalesceMax {
+			if last.pack == r.Pack && (r.Off <= last.end || r.Off-last.end <= coalesceGap) && max(end, last.end)-last.off <= coalesceMax {
 				last.end = max(last.end, end)
 				last.refs = append(last.refs, i)
 				continue

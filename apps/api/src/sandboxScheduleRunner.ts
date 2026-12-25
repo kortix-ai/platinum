@@ -6,6 +6,9 @@ import { sql } from 'drizzle-orm';
 import { dbControl } from './db/client';
 import { cfgBool, K } from './config';
 import { nextCronRun, parseCron } from './cronExpr';
+import { isOrgTombstoned } from './orgTombstone';
+import { getOrgSuspension } from './orgSuspension';
+import { isOverLimit } from './spendLimits';
 
 const BATCH = 50;
 const CONCURRENCY = 8;
@@ -158,6 +161,14 @@ async function startDue(calls: ScheduleCalls, now: Date): Promise<number> {
       }
       if (d.run_handle != null) {
         // The previous run is still going: this minute is skipped, not queued.
+        await tx.execute(sql`UPDATE sandbox_schedules SET next_run_at = ${next.toISOString()}::timestamptz WHERE id = ${d.id}`);
+        continue;
+      }
+      if (await isOrgTombstoned(d.org_id)) {
+        await tx.execute(sql`UPDATE sandbox_schedules SET enabled = false, last_status = 'error', last_error = 'organization has been deleted' WHERE id = ${d.id}`);
+        continue;
+      }
+      if (await getOrgSuspension(d.org_id) || isOverLimit(d.org_id)) {
         await tx.execute(sql`UPDATE sandbox_schedules SET next_run_at = ${next.toISOString()}::timestamptz WHERE id = ${d.id}`);
         continue;
       }

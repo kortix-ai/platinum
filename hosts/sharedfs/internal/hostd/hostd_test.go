@@ -851,10 +851,18 @@ func TestChunkCacheCompressed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, code, _ := cc.fetch(sha, ""); code != 502 {
+	if _, code, _ := cc.fetch("", sha, ""); code != 502 {
 		t.Fatalf("corrupted upstream chunk: code %d, want 502", code)
 	}
-	if cc.has(sha) {
+	if cc.has("", sha) {
 		t.Fatal("corrupted chunk was cached")
+	}
+	// org isolation: a chunk cached under org_a is never visible to org_b
+	cc.put("org_a", sha, []byte("alpha"))
+	if !cc.has("org_a", sha) {
+		t.Fatal("org_a chunk missing")
+	}
+	if cc.has("org_b", sha) || cc.get("org_b", sha) != nil {
+		t.Fatal("org_b read org_a cached chunk")
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"io"
 	"io/fs"
@@ -381,7 +382,12 @@ func serveNFS(ctx context.Context, v *Volume) (*net.TCPAddr, error) {
 	nfs.Log.SetLevel(nfs.FatalLevel) // its per-call errors are the client's to see, not a log's
 	bfs := billyFS{v}
 	cache := nfshelper.NewCachingHandler(handler{nfshelper.NewNullAuthHandler(bfs)}, 1024)
-	h := inodeHandles{Handler: cache, v: v, fs: bfs, nonce: uint64(time.Now().UnixNano())}
+	var nb [8]byte
+	if _, err := rand.Read(nb[:]); err != nil {
+		ln.Close()
+		return nil, err
+	}
+	h := inodeHandles{Handler: cache, v: v, fs: bfs, nonce: binary.BigEndian.Uint64(nb[:])}
 	go func() { <-ctx.Done(); ln.Close() }()
 	go func() { _ = nfs.Serve(ln, h) }()
 	return ln.Addr().(*net.TCPAddr), nil

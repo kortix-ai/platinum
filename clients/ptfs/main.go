@@ -279,12 +279,17 @@ func mountNFS(ctx context.Context, v *Volume, dir, label string, started func())
 	if !v.writable {
 		ro = "rdonly,"
 	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	dir = absDir
 	var cmd *exec.Cmd
 	if runtime.GOOS == "darwin" {
-		cmd = exec.Command("mount_nfs", "-o", "vers=3,tcp,"+ro+"locallocks,nobrowse,noresvport,nonegnamecache,"+ac+",rsize=1048576,wsize=1048576,port="+p+",mountport="+p, "127.0.0.1:/", dir)
+		cmd = exec.Command("mount_nfs", "-o", "vers=3,tcp,nosuid,nodev,"+ro+"locallocks,nobrowse,noresvport,nonegnamecache,"+ac+",rsize=1048576,wsize=1048576,port="+p+",mountport="+p, "127.0.0.1:/", dir)
 	} else {
 		ro = strings.ReplaceAll(ro, "rdonly", "ro")
-		cmd = exec.Command("mount", "-t", "nfs", "-o", "vers=3,tcp,"+ro+"nolock,"+ac+",rsize=1048576,wsize=1048576,port="+p+",mountport="+p, "127.0.0.1:/", dir)
+		cmd = exec.Command("mount", "-t", "nfs", "-o", "vers=3,tcp,nosuid,nodev,"+ro+"nolock,"+ac+",rsize=1048576,wsize=1048576,port="+p+",mountport="+p, "127.0.0.1:/", dir)
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("%s: %v: %s", cmd.Path, err, strings.TrimSpace(string(out)))
@@ -324,20 +329,23 @@ func mountNFS(ctx context.Context, v *Volume, dir, label string, started func())
 // unmount unmounts dir; the ptfs serving it then saves pending writes and
 // exits.
 func unmount(dir string) error {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
 	var cmd *exec.Cmd
 	if runtime.GOOS == "linux" {
 		if _, err := exec.LookPath("fusermount3"); err == nil {
-			cmd = exec.Command("fusermount3", "-u", dir)
+			cmd = exec.Command("fusermount3", "-u", "--", dir)
 		} else if _, err := exec.LookPath("fusermount"); err == nil {
-			cmd = exec.Command("fusermount", "-u", dir)
+			cmd = exec.Command("fusermount", "-u", "--", dir)
 		}
 	}
 	if cmd == nil {
-		cmd = exec.Command("umount", dir)
+		cmd = exec.Command("umount", "--", dir)
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		// an NFS mount on Linux needs umount (root), not fusermount
-		if out2, err2 := exec.Command("umount", dir).CombinedOutput(); err2 == nil {
+		if out2, err2 := exec.Command("umount", "--", dir).CombinedOutput(); err2 == nil {
 			return nil
 		} else {
 			out = append(out, out2...)

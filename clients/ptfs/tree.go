@@ -376,8 +376,8 @@ func (t *Tree) Apply(stamp string, entries []Entry) []Change {
 		n.uid, n.gid = e.UID, e.GID
 		n.version = e.Version
 		switch {
-		case e.Mode != nil && *e.Mode&0o7777 != 0:
-			n.mode = *e.Mode & 0o7777
+		case e.Mode != nil && *e.Mode&0o1777 != 0:
+			n.mode = *e.Mode & 0o1777
 		case typ == "dir":
 			n.mode = 0o755
 		case typ == "symlink":

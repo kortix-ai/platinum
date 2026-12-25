@@ -39,6 +39,9 @@ _PT_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
 
 IMAGE="${1:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint auto|none|cmd]}"
+case "$IMAGE" in
+  -*|"") echo "invalid image ref: $IMAGE" >&2; exit 1 ;;
+esac
 NAME="${2:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint auto|none|cmd]}"
 if [[ ! "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || [[ "$NAME" == *".."* ]]; then
   echo "invalid template name: $NAME" >&2
@@ -1012,7 +1015,7 @@ pt_tmp_sweep() {
   [ "$(pt_tmp_used "$1")" -gt 80 ] 2>/dev/null || return 0
   pt_tmp_need=$(df -Pk "$1" | awk 'NR==2 {print int(($3 - $2 * 0.6) * 1024)}')
   find "$1" -xdev -mindepth 1 -type f -amin +60 -mmin +60 -cmin +60 \
-      ! -name "$(printf '*\n*')" -printf '%A@\t%b\t%p\n' \
+      ! -path "$(printf '*\n*')" -printf '%A@\t%b\t%p\n' \
     | sort -n \
     | awk -F '\t' -v need="$pt_tmp_need" 'freed >= need {exit}
         {freed += $2 * 512; sub(/^[^\t]*\t[^\t]*\t/, ""); print}' \

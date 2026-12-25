@@ -1801,7 +1801,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'policy, every request from that sandbox to the allowed hostname then FAILS CLOSED until the '
       + 'policy is re-applied (sandbox_set_egress, or a restart). Treat a warning as work still to do.',
     inputSchema: {
-      binding_id: z.string().min(1).max(128).describe('Binding id (sb_…) — from secret_get.'),
+      binding_id: stableIdSchema.describe('Binding id (sb_…) — from secret_get.'),
     },
     outputSchema: {
       binding_id: z.string(), sandbox_id: z.string(),
@@ -1812,6 +1812,12 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     annotations: { destructiveHint: true, idempotentHint: false },
   }, async ({ binding_id }) => {
     try {
+      if (confined) {
+        const { secrets } = await new Sandbox(client, confined).secrets.list();
+        if (!secrets.some((s) => s.binding_id === binding_id)) {
+          return errText(`binding ${binding_id} does not belong to confined sandbox ${confined}`);
+        }
+      }
       const b = await client.secrets.unbind(binding_id);
       const lines: string[] = [];
       // Lead with it. A warning here means a live datapath is broken; reporting

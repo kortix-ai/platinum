@@ -1283,7 +1283,7 @@ export function registerBrowserTools(
       + '(after redirects), the title and the HTTP status. A slow page is reported as not loaded, not as an error. ' + wakeNote,
     inputSchema: {
       browser_id: browserId,
-      url: z.string().min(1).max(8_192).describe('Absolute URL, e.g. https://example.com.'),
+      url: z.string().min(1).max(8_192).regex(/^(https?:\/\/|about:blank$)/i, 'an http(s) URL or about:blank').describe('Absolute URL, e.g. https://example.com.'),
       wait_until: z.enum(['load', 'domcontentloaded', 'networkidle']).default('load'),
       timeout_ms: timeoutMs(30_000),
     },
@@ -1747,7 +1747,7 @@ export function registerBrowserTools(
     description: 'Open a new tab, optionally at a URL (waits for the load like browser_navigate), and make it the current tab.',
     inputSchema: {
       browser_id: browserId,
-      url: z.string().min(1).max(8_192).optional(),
+      url: z.string().min(1).max(8_192).regex(/^(https?:\/\/|about:blank$)/i, 'an http(s) URL or about:blank').optional(),
       timeout_ms: timeoutMs(30_000),
     },
     outputSchema: { ...pageShape, http_status: z.number().int().nullable(), loaded: z.boolean(), error: z.string().nullable() },

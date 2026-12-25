@@ -32,12 +32,17 @@ const port = Number(env('PT_RUNNER_CACHE_PORT', '7470'));
 const testSecret = opt('PT_RUNNER_CACHE_TEST_JWT_SECRET');
 if (testSecret && process.env.PT_PRODUCTION === '1') throw new Error('PT_RUNNER_CACHE_TEST_JWT_SECRET is not allowed on a production host');
 
+const jwtIssuers = list('PT_RUNNER_CACHE_JWT_ISSUER');
+const jwtAudiences = list('PT_RUNNER_CACHE_JWT_AUDIENCE');
+if (!testSecret && process.env.PT_PRODUCTION === '1' && (!jwtIssuers.length || !jwtAudiences.length)) {
+  throw new Error('PT_RUNNER_CACHE_JWT_ISSUER and PT_RUNNER_CACHE_JWT_AUDIENCE are required on a production host');
+}
 const verifier: TokenVerifier = testSecret
   ? hs256Verifier(testSecret)
   : jwksVerifier({
       jwksUrl: env('PT_RUNNER_CACHE_JWKS_URL'),
-      issuer: list('PT_RUNNER_CACHE_JWT_ISSUER').length ? list('PT_RUNNER_CACHE_JWT_ISSUER') : undefined,
-      audience: list('PT_RUNNER_CACHE_JWT_AUDIENCE').length ? list('PT_RUNNER_CACHE_JWT_AUDIENCE') : undefined,
+      issuer: jwtIssuers.length ? jwtIssuers : undefined,
+      audience: jwtAudiences.length ? jwtAudiences : undefined,
       // At most one line a minute: what a rejected token claimed to be.
       onReject: (() => {
         let last = 0;
@@ -174,7 +179,12 @@ if (relayPath) {
     // unix servers, but it applies there: a kept-alive connection idle for
     // 12 s is closed without it and still open at 30 s with it (Bun 1.4.5).
     const idle: object = { idleTimeout: 255 };
-    relay = Bun.serve({ unix: relayPath, maxRequestBodySize: 1024 ** 3, ...idle, fetch: rc.fetch });
+    const prevUmask = process.umask(0o077);
+    try {
+      relay = Bun.serve({ unix: relayPath, maxRequestBodySize: 1024 ** 3, ...idle, fetch: rc.fetch });
+    } finally {
+      process.umask(prevUmask);
+    }
     // The host agent (root) is the only client; guests never see this file.
     chmodSync(relayPath, 0o600);
   } catch (e) {

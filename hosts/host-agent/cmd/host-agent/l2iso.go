@@ -304,7 +304,7 @@ func ignoreGuestRouterAdverts() {
 // 60s. Called BEFORE the TAP joins the bridge so no unprotected frame ever
 // reaches the segment.
 func addTapBindings(tap string, binds ...l2iso.Binding) {
-	adds := tapBindingAdds(binds)
+	adds := tapBindingAdds(tap, binds)
 	if len(adds) == 0 {
 		return
 	}
@@ -312,7 +312,7 @@ func addTapBindings(tap string, binds ...l2iso.Binding) {
 }
 
 // tapBindingAdds is the set elements a TAP's bindings ask for.
-func tapBindingAdds(binds []l2iso.Binding) []tapBindingAdd {
+func tapBindingAdds(tap string, binds []l2iso.Binding) []tapBindingAdd {
 	var adds []tapBindingAdd
 	for _, b := range binds {
 		if b.IP != "" {
