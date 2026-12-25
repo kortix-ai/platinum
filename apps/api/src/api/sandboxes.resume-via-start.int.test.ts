@@ -236,6 +236,31 @@ describe('/resume\'s refusals stay its own', () => {
     });
   }
 
+  dbTest('a start that fails on a guest-address refusal while it is read: /resume reads again and does not start it there', async () => {
+    const out: Record<string, any> = {};
+    for (const on of [false, true]) {
+      setFlag(on);
+      const fam = uniqFamily();
+      const host = await readyHost(fam);
+      await readyHost(fam);
+      const id = await stoppedSbx(host, 'starting');
+      await pg!`UPDATE sandboxes SET snap_refs_rootfs_key = NULL, snap_refs_mem_key = NULL WHERE id = ${id}`;
+      await arm(host);
+      // The opening (flag on) read 'starting'; the host refused that start (its guest address is taken), and the
+      // completion put the box back to stopped with the refusal, before the handler asks to join it.
+      between = async () => {
+        await Bun.sleep(40);
+        await pg!`UPDATE sandboxes SET state = 'stopped', error_message = 'guest IP 10.46.0.1 is already reserved on this host (refusing to double-allocate)' WHERE id = ${id}`;
+      };
+      const r = await resume(id);
+      between = null;
+      out[String(on)] = { status: r.status, body: r.body, cmds: (await cmds(id)).map((x) => x.op), state: (await rowOf(id)).state };
+    }
+    expect(out.false.status).toBe(503);
+    expect(out.false.cmds).toEqual([]);
+    expect(out.true).toEqual(out.false);
+  });
+
   dbTest('a start that gives its claim back while it is read: /resume reads again and refuses the failed start', async () => {
     const out: Record<string, any> = {};
     for (const on of [false, true]) {

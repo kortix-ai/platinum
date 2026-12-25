@@ -2449,7 +2449,9 @@ type StartRouteContext = Context<{ Variables: SandboxRouteVars }, '/:id/start' |
  * Where /start's handler is stricter, a resume it serves is too, on purpose: a memory fork still pinning the
  * box's stop image answers 409 memory_fork_in_progress instead of resuming under it, a wedged VMM on its host
  * answers 503 instead of a start queued behind it until it times out, a held exclusive volume answers its own
- * typed error at the enqueue, and a required sub-path mount gets its boot image before the boot.
+ * typed error at the enqueue, a required sub-path mount gets its boot image before the boot, and the box's
+ * host capacity is booked again (/resume's own in-place start re-books nothing its stop released). When two
+ * refusals apply at once, /start's order picks which one answers (an exclusive volume before the org pool).
  */
 const servedAsResume = new WeakSet<object>();
 const resumeOwnWay = new WeakSet<object>();
@@ -2502,14 +2504,14 @@ async function resumeStaysOnItsHost(
   sbx: { orgId: string; hostId: string | null; internalIp: string | null; errorMessage: string | null; cpu: number; diskGb: number;
          stopCpuFeatures?: unknown; relocationOriginHostId?: string | null } & Parameters<typeof guestRamMb>[0],
   early?: Promise<unknown>,
-): Promise<boolean> {
+): Promise<Date | false> {
   if (!sbx.hostId || isGuestIpConflict(sbx.errorMessage)) return false;
   // Read with the start opening (no round trip of its own), else now; /start reads the last two again after
   // its claim, as it always has. A host read for another host than the row's (it moved since) is read again.
   let reads = early ? await (early as Promise<ResumeReads>).catch(() => undefined) : undefined;
   if (!reads || reads[0][0]?.id !== sbx.hostId) reads = await resumeOpeningReads(sbx.orgId, id);
   const [[h], minSecretPolicyV, volNeeds] = reads;
-  if (!h || h.id !== sbx.hostId || h.state !== 'ready' || !h.lastHeartbeat || Date.now() - h.lastHeartbeat.getTime() > 30_000) return false;
+  if (!h || h.id !== sbx.hostId || h.state !== 'ready' || !h.lastHeartbeat) return false;
   if (h.neighbour) return false;
   const cpuPct = (h.metadata as any)?.cpu_used_pct;
   if (!residentStartFits(h, { cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb })
@@ -2517,7 +2519,13 @@ async function resumeStaysOnItsHost(
     || h.proxyReachable === false
     || Number(h.secretPolicyV ?? 0) < minSecretPolicyV
     || !hostMeetsVol(h, volNeeds)) return false;
-  return !cannotRestoreOn(await memoryImageCpuFeatures(sbx, h.metadata), h.metadata);
+  // The host's last heartbeat, for its age to be judged where the answer is used (resumeStays).
+  return cannotRestoreOn(await memoryImageCpuFeatures(sbx, h.metadata), h.metadata) ? false : h.lastHeartbeat;
+}
+/** resumeStaysOnItsHost's answer, judged now: /resume calls a host gone after 30 s without a heartbeat. */
+async function resumeStays(judged: Promise<Date | false>): Promise<boolean> {
+  const heartbeat = await judged;
+  return heartbeat !== false && Date.now() - heartbeat.getTime() <= 30_000;
 }
 
 /** The refusal /resume gives a box in `state` that /start would start or refuse otherwise; null to go on. */
@@ -11578,12 +11586,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
       timing.mark('stopping_settle');
     }
-    // A resume of an archived or a GPU box goes /resume's own way (an unarchive placed by its scheduler; a GPU
-    // resume /resume forwards to /start itself), before anything is claimed here.
+    // A resume of an archived or GPU box goes /resume's own way (servedAsResume).
     if (asResume && (sbx.state === 'archived' || sbx.gpus)) return resumeTheOwnWay(c);
-    // Would /resume's own handler start it on its host? Read with the opening (or now, beside the credit gate,
-    // and again now after a stop it let settle), judged before the claim.
-    const staysHere = asResume ? resumeStaysOnItsHost(id, sbx, settled ? undefined : opening?.resumeReads) : null;
+    // Would /resume start it on its host? Read with the opening (else now), judged before the claim.
+    let staysHere = asResume ? resumeStaysOnItsHost(id, sbx, settled ? undefined : opening?.resumeReads) : null;
     staysHere?.catch(() => {}); // a refusal before the claim never reads it
     if (sbx.state !== 'running') { const refused = await restrictedStartRefusal(c, sbx); if (refused) return refused; }
     if (asResume) { const refused = resumeStateRefusal(c, sbx.state); if (refused) return refused; }
@@ -11604,7 +11610,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // already starting falls through to the gate below via the null return.
       const joined = await joinOrRefuseStart(c, id, waitSince);
       if (joined) return joined;
-      // Nothing to join (the start we saw gave its claim back): /resume reads the row again and judges it afresh.
+      // Nothing to join: /resume reads the row again and judges it afresh.
       if (asResume) {
         invalidateSbx(id);
         sbx = await sandboxStartRowById(auth, id);
@@ -11612,6 +11618,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (sbx.state === 'archived' || sbx.gpus) return resumeTheOwnWay(c);
         const refused = resumeStateRefusal(c, sbx.state);
         if (refused) return refused;
+        staysHere = resumeStaysOnItsHost(id, sbx);
+        staysHere.catch(() => {});
       }
     }
     // An org switched off Workers keeps what is running and boots nothing new
@@ -11691,7 +11699,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     };
     // A box /resume's own handler would not start on its host (it would move it, or refuse in its own words)
     // goes its own way, before anything is claimed or booked here.
-    if (staysHere && !(await staysHere)) return resumeTheOwnWay(c);
+    if (staysHere && !(await resumeStays(staysHere))) return resumeTheOwnWay(c);
     // The start's command notes its id onto this as it is built (bootOrgHint.ts, hosts.complete_pipelined):
     // its completion may then commit in one round trip. Only for an org with the setting.
     if (completePipelinedEnabled(sbx.orgId)) noteBoot(id, sbx.orgId);
