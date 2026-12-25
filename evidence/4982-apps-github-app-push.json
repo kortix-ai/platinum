@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-github-app-push",
+  "pr": 4982,
+  "commit": "8391f9a9c22f9101a562da4897c6e4717b8f9027",
+  "claim": "One push to a repository connected through the GitHub App makes 1 deployment of each app on its branch, with 0 webhooks added to the repository.",
+  "metrics": [
+    {
+      "name": "deployments made by one push signed for the GitHub App",
+      "unit": "deployments",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/apps/githubFlow.int.test.ts; before: the same test on the parent commit, where the route does not exist"
+    },
+    {
+      "name": "further deployments when that push is delivered 2 more times, by the App and by a repository webhook",
+      "unit": "deployments",
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/apps/githubFlow.int.test.ts, count of app_deployments"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/apps/githubFlow.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/githubFlow.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent commit the install and the first deploy pass, and the push gets a 404 that is not JSON: 0 pass, 2 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "8391f9a9c22f9101a562da4897c6e4717b8f9027",
+      "result": "pass",
+      "detail": "Both tests passed on real Postgres: install, callback, repository list, private app, push, the pushed commit live and served, redelivery ignored, foreign repository, installation, branch and signature refused.",
+      "source": "cd apps/api && bun test src/apps/githubFlow.int.test.ts (the api-int lane of tests.yml runs the same file)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the flow against github.com itself",
+      "why": "no GitHub App is set up for Apps on any lane; verify/apps_github_live.py is the check to run once one is"
+    },
+    {
+      "what": "dynamic test of a push through the GitHub App",
+      "why": "it needs a customer-side GitHub account with the App installed, which no lane has"
+    },
+    {
+      "what": "a real build and boot of the pushed commit",
+      "why": "the test's host is a stand-in; it records the commit the build was sent and serves the VM the release made"
+    }
+  ],
+  "rollback": "Clear github.webhook_secret, which turns the route into a 503, or revert the commit. There is no migration."
+}
