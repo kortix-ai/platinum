@@ -3,9 +3,10 @@ import { armWarm, warmOptsFor } from './warmOnOpen';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
-import { ADMIN_READ_DB_MAX, BACKGROUND_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, LIVE_POLL_DB_MAX, PREWARM_READ_DB_MAX, RETENTION_DB_MAX, publishRequestPoolMax, requestLifetimeS, SPEND_GUARD_DB_MAX, STATUS_DB_MAX, SWEEP_DB_MAX, USAGE_READ_DB_MAX, VOL_LOOP_DB_MAX } from './poolSize';
+import { ADMIN_READ_DB_MAX, BACKGROUND_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, LIVE_POLL_DB_MAX, PREWARM_READ_DB_MAX, RETENTION_DB_MAX, publishRequestPoolMax, requestLifetimeS, SPEND_GUARD_DB_MAX, STATUS_DB_MAX, SWEEP_DB_MAX, USAGE_READ_DB_MAX, VOL_LOOP_DB_MAX, controlPlaneFixedDbMax } from './poolSize';
 import { laneRouted, setBackgroundLane, warmRequestPool, withStatementDeadline } from './lane';
-import { withAcquireDeadline } from './acquireDeadline';
+import { STALL_OVERFLOW_DB_MAX, acquireMetricsLines, overflowAcquireStats, withAcquireDeadline } from './acquireDeadline';
+import { createRoomGate, roomFromRow, roomSql, type DbRoom } from './stallOverflowRoom';
 import { withReadOnlyRetry } from './readOnlyRetry';
 import { inRequestScope, withBackgroundWatch } from './backgroundStatements';
 import { egressOption, poolLabel } from './egressMeter';
@@ -157,7 +158,7 @@ const controlMaxRequested = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
 // (browsers/liveRelay.ts pollDb)
 // without changing the configured capacity of other
 // control loops.
-const controlBudget = controlMaxRequested + 1 + SWEEP_DB_MAX + STATUS_DB_MAX + BILLING_READ_DB_MAX + ADMIN_READ_DB_MAX + PREWARM_READ_DB_MAX + CATALOG_DB_MAX + USAGE_READ_DB_MAX + SPEND_GUARD_DB_MAX + RETENTION_DB_MAX + VOL_LOOP_DB_MAX + LIVE_POLL_DB_MAX + BACKGROUND_DB_MAX;
+const controlBudget = controlMaxRequested + controlPlaneFixedDbMax();
 let poolMax = poolRequested;
 if (_limit) {
   // Size from what is ACTUALLY free, not a percentage of the theoretical total.
@@ -337,6 +338,48 @@ publishRequestPoolMax(poolMax);
 // withAcquireDeadline: a request whose statement cannot get a connection within
 // connect_timeout, or that arrives while the pool answers nothing, fails at once
 // with a retryable 503 instead of queueing behind the stall (db/acquireDeadline.ts).
+// STALL OVERFLOW (db.stall_overflow, db/acquireDeadline.ts). While the request pool is stalled, a NEW request
+// statement goes to these fresh connections instead of failing 53300: prod EU 2026-12-25 10:50:03, the pool's
+// SELECT 1 took 5,556 ms (re-check 5,008) while another client's answered in 131 ms. At most STALL_OVERFLOW_DB_MAX
+// connections, each closed after 5 s idle and retired at 60 s, so it drains once the pool answers again. Not in the
+// boot budget: it takes a connection only when the database reports the room (db/stallOverflowRoom.ts, read on the
+// status page's client, which status.ts registers here); without that, the statement fails 53300 as it does with the
+// switch off. Guarded by its own acquire deadline and recovery probe. config.ts loadConfig sets the switch on every
+// refresh (syncStallOverflow). Off: no client, no reading, no probe; the request pool is wrapped exactly as before.
+let stallOverflowOn = false;
+let stallOverflowSql: ReturnType<typeof postgres> | null = null;
+let roomReader: (() => Promise<DbRoom | null>) | null = null;
+const overflowRoom = createRoomGate(() => (roomReader ? roomReader() : Promise.resolve(null)), STALL_OVERFLOW_DB_MAX);
+export function syncStallOverflow(on: boolean): void {
+  if (on !== stallOverflowOn) console.log(`[db] stall overflow ${on ? 'ON' : 'OFF'}: request statements during a request-pool stall ${on ? `go to up to ${STALL_OVERFLOW_DB_MAX} fresh connections when the database has the room` : 'fail 53300'}`);
+  stallOverflowOn = on;
+}
+const stallOverflowApp = `platinum-cp-overflow-${process.pid}`;
+/** Who reads the database's free connections: status.ts, running roomSql on the status page's own client. */
+export function setStallOverflowRoomReader(readRow: (roomSql: string) => Promise<unknown>): void {
+  roomReader = async () => roomFromRow(await readRow(roomSql(stallOverflowApp)));
+}
+export function stallOverflowEnabled(): boolean { return stallOverflowOn; }
+/** /metrics: the overflow switch as this process applied it, its cap, and the acquire counters. */
+export function stallOverflowMetricsLines(): string[] { return acquireMetricsLines(stallOverflowOn, STALL_OVERFLOW_DB_MAX, overflowRoom.refused()); }
+function stallOverflowClient(): ReturnType<typeof postgres> | null {
+  if (!stallOverflowOn || !overflowRoom.allow()) return null;
+  if (!stallOverflowSql) {
+    const name = stallOverflowApp;
+    stallOverflowSql = withAcquireDeadline(postgres(url, {
+      ...baseOpts,
+      ...egressOption('overflow'),
+      ...lostBackendOption(name),
+      idle_timeout: 5,
+      max_lifetime: 60,
+      max: STALL_OVERFLOW_DB_MAX,
+      connection: { application_name: name } as any,
+    }), baseOpts.connect_timeout * 1000, Date.now, { probe: true, stats: overflowAcquireStats });
+    console.log(`[db] stall overflow opened (${name}, at most ${STALL_OVERFLOW_DB_MAX})`);
+  }
+  return stallOverflowSql;
+}
+
 export const sql = laneRouted(withReadOnlyRetry(withBackgroundWatch(withPreparedStatements(withAcquireDeadline(armWarm(postgres(url, {
   ...baseOpts,
   ...warmOptsFor('cp', dbPrepare),
@@ -347,7 +390,7 @@ export const sql = laneRouted(withReadOnlyRetry(withBackgroundWatch(withPrepared
   connection: {
     application_name: `platinum-cp-${process.pid}`,
   } as any,
-})), baseOpts.connect_timeout * 1000), dbPrepare))));
+})), baseOpts.connect_timeout * 1000, Date.now, { overflow: { enabled: () => stallOverflowOn, client: stallOverflowClient } }), dbPrepare))));
 export const db = drizzle(sql, { schema });
 
 // The default background lane (db/lane.ts): with db.background_pool on, what a

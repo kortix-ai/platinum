@@ -1067,6 +1067,7 @@ func main() {
 		kickEdgeEnvSync()
 	}
 	reportCHCapabilities()
+	reportFlushDatasync()
 
 	// Self-heal vsock trust: re-publish our :18048 cert to the CP (idempotent).
 	// Closes the window where a failed install-time cert POST would leave us
@@ -1113,6 +1114,11 @@ func main() {
 	if err := ensureL2Isolation(); err != nil {
 		log.Printf("[host-agent] WARN l2iso after egress recovery: %v", err)
 	}
+	// 1.52. The hot pauses an earlier agent left (hot_pause.go): adopted with
+	// what is left of their window, or stopped. After recovery, the volume
+	// daemon and the egress policies (a spill is a stop), before pollLoop, so
+	// a start of one resumes it in place.
+	hotPauseAdoptAtStartup()
 	// Fair guest network sharing (vm_fairshare.go, PT_NET_FAIR_LINK_MBPS; off
 	// by default): host qdiscs, then every recovered guest's TAP. AFTER
 	// recoverRunningVMs (it reads vms[]) and BEFORE the poll loop boots any VM.
@@ -1552,6 +1558,12 @@ func main() {
 		})
 	}()
 	pollLoop(ctx)
+	// When the host itself is going down, every hot pause is spilled before
+	// the agent goes (hot_pause.go): a paused VM's memory is nowhere else, and
+	// the VM scopes stop only after this agent. Counted in flight, so the
+	// drain below waits for them. A plain restart (a roll) spills nothing: the
+	// next agent adopts the paused VMs.
+	hotSpillAllIfSystemStopping()
 	drainInFlightCommands(inflightDrainTimeout)
 }
 
@@ -2192,6 +2204,12 @@ func heartbeatLoop(ctx context.Context) {
 				go func(id string) {
 					defer wg.Done()
 					defer func() { <-sem }()
+					// A hot-paused guest cannot answer, and a miss recorded now
+					// would make the stop that ends its pause read it as hung
+					// (guest_liveness.go). Not probed, not reported.
+					if isHotPaused(id) {
+						return
+					}
 					// Liveness via ping (universal across agent versions); disk via
 					// disk_stats (best-effort — older baked agents lack the op).
 					alive, d, runtimeReady, runtimeReason := guestProbe(id)
@@ -2277,6 +2295,15 @@ func heartbeatLoop(ctx context.Context) {
 			// flags.net_locks_create_first (netlocks_create_first.go). Absent
 			// from a CP that predates it: the order stays as it was.
 			NetLocksCreateFirst *bool `json:"netLocksCreateFirst"`
+			// flags.restore_attach_fast (restore_attach_fast.go). Absent from a
+			// CP that predates it: attaches run as they did.
+			RestoreAttachFast *bool `json:"restoreAttachFast"`
+			// flags.l2_bind_group_commit (l2_bind_group.go). Absent from a CP
+			// that predates it: each start commits its own bindings.
+			L2BindGroupCommit *bool `json:"l2BindGroupCommit"`
+			// flags.meter_bind_group_commit (netmeter_group.go). Absent from a
+			// CP that predates it: each start creates its own meter binding.
+			MeterBindGroupCommit *bool `json:"meterBindGroupCommit"`
 			// flags.guest_tmp_no_flush (guest_tmp_flush.go). Absent from a CP
 			// that predates it: guests' /tmp stays as it is.
 			GuestTmpNoFlush *bool `json:"guestTmpNoFlush"`
@@ -2391,6 +2418,9 @@ func heartbeatLoop(ctx context.Context) {
 		volNoteGrantKeys(resp.VolGrantKeys)
 		noteRootDiskDirect(resp.RootDiskDirect)
 		noteNetLocksCreateFirst(resp.NetLocksCreateFirst)
+		noteRestoreAttachFast(resp.RestoreAttachFast)
+		noteL2BindGroupCommit(resp.L2BindGroupCommit)
+		noteMeterBindGroupCommit(resp.MeterBindGroupCommit)
 		noteGuestTmpNoFlush(resp.GuestTmpNoFlush)
 		noteRestoreNetFastVerify(resp.RestoreNetFastVerify)
 		noteGuestKVM(resp.GuestKVM)
@@ -2961,6 +2991,7 @@ func handle(ctx context.Context, c hostCommand) {
 	if c.SandboxID != nil {
 		sbxLabel = *c.SandboxID
 	}
+	var hotSettleErr error
 	if !quietCmdReceipt[c.Op] { // quietCmdReceipt says why
 		log.Printf("[host-agent] cmd %s op=%s sbx=%s", c.ID, c.Op, sbxLabel)
 	}
@@ -2989,6 +3020,12 @@ func handle(ctx context.Context, c hostCommand) {
 		if vmLifecycleOps[c.Op] || vmTeardownOps[c.Op] {
 			defer holdBootAgainstStaleReap(sbxLabel, bootHoldUntil(c))()
 		}
+		// A hot-paused VM (hot_pause.go) is settled before any command for it
+		// runs: a start resumes it in place, a delete ends the pause with the
+		// guest still paused, every other command finds the stopped sandbox
+		// today's stop would have left, or fails when that stop rolled back
+		// (the VM is paused in place again, its memory whole).
+		hotSettleErr = hotBeforeCommand(c.Op, sbxLabel, c.ID)
 	}
 	// The org's own disk limits for the VM this command brings up, or none:
 	// recorded before the command runs, so every disk the boot or restore
@@ -3026,7 +3063,17 @@ func handle(ctx context.Context, c hostCommand) {
 		// completion (vol_carry.go); taken after the switch.
 		volCarryTake func() volCarriedSet
 	)
-	switch c.Op {
+	switch hotDispatchOp(c.Op, hotSettleErr) {
+	case hotSettleFailedOp:
+		errMsg = hotSettleErr.Error()
+		// A boot of the box (a resize, an in-place restore) leaves it stopped
+		// and still hot-paused, its VM paused in place again: said so, or the
+		// control plane's reconciler marks it failed-start and the heartbeat
+		// kills the paused VM.
+		if hotKeptOps[c.Op] && sbxLabel != "" {
+			result = map[string]any{"hotPauseKept": true}
+			stateUpdate = map[string]any{"sandboxId": sbxLabel, "state": "stopped", "errorMessage": errMsg}
+		}
 	case "sandbox.create":
 		var p struct {
 			SandboxID  string            `json:"sandboxId"`
@@ -5012,9 +5059,25 @@ func handle(ctx context.Context, c hostCommand) {
 			// KeepForkMemory: a warm fork stops with a memory image too
 			// (stop_discard_memory.go). An older control plane never sends it.
 			KeepForkMemory bool `json:"keepForkMemory,omitempty"`
+			// HotPauseSec: a granted org's /pause (hot_pause.go). The VM is
+			// paused in place for this many seconds (at most 60) and stopped
+			// as below when they end. An older control plane never sends it.
+			HotPauseSec int `json:"hotPauseSec,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		noteStopRuntime(p.SandboxID, p.Runtime)
+		// HOT PAUSE: before every hint below and before zeroize, because nothing
+		// is saved or torn down now. A refusal (no window, a GPU, a volume, a
+		// cell, memory pressure...) stops as before.
+		if w := hotPauseWindow(p.HotPauseSec); w > 0 && !p.GuestHung && !p.DiscardMemory {
+			herr := hotPauseVM(p.SandboxID, c.ID, w, p.KeepForkMemory, hotPauseRefusal)
+			if herr == nil {
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped", "snapCaptureToken": c.ID}
+				result = hotPauseCompletionResult(w)
+				break
+			}
+			log.Printf("[hot-pause] %s: %v; stopping as before", p.SandboxID, herr)
+		}
 		noteStopGuestHung(p.SandboxID, p.GuestHung)
 		noteStopDiscardMemory(p.SandboxID, p.DiscardMemory)
 		noteStopKeepForkMemory(p.SandboxID, p.KeepForkMemory && !p.DiscardMemory)
@@ -5134,6 +5197,24 @@ func handle(ctx context.Context, c hostCommand) {
 			IP string `json:"ip,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// A hot-paused VM (hot_pause.go) runs again where it is: no restore, no
+		// fresh TAP. The policy this start replays goes onto the TAP it kept
+		// before the guest runs. A VM that is not hot-paused here (any more)
+		// starts as below.
+		ip, ok, herr := hotResume(p.SandboxID, hotStartEgress(p.SandboxID, p.Egress))
+		if herr != nil {
+			// The VM is paused in place again with its memory (its stop rolled
+			// back): the start fails and the box stays stopped and hot-paused.
+			errMsg = herr.Error()
+			result = map[string]any{"hotPauseKept": true}
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped", "errorMessage": errMsg}
+			break
+		}
+		if ok {
+			result = map[string]any{"restore": "memory", "ramRestored": true, "hotPause": true}
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+			break
+		}
 		if p.VolReportsInDone {
 			volCarryTake = volCarryReports(p.SandboxID)
 		}
@@ -5868,9 +5949,11 @@ func handle(ctx context.Context, c hostCommand) {
 			// many restores of an image with a list also record their misses
 			// into it (template_hot_refine.go). Absent = 0 = off, as before.
 			HotRefine int `json:"hotRefine,omitempty"`
+			// The org the sandbox is for: a mapped restore maps that org's own image (restore_mmap.go).
+			OrgID string `json:"orgId,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine, p.OrgID)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -6714,7 +6797,7 @@ func watchCHExit(sandboxID string, cmd *exec.Cmd, epoch uint64) {
 		return
 	}
 	_ = cmd.Wait()
-	releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d %s", cmd.Process.Pid, chExitDesc(cmd)), epoch)
+	releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d %s", cmd.Process.Pid, chExitDesc(cmd)), chExitClean(cmd), epoch)
 }
 
 // watchCHByPid watches a RE-ADOPTED CH — one recovered from disk after a
@@ -6733,7 +6816,7 @@ func watchCHByPid(sandboxID string, pid int, epoch uint64) {
 		if syscall.Kill(pid, 0) != nil { // ESRCH (gone) or EPERM — treat as gone
 			// Not our child, so there is no wait status; ch.log is still the
 			// fd this VMM was launched with, so the tail is still there.
-			releaseDeadVM(sandboxID, fmt.Sprintf("recovered pid=%d exit status unknown", pid), epoch)
+			releaseDeadVM(sandboxID, fmt.Sprintf("recovered pid=%d exit status unknown", pid), false, epoch)
 			return
 		}
 		vmsMu.Lock()
@@ -6868,7 +6951,7 @@ func scrubDataLostMarker(err error) string {
 
 // releaseDeadVM — shared cleanup when a CH dies unexpectedly (child OR recovered).
 // Idempotent: only the first caller that finds the entry still tracked acts.
-func releaseDeadVM(sandboxID, who string, epoch uint64) {
+func releaseDeadVM(sandboxID, who string, clean bool, epoch uint64) {
 	// Its CH exited: a per-VM uid's jail is root's again, and the uid goes back
 	// once nothing runs as it (ch_pervm_uid.go).
 	chUIDJailReleased(sandboxID)
@@ -6918,20 +7001,27 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 		}
 		return
 	}
-	// The VMM's last words (a panic message before an abort) are in ch.log,
-	// and the stop/delete that follows removes the jail. Read them now.
-	tail := "(no ch.log output)"
-	if v != nil {
-		if t := chLogTail(v.jailDir, chLogTailBytes); t != "" {
-			tail = t
+	// A clean exit status 0 is a guest-initiated shutdown (poweroff via sysrq o
+	// or ACPI), not a crash: still release resources and publish failed-start,
+	// but do not page. Abnormal exits keep the alert.
+	if clean {
+		log.Printf("[host-agent] CH for %s exited cleanly (%s) — guest-initiated shutdown; publishing failed-start + releasing resources", sandboxID, who)
+	} else {
+		// The VMM's last words (a panic message before an abort) are in ch.log,
+		// and the stop/delete that follows removes the jail. Read them now.
+		tail := "(no ch.log output)"
+		if v != nil {
+			if t := chLogTail(v.jailDir, chLogTailBytes); t != "" {
+				tail = t
+			}
 		}
-	}
-	log.Printf("[host-agent] CH for %s died unexpectedly (%s) → publishing failed-start + releasing resources; ch.log tail: %s", sandboxID, who, tail)
-	if !retrying {
-		// Surface terminal failures to Better Stack — NOT journal-only. Individual
-		// deaths are rare in steady state, so the rate alerts.
-		captureErr(fmt.Errorf("cloud-hypervisor died unexpectedly for %s (%s) — failed-start; ch.log tail: %s", sandboxID, who, tail),
-			"ch-died", map[string]string{"host": hostID, "sandbox": sandboxID})
+		log.Printf("[host-agent] CH for %s died unexpectedly (%s) → publishing failed-start + releasing resources; ch.log tail: %s", sandboxID, who, tail)
+		if !retrying {
+			// Surface terminal failures to Better Stack — NOT journal-only. Individual
+			// deaths are rare in steady state, so the rate alerts.
+			captureErr(fmt.Errorf("cloud-hypervisor died unexpectedly for %s (%s) — failed-start; ch.log tail: %s", sandboxID, who, tail),
+				"ch-died", map[string]string{"host": hostID, "sandbox": sandboxID})
+		}
 	}
 
 	// Mirror stopVM's cleanup so TAP, IP slot, and GPUs return to the pool
@@ -6993,8 +7083,17 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	}
 	// Keep the event message stable for grouping. Carry only the wait status,
 	// not ch.log (which can include guest-controlled text), to the CP event.
-	if chExitEvidence.Load() {
-		body["result"] = map[string]any{"chExit": who}
+	// cleanExit rides even with the evidence flag off so the CP records a clean
+	// shutdown at warn (non-paging) instead of the old error.
+	result := map[string]any{}
+	if clean {
+		result["cleanExit"] = true
+	}
+	if chExitEvidence.Load() && who != "" {
+		result["chExit"] = who
+	}
+	if len(result) > 0 {
+		body["result"] = result
 	}
 	_ = postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil)
 }

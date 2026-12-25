@@ -203,7 +203,7 @@ try {
       await sql`INSERT INTO app_config (key, value) VALUES (${flag}, ${sql.json(value)})
         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
       await sql`DELETE FROM region_state WHERE key = 'alert.last_delivered'`;
-      await run(sql, readConfig({}), { post: async () => {}, raise: async (a) => { delivered.push(...a); return true; } });
+      await run(sql, readConfig({ PT_ENV: 'production' }), { post: async () => {}, raise: async (a) => { delivered.push(...a); return true; } });
       const a = delivered.find((a) => a.key === 'guest_unreachable'); delivered.length = 0;
       if (!a) throw new Error('no guest alert');
       return a;

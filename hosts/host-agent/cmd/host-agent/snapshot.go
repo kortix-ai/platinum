@@ -1258,15 +1258,18 @@ type cloneImage struct {
 	// restore_clone payload (the control plane's flags.template_hot_refine); 0,
 	// the default, leaves a list as it was recorded.
 	hotRefine int
+	// orgID: the org the clone is for (the restore_clone payload). A mapped restore (restore_mmap.go)
+	// maps the org's own image of the template, never one another org's clones map.
+	orgID string
 }
 
 func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
-	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false, 0, false, false, 0)
+	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false, 0, false, false, 0, "")
 }
 
 // restoreCloneOpts is restoreClone with the per-call options the control plane
 // may send (fastNet, cpuHeadroom, execPriority, cpuMax, holesNative, deferChores, hotRefine: see cloneImage).
-func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int, execPriority bool, cpuMax int, holesNative bool, deferChores bool, hotRefine int) (string, error) {
+func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int, execPriority bool, cpuMax int, holesNative bool, deferChores bool, hotRefine int, orgID string) (string, error) {
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
 	if err != nil {
@@ -1288,7 +1291,7 @@ func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars ma
 		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
 		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true, fastNet: fastNet,
 		thawFS: meta.FsFrozen, cpuHeadroom: clampRestoreHeadroom(cpuHeadroom), execPriority: execPriority,
-		cpuMax: cpuMax, holesNative: holesNative, deferChores: deferChores, hotRefine: hotRefine,
+		cpuMax: cpuMax, holesNative: holesNative, deferChores: deferChores, hotRefine: hotRefine, orgID: orgID,
 	}, cpu, ramMb, envVars, egress)
 }
 
@@ -1437,10 +1440,16 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		cleanupJailIfOurs()
 		return "", err
 	}
-	// Symlink the heavy shared files — memory-ranges is what gives us page-sharing across clones.
+	// Symlink the heavy shared files — memory-ranges is what gives us page-sharing across clones. A
+	// mapped restore (restore_mmap.go) links the org's own image of the template instead.
+	mmapTarget, mmapBlocked := restoreMmapImage(img)
 	for _, f := range []string{"state.json", "memory-ranges"} {
 		_ = os.Remove(filepath.Join(cloneSnapDir, f))
-		if err := os.Symlink(filepath.Join(snapDir, f), filepath.Join(cloneSnapDir, f)); err != nil {
+		target := filepath.Join(snapDir, f)
+		if f == "memory-ranges" {
+			target = mmapTarget
+		}
+		if err := os.Symlink(target, filepath.Join(cloneSnapDir, f)); err != nil {
 			teardownTAP(tapName)
 			releaseIP(ipOct)
 			cleanupJailIfOurs()
@@ -1512,6 +1521,12 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// Holes served by the kernel when the control plane asks (holes_native.go),
 	// never for a restore that records the template's list or its misses. Never fails the restore.
 	holesNativePrepare(sandboxID, jailDir, img.holesNative, hot.Mode == "record" || hot.Refine)
+	// The prefault on more than one thread when this host asks (prefault_threads.go),
+	// never for a restore that records the template's list or its misses. Never fails the restore.
+	prefaultThreadsPrepare(sandboxID, jailDir, "snap", hot.Mode == "record" || hot.Refine)
+	// The guest's RAM mapped from the image instead of copied when this host asks (restore_mmap.go),
+	// never for a restore that records the template's list or its misses. Never fails the restore.
+	restoreMmapPrepare(sandboxID, jailDir, "snap", mmapBlocked, hot.Mode == "record" || hot.Refine)
 	// Provenance for the kill gate, written before the guest can fault.
 	if werr := writeFileInJail(jailDir, filepath.Base(uffdSessionMarkerPath(jailDir)), nil, 0o644); werr != nil {
 		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)
@@ -1707,12 +1722,19 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// sandbox never has a route out. The policy is keyed on newIP, which the
 	// guest is in the middle of moving onto, so it has to be installed before
 	// the interface joins the segment rather than after.
+	var steps attachSteps
+	tStep := time.Now()
 	if egress != nil {
 		if err := applyEgressPolicyToTap(sandboxID, tapName, newIP, *egress); err != nil {
 			stopVM(sandboxID)
 			return "", fmt.Errorf("apply create-time network policy: %w", err)
 		}
 	}
+	steps.egress = time.Since(tStep)
+	attachTimings.Store(tapName, &steps) // attachTAPBridge fills in its bindings' and join's times
+	// The lock order this attach ran under (netlocks_create_first.go), for the
+	// TOTAL line's netlocks=.
+	netLocksAt := netLocksLabel()
 
 	binds := []l2iso.Binding{{IP: newIP, MAC: newMac}}
 	if bakedIP, _, ok := l2iso.MACToIP(img.bakedMac); ok && img.bindBaked {
@@ -1720,16 +1742,18 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	}
 	// Bound to the NEW address only: the baked one is the source sandbox's,
 	// and mapping it here would take its counter's element away.
-	// The lock order this attach ran under (netlocks_create_first.go), for the
-	// TOTAL line's netlocks=.
-	netLocksAt := netLocksLabel()
+	tStep = time.Now()
 	meterBindTap(sandboxID, tapName, newIP)
+	steps.meter, tStep = time.Since(tStep), time.Now()
 	rcRelayEnsure(sandboxID, newIP)
+	steps.relay = time.Since(tStep)
 	if err := attachTAPBridge(tapName, binds...); err != nil {
+		attachTimings.Delete(tapName)
 		stopVM(sandboxID)
 		return "", fmt.Errorf("attach tap to bridge: %w", err)
 	}
 	tAttached := time.Now()
+	log.Print(steps.line(sandboxID))
 
 	// HARD gate: confirm the guest actually owns newIP on the bridge before this
 	// spare can be claimed. reconfigure_net is fire-and-forget (replies before

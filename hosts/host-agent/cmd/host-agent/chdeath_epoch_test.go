@@ -58,7 +58,7 @@ func TestReleaseDeadVM_StaleWatcherLeavesTheReplacementAlone(t *testing.T) {
 	// The map holds boot #2 (the successful resume). The watcher below belongs
 	// to boot #1, whose CH the deliberate stop already killed.
 	withVMs(t, map[string]*vmEntry{id: {epoch: 2, ip: "10.42.1.235"}}, func() {
-		releaseDeadVM(id, "recovered pid=682696", 1)
+		releaseDeadVM(id, "recovered pid=682696", false, 1)
 		v, ok := tracked(id)
 		if !ok {
 			t.Fatal("the healthy replacement was evicted by a stale watcher — this is the prod bug")
@@ -73,7 +73,7 @@ func TestReleaseDeadVM_StaleWatcherLeavesTheReplacementAlone(t *testing.T) {
 func TestReleaseDeadVM_CurrentBootIsStillReleased(t *testing.T) {
 	const id = "sbx_current"
 	withVMs(t, map[string]*vmEntry{id: {epoch: 7}}, func() {
-		releaseDeadVM(id, "pid=123", 7)
+		releaseDeadVM(id, "pid=123", false, 7)
 		if _, ok := tracked(id); ok {
 			t.Fatal("a genuinely dead VM must be released, or its TAP/IP/GPU leak")
 		}
@@ -83,7 +83,7 @@ func TestReleaseDeadVM_CurrentBootIsStillReleased(t *testing.T) {
 // A deliberate stop already removed the entry; a late watcher is a no-op.
 func TestReleaseDeadVM_UntrackedIsANoOp(t *testing.T) {
 	withVMs(t, map[string]*vmEntry{}, func() {
-		releaseDeadVM("sbx_gone", "pid=1", 1)
+		releaseDeadVM("sbx_gone", "pid=1", false, 1)
 		if _, ok := tracked("sbx_gone"); ok {
 			t.Fatal("nothing should have been created")
 		}

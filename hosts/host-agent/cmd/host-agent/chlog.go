@@ -130,6 +130,13 @@ func chExitDesc(cmd *exec.Cmd) string {
 	return cmd.ProcessState.String()
 }
 
+// chExitClean reports a clean exit status 0: the guest powered itself off
+// (sysrq o, ACPI shutdown) or CH was asked to shut down, and CH returned success.
+// A signal, non-zero status or re-adopted PID (no wait status) is not clean.
+func chExitClean(cmd *exec.Cmd) bool {
+	return cmd != nil && cmd.ProcessState != nil && cmd.ProcessState.Success()
+}
+
 // chLogSize is the jail's ch.log size now, or 0: the offset a launch's own
 // output starts at (ch.log is appended to across launches).
 func chLogSize(jailDir string) int64 {

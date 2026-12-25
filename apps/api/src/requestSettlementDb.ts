@@ -3,6 +3,7 @@ import type { PostgresJsTransaction } from 'drizzle-orm/postgres-js';
 import postgres, { type Sql } from 'postgres';
 import * as schema from './db/schema';
 import { egressOption } from './db/egressMeter';
+import { REQUEST_SETTLEMENT_DB_MAX } from './db/poolSize';
 
 type DrizzleTx = PostgresJsTransaction<typeof schema, any>;
 
@@ -39,7 +40,7 @@ export class RequestSettlementDatabase {
     if (this.closed) throw new RequestSettlementDatabaseClosedError();
     if (!this.client || !this.database) {
       const client = postgres(this.url, {
-        max: 1, connect_timeout: Math.ceil(this.timeoutMs / 1000), idle_timeout: 30,
+        max: REQUEST_SETTLEMENT_DB_MAX, connect_timeout: Math.ceil(this.timeoutMs / 1000), idle_timeout: 30,
         max_lifetime: 1800, prepare: false, ...egressOption('requests'),
         connection: { application_name: `platinum-cp-requests-${process.pid}` } as any,
       });

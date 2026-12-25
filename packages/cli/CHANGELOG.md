@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- `pt browser handoff start ID --mode drive`: the person's live page also has an address bar and opens and closes tabs.
 - `pt member invite EMAIL [--role admin]`, `pt member role MEMBER ROLE`, `pt member rm MEMBER` and `pt member invites revoke EMAIL`
   manage who is in your organization. A member is an email or a user id. `rm`, `revoke` and making an owner ask
   first; pass `--yes` in a script.
@@ -45,6 +46,9 @@
   It writes a new file and never replaces one. On macOS and Linux only you can read it; on Windows, save it into a private folder.
 - `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
   from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
+- `pt runner usage` shows the minutes and cost of GitHub Actions jobs by repository, label or workflow, for a range or a month.
+  `pt runner repos ls|sync|enable|disable` lists the repositories, reads them from GitHub again
+  (which turns on what is newly granted and off what no longer is) and turns one on or off. `disable` asks first; `--yes` does not.
 - `pt browser extension upload FILE [--name] [--allow-permissions]`, `list`, `get` and `rm` manage the Chrome extensions of your
   organization. `rm` asks first (`--yes` in a script).
 - `pt browser credential create NAME --origin URL --username U [--login-url] [--totp]`, `list`, `get`, `update` and `rm` manage
@@ -60,6 +64,8 @@
   mounts read-write and shows other machines' changes within seconds; a block volume, `--at REF` or a read-only key
   mounts read-only. The `ptfs` binary is found on PATH or downloaded from its GitHub release and checked against
   the release's SHA256SUMS.
+- `pt runner disks ls` lists the sticky disks that keep build caches between GitHub Actions jobs, and `pt runner disks rm <id>`
+  deletes one. It asks first; `--yes` does not.
 - `pt billing buy --pack ID` or `--amount USD` prints a link to a checkout page where a person pays for credits, and opens it
   on a terminal (not on Windows). It charges nothing itself. `pt billing packs` lists the packs, and `pt billing checkout ID` says whether
   a checkout was paid.

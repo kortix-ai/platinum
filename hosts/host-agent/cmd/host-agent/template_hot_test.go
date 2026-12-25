@@ -467,7 +467,8 @@ func TestCHBinaryHasRereadsASwappedBinary(t *testing.T) {
 func TestRestoreCloneHandsCHTheTemplateListBeforeTheSpawn(t *testing.T) {
 	body := funcBody(t, readSource(t, "snapshot.go"), "func restoreCloneFrom(")
 	hook := strings.Index(body, "templateHotPrepare(sandboxID, snapDir, cloneSnapDir, jailDir)")
-	links := strings.Index(body, `os.Symlink(filepath.Join(snapDir, f), filepath.Join(cloneSnapDir, f))`)
+	// The memory-ranges link may target the org's own image (restore_mmap.go), so the link is made from target.
+	links := strings.Index(body, `os.Symlink(target, filepath.Join(cloneSnapDir, f))`)
 	spawn := strings.Index(body, "startCH(sandboxID, cpu, ramMb, args,")
 	if hook < 0 || links < 0 || spawn < 0 {
 		t.Fatalf("restoreCloneFrom: hook %d, symlinks %d, CH start %d", hook, links, spawn)

@@ -1475,10 +1475,20 @@ def admin_runners_images(ctx):
 
 @check("runners.job_log_tail", "meta", kind="correctness", cost="light")
 def runners_job_log_tail(ctx):
-    """A finished job's log says which part of it an answer holds, and ?tail=1 holds its last line."""
+    """A finished job's log says which part of it an answer holds, and ?tail=1 holds its last line. Where Runners is
+    off (the load lane: 503 runners_unconfigured) the log route, ?tail included, answers the same refusal as every
+    runner route: the new parameter is read behind the switch, never past it."""
     code, b, _ = ctx.req("GET", "/v1/runners/runs?view=jobs&range=7d&limit=50")
     if _switched_off(code, b) or (code == 503 and b.get("code") == "runners_unconfigured"):
-        raise Skip(f"Runners is off on this target: {code} {b.get('code')}")
+        off = (code, b.get("code"))
+        for q in ("?tail=1", "?tail=yes", ""):
+            lcode, lb, _ = ctx.req("GET", f"/v1/runners/jobs/1/logs{q}")
+            got = (lcode, lb.get("code") if isinstance(lb, dict) else None)
+            if got != off:
+                raise Fail(f"Runners is off ({off[0]} {off[1]}) but GET /v1/runners/jobs/1/logs{q} -> {got[0]} {got[1]}")
+        ctx.metric("runner_log_route_off", 1)
+        ctx.note(f"Runners is off on this target ({off[0]} {off[1]}): the job log route, ?tail included, answers the same")
+        return
     if code != 200:
         raise Fail(f"GET /v1/runners/runs -> {code}: {str(b)[:200]}")
     code, r, _ = ctx.req("GET", "/v1/runners/jobs/1/logs?tail=yes")

@@ -237,7 +237,7 @@ pt vol log data                              # history, newest first
 | `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mints a CDP URL (60 to 86400 s, default 3600). `--rotate` stops every earlier URL and live link |
 | `pt browser live-url <id> [--mode view\|control\|drive] [--ttl seconds] [--cdp\|--screen]` | Prints a [live link](browsers-manage.md#share-a-live-view)'s page, its CDP URL with `--cdp`, or a headful browser's display stream with `--screen` |
 | `pt browser revoke-live-url <id> <link-id>` | Revokes one live link. Open connections on it close |
-| `pt browser handoff start <id> [--instructions text] [--timeout seconds] [--block input\|all]` / `status <id>` / `complete <id> [--failed] [--note text]` | [Hands the browser to a person](browsers-manage.md#hand-off-to-a-person) and back. `start` prints their control link |
+| `pt browser handoff start <id> [--instructions text] [--timeout seconds] [--block input\|all] [--mode control\|drive]` / `status <id>` / `complete <id> [--failed] [--note text]` | [Hands the browser to a person](browsers-manage.md#hand-off-to-a-person) and back. `start` prints their live link |
 | `pt browser rm <id>` | Deletes the browser and its profile |
 | `pt browser recording list <id>` / `get <id> <recording-id>` / `download <id> <recording-id> [--out file]` / `rm <id> <recording-id>` | Lists a browser's [recordings](browsers-recordings.md) / prints one's MP4 URL / writes its MP4 to a file (mode 0600; `-` for stdout) / deletes it |
 | `pt browser save-profile <id> <profile-id> [--require-origins o1,o2] [--min-cookies n]` | Saves the browser's cookies and localStorage into a [saved profile](browsers-profiles.md). Prints the cookie count and origins, never values. `--require-origins` makes it a [guarded save](browsers-profiles.md#guard-a-save): refused, and the profile kept, when the browser holds no cookie for an origin (fewer than `--min-cookies`) |
@@ -268,6 +268,7 @@ pt vol log data                              # history, newest first
 | `pt runner finish <id> --success\|--failure` | Keeps or drops the runner's cache writes, then deletes it. Prints each cache's outcome. A cache that did not stop cleanly is discarded even with `--success`, and the reason is shown. Exits non-zero if the runner could not be deleted. The verdict on its caches stands, and its TTL deletes it |
 | `pt runner rm <id>` | Deletes a runner without a finish. Its cache writes are dropped |
 | `pt runner caches ls` / `rm <tag>` | Lists your organization's caches / deletes one and every version of it |
+| `pt runner disks ls` / `rm <id> [--yes]` | Lists the [sticky disks](runners.md#keep-build-caches-on-a-sticky-disk) of your repositories / deletes one, so the next job starts with an empty disk. Jobs running now keep their copy, but its changes are not saved. `rm` needs an owner or admin. It asks first, and without a terminal it needs `--yes` |
 
 ```bash
 id=$(pt runner create --size 4vcpu --cache npm:/root/.npm)
@@ -280,6 +281,10 @@ These commands read the [GitHub Actions jobs](runners.md) that ran on Platinum R
 
 | Command | What it does |
 | --- | --- |
+| `pt runner repos ls` | Lists the repositories that the GitHub app can see, with their settings |
+| `pt runner repos sync` | Reads the repositories from GitHub again and applies the changes: a newly granted repository is turned on, and one that is no longer granted is turned off. Exits non-zero when GitHub did not answer for an installation. Needs an owner or admin |
+| `pt runner repos enable <owner/name>` / `disable <owner/name> [--yes]` | Turns a repository on or off. For one that is off, no new runners are started. Its running jobs continue, and runners of the organization's other repositories may still take its jobs. `disable` asks first, and without a terminal it needs `--yes`. Both need an owner or admin |
+| `pt runner usage [--range 1d\|7d\|30d] [--period YYYY-MM] [--by repo\|label\|workflow]` | Shows the finished jobs' minutes and cost, beside the price of the same minutes on GitHub-hosted runners. It is not the bill: a runner is also billed while it boots and waits for its job |
 | `pt runner runs [--status ok\|fail\|cancelled\|running\|queued] [--repo owner/name] [--branch b] [--workflow w] [--label l] [--search text] [--range 1h\|2h\|4h\|12h\|1d\|2d\|7d] [--jobs] [--limit n] [--cursor c]` | Lists workflow runs, newest first, from the last day unless `--range` says otherwise. `--jobs` lists single jobs. `--status`, `--repo`, `--branch`, `--workflow` and `--label` repeat. With `-o json`, `next` is the `--cursor` of the next page. When GitHub did not report the runs of enough jobs of the last 7 days, the API lists single jobs instead, and a warning says so (`view` is `jobs`) |
 | `pt runner runs <run>` | Shows one run and its jobs, each with its id, machine, queue time and duration. Takes a GitHub run id, or the URL of a run or of one of its jobs. Only a run's latest attempt is shown, and a URL of an earlier one is refused |
 | `pt runner tests summary [--repo owner/name] [--days n]` | Shows the tests that ran over the last 1 to 90 days (default 14), their results and the failed ones, and the tests that failed most. Flaky and quarantined tests are counted as they are now, not for those days |

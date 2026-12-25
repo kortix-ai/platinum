@@ -337,13 +337,14 @@ const revokeLiveUrl = defineCommand({
   }),
 });
 const handoffStart = defineCommand({
-  meta: { name: 'start', description: 'Hand the browser to a person: prints their control link; the agent\'s input is refused until it ends.' },
+  meta: { name: 'start', description: 'Hand the browser to a person: prints their live link; the agent\'s input is refused until it ends.' },
   args: {
     ...GLOBAL_ARGS,
     id: ID,
     instructions: { type: 'string', empty: true, description: 'What the person should do (shown on the page)' },
     timeout: { type: 'string', empty: true, description: 'Seconds until it ends by itself (30-3600, default 600)' },
     block: { type: 'string', description: 'input (default): the agent loses input and navigation; all: every command' },
+    mode: { type: 'string', description: 'control (default), or drive (the person can also go to an address, and open and close tabs)' },
     cdp: { type: 'boolean', description: 'Print the scoped CDP WebSocket URL instead of the page' },
   },
   run: handler(async (ctx, args) => {
@@ -352,6 +353,8 @@ const handoffStart = defineCommand({
     if (args.timeout) body.timeout_seconds = Number(args.timeout);
     const block = oneOf('block', args.block, ['input', 'all']);
     if (block) body.block = block;
+    const mode = oneOf('mode', args.mode, ['control', 'drive']);
+    if (mode) body.mode = mode;
     printLive(ctx, await ctx.client.post(`/v1/browsers/${args.id}/handoff`, body), !!args.cdp);
   }),
 });

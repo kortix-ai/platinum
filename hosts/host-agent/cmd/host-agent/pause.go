@@ -2532,6 +2532,9 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		<-syncWarmDone
 		afterWarm()
 	}
+	// The prefault on more than one thread when this host asks
+	// (prefault_threads.go); before CH starts, which reads it. Never fails the resume.
+	prefaultThreadsPrepare(sandboxID, jailDir, "stop-snap", false)
 	timing.begin("hypervisor_spawn")
 	var cmd *exec.Cmd
 	if pre != nil {

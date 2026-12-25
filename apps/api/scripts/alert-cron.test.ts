@@ -2,11 +2,12 @@ import { test, expect, describe } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
+  readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run, dbConnLeakThreshold,
   alertRegion, alertFingerprint,
   markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, cpRootDiskAlerts, VOL_FENCED_CRIT_MIN, guestDiskReason,
   type Metrics, type Config,
 } from './alert-cron';
+import { controlPlaneDbConnections } from '../src/db/poolSize';
 
 const cfg: Config = {
   stuckProvisioningMin: 3, stuckStoppingMin: 2, hostSilentMin: 3, queueBacklogMin: 2,
@@ -22,11 +23,11 @@ const cfg: Config = {
   spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
   volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36, casSweepStaleHours: 48,
-  volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576, guestUnreachableMisses: 3,
+  volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576, guestUnreachableMisses: 3, guestUnreachableCheckEnabled: true,
   volRpoTargetS: 60, volRpoPageX: 5,
   inferenceCheckEnabled: true, inferenceWindowMin: 10, inferenceUnservedMin: 3,
   runnerQueueStuckMin: 15, runnerSpawnWindowMin: 15, runnerSpawnFailCount: 5, runnerVmMaxHours: 13, runnerVmAfterJobMin: 30,
-  runnerWebhookSilentMin: 60, runnerWebhookMinDeliveries: 20, runnerQueueP90Sec: 300, runnerQueueP90WindowMin: 15,
+  runnerWebhookSilentCheckEnabled: true, runnerWebhookSilentMin: 60, runnerWebhookMinDeliveries: 20, runnerQueueP90Sec: 300, runnerQueueP90WindowMin: 15,
 };
 const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, unreachableReadyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
@@ -518,6 +519,8 @@ const CHECK_KEYS = [
   'volMetaLost',
   // Objects the volume scrub found missing with no copy to write back (vol/scrub.ts).
   'volObjectsMissing',
+  // A stuck Cloud Hypervisor exit past the reaper's handoff (ch_stuck_exit).
+  'chStuckExitsLong',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
@@ -1301,37 +1304,45 @@ describe('the connection-leak threshold tracks the connection ARCHITECTURE', () 
   const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
     fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
     userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
-  const leakAt = (n: number) => evaluate({ ...zero, ourDbConns: n }, cfg, Number.MAX_SAFE_INTEGER)
-    .filter((a) => a.key === 'db_conn_leak');
+  const leakAt = (n: number, threshold = dbConnLeakThreshold({})) =>
+    evaluate({ ...zero, ourDbConns: n }, { ...cfg, dbConnLeakAt: threshold }, Number.MAX_SAFE_INTEGER)
+      .filter((a) => a.key === 'db_conn_leak');
 
-  test('THE FALSE POSITIVE: a healthy direct pool (16) does not page', () => {
-    expect(leakAt(16).length).toBe(0);
+  test('THE 2026-12 FALSE POSITIVE: a healthy control plane at its full pool budget (46) does not page', () => {
+    // Dev paged at 34-46 in December 2026: request pool 8 + control pool 8 +
+    // the dedicated clients (sweep 4, status 2, billing 2, catalog 6, live 2,
+    // background 4, …) total 46 for ONE colour. The old 4×pool+2 threshold
+    // knew only about request + control (16 per colour) and fired at 34.
+    expect(controlPlaneDbConnections({})).toBe(46);
+    expect(dbConnLeakThreshold({})).toBe(94);
+    expect(leakAt(40).length).toBe(0);
+    expect(leakAt(46).length).toBe(0);
   });
 
-  test('a blue-green swap (~32) does not page', () => {
-    expect(leakAt(32).length).toBe(0);
+  test('a blue-green swap (two full colours) does not page', () => {
+    expect(leakAt(2 * controlPlaneDbConnections({})).length).toBe(0);
   });
 
   test('a genuinely leaked colour still pages', () => {
-    expect(leakAt(34).length).toBe(1);
-    expect(leakAt(60).length).toBe(1);
+    expect(leakAt(dbConnLeakThreshold({})).length).toBe(1);
+    expect(leakAt(120).length).toBe(1);
   });
 
   test('THE 2026-09-17 FALSE POSITIVE: the threshold follows PT_DB_POOL_MAX', () => {
     // The request pool went 8 → 16 and a fixed 34 paged on the next swap: 35
     // held, every one of them a healthy pool member. Same architecture, twice
     // the pool, so twice the number.
-    const wide = { ...cfg, dbConnLeakAt: 4 * 16 + 2 };
-    const at = (n: number) => evaluate({ ...zero, ourDbConns: n }, wide, Number.MAX_SAFE_INTEGER)
-      .filter((a) => a.key === 'db_conn_leak');
-    expect(at(35).length).toBe(0);
-    expect(at(54).length).toBe(0);
-    expect(at(66).length).toBe(1);
-    expect(at(66)[0].message).toContain('normal is ~32, ~64 mid-deploy');
+    const threshold = dbConnLeakThreshold({ PT_DB_POOL_MAX: '16' });
+    expect(threshold).toBe(110);
+    expect(leakAt(35, threshold).length).toBe(0);
+    expect(leakAt(54, threshold).length).toBe(0);
+    expect(leakAt(108, threshold).length).toBe(0);
+    expect(leakAt(110, threshold).length).toBe(1);
+    expect(leakAt(110, threshold)[0].message).toContain('normal is ~54, ~108 mid-deploy');
   });
 
-  test('it stays critical, and fires well before the server is exhausted at 100', () => {
-    expect(leakAt(34)[0].severity).toBe('critical');
+  test('it stays critical', () => {
+    expect(leakAt(dbConnLeakThreshold({}))[0].severity).toBe('critical');
   });
 });
 
@@ -1361,7 +1372,7 @@ describe('failed builds', () => {
 });
 
 describe('guest_unreachable', () => {
-  const cfg = readConfig({});
+  const cfg = readConfig({ PT_ENV: 'production' });
   const m = (over: Partial<Metrics> = {}): Metrics => ({ ...zero, ...over } as Metrics);
 
   test('a running guest its host cannot reach pages critical (prod 2026-11-02: CH out of descriptors)', () => {
@@ -1373,6 +1384,37 @@ describe('guest_unreachable', () => {
   test('none, no page; and the threshold is over a minute of 30 s probes', () => {
     expect(evaluate(m(), cfg).map((x) => x.key)).not.toContain('guest_unreachable');
     expect(cfg.guestUnreachableMisses * 30).toBeGreaterThan(60);
+  });
+
+  test('dev/staging (guestUnreachableCheckEnabled=false) never pages wedged test sandboxes', () => {
+    expect(evaluate(m({ guestUnreachable: 2 }), { ...cfg, guestUnreachableCheckEnabled: false })).toEqual([]);
+  });
+
+  test('readConfig enables the guest unreachable check only for production env', () => {
+    expect(readConfig({ PT_ENV: 'production' }).guestUnreachableCheckEnabled).toBe(true);
+    expect(readConfig({ PT_SENTRY_ENV: 'production' }).guestUnreachableCheckEnabled).toBe(true);
+    expect(readConfig({ PT_ENV: 'staging' }).guestUnreachableCheckEnabled).toBe(false);
+    expect(readConfig({}).guestUnreachableCheckEnabled).toBe(false);
+    expect(readConfig({ PT_ALERT_GUEST_UNREACHABLE_FORCE: '1' }).guestUnreachableCheckEnabled).toBe(true);
+  });
+});
+
+describe('ch_stuck_exit', () => {
+  const cfg: Config = readConfig({});
+  const m = (over: Partial<Metrics> = {}): Metrics => ({ ...zero, ...over } as Metrics);
+
+  test('a fresh stuck exit heals within vold\'s reaper window and does not page', () => {
+    expect(evaluate(m({ chStuckExits: 1, chStuckExitsLong: 0 }), cfg).map((x) => x.key)).not.toContain('ch_stuck_exit');
+    expect(evaluate(m({ chStuckExits: 3, chStuckExitsLong: 0 }), cfg).map((x) => x.key)).not.toContain('ch_stuck_exit');
+  });
+
+  test('one still present past CH_STUCK_EXIT_CRIT_MIN pages critical with the long count', () => {
+    const a = evaluate(m({ chStuckExits: 3, chStuckExitsLong: 1 }), cfg).find((x) => x.key === 'ch_stuck_exit');
+    expect(a).toBeDefined();
+    expect(a!.severity).toBe('critical');
+    expect(a!.count).toBe(1);
+    expect(a!.message).toContain('over 5 min');
+    expect(a!.message).toContain("SELECT id, metadata->'chStuckExits' FROM hosts");
   });
 });
 
@@ -1692,6 +1734,26 @@ describe('runner controller alert', () => {
     // The age grows every tick while the controller stays down: counted in hours,
     // so the gate re-pages once per hour of growth, not on every 2-minute run.
     expect(run(2 * 3600 + 900)).toMatchObject({ count: 2 });
+  });
+});
+
+describe('runner webhook silence alert', () => {
+  const run = (sec: number, c = cfg) => evaluate({ ...zero, runnerWebhookSilentSec: sec } as Metrics, c, 0, '', '', '', '', '', '', '', '')
+    .find((x) => x.key === 'runner_webhooks_silent');
+  test('production pages on a silence past the floor', () => {
+    expect(run(60 * 60 - 1)).toBeUndefined();
+    expect(run(60 * 60)).toMatchObject({ severity: 'critical', count: 1 });
+    expect(run(3 * 3600)).toMatchObject({ severity: 'critical', count: 3 });
+  });
+  test('dev/staging (runnerWebhookSilentCheckEnabled=false) never pages idle runner traffic', () => {
+    expect(run(3 * 3600, { ...cfg, runnerWebhookSilentCheckEnabled: false })).toBeUndefined();
+  });
+  test('readConfig enables the runner webhook silence check only for production env', () => {
+    expect(readConfig({ PT_ENV: 'production' }).runnerWebhookSilentCheckEnabled).toBe(true);
+    expect(readConfig({ PT_SENTRY_ENV: 'production' }).runnerWebhookSilentCheckEnabled).toBe(true);
+    expect(readConfig({ PT_ENV: 'staging' }).runnerWebhookSilentCheckEnabled).toBe(false);
+    expect(readConfig({}).runnerWebhookSilentCheckEnabled).toBe(false);
+    expect(readConfig({ PT_ALERT_RUNNER_WEBHOOK_SILENT_FORCE: '1' }).runnerWebhookSilentCheckEnabled).toBe(true);
   });
 });
 

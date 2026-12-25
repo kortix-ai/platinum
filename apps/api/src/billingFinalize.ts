@@ -39,7 +39,7 @@ import { pipelinedTransaction } from './db/pipeline';
 import { planSegments, settlementsFromRows, parseBoundaryText, type OpenSegment } from './billingSegments';
 import { applySegmentPlans, closeOpenSegments, closeOpenSegmentsQuery, guardedSegmentPlanQueries } from './billingSegmentWriter';
 import { billingEvents } from './db/schema';
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, K, lockBillingConfig } from './config';
 import { shipKeys, recordSettlementRows, settlementBatch, nudgeSettlementShipper } from './billingSettlementShip';
@@ -368,7 +368,7 @@ export async function ensureWatermark(sandboxId: string, at: Date = new Date(), 
   await ex.execute(ensureWatermarkStatement(sandboxId, at, opts));
 }
 
-type FinalizeResult = {
+export type FinalizeResult = {
   /** true when THIS call claimed and billed an interval. */
   billed: boolean;
   micros: number;
@@ -508,7 +508,15 @@ async function intervalReads(tx: any, sandboxId: string, orgId: string | null = 
 }
 
 type IntervalArgs = Parameters<typeof finalizeInterval>[0];
-type OwnedDelete = { tx: any; initial: any[]; enforced: boolean; cachedSinks: ReturnType<typeof billingSinks>; alive: any[] };
+type OwnedDelete = {
+  tx: any; initial: any[]; enforced: boolean; cachedSinks: ReturnType<typeof billingSinks>; alive: any[];
+  /** The owner's own statements for the settlement's final flight: sent behind its writes and ahead of its
+   *  COMMIT (finalizeStopInOwnedTransaction). */
+  tail?: ReadonlyArray<SQL | PromiseLike<unknown>>;
+  /** Their answers, set only once that flight, COMMIT included, was acknowledged. A settlement that ended without
+   *  sending one (nothing to settle, deferred, a lost claim) leaves it unset: the owner sends its tail itself. */
+  tailAnswers?: any[];
+};
 
 /** Start only AFTER acquiring DELETE's checkout. Never await ready inside its
  * callback: even a one-connection pool must dispatch/release deletion first.
@@ -554,6 +562,35 @@ export function prepareDeleteInterval(sandboxId: string, orgId: string | null) {
       return done;
     },
   };
+}
+
+/**
+ * A stop flush settled inside the stop completion's OWN pipelined transaction (hosts.complete_pipelined_stop,
+ * api/hosts.ts completeStopInTwoTrips), instead of under a SAVEPOINT of the ordinary completion's.
+ *
+ * The caller sends stopIntervalReads beside its first statements (the command finalize and the sandbox row
+ * lock), so the settlement's reads cost no round trip of their own; it resolves `enforced` with
+ * debitEnabledFor and asks ledgerDedupReady BEFORE that transaction opens, as finalizeInterval does. The
+ * settlement then sends its writes as the transaction's owner (the claim guarded on the server, the segment
+ * plan, the close and the outbox in one flight, in accumulators mode) with the caller's `tail` behind them,
+ * and the COMMIT. `tailAnswers` are their answers, or undefined when the settlement committed nothing: the
+ * caller then sends the tail with its own COMMIT. Nothing is shipped to the global database here (shipLater):
+ * the shipper is nudged, as for the ordinary stop flush.
+ *
+ * What a SAVEPOINT bought the ordinary path (a settlement that fails cannot fail the stop) the caller keeps
+ * by rolling the whole transaction back on any failure and completing through the ordinary path.
+ */
+export function stopIntervalReads(tx: any, sandboxId: string): Promise<any[]> {
+  return intervalReads(tx, sandboxId);
+}
+
+export async function finalizeStopInOwnedTransaction(
+  args: Omit<IntervalArgs, 'tx' | 'shipLater' | 'terminal'>,
+  owned: { tx: any; initial: any[]; enforced: boolean; cachedSinks: ReturnType<typeof billingSinks>; tail: ReadonlyArray<SQL | PromiseLike<unknown>> },
+): Promise<{ result: FinalizeResult; tailAnswers?: any[] }> {
+  const o: OwnedDelete = { ...owned, alive: owned.initial[2] ?? [] };
+  const result = await finalizeOwnedInterval({ ...args, terminal: false, shipLater: true }, o);
+  return { result, tailAnswers: o.tailAnswers };
 }
 
 /**
@@ -1110,7 +1147,9 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
         SELECT 1 / CASE WHEN count(*) = 1
           AND coalesce(bool_and(open_ver = ${observedOpenVer + 1}), false)
           THEN 1 ELSE 0 END AS checked FROM changed`] : [];
-      await tx.send([...guardedClaim, ...terminalPlanQueries, ...(close ? [close] : []), ...batch.queries], { commit: true });
+      const tail = owned?.tail ?? [];
+      const sent = await tx.send([...guardedClaim, ...terminalPlanQueries, ...(close ? [close] : []), ...batch.queries, ...tail], { commit: true });
+      if (owned && tail.length) owned.tailAnswers = sent.slice(sent.length - tail.length);
     } else {
       // A caller retains its SAVEPOINT and owns the eventual outer COMMIT,
       // even when its transaction happens to have a send method of its own.

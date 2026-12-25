@@ -92,6 +92,25 @@ describe('synthetic CH death evidence at the caller boundary', () => {
       expect((await events(id))[0].context).toEqual(expected);
     }
   });
+  dbTest('a clean exit status 0 is a non-paging warn even with evidence off; abnormal exits stay error', async () => {
+    for (const on of [undefined, false, true]) {
+      __setConfigValueForTest(K.CH_EXIT_EVIDENCE, on);
+      const clean = await box();
+      const result = on ? { cleanExit: true, chExit: 'pid=1 exit status 0' } : { cleanExit: true };
+      expect((await report(clean, result)).status).toBe(200);
+      const row = (await events(clean))[0];
+      expect(row).toMatchObject({
+        severity: 'warn', message: 'host-agent: CH process exited',
+        context: on ? { synthetic: true, chExit: 'pid=1 exit status 0' } : { synthetic: true },
+      });
+      expect((await pg`SELECT state FROM sandboxes WHERE id = ${clean}`)[0].state).toBe('failed-start');
+      for (const abnormal of [undefined, { cleanExit: false }, { cleanExit: 'true' }, { cleanExit: 1 }, { chExit: 'pid=2 exit status 7' }]) {
+        const id = await box();
+        expect((await report(id, abnormal)).status).toBe(200);
+        expect((await events(id))[0].severity).toBe('error');
+      }
+    }
+  });
   dbTest('evidence never bypasses host ownership, sandbox identity or a stopped row', async () => {
     __setConfigValueForTest(K.CH_EXIT_EVIDENCE, true);
     const foreign = await box(other), stopped = await box(host, 'stopped'), own = await box();

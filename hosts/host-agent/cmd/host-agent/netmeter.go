@@ -443,6 +443,10 @@ func meterBindTap(sandboxID, tapName, ip string) {
 	if tapName == "" || ip == "" {
 		return
 	}
+	if meterBindGroupCommit.Load() {
+		meterBindTapGrouped(sandboxID, tapName, ip) // netmeter_group.go: the same critical section, shared by a round
+		return
+	}
 	meter.LockStart()
 	defer meter.Unlock()
 	meterBindLocked(sandboxID, tapName, ip, true)
@@ -453,6 +457,17 @@ func meterBindTap(sandboxID, tapName, ip string) {
 // this guest's (a missed teardown left the old one). The reconcile pass binds
 // with steal=false and backs off on any conflict.
 func meterBindLocked(sandboxID, tapName, ip string, steal bool) {
+	b := meterPrepareLocked(sandboxID, tapName, ip)
+	if b == nil {
+		return
+	}
+	meterCommitLocked(tapName, b, steal)
+}
+
+// meterPrepareLocked finalizes a prior binding on the TAP name (it has been
+// recycled) and makes the new one: a fresh epoch and counter name, nothing
+// created yet. nil: the id does not encode to a counter name (logged).
+func meterPrepareLocked(sandboxID, tapName, ip string) *meterBinding {
 	if old := meter.byTap[tapName]; old != nil {
 		delete(meter.byTap, tapName)
 		meterFinalizeLocked(old, "tap rebound")
@@ -461,17 +476,30 @@ func meterBindLocked(sandboxID, tapName, ip string, steal bool) {
 	name, ok := meterCounterName(sandboxID, epoch)
 	if !ok {
 		log.Printf("[netmeter] WARN %s: id does not encode to a counter name; egress not metered", sandboxID)
-		return
+		return nil
 	}
 	b := &meterBinding{sandboxID: sandboxID, epoch: epoch, counter: name, ip4: ip, boundAt: time.Now()}
 	if v6, ok := l2iso.GuestIP6(ip); ok {
 		b.ip6 = v6
 	}
+	return b
+}
+
+// meterBindScript is the nft script of b's counter and elements.
+func meterBindScript(b *meterBinding) string {
 	t := "inet " + meterTable
-	script := fmt.Sprintf("add counter %s %s\nadd element %s m4 { %s : \"%s\" }\n", t, name, t, b.ip4, name)
+	script := fmt.Sprintf("add counter %s %s\nadd element %s m4 { %s : \"%s\" }\n", t, b.counter, t, b.ip4, b.counter)
 	if b.ip6 != "" {
-		script += fmt.Sprintf("add element %s m6 { %s : \"%s\" }\n", t, b.ip6, name)
+		script += fmt.Sprintf("add element %s m6 { %s : \"%s\" }\n", t, b.ip6, b.counter)
 	}
+	return script
+}
+
+// meterCommitLocked creates b (native, then the nft script; with steal, an
+// address still mapped to another counter is taken over once) and publishes
+// it on the TAP. On failure nothing was created and nothing is published.
+func meterCommitLocked(tapName string, b *meterBinding, steal bool) {
+	script := meterBindScript(b)
 	out, err := meterBindTransaction(b, script)
 	if err != nil && steal {
 		// EEXIST: the address still maps to someone else's counter. Drop those
@@ -483,14 +511,19 @@ func meterBindLocked(sandboxID, tapName, ip string, steal bool) {
 		out, err = meterNft(script, "-f", "-")
 	}
 	if err != nil {
-		log.Printf("[netmeter] WARN bind %s tap=%s ip=%s: %v: %s", sandboxID, tapName, ip, err, bytes.TrimSpace(out))
+		log.Printf("[netmeter] WARN bind %s tap=%s ip=%s: %v: %s", b.sandboxID, tapName, b.ip4, err, bytes.TrimSpace(out))
 		// The transaction is atomic, so nothing was created.
 		return
 	}
+	meterPublishLocked(tapName, b)
+}
+
+// meterPublishLocked records a created binding as the TAP's and its addresses'.
+func meterPublishLocked(tapName string, b *meterBinding) {
 	meter.byTap[tapName] = b
-	meter.owner[b.ip4] = name
+	meter.owner[b.ip4] = b.counter
 	if b.ip6 != "" {
-		meter.owner[b.ip6] = name
+		meter.owner[b.ip6] = b.counter
 	}
 }
 
