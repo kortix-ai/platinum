@@ -73,6 +73,11 @@ set -euo pipefail
 # balloon, virtio-mem, vhost-user and local migration never write such a
 # region's file): 0001-0008 + 0010 + 0012 + 0013 + 0014 + 0015 + 0016 + 0017
 # build sha256 fc4e245ba7d723e216f6d7051bbf7ee595ee82ebc6a90704ee70cc07d5898636.
+# patches/0018 (2026-12-25, a guest flush of a raw disk is an fdatasync of the
+# image instead of an fsync when the VMM's environment has PT_CH_FLUSH_DATASYNC=1;
+# rebuilding 0001-0017 with these pins gave fc4e245b… again):
+# 0001-0008 + 0010 + 0012 + 0013 + 0014 + 0015 + 0016 + 0017 + 0018 build sha256
+# 3275628a582b3d52029602d3ec7fbd905db0c87beee06fddcc713099b9fccfb7.
 CH_REPO="${CH_REPO:-https://github.com/kortix-ai/cloud-hypervisor.git}"
 # A full 40-hex commit. A branch or tag name is refused (it can move).
 CH_REF="${CH_REF:-ae713bdeffdef73d32fc586b842767b8a10260bf}"
@@ -184,6 +189,21 @@ for g in "vmm/src/memory_manager.rs:fn restore_mmap_layout" \
   grep -qF -- "${g#*:}" "$WORK/${g%%:*}" 2>/dev/null \
     || { echo "[!] FATAL: restore-mmap (0017) guard absent after reconciliation: ${g%%:*} lacks '${g#*:}'"; exit 2; }
 done
+# HARD gate: patches/0018 MUST be present in every raw backend: a host that sets
+# PT_CH_FLUSH_DATASYNC=1 expects each guest flush to be an fdatasync of the image, and
+# the host agent takes a CH holding 0018's log literal to honour it.
+CH_0018_PROBE="RAW disk: a guest flush is an fdatasync of the image (PT_CH_FLUSH_DATASYNC)"
+for g in "block/src/raw_disk.rs:log::info!(\"$CH_0018_PROBE\");" \
+         "block/src/raw_disk.rs:RawFileSync::new(self.file.as_raw_fd()).with_flush(self.flush)" \
+         "block/src/raw_disk.rs:RawFileAsync::new(self.file.as_raw_fd(), ring_depth)?.with_flush(self.flush)" \
+         "block/src/raw_disk.rs:RawFileAsyncAio::new(self.file.as_raw_fd(), ring_depth)?.with_flush(self.flush)" \
+         "block/src/raw_sync.rs:let result = self.flush.sync(self.fd);" \
+         "block/src/raw_async.rs:.flags(flush.uring_flags())" \
+         "block/src/raw_async_aio.rs:aio_lio_opcode: self.flush.aio_opcode()," \
+         "block/src/factory.rs:.with_flush_datasync()"; do
+  grep -qF -- "${g#*:}" "$WORK/${g%%:*}" 2>/dev/null \
+    || { echo "[!] FATAL: flush-datasync (0018) absent after reconciliation: ${g%%:*} lacks '${g#*:}'"; exit 2; }
+done
 
 # Build env quirk: the host/container cargo may reject workspace `resolver = "3"`
 # ("valid options are 1 or 2"). resolver 2 vs 3 only changes feature unification —
@@ -206,6 +226,10 @@ fi
 
 BIN="$WORK/target/release/cloud-hypervisor"
 [ -x "$BIN" ] || { echo "[!] build produced no binary"; exit 2; }
+# The host agent finds 0018 by this literal (flush_datasync.go chFlushDatasyncProbe): it
+# must be in the binary whole, not split across two string pieces.
+grep -aqF "$CH_0018_PROBE" "$BIN" \
+  || { echo "[!] FATAL: the built binary lacks 0018's literal '$CH_0018_PROBE'"; exit 2; }
 cp "$BIN" "$HERE/cloud-hypervisor"
 "$HERE/cloud-hypervisor" --version
 log "Patched CH at $HERE/cloud-hypervisor (sha256 $(sha256sum "$HERE/cloud-hypervisor" | cut -d' ' -f1))"

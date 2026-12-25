@@ -65,6 +65,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/sandboxes/:sbxId/guest-caps': 'machine channel — a create\'s guest caps, template evidence',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/no-stop-snapshot': 'machine channel — the host reporting that a teardown produced no snapshot; annotates error_message only, never state',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/prefault-ram-discarded': 'machine channel — the host reporting that a stop degraded to disk-only and discarded guest RAM; records a host_event only, never state or columns',
+  'hosts.ts:POST:/:id/sandboxes/:sbxId/hot-pause-ended': 'machine channel — the host reporting that a hot pause ended with its own stop (hotPause.ts); clears hot_paused_until, records that stop\'s memory_saved and gives back the host capacity the pause kept booked, never state',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/replica-arrived': 'machine channel — replication callback',
   // Volumes v1 host channel: vold and the gateway, per commit / per report.
   // The commits they create are rows in volume_commits, author and all.

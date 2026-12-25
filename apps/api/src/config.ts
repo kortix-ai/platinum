@@ -781,6 +781,12 @@ export function validateOrgOverrides(v: unknown): string | null {
         if (typeof raw !== 'number' || !Number.isFinite(raw)) return `${at}.ramOvercommit must be a number, got ${j(raw)}`;
         continue;
       }
+      if (field === 'hotPause') {
+        // Whole seconds; one above HOT_PAUSE_MAX_S is stored but read as that, 0 as off
+        // (hotPauseSecondsFor). The admin PATCH refuses both outright.
+        if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) return `${at}.hotPause must be a whole number of seconds, got ${j(raw)}`;
+        continue;
+      }
       if (field === 'residentialProvider') {
         // A provider name (residentialProxy.ts PROVIDERS). Its shape only: a name
         // a newer control plane knows must not invalidate the whole map here.
@@ -1563,6 +1569,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.sched_burst_spread': { type: 'boolean', default: false, category: 'flags', description: 'A burst of creates spreads over the fleet (scheduler.ts reserveSpread): placement reads every candidate host with its ranking keys, then chooses in the control plane, counting in each host\'s in-flight depth the creates this process has placed there whose host commands are not committed yet, and reserves the chosen host with the same gates and atomic capacity re-check. Locality still ranks first and the RAM/CPU lottery still breaks ties. OFF = placement is the one-statement pick as before, which a burst that arrives within one spawn transaction places on the lottery alone (Dev: 19 of 20 creates on one host). Costs one extra read per create while on, and an org that has it skips the collapsed terminal create path. Per org: limits.org_overrides[org].schedBurstSpread (true/false) wins over this for that org\'s creates.' },
   'flags.sched_burst_spread_adaptive': { type: 'boolean', default: false, category: 'flags', description: 'The burst-spread pick (flags.sched_burst_spread) only for creates that arrive in a burst: a create takes it when another create of the same org is in flight in this control-plane process: arrived, and its spawn transaction not yet ended (scheduler.ts noteCreateArrival; one that never ends stops counting after 30 s). A lone create, every create of an org that creates one at a time however fast, and the first create of a burst keep the one-statement pick and the collapsed spawn transaction, so they cost nothing extra; the rest of the burst spreads over the fleet instead of piling on the lottery host. An org\'s explicit schedBurstSpread true/false still wins, and flags.sched_burst_spread on still spreads every create.' },
   'flags.org_ram_overcommit': { type: 'boolean', default: true, category: 'flags', description: 'Kill switch for the per-org RAM overcommit (limits.org_overrides[org].ramOvercommit, a factor 1-2, unset for every org by default). While on, a create of an org with the factor may place on a host while ram_allocated_mb + its ram_mb <= ram_total_mb x the host\'s RAM ratio x the factor; every other org, and every other placement path, keeps factor 1. Only that room check changes: the sandbox is still booked and billed at its full ram_mb, and the measured memory gates (overcommit.host_ram_refuse_pct, overcommit.vm_slice_refuse_pct) still refuse a host for every create. OFF = every org is placed at factor 1, whatever its override says.' },
+  'flags.hot_pause': { type: 'boolean', default: false, category: 'flags', description: 'The hot pause (apps/api/src/hotPause.ts), for the orgs granted it: limits.org_overrides[org].hotPause, whole seconds up to 60, unset for every org by default. Both are needed: this flag on, and the org\'s grant. While on, POST /v1/sandboxes/:id/pause of a granted org asks the host to pause the VM\'s vCPUs in place instead of writing a memory image and stopping it: the pause answers `stopped` as before, with memory_saved null (nothing is saved yet), memory_in_place true and hot_pause_until; a resume inside the window runs the same VM again without a restore, and when the window ends (or the host needs the memory, its agent restarts, or any other command for the box arrives) the host runs exactly the stop the pause would have been. The box counts as stopped for billing (compute stops at the pause) and for every client, and keeps its host\'s cpu, RAM and disk booked until the host reports that stop done (at most 20 minutes past the window when no report comes); GET shows the stop\'s memory_saved then. Not for GPUs, volume mounts, cells or a memory "discard" pause. Needs host agents with hot pause (an older one ignores the ask and stops as before). What a granted org takes on: until the window ends the memory is only in the paused VM, so a host reboot or that VM\'s hypervisor dying inside the window loses it (the disk is kept: the next start cold-boots, memory_saved false), where today\'s pause has it on disk at once; an agent restart keeps it (the paused VM is adopted). OFF (default) = every pause stops as before, whatever the org grants say; turned off, hot pauses in force run out on their own (60 s at most). Enable for one org: PUT /internal/admin/config/flags.hot_pause {"value":true}, then PATCH /internal/admin/org-overrides/<org> {"set":{"hotPause":30}}.' },
   'flags.user_denied_evidence': { type: 'boolean', default: false, category: 'flags', description: 'KRTX-5495: attach up to 5 aggregate refusal classes to user_denied alerts from the same SQL snapshot as the count. Fixed category, status, resource class, general/dedicated pool class, fallback and count only; no identities, raw actions, reasons or pool names. Does not change paging or grouping. Read by each regional alert-cron from app_config.' },
   'flags.guest_unreachable_evidence': { type: 'boolean', default: false, category: 'flags', description: 'Attach up to 3 affected sandbox/host IDs, missed probe counts and probe timestamps to guest_unreachable alerts. No guest text, names or metadata blobs. Does not change paging, grouping or recovery. Read by each regional alert-cron from app_config.' },
   'flags.ptxp_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PTXP, the Platinum Experience (the ptxp CLI, `pt box`, /ptxp on the web, docs/internal/ptxp.md). Off: PTXP is invisible — its API surface (POST /v1/sandboxes/:id/layout) answers 404, its web pages, installer and releases answer 404, and the CLIs refuse to start. GET /v1/auth/me features.ptxpEnabled reports it for the caller\'s org. Per-org: limits.org_overrides[orgId].ptxp = true enables one org while this is off, false disables one org while it is on. Generic sandboxes and volumes are never gated by it.' },
@@ -2330,6 +2337,7 @@ export const K = {
   SCHED_BURST_SPREAD: 'flags.sched_burst_spread',
   SCHED_BURST_SPREAD_ADAPTIVE: 'flags.sched_burst_spread_adaptive',
   ORG_RAM_OVERCOMMIT: 'flags.org_ram_overcommit',
+  HOT_PAUSE: 'flags.hot_pause',
   SPAWN_FEWER_ROUND_TRIPS: 'flags.spawn_fewer_round_trips',
   API_KEY_AUTH_ONE_READ: 'flags.api_key_auth_one_read',
   DELETE_SETTLE_AFTER_ANSWER: 'flags.delete_settle_after_answer',
@@ -5512,6 +5520,25 @@ export function orgRamOvercommit(orgId: string | null | undefined): number {
   } catch { return 1; }
 }
 
+/** The longest hot pause any org may be granted (limits.org_overrides[org].hotPause). The host bounds it too. */
+export const HOT_PAUSE_MAX_S = 60;
+
+/**
+ * One org's hot pause window in whole seconds (hotPause.ts): its own limits.org_overrides entry's hotPause,
+ * never a tier's, at most HOT_PAUSE_MAX_S. 0 (a /pause stops as before) when the org has none, when the value
+ * is not a whole number above 0, and for every org while flags.hot_pause is off (its default). Never throws.
+ */
+export function hotPauseSecondsFor(orgId: string | null | undefined): number {
+  if (!orgId) return 0;
+  try {
+    if (!cfgBool(K.HOT_PAUSE)) return 0;
+    const v = (cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES) || {})?.[orgId]?.hotPause;
+    return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? Math.min(v, HOT_PAUSE_MAX_S) : 0;
+  } catch { return 0; }
+}
+// The grant: PATCH /internal/admin/org-overrides/:orgId {"set":{"hotPause":30}}; {"unset":["hotPause"]} takes it back.
+ORG_OVERRIDE_PATCH_FIELDS.add('hotPause');
+
 export function orgMaxRunners(orgId: string, def: number): number {
   try {
     const o = resolveOrgEntry(orgId) as { tier?: string; maxRunners?: unknown } | undefined;
@@ -5925,6 +5952,14 @@ export async function patchOrgOverride(
     const v = set.ramOvercommit;
     if (typeof v !== 'number' || !Number.isFinite(v) || v < 1 || v > ORG_RAM_OVERCOMMIT_MAX) {
       throw new Error(`set.ramOvercommit must be a number from 1 to ${ORG_RAM_OVERCOMMIT_MAX} (unset it for 1, no overcommit), got ${JSON.stringify(v)}`);
+    }
+  }
+  // hotPauseSecondsFor reads 0 as off and caps the rest at the maximum: refused here, so a number stored is
+  // the window given. Unset it to turn the hot pause off.
+  if (set.hotPause !== undefined) {
+    const v = set.hotPause;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1 || v > HOT_PAUSE_MAX_S) {
+      throw new Error(`set.hotPause must be a whole number of seconds from 1 to ${HOT_PAUSE_MAX_S} (unset it to turn the hot pause off), got ${JSON.stringify(v)}`);
     }
   }
 
