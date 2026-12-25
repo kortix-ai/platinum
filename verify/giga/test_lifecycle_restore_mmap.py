@@ -29,6 +29,9 @@ class Ctx:
     def delete(self, sid):
         self.deleted.append(sid)
 
+    def req(self, method, path, body=None, **kw):
+        return 200, {"org": {"id": "org_A"}}, 5
+
 
 def run(ctx, host):
     def host_ssh(cmd, ctx=None, sid=None, **kw):
@@ -42,7 +45,7 @@ def run(ctx, host):
 class Check(unittest.TestCase):
     def test_on_and_mapped_passes(self):
         ctx = Ctx()
-        run(ctx, "[perf] sbx_7 restore-mmap on\nprivate=1\nfellback=0\n")
+        run(ctx, "[perf] sbx_7 restore-mmap on\nprivate=1\nfellback=0\nimage=/d/tpl/memory-ranges.org-org_A\nhas0017=1\n")
         self.assertEqual((ctx.metrics["restore_mmap_decision"], ctx.metrics["restore_mmap_mapped"]), ("on", 1))
         self.assertEqual(ctx.deleted, ["sbx_7"])
 
@@ -63,6 +66,17 @@ class Check(unittest.TestCase):
         ctx = Ctx()
         run(ctx, None)
         self.assertEqual(ctx.metrics["host_view"], "none")
+
+    def test_a_mapping_of_another_orgs_or_the_shared_image_fails(self):
+        with self.assertRaisesRegex(Fail, "not the org's own image"):
+            run(Ctx(), "[perf] sbx_7 restore-mmap on\nprivate=1\nfellback=0\nimage=/d/tpl/memory-ranges\nhas0017=1\n")
+        with self.assertRaisesRegex(Fail, "not the org's own image"):
+            run(Ctx(), "[perf] sbx_7 restore-mmap on\nprivate=1\nfellback=0\nimage=/d/tpl/memory-ranges.org-org_B\nhas0017=1\n")
+
+    def test_ch_cannot_while_ch_has_0017_fails(self):
+        with self.assertRaisesRegex(Fail, "probe is broken"):
+            run(Ctx(), "[perf] sbx_7 restore-mmap off(ch cannot)\nprivate=0\nfellback=0\nimage=\nhas0017=1\n")
+        run(Ctx(), "[perf] sbx_7 restore-mmap off(ch cannot)\nprivate=0\nfellback=0\nimage=\nhas0017=0\n")
 
     def test_bad_guest_data_fails(self):
         with self.assertRaisesRegex(Fail, "did not read back"):

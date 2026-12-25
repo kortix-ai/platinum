@@ -3,8 +3,18 @@
  "feature": "ch-restore-mmap",
  "pr": 4966,
  "commit": "8f8701225dcc059d5018eb8e50f801687393647e",
- "claim": "PT_CH_RESTORE_MMAP + CH 0017: 50 clones share one image; restore p90 441-495 -> 168-247 ms, but nested-KVM guest work slower. Off until bare metal.",
+ "claim": "PT_CH_RESTORE_MMAP + CH 0017, per-org images: same-org clones share the image's pages, two orgs share none; restore p90 halved in nested KVM. Off.",
  "metrics": [
+  {
+   "name": "Physical pages shared between two orgs' mapped clones (pagemap PFNs), 50 clones, 2 orgs",
+   "unit": "pairs",
+   "before": 600,
+   "after": 0,
+   "n_before": 600,
+   "n_after": 625,
+   "where": "local",
+   "source": "/var/tmp/zp/mm/final3-mmap.txt (ORGS=2): same-org pairs sharing a physical page 600/600 (p50 18,658 pages), cross-org pairs 0/625 (max 0); orgs-light.txt 90/90 vs 0/100; orgs-full.txt 20/20 vs 0/25"
+  },
   {
    "name": "50 concurrent restores (nested KVM), CH start to resume answered, p90: copy vs restore-mmap",
    "unit": "ms",
@@ -54,13 +64,23 @@
    "n_after": 1,
    "where": "local",
    "source": "full-uffd.txt / full-mmap.txt: copy 40.5 CPU-s per restore, mmap 129.9 (every COW and first touch is a nested EPT exit)"
+  },
+  {
+   "name": "Re-run on the final build (fc4e245b), 50 concurrent, light: guest first answer p50, copy vs per-org mmap",
+   "unit": "ms",
+   "before": 4591,
+   "after": 3937,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "local",
+   "source": "final3-uffd.txt / final3-mmap.txt: restore p50 165/130 ms, p90 368/220 ms; CPU-s per restore 2.31/2.41; this run favoured mmap, the earlier six did not: the box's noise is as large as the difference"
   }
  ],
  "tests": [
   {
    "id": "infra/ch/patches/0017-vmm-restore-by-private-mapping.patch",
    "kind": "unit",
-   "command": "pinned fork + 0001-0017: docker run --security-opt seccomp=unconfined ... cargo test --locked -p vmm --features kvm,io_uring --lib memory_manager::unit_tests (30 pass, 3 new)",
+   "command": "pinned fork + 0001-0017: cargo test --locked -p vmm --features kvm,io_uring --lib memory_manager::unit_tests (31 pass) private_memory_mapping (1) and -p virtio-devices --lib region_fd_tests (2); each new guard test fails with its guard removed (fallback list, punch, vhost-user, routing)",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "On 0001-0016 restore_mmap_layout, write_private_region_sparse and populate_private_region do not exist; a private region's snapshot takes the dense path through the mapping and reads every hole."
@@ -68,7 +88,7 @@
   {
    "id": "hosts/host-agent/cmd/host-agent/restore_mmap_test.go",
    "kind": "unit",
-   "command": "cd hosts/host-agent && go vet ./cmd/host-agent/ && go test -count=1 -run 'TestRestoreMmap' ./cmd/host-agent/ (3 pass)",
+   "command": "cd hosts/host-agent && go vet ./cmd/host-agent/ && go test -count=1 -run 'TestRestoreMmap|TestOrgMemoryImage|TestWalkSize|Hygiene' ./cmd/host-agent/ (pass): the probe is one literal of patch 0017, per-org images, template clones only, no marker when blocked or recording, never through a symlink, org images counted once",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "Without restore_mmap.go no marker is ever written: 'marker exists=false, want true'."
@@ -94,7 +114,7 @@
   {
    "kind": "bench",
    "commit": "8f8701225dcc059d5018eb8e50f801687393647e",
-   "detail": "Local nested KVM harness /var/tmp/zp/mm (node22 guest, XFS reflink, CH 0001-0017 as built here): 6 light storms of 50 restores (copy, mmap, populate), 2 full correctness storms of 50 (copy, mmap) and one of 8 whose own snapshots were restored by mapping: every guest correct, 50 distinct patterns, the image's sha256 and mtime unchanged, 5 per run paused/resumed and snapshot-restored intact.",
+   "detail": "Nested KVM harness /var/tmp/zp/mm, CH 0001-0017: light storms of 50 (copy, mmap, populate), full correctness storms of 50 and 10, own snapshots restored by copy and by mapping: every guest correct, 50 distinct patterns, the image's sha256 and mtime unchanged; per-org images: same-org clones share pages, cross-org pairs share none (pagemap PFNs).",
    "result": "pass",
    "source": "/var/tmp/zp/mm (storm.py, guest.js, tpl.sh, *.txt) on the PTXP box"
   }

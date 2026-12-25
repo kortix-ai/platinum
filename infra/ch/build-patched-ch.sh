@@ -72,7 +72,7 @@ set -euo pipefail
 # instead of copying it when the host leaves "restore-mmap" beside it; the
 # balloon, virtio-mem, vhost-user and local migration never write such a
 # region's file): 0001-0008 + 0010 + 0012 + 0013 + 0014 + 0015 + 0016 + 0017
-# build sha256 397752555057760f1e0127d2e67da080d43310efebbbcb7356cb39f77c92ba99.
+# build sha256 fc4e245ba7d723e216f6d7051bbf7ee595ee82ebc6a90704ee70cc07d5898636.
 CH_REPO="${CH_REPO:-https://github.com/kortix-ai/cloud-hypervisor.git}"
 # A full 40-hex commit. A branch or tag name is refused (it can move).
 CH_REF="${CH_REF:-ae713bdeffdef73d32fc586b842767b8a10260bf}"
@@ -169,13 +169,21 @@ grep -q "fn full_or_eio" "$WORK/block/src/raw_async.rs" 2>/dev/null \
 grep -q "pub struct ZeroPunch" "$WORK/block/src/zero_punch.rs" 2>/dev/null \
   && grep -q "with_zero_punch(zero_punch)" "$WORK/block/src/factory.rs" 2>/dev/null \
   || { echo "[!] FATAL: zero-punch (0015) absent after reconciliation"; exit 2; }
-# HARD gate: patches/0017 MUST be present with its guards: a host that sets
-# PT_CH_RESTORE_MMAP maps template images privately, and the balloon must never
-# punch the file of a private mapping (the image every clone of it reads).
-grep -q "fn restore_mmap_layout" "$WORK/vmm/src/memory_manager.rs" 2>/dev/null \
-  && grep -q "fn write_private_region_sparse" "$WORK/vmm/src/memory_manager.rs" 2>/dev/null \
-  && grep -q "filter(|_| (region.flags() & libc::MAP_SHARED) == libc::MAP_SHARED)" "$WORK/virtio-devices/src/balloon.rs" 2>/dev/null \
-  || { echo "[!] FATAL: restore-mmap (0017) or its guards absent after reconciliation"; exit 2; }
+# HARD gate: patches/0017 MUST be present with every guard that keeps a template
+# image unwritten: a host that sets PT_CH_RESTORE_MMAP maps images privately, and
+# the balloon, virtio-mem, vhost-user, local migration and the snapshot writer must
+# never write or hand out such a region's file.
+for g in "vmm/src/memory_manager.rs:fn restore_mmap_layout" \
+         "vmm/src/memory_manager.rs:private_snapshot_route(self.restored_by_private_mapping" \
+         "vmm/src/config.rs:pub fn private_memory_mapping_allowed" \
+         "vmm/src/vm.rs:refuse_local_migration(" \
+         "virtio-devices/src/lib.rs:fn punchable_file_offset" \
+         "virtio-devices/src/balloon.rs:crate::punchable_file_offset(region)" \
+         "virtio-devices/src/mem.rs:crate::punchable_file_offset(&region)" \
+         "virtio-devices/src/vhost_user/vu_common_ctrl.rs:crate::backend_region_fd(region)"; do
+  grep -qF -- "${g#*:}" "$WORK/${g%%:*}" 2>/dev/null \
+    || { echo "[!] FATAL: restore-mmap (0017) guard absent after reconciliation: ${g%%:*} lacks '${g#*:}'"; exit 2; }
+done
 
 # Build env quirk: the host/container cargo may reject workspace `resolver = "3"`
 # ("valid options are 1 or 2"). resolver 2 vs 3 only changes feature unification —

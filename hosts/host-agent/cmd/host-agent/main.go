@@ -5847,9 +5847,11 @@ func handle(ctx context.Context, c hostCommand) {
 			// many restores of an image with a list also record their misses
 			// into it (template_hot_refine.go). Absent = 0 = off, as before.
 			HotRefine int `json:"hotRefine,omitempty"`
+			// The org the sandbox is for: a mapped restore maps that org's own image (restore_mmap.go).
+			OrgID string `json:"orgId,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine, p.OrgID)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}

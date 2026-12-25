@@ -7,8 +7,10 @@ their digest back twice, then writes and reads back a file on its disk. With hos
 reads the agent's `[perf] <sid> restore-mmap <decision>` line and the sandbox's ch.log:
   - decision `on` or `on(populate)`: CH must have restored by mapping (its "privately (restore-mmap)" line) or said
     why it restored by copy instead ("restoring by copy instead");
-  - any `off(...)` or no line (every host by default, or a create that was not a template restore): ch.log must not
-    say it mapped the image.
+  - and when it mapped, the image must be the org's own (memory-ranges.org-<org id>): two orgs never share one;
+  - `off(ch cannot)` while the VM's own CH carries 0017's literal: the agent's probe is broken (fail);
+  - any other `off(...)` or no line (every host by default, or a create that was not a template restore): ch.log
+    must not say it mapped the image.
 Without host access only the guest's data is judged (metric host_view=none); it never skips.
 """
 import re
@@ -18,6 +20,7 @@ from core import Fail, Skip, check
 
 SHAPE = (1, 512, 4)
 PRIVATE = "privately (restore-mmap)"
+PROBE = "privately (restore-mmap), nothing copied"  # the agent's probe (restore_mmap.go restoreMmapProbe)
 FELL_BACK = "restoring by copy instead"
 
 
@@ -34,29 +37,39 @@ def host_probe(sid):
     return (f"journalctl -u platinum-host-agent --since -30min -o cat 2>/dev/null | "
             f"grep -oE '\\[perf\\] {sid} restore-mmap [a-z()_ -]+' | tail -1; "
             f"echo private=$(sudo -n grep -c '{PRIVATE}' /var/platinum/data/vms/{sid}/ch.log 2>/dev/null || echo 0); "
-            f"echo fellback=$(sudo -n grep -c '{FELL_BACK}' /var/platinum/data/vms/{sid}/ch.log 2>/dev/null || echo 0)")
+            f"echo fellback=$(sudo -n grep -c '{FELL_BACK}' /var/platinum/data/vms/{sid}/ch.log 2>/dev/null || echo 0); "
+            f"echo image=$(sudo -n grep -oE 'guest RAM maps [^ ]+ privately' /var/platinum/data/vms/{sid}/ch.log 2>/dev/null | head -1 | cut -d' ' -f4); "
+            f"pid=$(ps -eo pid=,args= | awk -v s='/{sid}/' '$2 ~ /cloud-hypervisor/ && index($0, s) {{print $1; exit}}'); "
+            f"if [ -n \"$pid\" ] && sudo -n grep -aqF '{PROBE}' /proc/$pid/exe 2>/dev/null; then echo has0017=1; else echo has0017=0; fi")
 
 
 def parse_host(out, sid):
-    got = {"decision": None, "private": 0, "fellback": 0}
+    got = {"decision": None, "private": 0, "fellback": 0, "image": "", "has0017": 0}
     for line in str(out).splitlines():
         m = re.search(rf"\[perf\] {re.escape(sid)} restore-mmap (.+)$", line.strip())
         if m:
             got["decision"] = m.group(1).strip()
-        m = re.fullmatch(r"(private|fellback)=(\d+)", line.strip())
+        m = re.fullmatch(r"(private|fellback|has0017)=(\d+)", line.strip())
         if m:
             got[m.group(1)] = int(m.group(2))
+        m = re.fullmatch(r"image=(.*)", line.strip())
+        if m:
+            got["image"] = m.group(1)
     return got
 
 
-def verdict(host):
+def verdict(host, org=None):
     """None when the agent's decision and CH's restore agree, else what is wrong."""
     d = host.get("decision")
     on = d is not None and d.startswith("on")
+    if d == "off(ch cannot)" and host.get("has0017"):
+        return "the agent says CH cannot map, but the VM's CH carries 0017: the agent's probe is broken"
     if on and not host["private"] and not host["fellback"]:
         return f"the agent asked for restore-mmap ({d}) but CH neither mapped the image nor said why not"
     if not on and host["private"]:
         return f"CH mapped the image although the agent did not ask ({d or 'no decision line'})"
+    if host["private"] and org and not host.get("image", "").endswith(f"memory-ranges.org-{org}"):
+        return f"CH mapped {host.get('image')!r}, not the org's own image (memory-ranges.org-{org})"
     return None
 
 
@@ -76,7 +89,9 @@ def restore_mmap(ctx):
             return
         ctx.metric("restore_mmap_decision", host["decision"] or "none")
         ctx.metric("restore_mmap_mapped", host["private"])
-        why = verdict(host)
+        code, me, _ = ctx.req("GET", "/v1/me", timeout=30)
+        org = ((me or {}).get("org") or {}).get("id") if code == 200 and isinstance(me, dict) else None
+        why = verdict(host, org)
         if why:
             raise Fail(why)
     finally:

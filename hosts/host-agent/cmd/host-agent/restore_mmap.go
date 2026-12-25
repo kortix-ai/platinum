@@ -12,8 +12,8 @@ package main
 //
 // With PT_CH_RESTORE_MMAP=1 the agent leaves "restore-mmap" beside the clone's memory-ranges and
 // CH maps each guest RAM region from the image MAP_PRIVATE (copy-on-write): the guest reads the
-// host's page cache of the image, shared by every clone of it, and a page is copied only when the
-// guest writes it. CH logs its "prefault done" line at once (nothing is left to fault in), so the
+// host's page cache of the image, shared by every clone of it in the same org (each org maps its own
+// reflink of the image, orgMemoryImage), and a page is copied only when the guest writes it. CH logs its "prefault done" line at once (nothing is left to fault in), so the
 // snapshot, kill and CPU-headroom gates read the restore as complete, which it is: a snapshot of
 // such a VM reads each page from the guest's copy or the image (CH 0017's sparse writer).
 // PT_CH_RESTORE_MMAP=populate also maps the image's data pages in at restore (MADV_POPULATE_READ,
@@ -29,9 +29,13 @@ package main
 // those need the faults this mode does not take.
 
 import (
+	"fmt"
 	"log"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -39,7 +43,14 @@ import (
 // restoreMmapFile is CH 0017's marker beside the clone's memory-ranges.
 const restoreMmapFile = "restore-mmap"
 
-var chHasRestoreMmap = func() bool { return chBinaryHas(chBinary, restoreMmapFile+": populated") }
+// restoreMmapProbe is one string literal of CH 0017 (its "prefault done" line for a mapped restore):
+// a binary holding it can map. restore_mmap_test.go checks the patch still carries it whole.
+const restoreMmapProbe = "privately (restore-mmap), nothing copied"
+
+var chHasRestoreMmap = func() bool { return chBinaryHas(chBinary, restoreMmapProbe) }
+
+// orgImagePrefix names a template's per-org image: memory-ranges.org-<org id>, beside the template's own.
+const orgImagePrefix = "memory-ranges.org-"
 
 // restoreMmapWanted is the marker's content for this host's PT_CH_RESTORE_MMAP ("" for 1,
 // "populate" for populate), and whether the mode is on at all.
@@ -53,9 +64,91 @@ func restoreMmapWanted() (string, bool) {
 	return "", false
 }
 
-// restoreMmapPrepare leaves the marker in jailDir/snapName when the host asks for it and CH can,
+// isTemplateSnapDirFn is isTemplateSnapDir (template_hot.go), a seam for the tests.
+var isTemplateSnapDirFn = isTemplateSnapDir
+
+var validOrgID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// orgImageLocks serialises the making of one template's image for one org (two restores of a burst).
+var orgImageLocks sync.Map
+
+// orgMemoryImage is snapDir's memory-ranges as orgID's own inode: a reflink (FICLONE) made once per org
+// per template on this host, beside the template, and removed with it (a re-bake or an eviction removes
+// the template's directory). The page cache is per inode, so clones of one org share the image's
+// physical pages and clones of two orgs never do: a mapped restore gives one tenant no page another
+// tenant's guest reads (a Flush+Reload or KSM-style channel), as the copy never did. The reflink shares
+// the disk blocks, so it costs no disk. On a file system without reflink it fails, and the restore copies.
+var orgMemoryImage = func(snapDir, orgID string) (string, error) {
+	if !validOrgID.MatchString(orgID) {
+		return "", fmt.Errorf("org id %q", orgID)
+	}
+	dst := filepath.Join(snapDir, orgImagePrefix+orgID)
+	mu, _ := orgImageLocks.LoadOrStore(dst, &sync.Mutex{})
+	mu.(*sync.Mutex).Lock()
+	defer mu.(*sync.Mutex).Unlock()
+	srcPath := filepath.Join(snapDir, "memory-ranges")
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return "", err
+	}
+	defer src.Close()
+	sfi, err := src.Stat()
+	if err != nil {
+		return "", err
+	}
+	// An image made from this template already (same size, newer than the template's): use it.
+	if fi, err := os.Lstat(dst); err == nil && fi.Mode().IsRegular() && fi.Size() == sfi.Size() && !fi.ModTime().Before(sfi.ModTime()) {
+		return dst, nil
+	}
+	tmp := fmt.Sprintf("%s.tmp-%d", dst, os.Getpid())
+	_ = os.Remove(tmp)
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, sfi.Mode().Perm())
+	if err != nil {
+		return "", err
+	}
+	if err := unix.IoctlFileClone(int(out.Fd()), int(src.Fd())); err != nil {
+		out.Close()
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("reflink: %w", err)
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return dst, nil
+}
+
+// restoreMmapImage decides, before restoreCloneFrom links the clone's memory-ranges, what it links to
+// and why a mapped restore is off: the template's own image (and a reason) unless this host maps
+// restores, the image is a template's, CH can, and the org has (or now gets) its own image.
+func restoreMmapImage(img cloneImage) (target, blocked string) {
+	target = filepath.Join(img.snapDir, "memory-ranges")
+	if _, on := restoreMmapWanted(); !on {
+		return target, ""
+	}
+	switch {
+	case !isTemplateSnapDirFn(img.snapDir):
+		return target, "off(not a template clone)"
+	case !chHasRestoreMmap():
+		return target, "off(ch cannot)"
+	case img.orgID == "":
+		return target, "off(no org)"
+	}
+	p, err := orgMemoryImage(img.snapDir, img.orgID)
+	if err != nil {
+		return target, "off(org image: " + err.Error() + ")"
+	}
+	return p, ""
+}
+
+// restoreMmapPrepare leaves the marker in jailDir/snapName when the host asks for it and nothing
+// blocked it (restoreMmapImage's reason, or a restore that records the template's wake-up list),
 // and removes an earlier session's otherwise. Never fails the restore; logs its decision.
-func restoreMmapPrepare(sandboxID, jailDir, snapName string, recording bool) {
+func restoreMmapPrepare(sandboxID, jailDir, snapName, blocked string, recording bool) {
 	content, on := restoreMmapWanted()
 	snap, err := openJailDir(jailDir, snapName)
 	if err != nil {
@@ -74,8 +167,8 @@ func restoreMmapPrepare(sandboxID, jailDir, snapName string, recording bool) {
 		why = "on(populate)"
 	}
 	switch {
-	case !chHasRestoreMmap():
-		why = "off(ch cannot)"
+	case blocked != "":
+		why = blocked
 	case recording:
 		why = "off(recording the wake-up list)"
 	default:

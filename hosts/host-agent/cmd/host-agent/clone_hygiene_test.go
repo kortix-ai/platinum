@@ -305,11 +305,11 @@ func TestStartCloneHygieneReportsANativeAgentOnlyWhenItAnswered(t *testing.T) {
 	// every other path (restoreClone, forks) restores with fastNet false (and no
 	// CPU headroom, restore_cpu_headroom.go, and no burst, cpu_burst.go).
 	if !strings.Contains(funcBody(t, readSource(t, "snapshot.go"), "func restoreClone("),
-		"return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false, 0, false, false, 0)") {
+		"return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false, 0, false, false, 0, \"\")") {
 		t.Fatal("restoreClone must restore without fastNet")
 	}
-	if !strings.Contains(readSource(t, "main.go"), "restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine)") {
-		t.Fatal("restore_clone must pass the payload's fastNet, cpuHeadroom, execPriority, cpuMax, holesNative, deferChores and hotRefine and nothing else")
+	if !strings.Contains(readSource(t, "main.go"), "restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine, p.OrgID)") {
+		t.Fatal("restore_clone must pass the payload's fastNet, cpuHeadroom, execPriority, cpuMax, holesNative, deferChores, hotRefine and orgId and nothing else")
 	}
 }
 
