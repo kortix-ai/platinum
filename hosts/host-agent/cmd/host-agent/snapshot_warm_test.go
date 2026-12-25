@@ -44,7 +44,12 @@ func newWarmRig(t *testing.T) *warmRig {
 	usedIPs, templateIPClaims, stopClaims = map[int]bool{}, map[int]bool{}, map[int]map[string]struct{}{}
 	ipMu.Unlock()
 	oldQuiesce := warmQuiesceWait
+	// A capture skips a nearly full data disk: the rig's disk is half used,
+	// whatever the machine's temp filesystem holds.
+	oldDisk, oldHold := dataDiskUsage, warmBeforeHold
+	dataDiskUsage = func() (int, bool) { return 50, true }
 	t.Cleanup(func() {
+		dataDiskUsage, warmBeforeHold = oldDisk, oldHold
 		dataRoot, warmOps = oldRoot, oldOps
 		snapshotWarmCapture.Store(oldFlag)
 		warmRestoreWait, warmRestoreFn, warmQuiesceWait = oldWait, oldRestore, oldQuiesce
@@ -211,7 +216,7 @@ func copyFile(src, dst string) error {
 }
 
 func (r *warmRig) capture() (string, error) {
-	return runWarmCapture(context.Background(), r.snapDir, "/k/vmlinux")
+	return runWarmCapture(context.Background(), r.snapDir, "/k/vmlinux", 0)
 }
 
 func TestWarmCaptureBootsTheSnapshotsDiskFreezesPausesSnapshotsAndPublishes(t *testing.T) {
@@ -743,7 +748,7 @@ func TestSnapshotDeleteCancelsARunningCaptureAndNothingComesBack(t *testing.T) {
 	r := newWarmRig(t)
 	snapshotWarmCapture.Store(true)
 	r.ready = make(chan struct{})
-	startWarmCapture(r.src, r.snap)
+	startWarmCapture(r.src, r.snap, 0)
 	deadline := time.Now().Add(5 * time.Second)
 	for !strings.Contains(r.steps(), "ready") {
 		if time.Now().After(deadline) {
@@ -778,7 +783,7 @@ func TestSnapshotDeleteCancelsARunningCaptureAndNothingComesBack(t *testing.T) {
 	}
 	// A capture or a warm restore asked for while it is being removed is refused.
 	done = quiesceWarm(r.snapDir)
-	startWarmCapture(r.src, r.snap)
+	startWarmCapture(r.src, r.snap, 0)
 	warmMu.Lock()
 	queued := warmRuns[r.snapDir] != nil
 	warmMu.Unlock()
