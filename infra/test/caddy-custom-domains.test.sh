@@ -110,12 +110,48 @@ main; CADDY=false run
 mkdir -p "$T/bin"; printf '#!/bin/sh\n[ "$1" = reload ] && exit 1\nexit 0\n' > "$T/bin/systemctl"; chmod +x "$T/bin/systemctl"
 main; PATH="$T/bin:$PATH" NO_RELOAD=0 run
 [ $RC -eq 1 ] && untouched && pass "a reload that fails is restored byte for byte" || fail "reload: exit $RC $OUT"
+
+# An upgrade: a site from an earlier version is there. Its undo brings that one back.
+older() { main; mkdir -p "$T/conf.d"; printf '# an earlier version\nhttps:// {\n\trespond "earlier"\n}\n' > "$T/conf.d/custom-domains.caddy"; cp "$T/conf.d/custom-domains.caddy" "$T/oldsite"; }
+as_before() { cmp -s "$T/before" "$T/Caddyfile" && cmp -s "$T/oldsite" "$T/conf.d/custom-domains.caddy"; }
+no_backups() { [ -z "$(ls "$T"/Caddyfile.before-* "$T"/conf.d/*.before-* 2>/dev/null)" ]; }
+undo() { echo "$OUT" | sed -n 's/^  To undo: \(.*\) && systemctl reload caddy$/\1/p' > "$T/undo"; [ -s "$T/undo" ] && bash -e "$T/undo"; }
+older; run
+[ $RC -eq 0 ] && ! as_before && undo && as_before && pass "the undo it prints after an upgrade brings back both files as they were" || fail "undo, upgrade: exit $RC $OUT"
+rm -f "$T"/Caddyfile.before-*
+main; run
+[ $RC -eq 0 ] && undo && untouched && pass "the undo it prints after a first install removes the site" || fail "undo, first install: exit $RC $OUT"
+rm -f "$T"/Caddyfile.before-*
+older; CADDY=false run
+[ $RC -eq 1 ] && as_before && no_backups && pass "an upgrade that does not validate leaves the earlier site, and no backups" || fail "upgrade, invalid: exit $RC $OUT"
+
+# A write that fails half way. This cat stops after 40 bytes into the file $FAIL_AT names: once, or every time.
+mkdir -p "$T/cat"; cat > "$T/cat/cat" <<S
+#!/bin/sh
+if [ /dev/stdout -ef "\$FAIL_AT" ] && { [ "\$FAIL" = always ] || [ ! -e "$T/failed" ]; }; then : > "$T/failed"; $(command -v cat) "\$@" | head -c 40; exit 1; fi
+exec $(command -v cat) "\$@"
+S
+chmod +x "$T/cat/cat"
+torn() { rm -f "$T/failed"; PATH="$T/cat:$PATH" FAIL_AT="$T/$1" FAIL=$2 run; [ -e "$T/failed" ]; }
+for at in Caddyfile conf.d/custom-domains.caddy; do
+  older; torn $at once && [ $RC -eq 1 ] && as_before && no_backups && echo "$OUT" | grep -q 'restored, nothing changed' \
+    && pass "a write that fails half way into $at puts both files back" || fail "torn $at: exit $RC $OUT"
+done
+main; torn conf.d/custom-domains.caddy once; [ -e "$T/failed" ] && [ $RC -eq 1 ] && untouched && no_backups && pass "and on a first install leaves no site" || fail "torn, first install: exit $RC $OUT"
+older; torn conf.d/custom-domains.caddy always; echo "$OUT" | sed -n 's/^  \(cp .*\)/\1/p' > "$T/undo"
+[ $RC -eq 1 ] && echo "$OUT" | grep -q 'COULD NOT RESTORE' && [ -s "$T/undo" ] && bash -e "$T/undo" && as_before && pass "when it cannot put them back it says so, and how, from backups it leaves" || fail "torn for good: exit $RC $OUT"
+rm -f "$T"/Caddyfile.before-*
+# Stopped from outside while Caddy judges the result.
+printf '#!/bin/sh\nkill -TERM $PPID\nexec sleep 1\n' > "$T/bin/stop"; chmod +x "$T/bin/stop"
+older; OUT=$(CADDY="exec $T/bin/stop" bash "$I" "$T/Caddyfile" "$T/conf.d" 2>&1); RC=$?
+[ $RC -ne 0 ] && as_before && no_backups && pass "stopped half way, it puts both files back (exit $RC)" || fail "stopped: exit $RC $OUT"
+
 rm "$T/Caddyfile"; run; [ $RC -eq 2 ] && pass "no Caddyfile: says so" || fail "no file: exit $RC $OUT"
 
-EXPECTED_PASSES=22
+EXPECTED_PASSES=30
 if ! docker image inspect caddy:2 >/dev/null 2>&1 && ! docker pull -q caddy:2 >/dev/null 2>&1; then echo "  SKIP live claims: no docker caddy:2"
 else
-  EXPECTED_PASSES=31
+  EXPECTED_PASSES=39
   export CADDY="docker run --rm -v $T:$T caddy:2 caddy"
   main "local_certs
 	admin off
