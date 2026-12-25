@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import checks_db_stall_overflow as m
-from core import Fail
+from core import Fail, Skip
 
 
 class FakeApi:
@@ -108,11 +108,26 @@ class StallOverflowSwitch(unittest.TestCase):
         self.assertFalse([c for c in api.calls if c[0] in ("PUT", "DELETE")])
         self.assertTrue(api.stored)
 
-    def test_without_the_operator_key_it_fails_and_sends_nothing(self):
+    def test_a_target_that_configures_no_key_skips_and_sends_nothing(self):
         api = FakeApi()
-        with self.assertRaises(Fail):
+        with self.assertRaises(Skip):
             m.stall_overflow_switch(ctx_for(self, api, admin=False))
         self.assertEqual(api.calls, [])
+
+    def test_a_configured_key_that_is_missing_or_empty_fails(self):
+        for content in (None, ""):
+            api = FakeApi()
+            ctx = ctx_for(self, api, admin=False)
+            if content is None:
+                ctx.t.meta["admin_key_file"] = os.path.join(tempfile.gettempdir(), "no-such-giga-key-file")
+            else:
+                f = tempfile.NamedTemporaryFile("w", delete=False)
+                f.close()
+                self.addCleanup(os.unlink, f.name)
+                ctx.t.meta["admin_key_file"] = f.name
+            with self.assertRaises(Fail):
+                m.stall_overflow_switch(ctx)
+            self.assertEqual(api.calls, [])
 
     def test_a_refused_restore_is_retried(self):
         api = FakeApi()

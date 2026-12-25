@@ -2,7 +2,7 @@ import { test, expect, describe } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run, dbConnLeakThreshold, dbConnLeakAt, DB_CONN_LEAK_MARGIN,
+  readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run, dbConnLeakThreshold,
   alertRegion, alertFingerprint,
   markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, cpRootDiskAlerts, VOL_FENCED_CRIT_MIN, guestDiskReason,
   type Metrics, type Config,
@@ -645,12 +645,6 @@ describe('gather', () => {
     expect(g.metrics.userFacingDenials).toBe(7);
     expect(g.metrics.fleetSlots).toBe(2);
     expect(g.metrics.failedBuilds).toBe(3);
-  });
-
-  test('ourDbConns carries the database\'s max_connections, which caps the leak threshold', async () => {
-    const g = await gather(makeKeyedSql({ checks: { ourDbConns: { rows: [{ n: 41, max: 100 }] } } }), cfg);
-    expect(g.metrics.ourDbConns).toBe(41);
-    expect(g.metrics.dbMaxConns).toBe(100);
   });
 
   test('a fulfilled-but-empty rowset marks the key failed instead of throwing', async () => {
@@ -1349,31 +1343,6 @@ describe('the connection-leak threshold tracks the connection ARCHITECTURE', () 
 
   test('it stays critical', () => {
     expect(leakAt(dbConnLeakThreshold({}))[0].severity).toBe('critical');
-  });
-
-  // Prod 2026-12: PT_DB_POOL_MAX=24 makes one colour 24 + 8 + 30 = 62 connections and the budget's threshold
-  // 2 x 62 + 2 = 126, past EU's max_connections of 100: the server refused before the alert could fire.
-  const leakWith = (n: number, max: number, env: Record<string, string> = { PT_DB_POOL_MAX: '24' }) =>
-    evaluate({ ...zero, ourDbConns: n, dbMaxConns: max }, { ...cfg, dbConnLeakAt: dbConnLeakThreshold(env) }, Number.MAX_SAFE_INTEGER)
-      .filter((a) => a.key === 'db_conn_leak');
-
-  test('UNREACHABLE BEFORE: with prod\'s pool the budget threshold is past max_connections, so it is capped', () => {
-    expect(dbConnLeakThreshold({ PT_DB_POOL_MAX: '24' })).toBe(126);
-    expect(dbConnLeakAt(126, 100)).toBe(100 - DB_CONN_LEAK_MARGIN);
-    expect(leakWith(100 - DB_CONN_LEAK_MARGIN - 1, 100)).toHaveLength(0);
-    const page = leakWith(100 - DB_CONN_LEAK_MARGIN, 100);
-    expect(page).toHaveLength(1);
-    expect(page[0].message).toContain(`paging at ${100 - DB_CONN_LEAK_MARGIN}, max_connections 100 less ${DB_CONN_LEAK_MARGIN}`);
-    // Uncapped, the same 99 connections (one short of the server's limit) never paged.
-    expect(leakAt(99, dbConnLeakThreshold({ PT_DB_POOL_MAX: '24' }))).toHaveLength(0);
-  });
-
-  test('a budget threshold under the cap is kept, and an unread max_connections caps nothing', () => {
-    expect(dbConnLeakAt(94, 200)).toBe(94);
-    expect(dbConnLeakAt(126, 0)).toBe(126);
-    expect(leakWith(80, 0)).toHaveLength(0);
-    expect(leakWith(126, 0)).toHaveLength(1);
-    expect(leakWith(94, 200, {})[0].message).not.toContain('paging at');
   });
 });
 

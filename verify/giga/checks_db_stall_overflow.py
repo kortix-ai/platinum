@@ -6,8 +6,12 @@ default) and the process's own platinum_db_stall_overflow_enabled and platinum_d
 /metrics: the gauge must match the switch within one config refresh, and the cap must be 4. Off production,
 it then turns the switch on (the undo is made before the PUT and runs pass or fail), waits for the gauge to say
 1, sends a burst of request reads that must all answer 200, puts the switch back (three tries, backing off) and waits
-for the gauge to follow. On production it never changes the switch. Without the operator key it fails: nothing it
-asserts can be read without it, and a burst of reads would pass on an API that has no switch at all.
+for the gauge to follow. On production it never changes the switch.
+
+The operator key: where the target configures one (meta.admin_key_file: the lane and lane-ns, where the pre-prod gate
+and the PR dynamic runs take it, and dev), a missing or empty key file FAILS: nothing it asserts can be read without
+it, and request reads alone pass on an API with no switch. Where no key is configured (bench, staging, prod in the
+bench's live targets.json, 2026-12-25), it Skips: those targets were never meant to read operator config.
 
 A real stall is not induced here: it is per connection and provider-side, and blocking the lane's request pool
 would stall every concurrent check. apps/api/src/db/acquireDeadline.overflow.int.test.ts blocks a real
@@ -20,7 +24,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from core import Fail, check
+from core import Fail, Skip, check
 
 KEY = "db.stall_overflow"
 CAP = 4              # STALL_OVERFLOW_DB_MAX (apps/api/src/db/poolSize.ts)
@@ -30,11 +34,19 @@ RESTORE_TRIES = 3
 
 
 def _admin(ctx):
+    """The target's operator key; None where the target configures none; Fail where it does and the file is gone."""
     p = ctx.t.meta.get("admin_key_file")
-    if not p or not os.path.exists(os.path.expanduser(p)):
+    if not p:
         return None
-    with open(os.path.expanduser(p)) as f:
-        return f.read().strip() or None
+    path = os.path.expanduser(p)
+    key = None
+    if os.path.exists(path):
+        with open(path) as f:
+            key = f.read().strip() or None
+    if not key:
+        raise Fail("meta.admin_key_file is configured for this target but the file is missing or empty: the switch, "
+                   "its gauge and its cap cannot be read, and request reads alone pass on an API without the switch")
+    return key
 
 
 def _as(admin):
@@ -104,8 +116,8 @@ def stall_overflow_switch(ctx):
     connections; with it on (off production), request reads all answer, and it goes back as it was."""
     admin = _admin(ctx)
     if not admin:
-        raise Fail("no operator credential for this target (meta.admin_key_file): the switch, its gauge and its cap "
-                   "cannot be read, and request reads alone pass on an API without the switch")
+        raise Skip("this target configures no operator key (meta.admin_key_file); the switch is checked on the lane, "
+                   "lane-ns and dev, which have one")
     row = _config_row(ctx, admin)
     if row.get("type") != "boolean" or row.get("default") is not False:
         raise Fail(f"{KEY}: type {row.get('type')!r}, default {row.get('default')!r}; wanted a boolean, off by default")

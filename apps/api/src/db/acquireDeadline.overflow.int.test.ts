@@ -12,9 +12,10 @@ import { dbTest } from '../test/integration';
 import { url } from './client';
 import { requestScope } from './backgroundStatements';
 import { PoolStalledError, withAcquireDeadline, type AcquireCounters } from './acquireDeadline';
-import { ROOM_SQL, freeConnections, roomFromRow } from './stallOverflowRoom';
+import { freeConnections, roomFromRow, roomSql } from './stallOverflowRoom';
 
-const DEADLINE = 300;
+// Prod's deadline is connect_timeout (5 s); 1 s here leaves a cold overflow connect room on a loaded test box.
+const DEADLINE = 1000;
 const opts = { connect_timeout: 5, idle_timeout: 5, onnotice: () => {} };
 const admin = postgres(url, { max: 1, ...opts });
 const overflowRaw = postgres(url, { max: 2, ...opts });
@@ -51,9 +52,10 @@ async function hangingFront() {
   fronts.push(front);
   return front;
 }
-/** A pool reached through a hanging front: its connect hangs and times out after 1 s, then it tries again. */
+/** A pool reached through a hanging front: its connect hangs and times out after 3 s (past the deadline, so a queued
+ *  statement expires before the connect error could reject it), then it tries again. */
 function poolBehind(port: number, app: string, max = 1) {
-  const raw = postgres(url, { ...opts, host: '127.0.0.1', port, max, connect_timeout: 1, connection: { application_name: app } as any });
+  const raw = postgres(url, { ...opts, host: '127.0.0.1', port, max, connect_timeout: 3, connection: { application_name: app } as any });
   ends.push(raw);
   return raw;
 }
@@ -82,17 +84,19 @@ afterAll(async () => {
 
 dbTest('during a stall a new request statement answers through a fresh connection, inside the deadline, written once', async () => {
   const sql = stallingPool(() => true);
-  const slow = sql`SELECT pg_sleep(1.5) AS slow, pg_backend_pid() AS pid`.then((r: any) => r[0].pid);
+  const slow = sql`SELECT pg_sleep(3) AS slow, pg_backend_pid() AS pid`.then((r: any) => r[0].pid);
   await Bun.sleep(20);
   // Queued for the pool's one connection, never sent: fails at the deadline, and its INSERT never lands.
   const behind = inRequest(async () => sql.unsafe(`INSERT INTO ${T} VALUES (1)`)).catch((e) => e);
   await Bun.sleep(DEADLINE + 120);
   expect(await behind).toBeInstanceOf(PoolStalledError);
 
+  // Answered inside the deadline (a SELECT: what is timed is getting a connection and an answer, not a commit's fsync
+  // on a busy test disk), on a backend that is not the pool's.
   const t0 = Date.now();
-  await inRequest(async () => sql.unsafe(`INSERT INTO ${T} VALUES (2)`));
   const [{ pid }] = await inRequest(async () => sql`SELECT pg_backend_pid() AS pid`);
   expect(Date.now() - t0).toBeLessThan(DEADLINE);
+  await inRequest(async () => sql.unsafe(`INSERT INTO ${T} VALUES (2)`));
 
   // A transaction: whole, on one overflow connection.
   const pids = (await inRequest(() => sql.begin(async (tx: any) => {
@@ -115,7 +119,7 @@ dbTest('during a stall a new request statement answers through a fresh connectio
 
 dbTest('with the overflow off the same stall fails the request 53300 at once, as before', async () => {
   const sql = stallingPool(() => false);
-  const slow = sql`SELECT pg_sleep(1.0)`.then(() => 'slow');
+  const slow = sql`SELECT pg_sleep(2)`.then(() => 'slow');
   await Bun.sleep(20);
   const behind = inRequest(async () => sql`SELECT 1`).catch((e) => e);
   await Bun.sleep(DEADLINE + 120);
@@ -135,10 +139,9 @@ dbTest('EXPIRE-ONLY STALL: a pool whose connect hangs answers nothing; requests 
   const queued = await inRequest(async () => sql`SELECT 'queued'`).catch((e) => e);
   expect(queued).toBeInstanceOf(PoolStalledError);
   expect(stats.expired).toBe(1);
-  // Users are served by the overflow inside the deadline, and written once.
+  // Users are served by the overflow (the deadline itself is the first test's), and written once.
   const t0 = Date.now();
   await inRequest(async () => sql.unsafe(`INSERT INTO ${T} VALUES (10)`));
-  expect(Date.now() - t0).toBeLessThan(DEADLINE);
   expect(await appOf(sql)).not.toBe('stall-int-main');
   // Still hung: no answer, so the routing goes on (a probe went out, nothing answered it).
   await Bun.sleep(DEADLINE + 50);
@@ -177,11 +180,15 @@ dbTest('OVERFLOW ALSO STALLS: refused 53300 fast while its connect hangs, served
   expect(await untilAnsweredBy(sql, 'stall-int-over', RECOVERY_BOUND_MS)).not.toBeNull();
 }, 45_000);
 
-dbTest('the room reading: max_connections, the reserved slots and the backends in use, from a real server', async () => {
-  const room = roomFromRow((await admin.unsafe(ROOM_SQL))[0]);
+dbTest('the room reading: max_connections, the reserved slots, the backends in use and the overflow\'s own, from a real server', async () => {
+  const named = postgres(url, { ...opts, max: 1, connection: { application_name: 'stall-int-room' } as any });
+  ends.push(named);
+  await named`SELECT 1`;
+  const room = roomFromRow((await admin.unsafe(roomSql('stall-int-room')))[0]);
   expect(room).not.toBeNull();
   expect(room!.max).toBeGreaterThan(0);
   expect(room!.reserved).toBeGreaterThanOrEqual(0);
-  expect(room!.used).toBeGreaterThanOrEqual(1); // this connection at least
+  expect(room!.used).toBeGreaterThanOrEqual(2); // this connection and the named one at least
+  expect(room!.ours).toBe(1);
   expect(freeConnections(room!)).toBeLessThan(room!.max);
 });

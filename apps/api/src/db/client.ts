@@ -6,7 +6,7 @@ import * as schema from './schema';
 import { ADMIN_READ_DB_MAX, BACKGROUND_DB_MAX, BILLING_READ_DB_MAX, CATALOG_DB_MAX, LIVE_POLL_DB_MAX, PREWARM_READ_DB_MAX, RETENTION_DB_MAX, publishRequestPoolMax, requestLifetimeS, SPEND_GUARD_DB_MAX, STATUS_DB_MAX, SWEEP_DB_MAX, USAGE_READ_DB_MAX, VOL_LOOP_DB_MAX, controlPlaneFixedDbMax } from './poolSize';
 import { laneRouted, setBackgroundLane, warmRequestPool, withStatementDeadline } from './lane';
 import { STALL_OVERFLOW_DB_MAX, acquireMetricsLines, overflowAcquireStats, withAcquireDeadline } from './acquireDeadline';
-import { createRoomGate, roomFromRow, ROOM_SQL, type DbRoom } from './stallOverflowRoom';
+import { createRoomGate, roomFromRow, roomSql, type DbRoom } from './stallOverflowRoom';
 import { withReadOnlyRetry } from './readOnlyRetry';
 import { inRequestScope, withBackgroundWatch } from './backgroundStatements';
 import { egressOption, poolLabel } from './egressMeter';
@@ -354,9 +354,10 @@ export function syncStallOverflow(on: boolean): void {
   if (on !== stallOverflowOn) console.log(`[db] stall overflow ${on ? 'ON' : 'OFF'}: request statements during a request-pool stall ${on ? `go to up to ${STALL_OVERFLOW_DB_MAX} fresh connections when the database has the room` : 'fail 53300'}`);
   stallOverflowOn = on;
 }
-/** Who reads the database's free connections: status.ts, running ROOM_SQL on the status page's own client. */
+const stallOverflowApp = `platinum-cp-overflow-${process.pid}`;
+/** Who reads the database's free connections: status.ts, running roomSql on the status page's own client. */
 export function setStallOverflowRoomReader(readRow: (roomSql: string) => Promise<unknown>): void {
-  roomReader = async () => roomFromRow(await readRow(ROOM_SQL));
+  roomReader = async () => roomFromRow(await readRow(roomSql(stallOverflowApp)));
 }
 export function stallOverflowEnabled(): boolean { return stallOverflowOn; }
 /** /metrics: the overflow switch as this process applied it, its cap, and the acquire counters. */
@@ -364,7 +365,7 @@ export function stallOverflowMetricsLines(): string[] { return acquireMetricsLin
 function stallOverflowClient(): ReturnType<typeof postgres> | null {
   if (!stallOverflowOn || !overflowRoom.allow()) return null;
   if (!stallOverflowSql) {
-    const name = `platinum-cp-overflow-${process.pid}`;
+    const name = stallOverflowApp;
     stallOverflowSql = withAcquireDeadline(postgres(url, {
       ...baseOpts,
       ...egressOption('overflow'),
