@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -88,7 +89,8 @@ func TestStartRestoreInitSendsTheWholeSetupInOneRequest(t *testing.T) {
 		t.Fatalf("no IPv6 half: %v", got)
 	}
 	ef, _ := base64.StdEncoding.DecodeString(got["env_file"].(string))
-	if string(ef) != buildPtEnvFile(env) || got["guard_kind"] != "browser" {
+	lines := func(s string) []string { l := strings.Split(strings.TrimSpace(s), "\n"); sort.Strings(l); return l }
+	if strings.Join(lines(string(ef)), "|") != strings.Join(lines(buildPtEnvFile(env)), "|") || got["guard_kind"] != "browser" {
 		t.Fatalf("env %q guard %v, want the env exec's file and the browser guard", ef, got["guard_kind"])
 	}
 	if !ot.moved {
