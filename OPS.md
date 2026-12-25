@@ -229,6 +229,8 @@ and no minted credential.
 | `PT_ORG_MAX_TEMPLATES` | 10 | per-org template quota (non-admin) |
 | `PT_ORG_MAX_TEMPLATE_MB` | 8192 | per-org template size cap |
 | `PT_SBX_DOMAIN` | unset | wildcard for preview URLs (`*.sbx.<dom>`) |
+| `PT_SITE_ORIGINS` | `https://platinum.dev,https://www.platinum.dev` when `PT_PRODUCTION=1` | comma-separated origins the public site may call the API from in a browser. Replaces the hosted default on a self-host (`https://pt.example.com`). Never a wildcard — an origin here can read authenticated cross-origin responses. |
+| `PT_DASHBOARD_ORIGINS` | unset | additional dashboard/preview origins for CORS (comma-separated, verbatim match). |
 | `PT_SIGNUP_MODE` | open | open / allowlist / invite-only / closed |
 | `PT_SIGNUP_ALLOW` | empty | comma-sep emails/domains when mode=allowlist |
 | `SNAPSHOT_SIGNING_SEED_B64` | required for signed snapshots | Ed25519 seed |
