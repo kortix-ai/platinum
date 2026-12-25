@@ -4,6 +4,8 @@
 //
 // Run: cd apps/api && bun test ./src/hotPause.test.ts
 import { afterEach, expect, test } from 'bun:test';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import {
   __setConfigValueForTest, hotPauseSecondsFor, patchOrgOverride, validateOrgOverrides,
   HOT_PAUSE_MAX_S, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY,
@@ -16,11 +18,14 @@ afterEach(() => {
   __setConfigValueForTest(K.HOT_PAUSE, undefined);
 });
 
-test('off for every org unless granted; the flag is a kill switch that defaults on', () => {
-  expect(REGISTRY[K.HOT_PAUSE]?.default).toBe(true);
+test('off for every org unless the flag is on and the org granted; the flag defaults off', () => {
+  expect(REGISTRY[K.HOT_PAUSE]?.default).toBe(false);
   expect(hotPauseSecondsFor('org_a')).toBe(0);
   expect(hotPauseSecondsFor(null)).toBe(0);
   __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { hotPause: 30 }, org_b: { inflight: 5 } });
+  // The grant alone, the flag at its default: off.
+  expect(hotPauseSecondsFor('org_a')).toBe(0);
+  __setConfigValueForTest(K.HOT_PAUSE, true);
   expect(hotPauseSecondsFor('org_a')).toBe(30);
   expect(hotPauseSecondsFor('org_b')).toBe(0);
   __setConfigValueForTest(K.HOT_PAUSE, false);
@@ -29,6 +34,7 @@ test('off for every org unless granted; the flag is a kill switch that defaults 
 
 test('a stored window is read bounded: 0 is off, above the maximum is the maximum', () => {
   expect(HOT_PAUSE_MAX_S).toBe(60);
+  __setConfigValueForTest(K.HOT_PAUSE, true);
   __setConfigValueForTest(K.ORG_OVERRIDES, { z: { hotPause: 0 }, big: { hotPause: 3600 }, one: { hotPause: 1 } });
   expect(hotPauseSecondsFor('z')).toBe(0);
   expect(hotPauseSecondsFor('big')).toBe(60);
@@ -89,4 +95,28 @@ test('a hot resume is a memory restore marked hot_resume; no other start says so
   expect(restoreFieldsFromRecord(lastStartRecord(plain!, 'cmd_t', new Date(2000)), 1000)).toEqual({ restore: 'memory', ram_restored: true });
   // A disk-only start never claims to be hot, whatever it says.
   expect(startRestoreFromResult({ restore: 'disk_only', hotPause: true })).toEqual({ restore: 'disk_only', ramRestored: false });
+});
+
+// Only the public /pause asks for a hot pause. Every stop the control plane makes on its own (idle and
+// auto-stop, budgets, heals, browser expiry and persist, cluster moves) and /stop keep today's full stop, so
+// a box the user did not pause is never left with its memory only in a paused VM.
+test('only POST /v1/sandboxes/:id/pause sends the hot pause hint', () => {
+  const root = import.meta.dir;
+  const files: string[] = [];
+  const walk = (d: string) => {
+    for (const n of readdirSync(d)) {
+      const f = join(d, n);
+      if (statSync(f).isDirectory()) { if (n !== 'node_modules') walk(f); }
+      else if (f.endsWith('.ts') && !f.endsWith('.test.ts')) files.push(f);
+    }
+  };
+  walk(root);
+  const senders = files.filter((f) => /hints:\s*\{[^}]*hotPauseS/.test(readFileSync(f, 'utf8'))).map((f) => relative(root, f));
+  expect(senders).toEqual(['api/sandboxes.ts']);
+  const src = readFileSync(join(root, 'api/sandboxes.ts'), 'utf8');
+  const uses = [...src.matchAll(/hints:\s*\{[^}]*hotPauseS/g)].map((m) => m.index!);
+  expect(uses.length).toBe(1);
+  const route = src.lastIndexOf(".post('/:id/pause'", uses[0]);
+  expect(route).toBeGreaterThan(0);
+  expect(src.slice(route + 1, uses[0]).includes('\n  .post(')).toBe(false);
 });

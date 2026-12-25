@@ -5158,11 +5158,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// fresh TAP. The policy this start replays goes onto the TAP it kept
 		// before the guest runs. A VM that is not hot-paused here (any more)
 		// starts as below.
-		var hotEgress func() error
-		if p.Egress != nil {
-			hotEgress = func() error { return hotApplyEgress(p.SandboxID, *p.Egress) }
-		}
-		if ip, ok := hotResume(p.SandboxID, hotEgress); ok {
+		if ip, ok := hotResume(p.SandboxID, hotStartEgress(p.SandboxID, p.Egress)); ok {
 			result = map[string]any{"restore": "memory", "ramRestored": true, "hotPause": true}
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 			break

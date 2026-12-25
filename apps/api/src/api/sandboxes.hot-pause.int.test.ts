@@ -134,6 +134,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   if (!pg) return;
+  __setConfigValueForTest(K.HOT_PAUSE, true);
   __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: { hotPause: 30 } });
   await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
   await pg`DELETE FROM host_recent_reservations WHERE host_id = ${hostId}`;
@@ -171,7 +172,13 @@ describe('who gets a hot pause', () => {
     await userApp.request(`/v1/sandboxes/${d}/pause`, { method: 'POST' });
     expect((await claim(d, 'sandbox.stop')).payload).not.toHaveProperty('hotPauseSec');
 
+    // The grant with the flag at its default (off): no hot pause either.
     __setConfigValueForTest(K.HOT_PAUSE, undefined);
+    const f = await runningBox();
+    await userApp.request(`/v1/sandboxes/${f}/pause`, { method: 'POST' });
+    expect((await claim(f, 'sandbox.stop')).payload).not.toHaveProperty('hotPauseSec');
+
+    __setConfigValueForTest(K.HOT_PAUSE, true);
     __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
     const e = await runningBox();
     await userApp.request(`/v1/sandboxes/${e}/pause`, { method: 'POST' });

@@ -2,8 +2,9 @@
 // seconds instead of writing a memory image and stopping it.
 //
 // The grant is limits.org_overrides[org].hotPause (whole seconds, at most
-// HOT_PAUSE_MAX_S = 60), behind the kill switch flags.hot_pause; nothing changes
-// for any other org. The host side is hosts/host-agent hot_pause.go.
+// HOT_PAUSE_MAX_S = 60), behind flags.hot_pause (off by default: both are
+// needed); nothing changes for any other org. The host side is hosts/host-agent
+// hot_pause.go.
 //
 // ── the lifecycle ──────────────────────────────────────────────────────────
 //
@@ -58,6 +59,16 @@
 //
 // An archive, a migration, a resize or a restore of the stopped box books its
 // own capacity while the hold still counts, until its completion drops it.
+//
+// ── what a granted org takes on ────────────────────────────────────────────
+//
+// Until its window ends (60 s at most, the grant's value) the memory is only
+// in the paused VM. A host reboot, or that VM's hypervisor dying, inside the
+// window loses it: the disk is kept and the next start cold-boots it
+// (memory_saved false), where today's pause has the memory on disk at once. An
+// agent restart keeps it (the paused VM is adopted with what is left of its
+// window). The /pause answer says so: memory_saved null, memory_in_place true,
+// hot_pause_until.
 //
 // ── billing ────────────────────────────────────────────────────────────────
 //
