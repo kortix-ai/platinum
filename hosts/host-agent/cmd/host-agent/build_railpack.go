@@ -4,10 +4,10 @@ package main
 //
 // The control plane says "builder": "railpack" for an app's build that names no
 // Dockerfile, on a host that says it can (railpackCapability). A Dockerfile in
-// the source goes first. Without one Railpack builds it, or the build is refused
-// with what Railpack would have left out of it (railpackRefusal). nixpacks never
-// builds it instead, neither for a source Railpack does not take nor after a
-// build that failed: it plans plain template builds from git, and only those.
+// the source goes first. Without one Railpack builds it, in the language it picks,
+// or the build is refused for the nixpacks settings it has (railpackRefusal).
+// nixpacks never builds it instead, neither for a source Railpack does not take nor
+// after a build that failed: it plans plain template builds from git, and only those.
 //
 // Railpack plans in Go but builds only on BuildKit. Each build gets its own:
 //
@@ -113,78 +113,46 @@ func railpackCapability() int {
 	return railpackWireVersion
 }
 
-// railpackLanguages are the files that say what an app is written in. Railpack
-// builds one language: the first of its own list that it finds.
-var railpackLanguages = []struct {
-	name  string
-	files []string
-}{
-	{"Node", []string{"package.json"}},
-	{"Python", []string{"requirements.txt", "pyproject.toml", "Pipfile", "setup.py", "environment.yml"}},
-	{"Go", []string{"go.mod", "go.work"}},
-	{"Java", []string{"pom.xml", "build.gradle", "build.gradle.kts"}},
-	{"PHP", []string{"composer.json", "index.php"}},
-	{"Ruby", []string{"Gemfile"}},
-	{"Rust", []string{"Cargo.toml"}},
-	{"Elixir", []string{"mix.exs"}},
-	{"Deno", []string{"deno.json", "deno.jsonc"}},
-}
-
-var procfileRelease = regexp.MustCompile(`(?m)^\s*release\s*:`)
-
-// railpackRefusal says what Railpack would leave out of the app at dir without a
-// word, and what to do about it, or "" when there is nothing. The app's own
-// railpack.json settles what its files leave open. What Railpack cannot plan it
-// says itself. It looks at the source and the variables' names only, so the same
-// commit gets the same answer on every host.
+// railpackRefusal names the app's own nixpacks settings, which Railpack would drop,
+// and what to do about them, or "" when there are none. Everything else is
+// Railpack's to plan: which of an app's languages it builds, and what it cannot.
+// It looks at the source and the variables' names only, so the same source is
+// refused the same way everywhere.
 func railpackRefusal(dir string, env buildEnv) string {
 	for _, name := range slices.Sorted(maps.Keys(env.Vars)) {
 		if strings.HasPrefix(name, "NIXPACKS_") {
 			return "the build variable " + name + " is for Nixpacks, which no longer builds apps. Remove it, and set what Railpack has for it (https://railpack.com/config/environment-variables)"
 		}
 	}
-	has := func(name string) bool {
-		_, err := os.Lstat(filepath.Join(dir, name))
-		return !os.IsNotExist(err) // unreadable is not absent
-	}
-	if has("railpack.json") {
+	if inRepo(dir, "railpack.json") {
 		return ""
 	}
-	const orConfig = ", or add a railpack.json or a Dockerfile"
 	for _, name := range []string{"nixpacks.toml", "nixpacks.json"} {
-		if has(name) {
+		if inRepo(dir, name) {
 			return "Nixpacks no longer builds apps, and Railpack does not read " + name + ". Move what it says to a railpack.json (https://railpack.com/config/file), or add a Dockerfile"
 		}
 	}
-	if has(".containerignore") && !has(".dockerignore") {
-		return "Railpack does not read .containerignore. Name it .dockerignore" + orConfig
-	}
-	if has("Procfile") {
-		b, err := readRegularNoFollow(filepath.Join(dir, "Procfile"), 1<<20)
-		if err != nil {
-			return "its Procfile cannot be read: " + err.Error()
-		}
-		if procfileRelease.Match(b) {
-			return "Railpack does not run the release line of a Procfile. Set it as the app's release command and take it out" + orConfig
-		}
-	}
-	var found, names []string
-	for _, l := range railpackLanguages {
-		if i := slices.IndexFunc(l.files, has); i >= 0 {
-			found, names = append(found, l.files[i]), append(names, l.name)
-		}
-	}
-	// PHP, Ruby and Elixir apps have their package.json built with them.
-	if len(names) == 2 && names[0] == "Node" && slices.Contains([]string{"PHP", "Ruby", "Elixir"}, names[1]) {
-		names = names[1:]
-	}
-	if len(names) > 1 {
-		return "it has a " + strings.Join(found, " and a ") + ", and Railpack builds one language. Deploy the directory of one" + orConfig
-	}
-	if len(names) == 1 && names[0] == "Python" && !slices.ContainsFunc([]string{"requirements.txt", "uv.lock", "poetry.lock", "pdm.lock", "Pipfile"}, has) {
-		return "Railpack installs what a requirements.txt or a lock file names, not a " + found[0] + " alone. Commit one (uv lock)" + orConfig
-	}
 	return ""
+}
+
+func inRepo(dir, name string) bool {
+	_, err := os.Lstat(filepath.Join(dir, name))
+	return !os.IsNotExist(err) // unreadable is not absent
+}
+
+var procfileRelease = regexp.MustCompile(`(?m)^\s*release\s*:`)
+
+// railpackNotes is what the build log says of files Railpack passes over in silence.
+func railpackNotes(dir string) (notes []string) {
+	if b, err := readRegularNoFollow(filepath.Join(dir, "Procfile"), 1<<20); err == nil && procfileRelease.Match(b) {
+		notes = append(notes, "the release line of the Procfile is not run. Set it as the app's release command")
+	}
+	has := func(name string) bool { return inRepo(dir, name) }
+	if slices.ContainsFunc([]string{"pyproject.toml", "setup.py", "environment.yml"}, has) &&
+		!slices.ContainsFunc([]string{"requirements.txt", "uv.lock", "poetry.lock", "pdm.lock", "Pipfile"}, has) {
+		notes = append(notes, "Python packages are installed from a requirements.txt, a Pipfile or a lock file (uv, Poetry, PDM), and there is none")
+	}
+	return notes
 }
 
 // railpackBuild is an app's build, from before it waits for a slot to
@@ -206,10 +174,14 @@ var railpackBuilds sync.Map
 
 // railpackFence is the Dockerfile such a git build names, here and in the control
 // plane's templates.ts. It is outside the clone from any subdir (200 characters
-// at most). An agent that does not know "builder" refuses it for that before it
-// looks for a framework: a build that was queued here when the agent was rolled
-// back fails, and is not nixpacks'.
-var railpackFence = strings.Repeat("../", 101) + "this-host-agent-cannot-build-with-railpack"
+// at most). An agent that does not know it refuses it for that before it looks for
+// a framework: a build that was queued here when the agent was rolled back fails,
+// and is not nixpacks'. railpackTrialFence is the one of the trial (#4844), whose
+// agent gave nixpacks what the trial did not cover.
+var (
+	railpackFence      = strings.Repeat("../", 101) + "this-host-agent-cannot-build-every-app-with-railpack"
+	railpackTrialFence = strings.Repeat("../", 101) + "this-host-agent-cannot-build-with-railpack"
+)
 
 var errBuildCancelled = errors.New("the build was cancelled")
 
@@ -433,8 +405,20 @@ func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag 
 	if err != nil {
 		return "", fmt.Errorf("railpack: %w", err)
 	}
+	// Railpack reads only the second of the two names a podman build knows, and
+	// what it leaves out may be a secret.
+	if app := filepath.Join(repoDir, subdir); inRepo(app, ".containerignore") && !inRepo(app, ".dockerignore") {
+		if err := os.Rename(filepath.Join(app, ".containerignore"), filepath.Join(app, ".dockerignore")); err != nil {
+			return "", fmt.Errorf("railpack: %w", err)
+		}
+	}
+	for _, note := range railpackNotes(filepath.Join(repoDir, subdir)) {
+		line := "\x1b[33mNote:\x1b[0m " + note + "\n"
+		sink([]byte(line))
+		logs += line
+	}
 	if err := chownForRootlessBuild(work); err != nil {
-		return "", fmt.Errorf("hand the build context to %s: %w", rootlessBuildUser, err)
+		return logs, fmt.Errorf("hand the build context to %s: %w", rootlessBuildUser, err)
 	}
 	r := railpackRun{b, templateID, launcher, railpackLabel + "-" + filepath.Base(b.leaf), sink}
 	defer r.end()
@@ -442,7 +426,7 @@ func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag 
 	log.Printf("[host-agent] railpack build of %s (%s)", templateID, r.name)
 
 	out, err := r.run(railpackPlanArgs(r.name, repoDir, planDir, envDir, app, vars)...)
-	logs = "\n---- railpack (plan) ----\n" + redactSecrets(string(out))
+	logs += "\n---- railpack (plan) ----\n" + redactSecrets(string(out))
 	if err != nil {
 		return logs, railpackPlanError(err, filepath.Join(planDir, "info.json"))
 	}

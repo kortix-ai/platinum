@@ -1048,7 +1048,7 @@ const appBuildPayload = (b: AppBuild | undefined) => (b
 /**
  * Whether an app's build on `host` is Railpack's when the source has no Dockerfile,
  * which its host finds out (host-agent build_railpack.go): it is on every host that
- * can. On one that was not rolled yet the build is as it was before Railpack. Said
+ * can. One that was not rolled yet builds the Dockerfile it finds, or refuses. Said
  * here, once, and in the command: its retries and moves stay on hosts that can
  * (buildScheduler.ts buildMoveTarget).
  */
@@ -1061,7 +1061,7 @@ const railpackBuild = (b: AppBuild | undefined, host: { railpack: boolean }): bo
  * was rolled back is never built with nixpacks. A context build needs none: such an
  * agent refuses a folder without a Dockerfile.
  */
-export const RAILPACK_FENCE = `${'../'.repeat(101)}this-host-agent-cannot-build-with-railpack`;
+export const RAILPACK_FENCE = `${'../'.repeat(101)}this-host-agent-cannot-build-every-app-with-railpack`;
 
 /**
  * End every build of a template that is queued or runs, and have its host kill
