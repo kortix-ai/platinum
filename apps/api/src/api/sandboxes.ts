@@ -174,6 +174,7 @@ import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
 import { readSandboxStartOpening, consumeSandboxStartOpening } from '../sandboxStartOpening';
+import { resumeViaStartEnabled } from '../config';
 import { SANDBOX_LIST_COLUMNS, sandboxPage, sandboxChildPage } from '../sandboxInventoryPage';
 import { consumeSandboxListOpening } from '../sandboxListOpening';
 import { consumeSandboxGetOpening, sandboxGetAnnotations, sandboxGetMounts } from '../sandboxGetOpening';
@@ -2424,6 +2425,45 @@ const holdStartClaim = (c: object, id: string, claim: StartClaim, refusal?: () =
 const handOffStartClaim = (c: object) => { openStartClaims.delete(c); };
 
 type StartRouteContext = Context<{ Variables: SandboxRouteVars }, '/:id/start' | '/:id/resume'>;
+
+/**
+ * flags.resume_via_start (resumeViaStartEnabled): an API key's (or a session's) POST /:id/resume of a stopped
+ * sandbox is served by /start's handler, on the same request. /resume was the older handler: prod us-east
+ * 2026-12-25, the same box 1 s after a pause, /resume 327-329 ms against /start 181-194 ms (n=3 each), and
+ * scripts/cp-roundtrips.ts counts 14 sequential database round trips before its host is asked + 5 in its
+ * report, against /start's 2 + 1 (its row and credit reads leave with auth, its reads after the claim go out
+ * together, its command is fenced by its claim in one statement, its report may commit in one round trip).
+ *
+ * What stays /resume's, so a caller cannot tell the two apart except by the time:
+ *  - its answers: 409 sandbox_not_paused for a box that is not stopped, paused or archived (a failed start
+ *    included, which /start would retry), the resume wording of the credit, claim and pool refusals, and the
+ *    sandbox.resume audit row (resumeStateRefusal, and `asResume` in /start's handler);
+ *  - its own way for what /start would do differently: an archived box, a GPU box, and a box /start would
+ *    have to move off its host or cannot book there (/resume's async migrate, answering `migrating`). Those
+ *    are handed back to /resume's own handler (resumeOwnWay) before or as /start would diverge, with any
+ *    claim and booking given back first;
+ *  - the host edge's auto-resume and an app's wake (a host key), and a request this router makes on a
+ *    caller's behalf (asCaller), never come here: they are /resume's alone.
+ */
+const servedAsResume = new WeakSet<object>();
+const resumeOwnWay = new WeakSet<object>();
+let startRouteHandler: (c: StartRouteContext) => Promise<Response>;
+let resumeRouteHandler: (c: StartRouteContext) => Promise<Response>;
+/** /resume's own handler, for a resume /start's handler was serving: it reads the row again and decides afresh. */
+function resumeTheOwnWay(c: StartRouteContext): Promise<Response> {
+  servedAsResume.delete(c);
+  resumeOwnWay.add(c);
+  return resumeRouteHandler(c);
+}
+/** The refusal /resume gives a box in `state` that /start would start or refuse otherwise; null to go on. */
+function resumeStateRefusal(c: StartRouteContext, state: string): Response | null {
+  if (state === 'stopped' || state === 'archived' || state === 'running' || START_JOINABLE_STATES.includes(state)) return null;
+  if (state === 'migrating') return c.json({ error: 'resume already in progress', code: 'in_progress', state }, 409);
+  return c.json({
+    error: state === 'stopping' ? 'sandbox is still pausing; retry shortly' : 'sandbox not paused/stopped/archived',
+    code: state === 'stopping' ? 'in_progress' : 'sandbox_not_paused', state,
+  }, 409);
+}
 function startClaimGuard(handler: (c: StartRouteContext) => Promise<Response>): (c: StartRouteContext) => Promise<Response> {
   return async (c: StartRouteContext) => {
     try {
@@ -3258,6 +3298,7 @@ function asCaller(auth: AuthCtx, rootVolumeGrant?: string, volumeGrants?: string
   const app = new Hono<{ Variables: SandboxRouteVars }>();
   app.use('*', async (c, next) => {
     c.set('auth', auth);
+    c.set('onBehalf', true);
     if (rootVolumeGrant) c.set('rootVolumeGrant', rootVolumeGrant);
     if (volumeGrants?.length) c.set('volumeGrants', volumeGrants);
     if (inheritedNetwork) c.set('inheritedNetwork', inheritedNetwork);
@@ -5162,7 +5203,7 @@ export async function revokeTokenVerdict(
   return 'invalid';
 }
 
-type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; sharedWrites?: boolean; runnerCreate?: RunnerCreateCtx; createsInFlight?: number; recordOwner?: RecordOwner };
+type SandboxRouteVars = { auth: AuthCtx; onBehalf?: boolean; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; sharedWrites?: boolean; runnerCreate?: RunnerCreateCtx; createsInFlight?: number; recordOwner?: RecordOwner };
 /**
  * Writes the sandbox's id to the row that owns it, in the transaction that makes the sandbox (apps/platform.ts;
  * no request can set it): both exist, or neither. False = that row wants it no more, and nothing is made.
@@ -11431,9 +11472,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       throw e;
     }
   })
-  .post('/:id/start', startClaimGuard(async (c) => {
+  .post('/:id/start', startClaimGuard(startRouteHandler = async (c) => {
     const auth = c.get('auth');
     const waitSince = Date.now(); // maybeWait: our own write starts here
+    // A POST /:id/resume this handler serves (flags.resume_via_start): see servedAsResume.
+    const asResume = servedAsResume.has(c);
     // One [start-timing] line per start that reaches its enqueue; see createPhaseClock.ts.
     // POST /start answered p50 ~500 ms at the CP on prod 2026-10-31 for resumes the host
     // finished in ~130-230 ms: ~240-310 ms passed before the host command was inserted
@@ -11469,7 +11512,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
       timing.mark('stopping_settle');
     }
+    // A resume of an archived or a GPU box goes /resume's own way (an unarchive placed by its scheduler; a GPU
+    // resume /resume forwards to /start itself), before anything is claimed here.
+    if (asResume && (sbx.state === 'archived' || sbx.gpus)) return resumeTheOwnWay(c);
     if (sbx.state !== 'running') { const refused = await restrictedStartRefusal(c, sbx); if (refused) return refused; }
+    if (asResume) { const refused = resumeStateRefusal(c, sbx.state); if (refused) return refused; }
     // failed-start is retryable IF the sandbox has previously run (startedAt
     // set): that's a stopped sandbox whose RESUME failed transiently — its
     // jailDir (rootfs + stop-snap) is kept on the host (stopVMKeepDisk +
@@ -11493,7 +11540,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // create and recreate asked, so /start brought a cell back with a fresh host
     // storage identity in an org whose Workers were off.
     if (storageIsHostManaged(sbx.runtime ?? '') && !cellRuntimeEnabled(sbx.orgId)) {
-      return c.json({ error: `runtime '${sbx.runtime}' is not enabled in this environment`, code: 'runtime_not_enabled' }, 501);
+      return c.json({ error: `runtime '${sbx.runtime}' is not enabled in this environment`, code: 'runtime_not_enabled',
+        ...(asResume ? { state: sbx.state } : {}) }, 501);
     }
     if (sbx.gpus) {
       const noAccess = await gpuAccessRefusal(sbx);
@@ -11515,7 +11563,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     if (gateReason === 'org_suspended') return suspendedResponse(c, sbx.orgId);
     if (gateReason === 'insufficient_credits') {
-      return c.json({ error: 'insufficient credits — add credits to start sandboxes', code: 'insufficient_credits' }, 402);
+      return c.json({ error: `insufficient credits — add credits to ${asResume ? 'resume' : 'start'} sandboxes`, code: 'insufficient_credits' }, 402);
     }
     // Its spend cap, or an ancestor's (max_cost_usd covers a tree): no round trip for a root
     // sandbox without one.
@@ -11537,7 +11585,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
              lifecycle_claimed_at = NOW(), ${clockRestartSql()}
        WHERE id = ${id} AND deleted_at IS NULL AND ${notDeletingSql()}
          AND (state IN ('stopped', 'archived')
-              OR (state = 'failed-start' AND started_at IS NOT NULL))
+              ${asResume ? sqlExpr`` : sqlExpr`OR (state = 'failed-start' AND started_at IS NOT NULL)`})
          AND NOT ${memoryForkPending(id)}
        RETURNING id, state, lifecycle_claimed_at, extract(epoch from lifecycle_claimed_at)::text AS claim_token,
                  (SELECT billable_since FROM prev) AS prev_billable_since`;
@@ -11550,7 +11598,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('enqueue');
       // The audit row and the wait need nothing from each other: the row goes in
       // while the host resumes, and the answer still waits for it.
-      const audited = audit(auth, 'sandbox.start', id, c);
+      const audited = audit(auth, asResume ? 'sandbox.resume' : 'sandbox.start', id, c);
       audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
       const seen: WaitSeen = {};
       const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince, seen });
@@ -11559,7 +11607,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('audit');
       const restore = await startRestoreFields(id, finalState, waitSince, seen);
       timing.mark('restore_fields');
-      console.log(`[start-timing] ${id} org=${sbx!.orgId} host=${hostId} state=${finalState} mw=${middlewareMs} ${timing.line()}`);
+      console.log(`[start-timing] ${id} org=${sbx!.orgId} host=${hostId} state=${finalState}${asResume ? ' route=resume' : ''} mw=${middlewareMs} ${timing.line()}`);
       return waitedLifecycleResponse(c, { id, state: finalState, host_id: hostId, ...restore }, START_JOINABLE_STATES);
     };
     // The start's command notes its id onto this as it is built (bootOrgHint.ts, hosts.complete_pipelined):
@@ -11580,10 +11628,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);
       // Lost the race to another /start (or the box moved): join the winner.
       return (await joinOrRefuseStart(c, id, waitSince))
+        ?? (asResume ? c.json({ error: 'resume already in progress', code: 'in_progress' }, 409) : null)
         ?? c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
     }
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     let claim: StartClaim = { state: (claimed as any[])[0].state, token: (claimed as any[])[0].claim_token };
+    // A resume this handler serves, at a point where /start would go a way /resume does not (an unarchive, a
+    // move off the host, a host that cannot book it): the claim goes back, then /resume's own handler runs.
+    const handBack = async () => {
+      await dropStartClaim(id, claim, claim.state === 'unarchiving' ? 'archived' : 'stopped');
+      handOffStartClaim(c);
+      return resumeTheOwnWay(c);
+    };
     if (!(residentBatch?.publication?.status === 'fulfilled' && residentBatch.publication.value.length)) holdStartClaim(c, id, claim);
     if (residentBatch?.publication?.status === 'fulfilled' && residentBatch.publication.value.length) {
       wakeHost(sbx.hostId!);
@@ -11741,7 +11797,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // its start is a cold boot of the volume's head, placed like a create.
     if (rootSandbox) {
       handOffStartClaim(c); // startRootVolumeSandbox owns the claim from here
-      return startRootVolumeSandbox(c, auth, sbx, { minSecretPolicyV, volNeeds, waitSince, route: 'start' });
+      return startRootVolumeSandbox(c, auth, sbx, { minSecretPolicyV, volNeeds, waitSince, route: asResume ? 'resume' : 'start' });
     }
     // A volume mounted exclusively: wait for the last session to let go of
     // it, or refuse, before anything is reserved, as a root-volume start does.
@@ -11791,6 +11847,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const needsUnarchive = !!sbx.archiveS3Key
       && (sbx.state === 'archived' || sbx.state === 'failed-start')
       || diskOnlyArchive;
+    // The claim took a box an archive reached after the read above: /resume unarchives it its own way.
+    if (needsUnarchive && asResume) return handBack();
     if (needsUnarchive) {
       rowMoved = true;
       // No host at all is a real state: hosts.id is ON DELETE SET NULL, so a box
@@ -12196,6 +12254,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         }
       }
       const mustRelocate = !origAlive || ipConflict || capacityRefused || wedged || awayFromFleet || cpuIncompatibleHere;
+      // /resume moves a box off its host its own way (an async migrate answering `migrating`).
+      if (mustRelocate && asResume) {
+        if (sourceReservation?.ok) await releaseCapacity(sbx.hostId!, sbx.cpu, guestRamMb(sbx), sbx.diskGb, sbx.gpus ?? 0);
+        return handBack();
+      }
       if (mustRelocate && (!refsFresh || !immutableRefs)) {
         await dropStartClaim(id, claim);
         return c.json({
@@ -12374,6 +12437,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           await releaseCapacity(sbx.hostId!, sbx.cpu, guestRamMb(sbx), sbx.diskGb, sbx.gpus ?? 0);
         }
         await dropStartClaim(id, claim);
+        if (asResume) return c.json(poolExceededBody(pv), 429); // /resume's own words for it
         return c.json({ error: `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : pv.resource === 'disk_gb' ? 'GB disk' : 'MB RAM'} in use, starting this needs ${pv.adding} more. Stop some sandboxes or ask the operator to raise your tier.`, code: 'pool_exceeded', resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap }, 429);
       }
     }
@@ -12387,6 +12451,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         gpus: fresh!.gpus ?? 0, gpuType: fresh!.gpuType, minSecretPolicyV, ...volNeeds,
       }, admitCtx);
       timing.mark('reserve');
+      // A host /resume does not book on: it resumes in place or moves the box its own way.
+      if (!res.ok && asResume) return handBack();
       if (!res.ok) {
         // Roll the state claim back before 503ing. Returning with the row
         // left in 'starting' stranded the sandbox: no host command was ever
@@ -13710,8 +13776,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   })
 
   // POST /:id/resume — alias for /start. E2B SDK calls this.
-  .post('/:id/resume', startClaimGuard(async (c) => {
+  .post('/:id/resume', startClaimGuard(resumeRouteHandler = async (c) => {
     const auth = c.get('auth');
+    // flags.resume_via_start: served by /start's handler (servedAsResume), never for a host key (the edge's
+    // auto-resume, an app's wake), a request made on a caller's behalf, or one /start's handler handed back.
+    if (auth?.role !== 'host' && !c.get('onBehalf') && !resumeOwnWay.has(c) && resumeViaStartEnabled(auth?.orgId)) {
+      servedAsResume.add(c);
+      return startRouteHandler(c);
+    }
     const waitSince = Date.now(); // maybeWait: our own write starts here
     const id = c.req.param('id');
     // THE HOST EDGE MAY WAKE WHAT IT HOSTS. A host key is confined to

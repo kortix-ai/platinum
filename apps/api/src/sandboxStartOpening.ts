@@ -8,6 +8,7 @@ import { sandboxes } from './db/schema';
 import { startEnvRefMinBytes } from './hostCommandEnv';
 import { creditGateBlockReason, type GateBlockReason } from './billingGate';
 import { bootImageMountOpening } from './vol/bootImageOpening';
+import { resumeViaStartEnabled } from './config';
 
 // Keep large envs out of this read just as the route's original prepared
 // START query did: the host can resolve those by reference at delivery.
@@ -68,13 +69,16 @@ export function createStartOpeningStore(
   now: () => number = () => performance.now(),
   threshold: () => number = () => startEnvRefMinBytes(),
   credit: (orgId: string) => Promise<GateBlockReason | null> = orgId => creditGateBlockReason(orgId),
+  // POST /:id/resume opens the same wave for an org whose resume /start's handler serves (flags.resume_via_start).
+  resumes: (orgId: string) => boolean = resumeViaStartEnabled,
 ) {
   const pending = new WeakMap<Request, Opening>();
   function prefetch(req: Request, orgId: string): void {
     if (req.method !== 'POST' || !orgId || pending.has(req)) return;
-    // Only the exact native route, without decoding arbitrary URL segments.
-    const match = /^\/v1\/sandboxes\/(sbx_[A-Za-z0-9_-]+)\/start$/.exec(new URL(req.url).pathname);
-    if (!match) return;
+    // Only the exact native route, without decoding arbitrary URL segments. A resume only for an org whose
+    // resume /start's handler serves: any other org's /resume handler would never consume it.
+    const match = /^\/v1\/sandboxes\/(sbx_[A-Za-z0-9_-]+)\/(start|resume)$/.exec(new URL(req.url).pathname);
+    if (!match || (match[2] === 'resume' && !resumes(orgId))) return;
     const id = match[1]!;
     const asked = now(), envRefMin = threshold();
     // A synchronous reader failure is a load failure too, not an auth failure.
