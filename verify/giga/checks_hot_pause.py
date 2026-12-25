@@ -11,8 +11,12 @@ stopping it:
   stopped one) and exec answers 409; the resume answers running, restore "memory", hot_resume true, and a
   process started before the pause is the same process after it, its counter still counting;
 - pause, then wait past the window: the host runs the stop the pause would have been and reports it
-  (hotPausedUntil clears on GET, memory_saved says what that stop saved); the resume is an ordinary one (no
-  hot_resume), the box runs with its files, and memory_saved agrees with what the resume restored.
+  (hotPausedUntil clears on GET, memory_saved true: that stop saved the memory); the resume is an ordinary
+  memory restore (no hot_resume) and the box runs with its files;
+- pause, then delete at once: the delete of a hot-paused box ends it (GET 404) with nothing left running.
+
+The org's window as it was before is read before the PATCH (never from the PATCH's own answer), so a PATCH that
+lands and then errors still puts back exactly what was there.
 
 A pause the host did not keep in place (the grant had not reached the control plane that served it yet, or the
 host was at its memory line) is resumed and tried again, PAUSE_TRIES times at most; then the check fails and
@@ -31,6 +35,7 @@ from checks_browsers import _operator_key
 from checks_browsers_warm_pool import _override
 
 FLAG = "flags.hot_pause"
+OVERRIDES = "limits.org_overrides"
 FIELD = "hotPause"
 WINDOW_S = 4
 # app_config reaches every control-plane process within its ~20 s refresh; the writing process at once.
@@ -48,8 +53,9 @@ def _as(admin):
     return {"Authorization": f"Bearer {admin}"}
 
 
-def _flag_stored(ctx, admin):
-    """(True, value) when FLAG is stored, (False, None) at its default; Skip when this API has no such flag."""
+def _settings(ctx, admin, org):
+    """What the check will change, as it is now: ((True, value) when FLAG is stored, (False, None) at its default,
+    and the org's own window or None). Skip when this API has no such flag."""
     code, b, _ = ctx.req("GET", "/internal/admin/config.json", timeout=30, retry_503=False, headers=_as(admin))
     rows = (b or {}).get("config") if code == 200 and isinstance(b, dict) else None
     if not isinstance(rows, list):
@@ -57,7 +63,13 @@ def _flag_stored(ctx, admin):
     row = next((r for r in rows if isinstance(r, dict) and r.get("key") == FLAG), None)
     if row is None:
         raise Skip(f"{FLAG} is not a setting of this API: it predates the hot pause")
-    return (True, row.get("value")) if row.get("source") == "db" else (False, None)
+    flag = (True, row.get("value")) if row.get("source") == "db" else (False, None)
+    ov = next((r for r in rows if isinstance(r, dict) and r.get("key") == OVERRIDES), None)
+    if ov is None or not isinstance(ov.get("value"), dict):
+        raise Fail(f"GET /internal/admin/config.json has no readable {OVERRIDES}: the org's window could not be put back")
+    entry = ov["value"].get(org)
+    window = entry.get(FIELD) if isinstance(entry, dict) else None
+    return flag, window if isinstance(window, int) and window > 0 else None
 
 
 def _put_flag(ctx, admin, value):
@@ -150,16 +162,14 @@ def hot_pause_resume(ctx):
     org = (ctx.req("GET", "/v1/me")[1] or {}).get("orgId")
     if not org:
         raise Fail("GET /v1/me named no orgId")
-    flag_was_set, flag_old = _flag_stored(ctx, admin)
+    (flag_was_set, flag_old), was = _settings(ctx, admin, org)
     flag_put = override_set = done = False
-    was = None
     since = time.time() - 5
     try:
         flag_put = True  # before the PUT: one that lands and then errors is still put back
         _put_flag(ctx, admin, True)
         override_set = True
         r = _override(ctx, admin, org, {"set": {FIELD: WINDOW_S}})
-        was = (r.get("old") or {}).get(FIELD)
         if (r.get("entry") or {}).get(FIELD) != WINDOW_S:
             raise Fail(f"PATCH org-overrides set {FIELD}={WINDOW_S}, the entry reads {r.get('entry')}")
         t_set = time.monotonic()
@@ -205,18 +215,34 @@ def hot_pause_resume(ctx):
             raise Fail(f"the host did not report the end of a {WINDOW_S} s hot pause within {WINDOW_S + 60} s")
         ctx.time("hot_spill_reported", (time.monotonic() - t0) * 1000)
         saved = g2.get("memory_saved")
-        if saved not in (True, False):
-            raise Fail(f"after the host's own stop GET reads memory_saved={saved!r}, wanted what that stop saved")
+        if saved is not True:
+            raise Fail(f"after the host's own stop GET reads memory_saved={saved!r}: the stop that ends a hot pause "
+                       "must save the memory, as the pause it stands in for would have")
         rb, ms = _resume(ctx, sid)
         ctx.time("spilled_resume_api", ms)
         if rb.get("hot_resume"):
             raise Fail(f"a resume after the window answered hot_resume: {rb}")
-        restored = rb.get("restore")
-        if saved is True and restored != "memory" or saved is False and restored != "disk_only":
-            raise Fail(f"the stop that ended the window said memory_saved={saved!r}, the resume restored {restored!r}")
+        if rb.get("restore") != "memory":
+            raise Fail(f"the stop that ended the window saved the memory, the resume restored {rb.get('restore')!r}")
         if ctx.exec(sid, "cat /root/hp.txt")[0].strip() != "kept":
             raise Fail("a file written before the pauses is gone after the spilled resume")
-        ctx.metric("spilled_restore", restored)
+        ctx.metric("spilled_restore", rb.get("restore"))
+
+        # 3. pause, delete at once: the delete ends the hot pause, and the box is gone.
+        hot_pause(ctx, sid, since)
+        code, db_, _ = ctx.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
+        if code not in (200, 202, 204):
+            raise Fail(f"DELETE of a hot-paused box -> {code}: {str(db_)[:160]}")
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            code, gb, _ = ctx.req("GET", f"/v1/sandboxes/{sid}", timeout=20)
+            if code == 404 or (isinstance(gb, dict) and gb.get("state") == "deleted"):
+                break
+            if isinstance(gb, dict) and gb.get("state") == "running":
+                raise Fail("a hot-paused box ran again on its way to being deleted")
+            _sleep(ctx, 0.5)
+        else:
+            raise Fail("a hot-paused box was not deleted within 60 s")
         done = True
     finally:
         problems = []

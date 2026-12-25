@@ -5,9 +5,10 @@ package main
 // A granted org's POST /v1/sandboxes/:id/pause sends sandbox.stop with
 // hotPauseSec (the control plane's hotPauseSecondsFor: limits.org_overrides
 // [org].hotPause, at most 60, behind flags.hot_pause). Instead of today's stop
-// (pauseAndSave: freeze, pause, memory image, kill), this host pauses the VM's
-// vCPUs where it is (ch-remote pause), answers the stop at once, and arms a
-// timer for the window:
+// (pauseAndSave: freeze, pause, memory image, kill), this host syncs the
+// guest's disk (fs_freeze + fs_thaw, or sync: a guest that cannot in time is
+// stopped as before), pauses the VM's vCPUs where it is (ch-remote pause),
+// answers the stop at once, and arms a timer for the window:
 //
 //	resume inside the window   sandbox.start → ch-remote resume. Nothing is
 //	                           restored: same process, same RAM, same TAP.
@@ -21,15 +22,23 @@ package main
 //	                           answer "running") pauses the VM in place again
 //	                           and is retried (hotSpillRetryGaps); only after
 //	                           the last retry is it stopped disk-only.
-//	any other command          sandbox.delete/delete_dir unpause it and run on
-//	                           a live VM; egress policy ops act on the TAP it
-//	                           kept; every other op (snapshot, archive,
-//	                           transfer, backup, push_snap, resize...) spills
-//	                           first and then runs on the stopped sandbox it
-//	                           would have found.
+//	any other command          sandbox.delete ends the pause with the guest
+//	                           still paused, and the delete kills the paused
+//	                           hypervisor; egress policy ops act on the TAP it
+//	                           kept; every other op (snapshot, archive, clone,
+//	                           transfer, backup, push_snap, resize, delete_dir
+//	                           ...) spills first and runs on the stopped sandbox
+//	                           it would have found. When that spill's stop rolls
+//	                           back, the VM is paused in place again with its
+//	                           memory and the command fails (a start too, the
+//	                           box staying stopped): disk-only only when the VM
+//	                           cannot be paused again.
 //	host memory pressure       the oldest hot pause spills, one at a time,
 //	                           while the VM slice (or the host) is at or over
 //	                           PT_HOT_PAUSE_SPILL_PCT (default 85).
+//	agent stop (graceful)      every hot pause spills first (a planned host
+//	                           reboot stops the agent first), counted as stops
+//	                           in flight for the drain.
 //	agent restart              the marker (<jail>/hot-pause.json) is read at
 //	                           startup: a VM recovery adopted is adopted again
 //	                           with what is left of its window (spilled at once
@@ -38,23 +47,28 @@ package main
 //	                           kept disk and never resumes an older memory image,
 //	                           unless the spill's own stop finished before the
 //	                           agent went (its capture names the pause's token):
-//	                           that stop is kept. A graceful shutdown waits for a
-//	                           spill under way as for any stop in flight.
+//	                           that stop is kept.
 //
 // Every end of a hot pause that leaves the sandbox stopped is reported to the
 // control plane (POST .../hot-pause-ended), which then gives the host's
 // capacity back; the control plane counts it as held until then (apps/api
-// hotPause.ts).
+// hotPause.ts). The report is kept on disk (<jail>/hot-pause-ended.json) from
+// before the marker goes until the control plane has answered it, and sent
+// again at startup.
 //
-// What it risks: until the spill has run, the memory is only in the paused VM.
-// A host reboot or the VM's hypervisor dying inside the window loses it (the
-// disk is kept; the next start cold-boots it), where today's stop has it on disk
-// at once. An agent restart or crash does not (the VM is adopted, above).
+// What is kept, and what it risks: until the spill has run, the memory is only
+// in the paused VM, and the disk holds what the guest wrote up to the sync just
+// before the pause. A host crash or the VM's hypervisor dying inside the window
+// loses the memory and at most the writes of the milliseconds between that sync
+// and the pause (the next start cold-boots the kept disk), where today's stop
+// has the memory on disk at once. A graceful agent stop (a roll, a planned
+// reboot) spills first; an agent crash keeps the VM (it is adopted).
 //
 // Not hot-paused (the stop runs as before): a VM with a GPU, a root volume or
-// any volume mount, a cell, a rootfs waiting for repair, a stop that asks to
-// discard memory or names a hung guest, and every stop while the host is under
-// memory pressure or PT_HOT_PAUSE=0.
+// any volume mount, a cell, a rootfs waiting for repair, a guest whose disk
+// cannot be synced in time, a stop that asks to discard memory or names a hung
+// guest, and every stop while the host is under memory pressure or
+// PT_HOT_PAUSE=0.
 
 import (
 	"encoding/json"
@@ -173,13 +187,17 @@ var (
 	hotStopDiskOnly = func(sandboxID string, v *vmEntry, why, token string) error {
 		return stopDiskOnly(sandboxID, v, why, token)
 	}
-	hotReportEnded = postHotPauseEnded
-	hotVM          = func(sandboxID string) *vmEntry {
+	hotPostEnded = postHotPauseEnded
+	hotSleep     = time.Sleep
+	hotVM        = func(sandboxID string) *vmEntry {
 		vmsMu.Lock()
 		defer vmsMu.Unlock()
 		return vms[sandboxID]
 	}
 	hotApplyEgress = applyEgressPolicy
+	// hotQuiesce gets the guest's writes onto its disk before the pause:
+	// hotQuiesceGuest.
+	hotQuiesce = hotQuiesceGuest
 	// hotEgressNeedsGuest: the start's policy needs a step the paused guest
 	// cannot take before it runs (a per-sandbox authority it has not been given:
 	// installing it is a guest call, ~20 s to time out against a paused guest,
@@ -345,6 +363,43 @@ func hotPauseRefusal(sandboxID string, v *vmEntry) string {
 // errHotPauseRefused: the stop runs as before.
 var errHotPauseRefused = errors.New("hot pause refused")
 
+// hotQuiesceTimeout bounds each guest call of hotQuiesceGuest; hotFreezeHoldMs
+// is the most the guest holds the freeze if the thaw never comes.
+const (
+	hotQuiesceTimeout = 5 * time.Second
+	hotFreezeHoldMs   = 5_000
+)
+
+// hotQuiesceGuest flushes the guest's root filesystem to its disk: fs_freeze
+// (it waits for writes in flight and the journal commit; the guest's flushes
+// reach the image file on the host), then fs_thaw at once. A guest agent
+// without fs_freeze runs sync instead. An error (a guest that does not answer
+// in time, a freeze that does not complete, a sync that fails) refuses the hot
+// pause.
+func hotQuiesceGuest(sandboxID string) error {
+	err := guestFsFreezeOp(sandboxID, map[string]any{"op": "fs_freeze", "freeze_timeout_ms": hotFreezeHoldMs}, hotQuiesceTimeout)
+	switch classifyStopFreeze(err) {
+	case stopQuiesceFrozen:
+		if terr := thawGuestFS(sandboxID); terr != nil {
+			return fmt.Errorf("fs_thaw after the sync: %w (the guest thaws itself within %d ms)", terr, hotFreezeHoldMs)
+		}
+		return nil
+	case stopQuiesceUnsupported:
+		out, xerr := guestExec(sandboxID, []string{"sh", "-c", "sync"}, hotQuiesceTimeout)
+		if xerr != nil {
+			return fmt.Errorf("sync: %w", xerr)
+		}
+		if m, ok := out.(map[string]any); ok {
+			if rc, _ := m["exit_code"].(int); rc != 0 {
+				return fmt.Errorf("sync exited %d", rc)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("fs_freeze: %w", err)
+	}
+}
+
 // hotPauseVM pauses the sandbox's vCPUs in place for window, under the stop
 // command token. An error means nothing changed and the caller stops as before.
 func hotPauseVM(sandboxID, token string, window time.Duration, keepFork bool, refusal func(string, *vmEntry) string) error {
@@ -364,6 +419,14 @@ func hotPauseVM(sandboxID, token string, window time.Duration, keepFork bool, re
 		return fmt.Errorf("%w: %s", errHotPauseRefused, why)
 	}
 	t0 := hotNow()
+	// The guest's disk first, as today's stop freezes it before its pause: a
+	// host reboot or a hypervisor crash inside the window then loses the memory
+	// and at most the writes of the few milliseconds between this and the
+	// pause, never the ~30 s the guest's page cache holds. A guest that cannot
+	// sync in time stops as before (whose own freeze then decides).
+	if err := hotQuiesce(sandboxID); err != nil {
+		return fmt.Errorf("%w: its disk could not be synced first: %v", errHotPauseRefused, err)
+	}
 	if out, err := hotCHRemote(v.apiSock, 10*time.Second, "pause"); err != nil {
 		return fmt.Errorf("%w: ch-remote pause: %v: %s", errHotPauseRefused, err, strings.TrimSpace(string(out)))
 	}
@@ -405,7 +468,7 @@ func armHotEntryAt(sandboxID string, m hotMarker, at time.Time, failedStops int)
 	hotEntries[sandboxID] = e
 	// Only this pause: a timer that fired as a resume took it must not end the
 	// next one.
-	e.timer = hotAfterFunc(left, func() { hotSpillOf(sandboxID, m.Token, why, true) })
+	e.timer = hotAfterFunc(left, func() { _ = hotSpillOf(sandboxID, m.Token, why, true) })
 	watch := !hotWatching
 	hotWatching = true
 	gap := hotPressureGap
@@ -455,85 +518,95 @@ func hotStartEgress(sandboxID string, w *egresspolicy.Wire) func() error {
 // hotResume resumes a hot-paused VM in place for sandbox.start: its address and
 // true, or false when the sandbox is not hot-paused here (any more), and the
 // start goes on as before. egress, when given, is applied to the TAP before the
-// guest runs. A VM that will not resume is spilled first, so the start that
-// follows finds today's stopped sandbox.
-func hotResume(sandboxID string, egress func() error) (string, bool) {
+// guest runs. A VM that will not resume in place is spilled first, so the start
+// that follows finds today's stopped sandbox; when that spill's stop rolls back,
+// the VM is paused in place again and err (errHotSpillRolledBack) says the
+// start must fail with the sandbox still stopped, its memory whole.
+func hotResume(sandboxID string, egress func() error) (string, bool, error) {
 	// Every start of every sandbox asks: one that was never hot-paused here
 	// takes no lock (and leaves none behind).
 	if !isHotPaused(sandboxID) {
-		return "", false
+		return "", false, nil
 	}
 	unlock := hotLock(sandboxID)
 	defer unlock()
 	e := takeHotEntry(sandboxID)
 	if e == nil {
-		return "", false
+		return "", false, nil
 	}
 	defer endHotEntry(sandboxID)
 	v := hotVM(sandboxID)
 	if v == nil {
 		hotEndGone(sandboxID, e.marker, "its VM was gone at the resume")
-		return "", false
+		return "", false, nil
 	}
 	if egress != nil {
 		if err := egress(); err != nil {
 			log.Printf("[hot-pause] %s: the start's egress policy did not apply to the kept TAP (%v); spilling so the start builds a fresh one", sandboxID, err)
-			hotSpillEntry(sandboxID, e, "its egress policy could not be applied in place", false)
-			return "", false
+			return "", false, hotSpillEntry(sandboxID, e, "its egress policy could not be applied in place", false)
 		}
 	}
 	t0 := hotNow()
 	if out, err := hotCHResume(sandboxID, v.apiSock); err != nil {
 		log.Printf("[hot-pause] %s: ch-remote resume failed (%v: %s); spilling so the start finds a stopped sandbox", sandboxID, err, strings.TrimSpace(string(out)))
-		hotSpillEntry(sandboxID, e, "the in-place resume failed", false)
-		return "", false
+		return "", false, hotSpillEntry(sandboxID, e, "the in-place resume failed", false)
 	}
 	hotAfterResume(sandboxID)
 	removeHotMarker(v.jailDir)
 	log.Printf("[hot-pause] %s resumed in place in %dms after %dms paused", sandboxID, hotNow().Sub(t0).Milliseconds(), t0.UnixMilli()-e.marker.PausedAtMs)
-	return v.ip, true
+	return v.ip, true, nil
 }
 
+// errHotSpillRolledBack: the stop that was to end a hot pause for a command
+// gave up and rolled back (where today's stop answers "running" and keeps the
+// memory). The VM is paused in place again with its memory whole, and the
+// command that needed the sandbox stopped fails, to be tried again.
+var errHotSpillRolledBack = errors.New("the sandbox's hot pause could not be stopped now (its stop rolled back); it is paused in place again with its memory, try again")
+
 // hotSpill ends a hot pause by stopping the sandbox as the pause would have,
-// for a command that must find it stopped (no retry: see hotSpillEntry).
-func hotSpill(sandboxID, why string) { hotSpillOf(sandboxID, "", why, false) }
+// for a command that must find it stopped: errHotSpillRolledBack when that
+// stop rolled back and the VM is paused in place again (the command fails).
+func hotSpill(sandboxID, why string) error { return hotSpillOf(sandboxID, "", why, false) }
 
 // hotSpillOf is hotSpill of the pause under token only ("" = whichever is in
-// force). retry: a stop that rolls back leaves the VM paused in place for a
-// later try (the window's timer and memory pressure); without it, the sandbox
-// is stopped disk-only at once (a command waits for it).
-func hotSpillOf(sandboxID, token, why string, retry bool) {
+// force). retry (the window's timer, memory pressure): a stop that rolls back
+// leaves the VM paused in place for a later try, a bounded number of times,
+// then it is stopped disk-only. Without retry (a command, a start, the agent's
+// shutdown) a stop that rolls back leaves the VM paused in place and returns
+// errHotSpillRolledBack; disk-only only when the VM cannot be paused again.
+func hotSpillOf(sandboxID, token, why string, retry bool) error {
 	unlock := hotLock(sandboxID)
 	defer unlock()
 	t := hotPauseToken(sandboxID)
 	if t == "" || (token != "" && t != token) {
-		return
+		return nil
 	}
 	if e := takeHotEntry(sandboxID); e != nil {
 		defer endHotEntry(sandboxID)
 		if retry {
 			defer hotTrackSpill(t)()
 		}
-		hotSpillEntry(sandboxID, e, why, retry)
+		return hotSpillEntry(sandboxID, e, why, retry)
 	}
+	return nil
 }
 
 // hotSpillEntry runs the stop and reports it. The caller holds hotLock and has
-// taken e out of the registry. retry: see hotSpillOf.
-func hotSpillEntry(sandboxID string, e *hotEntry, why string, retry bool) {
+// taken e out of the registry. retry and the error: see hotSpillOf.
+func hotSpillEntry(sandboxID string, e *hotEntry, why string, retry bool) error {
 	markSandboxBusy(sandboxID)
 	defer clearSandboxBusy(sandboxID)
 	t0 := hotNow()
 	v := hotVM(sandboxID)
 	if v == nil {
 		hotEndGone(sandboxID, e.marker, why+"; its VM was gone")
-		return
+		return nil
 	}
 	// What the stop would wait for, waited for with the guest still paused.
 	hotAwaitPriorStop(sandboxID)
 	if v = hotVM(sandboxID); v == nil {
 		hotEndGone(sandboxID, e.marker, why+"; its VM was gone")
-		return
+		return nil
 	}
 	// The stop's own gates talk to the guest (liveness, sync, freeze): it runs
 	// again for them, as it ran when today's stop began.
@@ -545,17 +618,22 @@ func hotSpillEntry(sandboxID string, e *hotEntry, why string, retry bool) {
 	case err == nil:
 	case errors.Is(err, errAlreadyStopped):
 		hotEndGone(sandboxID, e.marker, why+"; its VM was gone at the spill")
-		return
+		return nil
 	default:
 		// The stop gave up and left the VM running (pauseAndSave's rollback),
 		// where today's stop answers "running" and the box keeps its memory.
 		// The control plane has it stopped since the pause, so it may not run:
-		// it is paused in place again and the stop tried later, its memory
-		// still whole. Only once the retries are spent (or for a command that
-		// must find it stopped now) is it stopped disk-only: its memory lost,
-		// its disk kept.
-		if retry && e.failedStops < len(hotSpillRetryGaps) && hotRepause(sandboxID, e, err) {
-			return
+		// it is paused in place again, its memory still whole. The window's
+		// timer tries the stop again after each gap, and only once those
+		// retries are spent is it stopped disk-only (its memory lost, its disk
+		// kept). A command fails instead and is tried again; for it the VM
+		// goes disk-only only when it cannot be paused again.
+		if retry {
+			if e.failedStops < len(hotSpillRetryGaps) && hotRepause(sandboxID, e, err, hotSpillRetryGaps[e.failedStops], e.failedStops+1) {
+				return nil
+			}
+		} else if hotRepause(sandboxID, e, err, hotSpillRetryGaps[min(e.failedStops, len(hotSpillRetryGaps)-1)], e.failedStops) {
+			return fmt.Errorf("%w (%v)", errHotSpillRolledBack, err)
 		}
 		log.Printf("[hot-pause] %s: the spill's stop failed (%v) after %d retries; stopping disk-only", sandboxID, err, e.failedStops)
 		if cur := hotVM(sandboxID); cur != nil {
@@ -564,19 +642,19 @@ func hotSpillEntry(sandboxID string, e *hotEntry, why string, retry bool) {
 			}
 		}
 	}
-	jail := jailDirFor(sandboxID)
-	removeHotMarker(jail)
-	saved, known := stopMemorySaved(jail)
+	saved, known := stopMemorySaved(jailDirFor(sandboxID))
 	log.Printf("[hot-pause] %s spilled (%s) in %dms, memory saved=%v known=%v", sandboxID, why, hotNow().Sub(t0).Milliseconds(), saved, known)
-	go hotReportEnded(sandboxID, e.marker.Token, saved, known, why)
+	hotRecordEnd(sandboxID, e.marker.Token, saved, known, why)
+	return nil
 }
 
 // hotRepause pauses in place again a VM whose spill's stop rolled back (stopErr)
-// and arms the next try, keeping its marker: true when it is paused and armed.
-// The caller holds hotLock; its endHotEntry leaves the new entry alone (it is
-// not ending). False (the VM is gone, its stop-snap cannot be cleared, or it
-// will not pause) leaves it running for the caller's disk-only stop.
-func hotRepause(sandboxID string, e *hotEntry, stopErr error) bool {
+// and arms the next try after gap (failedStops: the count it is armed with),
+// keeping its marker: true when it is paused and armed. The caller holds
+// hotLock; its endHotEntry leaves the new entry alone (it is not ending). False
+// (the VM is gone, its stop-snap cannot be cleared, or it will not pause)
+// leaves it running for the caller's disk-only stop.
+func hotRepause(sandboxID string, e *hotEntry, stopErr error, gap time.Duration, failedStops int) bool {
 	v := hotVM(sandboxID)
 	if v == nil {
 		return false
@@ -597,9 +675,8 @@ func hotRepause(sandboxID string, e *hotEntry, stopErr error) bool {
 		log.Printf("[hot-pause] %s: the spill's stop failed (%v) and the VM will not pause again (%v: %s)", sandboxID, stopErr, err, strings.TrimSpace(string(out)))
 		return false
 	}
-	gap := hotSpillRetryGaps[e.failedStops]
-	log.Printf("[hot-pause] %s: the spill's stop failed (%v); paused in place again, retry %d of %d in %s", sandboxID, stopErr, e.failedStops+1, len(hotSpillRetryGaps), gap)
-	armHotEntryAt(sandboxID, e.marker, hotNow().Add(gap), e.failedStops+1)
+	log.Printf("[hot-pause] %s: the spill's stop failed (%v); paused in place again, the window's next try in %s (%d of %d spent)", sandboxID, stopErr, gap, failedStops, len(hotSpillRetryGaps))
+	armHotEntryAt(sandboxID, e.marker, hotNow().Add(gap), failedStops)
 	return true
 }
 
@@ -620,9 +697,8 @@ func hotEndGone(sandboxID string, m hotMarker, why string) {
 	_, metaErr := os.Stat(filepath.Join(snapDir, "stop-meta.json"))
 	if mk, err := readStopSnapMarker(snapDir); err == nil && mk.CaptureToken == m.Token && metaErr == nil {
 		if saved, known := stopMemorySaved(jail); known {
-			removeHotMarker(jail)
 			log.Printf("[hot-pause] %s ended (%s): its own stop had finished (memory saved=%v), kept", sandboxID, why, saved)
-			go hotReportEnded(sandboxID, m.Token, saved, true, why)
+			hotRecordEnd(sandboxID, m.Token, saved, true, why)
 			return
 		}
 	}
@@ -636,15 +712,16 @@ func hotEndGone(sandboxID string, m hotMarker, why string) {
 		// recovers from the control plane's shape (recoverMissingStopMeta).
 		log.Printf("[hot-pause] %s: clearing stop-snap: %v", sandboxID, err)
 	}
-	removeHotMarker(jail)
 	log.Printf("[hot-pause] %s ended (%s): stopped disk-only, the next start cold-boots", sandboxID, why)
-	go hotReportEnded(sandboxID, m.Token, false, true, why)
+	hotRecordEnd(sandboxID, m.Token, false, true, why)
 }
 
-// hotUnpause ends a hot pause by letting the VM run again, for a command that
-// wants the live VM (a delete). Nothing is reported: the command owns what
-// happens next.
-func hotUnpause(sandboxID, why string) {
+// hotDiscard ends a hot pause for a delete without letting the guest run
+// again: the delete then kills the paused hypervisor (teardownVM signals it,
+// no guest call). A guest that ran again would have its network while the
+// control plane counts it gone. Nothing is reported: the delete owns what
+// follows.
+func hotDiscard(sandboxID string) {
 	unlock := hotLock(sandboxID)
 	defer unlock()
 	e := takeHotEntry(sandboxID)
@@ -652,16 +729,8 @@ func hotUnpause(sandboxID, why string) {
 		return
 	}
 	defer endHotEntry(sandboxID)
-	v := hotVM(sandboxID)
-	if v == nil {
-		removeHotMarker(jailDirFor(sandboxID))
-		return
-	}
-	if out, err := hotCHResume(sandboxID, v.apiSock); err != nil {
-		log.Printf("[hot-pause] %s: resume for %s failed (%v: %s)", sandboxID, why, err, strings.TrimSpace(string(out)))
-	}
-	removeHotMarker(v.jailDir)
-	log.Printf("[hot-pause] %s unpaused for %s", sandboxID, why)
+	removeHotMarker(jailDirFor(sandboxID))
+	log.Printf("[hot-pause] %s: its hot pause ends with its delete, the guest still paused", sandboxID)
 }
 
 // hotPauseOpsInPlace act on what a hot pause keeps (the TAP), not on the guest.
@@ -672,19 +741,37 @@ var hotPauseOpsInPlace = map[string]bool{
 
 // hotBeforeCommand settles a hot pause before a command for its sandbox runs
 // (handle(), the dispatch choke point): see the table at the top of this file.
-func hotBeforeCommand(op, sandboxID, commandID string) {
+// An error fails the command: the stop it needed rolled back and the VM is
+// paused in place again (errHotSpillRolledBack).
+func hotBeforeCommand(op, sandboxID, commandID string) error {
 	if sandboxID == "" || !isHotPaused(sandboxID) {
-		return
+		return nil
 	}
 	switch {
 	case op == "sandbox.start", hotPauseOpsInPlace[op]:
 	case op == "sandbox.stop" && hotPauseToken(sandboxID) == commandID:
 		// The pause's own stop, delivered again: answered as paused.
-	case op == "sandbox.delete", op == "sandbox.delete_dir":
-		hotUnpause(sandboxID, op)
+	case op == "sandbox.delete":
+		hotDiscard(sandboxID)
 	default:
-		hotSpill(sandboxID, op+" arrived")
+		// sandbox.delete_dir included: it skips a running sandbox, so an
+		// unpaused guest would be left running as a second copy; stopped, its
+		// directory goes.
+		return hotSpill(sandboxID, op+" arrived")
 	}
+	return nil
+}
+
+// hotSettleFailedOp is the op handle() dispatches instead of a command whose
+// hot pause could not be settled (hotBeforeCommand's error): it fails.
+const hotSettleFailedOp = "hot-pause.settle-failed"
+
+// hotDispatchOp is the op handle() runs: op, or hotSettleFailedOp.
+func hotDispatchOp(op string, settleErr error) string {
+	if settleErr != nil {
+		return hotSettleFailedOp
+	}
+	return op
 }
 
 // hotPressureVictims lists the hot pauses in force in the order memory
@@ -753,7 +840,7 @@ func hotRelievePressure() int {
 		if !ok || pct < hotPauseSpillPct() {
 			break
 		}
-		hotSpillOf(id, "", fmt.Sprintf("host memory at %.0f%%", pct), true)
+		_ = hotSpillOf(id, "", fmt.Sprintf("host memory at %.0f%%", pct), true)
 		n++
 	}
 	return n
@@ -767,6 +854,9 @@ func hotRelievePressure() int {
 // VM gone earlier would write a disk-only stop-meta that makes recovery kill a
 // live, paused VM as the leftover of a stop.
 func hotPauseAdoptAtStartup() {
+	if n := hotResendEndsAtStartup(); n > 0 {
+		log.Printf("[hot-pause] %d end report(s) an earlier agent left are sent again", n)
+	}
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 	if err != nil {
 		return
@@ -845,23 +935,196 @@ func hotPauseCompletionResult(window time.Duration) map[string]any {
 	}
 }
 
-// postHotPauseEnded tells the control plane a hot pause ended with the sandbox
-// stopped, and what that stop saved, so it gives back the host capacity it held.
-// Retried for about ten minutes: the control plane keeps the capacity booked
-// until it hears this, or until its own bound runs out (hotPause.ts
-// HOT_PAUSE_HOLD_MAX_S).
-func postHotPauseEnded(sandboxID, token string, saved, known bool, why string) {
-	body := map[string]any{"captureToken": token, "reason": why}
-	if known {
-		body["memorySaved"] = saved
+// ── the end report: durable until the control plane has it ─────────────────
+//
+// What a hot pause's end left is written to <jail>/hot-pause-ended.json BEFORE
+// the pause's marker goes (so a restart always finds one of the two), and sent
+// until the control plane answers it for good: ended, or nothing of that pause
+// to end (a newer stop, a start, a delete). It answers pending while the
+// pause's own completion has not landed yet (a report can overtake it), and
+// the report is sent again. The file goes only after a final answer; a report
+// left by an earlier agent is sent again at startup.
+
+const hotEndReportName = "hot-pause-ended.json"
+
+type hotEndReport struct {
+	Token string `json:"token"`
+	Saved bool   `json:"saved"`
+	Known bool   `json:"known"`
+	Why   string `json:"why,omitempty"`
+}
+
+type hotEndOutcome int
+
+const (
+	hotEndDone  hotEndOutcome = iota // answered for good: the file goes
+	hotEndRetry                      // not yet (pending, a 5xx, no answer): sent again
+)
+
+var (
+	hotSendersMu sync.Mutex
+	hotSenders   = map[string]bool{}
+	// hotSendersWG counts the senders running (a test waits for them).
+	hotSendersWG sync.WaitGroup
+	// hotEndBackoff is the wait before the n-th resend (1-based).
+	hotEndBackoff = func(n int) time.Duration {
+		if n > 6 {
+			return time.Minute
+		}
+		return time.Second << (n - 1)
+	}
+)
+
+func hotEndReportPath(sandboxID string) string {
+	return filepath.Join(jailDirFor(sandboxID), hotEndReportName)
+}
+
+func readHotEndReport(sandboxID string) (hotEndReport, bool) {
+	var r hotEndReport
+	b, err := os.ReadFile(hotEndReportPath(sandboxID))
+	if err != nil || json.Unmarshal(b, &r) != nil || r.Token == "" {
+		return hotEndReport{}, false
+	}
+	return r, true
+}
+
+// hotRecordEnd records what a hot pause's end left, durably, then lets its
+// marker go and sends the report. The caller holds hotLock.
+func hotRecordEnd(sandboxID, token string, saved, known bool, why string) {
+	jail := jailDirFor(sandboxID)
+	b, _ := json.Marshal(hotEndReport{Token: token, Saved: saved, Known: known, Why: why})
+	if err := writeJSONDurable(hotEndReportPath(sandboxID), json.RawMessage(b)); err != nil {
+		log.Printf("[hot-pause] %s: the end report could not be kept on disk (%v); sent from memory", sandboxID, err)
+		removeHotMarker(jail)
+		hotSendersWG.Add(1)
+		go func() {
+			defer hotSendersWG.Done()
+			hotSendEndOnce(sandboxID, hotEndReport{Token: token, Saved: saved, Known: known, Why: why})
+		}()
+		return
+	}
+	removeHotMarker(jail)
+	hotSendEnd(sandboxID)
+}
+
+// hotSendEnd sends the sandbox's recorded end report until it is answered for
+// good, one sender per sandbox; a newer report written meanwhile is the one
+// sent next.
+func hotSendEnd(sandboxID string) {
+	hotSendersMu.Lock()
+	if hotSenders[sandboxID] {
+		hotSendersMu.Unlock()
+		return
+	}
+	hotSenders[sandboxID] = true
+	hotSendersWG.Add(1)
+	hotSendersMu.Unlock()
+	go func() {
+		defer hotSendersWG.Done()
+		defer func() {
+			hotSendersMu.Lock()
+			delete(hotSenders, sandboxID)
+			hotSendersMu.Unlock()
+		}()
+		for n := 1; ; n++ {
+			r, ok := readHotEndReport(sandboxID)
+			if !ok {
+				return // answered, or the sandbox and its jail are gone
+			}
+			if hotPostEnded(sandboxID, r) == hotEndDone {
+				// Only the report answered: a newer one written meanwhile stays.
+				if cur, ok := readHotEndReport(sandboxID); ok && cur.Token == r.Token {
+					_ = os.Remove(hotEndReportPath(sandboxID))
+				}
+				n = 0
+				continue
+			}
+			hotSleep(hotEndBackoff(n))
+		}
+	}()
+}
+
+// hotSendEndOnce is the end report of a pause whose report could not be kept
+// on disk: sent until answered, while this agent runs.
+func hotSendEndOnce(sandboxID string, r hotEndReport) {
+	for n := 1; hotPostEnded(sandboxID, r) != hotEndDone; n++ {
+		hotSleep(hotEndBackoff(n))
+	}
+}
+
+// hotResendEndsAtStartup sends again every end report an earlier agent left.
+func hotResendEndsAtStartup() int {
+	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, d := range entries {
+		if d.IsDir() && strings.HasPrefix(d.Name(), "sbx_") {
+			if _, ok := readHotEndReport(d.Name()); ok {
+				hotSendEnd(d.Name())
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// postHotPauseEnded is one try at telling the control plane a hot pause ended
+// with the sandbox stopped, and what that stop saved, so it gives back the host
+// capacity it held (hotPause.ts endHotPause).
+func postHotPauseEnded(sandboxID string, r hotEndReport) hotEndOutcome {
+	body := map[string]any{"captureToken": r.Token, "reason": r.Why}
+	if r.Known {
+		body["memorySaved"] = r.Saved
+	}
+	var resp struct {
+		Ended   bool `json:"ended"`
+		Pending bool `json:"pending"`
 	}
 	path := fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/hot-pause-ended", hostID, sandboxID)
-	var err error
-	for i, wait := 0, time.Second; i < 14; i, wait = i+1, time.Duration(min64(int64(wait*2), int64(time.Minute))) {
-		if err = postJSONTimeout(path, body, nil, 10*time.Second); err == nil {
-			return
-		}
-		time.Sleep(wait)
+	code, err := cpPostStatus(path, body, &resp, 10*time.Second)
+	switch {
+	case err == nil && resp.Pending:
+		return hotEndRetry // the pause's own completion has not landed yet
+	case err == nil:
+		return hotEndDone
+	case code >= 400 && code < 500:
+		// Refused for good (a malformed report, another host's sandbox):
+		// sending it again cannot change the answer.
+		log.Printf("[hot-pause] %s: the end report of %s was refused: %v", sandboxID, r.Token, err)
+		return hotEndDone
+	default:
+		return hotEndRetry
 	}
-	log.Printf("[hot-pause] %s: could not report the end of its hot pause: %v", sandboxID, err)
+}
+
+// hotSpillAllForShutdown spills every hot pause in force when the agent stops
+// gracefully (a roll, or a planned host reboot, which stops the agent first):
+// each counted as a stop in flight, so drainInFlightCommands waits for them as
+// for any stop. A stop that rolls back leaves its VM paused in place, for the
+// next agent to adopt. Returns how many it started.
+func hotSpillAllForShutdown() int {
+	type hot struct{ id, token string }
+	var all []hot
+	hotMu.Lock()
+	for id, e := range hotEntries {
+		if !e.ending {
+			all = append(all, hot{id, e.marker.Token})
+		}
+	}
+	hotMu.Unlock()
+	for _, h := range all {
+		done := hotTrackSpill(h.token) // before the drain counts what is in flight
+		go func() {
+			defer done()
+			if err := hotSpillOf(h.id, h.token, "the agent is stopping", false); err != nil {
+				log.Printf("[hot-pause] %s: %v; adopted by the next agent", h.id, err)
+			}
+		}()
+	}
+	if len(all) > 0 {
+		log.Printf("[hot-pause] shutdown: spilling %d hot pause(s) before the agent stops", len(all))
+	}
+	return len(all)
 }

@@ -1559,6 +1559,10 @@ func main() {
 		})
 	}()
 	pollLoop(ctx)
+	// Every hot pause is spilled before the agent goes (hot_pause.go): a
+	// planned host reboot stops the agent first, and a paused VM's memory is
+	// nowhere else. Counted in flight, so the drain below waits for them.
+	hotSpillAllForShutdown()
 	drainInFlightCommands(inflightDrainTimeout)
 }
 
@@ -2987,6 +2991,7 @@ func handle(ctx context.Context, c hostCommand) {
 	if c.SandboxID != nil {
 		sbxLabel = *c.SandboxID
 	}
+	var hotSettleErr error
 	if !quietCmdReceipt[c.Op] { // quietCmdReceipt says why
 		log.Printf("[host-agent] cmd %s op=%s sbx=%s", c.ID, c.Op, sbxLabel)
 	}
@@ -3016,9 +3021,11 @@ func handle(ctx context.Context, c hostCommand) {
 			defer holdBootAgainstStaleReap(sbxLabel, bootHoldUntil(c))()
 		}
 		// A hot-paused VM (hot_pause.go) is settled before any command for it
-		// runs: a start resumes it in place, a delete unpauses it, every other
-		// command finds the stopped sandbox today's stop would have left.
-		hotBeforeCommand(c.Op, sbxLabel, c.ID)
+		// runs: a start resumes it in place, a delete ends the pause with the
+		// guest still paused, every other command finds the stopped sandbox
+		// today's stop would have left, or fails when that stop rolled back
+		// (the VM is paused in place again, its memory whole).
+		hotSettleErr = hotBeforeCommand(c.Op, sbxLabel, c.ID)
 	}
 	// The org's own disk limits for the VM this command brings up, or none:
 	// recorded before the command runs, so every disk the boot or restore
@@ -3056,7 +3063,9 @@ func handle(ctx context.Context, c hostCommand) {
 		// completion (vol_carry.go); taken after the switch.
 		volCarryTake func() volCarriedSet
 	)
-	switch c.Op {
+	switch hotDispatchOp(c.Op, hotSettleErr) {
+	case hotSettleFailedOp:
+		errMsg = hotSettleErr.Error()
 	case "sandbox.create":
 		var p struct {
 			SandboxID  string            `json:"sandboxId"`
@@ -5159,7 +5168,16 @@ func handle(ctx context.Context, c hostCommand) {
 		// fresh TAP. The policy this start replays goes onto the TAP it kept
 		// before the guest runs. A VM that is not hot-paused here (any more)
 		// starts as below.
-		if ip, ok := hotResume(p.SandboxID, hotStartEgress(p.SandboxID, p.Egress)); ok {
+		ip, ok, herr := hotResume(p.SandboxID, hotStartEgress(p.SandboxID, p.Egress))
+		if herr != nil {
+			// The VM is paused in place again with its memory (its stop rolled
+			// back): the start fails and the box stays stopped and hot-paused.
+			errMsg = herr.Error()
+			result = map[string]any{"hotPauseKept": true}
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped", "errorMessage": errMsg}
+			break
+		}
+		if ok {
 			result = map[string]any{"restore": "memory", "ramRestored": true, "hotPause": true}
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 			break

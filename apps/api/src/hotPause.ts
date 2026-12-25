@@ -60,15 +60,24 @@
 // An archive, a migration, a resize or a restore of the stopped box books its
 // own capacity while the hold still counts, until its completion drops it.
 //
-// ── what a granted org takes on ────────────────────────────────────────────
+// ── what is kept, and what a granted org takes on ──────────────────────────
 //
-// Until its window ends (60 s at most, the grant's value) the memory is only
-// in the paused VM. A host reboot, or that VM's hypervisor dying, inside the
-// window loses it: the disk is kept and the next start cold-boots it
-// (memory_saved false), where today's pause has the memory on disk at once. An
-// agent restart keeps it (the paused VM is adopted with what is left of its
-// window). The /pause answer says so: memory_saved null, memory_in_place true,
-// hot_pause_until.
+// Before the vCPUs pause, the host syncs the guest's disk (fs_freeze + fs_thaw,
+// or sync); a guest that cannot sync in time is stopped as before. Until the
+// window ends (60 s at most, the grant's value) the memory is only in the
+// paused VM. A host crash, or that VM's hypervisor dying, inside the window
+// loses the memory and at most the writes of the milliseconds between that
+// sync and the pause: the disk as of the sync is kept and the next start
+// cold-boots it (memory_saved false), where today's pause has the memory on
+// disk at once. A graceful agent stop (a roll, a planned reboot) spills every
+// hot pause first; an agent crash keeps the paused VM (adopted with what is
+// left of its window). The /pause answer says so: memory_saved null,
+// memory_in_place true, hot_pause_until.
+//
+// A start whose in-place resume cannot go on, and whose stop then rolls back on
+// the host, fails with the box still stopped and hot (result.hotPauseKept: its
+// mark and its hold stay, nothing is given back); so does any command that
+// needed it stopped (it fails, and is retried).
 //
 // ── billing ────────────────────────────────────────────────────────────────
 //
@@ -79,7 +88,7 @@
 
 import { and, eq, isNotNull, sql } from 'drizzle-orm';
 import { db } from './db/client';
-import { hostRecentReservations, sandboxes } from './db/schema';
+import { hostCommands, hostRecentReservations, sandboxes } from './db/schema';
 import { guestRamMb, releaseCapacity } from './scheduler';
 import { HOT_PAUSE_MAX_S } from './config';
 import { LAST_STOP_KEY, lastStopRecord } from './startRestore';
@@ -156,7 +165,7 @@ export function hotPauseHeld(row: { state?: string | null; hotPausedUntil?: Date
  */
 export async function endHotPause(
   hostId: string, sandboxId: string, captureToken: string, memorySaved: boolean | null,
-): Promise<{ ended: boolean; released: boolean }> {
+): Promise<{ ended: boolean; released: boolean; pending?: true }> {
   const rec = memorySaved === null ? null : lastStopRecord(memorySaved, captureToken);
   const set: Record<string, unknown> = { hotPausedUntil: null };
   // What the stop saved, on the record of the pause's stop, while the box is still that stop's.
@@ -180,7 +189,16 @@ export async function endHotPause(
                               FROM ${sandboxes} p WHERE p.id = ${sandboxId})`,
       });
     const row = rows[0];
-    if (!row) return { ended: false, released: false };
+    if (!row) {
+      // The report can overtake the pause's own completion (a window of seconds against a completion held up by
+      // a control-plane outage): the pause's sandbox.stop is not finalized yet, so nothing is marked to end. The
+      // host keeps its report and sends it again (hot_pause.go hotSendEnd); every other miss is final.
+      const [cmd] = await tx.select({ id: hostCommands.id }).from(hostCommands).where(and(
+        eq(hostCommands.id, captureToken), eq(hostCommands.hostId, hostId), eq(hostCommands.sandboxId, sandboxId),
+        eq(hostCommands.op, 'sandbox.stop'), sql`${hostCommands.finishedAt} IS NULL`,
+      )).limit(1);
+      return cmd ? { ended: false, released: false, pending: true } : { ended: false, released: false };
+    }
     await dropHotPauseHold(tx, hostId, sandboxId);
     if (row.state !== 'stopped' || row.held !== true) return { ended: true, released: false };
     await releaseCapacity(hostId, row.cpu, guestRamMb(row), row.diskGb, row.gpus ?? 0, tx);

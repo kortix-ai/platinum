@@ -13880,7 +13880,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
              lifecycle_claimed_at = NOW(), ${clockRestartSql()}${byApp ? sqlExpr` || ${(await import('../apps/sleep')).VISIT_CLAIM}` : sqlExpr``}
        WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL AND ${notDeletingSql()} AND ${leave}
        RETURNING id, state, lifecycle_claimed_at, extract(epoch from lifecycle_claimed_at)::text AS claim_token,
-                 (SELECT billable_since FROM prev) AS prev_billable_since`);
+                 (SELECT billable_since FROM prev) AS prev_billable_since,
+                 -- Whether the box is hot-paused, read by the claim itself (hotPause.ts): a host end report that
+                 -- landed after the load above has given its room back, and a resume that still skipped the room
+                 -- check would overcommit the host. Once claimed, a later report gives nothing back.
+                 hot_paused_until`);
     if (!(resumeClaim as any[]).length) {
       // The browsers expiry sweep holds its delete (browsers/lifetimeKey.ts): not a resume in flight.
       if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);
@@ -13896,6 +13900,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         ?? c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
     }
     const claim: StartClaim = { state: (resumeClaim as any[])[0].state, token: (resumeClaim as any[])[0].claim_token };
+    const hotAtClaim = hotPauseHeld({ state: 'stopped', hotPausedUntil: (resumeClaim as any[])[0].hot_paused_until ?? null });
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     // Whatever fails from here on, a visit's claim is given back and the edge told to ask again.
     if (byApp) holdStartClaim(c, id, claim, askAgain);
@@ -14101,8 +14106,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         && (await resumeHostHops(db, id)) < resumeFlapHostCap();
       // A hot-paused box (hotPause.ts) is still on its host, paused, with its
       // room there still booked: neither that room nor the host's CPU load is a
-      // reason to move it. Its memory is nowhere else yet.
-      const hotHere = hotPauseHeld(sbx);
+      // reason to move it. Its memory is nowhere else yet. As the claim read it,
+      // never the earlier load: see hotAtClaim.
+      const hotHere = hotAtClaim;
       const cantStartHere = ipConflict || sourceUnavailable
         || cpuIncompatibleHere
         // The admission rule reserveCapacity() applies to a resident /start, not
