@@ -82,6 +82,88 @@ def note_born(ctx, method, path, code, b):
             except Exception:  # noqa: BLE001 — bookkeeping must never fail a request
                 pass
 
+
+# User snapshots a check took and has not deleted (Ctx.snapshots). run_check deletes them whatever
+# happened, before the check's sandboxes. Deleting the sandbox is not enough: in an org with durable
+# snapshots (snapshotsDurable.ts) a snapshot outlives its sandbox and still counts against the org's
+# cap (256), and no list shows a deleted sandbox. Dev's eval org filled it with snapshots of deleted
+# giga boxes (2026-12-06..23), and from then on every POST /snapshot answered 409 snapshot_limit.
+_SNAPSHOT_RE = re.compile(r"^/v1/sandboxes/([^/]+)/snapshot$")
+_SNAPSHOT_DELETE_RE = re.compile(r"^/v1/sandboxes/(?:([^/]+)/)?snapshots/(snap_[^/]+)$")
+_snapshots_lock = threading.Lock()
+# How long cleanup waits, in all, for captures that answered 202 (the host still writing them) to be
+# listed: a row, and its DELETE, only exist once the host reports the capture done.
+SNAPSHOT_SETTLE_S = 60
+
+
+def note_snapshot(ctx, method, path, code, b):
+    """Keep Ctx.snapshots current: a 2xx POST /v1/sandboxes/:id/snapshot adds what it took; a
+    DELETE that removed one or found it gone takes it off. On DELETE /v1/sandboxes/:id/snapshots/:s
+    only when :id is the sandbox it was taken of: a 404 for another sandbox (an error-contract
+    probe) says nothing about the snapshot. DELETE /v1/sandboxes/snapshots/:s names it alone."""
+    snaps = getattr(ctx, "snapshots", None)
+    if snaps is None:
+        return
+    route, code = path.split("?")[0].rstrip("/"), int(code or 0)
+    if method.upper() == "POST" and 200 <= code < 300 and isinstance(b, dict):
+        m = _SNAPSHOT_RE.match(route)
+        snap = str(b.get("id") or "")
+        if m and snap.startswith("snap_"):
+            with _snapshots_lock:
+                if all(s[1] != snap for s in snaps):
+                    snaps.append((m.group(1), snap, code == 202 or b.get("state") == "in_progress"))
+    elif method.upper() == "DELETE" and (200 <= code < 300 or code == 404):
+        m = _SNAPSHOT_DELETE_RE.match(route)
+        if m:
+            box, snap = m.group(1), m.group(2)
+            with _snapshots_lock:
+                snaps[:] = [s for s in snaps if not (s[1] == snap and (box is None or box == s[0]))]
+
+
+def delete_snapshots(ctx):
+    """Delete every user snapshot the check took and left (Ctx.snapshots), newest first; run_check
+    does this before it deletes the check's sandboxes. Returns the captures that answered 202 and
+    were not there yet (404), for settle_snapshots once the sandboxes are gone. Never raises; what
+    it could not delete is noted."""
+    pending = []
+    for sid, snap, in_progress in reversed(list(getattr(ctx, "snapshots", None) or ())):
+        try:
+            code = ctx.req("DELETE", f"/v1/sandboxes/{sid}/snapshots/{snap}", timeout=60)[0]
+            if code == 404 and in_progress:
+                pending.append((sid, snap))
+            elif code not in (200, 202, 204, 404):
+                ctx.note(f"cleanup: snapshot {snap} of {sid} not deleted (HTTP {code})")
+        except Exception:  # noqa: BLE001
+            ctx.note(f"cleanup failed for snapshot {snap} of {sid}")
+    return pending
+
+
+def settle_snapshots(ctx, pending, settle_s=None):
+    """Wait, settle_s in all, for each capture delete_snapshots found unfinished to be listed, and
+    delete it. Runs after the sandbox deletes, so a capture that never lands costs them nothing; the
+    list and the DELETE route both answer for a deleted sandbox. Never raises."""
+    settle_s = SNAPSHOT_SETTLE_S if settle_s is None else settle_s
+    end = time.monotonic() + settle_s
+    left = list(pending)
+    while left:
+        for sid, snap in list(left):
+            try:
+                code, rows, _ = ctx.req("GET", f"/v1/sandboxes/{sid}/snapshots", timeout=30)
+                if code == 200 and snap in str(rows):
+                    code = ctx.req("DELETE", f"/v1/sandboxes/{sid}/snapshots/{snap}", timeout=60)[0]
+                    if code not in (200, 202, 204, 404):
+                        ctx.note(f"cleanup: snapshot {snap} of {sid} not deleted (HTTP {code})")
+                    left.remove((sid, snap))
+            except Exception:  # noqa: BLE001
+                ctx.note(f"cleanup failed for snapshot {snap} of {sid}")
+                left.remove((sid, snap))
+        if not left or time.monotonic() >= end:
+            break
+        time.sleep(min(2.0, max(0.0, end - time.monotonic())))
+    for sid, snap in left:
+        ctx.note(f"cleanup: snapshot {snap} of {sid} answered 202 and was not listed within {settle_s:.0f}s")
+
+
 # Time spent on retried 429 responses and their actual waits, per thread.
 # A 429 is the org's rate limit answering, not the platform being slow: on prod the
 # synthetic shares a busy workspace's write budget, and two 429s turned a 1.6 s create
@@ -320,6 +402,7 @@ class Ctx:
         self.calls: list = []        # (METHOD, path, status): what the check exercised, for coverage
         self.notes: list = []
         self.sandboxes: list = []
+        self.snapshots: list = []    # (sandbox id, snapshot id, answered 202) taken and not deleted yet (note_snapshot)
         self.created = 0
         self.rate_limited = [0, 0.0]  # 429 answers retried, ms spent on them (back-off + the 429 itself)
         self.reserved = 0            # counted against the run budget by reserve()
@@ -349,6 +432,7 @@ class Ctx:
         else:
             code, b, ms = self._req(method, path, body, timeout, retry_503, raw, retry_429, _observe=_observe, **extra)
         self.calls.append((method.upper(), path.split('?')[0], code))
+        note_snapshot(self, method, path, code, b)
         if not _defer_born:
             note_born(self, method, path, code, b)
         return code, b, ms
@@ -546,11 +630,13 @@ def run_check(chk: Check, target: Target, run_id: str, *, deadline=None, stop=No
         status, detail = "error", f"{type(e).__name__}: {e} | {traceback.format_exc(limit=3)[-400:]}"
     finally:
         with ctx.cleanup_phase():
+            unsettled = delete_snapshots(ctx)  # first: a durable snapshot outlives its sandbox (note_snapshot)
             for sid in ctx.sandboxes:
                 try:
                     ctx.delete(sid)
                 except Exception:  # noqa: BLE001
                     ctx.note(f"cleanup failed for {sid}")
+            settle_snapshots(ctx, unsettled)  # last: never at the cost of the sandbox deletes
         if ctx.created > ctx.reserved:  # forks/clones a check counted by hand (ctx.created += 1)
             with target._lock:
                 target.run_created += ctx.created - ctx.reserved
