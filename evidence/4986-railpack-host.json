@@ -15,7 +15,7 @@
       "source": "GET /v1/admin/hosts after the agent of e51c499b9 (no such key, counted as 0) and after the agent of this commit registered in the same lab VM"
     },
     {
-      "name": "settings Railpack would drop or print that are refused by name: nixpacks.toml, nixpacks.json, NIXPACKS_* with and without a railpack.json, a secret RAILPACK_*",
+      "name": "settings Railpack would drop or print that are refused by name",
       "unit": "cases",
       "before": 0,
       "after": 5,
