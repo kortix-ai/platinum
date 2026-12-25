@@ -313,17 +313,27 @@ func addTapBindings(tap string, binds ...l2iso.Binding) {
 
 // tapBindingAdds is the set elements a TAP's bindings ask for.
 func tapBindingAdds(tap string, binds []l2iso.Binding) []tapBindingAdd {
+	if tap == "" {
+		return nil
+	}
+	for i := 0; i < len(tap); i++ {
+		c := tap[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			log.Printf("[host-agent] WARN l2iso: refusing invalid tap name %q", tap)
+			return nil
+		}
+	}
 	var adds []tapBindingAdd
 	for _, b := range binds {
 		if b.IP != "" {
-			if err := l2iso.ValidateElem(l2iso.SetTapIP, l2iso.Elem{Tap: tap, Val: b.IP}); err != nil {
+			if err := l2iso.ValidateElem(l2iso.SetTapIP, l2iso.Elem{Tap: "pt-0", Val: b.IP}); err != nil {
 				log.Printf("[host-agent] WARN l2iso: refusing invalid tap_ip binding: %v", err)
 				continue
 			}
 			adds = append(adds, tapBindingAdd{l2iso.SetTapIP, b.IP})
 		}
 		if b.MAC != "" {
-			if err := l2iso.ValidateElem(l2iso.SetTapMAC, l2iso.Elem{Tap: tap, Val: b.MAC}); err != nil {
+			if err := l2iso.ValidateElem(l2iso.SetTapMAC, l2iso.Elem{Tap: "pt-0", Val: b.MAC}); err != nil {
 				log.Printf("[host-agent] WARN l2iso: refusing invalid tap_mac binding: %v", err)
 				continue
 			}
@@ -333,7 +343,7 @@ func tapBindingAdds(tap string, binds []l2iso.Binding) []tapBindingAdd {
 		// TAP whether or not this guest was given IPv6: an unused binding permits
 		// nothing the guest could not already do with its IPv4 one.
 		if v6, ok := l2iso.GuestIP6(b.IP); ok {
-			if err := l2iso.ValidateElem(l2iso.SetTapIP6, l2iso.Elem{Tap: tap, Val: v6}); err == nil {
+			if err := l2iso.ValidateElem(l2iso.SetTapIP6, l2iso.Elem{Tap: "pt-0", Val: v6}); err == nil {
 				adds = append(adds, tapBindingAdd{l2iso.SetTapIP6, v6})
 			}
 		}

@@ -193,7 +193,7 @@ export class BuildkiteClient {
       const next = nextLink(res.headers.get('link'));
       if (next) {
         try {
-          const nextUrl = new URL(next, url);
+          const nextUrl: URL = new URL(next, url);
           const apiOrigin = new URL(this.o.apiEndpoint).origin;
           url = nextUrl.origin === apiOrigin ? nextUrl.toString() : undefined;
         } catch {
