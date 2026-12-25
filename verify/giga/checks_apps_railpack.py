@@ -105,6 +105,18 @@ def railpack_languages(ctx):
             _built(apps, a, _release(apps, a, {"source": _repo(name)}), name)
 
 
+@check("apps.railpack_layouts", "lifecycle", kind="correctness", cost="heavy", serial=True)
+def railpack_layouts(ctx):
+    """Next.js, Python with Poetry, Spring Boot in a Gradle module, and a Python app with a package.json beside it,
+    which Railpack builds as Python. Each is built, boots and answers."""
+    with apps_on(ctx) as apps:
+        _need_railpack(ctx)
+        a = apps.create(_repo("mixed"), port=8080, ram_mb=1024)
+        _built(apps, a, a["deployment"]["id"], "mixed")
+        for name in ("poetry", "next", "gradle"):
+            _built(apps, a, _release(apps, a, {"source": _repo(name)}), name)
+
+
 @check("apps.railpack_folder", "lifecycle", kind="correctness", cost="light", serial=True)
 def railpack_folder(ctx):
     """An uploaded folder with no Dockerfile is built by Railpack. One with a nixpacks.toml is refused, naming the

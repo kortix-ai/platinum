@@ -118,8 +118,8 @@ test('Railpack is said for an app\'s build that names no Dockerfile, on a host t
   const folder = { name: 'rp-ctx', context_s3_key: 'build-contexts/x.tar.gz', size_mb: 256, dockerfile: 'Dockerfile' };
   expect(await said('/from-git', git, true)).toEqual(['railpack', RAILPACK_FENCE]);
   expect(await said('/from-build', folder, true)).toEqual(['railpack', 'Dockerfile']);
-  // A host that was not rolled: as before Railpack, so a repository with a Dockerfile is still built there.
-  expect(await said('/from-git', git, true, false)).toEqual([undefined, '']);
+  // A host that was not rolled: the Dockerfile the app layer names, so nixpacks never plans it.
+  expect(await said('/from-git', { ...git, dockerfile: 'Dockerfile' }, true, false)).toEqual([undefined, 'Dockerfile']);
   expect(await said('/from-build', folder, true, false)).toEqual([undefined, 'Dockerfile']);
   // The app names a Dockerfile.
   expect(await said('/from-git', { ...git, dockerfile: 'deploy/Dockerfile' }, false)).toEqual([undefined, 'deploy/Dockerfile']);

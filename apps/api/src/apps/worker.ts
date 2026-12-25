@@ -417,12 +417,19 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
     return 0;
   }
   if (late) return end(c, 'failed', { code: 'build_failed', message: `the build did not finish in ${Math.round(TUNING.buildMaxMs / 60_000)} minutes` }, close);
+  const why = secrets && b.state !== 'gone' ? buildFailure(endedLog(b.logs, secrets)) : null;
+  if (why && NO_DOCKERFILE.test(why) && !(c.d.source as { dockerfile?: string }).dockerfile) {
+    return end(c, 'failed', { code: 'build_failed', message: 'the app has no Dockerfile, and the host that took the build cannot build without one yet', hint: 'Add a Dockerfile to deploy now, or deploy again later.' }, close);
+  }
   return end(c, 'failed', {
     code: 'build_failed',
-    message: b.state === 'gone' ? 'the build was deleted before it finished' : secrets ? buildFailure(endedLog(b.logs, secrets)) : `the build failed ${NOT_SHOWN.trim()}`,
+    message: b.state === 'gone' ? 'the build was deleted before it finished' : why ?? `the build failed ${NOT_SHOWN.trim()}`,
     hint: 'The build log shows the command that failed.',
   }, close);
 }
+
+/** What a host without Railpack says of an app with no Dockerfile (host-agent missingDockerfile). One with Railpack builds it. */
+const NO_DOCKERFILE = /^Containerfile refused: there is no "[^"]*Dockerfile" in the (repository|uploaded context)/;
 
 /** What a running build's output was when this process last looked. In memory only: it is not redacted. */
 const lastLook = new Map<string, string>();

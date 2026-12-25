@@ -239,7 +239,9 @@ export const platform = {
       // The branch is for a host agent that does not read `commit` yet. A commit named
       // as the ref is not one: such a host would look for a branch of that name.
       const ref = d.commit && src.ref === d.commit.sha ? undefined : src.ref;
-      r = await send('/from-git', { repo: src.repo, ref, subdir: src.subdir, dockerfile: src.dockerfile, token });
+      // Named even when the app names none: a host without Railpack then builds the one that is
+      // there or refuses (NO_DOCKERFILE in worker.ts), and never plans the build with nixpacks.
+      r = await send('/from-git', { repo: src.repo, ref, subdir: src.subdir, dockerfile: src.dockerfile ?? 'Dockerfile', token });
     }
     if (r.status >= 400) refuse(r, 'build_failed');
     return r.body.id as string;

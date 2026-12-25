@@ -185,11 +185,15 @@ describe('who builds it', () => {
       expect(await deploy({ kind: 'git', repo: `${repo}/repo`, dockerfile: 'deploy/Dockerfile' })).toEqual(['template.build_from_git', undefined, 'deploy/Dockerfile', env]);
       const context_s3_key = 'build-contexts/01M8KNMSHBBP55RPEQV5ZTCJDK.tar.gz';
       expect(await deploy({ kind: 'source', context_s3_key })).toEqual(['template.build_from_context', 'railpack', 'Dockerfile', env]);
-      // The same app on a host whose agent was rolled back.
+      // The same app on a host whose agent was rolled back: its own Dockerfile or a refusal, never nixpacks.
       await rolled(false);
-      expect(await deploy({ kind: 'git', repo: `${repo}/repo` })).toEqual(['template.build_from_git', undefined, '', env]);
+      expect(await deploy({ kind: 'git', repo: `${repo}/repo` })).toEqual(['template.build_from_git', undefined, 'Dockerfile', env]);
+      // It has none, and the app says so in words that help: not a build step's failure.
+      rig.builds.set(`${repo}/repo`, { fail: 'Containerfile refused: there is no "Dockerfile" in the repository' });
+      const failed = await rig.ended((await rig.call('PATCH', `/${a.id}`, { build_env: { MODE: { value: 'x' } } })).body.deployment.id);
+      expect(failed.error).toMatchObject({ code: 'build_failed', message: expect.stringContaining('cannot build without one yet'), hint: expect.stringContaining('Add a Dockerfile') });
       await rig.call('DELETE', `/${a.id}`);
-    } finally { await rolled(false); }
+    } finally { rig.builds.delete(`${repo}/repo`); await rolled(false); }
   });
 });
 
