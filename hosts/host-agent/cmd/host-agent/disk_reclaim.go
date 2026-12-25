@@ -373,7 +373,10 @@ func reclaimUnderDiskPressure() {
 	//     to diskPressureTargetPct: a cache of a cold boot, needed by nothing
 	//     but a faster create from its snapshot. After the steps above, which
 	//     free only garbage (a disk they bring back under the mark keeps every
-	//     image); before scratch disks and the caches every sandbox reads.
+	//     image); before scratch disks and the caches every sandbox reads. Step
+	//     0's pushed stop-snaps still go first, as before this step existed:
+	//     they are the bulk of a full disk, and their order is not this one's
+	//     to change.
 	if usedPct, ok := dataDiskUsedPct(); ok && usedPct >= diskPressureHighWaterPct {
 		evictWarmImagesUnderPressure()
 	}
