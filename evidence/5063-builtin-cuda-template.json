@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "builtin-cuda-template",
   "pr": 5063,
-  "commit": "6ea4470134632f3ca782cd147ce347bc38005a2c",
-  "claim": "A sandbox with GPUs and no template boots the published PyTorch template, and an organization without GPU access is listed 0 GPU templates.",
+  "commit": "8393196a77c1cded06ab6d1b82857bbcaf82e055",
+  "claim": "A sandbox with GPUs and no template boots a ready GPU template or answers 409, and an organization without GPU access is listed 0 GPU templates.",
   "metrics": [
     {
       "name": "global GPU templates listed to an organization without GPU access, one published",
@@ -12,24 +12,25 @@
       "after": 0,
       "n": 1,
       "where": "local",
-      "source": "GET /v1/templates in giga gpu.builtin_template against control planes of main 4a5b5d9c1 (run 20261226T231324-3ee226) and of this head (run 20261226T231323-8c3920) on one database"
+      "source": "GET /v1/templates in giga gpu.builtin_template against control planes of main 4a5b5d9c1 (run 20261226T233504-7e8ea3) and of this commit (run 20261226T233503-336bfb) on one database"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/gpuTemplate.int.test.ts",
       "kind": "integration",
-      "command": "bun test src/gpuTemplate.int.test.ts (6 pass)",
+      "command": "bun test src/gpuTemplate.int.test.ts (8 pass)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "4 of 6 fail on main's sources: the global template is listed to every organization, cuda-pytorch answers template_not_found, and a create with GPUs boots pt-base"
+      "without_change": "on the first version of this PR (d91b2abf6) 6 of 8 fail: a create with GPUs falls through to pt-base or the built image, a building version answers 409 beside a ready cuda, a CPU-only organization default wins, and a small plan is told to request a smaller sandbox"
     },
     {
       "id": "apps/api/scripts/gpu-template.test.ts",
       "kind": "unit",
-      "command": "bun test scripts/gpu-template.test.ts (7 pass)",
+      "command": "bun test scripts/gpu-template.test.ts (11 pass)",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "with one guard taken out at a time: without the --production check 1 fails (requests go to api.platinum.dev, a stub), without the region check 1 fails, without the --own name and owner check 2 fail"
     },
     {
       "id": "packages/cli/test/sandbox-default-template.test.ts",
@@ -42,27 +43,27 @@
     {
       "id": "apps/web/test/spawn-sandbox-modal-runtime.test.mjs",
       "kind": "unit",
-      "command": "bun test test/spawn-sandbox-modal-runtime.test.mjs (9 pass)",
+      "command": "bun test test/spawn-sandbox-modal-runtime.test.mjs (11 pass)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "1 of 9 fails on main's source: the form preselects the GPU template"
+      "without_change": "on d91b2abf6 2 of 11 fail: one GPU posts the pt-base template, and with no GPU template listed it posts cpu 1, ram_mb 512, disk_gb 2; on main the form preselects the GPU template"
     },
     {
       "id": "verify/giga/checks_gpu_template.py::gpu.builtin_template",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --target head --check gpu.builtin_template --cost light, a local control plane with the template published (run 20261226T231323-8c3920)",
+      "command": "python3 verify/giga/giga.py run --target head --check gpu.builtin_template --cost light, a local control plane with the template published (run 20261226T233503-336bfb)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "FAIL an org without GPU access is listed ['cuda-pytorch-2.16.0-9d7b363f'] (run 20261226T231324-3ee226, main 4a5b5d9c1)"
+      "without_change": "FAIL an org without GPU access is listed ['cuda-pytorch-2.16.0-9d7b363f'] (run 20261226T233504-7e8ea3, main 4a5b5d9c1)"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "6ea4470134632f3ca782cd147ce347bc38005a2c",
+      "commit": "8393196a77c1cded06ab6d1b82857bbcaf82e055",
       "result": "pass",
-      "detail": "gpu.builtin_template 1 pass, 0 fail, 0 skip against a control plane of this head; also 1 pass against Development, which runs main and has no GPU template published",
-      "source": "giga runs 20261226T231323-8c3920 (local) and 20261226T231325-4083f8 (Development)"
+      "detail": "gpu.builtin_template 1 pass, 0 fail, 0 skip against a control plane of this commit; also 1 pass against Development, which runs main and has no GPU template published",
+      "source": "giga runs 20261226T233503-336bfb (local) and 20261226T233353-610642 (Development)"
     }
   ],
   "not_measured": [
