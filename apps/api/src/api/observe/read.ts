@@ -36,7 +36,7 @@ export async function observe(c: any, read: (app: AppRow, signal: AbortSignal) =
 
 const DAY_MS = 86_400_000;
 /** Whole days before today that are kept: expiry drops a day late, and nothing older is shown meanwhile. */
-export const KEPT_DAYS = { logs: 7, metrics: 31 };
+export const KEPT_DAYS = { logs: 7, traces: 7, metrics: 31 };
 export const keptSince = (what: keyof typeof KEPT_DAYS, now: number): number => Math.floor(now / DAY_MS) * DAY_MS - KEPT_DAYS[what] * DAY_MS;
 export const nextDay = (now: number): number => (Math.floor(now / DAY_MS) + 1) * DAY_MS;
 

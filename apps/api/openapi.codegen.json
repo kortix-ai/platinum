@@ -11332,6 +11332,325 @@
         }
       }
     },
+    "/v1/apps/{id}/traces": {
+      "get": {
+        "operationId": "getV1AppsIdTraces",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Requests that began after this. Default: an hour before `until`. At most 31 days before it."
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Default: now."
+            }
+          },
+          {
+            "name": "min_ms",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Requests that took this long or longer."
+            }
+          },
+          {
+            "name": "errors",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ],
+              "description": "`true`: failed ones only."
+            }
+          },
+          {
+            "name": "route",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "One of `routes`."
+            }
+          },
+          {
+            "name": "vm",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Requests this VM served."
+            }
+          },
+          {
+            "name": "release",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Requests the release with this number served."
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "new",
+                "slow"
+              ],
+              "description": "The newest first (default) or the slowest."
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "Default 50."
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`older` of the answer before. It holds the time range and the order, so `since`, `until` and `sort` have no effect with it."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The requests the app served, as its own OpenTelemetry SDK told of them.",
+                  "properties": {
+                    "traces": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "description": "Its trace, 32 hex digits. One trace can hold several requests of an app; `t` tells them apart."
+                          },
+                          "t": {
+                            "type": "string",
+                            "format": "date-time",
+                            "description": "When it began, by the app's clock, with microseconds."
+                          },
+                          "span": {
+                            "type": "string",
+                            "description": "Its span, 16 hex digits; of a partial one, the first step that came. What to open the trace at."
+                          },
+                          "name": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "route": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "As the app's framework names it, like `GET /users/:id`. Null where it does not."
+                          },
+                          "status": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "description": "Its HTTP status."
+                          },
+                          "ms": {
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          },
+                          "error": {
+                            "type": "boolean",
+                            "description": "The app said it failed, or answered 500 or more."
+                          },
+                          "spans": {
+                            "type": "integer",
+                            "description": "Steps of the whole trace that are here, itself included."
+                          },
+                          "vm": {
+                            "type": "string"
+                          },
+                          "release": {
+                            "type": "integer",
+                            "description": "The release's number."
+                          },
+                          "partial": {
+                            "type": "boolean",
+                            "description": "Steps of it came and the request itself did not: it is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null."
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "t",
+                          "span",
+                          "name",
+                          "route",
+                          "status",
+                          "ms",
+                          "error",
+                          "spans",
+                          "vm",
+                          "release",
+                          "partial"
+                        ]
+                      }
+                    },
+                    "older": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Send it back as `cursor`, with the same filters, for those that come after these. Null: that is all."
+                    },
+                    "kept_since": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "Nothing from before this is kept."
+                    },
+                    "capped": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "description": "When spans of the time asked for were left out, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when none were, and on the pages after the first.",
+                      "properties": {
+                        "since": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "until": {
+                          "type": "string",
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "since",
+                        "until"
+                      ]
+                    },
+                    "routes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "The 100 routes with the most requests in the time asked for, for `route`. Empty on the pages after the first."
+                    },
+                    "sends": {
+                      "type": "boolean",
+                      "description": "Whether what the app runs now was told where to send its traces. False: it cannot send any here yet."
+                    }
+                  },
+                  "required": [
+                    "traces",
+                    "older",
+                    "kept_since",
+                    "capped",
+                    "routes",
+                    "sends"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "A parameter is wrong or not known; `too_broad`: more than can be read at once, ask for a shorter time."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_off`: this installation keeps none. Also: no such app."
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`rate_limited`: wait as long as Retry-After says."
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_unavailable`: not available right now, ask again."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/{id}/vms/{vm}/logs": {
       "get": {
         "operationId": "getV1AppsIdVmsVmLogs",

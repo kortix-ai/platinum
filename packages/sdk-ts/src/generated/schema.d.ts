@@ -544,6 +544,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/traces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdTraces"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/vms/{vm}/logs": {
         parameters: {
             query?: never;
@@ -7507,6 +7523,127 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getV1AppsIdTraces: {
+        parameters: {
+            query?: {
+                since?: string;
+                until?: string;
+                min_ms?: number;
+                errors?: "true" | "false";
+                route?: string;
+                vm?: string;
+                release?: number;
+                sort?: "new" | "slow";
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        traces: {
+                            /** @description Its trace, 32 hex digits. One trace can hold several requests of an app; `t` tells them apart. */
+                            id: string;
+                            /**
+                             * Format: date-time
+                             * @description When it began, by the app's clock, with microseconds.
+                             */
+                            t: string;
+                            /** @description Its span, 16 hex digits; of a partial one, the first step that came. What to open the trace at. */
+                            span: string;
+                            name: string | null;
+                            /** @description As the app's framework names it, like `GET /users/:id`. Null where it does not. */
+                            route: string | null;
+                            /** @description Its HTTP status. */
+                            status: number | null;
+                            ms: number | null;
+                            /** @description The app said it failed, or answered 500 or more. */
+                            error: boolean;
+                            /** @description Steps of the whole trace that are here, itself included. */
+                            spans: number;
+                            vm: string;
+                            /** @description The release's number. */
+                            release: number;
+                            /** @description Steps of it came and the request itself did not: it is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null. */
+                            partial: boolean;
+                        }[];
+                        /** @description Send it back as `cursor`, with the same filters, for those that come after these. Null: that is all. */
+                        older: string | null;
+                        /**
+                         * Format: date-time
+                         * @description Nothing from before this is kept.
+                         */
+                        kept_since: string;
+                        /** @description When spans of the time asked for were left out, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when none were, and on the pages after the first. */
+                        capped: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                        } | null;
+                        /** @description The 100 routes with the most requests in the time asked for, for `route`. Empty on the pages after the first. */
+                        routes: string[];
+                        /** @description Whether what the app runs now was told where to send its traces. False: it cannot send any here yet. */
+                        sends: boolean;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

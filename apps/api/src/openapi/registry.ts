@@ -3313,6 +3313,20 @@ const APP_LOG_LINE: JSON = { type: 'object', properties: {
   cut: { type: 'integer', description: 'Bytes left out at the end of a line too long to keep.' },
 }, required: ['id', 't', 'level', 'source', 'text', 'vm', 'release', 'trace', 'cut'] };
 
+const APP_TRACE: JSON = { type: 'object', properties: {
+  id: { type: 'string', description: 'Its trace, 32 hex digits. One trace can hold several requests of an app; `t` tells them apart.' },
+  t: { type: 'string', format: 'date-time', description: 'When it began, by the app\'s clock, with microseconds.' },
+  span: { type: 'string', description: 'Its span, 16 hex digits; of a partial one, the first step that came. What to open the trace at.' },
+  name: { type: ['string', 'null'] },
+  route: { type: ['string', 'null'], description: 'As the app\'s framework names it, like `GET /users/:id`. Null where it does not.' },
+  status: { type: ['integer', 'null'], description: 'Its HTTP status.' },
+  ms: { type: ['number', 'null'] },
+  error: { type: 'boolean', description: 'The app said it failed, or answered 500 or more.' },
+  spans: { type: 'integer', description: 'Steps of the whole trace that are here, itself included.' },
+  vm: { type: 'string' }, release: { type: 'integer', description: 'The release\'s number.' },
+  partial: { type: 'boolean', description: 'Steps of it came and the request itself did not: it is not over, or its VM ended first. `name`, `route`, `status` and `ms` are null.' },
+}, required: ['id', 't', 'span', 'name', 'route', 'status', 'ms', 'error', 'spans', 'vm', 'release', 'partial'] };
+
 export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/browsers': {
     '201': ref('BrowserWithCdpUrl'), '200': ref('BrowserWithCdpUrl'),
@@ -3623,6 +3637,16 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, bytes: { type: 'integer', description: 'Bytes of log text left out.' },
     }, required: ['since', 'until', 'bytes'] },
   }, required: ['lines', 'older', 'searched_to', 'kept_since', 'capped'] }, ...OBSERVE_REFUSALS },
+  'GET /v1/apps/{id}/traces': { '200': { type: 'object', description: 'The requests the app served, as its own OpenTelemetry SDK told of them.', properties: {
+    traces: { type: 'array', items: APP_TRACE },
+    older: { type: ['string', 'null'], description: 'Send it back as `cursor`, with the same filters, for those that come after these. Null: that is all.' },
+    kept_since: { type: 'string', format: 'date-time', description: 'Nothing from before this is kept.' },
+    capped: { type: ['object', 'null'], description: 'When spans of the time asked for were left out, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when none were, and on the pages after the first.', properties: {
+      since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' },
+    }, required: ['since', 'until'] },
+    routes: { type: 'array', items: { type: 'string' }, description: 'The 100 routes with the most requests in the time asked for, for `route`. Empty on the pages after the first.' },
+    sends: { type: 'boolean', description: 'Whether what the app runs now was told where to send its traces. False: it cannot send any here yet.' },
+  }, required: ['traces', 'older', 'kept_since', 'capped', 'routes', 'sends'] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/vms/{vm}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
@@ -4188,6 +4212,18 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     ...LOG_FILTERS,
     q('limit', 'integer', false, { minimum: 1, maximum: 1000, description: 'Default 200.' }),
     q('cursor', 'string', false, { description: '`older` of the answer before. It holds the time range, so `since` and `until` have no effect with it.' }),
+  ],
+  'GET /v1/apps/{id}/traces': [
+    q('since', 'string', false, { format: 'date-time', description: 'Requests that began after this. Default: an hour before `until`. At most 31 days before it.' }),
+    q('until', 'string', false, { format: 'date-time', description: 'Default: now.' }),
+    q('min_ms', 'integer', false, { minimum: 0, description: 'Requests that took this long or longer.' }),
+    q('errors', 'string', false, { enum: ['true', 'false'], description: '`true`: failed ones only.' }),
+    q('route', 'string', false, { maxLength: 256, description: 'One of `routes`.' }),
+    q('vm', 'string', false, { description: 'Requests this VM served.' }),
+    q('release', 'integer', false, { minimum: 1, description: 'Requests the release with this number served.' }),
+    q('sort', 'string', false, { enum: ['new', 'slow'], description: 'The newest first (default) or the slowest.' }),
+    q('limit', 'integer', false, { minimum: 1, maximum: 100, description: 'Default 50.' }),
+    q('cursor', 'string', false, { description: '`older` of the answer before. It holds the time range and the order, so `since`, `until` and `sort` have no effect with it.' }),
   ],
   'GET /v1/apps/{id}/metrics': [q('range', 'string')],
   'GET /v1/runners/live': [
