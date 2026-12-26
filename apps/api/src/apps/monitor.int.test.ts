@@ -1,7 +1,7 @@
 // A live app after its deploy: stopped, started, restarted, broken and brought
 // back. The real routes over a real Postgres (apps/testRig.ts).
 // Run: bun test src/apps/monitor.int.test.ts
-import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, spyOn } from 'bun:test';
 import { createHmac } from 'node:crypto';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
@@ -207,6 +207,8 @@ describe('push to deploy', () => {
   const { Hono } = require('hono') as typeof import('hono');
   const sha = 'a'.repeat(40);
   async function push(id: string, payload: Record<string, unknown>): Promise<any> {
+    // The branch holds what is pushed; no repository is asked.
+    using _ = spyOn(await import('./git'), 'resolveCommit').mockImplementation(async (_org, _source, known) => known ?? null);
     const { handleGitPush } = await import('../api/apps');
     const { resolveAppsRootSecret } = await import('../bootSecrets');
     const raw = JSON.stringify({ ref: 'refs/heads/main', after: sha, repository: { default_branch: 'main' }, head_commit: { message: 'fix: it', author: { username: 'ada' } }, ...payload });
