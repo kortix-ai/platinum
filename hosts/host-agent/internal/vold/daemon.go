@@ -597,6 +597,11 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		old.releaseStaged(0, true)
 	}
 	dir := d.mountDir(spec.MountID, spec.Generation)
+	if old == nil {
+		if err := dropUnreplayed(dir); err != nil {
+			return nil, nil, err
+		}
+	}
 	var m *Mount
 	var err error
 	_, serr := os.Stat(filepath.Join(dir, "state.json"))
@@ -949,13 +954,20 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 		m.closeFiles()
 		return nil, err
 	}
+	m.st.Replaying = spec.Replay != nil
 	if err := m.saveState(); err != nil {
 		m.closeFiles()
 		return nil, err
 	}
 	if spec.Replay != nil {
-		if _, err := m.replayLostGeneration(ctx, spec.Replay); err != nil {
+		_, err := m.replayLostGeneration(ctx, spec.Replay)
+		if err == nil {
+			err = m.replayDone()
+		}
+		if err != nil {
 			m.closeFiles()
+			// Left behind, the next open or daemon drops it (dropUnreplayed).
+			_ = os.RemoveAll(dir)
 			return nil, err
 		}
 	}
@@ -1641,6 +1653,10 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 			go d.reportLost(id, gen)
 		}
 		return nil, nil
+	}
+	if st.Replaying {
+		// No guest ever ran on it, and the open that made it is retried.
+		return nil, dropUnreplayed(dir)
 	}
 	rebooted := st.BootID != d.bootID
 	if rebooted && !(st.Closed && st.Synced) {

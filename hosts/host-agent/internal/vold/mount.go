@@ -95,6 +95,10 @@ type mountState struct {
 	// they are pruned (pruneSealedChains) down to their seals, an empty one
 	// too: each seal keeps that generation's writer refused.
 	SealedChains []sealedChain `json:"sealedChains,omitempty"`
+	// Replaying is set from the generation's creation until its replay of the
+	// lost one is whole: no device was served from it, and it never is
+	// (dropUnreplayed).
+	Replaying bool `json:"replaying,omitempty"`
 	// Synced is set when a closed mount's overlays were made durable: they
 	// survive a host reboot and keep retrying their commit after it.
 	Synced bool `json:"synced,omitempty"`

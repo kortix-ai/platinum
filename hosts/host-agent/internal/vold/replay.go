@@ -2,8 +2,12 @@ package vold
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -155,6 +159,34 @@ func (m *Mount) pruneSealedChains() {
 		m.st.SealedChains = kept
 		_ = m.saveStateLocked()
 	}()
+}
+
+// replayDone records that the generation holds everything its replay owed it.
+func (m *Mount) replayDone() error {
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	m.st.Replaying = false
+	return m.saveStateLocked()
+}
+
+// dropUnreplayed removes a generation whose replay did not finish: it failed,
+// or the daemon died in it. No guest saw it, and the lost generation's chain
+// still holds everything, so an open starts over from there. Loaded as it is,
+// it would boot the guest without flushes that were acknowledged.
+func dropUnreplayed(dir string) error {
+	b, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var st mountState
+	if json.Unmarshal(b, &st) != nil || !st.Replaying {
+		return nil // its caller reads the state again and judges it
+	}
+	log.Printf("[vold] %s: its replay did not finish; dropping it", dir)
+	return os.RemoveAll(dir)
 }
 
 // replayTimeout bounds the whole replay: listing, seal, manifests, blocks
