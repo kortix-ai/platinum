@@ -1552,6 +1552,9 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		cleanupJailIfOurs()
 		return "", fmt.Errorf("ch restore start: %w", err)
 	}
+	// The background prefault at SCHED_IDLE when this host asks (prefault_sched_idle.go),
+	// never for a restore that records the template's list or its misses. Never fails the restore.
+	startPrefaultSchedIdle(sandboxID, jailDir, cmd.Process.Pid, hot.Mode == "record" || hot.Refine)
 	// Track in vms[] IMMEDIATELY so sweepOrphanCH (60s ticker) doesn't kill us
 	// during the api.sock-wait + template-mutex + resume window below (can be
 	// hundreds of ms for 8 GB Kortix snapshots). watchCHExit also needs this

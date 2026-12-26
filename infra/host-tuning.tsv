@@ -13,6 +13,8 @@
 #                                               (teardown_yield.go)
 #   PT_TEARDOWN_YIELD_MAX_MS            250..60000  how long they may wait (default 5000)
 #   PT_TEARDOWN_IDLE_WEIGHT             0 | 1   a dying VM's scope runs at cpu.weight 20 (teardown_idle.go)
+#   PT_PREFAULT_SCHED_IDLE              0 | 1   a restore's uffd-prefault threads at SCHED_IDLE
+#                                               (host-agent prefault_sched_idle.go)
 #   PT_GUEST_CMDLINE_EXTRA              one token per row: retbleed=off | spectre_v2=off | spectre_v2_user=off
 #                                               added to the host's own value, which keeps the fleet profile's
 #                                               tokens; only on a host whose own mitigations hold (see the script)
