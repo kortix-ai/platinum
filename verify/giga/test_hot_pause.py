@@ -19,13 +19,17 @@ class FakeCP:
 
     def __init__(self, *, flag=None, window=None, hot=True, miss=0, spill_saved=True, has_flag=True,
                  patch_answer_old=None, patch_fails_after=False, runs_on_delete=False, overrides_hidden=False,
-                 hot_resume=True, wrong_restore=False, delete_fails=False, key=True, gets_to_spill=3):
+                 hot_resume=True, wrong_restore=False, delete_fails=False, key=True, gets_to_spill=3,
+                 stop_opt_in=None, stop_disk_only=False):
         f = tempfile.NamedTemporaryFile("w", delete=False)
         f.write("operator-key")
         f.close()
         self.t = types.SimpleNamespace(meta={"admin_key_file": f.name if key else "/nonexistent/key"})
         self.flag = flag                      # None: never stored (its default, off)
         self.entry = {} if window is None else {c.FIELD: window, "inflight": 5}
+        if stop_opt_in is not None:
+            self.entry[c.STOP_FIELD] = stop_opt_in
+        self.stop_disk_only = stop_disk_only   # a /stop that saved only the disk (memory_saved false)
         self.hot, self.miss, self.spill_saved, self.has_flag = hot, miss, spill_saved, has_flag
         self.hot_resume, self.wrong_restore, self.delete_fails = hot_resume, wrong_restore, delete_fails
         self.gets_to_spill = gets_to_spill
@@ -91,6 +95,15 @@ class FakeCP:
                              "hot_pause_until": UNTIL}, 41
             b.update(state="stopped", hot=False, saved=True)
             return 200, {"id": sid, "state": "stopped", "memory_saved": True}, 900
+        if base.endswith("/stop"):
+            # A /stop pauses in place only for a granted org that also opted its /stop in (hotPauseStop).
+            granted = self.flag is True and (self.entry.get(c.FIELD) or 0) > 0 and self.entry.get(c.STOP_FIELD) is True
+            if granted and self.hot and not self.stop_disk_only:
+                b.update(state="stopped", hot=True, gets=0, saved=None)
+                return 200, {"id": sid, "state": "stopped", "memory_saved": None, "memory_in_place": True,
+                             "hot_pause_until": UNTIL}, 44
+            b.update(state="stopped", hot=False, saved=not self.stop_disk_only)
+            return 200, {"id": sid, "state": "stopped", "memory_saved": not self.stop_disk_only}, 900
         if base.endswith("/resume"):
             was_hot = b["hot"]
             b.update(state="running", hot=False)
@@ -270,6 +283,63 @@ class HotPauseCheck(unittest.TestCase):
         self.assertTrue(c.is_hot({"memory_saved": None, "memory_in_place": True, "hot_pause_until": UNTIL}))
         self.assertFalse(c.is_hot({"memory_saved": True}))
         self.assertFalse(c.is_hot({"memory_saved": True, "memory_in_place": True, "hot_pause_until": UNTIL}))
+
+
+def run_stop(cp):
+    return REGISTRY["lifecycle.hot_pause_stop"].fn(cp)
+
+
+class HotPauseStopCheck(unittest.TestCase):
+    def setUp(self):
+        self._sleep = c._sleep
+        c._sleep = lambda ctx, s: None
+
+    def tearDown(self):
+        c._sleep = self._sleep
+
+    def test_registered_serial_and_heavy(self):
+        k = REGISTRY["lifecycle.hot_pause_stop"]
+        self.assertTrue(k.serial)
+        self.assertEqual(k.cost, "heavy")
+
+    def test_a_plain_stop_in_place_then_hot_resume_and_everything_put_back(self):
+        cp = FakeCP()
+        run_stop(cp)
+        self.assertEqual(cp.times["hot_stop_api"], [44])
+        self.assertEqual(cp.times["hot_stop_resume_api"], [38])
+        self.assertIn(("PATCH", f"/internal/admin/org-overrides/{ORG}", {"set": {c.FIELD: c.WINDOW_S, c.STOP_FIELD: True}}), cp.calls)
+        self.assertIsNone(cp.flag)
+        self.assertEqual(cp.entry, {})
+
+    def test_puts_back_an_earlier_window_and_opt_in(self):
+        cp = FakeCP(flag=True, window=30, stop_opt_in=False)
+        run_stop(cp)
+        self.assertIs(cp.flag, True)
+        self.assertEqual(cp.entry, {c.FIELD: 30, "inflight": 5, c.STOP_FIELD: False})
+
+    def test_a_stop_never_in_place_fails(self):
+        cp = FakeCP(hot=False)
+        with self.assertRaises(Fail) as e:
+            run_stop(cp)
+        self.assertIn(f"no /stop of {c.PAUSE_TRIES}", str(e.exception))
+        self.assertIsNone(cp.flag)
+        self.assertEqual(cp.entry, {})
+
+    def test_a_stop_that_saved_only_the_disk_fails_at_once(self):
+        cp = FakeCP(stop_disk_only=True)
+        with self.assertRaises(Fail) as e:
+            run_stop(cp)
+        self.assertIn("memory_saved false", str(e.exception))
+        self.assertEqual(cp.entry, {})
+
+    def test_a_resume_in_the_window_must_say_hot_resume(self):
+        with self.assertRaises(Fail) as e:
+            run_stop(FakeCP(hot_resume=False))
+        self.assertIn("hot_resume", str(e.exception))
+
+    def test_no_operator_credential_skips(self):
+        with self.assertRaises(Skip):
+            run_stop(FakeCP(key=False))
 
 
 if __name__ == "__main__":

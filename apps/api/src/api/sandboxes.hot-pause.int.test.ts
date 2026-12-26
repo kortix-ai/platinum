@@ -187,6 +187,43 @@ describe('who gets a hot pause', () => {
   });
 });
 
+describe('a /stop that pauses in place (hotPauseStop)', () => {
+  dbTest('an org that opted its /stop in gets /pause\'s hot pause and answer; a discard stop never does', async () => {
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: { hotPause: 30, hotPauseStop: true } });
+    const a = await runningBox();
+    const resP = userApp.request(`/v1/sandboxes/${a}/stop?wait_for_state=stopped&wait_timeout_ms=5000`, { method: 'POST' });
+    const cmd = await claim(a, 'sandbox.stop');
+    expect(cmd.payload).toMatchObject({ sandboxId: a, hotPauseSec: 30 });
+    const t0 = Date.now();
+    const done = await complete({
+      commandId: cmd.id, status: 'done', result: HOT(30),
+      sandboxStateUpdate: { sandboxId: a, state: 'stopped', snapCaptureToken: cmd.id },
+    });
+    expect(done.status).toBe(200);
+    const answer = await resP;
+    expect(answer.status).toBe(200);
+    const body = await answer.json() as any;
+    // An SDK's stop() that keeps memory reads memory_saved === false as "only the disk was saved": never that here.
+    expect(body).toMatchObject({ id: a, state: 'stopped', memory_saved: null, memory_in_place: true });
+    expect(Date.parse(body.hot_pause_until)).toBeGreaterThanOrEqual(t0 + 29_000);
+    expect((await row(a)).hot_paused_until).not.toBeNull();
+
+    const b = await runningBox();
+    await userApp.request(`/v1/sandboxes/${b}/stop`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memory: 'discard' }),
+    });
+    const pb = (await claim(b, 'sandbox.stop')).payload;
+    expect(pb).toMatchObject({ discardMemory: true });
+    expect(pb).not.toHaveProperty('hotPauseSec');
+
+    // The opt-in without the flag: a full stop.
+    __setConfigValueForTest(K.HOT_PAUSE, false);
+    const d = await runningBox();
+    await userApp.request(`/v1/sandboxes/${d}/stop`, { method: 'POST' });
+    expect((await claim(d, 'sandbox.stop')).payload).not.toHaveProperty('hotPauseSec');
+  });
+});
+
 describe('the hot pause and its end', () => {
   dbTest('the box stops for every client, its host stays booked through the recomputes, and the end gives it back', async () => {
     const id = await runningBox();

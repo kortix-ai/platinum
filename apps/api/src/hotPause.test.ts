@@ -7,7 +7,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import {
-  __setConfigValueForTest, hotPauseSecondsFor, patchOrgOverride, validateOrgOverrides,
+  __setConfigValueForTest, hotPauseSecondsFor, hotPauseStopSecondsFor, patchOrgOverride, validateOrgOverrides,
   HOT_PAUSE_MAX_S, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY,
 } from './config';
 import { HOT_PAUSE_HOLD_MAX_S, hotPauseFromResult, hotPauseHeld } from './hotPause';
@@ -97,10 +97,11 @@ test('a hot resume is a memory restore marked hot_resume; no other start says so
   expect(startRestoreFromResult({ restore: 'disk_only', hotPause: true })).toEqual({ restore: 'disk_only', ramRestored: false });
 });
 
-// Only the public /pause asks for a hot pause. Every stop the control plane makes on its own (idle and
-// auto-stop, budgets, heals, browser expiry and persist, cluster moves) and /stop keep today's full stop, so
-// a box the user did not pause is never left with its memory only in a paused VM.
-test('only POST /v1/sandboxes/:id/pause sends the hot pause hint', () => {
+// Only the public /pause, and the public /stop of an org that opted it in (hotPauseStop), ask for a hot pause.
+// Every stop the control plane makes on its own (idle and auto-stop, budgets, heals, browser expiry and
+// persist, cluster moves) keeps today's full stop, so a box the user did not pause or stop is never left with
+// its memory only in a paused VM.
+test('only POST /v1/sandboxes/:id/pause, and /stop through its own opt-in, send the hot pause hint', () => {
   const root = import.meta.dir;
   const files: string[] = [];
   const walk = (d: string) => {
@@ -115,8 +116,38 @@ test('only POST /v1/sandboxes/:id/pause sends the hot pause hint', () => {
   expect(senders).toEqual(['api/sandboxes.ts']);
   const src = readFileSync(join(root, 'api/sandboxes.ts'), 'utf8');
   const uses = [...src.matchAll(/hints:\s*\{[^}]*hotPauseS/g)].map((m) => m.index!);
-  expect(uses.length).toBe(1);
-  const route = src.lastIndexOf(".post('/:id/pause'", uses[0]);
-  expect(route).toBeGreaterThan(0);
-  expect(src.slice(route + 1, uses[0]).includes('\n  .post(')).toBe(false);
+  expect(uses.length).toBe(2);
+  // Each use, the route it is in and the window it sends: /pause the grant's, /stop the opt-in's.
+  const routeOf = (at: number) => {
+    const r = src.lastIndexOf("\n  .post('/:id/", at);
+    return src.slice(r + "\n  .post('".length, src.indexOf("'", r + "\n  .post('".length));
+  };
+  expect(uses.map(routeOf).sort()).toEqual(['/:id/pause', '/:id/stop']);
+  for (const at of uses) {
+    const r = src.lastIndexOf("\n  .post('/:id/", at);
+    const body = src.slice(r, at);
+    const reader = routeOf(at) === '/:id/stop' ? 'hotPauseStopSecondsFor(sbx.orgId)' : 'hotPauseSecondsFor(sbx.orgId)';
+    expect(body).toContain(`const hotPauseS = memory === 'keep' ? ${reader} : 0;`);
+  }
+});
+
+test('/stop pauses in place only for an org with the grant, the flag and its own opt-in', () => {
+  expect(ORG_OVERRIDE_PATCH_FIELDS.has('hotPauseStop')).toBe(true);
+  expect(hotPauseStopSecondsFor('org_a')).toBe(0);
+  expect(hotPauseStopSecondsFor(null)).toBe(0);
+  // The opt-in without the grant, the grant without the opt-in: off. Both, the flag at its default: off.
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { hotPause: 30, hotPauseStop: true }, org_b: { hotPause: 30 },
+    org_c: { hotPauseStop: true } });
+  expect(hotPauseStopSecondsFor('org_a')).toBe(0);
+  __setConfigValueForTest(K.HOT_PAUSE, true);
+  expect(hotPauseStopSecondsFor('org_a')).toBe(30);
+  expect(hotPauseStopSecondsFor('org_b')).toBe(0);
+  expect(hotPauseStopSecondsFor('org_c')).toBe(0);
+  // /pause's window is the grant's either way.
+  expect(hotPauseSecondsFor('org_b')).toBe(30);
+  __setConfigValueForTest(K.HOT_PAUSE, false);
+  expect(hotPauseStopSecondsFor('org_a')).toBe(0);
+  // A boolean override: anything else is refused where overrides are validated.
+  expect(validateOrgOverrides({ o: { hotPauseStop: true } })).toBeNull();
+  expect(validateOrgOverrides({ o: { hotPauseStop: 'true' } })).toContain('hotPauseStop');
 });

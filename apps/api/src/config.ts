@@ -5678,6 +5678,25 @@ export function hotPauseSecondsFor(orgId: string | null | undefined): number {
 // The grant: PATCH /internal/admin/org-overrides/:orgId {"set":{"hotPause":30}}; {"unset":["hotPause"]} takes it back.
 ORG_OVERRIDE_PATCH_FIELDS.add('hotPause');
 
+// One org's user /stop pauses in place as its /pause does: a boolean, patchable per org.
+ORG_BOOL_FIELDS.add('hotPauseStop');
+ORG_OVERRIDE_PATCH_FIELDS.add('hotPauseStop');
+/**
+ * One org's hot pause window for a user POST /v1/sandboxes/:id/stop that keeps memory (hotPause.ts): its
+ * hotPauseSecondsFor window when its own limits.org_overrides entry also has hotPauseStop true, else 0 (a /stop
+ * stops as before). For an org whose client pauses with /stop: an SDK's stop() keeps memory by default, so to
+ * that client a stop IS its pause. Never a tier's and no flag of its own: flags.hot_pause and the org's
+ * hotPause grant gate it as they gate /pause. Never throws.
+ */
+export function hotPauseStopSecondsFor(orgId: string | null | undefined): number {
+  if (!orgId) return 0;
+  try {
+    if ((cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES) || {})?.[orgId]?.hotPauseStop !== true) return 0;
+  } catch { return 0; }
+  return hotPauseSecondsFor(orgId);
+}
+// PATCH /internal/admin/org-overrides/:orgId {"set":{"hotPauseStop":true}}; {"unset":["hotPauseStop"]} takes it back.
+
 export function orgMaxRunners(orgId: string, def: number): number {
   try {
     const o = resolveOrgEntry(orgId) as { tier?: string; maxRunners?: unknown } | undefined;
