@@ -66,13 +66,23 @@ describe('fsync-class mounts', () => {
   });
 
   test("the walk's floor is the last generation that cut a commit, else the first", () => {
-    const replay = (gen: number, lastCut?: number | null) => { const r = row({ state: 'pending', generation: gen }); return withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'fsync'), r, lastCut).replay; };
+    const replay = (gen: number, lastCut?: number | null) => { const r = row({ state: 'pending', generation: gen }); return withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'fsync'), r, lastCut ? { id: 'vc_1', generation: lastCut } : null).replay; };
     // A host loss, then a failed start: generation 7 boots; generation 4 cut the head.
-    expect(replay(7, 4)).toEqual({ mountId: 'vm_1', generation: 6, floor: 4 });
+    expect(replay(7, 4)).toEqual({ mountId: 'vm_1', generation: 6, floor: 4, lastCommit: 'vc_1' });
     // It never committed: any generation since the first may hold flushes, however many starts failed since.
     expect(replay(7, null)?.floor).toBe(1);
     expect(replay(100)).toEqual({ mountId: 'vm_1', generation: 99, floor: 1 });
     // Never above the generation before the start.
     expect(replay(7, 9)?.floor).toBe(6);
+  });
+
+  test("the replay is strict, except over a user's restore or an unknown head", () => {
+    const strict = (head: any) => { const r = row({ state: 'pending', generation: 5 }); return withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'fsync'), r, null, head).replay!.strict; };
+    for (const head of [{ kind: 'fast', authorKind: 'sandbox' }, { kind: 'init', authorKind: 'system' }, { kind: 'api', authorKind: 'user' }, { kind: 'restore', authorKind: 'system' }]) {
+      expect(strict(head)).toBe(true);
+    }
+    for (const head of [{ kind: 'restore', authorKind: 'user' }, { kind: 'restore', authorKind: 'api_key' }, null]) {
+      expect(strict(head)).toBeUndefined();
+    }
   });
 });

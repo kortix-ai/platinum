@@ -1849,7 +1849,7 @@ export type VolMount = {
    * chain and lays its acknowledged flushes over head before the guest boots
    * (vold replay.go). Only to hosts at VOL_V_FSYNC.
    */
-  replay?: { mountId: string; generation: number; floor?: number };
+  replay?: { mountId: string; generation: number; floor?: number; strict?: boolean; lastCommit?: string };
   /**
    * A generation left unflushed on this host: vold reattaches it, overlays
    * and all. When it is gone (drained and retired before the CP heard), vold
@@ -2143,11 +2143,22 @@ export function fsyncMount(row: Pick<MountRow, 'mountPath' | 'readOnly' | 'subPa
  * a commit on the head (`lastCut`): everything older is in that commit. With
  * none, no generation of this mount ever committed, and it is the first. After
  * a clean stop the replay lays nothing.
+ *
+ * `strict`: flushes that do not fit on the head refuse the start
+ * (replay_incomplete) instead of being left out. Not after a user's restore:
+ * the head is then the version they chose over them, and it is also how they
+ * start a refused volume again. `lastCommit` lets the host see that a chain
+ * holds nothing past what this mount committed. A host before vol_v 18
+ * ignores both.
  */
-export function withReplay(vm: VolMount, row: Pick<MountRow, 'id' | 'state' | 'generation'>, lastCut?: number | null): VolMount {
+export function withReplay(vm: VolMount, row: Pick<MountRow, 'id' | 'state' | 'generation'>, lastCut?: LastCut | null, head?: Pick<CommitRecord, 'kind' | 'authorKind'> | null): VolMount {
   if (vm.policy.durability !== 'peer' || row.state !== 'pending' || row.generation <= 1) return vm;
   const from = row.generation - 1;
-  vm.replay = { mountId: row.id, generation: from, floor: Math.min(from, Math.max(1, lastCut ?? 1)) };
+  const chosen = !head || (head.kind === 'restore' && head.authorKind !== 'system');
+  vm.replay = {
+    mountId: row.id, generation: from, floor: Math.min(from, Math.max(1, lastCut?.generation ?? 1)),
+    ...(chosen ? {} : { strict: true }), ...(lastCut ? { lastCommit: lastCut.id } : {}),
+  };
   return vm;
 }
 
@@ -2216,10 +2227,11 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
 }
 
 /** A mounted volume's sync mode and format (for the payload) and its head (for a re-point). */
-type MountVolume = { fork: boolean; syncMode: string; volFormat: number | null; durability?: string; headCommitId: string | null; head: CommitRecord | null; fsType?: string; /** withReplay's floor */ lastCut?: number | null };
+type MountVolume = { fork: boolean; syncMode: string; volFormat: number | null; durability?: string; headCommitId: string | null; head: CommitRecord | null; fsType?: string; /** withReplay's floor */ lastCut?: LastCut | null };
+type LastCut = { id: string; generation: number };
 
-/** The generation of the newest commit on `v`'s head history that a live mount of this sandbox cut. */
-const lastCutSql = (sandboxId: string): SQL => sql`(SELECT lc.generation FROM ${volumeCommits} lc
+/** The newest commit on `v`'s head history that a live mount of this sandbox cut. */
+const lastCutSql = (sandboxId: string): SQL => sql`(SELECT json_build_object('id', lc.id, 'generation', lc.generation) FROM ${volumeCommits} lc
   WHERE lc.volume_id = v.id AND lc.seq IS NOT NULL AND lc.on_head AND lc.generation IS NOT NULL
     AND lc.mount_id IN (SELECT cm.id FROM ${volumeMounts} cm WHERE cm.sandbox_id = ${sandboxId} AND cm.volume_id = v.id AND cm.unmounted_at IS NULL)
   ORDER BY lc.seq DESC LIMIT 1)`;
@@ -2284,7 +2296,7 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withS
         'orgId', s.org_id)
         FROM ${sandboxes} s WHERE s.id = ${sandboxId}) AS start_replay` : sql``}
   `) as Array<Record<string, unknown>>;
-  const vols = json<Array<{ id: string; sync_mode: string; vol_format: number | null; forked?: boolean; durability?: string; fs_type?: string; last_cut?: number | null; head_commit_id: string | null; head: Record<string, unknown> | null }>>(r?.vols ?? []);
+  const vols = json<Array<{ id: string; sync_mode: string; vol_format: number | null; forked?: boolean; durability?: string; fs_type?: string; last_cut?: LastCut | null; head_commit_id: string | null; head: Record<string, unknown> | null }>>(r?.vols ?? []);
   return {
     ...(readOnly ? { heldSnapshot: JSON.stringify(json<unknown[]>(r?.mounts ?? [])) } : {}),
     ...(withStartReplay ? { startReplay: r?.start_replay ? json<NonNullable<Awaited<ReturnType<typeof bootReads>>['startReplay']>>(r.start_replay) : undefined } : {}),
@@ -2562,7 +2574,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
         // nothing of whether its last fsyncs reached a commit, so it replays
         // them like any start on a new generation.
         const next = { ...updated, generation: updated.generation + 1, baseCommitId: fb.base };
-        vm.fallback = withReplay(volMountPayload(next, fb.ref, volV, mode, format, vinfo?.durability, vinfo?.fork), next, vinfo?.lastCut);
+        vm.fallback = withReplay(volMountPayload(next, fb.ref, volV, mode, format, vinfo?.durability, vinfo?.fork), next, vinfo?.lastCut, vinfo?.head);
       }
       out.push(vm); privateDisks++;
       continue;
@@ -2583,7 +2595,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
         : vinfo?.head?.id === row.mountedCommitId ? vinfo.head : await commitById(row.mountedCommitId, ex);
       if (!c) continue;
       const ref = row.subPath ? (subimages.get(subimageKey3(row.volumeId, c.id, row.subPath)) ?? await subimageOf(row.volumeId, c.id, row.subPath, ex)) : refOf(c);
-      if (ref) { out.push(withReplay(volMountPayload(row, ref, volV, mode, format, vinfo?.durability, vinfo?.fork), row, vinfo?.lastCut)); privateDisks++; }
+      if (ref) { out.push(withReplay(volMountPayload(row, ref, volV, mode, format, vinfo?.durability, vinfo?.fork), row, vinfo?.lastCut, vinfo?.head)); privateDisks++; }
       continue;
     }
     const at = await headRefFor(row, ex, vinfo, subimages);
@@ -2613,7 +2625,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       ...keepGivenOnRepoint(), state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
       mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
     }, { generation: Number(row.generation) }) as PromiseLike<MountRow[]>).then(([updated]) => {
-      if (updated) out[slot] = withReplay(volMountPayload(updated, at.ref, volV, mode, format, vinfo?.durability, vinfo?.fork), updated, vinfo?.lastCut);
+      if (updated) out[slot] = withReplay(volMountPayload(updated, at.ref, volV, mode, format, vinfo?.durability, vinfo?.fork), updated, vinfo?.lastCut, vinfo?.head);
     }));
     repoints[repoints.length - 1]!.catch(() => {});
   }

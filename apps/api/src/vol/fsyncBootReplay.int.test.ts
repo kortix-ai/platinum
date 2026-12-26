@@ -68,14 +68,14 @@ dbTest("a start's boot of an fsync volume's exclusive mount replays the generati
   expect(vm.policy.durability).toBe('peer');
   expect(vm.generation).toBe(5);
   // The head is the volume's init commit: this mount never committed.
-  expect(vm.replay).toEqual({ mountId, generation: 4, floor: 1 });
+  expect(vm.replay).toEqual({ mountId, generation: 4, floor: 1, strict: true });
 });
 
 // Every generation since this mount's last commit may hold acknowledged
 // flushes: starts that failed before their host opened them leave no trace.
 dbTest('the replay reaches back to the last generation that committed, past any number of failed starts', async () => {
   const { sandboxId, mountId } = await exclusiveMount('fsync', 60);
-  expect((await bootPayload(sandboxId, mountId)).replay).toEqual({ mountId, generation: 59, floor: 1 });
+  expect((await bootPayload(sandboxId, mountId)).replay).toEqual({ mountId, generation: 59, floor: 1, strict: true });
 
   const { sandboxId: s2, mountId: m2 } = await exclusiveMount('fsync', 60);
   const [v] = await pg`SELECT volume_id FROM volume_mounts WHERE id = ${m2}`;
@@ -86,13 +86,13 @@ dbTest('the replay reaches back to the last generation that committed, past any 
     return id;
   };
   await commit(2, { mount: m2, gen: 7 });
-  await commit(3, { mount: m2, gen: 9 });
+  const last = await commit(3, { mount: m2, gen: 9 });
   await commit(4, { mount: m2, gen: 11, onHead: false }); // never reached the head
   await commit(5, { mount: 'vm_other', gen: 30 });
   const restore = await commit(6, { kind: 'restore', by: 'user' }); // the head, cut by no mount
   await pg`UPDATE volumes SET head_commit_id = ${restore} WHERE id = ${v!.volume_id}`;
   await pg`UPDATE volume_mounts SET base_commit_id = ${restore}, mounted_commit_id = ${restore} WHERE id = ${m2}`;
-  expect((await bootPayload(s2, m2)).replay).toEqual({ mountId: m2, generation: 59, floor: 9 });
+  expect((await bootPayload(s2, m2)).replay).toEqual({ mountId: m2, generation: 59, floor: 9, lastCommit: last });
 });
 
 // A memory resume on the host that still held the last session's writes: it
@@ -107,7 +107,7 @@ dbTest('the fallback of a reopened generation replays it, on an fsync volume onl
     const vm = (boot.volMounts as Array<import('./mounts').VolMount>).find((m) => m.mountId === mountId)!;
     expect([vm.reopen, vm.generation, vm.replay]).toEqual([true, 5, undefined]);
     expect(vm.fallback!.generation).toBe(6);
-    expect(vm.fallback!.replay).toEqual(durability === 'fsync' ? { mountId, generation: 5, floor: 1 } : undefined);
+    expect(vm.fallback!.replay).toEqual(durability === 'fsync' ? { mountId, generation: 5, floor: 1, strict: true } : undefined);
   }
 });
 
