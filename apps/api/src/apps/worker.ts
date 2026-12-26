@@ -44,6 +44,7 @@ import { recheckDomains } from './domainChecks';
 import { DRAIN_MS, RestoreRefused, heldAs, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
+import { platformLine } from './platformLines';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
 import { appDeploymentLogs, appDeployments, appVms, apps } from './schema';
@@ -691,6 +692,7 @@ async function bringUp(c: Claim, app: AppRow): Promise<Next> {
  */
 async function switchOver(c: Claim, app: AppRow): Promise<Next> {
   await pause('switch:begun', c.d);
+  let vms = 0;
   const r = await c.whileOurs(async (tx) => {
     // Another control plane may have booted its VM, or checked it, and known nothing of the row.
     const now = await appOf(c.d, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx);
@@ -711,10 +713,11 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
     // over, to go back to what the app ran before, was not replaced by this: it is that one's to switch to.
     await drain(tx, sql`${appVms.appId} = ${app.id} AND ${appVms.deploymentId} <> ${c.d.id}
       AND NOT EXISTS (SELECT 1 FROM app_deployments o WHERE o.id = ${appVms.deploymentId} AND o.status IN ('queued', 'building', 'booting', 'checking'))`, TUNING.drainMs);
-    await markLive(tx, c.d, mine.length);
+    await markLive(tx, c.d, vms = mine.length);
     c.d = row;
     return r;
   });
+  if (r.ok) platformLine(app, `release_live:${c.d.id}`, `release ${c.d.seq} is live${vms > 1 ? ` on ${vms} VMs` : ''}`, { release: c.d.seq });
   if (!r.ok) {
     return r.reason === 'newer_live' ? end(c, 'superseded', null)
       : end(c, 'cancelled', { code: 'cancelled', message: r.reason === 'gone' ? 'its VMs were deleted' : `the app was ${r.reason}` });
@@ -808,6 +811,7 @@ async function again(c: Claim, v: VmRow, said: string): Promise<number> {
   });
   if (!done) return TUNING.pollMs;
   console.warn(`[apps] ${v.appId}: a VM did not come up (${v.restarts + 1}/${HEALTH.maxRecoveries}): ${why}`);
+  platformLine({ orgId: c.d.orgId, id: v.appId }, `vm_failed:${v.id}:${next.nextRestartAt.getTime()}`, `a VM did not come up (try ${v.restarts + 1} of ${HEALTH.maxRecoveries}): ${why}`, { vm: v.sandboxId, release: c.d.seq, level: 'error' });
   return v.sandboxId ? 0 : ms; // the VM given up is there to be deleted
 }
 
@@ -880,7 +884,10 @@ async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: {
     error: e && { code: e.code, step: running, ...said! }, errorMessage: said?.message ?? null,
   };
   await (ran ? c.writeOutcome(patch, ran) : c.write(patch, { also }));
-  await refreshAppState(c.d.appId);
+  const { orgId, appId: id, seq: release } = c.d;
+  platformLine({ orgId, id }, `release_${status}:${c.d.id}`, status === 'superseded' ? `release ${release} was replaced by a newer one before it went live` : `release ${release} ${status === 'failed' ? 'failed' : 'was cancelled'}${said ? `: ${said.message}` : ''}`,
+    { release, level: status === 'failed' ? 'error' : 'info' });
+  await refreshAppState(id);
   return 0;
 }
 
