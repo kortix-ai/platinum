@@ -1,0 +1,71 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-logs-tail",
+  "pr": 5057,
+  "commit": "2957c33f422ecd5b6214307cde21f88c40dd3837",
+  "claim": "A live view of an app's saved logs gets 700 of 700 lines that came in, each once and oldest first; before, the API had no way to ask for them.",
+  "metrics": [
+    {
+      "name": "lines that came in since the last answer, given by the API, of 700",
+      "unit": "lines",
+      "before": 0,
+      "after": 700,
+      "n": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/observe/logs.int.test.ts, the live test of 700 lines in pages of 1000 and of 90; before: the same test on the parent commit, every call 400"
+    },
+    {
+      "name": "one look of a live view with nothing new, app with 10 million lines, median",
+      "unit": "ms",
+      "after": 11,
+      "n": 15,
+      "where": "local",
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 live (ClickHouse 26.3 and Postgres 16 in containers, through the route)"
+    },
+    {
+      "name": "one look of a live view with 200 new lines, same app, median",
+      "unit": "ms",
+      "after": 75,
+      "n": 15,
+      "where": "local",
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 live"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/observe/logs.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/logs.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent commit's logs.ts the 5 live tests fail: 400 Unrecognized key: tail"
+    },
+    {
+      "id": "apps/api/src/api/observe/live.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/observe/live.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "result": "pass",
+      "detail": "Every look answered 200 on 10,000,002 lines: slowest 52 ms with nothing new, 81 ms with 200 new lines.",
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10 live",
+      "commit": "2957c33f422ecd5b6214307cde21f88c40dd3837"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the live view, verify/giga/checks_apps_observe.py::apps.logs_tail",
+      "why": "the check exists and was not run: no live API has the store and the writer of log lines yet, and without them it skips and says so"
+    },
+    {
+      "what": "how long a printed line takes to show in a live view",
+      "why": "it needs the writer of log lines, which is not merged; apps.logs_tail records it as apps_log_line_live_s"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}
