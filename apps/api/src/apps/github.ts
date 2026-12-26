@@ -14,8 +14,11 @@ import type { gitConnections } from './schema';
 type Conn = typeof gitConnections.$inferSelect;
 const UA = 'Platinum-Apps';
 
+/** All that an install takes: the slug opens it, the OAuth client says who finished it, the id and key read what it gave. */
+const INSTALL_KEYS = [K.GITHUB_APP_ID, K.GITHUB_APP_SLUG, K.GITHUB_APP_PRIVATE_KEY, K.GITHUB_APP_CLIENT_ID, K.GITHUB_APP_CLIENT_SECRET];
+/** Whether an install can be finished here. With any of it unset, one would be made on GitHub and then refused by the callback. */
 export function githubAppConfigured(): boolean {
-  return !!cfgString(K.GITHUB_APP_ID) && !!cfgString(K.GITHUB_APP_PRIVATE_KEY);
+  return INSTALL_KEYS.every((k) => !!cfgString(k));
 }
 export function githubAppSlug(): string { return cfgString(K.GITHUB_APP_SLUG); }
 
@@ -53,7 +56,7 @@ export async function installationAccount(installationId: number): Promise<{ log
 // OAuth code → user access token (used to VERIFY the installer owns the install;
 // GitHub warns the installation_id query param is spoofable).
 export async function exchangeOAuthCode(code: string): Promise<string | null> {
-  const clientId = cfgString(K.GITHUB_APP_CLIENT_ID) || cfgString(K.GITHUB_APP_ID);
+  const clientId = cfgString(K.GITHUB_APP_CLIENT_ID);
   const clientSecret = cfgString(K.GITHUB_APP_CLIENT_SECRET);
   if (!clientId || !clientSecret) return null;
   return exchangeCodeAs(clientId, clientSecret, code, UA);
