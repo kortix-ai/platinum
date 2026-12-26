@@ -1,0 +1,117 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "deploy-button",
+  "pr": 5021,
+  "commit": "5e37729faac37d6d88da5eb2531b76e4a8e91222",
+  "claim": "A public GitHub repository runs in a visitor's own account from one click or one pt deploy: its 14-line platinum.json replaces the 103 lines of setup code kap carried.",
+  "metrics": [
+    {
+      "name": "setup code a repository carries to run on Platinum (kap)",
+      "unit": "lines",
+      "before": 103,
+      "after": 14,
+      "n": 1,
+      "where": "local",
+      "source": "before: gh api repos/kubet/kap/contents/src/cloud.ts --jq .content | base64 -d | wc -l; after: wc -l kap's platinum.json, which GET /v1/deploy/plan accepts (bun planOf(readManifest(...)) at this commit)"
+    },
+    {
+      "name": "create to a serving private link, deploy.button_runs_repo fixture, image already built",
+      "unit": "ms",
+      "after": 3914,
+      "n": 1,
+      "where": "dev",
+      "source": "GIGA_DEPLOY_REF=feat/deploy-button python3 verify/giga/giga.py run --target devproxy --check deploy.button_runs_repo --cost heavy (run 20261226T195704-7040f1, timing create_to_link_200)"
+    },
+    {
+      "name": "create to a serving private link, same fixture, first build of its image in the org",
+      "unit": "ms",
+      "after": 17379,
+      "n": 1,
+      "where": "dev",
+      "source": "the same giga command at e91cd4443, run 20261226T192336-d43ec9, timing create_to_link_200"
+    },
+    {
+      "name": "kap first deploy in an org: keys stored to its private link serving",
+      "unit": "s",
+      "after": 101.6,
+      "n": 1,
+      "where": "prod",
+      "source": "the plan's request bodies (planOf of kap's manifest) sent by a script to api.platinum.dev in the bench-lab org: POST /v1/secrets, POST /v1/sandboxes?wait_for_state=running with Idempotency-Key (one 503 image_build_pending retry), POST /v1/sandboxes/:id/expose, GET the link until 200; sandbox and secret deleted after"
+    },
+    {
+      "name": "GET /v1/deploy/plan, a GitHub read (ls-refs plus platinum.json), real GitHub",
+      "unit": "ms",
+      "after": 328,
+      "n": 6,
+      "where": "local",
+      "source": "bun scratch script calling readPlan() at this commit for kubet/kap, Kubet/KAP@main, a missing branch, a missing repo, kortix-ai/platinum@feat/deploy-button dir verify/giga/fixtures/deploy-button, kubernetes/kubernetes@v1.30.0: 173-347 ms each, the fixture 328 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_deploy.py::deploy.button_runs_repo",
+      "kind": "giga",
+      "command": "GIGA_DEPLOY_REF=feat/deploy-button GIGA_TARGETS=targets-proxy.json (target devproxy, api http://127.0.0.1:8811) python3 verify/giga/giga.py run --target devproxy --check deploy.button_runs_repo --cost heavy, where 127.0.0.1:8811 serves /v1/deploy/* from this head's deployRoute and forwards every other request to https://api-dev.platinum.dev",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against Development without this change (GIGA_TARGETS=verify/giga/targets.example.json --target dev): FAIL in 0.1 s, GET /v1/deploy/plan without a key -> HTTP 401 unauthorized"
+    },
+    {
+      "id": "apps/api/src/deployPlan.test.ts: repo, ref and dir rules, the manifest's refusals, ls-refs, caching, caps and limits",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/deployPlan.test.ts (bun 1.4.2): 41 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with e91cd4443's deployPlan.ts (before the first review's fixes) 10 of the tests fail: a commit ref accepted, a dir of --yes accepted, LD_PRELOAD and PATH accepted as key names, two keys colliding as one secret, 5000 problems kept whole, a missing ref read again, a gzip body unpacking to 64 MiB read in full"
+    },
+    {
+      "id": "packages/cli/test/deploy.test.ts: pt deploy, pt sandbox create --image --expose --auto-stop, pt sandbox expose --ttl",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/deploy.test.ts (bun 1.3.14): 14 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with e91cd4443's deploy.ts, 'a key the manifest names is never read from the environment unless --key names it' fails: pt deploy took OPENAI_API_KEY from the environment and exited 0"
+    },
+    {
+      "id": "apps/web/test/deploy-plan.test.ts: the Deploy click's requests, retries, residential fallback, cleanup, and the printed command",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/deploy-plan.test.ts: 8 pass",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "5e37729faac37d6d88da5eb2531b76e4a8e91222",
+      "result": "pass",
+      "detail": "deploy.button_runs_repo on Development with this head's plan route in front (run 20261226T195704-7040f1): plan answered without a key at the fixture's commit, a secret stored in env-token mode, the inline python:3.13-alpine create, a private link serving the app's /env.txt in 3.9 s, the bare link refused, the app's process holding DEPLOY_CHECK=yes and DEPLOY_CHECK_KEY as pt_secret_ (never the value)",
+      "source": "GIGA_DEPLOY_REF=feat/deploy-button python3 verify/giga/giga.py run --target devproxy --check deploy.button_runs_repo --cost heavy"
+    },
+    {
+      "kind": "live-prod",
+      "commit": "e91cd4443f68ad43af1d8a887d7469ad5fb76f8f",
+      "result": "pass",
+      "detail": "kap from its plan in the bench-lab org on Production: built 94 s, link serving at 101.6 s, `kap open` (pid 236) held OPENAI_API_KEY=pt_secret_; stopped, then the same link woke it in 2.56 s (then 0.07-0.28 s); a second deploy of a built image ran in 1.2 s; deleted after",
+      "source": "scratch script run.py on api.platinum.dev with the bench-lab key, plan from planOf at e91cd4443 (the request bodies did not change after)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the gate runs on staging's head after merge; deploy.button_runs_repo is registered heavy, so it runs there with the release"
+    },
+    {
+      "what": "the /deploy page clicked by a signed-in visitor on Development",
+      "why": "the page reads /v1/deploy/plan from the API, which Development serves only after merge; it is run there after merge, before staging"
+    }
+  ],
+  "rollback": "Revert the squash commit on main and promote it. No migration and no flag: the plan route is read-only, and sandboxes and secrets a deploy made belong to the user who made them.",
+  "links": [
+    "apps/api/src/deployPlan.ts",
+    "apps/web/app/deploy/page.tsx",
+    "packages/cli/src/commands/deploy.ts",
+    "verify/giga/checks_deploy.py",
+    "https://github.com/kubet/kap"
+  ]
+}
