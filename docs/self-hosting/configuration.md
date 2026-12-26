@@ -48,7 +48,7 @@ Compose derives these, so `.env` stays short. Set one only to override it.
 | `COMPOSE_PROFILES` | `s3` | Optional services: `s3` for the bundled store, `console` |
 | `PT_POSTGRES_PORT` | `5432` | The host port Postgres is published on |
 | `PT_HTTP_PORT`, `PT_HTTPS_PORT` | `80`, `443` | The host ports Caddy publishes |
-| `PT_TCP_PORT_RANGE` | `20000-20049` | The public ports for [raw TCP exposures](../networking.md), one per exposure. Open them in the control plane's firewall. |
+| `PT_TCP_PORT_RANGE` | `20000-20049` | The public ports for [raw TCP exposures](../networking.md), one per exposure. Open them in the control plane's firewall. Without `PT_SBX_DOMAIN`, connect to the control plane's own address with the returned port: the returned hostname resolves only on the control plane. |
 | `PT_DEFAULT_IMAGE` | `python:3.12-slim` | The image a create with no template builds, while no `pt-base` template exists |
 
 ## Keep the secrets
