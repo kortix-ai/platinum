@@ -226,6 +226,7 @@ refuse() {  # $@=rows
 }
 for row in "PT_CAS_COMPRESS zstd" "PT_LIVE_RESIZE all" "PT_FOO 1" "CONTROL_PLANE_URL https://evil.test" \
            "PT_CH_ZERO_PUNCH 2" "PT_CH_ZERO_PUNCH yes" \
+           "PT_PREFAULT_SCHED_IDLE 2" "PT_PREFAULT_SCHED_IDLE on" "PT_PREFAULT_SCHED_IDLE true" \
            "PT_TEMPLATE_EVICT_AFTER_HOURS 0" "PT_TEMPLATE_EVICT_AFTER_HOURS 8761" "PT_TEMPLATE_EVICT_AFTER_HOURS 72h" "PT_TEMPLATE_EVICT_AFTER_HOURS 072" \
            'PT_CPU_GOVERNOR $(id)' "PT_CPU_GOVERNOR Performance" \
            "PT_GUEST_CMDLINE_EXTRA mitigations=off" "PT_GUEST_CMDLINE_EXTRA spec_rstack_overflow=microcode" \
@@ -243,6 +244,14 @@ refuse "$H PT_GUEST_CMDLINE_EXTRA retbleed=off" "$H PT_GUEST_CMDLINE_EXTRA retbl
 refuse "$H PT_CH_ZERO_PUNCH 1" "$OTHER PT_FOO 1"   # a bad row for another host refuses this one too
 grep -q "line 2: 'PT_FOO' is not a host tuning key" "$T/err" || fail "the refusal does not name the row: $(cat "$T/err")"
 pass "unknown keys, bad values, bad addresses, duplicates and stray fields refuse the whole file"
+
+# The prefault's SCHED_IDLE (host-agent prefault_sched_idle.go) is a host.env key like the others.
+reset_host
+tsv "$H PT_PREFAULT_SCHED_IDLE 1"
+out=$(apply "$H")
+[ "$(count PT_PREFAULT_SCHED_IDLE)" = 1 ] && grep -qx 'PT_PREFAULT_SCHED_IDLE=1' "$ENVF" \
+  && grep -q 'PT_PREFAULT_SCHED_IDLE: unset -> 1' <<<"$out" || fail "PT_PREFAULT_SCHED_IDLE not written once: $(cat "$ENVF")"
+pass "PT_PREFAULT_SCHED_IDLE is a host tuning key"
 
 # ── host.env safety ──────────────────────────────────────────────────────────
 reset_host
@@ -375,6 +384,9 @@ grep -q 'envTeardownYieldMaxMs = "PT_TEARDOWN_YIELD_MAX_MS"' "$HA/teardown_yield
   && grep -q 'teardownYieldMaxMax     = 60 \* time.Second' "$HA/teardown_yield.go" || fail "teardown_yield.go's PT_TEARDOWN_YIELD_MAX_MS clamp moved; re-check the allowed range"
 grep -q 'const envTeardownIdleWeight = "PT_TEARDOWN_IDLE_WEIGHT"' "$HA/teardown_idle.go" && grep -q 'os.Getenv(envTeardownIdleWeight)) == "1"' "$HA/teardown_idle.go" \
   || fail "teardown_idle.go no longer reads PT_TEARDOWN_IDLE_WEIGHT as on at exactly 1"
+grep -q 'const envPrefaultSchedIdle = "PT_PREFAULT_SCHED_IDLE"' "$HA/prefault_sched_idle.go" \
+  && grep -q 'strings.TrimSpace(os.Getenv(envPrefaultSchedIdle)) == "1"' "$HA/prefault_sched_idle.go" \
+  || fail "prefault_sched_idle.go no longer reads PT_PREFAULT_SCHED_IDLE as 1 = on; re-check the allowed values"
 pass "every key's reader still reads it"
 
 # ── the roll runs it, before the governor pin and the agent restart ──────────

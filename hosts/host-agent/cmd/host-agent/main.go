@@ -1245,6 +1245,8 @@ func main() {
 	sweepRestoreCPUHeadroom(time.Now())
 	// An exec priority boost a previous agent left on (exec_priority.go): put back the same way.
 	sweepExecPriority()
+	// Prefault threads a previous agent left at SCHED_IDLE (prefault_sched_idle.go): once, at start.
+	sweepPrefaultSchedIdle()
 	go func() {
 		defer guard("sweepRestoreCPUHeadroom")
 		t := time.NewTicker(60 * time.Second)

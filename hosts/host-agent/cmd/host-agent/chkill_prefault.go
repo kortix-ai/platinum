@@ -176,6 +176,8 @@ func awaitUFFDPrefaultBeforeKill(jailDir string, alive func() bool) prefaultKill
 		return prefaultWaitDisabled
 	}
 	log.Printf("[host-agent] ch-kill %s: UFFD prefault still running; %s, waiting up to %s for it before the kill", jailDir, pauseNote, budget)
+	// A prefault at SCHED_IDLE (prefault_sched_idle.go) is not waited for at that priority.
+	prefaultSchedNormalBeforeWait(jailDir, 0, "the kill gate")
 	for {
 		if chLogHasPrefaultDone(jailDir) {
 			log.Printf("[host-agent] ch-kill %s: UFFD prefault finished after %dms; killing", jailDir, time.Since(t0).Milliseconds())
@@ -218,6 +220,7 @@ func deferOrphanKill(pid int, jailDir string, now time.Time) bool {
 	first, seen := orphanPrefaultSeen.LoadOrStore(pid, now)
 	if !seen {
 		perr := chKillPauseVM(filepath.Join(jailDir, "api.sock"))
+		prefaultSchedNormalBeforeWait(jailDir, pid, "an orphan's deferred kill")
 		log.Printf("[host-agent] sweepOrphanCH: pid=%d (%s) is mid UFFD prefault; deferring its kill up to %s (pause err=%v)", pid, jailDir, chKillPrefaultWait(), perr)
 		return true
 	}

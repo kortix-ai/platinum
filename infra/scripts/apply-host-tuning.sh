@@ -40,11 +40,12 @@
 #
 # WHEN IT TAKES EFFECT. Env keys at the agent restart later in the same roll
 # (Cloud Hypervisor started after it gets PT_CH_ZERO_PUNCH; running VMs keep
-# what they started with). PT_CPU_GOVERNOR at pin-cpu-performance.sh later in
-# the same roll; a deleted governor row leaves the governor as it is until the
-# next boot. Guest kernel tokens only at a COLD BOOT after the restart: a
-# restore keeps the kernel state its snapshot booted with, so a template must
-# be re-captured on the host before its restores carry a token. Sysctls at once.
+# what they started with; PT_PREFAULT_SCHED_IDLE applies to the restores after
+# it). PT_CPU_GOVERNOR at pin-cpu-performance.sh later in the same roll; a
+# deleted governor row leaves the governor as it is until the next boot. Guest
+# kernel tokens only at a COLD BOOT after the restart: a restore keeps the
+# kernel state its snapshot booted with, so a template must be re-captured on
+# the host before its restores carry a token. Sysctls at once.
 # A reinstall (host-install.sh rewrites host.env) drops the block; the next roll
 # writes it again.
 #
@@ -99,16 +100,17 @@ DEFAULT_FILE="$(cd "$(dirname "$0")/.." && pwd)/host-tuning.tsv"
 # each takes. Each range is one its reader accepts as meant: reaper.go treats a
 # non-positive or non-numeric PT_TEMPLATE_EVICT_AFTER_HOURS as 72, so 0 would be
 # a silent default; pin-cpu-performance.sh ignores a governor that is not a name.
-# PT_TEARDOWN_YIELD and PT_TEARDOWN_IDLE_WEIGHT are read as on only at exactly
-# "1" (teardown_yield.go, teardown_idle.go), so 0 and 1 are the two meanings;
+# PT_TEARDOWN_YIELD, PT_TEARDOWN_IDLE_WEIGHT and PT_PREFAULT_SCHED_IDLE are read
+# as on only at exactly "1" (teardown_yield.go, teardown_idle.go,
+# prefault_sched_idle.go), so 0 and 1 are the two meanings;
 # teardownYieldMaxDelay clamps PT_TEARDOWN_YIELD_MAX_MS to 250..60000.
 env_key() {
-  case "$1" in PT_CH_ZERO_PUNCH|PT_TEMPLATE_EVICT_AFTER_HOURS|PT_CPU_GOVERNOR|PT_TEARDOWN_YIELD|PT_TEARDOWN_YIELD_MAX_MS|PT_TEARDOWN_IDLE_WEIGHT) return 0 ;; esac
+  case "$1" in PT_CH_ZERO_PUNCH|PT_TEMPLATE_EVICT_AFTER_HOURS|PT_CPU_GOVERNOR|PT_TEARDOWN_YIELD|PT_TEARDOWN_YIELD_MAX_MS|PT_TEARDOWN_IDLE_WEIGHT|PT_PREFAULT_SCHED_IDLE) return 0 ;; esac
   return 1
 }
 env_value_ok() {  # $1=key $2=value
   case "$1" in
-    PT_CH_ZERO_PUNCH|PT_TEARDOWN_YIELD|PT_TEARDOWN_IDLE_WEIGHT) [[ "$2" =~ ^[01]$ ]] ;;
+    PT_CH_ZERO_PUNCH|PT_TEARDOWN_YIELD|PT_TEARDOWN_IDLE_WEIGHT|PT_PREFAULT_SCHED_IDLE) [[ "$2" =~ ^[01]$ ]] ;;
     PT_TEARDOWN_YIELD_MAX_MS) [[ "$2" =~ ^[1-9][0-9]{2,4}$ ]] && [ "$2" -ge 250 ] && [ "$2" -le 60000 ] ;;
     PT_TEMPLATE_EVICT_AFTER_HOURS) [[ "$2" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$2" -le 8760 ] ;;
     PT_CPU_GOVERNOR) [[ "$2" =~ ^(performance|schedutil|ondemand|conservative|powersave)$ ]] ;;
@@ -183,7 +185,7 @@ parse_file() {
         sysctl_value_ok "$key" "$value" || why="$key does not take '$value'"
         id="$ip $key"
       else
-        why="'$key' is not a host tuning key (allowed: PT_CH_ZERO_PUNCH, PT_TEMPLATE_EVICT_AFTER_HOURS, PT_CPU_GOVERNOR, PT_GUEST_CMDLINE_EXTRA, net.ipv4.tcp_slow_start_after_idle)"
+        why="'$key' is not a host tuning key (allowed: PT_CH_ZERO_PUNCH, PT_TEMPLATE_EVICT_AFTER_HOURS, PT_CPU_GOVERNOR, PT_TEARDOWN_YIELD, PT_TEARDOWN_YIELD_MAX_MS, PT_TEARDOWN_IDLE_WEIGHT, PT_PREFAULT_SCHED_IDLE, PT_GUEST_CMDLINE_EXTRA, net.ipv4.tcp_slow_start_after_idle)"
       fi
     fi
     if [ -z "$why" ] && grep -qxF -- "$id" <<<"$seen"; then
