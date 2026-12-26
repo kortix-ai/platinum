@@ -10,7 +10,7 @@ import gpu_sandbox_e2e as e2e
 
 class Clock:
     """Waiting takes no time: every wait of the script only moves this on."""
-    now = 1.8e9
+    now = 1.8e9 + 0.75
 
     def time(self):
         return self.now
@@ -31,10 +31,10 @@ THEIRS, NEAR = "sbx_SOMEONEELSES0000000000", "sbx_THEIRSTOONEARNAME00000"
 class Cloud:
     """Two GPUs, a control plane, a host and its guests. `broken` names what goes wrong."""
     def __init__(self, broken="", without=()):
-        self.has, self.own, self.tier, self.gpu_cost = ALL - set(without), None, 2 if broken == "limit is the host" else 8, 1.5
-        self.journal, self.drilled, self.job = [], set(), None
+        self.has, self.own, self.tier, self.ended = ALL - set(without), None, 2 if broken == "limit is the host" else 8, 0   # ended: GPU-seconds of deleted sandboxes
+        self.journal, self.drilled, self.job, self.looked, self.before = [], set(), None, 0, None
         self.broken, self.box, self.n, self.deleted, self.killed, self.agent = broken, {}, 0, [], [], 100
-        self.nonce = ""
+        self.nonce, self.patched = "", 0
         self.keys, self.vms, self.leaked, self.theirs = {}, {}, {}, [THEIRS]   # leaked: card → whose stop or death kept it
         self.box[THEIRS] = {"id": THEIRS, "name": "theirs", "state": "running", "cards": [], "pid": 7}
 
@@ -64,11 +64,12 @@ class Cloud:
         self.vms.pop(b["id"], None)
         clock.sleep(5)
         for c in b["cards"][1:] if self.broken == "one card not scrubbed" else b["cards"]:
-            r = {"ok": self.broken != "scrub not ok", "uuid": c, "coverage_pct": 50 if self.broken == "scrub half" else 97.5, "ms": 900}
-            if self.broken == "no receipt" or "scrub" not in self.has or self.broken == "receipt too old" and len(b["cards"]) == 2 and self.nonce:
-                continue
-            where = "" if self.broken == "receipt by uuid" else BDFS[CARDS.index(c)]
-            self.journal.append((clock.now, f"[gpu] {where} scrubbed {json.dumps(r)} in {{x}}"))
+            of = CARDS[0] if self.broken == "receipt of another card" else c
+            done = {"scrub failed": f"memory scrub: exit status 1 ({of})", "receipt in words of its own": json.dumps({"ok": True, "uuid": of, "coverage_pct": 99})}.get(
+                self.broken, f"memory cleared: {16000 if self.broken == 'scrub half' else 31900} of 32000 MiB written and read back in 900 ms ({of})")
+            at = {"receipt too old": self.looked - 0.5, "receipt too late": clock.now + 9999}.get(self.broken, clock.now)
+            if self.broken != "no receipt" and "scrub" in self.has:
+                self.journal.append((at, f"{at:.6f} gpu-1 platinum-host-agent[99]: 2026/12/27 10:00:00 [gpu] {BDFS[CARDS.index(c)]} {done}"))
         clock.sleep(5)
 
     def api(self, method, path, body, key=None):
@@ -88,8 +89,9 @@ class Cloud:
         path, br = path.split("?")[0], self.broken
         if path == "/v1/gpu/capacity":
             up = 2 if br == "drill still counted" else 2 - len(self.drilled)
-            price = {"unpriced": None, "unpriced costs": 0, "price is text": "1.50"}.get(br, 1.5)
+            price = {"unpriced": None, "unpriced costs": 0, "unpriced without gpu_hours": None, "price is text": "1.50"}.get(br, 1.5)
             models = [{"type": "h100" if br == "no price for the model" else "rtx-pro-4500", "price_usd_hour": price}]
+            models = {"models null": None, "models by name": {"rtx-pro-4500": 1.5}, "models without a price": [{"type": "rtx-pro-4500"}]}.get(br, models)
             return 200, {"gpuTotal": up, "gpuFree": self.idle(), **({"models": models} if "price" in self.has else {})}
         if path == "/v1/auth/orgs/quota":
             used = 0 if br == "limit counts nothing" else 2 - len(self.drilled) - self.idle()
@@ -98,21 +100,46 @@ class Cloud:
         if path == "/v1/auth/me":
             return 200, {"orgId": "org1"}
         if path == "/v1/templates":
-            return 200, [{"name": "cuda"}, {"name": "cuda-pytorch" if br == "template by plain name" else "cuda-pytorch-2.1-ab", "state": "building" if br == "template not ready" else "ready"}] if "torch" in self.has else []
+            rows = [{"name": "cuda", "state": "ready"}]
+            if "torch" in self.has:
+                rows.append({"name": "cuda-pytorch" if br == "template by plain name" else "cuda-pytorch-2.1-ab", "state": "building" if br == "template not ready" else "ready"})
+            if br == "template without a state":
+                del rows[1]["state"]
+            return 200, {"rows": rows} if br == "templates in a page" else rows
         if path == "/v1/billing/usage":
-            return 200, {"by_event": {} if br == "org is not charged" else {"sandbox.uptime/gpu": {"units": 1e9, "micros": 5, "rows": 1}}}
+            units = self.ended + sum(b["gpus"] * (clock.now - b["born"]) for b in self.box.values() if "born" in b)
+            if br == "org charged only before":   # what the sandboxes of the earlier steps used, and nothing since
+                self.before = units = self.before or units
+            if br == "org is late":   # written once a minute
+                units -= units % 60
+            if br == "org charged twice":
+                units *= 2
+            e = {"units": units, "micros": round(units / 3600 * 1.5e6 / (2 if br == "org at half the price" else 1)), "rows": 1}
+            return 200, {} if br == "org has no by_event" else {"by_event": {} if br == "org is not charged" else {"sandbox.uptime/gpu": e}}
         if path == "/internal/admin/config.json":
-            return 200, {"config": [] if br == "override unreadable" else [{"key": "limits.org_overrides", "value": {"org1": {"maxTotalGpus": self.own}} if self.own else {}}]}
+            value = {"org1": {"maxTotalGpus": self.own, "tier": "pro"}} if self.own else {}
+            value = {"override null": None, "override as text": json.dumps(value), "override of a list": {"org1": []}, "override of zero": {"org1": {"maxTotalGpus": 0}}}.get(br, value)
+            if br == "override read late" and self.own != 1 and not self.patched:   # this process has not seen the last change yet
+                value = {}
+            return 200, {"config": [] if br == "override unreadable" else [{"key": "limits.org_overrides", "value": value}]}
         if path == "/internal/admin/org-overrides/org1":
             assert method == "PATCH"
             if br == "limit cannot be set":
                 return 400, {"error": "field is not patchable"}
+            self.patched += 1
+            entry = lambda: {"maxTotalGpus": self.own} if self.own else {}
+            old = entry()
             if "set" in body:
                 self.own = body["set"]["maxTotalGpus"]
+                if self.patched > 1 and br in ("restore deletes it", "restore says it did"):
+                    self.own = None
             elif br != "limit stays":
                 assert body == {"unset": ["maxTotalGpus"]}
                 self.own = None
-            return 200, {"ok": True}
+            if br == "first patch unanswered" and self.patched == 1:
+                return 504, None
+            now = body["set"] if br == "restore says it did" and "set" in body else entry()
+            return 200, {"ok": True, "org_id": "org1", **({} if br == "patch without old" else {"old": old}), "entry": now or None}
         if path == "/internal/admin/hosts.json":
             gpus = [{"bdf": b, "model": MODEL, **({"state": "quarantined", "why": "reset: no" if br == "drill for another reason" else "memory scrub: exit status 1"}
                      if self.drilled and (CARDS[i] in self.drilled or br == "drill marks both") and br != "drill not quarantined" else {"state": "free"})} for i, b in enumerate(BDFS)]
@@ -142,7 +169,7 @@ class Cloud:
                 return 429, {"code": "pool_exceeded", "resource": "cpu" if br == "limit names cpu" else "gpus"}
             if self.idle() < body["gpus"]:
                 return 503, ({"code": "shutting_down"} if br == "other 503" else {"code": "capacity", "resource": "gpu", "id": THEIRS} if br == "their id in a 503" else {"code": "capacity", "resource": "gpu"})
-            b = {"id": f"sbx_{self.n:022d}", "name": body["name"], "gpus": body["gpus"], "gone": 0, "gpuType": None if br == "type dropped" else kind, "born": clock.now}
+            b = {"id": f"sbx_{self.n:022d}", "name": body["name"], "gpus": body["gpus"], "gone": 0, "gpuType": None if br == "type dropped" else kind, "born": clock.now, "template": body["template"]}
             self.boot(b, body["gpus"])
             if br == "empty id":
                 return 201, {"id": "", "state": "running"}
@@ -156,6 +183,7 @@ class Cloud:
             return 404, {"code": "sandbox_not_found"}
         if method == "DELETE":
             self.deleted.append(sid); del self.box[sid]
+            self.ended += b["gpus"] * (clock.now - b["born"])
             if br == "name reused" and NEAR not in self.box:   # someone takes the name as soon as it is free
                 self.box[NEAR] = {"id": NEAR, "name": b["name"], "state": "running", "cards": [], "pid": 8}
                 self.theirs.append(NEAR)
@@ -168,12 +196,14 @@ class Cloud:
             self.n += 1
             secs = 5 if br == "no usage" else 5 + round(clock.now - b["born"])
             cost = {"cpu": .01, "gpu": secs / 3600 * (1.5 if "price" in self.has else 0)}
-            if br in ("gpu is free", "unpriced"):
+            if br == "gpu is free" or br in ("unpriced", "unpriced without gpu_hours"):
                 cost["gpu"] = 0
+            if br == "charged, no price published":
+                cost["gpu"] = .02
             if br == "charged twice":
                 cost["gpu"] *= 2
-            return 200, {"gpu_seconds": secs, "gpu_hours": 0 if br == "no gpu_hours" else round(secs / 3600, 4), "cost_breakdown_usd": cost,
-                         "cost_usd": .01 if br == "gpu not in the total" else sum(cost.values())}
+            hours = {"gpu_hours": 0 if br == "no gpu_hours" else round(secs / 3600, 4)} if "price" in self.has and not br.endswith("without gpu_hours") else {}
+            return 200, {"gpu_seconds": secs, **hours, "cost_breakdown_usd": cost, "cost_usd": .01 if br == "gpu not in the total" else sum(cost.values())}
         if op == "stop" and not body:
             b["state"] = "stopped"
             if br == "stop leaks a gpu":
@@ -208,6 +238,8 @@ class Cloud:
         if br == "exec error":
             return 200, {"error": "agent gone"}
         ok = lambda s: (200, {"result": {"stdout": s, "stderr": "", "exit_code": 0}})
+        if cmd == e2e.READY and br == ("pytorch says nothing" if b["template"].startswith("cuda-pytorch") else "old template"):
+            return ok("")
         if cmd == e2e.READY:
             return ok("nvidia-uvm did not load\n" if br == "driver not ready" else "ok\n")
         if cmd == ["sh", "-c", "cat /root/job.rc 2>/dev/null || true"]:
@@ -252,8 +284,20 @@ class Cloud:
             rows.append(r)
         return ok(json.dumps(rows))
 
-    def host(self, script, *args, **_):
+    def shell(self, cmd):
+        if cmd.startswith("journalctl"):
+            assert " -o short-unix " in cmd
+            since = int(re.search(r"--since @(\d+)$", cmd)[1])
+            return "\n".join(["-- Boot 1 --", f"{clock.now:.6f} gpu-1 platinum-host-agent[99]: [gpu] other line {{"] + [l for t, l in self.journal if t >= since])
+        if "id -u" in cmd:
+            return "0 active"
+        if "restart" in cmd:
+            self.agent += 1
+        return str(self.agent) if "MainPID" in cmd else "active"
+
+    def python(self, script, *args):
         if script == e2e.SCRUB:
+            self.looked = clock.now
             return json.dumps({"now": clock.now, "command": "/x/scrub" if self.broken == "own scrub" else "", "builtin": "scrub" in self.has})
         if script == e2e.DRILL:
             self.agent += 1
@@ -262,15 +306,6 @@ class Cloud:
             elif self.broken != "drill not undone":
                 self.drilled = set()
             return ""
-        if not args:
-            if script.startswith("journalctl"):
-                since = int(re.search(r"--since @(\d+)$", script)[1])
-                return "" if self.broken == "own scrub" else "\n".join(["[gpu] other line {"] + [l for t, l in self.journal if t >= since])
-            if "id -u" in script:
-                return "0 active"
-            if "restart" in script:
-                self.agent += 1
-            return str(self.agent) if "MainPID" in script else "active"
         sid, op = args[0], args[1]
         assert script == e2e.VMM and sid not in self.theirs
         if op == "gone":
@@ -290,9 +325,12 @@ def run(broken="", strict=True, host=True, interrupt=False, without=(), drill=Fa
 
     def urlopen(req, timeout):
         """The control plane without a socket: a run makes thousands of requests, and each would leave a closed connection behind."""
-        path = req.full_url.removeprefix("http://cp")
-        if req.get_header("Authorization") != ("Bearer admin" if path.startswith("/internal/") else "Bearer k"):
+        path, auth = req.full_url.removeprefix("http://cp"), req.get_header("Authorization")
+        if auth != "Bearer " + (r.admin if path.startswith("/internal/") else r.key):
             raise AssertionError("the wrong token")
+        if broken == "echo of " + req.method + " " + path:   # a proxy's debug page; `pad` puts the 300th character inside the token
+            pad = 300 - len("{'org': 'SOMEONE ELSE', 'error': '', 'authorization': 'Bearer ") - 20
+            raise e2e.urllib.error.HTTPError(req.full_url, 500, "", {}, io.BytesIO(json.dumps({"org": "SOMEONE ELSE", "error": "e" * pad, "authorization": auth}).encode()))
         with lock:
             code, b = cloud.api(req.method, path, json.loads(req.data or b"{}"), req.get_header("Idempotency-key"))
             raw = io.BytesIO(b"<html>gateway timeout</html>" if b is None else json.dumps(b).encode())
@@ -301,7 +339,7 @@ def run(broken="", strict=True, host=True, interrupt=False, without=(), drill=Fa
         return e2e.urllib.response.addinfourl(raw, {}, req.full_url, code)
     lock = threading.Lock()
     r = e2e.Run({"PT_API_URL": "http://cp", "PT_API_KEY": "k", "PT_GPU_TPL": "cuda", "PT_GPU_HOST": "x" if host else "", "PT_ADMIN_TOKEN": "admin", **env}, strict, drill)
-    r.on_host = cloud.host
+    r.on_host, r.on_host_py = cloud.shell, cloud.python
     if interrupt == "create":   # the sandbox is made, and the script never sees the answer
         api = r.api
 
@@ -345,14 +383,20 @@ class Script(unittest.TestCase):
             "no usage": "GPU-seconds", "bogus type accepted": "no-such-gpu → 400", "bogus type unnamed": "no-such-gpu → 400",
             "no valid types": "is among the valid types", "other model accepted": "a real model that is not here", "type dropped": "the sandbox says so",
             "type lost on start": "started again with gpu_type", "wrong model": "created with gpu_type",
-            "no receipt": "scrubbed each of the 2 GPUs", "receipt too old": "scrubbed each of the 2 GPUs", "one card not scrubbed": "scrubbed each of the 2 GPUs",
-            "scrub not ok": "no scrub that failed", "scrub half": "no scrub that failed",
+            **{b: "a receipt for each of the 2 GPUs" for b in ("no receipt", "receipt too old", "receipt too late", "receipt of another card", "receipt in words of its own", "one card not scrubbed", "scrub failed")},
+            "scrub half": "at least 90% of the card",
+            "templates in a page": "/v1/templates is not a list", "template without a state": "/v1/templates is not a list", "pytorch says nothing": "/dev/pt-gpu: not within",
+            "models null": "models is None", "models by name": "models is {", "models without a price": "models is [",
+            "unpriced without gpu_hours": "gpu_hours is", "priced without gpu_hours": "gpu_hours is",
+            "org charged only before": "grew by [0.0, 0, ", "org charged twice": "as the sandbox's did", "org at half the price": "by what they cost", "org has no by_event": "no by_event",
+            **{b: "no readable limits.org_overrides" for b in ("override null", "override as text", "override unreadable")},
+            "override of a list": "is not an object", "override of zero": "not a whole number above 0", "patch without old": "what it replaced",
             "template not ready": "is not ready: ['building']", "torch sees nothing": "is_available()", "torch sees one": "device_count() is 2",
             "torch stays on the cpu": "multiplied on every one", "torch is wrong": "to the bit", "torch crashes": "no kernel image",
             "no price for the model": "not one price", "price is text": "is '1.50'", "unpriced costs": "costs nothing", "gpu is free": "GPU-seconds at $1.5/h",
-            "charged twice": "GPU-seconds at $1.5/h", "gpu not in the total": "sum of its parts", "no gpu_hours": "gpu_hours is", "org is not charged": "charges sandbox.uptime/gpu",
+            "charged twice": "GPU-seconds at $1.5/h", "gpu not in the total": "sum of its parts", "no gpu_hours": "gpu_hours is", "org is not charged": "grew by [0, 0, ",
             "limit counts nothing": "counts the one GPU", "limit not on create": "a create over the limit", "limit not on start": "a start over the limit",
-            "refused start runs": "is still stopped", "limit names cpu": "a create over the limit", "limit cannot be set": "not patchable", "limit stays": "STILL CHANGED", "override unreadable": "could not be read", "residue": "PT_GPU_SCRUB_CMD", "lost create": "HTTP 504",
+            "refused start runs": "is still stopped", "limit names cpu": "a create over the limit", "limit cannot be set": "HTTP 400", "limit stays": "STILL CHANGED", "residue": "PT_GPU_SCRUB_CMD", "lost create": "HTTP 504",
             "their id in a 409": "HTTP 409", "their id in a 201": "HTTP 201", "their id in a 503": "resource gpu",
             "stop leaves the vm": "is left after its stop", "delete leaves the vm": "is left after its delete",
             "kill leaks a gpu": "is failed-start", "stop leaks a gpu": "is failed-start", "same card after restart": "another card (UUID), which works",
@@ -365,6 +409,8 @@ class Script(unittest.TestCase):
                 self.assertRegex(out, r"✗.*" + re.escape(word))
                 self.assertNotIn("RESULT: PASSED", out)
                 self.clean(cloud)
+                if broken.startswith("override"):
+                    self.assertEqual(cloud.patched, 0, "what cannot be read is not changed")
                 if broken.startswith("clone"):
                     self.assertIn("by hand", out)
                 if broken in ("504 on create", "empty id"):
@@ -398,13 +444,40 @@ class Script(unittest.TestCase):
             self.assertEqual((rc, cloud.own, r.undo), (2 if interrupt else 0, 5, {}), out)
             self.clean(cloud)
 
+    def test_the_override_itself_is_put_back(self):
+        """Its value is the plan's own, so the limit in force looks right without it."""
+        for broken, want in (("", 0), ("override read late", 0), ("first patch unanswered", 1), ("override null", 1), ("restore deletes it", 1), ("restore says it did", 1)):
+            with self.subTest(broken):
+                cloud = Cloud(broken); cloud.own = cloud.tier
+                with mock.patch(__name__ + ".Cloud", lambda *a: cloud):
+                    rc, r, out, _ = run(broken)
+                self.assertEqual((rc, cloud.own), (want, None if broken.startswith("restore") else 8), out)
+                self.assertEqual("STILL CHANGED" in out, broken.startswith("restore"), out)
+                if broken.startswith("restore"):
+                    self.assertRegex(out, r"STILL CHANGED.*set it to 8")
+
+    def test_no_token_is_ever_printed(self):
+        key, admin = "pt_live_SENTINELKEY0123456789abcdef", "SENTINELADMIN0123456789abcdef"
+        for call in ("GET /internal/admin/config.json", "PATCH /internal/admin/org-overrides/org1", "GET /internal/admin/hosts.json",
+                     "POST /v1/sandboxes", "GET /v1/auth/orgs/quota", "GET /v1/templates"):
+            with self.subTest(call):
+                rc, _, out, _ = run("echo of " + call, drill=True, PT_API_KEY=key, PT_ADMIN_TOKEN=admin)
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn("HTTP 500", out)
+                self.assertNotRegex(out, "SENTINEL" + ("|SOMEONE ELSE" if "/internal/" in call else ""))
+        r = e2e.Run({"PT_API_URL": "http://127.0.0.1:1", "PT_API_KEY": key + "\n", "PT_GPU_TPL": "t"}, True)   # http.client quotes a header it refuses
+        self.assertNotIn("SENTINEL", str(r.api("GET", "/v1/gpu/capacity")))
+
     def test_what_does_not_exist_is_named_and_fails_nothing(self):
         for without, broken, word in ((["scrub"], "", "the memory scrub between tenants"), (["limit"], "", "the organization's GPU limit"), (["price"], "", "GPU pricing"),
-                                      (["torch"], "", "PyTorch"), ([], "own scrub", "the scrub's receipt"), ([], "unpriced", "GPU pricing")):
+                                      (["torch"], "", "PyTorch"), ([], "unpriced", "GPU pricing")):
             with self.subTest(word, broken=broken):
                 rc, r, out, _ = run(broken, without=without)
                 self.assertEqual((rc, r.n["FAIL"], r.n["SKIPPED"], r.n["NOT HERE"]), (0, 0, 0, 1), out)
                 self.assertRegex(out, r"RESULT: PASSED, without " + re.escape(word) + r" \(")
+        rc, r, out, _ = run("charged, no price published", without=["price"])
+        self.assertEqual((rc, r.n["FAIL"]), (1, 1), out)
+        self.assertRegex(out, r"✗.*price is not published")
         rc, r, out, _ = run(without=ALL)
         self.assertEqual((rc, r.n["NOT HERE"]), (0, 4), out)
         rc, _, out, _ = run(without=["torch"], PT_GPU_PYTORCH_TPL="mine")   # one that was asked for by name must be there
@@ -412,14 +485,21 @@ class Script(unittest.TestCase):
         self.assertIn("template mine is not ready: there is none", out)
 
     def test_what_exists_and_was_not_tested_fails_a_strict_run(self):
-        for broken, env, word in (("", {"PT_ADMIN_TOKEN": ""}, "PT_ADMIN_TOKEN is not set"), ("mixed host", {}, "this host mixes 10de:2330 10de:2c3a")):
+        for broken, env, word in (("", {"PT_ADMIN_TOKEN": ""}, "PT_ADMIN_TOKEN is not set"), ("mixed host", {}, "this host mixes 10de:2330 10de:2c3a"),
+                                  ("own scrub", {}, "PT_GPU_SCRUB_CMD=/x/scrub runs in place")):
             for strict in (True, False):
                 rc, r, out, _ = run(broken, strict=strict, without=["price"], **env)
                 self.assertEqual((rc, r.n["FAIL"], r.n["SKIPPED"]), (int(strict), 0, 1), out)
                 self.assertIn(word, out)
 
-    def test_a_receipt_may_name_its_card_by_uuid(self):
-        self.assertEqual(run("receipt by uuid")[0], 0)
+    def test_only_the_pytorch_step_needs_the_guests_own_word(self):
+        rc, _, out, _ = run("old template")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("built by an older host", out)
+
+    def test_the_organizations_usage_may_be_a_minute_behind(self):
+        rc, _, out, _ = run("org is late")
+        self.assertEqual(rc, 0, out)
 
     def test_the_pytorch_template_is_found_with_or_without_its_version(self):
         for broken in ("", "template by plain name"):
@@ -451,51 +531,54 @@ class Script(unittest.TestCase):
         self.assertEqual(run(drill=True, PT_ADMIN_TOKEN="")[0], 2)
         self.assertEqual(run(drill=True, host=False, strict=False)[0], 2)
 
-    def on_a_host(self, d, script, *args):
-        """A host script for real, with its files under d and a systemctl that writes down its calls."""
-        os.makedirs(d + "/bin", exist_ok=True)
-        with open(d + "/bin/systemctl", "w") as f:
-            f.write(f'#!/bin/sh\necho "$*" >> {d}/calls\n[ "$1" = show ] && echo 4242\nexit 0\n')
+    @contextlib.contextmanager
+    def a_host(self, d, real="", exe=b""):
+        """The script's own way to a host, with `bash -c`: files under d, and a systemctl that writes down its calls."""
+        for at in ("/bin", "/proc/4242", "/usr/local/sbin"):
+            os.makedirs(d + at)
+        for path, text in {"/bin/systemctl": f'#!/bin/sh\necho "$*" >> {d}/calls\n[ "$1" = show ] && echo 4242\nexit 0\n', "/calls": "", "/proc/4242/exe": "ELF " + exe.decode(),
+                           "/proc/4242/environ": "A=b\0" + (f"PT_GPU_SCRUB_CMD={real}\0" if real else "")}.items():
+            with open(d + path, "w") as f:
+                f.write(text)
         os.chmod(d + "/bin/systemctl", 0o755)
-        env = {**os.environ, "PT_ROOT": d, "PATH": d + "/bin:" + os.environ["PATH"]}
-        return subprocess.run([sys.executable, "-c", script, *args], capture_output=True, text=True, env=env)
+        with mock.patch.dict(os.environ, PT_ROOT=d, PATH=d + "/bin:" + os.environ["PATH"]):
+            yield e2e.Run({"PT_API_URL": "http://x", "PT_API_KEY": "k", "PT_GPU_TPL": "t", "PT_GPU_HOST": "bash -c"}, True)
+
+    def test_what_clears_a_card_is_read_through_a_shell(self):
+        for real, exe in (("", b"pt-gpu-scrub-vm"), ("", b"an older agent"), ("/x/my scrub", b"pt-gpu-scrub-vm")):
+            with self.subTest(real, exe=exe), tempfile.TemporaryDirectory() as d, self.a_host(d, real, exe) as r:
+                seen = r.on_host_json(e2e.SCRUB)
+                self.assertGreater(seen.pop("now"), 1.7e9)
+                self.assertEqual(seen, {"command": real, "builtin": b"scrub" in exe})
+                self.assertEqual(r.on_host("echo $((1 + 1))"), "2")
 
     def test_the_drill_fails_one_card_and_leaves_nothing(self):
-        for real in ("operator's", "built in", ""):
-            with self.subTest(real), tempfile.TemporaryDirectory() as d:
-                os.makedirs(d + "/proc/4242"); os.makedirs(d + "/usr/local/sbin")
-                path = {"operator's": d + "/my scrub", "built in": d + "/usr/local/sbin/pt-gpu-scrub"}.get(real)
-                if path:
-                    with open(path, "w") as f:
-                        f.write("#!/bin/sh\necho real $1\n")
-                    os.chmod(path, 0o755)
-                with open(d + "/proc/4242/environ", "w") as f:
-                    f.write("A=b\0" + (f"PT_GPU_SCRUB_CMD={path}\0" if real == "operator's" else ""))
-                seen = json.loads(self.on_a_host(d, e2e.SCRUB).stdout)
-                self.assertEqual((seen["command"], seen["builtin"]), (path if real == "operator's" else "", real == "built in"))
+        for own in (True, False):
+            with self.subTest(own), tempfile.TemporaryDirectory() as d, self.a_host(d, d + "/my scrub" if own else "") as r:
+                with open(d + "/my scrub", "w") as f:
+                    f.write("#!/bin/sh\necho real $1\n")
+                os.chmod(d + "/my scrub", 0o755)
                 before = {os.path.join(at, f) for at, _, fs in os.walk(d) for f in fs}
-                r = self.on_a_host(d, e2e.DRILL, "break", BDFS[0])
-                self.assertEqual(r.returncode, 0, r.stderr)
+                r.on_host_py(e2e.DRILL, "break", BDFS[0])
                 drill = d + "/usr/local/sbin/pt-gpu-scrub-drill"
-                with open(drill) as f:   # the built-in one is at its real path, not under d
-                    text = f.read().replace("exec /usr/local/sbin/", f"exec {d}/usr/local/sbin/")
-                with open(drill, "w") as f:
-                    f.write(text)
                 got = [subprocess.run([drill, b], capture_output=True, text=True) for b in BDFS]
-                self.assertEqual([(g.returncode, g.stdout) for g in got], [(1, "quarantine drill\n"), (0, f"real {BDFS[1]}\n" if real else "")])
+                self.assertEqual([(g.returncode, g.stdout) for g in got], [(1, "quarantine drill\n"), (0, f"real {BDFS[1]}\n" if own else "")])
                 with open(d + "/run/pt-gpu-drill.env") as f:
                     self.assertEqual(f.read(), "PT_GPU_SCRUB_CMD=/usr/local/sbin/pt-gpu-scrub-drill\n")
                 with open(d + "/run/systemd/system/platinum-host-agent.service.d/zz-gpu-drill.conf") as f:
                     self.assertEqual(f.read(), "[Service]\nEnvironmentFile=/run/pt-gpu-drill.env\n")
                 for _ in range(2):
-                    self.assertEqual(self.on_a_host(d, e2e.DRILL, "mend").returncode, 0)
+                    r.on_host_py(e2e.DRILL, "mend")
                 with open(d + "/calls") as f:
                     self.assertEqual(f.read().splitlines()[-6:], ["daemon-reload", "restart platinum-host-agent"] * 3)
                 self.assertEqual({os.path.join(at, f) for at, _, fs in os.walk(d) for f in fs}, before)
 
     def test_receipts(self):
-        good = '{"ok": true, "coverage_pct": 97}'
-        self.assertEqual([r for _, r in e2e.receipts(f"a {{b}} {good} c\n{{\n{{\"ok\": true}}\nx{good}")], [json.loads(good)] * 2)
+        text = "[gpu] 0000:01:00.0 memory cleared: 9 of 10 MiB written and read back in 7 ms (" + CARDS[0] + ")"
+        line = "1.500000 h platinum-host-agent[9]: "
+        self.assertEqual(e2e.receipts(f"{line}2026/12/27 10:00:00 {text}", 1, 2), {BDFS[0]: (9, 10, CARDS[0])})
+        for bad in (f"{line}a guest said: {text}", f"{line}{text} or so", text, f"{line}{text.replace('cleared', 'kept')}", f"0.900000{line[8:]}{text}", f"2.100000{line[8:]}{text}"):
+            self.assertEqual(e2e.receipts(bad, 1, 2), {}, bad)
 
     def test_the_names_come_from_the_control_plane(self):
         self.assertEqual(e2e.gpu_names()[MODEL], "rtx-pro-4500")

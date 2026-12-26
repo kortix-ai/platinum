@@ -560,17 +560,22 @@ It needs every GPU idle, and two of them. If the organization has a GPU limit
 - `nvidia-smi` and a CUDA kernel with a known answer on each card and on all at once;
 - stop and start, an agent restart under a live GPU sandbox and a `kill -9` of
   one hypervisor;
-- the memory check above, and in the agent's journal that the built-in scrub
-  cleared at least 90% of every card between the two tenants;
+- the memory check above, and in the agent's journal that its own scrub cleared
+  at least 90% of every card between the two tenants. With `PT_GPU_SCRUB_CMD`
+  set there is no such record: the check is skipped, and `--strict` fails;
 - `gpu_type` by name and by PCI id, kept over a stop and start, and refused for a
   model that is not there. A host that mixes models skips this;
 - PyTorch from the `cuda-pytorch` template (`PT_GPU_PYTORCH_TPL` names another):
-  it sees every card and multiplies on each as on the CPU;
-- GPU time in usage and, when a price is set, what it costs;
+  its driver reports `ok` in `/dev/pt-gpu`, it sees every card and multiplies on
+  each as on the CPU;
+- GPU time in usage and, when a price is set, what it costs, on the sandbox and
+  in the organization's usage over the same minutes. No other GPU sandbox of the
+  organization may run meanwhile;
 - the organization's GPU limit, on create and on start. It sets the limit to 1
   with `PT_ADMIN_TOKEN` for a minute, then puts it back;
 - with `--drill-quarantine`: the scrub of one card is made to fail, and that card
-  alone leaves service until it is cleared. It restarts the host agent twice.
+  alone leaves service until it is cleared. It restarts the host agent twice. The
+  agent's own scrub is off in between; the second restart clears every idle card.
 
 With `--strict` a skipped step fails the run; without it, one GPU is enough and a
 skip is printed. A feature this version does not have, or a GPU price that is not
