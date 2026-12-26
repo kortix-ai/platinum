@@ -6268,7 +6268,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // sent, not from naming an org template. A `sandbox:<id>` key may boot
     // those (see the template confinement below the parent check).
     let platformTemplate = false;
-    let gpuTpl: Awaited<ReturnType<typeof lookupReadyGpuTemplate>> = null;
+    let gpuTpl: Awaited<ReturnType<typeof lookupReadyGpuTemplate>> | null = null;
     if (!raw.image && isDefaultTemplateRequest(raw.template)) {
       platformTemplate = true;
       const named = raw.template?.trim() || defaultTemplateName();
