@@ -12,6 +12,7 @@ import { fmtSpan, NO_FILTER, RANGES, vmName, type LogFilter, type Range, type Sp
 import { runsInVm, type App } from '@/lib/apps';
 import { RequestCharts, useRequests } from './observe-charts';
 import { ObserveLogs, useLogSearch } from './observe-logs';
+import { Traces } from './trace-list';
 import './observe.css';
 
 export function ObservePage(props: { app: App; only: boolean; vmLog: ReactNode }) {
@@ -41,6 +42,7 @@ function Observed({ app, only, vmLog }: { app: App; only: boolean; vmLog: ReactN
         {filter.vm && !requests.off && <Chip clear="Show every VM" onClear={() => setFilter({ ...filter, vm: '' })}>VM {vmName(filter.vm)}</Chip>}
       </Bar>
       {!requests.off && <RequestCharts {...requests} range={range} picked={span} onPick={unsaved ? undefined : pick} />}
+      {!only && <Traces app={app} range={range} span={span} vm={filter.vm} onRange={wide} />}
       {unsaved ? vmLog : (
         <ObserveLogs app={app} only={only} filter={filter} settled={settled} onFilter={setFilter} range={range} span={span} onSpan={pick} search={search} live={live} onLive={(on) => { setLive(on); if (on) setSpan(null); }} onRange={wide} onVmLog={() => setInVm(true)}
           onAround={(l) => { setFilter({ ...NO_FILTER, vm: l.vm }); pick([l.t - 30_000, l.t + 30_000]); }} />

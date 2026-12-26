@@ -15,16 +15,17 @@ export type Observed = {
 type Line = { id: string; t: number; level: string; source: 'app' | 'platform'; text: string; vm: string; release: number; trace: string | null };
 
 const S = 1000, MIN = 60 * S, HOUR = 60 * MIN, DAY = 24 * HOUR;
-const KEPT = 7 * DAY, EVERY = 12 * S;
+export const KEPT = 7 * DAY;
+const EVERY = 12 * S;
 const iso = (t: number) => new Date(t).toISOString();
 /** 0 to 1, the same for the same number. */
-const chance = (n: number) => { let x = Math.imul(n ^ (n >>> 15), 2246822519); x = Math.imul(x ^ (x >>> 13), 3266489917); return ((x ^ (x >>> 16)) >>> 0) / 2 ** 32; };
+export const chance = (n: number) => { let x = Math.imul(n ^ (n >>> 15), 2246822519); x = Math.imul(x ^ (x >>> 13), 3266489917); return ((x ^ (x >>> 16)) >>> 0) / 2 ** 32; };
 const hex = (n: number, len: number) => Array.from({ length: Math.ceil(len / 8) }, (_, i) => Math.floor(chance(n + i * 7919) * 2 ** 32).toString(16).padStart(8, '0')).join('').slice(0, len);
 /** An app that is well has a bad quarter of an hour now and then; the last one began 40 minutes ago. */
 const bad = (o: Observed, t: number, now: number) => o.unhealthy || (t > now - 40 * MIN && t < now - 24 * MIN) || (t > now - 52 * HOUR && t < now - 51.6 * HOUR);
 
 const ROUTES = ['GET /', 'GET /v1/projects', 'POST /v1/orders', 'GET /v1/orders/81', 'GET /changelog', 'PATCH /v1/projects/12'];
-function* linesOf(o: Observed, vm: Observed['vms'][number], from: number, to: number, now: number): Generator<Line> {
+export function* linesOf(o: Observed, vm: Observed['vms'][number], from: number, to: number, now: number): Generator<Line> {
   const end = Math.min(to, vm.to ?? o.asleepSince ?? now), seed = [...vm.id].reduce((n, c) => Math.imul(n, 31) + c.charCodeAt(0), 7);
   const line = (t: number, k: number, level: string, text: string, more: Partial<Line> = {}): Line => ({ id: `${vm.id}.${t}.${k}`, t, level, source: 'app', text, vm: vm.id, release: vm.release, trace: null, ...more });
   const first: Line[] = [line(vm.from, 0, 'info', `VM started for release #${vm.release}`, { source: 'platform' }), line(vm.from + 1400, 0, 'info', `Listening on http://0.0.0.0:${o.port}`), line(vm.from + 1900, 0, 'info', `Release #${vm.release} is live`, { source: 'platform' })];
