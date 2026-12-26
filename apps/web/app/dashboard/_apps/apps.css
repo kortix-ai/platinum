@@ -294,7 +294,8 @@ html.pt-boot-light .ap-vol-warn { color: #a14e00; }
   .ap-row-dpl .ap-author { display: none; }
   .ap-alert-row { grid-template-columns: 32px minmax(0, 1fr) auto; }
   .ap-alert-row > .ui-status { grid-column: 2; grid-row: 2; }
-  .ap-alert-row > :last-child { grid-column: 3; grid-row: 1 / span 2; }
+  .ap-alert-row > :last-child { grid-column: 3; }
+  .ap-alert-row:has(> .ui-status) > :last-child { grid-row: 1 / span 2; }
   .ap-alert-form { padding-left: 0; }
   .ap-alert-fields > .ui-field { flex: 1 1 120px; }
   .ap-event { grid-template-columns: 18px minmax(0, 1fr) auto; align-items: start; }
