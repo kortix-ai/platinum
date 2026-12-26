@@ -138,10 +138,25 @@ export async function openTelemetry(o: Options) {
     return take(kind, rows, note);
   }
 
+  /**
+   * As ship(), for a caller that has someone waiting: resolves as soon as the rows are in a batch, before that is on the
+   * disk. A crash in that second loses them. The caller keeps nothing, so what there is no room for, now or on the disk
+   * then, is counted here as gone; only while the process starts or stops are they still the caller's.
+   */
+  async function accept<K extends Kind>(kind: K, rows: readonly RowOf[K][]): Promise<number> {
+    if (ending) throw new Refused('stopping');
+    try { return await take(kind, rows, undefined, { wait: false }); }
+    catch (e) { if (e instanceof Refused && e.reason !== 'starting') gone(kind, rows.map((r) => ({ org: r.org_id, app: r.app_id, rows: 1, bytes: 0 }))); throw e; }
+  }
+  function gone(kind: Kind, counts: Iterable<Count>): void {
+    lost(kind);
+    for (const c of counts) { droppedRows += c.rows; say(kind, c.org, c.app, 'refused', c.rows, c.bytes); }
+  }
+
   const linger = (lane: Lane) => (ending ? 0 : (o.lingerMs ?? LINGER_MS) * (failing(lane) ? LINGER_DOWN : 1));
 
   /** `own`: rows this process makes itself. They are bounded by how often it does (tell()), not by a day's allowance. */
-  async function take<K extends Kind>(kind: K, rows: readonly RowOf[K][], note?: unknown, own = false): Promise<number> {
+  async function take<K extends Kind>(kind: K, rows: readonly RowOf[K][], note?: unknown, { own = false, wait = true } = {}): Promise<number> {
     if (!books.known) throw new Refused('starting');
     if (rows.length > SHIP_ROWS) throw new RangeError(`ship: at most ${SHIP_ROWS} rows at once`);
     const noteBytes = note === undefined ? 0 : JSON.stringify(note).length;
@@ -193,7 +208,8 @@ export async function openTelemetry(o: Options) {
     for (const [k, c] of counts) { const t = b.counts.get(k); if (t) { t.rows += c.rows; t.bytes += c.bytes; } else b.counts.set(k, { ...c }); }
     const safe = new Promise<void>((ok, no) => b.waiters.push({ ok, no }));
     if (b.bytes >= BATCH_BYTES || b.noteBytes >= MiB) close(kind);
-    await safe;
+    if (wait) await safe;
+    else safe.catch(() => gone(kind, counts.values()));
     tellOver();
     return lines.length;
   }
@@ -392,7 +408,7 @@ export async function openTelemetry(o: Options) {
     const rows = books.drain(ending || ++rounds % TELL_STORED_EVERY === 0);
     for (let i = 0; i < rows.length; i += SHIP_ROWS) {
       const part = rows.slice(i, i + SHIP_ROWS);
-      try { await take('usage', part, undefined, true); } catch { for (const r of part) say(r.signal, r.org_id, r.app_id, r.reason, r.rows, r.bytes); }
+      try { await take('usage', part, undefined, { own: true }); } catch { for (const r of part) say(r.signal, r.org_id, r.app_id, r.reason, r.rows, r.bytes); }
     }
   }
 
@@ -450,5 +466,5 @@ export async function openTelemetry(o: Options) {
     await books.save().catch(() => {});
   }
 
-  return { ship, onStored, route, reserve, stateDir, dayLeft: books.left.bind(books), status, listen, stop, writer };
+  return { ship, accept, onStored, route, reserve, stateDir, dayLeft: books.left.bind(books), status, listen, stop, writer };
 }

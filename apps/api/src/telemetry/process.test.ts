@@ -57,6 +57,7 @@ const accepting = (t: Telemetry) => until(() => t.status().accepting, 'accepting
 const line = (n: number, o: Record<string, any> = {}) => ({ org_id: 'org_1', app_id: 'app_1', ts: '2026-12-27T00:00:00Z', sandbox_id: 's', boot: 'b', pos: n, line: `line ${n}`, ...o });
 const noise = (bytes: number) => Buffer.from(crypto.getRandomValues(new Uint8Array(Math.min(65_536, Math.ceil(bytes * 0.75))))).toString('base64');
 const count = (n: number, org = 'org_1', app = 'app_1') => ({ org_id: org, app_id: app, minute: '2026-12-27T00:00:00Z', release: 1, sandbox_id: 's', kind: 'http' as const, answered_by: 'app' as const, status: 200, requests: n, bytes_in: 0, bytes_out: 0 });
+const span = (org = 'org_1') => ({ org_id: org, app_id: 'app_1', received: '2026-12-27T00:00:00Z', started: '2026-12-27T00:00:00Z', trace_id: 'a', span_id: 'b', name: 'n', kind: 'server' as const, duration_us: 1, sandbox_id: 's', release: 1 });
 const files = (dir: string, lane: string) => readdirSync(join(dir, 'spool', lane));
 const refusal = (p: Promise<unknown>) => p.then(() => 'taken', (e) => (e instanceof Refused ? e.reason : `${e}`));
 
@@ -140,7 +141,7 @@ test('the spool keeps its bounds: logs are refused, an org has its share, counte
   expect(size('logs')).toBeLessThanOrEqual(400 * KiB);
   expect(t.status().lanes.logs.bytes).toBe(size('logs'));
   // Files are counted too.
-  const spans = []; for (let i = 0; i < 5; i++) spans.push(await refusal(t.ship('spans', [{ org_id: `org_${i}`, app_id: 'a' }])));
+  const spans = []; for (let i = 0; i < 5; i++) spans.push(await refusal(t.ship('spans', [span(`org_${i}`)])));
   expect(spans).toEqual(['taken', 'taken', 'taken', 'spool_full', 'spool_full']);
   // Counters: the newest stay, and what made room is counted for its app.
   for (let i = 0; i < 30; i++) expect(await t.ship('requests', [{ ...count(i), sandbox_id: noise(10 * KiB) }])).toBe(1);
@@ -161,6 +162,19 @@ test('the spool keeps its bounds: logs are refused, an org has its share, counte
   expect(told.filter(([k]: any) => k === 'requests\torg_1\tapp_1\tspool_full').reduce((n: number, [, s]: any) => n + s.rows, 0)).toBe(dropped);
 }, 40_000);
 const readBooks = async (dir: string) => JSON.parse(readFileSync(join(dir, 'state/books.json'), 'utf8'));
+
+test('accept() answers before the disk has the rows, and counts those there is no room for: nobody brings them again', async () => {
+  const store = fakeStore(), dir = newDir();
+  store.say = (table) => (table === 'app_spans' ? 'down' : 'yes');
+  const t = await start({ writeUrl: store.url, dir, lingerMs: 400, tellMs: 50, limits: { ...SPOOL, spans: { ...SPOOL.spans, files: 1 } } });
+  await accepting(t); await t.listen(join(dir, 's'));
+  expect(await t.accept('spans', [span()])).toBe(1);
+  expect([files(dir, 'spans').length, t.status().lost_at.spans]).toEqual([0, null]);
+  await until(() => files(dir, 'spans').length > 0, 'a batch on the disk');
+  expect(await refusal(t.accept('spans', [span(), span()]))).toBe('spool_full');
+  await until(() => store.rows('app_usage').some((r) => r.signal === 'spans' && r.app_id === 'app_1' && r.reason === 'refused' && r.rows === 2), 'the count of what was left out');
+  expect([t.status().dropped_rows, t.status().lost_at.spans !== null]).toEqual([2, true]);
+});
 
 test('with little disk left no lane grows past 32 MiB, and counters still find a place', async () => {
   const store = fakeStore(), dir = newDir();
