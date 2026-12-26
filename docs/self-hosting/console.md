@@ -35,7 +35,7 @@ With no email provider and no Google sign-in, no verification link arrives. Conf
 
 ```bash
 # on the control plane, in /opt/platinum/infra/compose
-ADMIN_TOKEN=$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
+ADMIN_TOKEN=$(sudo grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
 read -rsp 'Console password: ' PW; echo
 jq -n --arg email you@example.com --arg password "$PW" '{$email, $password}' |
   curl -fsS -X POST https://api.example.com/internal/admin/admin-emails/confirm \
