@@ -136,6 +136,19 @@ valid_ip() {
   [[ "$1" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
   for o in "${BASH_REMATCH[@]:1}"; do [ "$o" -le 255 ] || return 1; done
 }
+# A row names a host by its PUBLIC address. A private, shared or local one
+# (10/8, 172.16/12, 192.168/16, 100.64/10, 127/8, 169.254/16, 0/8, 224/3) is on
+# many hosts at once (docker0's 172.17.0.1, a reused internal address) and would
+# tune every one whose own addresses include it.
+public_ip() {
+  local a b
+  IFS=. read -r a b _ _ <<<"$1"
+  [ "$a" -ne 10 ] && [ "$a" -ne 127 ] && [ "$a" -ne 0 ] && [ "$a" -lt 224 ] || return 1
+  ! { [ "$a" -eq 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ]; } || return 1
+  ! { [ "$a" -eq 192 ] && [ "$b" -eq 168 ]; } || return 1
+  ! { [ "$a" -eq 100 ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ]; } || return 1
+  ! { [ "$a" -eq 169 ] && [ "$b" -eq 254 ]; } || return 1
+}
 
 # ── parse + validate the whole file ─────────────────────────────────────────
 # ROWS: "ip<TAB>key<TAB>value" lines, every one valid; dies listing every bad row.
@@ -153,7 +166,8 @@ parse_file() {
     [ "$#" -eq 0 ] && continue
     if [ "$#" -ne 3 ]; then errs+="  line $n: want <host-ip> <KEY> <value>, got $# fields: $raw"$'\n'; continue; fi
     ip=$1 key=$2 value=$3 why=""
-    valid_ip "$ip" || why="'$ip' is not a canonical IPv4 address"
+    if ! valid_ip "$ip"; then why="'$ip' is not a canonical IPv4 address"
+    elif ! public_ip "$ip"; then why="'$ip' is a private, shared or local address; a row names a host by its public IPv4"; fi
     if [ -z "$why" ]; then
       if env_key "$key"; then
         env_value_ok "$key" "$value" || why="$key does not take '$value'"
@@ -205,19 +219,27 @@ if [ "$begins" -eq 1 ] && ! awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0 == b { s
   die "$TARGET has its host-tuning end marker before its begin marker; fix it by hand (nothing was changed)"
 fi
 block_lines() { awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0 == b { i = 1; next } $0 == e { i = 0; next } i' "$TARGET"; }
-old_block=$(block_lines | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' || true)
-# The block is rewritten from the file, and dropped when the host's rows go: a
-# key in it that this script never writes would be deleted with it. Stop, and
-# name only the key: its value may be a credential.
-while IFS='=' read -r k _; do
-  [ -n "$k" ] || continue
-  env_key "$k" || die "the host-tuning block in $TARGET holds $k, which host tuning never writes; move that line out of the block by hand (nothing was changed)"
-done <<<"$old_block"
+# The block is rewritten from the file, and dropped when the host's rows go:
+# any line in it this script did not write (a credential pasted there, an
+# indented assignment systemd still reads) would be deleted with it. Stop, and
+# never print such a line: its value may be a credential.
+n=0
+while IFS= read -r l; do
+  n=$((n + 1))
+  case "$l" in
+    "$HOST_MARK"*) valid_ip "${l#"$HOST_MARK"}" && continue ;;
+    "$TOKENS_MARK"*|"$ADDED_MARK") continue ;;
+    [A-Z]*=*) env_key "${l%%=*}" && continue
+      die "the host-tuning block in $TARGET holds ${l%%=*}, which host tuning never writes; move that line out of the block by hand (nothing was changed)" ;;
+  esac
+  die "line $n of the host-tuning block in $TARGET is not one host tuning writes; move it out of the block by hand (nothing was changed)"
+done < <(block_lines)
+old_block=$(block_lines | grep -E '^[A-Z_][A-Z0-9_]*=' || true)
 recorded=$(block_lines | sed -n "s/^$HOST_MARK//p" | head -1)
 if [ -z "$recorded" ] && [ -f "$SYSCTL_CONF" ]; then recorded=$(sed -n "s/^$HOST_MARK//p" "$SYSCTL_CONF" | head -1); fi
 
 # ── which host this is ──────────────────────────────────────────────────────
-in_file() { printf '%s' "$ROWS" | cut -f1 | grep -qxF -- "$1"; }
+in_file() { awk -F'\t' -v a="$1" '$1 == a { f = 1 } END { exit !f }' <<<"$ROWS"; }
 own=${PT_HOST_TUNING_ADDRS-$(hostname -I 2>/dev/null || true)}
 HOST=""
 if valid_ip "$ADDR" && in_file "$ADDR"; then
@@ -425,16 +447,20 @@ sysctl_boot_value() {
   # shellcheck disable=SC2086 # the lower directories are a space-separated list
   for d in "$SYSCTL_DIR" $SYSCTL_LOWER_DIRS; do
     for f in "$d"/*.conf; do
-      [ -f "$f" ] || continue
+      [ -e "$f" ] || [ -L "$f" ] || continue
       b=${f##*/}
       [ "$f" != "$SYSCTL_CONF" ] || continue
       case "$seen" in *$'\n'"$b"$'\n'*) continue ;; esac
+      # The name is taken even when the file is a mask (a link to /dev/null):
+      # it hides the same name in the directories after it.
       seen+="$b"$'\n'
+      [ -f "$f" ] || continue
       list+="$b"$'\t'"$f"$'\n'
     done
   done
   printf '%s' "$list" | LC_ALL=C sort -t$'\t' -k1,1 | cut -f2 | while IFS= read -r f; do
-    sed -n "s/$re/\\1/p" "$f" | tail -1 | sed "s|\$|	$f|"
+    v=$(sed -n "s/$re/\\1/p" "$f" | tail -1)
+    [ -z "$v" ] || printf '%s\t%s\n' "$v" "$f"
   done | tail -1
 }
 old_sysctl=""

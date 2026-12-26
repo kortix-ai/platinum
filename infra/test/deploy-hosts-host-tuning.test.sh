@@ -223,7 +223,8 @@ for row in "PT_CAS_COMPRESS zstd" "PT_LIVE_RESIZE all" "PT_FOO 1" "CONTROL_PLANE
            "PT_CH_ZERO_PUNCH 1 extra" "PT_CH_ZERO_PUNCH"; do
   refuse "$H $row"
 done
-for ip in 023.29.127.142 300.1.1.1 node1 192.0.2 2001:DB8::1 2001:db8::1; do refuse "$ip PT_CH_ZERO_PUNCH 1"; done
+for ip in 023.29.127.142 300.1.1.1 node1 192.0.2 2001:DB8::1 2001:db8::1 \
+          10.0.0.5 172.17.0.1 172.31.255.1 192.168.1.10 100.64.0.1 127.0.0.1 169.254.1.1 0.0.0.0 224.0.0.1 255.255.255.255; do refuse "$ip PT_CH_ZERO_PUNCH 1"; done
 refuse "$H PT_CH_ZERO_PUNCH 1" "$H PT_CH_ZERO_PUNCH 0"
 refuse "$H PT_GUEST_CMDLINE_EXTRA retbleed=off" "$H PT_GUEST_CMDLINE_EXTRA retbleed=off"
 refuse "$H PT_CH_ZERO_PUNCH 1" "$OTHER PT_FOO 1"   # a bad row for another host refuses this one too
@@ -262,7 +263,15 @@ if apply "$H" > "$T/out" 2> "$T/err"; then fail "a block holding PT_S3_SECRET_KE
 cmp -s "$ENVF" "$T/hand.env" || fail "a block holding a foreign key was touched"
 grep -q 'holds PT_S3_SECRET_KEY' "$T/err" || fail "the refusal does not name the key: $(cat "$T/err")"
 ! grep -q 'rotated-secret-value' "$T/out" "$T/err" || fail "a credential's value reached the roll log"
-pass "a managed block holding a foreign key is refused untouched, and its value is never printed"
+for line in '  PT_S3_ACCESS_KEY=indented-secret-value' 'export PT_FOO=indented-secret-value' 'pt_lower=indented-secret-value' '# host not-an-address'; do
+  reset_host; tsv "$H PT_CH_ZERO_PUNCH 1"; apply "$H" >/dev/null
+  L="$line" awk '$0 == "# <<< host tuning" { print ENVIRON["L"] } { print }' "$ENVF" > "$T/x" && cat "$T/x" > "$ENVF"
+  cp "$ENVF" "$T/hand.env"
+  if apply "$H" > "$T/out" 2> "$T/err"; then fail "a block holding '$line' was rewritten (the line would be lost)"; fi
+  cmp -s "$ENVF" "$T/hand.env" || fail "a block holding '$line' was touched"
+  ! grep -q 'indented-secret-value' "$T/out" "$T/err" || fail "a foreign block line reached the roll log"
+done
+pass "a managed block holding a foreign key or line is refused untouched, and its value is never printed"
 
 # ── a tuned host rolled by another address keeps its tuning ──────────────────
 reset_host
@@ -327,6 +336,14 @@ printf 'net.ipv4.tcp_slow_start_after_idle = 1\n' > "$T/sysctl.d/50-vendor.conf"
 tsv "$OTHER PT_CH_ZERO_PUNCH 1"
 apply "$H" >/dev/null
 [ "$(cat "$SLOW")" = 1 ] || fail "a same-named /etc file did not mask the lower one"
+reset_host
+tsv "$H net.ipv4.tcp_slow_start_after_idle 0"
+apply "$H" >/dev/null
+printf 'net.ipv4.tcp_slow_start_after_idle = 0\n' > "$T/lib-sysctl.d/50-vendor.conf"
+ln -s /dev/null "$T/sysctl.d/50-vendor.conf"
+tsv "$OTHER PT_CH_ZERO_PUNCH 1"
+apply "$H" >/dev/null
+[ "$(cat "$SLOW")" = 1 ] || fail "an /etc mask (a link to /dev/null) did not hide the lower file"
 pass "a deleted sysctl returns to what systemd-sysctl would apply at boot"
 
 # ── the readers still read what the file writes ──────────────────────────────
