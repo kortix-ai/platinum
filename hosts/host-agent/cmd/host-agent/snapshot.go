@@ -1086,10 +1086,9 @@ var (
 	verifyDial = func(addr string) (net.Conn, error) {
 		return net.DialTimeout("tcp", addr, 150*time.Millisecond)
 	}
-	verifyNeigh = func(ip string) string {
-		out, _ := exec.Command("ip", "neigh", "show", ip, "dev", bridgeName).CombinedOutput()
-		return string(out)
-	}
+	// `ip neigh show <ip> dev pt-br0`, or one RTM_GETNEIGH with PT_NET_NOSPAWN=1
+	// (net_nospawn.go).
+	verifyNeigh = neighShow
 )
 
 // verifyResend re-issues reconfigure_net from a verify round (verifyGuestOnIP and
@@ -1552,6 +1551,9 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		cleanupJailIfOurs()
 		return "", fmt.Errorf("ch restore start: %w", err)
 	}
+	// The background prefault at SCHED_IDLE when this host asks (prefault_sched_idle.go),
+	// never for a restore that records the template's list or its misses. Never fails the restore.
+	startPrefaultSchedIdle(sandboxID, jailDir, cmd.Process.Pid, hot.Mode == "record" || hot.Refine)
 	// Track in vms[] IMMEDIATELY so sweepOrphanCH (60s ticker) doesn't kill us
 	// during the api.sock-wait + template-mutex + resume window below (can be
 	// hundreds of ms for 8 GB Kortix snapshots). watchCHExit also needs this

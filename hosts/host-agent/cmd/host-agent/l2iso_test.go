@@ -652,16 +652,22 @@ func TestSetupTAPBindsBeforeBridgeJoin(t *testing.T) {
 	}
 	setup, join, prep := body("func setupTAP("), body("func joinTapBridge("), body("func prepareTapNetwork(")
 	bind, joined := strings.Index(setup, "stageTapBindings("), strings.Index(setup, "joinTapBridge(")
-	master := strings.Index(join, `"link set dev %s master %s"`)
-	up := strings.Index(join, `"link set dev %s up"`)
-	if bind < 0 || joined < 0 || master < 0 || up < 0 {
-		t.Fatalf("setupTAP shape changed (bind=%d join=%d master=%d up=%d)", bind, joined, master, up)
+	// joinTapBridge's two steps live in tapJoinUp (net_nospawn.go): the `ip -batch`
+	// lines, or with PT_NET_NOSPAWN=1 the same two as rtnetlink requests.
+	nsrc := srcOf(t, "net_nospawn.go")
+	tj := nsrc[strings.Index(nsrc, "func tapJoinUp("):]
+	tj = tj[:strings.Index(tj, "\n}\n")]
+	master := strings.Index(tj, `"link set dev %s master %s"`)
+	up := strings.Index(tj, `"link set dev %s up"`)
+	nmaster, nup := strings.Index(tj, "bridgeJoinNative("), strings.Index(tj, "linkUpNative(")
+	if bind < 0 || joined < 0 || !strings.Contains(join, "tapJoinUp(") || master < 0 || up < 0 || nmaster < 0 || nup < 0 {
+		t.Fatalf("setupTAP shape changed (bind=%d join=%d master=%d up=%d native master=%d up=%d)", bind, joined, master, up, nmaster, nup)
 	}
 	if bind > joined {
 		t.Fatal("setupTAP must register the TAP's addresses BEFORE it joins the bridge")
 	}
-	if master > up {
-		t.Fatal("joinTapBridge must keep the master-before-up order (EBUSY history on the burst spawn path)")
+	if master > up || nmaster > nup {
+		t.Fatal("joinTapBridge must keep the master-before-up order, both ways (EBUSY history on the burst spawn path)")
 	}
 	// The concurrent path keeps the same order (proven by timing in
 	// TestPrepareTapNetworkResumeKeepsEveryOrderingAndOverlapsTheRest).
