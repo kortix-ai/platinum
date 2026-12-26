@@ -22,6 +22,8 @@ const ASK: Record<string, Record<string, Param>> = {
   logs_counted: { ...range, step: 60, ...any },
   logs_vms: { ...range, limit: 10, ...any },
   logs_capped: range,
+  requests_by_time: { ...range, step: 60, vm: '', release: 0 },
+  requests_capped: range,
 };
 const tables = schemaFiles().flatMap((f) => f.tables);
 let store: TestStore;
@@ -36,7 +38,7 @@ beforeAll(async () => {
     await store.insert('logs', [0, 1].slice(0, org === A ? 1 : 2).map((pos) => ({ ...of, ts: new Date(now + pos).toISOString(), sandbox_id: 'sbx_1', boot: 'b', pos, release: 1 + pos, line: `line of ${org}` })));
     await store.insert('requests', [{ ...of, minute, release: 1, sandbox_id: 'sbx_1', kind: 'http', answered_by: 'app', status: 200, requests: n, bytes_in: n, bytes_out: n, writer: 'w', flush: 1, row: 0 }]);
     await store.insert('samples', [{ ...of, minute, sandbox_id: 'sbx_1', release: 1, cpu_pct: n % 7 }]);
-    await store.insert('usage', [{ ...of, minute, signal: 'logs', reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row: 0 }]);
+    await store.insert('usage', (['logs', 'requests'] as const).map((signal, row) => ({ ...of, minute, signal, reason: 'app_day', rows: n, bytes: n, writer: 'w', flush: 1, row })));
   }
   ASK.logs_first!.ids = (await query<{ id: string }>(B, 'logs_before', ASK.logs_before)).map((l) => l.id);
 });
