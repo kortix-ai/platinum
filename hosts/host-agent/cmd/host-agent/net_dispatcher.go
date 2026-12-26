@@ -129,7 +129,7 @@ func netQuietDispatcher(on bool) {
 			}
 			os.Remove(dispatcherMarker)
 		}
-		log.Printf("[host-agent] %s=1: %s left running: it has hooks other than %s (%s)",
+		log.Printf("[host-agent] %s=1: %s left as it is (running unless something else stopped it): it has hooks other than %s (%s)",
 			envNetNoSpawn, dispatcherUnit, dispatcherOwnHook, strings.Join(other, ", "))
 		return
 	}

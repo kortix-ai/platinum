@@ -157,6 +157,10 @@ def restore_burst_nospawn(ctx):
     if refused:
         raise Fail(f"{len(refused)} of {BURST} deletes refused: {refused[:3]}")
 
+    ctx.metric("nospawn_burst_hosts", len(hosts))
+    if not hosts:  # no host access: the burst is the whole check
+        ctx.metric("nospawn_hosts_on", "unread")
+        return
     # The minute's helper-count line needs its minute.
     time.sleep(65)
     read = []
@@ -171,7 +175,6 @@ def restore_burst_nospawn(ctx):
             ctx.note(f"{host} not read: {out.strip()[:120]!r}")
             continue
         read.append(judge_host(st))
-    ctx.metric("nospawn_burst_hosts", len(hosts))
     if not read:
         ctx.metric("nospawn_hosts_on", "unread")
         return
