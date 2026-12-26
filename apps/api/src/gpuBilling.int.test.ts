@@ -132,7 +132,11 @@ for (const m of MODES) {
       }
       near(await treeSpentMicros(ORG, id, new Date(since())));
       near((await getOrgUsage(ORG, since())).total_usd * 1e6);
-      near((await getOrgUsageBySandbox(ORG, since())).by_sandbox[0].cost_usd * 1e6);
+      const [row] = (await getOrgUsageBySandbox(ORG, since())).by_sandbox;
+      near(row.cost_usd * 1e6);
+      expect([row.gpu_model, row.gpu_seconds, row.gpu_hours]).toEqual([model === H100 ? 'h100' : model, u.gpu_seconds, u.gpu_hours]);
+      expect(row.gpu_cost_usd).toBeCloseTo(gpu, 5);
+      expect(u.gpu_hours).toBeCloseTo(u.gpu_seconds / 3600, 4);
       const { points } = await getOrgUsageSeries(ORG, since(), 'hour');
       near(points.reduce((sum: number, p: any) => sum + p.cost_usd, 0) * 1e6, 3);
     });
@@ -205,6 +209,16 @@ dbTest('a sandbox that starts again on another model is charged at that model\'s
   await owesAMinute(id);
   await sample(id);
   expect((await segments(id)).map((s) => [s.model, s.price, s.why])).toEqual([[UNLISTED, 900_000, 'resize'], [H100, 3_600_000, null]]);
+});
+
+dbTest('GET /v1/sandboxes/:id/usage names the model and has the GPU hours and their cost', async () => {
+  await mode('events');
+  for (const [gpus, model, name] of [[2, H100, 'h100'], [1, UNLISTED, UNLISTED], [0, null, null]] as const) {
+    const { id } = await running(gpus, model);
+    await sample(id);
+    const u = await (await app.request(`/v1/sandboxes/${id}/usage`)).json() as any;
+    expect([u.gpus, u.gpu_model, u.gpu_seconds > 0, u.gpu_hours > 0, u.cost_breakdown_usd.gpu > 0]).toEqual([gpus, name, !!gpus, !!gpus, !!gpus]);
+  }
 });
 
 dbTest('a merge keeps segments of different GPU prices and models apart', async () => {

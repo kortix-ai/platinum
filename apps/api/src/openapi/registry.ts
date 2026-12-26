@@ -1032,7 +1032,7 @@ export const COMPONENTS: Record<string, JSON> = {
       cursor: { type: 'string', description: 'Pass back as `?cursor=` to read the events after this one.' },
       sandbox_id: { type: ['string', 'null'] },
       event_type: { type: 'string', description: 'The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`.' },
-      size_class: { type: ['string', 'null'], description: 'The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind.' },
+      size_class: { type: ['string', 'null'], description: 'The priced unit (`cpu`, `ram_gib`, `gpu`, `storage`, ...). For `volume.storage`, the resource kind.' },
       quantity: { type: 'number', description: 'Units of size_class. GiB-hours for `volume.storage`.' },
       unit_price_micros: { type: 'number', description: 'µ$ per unit (per GiB-hour for `volume.storage`).' },
       amount_micros: { type: 'integer', description: 'The metered charge in µ$.' },
@@ -1417,6 +1417,26 @@ export const COMPONENTS: Record<string, JSON> = {
       api_url: { type: 'string', description: 'The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it.' },
     },
     required: ['region'],
+  },
+  GpuCapacity: {
+    type: 'object',
+    description: 'GPUs a sandbox can be placed on in this region now.',
+    properties: {
+      gpuTotal: { type: 'integer' }, gpuAllocated: { type: 'integer' }, gpuFree: { type: 'integer' },
+      models: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            type: { type: 'string', description: 'What to pass as `gpu_type`: a name such as `h100`, or a PCI vendor:device id for a model without one.' },
+            total: { type: 'integer' }, allocated: { type: 'integer' }, free: { type: 'integer' },
+            price_usd_hour: { type: ['number', 'null'], description: 'USD per GPU-hour, on top of vCPU, RAM and disk. null: not charged.' },
+          },
+          required: ['type', 'total', 'allocated', 'free', 'price_usd_hour'],
+        },
+      },
+    },
+    required: ['gpuTotal', 'gpuAllocated', 'gpuFree', 'models'],
   },
   TemplateInfo: {
     type: 'object',
@@ -4101,6 +4121,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/browsers/events': { '200': ref('BrowserEventPage') },
   'GET /v1/browsers/{id}/events': { '200': ref('BrowserEventPage') },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
+  'GET /v1/gpu/capacity': { '200': ref('GpuCapacity') },
   'GET /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '404': ref('ApiError') },
   'PUT /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '400': ref('ApiError'), '404': ref('ApiError') },
   'PATCH /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '400': ref('ApiError'), '404': ref('ApiError') },

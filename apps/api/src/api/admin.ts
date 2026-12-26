@@ -1513,7 +1513,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           else if (r.size_class === 'ram_mb') o.ram_gib_s += (q * 10) / 1024;
           else if (r.size_class === 'storage' && r.event_type === 'sandbox.uptime') o.storage_gib_s += q;
           if (r.size_class === 'requests') { o.requests += q; o.request_micros += Number(r.qp) || 0; }
-          if (METER.has(r.event_type)) o.meter_micros += Number(r.m) || 0;
+          // GPU time too is revenue at its frozen price: neither the competitor nor the target model has one for it.
+          if (METER.has(r.event_type) || r.size_class === 'gpu') o.meter_micros += Number(r.m) || 0;
         }
         return o;
       };

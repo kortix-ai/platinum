@@ -21,6 +21,8 @@ def gpu_seconds_in_usage(ctx):
         raise Fail(f"usage -> HTTP {code}: {str(u)[:200]}")
     if not _number(u.get("gpu_seconds")) or u["gpu_seconds"] != 0:
         raise Fail(f"a sandbox without a GPU reports gpu_seconds {u.get('gpu_seconds')!r}, want 0")
+    if u.get("gpu_hours") != 0 or u.get("gpu_model", "") is not None:
+        raise Fail(f"a sandbox without a GPU reports gpu_hours {u.get('gpu_hours')!r} and gpu_model {u.get('gpu_model', 'nothing')!r}")
     lines = u.get("cost_breakdown_usd") or {}
     if not _number(lines.get("gpu")) or lines["gpu"] != 0:
         raise Fail(f"a sandbox without a GPU is charged {lines.get('gpu')!r} for GPU time, want 0")

@@ -42,6 +42,14 @@ test('both regions add up into one line per resource, with quantities in words',
   expect(usage_cents).toBe(57392);
 });
 
+test('GPU time is a line of its own once it is charged, and none before', () => {
+  const cpu = { 'sandbox.uptime/cpu': { units: 36_000, micros: 324_000 } };
+  const gpu = { 'sandbox.uptime/gpu': { units: 45_000, micros: 25_000_000 } };
+  expect(statementLines({ ...cpu, ...gpu }).lines.map((l) => [l.description, l.amount_cents])).toEqual([
+    ['GPU compute: 12.5 GPU-hours', 2500], ['Compute: 10 vCPU-hours', 32], [BALANCE_LINE, -2532]]);
+  expect(statementLines(cpu).lines).toHaveLength(2);
+});
+
 test('the statement always totals exactly $0, whatever the rounding', () => {
   // Three lines of 0.5 cent + a whole: per-line rounding, then the balance line
   // is minus what was PRINTED, so the PDF adds up to the cent.

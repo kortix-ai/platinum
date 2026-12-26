@@ -113,13 +113,16 @@ dbTest('a key with no sandboxes grant (templates, volumes, secrets) is refused, 
   }
 }, 30_000);
 
-dbTest('GET /v1/gpu/capacity counts a host only while its agent lists its GPUs, as placement does', async () => {
-  const total = async () => (await (await get('/v1/gpu/capacity', tokens.full!)).json() as any).gpuTotal as number;
+dbTest('GET /v1/gpu/capacity counts a host, and its model, only while its agent lists its GPUs, as placement does', async () => {
+  const read = async () => await (await get('/v1/gpu/capacity', tokens.full!)).json() as any;
+  const total = async () => (await read()).gpuTotal as number;
   const none = await total();
   try {
     for (const [gpus, counted] of [[null, 0], [[], 0], [[{ bdf: '0000:01:00.0', model: '10de:2330', state: 'free' }], 2]] as const) {
       await pg!`UPDATE hosts SET gpu_total = 2, metadata = metadata || ${pg!.json({ gpus } as any)} WHERE id = ${HOST}`;
       expect([gpus, await total() - none]).toEqual([gpus, counted]);
+      const h100 = (await read()).models.filter((m: any) => m.type === 'h100');
+      expect(h100).toEqual(counted ? [{ type: 'h100', total: 2, allocated: 0, free: 2, price_usd_hour: null }] : []);
     }
   } finally {
     await pg!`UPDATE hosts SET gpu_total = 0, metadata = metadata - 'gpus' WHERE id = ${HOST}`;

@@ -1083,7 +1083,7 @@ class BillingEvent(BaseModel):
     cursor: str = Field(..., description='Pass back as `?cursor=` to read the events after this one.')
     sandbox_id: str | None
     event_type: str = Field(..., description='The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`.')
-    size_class: str | None = Field(..., description='The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind.')
+    size_class: str | None = Field(..., description='The priced unit (`cpu`, `ram_gib`, `gpu`, `storage`, ...). For `volume.storage`, the resource kind.')
     quantity: float = Field(..., description='Units of size_class. GiB-hours for `volume.storage`.')
     unit_price_micros: float = Field(..., description='µ$ per unit (per GiB-hour for `volume.storage`).')
     amount_micros: int = Field(..., description='The metered charge in µ$.')
@@ -1371,6 +1371,24 @@ class Region(BaseModel):
     label: str | None = None
     gpuAvailable: bool | None = None
     api_url: str | None = Field(None, description='The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it.')
+
+
+class Model1(BaseModel):
+    type: str = Field(..., description='What to pass as `gpu_type`: a name such as `h100`, or a PCI vendor:device id for a model without one.')
+    total: int
+    allocated: int
+    free: int
+    price_usd_hour: float | None = Field(..., description='USD per GPU-hour, on top of vCPU, RAM and disk. null: not charged.')
+
+
+class GpuCapacity(BaseModel):
+    """
+    GPUs a sandbox can be placed on in this region now.
+    """
+    gpuTotal: int
+    gpuAllocated: int
+    gpuFree: int
+    models: list[Model1]
 
 
 class TemplateInfo(BaseModel):

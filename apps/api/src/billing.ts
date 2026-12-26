@@ -26,6 +26,7 @@ export { billingReadDb };
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, configLoaded, K, lockBillingConfig } from './config';
 import { gpuHourPrices } from './gpuPricing';
+import { gpuTypeOf } from './gpuModels';
 import { useCredits } from './credits';
 import { ledgerDedupReady } from './billingGuard';
 import type { GateFlags } from './billingGate';
@@ -1869,6 +1870,7 @@ type SandboxUsage = {
   storage_gb_hours: number; // GiB-hours of disk (0 unless flags.bill_storage on)
   requests: number;         // external requests through the sandbox proxy (src/requestMeter.ts)
   gpu_seconds: number;      // whole-GPU seconds, priced or not (billingMeter.ts meterGpu)
+  gpu_hours: number;        // the same, in GPU-hours
   residential_bytes: number; // bytes through the residential proxy, both directions (egressMetering.ts)
   cost_usd: number;
   cost_breakdown_usd: { cpu: number; ram: number; storage: number; requests: number; residential: number; gpu: number };
@@ -1916,6 +1918,7 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     storage_gb_hours: +(storGibSec / 3600).toFixed(4),
     requests,
     gpu_seconds: Math.round(gpuSec),
+    gpu_hours: +(gpuSec / 3600).toFixed(4),
     residential_bytes: resiBytes,
     cost_usd: +((cpuMicros + ramMicros + storMicros + reqMicros + resiMicros + gpuMicros) / 1_000_000).toFixed(6),
     cost_breakdown_usd: {
@@ -1952,11 +1955,13 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
   const rows = await ex.execute(sql`
     SELECT be.sandbox_id,
            s.name AS sandbox_name,
+           s.gpu_model,
            rv.label AS runner_label,
            rv.repo AS runner_repo,
            COALESCE(SUM(CASE WHEN be.size_class = 'cpu' THEN be.quantity END), 0) AS cpu_seconds,
            COALESCE(SUM(CASE WHEN be.size_class = 'requests' THEN be.quantity END), 0) AS requests,
            COALESCE(SUM(be.gpu_secs), 0) AS gpu_seconds,
+           COALESCE(SUM(CASE WHEN be.size_class = 'gpu' THEN ${usageMicros('be')} END), 0) AS gpu_micros,
            COALESCE(SUM(CASE WHEN be.size_class = 'ram_mb'  THEN be.quantity * 10
                              WHEN be.size_class = 'ram_gib' THEN be.quantity * 1024 END), 0) AS ram_mb_seconds,
            COALESCE(SUM(CASE WHEN be.event_type = 'sandbox.uptime' AND be.size_class = 'storage' THEN be.quantity / 3600.0 END), 0) AS disk_gib_hours,
@@ -1968,7 +1973,7 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
      WHERE be.org_id = ${orgId}
        AND be.sandbox_id IS NOT NULL
        AND be.event_type IN ${PER_SANDBOX_EVENT_TYPES}
-     GROUP BY be.sandbox_id, s.name, rv.label, rv.repo
+     GROUP BY be.sandbox_id, s.name, s.gpu_model, rv.label, rv.repo
      ORDER BY micros DESC
      LIMIT ${lim + 1}
   `);
@@ -1991,6 +1996,10 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
       cpu_seconds: Number(r.cpu_seconds),
       requests: Number(r.requests ?? 0),
       gpu_seconds: Math.round(Number(r.gpu_seconds)),
+      gpu_hours: +(Number(r.gpu_seconds) / 3600).toFixed(4),
+      // The model of its last start, by the name a create asks for it with.
+      gpu_model: r.gpu_model ? gpuTypeOf(r.gpu_model) : null,
+      gpu_cost_usd: +(Number(r.gpu_micros) / 1_000_000).toFixed(6), // part of cost_usd
       cpu_hours: +(Number(r.cpu_seconds) / 3600).toFixed(4),
       ram_gb_hours: +(Number(r.ram_mb_seconds) / 1024 / 3600).toFixed(4),
       disk_gb_hours: +Number(r.disk_gib_hours ?? 0).toFixed(4),
@@ -2005,6 +2014,8 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
 // whitelisted to 'hour' | 'day' — NEVER interpolate raw user input into
 // date_trunc. Returns one point per non-empty bucket (ascending); the client
 // zero-fills gaps so idle hours/days still render on the chart.
+// Its cost has the GPUs in it; their seconds are not a field, because the
+// hourly rollup does not keep the ones that had no price.
 export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefined, bucket: 'hour' | 'day', ex: { execute: (q: any) => Promise<any> } = db): Promise<any> {
   const b: 'hour' | 'day' = bucket === 'hour' ? 'hour' : 'day';
   const defaultWindowMs = b === 'hour' ? 24 * 60 * 60 * 1000 : 30 * 24 * 60 * 60 * 1000;

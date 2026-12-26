@@ -242,7 +242,7 @@ import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { stopMemoryOption } from '../stopMemoryOption';
 import { CPU_MAX_WITHOUT_GPU, gpuAccessRefusal, gpuTypeRefusal, gpuUnsupported, RAM_MAX_MB_WITHOUT_GPU } from '../gpu';
-import { GPU_TYPE_RE, hostServesGpuType } from '../gpuModels';
+import { GPU_TYPE_RE, gpuTypeOf, hostServesGpuType } from '../gpuModels';
 import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
@@ -11044,6 +11044,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       sandbox_id: id,
       state: sbx.state,
       cpu: sbx.cpu, ram_mb: sbx.ramMb, disk_gb: sbx.diskGb, gpus: sbx.gpus,
+      gpu_model: sbx.gpuModel ? gpuTypeOf(sbx.gpuModel) : null,
       created_at: sbx.createdAt,
       uptime_seconds: uptimeSeconds,
       uptime_hours: +(uptimeSeconds / 3600).toFixed(3),

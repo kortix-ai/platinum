@@ -2728,24 +2728,22 @@ app.get('/v1/regions', async (c) => {
 });
 
 // Cluster GPU capacity summary — used by the dashboard to show users what's
-// available before they pick gpus>0. Cheap, single row; requires auth like the rest of /v1.
+// available before they pick gpus>0, and what each model costs. One row per GPU host; requires auth like the rest of /v1.
 app.get('/v1/gpu/capacity', async (c) => {
   const { sql: sqlExpr } = await import('drizzle-orm');
   const { LISTS_GPUS_SQL } = await import('./scheduler');
-  const r = await db.execute(sqlExpr`
-    SELECT COALESCE(SUM(gpu_total),0)::int       AS gpu_total,
-           COALESCE(SUM(gpu_allocated),0)::int   AS gpu_allocated,
-           COUNT(*) FILTER (WHERE gpu_total > 0)::int AS gpu_hosts
+  const { gpuCapacityModels } = await import('./gpuPricing');
+  const rows = await db.execute(sqlExpr`
+    SELECT gpu_total, gpu_allocated, metadata->'gpus' AS gpus
       FROM hosts
      WHERE state = 'ready' AND ${LISTS_GPUS_SQL} -- the hosts a GPU create can be placed on (scheduler.ts gpuRoom)
   `);
-  const row = (r as any[])[0] ?? { gpu_total: 0, gpu_allocated: 0, gpu_hosts: 0 };
-  // GPU *units* free/total is a legit sizing signal; the host COUNT (gpu_hosts)
-  // is fleet topology and is deliberately not returned to clients.
-  return c.json({
-    gpuTotal: row.gpu_total, gpuAllocated: row.gpu_allocated,
-    gpuFree: Math.max(row.gpu_total - row.gpu_allocated, 0),
-  });
+  const hosts = rows as unknown as Array<{ gpus: unknown; gpu_total: number; gpu_allocated: number }>;
+  const gpuTotal = hosts.reduce((n, h) => n + h.gpu_total, 0);
+  const gpuAllocated = hosts.reduce((n, h) => n + h.gpu_allocated, 0);
+  // GPU *units* free/total is a legit sizing signal; the host COUNT is fleet
+  // topology and is deliberately not returned to clients.
+  return c.json({ gpuTotal, gpuAllocated, gpuFree: Math.max(gpuTotal - gpuAllocated, 0), models: gpuCapacityModels(hosts) });
 });
 
 // Fleet-wide capacity for ALL resources, not just GPU. Used by the spawn-modal
