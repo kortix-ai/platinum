@@ -20,13 +20,13 @@ let asked: string[] = [];
 let refsRead = 0;
 /** GitHub's refs, as `ls-refs` reports them: name → sha (a tag may be `sha peeled:sha`). */
 let refTable: Record<string, string> = {};
-const pkt = (line: string) => (line.length + 5).toString(16).padStart(4, '0') + line + '\n';
+const pkt = (line: string) => (Buffer.byteLength(line) + 5).toString(16).padStart(4, '0') + line + '\n';
 function lsRefsAnswer(body: string): Response {
   refsRead++;
   const prefixes = [...body.matchAll(/ref-prefix (\S+)\n/g)].map((m) => m[1]!);
   const lines = Object.entries(refTable).filter(([n]) => prefixes.some((p) => n.startsWith(p)))
     .map(([n, v]) => { const [sha, peeled] = v.split(' '); return pkt(`${sha} ${n}${n === 'HEAD' ? ' symref-target:refs/heads/main' : ''}${peeled ? ` ${peeled}` : ''}`); });
-  return new Response(lines.join('') + '0000', { status: 200 });
+  return new Response(Buffer.from(lines.join('') + '0000'), { status: 200 });
 }
 function serve(files: Record<string, string | number | ReadableStream>) {
   asked = [];
@@ -121,6 +121,9 @@ describe('manifest', () => {
     ['a key the guest needs for itself', { image: 'nginx:1.27', port: 80, secrets: [{ env: 'LD_PRELOAD', hosts: ['a.com'] }] }, /reserved/],
     ['a key named PATH', { image: 'nginx:1.27', port: 80, secrets: [{ env: 'PATH', hosts: ['a.com'] }] }, /reserved/],
     ['two keys that are one secret', { image: 'nginx:1.27', port: 80, secrets: [{ env: 'KEY', hosts: ['a.com'] }, { env: 'key', hosts: ['a.com'] }] }, /listed twice/],
+    ['a description with invisible characters', { image: 'nginx:1.27', port: 80, description: 'A wiki.\u{E0049}\u{E0067}\u{E006E}' }, /invisible/],
+    ['a key note with a control character', { image: 'nginx:1.27', port: 80, secrets: [{ env: 'K', hosts: ['a.com'], description: 'x\u001b[2Jy' }] }, /invisible/],
+    ['a command over two lines', { image: 'nginx:1.27', port: 80, command: 'echo a\nrm -rf /' }, /one line/],
     ['a key name too long for its secret', { image: 'nginx:1.27', port: 80, secrets: [{ env: 'K'.repeat(29), hosts: ['a.com'] }] }, /28/],
   ];
   test.each(refused)('refuses %s', (_why, m, said) => {
@@ -206,7 +209,18 @@ describe('readPlan reads GitHub at one commit', () => {
     expect(await lsRef('kubet', 'kap', 'main')).toBe(SHA);
     expect(await lsRef('kubet', 'kap', 'v1')).toBe(D);
     await expect(lsRef('kubet', 'kap', 'mai')).rejects.toMatchObject({ code: 'ref_not_found' });
+    // A ref name in UTF-8 before the one asked for: its length is in bytes.
+    refTable = { 'refs/heads/v1-ü': B, 'refs/tags/v1': C };
+    expect(await lsRef('kubet', 'kap', 'v1')).toBe(C);
     await expect(lsRef('kubet', 'nope', undefined)).rejects.toMatchObject({ code: 'repo_not_found' });
+  });
+
+  test('GitHub failing part way through a body is a 502, not a 500', async () => {
+    let n = 0;
+    const body = new ReadableStream({ pull(c) { if (n++ === 0) c.enqueue(new TextEncoder().encode('{"image":')); else c.error(Object.assign(new Error('timed out'), { name: 'TimeoutError' })); } });
+    serve({ [raw('platinum.json')]: body });
+    const e = await plan({ repo: 'kubet/kap' }).catch((x) => x);
+    expect([e.status, e.code]).toEqual([502, 'github_unreachable']);
   });
 
   test('a manifest past 64 KiB', async () => {

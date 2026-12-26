@@ -79,6 +79,9 @@ export function parseDir(raw: string | undefined | null): string | undefined {
 }
 
 const host = z.string().min(1).max(253);
+// Text the repository writes is shown to people and read by agents: no control or format characters (Unicode tag
+// characters are invisible on a page and read by a model), so nothing in it is hidden from the person.
+const shown = (max: number) => z.string().max(max).regex(/^[^\p{Cc}\p{Cf}]*$/u, 'no control or invisible characters');
 const EnvKey = z.string().regex(ALIAS_RE, 'an environment variable name: letters, digits and _, not starting with a digit')
   .refine((k) => !k.includes('-'), 'an environment variable name has no -');
 
@@ -86,12 +89,12 @@ const EnvKey = z.string().regex(ALIAS_RE, 'an environment variable name: letters
 export const ManifestZ = z.object({
   $schema: z.string().max(200).optional(),
   name: z.string().regex(/^[a-z][a-z0-9-]{0,29}$/, 'lowercase letters, digits and -, starting with a letter, at most 30').optional(),
-  description: z.string().max(300).optional(),
+  description: shown(300).optional(),
   image: z.string().min(1).max(256).regex(/^[^\s\p{Cc}\p{Cf}]+$/u, 'an image reference has no spaces or control characters')
     .superRefine((ref, ctx) => { const no = floatingImageRefusal(ref); if (no) ctx.addIssue({ code: 'custom', message: no.error }); }),
   port: z.number().int().min(1).max(65535),
   // The command the sandbox runs at boot instead of the image's own CMD (a template's `entrypoint`).
-  command: z.string().min(1).max(4096).regex(/^[^\0]*$/, 'no NUL characters').optional(),
+  command: z.string().min(1).max(4096).regex(/^[^\p{Cc}\p{Cf}]*$/u, 'one line, with no control or invisible characters').optional(),
   cpu: z.number().int().min(1).max(16).optional(),
   ram_mb: z.number().int().min(256).max(32768).optional(),
   disk_gb: z.number().int().min(1).max(100).optional(),
@@ -104,7 +107,7 @@ export const ManifestZ = z.object({
       if (no) ctx.addIssue({ code: 'custom', message: no });
     }),
     hosts: z.array(host).min(1).max(16),
-    description: z.string().max(200).optional(),
+    description: shown(200).optional(),
     optional: z.boolean().optional(),
   }).strict()).max(16).optional(),
   residential_proxy: z.object({
@@ -213,14 +216,14 @@ export async function lsRef(owner: string, name: string, ref: string | undefined
     throw new PlanError(400, 'repo_not_found', `${owner}/${name} is not a public GitHub repository`);
   }
   if (!res.ok) { void res.body?.cancel().catch(() => {}); throw new PlanError(502, 'github_unreachable', `GitHub answered ${res.status}`); }
-  const text = await readCapped(res, REFS_MAX_BYTES, () => new PlanError(502, 'github_unreachable', 'GitHub answered more refs than asked for'));
-  // pkt-lines: "<sha> <name>[ symref-target:<ref>][ peeled:<sha>]".
+  const bytes = await readCapped(res, REFS_MAX_BYTES, () => new PlanError(502, 'github_unreachable', 'GitHub answered more refs than asked for'));
+  // pkt-lines: a 4-hex length in bytes (a ref name may hold UTF-8), then "<sha> <name>[ symref-target:<ref>][ peeled:<sha>]".
   const lines: string[] = [];
-  for (let at = 0; at + 4 <= text.length;) {
-    const len = parseInt(text.slice(at, at + 4), 16);
+  for (let at = 0; at + 4 <= bytes.length;) {
+    const len = parseInt(bytes.subarray(at, at + 4).toString('ascii'), 16);
     if (!Number.isInteger(len)) break;
     if (len < 4) { at += 4; continue; }
-    lines.push(text.slice(at + 4, at + len).replace(/\n$/, ''));
+    lines.push(bytes.subarray(at + 4, at + len).toString('utf8').replace(/\n$/, ''));
     at += len;
   }
   const refs = new Map<string, string>();
@@ -237,8 +240,9 @@ export async function lsRef(owner: string, name: string, ref: string | undefined
   return sha;
 }
 
-/** A body read as it arrives, at most `max` bytes after decoding: content-length is the compressed size. */
-async function readCapped(res: Response, max: number, tooBig: () => Error): Promise<string> {
+/** A body read as it arrives, at most `max` bytes after decoding: content-length is the compressed size. A read that
+ *  fails or runs out of time part way is GitHub's (502), never this route's own error. */
+async function readCapped(res: Response, max: number, tooBig: () => Error): Promise<Buffer> {
   const reader = res.body!.getReader(), parts: Uint8Array[] = [];
   let read = 0;
   try {
@@ -248,8 +252,11 @@ async function readCapped(res: Response, max: number, tooBig: () => Error): Prom
       if ((read += value.length) > max) throw tooBig();
       parts.push(value);
     }
+  } catch (e) {
+    if (e instanceof PlanError) throw e;
+    throw new PlanError(502, 'github_unreachable', `GitHub stopped answering part way: ${(e as Error)?.name === 'TimeoutError' ? 'no answer in time' : 'the read failed'}`);
   } finally { void reader.cancel().catch(() => {}); }
-  return new TextDecoder().decode(Buffer.concat(parts));
+  return Buffer.concat(parts);
 }
 
 /** platinum.json as the repository holds it at `commit`: text, or null when there is none. */
@@ -265,7 +272,7 @@ async function fetchManifest(owner: string, name: string, commit: string, dir: s
   }
   if (res.status === 404) { void res.body?.cancel().catch(() => {}); return null; }
   if (!res.ok) { void res.body?.cancel().catch(() => {}); throw new PlanError(502, 'github_unreachable', `GitHub answered ${res.status}`); }
-  return readCapped(res, MANIFEST_MAX_BYTES, tooBig);
+  return (await readCapped(res, MANIFEST_MAX_BYTES, tooBig)).toString('utf8');
 }
 const tooBig = () => new PlanError(422, 'manifest_invalid', `${MANIFEST_FILE} is larger than ${MANIFEST_MAX_BYTES / 1024} KiB`);
 
