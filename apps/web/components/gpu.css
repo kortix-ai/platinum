@@ -1,0 +1,5 @@
+/* What the GPU parts of the dashboard share. Colours are the --ui-* tokens (components/ui/tokens.css), and NVIDIA's own
+ * green for its mark, a step darker on the light theme. */
+.gpu-logo { flex: none; color: #76b900; }
+:is(.pt-light, html.pt-boot-light) .gpu-logo { color: #5a8f00; }
+.gpu-tag { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
