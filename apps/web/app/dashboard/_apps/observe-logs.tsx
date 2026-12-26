@@ -3,16 +3,17 @@
 // An app's saved log lines, newest first: search them, read further back, open one to see where it came from, and
 // download what matches. A read that fails leaves what is shown, says so, and asks again.
 
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { CopySimple, DownloadSimple, MagnifyingGlass, Pause, Play, Terminal, X } from '@phosphor-icons/react';
 import { Button, Segmented } from '@/components/ui/button';
 import { Alert } from '@/components/ui/feedback';
 import { NativeSelect } from '@/components/ui/field';
 import {
-  DOWNLOAD, filtered, fmtAt, fmtBytes, fmtSpan, LIVE_MAX, logPage, logText, newLines, NO_FILTER, problemOf, RANGES, rangeBackTo, readBack, readSaved, searchPath, vmName, vmRuns, withNewer, withOlder, type LogFilter, type LogLine, type LogPage, type Problem, type Range, type Span,
+  countsPath, DOWNLOAD, filtered, fmtAt, fmtBytes, fmtSpan, LIVE_MAX, linesIn, logCounts, logPage, logText, newLines, NO_FILTER, problemOf, RANGES, rangeBackTo, readBack, readSaved, searchPath, vmName, vmRuns, withNewer, withOlder, type LogBar, type LogCounts, type LogFilter, type LogLine, type LogPage, type Problem, type Range, type Span,
 } from '@/lib/appObserve';
 import { appsHref, errText, isAsleep, type App } from '@/lib/apps';
 import { useApps } from './parts';
+import { useSaved } from './use-saved';
 
 /* ── the search ───────────────────────────────────────────────────────────── */
 
@@ -102,16 +103,29 @@ export function useLogSearch(app: string, filter: LogFilter, range: Range, span:
   return { page: s.page, fresh: s.fresh, take, skipped: s.skipped && s.key === key, problem: s.problem, asking: s.asking || s.key !== key, further: s.further, more, retry: () => setAgain((n) => n + 1) };
 }
 
+/** How many lines match, by level, over the time shown. No count is no reason to hold back the lines: they are asked for
+ *  apart, and where there is none the page goes without. */
+function useLogCounts(app: string, filter: LogFilter, range: Range, span: Span | null, live: boolean) {
+  const during = useRef({ span, range, now: 0 });
+  const { data: counts, asking, problem, reload } = useSaved(JSON.stringify(['counts', app, { ...filter, level: '' }, range, span]),
+    () => countsPath(app, filter, (during.current = { span, range, now: Date.now() })), (r) => logCounts(r, span ?? [during.current.now - RANGES[range], during.current.now]), () => (live ? 10_000 : null));
+  useEffect(() => { if (live) reload(); }, [live, reload]);
+  return { counts, counting: asking, failed: !!problem && !counts };
+}
+
 /* ── the list ─────────────────────────────────────────────────────────────── */
 
-export function ObserveLogs({ app, filter, onFilter, range, span, search, live, onLive, onRange, onAround, onVmLog }: {
-  app: App; filter: LogFilter; onFilter: (f: LogFilter) => void; range: Range; span: Span | null; search: LogSearch; live: boolean; onLive: (on: boolean) => void;
+export function ObserveLogs({ app, filter, settled, onFilter, range, span, onSpan, search, live, onLive, onRange, onAround, onVmLog }: {
+  app: App; filter: LogFilter; /** what is searched for: the filter once the typing stops */ settled: LogFilter; onFilter: (f: LogFilter) => void;
+  range: Range; span: Span | null; onSpan: (s: Span) => void; search: LogSearch; live: boolean; onLive: (on: boolean) => void;
   onRange: (r: Range) => void; onAround: (l: LogLine) => void; onVmLog: () => void;
 }) {
   const { api, ui } = useApps();
   const [open, setOpen] = useState('');
   const [saving, setSaving] = useState(false);
   const { page, problem, asking, fresh, take } = search;
+  const { counts, counting, failed } = useLogCounts(app.id, settled, range, span, live);
+  const [tip, setTip] = useState('');
   const box = useRef<HTMLDivElement>(null);
   // Who reads further down, or has a line open, keeps it where it is: the new lines wait.
   const catchUp = () => { if (fresh.length && !open && (box.current?.scrollTop ?? 0) < 8) take(); };
@@ -121,8 +135,11 @@ export function ObserveLogs({ app, filter, onFilter, range, span, search, live, 
   const lookedTo = page?.searchedTo != null && !page.cutAt && lines.length > 0 && page.searchedTo < lines[lines.length - 1].t - 1000 ? page.searchedTo : null;
   const set = (f: Partial<LogFilter>) => { setOpen(''); onFilter({ ...filter, ...f }); };
 
-  const running = (app.vms ?? []).map((v) => v.id);
-  const retired = [...new Set([...lines.map((l) => l.vm), filter.vm])].filter((v) => v && !running.includes(v));
+  // Every VM that was seen here stays to pick, whatever the filter leaves of them.
+  const seen = useRef(new Map<string, number | null>()).current;
+  for (const v of [...(counts?.vms ?? []), ...lines.map((l) => ({ id: l.vm, release: l.release }))]) if (v.id) seen.set(v.id, v.release ?? seen.get(v.id) ?? null);
+  const running = (app.vms ?? []).map((v) => v.id), retired = [...seen.keys()].filter((v) => !running.includes(v)).slice(0, 50);
+  const vmOption = (v: string) => <option key={v} value={v}>{vmName(v)}{seen.get(v) != null && ` (#${seen.get(v)})`}</option>;
   const up = !!app.currentDeploymentId && app.state !== 'stopped' && !isAsleep(app);
 
   const saves = useRef<AbortController>(null);
@@ -167,13 +184,14 @@ export function ObserveLogs({ app, filter, onFilter, range, span, search, live, 
           {(running.length > 1 || retired.length > 0) && (
             <NativeSelect className="ob-vm" aria-label="VM" value={filter.vm} onChange={(e) => set({ vm: e.target.value })}>
               <option value="">All VMs</option>
-              {running.length > 0 && <optgroup label="Running">{running.map((v) => <option key={v} value={v}>{vmName(v)}</option>)}</optgroup>}
-              {retired.length > 0 && <optgroup label="Retired">{retired.map((v) => <option key={v} value={v}>{vmName(v)}</option>)}</optgroup>}
+              {running.length > 0 && <optgroup label="Running">{running.map(vmOption)}</optgroup>}
+              {retired.length > 0 && <optgroup label="Retired">{retired.map(vmOption)}</optgroup>}
             </NativeSelect>
           )}
         </div>
+        {page && !failed && (counting || !!counts?.bars.length) && <Bars counts={counts} counting={counting} now={now} onTip={setTip} onPick={(b) => { setTip(''); setOpen(''); onSpan([b.t, b.t + counts!.step - 1]); }} />}
         {(page || !['down', 'failed'].includes(problem?.kind ?? '')) && <div className="ob-count tabular-nums" role="status">
-          <span>{problem && !['down', 'failed'].includes(problem.kind) && page ? problem.says : asking ? 'Searching…' : page ? `${count(lines.length)}${lines.length > 1 ? ', newest first' : ''}` : ''}</span>
+          <span>{problem && !['down', 'failed'].includes(problem.kind) && page ? problem.says : tip || (asking ? 'Searching…' : page ? `${count(Math.max(lines.length, counts && !counting ? linesIn(counts.bars, filter.level) : 0))}${lines.length > 1 ? ', newest first' : ''}` : '')}</span>
           {search.skipped && <span className="ob-skipped">Fell behind and skipped to now. The lines between are further back.</span>}
           {fresh.length > 0 && <button type="button" className="ap-link" onClick={() => { setOpen(''); box.current?.scrollTo(0, 0); take(); }}>{fresh.length.toLocaleString()} new</button>}
           {page?.keptSince != null && page.keptSince > from && <span>Kept since {fmtAt(page.keptSince, now)}</span>}
@@ -211,6 +229,26 @@ export function ObserveLogs({ app, filter, onFilter, range, span, search, live, 
 }
 
 const count = (n: number) => `${n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)} M` : n.toLocaleString()} ${n === 1 ? 'line' : 'lines'}`;
+
+/** The lines over time, by level. A bar says its time and counts, and picks that time. The arrow keys go along them. */
+function Bars({ counts, counting, now, onTip, onPick }: { counts?: LogCounts; counting: boolean; now: number; onTip: (s: string) => void; onPick: (b: LogBar) => void }) {
+  const [on, setOn] = useState(0);
+  const bars = counts?.bars ?? [], most = Math.max(1, ...bars.map((b) => linesIn([b], '')));
+  const says = (b: LogBar) => `${fmtSpan([b.t, b.t + counts!.step], now)}: ${count(linesIn([b], ''))}, ${b.warn} ${b.warn === 1 ? 'warning' : 'warnings'}, ${b.error} ${b.error === 1 ? 'error' : 'errors'}`;
+  const key = (e: KeyboardEvent<HTMLDivElement>) => {
+    const to = { ArrowLeft: on - 1, ArrowRight: on + 1, Home: 0, End: bars.length - 1 }[e.key], bar = to == null ? null : e.currentTarget.children[to];
+    if (bar) { e.preventDefault(); (bar as HTMLElement).focus(); }
+  };
+  return (
+    <div className="ob-bars" role="group" aria-label="Lines over time" aria-busy={counting} onKeyDown={key} onPointerLeave={() => onTip('')} onBlur={() => onTip('')}>
+      {bars.map((b, i) => (
+        <button key={b.t} type="button" tabIndex={i === Math.min(on, bars.length - 1) ? 0 : -1} aria-label={says(b)} onFocus={() => { setOn(i); onTip(says(b)); }} onPointerEnter={() => onTip(says(b))} onClick={() => onPick(b)}>
+          {(['info', 'warn', 'error'] as const).map((l) => b[l] > 0 && <i key={l} data-level={l} style={{ height: `${(b[l] / most) * 100}%` }} />)}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 function Release({ app, n }: { app: App; n: number }) {
   const d = app.deployments?.find((x) => x.seq === n);

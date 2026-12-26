@@ -18,7 +18,8 @@ export function ObservePage({ app, vmLog }: { app: App; vmLog: ReactNode }) {
   const [live, setLive] = useState(false);
   const [inVm, setInVm] = useState(false);
   const q = useSettled(filter.q);
-  const search = useLogSearch(app.id, { ...filter, q }, range, span, live && !span);
+  const settled = { ...filter, q };
+  const search = useLogSearch(app.id, settled, range, span, live && !span);
 
   if (inVm) return <><Button className="mb-4" onClick={() => setInVm(false)}><ArrowLeft aria-hidden />Saved logs</Button>{vmLog}</>;
   if (search.problem?.kind === 'off' && !search.page) return vmLog;
@@ -29,7 +30,7 @@ export function ObservePage({ app, vmLog }: { app: App; vmLog: ReactNode }) {
         <Segmented name="observe-range" label="Time range" value={span ? '' : range} onChange={(v) => pick(v as Range)} options={Object.keys(RANGES).map((r) => ({ value: r, label: r }))} />
         {span && <span className="ob-chip tabular-nums">{fmtSpan(span, Date.now())}<button type="button" aria-label="Clear the picked time" onClick={() => setSpan(null)}><X size={14} aria-hidden /></button></span>}
       </div>
-      <ObserveLogs app={app} filter={filter} onFilter={setFilter} range={range} span={span} search={search} live={live} onLive={(on) => { setLive(on); if (on) setSpan(null); }} onRange={pick} onVmLog={() => setInVm(true)}
+      <ObserveLogs app={app} filter={filter} settled={settled} onFilter={setFilter} range={range} span={span} onSpan={(s) => { setSpan(s); setLive(false); }} search={search} live={live} onLive={(on) => { setLive(on); if (on) setSpan(null); }} onRange={pick} onVmLog={() => setInVm(true)}
         onAround={(l) => { setFilter({ ...NO_FILTER, vm: l.vm }); setSpan([l.t - 30_000, l.t + 30_000]); setLive(false); }} />
     </div>
   );
