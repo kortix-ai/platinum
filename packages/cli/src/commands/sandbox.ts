@@ -39,10 +39,13 @@ async function readyTemplates(ctx: Ctx): Promise<any[]> {
 
 // The template a create names when -t is absent: pt-base or another ready one,
 // else none (undefined), and the API builds its default image on that create.
-async function defaultTemplate(ctx: Ctx, given: string | undefined): Promise<string | undefined> {
+// With GPUs it names none: the API boots its template with the NVIDIA driver.
+async function defaultTemplate(ctx: Ctx, given: string | undefined, gpus = 0): Promise<string | undefined> {
   if (given) return given;
+  if (gpus > 0) return undefined;
   // Browsers on, the list also holds the images the browser service builds for itself.
-  const ready = (await readyTemplates(ctx)).filter((t) => !/^(headful-)?browser-[0-9a-f]{8}-[0-9a-f]{8}$/.test(String(t.name)));
+  // A GPU template (cuda, cuda-pytorch-...) is 20 GB of driver and CUDA for nothing without a GPU.
+  const ready = (await readyTemplates(ctx)).filter((t) => !/^(headful-)?browser-[0-9a-f]{8}-[0-9a-f]{8}$|^cuda(-|$)/.test(String(t.name)));
   if (!ready.length) {
     note(ctx, paint.dim('no ready template yet: this first create builds the default one (a few minutes)'));
     return undefined;
@@ -271,7 +274,7 @@ const create = defineCommand({
     // exists — it's org-scoped and often doesn't. With none at all, name none:
     // the API builds its default image into a template on that first create.
     if (args.image && args.template) throw new CliError('--image and --template both name what to start from', 'pass one of them');
-    const template = args.image ? undefined : await defaultTemplate(ctx, args.template as string | undefined);
+    const template = args.image ? undefined : await defaultTemplate(ctx, args.template as string | undefined, Number(args.gpus ?? 0));
     const body: Record<string, unknown> = {};
     if (template) body.template = template;
     if (args.image) body.image = { base_image: String(args.image) };

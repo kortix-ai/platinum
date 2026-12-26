@@ -508,6 +508,23 @@ pt template build cuda-pytorch --repo https://github.com/kortix-ai/platinum \
   --subdir infra/templates/cuda-pytorch --cpu 4 --ram 16384 --disk 40 --size-mb 20480 --wait
 ```
 
+To make it a built-in template of the whole deployment, publish it with the admin
+token from a checkout of the version you run. The same command again builds nothing
+until the files change; then it builds the new version beside the old one:
+
+```sh
+cd apps/api && PT_API_URL="$API" PT_ADMIN_TOKEN="$ADMIN_TOKEN" bun scripts/gpu-template.ts
+```
+
+With hosts in several regions add `--region` with the GPU hosts' one: a sandbox that
+names no region starts where its template is. The template is named
+`cuda-pytorch-<PyTorch version>-<hash>`, and `cuda-pytorch` means the version your
+control plane was released with. A sandbox with `gpus` and no `template` boots it.
+Only organizations with GPU access are listed it.
+
+Old versions stay, about 7 GB each. Delete one with `DELETE /v1/templates/:id` once no
+sandbox uses it; templates that were made from it go with it.
+
 A sandbox is `running` a little before its driver is loaded. `/dev/pt-gpu` in the
 guest tells: `ok`, one line on what went wrong, or no file while it still loads.
 

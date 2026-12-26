@@ -4,6 +4,7 @@ import { db } from './db/client';
 import { templates } from './db/schema';
 import type { AuthCtx } from './auth';
 import { isCrossOrgActor } from './api/_helpers';
+import { GPU_TEMPLATE, GPU_TEMPLATE_VERSION } from './gpuTemplate';
 
 // Template lookup cache — templates change rarely. 5 s TTL on the lookup-by-key cuts
 // ~2 ms off each /v1/sandboxes create. Keyed by (org, user-supplied template name OR id).
@@ -150,6 +151,13 @@ async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean,
         .limit(1);
       row = sibling;
     }
+  }
+  // `cuda-pytorch` is the published version of it, unless the caller's org has a template of that very name.
+  if (!row && k.toLowerCase() === GPU_TEMPLATE) {
+    [row] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
+      .where(sqlExpr`org_id IS NULL AND name LIKE ${`${GPU_TEMPLATE}-%`} AND state IN ('ready', 'building')`)
+      .orderBy(sqlExpr`CASE state WHEN 'ready' THEN 0 ELSE 1 END, CASE WHEN name = ${GPU_TEMPLATE_VERSION} THEN 0 ELSE 1 END, created_at DESC`)
+      .limit(1);
   }
   if (freshCaps) {
     if (row) freshRows.set(row, asked);

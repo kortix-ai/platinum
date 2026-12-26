@@ -137,6 +137,8 @@ function Modal({ title, subtitle, onClose, children, footer, wide, panel }: any)
 const DEFAULT_TPL = '__platinum_default__';
 const DEFAULT_SPEC = { cpu: 1, ramMb: 512, diskGb: 2 };   // defaultImageSpec() in apps/api
 const CELL_RUNNER = /(^|__)pt-celld$/;
+// The images with the NVIDIA driver (cuda, cuda-pytorch-...): offered, never preselected.
+const GPU_TEMPLATE = /^cuda(-|$)/;
 
 // Text fields and textareas are the components/ui Input/Textarea (36px). `fieldCls` is the matching look for the
 // PlatinumSelect triggers, which take a className instead.
@@ -178,7 +180,7 @@ export function SpawnSandboxModal({
   const initialTpl = (
     ready.find(t => t.name === 'kortix-computer') ??
     ready.find(t => t.name === 'pt-base') ??
-    ready[0]
+    ready.find(t => !GPU_TEMPLATE.test(t.name))
   )?.name ?? DEFAULT_TPL;
 
   const [name, setName] = useState('');

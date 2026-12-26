@@ -1,0 +1,70 @@
+# GPU template: publish infra/templates/cuda-pytorch as the global template that
+# sandboxes with GPUs boot (apps/api/src/gpuTemplate.ts,
+# apps/api/scripts/gpu-template.ts).
+#
+# Run it once in an environment that has GPU hosts, and again after a change of
+# the template was deployed there. A version that is already ready is left alone.
+# Until the new one is ready, sandboxes keep getting the one before.
+#
+#   workflow_dispatch  any environment; Production only when run from the prod
+#                      ref (the Production environment admits only `prod`, and
+#                      the job also refuses anything else before it gets there)
+#
+# Needs the selected GitHub Environment's PT_ADMIN_TOKEN secret (the CP's
+# platform admin token): only a platform admin makes a global template.
+name: gpu-template
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment (production: run from the prod ref)'
+        type: choice
+        options: [development, staging, production]
+        required: true
+      region:
+        description: 'Region of the GPU hosts, e.g. eu-west (empty: the home region). A create that names no region goes to it'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-template-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
+    environment: ${{ inputs.environment == 'production' && 'Production' || inputs.environment == 'staging' && 'Staging' || 'Development' }}
+    timeout-minutes: 100
+    steps:
+      - name: Production only from the prod ref
+        if: ${{ inputs.environment == 'production' && github.ref != 'refs/heads/prod' }}
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          echo "::error::the production GPU template is published only from refs/heads/prod, not $REF"
+          exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.3.14 }
+      - name: Publish
+        working-directory: apps/api
+        env:
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+          INPUT_REGION: ${{ inputs.region }}
+          PT_ADMIN_TOKEN: ${{ secrets.PT_ADMIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_ENVIRONMENT" in
+            development) PT_API_URL=https://api-dev.platinum.dev ;;
+            staging)     PT_API_URL=https://api-staging.platinum.dev ;;
+            production)  PT_API_URL=https://api.platinum.dev ;;
+            *) echo "::error::invalid environment"; exit 1 ;;
+          esac
+          [ -n "$PT_ADMIN_TOKEN" ] || { echo "::error::PT_ADMIN_TOKEN is not set in the selected GitHub Environment"; exit 1; }
+          export PT_API_URL
+          bun --no-install scripts/gpu-template.ts --region "$INPUT_REGION"

@@ -38,6 +38,13 @@ export const gpuBootAllowedSql = () => sql`(s.gpus = 0 OR EXISTS (
          SELECT 1 FROM bauth_organization o WHERE o.id = s.org_id AND o.metadata->>'gpuEnabled' = 'true'))`;
 
 /**
+ * Whether rows of a template list are for `orgId`: a global GPU template (`cuda`, `cuda-pytorch-...`, gpuTemplate.ts)
+ * is listed only to an org with access. An org's own templates, whatever their name, are always its to see.
+ */
+export const gpuTemplateListedSql = (orgId: string) => sql`(NOT (org_id IS NULL AND (name = 'cuda' OR name LIKE 'cuda-%'))
+  OR EXISTS (SELECT 1 FROM bauth_organization o WHERE o.id = ${orgId} AND o.metadata->>'gpuEnabled' = 'true'))`;
+
+/**
  * The answer to a boot with GPUs for an org without access, or null. Asked by
  * every route that boots one, not only create: an org switched off keeps what
  * is running and starts nothing. `bypass`: the admin token creates anywhere.

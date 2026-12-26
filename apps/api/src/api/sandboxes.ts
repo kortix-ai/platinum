@@ -243,6 +243,7 @@ import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { stopMemoryOption } from '../stopMemoryOption';
 import { CPU_MAX_WITHOUT_GPU, gpuAccessRefusal, gpuTypeRefusal, gpuUnsupported, RAM_MAX_MB_WITHOUT_GPU } from '../gpu';
 import { GPU_TYPE_RE, hostServesGpuType } from '../gpuModels';
+import { GPU_DEFAULT_TEMPLATES } from '../gpuTemplate';
 import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
@@ -6269,10 +6270,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // the environment's default. A bare ADMIN_TOKEN create has no org of its own.
       const orgOwn = isCrossOrgActor(auth) ? null
         : await resolveOrgDefaultTemplate(auth.orgId, orgDefaultTemplate(auth.orgId), lookupTpl);
+      // GPUs and no template: the one with the driver and PyTorch (gpuTemplate.ts),
+      // where there is one. An org without access skips this and is refused as before.
+      let gpuTpl: typeof orgOwn = null;
+      if (raw.gpus && !orgOwn && !raw.template?.trim()
+        && !await gpuAccessRefusal({ orgId: auth.orgId, gpus: raw.gpus }, auth.role === 'admin')) {
+        for (const name of GPU_DEFAULT_TEMPLATES) {
+          const row = await lookupTpl(name);
+          if (row && (row.orgId == null || row.orgId === auth.orgId)) { gpuTpl = row; break; }
+        }
+      }
       // The org's own template stays an org template for a sandbox-scoped key
       // (the confinement below the parent check), whoever made it the default.
-      if (orgOwn?.orgId) platformTemplate = false;
-      const registered = orgOwn ?? await lookupTpl(defaultTemplateName())
+      if ((orgOwn ?? gpuTpl)?.orgId) platformTemplate = false;
+      const registered = orgOwn ?? gpuTpl ?? await lookupTpl(defaultTemplateName())
         ?? (named !== defaultTemplateName() ? await lookupTpl(named) : null);
       // A registered default that is still building answers as before (409
       // not ready); only a missing or dead one falls back to the image.

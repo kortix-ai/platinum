@@ -1,0 +1,151 @@
+// The published GPU template at the routes, against real Postgres: who is listed it, what `cuda-pytorch`
+// means, and what a create with GPUs that names no template boots.
+import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
+import { Hono } from 'hono';
+import type postgres from 'postgres';
+import { dbTest, DB_READY, intPg } from './test/integration';
+import { cleanupOrg, makeHost, makeOrg, makeTemplate } from './test/factories';
+import { __setConfigValueForTest, K } from './config';
+import { flushAudit } from './audit';
+import { GPU_TEMPLATE, GPU_TEMPLATE_VERSION } from './gpuTemplate';
+import { __resetBucketsForTest } from './rateLimit';
+import { sandboxesRoute } from './api/sandboxes';
+import { templatesRoute } from './api/templates';
+
+let pg: ReturnType<typeof postgres>;
+let HOST = '';
+const orgs: string[] = [], tpls: string[] = [];
+const OLDER = 'cuda-pytorch-0.0.1-00000001', NEWER = 'cuda-pytorch-9.9.9-00000002';
+
+const app = (auth: Record<string, unknown>) => {
+  const a = new Hono<{ Variables: { auth: any } }>();
+  a.use('*', async (c, next) => { c.set('auth', { apiKeyId: null, userId: 'u_gpu_tpl', ...auth }); await next(); });
+  a.route('/v1/templates', templatesRoute);
+  a.route('/v1/sandboxes', sandboxesRoute);
+  return a;
+};
+/** An org, new for each test: template lookups are cached per org for 5 s. */
+async function org(gpu: boolean) {
+  const id = await makeOrg(pg);
+  orgs.push(id);
+  if (gpu) await pg`UPDATE bauth_organization SET metadata = ${pg.json({ gpuEnabled: true })} WHERE id = ${id}`;
+  __setConfigValueForTest(K.ORG_OVERRIDES, Object.fromEntries(orgs.map((o) => [o, { tier: 'enterprise' }])));
+  return id;
+}
+async function template(name: string, owner: string | null, state = 'ready', ageS = 0) {
+  const id = await makeTemplate(pg, { state, hostId: null });
+  tpls.push(id);
+  await pg`UPDATE templates SET name = ${name}, org_id = ${owner}, created_at = now() - make_interval(secs => ${ageS}),
+             manifest_s3_key = ${`templates/${id}/manifest.json`} WHERE id = ${id}`;
+  return id;
+}
+const names = async (auth: Record<string, unknown>, query = '') => {
+  const r = await app(auth).request(`/v1/templates${query}`);
+  expect(r.status).toBe(200);
+  return ((await r.json()) as any[]).map((t) => t.name as string).filter((n) => n.includes('cuda'));
+};
+/** The template a create booted, or its refusal. */
+async function boots(orgId: string, body: Record<string, unknown>) {
+  __resetBucketsForTest();
+  await pg`UPDATE hosts SET last_heartbeat = now(), gpu_allocated = 0 WHERE id = ${HOST}`;
+  const r = await app({ role: 'org', orgId }).request('/v1/sandboxes', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const b = await r.json() as any;
+  if (r.status !== 201) return b.code as string;
+  return (await pg`SELECT template_id FROM sandboxes WHERE id = ${b.id}`)[0]!.template_id as string;
+}
+const removeTemplates = async () => {
+  if (!tpls.length) return;
+  await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id IN ${pg(orgs)})`;
+  await pg`DELETE FROM sandboxes WHERE org_id IN ${pg(orgs)}`;
+  await pg`DELETE FROM templates WHERE id IN ${pg(tpls.splice(0))}`;
+};
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  HOST = await makeHost(pg, { state: 'ready', region: 'fr-par' });
+  await pg`UPDATE hosts SET cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 1000, gpu_total = 1,
+             metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true', gpus: [{ bdf: '0000:01:00.0', model: '10de:2330', state: 'free' }] })}
+           WHERE id = ${HOST}`;
+});
+beforeEach(async () => { if (DB_READY) await removeTemplates(); });
+afterAll(async () => {
+  if (!pg) return;
+  await flushAudit();
+  await removeTemplates();
+  for (const t of ['billing_usage_segments', 'billing_events']) await pg`DELETE FROM ${pg(t)} WHERE org_id IN ${pg(orgs)}`;
+  await pg`DELETE FROM hosts WHERE id = ${HOST}`;
+  for (const o of orgs) await cleanupOrg(pg, o).catch(() => {});
+  await pg.end();
+});
+
+dbTest('a global GPU template is listed to an org with GPU access only; every other template stays listed', async () => {
+  const on = await org(true), off = await org(false);
+  await template(GPU_TEMPLATE_VERSION, null);
+  await template('cuda', null);
+  await template('barracuda', null);
+  await template('cuda', off);
+  await template('cuda-mine', off);
+  expect((await names({ role: 'org', orgId: on })).sort()).toEqual(['barracuda', 'cuda', GPU_TEMPLATE_VERSION]);
+  // Its own templates are never hidden, whatever they are called.
+  expect((await names({ role: 'org', orgId: off })).sort()).toEqual(['barracuda', 'cuda', 'cuda-mine']);
+  expect(await names({ role: 'org', orgId: off }, `?name=${GPU_TEMPLATE_VERSION}`)).toEqual([]);
+  // The count of a page is the count of what is listed.
+  const page = await (await app({ role: 'org', orgId: off }).request(`/v1/templates?paginated=true&name=${GPU_TEMPLATE_VERSION}`)).json() as any;
+  expect([page.total, page.rows]).toEqual([0, []]);
+  // How the publisher looks for it: the admin token, whose own org has no GPU access.
+  expect(await names({ role: 'admin', orgId: off }, `?name=${GPU_TEMPLATE_VERSION}&org_id=*`)).toEqual([GPU_TEMPLATE_VERSION]);
+});
+
+dbTest('`cuda-pytorch` is this release\'s version, and the newest ready one until that is published', async () => {
+  const gpu = { template: GPU_TEMPLATE, gpus: 1 };
+  await template(OLDER, null, 'ready', 300);
+  const newer = await template(NEWER, null, 'ready', 100);
+  expect(await boots(await org(true), gpu)).toBe(newer);
+  const pinned = await template(GPU_TEMPLATE_VERSION, null, 'building', 200);
+  expect(await boots(await org(true), gpu)).toBe(newer);
+  await pg`UPDATE templates SET state = 'ready' WHERE id = ${pinned}`;
+  expect(await boots(await org(true), gpu)).toBe(pinned);
+  // An org's own template of that very name is what the name means to it; another org's never is.
+  const o = await org(true);
+  const own = await template(GPU_TEMPLATE, o);
+  expect(await boots(o, gpu)).toBe(own);
+  expect(await boots(await org(true), gpu)).toBe(pinned);
+});
+
+dbTest('a create with GPUs and no template boots it; one without GPUs, or that names a template, does not', async () => {
+  const a = await org(true), base = await template('pt-base', a);
+  const pinned = await template(GPU_TEMPLATE_VERSION, null);
+  expect(await boots(a, { gpus: 1 })).toBe(pinned);
+  expect(await boots(a, { gpus: 1, template: '' })).toBe(pinned);
+  expect(await boots(a, { gpus: 1, template: 'pt-base' })).toBe(base);
+  expect(await boots(a, {})).toBe(base);
+  expect(await boots(a, { gpus: 0 })).toBe(base);
+});
+
+dbTest('without a published one it boots the org\'s own `cuda`, never another org\'s, else the usual default', async () => {
+  const a = await org(true), b = await org(true);
+  const cuda = await template('cuda', a);
+  await template('pt-base', a);
+  const base = await template('pt-base', b);
+  expect(await boots(a, { gpus: 1 })).toBe(cuda);
+  expect(await boots(b, { gpus: 1 })).toBe(base);
+});
+
+dbTest('an org without GPU access is still refused for the access, not for the size of a template it is not shown', async () => {
+  const a = await org(false);
+  await template('pt-base', a);
+  const pinned = await template(GPU_TEMPLATE_VERSION, null);
+  await pg`UPDATE templates SET default_cpu = 4, default_ram_mb = 16384, default_disk_gb = 40 WHERE id = ${pinned}`;
+  expect(await boots(a, { gpus: 1, cpu: 1, ram_mb: 512, disk_gb: 2 })).toBe('gpu_not_enabled');
+});
+
+dbTest('the org\'s own default template comes first', async () => {
+  const a = await org(true);
+  const mine = await template('team-gpu', a);
+  await template(GPU_TEMPLATE_VERSION, null);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { [a]: { tier: 'enterprise', defaultTemplate: 'team-gpu' } });
+  expect(await boots(a, { gpus: 1 })).toBe(mine);
+});

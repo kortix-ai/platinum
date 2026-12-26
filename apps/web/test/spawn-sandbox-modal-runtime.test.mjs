@@ -101,6 +101,17 @@ test('a microVM picks a template and a size, and never a region', async () => {
   expect(f.posts[0]).not.toHaveProperty('runtime');
 });
 
+test('a GPU template is offered but never preselected', async () => {
+  const gpu = { ...TEMPLATES[0], id: 'tpl_2', name: 'cuda-pytorch-2.16.0-9d7b363f', defaultCpu: 4, defaultRamMb: 16384, defaultDiskGb: 40 };
+  const only = await open({ templates: [gpu] });
+  expect(only.text()).toContain(gpu.name);
+  await only.create();
+  expect(only.posts[0]).not.toHaveProperty('template');
+  const beside = await open({ templates: [gpu, { ...TEMPLATES[0], name: 'mine' }] });
+  await beside.create();
+  expect(beside.posts[0].template).toBe('mine');
+});
+
 test('a durable cell asks for a Worker and nothing about its managed runner', async () => {
   const f = await open();
   await f.pick('cell');

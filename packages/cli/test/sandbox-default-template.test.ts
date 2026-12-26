@@ -68,4 +68,25 @@ describe('pt sandbox create, no -t', () => {
     await pt(['sandbox', 'create', '--no-wait']);
     expect(creates[0].template).toBe('pt-base');
   });
+
+  test('without GPUs a GPU template is never the default', async () => {
+    templates = [{ id: 'tpl_1', name: 'cuda-pytorch-2.16.0-9d7b363f', state: 'ready' }, { id: 'tpl_2', name: 'cuda', state: 'ready' }];
+    for (const args of [[], ['--gpus', '0']]) {
+      creates = [];
+      await pt(['sandbox', 'create', '--no-wait', ...args]);
+      expect('template' in creates[0]).toBe(false);
+    }
+    templates.push({ id: 'tpl_3', name: 'barracuda', state: 'ready' });
+    creates = [];
+    await pt(['sandbox', 'create', '--no-wait']);
+    expect(creates[0].template).toBe('barracuda');
+  });
+
+  test('with GPUs it names none, so the API boots its GPU template; -t still wins', async () => {
+    templates = [{ id: 'tpl_1', name: 'pt-base', state: 'ready' }];
+    creates = [];
+    await pt(['sandbox', 'create', '--no-wait', '--gpus', '1']);
+    await pt(['sandbox', 'create', '--no-wait', '--gpus', '1', '-t', 'pt-base']);
+    expect(creates.map((c) => [c.gpus, c.template])).toEqual([[1, undefined], [1, 'pt-base']]);
+  });
 });
