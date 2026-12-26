@@ -1,0 +1,64 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "app-alert-settings",
+ "pr": 5050,
+ "commit": "010e017766808801ff4123d55249650b12357062",
+ "claim": "An app's owner reads its 2 alerts and changes one without touching the other; 4 of 4 requests that make no sense are refused.",
+ "metrics": [
+  {
+   "name": "requests the alert routes refuse that name a field, a stretch, a filter or an alert that does not exist",
+   "unit": "requests",
+   "before": 0,
+   "after": 4,
+   "n": 4,
+   "where": "local",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_settings --cost light, metric refused; before: the same check on the parent commit, where the routes do not exist"
+  },
+  {
+   "name": "concurrent changes to one app's alerts that are all kept",
+   "unit": "changes",
+   "after": 3,
+   "n": 3,
+   "where": "local",
+   "source": "cd apps/api && bun test src/api/observe/alerts.int.test.ts"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_apps_alerts.py::apps.alert_settings",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_settings --cost light",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on the parent commit GET /v1/apps/:id/alerts answered 404 no such route (run 20261226T225905-bf3fb5)"
+  },
+  {
+   "id": "apps/api/src/api/observe/alerts.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/observe/alerts.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the route's module does not exist on the parent commit, so the file does not load"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "010e017766808801ff4123d55249650b12357062",
+   "result": "pass",
+   "detail": "apps.alert_settings passed in 45.2 s against a local control plane of this commit on Postgres 16 with no hosts (run 20261226T225757-07e1ad).",
+   "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check apps.alert_settings --cost light"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head after the merge, and runs the dynamic check named in tests"
+  },
+  {
+   "what": "an alert that fires",
+   "why": "nothing raises one until the next change; the check covers the settings only"
+  }
+ ],
+ "rollback": "Revert the commit. What was chosen stays in apps.alerts, which nothing else reads."
+}
