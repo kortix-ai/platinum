@@ -1,6 +1,6 @@
 """gpu_sandbox_e2e.py against a stubbed control plane, host and guest: a good one passes, and every
 broken one is reported as broken. python3 -m unittest verify/test_gpu_sandbox_e2e.py"""
-import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, threading, time, unittest, warnings
+import contextlib, io, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, warnings
 from unittest import mock
 import urllib.response
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -345,7 +345,7 @@ def run(broken="", strict=True, host=True, interrupt=False, without=(), drill=Tr
             return v
         r.api = cut
     elif interrupt:
-        r.unsupported = e2e.interrupted
+        r.unsupported = r.interrupted
     out, keep = io.StringIO(), {s: e2e.signal.getsignal(s) for s in (e2e.signal.SIGINT, e2e.signal.SIGTERM, e2e.signal.SIGHUP)}
     with contextlib.redirect_stdout(out), mock.patch.object(e2e.urllib.request, "urlopen", urlopen):
         rc = r.main()
@@ -477,6 +477,67 @@ class Script(unittest.TestCase):
                 self.assertEqual(len(cloud.created), sum(sid is not None for _, sid in cloud.keys.values()), "a create sent again made another")
                 self.assertEqual((r.made, r.lost, "by hand" in out), ([], {}, False), out)
         self.assertGreater(len(lines), 9)
+
+    def signalled(self, at=None, then=None):
+        """One run with real signals: the first at the `at`th line of the way through main(), or else at the refused start
+        of the limit step; the second `then` lines after it. (exit code, how many were sent, its output)"""
+        cloud, sent, lines = Cloud(), [], []
+        way = {f.__code__ for f in (e2e.Run.main, e2e.Run.steps, e2e.Run.interrupted, e2e.Run.deaf, e2e.Run.cleanup)}
+
+        def fire():
+            sent.append(1)
+            del lines[:]
+            os.kill(os.getpid(), signal.SIGINT)
+
+        def call(r, method, path, *a, real=e2e.Run.call, **k):
+            v = real(r, method, path, *a, **k)
+            if at is None and v[0] == 429 and path.endswith("/start"):
+                self.assertEqual(sorted((b["state"], len(b["cards"])) for b in cloud.box.values() if "gpus" in b), [("running", 2), ("stopped", 1)])
+                fire()
+            return v
+
+        def trace(frame, event, arg):
+            if frame.f_code not in way:
+                return None
+            if event == "line" and signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+                lines.append(1)
+                if len(lines) == (then if sent else at) and len(sent) < 2:
+                    fire()
+            return trace
+        keep, was = {s: signal.getsignal(s) for s in e2e.SIGNALS}, sys.gettrace()
+        with mock.patch(__name__ + ".Cloud", lambda *a: cloud), mock.patch.object(e2e.Run, "call", call):
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            sys.settrace(trace)
+            try:
+                rc, _, out, _ = run(drill=False)
+            except KeyboardInterrupt:
+                rc, out = "it ended without its cleanup", ""
+            finally:
+                sys.settrace(was)
+                [signal.signal(s, h) for s, h in keep.items()]
+        self.assertIn(rc, (0, 2))
+        self.clean(cloud)
+        self.assertEqual("STOPPED EARLY: interrupted" in out, rc == 2, out)
+        return rc, len(sent), out
+
+    def test_a_second_signal_does_not_end_the_cleanup(self):
+        n, sent = 0, 2
+        while sent == 2:   # at each line from the first signal to the end of the cleanup
+            n += 1
+            with self.subTest(n):
+                sent = 0
+                rc, sent, out = self.signalled(then=n)
+                self.assertEqual(rc, 2, out)
+        self.assertGreater(n, 20)
+
+    def test_a_signal_between_two_steps_cleans_up(self):
+        n, rc = 0, 2
+        while rc == 2:   # until one comes after the last step
+            n += 1
+            with self.subTest(n):
+                rc = None
+                rc, _, _ = self.signalled(at=n)
+        self.assertGreater(n, 20)
 
     def test_the_result_names_the_drill_that_was_not_run(self):
         self.assertTrue(run()[2].endswith("RESULT: PASSED\n"))

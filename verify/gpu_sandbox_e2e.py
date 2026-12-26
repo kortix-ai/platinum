@@ -51,6 +51,7 @@ import array, hashlib, json, os, re, secrets, shlex, signal, subprocess, sys, th
 import urllib.error, urllib.request
 
 POLL = 2.0
+SIGNALS = signal.SIGINT, signal.SIGTERM, signal.SIGHUP
 MOST_GPUS = 8          # that one create may ask for
 SETTLE = 40.0          # two heartbeats: what the control plane says after a host event
 USAGE_WINDOW = 180.0   # usage is written once a minute
@@ -417,6 +418,7 @@ class Run:
         self.began = time.time()
         self.n = {"PASS": 0, "FAIL": 0, "INCONCLUSIVE": 0, "SKIPPED": 0, "NOT HERE": 0}
         self.absent = []
+        self.stopping = False   # an interrupt was raised, or none may be any more
         self.memory = {}   # card → MiB, by nvidia-smi in a guest
 
     # ── reporting
@@ -1292,9 +1294,20 @@ class Run:
             if len(rows) < 200:
                 break
 
-    def main(self):
-        stopped = None
-        self.total = 0
+    def interrupted(self, *_):
+        """Only the first signal interrupts. One more must not end the cleanup it began, nor (a handler, unlike "ignore",
+        is not passed on) the ssh that the cleanup runs."""
+        if not self.stopping:
+            self.deaf()
+            raise KeyboardInterrupt
+
+    def deaf(self):
+        self.stopping = True
+        for s in SIGNALS:
+            signal.signal(s, signal.SIG_IGN)
+
+    def steps(self):
+        """Every step. Returns why it stopped early, or None."""
         try:
             self.step("1. idle GPUs, and a host that answers", self.start)
             for title, fn in (("2. a sandbox with one GPU", self.first), ("3. a second one gets another GPU", self.second),
@@ -1324,13 +1337,20 @@ class Run:
             if self.drill:
                 self.step("13. a card that could not be scrubbed leaves service", self.quarantine)
         except (Abort, Bad) as e:
-            stopped = str(e)
+            return str(e)
+        except Exception as e:   # a hole in this script must not read as a pass
+            return f"{type(e).__name__}: {e}"
+
+    def main(self):
+        stopped = None
+        self.total = 0
+        try:   # an interrupt anywhere in here comes out at its one except, and none comes after it
+            for s in SIGNALS:
+                signal.signal(s, self.interrupted)
+            stopped = self.steps()
+            self.deaf()
         except KeyboardInterrupt:
             stopped = "interrupted"
-        except Exception as e:   # a hole in this script must not read as a pass
-            stopped = f"{type(e).__name__}: {e}"
-        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            signal.signal(s, signal.SIG_IGN)
         print("\n\033[1m── cleanup\033[0m", flush=True)
         try:
             self.cleanup()
@@ -1354,16 +1374,10 @@ class Run:
         return 0 if passed else 1
 
 
-def interrupted(*_):
-    raise KeyboardInterrupt
-
-
 if __name__ == "__main__":
     if not set(sys.argv[1:]) <= {"--strict", "--drill-quarantine"}:
         print("usage: gpu_sandbox_e2e.py [--strict] [--drill-quarantine]"); sys.exit(2)
     missing = [k for k in ("PT_API_URL", "PT_API_KEY", "PT_GPU_TPL") if not os.environ.get(k)]
     if missing:
         print("set " + ", ".join(missing)); sys.exit(2)
-    for s in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(s, interrupted)
     sys.exit(Run(os.environ, "--strict" in sys.argv, "--drill-quarantine" in sys.argv).main())
