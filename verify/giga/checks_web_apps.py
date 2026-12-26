@@ -19,6 +19,7 @@ MARKERS = (
     "Search everything kept",
     "Show new lines as they come in",
     "Lines over time",
+    "Show only the logs",
 )
 
 
