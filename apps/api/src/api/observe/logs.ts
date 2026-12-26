@@ -8,7 +8,7 @@ import { liveRelease } from '../../apps/deploys';
 import type { AppRow } from '../../apps/state';
 import { TelemetryUnavailable, TooBroad, TooMany, query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
-import { type Live, BEHIND_MS, LiveZ, begin, fromNow, next, sealLive } from './live';
+import { type Live, AHEAD_MS, BEHIND_MS, LiveZ, begin, fromNow, next, sealLive } from './live';
 import { ReleaseZ, VmZ, cursorZ, isoOf, keptSince, nextDay, observe, sealCursor } from './read';
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
@@ -22,8 +22,6 @@ const SPAN_MAX = 31 * DAY;
 const CHUNK = 120;
 /** The most bytes of lines in one answer, as JSON: taking the secrets out of them holds up everyone else here. */
 export const ANSWER_MAX = 512 * 1024;
-/** How far the clock of the server that made a cursor may be ahead of this one's. */
-export const AHEAD_MS = MIN;
 /** A line read again after this long shows twice. */
 const AGAIN_MS = DAY;
 /** A live view leaves out what was read longer ago than this: it is no news. */
