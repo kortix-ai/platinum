@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# The telemetry store is optional, and never worth a deploy. This takes what deploy-bundle.sh really sends to a
+# control-plane box (a stub ssh keeps each session's text) and runs its telemetry parts against a scratch /etc:
+#
+#   1. a box without a store: not a word, not a command;
+#   2. a box with one: the schema step runs once, before the swap, and no login is in a command line;
+#   3. a step that fails, or cannot start: the session goes on and says so.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+fail() { echo "FAIL: $1"; [ -f "$TMP/out" ] && sed 's/^/    /' "$TMP/out"; exit 1; }
+
+mkdir -p "$TMP/repo/infra" "$TMP/repo/dist" "$TMP/bin" "$TMP/etc/platinum" "$TMP/sessions"
+cp "$root/infra/deploy-bundle.sh" "$root/infra/cp-tree.sh" "$TMP/repo/infra/"
+for b in host-agent invm-agent pt-ka; do printf 'stub\n' > "$TMP/repo/dist/$b"; done
+cat > "$TMP/bin/ssh" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in *"sudo -n bash -s"*) ;; *) exit 0 ;; esac
+n=$(ls "$SESSIONS" | wc -l); cat > "$SESSIONS/$(printf %02d "$n")"
+STUB
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/bin/rsync"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/bin/curl"
+cat > "$TMP/bin/systemd-run" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$CALLS"
+exit "$(cat "$RC" 2>/dev/null || echo 0)"
+STUB
+# macOS has no timeout(1); the bound itself is asserted in the text below.
+printf '#!/usr/bin/env bash\nshift\nexec "$@"\n' > "$TMP/bin/timeout"
+chmod +x "$TMP/bin/"*
+export PATH="$TMP/bin:$PATH" SESSIONS="$TMP/sessions" CALLS="$TMP/calls" RC="$TMP/rc"
+
+PT_NO_BUILD=1 bash "$TMP/repo/infra/deploy-bundle.sh" cp-1 > "$TMP/deploy.out" 2>&1 || { cat "$TMP/deploy.out"; fail "the stubbed deploy failed"; }
+migrate="$(grep -l 'applying DB migrations (expand-only)' "$SESSIONS"/*)"
+swap="$(grep -l 'cp-swap.sh; then' "$SESSIONS"/*)"
+[ "$(basename "$migrate")" \< "$(basename "$swap")" ] || fail "the schema step must come before the swap"
+
+# The step, as the box gets it, with /etc in the scratch directory.
+sed -n '/^# The telemetry store.s schema/,$p' "$migrate" | sed "s#/etc/platinum#$TMP/etc/platinum#g" > "$TMP/step"
+grep -q 'timeout 120 systemd-run' "$TMP/step" || fail "the schema step is not there, or not bounded"
+step() { : > "$CALLS"; { echo 'set -euo pipefail'; cat "$TMP/step"; echo 'echo went-on'; } | bash > "$TMP/out" 2>&1 || fail "the schema step ended the session"; }
+
+echo "== 1. no store: silent =="
+for env in none empty blank; do
+  rm -f "$TMP/etc/platinum/migrate.env"
+  case "$env" in empty) : > "$TMP/etc/platinum/migrate.env" ;; blank) printf 'PT_MIGRATE_DATABASE_URL=postgres://x\nPT_TELEMETRY_OWNER_URL=""\n' > "$TMP/etc/platinum/migrate.env" ;; esac
+  step
+  [ "$(cat "$TMP/out")" = went-on ] || fail "a box without a store ($env) printed something"
+  [ ! -s "$CALLS" ] || fail "a box without a store ($env) ran a command"
+done
+
+echo "== 2. a store: one bounded run, no login on a command line =="
+printf 'PT_TELEMETRY_OWNER_URL="https://owner:s3cret@store:8443/telemetry"\n' > "$TMP/etc/platinum/migrate.env"
+step
+[ "$(wc -l < "$CALLS")" -eq 1 ] || fail "expected one run"
+grep -q 'bun scripts/telemetry-migrate.ts' "$CALLS" || fail "it does not run the schema script"
+grep -q "EnvironmentFile=$TMP/etc/platinum/migrate.env" "$CALLS" || fail "the owner login does not come from migrate.env"
+grep -q 's3cret' "$CALLS" "$TMP/out" && fail "a login is on a command line or in the output"
+grep -rq 'PT_TELEMETRY_OWNER_URL' "$root/infra/systemd" && fail "a service is given the owner login"
+
+echo "== 3. a step that fails never fails the deploy =="
+echo 1 > "$RC"; step
+grep -q 'WARNING: the telemetry store.s schema step failed' "$TMP/out" || fail "a failed step was not said"
+grep -q went-on "$TMP/out" || fail "a failed step stopped the session"
+
+echo "deploy-bundle-telemetry: pass"
