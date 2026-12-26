@@ -54,7 +54,8 @@ GROUP BY id`,
   uniqCombinedIf(${ID}, level NOT IN ('warn', 'error')) AS info, uniqCombinedIf(${ID}, level = 'warn') AS warn, uniqCombinedIf(${ID}, level = 'error') AS error, uniqCombined(${ID}) AS total
 FROM app_logs
 WHERE ${OF_APP} AND ts >= {since:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')} AND ${ASKED}
-GROUP BY GROUPING SETS ((t_s), ())`,
+GROUP BY GROUPING SETS ((t_s), ())
+ORDER BY whole, t_s`,
   },
   /** The VMs that printed them. */
   logs_vms: {
