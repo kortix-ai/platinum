@@ -379,6 +379,7 @@ CONSOLE="$(env_get "$ENV_FILE" PT_CONSOLE_DOMAIN)"
 SBX="$(env_get "$ENV_FILE" PT_SBX_DOMAIN)"
 console_line="off (re-run with --console-domain app.example.com)"
 [ -z "$CONSOLE" ] || console_line="https://$CONSOLE"
+case "$CONSOLE" in http://*) console_line="$CONSOLE" ;; esac
 previews_line="off (re-run with --sbx-domain sbx.example.com)"
 [ -z "$SBX" ] || previews_line="https://<port>-<sandbox>.$SBX"
 cat <<EOF
