@@ -1,6 +1,7 @@
 // Organization → Usage: the org's GPU limit as one block per GPU, and nothing at all for an org without GPUs.
 import { afterEach, expect, test } from 'bun:test';
 import { meOf, mountDashboard } from './dash-rig.mjs';
+import { chrome, layout } from './layout-rig.mjs';
 
 let page;
 afterEach(async () => { await page?.close(); page = null; });
@@ -29,6 +30,8 @@ test('at the limit the blocks turn red; past it they stay as many as the limit',
   expect(o.pips()).toEqual([true, true]);
   expect(o.row.querySelector('.gpu-pips').hasAttribute('data-hot')).toBe(true);
   expect(o.row.textContent).toBe('GPUs3 / 2');
+  const says = ['aria-valuenow', 'aria-valuemax', 'aria-valuetext'].map(a => o.row.querySelector('[role=meter]').getAttribute(a));
+  expect(says).toEqual(['2', '2', '3 of 2, 1 over the limit']);
 });
 
 test('an org without GPU access and without a GPU in use has no such row, and nothing else moved', async () => {
@@ -48,3 +51,15 @@ test('a server without a GPU limit shows no row, and a limit too long for blocks
   expect(o.row.querySelector('.gpu-pips')).toBeNull();
   expect(o.row.textContent).toBe('GPUs8 / 32');
 });
+
+test.skipIf(!chrome)('the most blocks a limit gets fit beside their count, down to the smallest phone', async () => {
+  const o = await open({ gpuEnabled: true }, { used: 12, cap: 16 });
+  expect(o.pips()).toHaveLength(16);
+  o.row.querySelector('.dx-meter').id = 'gpus';
+  const got = await layout(page.node.innerHTML, [320, 375, 640, 768, 1360], '#gpus .gpu-pips i, #gpus .dx-meter-value');
+  for (const [width, found] of Object.entries(got)) {
+    const [blocks, [value]] = [found.slice(0, 16), found.slice(16)];
+    expect([width, value.text, value.right <= Number(width), value.clipped]).toEqual([width, '12 / 16', true, false]);
+    expect([width, blocks.every(b => b.width >= 2), blocks.at(-1).right <= value.left]).toEqual([width, true, true]);
+  }
+}, 60_000);

@@ -12,7 +12,7 @@ import { Alert as UiAlert, Badge } from '@/components/ui/feedback';
 import { Dialog, DialogContent, Tooltip } from '@/components/ui/overlay';
 import { Field, Input } from '@/components/ui/field';
 import { Select } from '@/components/ui/select';
-import { GpuPips, NvidiaLogo } from '@/components/gpu';
+import { GpuPips, NvidiaLogo, meterValue } from '@/components/gpu';
 import React, { useCallback, useEffect, useState } from 'react';
 import { ArrowSquareOut, Check, CopySimple as Copy, EnvelopeSimple, PencilSimple, Trash } from '@phosphor-icons/react';
 import { DatePicker } from '@/components/date-picker';
@@ -271,7 +271,7 @@ function MeterRow({ label, used, cap, unit, has }: {
         : (
           <span className="dx-meter" data-hot={ratio >= 0.9 ? '' : undefined}>
             {capped && (
-              <span className="dx-meter-track" role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={cap!} aria-valuenow={used}>
+              <span className="dx-meter-track" role="meter" aria-label={label} {...meterValue(used, cap!)}>
                 <span className="dx-meter-fill" style={{ width: `${ratio * 100}%` }} />
               </span>
             )}

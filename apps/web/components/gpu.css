@@ -3,8 +3,11 @@
 .gpu-logo { flex: none; color: #76b900; }
 :is(.pt-light, html.pt-boot-light) .gpu-logo { color: #5a8f00; }
 .gpu-pips { display: flex; flex: none; gap: 3px; }
-/* As wide as the meter bars it sits under, so they all start on one line. */
-.dx-meter .gpu-pips { min-width: 160px; }
+/* As wide as the meter bars it sits under, so they all start on one line; where there is no room, narrower blocks. */
+.dx-meter:has(> .gpu-pips) { min-width: 0; }
+.dx-meter .gpu-pips { flex: 0 1 auto; min-width: 160px; }
+.dx-meter .gpu-pips i { flex: 0 1 16px; min-width: 2px; }
+@media (max-width: 640px) { .dx-meter .gpu-pips { min-width: 0; } }
 .gpu-pips i { width: 16px; height: 8px; background: var(--dx-line, var(--ui-hair)); }
 .gpu-pips i[data-on] { background: var(--ui-head); }
 .gpu-pips[data-hot] i[data-on] { background: var(--dx-red, var(--ui-danger)); }

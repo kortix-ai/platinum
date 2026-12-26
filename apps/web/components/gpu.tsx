@@ -23,10 +23,16 @@ export function GpuCell({ text }: { text: string }) {
   return text ? <GpuTag>{text}</GpuTag> : <span className="text-zinc-600">—</span>;
 }
 
+/** What a meter says of a limit. It cannot read past its end, so what is over the limit is in its text. */
+export const meterValue = (used: number, cap: number) => ({
+  'aria-valuemin': 0, 'aria-valuemax': cap, 'aria-valuenow': Math.min(used, cap),
+  'aria-valuetext': used > cap ? `${used} of ${cap}, ${used - cap} over the limit` : `${used} of ${cap}`,
+});
+
 /** One block per GPU of a limit, filled for each in use; all of them red at the limit. */
 export function GpuPips({ used, cap }: { used: number; cap: number }) {
   return (
-    <span className="gpu-pips" data-hot={used >= cap ? '' : undefined} role="meter" aria-label="GPUs in use" aria-valuemin={0} aria-valuemax={cap} aria-valuenow={used}>
+    <span className="gpu-pips" data-hot={used >= cap ? '' : undefined} role="meter" aria-label="GPUs in use" {...meterValue(used, cap)}>
       {Array.from({ length: cap }, (_, i) => <i key={i} data-on={i < used ? '' : undefined} />)}
     </span>
   );
