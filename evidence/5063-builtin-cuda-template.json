@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "builtin-cuda-template",
   "pr": 5063,
-  "commit": "24db391c0df42080526918876063ec7bf56b0577",
+  "commit": "a810ac59daec7b9bf02053b68578fe5d3be5ba0d",
   "claim": "A sandbox with GPUs and no template boots a ready GPU template or answers 409, and an organization without GPU access is listed 0 GPU templates.",
   "metrics": [
     {
@@ -12,17 +12,17 @@
       "after": 0,
       "n": 1,
       "where": "local",
-      "source": "GET /v1/templates in giga gpu.builtin_template against control planes of main 4a5b5d9c1 (run 20261226T234710-4a647f) and of this commit (run 20261226T234710-073a3b) on one database"
+      "source": "GET /v1/templates in giga gpu.builtin_template against control planes of main 4a5b5d9c1 (run 20261226T235410-5f50e7) and of this commit (run 20261226T235409-077888) on one database"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/gpuTemplate.int.test.ts",
       "kind": "integration",
-      "command": "bun test src/gpuTemplate.int.test.ts (11 pass)",
+      "command": "bun test src/gpuTemplate.int.test.ts (12 pass)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "6 of 8 failed on d91b2abf6: a create with GPUs falls through to pt-base or the built image, a building version answers 409 beside a ready cuda, and a small plan is told to request a smaller sandbox. On c61044f12 3 of 11 fail: a create without GPUs boots the organization's or the environment's default when that is cuda, and a global CUDA-PyTorch is listed without access"
+      "without_change": "6 of 8 failed on d91b2abf6: a create with GPUs falls through to pt-base or the built image, a building version answers 409 beside a ready cuda, and a small plan is told to request a smaller sandbox. On c61044f12 3 of 11 fail: a create without GPUs boots the organization's or the environment's default when that is cuda, and a global CUDA-PyTorch is listed without access. On ef695bd5f 1 of 12 fails: a create naming cuda, where that is also the environment's default, boots the organization's default"
     },
     {
       "id": "apps/api/scripts/gpu-template.test.ts",
@@ -51,19 +51,19 @@
     {
       "id": "verify/giga/checks_gpu_template.py::gpu.builtin_template",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --target head --check gpu.builtin_template --cost light, a local control plane with the template published (run 20261226T234710-073a3b)",
+      "command": "python3 verify/giga/giga.py run --target head --check gpu.builtin_template --cost light, a local control plane with the template published (run 20261226T235409-077888)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "FAIL an org without GPU access is listed ['cuda-pytorch-2.16.0-9d7b363f'] (run 20261226T234710-4a647f, main 4a5b5d9c1)"
+      "without_change": "FAIL an org without GPU access is listed ['cuda-pytorch-2.16.0-9d7b363f'] (run 20261226T235410-5f50e7, main 4a5b5d9c1)"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "24db391c0df42080526918876063ec7bf56b0577",
+      "commit": "a810ac59daec7b9bf02053b68578fe5d3be5ba0d",
       "result": "pass",
       "detail": "gpu.builtin_template 1 pass, 0 fail, 0 skip against a control plane of this commit; also 1 pass against Development, which runs main and has no GPU template published",
-      "source": "giga runs 20261226T234710-073a3b (local) and 20261226T234711-3a3a3a (Development)"
+      "source": "giga runs 20261226T235409-077888 (local) and 20261226T235709-a87b62 (Development)"
     }
   ],
   "not_measured": [
