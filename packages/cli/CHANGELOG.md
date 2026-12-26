@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.12.0
+
 ### Added
 - `pt deploy OWNER/NAME [--ref] [--dir] [--key NAME] [--yes]` runs a GitHub repository that has a `platinum.json`, as the
   Deploy to Platinum button does: it shows what runs and what it costs, asks for each key at a hidden prompt (or reads the
