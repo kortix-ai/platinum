@@ -2,7 +2,9 @@
 import { z } from 'zod';
 import { ReleaseZ, VmZ, keptSince } from './params';
 
-const HOUR = 3_600_000, SPAN_MAX = 31 * 24 * HOUR;
+const HOUR = 3_600_000;
+/** The longest time one search looks through. */
+export const SPAN_MAX = 31 * 24 * HOUR;
 
 /** The filters, which every route over the same lines takes. */
 export const FILTERS = {
