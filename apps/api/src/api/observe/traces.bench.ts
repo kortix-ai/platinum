@@ -24,7 +24,8 @@ try {
     return last.body;
   };
   const week = { since: new Date(now - 6.6 * DAY).toISOString() };
-  await time('the last hour, newest 50', 'traces', {});
+  const { traces: [one] } = await time('the last hour, newest 50', 'traces', {});
+  await time('one trace', `traces/${one.id}`, {});
   await time('the whole week, newest 100', 'traces', { ...week, limit: 100 });
   await time('the whole week, slowest 100', 'traces', { ...week, limit: 100, sort: 'slow' });
   await time('the whole week, errors of one route', 'traces', { ...week, errors: 'true', route: 'GET /orders/8/:id' });

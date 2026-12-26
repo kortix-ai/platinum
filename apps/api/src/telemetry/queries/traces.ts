@@ -77,4 +77,28 @@ LIMIT {limit:UInt32}`,
 ORDER BY what, n DESC, of`,
     schema: 2,
   },
+  /**
+   * The spans of one trace, as many as fit in `max_size` of text and in fewer than `limit`, but one at least, and how many
+   * there are. Where not all fit, those from {span} on come first: a trace can hold many requests, and that is the one asked for.
+   */
+  trace_spans: {
+    sql: `SELECT * FROM (
+  SELECT *, row_number() OVER w AS nth, sum(own) OVER w AS size, count() OVER () AS of_all, max(asked) OVER () AS has_request
+  FROM (
+    SELECT span_id AS id, parent_id AS caller, name AS title, toString(kind) AS sort_of, toUnixTimestamp64Micro(started) AS at_us, duration_us AS took, error AS failed, message AS said, entry AS asked,
+      sandbox_id AS vm, release AS release_seq, attributes AS attrs, events AS happened, 200 + length(toJSONString(name)) + length(toJSONString(message)) + length(toJSONString(attributes)) + length(events) AS own,
+      (started, span_id) < ((SELECT min(started) FROM app_spans FINAL WHERE ${OF_APP} AND trace_id = {trace:String} AND span_id = {span:String}), {span:String}) AS earlier
+    FROM app_spans FINAL
+    WHERE ${OF_APP} AND trace_id = {trace:String}
+    ORDER BY earlier, started, span_id
+    LIMIT 1 BY span_id
+    LIMIT {limit:UInt32}
+  )
+  WINDOW w AS (ORDER BY earlier, at_us, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+)
+WHERE nth < {limit:UInt32} AND (size <= {max_size:UInt64} OR nth = 1)
+ORDER BY at_us, id`,
+    rows: 2_000,
+    schema: 2,
+  },
 } satisfies Record<string, Query>;

@@ -73,6 +73,7 @@ import { clientS3Cfg, presignObjectUrl, s3Cfg } from '../s3';
 import { rateCheck } from '../rateLimit';
 import { floatingImageRefusal } from '../imageTag';
 import { logsSearch } from './observe/logs';
+import { traceRead } from './observe/trace';
 import { tracesList } from './observe/traces';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
@@ -1402,6 +1403,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/logs', (c) => appLogs(c))
   .get('/:id/logs/search', (c) => logsSearch(c))
   .get('/:id/traces', (c) => tracesList(c))
+  .get('/:id/traces/:trace', (c) => traceRead(c))
   .get('/:id/vms/:vm/logs', (c) => appLogs(c, c.req.param('vm')))
   // One command in the live VM, answered when it ends. Not retried: the command may have run. The audit row names the
   // app only, never the command or env.

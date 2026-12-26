@@ -21,6 +21,7 @@ const ASK: Record<string, Record<string, Param>> = {
   logs_capped: range,
   traces_new: { ...all, with_open: 1, request_from: range.since }, traces_slow: { ...all, at_took: 1e12 },
   traces_beside: { ...spans, page_from: range.since, page_until: range.until, ids: [TRACE], first: 1 },
+  trace_spans: { ...spans, trace: TRACE, span: SPAN, limit: 10, max_size: 1e6 },
 };
 const tables = schemaFiles().flatMap((f) => f.tables);
 let store: TestStore;
