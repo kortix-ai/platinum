@@ -561,6 +561,90 @@ const domain = defineCommand({
   subCommands: { add: domainAdd, ls: domainList, list: domainList, verify: domainVerify, rm: domainRm, delete: domainRm },
 });
 
+/* ── traces ─────────────────────────────────────────────────────────────── */
+
+type SpanStep = { id: string; parent: string | null; name: string; start_ms: number; ms: number; error?: boolean; message?: string | null };
+const MS: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+/** `1h` or `250ms` in ms. */
+const msOf = (flag: string, v: string): number => {
+  const m = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/.exec(v), ms = m ? Number(m[1]) * MS[m[2]] : 0;
+  if (!ms) throw new CliError(`${flag} must be a time, like 1h, 1s or 250ms`);
+  return ms;
+};
+const took = (ms: unknown): string => (typeof ms !== 'number' ? '-' : ms < 999.5 ? `${ms < 9.95 ? Number(ms.toFixed(1)) : Math.round(ms)}ms` : `${(ms / 1000).toFixed(2)}s`);
+const orNoTraces = (e: any): never => { throw e?.status === 404 && e.body?.error === 'no such route' ? new CliError('this server has no traces for apps yet', 'update the server') : e; };
+const TRACE_COLS: Column[] = [
+  { key: 't', header: 'time', get: (r) => String(r.t).slice(0, 19).replace('T', ' ') },
+  { key: 'name', header: 'request', get: (r) => r.name || '-' },
+  { key: 'status', get: (r) => (r.partial ? 'partial' : r.status || (r.error ? 'failed' : '-')), color: (r) => (r.error ? paint.red : undefined) },
+  { key: 'ms', header: 'took', get: (r) => took(r.ms) },
+  { key: 'spans', header: 'steps' },
+  { key: 'id', header: 'trace' },
+];
+
+const traces = defineCommand({
+  meta: { name: 'traces', description: 'List the requests the app sent traces of, the newest first.' },
+  args: {
+    ...GLOBAL_ARGS, ...APP_ID,
+    since: { type: 'string', description: 'How far back, like 30m, 6h or 7d (default 1h)' },
+    slow: { type: 'string', description: 'Only those that took this long, like 1s or 250ms, the slowest first' },
+    errors: { type: 'boolean', description: 'Only those that failed' },
+    route: { type: 'string', description: 'Only this route, e.g. "GET /orders/:id"' },
+  },
+  run: handler(async (ctx, args) => {
+    const since = msOf('--since', args.since ?? '1h'), slow = args.slow === undefined ? undefined : msOf('--slow', args.slow);
+    const r = await ctx.client.get(`/v1/apps/${args.id}/traces`, {
+      since: new Date(Date.now() - since).toISOString(), min_ms: slow, errors: args.errors ? 'true' : undefined, route: args.route, sort: slow === undefined ? 'new' : 'slow', limit: 50,
+    }).catch(orNoTraces);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    if (r.capped) note(ctx, paint.yellow('•') + ` only some requests are kept since ${String(r.capped.since).slice(0, 19).replace('T', ' ')}`);
+    if (!r.traces.length) return note(ctx, `no requests with traces in the last ${args.since ?? '1h'}${slow || args.errors || args.route ? ' match' : ''}`);
+    render(r.traces, ctx.output, TRACE_COLS);
+    if (r.older) note(ctx, paint.dim('there are more: narrow it with --since, --slow, --errors or --route'));
+  }),
+});
+
+const grouped = (steps: SpanStep[], by: (s: SpanStep) => string): Map<string, SpanStep[]> => {
+  const m = new Map<string, SpanStep[]>();
+  for (const s of steps) { const k = by(s), g = m.get(k); if (g) g.push(s); else m.set(k, [s]); }
+  return m;
+};
+/** As many steps as this, side by side and of one name, are one line. */
+const SAME = 3;
+/** The steps as lines, each under the one that began it. One whose parent has not arrived stands on its own. */
+export function traceLines(spans: SpanStep[]): Array<{ step: string; at: number; ms: number; error: string | null }> {
+  const all = [...spans].sort((a, b) => a.start_ms - b.start_ms), ids = new Set(all.map((s) => s.id)), start = all[0]?.start_ms ?? 0;
+  const under = grouped(all, (s) => (s.parent && s.parent !== s.id && ids.has(s.parent) ? s.parent : ''));
+  const lines: ReturnType<typeof traceLines> = [], seen = new Set<string>();
+  const put = (steps: SpanStep[], depth: number) => {
+    const named = grouped(steps, (s) => s.name);
+    for (const s of steps) {
+      if (seen.has(s.id)) continue;
+      const same = named.get(s.name)!.filter((x) => !seen.has(x.id)), folded = same.length >= SAME, of = folded ? same : [s];
+      for (const x of of) seen.add(x.id);
+      const bad = of.find((x) => x.error);
+      lines.push({ step: `${'  '.repeat(depth)}${s.name}${folded ? ` ×${same.length}` : ''}`, at: s.start_ms - start, ms: of.reduce((n, x) => n + x.ms, 0), error: bad ? bad.message || 'failed' : null });
+      put(of.flatMap((x) => under.get(x.id) ?? []), depth + 1);
+    }
+  };
+  put(under.get('') ?? [], 0);
+  put(all, 0);   // steps that name each other as their parent hang from nothing
+  return lines;
+}
+const trace = defineCommand({
+  meta: { name: 'trace', description: 'Show one request step by step. Steps that ran again and again are one line; -o json has each.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, trace: { type: 'positional', required: true, description: 'Trace id, from `pt app traces`' } },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/apps/${args.id}/traces/${resourceIdSegment(args.trace, 'trace id')}`).catch(orNoTraces);
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    if (r.partial) note(ctx, paint.yellow('•') + ' partial: its first step has not arrived, these are the steps so far');
+    if (r.truncated) note(ctx, paint.yellow('•') + ` it has more steps than are shown: the first ${r.spans.length} are here`);
+    render(traceLines(r.spans), ctx.output, [
+      { key: 'step' }, { key: 'at', header: 'starts', get: (l) => took(l.at) }, { key: 'ms', header: 'took', get: (l) => took(l.ms) }, { key: 'error', get: (l) => l.error ?? '', color: () => paint.red },
+    ]);
+  }),
+});
+
 function lifecycle(name: string, verb: string, done: string) {
   return defineCommand({
     meta: { name, description: `${name[0].toUpperCase() + name.slice(1)} an app.` },
@@ -578,7 +662,7 @@ export const appCommand = defineCommand({
   subCommands: {
     list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    domain, rm, delete: rm,
+    domain, traces, trace, rm, delete: rm,
   },
 });
 

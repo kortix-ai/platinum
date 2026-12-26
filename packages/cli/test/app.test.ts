@@ -3,7 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:tes
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { sourceOf } from '../src/commands/app';
+import { sourceOf, traceLines } from '../src/commands/app';
 import { appVolumes, checkSettings, parseEnv, settingsOf } from '../src/commands/appSettings';
 import { exposedPort, isFolder, slugOf } from '../src/commands/appFolder';
 import { toTable } from '../src/output';
@@ -21,6 +21,12 @@ let broken: string[] = [];
 let stopped = false;
 let verify: 'missing' | 'timeout' | 'failing' | 'ok' = 'missing';
 const DNS = { txt: { type: 'TXT', host: '_platinum-verify.shop.dev', value: 'pt-verify=abc' }, cname: { type: 'CNAME', host: 'shop.dev', target: 'shop.apps.test' }, is_apex: true, apex_note: 'Use an ALIAS record at the root.' };
+const TRACES = [
+  { id: 'abc1', t: '2026-12-27T08:05:00.123Z', name: 'GET /orders/:id', route: 'GET /orders/:id', status: 503, ms: 2041.4, error: true, spans: 4, vm: 'sbx_1', release: 2, partial: false },
+  { id: 'abc2', t: '2026-12-27T08:05:01Z', name: null, route: null, status: null, ms: null, error: false, spans: 2, vm: 'sbx_1', release: 2, partial: true },
+];
+const step = (id: string, parent: string | null, name: string, at: number, ms: number, more = {}) => ({ id, parent, name, kind: 'internal', start_ms: 1_766_822_700_000 + at, ms, error: false, message: null, attributes: {}, events: [], ...more });
+let traced: Record<string, unknown> = {};
 let sentCmd = false; // the API says the release command of what was ended may have run
 
 beforeAll(() => {
@@ -33,6 +39,10 @@ beforeAll(() => {
     const d = { id: 'dpl_1', seq: 4, status: 'queued' }, ran = sentCmd ? { release_cmd_may_have_run: true } : {};
     if (broken.includes(`${req.method} ${u.pathname}`)) return Response.json({ error: 'it broke' }, { status: 400 });
     if (u.pathname === '/v1/apps' && req.method === 'GET') return Response.json(mine);
+    if (old && u.pathname.includes('/traces')) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
+    if (u.pathname.endsWith('/traces/gone')) return Response.json({ error: 'this trace is not kept', code: 'trace_not_found' }, { status: 404 });
+    if (u.pathname.includes('/traces/')) return Response.json({ id: 'abc1', partial: false, truncated: false, spans: [step('a', null, 'GET /orders/:id', 0, 2041.4, { error: true }), step('b', 'a', 'pool.acquire', 3.4, 2000, { error: true, message: 'no connection free' })], ...traced });
+    if (u.pathname.endsWith('/traces')) return Response.json({ traces: TRACES, older: 'c1', kept_since: null, capped: null, routes: ['GET /orders/:id'], ...traced });
     if (u.pathname.endsWith('/domains') && req.method === 'POST' && body?.hostname === 'full.dev') return Response.json({ error: 'an app can have at most 10 custom domains', code: 'domain_limit_exceeded', max: 10 }, { status: 429 });
     if (u.pathname.endsWith('/domains') && req.method === 'POST') return Response.json({ id: 'dom_1', hostname: body.hostname, status: 'pending', verified_at: null, dns_instructions: DNS }, { status: 201 });
     if (u.pathname.endsWith('/domains')) return Response.json([{ id: 'dom_1', hostname: 'shop.dev', status: 'active', verified_at: '2026-12-01T10:00:00Z' }]);
@@ -62,7 +72,7 @@ beforeAll(() => {
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; });
+beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; traced = {}; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -234,6 +244,43 @@ describe('pt app', () => {
     // One trailing dot is the DNS root and two are a mistake: the API reads both, so they reach it as typed.
     await pt('domain', 'add', 'app_1', 'example.com..');
     expect(last('POST').body).toEqual({ hostname: 'example.com..' });
+  });
+
+  test('traces asks for what the flags say and lists what came; a partial one says so; -o json is the whole answer', async () => {
+    const { out, err } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1');
+    expect(out).toMatch(/2026-12-27 08:05:00 +GET \/orders\/:id +503 +2\.04s +4 +abc1/);
+    expect(out).toMatch(/08:05:01 +- +partial +- +2 +abc2/);
+    expect(err).toContain('there are more');
+    const asked = () => Object.fromEntries(new URL(last('GET').path, 'http://x').searchParams);
+    const { since, ...rest } = asked();
+    expect(rest).toEqual({ sort: 'new', limit: '50' });
+    expect(Math.abs(Date.now() - 3_600_000 - Date.parse(since))).toBeLessThan(60_000);
+    expect(JSON.parse((await pt('traces', 'app_1', '--since', '7d', '--slow', '250ms', '--errors', '--route', 'GET /orders/:id')).out)).toMatchObject({ traces: TRACES, older: 'c1' });
+    expect(asked()).toMatchObject({ min_ms: '250', errors: 'true', route: 'GET /orders/:id', sort: 'slow' });
+    traced = { traces: [], older: null };
+    expect((await ptWith({ PLATINUM_OUTPUT: 'table' }, 'traces', 'app_1', '--errors')).err).toContain('no requests with traces in the last 1h match');
+  }, 30_000);
+
+  test('trace shows the steps under each other, what failed and what has not arrived', async () => {
+    const { out } = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'trace', 'app_1', 'abc1');
+    expect(out).toMatch(/GET \/orders\/:id +0ms +2\.04s +failed *\n {2}pool\.acquire +3\.4ms +2\.00s +no connection free/);
+    traced = { partial: true, truncated: true };
+    const part = await ptWith({ PLATINUM_OUTPUT: 'table' }, 'trace', 'app_1', 'abc1');
+    expect(part.err).toContain('its first step has not arrived'); expect(part.err).toContain('the first 2 are here');
+    const gone = await pt('trace', 'app_1', 'gone');
+    expect([gone.code, gone.err.includes('this trace is not kept')]).toEqual([1, true]);
+  }, 30_000);
+
+  test('traces refuses a time it cannot read before any call, and says when the server has none', async () => {
+    for (const flags of [['--since', 'yesterday'], ['--slow', '0s'], ['--slow', '5']]) expect([flags, (await pt('traces', 'app_1', ...flags)).err.includes('must be a time')]).toEqual([flags, true]);
+    expect(calls).toEqual([]);
+    old = true;
+    for (const args of [['traces', 'app_1'], ['trace', 'app_1', 'abc1']]) { const r = await pt(...args); expect([r.code, r.err.includes('this server has no traces for apps yet')]).toEqual([1, true]); }
+  }, 30_000);
+
+  test('steps that ran again and again are one line, and none is lost when its parent is', () => {
+    const lines = traceLines([step('r', null, 'root', 0, 100), ...[1, 2, 3].map((n) => step(`q${n}`, 'r', 'SELECT', n * 10, 5)), step('in', 'q2', 'parse', 21, 1), step('o', 'gone', 'orphan', 50, 1), step('x', 'y', 'x', 60, 1), step('y', 'x', 'y', 61, 1)]);
+    expect(lines.map((l) => [l.step, l.at, l.ms])).toEqual([['root', 0, 100], ['  SELECT ×3', 10, 15], ['    parse', 21, 1], ['orphan', 50, 1], ['x', 60, 1], ['  y', 61, 1]]);
   });
 
   test('domain verify says why it failed and what to add; once DNS is right it says so', async () => {

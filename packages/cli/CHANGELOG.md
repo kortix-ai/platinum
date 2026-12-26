@@ -9,6 +9,8 @@
   starts the sandbox and prints its private link.
 - `pt sandbox create --image REF` starts from an image instead of a template (the first create builds it), `--expose 8080`
   opens ports behind private links and prints them, and `--auto-stop 10m` stops it after that long idle.
+- `pt app traces ID [--since 1h] [--slow 1s] [--errors] [--route R]` lists the requests an app sent traces of, and
+  `pt app trace ID TRACE` shows one step by step.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed
