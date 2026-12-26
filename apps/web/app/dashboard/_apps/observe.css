@@ -11,7 +11,9 @@
 .ob-log-bar .ap-log-find { flex: 1 1 220px; max-width: none; }
 .ob-vm { height: 34px; min-width: 130px; }
 .ob-log-bar:last-child { border-bottom: 0; }
-.ob-count { display: flex; justify-content: space-between; gap: 12px; min-height: 29px; padding: 5px 12px; border-bottom: 1px solid var(--dx-line); font-size: 12px; line-height: 18px; color: var(--dx-muted); }
+.ob-count { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; min-height: 29px; padding: 5px 12px; border-bottom: 1px solid var(--dx-line); font-size: 12px; line-height: 18px; color: var(--dx-muted); }
+.ob-skipped { color: var(--dx-orange); }
+html.pt-boot-light .ob-skipped { color: #a14e00; }
 
 .ap-log-box.ob-box { --ob-time: 62px; padding: 6px 0; transition: opacity 150ms ease; }
 .ap-log-box.ob-box[data-empty] { height: auto; min-height: 0; }

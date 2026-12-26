@@ -44,6 +44,12 @@ export type LogPage = {
   keptSince: number | null;
   /** Over the daily limit only some lines are kept, from `since` on. `until` is null while that goes on. */
   capped: { since: number; until: number | null; bytes: number } | null;
+  /** Where to ask for what comes in after this. An older API has none. */
+  tail: string | null;
+  /** The oldest line's time, once lines before it were dropped from the page: reading back goes on from there. */
+  cutAt?: number;
+  /** Where the range it was asked for began: following on for hours moves it no further. */
+  from?: number;
 };
 
 const ms = (v: unknown): number | null => { const t = typeof v === 'string' ? Date.parse(v) : NaN; return Number.isNaN(t) ? null : t; };
@@ -57,19 +63,45 @@ export function logPage(raw: any): LogPage {
   return {
     lines: (Array.isArray(raw?.lines) ? raw.lines : []).map(logLine), older: raw?.older || null, searchedTo: ms(raw?.searched_to), keptSince: ms(raw?.kept_since),
     capped: since == null ? null : { since, until: until != null && until < Date.now() ? until : null, bytes: Number(raw.capped.bytes) || 0 },
+    tail: raw?.tail || null,
   };
 }
 /** The next page back, under what is shown. A line that came twice all the same is shown once; only a first page says
  *  what was left out. */
 export function withOlder(shown: LogPage, next: LogPage): LogPage {
   const have = new Set(shown.lines.map((l) => l.id));
-  return { ...next, capped: shown.capped, lines: [...shown.lines, ...next.lines.filter((l) => !have.has(l.id))] };
+  return { ...next, capped: shown.capped, tail: shown.tail, from: shown.from, lines: [...shown.lines, ...next.lines.filter((l) => !have.has(l.id))] };
 }
 
-/** The search's address. A `cursor` holds its own range, so what is shown does not slide while someone reads back. */
-export function searchPath(app: string, f: LogFilter, at: { span: Span | null; range: Range; now: number; limit?: number } | { cursor: string; limit?: number }): string {
+/** Lines the page holds at most while it follows an app. */
+export const LIVE_MAX = 2000;
+/** What came in since, from the oldest on: a question goes over the last seconds of the one before again. */
+export const newLines = (raw: any, shown: LogLine[]): LogLine[] => {
+  const have = new Set(shown.map((l) => l.id));
+  return (Array.isArray(raw?.lines) ? raw.lines : []).map(logLine).filter((l: LogLine) => !have.has(l.id)).reverse();
+};
+const latest = (lines: LogLine[]) => lines.sort((a, b) => b.t - a.t);
+/** The lines that wait to be shown, with those that came in since. `over`: there are more than the page holds, and the
+ *  oldest of them went. */
+export function withWaiting(waiting: LogLine[], more: LogLine[], max = LIVE_MAX): { fresh: LogLine[]; over: boolean } {
+  const all = latest([...more, ...waiting]);
+  return { fresh: all.slice(0, max), over: all.length > max };
+}
+/** The new lines on top, a late one where its time is. Past `max` the oldest go, to be read again from `cutAt` back
+ *  while that is in the range. */
+export function withNewer(shown: LogPage, fresh: LogLine[], max = LIVE_MAX): LogPage {
+  const lines = latest([...fresh, ...shown.lines]);
+  if (lines.length <= max) return { ...shown, lines };
+  const cutAt = lines[max - 1].t;
+  return { ...shown, lines: lines.slice(0, max), ...(cutAt > (shown.from ?? 0) ? { cutAt } : { cutAt: undefined, older: null }) };
+}
+
+/** The search's address. A `cursor` holds its own range, so what is shown does not slide while someone reads back; a
+ *  `tail` asks for what came in since. */
+export function searchPath(app: string, f: LogFilter, at: { span: Span | null; range: Range; now: number; limit?: number } | { cursor: string; limit?: number } | { tail: string; limit?: number }): string {
   const p = new URLSearchParams();
   if ('cursor' in at) p.set('cursor', at.cursor);
+  else if ('tail' in at) p.set('tail', at.tail);
   else {
     p.set('since', new Date(at.span ? at.span[0] : at.now - RANGES[at.range]).toISOString());
     if (at.span) p.set('until', new Date(at.span[1]).toISOString());
