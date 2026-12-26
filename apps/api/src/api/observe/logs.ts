@@ -9,7 +9,7 @@ import type { AppRow } from '../../apps/state';
 import { TooBroad, TooMany, query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
 import { type Live, AHEAD_MS, BEHIND_MS, LiveZ, begin, fromNow, next, sealLive } from './live';
-import { FILTERS, RANGE, asksForSecret, filterParams, rangeOf } from './logFilters';
+import { FILTERS, RANGE, SPAN_MAX, asksForSecret, filterParams, rangeOf } from './logFilters';
 import { cursorZ, isoOf, keptSince, nextDay, sealCursor } from './params';
 import { inTime, late, observe } from './read';
 
