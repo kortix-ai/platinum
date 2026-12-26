@@ -60,7 +60,7 @@ export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }
       {tab === 'overview' ? <Overview app={app} actions={actions} change={change} domains={domains} />
         : tab === 'deployments' ? <Deployments app={app} actions={actions} />
           : tab === 'logs' ? <RuntimeLogs app={app} actions={actions} />
-          : tab === 'observability' ? <ObservePage app={app} vmLog={<RuntimeLogs app={app} actions={actions} />} />
+          : tab === 'observability' ? <ObservePage app={app} only={route.tab === 'logs'} vmLog={<RuntimeLogs app={app} actions={actions} />} />
             : tab === 'variables' ? <Variables app={app} form={env} />
               : <Settings app={app} form={settings} change={change} />}
     </div>

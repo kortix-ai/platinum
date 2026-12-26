@@ -1,17 +1,35 @@
 'use client';
 
 // One of an app's numbers over time: a line, or several of the same measure. Pointing at it, or the arrow keys, reads
-// out that moment in place of the latest value. Charts that share `at` read out the same moment.
+// out that moment in place of the latest value. Charts that share `at` read out the same moment. With `onPick`, a drag
+// across it picks a time, and Enter the time from one sample to the next.
 
-import type { KeyboardEvent, PointerEvent } from 'react';
+import { useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import { fmtAt, type Span } from '@/lib/appObserve';
 
 /** One line. Where there are several, `label` names each, and a `look` keeps the others behind the one that matters. */
 export type Series<P> = { value: (p: P) => number | null; label?: string; look?: 'quiet' | 'dashed' };
 
-const W = 600, H = 100;
-const clock = (t: number) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+/** Something that happened: a release. */
+export type Mark = { t: number; label: string };
 
-export function Chart<P extends { t: number }>({ label, over, points, from, to, max, series, fmt, note, at, onAt }: {
+const W = 600, H = 100;
+
+/** From the newest on: what is on top of the one after it goes, and a label is written where it has room. */
+function placed(marks: Array<Mark & { at: number }>): Array<Mark & { at: number; left: boolean; said: boolean }> {
+  const out = [];
+  let line = 200, free = 100;
+  for (const m of [...marks].sort((a, b) => b.t - a.t)) {
+    if (line - m.at < 0.7) continue;
+    const left = m.at > 93, end = left ? m.at : m.at + 7, said = end <= free;
+    if (said) free = end - 7;
+    line = m.at;
+    out.push({ ...m, left, said });
+  }
+  return out;
+}
+
+export function Chart<P extends { t: number }>({ label, over, points, from, to, max, series, fmt, note, whole, marks = [], named, picked, onPick, at, onAt }: {
   label: string;
   /** The range in words, for a screen reader: `last hour`. */
   over: string;
@@ -20,6 +38,12 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
   fmt: (v: number) => string;
   /** Said after the value: `of 1 GiB`. */
   note?: (p: P) => string;
+  /** Read out in place of the latest sample: what the whole range comes to, for each line it is known of. */
+  whole?: { values: Array<number | null>; note?: string };
+  /** `named` writes their labels too. */
+  marks?: Mark[]; named?: boolean;
+  /** The time picked, here or elsewhere on the page. */
+  picked?: Span | null; onPick?: (s: Span) => void;
   /** The moment read out; null is the latest. */
   at: number | null; onAt: (t: number | null) => void;
 }) {
@@ -33,29 +57,45 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
     for (const p of seen) {
       const v = value(p);
       if (v == null) { prev = null; continue; }
-      d += `${!prev || p.t - prev.t > gap ? 'M' : 'L'}${x(p.t).toFixed(1)} ${y(v).toFixed(1)}`;
+      // `h0`: a sample with none beside it is a dot, where a line would not show.
+      const starts = !prev || p.t - prev.t > gap;
+      d += `${starts ? 'M' : 'L'}${x(p.t).toFixed(1)} ${y(v).toFixed(1)}${starts ? 'h0' : ''}`;
       prev = p;
     }
     return d;
   };
   const nearest = (t: number) => seen.reduce((best, p, k) => (Math.abs(p.t - t) < Math.abs(seen[best].t - t) ? k : best), 0);
   const i = at == null ? last : nearest(at), cur = seen[i] as P | undefined;
-  const values = cur ? series.map((s) => s.value(cur)) : [], sampled = values.some((v) => v != null);
-  const after = cur && sampled ? note?.(cur) : '';
-  const when = at != null && cur ? clock(cur.t) : 'Now';
+  const all = at == null ? whole : undefined, clock = (t: number) => fmtAt(t, to);
+  const values = all ? all.values : cur ? series.map((s) => s.value(cur)) : [], sampled = values.some((v) => v != null);
+  const after = !sampled ? '' : all ? all.note : cur && note?.(cur);
+  const when = at != null && cur ? clock(cur.t) : all ? '' : 'Now';
   const said = sampled ? series.map((s, k) => `${s.label ? `${s.label} ` : ''}${values[k] == null ? 'no sample' : fmt(values[k])}`).join(', ') + (after ? ` ${after}` : '') : 'no sample';
   const peak = Math.max(0, ...seen.flatMap((p) => series.map((s) => s.value(p) ?? 0)));
 
-  const move = (e: PointerEvent<HTMLDivElement>) => {
+  const [drawn, setDrawn] = useState<Span | null>(null), start = useRef<{ t: number; x: number }>(null);
+  const time = (e: PointerEvent<HTMLDivElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
-    if (seen.length) onAt(seen[nearest(from + ((e.clientX - r.left) / r.width) * (to - from))].t);
+    return Math.round(Math.min(to, Math.max(from, from + ((e.clientX - r.left) / r.width) * (to - from))));
   };
+  const move = (e: PointerEvent<HTMLDivElement>) => {
+    const t = time(e), a = start.current;
+    if (seen.length) onAt(seen[nearest(t)].t);
+    if (a) setDrawn(Math.abs(e.clientX - a.x) > 6 ? [Math.min(a.t, t), Math.max(a.t, t)] : null);
+  };
+  // A finger that moves over it is reading it, or scrolling the page: only a mouse or a pen picks.
+  const down = (e: PointerEvent<HTMLDivElement>) => {
+    if (onPick && e.pointerType !== 'touch' && !e.button) { start.current = { t: time(e), x: e.clientX }; e.currentTarget.setPointerCapture?.(e.pointerId); }
+    move(e);
+  };
+  const done = (pick: boolean) => { if (pick && drawn) onPick?.(drawn); start.current = null; setDrawn(null); };
   const key = (e: KeyboardEvent) => {
     const next = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: last }[e.key];
     if (e.key === 'Escape') onAt(null);
+    else if (e.key === 'Enter' && onPick && at != null && cur) onPick([cur.t, (seen[i + 1]?.t ?? to) - 1]);
     else if (next != null && seen.length) { e.preventDefault(); onAt(seen[Math.min(last, Math.max(0, next))].t); }
   };
-  const left = cur ? `${(x(cur.t) / W) * 100}%` : 0;
+  const left = cur ? `${(x(cur.t) / W) * 100}%` : 0, shown = drawn ?? picked, pct = (t: number) => (Math.min(W, Math.max(0, x(t))) / W) * 100;
   return (
     <figure className="ap-chart">
       <figcaption>
@@ -63,17 +103,21 @@ export function Chart<P extends { t: number }>({ label, over, points, from, to, 
         {!sampled ? <span className="ap-chart-v">No sample</span> : series.map((s, k) => (
           <span key={k} className="ap-chart-v tabular-nums">
             {s.label && <><i className="ap-chart-key" data-look={s.look} aria-hidden /><small>{s.label} </small></>}
-            {values[k] == null ? 'No sample' : fmt(values[k])}{k === series.length - 1 && after && <small> {after}</small>}
+            {values[k] != null ? fmt(values[k]) : all ? '' : 'No sample'}{k === series.length - 1 && after && <small> {after}</small>}
           </span>
         ))}
         <span className="ap-chart-t tabular-nums">{when}</span>
       </figcaption>
       {/* A slider over the samples, so a screen reader says each one it is moved to. */}
       <div className="ap-plot" tabIndex={0} role="slider" aria-label={`${label}, ${over}, peak ${fmt(peak)}`}
-        aria-valuemin={0} aria-valuemax={Math.max(0, last)} aria-valuenow={Math.max(0, i)} aria-valuetext={cur ? `${said} at ${clock(cur.t)}` : said}
-        onPointerMove={move} onPointerDown={move} onPointerLeave={(e) => { if (e.pointerType !== 'touch') onAt(null); }} onBlur={() => onAt(null)} onKeyDown={key}>
+        aria-valuemin={0} aria-valuemax={Math.max(0, last)} aria-valuenow={Math.max(0, i)} aria-valuetext={all ? `${said}, ${over}` : cur ? `${said} at ${clock(cur.t)}` : said}
+        onPointerMove={move} onPointerDown={down} onPointerUp={() => done(true)} onPointerCancel={() => done(false)} onPointerLeave={(e) => { if (e.pointerType !== 'touch') onAt(null); }} onBlur={() => onAt(null)} onKeyDown={key}>
+        {shown && shown[1] > from && shown[0] < to && <span className="ap-picked" style={{ left: `${pct(shown[0])}%`, width: `${pct(shown[1]) - pct(shown[0])}%` }} />}
+        {placed(marks.filter((m) => m.t >= from && m.t <= to).map((m) => ({ ...m, at: pct(m.t) }))).map((m) => (
+          <span key={m.t} className="ap-mark tabular-nums" data-left={m.left || undefined} style={{ left: `${m.at}%` }} aria-hidden>{named && m.said && m.label}</span>
+        ))}
         <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden>
-          {series.map((s, k) => <path key={k} d={line(s.value)} data-look={s.look} fill="none" stroke="currentColor" strokeWidth={1.5} vectorEffect="non-scaling-stroke" />)}
+          {series.map((s, k) => <path key={k} d={line(s.value)} data-look={s.look} fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="square" vectorEffect="non-scaling-stroke" />)}
         </svg>
         {at != null && sampled && <span className="ap-cross" style={{ left }} />}
         {at != null && values.map((v, k) => v != null && <span key={k} className="ap-dot" data-look={series[k].look} style={{ left, top: `${(y(v) / H) * 100}%` }} />)}
