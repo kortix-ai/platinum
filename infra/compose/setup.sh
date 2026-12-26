@@ -203,6 +203,17 @@ if [ "$SET_CONSOLE" = 1 ]; then
   env_set PT_CONSOLE_DOMAIN "$CONSOLE_DOMAIN"
   case "$CONSOLE_DOMAIN" in http://*) set_if_absent PT_PUBLIC_APP_ORIGIN "$CONSOLE_DOMAIN" ;; esac
 fi
+if [ "$SET_SBX" = 1 ]; then
+  SBX_DOMAIN="${SBX_DOMAIN#https://}"; SBX_DOMAIN="${SBX_DOMAIN%/}"
+  # http://<name>: previews over plain HTTP, for a private network without TLS.
+  case "$SBX_DOMAIN" in
+    http://*) SBX_DOMAIN="${SBX_DOMAIN#http://}"
+      env_set PT_SBX_HTTP_SITE "http://*.$SBX_DOMAIN"; env_set PT_SBX_PUBLIC_PORT 80 ;;
+    *) if [ -n "$(env_get PT_SBX_HTTP_SITE)" ]; then env_del PT_SBX_HTTP_SITE; env_del PT_SBX_PUBLIC_PORT; fi ;;
+  esac
+  env_set PT_SBX_DOMAIN "$SBX_DOMAIN"
+fi
+[ "$SET_CONSOLE" = 0 ] || env_set PT_CONSOLE_DOMAIN "$CONSOLE_DOMAIN"
 if [ -n "$EMAIL" ]; then
   # Let's Encrypt refuses contact addresses on reserved domains: leave it unset.
   case "$(echo "${EMAIL#*@}" | tr '[:upper:]' '[:lower:]')" in

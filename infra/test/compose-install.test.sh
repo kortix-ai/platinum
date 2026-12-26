@@ -170,6 +170,13 @@ PI="$T/privip"; mkdir -p "$PI"; cp "$HERE/compose/setup.sh" "$HERE/compose/docke
 priv() { rm -f "$PI/.env"; ( ip() { echo "1.1.1.1 via 10.0.2.2 dev ens3 src 10.0.2.15 uid 0"; }; export -f ip; bash "$PI/setup.sh" --version edge "$@" </dev/null >/dev/null 2>&1 ); envv PT_PRIVATE_IP "$PI/.env"; }
 [ "$(priv --domain http://10.77.0.1)" = 10.77.0.1 ] && pass "an address in --domain is the private address, not the default route's" || fail "got $(priv --domain http://10.77.0.1)"
 [ "$(priv --domain api.corp.test)|$(priv --domain http://203.0.113.9)|$(priv --domain http://10.77.0.1 --private-ip 10.9.9.9)" = "10.0.2.15|10.0.2.15|10.9.9.9" ] && pass "a name or a public address falls back to the default route; --private-ip wins" || fail "fallback"
+# ── Previews on plain HTTP ───────────────────────────────────────────────
+HP="$T/httpprev"; mkdir -p "$HP"; cp "$HERE/compose/setup.sh" "$HERE/compose/docker-compose.yml" "$HP/"
+sbx() { bash "$HP/setup.sh" --version edge --domain http://10.0.0.5 --private-ip 10.0.0.5 --sbx-domain "$1" </dev/null >"$T/sbx.out" 2>&1 || cat "$T/sbx.out"; printf '%s|%s|%s' "$(envv PT_SBX_DOMAIN "$HP/.env")" "$(envv PT_SBX_PUBLIC_PORT "$HP/.env")" "$(envv PT_SBX_HTTP_SITE "$HP/.env")"; }
+GOT=$(sbx http://10.0.0.5.nip.io)
+[ "$GOT" = "10.0.0.5.nip.io|80|http://*.10.0.0.5.nip.io" ] && pass "an http:// preview domain turns on the plain-HTTP site" || fail "got $GOT"
+GOT=$(sbx sbx.corp.test)
+[ "$GOT" = "sbx.corp.test||" ] && pass "moving previews to a real domain turns it off" || fail "got $GOT"
 
 # ── Refusals ──────────────────────────────────────────────────────────────
 OUT=$(PATH="$BIN:$PATH" bash "$HERE/compose/install.sh" --dir "$T/fresh" --yes --domain api.test.example </dev/null 2>&1); RC=$?
