@@ -9,7 +9,7 @@
 import { decryptJson } from '../secrets';
 import { cfgString, K } from '../config';
 import { configuredPublicApiUrl } from '../publicUrl';
-import { appJwt, callGitHub as callGitHubAs, exchangeOAuthCode as exchangeCodeAs, userHasInstallation as userHasInstallationAs } from '../github/client';
+import { GitHubError, appJwt, callGitHub as callGitHubAs, exchangeOAuthCode as exchangeCodeAs, userHasInstallation as userHasInstallationAs } from '../github/client';
 import type { gitConnections } from './schema';
 
 type Conn = typeof gitConnections.$inferSelect;
@@ -46,6 +46,109 @@ export async function mintInstallationToken(installationId: number): Promise<str
   });
   tokenCache.set(installationId, { token: r.token, exp: new Date(r.expires_at).getTime() });
   return r.token;
+}
+
+// ── one repository, for one purpose ─────────────────────────────────────────
+
+/** A repository the App was given: its number at GitHub, which a rename does not change, and the installation it came with. */
+export type AppRepo = { repositoryId: number; installationId: number };
+/** What a token may do to its one repository, by what it is for. */
+const PURPOSES = { clone: { contents: 'read' }, status: { statuses: 'write' }, comment: { pull_requests: 'write' } } as const;
+export type RepoPurpose = keyof typeof PURPOSES;
+
+/** GitHub wants no more of an installation before `until`. No other GitHubError passes by waiting: not a missing permission. */
+export class GitHubWait extends GitHubError {
+  constructor(readonly until: number) { super(429, 'GitHub wants no more requests for this connection yet'); }
+}
+
+/** What GitHub asks of a client: a second between two writes, and a minute, then longer, after a refusal that gives no time. */
+const WRITE_EVERY_MS = 1_000, WAIT_MS = 60_000;
+/** Installations and tokens remembered at most. */
+const MAX_KEPT = 1_000;
+
+/** Kept per installation, as GitHub counts: when its next write may go, until when it is to wait, and how often in a row it was told so. */
+type Pace = { writeAt: number; waitUntil: number; told: number };
+const paces = new Map<number, Pace>();
+function paceOf(installationId: number): Pace {
+  let p = paces.get(installationId);
+  if (!p) {
+    const now = Date.now();
+    if (paces.size >= MAX_KEPT) for (const [id, q] of paces) if (q.writeAt <= now && q.waitUntil <= now) paces.delete(id);
+    paces.set(installationId, p = { writeAt: 0, waitUntil: 0, told: 0 });
+  }
+  return p;
+}
+
+/** Whether GitHub refused because of how much it was asked. A 403 is also how it refuses what the App may not do. */
+const tooMuch = (e: unknown, h?: Headers): boolean => e instanceof GitHubError && (e.status === 429
+  || (e.status === 403 && (!!h?.get('retry-after') || h?.get('x-ratelimit-remaining') === '0' || /rate limit/i.test(e.message))));
+function waitMs(told: number, h?: Headers): number {
+  const after = Number(h?.get('retry-after')), reset = Number(h?.get('x-ratelimit-reset'));
+  if (after > 0) return after * 1000;
+  if (h?.get('x-ratelimit-remaining') === '0' && reset > 0) return Math.max(WRITE_EVERY_MS, reset * 1000 - Date.now());
+  return WAIT_MS * 2 ** Math.min(told - 1, 6);
+}
+
+/** One request for an installation, unless GitHub wants it to wait. */
+async function ask(installationId: number, path: string, token: string, opts: { method?: string; body?: unknown; signal?: AbortSignal }): Promise<any> {
+  const p = paceOf(installationId);
+  if (p.waitUntil > Date.now()) throw new GitHubWait(p.waitUntil);
+  let h: Headers | undefined;
+  try {
+    const r = await callGitHub(path, token, { ...opts, onResponse: (x) => { h = x; } });
+    p.told = 0;
+    return r;
+  } catch (e) {
+    if (!tooMuch(e, h)) throw e;
+    // Requests sent together are refused together: told once.
+    if (p.waitUntil <= Date.now()) p.told++;
+    p.waitUntil = Math.max(p.waitUntil, Date.now() + waitMs(p.told, h));
+    throw new GitHubWait(p.waitUntil);
+  }
+}
+
+type RepoToken = { until: number; token: Promise<string> };
+const repoTokens = new Map<string, RepoToken>();
+const tokenKey = (r: AppRepo, purpose: RepoPurpose) => `${r.repositoryId}:${r.installationId}:${purpose}`;
+
+/** A token for `purpose` in this repository, and for nothing else anywhere. Reused until 5 minutes before its hour is over. */
+export async function repoToken(repo: AppRepo, purpose: RepoPurpose): Promise<string> {
+  const key = tokenKey(repo, purpose), hit = repoTokens.get(key);
+  if (hit && hit.until > Date.now()) return hit.token;
+  const made = ask(repo.installationId, `/app/installations/${repo.installationId}/access_tokens`, githubAppJwt(), {
+    method: 'POST', body: { repository_ids: [repo.repositoryId], permissions: PURPOSES[purpose] },
+  });
+  // Whoever asks while GitHub makes it gets the same one.
+  const mine: RepoToken = { until: Date.now() + WAIT_MS, token: made.then((r) => {
+    if (typeof r?.token !== 'string') throw new GitHubError(502, "GitHub's answer has no token");
+    mine.until = new Date(r.expires_at).getTime() - 5 * 60_000;
+    return r.token;
+  }) };
+  mine.token.catch(() => { if (repoTokens.get(key) === mine) repoTokens.delete(key); });
+  repoTokens.delete(key);
+  repoTokens.set(key, mine);
+  if (repoTokens.size > MAX_KEPT) repoTokens.delete(repoTokens.keys().next().value!);
+  return mine.token;
+}
+
+/**
+ * Ask GitHub about a repository, or write to it, for one purpose. `path` is what follows the repository's own address.
+ * All that is asked for one installation keeps one pace: a write waits here until a second after the one before it, and
+ * once GitHub says it was too much, nothing is sent until the time it gave, and each call throws GitHubWait.
+ */
+export async function callRepo(repo: AppRepo, purpose: RepoPurpose, path: string, opts: { method?: string; body?: unknown; signal?: AbortSignal } = {}): Promise<any> {
+  const token = await repoToken(repo, purpose);
+  if ((opts.method ?? 'GET') !== 'GET') {
+    const p = paceOf(repo.installationId), now = Date.now(), at = Math.max(now, p.writeAt);
+    p.writeAt = at + WRITE_EVERY_MS;
+    if (at > now) await Bun.sleep(at - now);
+  }
+  try { return await ask(repo.installationId, `/repositories/${repo.repositoryId}/${path}`, token, opts); }
+  catch (e) {
+    // Revoked since: the App was suspended or taken away. The next call asks for another.
+    if (e instanceof GitHubError && e.status === 401) repoTokens.delete(tokenKey(repo, purpose));
+    throw e;
+  }
 }
 
 // installation_id → the GitHub account (login) it belongs to.
