@@ -1,0 +1,167 @@
+// When an app's alerts fire and end: the real deploys, health checks and
+// evaluator over a real Postgres (apps/testRig.ts), at times the test chooses.
+// Run: bun test src/apps/alerts.int.test.ts
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { DB_READY, dbTest, intPg } from '../test/integration';
+import { Rig } from './testRig';
+
+setDefaultTimeout(60_000);
+const pg = intPg(4);
+const rig = new Rig(pg);
+let monitor: typeof import('./monitor');
+let alerts: typeof import('./alerts');
+const S = 1000, MIN = 60 * S;
+const at = (ms: number) => new Date(Date.now() + ms);
+
+beforeAll(async () => {
+  if (DB_READY) await rig.up(); // before the modules that read where the edge is
+  monitor = await import('./monitor'); alerts = await import('./alerts');
+  if (!DB_READY) return;
+  const { TUNING } = await import('./worker');
+  Object.assign(TUNING, { pollMs: 60, drainMs: 0, healthMaxMs: 1500, leaseMs: 3000 });
+  await pg`DELETE FROM region_state WHERE key LIKE 'app_alerts:%'`;
+  await alerts.alertsPass(); // every app of these tests is made after the first look
+});
+afterEach(() => { rig.answers.clear(); monitor.__setMonitorPlatformForTests(null); });
+afterAll(async () => { if (DB_READY) { await rig.down(); await pg`DELETE FROM region_state WHERE key LIKE 'app_alerts:%'`; } await pg.end(); });
+
+const live = async (release: string, extra = {}) => { const a = await rig.create('web:1', release, extra); const d = await rig.ended(a.d); expect(d.status).toBe('live'); await rig.settled(a.id); return a; };
+const remove = async (id: string) => { await rig.call('DELETE', `/${id}`); await rig.settled(id); };
+const events = (id: string) => pg`SELECT id, kind, ref, detail, fired_at, resolved_at, resolution FROM app_alert_events WHERE app_id = ${id} ORDER BY fired_at`;
+/** The checks, then the evaluator, as both are at `ms` from now. */
+const look = async (ms: number) => { await monitor.monitorPass(at(ms)); await alerts.alertsPass(at(ms)); };
+const every30s = async (from: number, to: number) => { for (let t = from; t <= to; t += 30 * S) await look(t); };
+
+describe('the app is down', () => {
+  dbTest('an app that crashes over and over: told of once, after two minutes, and over once it has answered for one', async () => {
+    const a = await live('crash');
+    await look(0);
+    rig.answers.set('crash', { down: true });
+    await every30s(30 * S, 2 * MIN);
+    expect(await events(a.id)).toHaveLength(0);
+    // The monitor restarts it meanwhile, and it fails again: one outage, not two.
+    await every30s(2 * MIN + 30 * S, 6 * MIN);
+    const [e, ...more] = await events(a.id);
+    expect([e!.kind, e!.ref, e!.resolved_at, more]).toEqual(['app_down', null, null, []]);
+    expect(e!.detail).toBeString();
+    expect((await rig.call('GET', `/${a.id}/alerts`)).body.alerts[0]).toMatchObject({ kind: 'app_down', state: 'firing' });
+
+    rig.answers.clear();
+    await rig.until('the VM to run', async () => { await look(40 * MIN); return (await rig.call('GET', `/${a.id}`)).body.health === 'healthy'; });
+    expect((await events(a.id))[0]!.resolved_at).toBeNull();
+    // It looked well once and is not any more: that is no recovery.
+    rig.answers.set('crash', { status: 500 });
+    await look(41 * MIN + 10 * S);
+    expect((await events(a.id))[0]!.resolved_at).toBeNull();
+    rig.answers.clear();
+    await every30s(42 * MIN, 43 * MIN);
+    expect(await events(a.id)).toMatchObject([{ id: e!.id, resolution: 'recovered' }]);
+    expect((await rig.call('GET', `/${a.id}/alerts`)).body.alerts[0]).toMatchObject({ kind: 'app_down', state: 'ok' });
+    await remove(a.id);
+    expect(await events(a.id)).toHaveLength(0);
+  });
+
+  dbTest('a host that cannot be reached counts, and two processes that look at once make one alert', async () => {
+    const a = await live('dark');
+    await look(0);
+    monitor.__setMonitorPlatformForTests({ probe: async () => ({ kind: 'unreachable', detail: 'the host does not answer' }) as any });
+    await look(MIN);
+    await monitor.monitorPass(at(3 * MIN + S));
+    const again = './alerts?another-process', other: typeof alerts = await import(again);
+    await Promise.all([alerts, other].map((m) => m.alertsPass(at(3 * MIN + S))));
+    expect(await events(a.id)).toMatchObject([{ kind: 'app_down', detail: 'the host does not answer', resolved_at: null }]);
+    await remove(a.id);
+  });
+
+  dbTest('old checks say nothing: neither that it is down, nor that it is up again', async () => {
+    const a = await live('stale');
+    await look(0);
+    rig.answers.set('stale', { status: 500 });
+    await look(30 * S);
+    // The checks have stopped. Whoever leads next goes on from what was written.
+    await alerts.alertsPass(at(10 * MIN));
+    expect(await events(a.id)).toHaveLength(0);
+    await look(11 * MIN);
+    expect(await events(a.id)).toHaveLength(1);
+    rig.answers.clear();
+    await pg`UPDATE app_runtime SET health = 'healthy', healthy_since = ${at(11 * MIN)}, unhealthy_since = NULL WHERE app_id = ${a.id}`;
+    await alerts.alertsPass(at(20 * MIN));
+    expect((await events(a.id))[0]!.resolved_at).toBeNull();
+    await remove(a.id);
+  });
+
+  dbTest('stopped, switched off or asleep, it is not down: what was told of ends without a word, and nothing new starts', async () => {
+    const down = async (name: string, extra = {}) => { const a = await live(name, extra); await look(0); rig.answers.set(name, { status: 500 }); await every30s(30 * S, 3 * MIN); expect(await events(a.id)).toHaveLength(1); return a; };
+    const a = await down('stopped');
+    await rig.call('POST', `/${a.id}/stop`);
+    await every30s(4 * MIN, 8 * MIN);
+    expect(await events(a.id)).toMatchObject([{ resolution: 'stopped' }]);
+
+    const b = await down('silenced');
+    await rig.call('PUT', `/${b.id}/alerts/app_down`, { on: false });
+    await every30s(4 * MIN, 8 * MIN);
+    expect(await events(b.id)).toMatchObject([{ resolution: 'off' }]);
+    // On again, two whole minutes are counted from then.
+    await rig.call('PUT', `/${b.id}/alerts/app_down`, { on: true });
+    await look(8 * MIN + 30 * S); await look(9 * MIN);
+    expect(await events(b.id)).toHaveLength(1);
+
+    const c = await live('sleeper', { sleep_after_minutes: 5 });
+    await look(0);
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${(await rig.app(c.id)).current_sandbox_id}`;
+    await every30s(30 * S, 8 * MIN);
+    expect(await events(c.id)).toHaveLength(0);
+    for (const x of [a, b, c]) await remove(x.id);
+  });
+
+  dbTest('the first time it looks, an app that is down already is left alone, until it has been well', async () => {
+    const a = await live('old');
+    await pg`DELETE FROM region_state WHERE key LIKE 'app_alerts:%'`;
+    await pg`DELETE FROM app_alert_state`;
+    rig.answers.set('old', { status: 500 });
+    await every30s(30 * S, 6 * MIN);
+    expect(await events(a.id)).toHaveLength(0);
+    rig.answers.clear();
+    await rig.until('the VM to run', async () => { await look(40 * MIN); return (await rig.call('GET', `/${a.id}`)).body.health === 'healthy'; });
+    rig.answers.set('old', { status: 500 });
+    await every30s(41 * MIN, 44 * MIN);
+    expect(await events(a.id)).toHaveLength(1);
+    await remove(a.id);
+  });
+});
+
+dbTest('kept: the newest 200 of an app and 30 days, never an outage that goes on or an alert not told of yet', async () => {
+  const a = await live('kept');
+  const day = 24 * 60 * MIN, name = (id: string) => `${id}_${a.id}`;
+  const put = (id: string, ago: number, notifyAt: Date | null = null) => pg`INSERT INTO app_alert_events (id, app_id, org_id, kind, ref, fired_at, notify_at)
+    VALUES (${name(id)}, ${a.id}, ${rig.org}, 'deploy_failed', ${name(id)}, ${at(-ago)}, ${notifyAt})`;
+  const ids = async () => (await events(a.id)).map((e) => (e.id as string).split('_')[0]!);
+  await put('old', 31 * day); await put('owed', 33 * day, new Date()); await put('new', day);
+  await pg`INSERT INTO app_alert_events (id, app_id, org_id, kind, fired_at) VALUES (${name('open')}, ${a.id}, ${rig.org}, 'app_down', ${at(-32 * day)})`;
+  await alerts.pruneAlerts();
+  expect(await ids()).toEqual(['owed', 'open', 'new']);
+
+  await pg`DELETE FROM app_alert_events WHERE id = ${name('open')}`;
+  for (let i = 0; i < 205; i++) await put(`n${i}`, 2 * day + i * MIN);
+  await look(0);
+  rig.answers.set('kept', { status: 500 });
+  await every30s(30 * S, 3 * MIN);
+  const left = await ids();
+  expect([left.length, left.includes('owed'), left.includes('n197'), left.includes('n198')]).toEqual([201, true, true, false]);
+  await remove(a.id);
+});
+
+test('one VM that answers is enough, one bad answer is not a VM that does, and an owner\'s restart has more time', () => {
+  const now = new Date(), ago = (ms: number) => new Date(now.getTime() - ms);
+  const vm = (x = {}) => ({ health: 'healthy', healthySince: ago(5 * MIN), unhealthySince: null, checkedAt: ago(5 * S), restart: null, restarts: 0, detail: null, ...x }) as any;
+  const sick = vm({ health: 'unhealthy', healthySince: null, unhealthySince: ago(MIN), detail: '/ answered 500' });
+  const up = (vms: any[], sleeps = false, looked: Date | null = now) => alerts.upOf(vms, sleeps, looked, now);
+  expect(up([sick, vm()])).toEqual({ is: 'up', since: ago(5 * MIN) });
+  expect(up([vm({ healthySince: null, unhealthySince: ago(S), detail: 'x' })])).toMatchObject({ is: 'down', restarting: false });
+  expect(up([sick, vm({ checkedAt: ago(2 * MIN) })]).is).toBe('unknown');
+  expect(up([vm({ health: 'unknown', restart: 'cold', checkedAt: ago(9 * MIN) })])).toMatchObject({ is: 'down', restarting: true });
+  expect(up([vm({ health: 'unknown', restart: 'start', restarts: 2 })])).toEqual({ is: 'down', restarting: false, detail: 'it was restarted, and has not answered since' });
+  expect(up([vm({ health: 'sleeping', checkedAt: ago(9 * MIN) }), sick], true).is).toBe('asleep');
+  expect(up([])).toMatchObject({ is: 'down', detail: 'no VM serves it' });
+  expect(up([], false, null).is).toBe('unknown');
+});

@@ -454,7 +454,9 @@ async function due(): Promise<AppRow[]> {
   ));
 }
 
-let passing = false;
+let passing = false, passedAt: Date | null = null;
+/** When this process last looked at every app: null, never. */
+export const lastPassAt = (): Date | null => passedAt;
 export async function monitorPass(now = new Date()): Promise<void> {
   if (passing) return;
   passing = true;
@@ -467,6 +469,7 @@ export async function monitorPass(now = new Date()): Promise<void> {
         catch (e: any) { console.warn(`[apps] health of ${a.id}: ${e?.message ?? e}`); }
       }
     }));
+    passedAt = now;
   } finally { passing = false; }
 }
 
