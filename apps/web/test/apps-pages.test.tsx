@@ -395,11 +395,11 @@ test('a static site\'s pages show nothing that needs a VM, and offer to roll it 
     });
     return out;
   };
-  assert.deepEqual(await seen(app), { tabs: ['Overview', 'Deployments', 'Settings'], facts: ['Source', 'Region'], charts: false, back: true });
+  assert.deepEqual(await seen(app), { tabs: ['Overview', 'Deployments', 'Alerts', 'Settings'], facts: ['Source', 'Region'], charts: false, back: true });
   assert.ok(!asked.some((p) => /logs|metrics/.test(p)), 'asked for neither a log nor metrics');
   // Its files are deployed next, but an image still serves it: that one has a VM.
   const image = { ...app, deployments: [{ ...app.deployments![0], source: APP.source }] };
-  assert.deepEqual((await seen(image)).tabs, ['Overview', 'Deployments', 'Logs', 'Variables', 'Settings']);
+  assert.deepEqual((await seen(image)).tabs, ['Overview', 'Deployments', 'Logs', 'Alerts', 'Variables', 'Settings']);
 });
 
 test('an app the GitHub App is set up for is not asked for a webhook, and can still add one; any other is asked', async () => {
@@ -413,4 +413,80 @@ test('an app the GitHub App is set up for is not asked for a webhook, and can st
       assert.match(node.textContent, /Payload URL/);
     });
   }
+});
+
+const DOWN = { kind: 'app_down', on: true, is_default: true, threshold: null, for_minutes: 2, email: true, webhook: true, state: 'ok', since: null, value: null };
+const ERRORS = { kind: 'error_rate', on: false, is_default: true, threshold: 5, unit: 'percent', for_minutes: 5, email: true, webhook: false, state: 'off', since: null, value: null };
+const switches = (node: any) => [...node.querySelectorAll('[role="switch"]')].map((s: any) => `${s.getAttribute('aria-label')}: ${s.getAttribute('aria-checked')}`);
+
+test('alerts: the switch turns one on, an edit sends only what changed, and Reset puts the default back', async () => {
+  let rows: any[] = [DOWN, ERRORS]; const sent: any[] = [];
+  const put = async (p: string, body: string, o: any) => {
+    assert.equal(o.headers['content-type'], 'application/json');
+    const kind = p.split('/').pop(), now = { ...rows.find((r) => r.kind === kind), ...JSON.parse(body), is_default: false };
+    sent.push([p, JSON.parse(body)]); rows = rows.map((r) => (r.kind === kind ? now : r));
+    return now;
+  };
+  const del = async (p: string) => { sent.push([p, null]); rows = [DOWN, ERRORS]; return ERRORS; };
+  const at = '/v1/apps/app_1/alerts/error_rate';
+  await mount({ get: reads(() => APP, (p) => (p === '/v1/apps/app_1/alerts' ? { alerts: rows, events: [], channels: { email: true, webhook: true } } : undefined)), put, del }, page('alerts'), async ({ node, press, field, type, settle, text }) => {
+    await settle();
+    assert.deepEqual(switches(node), ['App down for 2 min: true', 'Error rate above 5% for 5 min: false']);
+    assert.match(text(), /No alert has gone off\./);
+    await act(async () => node.querySelectorAll('[role="switch"]')[1].click());
+    assert.deepEqual(sent, [[at, { on: true }]]);
+    await press(/^Edit Error rate/); await type('Above', '500'); await press(/^Save$/);
+    assert.equal(sent.length, 1); assert.match(text(), /Enter a number from 1 to 100\./);
+    await type('Above', '12'); await press(/^Save$/); await settle();
+    assert.deepEqual(sent[1], [at, { threshold: 12 }]);
+    assert.deepEqual(switches(node)[1], 'Error rate above 12% for 5 min: true');
+    assert.throws(() => field('Above'), /no field/, 'the form closed');
+    await press(/^Edit Error rate/); await press(/^Reset to default$/); await settle();
+    assert.deepEqual(sent[2], [at, null]);
+    assert.deepEqual(switches(node)[1], 'Error rate above 5% for 5 min: false');
+    // An alert with no number has none to edit, and one that is as it came has nothing to reset.
+    await press(/^Edit App down/);
+    assert.throws(() => field('Above'), /no field/);
+    await assert.rejects(press(/^Reset to default$/), /no button/);
+  });
+});
+
+test('a refused alert change says why and leaves the switch as it was', async () => {
+  await mount({ get: reads(() => APP, (p) => (p.endsWith('/alerts') ? { alerts: [DOWN], events: [] } : undefined)), put: async () => { throw { body: { error: 'not yours to change' } }; } }, page('alerts'), async ({ node, settle, toasts }) => {
+    await settle();
+    await act(async () => node.querySelector('[role="switch"]').click()); await settle();
+    assert.deepEqual(switches(node), ['App down for 2 min: true']);
+    assert.deepEqual(toasts, ['error: not yours to change']);
+  });
+});
+
+test('an alert that is on says so with its number, and its history leads to the release that failed', async () => {
+  const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+  const app: App = { ...APP, currentDeploymentId: 'dpl_1', deployments: [{ id: 'dpl_2', seq: 2, status: 'failed' }, { id: 'dpl_1', seq: 1, status: 'live' }] };
+  const events = [
+    { id: 'ale_3', kind: 'error_rate', fired_at: ago(4), resolved_at: null, value: 12.4, limit: 5 },
+    { id: 'ale_2', kind: 'deploy_failed', ref: 'dpl_2', fired_at: ago(200), resolved_at: ago(75), detail: 'The build failed' },
+  ];
+  await mount({ get: reads(() => app, (p) => (p.endsWith('/alerts') ? { alerts: [{ ...ERRORS, on: true, state: 'firing', value: 12.4 }], events, channels: { email: false, webhook: false } } : undefined)) }, page('alerts'), async ({ node, press, settle }) => {
+    await settle();
+    assert.match(node.querySelector('.ap-alert-row').textContent, /Shown here only.*Alerting, 12\.4%/);
+    const [now, before] = [...node.querySelectorAll('.ap-event')] as any[];
+    assert.match(now.textContent, /Error rate12\.4%, limit 5%Ongoing.*View logs/);
+    assert.match(before.textContent, /Deploy failed #2The build failed2 h 5 min/);
+    assert.equal(before.querySelector('a').getAttribute('href'), '#apps/app_1/deployments/dpl_2');
+    await press(/^Edit/);   // nothing to send mail with, and no webhook yet
+    assert.equal(node.querySelectorAll('.ap-alert-tell [role="checkbox"]').length, 0);
+    assert.equal(node.querySelector('.ap-alert-tell a').getAttribute('href'), '#webhooks');
+  });
+});
+
+test('an API from before alerts is not an error, and can be asked again', async () => {
+  let there = false;
+  await mount({ get: reads(() => APP, (p) => { if (!p.endsWith('/alerts')) return undefined; if (there) return { alerts: [DOWN], events: [] }; throw Object.assign(new Error('x'), { status: 404 }); }) }, page('alerts'), async ({ node, press, settle, text }) => {
+    await settle();
+    assert.match(text(), /Alerts are not available right now/);
+    there = true;
+    await press(/^Try again$/); await settle();
+    assert.deepEqual(switches(node), ['App down for 2 min: true']);
+  });
 });

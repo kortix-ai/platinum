@@ -16,6 +16,7 @@ MARKERS = (
     "The app stops answering on it.",
     "Folder in the volume",
     "Release command",
+    "No alert has gone off.",
 )
 
 
