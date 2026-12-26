@@ -82,13 +82,21 @@ A profile keeps its own key, API URL, dashboard URL, region and output format. U
 | `pt config set <url\|web\|region\|output> <value>` | Sets one setting of the current profile |
 | `pt config url <url>` / `pt config web <url>` | Sets the API URL / the dashboard URL |
 
+## Deploy a repository
+
+See [Deploy to Platinum button](deploy-button.md).
+
+| Command | What it does |
+| --- | --- |
+| `pt deploy <owner/name> [--ref branch] [--dir folder] [--key NAME] [--yes]` | Runs a GitHub repository that has a `platinum.json`. It shows the image, the size, the cost and each key's hosts, asks for each key without showing it, asks before it starts anything, and prints the private link. `--key NAME` reads that key from the environment variable `NAME` instead |
+
 ## Manage sandboxes
 
 See [Sandboxes](sandboxes.md).
 
 | Command | What it does |
 | --- | --- |
-| `pt sandbox create [-t template] [--name n] [--cpu N] [--ram MB] [--disk GB] [--gpus N] [--region r] [--env K=V,K2=V2] [--secret name] [-v NAME:/mount] [--parent id] [--ttl 1h] [--no-wait] [--timeout s]` | Creates a sandbox and waits until it is `running` (default 120 s). Without `-t`, it picks a ready template in your organization. `--ttl` is a hard lifetime, 60 s to 24 h: the sandbox is deleted, not stopped, at its end |
+| `pt sandbox create [-t template \| --image ref] [--name n] [--cpu N] [--ram MB] [--disk GB] [--gpus N] [--region r] [--env K=V,K2=V2] [--secret name] [-v NAME:/mount] [--parent id] [--ttl 1h] [--auto-stop 10m] [--expose 8080] [--no-wait] [--timeout s]` | Creates a sandbox and waits until it is `running` (default 120 s). Without `-t`, it picks a ready template in your organization. `--image` starts from a pinned image instead, and the first create builds it. `--auto-stop` stops it after that long idle. `--expose` opens ports behind private links and prints them. `--ttl` is a hard lifetime, 60 s to 24 h: the sandbox is deleted, not stopped, at its end |
 | `pt sandbox list [--state s] [--parent id] [--roots] [--limit n]` | Lists sandboxes (default 50) |
 | `pt sandbox get <id\|name>` | Shows one sandbox |
 | `pt sandbox children <id>` | Lists the sandboxes created with this one as their parent |
@@ -138,7 +146,7 @@ See [Filesystem](filesystem.md).
 
 | Command | What it does |
 | --- | --- |
-| `pt sandbox expose <id> <port>` | Exposes a port and prints its URL. The URL carries a token |
+| `pt sandbox expose <id> <port> [--ttl 30d]` | Exposes a port and prints its URL. The URL carries a token, which works for `--ttl` (default 1 day, at most 1 year) |
 | `pt sandbox expose <id> <port> --tcp [--proxy-protocol] [--direct]` | Exposes a raw TCP port and prints `host:port`. A TCP port is always public |
 | `pt sandbox unexpose <id> <port>` | Removes the exposure. Every token for it stops working |
 | `pt sandbox revoke <id> <token> [--reason r]` | Revokes one token. The port stays exposed |
