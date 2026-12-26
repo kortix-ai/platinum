@@ -75,7 +75,7 @@ storeTest('the last hour and day are the app\'s own, as without a store, with th
   const app = await on.app(), n = now(), kept = [{ t: n - 5 * MIN, cpu_pct: 1.5, mem_mb: 10, vms: 1, mem_limit_mb: 512 }, { t: n - 2 * MIN, cpu_pct: 2, mem_mb: 11 }];
   await keep(app, kept);
   await put([row(app, n - 5 * MIN, 0, uses(99, 99, 250))]);
-  const no = { disk_used_mb: null, disk_limit_mb: null }, of = (d0: object) => ({ points: [{ ...kept[0], ...d0 }, { ...kept[1], ...no }], step_s: 60, mem_limit_mb: null, vms: 0 });
+  const no = { disk_used_mb: null, disk_limit_mb: null }, of = (d0: object) => ({ points: [{ ...kept[0], ...d0 }, { ...kept[1], ...no }], step_s: 60, mem_limit_mb: null, vms: 0 }) as AppMetrics;
   expect(await read(app)).toEqual(of({ disk_used_mb: 250, disk_limit_mb: 1000 }));
   expect((await read(app, { range: '24h' })).points[0]).toMatchObject({ cpu_pct: 1.5, disk_used_mb: 250 });
   // A store that is slow, or fails, costs the disks and little time; none at all is no different.
