@@ -34,27 +34,37 @@ if (why && process.env.CI) throw new Error(`app log files: ${why}`);
 const vmTest = why ? (name: string, _fn: () => Promise<void>) => test.skip(`SKIP: ${why}: ${name}`, () => {}) : dbTest;
 
 // The guest agent, by VM: a container, or one that answers as the test says.
-type Said = { ok: boolean; size?: number };
+type Said = { ok: boolean; size?: number; exit_code?: number };
 const containers = new Map<string, string>(), stats = new Map<string, () => Promise<Said>>();
 let asked: string[] = [], punches: string[] = [];
+/** What happens in the VM just before a line of the command. */
+let meanwhile: { line: string; run: string } | null = null;
 const agent = { ...(await import('../invmAgent')) };
 mock.module('../invmAgent', () => ({ ...agent,
-  statFile: async (id: string, path: string): Promise<Said> => {
+  upkeepInvm: async (id: string, op: { op: string; path: string; cmd: string[] }): Promise<Said> => {
+    if (op.op === 'exec') {
+      punches.push(id);
+      const cmd = op.cmd.map((a) => (meanwhile ? a.replace(meanwhile.line, () => `${meanwhile!.run}\n${meanwhile!.line}`) : a));
+      return containers.has(id) ? sh(['docker', 'exec', containers.get(id)!, ...cmd]) : { ok: true, exit_code: 0 };
+    }
     asked.push(id);
     const said = stats.get(id);
     if (said) return said();
-    const r = await sh(['docker', 'exec', containers.get(id)!, 'stat', '-L', '-c', '%s', path]);
+    const r = await sh(['docker', 'exec', containers.get(id)!, 'stat', '-L', '-c', '%s', op.path]);
     return r.exit_code ? { ok: false } : { ok: true, size: Number(r.stdout) };
   },
-  execInvm: async (id: string, cmd: string[]) => {
-    if (cmd[3] === 'pt-log-trim') punches.push(id);
-    return containers.has(id) ? sh(['docker', 'exec', containers.get(id)!, ...cmd]) : { ok: true, exit_code: 0, stdout: '', stderr: '' };
-  },
+  execInvm: (id: string, cmd: string[]) => sh(['docker', 'exec', containers.get(id)!, ...cmd]),
 }));
+// The regions this control plane has: null = all.
+let mine: string[] | null = null;
+const regions = { ...(await import('../regions')) };
+mock.module('../regions', () => ({ ...regions, myDatacenters: () => mine }));
 
 const pg = intPg(4);
 const rig = new Rig(pg);
-const { LOG_TRIM, logTrimPass } = await import('./logTrim');
+const { LOG_TRIM, logTrimTick, looking } = await import('./logTrim');
+/** A tick, and every look it leads to. */
+const pass = async (isLeader?: () => boolean) => { await logTrimTick(isLeader); while (looking.size) await Promise.all(looking); };
 
 beforeAll(async () => {
   if (!DB_READY || why) return;
@@ -132,7 +142,7 @@ for (const redirect of ['>', '>>'] as const) {
     const trimmed = async (at: number) => {
       await vm.grown(at);
       punches = [];
-      await logTrimPass();
+      await pass();
       expect(punches).toEqual([vm.id]);
       await vm.hold();
       const { size, disk } = await vm.size();
@@ -157,14 +167,14 @@ for (const redirect of ['>', '>>'] as const) {
     await vm.in('rm /hold; while [ -e /held ]; do sleep .01; done'); // a few MiB, and it pauses again
     await vm.hold();
     punches = [];
-    await logTrimPass();
+    await pass();
     expect(punches).toEqual([]); // the hole of the file before is not this one's
     expect((await vm.logs(2000)).logs.split('\n')).toHaveLength(2001);
     await vm.in('rm -f /hold');
     past = 0;
     await trimmed(20 * MIB);
     expect(await activity()).toEqual(before);
-    });
+  });
 }
 
 vmTest('an image that cannot punch holes: its file stays as it is, and it is not asked again at every look', async () => {
@@ -172,7 +182,7 @@ vmTest('an image that cannot punch holes: its file stays as it is, and it is not
   await vm.boot('>');
   await vm.grown(20 * MIB);
   punches = [];
-  await logTrimPass(); await logTrimPass();
+  await pass(); await pass();
   expect(punches).toEqual([vm.id]);
   await vm.hold();
   const { size, disk } = await vm.size();
@@ -181,17 +191,48 @@ vmTest('an image that cannot punch holes: its file stays as it is, and it is not
   expect((await vm.logs(1)).logs).toBe(`${String(size / 100 - 1).padStart(99, '0')}\n`);
 });
 
-vmTest('a link in its place, to a file of the owner\'s, is left alone', async () => {
-  const vm = await Vm.live(DEBIAN);
-  await vm.in(`head -c ${20 * MIB} /dev/urandom >/data; ln -sf /data ${APP_LOG}`);
-  const was = await vm.in('sha256sum /data; stat -c %b /data');
-  punches = [];
-  await logTrimPass(); await logTrimPass();
-  expect(punches).toEqual([vm.id]);
-  expect(await vm.in('sha256sum /data; stat -c %b /data')).toBe(was);
+vmTest('a link in its place, or a file with another name as well, is left alone', async () => {
+  for (const put of [`ln -sf /data ${APP_LOG}`, `ln -f /data ${APP_LOG}`]) {
+    const vm = await Vm.live(DEBIAN);
+    await vm.in(`head -c ${20 * MIB} /dev/urandom >/data; ${put}`);
+    const was = await vm.in('sha256sum /data; stat -c %b /data');
+    punches = [];
+    await pass(); await pass();
+    expect(punches).toEqual([vm.id]);
+    expect(await vm.in('sha256sum /data; stat -c %b /data')).toBe(was);
+  }
 });
 
-vmTest('a VM that hangs holds up no other, one that lies is asked for no more, and one that is not running is not asked', async () => {
+// The owner rotates the log while it is trimmed: just before one of the command's lines, 20 MiB is moved away and
+// another file of 10 MiB, all of it shorter than the hole that was due, is in its place.
+for (const line of ['exec 3<', 'f=/proc', '[ "$(stat', '[ "$n"']) {
+  for (const put of ['mv', 'ln -s']) {
+    vmTest(`a log rotated before \`${line}\`, by ${put}: the file in its place keeps every byte`, async () => {
+      const vm = await Vm.live(DEBIAN);
+      await vm.in(`head -c ${20 * MIB} /dev/urandom >${APP_LOG}; head -c ${10 * MIB} /dev/urandom >/new`);
+      const was = await vm.in('sha256sum </new; stat -c %b /new');
+      punches = [];
+      meanwhile = { line, run: `mv ${APP_LOG} /old; ${put} /new ${APP_LOG}` };
+      try { await pass(); } finally { meanwhile = null; }
+      expect(punches).toEqual([vm.id]);
+      await vm.in('test -e /old');
+      expect(await vm.in(`sha256sum <${APP_LOG}; stat -L -c %b ${APP_LOG}`)).toBe(was);
+    });
+  }
+}
+
+vmTest('only the VMs of this control plane\'s regions are asked', async () => {
+  const [here, elsewhere, unsaid] = [await live(), await live(), await live()];
+  for (const [vm, region] of [[here, 'fra-1'], [elsewhere, 'ash-1'], [unsaid, null]] as const) {
+    stats.set(vm.id, async () => ({ ok: true, size: 1 }));
+    await pg`UPDATE sandboxes SET region = ${region} WHERE id = ${vm.id}`;
+  }
+  mine = ['fra-1'];
+  try { asked = []; await pass(); } finally { mine = null; }
+  expect(asked.sort()).toEqual([here.id, unsaid.id].sort());
+});
+
+vmTest('a VM that hangs is asked less often, one that lies is asked for no more, and one that is not running is not asked', async () => {
   const [hangs, lies, asleep, well] = [await live(), await live(), await live(), await live()];
   stats.set(hangs.id, async () => { await Bun.sleep(300); throw new Error('timeout'); });
   stats.set(lies.id, async () => ({ ok: true, size: 'a lot' as unknown as number }));
@@ -200,11 +241,11 @@ vmTest('a VM that hangs holds up no other, one that lies is asked for no more, a
   await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${asleep.id}`;
   asked = []; punches = [];
   LOG_TRIM.rest = 20;
-  await logTrimPass(() => false);
+  await pass(() => false);
   expect(asked).toEqual([]); // another control plane leads
-  await logTrimPass();
+  await pass();
   await Bun.sleep(200);
-  await logTrimPass();
+  await pass();
   const times = (v: { id: string }) => asked.filter((id) => id === v.id).length;
   expect([times(hangs), times(asleep), times(lies) > 1, times(well) > 1]).toEqual([1, 0, true, true]);
   expect(punches).toEqual([]);
@@ -212,7 +253,7 @@ vmTest('a VM that hangs holds up no other, one that lies is asked for no more, a
   // Absurdly long, and longer at every look: one command a look, no more.
   let n = 1;
   stats.set(lies.id, async () => ({ ok: true, size: 1e12 * n++ }));
-  for (let i = 0; i < 2; i++) { await Bun.sleep(200); await logTrimPass(); }
+  for (let i = 0; i < 2; i++) { await Bun.sleep(200); await pass(); }
   expect(punches).toEqual([lies.id, lies.id]);
 });
 
@@ -224,15 +265,15 @@ vmTest('a file that grows fast is looked at at every tick, another once a minute
   LOG_TRIM.rest = 0;
   const said = spyOn(console, 'log');
   try {
-    await logTrimPass();
+    await pass();
     LOG_TRIM.everyMs = 60_000;
-    await Bun.sleep(5); await logTrimPass();
+    await Bun.sleep(5); await pass(); // from here on it is known which of them grows fast
     asked = [];
-    await Bun.sleep(5); await logTrimPass();
+    await Bun.sleep(5); await pass();
     expect(asked).toEqual([fast.id]);
     setSystemTime(Date.now() + 3600_000);
-    await logTrimPass();
+    await pass();
     expect(said.mock.calls.flat().filter((l) => String(l).startsWith('[apps] logs: '))).toHaveLength(1);
-    expect(said.mock.calls.flat().join('\n')).toContain(`${fast.app} 300`);
+    expect(said.mock.calls.flat().join('\n')).toContain(`${fast.app} 200`);
   } finally { said.mockRestore(); setSystemTime(); LOG_TRIM.everyMs = 0; }
 });

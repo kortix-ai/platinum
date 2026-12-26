@@ -3,9 +3,9 @@
 // the app with it.
 //
 // Every minute the region leader asks each running VM of an app how long that
-// file is. Past `maxBytes` still on disk, one command in the VM gives the disk
-// back all but the last `keepBytes`, by punching a hole where the old lines
-// were. The file keeps its length and every byte left its position, so the app
+// file is, and every 5 s one whose file grows fast. Past `maxBytes` still on
+// disk, one command in the VM gives the disk back all but the last `keepBytes`,
+// by punching a hole where the old lines were. The file keeps its length and every byte left its position, so the app
 // writes on through the file it holds open (`>` or `>>`) and nobody who reads by
 // position notices. The file is never truncated, copied or replaced: what the
 // app printed between the two steps would be lost.
@@ -19,55 +19,70 @@
 import { sql } from 'drizzle-orm';
 import { cfgBool, K } from '../config';
 import { db } from '../db/client';
-import { execInvm, statFile } from '../invmAgent';
+import { upkeepInvm } from '../invmAgent';
+import { regionScope } from '../regionSql';
 import { APP_LOG } from '../sandboxLogs';
 
 export const LOG_TRIM = {
   everyMs: 60_000,
-  /** A file growing by more than `fastBytesPerS` is looked at this often, which is also how often the loop ticks. */
-  fastMs: 5_000,
+  /** How often the loop ticks: a file growing by more than `fastBytesPerS` is looked at at every tick. */
+  tickMs: 5_000,
   fastBytesPerS: 5e6,
   maxBytes: 64 * 1024 * 1024,
   keepBytes: 32 * 1024 * 1024,
-  /** VMs looked at at once. */
-  width: 16,
+  /** How many VMs of each kind are looked at at once (laneOf). */
+  slots: { fast: 16, usual: 64, slow: 8 },
+  slowMs: 1_000,
   /** How long an image that could not punch the hole is not asked again. */
   cannotMs: 3600_000,
-  /** A look that took t is not repeated within this many t: a VM that hangs or drags holds up no other. */
+  /** A look that took t is not repeated within this many t. */
   rest: 20,
-  statMs: 5_000,
-  /** With what the call may take around it, under the 30 s after which a command counts as activity (invmAgent.ts EXEC_HEARTBEAT_MS). */
-  punchMs: 10_000,
+  statMs: 2_000,
+  punchMs: 5_000,
 };
 
-/** Exits when the file is not one to trim (a link leads to something of the owner's), and when the image cannot punch holes. */
-const NOT_OURS = 4, CANNOT = 3;
-// The hole ends where the file's length NOW puts it, not where the control plane last saw it: a VM that booted again
-// meanwhile started the file over.
-const PUNCH = `[ -f "$1" ] && [ ! -L "$1" ] || exit ${NOT_OURS}
-s=$(stat -c %s "$1") || exit ${CANNOT}
-n=$(( (s - $2) / 4096 * 4096 ))
-[ "$n" -le 0 ] || fallocate -p -o 0 -l "$n" "$1" || exit ${CANNOT}`;
-const punchArgv = (path: string, keep: number): string[] => ['sh', '-c', PUNCH, 'pt-log-trim', path, String(keep)];
-
-/** What is known of a VM's file since the VM last started. A new leader starts from nothing: to punch the same hole again does no harm. */
-type Seen = { startedAt: string; dueAt: number; size: number | null; at: number; punched: number; cannotUntil: number };
-const seen = new Map<string, Seen>();
+/** Exits: the file is not one to trim; the image cannot punch holes; another file took its place meanwhile. */
+const NOT_OURS = 4, CANNOT = 3, MOVED = 5;
+// The owner can put another file in the log's place at any moment, and the length of one says nothing of another. So the
+// file is opened once, and what is checked, measured and punched is what was opened ($f), whatever its path leads to by
+// then: a plain file with this one name, that is still the log (a link has an inode of its own), and no shorter than the
+// control plane saw it ($3), or it was started over. The hole ends where its length NOW puts it.
+const PUNCH = `[ ! -L "$1" ] && [ -f "$1" ] || exit ${NOT_OURS}
+exec 3<"$1"
+f=/proc/$$/fd/3
+set -- "$1" "$2" "$3" $(stat -L -c '%d:%i %h %s' "$f")
+[ $# = 6 ] || exit ${CANNOT}
+[ "$(stat -c %d:%i "$1")" = "$4" ] && [ "$6" -ge "$3" ] || exit ${MOVED}
+[ "$5" = 1 ] || exit ${NOT_OURS}
+n=$(( ($6 - $2) / 4096 * 4096 ))
+[ "$n" -le 0 ] || fallocate -p -o 0 -l "$n" "$f" || exit ${CANNOT}`;
+const punchArgv = (path: string, keep: number, seen: number): string[] => ['sh', '-c', PUNCH, 'pt-log-trim', path, String(keep), String(seen)];
 
 type Vm = { id: string; app: string; startedAt: string };
+/** What is known of a VM's file since the VM last started. A new leader starts from nothing: to punch the same hole again does no harm. */
+type Seen = {
+  vm: Vm; dueAt: number; size: number | null; at: number; punched: number; cannotUntil: number;
+  fast: boolean; slow: boolean; failures: number; busy: boolean;
+};
+const seen = new Map<string, Seen>();
+
+const inRegion = () => sql`(s.region IS NULL OR s.region = '' OR ${regionScope(sql`s.region`)})`;
 /** The apps' VMs in this region that run, those of a release under way or being replaced as well. Only the database is asked, so none is woken. */
 async function running(): Promise<Vm[]> {
   return await db.execute(sql`
     SELECT s.id, v.app_id AS app, COALESCE(s.started_at, s.created_at)::text AS "startedAt"
-      FROM app_vms v JOIN sandboxes s ON s.id = v.sandbox_id WHERE s.state = 'running' AND s.deleted_at IS NULL
+      FROM app_vms v JOIN sandboxes s ON s.id = v.sandbox_id WHERE s.state = 'running' AND s.deleted_at IS NULL AND ${inRegion()}
     UNION
     SELECT s.id, a.id, COALESCE(s.started_at, s.created_at)::text
-      FROM apps a JOIN sandboxes s ON s.id = a.current_sandbox_id WHERE a.deleted_at IS NULL AND s.state = 'running' AND s.deleted_at IS NULL`) as unknown as Vm[];
+      FROM apps a JOIN sandboxes s ON s.id = a.current_sandbox_id
+     WHERE a.deleted_at IS NULL AND s.state = 'running' AND s.deleted_at IS NULL AND ${inRegion()}`) as unknown as Vm[];
 }
 
 /** One look at one VM's file. */
-async function look(vm: Vm, at: Seen): Promise<void> {
-  const said = await statFile(vm.id, APP_LOG, LOG_TRIM.statMs), size = said.size ?? 0, now = Date.now();
+async function look(at: Seen): Promise<void> {
+  const { vm } = at;
+  const said = await upkeepInvm<{ ok: boolean; size?: number }>(vm.id, { op: 'stat_file', path: APP_LOG }, LOG_TRIM.statMs);
+  const size = said.size ?? 0, now = Date.now();
   if (!said.ok) return;
   if (!Number.isSafeInteger(size) || size < 0) throw new Error('not a file length');
   // Shorter than before: started over by the owner.
@@ -75,43 +90,78 @@ async function look(vm: Vm, at: Seen): Promise<void> {
   const grew = at.size === null ? 0 : size - at.size;
   count(vm.app, grew);
   const cannot = now < at.cannotUntil;
-  if (!cannot && at.size !== null && grew / Math.max(now - at.at, 1) * 1000 > LOG_TRIM.fastBytesPerS) at.dueAt = 0;
+  at.fast = !cannot && at.size !== null && grew / Math.max(now - at.at, 1) * 1000 > LOG_TRIM.fastBytesPerS;
   Object.assign(at, { size, at: now });
   if (cannot || size - at.punched <= LOG_TRIM.maxBytes) return;
 
-  const r = await execInvm(vm.id, punchArgv(APP_LOG, LOG_TRIM.keepBytes), LOG_TRIM.punchMs);
+  const r = await upkeepInvm<{ ok: boolean; exit_code?: number }>(vm.id,
+    { op: 'exec', cmd: punchArgv(APP_LOG, LOG_TRIM.keepBytes, size), timeout_ms: LOG_TRIM.punchMs - 500, max_output_bytes: 4096 }, LOG_TRIM.punchMs);
   if (r.exit_code === 0) {
     // What was asked for, whatever it says: the next hole is due when the file has grown by as much again.
     Object.assign(at, { punched: Math.max(size - LOG_TRIM.keepBytes, 0), cannotUntil: 0 });
     hour.punches++;
   } else if (r.exit_code === CANNOT || r.exit_code === NOT_OURS || r.exit_code === 127) at.cannotUntil = now + LOG_TRIM.cannotMs; // 127: no sh
-  else throw new Error(`exit ${r.exit_code}`);
+  else if (r.exit_code !== MOVED) throw new Error(`exit ${r.exit_code}`);
 }
 
-let passing = false;
-/** One turn: every VM whose time has come. */
-export async function logTrimPass(isLeader: () => boolean = () => true): Promise<void> {
-  if (passing) return;
-  passing = true;
-  try {
-    const vms = await running(), ids = new Set(vms.map((v) => v.id));
-    for (const id of seen.keys()) if (!ids.has(id)) seen.delete(id);
-    const due = vms.filter((v) => {
-      if (seen.get(v.id)?.startedAt !== v.startedAt) seen.set(v.id, { startedAt: v.startedAt, dueAt: 0, size: null, at: 0, punched: 0, cannotUntil: 0 });
-      return seen.get(v.id)!.dueAt <= Date.now();
+// ── whose turn it is ──────────────────────────────────────────────────────
+//
+// Each VM has turns of its own, and none waits for a round of the others to end. VMs that hang or drag have few slots,
+// so that however many they are, the rest are looked at in time: 2,000 of them take the others' slots for a minute, twice,
+// after another control plane became leader, and never those of a file known to grow fast.
+
+type Lane = keyof typeof LOG_TRIM.slots;
+const LANES: Lane[] = ['fast', 'usual', 'slow'];
+const laneOf = (s: Seen): Lane => (s.slow ? 'slow' : s.fast ? 'fast' : 'usual');
+const queues: Record<Lane, Seen[]> = { fast: [], usual: [], slow: [] };
+const busy: Record<Lane, number> = { fast: 0, usual: 0, slow: 0 };
+/** The looks under way. */
+export const looking = new Set<Promise<void>>();
+
+function pump(lane: Lane, isLeader: () => boolean): void {
+  while (busy[lane] < LOG_TRIM.slots[lane] && queues[lane].length && isLeader()) {
+    const at = queues[lane].shift()!;
+    if (at.busy || seen.get(at.vm.id) !== at) continue;
+    at.busy = true;
+    busy[lane]++;
+    const turn = takeTurn(at).finally(() => {
+      at.busy = false;
+      busy[lane]--;
+      looking.delete(turn);
+      pump(lane, isLeader);
     });
-    await Promise.all(Array.from({ length: Math.min(LOG_TRIM.width, due.length) }, async () => {
-      for (let v = due.shift(); v && isLeader(); v = due.shift()) {
-        const at = seen.get(v.id)!, t0 = Date.now();
-        at.dueAt = t0 + LOG_TRIM.everyMs;
-        // Asleep, gone or out of reach since it was listed: its next turn finds out.
-        try { await look(v, at); } catch { hour.failed++; }
-        at.dueAt = Math.max(at.dueAt, Date.now() + (Date.now() - t0) * LOG_TRIM.rest);
-      }
-    }));
-    hour.since ||= Date.now();
+    looking.add(turn);
+  }
+}
+
+async function takeTurn(at: Seen): Promise<void> {
+  const t0 = Date.now();
+  // Asleep, gone or out of reach since it was listed: its next turn finds out.
+  try { await look(at); at.failures = 0; } catch { hour.failed++; at.failures++; }
+  const took = Date.now() - t0;
+  at.slow = at.failures ? at.failures > 1 : took > LOG_TRIM.slowMs; // to fail once can happen to any
+  at.dueAt = Math.max(at.fast ? 0 : t0 + LOG_TRIM.everyMs, Date.now() + took * LOG_TRIM.rest);
+}
+
+let ticking = false;
+/** Lines up every VM whose time has come, and starts what there is room for. Waits for none of them. */
+export async function logTrimTick(isLeader: () => boolean = () => true): Promise<void> {
+  if (ticking || !isLeader()) return;
+  ticking = true;
+  try {
+    const vms = await running(), ids = new Set(vms.map((v) => v.id)), now = Date.now();
+    for (const id of seen.keys()) if (!ids.has(id)) seen.delete(id);
+    for (const lane of LANES) queues[lane] = [];
+    for (const vm of vms) {
+      let at = seen.get(vm.id);
+      if (at?.vm.startedAt !== vm.startedAt) seen.set(vm.id, at = { vm, dueAt: 0, size: null, at: 0, punched: 0, cannotUntil: 0, fast: false, slow: false, failures: 0, busy: false });
+      if (!at!.busy && at!.dueAt <= now) queues[laneOf(at!)].push(at!);
+    }
+    // One that failed for a while goes before those that fail every time.
+    for (const lane of LANES) { queues[lane].sort((a, b) => a.failures - b.failures || a.dueAt - b.dueAt); pump(lane, isLeader); }
+    hour.since ||= now;
     report();
-  } finally { passing = false; }
+  } finally { ticking = false; }
 }
 
 // ── once an hour: how much the apps print ─────────────────────────────────
@@ -135,5 +185,5 @@ let started = false;
 export function startAppLogTrim(isLeader: () => boolean): void {
   if (started) return;
   started = true;
-  setInterval(() => { if (isLeader() && cfgBool(K.APPS_ENABLED)) void logTrimPass(isLeader).catch((e) => console.warn(`[apps] log trim: ${e?.message ?? e}`)); }, LOG_TRIM.fastMs).unref?.();
+  setInterval(() => { if (cfgBool(K.APPS_ENABLED)) void logTrimTick(isLeader).catch((e) => console.warn(`[apps] log trim: ${e?.message ?? e}`)); }, LOG_TRIM.tickMs).unref?.();
 }
