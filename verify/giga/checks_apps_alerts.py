@@ -89,3 +89,31 @@ def alert_app_down(ctx):
         ctx.metrics["events"] = len(apps.call("GET", f"/{aid}/alerts")["events"])
         if ctx.metrics["events"] != 1:
             raise Fail(f"{ctx.metrics['events']} events after one outage and a stop")
+
+
+@check("apps.alert_deploy_failed", "lifecycle", kind="correctness", cost="heavy", serial=True)
+def alert_deploy_failed(ctx):
+    """A deploy that fails raises one "deploy failed" alert that names the release and why, once and not again, and it ends when a newer release is live."""
+    with apps_on(ctx) as apps:
+        app = apps.create({"kind": "image", "image": IMAGE})
+        aid = app["id"]
+        apps.live(aid, app["deployment"]["id"])
+        t = time.monotonic()
+        bad = apps.call("POST", f"/{aid}/deploy", {"source": {"kind": "image", "image": f"nginx:no-such-tag-{ctx.run_id[-6:].lower()}"}})["deployment"]["id"]
+        d = apps.ended(aid, bad)
+        if d["status"] != "failed":
+            raise Fail(f"an image that does not exist ended {d['status']}")
+        ctx.metrics["deploy_failed_after_s"] = round(time.monotonic() - t, 1)
+        t = time.monotonic()
+        fired = _until("the alert", lambda: _event(apps, aid, "deploy_failed"), 90, 2)
+        ctx.metrics["alert_after_s"] = round(time.monotonic() - t, 1)
+        if fired["ref"] != bad or not fired["detail"] or fired["resolved_at"]:
+            raise Fail(f"release {bad} failed and the alert is {fired}")
+        time.sleep(65)  # two more looks
+        good = apps.call("POST", f"/{aid}/deploy", {"source": {"kind": "image", "image": IMAGE}})["deployment"]["id"]
+        apps.live(aid, good)
+        over = _until("the alert to end", lambda: (e := _event(apps, aid, "deploy_failed")) and e["resolved_at"] and e, 90, 2)
+        events = apps.call("GET", f"/{aid}/alerts")["events"]
+        ctx.metrics["events"] = len(events)
+        if (over["id"], over["resolution"], len(events)) != (fired["id"], "recovered", 1):
+            raise Fail(f"one release failed, and after a good one there are {events}")

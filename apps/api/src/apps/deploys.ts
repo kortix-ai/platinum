@@ -483,7 +483,7 @@ const told = (d: DeploymentRow, message: string): string =>
   d.status === 'cancelled' && d.releaseSentAt ? `${message}; its release command had been sent, and may have run` : message;
 
 /** A failed release from before errors were structured still says what went wrong. */
-function errorOf(d: DeploymentRow): DeployError | null {
+export function errorOf(d: DeploymentRow): DeployError | null {
   if (d.error) return { ...d.error, message: told(d, d.error.message) };
   return d.status === 'failed' ? { code: 'internal', step: null, message: d.errorMessage ?? 'the deploy failed', hint: null } : null;
 }

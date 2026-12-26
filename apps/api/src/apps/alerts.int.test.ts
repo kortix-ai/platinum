@@ -1,7 +1,7 @@
 // When an app's alerts fire and end: the real deploys, health checks and
 // evaluator over a real Postgres (apps/testRig.ts), at times the test chooses.
 // Run: bun test src/apps/alerts.int.test.ts
-import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
 
@@ -19,9 +19,9 @@ beforeAll(async () => {
   if (!DB_READY) return;
   const { TUNING } = await import('./worker');
   Object.assign(TUNING, { pollMs: 60, drainMs: 0, healthMaxMs: 1500, leaseMs: 3000 });
-  await pg`DELETE FROM region_state WHERE key LIKE 'app_alerts:%'`;
-  await alerts.alertsPass(); // every app of these tests is made after the first look
 });
+/** The region's first look is now: every app a test makes comes after it. */
+beforeEach(async () => { if (DB_READY) { await pg`DELETE FROM region_state WHERE key LIKE 'app_alerts:%'`; await alerts.alertsPass(); } });
 afterEach(() => { rig.answers.clear(); monitor.__setMonitorPlatformForTests(null); });
 afterAll(async () => { if (DB_READY) { await rig.down(); await pg`DELETE FROM region_state WHERE key LIKE 'app_alerts:%'`; } await pg.end(); });
 
@@ -127,6 +127,71 @@ describe('the app is down', () => {
     await every30s(41 * MIN, 44 * MIN);
     expect(await events(a.id)).toHaveLength(1);
     await remove(a.id);
+  });
+});
+
+describe('a deploy failed', () => {
+  const fails = async (id: string) => { rig.builds.set('docker.io/library/web:broken', { fail: 'the image has no such tag' }); const d = await rig.deploy(id, 'web:broken'); expect((await rig.ended(d)).status).toBe('failed'); await rig.settled(id); return d; };
+  const failed = async (id: string) => (await events(id)).filter((e) => e.kind === 'deploy_failed');
+
+  dbTest('told of once per release, with its error, and over when a newer one is live', async () => {
+    const a = await live('fine');
+    const d = await fails(a.id);
+    const again = './alerts?another-process', other: typeof alerts = await import(again);
+    await Promise.all([alerts, other].map((m) => m.alertsPass()));
+    await alerts.alertsPass();
+    const [e, ...more] = await failed(a.id);
+    expect([e!.ref, e!.resolved_at, more]).toEqual([d, null, []]);
+    expect(e!.detail).toContain('no such tag');
+    expect((await rig.call('GET', `/${a.id}/alerts`)).body.alerts[1]).toMatchObject({ kind: 'deploy_failed', state: 'firing' });
+
+    const d2 = await fails(a.id);
+    await alerts.alertsPass();
+    expect((await failed(a.id)).map((x) => x.ref)).toEqual([d, d2]);
+    await rig.ended(await rig.deploy(a.id, 'web:1')); await rig.settled(a.id);
+    await alerts.alertsPass();
+    // Over is over: the release that failed is never told of again.
+    await alerts.alertsPass();
+    expect((await failed(a.id)).map((x) => x.resolution)).toEqual(['recovered', 'recovered']);
+    await remove(a.id);
+  });
+
+  dbTest('one a dead control plane left behind counts; one that ended over an hour ago, or before this ran, does not', async () => {
+    const [a, b, c] = [await live('left'), await live('late'), await live('before')];
+    await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, created_at) VALUES (${`dpl_left_${a.id}`}, ${a.id}, ${rig.org}, 9, '{}'::jsonb, 'building', now() - interval '2 hours')`;
+    expect(await (await import('./worker')).closeAbandonedDeploys()).toBeGreaterThan(0);
+    await pg`UPDATE app_deployments SET finished_at = now() - interval '61 minutes' WHERE id = ${await fails(b.id)}`;
+    await alerts.alertsPass();
+    expect((await failed(a.id)).map((e) => e.detail)).toEqual(['deploy abandoned: the control plane running it stopped before it finished']);
+    expect(await failed(b.id)).toHaveLength(0);
+
+    await fails(c.id);
+    await pg`DELETE FROM region_state WHERE key LIKE 'app_alerts:%'`;
+    const first = './alerts?first-of-its-region';
+    await (await import(first) as typeof alerts).alertsPass(at(S));
+    expect(await failed(c.id)).toHaveLength(0);
+    await fails(c.id);
+    await pg`UPDATE app_deployments SET finished_at = ${at(2 * S)} WHERE app_id = ${c.id} AND status = 'failed' AND seq = (SELECT max(seq) FROM app_deployments WHERE app_id = ${c.id})`;
+    await alerts.alertsPass(at(3 * S));
+    expect(await failed(c.id)).toHaveLength(1);
+    for (const x of [a, b, c]) await remove(x.id);
+  });
+
+  dbTest('told of while the app sleeps; not while it is stopped or silenced, nor later what failed while it was silenced', async () => {
+    const [a, b, c] = [await live('halted'), await live('napping', { sleep_after_minutes: 5 }), await live('quiet')];
+    await rig.call('PUT', `/${c.id}/alerts/deploy_failed`, { on: false });
+    for (const x of [a, b, c]) await fails(x.id);
+    await pg`UPDATE apps SET stopped_at = now() WHERE id = ${a.id}`;
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${(await rig.app(b.id)).current_sandbox_id}`;
+    await look(0);
+    await rig.call('PUT', `/${c.id}/alerts/deploy_failed`, { on: true });
+    await alerts.alertsPass();
+    expect((await rig.call('GET', `/${b.id}`)).body.state).toBe('sleeping');
+    expect([await failed(a.id), await failed(b.id), await failed(c.id)].map((e) => e.length)).toEqual([0, 1, 0]);
+    await rig.call('PUT', `/${b.id}/alerts/deploy_failed`, { on: false });
+    await alerts.alertsPass();
+    expect((await failed(b.id))[0]!.resolution).toBe('off');
+    for (const x of [a, b, c]) await remove(x.id);
   });
 });
 

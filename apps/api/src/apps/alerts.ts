@@ -17,7 +17,7 @@ import { K, appsEnabled, cfgBool } from '../config';
 import { db } from '../db/client';
 import { regionState } from '../db/schema';
 import { ruleOf } from './alertRules';
-import { asItIs } from './deploys';
+import { asItIs, errorOf } from './deploys';
 import { lastPassAt, serving } from './monitor';
 import { appAlertEvents, appAlertState, appDeployments, appRuntime, appVms, apps, type AppAlertKind, type AppAlertResolution } from './schema';
 import { sleepMinutesOf } from './sleep';
@@ -31,6 +31,8 @@ export const ALERTS = {
   recoveredMs: 60_000,
   /** The least an app may be down for a restart its owner asked for. */
   restartMs: 5 * 60_000,
+  /** A deploy that failed longer ago is not told of any more. After that its record may be pruned: it cannot fire again. */
+  deployMs: 60 * 60_000, deploysAtOnce: 500,
   /** What is kept of an app's alerts. */
   keep: 200, keepDays: 30,
   pruneEveryMs: 60 * 60_000, pruneBatch: 1000,
@@ -52,8 +54,8 @@ async function startedAt(kind: AppAlertKind, now: Date): Promise<Date> {
 }
 
 /** The alert as it fires, or null when it has already. */
-async function fire(e: Pick<typeof appAlertEvents.$inferInsert, 'appId' | 'orgId' | 'kind' | 'ref' | 'detail'>, now: Date): Promise<string | null> {
-  const [row] = await db.insert(appAlertEvents).values({ ...e, id: `ale_${ulid()}`, detail: e.detail?.slice(0, DETAIL), firedAt: now }).onConflictDoNothing().returning({ id: appAlertEvents.id });
+async function fire(e: Pick<typeof appAlertEvents.$inferInsert, 'appId' | 'orgId' | 'kind' | 'ref' | 'detail' | 'firedAt'>, now: Date): Promise<string | null> {
+  const [row] = await db.insert(appAlertEvents).values({ firedAt: now, ...e, id: `ale_${ulid()}`, detail: e.detail?.slice(0, DETAIL) }).onConflictDoNothing().returning({ id: appAlertEvents.id });
   if (row) await trim(e.appId, now);
   return row?.id ?? null;
 }
@@ -145,6 +147,41 @@ async function appsDown(now: Date): Promise<void> {
   }
 }
 
+// ── a deploy failed ───────────────────────────────────────────────────────
+
+/**
+ * Read from the releases and not told by the deploy worker: so one that a dead
+ * control plane left behind (worker.ts closeAbandonedDeploys) counts too, and
+ * none is lost with the process that saw it fail. Of each app, only the last
+ * release that ended: a newer one that is live leaves nothing to tell.
+ */
+async function deploysFailed(now: Date): Promise<void> {
+  const started = await startedAt('deploy_failed', now), after = new Date(Math.max(now.getTime() - ALERTS.deployMs, started.getTime()));
+
+  const open = await db.select({ id: appAlertEvents.id, orgId: apps.orgId, alerts: apps.alerts, stoppedAt: apps.stoppedAt, live: sql<boolean>`${appDeployments.finishedAt} > ${appAlertEvents.firedAt}` })
+    .from(appAlertEvents).innerJoin(apps, and(eq(apps.id, appAlertEvents.appId), isNull(apps.deletedAt)))
+    .leftJoin(appDeployments, and(eq(appDeployments.id, apps.currentDeploymentId), eq(appDeployments.status, 'live')))
+    .where(and(eq(appAlertEvents.kind, 'deploy_failed'), isNull(appAlertEvents.resolvedAt)));
+  for (const e of open) {
+    const as = e.live ? 'recovered' : !ruleOf(e.alerts, 'deploy_failed').on ? 'off' : e.stoppedAt ? 'stopped' : null;
+    if (as && appsEnabled(e.orgId)) await over(e.id, as, now);
+  }
+
+  // Told of while the app sleeps too: whoever pushed is waiting for it.
+  const failed = await db.execute(sql`
+    SELECT d.id FROM apps a CROSS JOIN LATERAL (
+      SELECT id, status, finished_at FROM app_deployments WHERE app_id = a.id AND status IN ('failed', 'live') ORDER BY seq DESC LIMIT 1) d
+     WHERE a.deleted_at IS NULL AND a.stopped_at IS NULL AND d.status = 'failed' AND d.finished_at > ${after.toISOString()}::timestamptz
+       AND NOT EXISTS (SELECT 1 FROM app_alert_events e WHERE e.kind = 'deploy_failed' AND e.ref = d.id)
+     LIMIT ${ALERTS.deploysAtOnce}`) as unknown as { id: string }[];
+  if (!failed.length) return;
+  for (const { d, alerts } of await db.select({ d: appDeployments, alerts: apps.alerts }).from(appDeployments).innerJoin(apps, eq(apps.id, appDeployments.appId)).where(inArray(appDeployments.id, failed.map((f) => f.id)))) {
+    const since = alerts.deploy_failed?.on_since;
+    if (!appsEnabled(d.orgId) || !ruleOf(alerts, 'deploy_failed').on || (since && d.finishedAt! < new Date(since))) continue;
+    await fire({ appId: d.appId, orgId: d.orgId, kind: 'deploy_failed', ref: d.id, detail: errorOf(d)?.message, firedAt: d.finishedAt! }, now);
+  }
+}
+
 // ── what is kept ──────────────────────────────────────────────────────────
 
 /** Nothing more is to be sent for it, and it is no outage that goes on. A deploy that failed is history as it fails. */
@@ -177,8 +214,11 @@ export async function pruneAlerts(now = new Date()): Promise<number> {
 // ── the loop ──────────────────────────────────────────────────────────────
 
 let passing: Promise<void> | null = null;
-/** One look at every app. Asked for while one runs, it is that one. */
-export const alertsPass = (now = new Date()): Promise<void> => (passing ??= appsDown(now).finally(() => { passing = null; }));
+/** One look at every app. Asked for while one runs, it is that one. Neither kind waits on the other, or fails with it. */
+export const alertsPass = (now = new Date()): Promise<void> => (passing ??= (async () => {
+  const failed = (await Promise.allSettled([appsDown(now), deploysFailed(now)])).find((r) => r.status === 'rejected');
+  if (failed) throw failed.reason;
+})().finally(() => { passing = null; }));
 
 let started = false;
 /** Region leader only. */
