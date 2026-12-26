@@ -19,6 +19,8 @@ import { envPairsFrom, mergeEnvPairs, parseDotenv } from '@/lib/dotenv';
 import React, { useState, useEffect } from 'react';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
+import { ComputeSwitch, GpuPicker, HourTotal } from '@/components/gpu-picker';
+import { cudaTemplates, gpuOffer, gpuPicked, gpuSize, hourUsd, type GpuCapacity, type GpuPick, type GpuPool } from '@/lib/gpu-offer';
 import { buildMountMap, suggestMountPath, VOL_MAX_MOUNTS, type MountRow } from '@/lib/volumes';
 const h = React.createElement as any;
 
@@ -81,6 +83,10 @@ export interface SpawnSandboxModalProps {
   templates?: Template[];
   secrets?: Secret[];
   gpuEnabled?: boolean;
+  /** GET /v1/gpu/capacity: undefined while it loads, null when it could not be read. */
+  gpuCapacity?: GpuCapacity | null;
+  /** The org's GPUs in use and its limit: pool.gpus of GET /v1/auth/orgs/quota. */
+  gpuPool?: GpuPool | null;
   /** The deployment offers network.residential_proxy (GET /v1/auth/me features). */
   residentialProxyEnabled?: boolean;
   templatesLoaded?: boolean;  // false while the caller's /v1/templates fetch is in flight
@@ -165,6 +171,8 @@ export function SpawnSandboxModal({
   templates = [],
   secrets = [],
   gpuEnabled = false,
+  gpuCapacity,
+  gpuPool,
   residentialProxyEnabled = false,
   templatesLoaded = true,
   volumes = [],
@@ -189,7 +197,11 @@ export function SpawnSandboxModal({
   const [cpu,  setCpu]  = useState<number | string>(1);
   const [ram,  setRam]  = useState<number | string>(256);
   const [disk, setDisk] = useState<number | string>(2);
-  const [gpus, setGpus] = useState<number | string>(0);
+  // GPU mode: which model and how many were asked for (gpuPicked says what of it can be had), and the template to go
+  // back to when it is left.
+  const [gpuMode, setGpuMode] = useState(false);
+  const [gpuPick, setGpuPick] = useState<GpuPick>({ type: null, count: 1 });
+  const [cpuTpl,  setCpuTpl]  = useState<string | null>(null);
   // Attached org secrets. Both overrides start empty and stay empty for the
   // common attach — the placeholder shows the default instead of pre-filling it,
   // so an untouched row is provably untouched and never lands on the wire.
@@ -250,18 +262,33 @@ export function SpawnSandboxModal({
   const canVolumes = rt?.capabilities?.volumes  !== false;
   const canGpu     = rt?.capabilities?.gpu      !== false;
   const canArchive = rt?.capabilities?.snapshot !== false;   // archiving stores a snapshot
+  const canPickGpu = gpuEnabled && canGpu && !managed;
+  const onGpu      = canPickGpu && gpuMode;
+  const gpuChoices = gpuOffer(gpuCapacity, gpuPool);
+  const gpu        = onGpu ? gpuPicked(gpuChoices, gpuPick) : null;
+  const gpus       = gpu?.count ?? 0;
+  const tplOptions = onGpu ? cudaTemplates(ready) : ready;
+  const switchGpu  = (on: boolean) => {
+    setGpuMode(on);
+    if (on) { setCpuTpl(tpl); setTpl(cudaTemplates(ready)[0]?.name ?? DEFAULT_TPL); }
+    else setTpl(ready.some(t => t.name === cpuTpl) ? cpuTpl! : initialTpl);
+  };
   const tplRegion  = ready.find(t => t.name === tpl)?.region;
 
-  // Snap CPU/RAM/disk to chosen template defaults whenever it changes.
+  // Snap CPU/RAM/disk to chosen template defaults whenever it changes, and to
+  // what the number of GPUs calls for in GPU mode.
   useEffect(() => {
-    if (tpl === DEFAULT_TPL) { setCpu(DEFAULT_SPEC.cpu); setRam(DEFAULT_SPEC.ramMb); setDisk(DEFAULT_SPEC.diskGb); return; }
     const t = ready.find(x => x.name === tpl);
-    if (!t) return;
-    setCpu (t.defaultCpu     ?? t.default_cpu      ?? 1);
-    setRam (t.defaultRamMb   ?? t.default_ram_mb   ?? 256);
-    setDisk(t.defaultDiskGb  ?? t.default_disk_gb  ?? 2);
+    if (!t && tpl !== DEFAULT_TPL) return;
+    const own = t ? {
+      cpu:    t.defaultCpu    ?? t.default_cpu     ?? 1,
+      ramMb:  t.defaultRamMb  ?? t.default_ram_mb  ?? 256,
+      diskGb: t.defaultDiskGb ?? t.default_disk_gb ?? 2,
+    } : DEFAULT_SPEC;
+    const size = gpus ? gpuSize(gpus, own) : own;
+    setCpu(size.cpu); setRam(size.ramMb); setDisk(size.diskGb);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tpl, ready.length]);
+  }, [tpl, ready.length, gpus]);
 
   // This modal stays mounted while the caller's `templates` fetch is still in
   // flight, so `tpl` can initialize to '' (no ready templates yet) and then
@@ -270,7 +297,8 @@ export function SpawnSandboxModal({
   // (disabled: busy || !tpl) so the click silently no-ops. Re-sync to a valid
   // default once templates load, without clobbering an explicit user pick.
   useEffect(() => {
-    if (tpl !== DEFAULT_TPL && !ready.some(t => t.name === tpl)) setTpl(initialTpl);
+    if (onGpu) { if (!tplOptions.some(t => t.name === tpl)) setTpl(tplOptions[0]?.name ?? DEFAULT_TPL); }
+    else if (tpl !== DEFAULT_TPL && !ready.some(t => t.name === tpl)) setTpl(initialTpl);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready.length]);
 
@@ -278,9 +306,12 @@ export function SpawnSandboxModal({
   // first paint, so a stale err (from a prior failed spawn) would flash for one
   // frame when reopening. Clearing on close means the next open paints clean.
   // Secrets reset with it: a credential left checked from a previous open would
-  // be attached to the next sandbox without anyone asking for it.
+  // be attached to the next sandbox without anyone asking for it. So does GPU
+  // mode: the next sandbox never gets a GPU nobody asked for.
   useEffect(() => {
     if (!open) {
+      if (gpuMode) switchGpu(false);
+      setGpuPick({ type: null, count: 1 });
       setErr(''); setName(''); setSecretSel([]); setOpenEgress(true); setMounts([]);
     }
   }, [open]);
@@ -393,6 +424,7 @@ export function SpawnSandboxModal({
   };
 
   const submit = async () => {
+    if (onGpu && !gpu) return;   // Enter in the name field comes here past the disabled button
     // Create is a button, not a form submit: refuse a field the browser would (a RAM value off its step, a CPU over
     // the max) the way a form would, instead of sending it.
     if (reportInvalidFields(document.querySelector('[role="dialog"]'))) return;
@@ -441,7 +473,7 @@ export function SpawnSandboxModal({
         // unambiguous and the server can compose the credential routes onto it.
         ...((secretSel.length || !openEgress) ? { allow_internet_access: openEgress } : {}),
         ...(!managed && residential ? { network: { residential_proxy: resiCountry.trim() ? { country: resiCountry.trim().toLowerCase() } : true } } : {}),
-        ...(gpuEnabled && canGpu && Number(gpus) > 0 ? { gpus: Number(gpus) } : {}),
+        ...(gpu ? { gpus, ...(gpu.line.type ? { gpu_type: gpu.line.type } : {}) } : {}),
         ...(env      ? { env } : {}),
         ...(metadata ? { metadata } : {}),
       };
@@ -471,12 +503,40 @@ export function SpawnSandboxModal({
       }),
     );
 
+  const sizeFields = !managed && h('div', { className: canPickGpu ? 'gpu-sizes' : 'grid gap-2 grid-cols-3' },
+    h('label', { className: 'flex flex-col gap-1' },
+      h('span', { className: labelCls }, 'CPU · cores'),
+      h(NumberField, {
+        min: 1, max: gpus > 0 ? 64 : 16, value: cpu,
+        onChange: (e: any) => setCpu(e.target.value),
+      }),
+    ),
+    h('label', { className: 'flex flex-col gap-1' },
+      h('span', { className: labelCls }, 'RAM · MiB'),
+      h(NumberField, {
+        min: 64, max: gpus > 0 ? 262144 : 32768, step: 256, value: ram,
+        onChange: (e: any) => setRam(e.target.value),
+      }),
+    ),
+    h('label', { className: 'flex flex-col gap-1' },
+      h('span', { className: labelCls }, 'Disk · GiB'),
+      h(NumberField, {
+        min: 1, max: 100, value: disk,
+        onChange: (e: any) => setDisk(e.target.value),
+      }),
+    ),
+  );
+  const size = { cpu: Number(cpu), ramMb: Number(ram), diskGb: Number(disk) };
+
   return h(Modal, {
     title: 'New sandbox',
     subtitle: 'Typically ready in about a second.',
     onClose: () => !busy && onClose?.(),
     panel: true,
     footer: h(React.Fragment, null,
+      canPickGpu && (!onGpu || gpu) && h(HourTotal, {
+        usdHour: !gpu ? hourUsd(size) : gpu.line.usdHour == null ? null : hourUsd(size, gpu.line.usdHour, gpus),
+      }),
       h(Button, {
         variant: 'secondary',
         onClick: onClose,
@@ -486,7 +546,7 @@ export function SpawnSandboxModal({
       h(Button, {
         variant: 'accent',
         onClick: submit,
-        disabled: busy || (!managed && !tpl) || (canVolumes && !!mountPlan.error),
+        disabled: busy || (onGpu && !gpu) || (!managed && !tpl) || (canVolumes && !!mountPlan.error),
       }, h(BusyLabel, { busy, idle: 'Create sandbox', working: 'creating…' })),
     ),
   },
@@ -546,6 +606,9 @@ export function SpawnSandboxModal({
         managed && h('span', { className: hintCls }, 'Platinum runs and sizes the cell’s runner.'),
       ) : null,
 
+      // CPU or GPU, for an org with GPU access: what follows is the form for that choice.
+      canPickGpu && h(ComputeSwitch, { gpu: gpuMode, onChange: switchGpu }),
+
       // ── 2. Template — what a microVM boots, and where it runs ────────────
       !managed && h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: labelCls }, 'Template'),
@@ -554,13 +617,15 @@ export function SpawnSandboxModal({
           onChange: (e: any) => setTpl(e.target.value),
           className: fieldCls,
         },
-          h('option', { key: DEFAULT_TPL, value: DEFAULT_TPL }, 'Platinum default image'),
+          (!onGpu || !tplOptions.length) && h('option', { key: DEFAULT_TPL, value: DEFAULT_TPL }, 'Platinum default image'),
           // Name only: long ppwarm-<uuid> names already reach the edge. The
           // region shows under the field instead.
-          ...ready.map(t => h('option', { key: t.id, value: t.name }, t.name)),
+          ...tplOptions.map(t => h('option', { key: t.id, value: t.name }, t.name)),
         ),
         tpl === DEFAULT_TPL
-          ? h('span', { className: hintCls }, 'A general-purpose Linux image. Build your own in Templates.')
+          ? h('span', { className: hintCls }, onGpu
+              ? 'No CUDA template yet, and this image has no GPU driver. Build one in Templates.'
+              : 'A general-purpose Linux image. Build your own in Templates.')
           : tplRegion && h('span', { className: hintCls }, `Runs in ${tplRegion}, the template’s region.`),
       ),
 
@@ -589,36 +654,10 @@ export function SpawnSandboxModal({
       ),
 
       // ── 4. Resources — a microVM's size (a cell's runner is sized for it) ──
-      !managed && h('div', { className: 'grid gap-2 grid-cols-' + (gpuEnabled && canGpu ? '4' : '3') },
-        h('label', { className: 'flex flex-col gap-1' },
-          h('span', { className: labelCls }, 'CPU · cores'),
-          h(NumberField, {
-            min: 1, max: Number(gpus) > 0 ? 64 : 16, value: cpu,
-            onChange: (e: any) => setCpu(e.target.value),
-          }),
-        ),
-        h('label', { className: 'flex flex-col gap-1' },
-          h('span', { className: labelCls }, 'RAM · MiB'),
-          h(NumberField, {
-            min: 64, max: Number(gpus) > 0 ? 262144 : 32768, step: 256, value: ram,
-            onChange: (e: any) => setRam(e.target.value),
-          }),
-        ),
-        h('label', { className: 'flex flex-col gap-1' },
-          h('span', { className: labelCls }, 'Disk · GiB'),
-          h(NumberField, {
-            min: 1, max: 100, value: disk,
-            onChange: (e: any) => setDisk(e.target.value),
-          }),
-        ),
-        gpuEnabled && canGpu && h('label', { className: 'flex flex-col gap-1' },
-          h('span', { className: labelCls }, 'GPUs'),
-          h(NumberField, {
-            min: 0, max: 8, value: gpus,
-            onChange: (e: any) => setGpus(e.target.value),
-          }),
-        ),
-      ),
+      onGpu ? h(GpuPicker, {
+        offer: gpuChoices, picked: gpu, onPick: setGpuPick,
+        size: `${cpu} vCPU · ${Math.round(size.ramMb / 1024)} GiB RAM · ${disk} GiB disk`,
+      }, sizeFields) : sizeFields,
 
       // ── 5. Network access ──────────────────────────────────────────────
       // This is deliberately separate from Secrets below. A credential route

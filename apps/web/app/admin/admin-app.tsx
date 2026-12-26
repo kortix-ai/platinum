@@ -1586,6 +1586,10 @@ const NewSandboxModal = ({ token, templates, onClose, onCreated }) => {
   useEffect(() => {
     apiFetch('/v1/regions', token).then(r => r.ok ? r.json() : []).then(setRegions).catch(() => {});
   }, [token]);
+  const [gpuCapacity, setGpuCapacity] = useState(undefined);
+  useEffect(() => {
+    apiFetch('/v1/gpu/capacity', token).then(r => r.ok ? r.json() : null).then(setGpuCapacity).catch(() => setGpuCapacity(null));
+  }, [token]);
 
   // The shared modal expects `apiPost(path, body) => json`. On non-2xx
   // we surface the server's `error` field (the canonical shape for our
@@ -1610,6 +1614,7 @@ const NewSandboxModal = ({ token, templates, onClose, onCreated }) => {
     templates,
     regions,
     gpuEnabled: true,  // admins can request GPU on any spawn (backend gates)
+    gpuCapacity,
   });
 };
 

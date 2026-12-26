@@ -3,3 +3,48 @@
 .gpu-logo { flex: none; color: #76b900; }
 :is(.pt-light, html.pt-boot-light) .gpu-logo { color: #5a8f00; }
 .gpu-tag { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+
+.gpu-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.gpu-muted { color: var(--ui-muted); font-size: 12px; line-height: 16px; }
+.gpu-price { color: var(--ui-body); font-size: 13px; line-height: 16px; font-variant-numeric: tabular-nums; }
+.gpu-name { color: var(--ui-head); font-size: 13px; line-height: 20px; white-space: nowrap; }
+.gpu-msg { display: flex; gap: 8px; align-items: flex-start; color: var(--ui-orange); font-size: 12px; line-height: 18px; }
+:is(.pt-light, html.pt-boot-light) .gpu-msg { color: #b03a06; }
+.gpu-msg svg { flex: none; margin-top: 2px; }
+
+/* A row of choices: CPU or GPU, and the number of GPUs. */
+.gpu-seg { display: flex; flex: none; height: 36px; border: 1px solid var(--ui-ctl); }
+.gpu-seg-lg { height: 44px; }
+.gpu-seg button {
+  flex: 1; min-width: 36px; padding: 0 8px; display: flex; align-items: center; justify-content: center; gap: 8px;
+  font-size: 13px; color: var(--ui-muted); font-variant-numeric: tabular-nums; transition: color .15s, background .15s;
+}
+.gpu-seg button + button { border-left: 1px solid var(--ui-hair); }
+.gpu-seg button:hover:not(:disabled, [aria-pressed='true']) { color: var(--ui-head); }
+.gpu-seg button[aria-pressed='true'] { background: var(--ui-head); color: var(--ui-page); }
+.gpu-seg button:disabled { opacity: .35; cursor: not-allowed; }
+
+/* One line per model: radio, mark, name and memory, free, price. */
+.gpu-lines { border: 1px solid var(--ui-hair); }
+.gpu-line {
+  width: 100%; height: 44px; padding: 0 12px; display: grid; grid-template-columns: 16px 16px 1fr 62px 74px; align-items: center;
+  gap: 8px; text-align: left; transition: background .15s;
+}
+.gpu-lines[data-unpriced] .gpu-line { grid-template-columns: 16px 16px 1fr auto; }
+.gpu-line + .gpu-line { border-top: 1px solid var(--ui-hair); }
+.gpu-line:hover:not(:disabled), .gpu-line[aria-pressed='true'] { background: var(--ui-raised); }
+.gpu-line:disabled { cursor: not-allowed; }
+.gpu-line:disabled > * { opacity: .45; }
+.gpu-radio { width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--ui-ctl); }
+.gpu-line[aria-pressed='true'] .gpu-radio { border: 4px solid var(--ui-accent); }
+
+.gpu-link { position: relative; font-size: 12px; color: var(--ui-muted); }
+.gpu-link::before { content: ''; position: absolute; inset: -6px; }
+.gpu-link:hover { color: var(--ui-head); }
+:is(.gpu-seg button, .gpu-line, .gpu-link):focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
+
+/* CPU, RAM, disk: RAM is the widest number (16384 and up) and was cut off in three equal columns. */
+.gpu-sizes { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) minmax(0, 1fr); }
+
+.gpu-foot { margin-right: auto; display: flex; align-items: baseline; gap: 6px; }
+.gpu-total { font-size: 20px; line-height: 24px; color: var(--ui-head); font-variant-numeric: tabular-nums; }
