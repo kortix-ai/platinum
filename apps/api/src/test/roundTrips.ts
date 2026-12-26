@@ -24,7 +24,7 @@ import { dirname, join } from 'node:path';
 
 type Stmt = { sql: string; depth: number };
 type Trace = { clock: number; stmts: Stmt[]; latencyMs: number; unanswered: Set<Stmt>; held: Set<() => void> };
-const MAX_HOLD_MS = 1000;
+const MAX_HOLD_MS = 50;
 /** postgres.js fetchArrayTypes, sent by the driver on each connection it opens. */
 const DRIVER_TYPES = /^select b\.oid, b\.typarray from pg_catalog\.pg_type /;
 const als = new AsyncLocalStorage<Trace>();
