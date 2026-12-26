@@ -35,6 +35,7 @@ class Cloud:
         self.journal, self.drilled, self.job, self.looked, self.before = [], set(), None, 0, None
         self.broken, self.box, self.n, self.deleted, self.killed, self.agent = broken, {}, 0, [], [], 100
         self.nonce, self.usage_seen = "", False
+        self.created, self.wrong = [], []   # the ids of this run's own creates; what the script must not do. Raised, it would only be one more lost answer to it
         self.keys, self.vms, self.leaked, self.theirs = {}, {}, {}, [THEIRS]   # leaked: card → whose stop or death kept it
         self.box[THEIRS] = {"id": THEIRS, "name": "theirs", "state": "running", "cards": [], "pid": 7}
 
@@ -79,6 +80,7 @@ class Cloud:
             answer = self.answer(method, path, body)
             made = [i for i in set(self.box) - before if i not in self.theirs]
             self.keys[key][1] = made[0] if made else None
+            self.created += made
             return answer
         return self.answer(method, path, body)
 
@@ -294,7 +296,9 @@ class Cloud:
                 self.drilled = set()
             return ""
         sid, op = args[0], args[1]
-        assert script == e2e.VMM and sid not in self.theirs
+        assert script == e2e.VMM
+        if sid not in self.created:
+            self.wrong.append(f"{op} on the host: {sid} is not of this run")
         if op == "gone":
             return json.dumps([{"pid": self.vms[sid]}] if sid in self.vms else [])
         b = self.box[sid]
@@ -313,10 +317,11 @@ def run(broken="", strict=True, host=True, interrupt=False, without=(), drill=Tr
     def urlopen(req, timeout):
         """The control plane without a socket: a run makes thousands of requests, and each would leave a closed connection behind."""
         path, auth = req.full_url.removeprefix("http://cp"), req.get_header("Authorization")
-        if req.method not in ("GET", "POST", "DELETE") or path.startswith("/internal/") and req.method != "GET" or req.method != "GET" and not path.startswith("/v1/sandboxes"):
-            wrong.append(f"{req.method} {path}: the script changes nothing but its own sandboxes")
+        own = re.fullmatch(r"/v1/sandboxes/([^/?]+)(/[a-z]+)?", path)
+        if req.method != "GET" and (req.method, path) != ("POST", "/v1/sandboxes") and not (req.method in ("POST", "DELETE") and own and own[1] in cloud.created):
+            cloud.wrong.append(f"{req.method} {path}: the script changes nothing but its own sandboxes")
         if auth != "Bearer " + (r.admin if path.startswith("/internal/") else r.key):
-            wrong.append(f"{req.method} {path}: the wrong token")
+            cloud.wrong.append(f"{req.method} {path}: the wrong token")
         if broken == "echo of " + req.method + " " + path:   # a proxy's debug page; `pad` puts the 300th character inside the token
             pad = 300 - len("{'org': 'SOMEONE ELSE', 'error': '', 'authorization': 'Bearer ") - 20
             raise e2e.urllib.error.HTTPError(req.full_url, 500, "", {}, io.BytesIO(json.dumps({"org": "SOMEONE ELSE", "error": "e" * pad, "authorization": auth}).encode()))
@@ -326,7 +331,7 @@ def run(broken="", strict=True, host=True, interrupt=False, without=(), drill=Tr
         if code >= 400:
             raise e2e.urllib.error.HTTPError(req.full_url, code, "", {}, raw)
         return e2e.urllib.response.addinfourl(raw, {}, req.full_url, code)
-    lock, wrong = threading.Lock(), []   # raised in urlopen, it would only be one more lost answer to the script
+    lock = threading.Lock()
     r = e2e.Run({"PT_API_URL": "http://cp", "PT_API_KEY": "k", "PT_GPU_TPL": "cuda", "PT_GPU_HOST": "x" if host else "", "PT_ADMIN_TOKEN": "admin", **env}, strict, drill)
     r.on_host, r.on_host_py = cloud.shell, cloud.python
     if interrupt == "create":   # the sandbox is made, and the script never sees the answer
@@ -345,8 +350,8 @@ def run(broken="", strict=True, host=True, interrupt=False, without=(), drill=Tr
     with contextlib.redirect_stdout(out), mock.patch.object(e2e.urllib.request, "urlopen", urlopen):
         rc = r.main()
     [e2e.signal.signal(s, h) for s, h in keep.items()]
-    if wrong:
-        raise AssertionError(wrong)
+    if cloud.wrong:
+        raise AssertionError(cloud.wrong)
     return rc, r, out.getvalue(), cloud
 
 
@@ -433,6 +438,45 @@ class Script(unittest.TestCase):
         rc, _, out, cloud = self.with_a_limit(1)
         self.assertEqual((rc, cloud.deleted), (2, []), out)
         self.assertIn("set its maxTotalGpus to 2", out)
+
+    def test_the_stub_sees_what_is_not_the_scripts_to_change(self):
+        for ask in (("POST", f"/v1/sandboxes/{THEIRS}/exec", {"cmd": ["true"]}), ("POST", f"/v1/sandboxes/{THEIRS}/stop", {}), ("DELETE", f"/v1/sandboxes/{THEIRS}"),
+                    ("POST", "/v1/sandboxes/sbx_unknown/start", {}), ("POST", "/v1/volumes", {}), ("PATCH", "/internal/admin/org-overrides/org1", {}), ("PATCH", "a's own")):
+            with self.subTest(ask[:2]), self.assertRaisesRegex(AssertionError, "changes nothing but its own"), \
+                    mock.patch.object(e2e.Run, "unsupported", lambda r: r.api(ask[0], ask[1].replace("a's own", f"/v1/sandboxes/{r.a}"), *ask[2:])):
+                run()
+        with self.assertRaisesRegex(AssertionError, "is not of this run"), mock.patch.object(e2e.Run, "unsupported", lambda r: r.on_host_py(e2e.VMM, THEIRS, "gone", 1)):
+            run()
+
+    def test_no_line_of_a_create_can_lose_its_sandbox(self):
+        """An interrupt before each line that runs once the sandbox with every GPU of the limit step is there."""
+        code, at, lines = {e2e.Run.send.__code__, e2e.Run.ask.__code__}, 0, []
+        while len(lines) == at:
+            cloud, at = Cloud(), at + 1
+
+            def trace(frame, event, arg):
+                if frame.f_code not in code or len(lines) == at:
+                    return None
+                if event == "line" and cloud.usage_seen and any(b.get("gpus") == 2 for b in cloud.box.values()):
+                    lines.append(frame.f_lineno) if len(seen) == at - 1 else None
+                    seen.append(1)
+                    if len(lines) == at:
+                        raise KeyboardInterrupt
+                return trace
+            seen, was = [], sys.gettrace()
+            with mock.patch(__name__ + ".Cloud", lambda *a: cloud):
+                sys.settrace(trace)
+                try:
+                    rc, r, out, _ = run(drill=False)
+                finally:
+                    sys.settrace(was)
+            with self.subTest(at, lines=lines[-1:]):
+                self.assertEqual(rc, 2 if len(lines) == at else 0, out)
+                self.clean(cloud)
+                self.assertEqual(sorted(cloud.deleted), sorted(cloud.created))
+                self.assertEqual(len(cloud.created), sum(sid is not None for _, sid in cloud.keys.values()), "a create sent again made another")
+                self.assertEqual((r.made, r.lost, "by hand" in out), ([], {}, False), out)
+        self.assertGreater(len(lines), 9)
 
     def test_the_result_names_the_drill_that_was_not_run(self):
         self.assertTrue(run()[2].endswith("RESULT: PASSED\n"))

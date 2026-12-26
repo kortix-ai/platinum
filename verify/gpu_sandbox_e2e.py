@@ -408,7 +408,7 @@ class Run:
         self.names = 0
         self.lost = {}       # idempotency key → body, of each create whose id is not known (yet)
         self.made = []       # the ids its own creates answered with: nothing else is ever stopped, killed or deleted
-        self.ever = set()    # the same, deleted ones too
+        self.known = {}      # idempotency key → id, of each create whose id was ever known, deleted ones too
         self.a = self.nvidia = None
         self.devices, self.cards = set(), set()   # every GPU of the host: PCI addresses, UUIDs
         self.models = set()  # the PCI ids of all of them
@@ -599,14 +599,23 @@ class Run:
         at, row = self.api("GET", f"/v1/sandboxes/{sid}")
         if at != 200 or row.get("id") != sid or row.get("name") != self.lost[key]["name"]:
             return code, b, None
-        del self.lost[key]
-        self.ever.add(sid)
+        # An interrupt can fall between any two of these lines: the key goes last, when all else knows the sandbox.
+        self.known[key] = sid
         if sid not in self.made:
             self.made.append(sid)
+        del self.lost[key]
         return code, b, sid
 
     def recover(self, key):
-        """Delete what a create made whose answer was lost."""
+        """Delete what a create made whose answer was lost. Its id may be known all the same, and the sandbox deleted
+        already: then nothing is asked for again, which would make another, and a second delete does no harm."""
+        sid = self.known.get(key)
+        if sid:
+            if sid not in self.made:
+                self.made.append(sid)
+            self.remove(sid)
+            del self.lost[key]
+            return
         sid = self.send(key)[2]
         if sid:
             print(f"    {sid} is what a lost create had made, or its repeat: deleting it")
@@ -615,7 +624,7 @@ class Run:
     def copy_of_ours(self, row):
         """Says it is a copy of a sandbox of this run. Only good enough to tell a person."""
         meta = row.get("metadata")
-        return isinstance(meta, dict) and any(isinstance(meta.get(k), str) and meta[k] in self.ever for k in ("clonedFrom", "forkedFrom"))
+        return isinstance(meta, dict) and any(isinstance(meta.get(k), str) and meta[k] in self.known.values() for k in ("clonedFrom", "forkedFrom"))
 
     def create(self, gpus, marker=False, **more):
         """A running sandbox whose driver is ready, on the host under test. `marker`: the guest must say so itself."""
