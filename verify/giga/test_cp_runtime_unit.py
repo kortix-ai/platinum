@@ -27,7 +27,8 @@ class WithoutTheUnit(unittest.TestCase):
             self.assertEqual(cr._unit_options(), cr.UNIT_JSC_OPTIONS)
 
     def test_a_tree_with_the_unit_reads_it(self):
-        self.assertEqual(cr._unit_options(), cr._parse_unit(open(cr.UNIT).read()))
+        with open(cr.UNIT) as f:
+            self.assertEqual(cr._unit_options(), cr._parse_unit(f.read()))
 
 
 if __name__ == "__main__":
