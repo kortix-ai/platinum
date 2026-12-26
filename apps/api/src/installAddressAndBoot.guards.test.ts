@@ -88,6 +88,27 @@ test('an operator-exported PT_INTERNAL_IP lands in host.env, so registration mat
   expect(run({ PT_HOST_IP: '' })).toBe('');
 });
 
+test('a CP on a private address registers the host with its address on the route to the CP', () => {
+  const start = INSTALL.indexOf('PT_HOST_IP_FROM="explicit');
+  const end = INSTALL.indexOf('echo "[install] Platinum host installer"');
+  expect(start).toBeGreaterThan(-1);
+  const run = (cpIp: string, src: string, env: Record<string, string> = {}) => {
+    // Render the block as bash sees it, with a stub `ip`.
+    const block = INSTALL.slice(start, end).replaceAll("${vsockEnabled ? cpIp : ''}", cpIp).replace(/\\\$/g, '$').replace(/\\\\/g, '\\');
+    const ip = `ip() { echo "$5 via 10.0.0.1 dev eth0 src ${src} uid 0 \\ cache"; }\n`;
+    return Bun.spawnSync(['bash', '-euc', `${ip}PT_HOST_IP="\${PT_HOST_IP:-}"\n${block}\necho "$PT_HOST_IP"`], { env: { PATH: process.env.PATH ?? '', ...env } }).stdout.toString().trim();
+  };
+  expect(run('10.77.0.1', '10.77.0.2')).toBe('10.77.0.2');
+  expect(run('100.64.0.1', '100.101.2.3')).toBe('100.101.2.3');
+  // A public CP, no CP address, or a public route: public-IP auto-detect, as before.
+  expect(run('203.0.113.9', '10.77.0.2')).toBe('');
+  expect(run('', '10.77.0.2')).toBe('');
+  expect(run('10.77.0.1', '203.0.113.7')).toBe('');
+  // An address the operator gave always wins.
+  expect(run('10.77.0.1', '10.77.0.2', { PT_HOST_IP: '10.9.9.9' })).toBe('10.9.9.9');
+  expect(run('10.77.0.1', '10.77.0.2', { PT_INTERNAL_IP: '10.9.9.9' })).toBe('');
+});
+
 // Only the first host of a control plane without dist/vmlinux stages its own kernel
 // (no fleet kernel exists yet); every later one stages the fleet's or stops
 // (installGuestKernel.guards.test.ts).
