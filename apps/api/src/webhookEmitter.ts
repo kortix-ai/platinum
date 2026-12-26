@@ -15,7 +15,7 @@ import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { webhooks, webhookDeliveries } from './db/schema';
 import { sql, inArray } from 'drizzle-orm';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { ulid } from 'ulid';
 import { openWebhookSecret } from './webhookSecret';
 import { recordDeliveryOutcome } from './webhookDeliveryState';
@@ -69,6 +69,8 @@ export const WEBHOOK_EVENTS = [
   // Platinum Browsers lifecycle (browsers/events.ts): one per state change the browsers service
   // decides. data is the browser_events row: browser_id, status, sandbox_id, region, seq.
   'browser.created', 'browser.ready', 'browser.failed', 'browser.paused', 'browser.resumed', 'browser.deleted',
+  // An app is in trouble, or out of it again (apps/alertNotify.ts).
+  'app.alert_fired', 'app.alert_resolved',
 ] as const;
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
 
@@ -400,6 +402,11 @@ function deliveryBody(deliveryId: string, event: string, orgId: string, payload:
   return JSON.stringify({ event, org_id: orgId, ts: new Date().toISOString(), delivery_id: deliveryId, data: payload });
 }
 
+/** Write down one delivery as pending. False when one with this id is there already. */
+const openDelivery = async (id: string, sub: any, orgId: string, event: string, payload: Record<string, unknown>): Promise<boolean> =>
+  (await dbGlobal.insert(webhookDeliveries).values({ id, webhookId: sub.id, orgId, event, payload, status: 'pending', attempt: 0 })
+    .onConflictDoNothing({ target: webhookDeliveries.id }).returning({ id: webhookDeliveries.id })).length > 0;
+
 // Insert one 'pending' delivery row, POST it, and record the outcome. Shared by
 // fireWebhook's fan-out and the "send test" endpoint. Returns the delivery id
 // (or null if the row couldn't be inserted, e.g. the hook was just deleted).
@@ -407,13 +414,32 @@ export async function deliverToHook(
   sub: any, orgId: string, event: string, payload: Record<string, unknown>,
 ): Promise<string | null> {
   const dlvId = `whd_${ulid()}`;
+  try { await openDelivery(dlvId, sub, orgId, event, payload); } catch { return null; }   // FK violation = webhook deleted between SELECT and INSERT
+  await firstAttempt(dlvId, sub, orgId, event, payload);
+  return dlvId;
+}
+
+/** The delivery of the event named `key` to one webhook: always the same. */
+export const deliveryIdOf = (key: string, webhookId: string): string => `whd_${createHash('sha256').update(`${key}/${webhookId}`).digest('hex').slice(0, 26)}`;
+
+/**
+ * Hand an event to every webhook that takes it, for a caller that keeps its own
+ * record of what it still owes. However often it is asked with the same `key`,
+ * each webhook gets one delivery. When this returns they are written, and the
+ * retry loop sees to them from then on; the first attempts are not waited for.
+ * Throws when one could not be written: ask again. Returns the webhooks' ids.
+ */
+export async function handToWebhooks(orgId: string, event: WebhookEvent, payload: Record<string, unknown>, key: string): Promise<string[]> {
+  const subs = (await enabledSubscriptions(orgId)).filter((s) => subscribesTo(s, event));
+  await Promise.all(subs.map(async (sub) => {
+    const id = deliveryIdOf(key, sub.id);
+    if (await openDelivery(id, sub, orgId, event, payload)) void firstAttempt(id, sub, orgId, event, payload).catch(() => {});
+  }));
+  return subs.map((s) => s.id);
+}
+
+async function firstAttempt(dlvId: string, sub: any, orgId: string, event: string, payload: Record<string, unknown>): Promise<void> {
   const body = deliveryBody(dlvId, event, orgId, payload);
-  try {
-    await dbGlobal.insert(webhookDeliveries).values({
-      id: dlvId, webhookId: sub.id, orgId, event, payload,
-      status: 'pending', attempt: 0,
-    });
-  } catch { return null; }   // FK violation = webhook deleted between SELECT and INSERT
   const r = await deliver(sub.id, dlvId, sub.url, whSecret(sub), event, body);
   // Fenced on the row still being 'pending': a first fire slower than the
   // orphan re-arm below has been handed to the retry loop, whose outcome wins.
@@ -431,7 +457,6 @@ export async function deliverToHook(
       nextRetryAt: retryAt,
     }).catch(() => {});
   }
-  return dlvId;
 }
 
 let retryStarted = false;

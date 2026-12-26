@@ -2877,14 +2877,14 @@ export interface components {
             /** @description What was told of it. */
             notices: {
                 /** @enum {string} */
-                channel: "email";
+                channel: "email" | "webhook";
                 /** @enum {string} */
                 of: "fired" | "resolved";
                 /** Format: date-time */
                 at: string;
                 /** @description How many it is for. */
                 to: number;
-                /** @description How many of them it was sent to. */
+                /** @description How many of them it was sent to. A webhook counts once its delivery is written; `GET /v1/webhooks/{id}/deliveries` says how that went. */
                 sent: number;
                 /** @description Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired. */
                 skipped: string | null;

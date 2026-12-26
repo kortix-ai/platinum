@@ -86,11 +86,11 @@ export const COMPONENTS: Record<string, JSON> = {
       limit: { type: ['number', 'null'] },
       detail: { type: ['string', 'null'] },
       notices: { type: 'array', description: 'What was told of it.', items: { type: 'object', properties: {
-        channel: { type: 'string', enum: ['email'] },
+        channel: { type: 'string', enum: ['email', 'webhook'] },
         of: { type: 'string', enum: ['fired', 'resolved'] },
         at: { type: 'string', format: 'date-time' },
         to: { type: 'integer', description: 'How many it is for.' },
-        sent: { type: 'integer', description: 'How many of them it was sent to.' },
+        sent: { type: 'integer', description: 'How many of them it was sent to. A webhook counts once its delivery is written; `GET /v1/webhooks/{id}/deliveries` says how that went.' },
         skipped: { type: ['string', 'null'], description: 'Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired.' },
       }, required: ['channel', 'of', 'at', 'to', 'sent', 'skipped'] } },
     },

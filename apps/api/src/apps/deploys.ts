@@ -446,7 +446,8 @@ export async function releaseDeletedApp(appId: string): Promise<void> {
     }).where(and(eq(appDeployments.id, d.id), pending ? inArray(appDeployments.status, PENDING as string[]) : eq(appDeployments.status, d.status)));
   }
   // A soft delete fires no cascade.
-  for (const t of [appRuntime, appAlertEvents, appAlertState]) await db.delete(t).where(eq(t.appId, appId));
+  for (const t of [appRuntime, appAlertState]) await db.delete(t).where(eq(t.appId, appId));
+  await (await import('./alertNotify')).dropAlerts(eq(appAlertEvents.appId, appId));
   wake();
 }
 

@@ -1,9 +1,11 @@
 """An app's alerts (/v1/apps/:id/alerts), as an organization that has Apps uses them: Apps is turned on for
 this org alone while a check runs (checks_apps.apps_on), and the target keeps its own settings.
 """
+import secrets
 import time
 
 from checks_apps import IMAGE, _until, apps_on
+from checks_deep_account import Receiver, Undo, envelope, hide, new_webhook, sig_ok
 from core import Fail, check
 
 
@@ -145,3 +147,33 @@ def alert_email(ctx):
         none = _until("the second alert to be looked at", lambda: mailed(worse), 90, 2)
         if (none["to"], none["sent"], none["skipped"]) != (0, 0, "no_mail"):
             raise Fail(f"mail is not set up, and the alert says {none}")
+
+
+@check("apps.alert_webhook", "lifecycle", kind="correctness", cost="heavy", serial=True)
+def alert_webhook(ctx):
+    """A deploy that fails, and the good one after it, reach a webhook that asks for app alerts: one app.alert_fired and one app.alert_resolved, both signed. A webhook for other events gets neither."""
+    with apps_on(ctx) as apps, Undo(ctx) as undo:
+        rcv, secret, tag = Receiver(ctx), hide("giga-" + secrets.token_hex(16)), ctx.run_id
+        new_webhook(ctx, undo, rcv.at(f"alerts/{tag}"), ["app.alert_fired", "app.alert_resolved"], secret)
+        new_webhook(ctx, undo, rcv.at(f"other/{tag}"), ["template.state_updated"])
+        got = lambda path: [r for r in rcv.records() if r["path"].startswith(f"/{path}/{tag}") and r["h"].get("x-pt-event", "").startswith("app.")]
+
+        aid = _empty_app(apps, ctx)
+        apps.call("PUT", f"/{aid}/alerts/deploy_failed", {"email": False})  # nobody is mailed by a check
+        bad = _failed_deploy(apps, aid, ctx)
+        t = time.monotonic()
+        _until("the call", lambda: got("alerts"), 90, 1)
+        ctx.metrics["called_after_s"] = round(time.monotonic() - t, 1)
+        good = apps.call("POST", f"/{aid}/deploy", {"source": {"kind": "image", "image": IMAGE}})["deployment"]["id"]
+        apps.live(aid, good)
+        _until("the second call", lambda: len(got("alerts")) >= 2, 90, 1)
+        time.sleep(35)  # another look, and another round of retries
+        calls = got("alerts")
+        ctx.metrics["calls"] = len(calls)
+        said = [(r["h"]["x-pt-event"], envelope(r)["data"]["ref"], bool(envelope(r)["data"]["resolved_at"])) for r in calls]
+        if said != [("app.alert_fired", bad, False), ("app.alert_resolved", bad, True)]:
+            raise Fail(f"release {bad} failed and {good} went live; the webhook got {said}")
+        if len({envelope(r)["data"]["alert_id"] for r in calls}) != 1 or not all(sig_ok(r, secret) for r in calls):
+            raise Fail("the two calls name two alerts, or one is not signed with the webhook's secret")
+        if got("other"):
+            raise Fail("a webhook for template events got an alert")

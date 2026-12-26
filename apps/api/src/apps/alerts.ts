@@ -16,7 +16,7 @@ import { capabilityLost } from '../capabilityLoss';
 import { K, appsEnabled, cfgBool } from '../config';
 import { db } from '../db/client';
 import { regionState } from '../db/schema';
-import { notifyPass } from './alertNotify';
+import { dropAlerts, notifyPass } from './alertNotify';
 import { ruleOf } from './alertRules';
 import { asItIs, errorOf } from './deploys';
 import { lastPassAt, serving } from './monitor';
@@ -194,8 +194,8 @@ const settled = and(sql`(${appAlertEvents.resolvedAt} IS NOT NULL OR ${appAlertE
 
 /** The newest of an app's alerts, as another one is written. */
 async function trim(appId: string, now: Date): Promise<void> {
-  await db.delete(appAlertEvents).where(and(settled, inArray(appAlertEvents.id,
-    db.select({ id: appAlertEvents.id }).from(appAlertEvents).where(eq(appAlertEvents.appId, appId)).orderBy(sql`${appAlertEvents.firedAt} DESC, ${appAlertEvents.id} DESC`).offset(ALERTS.keep))));
+  await dropAlerts(and(settled, inArray(appAlertEvents.id,
+    db.select({ id: appAlertEvents.id }).from(appAlertEvents).where(eq(appAlertEvents.appId, appId)).orderBy(sql`${appAlertEvents.firedAt} DESC, ${appAlertEvents.id} DESC`).offset(ALERTS.keep)))!);
 }
 
 /** The old ones, and those a delete of their app raced with. In batches, each found by an index. */
@@ -207,9 +207,9 @@ export async function pruneAlerts(now = new Date()): Promise<number> {
     sql`EXISTS (SELECT 1 FROM ${apps} WHERE ${apps.id} = ${appAlertEvents.appId} AND ${apps.deletedAt} IS NOT NULL)`,
   ]) {
     for (;;) {
-      const gone = await db.delete(appAlertEvents).where(inArray(appAlertEvents.id, db.select({ id: appAlertEvents.id }).from(appAlertEvents).where(which).orderBy(appAlertEvents.firedAt).limit(ALERTS.pruneBatch))).returning({ id: appAlertEvents.id });
-      n += gone.length;
-      if (gone.length < ALERTS.pruneBatch) break;
+      const gone = await dropAlerts(which!, ALERTS.pruneBatch);
+      n += gone;
+      if (gone < ALERTS.pruneBatch) break;
     }
   }
   await db.delete(appAlertState).where(sql`EXISTS (SELECT 1 FROM ${apps} WHERE ${apps.id} = ${appAlertState.appId} AND ${apps.deletedAt} IS NOT NULL)`);

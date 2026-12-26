@@ -174,7 +174,8 @@
                 "channel": {
                   "type": "string",
                   "enum": [
-                    "email"
+                    "email",
+                    "webhook"
                   ]
                 },
                 "of": {
@@ -194,7 +195,7 @@
                 },
                 "sent": {
                   "type": "integer",
-                  "description": "How many of them it was sent to."
+                  "description": "How many of them it was sent to. A webhook counts once its delivery is written; `GET /v1/webhooks/{id}/deliveries` says how that went."
                 },
                 "skipped": {
                   "type": [

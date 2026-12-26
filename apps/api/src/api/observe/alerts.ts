@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { db } from '../../db/client';
 import type { AuthCtx } from '../../auth';
 import { audit } from '../../audit';
-import { canMail, told } from '../../apps/alertNotify';
+import { canCall, canMail, told } from '../../apps/alertNotify';
 import { ALERT_KINDS, FOR_MINUTES, changeRule, isAlertKind, isDefault, ruleOf } from '../../apps/alertRules';
 import { liveRelease } from '../../apps/deploys';
 import { appAlertEvents, appAlertState, type AppAlertKind } from '../../apps/schema';
@@ -73,12 +73,12 @@ export const appAlertsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!app) return c.json(NO_APP, 404);
     // A static site has no VM to be down.
     const kinds = (await liveRelease(app))?.siteId ? ALERT_KINDS.filter((k) => k !== 'app_down') : ALERT_KINDS;
-    const [alerts, events] = await Promise.all([
+    const [alerts, events, webhook] = await Promise.all([
       alertsOf(app, kinds),
       db.select().from(appAlertEvents).where(eq(appAlertEvents.appId, app.id)).orderBy(desc(appAlertEvents.firedAt), desc(appAlertEvents.id)).limit(EVENTS),
+      canCall(app.orgId),
     ]);
-    // Webhooks are not told yet, so they are not offered.
-    return c.json({ alerts, events: events.map(eventView), channels: { email: canMail(), webhook: false } });
+    return c.json({ alerts, events: events.map(eventView), channels: { email: canMail(), webhook } });
   })
   .put('/:id/alerts/:kind', (c) => change(c, async (kind) => CHANGE[kind].parse(await c.req.json().catch(() => null))))
   .delete('/:id/alerts/:kind', (c) => change(c, async () => null));
