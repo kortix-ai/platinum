@@ -52,6 +52,18 @@ type DeltaStats struct {
 	DataTime    time.Duration
 }
 
+// DeltaTimes is the elapsed time of BuildDelta's stages, which add up to the
+// whole call. A failed delta's last stage holds the time up to the failure.
+// It is apart from DeltaStats, which is equal for equal deltas.
+type DeltaTimes struct {
+	Prep    time.Duration // geometry, dirty ranges, hidden inodes, the candidates' memory charge
+	IGetN   time.Duration // the candidates' inodes, off the image
+	ByIno   time.Duration // the candidates' base rows, waits on the pages read ahead included
+	Dirents time.Duration // direntOwners
+	Rescans time.Duration // the changed directories, their base pages read ahead included
+	Rest    time.Duration // deletes, inodes changed in place, data owners, placement, a full diff
+}
+
 // maxDirentScan, plus one per candidate inode, bounds how many dirty blocks
 // in use outside inode tables, bitmaps and the changed files' extents one
 // delta reads to look for directory blocks. Past it the delta diffs a full
@@ -96,6 +108,20 @@ const defaultMaxDirentScan = 16384
 // vid, so a side or sub_path merge applies its data (see dataOwners).
 // Every emitted entry carries vid = commitID. The ops go to WriteIndex.
 func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uint64, commitID string) ([]EntryOp, DeltaStats, error) {
+	return BuildDeltaTimed(ctx, fs, base, dirtyFSBlocks, commitID, &DeltaTimes{})
+}
+
+// BuildDeltaTimed is BuildDelta, adding each stage's elapsed time to tm, on
+// an error too.
+func BuildDeltaTimed(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uint64, commitID string, tm *DeltaTimes) ([]EntryOp, DeltaStats, error) {
+	stage, since := &tm.Prep, time.Now()
+	enter := func(next *time.Duration) {
+		now := time.Now()
+		*stage += now.Sub(since)
+		stage, since = next, now
+	}
+	// Deferred first, so it runs last: the read-aheads' stops are counted.
+	defer func() { enter(stage) }()
 	var st DeltaStats
 	vid := VidOf(commitID)
 	geo, err := fs.Geometry()
@@ -138,6 +164,7 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 		if err := holdOf(ctx).charge(d.candBytes); err != nil {
 			return nil, st, err
 		}
+		enter(&tm.IGetN)
 		ents, err := fs.IGetN(cands)
 		if err != nil {
 			return nil, st, err
@@ -148,6 +175,7 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 	}
 
 	// Which objects stayed, which went away and which are new.
+	enter(&tm.ByIno)
 	dirs := map[string]bool{}
 	var gone []string
 	atIno, stopIno := d.warmInos(cands)
@@ -174,6 +202,7 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 		}
 	}
 	stopIno()
+	enter(&tm.Dirents)
 	scanned, complete, err := d.direntOwners(geo, dirtyFSBlocks, cands, dirs)
 	if err != nil {
 		return nil, st, err
@@ -182,10 +211,12 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 	st.DataBlocks = len(d.resid)
 	st.DataUnmapped = d.unmapped
 	if !complete {
+		enter(&tm.Rest)
 		st.Why = cmp.Or(d.why, "dirent_cap")
 		return d.finishFull(st)
 	}
 
+	enter(&tm.Rescans)
 	// Parents first: a rescan replaces whatever its children's rescans would
 	// have said about a path it deletes or walks anew.
 	order := make([]string, 0, len(dirs))
@@ -223,6 +254,7 @@ func BuildDelta(ctx context.Context, fs *Volfs, base *Index, dirtyFSBlocks []uin
 		st.RescannedDirs++
 	}
 	stopPages()
+	enter(&tm.Rest)
 	for _, p := range gone {
 		if !d.emitted[p] {
 			if err := d.delTree(p); err != nil {

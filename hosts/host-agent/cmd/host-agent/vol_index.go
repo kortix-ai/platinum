@@ -158,7 +158,7 @@ func (v volScratchIO) WriteAt(p []byte, off int64) (int, error) {
 // delta, or a full index without a base) and on writing the pages, and what
 // the delta did: a commit that runs out its deadline shows which stage spent
 // it.
-func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Duration, st volimg.DeltaStats, err error) {
+func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Duration, st volimg.DeltaStats, tm volimg.DeltaTimes, err error) {
 	if !volIndexStagesWorthLogging(base != nil, diff, build, st, err) {
 		return
 	}
@@ -179,6 +179,10 @@ func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Dur
 		// Data written in place under an inode that did not change: the
 		// base was read for the files that own it.
 		full += fmt.Sprintf(" data_blocks=%d data_walk=%t data_owners=%d data_unowned=%d data_time=%s", st.DataBlocks, st.DataWalk, st.DataOwners, st.DataUnowned, st.DataTime.Round(time.Millisecond))
+	}
+	if base != nil {
+		ms := func(d time.Duration) time.Duration { return d.Round(time.Millisecond) }
+		full += fmt.Sprintf(" prep=%s igetn=%s by_ino=%s dirents=%s rescans=%s rest=%s", ms(tm.Prep), ms(tm.IGetN), ms(tm.ByIno), ms(tm.Dirents), ms(tm.Rescans), ms(tm.Rest))
 	}
 	log.Printf("[vold] index %s/%s: %s %s (candidates=%d full_rescan=%t%s rescanned_dirs=%d dirent_blocks=%d changed=%d deleted=%d) build %s err=%v",
 		r.VolumeID, r.CommitID, stage, diff.Round(time.Millisecond), st.CandidateInodes, st.FullRescan, volRescanWhy(st)+full, st.RescannedDirs, st.DirentBlocks,
@@ -258,6 +262,7 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 	}
 	var ops []volimg.EntryOp
 	var stats volimg.DeltaStats
+	var times volimg.DeltaTimes
 	var blocks []uint64
 	t0 := time.Now()
 	if base == nil {
@@ -276,8 +281,8 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 			}
 		}
 		sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
-		if ops, stats, err = volimg.BuildDelta(ctx, fs, base, blocks, r.CommitID); err != nil {
-			volLogIndexStages(r, base, time.Since(t0), 0, stats, err)
+		if ops, stats, err = volimg.BuildDeltaTimed(ctx, fs, base, blocks, r.CommitID, &times); err != nil {
+			volLogIndexStages(r, base, time.Since(t0), 0, stats, times, err)
 			return vold.IndexResult{}, fmt.Errorf("delta: %w", err)
 		}
 	}
@@ -290,7 +295,7 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 	}
 	t1 := time.Now()
 	idx, ups, err := volimg.BuildIndex(ctx, x.st, r.Org, base, ops)
-	volLogIndexStages(r, base, tDiff, time.Since(t1), stats, err)
+	volLogIndexStages(r, base, tDiff, time.Since(t1), stats, times, err)
 	if err != nil {
 		return vold.IndexResult{}, fmt.Errorf("build index: %w", err)
 	}
@@ -380,7 +385,7 @@ func (x volIndexer) buildStreamed(ctx context.Context, r vold.IndexReq, fs *voli
 	if err == nil {
 		idx, err = w.Finish(x.st)
 	}
-	volLogIndexStages(r, nil, time.Since(t0), 0, volimg.DeltaStats{ChangedPaths: n}, err)
+	volLogIndexStages(r, nil, time.Since(t0), 0, volimg.DeltaStats{ChangedPaths: n}, volimg.DeltaTimes{}, err)
 	if err != nil {
 		return vold.IndexResult{}, fmt.Errorf("full index: %w", err)
 	}
