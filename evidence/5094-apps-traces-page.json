@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-traces-page",
+  "pr": 5094,
+  "commit": "fefac80a8aca9f58c2b7cbddcbcbdcce7aa1399f",
+  "claim": "The Observability page lists an app's traced requests: 3 of 3 that were stored are shown, where before it listed none.",
+  "metrics": [
+    {
+      "name": "stored requests of an app that its Observability page lists",
+      "unit": "requests",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "headless Chromium on the top of this PR's stack and a running control plane with GET /v1/apps/:id/traces (branch apps/trace-read, 852f7b427) and its store: 3 traces were inserted, one without its first step, and the rows were read with the order set to newest; before: the parent has no list"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent's pages: the dashboard lacks ['Add OpenTelemetry and deploy to see each request, step by step.']"
+    },
+    {
+      "id": "apps/web/test/app-traces.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/app-traces.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the parent has no lib/appTraces.ts and no list on the page"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "fefac80a8aca9f58c2b7cbddcbcbdcce7aa1399f",
+      "result": "pass",
+      "detail": "web.apps_pages passed in 54.4 s on a production build of this commit's pages. It was built before the branch took the last fix of the request charts, which touches none of this PR's files.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app that sends its own traces",
+      "why": "the endpoint and the address given to apps are other PRs that are not merged; the rows were put into the store by the script"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. It only reads: there is no setting and no migration."
+}
