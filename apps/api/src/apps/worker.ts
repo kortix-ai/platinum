@@ -49,7 +49,7 @@ import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platfor
 import { appDeploymentLogs, appDeployments, appVms, apps } from './schema';
 import type { AppSource, DeployErrorCode, DeployStepName, ReleaseConfig } from './schema';
 import { vmSize } from './size';
-import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
+import { ACTIVE, PENDING, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
 import { backoffMs, HEALTH, markLive } from './monitor';
 import { NoSiteStorage, removeSite, sweepSites } from './siteStore';
 import { ReleaseLost, SiteUploadError, SiteUploadMissing, UnpackTooLong, sweepUploads, unpackSite } from './siteUpload';
@@ -987,30 +987,34 @@ async function giveBackSite(c: Claim, app: AppRow): Promise<Next> {
   return null;
 }
 
+/** Release d still has its image: the template or the static site it runs. */
+const hasImage = sql`(COALESCE(d.template_id, d.site_id) IS NOT NULL AND d.template_deleted_at IS NULL)`;
 /**
- * Releases whose template or static site the app still needs: the live one, the
- * last keepReleases that went live, and any that is queued or running. None
- * once the app is deleted.
+ * The releases a rollback can go to: the last keepReleases that served and have
+ * their image. Which old images an app keeps is said here and nowhere else. One
+ * superseded while it waited never served; one from before steps were recorded
+ * did.
+ */
+const rollbackTargets = (appId: string) => sql`(
+  SELECT d.id FROM app_deployments d
+   WHERE d.app_id = ${appId} AND ${hasImage} AND (d.status = 'live' OR d.status = 'superseded'
+     AND (d.steps = '[]'::jsonb OR d.steps @> '[{"name": "switch", "status": "done"}]'::jsonb))
+   ORDER BY d.seq DESC LIMIT ${TUNING.keepReleases})`;
+
+/**
+ * Releases whose template or static site the app still needs: the live one,
+ * those a rollback can go to, and any that is queued or running. None once the
+ * app is deleted.
  */
 async function keptReleases(d: DeploymentRow, tx: Tx): Promise<{ id: string; templateId: string | null }[]> {
   const app = await appOf(d, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx);
   if (!app || app.deletedAt) return [];
-  const rows = await tx.select({ id: appDeployments.id, templateId: appDeployments.templateId, status: appDeployments.status, finishedAt: appDeployments.finishedAt, switchingAt: appDeployments.switchingAt, steps: appDeployments.steps })
+  return tx.select({ id: appDeployments.id, templateId: appDeployments.templateId })
     .from(appDeployments).where(and(eq(appDeployments.appId, app.id), isNull(appDeployments.templateDeletedAt),
-      or(isNotNull(appDeployments.templateId), isNotNull(appDeployments.siteId))))
-    .orderBy(desc(appDeployments.seq));
-  const kept: typeof rows = [];
-  let releases = 0;
-  for (const r of rows) {
-    const wentLive = r.status === 'live' || (r.status === 'superseded' && servedOnce(r));
-    if (r.id === app.currentDeploymentId || r.status === 'queued' || (ACTIVE as string[]).includes(r.status)) kept.push(r);
-    else if (wentLive && releases < TUNING.keepReleases) kept.push(r);
-    if (wentLive) releases++;
-  }
-  return kept;
+      or(isNotNull(appDeployments.templateId), isNotNull(appDeployments.siteId)),
+      or(eq(appDeployments.id, app.currentDeploymentId ?? ''), inArray(appDeployments.status, PENDING as string[]),
+        sql`${appDeployments.id} IN ${rollbackTargets(app.id)}`)));
 }
-/** Superseded after serving, not while it waited. A release from before steps were recorded had served. */
-const servedOnce = (r: Pick<DeploymentRow, 'steps'>) => !r.steps.length || r.steps.some((s) => s.name === 'switch' && s.status === 'done');
 
 /** Keep the logs of the app's newest releases. Whatever way a release ends, it comes by here. */
 async function pruneLogs(appId: string): Promise<void> {
@@ -1033,12 +1037,8 @@ const sharesTemplate = sql`EXISTS (
 async function giveBackOldReleases(appId: string, only = sql``): Promise<void> {
   await db.execute(sql`
     UPDATE app_deployments d SET run_at = now(), attempts = 0
-     WHERE d.id IN (
-       SELECT id FROM (
-         SELECT id, run_at, row_number() OVER (ORDER BY seq DESC) AS n FROM app_deployments
-          WHERE app_id = ${appId} AND status IN ('live', 'superseded') AND (template_id IS NOT NULL OR site_id IS NOT NULL) AND template_deleted_at IS NULL) r
-        WHERE r.n > ${TUNING.keepReleases} AND r.run_at IS NULL)
-       AND d.status = 'superseded' AND NOT ${sharesTemplate} ${only}`);
+     WHERE d.app_id = ${appId} AND d.status = 'superseded' AND d.run_at IS NULL AND ${hasImage}
+       AND d.id NOT IN ${rollbackTargets(appId)} AND NOT ${sharesTemplate} ${only}`);
 }
 /** What a switch does for the releases before it. A process that dies between the two leaves it to pruneOldDeployments. */
 async function expireOldReleases(appId: string): Promise<void> {
@@ -1062,8 +1062,7 @@ const settled = () => sql`
  * past keepDeployments or maxDeploymentAgeDays, the VM gone, the template or
  * static site given back or answered for by another. Kept whatever their age:
  *   - the newest, whose number the next one is counted from;
- *   - the one the URL points at, and the keepReleases a rollback can go to
- *     (counted as keptReleases counts them).
+ *   - the one the URL points at, and those a rollback can go to.
  * A log goes with its release (ON DELETE CASCADE).
  */
 async function pruneDeployments(appId: string): Promise<number> {
@@ -1072,16 +1071,12 @@ async function pruneDeployments(appId: string): Promise<number> {
   const rows = await db.execute(sql`
     DELETE FROM app_deployments d WHERE ${settled()} AND d.id IN (
       SELECT d.id FROM (
-        SELECT r.*, row_number() OVER newest AS n, count(*) FILTER (WHERE r.restorable) OVER newest AS nth_restorable
-          FROM (SELECT id, app_id, seq, status, created_at, sandbox_id, vm_retired_at, template_id, site_id, template_deleted_at,
-                       COALESCE(template_id, site_id) IS NOT NULL AND template_deleted_at IS NULL AND (status = 'live' OR status = 'superseded'
-                       AND (steps = '[]'::jsonb OR steps @> '[{"name": "switch", "status": "done"}]'::jsonb)) AS restorable
-                  FROM app_deployments WHERE app_id = ${appId}) r
-        WINDOW newest AS (ORDER BY r.seq DESC)) d
+        SELECT id, app_id, seq, status, created_at, template_id, site_id, template_deleted_at, row_number() OVER (ORDER BY seq DESC) AS n
+          FROM app_deployments WHERE app_id = ${appId}) d
         JOIN apps a ON a.id = d.app_id AND a.deleted_at IS NULL
        WHERE d.n > 1 AND d.id IS DISTINCT FROM a.current_deployment_id
          AND (d.n > ${TUNING.keepDeployments} OR d.created_at < now() - make_interval(days => ${TUNING.maxDeploymentAgeDays}))
-         AND NOT (d.restorable AND d.nth_restorable <= ${TUNING.keepReleases})
+         AND d.id NOT IN ${rollbackTargets(appId)}
          AND (d.template_deleted_at IS NOT NULL OR (d.site_id IS NULL AND (d.template_id IS NULL OR ${sharesTemplate}))))
     RETURNING d.id`) as any[];
   return rows.length;

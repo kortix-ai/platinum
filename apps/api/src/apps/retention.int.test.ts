@@ -21,12 +21,12 @@ afterEach(() => { rig.builds.clear(); rig.answers.clear(); });
 afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); });
 
 describe('old release rows', () => {
-  type Row = { status?: string; sandbox?: string; vmRetired?: boolean; template?: string; templateDeleted?: boolean; runAt?: 'later'; daysOld?: number; started?: boolean };
+  type Row = { status?: string; sandbox?: string; vmRetired?: boolean; template?: string; templateDeleted?: boolean; runAt?: 'later'; daysOld?: number; started?: boolean; steps?: { name: string; status: string }[] };
   /** A release row as one long finished leaves it: VM retired, template given up, nothing due. */
   const insert = (appId: string, seq: number, r: Row = {}) => pg`
-    INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, sandbox_id, vm_retired_at, template_id, template_deleted_at, run_at, created_at, started_at, finished_at)
+    INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, sandbox_id, vm_retired_at, template_id, template_deleted_at, steps, run_at, created_at, started_at, finished_at)
     VALUES (${`dpl_old_${appId}_${seq}`}, ${appId}, ${rig.org}, ${seq}, ${pg.json({ kind: 'image', image: 'web:1' })}, ${r.status ?? 'failed'},
-            ${r.sandbox ?? null}, ${r.vmRetired === false ? null : new Date()}, ${r.template ?? null}, ${r.templateDeleted === false ? null : new Date()},
+            ${r.sandbox ?? null}, ${r.vmRetired === false ? null : new Date()}, ${r.template ?? null}, ${r.templateDeleted === false ? null : new Date()}, ${pg.json(r.steps ?? [])},
             ${r.runAt ? new Date(Date.now() + 3_600_000) : null}, now() - make_interval(days => ${r.daysOld ?? 0}),
             CASE WHEN ${r.started ?? false} THEN now() - make_interval(days => ${r.daysOld ?? 0}) END, now() - make_interval(days => ${r.daysOld ?? 0}))`;
   const seqs = async (appId: string) => (await pg`SELECT seq FROM app_deployments WHERE app_id = ${appId} ORDER BY seq`).map((r: any) => r.seq);
@@ -118,6 +118,23 @@ describe('old release rows', () => {
       await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
       expect(await rig.templates()).toEqual([]);
     } finally { Object.assign(TUNING, { drainMs: 1500, keepReleases: 10, keepDeployments: 200 }); }
+  });
+
+  dbTest('a release overtaken while it waited is not one of those kept, and the template it was to run goes in time', async () => {
+    Object.assign(TUNING, { drainMs: 0, keepReleases: 2 });
+    try {
+      const a = await rig.create('web:1', 'r');
+      const first = await rig.ended(a.d);
+      const deploy = async (n: number) => rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: `web:${n}` } })).body.deployment.id);
+      const second = await deploy(2);
+      await rig.settled(a.id);
+      // A rollback to 1, which the next deploy overtook: it has the template of 1, and never served.
+      await insert(a.id, 3, { status: 'superseded', template: first.template_id, templateDeleted: false, steps: [{ name: 'switch', status: 'skipped' }] });
+      const fourth = await deploy(4);
+      await rig.settled(a.id);
+      expect((await rig.templates()).map((t) => t.id).sort()).toEqual([second.template_id, fourth.template_id].sort());
+      await drop(a.id);
+    } finally { Object.assign(TUNING, { drainMs: 1500, keepReleases: 10 }); }
   });
 
   dbTest('a release whose log is not closed yet is kept, however old', async () => {
