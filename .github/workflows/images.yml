@@ -231,7 +231,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
-      contents: read
+      contents: write # the GitHub release
       packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -284,3 +284,20 @@ jobs:
             echo "$img:${{ steps.v.outputs.version }}  $digest" >> "$GITHUB_STEP_SUMMARY"
           done
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      # The installer reads the releases list for the newest vX.Y.Z, not the tags.
+      # After the images: a listed release must have images to pull.
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          LATEST: ${{ steps.v.outputs.latest }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$TAG already has a release; leaving it as it is"; exit 0
+          fi
+          # Notes start at the previous vX.Y.Z: the repository tags other releases too.
+          prev="$(git tag -l 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | awk -v t="$TAG" '$0 == t { exit } { p = $0 } END { print p }')"
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --latest="$LATEST" \
+            --title "Platinum ${TAG#v}" --generate-notes ${prev:+--notes-start-tag "$prev"}
