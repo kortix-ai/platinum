@@ -52,6 +52,16 @@ describe('pt sandbox create, no -t', () => {
     expect(r.err + r.out).toContain('builds the default one');
   });
 
+  test('the browser service\'s own images are never the default', async () => {
+    templates = [{ id: 'tpl_1', name: 'browser-3d8e0ae1-3ec84618', state: 'ready' }, { id: 'tpl_2', name: 'headful-browser-de0a4992-042249ce', state: 'ready' }];
+    creates = [];
+    await pt(['sandbox', 'create', '--no-wait']);
+    expect('template' in creates[0]).toBe(false);
+    templates.push({ id: 'tpl_3', name: 'browser-tools', state: 'ready' });
+    await pt(['sandbox', 'create', '--no-wait']);
+    expect(creates[1].template).toBe('browser-tools');
+  });
+
   test('a ready pt-base is still picked by name', async () => {
     templates = [{ id: 'tpl_1', name: 'other', state: 'ready' }, { id: 'tpl_2', name: 'pt-base', state: 'ready' }];
     creates = [];

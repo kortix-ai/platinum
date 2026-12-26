@@ -192,7 +192,17 @@ set_if_absent() { if [ -z "$(env_get "$1")" ]; then env_set "$1" "$2"; fi; }
 
 env_set PT_DOMAIN "$DOMAIN"
 [ "$SET_SBX" = 0 ] || env_set PT_SBX_DOMAIN "$SBX_DOMAIN"
-[ "$SET_CONSOLE" = 0 ] || env_set PT_CONSOLE_DOMAIN "$CONSOLE_DOMAIN"
+if [ "$SET_CONSOLE" = 1 ]; then
+  CONSOLE_DOMAIN="${CONSOLE_DOMAIN#https://}"; CONSOLE_DOMAIN="${CONSOLE_DOMAIN%/}"
+  # Compose derives https://<PT_CONSOLE_DOMAIN>. A plain-HTTP console needs its
+  # origin written out, or sign-in answers INVALID_ORIGIN.
+  old_console="$(env_get PT_CONSOLE_DOMAIN)"
+  case "$old_console" in
+    http://*) [ "$(env_get PT_PUBLIC_APP_ORIGIN)" != "$old_console" ] || env_del PT_PUBLIC_APP_ORIGIN ;;
+  esac
+  env_set PT_CONSOLE_DOMAIN "$CONSOLE_DOMAIN"
+  case "$CONSOLE_DOMAIN" in http://*) set_if_absent PT_PUBLIC_APP_ORIGIN "$CONSOLE_DOMAIN" ;; esac
+fi
 if [ -n "$EMAIL" ]; then
   # Let's Encrypt refuses contact addresses on reserved domains: leave it unset.
   case "$(echo "${EMAIL#*@}" | tr '[:upper:]' '[:lower:]')" in
