@@ -33,6 +33,16 @@ beforeAll(async () => {
 });
 afterAll(() => store?.stop());
 
+storeTest('an answer over 2 MiB is refused however small its rows are in the store', async () => {
+  // A control character is one byte there and six in the answer: the store's own limit lets 11.8 MB of these through.
+  const reasons = Array.from({ length: 120 }, (_, i) => `${i}${'\u0001'.repeat(16_384)}`);
+  await store.insert('usage', reasons.map((reason, i) => ({ org_id: 'org_wide', app_id: 'app_1', minute: minute(), signal: 'logs' as const, reason, rows: 1, bytes: 1, writer: 'w', flush: 1, row: i })));
+  const ask = (since: number) => query('org_wide', 'app_usage', { app: 'app_1', since: new Date(since), until: new Date(Date.now() + 60_000) });
+  const e: any = await ask(0).catch((x) => x);
+  expect([e?.name, e?.answer]).toEqual(['TooBroad', true]);
+  expect(await ask(Date.now() + 30_000)).toEqual([]);
+});
+
 describe('the store itself, with SQL that never mentions an org', () => {
   storeTest('every table shows one org its own rows and no other', async () => {
     for (const t of tables) for (const org of [A, B]) expect([t, await read(`SELECT DISTINCT org_id FROM ${t}`, org)]).toEqual([t, org]);

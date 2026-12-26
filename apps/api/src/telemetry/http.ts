@@ -18,7 +18,11 @@ const quoted = (s: string) => `'${escaped(s).replace(/'/g, "\\'")}'`;
 /** A bound value as the store reads it: `param_x` is parsed like a field of a tab-separated file. A Date goes to a
  *  DateTime64 placeholder with its milliseconds, and to a DateTime one, which takes none, rounded down. */
 export function paramText(v: Param, type = ''): string {
-  if (v instanceof Date) return type.startsWith('DateTime64') ? (v.getTime() / 1000).toFixed(3) : String(Math.floor(v.getTime() / 1000));
+  if (v instanceof Date) {
+    // Seconds since 1970, which no time zone changes; fewer than ten digits would be read as a year.
+    const ms = Math.max(0, v.getTime()), s = String(Math.floor(ms / 1000)).padStart(10, '0');
+    return type.startsWith('DateTime64') ? `${s}.${String(ms % 1000).padStart(3, '0')}` : s;
+  }
   if (Array.isArray(v)) return `[${v.map((x) => (typeof x === 'number' ? String(x) : quoted(x))).join(',')}]`;
   return escaped(String(v));
 }
@@ -31,7 +35,13 @@ export type StatementOptions = {
   gzip?: boolean;
   signal?: AbortSignal;
   timeoutMs: number;
+  /** The most the answer may be, counted as it arrives; past it the rest is not read. Default 32 MiB. */
+  maxBytes?: number;
 };
+
+/** The store's own number for an answer that is too large, also used when it is counted here. */
+export const RESULT_TOO_LARGE = 396;
+const MAX_BYTES = 32 * 1024 * 1024;
 
 export function storeUrl(raw: string): { origin: string; database: string; user: string; password: string } {
   let u: URL;
@@ -61,13 +71,27 @@ export async function statement(url: string, sql: string, o: StatementOptions): 
       method: 'POST', headers, body: o.body ?? sql, redirect: 'error',
       signal: o.signal ? AbortSignal.any([o.signal, timeout]) : timeout,
     });
-    text = await res.text();
+    text = await bounded(res, o.maxBytes ?? MAX_BYTES);
   } catch (e: any) {
     if (o.signal?.aborted) throw o.signal.reason;
+    if (e instanceof StoreError) throw e;
     throw new StoreError(timeout.aborted ? `the telemetry store did not answer in ${o.timeoutMs} ms` : `the telemetry store cannot be reached (${e?.code ?? e?.name ?? 'error'})`, null);
   }
   const code = Number(res.headers.get('x-clickhouse-exception-code') ?? (res.ok ? 0 : /^Code: (\d+)/.exec(text)?.[1] ?? 0));
   if (res.ok && !code) return text;
   const name = /\(([A-Z][A-Z0-9_]+)\)\s*(?:\(version|$)/.exec(text)?.[1];
   throw new StoreError(`the telemetry store refused a statement (HTTP ${res.status}${code ? `, code ${code}` : ''}${name ? ` ${name}` : ''})`, code || null, /\((total|for user)\)|\bUser memory limit/.test(text));
+}
+
+/** The body as text. The store's own limit counts a value as it is kept; as JSON it can be six times as long. */
+async function bounded(res: Response, max: number): Promise<string> {
+  const parts: Uint8Array[] = [];
+  let bytes = 0;
+  // Leaving the loop cancels the rest of the body.
+  for await (const part of res.body ?? []) {
+    bytes += part.length;
+    if (bytes > max) throw new StoreError(`the telemetry store's answer is over ${max} bytes`, RESULT_TOO_LARGE);
+    parts.push(part);
+  }
+  return Buffer.concat(parts, bytes).toString();
 }
