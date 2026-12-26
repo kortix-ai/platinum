@@ -12,8 +12,7 @@ mock.module('../db/client', () => {
   return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
 });
 
-const mountsMod = await import('./mounts');
-const { fsyncMount, volMountPayload, withReplay } = mountsMod;
+const { fsyncMount, volMountPayload, withReplay } = await import('./mounts');
 const { VOL_V_FSYNC } = await import('./meta');
 const { loadConfig } = await import('../config');
 
@@ -66,15 +65,14 @@ describe('fsync-class mounts', () => {
     expect(withReplay(volMountPayload(r, ref, VOL_V_FSYNC - 1, 'git', 1, 'fsync'), r).replay).toBeUndefined();
   });
 
-  test("the walk's floor is the generation that cut the head when this mount cut it, else the walk bound", () => {
-    const { REPLAY_WALK_MAX } = mountsMod;
-    const replay = (gen: number, head: any) => { const r = row({ state: 'pending', generation: gen }); return withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'fsync'), r, head).replay; };
+  test("the walk's floor is the last generation that cut a commit, else the first", () => {
+    const replay = (gen: number, lastCut?: number | null) => { const r = row({ state: 'pending', generation: gen }); return withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'fsync'), r, lastCut).replay; };
     // A host loss, then a failed start: generation 7 boots; generation 4 cut the head.
-    expect(replay(7, { mountId: 'vm_1', generation: 4 })).toEqual({ mountId: 'vm_1', generation: 6, floor: 4 });
-    // Head cut by another mount, by the control plane (a restore), or unknown: the walk bound.
-    expect(replay(7, { mountId: 'vm_other', generation: 4 })?.floor).toBe(1);
-    expect(replay(7, { mountId: null, generation: null })?.floor).toBe(1);
+    expect(replay(7, 4)).toEqual({ mountId: 'vm_1', generation: 6, floor: 4 });
+    // It never committed: any generation since the first may hold flushes, however many starts failed since.
     expect(replay(7, null)?.floor).toBe(1);
-    expect(replay(100, null)).toEqual({ mountId: 'vm_1', generation: 99, floor: 99 - REPLAY_WALK_MAX + 1 });
+    expect(replay(100)).toEqual({ mountId: 'vm_1', generation: 99, floor: 1 });
+    // Never above the generation before the start.
+    expect(replay(7, 9)?.floor).toBe(6);
   });
 });

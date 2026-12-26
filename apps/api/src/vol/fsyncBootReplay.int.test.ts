@@ -67,8 +67,32 @@ dbTest("a start's boot of an fsync volume's exclusive mount replays the generati
   const vm = await bootPayload(sandboxId, mountId);
   expect(vm.policy.durability).toBe('peer');
   expect(vm.generation).toBe(5);
-  // The head is the volume's init commit (no mount cut it): the walk bound.
+  // The head is the volume's init commit: this mount never committed.
   expect(vm.replay).toEqual({ mountId, generation: 4, floor: 1 });
+});
+
+// Every generation since this mount's last commit may hold acknowledged
+// flushes: starts that failed before their host opened them leave no trace.
+dbTest('the replay reaches back to the last generation that committed, past any number of failed starts', async () => {
+  const { sandboxId, mountId } = await exclusiveMount('fsync', 60);
+  expect((await bootPayload(sandboxId, mountId)).replay).toEqual({ mountId, generation: 59, floor: 1 });
+
+  const { sandboxId: s2, mountId: m2 } = await exclusiveMount('fsync', 60);
+  const [v] = await pg`SELECT volume_id FROM volume_mounts WHERE id = ${m2}`;
+  const commit = async (seq: number, o: { onHead?: boolean; kind?: string; by?: string; mount?: string | null; gen?: number | null }) => {
+    const id = newCommitId();
+    await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, mount_id, generation, image_sha, index_sha, size_bytes, s3_written)
+             VALUES (${id}, ${v!.volume_id}, ${orgId}, ${seq}, ${o.onHead ?? true}, ${o.kind ?? 'fast'}, ${o.by ?? 'sandbox'}, ${o.mount ?? null}, ${o.gen ?? null}, ${sha('2')}, ${sha('e')}, 1073741824, true)`;
+    return id;
+  };
+  await commit(2, { mount: m2, gen: 7 });
+  await commit(3, { mount: m2, gen: 9 });
+  await commit(4, { mount: m2, gen: 11, onHead: false }); // never reached the head
+  await commit(5, { mount: 'vm_other', gen: 30 });
+  const restore = await commit(6, { kind: 'restore', by: 'user' }); // the head, cut by no mount
+  await pg`UPDATE volumes SET head_commit_id = ${restore} WHERE id = ${v!.volume_id}`;
+  await pg`UPDATE volume_mounts SET base_commit_id = ${restore}, mounted_commit_id = ${restore} WHERE id = ${m2}`;
+  expect((await bootPayload(s2, m2)).replay).toEqual({ mountId: m2, generation: 59, floor: 9 });
 });
 
 // A memory resume on the host that still held the last session's writes: it
