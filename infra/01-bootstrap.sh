@@ -203,7 +203,14 @@ mkdir -p /var/platinum/data/{cas-chunks,vms,templates,snapshots,volumes,logs,wir
 # open its own database (storage/libpod/bolt_state.db: permission denied).
 # Nor /var/platinum/data/os: /tmp, /var/tmp and the journal of a host with an
 # encrypted data volume (setup-data-crypt.sh bind-os-dirs), root's.
-find /var/platinum \( -path /var/platinum/data/pt-builder -o -path /var/platinum/data/os \) -prune -o -exec chown -h platinum:platinum {} +
+# Nor anything mounted below the data dir: a re-run on a host that serves volumes
+# has them mounted there, and chowning through a mount changes the owner of the
+# users' own files.
+own_skip=(-path /var/platinum/data/pt-builder -o -path /var/platinum/data/os)
+while read -r m; do
+  case "$m" in /var/platinum/data) ;; /var/platinum/*) own_skip+=(-o -path "$m") ;; esac
+done < <(findmnt -rno TARGET)
+find /var/platinum \( "${own_skip[@]}" \) -prune -o -exec chown -h platinum:platinum {} +
 # Podman's image store and layer staging dir (podman_storage.go), root's: on the
 # data volume, so they exist only once it is mounted.
 install -d -m 0700 /var/platinum/data/podman-storage /var/platinum/data/podman-tmp
