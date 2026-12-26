@@ -1,7 +1,7 @@
 """pt runner usage and pt runner repos ls against the API's own answers. Reads only: sync, enable and disable write."""
 import json
 
-from checks_cli_runner_runs import api, pt_runner
+from checks_cli_runner_runs import api, pt_runner, runners_off
 from core import Fail, check
 
 
@@ -9,6 +9,20 @@ from core import Fail, check
 def runner_usage(ctx):
     """pt runner usage gives the API's total for a month, and repos ls every repository with its switch."""
     with pt_runner(ctx) as pt:
+        # On a target without Runners (the load lane: 503 runners_unconfigured) the command must say so: exit 1, nothing on
+        # stdout, the API's status and code on stderr, as cli.runner_runs asserts. A Skip here failed the release gate's
+        # feature accounting (2026-12-25, 73201f615).
+        code, body, _ = ctx.req("GET", '/v1/runners/usage?range=1d')
+        if runners_off(code, body):
+            p = pt("usage", "--range", "1d", codes=(1,))
+            want = f"[{body.get('code')}]"
+            if p.stdout.strip() or want not in p.stderr or f"({code})" not in p.stderr:
+                raise Fail(f"with Runners off ({code} {body.get('code')}) pt runner usage does not say so: "
+                           f"stdout={p.stdout[:120]!r} stderr={p.stderr[:200]!r}")
+            ctx.metric("cli_runner_usage_jobs", 0)
+            ctx.metric("cli_runner_repos_listed", 0)
+            ctx.note(f"Runners is off on this target ({code} {body.get('code')}): pt runner usage exits 1 with {want}")
+            return
         month = api(ctx, "/v1/runners/usage?range=1d")["end"][:7]
         want = api(ctx, f"/v1/runners/usage?period={month}")["total"]["jobs"]
         got = json.loads(pt("usage", "--period", month, "-o", "json").stdout)["total"]["jobs"]

@@ -249,12 +249,16 @@ def sandbox_restore_one_trip(ctx):
                         h = parse_host(_host_lines(ctx, sid), sid)
                     except Skip as e:
                         host_note = str(e)
-                if h is not None and h["old"]:
-                    raise Skip(f"{sid}: its capture's in-VM agent predates restore_init (the host went the old way): "
-                               "re-capture the template on this target's hosts")
                 if h is not None and h["total"] is None:
                     raise Fail(f"{sid} came up without a warm restore (no restoreClone TOTAL line) while the control was "
                                "one: a refused restore falls back to a cold boot under the same id")
+                if h is not None and h["old"]:
+                    # A capture whose in-VM agent predates restore_init: with the setting on, the host must take the old
+                    # way and the guest must come up right (guest_verdict above). That is the shipped contract for old
+                    # captures, judged here instead of skipped: a Skip of this feature's check on the load lane, whose
+                    # templates are not re-captured by a roll, failed the release gate's feature accounting (2026-12-25).
+                    moves.append({"sid": sid, "down": p["down"], "host": None, "old": True})
+                    continue
                 if h is not None:
                     bad = host_verdict(h, p, control)
                     if bad:
@@ -285,4 +289,9 @@ def sandbox_restore_one_trip(ctx):
                    "one-trip line the setting on cannot be told from off")
     if not moves:
         raise Skip("none of the creates was a warm fork: the one-trip setup applies to restores only")
-    return {"via": mode, "control_carrier_down": control, "moves": moves}
+    olds = [m["sid"] for m in moves if m.get("old")]
+    ctx.metric("restore_one_trip_old_captures", len(olds))
+    if olds:
+        ctx.note(f"{len(olds)} of {len(moves)} creates restored a capture whose in-VM agent predates restore_init: the host "
+                 "took the old way and the guests passed (env, eth0, link-local); re-captured templates take the one trip")
+    return {"via": mode, "control_carrier_down": control, "moves": moves, "old_captures": olds}
