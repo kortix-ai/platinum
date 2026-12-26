@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -54,9 +55,6 @@ type FlushReplay struct {
 	Floor int `json:"floor,omitempty"`
 }
 
-// replayWalkMax bounds how many generations a replay looks back.
-const replayWalkMax = 32
-
 // sealedChain is one generation a replay sealed, and the link pruning keeps:
 // its seal, whether the chain was taken over or empty (0 only in records an
 // older daemon wrote, which are never pruned).
@@ -65,31 +63,57 @@ type sealedChain struct {
 	Keep int64 `json:"keep,omitempty"`
 }
 
+// replayWalkBatch is how many generations a replay looks at together once the
+// newest held no flush. A volume restarted many times without a write has as
+// many empty generations above its last commit, and one at a time their
+// listings would be the time its start takes.
+const replayWalkBatch = 32
+
 // replaySource is the newest generation in [r.Floor, r.Generation] whose
 // chain holds a flush. Each generation is sealed as it is looked at (a seal is
 // idempotent), so a host that opens one late can never acknowledge a flush.
 // A chain that holds only a seal (an earlier replay walked past it) counts as
-// empty. found is false when no chain in range holds a flush.
+// empty. found is false when no chain in range holds a flush: every one was
+// looked at. A walk that runs out of time is an error, never "nothing found".
 func replaySource(ctx context.Context, cs volimg.FlushChainStore, org, volumeID string, r *FlushReplay, by string) (gen int, found bool, sealed []sealedChain, err error) {
 	floor := r.Floor
 	if floor <= 0 || floor > r.Generation {
 		floor = r.Generation
 	}
-	if r.Generation-floor >= replayWalkMax {
-		floor = r.Generation - replayWalkMax + 1
+	type look struct {
+		last *FlushLink
+		seal int64
+		err  error
 	}
-	for g := r.Generation; g >= floor && g >= 1; g-- {
-		last, seal, err := sealFlushChain(ctx, cs, org, volumeID, r.MountID, g, by)
-		if err != nil {
-			return 0, false, sealed, fmt.Errorf("seal %s g%d: %w", r.MountID, g, err)
+	for top, n := r.Generation, 1; top >= floor; top, n = top-n, replayWalkBatch {
+		looks := make([]look, min(n, top-floor+1))
+		var wg sync.WaitGroup
+		for i := range looks {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				l := &looks[i]
+				l.last, l.seal, l.err = sealFlushChain(ctx, cs, org, volumeID, r.MountID, top-i, by)
+			}()
 		}
-		// Every prune keeps the seal, an empty chain's too: the generation
-		// may be open on a lost host that never flushed, and without its
-		// seal that host's first flush would be acknowledged.
-		if last != nil {
-			return g, true, append(sealed, sealedChain{Gen: g, Keep: seal}), nil
+		wg.Wait()
+		// Newest first: what is below the one found does not matter.
+		for i, l := range looks {
+			g := top - i
+			if l.err != nil {
+				return 0, false, sealed, fmt.Errorf("seal %s g%d: %w", r.MountID, g, l.err)
+			}
+			// Every prune keeps the seal, an empty chain's too: the generation
+			// may be open on a lost host that never flushed, and without its
+			// seal that host's first flush would be acknowledged.
+			sealed = append(sealed, sealedChain{Gen: g, Keep: l.seal})
+			if l.last != nil {
+				return g, true, sealed, nil
+			}
 		}
-		sealed = append(sealed, sealedChain{Gen: g, Keep: seal})
+		if err := ctx.Err(); err != nil {
+			return 0, false, sealed, fmt.Errorf("stopped below %s g%d: %w", r.MountID, top, err)
+		}
 	}
 	return 0, false, sealed, nil
 }

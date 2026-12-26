@@ -85,10 +85,11 @@ Hosts at vol_v 15 keep a `peer` mount's chain in object storage
   (`mounts.ts withReplay`).
 - The generation before a start is not always the one holding the flushes:
   a start that failed before its host opened it leaves it empty. So `replay`
-  carries a `floor` (the generation that cut the head, when this mount cut
-  it; else 32 back), and vold seals each generation from the one before down
-  to the floor, and replays the newest whose chain holds a flush. A chain
-  with only a seal counts as empty: a replay that crashed before its own
+  carries a `floor` (at or below the last generation of this mount that
+  committed), and vold seals each generation from the one before down to the floor,
+  and replays the newest whose chain holds a flush. It looks at every one, 32
+  at a time after the first: a walk that runs out of time refuses the open,
+  and the next start tries again. A chain with only a seal counts as empty: a replay that crashed before its own
   durable flush left the one below it unconsumed. A chain a later generation
   already committed is never laid again (the head is not one of its commits).
   Tests: `TestReplayAfterHostLossAndFailedStartsKeepsEveryAckedFlush`,

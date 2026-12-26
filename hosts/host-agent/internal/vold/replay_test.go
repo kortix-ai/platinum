@@ -409,9 +409,11 @@ func TestReplaySourceBounds(t *testing.T) {
 	if g, found, _, err := replaySource(ctx, cs, "o", "v", &FlushReplay{MountID: "m", Generation: 5, Floor: 1}, "t"); err != nil || !found || g != 1 {
 		t.Fatalf("walk past a pruned chain: g%d found=%v err=%v, want g1", g, found, err)
 	}
-	// Never more than replayWalkMax generations.
-	if _, found, _, _ := replaySource(ctx, cs, "o", "v", &FlushReplay{MountID: "m", Generation: replayWalkMax + 1, Floor: 1}, "t"); found {
-		t.Fatal("the walk went past replayWalkMax")
+	// A walk that cannot reach its floor says so.
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, found, _, err := replaySource(ended, cs, "o", "v", &FlushReplay{MountID: "m", Generation: 40, Floor: 1}, "t"); err == nil || found {
+		t.Fatalf("a walk cut short: found=%v err=%v, want an error", found, err)
 	}
 }
 

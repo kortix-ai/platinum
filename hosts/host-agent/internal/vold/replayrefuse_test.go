@@ -131,3 +131,14 @@ func TestARetriedOpenReplaysAgain(t *testing.T) {
 		sameImage(t, "the open on the next daemon", deviceImage(t, m), r.acked)
 	})
 }
+
+// A generation that acknowledged fsyncs is found however many starts failed
+// after it.
+func TestReplayWalksPastEveryFailedStart(t *testing.T) {
+	r := newLostHost(t)
+	m, err := r.open(t, replaySpec(t, r.m, r.head, 42, 41, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameImage(t, "after 40 failed starts", deviceImage(t, m), r.acked)
+}
