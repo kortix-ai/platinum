@@ -191,6 +191,12 @@ describe('pt app', () => {
     expect((await pt('set', 'app_1', '--sleep-after', '15')).err).toContain('once started: sleeps after 15 idle minutes');
   });
 
+  test('set --sleep-after says background jobs stop, only when it turns sleep on', async () => {
+    const says = 'background jobs stop while your app sleeps';
+    expect((await pt('set', 'app_1', '--sleep-after', '15')).err).toContain(says);
+    expect((await pt('set', 'app_1', '--sleep-after', '0')).err).not.toContain(says);
+  });
+
   test('set --access changes who can open the app; the secret comes from its flag or the variable', async () => {
     const secret = 'open-sesame', env = { PT_APP_ACCESS_SECRET: secret };
     const r = await pt('set', 'app_1', '--access', 'password', '--access-secret', secret);

@@ -27,6 +27,16 @@ test('a new app takes no edits while it is being created, and takes them again w
   });
 });
 
+test('a new app and an app\'s settings say that background jobs stop, only while sleep is on', async () => {
+  const says = /Background jobs stop while your app sleeps\./;
+  for (const ui of [<NewApp key="new" />, page('settings')]) await mount({ get: reads(() => APP) }, ui, async ({ text, press }) => {
+    assert.doesNotMatch(text(), says, 'always on');
+    for (const label of [/^15 min$/, /^Other$/]) { await press(label); assert.match(text(), says); }
+    await press(/^Always on$/);
+    assert.doesNotMatch(text(), says);
+  });
+});
+
 test('a save on its way locks its form after leaving the tab and coming back', async () => {
   const save = held(); let now = APP;
   await mount({ get: reads(() => now), patch: () => save.promise }, page('settings'), async ({ node, press, show }) => {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Changed
+- `pt app set --sleep-after` also says that background jobs stop while the app sleeps.
+
 ## 0.12.0
 
 ### Added
