@@ -1,0 +1,68 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-model-picker",
+  "pr": 5067,
+  "commit": "8f84041c259766bb998da04fe3abe1ce5c2a7880",
+  "claim": "New sandbox offers each GPU model with its free count and price: 3 of 3 models listed, where it had a bare number field and listed 0.",
+  "metrics": [
+    {
+      "name": "GPU models New sandbox lists with free count and price",
+      "unit": "models",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "a browser on the form, in one build of the four GPU dashboard branches, against a local stand-in API that offers 3 models, 1 of them sold out; the form on the parent commit has one GPUs number field"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_gpu.py::web.dashboard_gpu",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match web.dashboard_gpu",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run on the released dashboard, which lacks this change: /dashboard ships no styles for GPU model picker of New sandbox, GPU column of the Sandboxes list"
+    },
+    {
+      "id": "apps/web/test/gpu-spawn-wiring.test.mjs",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/gpu-spawn-wiring.test.mjs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "(fail) with GPU access the form gets both"
+    },
+    {
+      "id": "apps/web/test/spawn-sandbox-modal-gpu.test.mjs",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/spawn-sandbox-modal-gpu.test.mjs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "error: Cannot find module '../lib/gpu-offer.ts': the model choice does not exist"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "8f84041c259766bb998da04fe3abe1ce5c2a7880",
+      "result": "pass",
+      "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data: an organization with GPUs (dark and light), and in dark one at its limit, one without prices, an older API and one without GPU access.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the live capacity answer with models and prices",
+      "why": "that API is not on main yet; without it the form offers one Any GPU choice, which a unit test and a browser both covered"
+    },
+    {
+      "what": "a real GPU sandbox in the dashboard",
+      "why": "GPUs are off on Dev, so the data was a local stand-in"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. Nothing is stored and no setting was added."
+}
