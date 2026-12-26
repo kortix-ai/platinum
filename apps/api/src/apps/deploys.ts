@@ -69,10 +69,11 @@ export const configOf = (a: AppRow): ReleaseConfig => ({
 
 /**
  * A release's shape without its sleep policy: what a VM must be rebuilt or
- * booted again for. The policy is set on the live VM in place (apps/monitor.ts).
+ * booted again for. The policy is set on the live VM in place (apps/monitor.ts),
+ * and where its traces go is no edit of its owner's.
  */
-const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces'> => {
-  const { sleep_after_minutes: _sleep, sleep_replaces: _was, ...shape } = c;
+const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces' | 'traces_to'> => {
+  const { sleep_after_minutes: _sleep, sleep_replaces: _was, traces_to: _ours, ...shape } = c;
   return shape;
 };
 

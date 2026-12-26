@@ -68,6 +68,11 @@ export type ReleaseConfig = {
   volumes?: AppVolumesMap;
   /** Run once per release, in a VM of its own, before the release's VM boots (apps/worker.ts). Not part of the build. */
   release_cmd?: string[] | null;
+  /**
+   * Where its VMs are told to send their traces (apps/traceVars.ts). Decided once, as the release is made: each try to
+   * make a VM has to ask for the same one. Absent: they are told nothing.
+   */
+  traces_to?: string;
 };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';

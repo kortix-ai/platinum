@@ -32,6 +32,7 @@ import { redactError } from './redact';
 import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
 import type { AppRow, DeploymentRow } from './state';
+import { traceVars } from './traceVars';
 import { firstVmId, type VmRow } from './vms';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
 import { sandboxVolumes, volumeScopeNeeded } from './volumes';
@@ -153,6 +154,10 @@ export function releaseVmCreateBody(...[app, d, cfg]: Parameters<typeof vmCreate
     envVars: { ...own.envVars as Record<string, string>, PT_APP_CMD: 'true' },
   };
 }
+
+/** The body of a VM that serves, told where its traces go. A release command's VM is not: it has no row, so no key. */
+const withTraceVars = (body: Record<string, unknown>, cfg: ReleaseConfig, vmId: string): Record<string, unknown> =>
+  (cfg.traces_to ? { ...body, envVars: { ...traceVars(cfg.traces_to, vmId), ...body.envVars as Record<string, string> } } : body);
 
 /** The release this VM is of: its command's or its first, which it names itself, or any that a row of app_vms gives it. */
 const vmOfRelease = (sandboxId: string): SQL =>
@@ -344,7 +349,7 @@ export const platform = {
    * Returns its sandbox. The row names its VM from the moment the VM exists.
    */
   createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow): Promise<string> {
-    return makeVm(d, cfg, { key: vmKey(d, v), body: vmCreateBody(app, d, cfg), refusedAs: 'boot_failed', record: async (tx, sandboxId) => {
+    return makeVm(d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', record: async (tx, sandboxId) => {
       const [mine] = await tx.update(appVms).set({ sandboxId, stateAt: sql`now()`, error: null })
         .where(and(eq(appVms.id, v.id), eq(appVms.state, 'starting'), isNull(appVms.sandboxId))).returning({ id: appVms.id });
       if (!mine) return false;
