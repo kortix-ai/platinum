@@ -1,0 +1,97 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-usage-api",
+  "pr": 5077,
+  "commit": "e679a24763dc494b11aa1603fa8e189c1feaf7b1",
+  "claim": "GET /v1/gpu/capacity names each GPU model with its counts and its price per GPU-hour: 1 of 1 models on the test host, 0 before, with a null price because every shipped price is 0.",
+  "metrics": [
+    {
+      "name": "GPU models GET /v1/gpu/capacity lists for a host with 2 GPUs of one model",
+      "unit": "models",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "a control plane from this commit and from the one below it on Postgres 17 with one host row listing 2 GPUs; curl /v1/gpu/capacity: models = [h100, total 2, free 2, price_usd_hour null]; the older answer has no models field"
+    },
+    {
+      "name": "GPU revenue the admin P&L counts for 2 GPU-hours charged at $3",
+      "unit": "USD",
+      "before": 0,
+      "after": 6,
+      "n": 1,
+      "where": "local",
+      "source": "Postgres 17, src/api/admin.profitability-cache.int.test.ts: pnl.current.revenue_usd before and after the usage row; before = the same run without the gpu class in admin.ts"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/admin.profitability-cache.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(migrated Postgres) bun test ./src/api/admin.profitability-cache.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the gpu class in the revenue sum the test reads 0, want 6."
+    },
+    {
+      "id": "apps/api/src/usageInvoiceLines.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/usageInvoiceLines.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without its rule, 25 USD of GPU time prints as 'Other usage' in place of 'GPU compute: 12.5 GPU-hours'."
+    },
+    {
+      "id": "apps/api/src/gpuPricing.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/gpuPricing.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "gpuCapacityModels, which it tests, does not exist without the change."
+    },
+    {
+      "id": "verify/giga/checks_gpu_pricing.py::billing.gpu_capacity_prices",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=(targets) python3 giga.py run --target rig --check billing.gpu_capacity_prices",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against the commit below this one it fails: the answer has the fields gpuAllocated, gpuFree and gpuTotal and no models."
+    },
+    {
+      "id": "verify/giga/checks_gpu_usage.py::billing.gpu_seconds_in_usage",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=(targets) python3 giga.py run --target rig --check billing.gpu_seconds_in_usage",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against the commit below this one it fails: a sandbox without a GPU reports gpu_hours None."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "e679a24763dc494b11aa1603fa8e189c1feaf7b1",
+      "result": "pass",
+      "detail": "billing.gpu_capacity_prices and billing.gpu_seconds_in_usage against a live local API from this commit: 2 pass, 0 fail.",
+      "source": "a control plane from the commit (bun src/server.ts) on Postgres 17 with one host row listing 2 GPUs and no host agent; cd verify/giga && GIGA_TARGETS=(that API) python3 giga.py run --target rig --check billing.gpu_capacity_prices,billing.gpu_seconds_in_usage"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a sandbox on a real GPU host",
+      "why": "no GPU host was available to this change; the runs set the GPU count, the model and the run time in the database"
+    },
+    {
+      "what": "the giga check on Dev",
+      "why": "this change is not deployed there; the pre-prod gate runs the check on the lane with the release"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after merge"
+    }
+  ],
+  "rollback": "Revert the squash commit. It only adds response fields, a statement line and a revenue line; no migration.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/5077",
+    "https://github.com/kortix-ai/platinum/pull/5076"
+  ]
+}
