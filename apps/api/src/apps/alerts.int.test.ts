@@ -198,8 +198,8 @@ describe('a deploy failed', () => {
 dbTest('kept: the newest 200 of an app and 30 days, never an outage that goes on or an alert not told of yet', async () => {
   const a = await live('kept');
   const day = 24 * 60 * MIN, name = (id: string) => `${id}_${a.id}`;
-  const put = (id: string, ago: number, notifyAt: Date | null = null) => pg`INSERT INTO app_alert_events (id, app_id, org_id, kind, ref, fired_at, notify_at)
-    VALUES (${name(id)}, ${a.id}, ${rig.org}, 'deploy_failed', ${name(id)}, ${at(-ago)}, ${notifyAt})`;
+  const put = (id: string, ago: number, notifyAt: Date | null = null) => pg`INSERT INTO app_alert_events (id, app_id, org_id, kind, ref, fired_at, resolved_at, notify_at)
+    VALUES (${name(id)}, ${a.id}, ${rig.org}, 'deploy_failed', ${name(id)}, ${at(-ago)}, ${at(-ago)}, ${notifyAt})`;
   const ids = async () => (await events(a.id)).map((e) => (e.id as string).split('_')[0]!);
   await put('old', 31 * day); await put('owed', 33 * day, new Date()); await put('new', day);
   await pg`INSERT INTO app_alert_events (id, app_id, org_id, kind, fired_at) VALUES (${name('open')}, ${a.id}, ${rig.org}, 'app_down', ${at(-32 * day)})`;

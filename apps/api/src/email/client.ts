@@ -34,7 +34,7 @@ function providers(): Provider[] {
     name: 'resend',
     send: (args, from) => fetch(RESEND_SEND_URL, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${resendKey}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${resendKey}`, 'Content-Type': 'application/json', ...(args.idempotencyKey && { 'Idempotency-Key': args.idempotencyKey }) },
       body: JSON.stringify({
         from: from.name ? `${from.name} <${from.email}>` : from.email,
         to: [args.to],
@@ -95,6 +95,8 @@ export type SendArgs = {
   html: string;
   text?: string;
   category?: string;
+  /** Names this one mail to this one person: a provider that knows keys sends it once, however often it is asked within a day. */
+  idempotencyKey?: string;
 };
 
 export type SendResult = { sent: boolean; skipped?: boolean; status?: number; error?: string; provider?: string };
@@ -115,6 +117,8 @@ export async function sendEmail(args: SendArgs): Promise<SendResult> {
       const res = await p.send(args, from);
       if (res.ok) return { sent: true, status: res.status, provider: p.name };
       const body = await res.text().catch(() => '');
+      // The key was used, by this mail as it read before (an app renamed since): it has gone out.
+      if (args.idempotencyKey && res.status === 409 && body.includes('invalid_idempotent_request')) return { sent: true, status: res.status, provider: p.name };
       console.warn(`[email] ${p.name} ${res.status}: ${body}`);
       last = { sent: false, status: res.status, error: body || res.statusText || 'send_failed', provider: p.name };
     } catch (e: any) {

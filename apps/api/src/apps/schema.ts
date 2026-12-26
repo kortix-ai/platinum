@@ -92,8 +92,9 @@ export type AppAlertResolution = 'recovered' | 'asleep' | 'stopped' | 'off';
 /**
  * What became of one notice: who it is for, and who of them has it. `to` is settled once, when the mails are taken
  * from the day's limit, and holds user ids, never addresses. `skipped`: it is not sent, and why.
+ * `untold`: how many alerts like it nobody was told of.
  */
-export type AppAlertNotice = { at: string; to?: string[]; sent?: string[]; skipped?: string };
+export type AppAlertNotice = { at: string; to?: string[]; sent?: string[]; skipped?: string; untold?: number };
 export type AppAlertNotices = Partial<Record<'email' | 'webhook', Partial<Record<'fired' | 'resolved', AppAlertNotice>>>>;
 
 /** The most VMs one app runs on. */

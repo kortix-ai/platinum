@@ -60,3 +60,17 @@ test('reports the last failure when every provider fails', async () => {
 test('no provider configured is a skip, not a failure', async () => {
   expect(await sendEmail(args)).toEqual({ sent: false, skipped: true });
 });
+
+test('a mail with a key: the provider gets the key, and one it took before counts as sent', async () => {
+  process.env.RESEND_API_KEY = 're_test';
+  process.env.MAILTRAP_API_TOKEN = 'mt_test';
+  const keys: (string | null)[] = [];
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    calls.push(new URL(url).host);
+    keys.push(new Headers(init.headers).get('idempotency-key'));
+    return new Response('{"name":"invalid_idempotent_request"}', { status: 409 });
+  }) as any;
+  expect(await sendEmail({ ...args, idempotencyKey: 'app-alert/1' })).toMatchObject({ sent: true, provider: 'resend' });
+  expect(keys).toEqual(['app-alert/1']);
+  expect(calls).toEqual(['api.resend.com']);
+});

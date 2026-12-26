@@ -85,8 +85,16 @@ export const COMPONENTS: Record<string, JSON> = {
       value: { type: ['number', 'null'] },
       limit: { type: ['number', 'null'] },
       detail: { type: ['string', 'null'] },
+      notices: { type: 'array', description: 'What was told of it.', items: { type: 'object', properties: {
+        channel: { type: 'string', enum: ['email'] },
+        of: { type: 'string', enum: ['fired', 'resolved'] },
+        at: { type: 'string', format: 'date-time' },
+        to: { type: 'integer', description: 'How many it is for.' },
+        sent: { type: 'integer', description: 'How many of them it was sent to.' },
+        skipped: { type: ['string', 'null'], description: 'Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired.' },
+      }, required: ['channel', 'of', 'at', 'to', 'sent', 'skipped'] } },
     },
-    required: ['id', 'kind', 'ref', 'fired_at', 'resolved_at', 'resolution', 'value', 'limit', 'detail'],
+    required: ['id', 'kind', 'ref', 'fired_at', 'resolved_at', 'resolution', 'value', 'limit', 'detail', 'notices'],
   },
   // Runners as compute (runners/apiRunner.ts, runners/apiCaches.ts).
   RunnerSpec: {

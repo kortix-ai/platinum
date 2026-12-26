@@ -16,6 +16,7 @@ import { capabilityLost } from '../capabilityLoss';
 import { K, appsEnabled, cfgBool } from '../config';
 import { db } from '../db/client';
 import { regionState } from '../db/schema';
+import { notifyPass } from './alertNotify';
 import { ruleOf } from './alertRules';
 import { asItIs, errorOf } from './deploys';
 import { lastPassAt, serving } from './monitor';
@@ -24,7 +25,7 @@ import { sleepMinutesOf } from './sleep';
 import { RUNTIME, withHealth, type VmRow } from './vms';
 
 export const ALERTS = {
-  everyMs: 30_000,
+  everyMs: 30_000, tellEveryMs: 10_000,
   /** A check older than this says nothing about now. */
   freshMs: 60_000,
   /** Healthy for this long, an app is up again. */
@@ -53,15 +54,15 @@ async function startedAt(kind: AppAlertKind, now: Date): Promise<Date> {
   return new Date(at!);
 }
 
-/** The alert as it fires, or null when it has already. */
+/** The alert as it fires, and that it is to be told of, in one row; or null when it has already. */
 async function fire(e: Pick<typeof appAlertEvents.$inferInsert, 'appId' | 'orgId' | 'kind' | 'ref' | 'detail' | 'firedAt'>, now: Date): Promise<string | null> {
-  const [row] = await db.insert(appAlertEvents).values({ firedAt: now, ...e, id: `ale_${ulid()}`, detail: e.detail?.slice(0, DETAIL) }).onConflictDoNothing().returning({ id: appAlertEvents.id });
+  const [row] = await db.insert(appAlertEvents).values({ firedAt: now, notifyAt: now, ...e, id: `ale_${ulid()}`, detail: e.detail?.slice(0, DETAIL) }).onConflictDoNothing().returning({ id: appAlertEvents.id });
   if (row) await trim(e.appId, now);
   return row?.id ?? null;
 }
 
 const over = (id: string, resolution: AppAlertResolution, now: Date) =>
-  db.update(appAlertEvents).set({ resolvedAt: now, resolution }).where(and(eq(appAlertEvents.id, id), isNull(appAlertEvents.resolvedAt)));
+  db.update(appAlertEvents).set({ resolvedAt: now, resolution, ...(resolution === 'recovered' && { notifyAt: now }) }).where(and(eq(appAlertEvents.id, id), isNull(appAlertEvents.resolvedAt)));
 
 // ── the app is down ───────────────────────────────────────────────────────
 
@@ -184,8 +185,12 @@ async function deploysFailed(now: Date): Promise<void> {
 
 // ── what is kept ──────────────────────────────────────────────────────────
 
-/** Nothing more is to be sent for it, and it is no outage that goes on. A deploy that failed is history as it fails. */
-const settled = and(sql`(${appAlertEvents.resolvedAt} IS NOT NULL OR ${appAlertEvents.ref} IS NOT NULL)`, isNull(appAlertEvents.notifyAt))!;
+/**
+ * Nothing more is to be sent for it, its mails no longer count towards the day's limit, and it is no outage that
+ * goes on. A deploy that failed is history as it fails.
+ */
+const settled = and(sql`(${appAlertEvents.resolvedAt} IS NOT NULL OR ${appAlertEvents.ref} IS NOT NULL)`, isNull(appAlertEvents.notifyAt),
+  sql`(${appAlertEvents.mailedAt} IS NULL OR ${appAlertEvents.mailedAt} < now() - interval '24 hours')`)!;
 
 /** The newest of an app's alerts, as another one is written. */
 async function trim(appId: string, now: Date): Promise<void> {
@@ -235,5 +240,7 @@ export function startAppsAlerts(isLeader: () => boolean): void {
     }
     void alertsPass().then(() => { finished = Date.now(); }, (e) => console.warn(`[apps] alerts: ${e?.message ?? e}`));
   }, ALERTS.everyMs).unref?.();
+  // Apart from the look, which must not wait for a slow mail provider.
+  setInterval(() => { if (mine()) void notifyPass().catch((e) => console.warn(`[apps] telling of alerts: ${e?.message ?? e}`)); }, ALERTS.tellEveryMs).unref?.();
   setInterval(() => { if (mine()) void pruneAlerts().catch((e) => console.warn(`[apps] alerts prune: ${e?.message ?? e}`)); }, ALERTS.pruneEveryMs).unref?.();
 }

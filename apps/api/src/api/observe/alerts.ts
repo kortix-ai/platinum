@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { db } from '../../db/client';
 import type { AuthCtx } from '../../auth';
 import { audit } from '../../audit';
+import { canMail, told } from '../../apps/alertNotify';
 import { ALERT_KINDS, FOR_MINUTES, changeRule, isAlertKind, isDefault, ruleOf } from '../../apps/alertRules';
 import { liveRelease } from '../../apps/deploys';
 import { appAlertEvents, appAlertState, type AppAlertKind } from '../../apps/schema';
@@ -26,6 +27,7 @@ const eventView = (e: typeof appAlertEvents.$inferSelect) => ({
   id: e.id, kind: e.kind, ref: e.ref, fired_at: e.firedAt, resolved_at: e.resolvedAt,
   // Null while it lasts; otherwise why it is over.
   resolution: e.resolution, value: e.value, limit: e.threshold, detail: e.detail,
+  notices: told(e),
 });
 
 /** Each alert of the app with how it stands. `no_data`: nothing has been measured yet to judge by. */
@@ -43,7 +45,7 @@ async function alertsOf({ id: appId, alerts: settings, currentDeploymentId }: Ap
       kind, on, is_default: isDefault(settings, kind), threshold, unit: null, for_minutes, email, webhook,
       ...(!on ? { state: 'off', since: null } : fired ? { state: 'firing', since: fired.firedAt }
         : known ? { state: 'ok', since: seen?.state === 'ok' ? seen.since : null } : { state: 'no_data', since: null }),
-      value: (on && fired?.value) ?? null,
+      value: on ? fired?.value ?? null : null,
     };
   });
 }
@@ -75,8 +77,8 @@ export const appAlertsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       alertsOf(app, kinds),
       db.select().from(appAlertEvents).where(eq(appAlertEvents.appId, app.id)).orderBy(desc(appAlertEvents.firedAt), desc(appAlertEvents.id)).limit(EVENTS),
     ]);
-    // Neither sends yet, so neither is offered.
-    return c.json({ alerts, events: events.map(eventView), channels: { email: false, webhook: false } });
+    // Webhooks are not told yet, so they are not offered.
+    return c.json({ alerts, events: events.map(eventView), channels: { email: canMail(), webhook: false } });
   })
   .put('/:id/alerts/:kind', (c) => change(c, async (kind) => CHANGE[kind].parse(await c.req.json().catch(() => null))))
   .delete('/:id/alerts/:kind', (c) => change(c, async () => null));

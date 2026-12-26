@@ -82,7 +82,7 @@ dbTest('two people changing two alerts, or two fields of one, both get theirs', 
 
 dbTest('turned back on, by a change or by a reset, it says since when; left on, it does not', async () => {
   const id = await app();
-  expect((await call('PUT', `/${id}/alerts/deploy_failed`, { on: false })).body).toMatchObject({ on: false, is_default: false, state: 'off' });
+  expect((await call('PUT', `/${id}/alerts/deploy_failed`, { on: false })).body).toMatchObject({ on: false, is_default: false, state: 'off', value: null });
   await call('DELETE', `/${id}/alerts/deploy_failed`);
   const since = Date.parse((await stored(id)).deploy_failed.on_since);
   expect(Math.abs(Date.now() - since)).toBeLessThan(60_000);
@@ -99,7 +99,7 @@ dbTest('what is firing shows since when, and the last events come newest first',
   const { alerts, events } = (await call('GET', `/${id}/alerts`)).body;
   expect(alerts[0]).toMatchObject({ kind: 'app_down', state: 'firing', since: events[0].fired_at });
   expect(events).toHaveLength(50);
-  expect(events[0]).toEqual({ id: `ale_${id}`, kind: 'app_down', ref: null, fired_at: events[0].fired_at, resolved_at: null, resolution: null, value: null, limit: null, detail: 'connection refused' });
+  expect(events[0]).toEqual({ id: `ale_${id}`, kind: 'app_down', ref: null, fired_at: events[0].fired_at, resolved_at: null, resolution: null, value: null, limit: null, detail: 'connection refused', notices: [] });
   expect(events[1].ref).toBe(`dpl_${id}_0`);
 });
 

@@ -21,6 +21,7 @@ import { renderInviteEmail } from './invite';
 import { renderVerifyEmail } from './verify';
 import { renderResetPasswordEmail } from './reset';
 import { renderReferralPayoutEmail } from './referralPayout';
+import { renderAppAlertEmail, type AppAlertEmailProps } from './appAlert';
 
 const manageUrl = 'https://platinum.dev/dashboard?tab=billing';
 const recipientEmail = 'friend@example.com';
@@ -41,7 +42,15 @@ const HERO: Array<[string, string]> = ([
     ['balance low', { kind: 'balance_low', balanceUsd: 3.5, thresholdUsd: 5 }],
     ['balance exhausted', { kind: 'credits_exhausted', balanceUsd: -1.2, graceMinutes: 60, graceDeadlineIso: '2026-07-28T12:00:00.000Z' }],
   ] as Array<[string, any]>)
-    .map(([n, p]) => [n, renderBalanceEmail({ ...p, manageUrl, recipientEmail } as BalanceEmailProps).html] as [string, string]));
+    .map(([n, p]) => [n, renderBalanceEmail({ ...p, manageUrl, recipientEmail } as BalanceEmailProps).html] as [string, string]))
+  .concat(([
+    ['app down', { kind: 'app_down', step: 'fired', detail: '/ answered <500>', untold: 2 }],
+    ['app up again', { kind: 'app_down', step: 'resolved', detail: null, untold: 0 }],
+    ['deploy failed', { kind: 'deploy_failed', step: 'fired', detail: 'the build failed', untold: 0 }],
+  ] as Array<[string, any]>)
+    .map(([n, p]) => [n, renderAppAlertEmail({
+      ...p, app: 'web', firedAt: new Date('2026-12-26T10:05:00Z'), resolvedAt: new Date('2026-12-26T10:12:00Z'), url: manageUrl, recipientEmail,
+    } as AppAlertEmailProps).html] as [string, string]));
 
 const ALL: Array<[string, string]> = [
   ...HERO,
