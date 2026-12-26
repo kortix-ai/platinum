@@ -282,6 +282,19 @@ class GitHub:
         c = self._req("GET", f"/repos/{self.repo}/compare/{urllib.parse.quote(base)}...{urllib.parse.quote(head)}")
         return c.get("status") in ("ahead", "identical")
 
+    def prod_state(self, commit, look=5):
+        """When a merged PR reached prod: {"sha", "at", "url"} of the EARLIEST successful prod deploy-cp run whose
+        commit contains `commit`, or None while none has. A green deploy run, not the prod branch: a promotion is
+        live only once its deployment passed (AGENTS.md). Prod only moves forward, so the newest runs are checked
+        first and the walk stops at the first one that does not contain the commit."""
+        runs = self._req("GET", f"/repos/{self.repo}/actions/workflows/deploy-cp.yml/runs?branch=prod&status=success&per_page={look}")
+        first = None
+        for r in (runs or {}).get("workflow_runs") or []:
+            if not r.get("head_sha") or not self.contains(r["head_sha"], commit):
+                break
+            first = {"sha": r["head_sha"], "at": r.get("updated_at") or r.get("created_at"), "url": r.get("html_url")}
+        return first
+
     def upsert_comment(self, pr_number, body):
         page = 1
         while True:
@@ -837,7 +850,19 @@ def dynamic_chart(docs, gates):
     return chart(title, _axis_labels(labels, 40), bars[:8], line, y="ms" if ms_only else "value", colors="#2a9d8f, #af8de8")
 
 
-def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None, pr_dyn=None, pr_dyn_status=None):
+def _utc(at):
+    """'2026-11-13T22:41:54Z' -> '2026-11-13 22:41 UTC'; the input as is when it does not parse."""
+    m = re.match(r"^(\d{4}-\d\d-\d\d)T(\d\d:\d\d)", str(at or ""))
+    return f"{m.group(1)} {m.group(2)} UTC" if m else str(at or "?")
+
+
+def prod_cell(prod):
+    """The Prod row of a merged PR that is live: since when, and the deploy that first carried it."""
+    run = f" ([deploy run]({prod['url']}))" if prod.get("url") else ""
+    return f"✅ live since {_utc(prod.get('at'))} · control plane `{str(prod.get('sha'))[:9]}` first carried it{run}"
+
+
+def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None, pr_dyn=None, pr_dyn_status=None, prod=None):
     """The comment, Markdown: one screen (a one-word verdict and its reason, the claim, one table, the
     panel), the rest folded. `evidence` is [(path, doc, problems)].
 
@@ -894,6 +919,10 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
                             f" {s['ok']}/{s['ran']} passed")
     elif waits:
         icon, head = "⏳", "Waiting — " + "; ".join(waits)
+    elif prod:
+        # Merged and its deploy passed on prod: "Ready" would read as still to merge (2026-11-13 #3336 said Ready
+        # an hour after it was live).
+        icon, head = "✅", f"Shipped — live on prod since {_utc(prod.get('at'))}" + (f"; {_and(passed)} passed" if passed else "")
     else:
         icon, head = "✅", "Ready — " + (f"{_and(passed)} passed" if passed else "nothing blocking")
     sha = (run or {}).get("head_sha") or pr["head"]["sha"]
@@ -945,6 +974,8 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
     elif feature:
         L += ["| Dynamic test | ❌ none named: a feature names its verify/giga check in its evidence, and the release gate must pass it |"]
     L += [f"| {'Pre-prod gate' if gates and not gates[0].get('release') else 'Release gate'} | {gate_cell} |"]
+    if prod:
+        L += [f"| Prod | {prod_cell(prod)} |"]
     if feature or docs:
         L += [f"| Evidence | {ev_cell} |"]
     if live:
@@ -1105,8 +1136,14 @@ def main(argv=None):
             pr_dyn = pr_dynamic_from(gh.report_body(a.pr), head)
         except RuntimeError:
             pr_dyn = None
+    prod = None
+    if pr.get("merged_at") and pr.get("merge_commit_sha"):
+        try:
+            prod = gh.prod_state(pr["merge_commit_sha"])
+        except RuntimeError:
+            prod = None   # the row is information: an unreadable deploy history leaves it out
     body = render(pr, run, jobs, evidence, release_gates=release_gates, live=live,
-                  pr_dyn=pr_dyn, pr_dyn_status=gh.dynamic_status(head))
+                  pr_dyn=pr_dyn, pr_dyn_status=gh.dynamic_status(head), prod=prod)
     if a.out:
         with open(a.out, "a") as f:
             f.write(body)

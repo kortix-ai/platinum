@@ -623,6 +623,48 @@ class PrDynamicTests(unittest.TestCase):
         self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
 
 
+class ProdTests(unittest.TestCase):
+    """A merged PR whose deploy passed on prod says so: 2026-11-13 #3336 still read 'Ready' an hour after it shipped."""
+
+    PROD = {"sha": "d77c7b74df20faf2b5971d790e88260fa7323637", "at": "2026-11-13T22:41:54Z", "url": "https://x/runs/1"}
+
+    def test_a_live_pr_is_shipped_with_a_prod_row(self):
+        merged = dict(PR, merged_at="2026-11-13T21:47:55Z")
+        md = pr_report.render(merged, RUN, [job("api-int")], [("evidence/x.json", DOC, [])], generated="g",
+                              pr_dyn_status=("success", "✅ light 171/171 · lane e769f256f"), prod=self.PROD)
+        self.assertEqual(md.splitlines()[1], "## ✅ Shipped — live on prod since 2026-11-13 22:41 UTC; CI, evidence, lane and pre-prod gate passed")
+        self.assertIn("| Prod | ✅ live since 2026-11-13 22:41 UTC · control plane `d77c7b74d` first carried it ([deploy run](https://x/runs/1)) |", md)
+
+    def test_no_prod_row_until_a_deploy_carried_it(self):
+        md = pr_report.render(dict(PR, merged_at="2026-11-13T21:47:55Z"), RUN, [job("api-int")], [("evidence/x.json", DOC, [])],
+                              generated="g", pr_dyn_status=("success", "✅ light 171/171 · lane e769f256f"))
+        self.assertNotIn("| Prod |", md)
+        self.assertIn("## ✅ Ready", md)
+
+    def test_a_blocker_still_wins_over_prod(self):
+        md = pr_report.render(dict(PR, merged_at="2026-11-13T21:47:55Z"), RUN, [job("api-int", "failure")], [("evidence/x.json", DOC, [])],
+                              generated="g", pr_dyn_status=("success", "✅ light 1/1 · lane e"), prod=self.PROD)
+        self.assertTrue(md.splitlines()[1].startswith("## ❌ Blocked"), md.splitlines()[1])
+        self.assertIn("| Prod | ✅ live since", md)    # the row still tells the truth
+
+    def test_prod_state_is_the_earliest_green_prod_deploy_that_contains_the_merge(self):
+        class G(pr_report.GitHub):
+            def __init__(self, contained):
+                super().__init__("o/r", token="t"); self.contained = contained; self.compared = []
+            def _req(self, method, path, body=None, raw=False):
+                if "/actions/workflows/deploy-cp.yml/runs" in path:
+                    assert "branch=prod" in path and "status=success" in path, path
+                    return {"workflow_runs": [{"head_sha": h, "updated_at": f"T{h}", "html_url": f"u{h}"} for h in ("c3", "c2", "c1", "c0")]}
+                if "/compare/" in path:
+                    head = path.rsplit("...", 1)[1]; self.compared.append(head)
+                    return {"status": "ahead" if head in self.contained else "diverged"}
+                raise AssertionError(path)
+        g = G({"c3", "c2"})
+        self.assertEqual(g.prod_state("m"), {"sha": "c2", "at": "Tc2", "url": "uc2"})
+        self.assertEqual(g.compared, ["c3", "c2", "c1"])     # stops at the first deploy without it
+        self.assertIsNone(G(set()).prod_state("m"))          # not on prod yet: no row, never a stale "not yet"
+
+
 class ReleaseGateTests(unittest.TestCase):
     """A PR whose own head was not gated shows the dynamic tests of the release gate that carried it."""
 
