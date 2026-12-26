@@ -8,6 +8,7 @@
 
 import { decryptJson } from '../secrets';
 import { cfgString, K } from '../config';
+import { configuredPublicApiUrl } from '../publicUrl';
 import { appJwt, callGitHub as callGitHubAs, exchangeOAuthCode as exchangeCodeAs, userHasInstallation as userHasInstallationAs } from '../github/client';
 import type { gitConnections } from './schema';
 
@@ -24,7 +25,7 @@ export function githubAppConfigured(): boolean {
 export const githubWebhookSecret = (): string => cfgString(K.GITHUB_WEBHOOK_SECRET);
 export function githubAppSlug(): string { return cfgString(K.GITHUB_APP_SLUG); }
 
-const callGitHub = (path: string, token: string, opts: { method?: string; body?: any; onResponse?: (h: Headers) => void } = {}): Promise<any> =>
+const callGitHub = (path: string, token: string, opts: { method?: string; body?: any; onResponse?: (h: Headers) => void; signal?: AbortSignal } = {}): Promise<any> =>
   callGitHubAs(path, token, { ...opts, userAgent: UA });
 
 function githubAppJwt(): string {
@@ -53,6 +54,47 @@ export async function installationAccount(installationId: number): Promise<{ log
     const r = await callGitHub(`/app/installations/${installationId}`, githubAppJwt());
     return { login: r?.account?.login ?? '', type: r?.account?.type ?? '' };
   } catch { return null; }
+}
+
+/** Where GitHub sends the App's pushes (server.ts). */
+export const APP_WEBHOOK_PATH = '/v1/apps/github/webhook';
+/** Its whole address on this control plane, or null when that has not been told its own (PT_PUBLIC_API_URL). */
+function appWebhookUrl(): string | null {
+  try { return new URL(APP_WEBHOOK_PATH, configuredPublicApiUrl()).href; } catch { return null; }
+}
+/** How long an answer of sentByApp is reused, and how long GitHub has to give one: a page waits for it. */
+const ARRIVE_MS = 60_000, ARRIVE_WAIT_MS = 3_000, MAX_ARRIVE_KEPT = 1_000;
+const arrive = new Map<string, { until: number; answer: Promise<boolean> }>();
+function reused(key: string, ask: (signal: AbortSignal) => Promise<boolean>): Promise<boolean> {
+  const hit = arrive.get(key);
+  if (hit && hit.until > Date.now()) return hit.answer;
+  if (arrive.size >= MAX_ARRIVE_KEPT) arrive.clear();
+  const answer = ask(AbortSignal.timeout(ARRIVE_WAIT_MS)).catch(() => false);
+  arrive.set(key, { until: Date.now() + ARRIVE_MS, answer });
+  return answer;
+}
+
+/**
+ * Whether the GitHub App is set up to send the pushes to `repo` (owner/name) here through this connection. Asked of
+ * GitHub, not taken from our settings: the App must listen for pushes, send them as JSON to this control plane's own
+ * address, and have been given this repository, which one that anybody can read need not be. False also when GitHub does
+ * not say. True is not that they arrive: GitHub tells neither whether the App's webhook is active nor what its secret is.
+ */
+export async function sentByApp(conn: Pick<Conn, 'kind' | 'installationId'>, repo: string): Promise<boolean> {
+  const ours = appWebhookUrl();
+  if (conn.kind !== 'github_app_installation' || !githubWebhookSecret() || !ours) return false;
+  const app = cfgString(K.GITHUB_APP_ID);
+  const [sends, given] = await Promise.all([
+    reused(`app:${app}`, async (signal) => {
+      const [me, hook] = await Promise.all([callGitHub('/app', githubAppJwt(), { signal }), callGitHub('/app/hook/config', githubAppJwt(), { signal })]);
+      return !!me?.events?.includes('push') && hook?.content_type === 'json' && new URL(hook.url).href === ours;
+    }),
+    reused(`repo:${app}:${conn.installationId}:${repo.toLowerCase()}`, async (signal) => {
+      const i = await callGitHub(`/repos/${repo}/installation`, githubAppJwt(), { signal });
+      return i?.id === conn.installationId && !i.suspended_at;
+    }),
+  ]);
+  return sends && given;
 }
 
 // OAuth code → user access token (used to VERIFY the installer owns the install;
