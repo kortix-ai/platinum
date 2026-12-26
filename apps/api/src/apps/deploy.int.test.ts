@@ -301,10 +301,14 @@ describe('cancel and delete', () => {
     await rig.ended(a.d);
     await rig.settled(a.id); // the worker has let go of it: the sweep leaves a release that is being worked on
     await pg`UPDATE apps SET deleted_at = now(), current_sandbox_id = NULL WHERE id = ${a.id}`;
+    // Its alerts go with it: deleting an app only marks the row, so no cascade takes them.
+    await pg`INSERT INTO app_alert_events (id, app_id, org_id, kind) VALUES (${`ale_${a.id}`}, ${a.id}, ${rig.org}, 'app_down')`;
+    await pg`INSERT INTO app_alert_state (app_id, org_id, kind, state, since) VALUES (${a.id}, ${rig.org}, 'app_down', 'bad', now())`;
     const { sweepDeletedApps } = await import('./worker');
     expect(await sweepDeletedApps()).toBe(1);
     await rig.settled(a.id);
     expect([await rig.vms(), await rig.templates()]).toEqual([[], []]);
+    expect(await pg`SELECT app_id FROM app_alert_events WHERE app_id = ${a.id} UNION ALL SELECT app_id FROM app_alert_state WHERE app_id = ${a.id}`).toHaveLength(0);
     expect(await sweepDeletedApps()).toBe(0);
   });
 });

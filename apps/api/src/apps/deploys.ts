@@ -13,7 +13,7 @@ import { plainRepoUrl } from '../repoUrl';
 import { uploadExpired } from './siteUpload';
 import { maskEnv } from './env';
 import { resolveCommit } from './git';
-import { apps, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
+import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
 import type { AuthCtx } from '../auth';
 import { admitAppVolumes } from './volumes';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
@@ -445,7 +445,8 @@ export async function releaseDeletedApp(appId: string): Promise<void> {
       // Not only the step it was read at: the worker can have moved it on since, and then it would run on.
     }).where(and(eq(appDeployments.id, d.id), pending ? inArray(appDeployments.status, PENDING as string[]) : eq(appDeployments.status, d.status)));
   }
-  await db.delete(appRuntime).where(eq(appRuntime.appId, appId));
+  // A soft delete fires no cascade.
+  for (const t of [appRuntime, appAlertEvents, appAlertState]) await db.delete(t).where(eq(t.appId, appId));
   wake();
 }
 

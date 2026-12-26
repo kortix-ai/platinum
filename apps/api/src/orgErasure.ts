@@ -60,7 +60,8 @@
 //       every object under <prefix>/static-sites/<installation>/ of the org's
 //       static-bundles/<org>/ (uploads) and apps/sites/<org>/ (files), and the
 //       app_sites rows
-//       (app_site_files cascade); orphan_backups of the org (the objects, then
+//       (app_site_files cascade); the apps' alerts (app_alert_events, app_alert_state);
+//       orphan_backups of the org (the objects, then
 //       the rows)
 //   in the home region only, the global rows:
 //     api_keys (with their cache invalidations), webhooks and their
@@ -356,6 +357,8 @@ export const REGIONAL_KINDS: Kind[] = [
   { kind: 'browser_captcha_solves', count: byOrg('browser_captcha_solves') },
   { kind: 'app_deployments', count: byOrg('app_deployments') },
   { kind: 'app_sites', count: byOrg('app_sites') },
+  { kind: 'app_alert_events', count: byOrg('app_alert_events') },
+  { kind: 'app_alert_state', count: byOrg('app_alert_state') },
   { kind: 'orphan_backups', count: byOrg('orphan_backups') },
 ];
 
@@ -947,7 +950,7 @@ async function eraseTemplateCopies(ctx: Ctx): Promise<void> {
 //    runner VM is a sandbox, and its row is how the controller finds it.
 async function eraseRegionalRows(ctx: Ctx): Promise<void> {
   await guard(ctx);
-  for (const t of ['sandbox_schedules', 'sandbox_idempotency_keys', 'sandbox_spawn_admissions', 'app_deployments', 'volume_cache_entries']) {
+  for (const t of ['sandbox_schedules', 'sandbox_idempotency_keys', 'sandbox_spawn_admissions', 'app_deployments', 'app_alert_events', 'app_alert_state', 'volume_cache_entries']) {
     await deleteRows(db, ctx, t);
   }
   // Static sites once no release serves one: the objects, then the rows that say there are some.
