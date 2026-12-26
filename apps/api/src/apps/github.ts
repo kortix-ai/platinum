@@ -20,6 +20,8 @@ const INSTALL_KEYS = [K.GITHUB_APP_ID, K.GITHUB_APP_SLUG, K.GITHUB_APP_PRIVATE_K
 export function githubAppConfigured(): boolean {
   return INSTALL_KEYS.every((k) => !!cfgString(k));
 }
+/** What GitHub signs the App's own webhook with; empty = none is received (api/apps.ts handleGithubAppWebhook). */
+export const githubWebhookSecret = (): string => cfgString(K.GITHUB_WEBHOOK_SECRET);
 export function githubAppSlug(): string { return cfgString(K.GITHUB_APP_SLUG); }
 
 const callGitHub = (path: string, token: string, opts: { method?: string; body?: any; onResponse?: (h: Headers) => void } = {}): Promise<any> =>

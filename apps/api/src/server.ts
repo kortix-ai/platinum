@@ -104,7 +104,7 @@ import { inferenceRoute, refreshBoxModels } from './api/inference';
 import { startPromotionExpiry } from './promotionExpiry';
 import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
-import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
+import { appsRoute, handleGitPush, handleGithubAppWebhook, handleGithubCallback } from './api/apps';
 import { agentsRoute, sessionsRoute, agentWorkerRoute } from './api/agents';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
@@ -2060,6 +2060,9 @@ app.post('/v1/apps/:id/git-push', handleGitPush);
 // installs the App; the org is carried in a signed state param, verified in the
 // handler). 404s when apps / the App are unconfigured.
 app.get('/v1/apps/github/callback', handleGithubCallback);
+// The GitHub App's own webhook, PUBLIC like the two above: signed with
+// github.webhook_secret, 503 until that is set.
+app.post('/v1/apps/github/webhook', handleGithubAppWebhook);
 
 // Web Bot Auth — PUBLIC, registered BEFORE the /v1/* authMiddleware: the key
 // directories verifiers fetch (the platform's at

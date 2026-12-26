@@ -1,0 +1,192 @@
+// From "Connect GitHub" to a push that is live, as one flow: the install, what
+// it gives access to, an app from a private repository, a push to its branch,
+// the release that push makes, and the same push again.
+//
+// Real: the routes, the signatures, the App's JWT, git's ref advertisement, the
+// queue, the worker and the proxy. Stood in for: github.com (below, at fetch:
+// it refuses a JWT it cannot verify, a used code and a repository that was not
+// granted), the browser's session, and the host (testRig.ts). So it does not
+// prove a build, and nothing about github.com itself: verify/apps_github_live.py
+// does, against a real App.
+import { afterAll, beforeAll, expect, mock, setDefaultTimeout, spyOn } from 'bun:test';
+import { createHmac, createVerify, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Hono } from 'hono';
+import { DB_READY, dbTest, intPg } from '../test/integration';
+import { Rig } from './testRig';
+
+setDefaultTimeout(60_000);
+const pg = intPg(4), rig = new Rig(pg);
+const USER = 'usr_github_flow', INSTALLATION = 71_204_118, SECRET = randomBytes(16).toString('hex');
+const APP = { id: '4242', slug: 'platinum-test', client: 'Iv1.flow', clientSecret: randomBytes(8).toString('hex') };
+const keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
+
+const emitter = { ...await import('../webhookEmitter') };
+mock.module('../webhookEmitter', () => ({ ...emitter, assertDeliverableUrl: async (u: string) => [new URL(u).hostname] })); // no DNS
+const auth = { ...await import('../auth') };
+mock.module('../auth', () => ({ ...auth, authenticateRequest: async () => ({ userId: USER, orgId: rig.org, role: 'org', apiKeyId: null }) }));
+
+const dir = mkdtempSync(join(tmpdir(), 'apps-flow-'));
+const git = (...args: string[]): string => {
+  const r = Bun.spawnSync(['git', '-C', dir, '-c', 'user.name=ada', '-c', 'user.email=a@t', ...args]);
+  if (r.exitCode !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout.toString().trim();
+};
+const commit = (text: string) => { git('commit', '-q', '--allow-empty', '-m', text); return git('rev-parse', 'HEAD'); };
+
+// ── github.com ─────────────────────────────────────────────────────────────
+const GRANTED = 'acme/web', codes = new Set<string>(), userTokens = new Set<string>(), tokens = new Set<string>();
+/** Its git server answers 503. */
+let down = false;
+const signedByUs = (jwt: string): boolean => {
+  const [h, p, s] = jwt.split('.');
+  return !!s && createVerify('RSA-SHA256').update(`${h}.${p}`).verify(keys.publicKey, s, 'base64url') && JSON.parse(Buffer.from(p!, 'base64url').toString()).iss === APP.id;
+};
+async function github(u: URL, init: RequestInit = {}): Promise<Response> {
+  const sent = new Headers(init.headers).get('authorization') ?? '', bearer = sent.replace(/^Bearer /, ''), p = u.pathname;
+  const no = (status: number) => Response.json({ message: 'no' }, { status });
+  if (p === '/login/oauth/access_token') {
+    const b = JSON.parse(String(init.body));
+    if (b.client_id !== APP.client || b.client_secret !== APP.clientSecret || !codes.delete(b.code)) return Response.json({ error: 'bad_verification_code' });
+    const t = randomBytes(8).toString('hex'); userTokens.add(t);
+    return Response.json({ access_token: t });
+  }
+  if (p === '/user/installations') return userTokens.has(bearer) ? Response.json({ installations: [{ id: INSTALLATION }] }) : no(401);
+  if (p.startsWith(`/app/installations/${INSTALLATION}`)) {
+    if (!signedByUs(bearer)) return no(401);
+    if (!p.endsWith('/access_tokens')) return Response.json({ account: { login: 'acme', type: 'Organization' } });
+    expect(JSON.parse(String(init.body)).permissions).toEqual({ contents: 'read', metadata: 'read' });
+    const t = randomBytes(8).toString('hex'); tokens.add(t);
+    return Response.json({ token: t, expires_at: new Date(Date.now() + 3600_000).toISOString() });
+  }
+  if (p === `/${GRANTED}/info/refs` || p === `/${GRANTED}.git/info/refs`) {
+    if (down) return no(503);
+    if (!tokens.has(Buffer.from(sent.replace(/^Basic /, ''), 'base64').toString().replace(/^x-access-token:/, ''))) return no(401);
+    const refs = Bun.spawnSync(['git', 'upload-pack', '--stateless-rpc', '--advertise-refs', dir]).stdout;
+    return new Response(Buffer.concat([Buffer.from('001e# service=git-upload-pack\n0000'), refs]));
+  }
+  if (!tokens.has(bearer)) return no(401);
+  if (p === '/installation/repositories') return Response.json({ repositories: [{ full_name: GRANTED, private: true, default_branch: 'main', clone_url: `https://github.com/${GRANTED}.git` }] });
+  const c = /^\/repos\/acme\/web\/commits\/([0-9a-f]{40})$/.exec(p);
+  return c ? Response.json({ commit: { message: git('show', '-s', '--format=%s', c[1]!) }, author: { login: 'ada' } }) : no(404);
+}
+const real = globalThis.fetch;
+const spy = spyOn(globalThis, 'fetch').mockImplementation(((to: any, init: any) => {
+  const u = new URL(to?.url ?? String(to));
+  return ['github.com', 'api.github.com'].includes(u.hostname) ? github(u, init) : real(to, init);
+}) as any);
+
+const web = new Hono<any>();
+const deliver = async (payload: object, { event = 'push', secret = SECRET } = {}) => {
+  const raw = JSON.stringify(payload);
+  const r = await web.request('/v1/apps/github/webhook', { method: 'POST', body: raw, headers: { 'x-github-event': event, 'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}` } });
+  return { status: r.status, body: await r.json() as any };
+};
+/** A push as GitHub sends it to an App. */
+const pushOf = (branch: string, before: string, after: string, over: object = {}) => ({
+  ref: `refs/heads/${branch}`, before, after, repository: { full_name: 'Acme/web', default_branch: 'main' }, installation: { id: INSTALLATION },
+  deleted: false, commits: [], head_commit: { message: git('show', '-s', '--format=%s', after), author: { username: 'ada' } }, ...over,
+});
+
+beforeAll(async () => {
+  git('init', '-q', '-b', 'main'); commit('first');
+  if (!DB_READY) return;
+  await rig.up();
+  const { TUNING } = await import('./worker');
+  Object.assign(TUNING, { pollMs: 60, drainMs: 0, healthMaxMs: 1500, leaseMs: 3000 });
+  const { K, __setConfigValueForTest: set } = await import('../config');
+  set(K.GITHUB_APP_ID, APP.id); set(K.GITHUB_APP_SLUG, APP.slug); set(K.GITHUB_APP_CLIENT_ID, APP.client); set(K.GITHUB_APP_CLIENT_SECRET, APP.clientSecret);
+  set(K.GITHUB_APP_PRIVATE_KEY, keys.privateKey.export({ type: 'pkcs8', format: 'pem' })); set(K.GITHUB_WEBHOOK_SECRET, SECRET);
+  const { appsRoute, handleGithubAppWebhook, handleGithubCallback } = await import('../api/apps');
+  // In the order of server.ts: what GitHub calls, then what is signed in.
+  web.get('/v1/apps/github/callback', handleGithubCallback);
+  web.post('/v1/apps/github/webhook', handleGithubAppWebhook);
+  web.use('*', async (c, next) => { c.set('auth', { orgId: rig.org, role: 'org', apiKeyId: null, userId: USER }); await next(); });
+  web.route('/v1/apps', appsRoute);
+});
+afterAll(async () => {
+  spy.mockRestore();
+  if (DB_READY) { await pg`DELETE FROM git_connections WHERE org_id = ${rig.org}`; await rig.down(); }
+  await pg.end(); rmSync(dir, { recursive: true, force: true });
+});
+
+dbTest('connect, pick a repository, push: the pushed commit is live, once', async () => {
+  // The install: GitHub sends the browser back with a code and the state it was given.
+  const start = new URL(((await (await web.request('/v1/apps/github/install')).json()) as any).url);
+  expect(start.origin + start.pathname).toBe(`https://github.com/apps/${APP.slug}/installations/new`);
+  codes.add('c0de');
+  const back = `/v1/apps/github/callback?${new URLSearchParams({ installation_id: String(INSTALLATION), setup_action: 'install', code: 'c0de', state: start.searchParams.get('state')! })}`;
+  expect((await web.request(back)).status).toBe(200);
+  expect((await web.request(back)).status).toBe(403); // a code works once
+  const { connections, github_app } = (await rig.call('GET', '/connections')).body;
+  expect([github_app.configured, connections.length, connections[0].account_login]).toEqual([true, 1, 'acme']);
+  const connection_id = connections[0].id;
+  expect((await rig.call('GET', `/connections/${connection_id}/repos`)).body.repos.map((r: any) => r.full_name)).toEqual([GRANTED]);
+
+  // A repository the installation was not given is refused before anything is made.
+  const other = await rig.call('POST', '/', { slug: rig.slug(), port: 80, source: { kind: 'git', repo: 'https://github.com/acme/secret', connection_id } });
+  expect([other.status, other.body.code]).toEqual([400, 'repo_not_found']);
+
+  // Two apps of one repository, on two branches.
+  const first = git('rev-parse', 'main'); git('branch', 'next');
+  const source = { kind: 'git', repo: `https://github.com/${GRANTED}.git`, connection_id };
+  const a = await rig.create('unused', 'main', { source }), b = await rig.create('unused', 'next', { source: { ...source, ref: 'next' } });
+  expect([(await rig.ended(a.d)).commit.sha, (await rig.ended(b.d)).commit.sha]).toEqual([first, first]);
+
+  // The push: only the app on that branch deploys, and what its URL serves is that commit's build.
+  const pushed = commit('second'), push = pushOf('main', first, pushed);
+  const by = (r: any, id: string) => r.body.apps.find((x: any) => x.app === id);
+  // Its git server is down: nothing is deployed unseen, and GitHub is told that the delivery failed.
+  down = true;
+  const lost = await deliver(push);
+  down = false;
+  expect([lost.status, lost.body.ok, by(lost, a.id).code, by(lost, b.id).ignored]).toEqual([500, false, 'git_unreachable', 'branch main']);
+  expect(await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id}`).toHaveLength(1);
+  const r = await deliver(push);
+  expect([r.status, r.body.apps.length, by(r, a.id).deploying, by(r, b.id).ignored]).toEqual([200, 2, true, 'branch main']);
+  const d = await rig.ended(by(r, a.id).deployment.id);
+  expect([d.status, d.trigger, d.commit]).toEqual(['live', 'push', { sha: pushed, branch: 'main', message: 'second', author: 'ada' }]);
+  expect(rig.built.get(d.template_id)).toMatchObject({ op: 'template.build_from_git', commit: pushed });
+  expect((await rig.app(a.id)).current_deployment_id).toBe(d.id);
+  expect((await rig.visit(a.slug)).body).toBe(`sandbox ${d.sandbox_id}`);
+
+  // Delivered again, and through a webhook somebody also added to the repository by hand.
+  expect(by(await deliver(push), a.id).ignored).toBe(`commit ${pushed.slice(0, 7)} is deployed already`);
+  const { handleGitPush } = await import('../api/apps');
+  const raw = JSON.stringify(push), secret = (await rig.call('GET', `/${a.id}`)).body.git_webhook.secret;
+  const byHand = await new Hono().post('/:id', handleGitPush).request(`/${a.id}`, { method: 'POST', body: raw, headers: { 'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}` } });
+  expect(((await byHand.json()) as any).ignored).toContain('deployed already');
+
+  // Not theirs: another repository, another installation, a branch nobody follows, a deleted branch.
+  expect((await deliver(pushOf('main', first, pushed, { repository: { full_name: 'acme/other' } }))).body).toEqual({ ok: true, apps: [] });
+  expect((await deliver(pushOf('main', first, pushed, { installation: { id: 1 } }))).body).toEqual({ ok: true, apps: [] });
+  expect((await deliver(pushOf('wip', first, pushed))).body.apps.map((x: any) => x.ignored)).toEqual(['branch wip', 'branch wip']);
+  expect((await deliver(pushOf('next', first, first, { after: '0'.repeat(40), deleted: true }))).body.apps.map((x: any) => x.ignored)).toEqual(['branch next was deleted', 'branch next was deleted']);
+
+  // A push longer than is kept in memory still says which commit.
+  const third = commit('third');
+  const long = await deliver(pushOf('main', pushed, third, { commits: Array.from({ length: 2048 }, () => ({ message: 'x "commits":[ '.repeat(50) })) }));
+  const big = await rig.ended(by(long, a.id).deployment.id);
+  expect([big.status, big.commit.sha]).toEqual(['live', third]);
+
+  expect(await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id}`).toHaveLength(3);
+  expect(await pg`SELECT 1 FROM app_deployments WHERE app_id = ${b.id}`).toHaveLength(1);
+
+  // Disconnected in Platinum: its pushes are nobody's.
+  await rig.call('DELETE', `/connections/${connection_id}`);
+  expect((await deliver(push)).body).toEqual({ ok: true, apps: [] });
+  for (const x of [a, b]) { await rig.call('DELETE', `/${x.id}`); await rig.settled(x.id); }
+});
+
+dbTest('a delivery GitHub did not sign, or that says too little, starts nothing', async () => {
+  const sha = git('rev-parse', 'main');
+  expect((await deliver(pushOf('main', sha, sha), { secret: 'guessed' })).status).toBe(401);
+  expect((await deliver({ zen: 'x' }, { event: 'ping' })).body).toEqual({ ok: true, pong: true });
+  expect((await deliver({ action: 'created' }, { event: 'installation' })).body).toEqual({ ok: true, ignored: 'installation' });
+  expect((await deliver({ ref: 'refs/heads/main' })).status).toBe(400);
+  const { K, __setConfigValueForTest: set } = await import('../config');
+  set(K.GITHUB_WEBHOOK_SECRET, '');
+  try { expect((await deliver(pushOf('main', sha, sha), { secret: '' })).status).toBe(503); } finally { set(K.GITHUB_WEBHOOK_SECRET, SECRET); }
+});

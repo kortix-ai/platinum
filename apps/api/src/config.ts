@@ -1945,7 +1945,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'github.app_private_key': { type: 'string', secret: true, default: process.env.GITHUB_APP_PRIVATE_KEY ?? '', category: 'github', description: 'GitHub App private key (PEM). Signs the RS256 JWT that mints installation tokens.' },
   'github.app_client_id':     { type: 'string', default: process.env.GITHUB_APP_CLIENT_ID ?? '',     category: 'github', description: 'GitHub App OAuth client id (verify installer via code→user token).' },
   'github.app_client_secret': { type: 'string', secret: true, default: process.env.GITHUB_APP_CLIENT_SECRET ?? '', category: 'github', description: 'GitHub App OAuth client secret.' },
-  'github.webhook_secret':  { type: 'string', secret: true, default: process.env.GITHUB_WEBHOOK_SECRET ?? '',   category: 'github', description: 'GitHub App webhook secret — verifies X-Hub-Signature-256 on the shared app webhook.' },
+  'github.webhook_secret':  { type: 'string', secret: true, default: process.env.GITHUB_WEBHOOK_SECRET ?? '',   category: 'github', description: 'GitHub App webhook secret — verifies X-Hub-Signature-256 on the App\'s own webhook, POST /v1/apps/github/webhook. Empty = pushes reach an app only through a webhook added to its repository.' },
   // Runners: a second GitHub App, separate from the apps one above, because it
   // needs Actions read and self-hosted runners read/write on the repositories
   // it runs jobs for. Empty id or private key = /v1/runners answers 503
