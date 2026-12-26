@@ -33,6 +33,7 @@ import { sleepMinutesOf } from './sleep';
 import { COLD_RESTART, RESTARTING, isRestarting, passes, refreshAppState, type AppRow, type DeploymentRow } from './state';
 import { RUNTIME, agree, perVmOf, replaceVm, repoint, runtimePatch, unsettled, vmsAndSample, vmsNow, vmsOf, withHealth, withVms, type VmPatch, type VmRow } from './vms';
 import { appRouteChanged } from '../previewRouteCache';
+import { offerSamples, sampleDue } from '../telemetry/samples';
 
 export const HEALTH = {
   everyMs: 10_000,
@@ -144,7 +145,7 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
   // Only the live release's: a row another left behind says nothing about the app (apps/worker.ts tend deletes it).
   const vms = serving(rows).filter((v) => v.deploymentId === d.id);
   await Promise.all(vms.map((v) => inTurn(() => checkVm(app, d, v, rows, now))));
-  if (!app.stoppedAt) await sample(app, vms, now, sampledAt);
+  if (!app.stoppedAt) await sample(app, d, vms, now, sampledAt);
 }
 
 /** One look at one VM that serves. */
@@ -413,17 +414,20 @@ export function metricPoints(points: AppMetricPoint[], range: '1h' | '24h', now:
   });
 }
 
-/** Keep the VMs' own latest usage samples, once a minute: their memory together, their CPU on average (they are all of one size). Nothing new is measured. */
-async function sample(app: AppRow, vms: Vm[], now: Date, sampledAt: number | null): Promise<void> {
+/** Keep the VMs' own latest usage samples, once a minute: their memory together, their CPU on average (they are all of one size). Nothing new is measured. Where telemetry is stored, each VM's go there as well. */
+async function sample(app: AppRow, d: DeploymentRow, vms: Vm[], now: Date, sampledAt: number | null): Promise<void> {
   // Asleep, none has anything to say.
   if (vms.every((v) => v.health === 'sleeping')) return;
   const t = Math.floor(now.getTime() / 1000);
-  if (sampledAt !== null && t - sampledAt < MIN - 5) return;
+  const due = sampledAt === null || t - sampledAt >= MIN - 5, stored = sampleDue(app.id, now);
+  if (!due && !stored) return;
+  const { liveUtil } = await import('../api/sandboxes');
+  const used = (await db.select({ id: sandboxes.id, state: sandboxes.state, metadata: sandboxes.metadata, ramMb: sandboxes.ramMb }).from(sandboxes)
+    .where(and(inArray(sandboxes.id, vms.map((v) => v.sandboxId)), eq(sandboxes.state, 'running')))).flatMap((s) => { const u = liveUtil(s); return u ? [{ id: s.id, ...u, limit: u.mem_limit_mb ?? s.ramMb }] : []; });
+  if (stored && used.length) offerSamples(app, d.seq, now, used);
+  if (!due) return;
   const [rt] = await db.select({ metrics: appRuntime.metrics }).from(appRuntime).where(eq(appRuntime.appId, app.id)).limit(1);
   const points = rt?.metrics ?? [];
-  const { liveUtil } = await import('../api/sandboxes');
-  const used = (await db.select({ state: sandboxes.state, metadata: sandboxes.metadata, ramMb: sandboxes.ramMb }).from(sandboxes)
-    .where(and(inArray(sandboxes.id, vms.map((v) => v.sandboxId)), eq(sandboxes.state, 'running')))).flatMap((s) => { const u = liveUtil(s); return u ? [{ ...u, limit: u.mem_limit_mb ?? s.ramMb }] : []; });
   const known = (of: (number | null)[]) => of.filter((n): n is number => typeof n === 'number');
   const sum = (of: number[]) => of.reduce((a, b) => a + b, 0), cpus = known(used.map((u) => u.cpu_pct)), mems = used.filter((u) => typeof u.mem_used_mb === 'number');
   // Every point says how much memory its own VMs had: the next one can have more of them, or larger ones.
