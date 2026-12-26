@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-logs-search",
   "pr": 5052,
-  "commit": "53338eadf23e9ba92eee1292c0c80e13be60d15b",
+  "commit": "70e0e3eeb316e27eb573861bfd1a4cceb8f227f6",
   "claim": "Where app output is saved, the API finds an app's lines, those of deleted VMs too: 300 of 300 saved lines answered in 10 pages, 0 before.",
   "metrics": [
     {
@@ -17,7 +17,7 @@
     {
       "name": "newest 200 lines of the last hour, app with 10 million lines, median",
       "unit": "ms",
-      "after": 116,
+      "after": 85,
       "n": 15,
       "where": "local",
       "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/observe/observe.bench.ts 10 (ClickHouse 26.3 and Postgres 16 in containers, 16 CPUs, through the route)"
@@ -25,47 +25,75 @@
     {
       "name": "newest 1,000 lines, same app, median",
       "unit": "ms",
-      "after": 412,
+      "after": 345,
       "n": 15,
       "where": "local",
-      "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/observe/observe.bench.ts 10"
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10"
     },
     {
-      "name": "a text no line has, over a whole week of the same app, median",
+      "name": "a rare text, over a whole week of the same app, median",
       "unit": "ms",
-      "after": 1201,
+      "after": 1151,
       "n": 5,
       "where": "local",
-      "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/observe/observe.bench.ts 10"
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10"
+    },
+    {
+      "name": "wait for an answer when the store takes 2.5 s for each question",
+      "unit": "ms",
+      "before": 6562,
+      "after": 4104,
+      "n": 1,
+      "where": "local",
+      "source": "bun test src/api/observe/logs.int.test.ts, the test of a store that is slow all along; before: this branch at 17f08dbea"
     }
   ],
   "tests": [
     {
-      "id": "apps/api/src/api/observe/logs.int.test.ts",
-      "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/logs.int.test.ts",
+      "id": "verify/giga/checks_apps_observe.py::apps.logs_search",
+      "kind": "giga",
+      "command": "LOCAL: python3 verify/giga/giga.py run --target rig --match apps.logs_search against a control plane from this commit (bun src/server.ts, postgres:16, all migrations) beside a throwaway store container; the check put the lines in with the store's own write login",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the route removed 14 of 15 tests fail: every search answers 404"
+      "without_change": "with the route removed the check fails: GET logs/search of a new app -> HTTP 404, no such route"
+    },
+    {
+      "id": "apps/api/src/api/observe/logs.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/logs.int.test.ts: 19 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the route removed 14 of the first 15 tests fail: every search answers 404"
     }
   ],
   "eval": [
     {
-      "kind": "bench",
-      "commit": "53338eadf23e9ba92eee1292c0c80e13be60d15b",
+      "kind": "giga",
       "result": "pass",
-      "detail": "Every search answered 200 on 10,000,002 lines: slowest 177 ms for the last hour, 479 ms for 1,000 lines, 1,379 ms for a rare text over a week.",
-      "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/observe/observe.bench.ts 10"
+      "detail": "Local control plane and store on one build machine, no hosts: a line put in twice is found once by its text, VM and release; a text no line has and another release find 0; an unknown parameter answers 400.",
+      "source": "giga run 20261226T231743-fb9ddd, --target rig --match apps.logs_search",
+      "commit": "70e0e3eeb316e27eb573861bfd1a4cceb8f227f6"
+    },
+    {
+      "kind": "bench",
+      "result": "pass",
+      "detail": "Every search answered 200 on 10,000,002 lines: slowest 155 ms for the last hour, 405 ms for 1,000 lines, 1,180 ms for a rare text over a week.",
+      "source": "cd apps/api && NODE_ENV=test bun src/api/observe/observe.bench.ts 10",
+      "commit": "70e0e3eeb316e27eb573861bfd1a4cceb8f227f6"
     }
   ],
   "not_measured": [
     {
-      "what": "dynamic test of the search, verify/giga/checks_apps_observe.py::apps.logs_search",
-      "why": "the check exists and was not run: no live API has the store and the writer of log lines yet, and without them it skips and says so"
+      "what": "the search on lines that the real writer read from a VM",
+      "why": "the writer of log lines is not merged; in the live check and the tests the lines are put into the store directly"
     },
     {
-      "what": "the search on lines the real writer stored",
-      "why": "the writer is not merged; the tests put rows of the agreed table into a real ClickHouse"
+      "what": "the search against a managed store, on the lane or on Dev",
+      "why": "none has a store yet; every number here is one container on one build machine"
+    },
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "not run by this change's author; without a store the check skips there and says so"
     }
   ],
   "rollback": "Revert the commit. There is no setting and no migration."
