@@ -14,6 +14,7 @@ const range = { app: 'app_1', since: new Date(now - 3600_000), until: new Date(n
 const any = { q: '', vm: '', release: 0, trace: '', levels: [] };
 const ASK: Record<string, Record<string, Param>> = {
   app_usage: range,
+  left_out_by_time: { ...range, signal: 'logs', step: 60 },
   logs_before: { app: range.app, from: range.since, at: range.until, at_vm: '', at_boot: '', at_pos: '0', at_event: '', limit: 10, ...any },
   logs_after: {
     ...range, after: range.since, after_ts: range.since, after_vm: '', after_boot: '', after_pos: '0', after_event: '', seen: [], older_at: new Date(0), older_ms: new Date(0), limit: 10, ...any,
@@ -23,7 +24,6 @@ const ASK: Record<string, Record<string, Param>> = {
   logs_vms: { ...range, limit: 10, ...any },
   logs_capped: range,
   requests_by_time: { ...range, step: 60, vm: '', release: 0 },
-  requests_capped: range,
   samples_by_time: { ...range, step: 60, vm: '' },
   usage_by_signal: range,
 };
