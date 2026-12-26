@@ -771,9 +771,9 @@ func (d *Daemon) logBehind(j *behindJob, res ChunkedResult, t0 time.Time, note s
 		}
 		return
 	}
-	log.Printf("[vold] %s commit %s behind: blocks=%d recipes=%d (seeded %d) whole=%d packs=%d new=%d (%d B) dedup=%d waited=%d uploaded=%d B plan=%dms wait=%dms stored in %s, %s after the ack%s",
+	log.Printf("[vold] %s commit %s behind: blocks=%d recipes=%d (seeded %d) whole=%d packs=%d new=%d (%d B) dedup=%d waited=%d uploaded=%d B plan=%dms wait=%dms %s stored in %s, %s after the ack%s",
 		j.MountID, j.Ref.CommitID, len(j.Blocks), res.Recipes, res.Prepared, res.RawBlocks, res.Packs, res.NewChunks, res.NewBytes, res.DedupChunks, res.WaitedChunks,
-		res.UploadedBytes, res.PlanMs, res.WaitMs, time.Since(t0).Round(time.Millisecond), time.Since(j.QueuedAt).Round(time.Millisecond), note)
+		res.UploadedBytes, res.PlanMs, res.WaitMs, res.timing(), time.Since(t0).Round(time.Millisecond), time.Since(j.QueuedAt).Round(time.Millisecond), note)
 }
 
 // behindWrite is one chunk write attempt of a job, from the committed image.

@@ -763,7 +763,10 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte, stall 
 	ch := make(chan error, 3)
 	one := func(hedge bool) {
 		if !hedge {
-			if err := s.acquire(cctx); err != nil {
+			t0 := time.Now()
+			err := s.acquire(cctx)
+			noteSlotWait(ctx, time.Since(t0))
+			if err != nil {
 				ch <- err
 				return
 			}

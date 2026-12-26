@@ -597,8 +597,8 @@ func (w *writeBehind) seed(m *Mount, pins []*stagePin, shas map[int64]string) {
 		log.Printf("[vold] %s seed of %d staged blocks: %v", m.key(), len(shas), err)
 		return
 	}
-	log.Printf("[vold] %s seeded %d staged blocks (%d recipes kept): packs=%d new=%d (%d B) dedup=%d uploaded=%d B plan=%dms in %s",
-		m.key(), len(shas), kept, res.Packs, res.NewChunks, res.NewBytes, res.DedupChunks, res.UploadedBytes, res.PlanMs, time.Since(t0).Round(time.Millisecond))
+	log.Printf("[vold] %s seeded %d staged blocks (%d recipes kept): packs=%d new=%d (%d B) dedup=%d uploaded=%d B plan=%dms %s in %s",
+		m.key(), len(shas), kept, res.Packs, res.NewChunks, res.NewBytes, res.DedupChunks, res.UploadedBytes, res.PlanMs, res.timing(), time.Since(t0).Round(time.Millisecond))
 }
 
 // seedDone ends a seed: its recipes go on the pins still staged, and the

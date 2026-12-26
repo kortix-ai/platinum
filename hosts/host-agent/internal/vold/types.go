@@ -8,6 +8,7 @@ package vold
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -1111,10 +1112,30 @@ type ChunkedResult struct {
 	// catalog wall time per lane and the summed reports.
 	PlanBlockedMs, PlanDrainMs          int64
 	ClaimsMs, RegMs, PollsMs, ReportsMs int64
+	// Wall time beside PlanMs and WaitMs: storing Prepared recipes before the
+	// plan, resolving the last batch after it, waiting for the pack uploads
+	// still running, and building, checking and storing the recipes.
+	PreparedMs, TailFlushMs, PackDrainMs, RecipeMs int64
+	// The store requests of the packs and of the planned blocks' recipes
+	// (Prepared ones are not in it).
+	PackPuts, RecipePuts PutTimes
 	// Seeded (Seed): each checked recipe, encoded, by block.
 	Seeded map[int64][]byte
 	// Prepared: the blocks stored from ChunkedReq.Prepared.
 	Prepared int
+}
+
+// PutTimes sums one kind of store request (volimg.PutTimes). Requests
+// overlap, so the sums exceed wall time; SlotMs is a part of StoreMs.
+type PutTimes struct{ Calls, GateMs, StoreMs, SlotMs int64 }
+
+// timing is the phase and store request times for a log line.
+func (r ChunkedResult) timing() string {
+	put := func(p PutTimes) string {
+		return fmt.Sprintf("n:%d,gate:%dms,store:%dms,slot:%dms", p.Calls, p.GateMs, p.StoreMs, p.SlotMs)
+	}
+	return fmt.Sprintf("prepared=%dms tailFlush=%dms packDrain=%dms recipeWrite=%dms packPuts=%s recipePuts=%s",
+		r.PreparedMs, r.TailFlushMs, r.PackDrainMs, r.RecipeMs, put(r.PackPuts), put(r.RecipePuts))
 }
 
 // ChunkRef is where a format 2 write stored one chunk (volimg.ChunkRef).

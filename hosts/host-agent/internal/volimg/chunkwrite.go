@@ -135,6 +135,15 @@ type ChunkedResult struct {
 	// waiting at the end for the batches still queued to resolve. The rest
 	// is the planner's own reading and cutting.
 	PlanBlocked, PlanDrain time.Duration
+	// Wall time after the plan, in order: TailFlush takes in the inherited
+	// refs, resolves the last batch and seals the last pack; PackDrain waits
+	// for the pack uploads still running (compressing, queued or being PUT);
+	// WaitDur follows, and includes packing and uploading again the chunks
+	// another upload never stored, which PackDrain leaves out; RecipeDur
+	// builds, checks and stores the recipes.
+	TailFlush, PackDrain, RecipeDur time.Duration
+	// Where the store requests of each kind spent their time.
+	PackPuts, RecipePuts PutTimes
 	// Wall time with a catalog call in flight, per lane (claims on the
 	// planner's path, registrations beside it, polls for pending chunks),
 	// and the summed time of the Stored reports.
@@ -146,6 +155,33 @@ type ChunkedResult struct {
 	Stored []ChunkRef
 	// Kept (ChunkedWrite.Keep): the checked recipes, by block.
 	Kept map[int64]*Recipe
+}
+
+// PutTimes sums the store requests of one kind. Requests overlap, so the Gate
+// and Store sums can each exceed wall time and are not phases to add up.
+type PutTimes struct {
+	Calls int64         // requests handed to the store
+	Gate  time.Duration // waiting on the writers' host-wide gates
+	Store time.Duration // in the store's call: encoding, slot waits, retries and hedges included
+	Slot  time.Duration // the part of Store waiting on the store's request slots
+}
+
+// putClock is PutTimes while the requests run, in nanoseconds.
+type putClock struct{ calls, gate, store, slot atomic.Int64 }
+
+func (c *putClock) times() PutTimes {
+	return PutTimes{Calls: c.calls.Load(), Gate: time.Duration(c.gate.Load()),
+		Store: time.Duration(c.store.Load()), Slot: time.Duration(c.slot.Load())}
+}
+
+type putClockKey struct{}
+
+// noteSlotWait charges a wait for a store slot to the request's clock, if
+// its context carries one.
+func noteSlotWait(ctx context.Context, d time.Duration) {
+	if c, ok := ctx.Value(putClockKey{}).(*putClock); ok {
+		c.slot.Add(int64(d))
+	}
 }
 
 const (
@@ -407,6 +443,8 @@ type chunkWriter struct {
 	planBlocked atomic.Int64
 	// uploadedBytes: pack bytes, counted as the uploads seal them.
 	uploadedBytes atomic.Int64
+	// packClock and recipeClock time the store requests of each kind.
+	packClock, recipeClock putClock
 }
 
 // chunkRefs is where each plan chunk is stored, by plan index, in pages: a
@@ -569,6 +607,7 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	l := cw.lanes()
 	cw.res.CatalogClaims, cw.res.CatalogReg, cw.res.CatalogPolls = l.plan.spentNow(), l.reg.spentNow(), l.poll.spentNow()
 	cw.res.CatalogReports = time.Duration(cw.storedSpent.Load())
+	cw.res.PackPuts, cw.res.RecipePuts = cw.packClock.times(), cw.recipeClock.times()
 	return cw.res, err
 }
 
@@ -633,13 +672,20 @@ func (cw *chunkWriter) width(most int) int {
 	return most
 }
 
-// put runs one store request of the write under writePuts.
-func (cw *chunkWriter) put(ctx context.Context, fn func() error) error {
-	if _, err := writePuts.acquire(ctx, 1, cw.putWidth); err != nil {
+// put runs one store request of the write under writePuts, timed on c. fn is
+// handed the context that carries c to the store.
+func (cw *chunkWriter) put(ctx context.Context, c *putClock, fn func(context.Context) error) error {
+	t0 := time.Now()
+	_, err := writePuts.acquire(ctx, 1, cw.putWidth)
+	c.gate.Add(int64(time.Since(t0)))
+	if err != nil {
 		return err
 	}
 	defer writePuts.release(1)
-	return fn()
+	c.calls.Add(1)
+	t1 := time.Now()
+	defer func() { c.store.Add(int64(time.Since(t1))) }()
+	return fn(context.WithValue(ctx, putClockKey{}, c))
 }
 
 // memWait takes n bytes of writeMem, logging the first time a write waits.
@@ -689,7 +735,8 @@ func (cw *chunkWriter) write(t0 time.Time) (err error) {
 	tDrain := time.Now()
 	stopFlusher()
 	cw.res.PlanDrain = time.Since(tDrain)
-	cw.res.PlanDur = time.Since(t0)
+	tFlush := time.Now()
+	cw.res.PlanDur = tFlush.Sub(t0)
 	cw.res.PlanBlocked = time.Duration(cw.planBlocked.Load())
 	if err != nil {
 		return err
@@ -714,7 +761,10 @@ func (cw *chunkWriter) write(t0 time.Time) (err error) {
 	}
 	cw.stopRegister()
 	cw.finishPack()
+	tPacks := time.Now()
+	cw.res.TailFlush = tPacks.Sub(tFlush)
 	cw.uploads.Wait()
+	cw.res.PackDrain = time.Since(tPacks)
 	if err := cw.upErrNow(); err != nil {
 		return err
 	}
@@ -723,7 +773,10 @@ func (cw *chunkWriter) write(t0 time.Time) (err error) {
 		return err
 	}
 	cw.res.WaitDur = time.Since(tw)
-	if err := cw.writeRecipes(); err != nil {
+	tRecipes := time.Now()
+	err = cw.writeRecipes()
+	cw.res.RecipeDur = time.Since(tRecipes)
+	if err != nil {
 		return err
 	}
 	cw.res.TotalDur = time.Since(t0)
@@ -1678,11 +1731,14 @@ func (cw *chunkWriter) finishPack() {
 			mem = keep
 		}
 		cw.uploadedBytes.Add(int64(len(body)))
-		if _, err := packPuts.acquire(cw.ctx, 1, cw.packWidth); err != nil {
+		tGate := time.Now()
+		_, err := packPuts.acquire(cw.ctx, 1, cw.packWidth)
+		cw.packClock.gate.Add(int64(time.Since(tGate)))
+		if err != nil {
 			cw.upFail(err)
 			return
 		}
-		err := cw.put(cw.ctx, func() error { return cw.w.Store.PutPack(cw.ctx, cw.w.Org, sha, body) })
+		err = cw.put(cw.ctx, &cw.packClock, func(ctx context.Context) error { return cw.w.Store.PutPack(ctx, cw.w.Org, sha, body) })
 		packPuts.release(1)
 		if err != nil {
 			cw.upFail(fmt.Errorf("put pack %s: %w", sha, err))
@@ -1955,7 +2011,8 @@ func (cw *chunkWriter) writeRecipes() error {
 				if Sum(buf) != sha {
 					return fmt.Errorf("volimg: block %d changed under the commit", b.Blk)
 				}
-				if perr := cw.put(gctx, func() error { _, _, err := cw.w.Store.Put(gctx, cw.w.Org, buf); return err }); perr != nil {
+				// Neither a pack nor a recipe, and rare: not reported.
+				if perr := cw.put(gctx, new(putClock), func(ctx context.Context) error { _, _, err := cw.w.Store.Put(ctx, cw.w.Org, buf); return err }); perr != nil {
 					return perr
 				}
 				mu.Lock()
@@ -1964,7 +2021,7 @@ func (cw *chunkWriter) writeRecipes() error {
 				mu.Unlock()
 				return nil
 			}
-			if err := cw.put(gctx, func() error { return cw.w.Store.PutRecipe(gctx, cw.w.Org, sha.String(), rec) }); err != nil {
+			if err := cw.put(gctx, &cw.recipeClock, func(ctx context.Context) error { return cw.w.Store.PutRecipe(ctx, cw.w.Org, sha.String(), rec) }); err != nil {
 				return fmt.Errorf("put recipe of block %d: %w", b.Blk, err)
 			}
 			mu.Lock()
