@@ -5,7 +5,7 @@
 #
 #   infra/fdb/install-metad.sh --binary ./pt-sharedfs-fdb --private-ip 10.0.0.1 \
 #       --from-env /root/sharedfs-metad.env [--cache-max 200G] [--cpus "12-15 28-31"] \
-#       [--peer 10.0.0.2] [--force-env] [--start]
+#       [--peer 10.0.0.2] [--force-env] [--start] [--fresh]
 #   ... --render DIR     # write the files under DIR, touch nothing
 #
 # --from-env is a copy of the env file of the metad that serves the store
@@ -43,13 +43,19 @@
 # until /etc/platinum/sharedfs-metad-fdb.copied exists, which the cutover
 # creates after the copy (runbook, Cutover). --start enables and starts it
 # once that file exists.
+#
+# --fresh is for a new installation, with no metad to copy from: write the env
+# file for --from-env from infra/fdb/metad.env.example. It initializes the empty
+# store in this box's cluster (metad-init) and creates that file itself. On the
+# next boxes of the same cluster it finds the store initialized and joins it.
+# Never use it on a cluster that waits for a copy.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 FDB_LOG_TAG=install-metad
 # shellcheck source=infra/fdb/lib.sh
 . "$HERE/lib.sh"
 
-BIN="" PRIVATE_IP="" FROM_ENV="" CACHE_MAX=200G CPUS="12-15 28-31" PEER="" FORCE_ENV=0 START=0 RENDER=""
+BIN="" PRIVATE_IP="" FROM_ENV="" CACHE_MAX=200G CPUS="12-15 28-31" PEER="" FORCE_ENV=0 START=0 FRESH=0 RENDER=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --binary) BIN=$2; shift 2 ;;
@@ -60,6 +66,7 @@ while [ $# -gt 0 ]; do
     --peer) PEER=$2; shift 2 ;;
     --force-env) FORCE_ENV=1; shift ;;
     --start) START=1; shift ;;
+    --fresh) FRESH=1; shift ;;
     --render) RENDER=$2; shift 2 ;;
     *) fdb_die "unknown argument $1 (see the header of $0)" ;;
   esac
@@ -167,6 +174,16 @@ for u in platinum-sharedfs-metad-fdb.service platinum-sharedfs-metad-fdb-alert.s
   install -m 0644 "$HERE/../systemd/$u" "/etc/systemd/system/$u"
 done
 systemctl daemon-reload
+if [ "$FRESH" = 1 ] && [ ! -f "$MARKER" ]; then
+  if out=$("$dest" metad-init -kv fdb -cluster /etc/foundationdb/fdb.cluster 2>&1); then fdb_log "initialized a new, empty store"
+  else
+    case "$out" in
+      *"is not a new store"*) fdb_log "this cluster's store is already initialized; joining it" ;;
+      *) fdb_die "cannot initialize the store: $out" ;;
+    esac
+  fi
+  touch "$MARKER"
+fi
 # Enabled only once the store is copied in: enabled before, it would fail its
 # start check at every boot, and fdb-watch would page metad_down.
 if [ -f "$MARKER" ]; then

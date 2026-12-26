@@ -129,6 +129,10 @@ grep -q '^SFS_FILES_TOKEN=tok-secret$' "$E" && grep -q '^S3_SECRET_KEY=fixture$'
 # The secrets are distinctive values matched exactly: the old fixture "SK" matched any output
 # that happened to contain those two letters, e.g. a mktemp path (CI 2026-12-03, #3946).
 echo "$out" | grep -qF -e 'tok-secret' -e 'fixture' && fail "a secret was printed" || pass "no secret is printed"
+# A new installation starts from metad.env.example instead of a running metad's env.
+bash "$F/install-metad.sh" --fresh --private-ip 10.0.0.1 --from-env "$F/metad.env.example" --render "$T/mfresh" >/dev/null 2>&1
+grep -q -- '-kv fdb .* -allow cred,chunkcred -durability s3 .* -vol-root vol$' "$T/mfresh/etc/platinum/sharedfs-metad-fdb.env" \
+  && pass "--fresh renders the example env" || fail "fresh env: $(cat "$T/mfresh/etc/platinum/sharedfs-metad-fdb.env" 2>/dev/null)"
 MD="$M/etc/systemd/system/platinum-sharedfs-metad-fdb.service.d/platinum.conf"
 grep -q '^CPUAffinity=12-15 28-31$' "$MD" && pass "metad is pinned to cores 12-15 (and their SMT siblings), off fdbserver's" || fail "metad cpus: $(cat "$MD" 2>/dev/null)"
 bash "$F/install-metad.sh" --private-ip 10.0.0.1 --from-env "$T/old-metad.env" --cpus x --render "$T/mbad" >/dev/null 2>&1 && fail "--cpus x accepted" || pass "refused: --cpus x"
