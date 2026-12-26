@@ -6,7 +6,8 @@
 // construction (generation walks the live app.routes).
 import { test, expect } from 'bun:test';
 import { Hono } from 'hono';
-import { generateOpenApi, routeCoverage, liveOps } from './generate';
+import { generateOpenApi, routeCoverage, liveOps, SUMMARIES } from './generate';
+import { REQUEST_BODIES, RESPONSES, QUERY_PARAMS } from './registry';
 
 function makeApp() {
   const sandboxes = new Hono()
@@ -169,4 +170,16 @@ test('a wildcard handler emits the operations the registry names for it, with th
   expect(bare.paths['/v1/inference/chat/completions']).toBeUndefined();
   // Hidden prefixes still hide it.
   expect((generateOpenApi(new Hono().route('/v1/inference', inference), ['/v1/inference']) as any).paths['/v1/inference/chat/completions']).toBeUndefined();
+});
+
+test('every operation the public reference shows has a title, not its bare path', () => {
+  // The docs drop these (apps/web/lib/openapi.ts); every other /v1 operation the
+  // registry describes is a page there, titled by SUMMARIES or by "METHOD /path".
+  const hidden = /^\/v1\/(admin|auth|billing|gpu|capacity|runtimes|browser-captcha|browser-recordings|public|referrals|web-bot-auth)(\/|$)|^\/v1\/sandboxes\/\{id\}\/(migrate|layout)$/;
+  const keys = new Set([...Object.keys(REQUEST_BODIES), ...Object.keys(RESPONSES), ...Object.keys(QUERY_PARAMS)]);
+  const untitled = [...keys].filter((k) => {
+    const path = k.split(' ')[1];
+    return path?.startsWith('/v1/') && !hidden.test(path) && !SUMMARIES[k];
+  }).sort();
+  expect(untitled).toEqual([]);
 });
