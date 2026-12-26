@@ -22,7 +22,7 @@
       "command": "bun test src/gpuTemplate.int.test.ts (12 pass)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "6 of 8 failed on d91b2abf6: a create with GPUs falls through to pt-base or the built image, a building version answers 409 beside a ready cuda, and a small plan is told to request a smaller sandbox. On c61044f12 3 of 11 fail: a create without GPUs boots the organization's or the environment's default when that is cuda, and a global CUDA-PyTorch is listed without access. On ef695bd5f 1 of 12 fails: a create naming cuda, where that is also the environment's default, boots the organization's default"
+      "without_change": "d91b2abf6: 6 of 8 failed, a create with GPUs falls through to pt-base or the built image. c61044f12: 3 of 11 failed, a create without GPUs boots a default that is cuda, and a global CUDA-PyTorch is listed without access. ef695bd5f: 1 of 12 fails, a create naming cuda, also the environment's default, boots the organization's default"
     },
     {
       "id": "apps/api/scripts/gpu-template.test.ts",
