@@ -4,7 +4,7 @@
 // download what matches. A read that fails leaves what is shown, says so, and asks again.
 
 import { memo, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { CopySimple, DownloadSimple, MagnifyingGlass, Pause, Play, Terminal, X } from '@phosphor-icons/react';
+import { ArrowsIn, ArrowsOut, CopySimple, DownloadSimple, MagnifyingGlass, Pause, Play, Terminal, X } from '@phosphor-icons/react';
 import { Button, Segmented } from '@/components/ui/button';
 import { Alert } from '@/components/ui/feedback';
 import { NativeSelect } from '@/components/ui/field';
@@ -12,7 +12,7 @@ import {
   countsPath, DOWNLOAD, filtered, fmtAt, fmtBytes, fmtSpan, linesIn, logCounts, logPage, logText, newLines, NO_FILTER, problemOf, rangeBackTo, RANGES, readBack, readSaved, searchPath, vmName, vmRuns, withNewer, withOlder, withWaiting, type LogBar, type LogCounts, type LogFilter, type LogLine, type LogPage, type Problem, type Range, type Span,
 } from '@/lib/appObserve';
 import { appsHref, errText, isAsleep, type App } from '@/lib/apps';
-import { useApps } from './parts';
+import { LinkButton, useApps } from './parts';
 import { useSaved } from './use-saved';
 
 /* ── the search ───────────────────────────────────────────────────────────── */
@@ -116,8 +116,8 @@ function useLogCounts(app: string, filter: LogFilter, range: Range, span: Span |
 
 /* ── the list ─────────────────────────────────────────────────────────────── */
 
-export function ObserveLogs({ app, filter, settled, onFilter, range, span, onSpan, search, live, onLive, onRange, onAround, onVmLog }: {
-  app: App; filter: LogFilter; /** what is searched for: the filter once the typing stops */ settled: LogFilter; onFilter: (f: LogFilter) => void;
+export function ObserveLogs({ app, only, filter, settled, onFilter, range, span, onSpan, search, live, onLive, onRange, onAround, onVmLog }: {
+  app: App; /** by itself on the page */ only: boolean; filter: LogFilter; /** what is searched for: the filter once the typing stops */ settled: LogFilter; onFilter: (f: LogFilter) => void;
   range: Range; span: Span | null; onSpan: (s: Span) => void; search: LogSearch; live: boolean; onLive: (on: boolean) => void;
   onRange: (r: Range) => void; onAround: (l: LogLine) => void; onVmLog: () => void;
 }) {
@@ -167,6 +167,7 @@ export function ObserveLogs({ app, filter, settled, onFilter, range, span, onSpa
       <div className="ap-hrow"><h2 className="ap-h">Logs</h2><div className="flex items-center gap-1">
         {up && <Button variant="ghost" size="sm" onClick={onVmLog}><Terminal aria-hidden />The VM’s own log</Button>}
         {page?.tail && <Button variant="ghost" size="sm" aria-pressed={live} title="Show new lines as they come in" onClick={() => onLive(!live)}>{live ? <Pause aria-hidden /> : <Play aria-hidden />}{live ? 'Pause' : 'Live'}</Button>}
+        <LinkButton variant="ghost" size="sm" href={appsHref({ page: 'app', id: app.id, tab: only ? 'observability' : 'logs' })} aria-label={only ? 'Show the charts too' : 'Show only the logs'} title={only ? 'Show the charts too' : 'Show only the logs'}>{only ? <ArrowsIn aria-hidden /> : <ArrowsOut aria-hidden />}</LinkButton>
         <Button icon variant="ghost" aria-label="Download these logs" title="Download these logs" loading={saving} disabled={!lines.length} onClick={download}><DownloadSimple aria-hidden /></Button>
       </div></div>
       {problem?.kind === 'down' ? <Alert className="mb-3" variant="warning" title="Saved logs are not available right now">Trying again…</Alert>

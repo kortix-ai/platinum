@@ -60,7 +60,7 @@ export type AppTab = (typeof APP_TABS)[number];
 /** The tabs an app has. `telemetry`: its output is saved, and Observability shows it in place of Logs. Files served as
  *  they are write no log and read no variables. */
 export const appTabs = (a: App, telemetry: boolean): AppTab[] =>
-  APP_TABS.filter((t) => (t === 'observability' ? telemetry && runsInVm(a) : t === 'logs' ? !telemetry && runsInVm(a) : t !== 'variables' || runsInVm(a)));
+  APP_TABS.filter((t) => (t === 'observability' ? telemetry : t === 'logs' ? !telemetry && runsInVm(a) : t !== 'variables' || runsInVm(a)));
 export type AppsRoute =
   | { page: 'list' } | { page: 'new' } | { page: 'deployments' } | { page: 'github' }
   | { page: 'app'; id: string; tab: AppTab }

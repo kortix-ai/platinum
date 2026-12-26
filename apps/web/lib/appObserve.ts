@@ -24,7 +24,45 @@ export function fmtSpan([a, b]: Span, now: number): string {
 
 export function fmtBytes(n: number): string {
   const i = n < 1000 ? 0 : Math.min(4, Math.floor(Math.log10(n) / 3)), v = n / 1000 ** i;
-  return `${i && v < 99.5 ? v.toFixed(1) : Math.round(v)} ${['B', 'KB', 'MB', 'GB', 'TB'][i]}`;
+  return `${v < 99.5 ? +v.toFixed(1) : Math.round(v)} ${['B', 'KB', 'MB', 'GB', 'TB'][i]}`;
+}
+
+/** Milliseconds, as a person says them. */
+export const fmtMs = (v: number): string => (v < 999.5 ? `${Math.round(v)} ms` : `${+(v / 1000).toFixed(v < 10_000 ? 1 : 0)} s`);
+/** The top of a chart's axis: the next round number, `least` at the lowest. */
+export function axisTop(v: number, least: number): number {
+  const n = Math.max(v, least), p = 10 ** Math.floor(Math.log10(n));
+  return [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].map((k) => k * p).find((k) => k >= n) ?? n;
+}
+
+/* ── requests: GET /v1/apps/:id/requests ──────────────────────────────────── */
+
+/** One step. `errors` are the app's 5xx and the visits its VM did not answer. What woke the app is in no latency. */
+export type Visit = { t: number; requests: number; errors: number; wakes: number; p50: number | null; p95: number | null; p99: number | null; in: number; out: number; /** many of them were not counted: `requests`, `in` and `out` say too little */ short: boolean };
+export type Visits = {
+  from: number; to: number; step: number; points: Visit[];
+  total: { requests: number; errors: number; p95: number | null };
+  releases: Array<{ number: number; t: number }>;
+  /** When visits were not counted: no line is drawn there. */
+  missing: Span[];
+  /** Visits there was no room to count; `until` is null while that goes on. */
+  capped: { since: number; until: number | null; requests: number } | null;
+};
+export const requestsPath = (app: string, range: Range, vm: string): string => `/v1/apps/${encodeURIComponent(app)}/requests?${new URLSearchParams({ range, ...(vm ? { vm } : {}) })}`;
+export function visits(raw: any): Visits {
+  const n = (v: unknown) => Number(v) || 0, took = (v: unknown) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v)), list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
+  const missing = spans(raw?.missing), step = n(raw?.step_s) * 1000;
+  // A minute without counts is nothing in a step of hours, and everything in one of minutes.
+  const short = (t: number) => missing.reduce((sum, [a, b]) => sum + Math.max(0, Math.min(b, t + step) - Math.max(a, t)), 0) > step / 20;
+  const points = list(raw?.points).map((p) => ({ t: ms(p.t) ?? 0, requests: n(p.requests), errors: n(p.s5) + n(p.no_answer), wakes: n(p.wakes), p50: took(p.p50_ms), p95: took(p.p95_ms), p99: took(p.p99_ms), in: n(p.bytes_in), out: n(p.bytes_out) }))
+    .filter((p) => p.t).map((p) => ({ ...p, short: short(p.t) })).sort((a, b) => a.t - b.t);
+  const since = ms(raw?.capped?.since), until = ms(raw?.capped?.until), to = ms(raw?.to) ?? 0;
+  return {
+    points, from: ms(raw?.from) ?? 0, to, step, missing,
+    total: { requests: n(raw?.total?.requests), errors: n(raw?.total?.errors), p95: took(raw?.total?.p95_ms) },
+    releases: list(raw?.releases).flatMap((r) => { const t = ms(r.at); return t == null ? [] : [{ number: n(r.number), t }]; }),
+    capped: since == null ? null : { since, until: until != null && until < to ? until : null, requests: n(raw.capped.requests) },
+  };
 }
 
 /* ── saved log lines: GET /v1/apps/:id/logs/search ────────────────────────── */
