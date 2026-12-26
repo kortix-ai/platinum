@@ -80,6 +80,7 @@ import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute, startAdminWarmers } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
+import { deployRoute } from './api/deploy';
 import { cardLinksAdminRoute, cardLinksPublicRoute } from './api/cardLinksAdmin';
 import { referralsRoute, referralsPublicRoute } from './api/referrals';
 import { referralsAdminRoute } from './api/referralsAdmin';
@@ -1864,6 +1865,9 @@ const PUBLIC_AUTH_PATHS = new Set([
   // A CI job's OIDC token for a short-lived key: the token is the credential,
   // verified in the handler (oidc/routes.ts).
   '/v1/auth/oidc/exchange',
+  // What Deploy to Platinum starts for a public repository, shown before
+  // sign-in (api/deploy.ts): reads GitHub, changes nothing, throttled per IP.
+  '/v1/deploy/plan',
 ]);
 // Public GETs that vary by :id. Kept public so the login screen can render an
 // invite banner ("You were invited to <org> — sign in as <email>") BEFORE the
@@ -2484,6 +2488,7 @@ app.route('/v1/workers', workersRoute);
 app.route('/v1/secrets/profiles', chatgptLoginRoute);
 app.route('/v1/secrets/profiles', agentProfilesRoute);
 app.route('/v1/secrets', secretsRoute);
+app.route('/v1/deploy', deployRoute);
 // EXPERIMENTAL on-demand apps (flags.apps_enabled). When the master flag is OFF
 // the whole namespace 404s BEFORE any apps handler/service/DB query runs —
 // feature invisible, not fingerprintable. Sits after authMiddleware +

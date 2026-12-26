@@ -316,6 +316,7 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/browsers/signing-keys/{id}/rotate': 'Rotate a Web Bot Auth signing key',
 
   // Secrets
+  'GET /v1/deploy/plan':                   'What Deploy to Platinum starts for a GitHub repository (no key needed)',
   'GET /v1/secrets':                       'List organization secrets (metadata only)',
   'POST /v1/secrets':                      'Create a secret',
   'GET /v1/secrets/{id}':                  'Get secret metadata and versions',

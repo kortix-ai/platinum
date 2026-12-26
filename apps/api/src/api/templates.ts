@@ -869,9 +869,12 @@ async function buildInlineTemplate(
     if (existing.state === 'ready') return { templateId: existing.id, built: false, hash };
     return waitFor(existing.id);
   }
+  // The org's template quota or its build pace: the caller's to act on, with the route's own status and body. As a
+  // plain Error it reached the create's catch-all as a 502, whose body Cloudflare replaces: every inline-image create
+  // of an org at its quota answered "error code: 502" with nothing to say why (Dev, 2026-12-26).
   if (admission.kind === 'quota_exceeded' || admission.kind === 'paced') {
     const response = baseTemplateAdmissionResponse(admission)!;
-    throw new Error(`No build host: ${await response.text()}`);
+    throw new InlineSpecRejectedError(response.status, await response.json() as Record<string, unknown>);
   }
 
   await enqueueHostCommand({
