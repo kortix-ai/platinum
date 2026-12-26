@@ -195,8 +195,27 @@ export function redactError(said: string, secrets: string[]): string {
  *   redact('key=tok-1234 ok\nnext', s)          -> 'key=[REDACTED] ok\nnext'
  */
 export function redact(text: string, secrets: Iterable<string>, growing = false): string {
-  if (!text) return '';
+  const marked = mark(text, secrets, growing);
+  return marked.slice(0, marked.settled);
+}
+
+/** A text whose credentials are found, and not yet taken out. */
+export type Marked = {
+  /** How much of the text can be told already: all of it, or of a `growing` one what its answer covers. */
+  settled: number;
+  /** The text between two places, with [REDACTED] for what it holds of each credential. */
+  slice(from: number, to: number): string;
+};
+/**
+ * The same search, for a caller that wants the answer in parts. A search costs
+ * much the same for a line as for a long text, and a credential can go over
+ * several lines: so mark the whole text once, then cut it. Of a credential that
+ * is cut, each part is [REDACTED].
+ */
+export function mark(text: string, secrets: Iterable<string>, growing = false): Marked {
   const hit = new Uint8Array(text.length);
+  const marked = (settled: number): Marked => ({ settled, slice: (from, to) => masked(text, hit, from, to) });
+  if (!text) return marked(0);
   const { bare: needles, padded } = needlesOf(secrets), pieces = piecesOf(needles);
   let stop = markPieces(text, pieces, padded, hit, growing);
   markUrls(text, hit);
@@ -205,8 +224,8 @@ export function redact(text: string, secrets: Iterable<string>, growing = false)
   for (const s of needles) {
     if (isPartOf(text, s)) {
       // All there is may be the inside of a secret; more of it will tell.
-      if (growing) return '';
-      if (text.length >= PART_MIN) return MARK;
+      if (growing) return marked(0);
+      if (text.length >= PART_MIN) { hit.fill(1); return marked(text.length); }
     }
     const head = overlap(s, text), tail = overlap(text, s);
     if (head >= PART_MIN) hit.fill(1, 0, head);
@@ -216,14 +235,17 @@ export function redact(text: string, secrets: Iterable<string>, growing = false)
   if (growing) for (const p of [...pieces, ...padded.keys()]) stop = Math.min(stop, text.length - overlap(text, p));
   // A mark that is there already stays one, whatever is looked for in it.
   for (let i = text.indexOf(MARK); i >= 0; i = text.indexOf(MARK, i + MARK.length)) hit.fill(0, i, i + MARK.length);
-  // What is marked before `stop` is certain, and is one mark however far it goes on.
+  return marked(stop);
+}
+
+/** `text` between two places, a run of what `hit` marks in it as one MARK. It looks at nothing outside of them, so all the lines of a text cost what the text does. */
+function masked(text: string, hit: Uint8Array, from: number, to: number): string {
+  const here = hit.subarray(from, to);
   let out = '';
-  for (let i = 0; i < stop;) {
-    const marked = hit[i];
-    let to = hit.indexOf(marked ? 0 : 1, i);
-    if (to < 0 || to > stop) to = stop;
-    out += marked ? MARK : text.slice(i, to);
-    i = to;
+  for (let i = 0; i < here.length;) {
+    const end = here.indexOf(here[i] ? 0 : 1, i), next = end < 0 ? here.length : end;
+    out += here[i] ? MARK : text.slice(from + i, from + next);
+    i = next;
   }
   return out;
 }
