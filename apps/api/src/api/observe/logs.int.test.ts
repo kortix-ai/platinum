@@ -8,7 +8,8 @@ import type { LogRow } from '../../telemetry/rows';
 import { DB_READY, intPg } from '../../test/integration';
 import { Observed } from './fixture';
 import { fromNow, sealLive } from './live';
-import { ANSWER_MAX, LOOK_MS, asksForSecret, redactLines, type LogLine, type LogSearch, type LogTail } from './logs';
+import { asksForSecret } from './logFilters';
+import { ANSWER_MAX, LOOK_MS, redactLines, type LogLine, type LogSearch, type LogTail } from './logs';
 
 setDefaultTimeout(60_000);
 const READY = DB_READY && haveStore;

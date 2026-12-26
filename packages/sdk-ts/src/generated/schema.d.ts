@@ -528,6 +528,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/logs/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdLogsSummary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/metrics": {
         parameters: {
             query?: never;
@@ -7452,6 +7468,102 @@ export interface operations {
                         more: boolean;
                         /** @description It was more than 30 s behind and goes on from now: lines before these were left out. The search has them. */
                         skipped: boolean;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1AppsIdLogsSummary: {
+        parameters: {
+            query?: {
+                since?: string;
+                until?: string;
+                q?: string;
+                level?: string;
+                vm?: string;
+                release?: number;
+                trace?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description Seconds a bucket lasts. */
+                        step_s: number;
+                        /** @description At most 48, the oldest first, empty ones too. */
+                        buckets: {
+                            /**
+                             * Format: date-time
+                             * @description Its start.
+                             */
+                            t: string;
+                            info: number;
+                            warn: number;
+                            error: number;
+                        }[];
+                        total: number;
+                        /** @description At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. */
+                        vms: {
+                            id: string;
+                            /** @description The number of the release it ran. */
+                            release: number | null;
+                            /** Format: date-time */
+                            last_at: string;
+                        }[];
                     };
                 };
             };

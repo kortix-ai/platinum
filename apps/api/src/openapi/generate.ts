@@ -162,6 +162,7 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/apps/{id}/exec':               'Run a command in one of an app\'s VMs',
   'GET /v1/apps/{id}/logs':                'Read the end of what an app printed, of one of its VMs',
   'GET /v1/apps/{id}/logs/search':         'Search the saved logs of an app, over all its VMs',
+  'GET /v1/apps/{id}/logs/summary':        'Count the saved logs of an app by level, over time',
   'POST /v1/apps/{id}/vms/{vm}/exec':      'Run a command in this VM of an app',
   'GET /v1/apps/{id}/vms/{vm}/logs':       'Read the end of what an app printed in this VM',
   'GET /v1/apps/{id}/metrics':             'Get an app\'s CPU (average over its VMs) and memory (their sum)',

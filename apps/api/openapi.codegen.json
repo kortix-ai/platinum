@@ -11346,6 +11346,225 @@
         }
       }
     },
+    "/v1/apps/{id}/logs/summary": {
+      "get": {
+        "operationId": "getV1AppsIdLogsSummary",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Default: an hour before `until`. At most 31 days before it."
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Default: now."
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "Plain text the line has, in any case. A trace id or a VM's id also finds the lines of that trace or VM."
+            }
+          },
+          {
+            "name": "level",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`info`, `warn`, `error`, or several with commas."
+            }
+          },
+          {
+            "name": "vm",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Lines of this VM."
+            }
+          },
+          {
+            "name": "release",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Lines of the release with this number."
+            }
+          },
+          {
+            "name": "trace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Lines with this trace id, 32 hex digits."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "How many lines the search finds with the same filters. A line that was stored twice counts once. Exact to about 100,000 lines a number, and within 1 % beyond.",
+                  "properties": {
+                    "step_s": {
+                      "type": "integer",
+                      "description": "Seconds a bucket lasts."
+                    },
+                    "buckets": {
+                      "type": "array",
+                      "description": "At most 48, the oldest first, empty ones too.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "t": {
+                            "type": "string",
+                            "format": "date-time",
+                            "description": "Its start."
+                          },
+                          "info": {
+                            "type": "integer"
+                          },
+                          "warn": {
+                            "type": "integer"
+                          },
+                          "error": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "t",
+                          "info",
+                          "warn",
+                          "error"
+                        ]
+                      }
+                    },
+                    "total": {
+                      "type": "integer"
+                    },
+                    "vms": {
+                      "type": "array",
+                      "description": "At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "release": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "description": "The number of the release it ran."
+                          },
+                          "last_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "release",
+                          "last_at"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "step_s",
+                    "buckets",
+                    "total",
+                    "vms"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "A parameter is wrong or not known; `too_broad`: more than can be read at once, ask for a shorter time."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_off`: this installation keeps none. Also: no such app."
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`rate_limited`: wait as long as Retry-After says."
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_unavailable`: not available right now, ask again."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/{id}/metrics": {
       "get": {
         "operationId": "getV1AppsIdMetrics",

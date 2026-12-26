@@ -22,7 +22,7 @@ try {
     const ms: number[] = []; let last: any;
     for (let i = 0; i < n; i++) { const t = performance.now(); last = await on.get(`${app}/${path}`, params); ms.push(performance.now() - t); }
     ms.sort((a, b) => a - b);
-    console.log(JSON.stringify({ name, n, p50: Math.round(ms[n >> 1]!), max: Math.round(ms.at(-1)!), status: last.status, lines: last.body.lines?.length, older: last.body.older === undefined ? undefined : !!last.body.older, searched_to: last.body.searched_to, code: last.body.code }));
+    console.log(JSON.stringify({ name, n, p50: Math.round(ms[n >> 1]!), max: Math.round(ms.at(-1)!), status: last.status, lines: last.body.lines?.length, total: last.body.total, older: last.body.older === undefined ? undefined : !!last.body.older, searched_to: last.body.searched_to, code: last.body.code }));
   };
   const week = new Date(now - 6.6 * DAY).toISOString();
   await time('the last hour, newest 200', 'logs/search', {});
@@ -30,6 +30,9 @@ try {
   await time('errors of the last hour', 'logs/search', { level: 'error' });
   await time('a rare text, the whole week', 'logs/search', { since: week, q: 'needle' }, 5);
   await time('a text no line has, the whole week', 'logs/search', { since: week, q: 'nowhere' }, 5);
+  await time('counts of the last hour', 'logs/summary', {}, 5);
+  await time('counts of the whole week', 'logs/summary', { since: week }, 5);
+  await time('counts of a rare text, the whole week', 'logs/summary', { since: week, q: 'needle' }, 5);
   await time('live, nothing new', 'logs/search', { tail: sealLive(next(fromNow(Date.now()), [], false, Date.now() + 3_600_000)) });
   await on.store.insert('logs', Array.from({ length: 500 }, (_, i) => ({ org_id: org!, app_id: app, ts: new Date().toISOString(), sandbox_id: 'sbx_0', boot: 'c', pos: i * 120, release: 1, line: `GET /orders/${i} status=200 duration=12ms agent=Mozilla/5.0` })));
   await time('live, 200 new lines', 'logs/search', { tail: sealLive(fromNow(Date.now())) });

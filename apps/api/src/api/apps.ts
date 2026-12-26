@@ -72,6 +72,7 @@ import { clientS3Cfg, presignObjectUrl, s3Cfg } from '../s3';
 import { rateCheck } from '../rateLimit';
 import { floatingImageRefusal } from '../imageTag';
 import { logsSearch } from './observe/logs';
+import { logsSummary } from './observe/logSummary';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
@@ -1411,6 +1412,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // own, not a parameter: a control plane that knows no `vms` then refuses it, where it would pass over a parameter.
   .get('/:id/logs', (c) => appLogs(c))
   .get('/:id/logs/search', (c) => logsSearch(c))
+  .get('/:id/logs/summary', (c) => logsSummary(c))
   .get('/:id/vms/:vm/logs', (c) => appLogs(c, c.req.param('vm')))
   // One command in the live VM, answered when it ends. Not retried: the command may have run. The audit row names the
   // app only, never the command or env.

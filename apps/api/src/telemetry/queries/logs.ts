@@ -44,6 +44,27 @@ WHERE ${OF_APP} AND ts >= {from:DateTime64(3, 'UTC')} AND ts <= {until:DateTime6
   AND pos BETWEEN {pos_min:UInt64} AND {pos_max:UInt64} AND has({ids:Array(String)}, toString(${ID}))
 GROUP BY id`,
   },
+  /**
+   * How many lines, by level, in each step of time, and in one more row (`whole`) all of them. Counted by what a line
+   * is, so that one stored twice counts once, in memory that does not grow with them: exact to about 100,000 lines a
+   * number, and within 1 % beyond.
+   */
+  logs_counted: {
+    sql: `SELECT toUInt32(intDiv(toUnixTimestamp(ts), {step:UInt32}) * {step:UInt32}) AS t_s, toUInt8(grouping(t_s)) AS whole,
+  uniqCombinedIf(${ID}, level NOT IN ('warn', 'error')) AS info, uniqCombinedIf(${ID}, level = 'warn') AS warn, uniqCombinedIf(${ID}, level = 'error') AS error, uniqCombined(${ID}) AS total
+FROM app_logs
+WHERE ${OF_APP} AND ts >= {since:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')} AND ${ASKED}
+GROUP BY GROUPING SETS ((t_s), ())`,
+  },
+  /** The VMs that printed them. */
+  logs_vms: {
+    sql: `SELECT sandbox_id AS vm, argMax(release, ts) AS release_seq, toUnixTimestamp64Milli(max(ts)) AS last_ms
+FROM app_logs
+WHERE ${OF_APP} AND ts >= {since:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')} AND sandbox_id != '' AND ${ASKED}
+GROUP BY sandbox_id
+ORDER BY last_ms DESC, vm
+LIMIT {limit:UInt32}`,
+  },
   /** Log text left out because the app, or its organization, had used up its day. */
   logs_capped: {
     sql: `SELECT toUnixTimestamp(min(minute)) AS first_s, toUnixTimestamp(max(minute)) AS last_s, sum(bytes) AS left_out, count() AS seen

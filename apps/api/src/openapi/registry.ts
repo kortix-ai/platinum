@@ -3629,6 +3629,16 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     more: { type: 'boolean', description: 'There are others already: ask again at once.' },
     skipped: { type: 'boolean', description: 'It was more than 30 s behind and goes on from now: lines before these were left out. The search has them.' },
   }, required: ['lines', 'tail', 'more', 'skipped'] }] }, ...OBSERVE_REFUSALS },
+  'GET /v1/apps/{id}/logs/summary': { '200': { type: 'object', description: 'How many lines the search finds with the same filters. A line that was stored twice counts once. Exact to about 100,000 lines a number, and within 1 % beyond.', properties: {
+    step_s: { type: 'integer', description: 'Seconds a bucket lasts.' },
+    buckets: { type: 'array', description: 'At most 48, the oldest first, empty ones too.', items: { type: 'object', properties: {
+      t: { type: 'string', format: 'date-time', description: 'Its start.' }, info: { type: 'integer' }, warn: { type: 'integer' }, error: { type: 'integer' },
+    }, required: ['t', 'info', 'warn', 'error'] } },
+    total: { type: 'integer' },
+    vms: { type: 'array', description: 'At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first.', items: { type: 'object', properties: {
+      id: { type: 'string' }, release: { type: ['integer', 'null'], description: 'The number of the release it ran.' }, last_at: { type: 'string', format: 'date-time' },
+    }, required: ['id', 'release', 'last_at'] } },
+  }, required: ['step_s', 'buckets', 'total', 'vms'] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/vms/{vm}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
@@ -4195,6 +4205,11 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('limit', 'integer', false, { minimum: 1, maximum: 1000, description: 'Default 200.' }),
     q('cursor', 'string', false, { description: '`older` of the answer before. It holds the time range, so `since` and `until` have no effect with it.' }),
     q('tail', 'string', false, { description: '`tail` of an answer before: what came in since. Not with `since`, `until` or `cursor`.' }),
+  ],
+  'GET /v1/apps/{id}/logs/summary': [
+    q('since', 'string', false, { format: 'date-time', description: 'Default: an hour before `until`. At most 31 days before it.' }),
+    q('until', 'string', false, { format: 'date-time', description: 'Default: now.' }),
+    ...LOG_FILTERS,
   ],
   'GET /v1/apps/{id}/metrics': [q('range', 'string')],
   'GET /v1/runners/live': [

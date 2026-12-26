@@ -151,3 +151,33 @@ def logs_tail(ctx):
         if any(before in l["text"] for l in got):
             raise Fail("a line from before the view began came in")
         return p.how
+
+
+@check("apps.logs_summary", "lifecycle", kind="correctness", cost="light", serial=True)
+def logs_summary(ctx):
+    """Lines are counted as often as the search finds them, at their level, with the VM that printed them."""
+    with apps_on(ctx) as apps:
+        empty, b = _needs_store(ctx, apps, "logs/summary")
+        if b["total"] or b["vms"] or not b["buckets"]:
+            raise Fail(f"an app that never ran has counts: {str(b)[:200]}")
+        p = Printing(ctx, apps, empty)
+        words = [f"giga-{uuid.uuid4().hex[:12]}" for _ in range(3)]
+        for w in words:
+            p.say(w)
+
+        def both(query):
+            """What the search finds and what is counted, of a time that is over."""
+            q = f"until={_iso(time.time()).replace('+', '%2B')}&{query}"
+            return apps.call("GET", f"/{p.app['id']}/logs/search?limit=1000&{q}")["lines"], apps.call("GET", f"/{p.app['id']}/logs/summary?{q}")
+        for w in words:
+            _until(f"a line with {w}", lambda: both(f"q={w}")[0], STORED_S, 2)
+        time.sleep(5)  # nothing of them is still on its way
+        for query in ("", f"q={words[0]}", f"vm={p.vm}", "level=error", "release=2"):
+            lines, s = both(query)
+            by_level = {n: sum(b[n] for b in s["buckets"]) for n in ("info", "warn", "error")}
+            want = {n: sum(1 for l in lines if l["level"] == n) for n in by_level}
+            if s["total"] != len(lines) or by_level != want:
+                raise Fail(f"with {query or 'no filter'}: {len(lines)} lines {want}, counted {s['total']} {by_level}")
+        if [v["id"] for v in both("")[1]["vms"]] != [p.vm]:
+            raise Fail(f"the VMs that printed: {both('')[1]['vms']}, want {p.vm}")
+        return p.how
