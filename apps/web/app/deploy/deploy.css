@@ -45,3 +45,9 @@
 .landing-root.pt-dp .pt-dp-prompt code { flex: 1; min-width: 0; font-size: 13px; line-height: 1.5; color: var(--pt-200); }
 .landing-root.pt-dp .pt-dp-code { margin: 0; padding: 14px 16px; overflow-x: auto; background: var(--pl-cell-2); border: 1px solid var(--pl-line); font-size: 13px; line-height: 1.7; color: var(--pt-200); }
 .landing-root.pt-dp .pt-dp-code code { overflow-wrap: normal; }
+
+/* text the repository wrote, shown as a quote with its source, never as the page's own words */
+.landing-root.pt-dp .pt-dp-said { margin: 0 0 24px; }
+.landing-root.pt-dp .pt-dp-said figcaption { font-size: 12px; color: var(--pt-500); margin-bottom: 4px; }
+.landing-root.pt-dp .pt-dp-said blockquote { margin: 0; padding-left: 12px; border-left: 2px solid var(--pl-line); max-width: 62ch; font-size: 15px; line-height: 1.6; color: var(--pt-300); overflow-wrap: anywhere; }
+.landing-root.pt-dp .pt-dp-keys q { color: var(--pt-300); overflow-wrap: anywhere; }

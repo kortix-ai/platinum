@@ -91,7 +91,7 @@ describe('pt deploy', () => {
     const r = await pt(['deploy', 'kubet/kap', '--yes'], { OPENAI_API_KEY: 'sk-ambient' });
     expect(r.code).not.toBe(0);
     expect(r.err).toContain('OPENAI_API_KEY is required');
-    expect(r.err).toContain('pass --key OPENAI_API_KEY');
+    expect(r.err).toContain('ask the person for it');
     expect(seen.map((s) => s.method)).toEqual(['GET']);
   });
 

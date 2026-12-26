@@ -110,8 +110,9 @@ test('a refused create deletes the secrets it stored', async () => {
 test('names, links and the command', () => {
   assert.equal(secretName('kap-ab12', 'OPENAI_API_KEY'), 'kap-ab12-openai-api-key');
   assert.equal(deployQuery({ repo: ' kubet/kap ', ref: '', dir: 'x', }).toString(), 'repo=kubet%2Fkap&dir=x');
-  assert.equal(cliCommand({ repo: 'kubet/kap', ref: 'v1', dir: null, secrets: PLAN.secrets }), 'pt deploy kubet/kap --ref v1 --key OPENAI_API_KEY --key GITHUB_TOKEN');
-  // Nothing from the link becomes a flag or a second command.
-  assert.equal(cliCommand({ repo: 'a/b', ref: "x'; rm -rf ~ #", dir: '-y', secrets: [] }), `pt deploy a/b --ref 'x'\\''; rm -rf ~ #' --dir '-y'`);
+  // No --key: the repository never picks which of the person's environment variables are read.
+  assert.equal(cliCommand({ repo: 'kubet/kap', ref: 'v1', dir: null }), 'pt deploy kubet/kap --ref v1');
+  // A ref or folder is one shell word (the API refuses a folder that starts with -).
+  assert.equal(cliCommand({ repo: 'a/b', ref: "x'; rm -rf ~ #", dir: 'apps/web app' }), `pt deploy a/b --ref 'x'\\''; rm -rf ~ #' --dir 'apps/web app'`);
   assert.match(agentPrompt('/deploy?repo=kubet%2Fkap'), /^Set this up for me: https:\/\/[^ ]+\/deploy\?repo=kubet%2Fkap$/);
 });

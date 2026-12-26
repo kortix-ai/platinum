@@ -32,11 +32,10 @@ export const agentPrompt = (here: string) => `Set this up for me: ${SITE_ORIGIN}
 /** A word as the shell reads it: bare when it is plain, else single-quoted. */
 const sh = (w: string) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(w) && !w.startsWith('-') ? w : `'${w.replace(/'/g, `'\\''`)}'`);
 
-/** The pt command that deploys the same plan. Each key is named with --key: pt deploy reads only the environment
- *  variables named on its command line, never one a manifest picks. */
-export const cliCommand = (p: Pick<DeployPlan, 'repo' | 'ref' | 'dir' | 'secrets'>) =>
-  ['pt deploy', sh(p.repo), ...(p.ref ? ['--ref', sh(p.ref)] : []), ...(p.dir ? ['--dir', sh(p.dir)] : []),
-    ...p.secrets.flatMap((s) => ['--key', sh(s.env)])].join(' ');
+/** The pt command that deploys the same plan. No --key: which of a person's environment variables are read is theirs
+ *  to name, never the repository's (pt deploy asks for each key at a hidden prompt). */
+export const cliCommand = (p: Pick<DeployPlan, 'repo' | 'ref' | 'dir'>) =>
+  ['pt deploy', sh(p.repo), ...(p.ref ? ['--ref', sh(p.ref)] : []), ...(p.dir ? ['--dir', sh(p.dir)] : [])].join(' ');
 
 /** Refusals of the residential IP that mean "start without it": not bought, not offered here, or out of budget. */
 export const RESIDENTIAL_UNAVAILABLE = new Set(['residential_proxy_requires_payment', 'residential_proxy_unavailable', 'residential_proxy_budget_exhausted']);

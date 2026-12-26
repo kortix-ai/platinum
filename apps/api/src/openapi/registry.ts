@@ -4140,7 +4140,7 @@ const ATTRIBUTION_QUERY: JSON[] = [
 export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/deploy/plan': [
     q('repo', 'string', true, { description: 'A public GitHub repository, `owner/name` or its github.com URL.' }),
-    q('ref', 'string', false, { description: 'A branch, a tag or a commit. Without it, the default branch.' }),
+    q('ref', 'string', false, { description: 'A branch or a tag. Without it, the default branch.' }),
     q('dir', 'string', false, { description: 'The folder that holds `platinum.json`. Without it, the root.' }),
   ],
   'GET /v1/apps/{id}/logs': [q('lines', 'integer')],

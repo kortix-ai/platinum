@@ -115,7 +115,7 @@ const EXAMPLES: Record<string, [string, string][]> = {
   ...INTERNAL?.examples,
   'pt deploy': [
     ['pt deploy kubet/kap', 'show what it runs and costs, ask for its keys, start it, print its private link'],
-    ['OPENAI_API_KEY=sk-… pt deploy kubet/kap --yes', 'an agent or CI: keys from the environment, no prompt'],
+    ['OPENAI_API_KEY=sk-… pt deploy kubet/kap --key OPENAI_API_KEY --yes', 'no terminal: each --key is read from its environment variable, no prompt'],
   ],
   'pt sandbox': [
     ['pt sandbox create', 'create + wait until running (--no-wait to return at once)'],

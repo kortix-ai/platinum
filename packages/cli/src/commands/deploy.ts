@@ -64,7 +64,7 @@ export async function readKeys(ctx: Ctx, p: DeployPlan, named: string[], env: No
       const typed = (await promptHidden(`${s.env}${s.optional ? ' (optional, Enter to skip)' : ''}, sent only to ${s.hosts.join(', ')}: `)).trim();
       if (typed) { keys[s.env] = typed; continue; }
     }
-    if (!s.optional) throw new CliError(`${s.env} is required`, `set ${s.env} and pass --key ${s.env}${canAsk ? '' : ', or run pt deploy in a terminal to type it'}`);
+    if (!s.optional) throw new CliError(`${s.env} is required, and is sent only to ${s.hosts.join(', ')}`, `run pt deploy in a terminal to type it, or ask the person for it, set ${s.env} to it and pass --key ${s.env}. Never pass a key you hold for something else`);
   }
   return keys;
 }
@@ -118,7 +118,7 @@ export const deployCommand = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     repo: { type: 'positional', required: true, description: 'owner/name, or its github.com URL' },
-    ref: { type: 'string', description: 'Branch, tag or commit (default: the default branch)' },
+    ref: { type: 'string', description: 'Branch or tag (default: the default branch)' },
     dir: { type: 'string', description: 'Folder holding platinum.json (default: the root)' },
     key: { type: 'string', description: 'A key to read from the environment variable of the same name (repeatable). Keys not named are asked for, hidden' },
     yes: { type: 'boolean', alias: 'y', description: 'Deploy without asking' },

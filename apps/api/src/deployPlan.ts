@@ -10,11 +10,11 @@
 // raw.githubusercontent.com, and changes nothing.
 
 import { z } from 'zod';
-import { readRef, GitSourceError } from './apps/git';
 import { ALIAS_RE, parseAllow } from './api/secrets';
 import { placeholderEnvNameRefusal } from './orgSecrets/placeholderEnv';
 import { floatingImageRefusal } from './imageTag';
 import { cfgNumber, K } from './config';
+import { rateAllow } from './rateLimit';
 
 /** The file a repository adds to be deployable. */
 export const MANIFEST_FILE = 'platinum.json';
@@ -28,8 +28,8 @@ const DEFAULTS = { cpu: 1, ram_mb: 1024, disk_gb: 4, sleep_after_minutes: 10 } a
 /** Why a plan could not be made, as a status and a code the clients show. */
 export class PlanError extends Error {
   constructor(
-    public status: 400 | 404 | 422 | 502 | 503,
-    public code: 'invalid_repo' | 'repo_not_found' | 'ref_not_found' | 'manifest_missing' | 'manifest_invalid' | 'github_unreachable' | 'busy',
+    public status: 400 | 404 | 422 | 429 | 502 | 503,
+    public code: 'invalid_repo' | 'repo_not_found' | 'ref_not_found' | 'manifest_missing' | 'manifest_invalid' | 'github_unreachable' | 'busy' | 'rate_limited',
     message: string,
     public issues?: { path: string; message: string }[],
   ) { super(message); }
@@ -176,6 +176,82 @@ export function planOf(m: Manifest, at: { owner: string; name: string; ref?: str
   };
 }
 
+const pkt = (line: string) => { const b = Buffer.from(line); return Buffer.concat([Buffer.from((b.length + 4).toString(16).padStart(4, '0')), b]); };
+/** An ls-refs answer is a line per ref the prefixes match; a branch or tag named like many others is still small. */
+const REFS_MAX_BYTES = 256 * 1024;
+
+/**
+ * The commit a branch or tag (the default branch when none) is at, from GitHub's git protocol v2 `ls-refs` with a
+ * `ref-prefix`: the answer holds only the refs asked about, never the whole list (tens of MiB on a busy repository).
+ * Only github.com; a redirect (a renamed repository) is followed on github.com only.
+ */
+export async function lsRef(owner: string, name: string, ref: string | undefined): Promise<string> {
+  const prefixes = ref ? [`refs/heads/${ref}`, `refs/tags/${ref}`] : ['HEAD'];
+  const body = Buffer.concat([pkt('command=ls-refs\n'), pkt('agent=git/platinum\n'), pkt('object-format=sha1\n'), Buffer.from('0001'),
+    pkt('peel\n'), pkt('symrefs\n'), ...prefixes.map((p) => pkt(`ref-prefix ${p}\n`)), Buffer.from('0000')]);
+  let url = new URL(`https://github.com/${owner}/${name}/git-upload-pack`), res: Response | undefined;
+  try {
+    for (let hop = 0; hop < 3; hop++) {
+      res = await fetch(url, {
+        method: 'POST', body, redirect: 'manual', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        headers: { 'content-type': 'application/x-git-upload-pack-request', accept: 'application/x-git-upload-pack-result', 'git-protocol': 'version=2', 'user-agent': 'git/platinum' },
+      });
+      const to = res.status >= 300 && res.status < 400 ? res.headers.get('location') : null;
+      if (!to) break;
+      void res.body?.cancel().catch(() => {});
+      url = new URL(to, url);
+      if (url.protocol !== 'https:' || url.hostname !== 'github.com') throw new PlanError(502, 'github_unreachable', 'GitHub sent the repository elsewhere');
+      res = undefined;
+    }
+  } catch (e: any) {
+    if (e instanceof PlanError) throw e;
+    throw new PlanError(502, 'github_unreachable', `GitHub could not be reached: ${e?.name === 'TimeoutError' ? 'no answer in time' : 'the request failed'}`);
+  }
+  if (!res) throw new PlanError(502, 'github_unreachable', 'GitHub redirected too many times');
+  if (res.status === 401 || res.status === 403 || res.status === 404) {
+    void res.body?.cancel().catch(() => {});
+    throw new PlanError(400, 'repo_not_found', `${owner}/${name} is not a public GitHub repository`);
+  }
+  if (!res.ok) { void res.body?.cancel().catch(() => {}); throw new PlanError(502, 'github_unreachable', `GitHub answered ${res.status}`); }
+  const text = await readCapped(res, REFS_MAX_BYTES, () => new PlanError(502, 'github_unreachable', 'GitHub answered more refs than asked for'));
+  // pkt-lines: "<sha> <name>[ symref-target:<ref>][ peeled:<sha>]".
+  const lines: string[] = [];
+  for (let at = 0; at + 4 <= text.length;) {
+    const len = parseInt(text.slice(at, at + 4), 16);
+    if (!Number.isInteger(len)) break;
+    if (len < 4) { at += 4; continue; }
+    lines.push(text.slice(at + 4, at + len).replace(/\n$/, ''));
+    at += len;
+  }
+  const refs = new Map<string, string>();
+  for (const line of lines) {
+    const [sha, refName, ...attrs] = line.split(' ');
+    if (!/^[0-9a-f]{40}$/.test(sha ?? '') || !refName) continue;
+    const peeled = attrs.find((a) => a.startsWith('peeled:'))?.slice(7);
+    refs.set(refName, peeled && /^[0-9a-f]{40}$/.test(peeled) ? peeled : sha!);
+  }
+  const sha = ref ? (refs.get(`refs/heads/${ref}`) ?? refs.get(`refs/tags/${ref}`)) : refs.get('HEAD');
+  if (!sha || /^0{40}$/.test(sha)) {
+    throw new PlanError(400, 'ref_not_found', ref ? `${owner}/${name} has no branch or tag named ${ref}` : `${owner}/${name} is empty`);
+  }
+  return sha;
+}
+
+/** A body read as it arrives, at most `max` bytes after decoding: content-length is the compressed size. */
+async function readCapped(res: Response, max: number, tooBig: () => Error): Promise<string> {
+  const reader = res.body!.getReader(), parts: Uint8Array[] = [];
+  let read = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if ((read += value.length) > max) throw tooBig();
+      parts.push(value);
+    }
+  } finally { void reader.cancel().catch(() => {}); }
+  return new TextDecoder().decode(Buffer.concat(parts));
+}
+
 /** platinum.json as the repository holds it at `commit`: text, or null when there is none. */
 async function fetchManifest(owner: string, name: string, commit: string, dir: string | undefined): Promise<string | null> {
   const path = dir ? `${dir}/${MANIFEST_FILE}` : MANIFEST_FILE;
@@ -189,18 +265,7 @@ async function fetchManifest(owner: string, name: string, commit: string, dir: s
   }
   if (res.status === 404) { void res.body?.cancel().catch(() => {}); return null; }
   if (!res.ok) { void res.body?.cancel().catch(() => {}); throw new PlanError(502, 'github_unreachable', `GitHub answered ${res.status}`); }
-  // Counted as read, after decoding: content-length is the compressed size, and a small gzip can hold a lot.
-  const reader = res.body!.getReader(), parts: Uint8Array[] = [];
-  let read = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if ((read += value.length) > MANIFEST_MAX_BYTES) throw tooBig();
-      parts.push(value);
-    }
-  } finally { void reader.cancel().catch(() => {}); }
-  return new TextDecoder().decode(Buffer.concat(parts));
+  return readCapped(res, MANIFEST_MAX_BYTES, tooBig);
 }
 const tooBig = () => new PlanError(422, 'manifest_invalid', `${MANIFEST_FILE} is larger than ${MANIFEST_MAX_BYTES / 1024} KiB`);
 
@@ -220,21 +285,25 @@ export function readManifest(text: string): Manifest {
 // A commit's manifest never changes, so its plan is kept; a branch moves, so its commit is kept briefly. A ref that
 // is not there is kept briefly too: reading it again means reading the whole ref list again.
 const REF_TTL_MS = 60_000, PLAN_TTL_MS = 60 * 60_000, CACHE_MAX = 2_000;
-/** GitHub reads in flight at once on this node: past it the plan answers 503 busy, never queues. */
+/**
+ * GitHub reads (a cache miss) are what costs: each is limited per caller (`ip`, 1 a second, 30 at once) and per node
+ * (10 a second, 16 in flight), and past either the plan answers, never queues. An answer from memory costs nothing.
+ */
 const READS_MAX = 16;
 let reading = 0;
 const refs = new Map<string, { sha?: string; error?: PlanError; until: number }>();
 const plans = new Map<string, { plan?: DeployPlan; error?: PlanError; until: number }>();
 function keep<V>(m: Map<string, V>, k: string, v: V) { if (m.size >= CACHE_MAX) m.delete(m.keys().next().value as string); m.set(k, v); }
 
-async function github<T>(read: () => Promise<T>): Promise<T> {
-  if (reading >= READS_MAX) throw new PlanError(503, 'busy', 'too many repositories are being read right now; try again in a few seconds');
+async function github<T>(ip: string, read: () => Promise<T>): Promise<T> {
+  if (!rateAllow(`deploy-plan:ip:${ip}`, 1, 30)) throw new PlanError(429, 'rate_limited', 'too many repositories read from this address; try again in a minute');
+  if (reading >= READS_MAX || !rateAllow('deploy-plan:node', 10, 40)) throw new PlanError(503, 'busy', 'too many repositories are being read right now; try again in a few seconds');
   reading++;
   try { return await read(); } finally { reading--; }
 }
 
 /** The plan for a repository at a branch or tag (the default branch when none), resolved to its commit. */
-export async function readPlan(q: { repo?: string | null; ref?: string | null; dir?: string | null }, now = Date.now()): Promise<DeployPlan> {
+export async function readPlan(q: { repo?: string | null; ref?: string | null; dir?: string | null }, ip = 'noip', now = Date.now()): Promise<DeployPlan> {
   const { owner, name } = parseRepo(q.repo);
   const ref = parseRef(q.ref), dir = parseDir(q.dir);
   // GitHub's owner and repository names ignore case; refs and paths do not.
@@ -245,31 +314,27 @@ export async function readPlan(q: { repo?: string | null; ref?: string | null; d
     if (hit.error) throw hit.error;
     commit = hit.sha!;
   } else {
-    try { commit = (await github(() => readRef(`https://github.com/${owner}/${name}`, ref))).sha; }
+    try { commit = await github(ip, () => lsRef(owner, name, ref)); }
     catch (e) {
-      if (!(e instanceof GitSourceError)) throw e;
-      if (e.code === 'git_unreachable') throw new PlanError(502, 'github_unreachable', e.message.slice(0, 300));
-      const err = e.code === 'ref_not_found' ? new PlanError(400, 'ref_not_found', e.message.slice(0, 300))
-        : new PlanError(400, 'repo_not_found', `${owner}/${name} is not a public GitHub repository`);
-      keep(refs, rk, { error: err, until: now + REF_TTL_MS });
-      throw err;
+      if (e instanceof PlanError && (e.code === 'ref_not_found' || e.code === 'repo_not_found')) keep(refs, rk, { error: e, until: now + REF_TTL_MS });
+      throw e;
     }
     keep(refs, rk, { sha: commit, until: now + REF_TTL_MS });
   }
   const pk = `${repoKey}@${commit}:${dir ?? ''}:${ref ?? ''}`, kept = plans.get(pk);
   if (kept && kept.until > now) { if (kept.error) throw kept.error; return kept.plan!; }
   try {
-    const text = await github(() => fetchManifest(owner, name, commit, dir));
+    const text = await github(ip, () => fetchManifest(owner, name, commit, dir));
     if (text === null) {
       throw new PlanError(404, 'manifest_missing',
-        `${owner}/${name} has no ${dir ? `${dir}/` : ''}${MANIFEST_FILE} at ${commit.slice(0, 12)}: add one to make it deployable (https://platinum.dev/docs/deploy-button)`);
+        `${owner}/${name} has no ${dir ? `${dir}/` : ''}${MANIFEST_FILE} at ${commit.slice(0, 12)}: add one to make it deployable (https://platinum.dev/deploy)`);
     }
     const plan = planOf(readManifest(text), { owner, name, ref, commit, dir });
     keep(plans, pk, { plan, until: now + PLAN_TTL_MS });
     return plan;
   } catch (e) {
     // A missing or invalid manifest at a commit stays so; GitHub being down or busy does not.
-    if (e instanceof PlanError && e.status !== 502 && e.status !== 503) keep(plans, pk, { error: e, until: now + PLAN_TTL_MS });
+    if (e instanceof PlanError && e.status !== 502 && e.status !== 503 && e.status !== 429) keep(plans, pk, { error: e, until: now + PLAN_TTL_MS });
     throw e;
   }
 }
