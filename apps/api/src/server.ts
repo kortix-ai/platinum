@@ -178,6 +178,7 @@ import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
 import { startOrgErasureLoop } from './orgErasure';
+import { startTelemetrySelfTest } from './telemetry/store';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
 import { AGENT_PROFILES, loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled, agentsOnAnywhere, appsEnabled } from './config';
@@ -3946,6 +3947,9 @@ startOrgErasureLoop(() => regionLeader.isLeader());
 // every process writes its last minutes to region_state once a minute, for
 // alert-cron's vol_s3_* and vol_sharedfs_* alerts. One bounded row.
 startVolApiStatsFlush(sql, `${process.env.HOSTNAME ?? 'cp'}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`);
+// The telemetry store proves that it keeps orgs apart, now and every 10 minutes, or nobody reads it
+// (telemetry/store.ts). Every process, for its own reads. Nothing without a store.
+startTelemetrySelfTest();
 // The archive memory drop (archiveMemoryDrop.ts): old archives stop pinning
 // their guest-RAM image in S3. Region leader, own leadership check per pass,
 // flags.archive_drop_memory OFF by default and dry run by default under it.
