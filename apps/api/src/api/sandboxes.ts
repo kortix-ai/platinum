@@ -108,7 +108,7 @@ import {
 import { withSpawnSlot, SpawnBusyError, spawnAdmissionCap } from '../spawnAdmission';
 import { requestPoolMax } from '../db/poolSize';
 import { admitInflight, consumeInflight, releaseInflight } from '../spawnInflightGate';
-import { effectiveOrgPool, orgPoolViolation, orgPoolUsageOf, orgPoolUsageStatement, poolViolationForUsage, poolExceededBody, regionSupply, type PoolRefusal } from '../orgPool';
+import { claimWithinGpuLimit, effectiveOrgPool, lockOrgGpus, orgGpuViolation, orgPoolViolation, orgPoolUsageOf, orgPoolUsageStatement, poolViolationForUsage, poolExceededBody, PoolRefusedError, poolUnit, regionSupply, type PoolRefusal, type PoolResource } from '../orgPool';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
 import { cpuFeaturesGate, cpuFeaturesMissing, cpuFeaturesOf, type CpuFeatures } from '../cpuFeatures';
 import { reserveResidentStart, startAdmissionEnabled, startAdmissionWaitMs } from '../startAdmission';
@@ -1822,11 +1822,6 @@ async function poolViolation(
   return orgPoolViolation(exec, orgId, addCpu, addRamMb, addDiskGb, excludeSbxId);
 }
 
-/** Thrown inside a clone or fork insert transaction when its locked pool re-check refuses. */
-class PoolRefusedError extends Error {
-  constructor(readonly refusal: PoolRefusal) { super('org resource pool exhausted'); }
-}
-
 /**
  * The org pool for a clone or fork, re-checked INSIDE its insert transaction,
  * under the per-org, per-region spawn lock a create takes (the
@@ -3285,7 +3280,7 @@ async function restoreSnapshotAsNewSandbox(
 /**
  * A copy of a sandbox with GPUs, refused before anything else is asked (credit, spawn budget, pool) or done. A copy
  * of its memory: never. A copy of its root volume is a create that cold-boots and takes GPUs of its own, so it needs
- * the org's GPU access, and before the volumes are saved and forked for it. Null for every other sandbox, unread.
+ * the org's GPU access and room in its GPU limit, and before the volumes are saved and forked for it. Null for every other sandbox, unread.
  */
 async function gpuCopyRefusal(c: any, auth: AuthCtx, sbx: SandboxRow, what: 'A clone' | 'A fork'): Promise<Response | null> {
   if (!((sbx.gpus ?? 0) > 0)) return null;
@@ -3295,7 +3290,10 @@ async function gpuCopyRefusal(c: any, auth: AuthCtx, sbx: SandboxRow, what: 'A c
       `Create a new sandbox with gpus instead${memory ? '' : '; one with a root_volume can be copied'}.`), 409);
   }
   const noAccess = await gpuAccessRefusal(sbx, auth.role === 'admin');
-  return noAccess && c.json(noAccess, 403);
+  if (noAccess) return c.json(noAccess, 403);
+  // The create it becomes is held to the GPU limit for good; this spares the save and the fork.
+  const over = await orgGpuViolation(db, sbx.orgId, sbx.gpus);
+  return over && c.json(poolExceededBody(over), 429);
 }
 
 /**
@@ -7095,7 +7093,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
     type SpawnOutcome =
       | { kind: 'inflight_exceeded'; inflight: number; cap: number }
-      | { kind: 'pool_exceeded';     resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number }
+      | { kind: 'pool_exceeded';     resource: PoolResource; used: number; adding: number; cap: number }
       | { kind: 'insufficient_credits' }
       | { kind: 'no_capacity'; pinnedHostId: string | null; workerHost?: boolean }
       | { kind: 'policy_unsupported'; hostId: string }
@@ -7139,8 +7137,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
     const inflightExceeded = (inflight: number, cap: number) =>
       c.json({ error: `too many starts in flight (${inflight}/${cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight, cap }, 429);
-    const poolExceeded = (resource: 'cpu' | 'ram_mb' | 'disk_gb', used: number, adding: number, cap: number) => {
-      const unit = resource === 'cpu' ? 'vCPU' : resource === 'disk_gb' ? 'GB disk' : 'MB RAM';
+    const poolExceeded = (resource: PoolResource, used: number, adding: number, cap: number) => {
+      const unit = poolUnit(resource);
       return c.json({
         error: `org resource pool exhausted — ${used}/${cap} ${unit} in use, this sandbox needs ${adding} more. Stop some sandboxes or ask the operator to raise your tier.`,
         code: 'pool_exceeded', resource, used, adding, cap,
@@ -7330,7 +7328,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       && !poolPref
       // Its placement is one statement inside the transaction, chosen in SQL:
       // the burst-spread pick chooses in this process, so it takes the ordinary path.
-      && !burstSpread;
+      && !burstSpread
+      // The GPU limit is counted inside the ordinary transaction (lockOrgGpus below).
+      && !body.gpus;
     const terminalPool = terminalGates ? effectiveOrgPool(auth.orgId, await createSupply()) : null;
     // hosts.complete_pipelined: this org's boot completes in one round trip if its command is noted
     // (bootOrgHint.ts). A mounted create's completion carries its mounts: the ordinary path's.
@@ -7362,7 +7362,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const overlapKeyGates = !!idemKey && !!auth.apiKeyId && !!body.name && reserveEarly && skipSpawnLock
       && cfgBool(K.COLLAPSE_SPAWN_TX) && spawnAdmissionCap() > 0 && requestPoolMax() >= 3
       && attachSet.length === 0 && !netPolicy && !scratchReq
-      && !poolPref;
+      && !poolPref && !body.gpus;
     let gates: Promise<Response | null> | undefined;
     // Owned by the request, not a transaction callback: read-only backend and
     // connection retries must never acquire a second admission/reservation.
@@ -7603,6 +7603,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       //
       // 'any' rather than '' for an unpinned create, so the key is readable in
       // pg_locks and cannot collide with a region literally named ''.
+      //
+      // A create with GPUs takes the org's GPU lock as well, every role: its limit is
+      // counted below. Before the key lookup, so a concurrent duplicate waits for the
+      // first one's commit and replays it, not counts its GPU and is refused.
+      if (body.gpus) await lockOrgGpus(tx, auth.orgId);
       if (auth.role !== 'admin') {
         // The advisory lock SERIALIZES same-org same-region creates. For an
         // unlimited-pool org it guards nothing — the pool check below is a
@@ -7704,6 +7709,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // pool: an operator's own org can starve the region like any other.
         const pv = await poolViolation(tx, auth.orgId, body.cpu, placeRamMb, body.disk_gb);
         if (pv) { outcome = { kind: 'pool_exceeded', ...pv }; return; }
+      }
+      if (body.gpus) {
+        const over = await orgGpuViolation(tx, auth.orgId, body.gpus);
+        if (over) { outcome = { kind: 'pool_exceeded', ...over }; return; }
       }
 
       // Cold-boot path: schedule, INSERT.
@@ -11291,6 +11300,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to restore sandboxes', code: 'insufficient_credits' }, 402);
     }
+    // Before a host is booked for it; the claim below counts again under the lock.
+    const noGpuRoom = await orgGpuViolation(db, sbx.orgId, sbx.gpus ?? 0, id);
+    if (noGpuRoom) return c.json(poolExceededBody(noGpuRoom), 429);
     const bkKey = (sbx as any).backupS3Key as string | null;
     if (!bkKey) return c.json({ error: 'no backup on this sandbox', backup_state: (sbx as any).backupState }, 409);
     // PROOF BEFORE RESURRECTION — and only on the un-delete path.
@@ -11383,6 +11395,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // exactly as recoverable as it was, instead of half-resurrected.
     try {
       await writeWithVsockCid(sched.hostId, (cid) => db.transaction(async (tx) => {
+        if (sbx.gpus) await lockOrgGpus(tx, sbx.orgId);
         const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
         const lockedUndelete = isRecoverableTombstone(locked);
         if (!locked || locked.orgId !== sbx.orgId || (locked.deletedAt && !lockedUndelete) || lockedUndelete !== undelete) {
@@ -11397,6 +11410,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if ((locked as any).backupS3Key !== bkKey) {
           throw new AdmissionConflictError('restore_state_changed', 'the sandbox backup changed while restore was being admitted; retry');
         }
+        const over = await orgGpuViolation(tx, locked.orgId, locked.gpus ?? 0, id);
+        if (over) throw new PoolRefusedError(over);
 
         await tx.update(sandboxes).set({
           prevHostId: locked.hostId ?? null,
@@ -11454,6 +11469,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (e instanceof AdmissionConflictError) {
         return c.json({ error: e.message, code: e.code }, 409);
       }
+      if (e instanceof PoolRefusedError) return c.json(poolExceededBody(e.refusal), 429);
       // Clearing deleted_at re-enters the partial unique index
       // sandboxes_org_name_uniq (org_id, name) WHERE deleted_at IS NULL — the
       // dead sandbox's name was FREED by its tombstone, so the org may have
@@ -11635,6 +11651,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Before the stop: a box that could not start again must not be stopped.
     const noAccess = await gpuAccessRefusal(sbx);
     if (noAccess) return c.json(noAccess, 403);
+    const over = await orgGpuViolation(db, sbx.orgId, sbx.gpus ?? 0, sbx.id);
+    if (over) return c.json(poolExceededBody(over), 429);
     try {
       const restart = await requestRestart(
         { id: sbx.id, state: sbx.state, hostId: sbx.hostId, metadata: sbx.metadata, startedAt: (sbx as any).startedAt ?? null },
@@ -11853,9 +11871,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ? await (hotFast ? prepareHotResidentTerminal(sbx) : prepareResidentTerminal(sbx)).catch(() => undefined) : undefined;
     if (hotFast && !terminal) { hotResumeFastCounts.noTerminal++; return hotOwnWay(); }
     const readyAt = Date.now();
-    const residentBatch = sbx.state !== 'archived' && is(db, PgDatabase)
+    // A box with GPUs claims them within the org's limit, or is not claimed at all.
+    const gpuClaim = sbx.gpus ? await claimWithinGpuLimit(sbx, claimStatement) : undefined;
+    if (gpuClaim?.refusal) return c.json(poolExceededBody(gpuClaim.refusal), 429);
+    const residentBatch = !gpuClaim && sbx.state !== 'archived' && is(db, PgDatabase)
       ? await claimResidentStart(id, claimStatement, !startAdmissionEnabled(), terminal, hotFast ? HOT_PUBLISH_LOCK_WAIT_MS : undefined) : undefined;
-    const claimed = residentBatch ? residentBatch.claimed : await db.execute(claimStatement);
+    const claimed = residentBatch?.claimed ?? gpuClaim?.claimed ?? await db.execute(claimStatement);
     const residentFacts = (claimed as any[])[0]?.state === 'starting' ? residentBatch?.facts : undefined;
     const residentReady = residentFacts && residentBatch?.ready;
     timing.mark('claim');
@@ -12689,7 +12710,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         }
         await dropStartClaim(id, claim);
         if (asResume) return c.json(poolExceededBody(pv), 429); // /resume's own words for it
-        return c.json({ error: `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : pv.resource === 'disk_gb' ? 'GB disk' : 'MB RAM'} in use, starting this needs ${pv.adding} more. Stop some sandboxes or ask the operator to raise your tier.`, code: 'pool_exceeded', resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap }, 429);
+        return c.json({ error: `org resource pool exhausted — ${pv.used}/${pv.cap} ${poolUnit(pv.resource)} in use, starting this needs ${pv.adding} more. Stop some sandboxes or ask the operator to raise your tier.`, code: 'pool_exceeded', resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap }, 429);
       }
     }
     // Re-reserve the capacity that /stop released — fail-closed if the host is
@@ -13057,11 +13078,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The claim's token and the state it came from: a refusal below gives back
     // exactly this claim, to exactly that state (a failed-start box refused
     // capacity stays failed-start), and writes nothing if a DELETE took the row.
-    const claimed = await db.execute(sqlExpr`
+    const claimStatement = sqlExpr`
       WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW()
        WHERE id = ${id} AND state IN ('stopped','failed-start') AND deleted_at IS NULL
-       RETURNING id, extract(epoch from lifecycle_claimed_at)::text AS claim_token, (SELECT state FROM prev) AS prev_state`);
+       RETURNING id, extract(epoch from lifecycle_claimed_at)::text AS claim_token, (SELECT state FROM prev) AS prev_state`;
+    const gpuClaim = sbx.gpus ? await claimWithinGpuLimit(sbx, claimStatement) : undefined;
+    if (gpuClaim?.refusal) return c.json(poolExceededBody(gpuClaim.refusal), 429);
+    const claimed = gpuClaim?.claimed ?? await db.execute(claimStatement);
     if (!(claimed as any[]).length) return err(c, 409, 'operation_in_progress', 'sandbox is no longer stopped/failed-start (concurrent start/resize?)');
     const resizeClaim: StartClaim = { state: 'starting', token: (claimed as any[])[0].claim_token };
     const resizeFrom: SandboxState = (claimed as any[])[0].prev_state === 'failed-start' ? 'failed-start' : 'stopped';
@@ -16071,7 +16095,8 @@ function flushPoolExceededFold(key: string): void {
 /** Test-only: write every pending fold now. */
 export function __flushPoolExceededFoldsForTests(): void { for (const k of [...poolExceededFolds.keys()]) flushPoolExceededFold(k); }
 function auditPoolExceeded(auth: AuthCtx, c: any, resource: string, metadata: Record<string, unknown>): void {
-  const key = `poolex:${auth.orgId ?? ''}`;
+  // GPU refusals fold on their own: the capacity plan counts the others only.
+  const key = `poolex:${auth.orgId ?? ''}${resource === 'gpus' ? ':gpus' : ''}`;
   if (shouldAuditThrottle(key)) {
     fireForget('audit', audit(auth, 'sandbox.create.pool_exceeded', resource, c, metadata));
     return;

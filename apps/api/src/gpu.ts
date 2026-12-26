@@ -18,6 +18,9 @@ import { pgTextArray } from './scheduler';
 export const CPU_MAX_WITHOUT_GPU = 16;
 export const RAM_MAX_MB_WITHOUT_GPU = 32768;
 
+/** The commands that boot a sandbox with GPUs; the other boots are refused here. */
+export const GPU_BOOT_OPS: readonly string[] = ['sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore_from_backup', 'sandbox.resize_boot'];
+
 type Sbx = { orgId: string; gpus?: number | null };
 
 /** EXPERIMENTAL feature metadata: gpuEnabled defaults off (absent/false).

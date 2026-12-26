@@ -65,6 +65,7 @@ import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
+import { GPU_BOOT_OPS } from '../gpu';
 import { hostServesGpuType } from '../gpuModels';
 import { claimHostCommands, claimHostCommandsWithin, releaseLateClaim, pollClaimLimit, HOST_COMMAND_ACK_MAX } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
@@ -2332,9 +2333,6 @@ async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
   return owned.filter(sid => stale.has(sid));
 }
 
-// What boots a sandbox with GPUs (gpu.ts refuses the other boots).
-const GPU_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore_from_backup', 'sandbox.resize_boot']);
-
 /**
  * The claimed commands this host may still run. Its agent and its cards can have changed since a boot was queued here:
  * an agent that lists no GPUs boots the sandbox without any (scheduler.ts gpuRoom), and one with other cards hands out
@@ -2345,7 +2343,7 @@ const GPU_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.resume
 async function withholdWrongGpuBoots(hostId: string, claimed: any[]): Promise<any[]> {
   const boots = new Map<string, string | null>();   // command id -> the gpu_type its sandbox asked for
   for (const r of claimed) {
-    if (r.sandbox_gpus > 0 && GPU_BOOT_OPS.has(r.op)) boots.set(r.id, r.sandbox_gpu_type ?? null);
+    if (r.sandbox_gpus > 0 && GPU_BOOT_OPS.includes(r.op)) boots.set(r.id, r.sandbox_gpu_type ?? null);
     delete r.sandbox_gpus; delete r.sandbox_gpu_type;   // the claim's, not the host's
   }
   if (!boots.size) return claimed;
