@@ -133,8 +133,10 @@ test('only POST /v1/sandboxes/:id/pause, and /stop through its own opt-in, send 
       : "const hotPauseS = memory === 'keep' ? hotPauseSecondsFor(sbx.orgId) : 0;");
   }
   // The mark is set where a client's request enters, and nowhere else.
-  const marks = files.filter((f) => /set\('clientRequest',/.test(readFileSync(f, 'utf8'))).map((f) => relative(root, f));
+  const marks = files.filter((f) => /set\(\s*['"`]clientRequest['"`]/.test(readFileSync(f, 'utf8'))).map((f) => relative(root, f));
   expect(marks).toEqual(['server.ts']);
+  // ...and never for a request the control plane re-enters the app with under its internal credential.
+  expect(readFileSync(join(root, 'server.ts'), 'utf8')).toContain("c.set('clientRequest', internalAuth(c.req.raw) === undefined);");
 });
 
 test('/stop pauses in place only for an org with the grant, the flag and its own opt-in', () => {
