@@ -1,7 +1,9 @@
 // Every question the control plane may ask the telemetry store, by name. store.ts runs these and nothing else.
 //
-// A new area adds a file under queries/ and spreads it here. queries.test.ts holds every text to two rules:
-//   - it says `org_id = {org:String}`. store.ts binds {org}, and the store enforces the same org a second time;
+// A new area adds a file under queries/ and spreads it here, and asks each question in walls.int.test.ts. schema.test.ts
+// holds every text to these rules:
+//   - a table is read as `FROM table WHERE org_id = {org:String} AND ...`, each time it is read, and an OR stands in
+//     brackets. store.ts binds {org}, and the store enforces the same org a second time;
 //   - a table whose rows can arrive twice is read `FINAL`, so nothing is summed twice.
 // Give every time range two ends, and never read past what a table promises to keep: expiry runs late.
 
