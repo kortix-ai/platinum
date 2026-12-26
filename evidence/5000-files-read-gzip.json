@@ -2,38 +2,38 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "files-read-gzip",
  "pr": 5000,
- "commit": "2059451ff531c9d28f0a5ff8481e6093ea89f98a",
- "claim": "With filesReadGzip on, a 179 MB base64 file read over 1 Gbit/s links takes 1262 ms p50 instead of 1610 ms (0.752 of the bytes on the wire); off by default.",
+ "commit": "affc274d4003fb5186a20e4679321696297d7201",
+ "claim": "With filesReadGzip on, a 179 MB base64 file read over 1 Gbit/s links takes 1295 ms p50 instead of 1614 ms (0.752 of the bytes on the wire); off by default.",
  "metrics": [
   {
    "name": "read of a 179 MB base64 file (the benchmark's 128 MiB size), start to last byte, 1 Gbit/s links",
    "unit": "ms p50",
-   "before": 1610,
-   "after": 1262,
-   "n_before": 4,
-   "n_after": 4,
+   "before": 1614,
+   "after": 1295,
+   "n_before": 6,
+   "n_after": 6,
    "where": "local",
-   "source": "local rig on this commit (scratchpad rig/): netns host and client, veths netem rate 1gbit, 2 ms / 7 ms RTT; host = this commit's vsockrpc_gzip.go verbatim before a stand-in guest (handleReadFile's ack + window over a socketpair); CP = this commit's GET /files route (bun 1.4.2, DB stubbed); node 22 fetch, 16 MiB windows 8 in flight, sha256 verified; rounds off/on/off/on, 2 reads each; off 1618/1580/1607/1614 ms, on 1282/1242/1318/1243 ms"
+   "source": "local rig on this commit (scratchpad rig/): netns host and client, veths netem rate 1gbit, 2 ms / 7 ms RTT; host = this commit's vsockrpc_gzip.go verbatim before a stand-in guest (handleReadFile's ack + window over a socketpair); CP = this commit's GET /files route (bun 1.4.2, DB stubbed); node 22 fetch, 16 MiB windows 8 in flight, sha256 verified; 3 rounds off/on, 2 reads each; off 1817/1587/1614/1577/1614/1623 ms, on 1257/1297/1358/1294/1296/1253 ms"
   },
   {
    "name": "read of an 89.5 MB base64 file (64 MiB size), same rig",
    "unit": "ms p50",
-   "before": 832,
-   "after": 648,
-   "n_before": 4,
-   "n_after": 4,
+   "before": 834.5,
+   "after": 679.5,
+   "n_before": 6,
+   "n_after": 6,
    "where": "local",
-   "source": "same run: off 860/824/840/824 ms (104-109 MB/s), on 652/644/653/642 ms (137-139 MB/s)"
+   "source": "same run: off 884/815/850/809/839/830 ms (101-111 MB/s), on 738/637/674/664/685/699 ms (121-141 MB/s)"
   },
   {
    "name": "read of a 22.4 MB base64 file (16 MiB size), same rig",
    "unit": "ms p50",
-   "before": 258,
-   "after": 230,
-   "n_before": 4,
-   "n_after": 4,
+   "before": 267,
+   "after": 272.5,
+   "n_before": 6,
+   "n_after": 6,
    "where": "local",
-   "source": "same run: off 375/206/299/216 ms, on 267/192/270/177 ms (the first read of each round opens 2 connections)"
+   "source": "same run: off 486/206/302/205/305/232 ms, on 281/179/320/264/370/225 ms: no change at this size (one 16 MiB window carries 3/4 of it; the first read of a round opens its connections)"
   },
   {
    "name": "bytes on the wire per byte of base64 payload, GET /files window taking gzip",
@@ -71,20 +71,20 @@
  ],
  "tests": [
   {
-   "id": "hosts/host-agent/cmd/host-agent/vsockrpc_gzip_test.go (5 tests, 16 subtests)",
+   "id": "hosts/host-agent/cmd/host-agent/vsockrpc_gzip_test.go (5 tests, 21 subtests)",
    "kind": "unit",
-   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run 'PayloadGzip|RelayReadFileGzip' -count=1 -v: all pass (exact payload for a window, a whole file, random bytes and 1 byte; plain wire for a failed ack, an empty window, an empty file and a payload over the cap; 502 on bad acks; a short guest payload is an error and reaches an HTTP client as a failed body)",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run 'PayloadGzip|RelayReadFileGzip' -count=1 -v: all pass (exact payload for a window, a whole file, random bytes, 1 byte; plain wire for a failed ack, an empty window, an empty file, a payload over the cap and an unreadable ack; a short guest payload is a cut over real HTTP)",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "with the short-payload check weakened (copied > payload): --- FAIL: TestRelayReadFileGzipShortPayloadIsACut, vsockrpc_gzip_test.go:177: a short payload relayed without an error; without vsockrpc_gzip.go the package does not build"
   },
   {
-   "id": "apps/api/src/api/sandboxFiles.readGzip.test.ts (15 tests)",
+   "id": "apps/api/src/api/sandboxFiles.readGzip.test.ts (16 tests)",
    "kind": "integration",
-   "command": "cd apps/api && bun test src/api/sandboxFiles.readGzip.test.ts (bun 1.4.2): 15 pass, the real GET /files route and read path against a TLS stand-in host agent",
+   "command": "cd apps/api && bun test src/api/sandboxFiles.readGzip.test.ts (bun 1.4.2): 16 pass, the real GET /files route and read path against a TLS stand-in host agent",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "with the trailer ISIZE check disabled: 14 pass, 1 fail ('a complete gzip member of fewer bytes than the ack declared': body failed=false, a short member decoded as a whole answer); at main the file does not load (filesReadGzipEnabled, acceptsGzip, maxGzipMemberBytes missing)"
+   "without_change": "ISIZE check off: 1 fail (a short member decoded as a whole answer); passthrough without the returned==sourceBytes test: 1 fail (a legacy guest's offset-0 window answered with the whole file); magic check off: 1 fail (bad-magic member ended cleanly); at main the file does not load"
   },
   {
    "id": "apps/api related suites (32 files) and source fences (67 files)",
@@ -104,16 +104,16 @@
  "eval": [
   {
    "kind": "bench",
-   "commit": "2059451ff531c9d28f0a5ff8481e6093ea89f98a",
+   "commit": "affc274d4003fb5186a20e4679321696297d7201",
    "result": "pass",
-   "detail": "the commit's host relay and CP route behind 1 Gbit/s links: 16 reads per arm, every one sha256-equal to the file; 89.5 MB 832 -> 648 ms p50, 179 MB 1610 -> 1262 ms p50; with the setting off the answers are identity and byte-identical to main's",
-   "source": "local rig on this commit (scratchpad rig/): netns host and client, veths netem rate 1gbit, 2 ms / 7 ms RTT; host = this commit's vsockrpc_gzip.go verbatim before a stand-in guest (handleReadFile's ack + window over a socketpair); CP = this commit's GET /files route (bun 1.4.2, DB stubbed); node 22 fetch, 16 MiB windows 8 in flight, sha256 verified; rounds off/on/off/on, 2 reads each; off 1618/1580/1607/1614 ms, on 1282/1242/1318/1243 ms"
+   "detail": "this commit's host relay and CP route behind 1 Gbit/s links: 18 reads per arm, every one sha256-equal to the file; 89.5 MB 834.5 -> 679.5 ms p50, 179 MB 1614 -> 1295 ms p50, 22.4 MB unchanged; with the setting off every answer is identity",
+   "source": "local rig on this commit (scratchpad rig/): netns host and client, veths netem rate 1gbit, 2 ms / 7 ms RTT; host = this commit's vsockrpc_gzip.go verbatim before a stand-in guest (handleReadFile's ack + window over a socketpair); CP = this commit's GET /files route (bun 1.4.2, DB stubbed); node 22 fetch, 16 MiB windows 8 in flight, sha256 verified; 3 rounds off/on, 2 reads each; off 1817/1587/1614/1577/1614/1623 ms, on 1257/1297/1358/1294/1296/1253 ms"
   },
   {
    "kind": "ci",
-   "commit": "2059451ff531c9d28f0a5ff8481e6093ea89f98a",
+   "commit": "affc274d4003fb5186a20e4679321696297d7201",
    "result": "pass",
-   "detail": "local CI-equivalent runs on this commit, not by the CI service: host-agent go test (gzip relay), go vet and gofmt clean; API bun 1.4.2: the new integration file 15 pass, 32 related files and 67 source-fence files 0 failed; tsc --noEmit clean",
+   "detail": "local CI-equivalent runs on this commit, not by the CI service: host-agent go test (gzip relay), go vet and gofmt clean; API bun 1.4.2: the new integration file 16 pass, 32 related files and 67 source-fence files 0 failed; tsc --noEmit clean; giga test_files_read_gzip 5 OK",
    "source": "go test ./cmd/host-agent/ -run 'PayloadGzip|RelayReadFileGzip'; bash apps/api/scripts/test-files.sh; bunx tsc --noEmit"
   }
  ],
