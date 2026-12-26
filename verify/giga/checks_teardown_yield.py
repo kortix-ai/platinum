@@ -89,6 +89,11 @@ def judge_host(state, old):
     return out
 
 
+def _host(ctx, sid):
+    code, b, _ = ctx.req("GET", f"/v1/sandboxes/{sid}", timeout=20)
+    return b.get("hostId") if code == 200 and isinstance(b, dict) else None
+
+
 def _ip(ctx, sid):
     out, _, _ = ctx.exec(sid, ["sh", "-c", "ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1 | head -1"])
     return out.strip()
@@ -101,7 +106,8 @@ def delete_beside_restores_frees(ctx):
     (never one a deleted sandbox held) and reaches the internet. Where hosts can be read, each deleted sandbox's teardown is read: a held-back one finished
     within PT_TEARDOWN_YIELD_MAX_MS (plus 1 s)."""
     old = g.parallel(N_OLD, lambda i: ctx.create(metadata={"giga_yield": f"old{i}"})[0])
-    old_ips = {ip: sid for sid, ip in zip(old, g.parallel(N_OLD, lambda i: _ip(ctx, old[i])))}
+    # Every host's pool is the same /16, so an address is only a deleted sandbox's on the host that held it.
+    old_ips = {(_host(ctx, sid), ip): sid for sid, ip in zip(old, g.parallel(N_OLD, lambda i: _ip(ctx, old[i])))}
 
     def wave(i):
         if i < N_OLD:
@@ -158,8 +164,10 @@ def delete_beside_restores_frees(ctx):
             raise Fail(f"{sid} and {ips[ip]} both hold {ip}")
         # A deleted sandbox's address goes back to its host's pool only after its TAP is torn down; one handed out
         # within seconds of the delete would meet that TAP's peer elements and egress rules.
-        if ip in old_ips:
-            raise Fail(f"{sid}, created beside or right after the deletes, holds {ip}, deleted {old_ips[ip]}'s address")
+        host = _host(ctx, sid)
+        gone_sid = old_ips.get((host, ip)) if host else None
+        if gone_sid:
+            raise Fail(f"{sid}, created beside or right after the deletes, holds {ip}, deleted {gone_sid}'s address on its host")
         ips[ip] = sid
         if v == "none":
             raise Fail(f"{sid}, created beside or right after deletes, cannot reach the internet")
