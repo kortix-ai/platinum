@@ -1,0 +1,96 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "telemetry-store",
+  "pr": 5054,
+  "commit": "14a301f069918dafe9847639433e8442144546b5",
+  "claim": "Operators can configure a telemetry store in which an org's read sees 1 org's rows even when the query text forgets the org filter (2 without the row policy); unset, nothing runs.",
+  "metrics": [
+    {
+      "name": "orgs that one org's reader login sees in app_logs with a query that has no WHERE, two orgs' rows stored",
+      "unit": "orgs",
+      "before": 2,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "SELECT uniqExact(org_id), count() FROM app_logs as the reader login with SQL_org_id=platinum-selftest-a: before = the same schema after DROP ROW POLICY one_org ON app_logs (answer 2 orgs, 2 rows), after = the schema as shipped (1 org, 1 row); a deterministic access rule, asked once per schema"
+    },
+    {
+      "name": "reading 5.2M request rows of which 1% were stored twice, as the queries must (FINAL)",
+      "unit": "ms",
+      "after": 122,
+      "n": 1,
+      "where": "local",
+      "source": "SELECT sum(count) FROM app_requests FINAL on a store container on a 16-CPU Linux machine: 122 ms, 167 MB, the right sum 25,920,000; a plain read counts the doubles (26,179,200); LIMIT 1 BY gave the right sum in 2,045 ms with 525 MB"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/telemetry/isolation.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && PT_INT_TELEMETRY_URL=http://default:$PW@127.0.0.1:18123 bun test src/telemetry/isolation.int.test.ts: 17 pass, 205 assertions",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the CREATE ROW POLICY lines removed from 0001_apps.sql the store does not come up for the suite: the store failed its self-test: one org sees another's rows in app_logs, app_requests, app_usage, app_vm_samples"
+    },
+    {
+      "id": "verify/giga/checks_telemetry.py::telemetry.store_ready",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target tele --match telemetry. against a control plane from this commit (bun src/server.ts, postgres:16, all migrations) beside a store container (26.3, the image and digest api-int uses), on a 16-CPU Linux build machine, 2026-12-26 23:01Z, with the three variables set: PASS",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the row policy of app_logs dropped in the store the check fails: the telemetry store may not be read: one org sees another's rows in app_logs"
+    },
+    {
+      "id": "verify/giga/checks_telemetry.py::telemetry.off_without_store",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target tele --match telemetry. against a control plane from this commit (bun src/server.ts, postgres:16, all migrations) beside a store container (26.3, the image and digest api-int uses), on a 16-CPU Linux build machine, 2026-12-26 23:01Z, with none of the three variables set: PASS",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/telemetry/migrate.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && PT_INT_TELEMETRY_URL=http://default:$PW@127.0.0.1:18123 bun test src/telemetry/migrate.int.test.ts: 9 pass (two deploys at once, a rerun, an edited file, another region's store)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/telemetry/store.test.ts, schema.test.ts, scripts/telemetry-migrate.test.ts, src/api/admin.runtime.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test each file: 9, 5, 3 and 3 pass",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "infra/test/deploy-bundle-telemetry.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/deploy-bundle-telemetry.test.sh: pass (no store is silent; a store gets one bounded run with no login on a command line; a failed step does not fail the deploy)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "14a301f069918dafe9847639433e8442144546b5",
+      "result": "pass",
+      "detail": "Live control plane on this commit: with a store, telemetry.store_ready passes; without one, telemetry.off_without_store passes and the other skips; with the row policy dropped, telemetry.store_ready fails and the control plane switches its reads off. apps/api tsc --noEmit exits 0; bun test infra/ci 144 pass.",
+      "source": "python3 verify/giga/giga.py run --target tele --match telemetry. against a control plane from this commit (bun src/server.ts, postgres:16, all migrations) beside a store container (26.3, the image and digest api-int uses), on a 16-CPU Linux build machine, 2026-12-26 23:01Z"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a managed store",
+      "why": "none is provisioned; every result here is one container. The self-test runs against the live store at each control plane's start and before the first read."
+    },
+    {
+      "what": "telemetry.store_ready on the pre-prod lane",
+      "why": "the lane has no store, so the check skips there; telemetry.off_without_store is the one that runs on it"
+    },
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "not run by this change's author; the release gate runs both checks against staging's head"
+    }
+  ],
+  "rollback": "Unset PT_TELEMETRY_OWNER_URL, PT_TELEMETRY_READ_URL and PT_TELEMETRY_WRITE_URL, or revert the PR. No control-plane table changes; the store's tables expire by their own retention."
+}
