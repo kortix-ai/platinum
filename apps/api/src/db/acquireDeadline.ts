@@ -155,6 +155,21 @@ export function withAcquireDeadline<T extends object>(client: T, ms: number, now
     }, ms);
     (timer as any).unref?.();
   };
+  // Drizzle mutates the primary client's options.parsers/serializers at construction
+  // (transparent json/jsonb/timestamp handlers). An overflow client opened lazily
+  // later never saw drizzle(), so without copying those handlers it double-encodes
+  // jsonb strings (breaking host_commands.payload, cell_states jsonb_to_recordset,
+  // and hosts.metadata || changed::jsonb) and parses timestamps into Date objects.
+  const syncedOverflow = new WeakSet<object>();
+  const syncOverflowOptions = (o: any): void => {
+    if (!o || (typeof o !== 'object' && typeof o !== 'function') || syncedOverflow.has(o)) return;
+    syncedOverflow.add(o);
+    const src = (client as any)?.options;
+    const dst = o.options;
+    if (!src || !dst) return;
+    if (src.parsers && dst.parsers) Object.assign(dst.parsers, src.parsers);
+    if (src.serializers && dst.serializers) Object.assign(dst.serializers, src.serializers);
+  };
   // A request statement while this pool is stalled: the overflow client when one is on, else null (refused below).
   const overflowFor = (args?: unknown[]): any | null => {
     if (!overflow || requestScope.getStore() !== true || (args && !isStatementCall(args)) || !stalled()) return null;
@@ -162,7 +177,10 @@ export function withAcquireDeadline<T extends object>(client: T, ms: number, now
     probe();
     let o: any = null;
     try { o = overflow.client(); } catch { o = null; }
-    if (o) stats.overflowed++;
+    if (o) {
+      syncOverflowOptions(o);
+      stats.overflowed++;
+    }
     return o;
   };
   const refuse = (q: any): any => {

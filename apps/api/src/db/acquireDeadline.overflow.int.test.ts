@@ -7,6 +7,8 @@
 // once its connections come up again. The overflow probes itself the same way when its own connect hangs.
 import net from 'node:net';
 import { afterAll, beforeAll, expect } from 'bun:test';
+import { sql as dsql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import { dbTest } from '../test/integration';
 import { url } from './client';
@@ -192,3 +194,58 @@ dbTest('the room reading: max_connections, the reserved slots, the backends in u
   expect(room!.ours).toBe(1);
   expect(freeConnections(room!)).toBeLessThan(room!.max);
 });
+
+dbTest('drizzle over an overflowed pool keeps transparent jsonb/timestamp codecs (no double-encoding)', async () => {
+  const primaryRaw = postgres(url, { max: 1, ...opts });
+  const overRaw = postgres(url, { max: 2, ...opts });
+  ends.push(primaryRaw, overRaw);
+  const over = withAcquireDeadline(overRaw, 300, Date.now, { probe: true });
+  const wrapped: any = withAcquireDeadline(primaryRaw, 300, Date.now, { overflow: { enabled: () => true, client: () => over } });
+  const db = drizzle(wrapped);
+
+  // Hold the primary pool's single connection in a transaction so the next request statement expires and trips stall.
+  const hold = primaryRaw.begin(async (tx) => {
+    const [{ pid }] = await tx`SELECT pg_sleep(2), pg_backend_pid() AS pid`;
+    return pid as number;
+  });
+  await Bun.sleep(50);
+  const tripped = await inRequest(() => wrapped.unsafe('SELECT 1')).catch((e: unknown) => e);
+  expect(tripped).toBeInstanceOf(PoolStalledError);
+
+  let overflowPid = 0;
+  await inRequest(async () => {
+    const [who] = await db.execute(dsql`SELECT pg_backend_pid() AS pid`) as any[];
+    overflowPid = who.pid;
+
+    // 1. JSONB object payload (host_commands.payload) must remain an object, not a double-encoded JSONB string.
+    const payload = JSON.stringify({ volumeId: 'vol_1', subPath: '/app' });
+    const [r1] = await db.execute(dsql`SELECT jsonb_typeof(${payload}::jsonb) AS t, ${payload}::jsonb AS v`) as any[];
+    expect(r1.t).toBe('object');
+    expect(r1.v).toEqual({ volumeId: 'vol_1', subPath: '/app' });
+
+    // 2. JSONB array recordset (cellStates ingestCellStates) must remain an array.
+    const rows = JSON.stringify([{ id: 'sbx_1', ok: true, error: null, state: null }]);
+    const r2 = await db.execute(dsql`
+      SELECT * FROM jsonb_to_recordset(${rows}::jsonb) AS r(id text, ok boolean, error text, state jsonb)
+    `) as any[];
+    expect(r2).toEqual([{ id: 'sbx_1', ok: true, error: null, state: null }]);
+
+    // 3. JSONB || merge + jsonb_set (hosts heartbeat + commands/complete recentMaterializations) must stay an object.
+    const changed = JSON.stringify({ cpu_used_pct: 12 });
+    const [r3] = await db.execute(dsql`
+      WITH m AS (SELECT COALESCE('{"a":1}'::jsonb, '{}'::jsonb) || ${changed}::jsonb AS metadata)
+      SELECT jsonb_typeof(metadata) AS t,
+             jsonb_set(COALESCE(metadata, '{}'::jsonb), '{recentMaterializations}', '{"tpl_1": 123}'::jsonb, true) AS updated
+        FROM m
+    `) as any[];
+    expect(r3.t).toBe('object');
+    expect(r3.updated).toEqual({ a: 1, cpu_used_pct: 12, recentMaterializations: { tpl_1: 123 } });
+
+    // 4. Timestamp parser stays transparent (string, not Date) as Drizzle expects.
+    const [r4] = await db.execute(dsql`SELECT now() AS ts`) as any[];
+    expect(typeof r4.ts).toBe('string');
+  });
+
+  const primaryPid = await hold;
+  expect(overflowPid).not.toBe(primaryPid);
+}, 20_000);
