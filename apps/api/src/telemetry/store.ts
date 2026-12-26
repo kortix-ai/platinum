@@ -1,0 +1,161 @@
+// Reading the telemetry store: one org per query, held twice.
+//
+//   here    query() takes the org from its caller, who took it from a row the caller was allowed to load, and binds it
+//           into a named text (queries.ts) that must filter by it;
+//   there   the read login sees only rows of the org its request names, by a row policy of the store. The request is
+//           read-only, so no SQL can name another.
+//
+// The second wall is not assumed. No query runs before this process has proven it (selfTest.ts), nor once that proof is
+// 20 minutes old; it is asked again every 10. A store that fails it is read by nobody until it passes.
+//
+// Off unless PT_TELEMETRY_READ_URL is set: then nothing here runs, logs or connects.
+import { capabilityLost } from '../capabilityLoss';
+import { PT_REGION } from '../cpRegion';
+import { type Param, StoreError, statement } from './http';
+import { QUERIES, type Query, type QueryName } from './queries';
+import { VERSION_TABLE, selfTest } from './selfTest';
+
+/** No answer to be had now: no store, a store that is down or slow, or one that failed its self-test. */
+export class TelemetryUnavailable extends Error {
+  readonly status = 503; readonly code = 'telemetry_unavailable';
+  constructor(message = 'telemetry is not available right now') { super(message); this.name = 'TelemetryUnavailable'; }
+}
+/** The question reads or answers too much. Asking the same again gives the same. */
+export class TooBroad extends Error {
+  readonly status = 400; readonly code = 'too_broad';
+  constructor() { super('this asks for too much at once; choose a shorter time range'); this.name = 'TooBroad'; }
+}
+/** The org, or this process, already has as many queries running as it may. */
+export class TooMany extends Error {
+  readonly status = 429; readonly code = 'rate_limited';
+  constructor() { super('too many telemetry queries at once; try again in a moment'); this.name = 'TooMany'; }
+}
+
+const PER_ORG = 2;
+const PER_PROCESS = 8;
+/** A thousand lines, and one more that says there is a next page. */
+export const MAX_ROWS = 1_001;
+const MAX_ANSWER_BYTES = 2 * 1024 * 1024;
+const MAX_MEMORY_BYTES = 256 * 1024 * 1024;
+const STORE_SECONDS = 5;
+const WAIT_MS = 6_000;
+
+const PROOF_VALID_MS = 20 * 60_000;
+const PROOF_EVERY_MS = 10 * 60_000;
+/** After a store that failed or did not answer, how long callers get that same answer before it is asked again. */
+const RETRY_MS = 5_000;
+
+/** Is there a store on this installation? Its health is another matter: query() says that. */
+export function telemetryOn(): boolean { return !!process.env.PT_TELEMETRY_READ_URL; }
+
+type Proof = { url: string; at: number; ok: boolean; schema: number; region: string; reason: string | null };
+let proof: Proof | null = null;
+let proving: Promise<Proof> | null = null;
+/** What was last said to the operator, so a lasting fault is reported once. */
+let reported: string | null = null;
+
+const running = new Map<string, number>();
+let runningAll = 0;
+
+/** Asks the store to prove itself again. Never throws. */
+export function proveStore(): Promise<Proof> {
+  return proving ??= prove().finally(() => { proving = null; });
+}
+
+async function prove(): Promise<Proof> {
+  const url = process.env.PT_TELEMETRY_READ_URL ?? '';
+  const last = proof?.url === url ? proof : null;
+  let next: Proof;
+  try {
+    const version = await statement(url, `SELECT max(version), argMaxIf(region, version, version = 0) FROM ${VERSION_TABLE} FINAL FORMAT TSVRaw`, { settings: { readonly: 1 }, timeoutMs: WAIT_MS });
+    const [schema = '0', region = ''] = version.replace(/\n$/, '').split('\t');
+    const t = await selfTest(url);
+    const wrongRegion = region !== '' && region !== PT_REGION;
+    const reason = !t.ok ? t.reason : wrongRegion ? `the store belongs to region ${region}` : null;
+    next = { url, at: Date.now(), ok: reason === null, schema: Number(schema), region, reason };
+    if (reason !== null) say('telemetry.isolation', `${reason}. Saved logs and charts of apps are switched off until the store passes its self-test (telemetry/selfTest.ts); apps are not affected.`, 'error');
+    else reported = null;
+  } catch (e: any) {
+    // Not an answer about isolation: an earlier proof stands until it is too old.
+    const reason = e instanceof StoreError ? e.message : `the self-test could not run (${e?.name ?? 'error'})`;
+    if (last?.ok && Date.now() - last.at < PROOF_VALID_MS) return last;
+    next = { url, at: Date.now(), ok: false, schema: 0, region: '', reason };
+    say('telemetry.store', `${reason}. Saved logs and charts of apps answer 503 until it does; apps are not affected.`, 'warning');
+  }
+  return proof = next;
+}
+
+function say(what: string, detail: string, level: 'error' | 'warning'): void {
+  if (reported === `${what}: ${detail}`) return;
+  reported = `${what}: ${detail}`;
+  capabilityLost(what, detail, {}, level);
+}
+
+async function proven(): Promise<Proof> {
+  const age = proof?.url === process.env.PT_TELEMETRY_READ_URL ? Date.now() - proof!.at : Infinity;
+  const p = proof && age < (proof.ok ? PROOF_VALID_MS : RETRY_MS) ? proof : await proveStore();
+  if (!p.ok) throw new TelemetryUnavailable();
+  return p;
+}
+
+/** Keeps the proof fresh. Does nothing without a store. */
+export function startTelemetrySelfTest(): void {
+  if (!telemetryOn()) return;
+  void proveStore();
+  setInterval(() => void proveStore(), PROOF_EVERY_MS).unref();
+}
+
+/** For the operator's page. Asks nothing. */
+export function telemetryStatus(): { on: boolean; ready?: boolean; schema?: number; region?: string; tested_at?: string | null; reason?: string | null } {
+  if (!telemetryOn()) return { on: false };
+  return {
+    on: true, ready: !!proof?.ok && Date.now() - proof.at < PROOF_VALID_MS, schema: proof?.schema ?? 0, region: proof?.region ?? '',
+    tested_at: proof ? new Date(proof.at).toISOString() : null, reason: proof ? proof.reason : 'not tested yet',
+  };
+}
+
+const TIMEOUT_EXCEEDED = 159, TOO_SLOW = 160, TOO_MANY_ROWS = 158, TOO_MANY_BYTES = 307, MEMORY_LIMIT_EXCEEDED = 241, RESULT_TOO_LARGE = 396;
+const BROAD = new Set([TIMEOUT_EXCEEDED, TOO_SLOW, TOO_MANY_ROWS, TOO_MANY_BYTES, MEMORY_LIMIT_EXCEEDED, RESULT_TOO_LARGE]);
+
+/**
+ * Asks one named question about one org. `orgId` comes from a row the caller was allowed to load, never from the request.
+ * Rows come back as objects: times as ISO strings in UTC, whole numbers as numbers.
+ *
+ * Throws TelemetryUnavailable, TooBroad or TooMany, or `signal`'s reason once it aborts (the store stops the query too).
+ */
+export async function query<T>(orgId: string, name: QueryName, params: Record<string, Param> = {}, o: { signal?: AbortSignal } = {}): Promise<T[]> {
+  if (!telemetryOn()) throw new TelemetryUnavailable();
+  if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(orgId)) throw new Error('telemetry query without a valid org');
+  if ('org' in params) throw new Error('telemetry query: the org is not a parameter');
+  o.signal?.throwIfAborted();
+  const q: Query = QUERIES[name];
+  const mine = running.get(orgId) ?? 0;
+  if (mine >= PER_ORG || runningAll >= PER_PROCESS) throw new TooMany();
+  running.set(orgId, mine + 1); runningAll++;
+  try {
+    if ((await proven()).schema < (q.schema ?? 1)) throw new TelemetryUnavailable();
+    const text = await statement(process.env.PT_TELEMETRY_READ_URL!, `${q.sql}\nFORMAT JSONEachRow`, {
+      params: { ...params, org: orgId }, signal: o.signal, timeoutMs: WAIT_MS,
+      settings: {
+        SQL_org_id: orgId, readonly: 1,
+        max_execution_time: STORE_SECONDS, max_memory_usage: MAX_MEMORY_BYTES, max_threads: 4,
+        max_result_rows: q.rows ?? MAX_ROWS, max_result_bytes: MAX_ANSWER_BYTES, result_overflow_mode: 'throw',
+        cancel_http_readonly_queries_on_client_close: 1,
+        // Answers are kept by the login, which every org shares.
+        use_query_cache: 0, use_query_condition_cache: 0,
+        do_not_merge_across_partitions_select_final: 1,
+        date_time_output_format: 'iso', output_format_json_quote_64bit_integers: 0,
+      },
+    });
+    return text.split('\n').filter(Boolean).map((l) => JSON.parse(l) as T);
+  } catch (e) {
+    if (!(e instanceof StoreError)) throw e;
+    if (e.code !== null && BROAD.has(e.code)) throw new TooBroad();
+    if (e.code !== null) console.warn(`[telemetry] query ${name}: ${e.message}`);
+    throw new TelemetryUnavailable();
+  } finally {
+    runningAll--;
+    const left = running.get(orgId)! - 1;
+    if (left) running.set(orgId, left); else running.delete(orgId);
+  }
+}
