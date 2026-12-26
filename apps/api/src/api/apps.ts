@@ -71,6 +71,7 @@ import { bucketKey } from '../apps/siteStore';
 import { clientS3Cfg, presignObjectUrl, s3Cfg } from '../s3';
 import { rateCheck } from '../rateLimit';
 import { floatingImageRefusal } from '../imageTag';
+import { logsSearch } from './observe/logs';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
@@ -596,13 +597,13 @@ function pushTo(app: AppRow, payload: any, from: AppSource = app.source): Return
 
 // Defense-in-depth gate — even though server.ts 404s the whole namespace when
 // the flag is off, re-check per request so a misconfigured mount can't leak.
-function gate(c: any): Response | null {
+export function gate(c: any): Response | null {
   const auth = c.get('auth') as AuthCtx;
   if (!appsEnabled(auth.orgId)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   return null;
 }
 
-async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefined; auth: AuthCtx; id: string }> {
+export async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefined; auth: AuthCtx; id: string }> {
   const auth = c.get('auth') as AuthCtx;
   const id = c.req.param('id');
   const [app] = await db.select().from(apps).where(and(
@@ -1409,6 +1410,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Best-effort log tail from inside the guest: of a healthy VM, or of the one that is named. That is an address of its
   // own, not a parameter: a control plane that knows no `vms` then refuses it, where it would pass over a parameter.
   .get('/:id/logs', (c) => appLogs(c))
+  .get('/:id/logs/search', (c) => logsSearch(c))
   .get('/:id/vms/:vm/logs', (c) => appLogs(c, c.req.param('vm')))
   // One command in the live VM, answered when it ends. Not retried: the command may have run. The audit row names the
   // app only, never the command or env.
@@ -1578,12 +1580,15 @@ const buildLogOf = async (d: DeploymentRow): Promise<string> => logText(await re
 /** The caller named a VM that is not one of those that serve the app now. */
 const noSuchVm = (vms: ServingVm[]) => ({ error: 'no VM of this app that serves it now has this id', code: 'vm_not_found', vms: vms.map((v) => v.id) });
 
-/** What the live VM printed. Nothing keeps that, so its secrets, the release's and the app's as they are now, are taken out here. */
+/** The app's secrets, its live release's and its own as they are now, or null when one cannot be read. */
+export function appSecrets(app: AppRow, live: DeploymentRow | null): string[] | null {
+  try { return [...secretsOf(live?.envSnapshot, live?.buildEnv, app.runtimeEnv, app.buildEnv), ...sourceSecrets(live?.source), ...sourceSecrets(app.source)]; }
+  catch { return null; }
+}
+/** What the live VM printed. Nothing keeps that, so its secrets are taken out here. */
 function withoutSecrets(text: string, app: AppRow, live: DeploymentRow | null): string {
-  let secrets: string[];
-  try { secrets = [...secretsOf(live?.envSnapshot, live?.buildEnv, app.runtimeEnv, app.buildEnv), ...sourceSecrets(live?.source), ...sourceSecrets(app.source)]; }
-  catch { return NOT_SHOWN; }
-  return redact(text, secrets);
+  const secrets = appSecrets(app, live);
+  return secrets ? redact(text, secrets) : NOT_SHOWN;
 }
 
 /**
