@@ -296,7 +296,7 @@ test.skipIf(!chrome)('on a phone the sizes and the models are readable', async (
   await f.press(f.button('Edit size'));
   await f.type(f.field('RAM'), '262144');
   await f.type(f.field('Disk'), '100');
-  const got = await layout(f.node.innerHTML, [320, 375, 480, 768, 1360], '.gpu-sizes input, .gpu-name, .gpu-price, .gpu-line, .gpu-seg button, .gpu-line .gpu-muted');
+  const got = await layout(f.node.innerHTML, [320, 375, 480, 768, 1360], '.gpu-foot, .gpu-foot span, .drawer-foot button, .gpu-sizes input, .gpu-name, .gpu-price, .gpu-line, .gpu-seg button, .gpu-line .gpu-muted');
   for (const [width, found] of Object.entries(got)) {
     expect(found.filter(e => e.text === '262144')).toHaveLength(1);
     expect([width, found.filter(e => e.clipped || e.left < 0 || e.right > Number(width)).map(e => e.text)]).toEqual([width, []]);
