@@ -13,7 +13,7 @@ The control plane runs on one Linux machine from prebuilt images: Postgres, migr
 | A Linux machine | `linux/amd64`. The installer is tested on Ubuntu and Debian. It installs Docker Engine and the Compose plugin when they are missing. |
 | A user with `sudo` | Or root |
 | A DNS name for the API | An `A` record, such as `api.example.com`, that points at this machine |
-| Open ports | 80 and 443, for the API and the Let's Encrypt HTTP-01 challenge |
+| Open ports | 80 and 443, for the API and the Let's Encrypt HTTP-01 challenge. 20000-20049 if you expose raw TCP ports. |
 | A private address | The address your sandbox hosts reach this machine on: a VPC, VPN or tailnet address |
 
 ## Install with one command

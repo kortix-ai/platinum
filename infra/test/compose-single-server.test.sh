@@ -45,6 +45,9 @@ if docker compose version >/dev/null 2>&1; then
     [ "$(q '.services.server.networks.default.ipv4_address')" = 172.31.250.10 ] && [ "$(q '.services.server.environment.PT_CP_ADVERTISE_IP')" = 172.31.250.10 ] \
       && pass "the server has a fixed address, and hosts allow the control channel from it" || fail "server address $(q '.services.server.networks.default.ipv4_address')"
     [ "$(q '.services.server.environment.PT_EDGE_PORT')" = 8080 ] && pass "the edge port is 8080: Caddy keeps :80" || fail "PT_EDGE_PORT=$(q '.services.server.environment.PT_EDGE_PORT')"
+    [ "$(q '.services.server.environment.PT_TCP_PORT_RANGE')" = 20000-20049 ] \
+      && [ "$(q '[.services.server.ports[] | (.published | tonumber)] | "\(min)-\(max) \(length)"')" = "20000-20049 50" ] \
+      && pass "the server publishes exactly the ports it gives to raw TCP exposures" || fail "tcp ports $(q '.services.server.environment.PT_TCP_PORT_RANGE')"
     [ "$(q '.services.server.environment.PT_EDGE_DATABASE_URL')" = "postgres://platinum:$PW@127.0.0.1:5432/platinum" ] \
       && pass "the host's edge reads Postgres on loopback" || fail "edge database URL is not on loopback"
     [ "$(q '[.services.postgres.ports[] | .host_ip] | join(",")')" = 127.0.0.1 ] && [ "$(q '.services.s3.ports // [] | length')" = 0 ] \
