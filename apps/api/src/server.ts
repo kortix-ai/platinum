@@ -274,6 +274,12 @@ app.use('*', async (c: any, next: any) => {
   const started = performance.now();
   // Request arrival, for the inference hot-path phase timings (api/inference.ts).
   c.set('reqStart', started);
+  // A request a client sent this server. One the control plane sends a route in process (a loopback app) is a new
+  // request that never passes here, and one it re-enters this app with (app.fetch of an internalRequest(): the
+  // volume S3 front, browser compat, the volume lifecycle loop) carries the internal credential: neither is a
+  // client's. A route that serves a client differently from the control plane reads this (api/sandboxes.ts
+  // /stop's hot pause, hotPauseStop).
+  c.set('clientRequest', internalAuth(c.req.raw) === undefined);
   // A sandbox files request that asked (x-pt-timing: 1) is told where its time went (filesTiming.ts).
   filesTimingStart(c, started);
   try {

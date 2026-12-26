@@ -1905,6 +1905,13 @@
       "when": 1797989448295,
       "tag": "0283_hot_pause_reservation_sandbox",
       "breakpoints": true
+    },
+    {
+      "idx": 284,
+      "version": "7",
+      "when": 1798232000000,
+      "tag": "0284_spawn_admit_pool_batch",
+      "breakpoints": true
     }
   ]
 }

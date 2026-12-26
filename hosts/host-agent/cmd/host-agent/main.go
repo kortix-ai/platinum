@@ -1778,6 +1778,9 @@ func register() (string, error) {
 			// RAM sandbox at the RAM it asked for only on a host that says so,
 			// and drops the key at every register, as cpuBurstV.
 			"diskCloneRamV": diskCloneRamWireVersion,
+			// Builds of apps that have no Dockerfile (build_railpack.go). Dropped by
+			// the control plane at every register, as cpuBurstV.
+			"railpackV": railpackCapability(),
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -3568,6 +3571,11 @@ func handle(ctx context.Context, c hostCommand) {
 			// "user" for POST /:id/snapshot; absent for a fork's own snapshot,
 			// whose clone follows at once and is never warm-captured.
 			SnapshotKind string `json:"snapshotKind,omitempty"`
+			// CopyRamMb: the RAM a create from this snapshot boots at when it is
+			// not the snapshot's own (a burst RAM sandbox's copies boot at its
+			// ask: the control plane's diskCopyRam), named only while
+			// flags.snapshot_warm_capture is on. Its warm image is captured at it.
+			CopyRamMb int `json:"copyRamMb,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Per-source mutex: parallel /fork calls each post their own
@@ -3588,7 +3596,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// snapshot's disk, built in the background by a VM of its own
 			// (snapshot_warm.go). The user's VM is not touched again.
 			if p.SnapshotKind == "user" {
-				startWarmCapture(p.SandboxID, p.SnapshotID)
+				startWarmCapture(p.SandboxID, p.SnapshotID, p.CopyRamMb)
 			}
 		}
 
@@ -5560,8 +5568,11 @@ func handle(ctx context.Context, c hostCommand) {
 			RootfsPath   string `json:"rootfsPath"`
 			CacheScope   string `json:"cacheScope"` // the org's RUN --mount=type=cache dir (build_cache.go)
 			// The build's variables and their fingerprint (build_env.go).
-			BuildEnv    map[string]string `json:"buildEnv"`
-			BuildEnvKey string            `json:"buildEnvKey"`
+			BuildEnv     map[string]string `json:"buildEnv"`
+			BuildEnvKey  string            `json:"buildEnvKey"`
+			BuildSecrets []string          `json:"buildSecrets"` // the names marked secret
+			// "railpack" for an app that names no Dockerfile (build_railpack.go).
+			Builder string `json:"builder"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if s3Client == nil {
@@ -5569,23 +5580,20 @@ func handle(ctx context.Context, c hostCommand) {
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
 			break
 		}
-		res, err := buildTemplateFromContext(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, buildEnv{p.BuildEnv, p.BuildEnvKey}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		railpack, done, err := startBuilder(ctx, p.TemplateID, p.Builder)
+		defer done()
+		var logs string
+		if err == nil {
+			logs, err = buildTemplateFromContext(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		}
+		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
+		if err == nil {
+			built, err = finishBuild(ctx, railpack, p.TemplateID, p.RootfsPath, logs)
+		}
 		if err != nil {
 			errMsg = err.Error()
-			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
-		} else if proceed, failReason, logs := gateBuildOnBootTest(p.TemplateID, p.RootfsPath, res); !proceed {
-			// Built but doesn't boot → fail the build so the CP never marks it ready
-			// and never serves it to a spawn. Do NOT chunk-upload a broken rootfs.
-			errMsg = failReason
-			result = map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
-		} else {
-			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": logs}
-			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
-				for k, v := range extra {
-					result.(map[string]any)[k] = v
-				}
-			}
 		}
+		result = built
 		stampBuildActive(result, p.TemplateID)
 
 	case "template.build_from_git":
@@ -5607,21 +5615,22 @@ func handle(ctx context.Context, c hostCommand) {
 			RootfsPath   string `json:"rootfsPath"`
 			CacheScope   string `json:"cacheScope"` // the org's RUN --mount=type=cache dir (build_cache.go)
 			// The build's variables and their fingerprint (build_env.go).
-			BuildEnv    map[string]string `json:"buildEnv"`
-			BuildEnvKey string            `json:"buildEnvKey"`
-			// "railpack" for an app in the trial (build_railpack.go).
+			BuildEnv     map[string]string `json:"buildEnv"`
+			BuildEnvKey  string            `json:"buildEnvKey"`
+			BuildSecrets []string          `json:"buildSecrets"` // the names marked secret
+			// "railpack" for an app that names no Dockerfile (build_railpack.go).
 			Builder string `json:"builder"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		railpack, done, err := startGitBuilder(ctx, p.TemplateID, p.Builder)
+		railpack, done, err := startBuilder(ctx, p.TemplateID, p.Builder)
 		defer done()
 		var logs string
 		if err == nil {
-			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, p.Token, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, p.Token, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 		}
 		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
 		if err == nil {
-			built, err = finishGitBuild(ctx, railpack, p.TemplateID, p.RootfsPath, logs)
+			built, err = finishBuild(ctx, railpack, p.TemplateID, p.RootfsPath, logs)
 		}
 		if err != nil {
 			errMsg = err.Error()
@@ -5926,9 +5935,14 @@ func handle(ctx context.Context, c hostCommand) {
 			HotRefine int `json:"hotRefine,omitempty"`
 			// The org the sandbox is for: a mapped restore maps that org's own image (restore_mmap.go).
 			OrgID string `json:"orgId,omitempty"`
+			// The org's one-trip restore (CP restoreOneTripPayload): the guest's
+			// reseed, network move, env and identity in one restore_init, the move
+			// without a link bounce (restore_one_trip.go). Absent = false = the
+			// requests as before.
+			OneTrip bool `json:"oneTrip,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine, p.OrgID)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine, p.OrgID, p.OneTrip)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}

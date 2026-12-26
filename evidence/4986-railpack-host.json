@@ -1,0 +1,215 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "railpack-host",
+  "pr": 4986,
+  "commit": "6ae8d4f064f443340223c8078a5f3d422207a1a7",
+  "claim": "A host builds an app without a Dockerfile with Railpack, from a repository or a folder: 10 of 10 app shapes became a rootfs, and their build variables stayed out of the planner and the image.",
+  "metrics": [
+    {
+      "name": "metadata.railpackV of a host that builds rootless behind the enforcing egress guard, as GET /v1/admin/hosts shows it",
+      "unit": "version",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "GET /v1/admin/hosts after the agent of e51c499b9 (no such key, counted as 0) and after the agent of this commit registered in the same lab VM"
+    },
+    {
+      "name": "settings Railpack would drop or print that are refused by name",
+      "unit": "cases",
+      "before": 0,
+      "after": 5,
+      "n": 5,
+      "where": "local",
+      "source": "cd hosts/host-agent && go test ./cmd/host-agent -run TestRailpackRefusal; before: the same cases with railpackRefusal returning nothing"
+    },
+    {
+      "name": "FastAPI, pyproject.toml and uv.lock: repository to rootfs.ext4, no layer cache",
+      "unit": "s",
+      "after": 60.0,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_RAILPACK_APPS=$PWD/../../verify/giga/fixtures/railpack PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v, subtest 'the fixture apps', 8 vCPU lab VM with the build store in RAM"
+    },
+    {
+      "name": "Flask, requirements.txt: repository to rootfs.ext4, no layer cache",
+      "unit": "s",
+      "after": 62.9,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_RAILPACK_APPS=$PWD/../../verify/giga/fixtures/railpack PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v, subtest 'the fixture apps', 8 vCPU lab VM with the build store in RAM"
+    },
+    {
+      "name": "Flask, Poetry: repository to rootfs.ext4, no layer cache",
+      "unit": "s",
+      "after": 96.2,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_RAILPACK_APPS=$PWD/../../verify/giga/fixtures/railpack PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v, subtest 'the fixture apps', 8 vCPU lab VM with the build store in RAM"
+    },
+    {
+      "name": "Go modules, a command below cmd/: repository to rootfs.ext4, no layer cache",
+      "unit": "s",
+      "after": 57.4,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_RAILPACK_APPS=$PWD/../../verify/giga/fixtures/railpack PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v, subtest 'the fixture apps', 8 vCPU lab VM with the build store in RAM"
+    },
+    {
+      "name": "Spring Boot, Maven: repository to rootfs.ext4, no layer cache",
+      "unit": "s",
+      "after": 89.8,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_RAILPACK_APPS=$PWD/../../verify/giga/fixtures/railpack PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v, subtest 'the fixture apps', 8 vCPU lab VM with the build store in RAM"
+    },
+    {
+      "name": "Spring Boot, a Gradle module: repository to rootfs.ext4, no layer cache",
+      "unit": "s",
+      "after": 116.0,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_RAILPACK_APPS=$PWD/../../verify/giga/fixtures/railpack PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v, subtest 'the fixture apps', 8 vCPU lab VM with the build store in RAM"
+    },
+    {
+      "name": "Spring Boot, Gradle with no module: repository to rootfs.ext4, no layer cache",
+      "unit": "s",
+      "after": 119.5,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_RAILPACK_APPS=$PWD/../../verify/giga/fixtures/railpack PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v, subtest 'the fixture apps', 8 vCPU lab VM with the build store in RAM"
+    },
+    {
+      "name": "Flask with a package.json beside it: repository to rootfs.ext4, no layer cache",
+      "unit": "s",
+      "after": 62.7,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_RAILPACK_APPS=$PWD/../../verify/giga/fixtures/railpack PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v, subtest 'the fixture apps', 8 vCPU lab VM with the build store in RAM"
+    },
+    {
+      "name": "Node: repository to rootfs.ext4, no layer cache",
+      "unit": "s",
+      "after": 59.0,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_RAILPACK_APPS=$PWD/../../verify/giga/fixtures/railpack PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v, subtest 'the fixture apps', 8 vCPU lab VM with the build store in RAM"
+    },
+    {
+      "name": "Next.js: repository to rootfs.ext4, no layer cache",
+      "unit": "s",
+      "after": 179.0,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_RAILPACK_APPS=$PWD/../../verify/giga/fixtures/railpack PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v, subtest 'the fixture apps', 8 vCPU lab VM with the build store in RAM"
+    },
+    {
+      "name": "enrolled app, new agent with the control plane of main: the whole check, 4 deploys of which 1 is cancelled",
+      "unit": "s",
+      "after": 447.9,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_RAILPACK_REF=feat/apps-railpack-host python3 giga.py run --target lab --check apps.railpack_enrolled, run 20261225T225847-7788d0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_railpack.py::apps.railpack_enrolled",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_RAILPACK_REF=feat/apps-railpack-host python3 giga.py run --target lab --check apps.railpack_enrolled",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestRailpackE2E",
+      "kind": "e2e",
+      "command": "cd hosts/host-agent && PT_RAILPACK_E2E=1 PT_BUILD_ROOTLESS=1 PT_RAILPACK_APPS=$PWD/../../verify/giga/fixtures/railpack PT_TEMPLATE_BUILDER=$PWD/../../infra/scripts/template-from-docker.sh go test ./cmd/host-agent -run TestRailpackE2E -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestRailpackRefusal",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestRailpackRefusal",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with railpackRefusal returning nothing, 5 cases fail, the first: nixpacks.toml: got \"\", want \"nixpacks.toml\""
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestRailpackCapability",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestRailpackCapability",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the conditions removed, a host whose egress guard only counts, one without the build slice and one that builds as root each say 1, want 0"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestGitBuildPicksItsBuilder",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestGitBuildPicksItsBuilder",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the Railpack branch of buildTemplateFromGit removed: an app: nixpacks, want railpack: nixpacks generate: exit status 9"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestRailpackEnv",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestRailpackEnv",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with every value given to the planner, its process has the app's PATH, LD_PRELOAD and token, and the test fails on each"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestAdaptForRailpack",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestAdaptForRailpack",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with adaptForRailpack returning nothing, 10 of 13 cases fail, among them: a Procfile with only a release line keeps it"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestReviewRailpackPlan",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestReviewRailpackPlan",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with reviewRailpackPlan returning nothing, the 2 Gradle plans keep a start command that reads only */build/libs"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent TestSayNotes",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run TestSayNotes",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the nil check a build nobody follows panics: nil pointer dereference"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "6ae8d4f064f443340223c8078a5f3d422207a1a7",
+      "result": "pass",
+      "detail": "apps.railpack_enrolled passed over HTTP with this agent and the control plane of e51c499b9: Node, Flask and Node went live and answered, and 1 deploy cancelled in the build left Flask serving. TestRailpackE2E in the same KVM lab VM: 9 of 10 subtests passed in one run; in the tenth, 9 of 10 apps built and Next.js ran out of space on the VM RAM disk, then built in a second run with space freed.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "production hosts, a host roll and the pre-prod gate",
+      "why": "nothing was deployed; the gate runs on staging's head"
+    },
+    {
+      "what": "Ruby, PHP, Rust, Elixir, Deno and .NET apps",
+      "why": "no real build of them was run; they are not refused, and a failed one ends as the app's build error"
+    },
+    {
+      "what": "a monorepo directory that needs its workspace root",
+      "why": "only a directory that stands on its own was built; the log of the other kind names the lock file above it"
+    },
+    {
+      "what": "build times on a production host",
+      "why": "the lab VM's times depend on its own network and RAM disk"
+    }
+  ],
+  "rollback": "Revert the commit, or roll the agent back: it then no longer says railpackV. No migration."
+}

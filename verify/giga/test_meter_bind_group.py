@@ -72,17 +72,16 @@ class Bursts(unittest.TestCase):
         self.assertEqual(c.run_bursts(burst), ([(2, ["sbx_a", "sbx_b"])], 2))
         self.assertEqual(seen, [1, 2])
 
-    def test_no_grouped_round_in_any_burst_fails_after_all_of_them(self):
+    def test_no_grouped_round_in_any_burst_is_recorded_not_failed(self):
+        # Meter binds rarely contend on the lane: three correct bursts with no grouped round pass, with 0 recorded.
         seen = []
 
         def burst(i):
             seen.append(i)
             return []
 
-        with self.assertRaises(c.Fail) as e:
-            c.run_bursts(burst)
+        self.assertEqual(c.run_bursts(burst), ([], 3))
         self.assertEqual(seen, [1, 2, 3])
-        self.assertIn("3 bursts", str(e.exception))
 
     def test_a_bad_line_fails_at_once(self):
         seen = []

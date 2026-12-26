@@ -1,0 +1,95 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "hot-resume-fast",
+  "pr": 5005,
+  "commit": "9b9089e73dec385a173f14c18679582306b03baf",
+  "claim": "With hotResumeFast a hot-paused box's resume takes /start's path, booking nothing: 14+6 database round trips to 2+1 (local count, n=3), outcomes equal on twin fixtures.",
+  "metrics": [
+    {
+      "name": "sequential DB round trips of a hot-paused box's resume before its host command is visible",
+      "unit": "round trips",
+      "before": 14,
+      "after": 2,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && for a in false true; do DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32952/platinum_test NODE_ENV=test CPRT_ONLY=resume,resume_hot CPRT_ITERATIONS=3 CPRT_APP_CONFIG=\"{\\\"flags.resume_via_start\\\": true, \\\"flags.hot_resume_fast\\\": $a, \\\"hosts.complete_pipelined\\\": true}\" bun scripts/cp-roundtrips.ts; done: resume_hot_pre_enqueue_db_rt 14 off, 2 on; resume (not hot) 2 in both; 3 iterations agree"
+    },
+    {
+      "name": "sequential DB round trips of that resume's host report before the waiting request wakes",
+      "unit": "round trips",
+      "before": 6,
+      "after": 1,
+      "n": 3,
+      "where": "local",
+      "source": "same command: resume_hot_complete_db_rt 6 off (the ordinary completion), 1 on (the one-trip completion takes result.hotPause for a boot noted as a fast hot resume); resume_complete_db_rt 1 in both"
+    },
+    {
+      "name": "hot resume as an SDK times it (POST /resume wait running, then exec true), Dev bench org, hotPause 30 + resumeViaStart",
+      "unit": "ms p50",
+      "before": 142,
+      "n": 10,
+      "where": "dev",
+      "source": "PT_API=https://api-dev.platinum.dev PT_KEY_FILE=~/.config/pt-climb/dev.key node hp_http2.mjs pause 10 (create, POST /pause?wait_for_state=stopped, GET, POST /resume?wait_for_state=running, exec true, delete), 2026-12-26 13:47Z on main 6b8a67b52: all 10 hot_resume, POST /resume p50 91 ms + exec p50 50 ms; flag and org fields put back after"
+    },
+    {
+      "name": "control-plane time of a hot resume before its host is asked, prod us-east, against a resume that is not hot",
+      "unit": "ms p50",
+      "before": 191,
+      "n": 10,
+      "where": "prod",
+      "source": "node hp_http.mjs stop,pause 5 twice from a us-east client VM, bench-lab org, 2026-12-26 13:07-13:11Z, phases against the CP clock (/health ts) and host_commands created/picked/finished: hot resume (handed to /resume's own handler) 191 ms before the host, 61 after; a resume that is not hot (/start's path) 72 and 26"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.hot-resume-fast.int.test.ts: twin fixtures (off/on), same answers, commands, rows, billing clock, capacity, holds, audit; the window ending around the claim; a crash; the host gone; the pool; lock races; browsers; in-process callers",
+      "kind": "integration",
+      "command": "cd apps/api && echo src/api/sandboxes.hot-resume-fast.int.test.ts | TEST_DATABASE_TEMPLATE_URL=postgres://...:32953/platinum_test TEST_SLOT_DATABASE_URL=postgres://...:32953/platinum_test_w{slot} bash scripts/test-files.sh out 1: 15 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the fast path disabled (hotFast = false && ...) 6 of the then-10 tests fail (round trips 14 where <= 3 is wanted, no 1-trip report, the fast way's counters); with the old 100 ms retry the lock-race test fails (notPublished); with a plain dropStartClaim the room-back test fails (host 2/1024/4 where 1/512/2 is wanted)"
+    },
+    {
+      "id": "apps/api/src/hotResumeFast.test.ts: the setting (off by default, the org's boolean both ways), the hot boot hint (its own command only, forgotten on a fallback), one-trip eligibility, the client mark and the unbooked publication",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/hotResumeFast.test.ts: 4 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at the base hotResumeFastEnabled, bootHintIsHot and forgetBoot do not exist and oneTripCompletionEligible refuses every result.hotPause"
+    },
+    {
+      "id": "verify/giga/checks_hot_pause.py::lifecycle.hot_resume_fast",
+      "kind": "giga",
+      "command": "python3 -m unittest discover -s verify/giga -p test_hot_pause.py (35 pass: the check against a fake control plane, a hot resume and every field put back with one PATCH, what the org had put back, a resume that is not hot fails, a box not running after fails, an API without the setting skips with nothing changed). Live: the pre-prod gate on the lane.",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane whose resume answers without hot_resume the check fails (test_a_resume_that_is_not_hot_fails); at the base the check does not exist"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "9b9089e73dec385a173f14c18679582306b03baf",
+      "result": "pass",
+      "detail": "On this commit (base gh/main 6b8a67b52): tsc --noEmit exit 0 (bun 1.4.2); new int file 15 pass, new unit file 4 pass; 102 neighbouring int files (/start, /resume, hot pause, boot hints, one-trip completions, resident claim) 102/102 on a pristine postgres:16 template; 45 related unit files 45/45; verify/giga 240 modules pass (one browsers module flaky in parallel, passes alone); review round 1 BLOCK (claim-to-publication race) fixed, round 2 PASS",
+      "source": "commands in tests[] and metrics[], local runs in .worktrees/hot-resume-fast, 2026-12-26"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Dev resume p50 with the setting on",
+      "why": "Dev runs main; measured after this merges and deploys, with the same probe and the Dev bench org's hotResumeFast set for the run"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the gate runs on staging's head at release; the lane's operator key runs lifecycle.hot_resume_fast there"
+    }
+  ],
+  "rollback": "PATCH /internal/admin/org-overrides/ORG_ID {\"unset\":[\"hotResumeFast\"]} for that org, or flags.hot_resume_fast off: the next resume of a hot-paused box goes to /resume's own handler. Or revert this PR. No migration, no host change.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/5005",
+    "https://github.com/kortix-ai/platinum/pull/5003",
+    "https://github.com/kortix-ai/platinum/pull/4846",
+    "https://github.com/kortix-ai/platinum/pull/4972"
+  ]
+}

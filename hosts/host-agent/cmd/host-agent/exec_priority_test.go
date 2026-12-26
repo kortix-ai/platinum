@@ -306,7 +306,7 @@ func TestExecPriorityWiring(t *testing.T) {
 		t.Fatalf("main must sweep exec priority at start and on its ticker (found %d calls)", n)
 	}
 	if !strings.Contains(main, "ExecPriority bool `json:\"execPriority,omitempty\"`") ||
-		!strings.Contains(main, "p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine, p.OrgID)") {
+		!strings.Contains(main, "p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine, p.OrgID, p.OneTrip)") {
 		t.Fatal("the restore_clone payload's execPriority must reach restoreCloneOpts")
 	}
 }
