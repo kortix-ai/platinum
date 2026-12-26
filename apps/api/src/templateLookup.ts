@@ -66,8 +66,8 @@ export async function lookupGlobalReadyTemplate(name: string) {
 export async function lookupReadyGpuTemplate(orgId: string) {
   const [row] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
     .where(sqlExpr`state = 'ready' AND (org_id = ${orgId} OR org_id IS NULL)
-      AND (LOWER(name) IN (${GPU_TEMPLATE}, ${GPU_DRIVER_TEMPLATE}) OR (org_id IS NULL AND name ~ ${GPU_VERSION_NAME.source}))`)
-    .orderBy(sqlExpr`(LOWER(name) = ${GPU_DRIVER_TEMPLATE}), (org_id IS NULL), (name <> ${GPU_TEMPLATE_VERSION}), created_at DESC`)
+      AND (LOWER(name) IN (${GPU_TEMPLATE}, ${GPU_DRIVER_TEMPLATE}) OR (org_id IS NULL AND name ~* ${GPU_VERSION_NAME.source}))`)
+    .orderBy(sqlExpr`(LOWER(name) = ${GPU_DRIVER_TEMPLATE}), (org_id IS NULL), (LOWER(name) <> ${GPU_TEMPLATE_VERSION}), created_at DESC`)
     .limit(1);
   return row ?? null;
 }
@@ -169,8 +169,8 @@ async function lookupTemplateRow(key: string, auth: AuthCtx, freshCaps: boolean,
   // `cuda-pytorch` is the published version of it, unless the caller's org has a template of that very name.
   if (!row && k.toLowerCase() === GPU_TEMPLATE) {
     [row] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
-      .where(sqlExpr`org_id IS NULL AND name ~ ${GPU_VERSION_NAME.source} AND state IN ('ready', 'building')`)
-      .orderBy(sqlExpr`CASE state WHEN 'ready' THEN 0 ELSE 1 END, CASE WHEN name = ${GPU_TEMPLATE_VERSION} THEN 0 ELSE 1 END, created_at DESC`)
+      .where(sqlExpr`org_id IS NULL AND name ~* ${GPU_VERSION_NAME.source} AND state IN ('ready', 'building')`)
+      .orderBy(sqlExpr`CASE state WHEN 'ready' THEN 0 ELSE 1 END, CASE WHEN LOWER(name) = ${GPU_TEMPLATE_VERSION} THEN 0 ELSE 1 END, created_at DESC`)
       .limit(1);
   }
   if (freshCaps) {

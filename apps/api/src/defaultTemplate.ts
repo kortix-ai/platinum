@@ -19,6 +19,7 @@
 // `pt-base` is also accepted as an alias for the default when the caller names
 // it explicitly, because that is what every published example does.
 import { createHash } from 'node:crypto';
+import { GPU_TEMPLATE_NAME } from './gpuTemplate';
 
 export const DEFAULT_TEMPLATE_ALIAS = 'pt-base';
 
@@ -80,7 +81,13 @@ export function displayTemplateName(name: string | null | undefined, env: NodeJS
 const INLINE_SUFFIX = /^(?:g[1-9][0-9]*|[0-9a-f]{8}|g[1-9][0-9]*-[0-9a-f]{8})$/;
 
 /** What resolveOrgDefaultTemplate judges of a template row. */
-export type DefaultTemplateRow = { id: string; orgId: string | null; state: string };
+export type DefaultTemplateRow = { id: string; orgId: string | null; state: string; name?: string };
+
+/** `row` as the default of a create without GPUs: null for a GPU template, whichever setting names it. It is 20 GB of
+ *  driver and CUDA for nothing there, and larger than the small plans allow. */
+export function withoutGpuTemplate<T extends { name?: string }>(row: T | null | undefined): T | null {
+  return row && !GPU_TEMPLATE_NAME.test(row.name ?? '') ? row : null;
+}
 
 const ORG_DEFAULT_WARN_EVERY_MS = 60_000;
 const orgDefaultWarnedAt = new Map<string, number>();
@@ -93,18 +100,20 @@ const orgDefaultWarnedAt = new Map<string, number>();
  * or building. Anything else (no setting, a name that matches nothing, a dead
  * row) is null, and the create falls back to the environment's default exactly
  * as before: a typo or a deleted template never breaks the org's creates. Such
- * a miss is logged, at most once a minute per org.
+ * a miss is logged, at most once a minute per org. A GPU template is a default for
+ * creates with GPUs (`gpus`) only; for the others it is as if none were set.
  */
 export async function resolveOrgDefaultTemplate<T extends DefaultTemplateRow>(
   orgId: string,
   name: string | null,
   lookup: (key: string) => Promise<T | null | undefined>,
   now: () => number = Date.now,
+  gpus = false,
 ): Promise<T | null> {
   if (!name) return null;
   const row = await lookup(name);
   const visible = !!row && (row.orgId == null || row.orgId === orgId);
-  if (row && visible && (row.state === 'ready' || row.state === 'building')) return row;
+  if (row && visible && (row.state === 'ready' || row.state === 'building')) return gpus ? row : withoutGpuTemplate(row);
   const t = now();
   if (t - (orgDefaultWarnedAt.get(orgId) ?? -Infinity) >= ORG_DEFAULT_WARN_EVERY_MS) {
     orgDefaultWarnedAt.set(orgId, t);

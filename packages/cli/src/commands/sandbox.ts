@@ -37,6 +37,9 @@ async function readyTemplates(ctx: Ctx): Promise<any[]> {
   return rows.filter((t: any) => t.state === 'ready');
 }
 
+/** A template with the NVIDIA driver, by its name: GPU_TEMPLATE_NAME in apps/api/src/gpuTemplate.ts. */
+export const GPU_TEMPLATE_NAME = /^(cuda|cuda-pytorch|(own-)?cuda-pytorch-[0-9][0-9.]*-[0-9a-f]{8})$/i;
+
 // The template a create names when -t is absent: pt-base or another ready one,
 // else none (undefined), and the API builds its default image on that create.
 // With GPUs it names none: the API boots its template with the NVIDIA driver.
@@ -44,8 +47,8 @@ async function defaultTemplate(ctx: Ctx, given: string | undefined, gpus = 0): P
   if (given) return given;
   if (gpus > 0) return undefined;
   // Browsers on, the list also holds the images the browser service builds for itself.
-  // A GPU template (cuda, cuda-pytorch-...) is 20 GB of driver and CUDA for nothing without a GPU.
-  const ready = (await readyTemplates(ctx)).filter((t) => !/^(headful-)?browser-[0-9a-f]{8}-[0-9a-f]{8}$|^cuda(-pytorch(-[0-9][0-9.]*-[0-9a-f]{8})?)?$/.test(String(t.name)));
+  // A GPU template is 20 GB of driver and CUDA for nothing without a GPU.
+  const ready = (await readyTemplates(ctx)).filter((t) => !/^(headful-)?browser-[0-9a-f]{8}-[0-9a-f]{8}$$/.test(String(t.name)) && !GPU_TEMPLATE_NAME.test(String(t.name)));
   if (!ready.length) {
     note(ctx, paint.dim('no ready template yet: this first create builds the default one (a few minutes)'));
     return undefined;

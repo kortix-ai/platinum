@@ -17,6 +17,10 @@ export const GPU_TEMPLATE_VERSION = 'cuda-pytorch-2.16.0-9d7b363f';
 /** One built by hand from infra/templates/cuda: the driver alone. */
 export const GPU_DRIVER_TEMPLATE = 'cuda';
 
-/** The name of a published version of `cuda-pytorch`, and of any template known to hold the driver. Read by Postgres (`~`) too. */
-export const GPU_VERSION_NAME = /^cuda-pytorch-[0-9]+[0-9.]*-[0-9a-f]{8}$/;
-export const GPU_TEMPLATE_NAME = /^(cuda|cuda-pytorch|cuda-pytorch-[0-9]+[0-9.]*-[0-9a-f]{8})$/;
+/** The name of a published version of `cuda-pytorch`. */
+export const GPU_VERSION_NAME = /^cuda-pytorch-[0-9][0-9.]*-[0-9a-f]{8}$/i;
+/**
+ * The name of a template known to hold the driver, a trial of the publisher (`own-...`) included. In any case, as template
+ * names are looked up: SQL asks it with `~*` and its source. The CLI (commands/sandbox.ts) has a copy, which its test compares.
+ */
+export const GPU_TEMPLATE_NAME = /^(cuda|cuda-pytorch|(own-)?cuda-pytorch-[0-9][0-9.]*-[0-9a-f]{8})$/i;

@@ -7,6 +7,7 @@ import { dbTest, DB_READY, intPg } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeTemplate } from './test/factories';
 import { __setConfigValueForTest, K } from './config';
 import { flushAudit } from './audit';
+import { defaultImageHash } from './defaultTemplate';
 import { GPU_TEMPLATE, GPU_TEMPLATE_VERSION } from './gpuTemplate';
 import { __resetBucketsForTest } from './rateLimit';
 import { sandboxesRoute } from './api/sandboxes';
@@ -44,7 +45,7 @@ async function template(name: string, owner: string | null, state = 'ready', age
 const names = async (auth: Record<string, unknown>, query = '') => {
   const r = await app(auth).request(`/v1/templates${query}`);
   expect(r.status).toBe(200);
-  return ((await r.json()) as any[]).map((t) => t.name as string).filter((n) => n.includes('cuda'));
+  return ((await r.json()) as any[]).map((t) => t.name as string).filter((n) => /cuda/i.test(n));
 };
 /** The template a create booted, or its refusal's code. */
 const boots = async (orgId: string, body: Record<string, unknown>) => {
@@ -95,7 +96,10 @@ dbTest('a global GPU template is listed to an org with GPU access only; every ot
   await template('cuda-tools', null);
   await template('cuda', off);
   await template('cuda-mine', off);
-  expect((await names({ role: 'org', orgId: on })).sort()).toEqual(['barracuda', 'cuda', GPU_TEMPLATE_VERSION, 'cuda-tools']);
+  // A name is one name in any case, and a global trial is a GPU template too.
+  await template('CUDA-PyTorch', null);
+  await template(`own-${GPU_TEMPLATE_VERSION}`, null);
+  expect((await names({ role: 'org', orgId: on })).sort()).toEqual(['CUDA-PyTorch', 'barracuda', 'cuda', GPU_TEMPLATE_VERSION, 'cuda-tools', `own-${GPU_TEMPLATE_VERSION}`]);
   // Its own templates are never hidden, whatever they are called.
   expect((await names({ role: 'org', orgId: off })).sort()).toEqual(['barracuda', 'cuda', 'cuda-mine', 'cuda-tools']);
   expect(await names({ role: 'org', orgId: off }, `?name=${GPU_TEMPLATE_VERSION}`)).toEqual([]);
@@ -183,6 +187,42 @@ dbTest('the org\'s own default is booted with GPUs only when it is a GPU templat
   expect(await boots(cpu, { gpus: 1 })).toBe(pinned);
   expect(await boots(cpu, {})).toBe(team);
   expect(await boots(gpu, { gpus: 1 })).toBe(cuda);
+});
+
+dbTest('a create without GPUs never boots a GPU template by default, whichever setting names one', async () => {
+  for (const name of ['cuda', 'CUDA', GPU_TEMPLATE, GPU_TEMPLATE_VERSION, `own-${GPU_TEMPLATE_VERSION}`]) {
+    const a = await org(true, 't3', { defaultTemplate: name });
+    const gpu = await template(name, a), base = await template('pt-base', a);
+    for (const body of [{}, { gpus: 0 }, { template: 'pt-base' }]) expect([name, await boots(a, body)]).toEqual([name, base]);
+    // With GPUs it is the default, and naming it is the caller's choice with or without.
+    expect([name, await boots(a, { gpus: 1 })]).toEqual([name, gpu]);
+    expect([name, await boots(a, { template: name })]).toEqual([name, gpu]);
+    await removeTemplates();
+  }
+});
+
+dbTest('nor does it where the environment\'s default is a GPU template', async () => {
+  const before = process.env.PT_DEFAULT_TEMPLATE;
+  process.env.PT_DEFAULT_TEMPLATE = 'cuda';
+  try {
+    const a = await org(true), cuda = await template('cuda', a), base = await template('pt-base', a);
+    expect(await boots(a, { template: 'pt-base' })).toBe(base);
+    expect(await boots(a, { template: 'cuda' })).toBe(cuda);
+    // Naming none, the default image, built before.
+    const image = await template(`inline-${defaultImageHash()}`, a);
+    expect(await boots(a, {})).toBe(image);
+  } finally {
+    if (before === undefined) delete process.env.PT_DEFAULT_TEMPLATE; else process.env.PT_DEFAULT_TEMPLATE = before;
+  }
+});
+
+dbTest('a create with GPUs that gives no size gets the size of the GPU template', async () => {
+  const a = await org(true);
+  await template('pt-base', a);
+  await fullSize(await template(GPU_TEMPLATE_VERSION, null));
+  expect((await answer(a, { gpus: 1 })).status).toBe(201);
+  const [row] = await pg`SELECT cpu, ram_mb, disk_gb, gpus FROM sandboxes WHERE org_id = ${a}`;
+  expect({ ...row }).toEqual({ cpu: 4, ram_mb: 16384, disk_gb: 40, gpus: 1 });
 });
 
 dbTest('a plan too small for the GPU template is told so, not to ask for a smaller or a bigger sandbox', async () => {

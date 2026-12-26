@@ -55,7 +55,7 @@ import type { AuthCtx } from './auth';
 import { isCrossOrgActor } from './api/_helpers';
 import { browserRegionFor, orgDefaultTemplate, orgMayUseRegion } from './config';
 import { PT_REGION } from './cpRegion';
-import { defaultTemplateName, resolveOrgDefaultTemplate } from './defaultTemplate';
+import { defaultTemplateName, resolveOrgDefaultTemplate, withoutGpuTemplate } from './defaultTemplate';
 import { isPublicRegion, landingRegionFor, normalizeToPublicRegion } from './regions';
 import { lookupTemplate } from './templateLookup';
 import { imageCreateRegion } from './imageCreateRegion';
@@ -65,7 +65,7 @@ import type { PlacementCaller } from './vol/defaultRegion';
 /** How long GET /v1/me waits for the template reads before it answers without the fields. */
 export const CREATE_REGION_READ_MS = 500;
 
-type TemplateRow = { id: string; orgId: string | null; state: string; region?: string | null };
+type TemplateRow = { id: string; orgId: string | null; state: string; name?: string; region?: string | null };
 
 export interface CreateRegionDeps {
   /** The create's template lookup: own-org row first, then a global one; ready or building only. */
@@ -111,7 +111,7 @@ export async function sandboxCreateRegion(auth: AuthCtx, given: Partial<CreateRe
   const deps = { ...DEFAULTS, ...given };
   const lookup = (key: string) => deps.lookup(key, auth);
   const own = await resolveOrgDefaultTemplate(auth.orgId, orgDefaultTemplate(auth.orgId), lookup);
-  const row = own ?? await lookup(defaultTemplateName());
+  const row = own ?? withoutGpuTemplate(await lookup(defaultTemplateName()));
   const tpl = row && (row.state === 'ready' || row.state === 'building') ? row : null;
   const landing = landingRegionFor(normalizeToPublicRegion(tpl?.region ?? null), deps.cpRegion);
   return usable(auth.orgId, landing) ? landing : null;

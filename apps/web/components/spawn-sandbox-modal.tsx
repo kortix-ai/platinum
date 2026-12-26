@@ -137,8 +137,6 @@ function Modal({ title, subtitle, onClose, children, footer, wide, panel }: any)
 const DEFAULT_TPL = '__platinum_default__';
 const DEFAULT_SPEC = { cpu: 1, ramMb: 512, diskGb: 2 };   // defaultImageSpec() in apps/api
 const CELL_RUNNER = /(^|__)pt-celld$/;
-// The images with the NVIDIA driver (GPU_TEMPLATE_NAME in apps/api): offered, and preselected only with GPUs.
-const GPU_TEMPLATE = /^cuda(-pytorch(-[0-9][0-9.]*-[0-9a-f]{8})?)?$/;
 
 // Text fields and textareas are the components/ui Input/Textarea (36px). `fieldCls` is the matching look for the
 // PlatinumSelect triggers, which take a className instead.
@@ -180,7 +178,7 @@ export function SpawnSandboxModal({
   const initialTpl = (
     ready.find(t => t.name === 'kortix-computer') ??
     ready.find(t => t.name === 'pt-base') ??
-    ready.find(t => !GPU_TEMPLATE.test(t.name))
+    ready[0]
   )?.name ?? DEFAULT_TPL;
 
   const [name, setName] = useState('');
@@ -254,26 +252,14 @@ export function SpawnSandboxModal({
   const canArchive = rt?.capabilities?.snapshot !== false;   // archiving stores a snapshot
   const tplRegion  = ready.find(t => t.name === tpl)?.region;
 
-  // With GPUs the template is one with the driver, until the user picks one. None listed: none is named, and the API decides.
-  const gpuOn = gpuEnabled && canGpu && Number(gpus) > 0;
-  const autoTpl = !gpuOn ? initialTpl
-    : (ready.find(t => GPU_TEMPLATE.test(t.name) && t.name !== 'cuda') ?? ready.find(t => t.name === 'cuda'))?.name ?? DEFAULT_TPL;
-  const tplPicked = React.useRef(false);
-  useEffect(() => { if (!tplPicked.current) setTpl(autoTpl); }, [autoTpl]);
-  const pickTpl = (t: string) => { tplPicked.current = true; sized.current = {}; setTpl(t); };
-
-  // Snap CPU/RAM/disk to chosen template defaults whenever it changes, but for a size the user typed since picking one.
-  const sized = React.useRef<{ cpu?: boolean; ram?: boolean; disk?: boolean }>({});
+  // Snap CPU/RAM/disk to chosen template defaults whenever it changes.
   useEffect(() => {
-    const snap = (c: number, r: number, d: number) => {
-      if (!sized.current.cpu) setCpu(c);
-      if (!sized.current.ram) setRam(r);
-      if (!sized.current.disk) setDisk(d);
-    };
-    if (tpl === DEFAULT_TPL) { snap(DEFAULT_SPEC.cpu, DEFAULT_SPEC.ramMb, DEFAULT_SPEC.diskGb); return; }
+    if (tpl === DEFAULT_TPL) { setCpu(DEFAULT_SPEC.cpu); setRam(DEFAULT_SPEC.ramMb); setDisk(DEFAULT_SPEC.diskGb); return; }
     const t = ready.find(x => x.name === tpl);
     if (!t) return;
-    snap(t.defaultCpu ?? t.default_cpu ?? 1, t.defaultRamMb ?? t.default_ram_mb ?? 256, t.defaultDiskGb ?? t.default_disk_gb ?? 2);
+    setCpu (t.defaultCpu     ?? t.default_cpu      ?? 1);
+    setRam (t.defaultRamMb   ?? t.default_ram_mb   ?? 256);
+    setDisk(t.defaultDiskGb  ?? t.default_disk_gb  ?? 2);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tpl, ready.length]);
 
@@ -284,7 +270,7 @@ export function SpawnSandboxModal({
   // (disabled: busy || !tpl) so the click silently no-ops. Re-sync to a valid
   // default once templates load, without clobbering an explicit user pick.
   useEffect(() => {
-    if (tpl !== DEFAULT_TPL && !ready.some(t => t.name === tpl)) setTpl(autoTpl);
+    if (tpl !== DEFAULT_TPL && !ready.some(t => t.name === tpl)) setTpl(initialTpl);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready.length]);
 
@@ -442,9 +428,7 @@ export function SpawnSandboxModal({
         // Optional display name — omit when blank so the API leaves it unset
         // (the id is shown instead). Trimmed; the API re-validates + dedupes.
         ...(name.trim() ? { name: name.trim() } : {}),
-        // GPUs and no template named: the API's GPU template brings its own size, so only what the user typed is sent.
-        ...(managed ? {} : Object.fromEntries(([['cpu', cpu, sized.current.cpu], ['ram_mb', ram, sized.current.ram], ['disk_gb', disk, sized.current.disk]] as const)
-          .filter(([, , typed]) => typed || !(gpuOn && tpl === DEFAULT_TPL)).map(([k, v]) => [k, Number(v)]))),
+        ...(managed ? {} : { cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk) }),
         auto_stop_minutes: Number(autoStopMin)    || 0,
         auto_archive_days: canArchive ? Number(autoArchiveDay) || 0 : 0,
         auto_delete_days:  Number(autoDeleteDay)  || 0,
@@ -457,7 +441,7 @@ export function SpawnSandboxModal({
         // unambiguous and the server can compose the credential routes onto it.
         ...((secretSel.length || !openEgress) ? { allow_internet_access: openEgress } : {}),
         ...(!managed && residential ? { network: { residential_proxy: resiCountry.trim() ? { country: resiCountry.trim().toLowerCase() } : true } } : {}),
-        ...(gpuOn ? { gpus: Number(gpus) } : {}),
+        ...(gpuEnabled && canGpu && Number(gpus) > 0 ? { gpus: Number(gpus) } : {}),
         ...(env      ? { env } : {}),
         ...(metadata ? { metadata } : {}),
       };
@@ -567,7 +551,7 @@ export function SpawnSandboxModal({
         h('span', { className: labelCls }, 'Template'),
         h(PlatinumSelect, {
           value: tpl,
-          onChange: (e: any) => pickTpl(e.target.value),
+          onChange: (e: any) => setTpl(e.target.value),
           className: fieldCls,
         },
           h('option', { key: DEFAULT_TPL, value: DEFAULT_TPL }, 'Platinum default image'),
@@ -576,7 +560,7 @@ export function SpawnSandboxModal({
           ...ready.map(t => h('option', { key: t.id, value: t.name }, t.name)),
         ),
         tpl === DEFAULT_TPL
-          ? h('span', { className: hintCls }, gpuOn ? 'With GPUs: the template with the NVIDIA driver, at its size unless you type another.' : 'A general-purpose Linux image. Build your own in Templates.')
+          ? h('span', { className: hintCls }, 'A general-purpose Linux image. Build your own in Templates.')
           : tplRegion && h('span', { className: hintCls }, `Runs in ${tplRegion}, the template’s region.`),
       ),
 
@@ -610,21 +594,21 @@ export function SpawnSandboxModal({
           h('span', { className: labelCls }, 'CPU · cores'),
           h(NumberField, {
             min: 1, max: Number(gpus) > 0 ? 64 : 16, value: cpu,
-            onChange: (e: any) => { sized.current.cpu = true; setCpu(e.target.value); },
+            onChange: (e: any) => setCpu(e.target.value),
           }),
         ),
         h('label', { className: 'flex flex-col gap-1' },
           h('span', { className: labelCls }, 'RAM · MiB'),
           h(NumberField, {
             min: 64, max: Number(gpus) > 0 ? 262144 : 32768, step: 256, value: ram,
-            onChange: (e: any) => { sized.current.ram = true; setRam(e.target.value); },
+            onChange: (e: any) => setRam(e.target.value),
           }),
         ),
         h('label', { className: 'flex flex-col gap-1' },
           h('span', { className: labelCls }, 'Disk · GiB'),
           h(NumberField, {
             min: 1, max: 100, value: disk,
-            onChange: (e: any) => { sized.current.disk = true; setDisk(e.target.value); },
+            onChange: (e: any) => setDisk(e.target.value),
           }),
         ),
         gpuEnabled && canGpu && h('label', { className: 'flex flex-col gap-1' },

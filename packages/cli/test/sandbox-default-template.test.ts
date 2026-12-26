@@ -3,6 +3,8 @@
 // create, instead of refusing before it asks.
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { join } from 'node:path';
+import { GPU_TEMPLATE_NAME as API_GPU_TEMPLATE_NAME } from '../../../apps/api/src/gpuTemplate';
+import { GPU_TEMPLATE_NAME } from '../src/commands/sandbox';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
 const SBX = 'sbx_01JQXY7Z8Q0000000000000000';
@@ -70,7 +72,8 @@ describe('pt sandbox create, no -t', () => {
   });
 
   test('without GPUs a GPU template is never the default', async () => {
-    templates = [{ id: 'tpl_1', name: 'cuda-pytorch-2.16.0-9d7b363f', state: 'ready' }, { id: 'tpl_2', name: 'cuda', state: 'ready' }];
+    templates = [{ id: 'tpl_1', name: 'cuda-pytorch-2.16.0-9d7b363f', state: 'ready' }, { id: 'tpl_2', name: 'CUDA', state: 'ready' },
+      { id: 'tpl_4', name: 'own-cuda-pytorch-2.16.0-9d7b363f', state: 'ready' }];
     for (const args of [[], ['--gpus', '0']]) {
       creates = [];
       await pt(['sandbox', 'create', '--no-wait', ...args]);
@@ -80,6 +83,10 @@ describe('pt sandbox create, no -t', () => {
     creates = [];
     await pt(['sandbox', 'create', '--no-wait']);
     expect(creates[0].template).toBe('barracuda');
+  });
+
+  test('the CLI knows the GPU templates the API knows', () => {
+    expect(String(GPU_TEMPLATE_NAME)).toBe(String(API_GPU_TEMPLATE_NAME));
   });
 
   test('with GPUs it names none, so the API boots its GPU template; -t still wins', async () => {

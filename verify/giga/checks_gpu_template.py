@@ -8,7 +8,7 @@ import re
 
 from core import Fail, check
 
-GPU_TEMPLATE = re.compile(r"cuda(-pytorch(-[0-9][0-9.]*-[0-9a-f]{8})?)?")  # GPU_TEMPLATE_NAME in apps/api/src/gpuTemplate.ts
+GPU_TEMPLATE = re.compile(r"cuda|cuda-pytorch|(own-)?cuda-pytorch-[0-9][0-9.]*-[0-9a-f]{8}", re.I)  # GPU_TEMPLATE_NAME in apps/api/src/gpuTemplate.ts
 
 # Metadata only for the modules: they load where a GPU is attached.
 PROBE = r"""
