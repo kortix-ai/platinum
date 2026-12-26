@@ -12,7 +12,7 @@ awk '/^carry_keys\(\) \{/{p=1} p{print} p&&/^EDGE_CARRY=/{exit}' scripts/host-in
 sed -e "s|/etc/platinum/host.env|$W/host.env|g" -e "s|/etc/platinum/edge-proxy.env|$W/edge-proxy.env|g" "$W/block.sh" > "$W/run.sh"
 printf 'echo "HOST<<$HOST_CARRY>>"\necho "EDGE<<$EDGE_CARRY>>"\n' >> "$W/run.sh"
 run() { env -u PT_BUILD_USERNS -u PT_BUILD_ROOTLESS -u PT_CH_PRIVDROP -u PT_CH_UID -u PT_CH_UID_PER_VM -u PT_VM_NET_MBPS -u PT_VM_DISK_MBPS -u PT_VM_DISK_IOPS -u EDGE_PEER_GATE -u EDGE_TRUSTED_PEERS \
-  -u PT_GUEST_RAM_THP -u PT_GUEST_CMDLINE_EXTRA -u PT_TEMPLATE_COMPACTION -u PT_RESUME_SYNC_WARM_HOT -u PT_RESUME_READAHEAD_AFTER_READY -u PT_RESTORE_PRELAUNCH -u PT_CH_PREFAULT_THREADS -u PT_CH_ZERO_PUNCH -u PT_CH_FLUSH_DATASYNC -u PT_CH_RESTORE_MMAP -u PT_FLEET_PROFILE \
+  -u PT_GUEST_RAM_THP -u PT_GUEST_CMDLINE_EXTRA -u PT_TEMPLATE_COMPACTION -u PT_RESUME_SYNC_WARM_HOT -u PT_RESUME_READAHEAD_AFTER_READY -u PT_RESTORE_PRELAUNCH -u PT_SCOPE_BUS_PREWARM -u PT_CH_PREFAULT_THREADS -u PT_CH_ZERO_PUNCH -u PT_CH_FLUSH_DATASYNC -u PT_CH_RESTORE_MMAP -u PT_FLEET_PROFILE \
   "$@" bash -euo pipefail "$W/run.sh"; }
 # The carry rules on their own, without the fleet profile filling the gaps (cases 2-4).
 run0() { run PT_FLEET_PROFILE=0 "$@"; }
@@ -73,6 +73,12 @@ grep -qF 'PT_RESTORE_PRELAUNCH' <<<"$out" && fail "the restore prelaunch is not 
 printf 'ADMIN_TOKEN=t\nPT_RESTORE_PRELAUNCH=1\n' > "$W/host.env"
 out=$(run0)
 grep -qxF 'HOST<<PT_RESTORE_PRELAUNCH=1>>' <<<"$out" && pass "a reinstall keeps a host's PT_RESTORE_PRELAUNCH" || fail "PT_RESTORE_PRELAUNCH lost on reinstall: $out"
+rm -f "$W/host.env"
+out=$(run)
+grep -qF 'PT_SCOPE_BUS_PREWARM' <<<"$out" && fail "the scope bus prewarm is not in the fleet profile (off by default, on per host)" || pass "the scope bus prewarm stays off on a new host"
+printf 'ADMIN_TOKEN=t\nPT_SCOPE_BUS_PREWARM=1\n' > "$W/host.env"
+out=$(run0)
+grep -qxF 'HOST<<PT_SCOPE_BUS_PREWARM=1>>' <<<"$out" && pass "a reinstall keeps a host's PT_SCOPE_BUS_PREWARM" || fail "PT_SCOPE_BUS_PREWARM lost on reinstall: $out"
 rm -f "$W/host.env"
 out=$(run)
 grep -qF 'PT_CH_PREFAULT_THREADS' <<<"$out" && fail "the prefault threads are not in the fleet profile (off by default, on per host)" || pass "the prefault threads stay off on a new host"
