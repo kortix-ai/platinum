@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-usage-card",
+  "pr": 5065,
+  "commit": "9f1de8860e99e14b8c4d23110cf08eb13208c9e5",
+  "claim": "Billing names what GPUs cost and which sandboxes used them: 3 of 3 GPU sandboxes carry model and hours, where the table named 0.",
+  "metrics": [
+    {
+      "name": "GPU sandboxes whose model and GPU hours the usage table names",
+      "unit": "sandboxes",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "a browser on the Usage page, in one build of the four GPU dashboard branches, against a local stand-in API with 3 GPU and 3 CPU sandboxes; the table on the parent commit has no GPU column"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_gpu.py::web.dashboard_gpu",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match web.dashboard_gpu",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run on the released dashboard, which lacks this change: /dashboard ships no styles for GPU column of the Sandboxes list, GPU limit of the Organization page, GPU card of the Usage page"
+    },
+    {
+      "id": "apps/web/test/gpu-usage.test.mjs",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/gpu-usage.test.mjs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "4 of 5 fail, among them: the card leads with the GPU cost, its hours and the GPUs in use"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "9f1de8860e99e14b8c4d23110cf08eb13208c9e5",
+      "result": "pass",
+      "detail": "web.dashboard_gpu passed on a production build of this commit. One build of the four GPU dashboard branches was also read in a browser with sample data: an organization with GPUs (dark and light), and in dark one at its limit, one without prices, an older API and one without GPU access.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a live usage answer with GPU hours and GPU cost",
+      "why": "that API is not on main yet; until then the page counts hours from gpu_seconds and says the price is not set"
+    },
+    {
+      "what": "a real GPU sandbox in the dashboard",
+      "why": "GPUs are off on Dev, so the data was a local stand-in"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. Nothing is stored and no setting was added."
+}
