@@ -37,7 +37,8 @@ beforeAll(() => {
     const d = { id: 'dpl_1', seq: 4, status: 'queued' }, ran = sentCmd ? { release_cmd_may_have_run: true } : {};
     if (broken.includes(`${req.method} ${u.pathname}`)) return Response.json({ error: 'it broke' }, { status: 400 });
     if (u.pathname === '/v1/apps' && req.method === 'GET') return Response.json(mine);
-    if (old && u.pathname.includes('/alerts')) return Response.json({ error: 'not found', code: 'not_found' }, { status: 404 });
+    if (old && u.pathname.includes('/alerts')) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
+    if (u.pathname.endsWith('/alerts/app_dwon')) return Response.json({ error: 'no such alert; there are app_down, error_rate', code: 'not_found' }, { status: 404 });
     if (u.pathname.endsWith('/alerts')) return Response.json({ alerts: ALERTS, events: [{ id: 'ale_2', kind: 'app_down', fired_at: '2026-12-27T08:05:00.123Z' }, { id: 'ale_1', kind: 'app_down', fired_at: '2026-12-20T08:05:00Z' }], channels: { email: true, webhook: true } });
     if (u.pathname.includes('/alerts/')) return Response.json({ ...ALERTS.find((a) => u.pathname.endsWith(a.kind)), ...body });
     if (u.pathname.endsWith('/domains') && req.method === 'POST' && body?.hostname === 'full.dev') return Response.json({ error: 'an app can have at most 10 custom domains', code: 'domain_limit_exceeded', max: 10 }, { status: 429 });
@@ -269,6 +270,8 @@ describe('pt app', () => {
       expect([flags, bad.code, bad.err.includes(says)]).toEqual([flags, 1, true]);
     }
     expect(calls.filter((c) => c.method === 'PUT')).toEqual([]);
+    const typo = await pt('alert', 'set', 'app_1', 'app_dwon', '--on');
+    expect([typo.code, typo.err.includes('no such alert; there are app_down, error_rate')]).toEqual([1, true]);
     old = true;
     for (const args of [['ls', 'app_1'], ['set', 'app_1', 'app_down', '--on'], ['reset', 'app_1', 'app_down']]) {
       const r = await pt('alert', ...args);

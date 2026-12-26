@@ -577,8 +577,8 @@ const ALERT_COLS: Column[] = [
 ];
 const ALERT_KIND = { kind: { type: 'positional', required: true, description: 'Which one, from `pt app alert ls`, e.g. app_down' } } as const;
 const alertPath = (args: { id?: string; kind?: string }): string => `/v1/apps/${args.id}/alerts/${resourceIdSegment(String(args.kind).replaceAll('-', '_'), 'alert kind')}`;
-/** An address it does not know gets this code; an app or an alert that is not there says so in words of its own. */
-const orNoAlerts = (e: any): never => { throw e?.status === 404 && e.body?.code === 'not_found' ? new CliError('this server has no alerts for apps yet', 'update the server') : e; };
+/** Only an address the server does not know is "no such route"; an app or an alert that is not there has its own words. */
+const orNoAlerts = (e: any): never => { throw e?.status === 404 && e.body?.error === 'no such route' ? new CliError('this server has no alerts for apps yet', 'update the server') : e; };
 const onOff = (flag: string, v: unknown): boolean | undefined => {
   if (v === undefined || v === 'on' || v === 'off') return v === undefined ? undefined : v === 'on';
   throw new CliError(`${flag} is on or off`);
