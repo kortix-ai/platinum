@@ -1353,7 +1353,9 @@ func main() {
 	// successfully claimed by CH (rootfs flock, bridge cap, OOM, …). Without
 	// this they leak indefinitely and eventually saturate the 1024-port
 	// bridge cap → every new spawn fails with RTNETLINK Exchange full.
-	// Boot-time + every 5 min.
+	// Boot-time + every 5 min. First the TAPs a previous agent held back for a
+	// burst and never tore down (teardown_yield.go), whatever their age.
+	recoverHeldTeardowns()
 	sweepOrphanTaps()
 	go func() {
 		defer guard("sweepOrphanTaps")
@@ -1571,6 +1573,8 @@ func main() {
 	// next agent adopts the paused VMs.
 	hotSpillAllIfSystemStopping()
 	drainInFlightCommands(inflightDrainTimeout)
+	// Deleted VMs' TAPs and addresses a burst held back (teardown_yield.go).
+	flushDeferredTeardowns("shutdown", 15*time.Second)
 }
 
 // ───────────────────────── Control plane RPC ─────────────────────────
@@ -1783,6 +1787,9 @@ func register() (string, error) {
 			// RAM sandbox at the RAM it asked for only on a host that says so,
 			// and drops the key at every register, as cpuBurstV.
 			"diskCloneRamV": diskCloneRamWireVersion,
+			// Builds of apps that have no Dockerfile (build_railpack.go). Dropped by
+			// the control plane at every register, as cpuBurstV.
+			"railpackV": railpackCapability(),
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -3515,7 +3522,15 @@ func handle(ctx context.Context, c hostCommand) {
 		vmsMu.Unlock()
 		volFinalCommit(p.SandboxID, volGuestAlive)
 		volHoldForTeardown(p.SandboxID)
-		stopVM(p.SandboxID)
+		// PT_TEARDOWN_YIELD=1 (teardown_yield.go): while VMs are coming up on
+		// this host, the TAP, the address and the jail's bytes wait for them.
+		yield, yieldWhy := teardownYieldDecide()
+		vmT := planDeleteTeardown(p.SandboxID, yield)
+		func() {
+			// stopVM takes the plan; this forgets it whatever stopVM did.
+			defer dropDeleteTeardownPlan(p.SandboxID)
+			stopVM(p.SandboxID)
+		}()
 		clearVMCPUMax(p.SandboxID) // its burst record (cpu_burst.go) goes with it
 		if unflushed := volCloseAll(p.SandboxID, true); len(unflushed) > 0 {
 			result = map[string]any{"volUnflushed": unflushed}
@@ -3546,7 +3561,16 @@ func handle(ctx context.Context, c hostCommand) {
 		//             -> this line removes vms/<id>/ underneath the running clone
 		//   12:29:17  the live clone reads vms/<id>/snap/config.json -> gone
 		//
+		tFiles := time.Now()
 		if p.SandboxID != "" && !strings.ContainsAny(p.SandboxID, "/\\") {
+			if yield {
+				// The jail leaves vms/ by a rename; jailTrashLoop deletes it when
+				// the VMs coming up are done (awaitTeardownTurn). A jail that
+				// could not move is removed below as before.
+				if err := trashDeletedJail(p.SandboxID, filepath.Join(dataRoot, "vms", p.SandboxID)); err != nil {
+					log.Printf("[host-agent] sandbox.delete %s: trash vms/: %v", p.SandboxID, err)
+				}
+			}
 			if err := removeSandboxLocalArtifacts(p.SandboxID); err != nil {
 				errMsg = fmt.Sprintf("sandbox.delete deferred: %v", err)
 				break
@@ -3557,6 +3581,15 @@ func handle(ctx context.Context, c hostCommand) {
 				errMsg = fmt.Sprintf("sandbox.delete deferred: %v", err)
 				break
 			}
+		}
+		if vmT.tracked {
+			net := "inline"
+			if vmT.deferred {
+				net = "deferred"
+			}
+			log.Printf("[perf] %s teardown total=%dms kill=%dms net=%dms(%s) files=%dms yield=%s",
+				p.SandboxID, time.Since(vmT.start).Milliseconds(), vmT.kill.Milliseconds(), vmT.net.Milliseconds(), net,
+				(vmT.files + time.Since(tFiles)).Milliseconds(), yieldWhy)
 		}
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}
 
@@ -5570,8 +5603,11 @@ func handle(ctx context.Context, c hostCommand) {
 			RootfsPath   string `json:"rootfsPath"`
 			CacheScope   string `json:"cacheScope"` // the org's RUN --mount=type=cache dir (build_cache.go)
 			// The build's variables and their fingerprint (build_env.go).
-			BuildEnv    map[string]string `json:"buildEnv"`
-			BuildEnvKey string            `json:"buildEnvKey"`
+			BuildEnv     map[string]string `json:"buildEnv"`
+			BuildEnvKey  string            `json:"buildEnvKey"`
+			BuildSecrets []string          `json:"buildSecrets"` // the names marked secret
+			// "railpack" for an app that names no Dockerfile (build_railpack.go).
+			Builder string `json:"builder"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if s3Client == nil {
@@ -5579,23 +5615,20 @@ func handle(ctx context.Context, c hostCommand) {
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
 			break
 		}
-		res, err := buildTemplateFromContext(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, buildEnv{p.BuildEnv, p.BuildEnvKey}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		railpack, done, err := startBuilder(ctx, p.TemplateID, p.Builder)
+		defer done()
+		var logs string
+		if err == nil {
+			logs, err = buildTemplateFromContext(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		}
+		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
+		if err == nil {
+			built, err = finishBuild(ctx, railpack, p.TemplateID, p.RootfsPath, logs)
+		}
 		if err != nil {
 			errMsg = err.Error()
-			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
-		} else if proceed, failReason, logs := gateBuildOnBootTest(p.TemplateID, p.RootfsPath, res); !proceed {
-			// Built but doesn't boot → fail the build so the CP never marks it ready
-			// and never serves it to a spawn. Do NOT chunk-upload a broken rootfs.
-			errMsg = failReason
-			result = map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
-		} else {
-			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": logs}
-			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
-				for k, v := range extra {
-					result.(map[string]any)[k] = v
-				}
-			}
 		}
+		result = built
 		stampBuildActive(result, p.TemplateID)
 
 	case "template.build_from_git":
@@ -5617,21 +5650,22 @@ func handle(ctx context.Context, c hostCommand) {
 			RootfsPath   string `json:"rootfsPath"`
 			CacheScope   string `json:"cacheScope"` // the org's RUN --mount=type=cache dir (build_cache.go)
 			// The build's variables and their fingerprint (build_env.go).
-			BuildEnv    map[string]string `json:"buildEnv"`
-			BuildEnvKey string            `json:"buildEnvKey"`
-			// "railpack" for an app in the trial (build_railpack.go).
+			BuildEnv     map[string]string `json:"buildEnv"`
+			BuildEnvKey  string            `json:"buildEnvKey"`
+			BuildSecrets []string          `json:"buildSecrets"` // the names marked secret
+			// "railpack" for an app that names no Dockerfile (build_railpack.go).
 			Builder string `json:"builder"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		railpack, done, err := startGitBuilder(ctx, p.TemplateID, p.Builder)
+		railpack, done, err := startBuilder(ctx, p.TemplateID, p.Builder)
 		defer done()
 		var logs string
 		if err == nil {
-			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, p.Token, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, p.Token, railpack, buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 		}
 		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
 		if err == nil {
-			built, err = finishGitBuild(ctx, railpack, p.TemplateID, p.RootfsPath, logs)
+			built, err = finishBuild(ctx, railpack, p.TemplateID, p.RootfsPath, logs)
 		}
 		if err != nil {
 			errMsg = err.Error()
@@ -8024,7 +8058,15 @@ func untrackVM(sandboxID string) {
 //
 // Map deletion happens BEFORE the kill so a concurrent op can't find the
 // half-destroyed entry and try to act on it.
+//
+// sandbox.delete plans its call (planDeleteTeardown, teardown_yield.go): the
+// plan records what the teardown spent and, under PT_TEARDOWN_YIELD while VMs
+// are coming up, sends the TAP's teardown and the address's release to the
+// deferred queue once the hypervisor is reaped and moves the jail out of vms/
+// by a rename into vms-trash.
 func teardownVM(sandboxID string, keepDisk bool) {
+	t := takeDeleteTeardownPlan(sandboxID, keepDisk)
+	deferNet := t.deferNet
 	// Credentials go first, unconditionally and before the early return: a
 	// sandbox that is no longer in vms[] is a sandbox nothing on this host is
 	// entitled to hold a credential for, and the "not in the map" path is
@@ -8043,6 +8085,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	if !ok {
 		return
 	}
+	t.tracked = true
 	// A tracked child's TAP goes while the kernel tears the killed VM down.
 	// That teardown (unmapping guest RAM, destroying the KVM VM) took 124-270
 	// ms after SIGTERM on prod, and the TAP's ip/nft work (~230 ms) used to
@@ -8052,7 +8095,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	// cannot cut off a running guest. A recovery-rebuilt entry (cmd == nil)
 	// has no such proof and keeps the old order below.
 	var tapGone chan struct{}
-	if v.tapName != "" && v.cmd != nil && v.cmd.Process != nil {
+	if v.tapName != "" && v.cmd != nil && v.cmd.Process != nil && !deferNet {
 		tapGone = make(chan struct{})
 		go func() {
 			defer close(tapGone)
@@ -8064,11 +8107,14 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	if teardownIdleWeightOn() {
 		endExecPriority(sandboxID, "teardown")
 	}
+	tKill := time.Now()
 	survivors := killCHAndWait(v.cmd, v.jailDir)
+	t.kill = time.Since(tKill)
 	if len(survivors) == 0 {
 		chUIDJailReleased(sandboxID) // ch_pervm_uid.go: a per-VM uid's jail is root's again
 	}
 	chUIDKick() // ch_pervm_uid.go: the uid itself goes back once nothing runs as it
+	tNet := time.Now()
 	if tapGone != nil {
 		<-tapGone
 	}
@@ -8084,6 +8130,25 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		// of it. Hold the address and report; a later teardown, or the next agent
 		// start, reclaims it once the process is actually dead.
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "teardown")
+		t.net = time.Since(tNet)
+		return
+	}
+	if deferNet {
+		// The TAP is dead (its hypervisor is reaped) and stays on the bridge with
+		// its bindings until the queue runs it; its address stays out of the pool
+		// until then. Nothing here is "stopped": keepDisk is false.
+		if v.tapName != "" || guestIPIndex(v.ip) >= 0 {
+			deferTeardown(sandboxID, v.tapName, v.ip)
+			t.deferred = true
+		}
+		t.net = time.Since(tNet)
+		tFiles := time.Now()
+		if err := trashDeletedJail(sandboxID, v.jailDir); err != nil {
+			log.Printf("[host-agent] sandbox %s: jail %s not removed: %v", sandboxID, v.jailDir, err)
+		}
+		t.files = time.Since(tFiles)
+		releaseStoppedIPHold(sandboxID) // an earlier stop's claim lived in this jail
+		log.Printf("[host-agent] sandbox %s stopped (deferred ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
 		return
 	}
 	if v.tapName != "" && tapGone == nil {
@@ -8095,12 +8160,15 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		// it. See settleStoppedIP.
 		settleStoppedIP(sandboxID, v.jailDir, v.ip, keepDisk)
 	}
+	t.net = time.Since(tNet)
 	if keepDisk {
 		// jailDir kept on disk so resume can find rootfs + stop-snap.
 		log.Printf("[host-agent] sandbox %s paused (kept disk, ip=%s held for its resume, tap=%s)", sandboxID, v.ip, v.tapName)
 		return
 	}
+	tFiles := time.Now()
 	_ = os.RemoveAll(v.jailDir)
+	t.files = time.Since(tFiles)
 	releaseStoppedIPHold(sandboxID) // an earlier stop's claim lived in this jail
 	log.Printf("[host-agent] sandbox %s stopped (released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
 }

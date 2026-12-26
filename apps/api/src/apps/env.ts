@@ -97,6 +97,10 @@ export function decryptEnv(env: StoredEnv): Record<string, string> {
     [k, 'secret' in v ? decrypt(v.secret) : v.value]));
 }
 
+/** The names of the variables marked secret. */
+export const secretNames = (env: StoredEnv): string[] =>
+  Object.entries(normalized(env)).flatMap(([k, v]) => ('secret' in v ? [k] : []));
+
 /**
  * The secret values of `envs`, for redact.ts. Throws when one cannot be
  * decrypted: what may print it must then not be shown, as it could not be found.

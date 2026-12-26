@@ -172,8 +172,10 @@ export interface AppDeploymentWithApp extends AppDeployment {
 export interface AppDetail extends AppInfo {
   deployments?: AppDeployment[];
   /** The webhook a git host signs pushes with. `secret` is null for a key that may
-   *  not change apps, or not mount this app's volumes. */
-  git_webhook?: { path: string; secret: string | null; content_type: string; events: string[] };
+   *  not change apps, or not mount this app's volumes. `via_github_app`: the connected
+   *  GitHub App is set up to send the pushes, so this one should not be needed. GitHub does not
+   *  say whether they arrive: the App's webhook can be off. */
+  git_webhook?: { path: string; secret: string | null; content_type: string; events: string[]; via_github_app?: boolean };
 }
 
 /** `apps.create()` / `apps.update()`'s answer: the app, and the release it queued if any. */

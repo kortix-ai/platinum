@@ -14,7 +14,7 @@ import type { AppSource, DeployCommit } from './schema';
 
 /** The source cannot be resolved: the caller's to fix (4xx) or the git host's (502). */
 export class GitSourceError extends Error {
-  constructor(public status: 400 | 502, public code: 'repo_not_found' | 'ref_not_found' | 'git_unreachable', message: string) { super(message); }
+  constructor(public status: 400 | 502, public code: 'repo_not_found' | 'ref_not_found' | 'git_unreachable' | 'push_not_found', message: string) { super(message); }
 }
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -122,11 +122,12 @@ export async function readRef(repo: string, ref: string | undefined, token?: str
   throw new GitSourceError(400, 'ref_not_found', first ? 'the repository is empty' : `the repository has no branch or tag named ${ref}`);
 }
 
-/** The commit a deploy of `source` builds; null for a source that is not git. */
-export async function resolveCommit(orgId: string, source: AppSource): Promise<DeployCommit | null> {
+/** The commit a deploy of `source` builds; null for a source that is not git. `known`: one whose message and author need not be asked for. */
+export async function resolveCommit(orgId: string, source: AppSource, known?: DeployCommit | null): Promise<DeployCommit | null> {
   if (source.kind !== 'git') return null;
   const token = await sourceToken(orgId, source);
   const at = source.ref && SHA.test(source.ref) ? { sha: source.ref, branch: null } : await readRef(source.repo, source.ref, token);
+  if (known?.sha === at.sha) return known;
   return { ...at, ...await describe(source.repo, at.sha, token) };
 }
 

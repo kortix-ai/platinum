@@ -291,6 +291,15 @@ export async function queueEdited(x: Acting, by: AuthCtx, createdBy: string | nu
     : x.queue({ by, trigger: 'manual', createdBy, commit: await x.commitOf(x.app.source) });
 }
 
+/**
+ * Whether the app's newest release is this commit with everything the app says now, and is on its way or serving:
+ * another would build and boot the same again. One that failed or was cancelled is no reason not to try again.
+ */
+export async function alreadyShips(x: Acting, commit: DeployCommit): Promise<boolean> {
+  const last = await newestRelease(x.app.id, x.tx);
+  return last?.commit?.sha === commit.sha && ['live', ...PENDING].includes(last.status) && !editedSince(last, x.app);
+}
+
 /** Queue what an edit made of the app, unless its newest release is that already; null = nothing to ship, or not yet. */
 export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<DeploymentRow | null> {
   const last = await newestRelease(x.app.id, x.tx);
@@ -446,7 +455,7 @@ export async function liveRelease(a: AppRow, ex: Tx | typeof db = db): Promise<D
   const [d] = await ex.select().from(appDeployments).where(eq(appDeployments.id, a.currentDeploymentId)).limit(1);
   return d ?? null;
 }
-async function newestRelease(appId: string, ex: Tx | typeof db, only?: SQL): Promise<DeploymentRow | null> {
+export async function newestRelease(appId: string, ex: Tx | typeof db, only?: SQL): Promise<DeploymentRow | null> {
   const [d] = await ex.select().from(appDeployments).where(and(eq(appDeployments.appId, appId), only)).orderBy(desc(appDeployments.seq)).limit(1);
   return d ?? null;
 }

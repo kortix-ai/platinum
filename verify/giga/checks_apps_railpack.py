@@ -1,14 +1,20 @@
-"""Which builder an app with no Dockerfile gets: nixpacks, or Railpack for an app its operator enrolled in the trial.
+"""An app that has no Dockerfile is built by Railpack, from a repository and from an uploaded folder.
 
-Enrolment is the control plane's PT_RAILPACK_TRIAL_APPS, a list of app ids. No API sets it, so a check cannot enrol
-an app it makes. apps.railpack_not_enrolled runs wherever Apps can be turned on. apps.railpack_enrolled needs an app
-of this org that is in the list, named by meta.railpack_app, and Skips on a target that names none. It changes that
-app's source, so it takes only one made for it: its slug starts with giga-railpack.
+A host builds with Railpack when its agent says so (metadata.railpackV, host-agent build_railpack.go), and until every
+host is rolled the control plane picks one that does. On a target where none does (not rolled, or not set up for rootless
+builds behind the build egress guard) there is no Railpack to check, and these Skip saying so. They never read a
+missing builder off a failed deploy: where a host has it, an app built any other way fails the check.
 """
 import os
 import re
+import secrets
+import tempfile
+import time
+from pathlib import Path
 
-from checks_apps import DEPLOY_S, _until, apps_on
+from checks_agents import _operator_key
+from checks_apps import DEPLOY_S, _folder, _named, _pt, _until, apps_on
+from checks_cli_volume_labels import _cli
 from core import Fail, Skip, check
 
 # The apps are verify/giga/fixtures/railpack of this repository. A branch that changes them names itself here.
@@ -16,8 +22,25 @@ REPO, REF = "https://github.com/kortix-ai/platinum", os.environ.get("GIGA_RAILPA
 # What each builder says of itself in an app's log: Railpack's planner, BuildKit reading its plan, and nixpacks.
 PLAN, BUILD, NIXPACKS = "\u2502 Railpack ", "load build definition from railpack-plan.json", " Nixpacks v"
 
+# A folder with no Dockerfile.
+NODE = {"package.json": '{"name":"f","version":"1.0.0","engines":{"node":"22.x"},"scripts":{"start":"node index.js"}}',
+        "index.js": 'require("http").createServer((_, r) => r.end(`railpack-fixture folder ${process.version}\\n`)).listen(process.env.PORT)'}
 
-def _source(name):
+
+def _need_railpack(ctx):
+    code, rows, _ = ctx.req("GET", "/v1/admin/hosts", timeout=30, headers={"Authorization": f"Bearer {_operator_key(ctx)}"})
+    if code != 200 or not isinstance(rows, list):
+        raise Fail(f"GET /v1/admin/hosts -> {code}: {str(rows)[:160]}")
+    ready = [h for h in rows if h.get("state") == "ready" and h.get("pool") in (None, "", "general")
+             and str((h.get("metadata") or {}).get("cordoned", "")) != "true"]
+    able = [h for h in ready if (h.get("metadata") or {}).get("railpackV")]
+    ctx.metric("hosts_ready", len(ready))
+    ctx.metric("hosts_with_railpack", len(able))
+    if not able:
+        raise Skip(f"none of the {len(ready)} ready hosts builds with Railpack (metadata.railpackV): not rolled, or not set up for it")
+
+
+def _repo(name):
     return {"kind": "git", "repo": REPO, "ref": REF, "subdir": f"verify/giga/fixtures/railpack/{name}"}
 
 
@@ -31,84 +54,116 @@ def _log(apps, app, deployment):
         cursor = b["cursor"]
 
 
-def _serves(apps, app, name):
-    """The app's URL answers as the fixture `name` does, and with which version."""
-    code, body = _until(f"the {name} app to answer", lambda: (lambda r: r if r[0] == 200 else None)(apps.visit(app)), 60)
-    if not body.startswith(f"railpack-fixture {name} "):
-        raise Fail(f"the {name} app answered {body[:200]!r}")
-    return body.split()[-1]
+def _answer(apps, app, path="/"):
+    return _until(f"{path} of the app to answer", lambda: (lambda r: r if r[0] == 200 else None)(apps.visit(app, path)), 60)[1]
 
 
-# The host agent's own words when the nixpacks branch finds no nixpacks binary (templates.go buildTemplateFromGit).
-NO_NIXPACKS = "nixpacks is not installed on this host"
+def _built(apps, app, deployment, name):
+    """The release is live, Railpack and nothing else built it, and it answers as the fixture `name` does. Its log."""
+    apps.live(app["id"], deployment)
+    log = _log(apps, app["id"], deployment)
+    if PLAN not in log or BUILD not in log or NIXPACKS in log:
+        raise Fail(f"the {name} app was not built by Railpack alone: {log[:1000]!r}")
+    # What served before may still answer for a moment.
+    body = _until(f"the {name} app to answer as itself", lambda: (lambda b: b if b.startswith(f"railpack-fixture {name} ") else None)(_answer(apps, app)), 60)
+    apps.ctx.metric(f"railpack_{name}_version", body.split()[-1])
+    return log
 
 
-@check("apps.railpack_not_enrolled", "lifecycle", kind="correctness", cost="light", serial=True)
-def railpack_not_enrolled(ctx):
-    """An app nobody enrolled takes the nixpacks branch, as before Railpack, although its repository has a
-    railpack.json: Railpack never runs for it. Where the host has nixpacks the app is built with nixpacks
-    alone and answers. Where it has none (the load lane, and the prod host checked 2026-12-23: no installer
-    ships it) the deploy's final error is the nixpacks branch's own "not installed". An enrolled app reaches
-    that error only when railpackSuits() rejects its source, and the node fixture suits Railpack, so here it
-    proves the not-enrolled routing; a not-enrolled app sent to Railpack instead ends with Railpack's own
-    refusal (rootless build, egress guard) or Railpack in its log, and fails."""
+def _release(apps, app, change):
+    """The release an edit queues, or one asked for when the edit queued none."""
+    b = apps.call("PATCH", f"/{app['id']}", change)
+    return (b.get("deployment") or apps.call("POST", f"/{app['id']}/deploy", {})["deployment"])["id"]
+
+
+@check("apps.railpack_builds", "lifecycle", kind="correctness", cost="light", serial=True)
+def railpack_builds(ctx):
+    """A Node repository with no Dockerfile, nobody enrolled it: Railpack builds it with its build variables, whose
+    secret value is not in the log, and it answers. A deploy cancelled while Railpack builds ends cancelled, and what
+    serves goes on serving."""
     with apps_on(ctx) as apps:
-        a = apps.create(_source("node"), port=8080)
-        d = a["deployment"]["id"]
-        end = apps.ended(a["id"], d)
-        log = _log(apps, a["id"], d)
-        if PLAN in log or BUILD in log:
-            raise Fail(f"an app that is not enrolled reached Railpack: {log[:1000]!r}")
-        if end["status"] == "live":
-            _serves(apps, a, "node")
-            if NIXPACKS not in log:
-                raise Fail(f"an app that is not enrolled was not built with nixpacks alone: {log[:1000]!r}")
-            ctx.metric("nixpacks_on_host", 1)
-            return
-        # The deployment's final error only: a deploy retries (buildRetry.ts), so an earlier attempt's line in the log
-        # says nothing about how the last one ended.
-        err = str(end.get("error") or end.get("errorMessage") or "")
-        if NO_NIXPACKS in err:
-            ctx.metric("nixpacks_on_host", 0)
-            ctx.note(f"this target's host has no nixpacks: deployment #{end.get('seq')} took the nixpacks branch and "
-                     f"stopped at its own error ({NO_NIXPACKS!r}), never Railpack. Serving it needs nixpacks on the host.")
-            return
-        raise Fail(f"deployment #{end.get('seq')} ended {end['status']}: {err[:300]}")
-
-
-@check("apps.railpack_enrolled", "lifecycle", kind="correctness", cost="light", serial=True)
-def railpack_enrolled(ctx):
-    """An enrolled app is built with Railpack, Node and then Python, and answers. A deploy cancelled while Railpack
-    builds ends cancelled, what serves goes on serving, and the next deploy goes live."""
-    me = ctx.t.meta.get("railpack_app")
-    if not me:
-        raise Skip("no app of this org is enrolled here (meta.railpack_app): the Railpack path was not checked")
-    with apps_on(ctx) as apps:
-        app = apps.call("GET", f"/{me}")
-        if not app["slug"].startswith("giga-railpack"):
-            raise Fail(f"meta.railpack_app is {app['slug']!r}, not an app made for this check: nothing was changed")
-
-        def deploy(name):
-            """A release of the fixture `name`; an edit of the source may have queued one already."""
-            b = apps.call("PATCH", f"/{me}", {"source": _source(name), "port": 8080})
-            return (b.get("deployment") or apps.call("POST", f"/{me}/deploy", {})["deployment"])["id"]
-
-        def built(name):
-            d = deploy(name)
-            apps.live(me, d)
-            ctx.metric(f"railpack_{name}_version", _serves(apps, app, name))
-            log = _log(apps, me, d)
-            if PLAN not in log or BUILD not in log or NIXPACKS in log:
-                raise Fail(f"the enrolled app's {name} release was not built with Railpack alone: {log[:1000]!r}")
-
-        built("node")
-        built("flask")
-        late = deploy("node")
-        _until("Railpack to build the release to cancel", lambda: BUILD in _log(apps, me, late), DEPLOY_S, 0.5)
-        apps.call("POST", f"/{me}/deployments/{late}/cancel")
-        d = apps.ended(me, late)
+        _need_railpack(ctx)
+        mode, secret = secrets.token_hex(4), secrets.token_hex(20)
+        a = apps.create(_repo("node"), port=8080, build_env={"FIXTURE_MODE": {"value": mode}, "FIXTURE_SECRET": {"value": secret, "secret": True}})
+        log = _built(apps, a, a["deployment"]["id"], "node")
+        if secret in log:
+            raise Fail("the value of a secret build variable is in the build log")
+        got, want = _answer(apps, a, "/built").strip(), f"mode={mode} secret={len(secret)}"
+        if got != want:
+            raise Fail(f"a build step saw {got!r}, not the app's build variables {want!r}")
+        late = _release(apps, a, {"build_env": {"FIXTURE_MODE": {"value": "late"}}})
+        _until("Railpack to build the release to cancel", lambda: BUILD in _log(apps, a["id"], late), DEPLOY_S, 0.5)
+        apps.call("POST", f"/{a['id']}/deployments/{late}/cancel")
+        d = apps.ended(a["id"], late)
         if d["status"] != "cancelled":
             raise Fail(f"a deploy cancelled while Railpack builds ended {d['status']}: {d.get('error')}")
-        _serves(apps, app, "flask")
-        built("node")
-        ctx.metric("railpack_releases_live", 3)
+        if _answer(apps, a, "/built").strip() != want:
+            raise Fail("a cancelled deploy changed what is served")
+
+
+@check("apps.railpack_languages", "lifecycle", kind="correctness", cost="heavy", serial=True)
+def railpack_languages(ctx):
+    """The languages Railpack is relied on for: Flask with a requirements.txt, FastAPI with a pyproject.toml and its
+    uv.lock, Go modules with a command below cmd/, and Spring Boot with Maven, on a port that is not its own default.
+    Each is built, boots and answers."""
+    with apps_on(ctx) as apps:
+        _need_railpack(ctx)
+        a = apps.create(_repo("flask"), port=8080, ram_mb=1024)
+        _built(apps, a, a["deployment"]["id"], "flask")
+        for name in ("fastapi", "go"):
+            _built(apps, a, _release(apps, a, {"source": _repo(name)}), name)
+        _built(apps, a, _release(apps, a, {"source": _repo("maven"), "port": 9191}), "maven")
+
+
+@check("apps.railpack_layouts", "lifecycle", kind="correctness", cost="heavy", serial=True)
+def railpack_layouts(ctx):
+    """Next.js, Python with Poetry, a Python app with a package.json beside it, which Railpack builds as Python, and
+    Spring Boot with Gradle, in a module and in a project that has none, on a port that is not its own default. Each is
+    built, boots and answers."""
+    with apps_on(ctx) as apps:
+        _need_railpack(ctx)
+        a = apps.create(_repo("mixed"), port=8080, ram_mb=1024)
+        _built(apps, a, a["deployment"]["id"], "mixed")
+        for name in ("poetry", "next"):
+            _built(apps, a, _release(apps, a, {"source": _repo(name)}), name)
+        for name in ("gradle", "gradleroot"):
+            _built(apps, a, _release(apps, a, {"source": _repo(name), "port": 9191}), name)
+
+
+@check("apps.railpack_folder", "lifecycle", kind="correctness", cost="light", serial=True)
+def railpack_folder(ctx):
+    """An uploaded folder with no Dockerfile is built by Railpack. One with a nixpacks.toml is refused, naming the
+    file, and never built without it. A Dockerfile goes before both."""
+    legacy = {**NODE, "nixpacks.toml": '[start]\ncmd = "node other.js"\n'}
+    dockerfile = 'FROM nginx:1.27-alpine\nRUN echo "railpack-fixture dockerfile 1" > /usr/share/nginx/html/index.html && sed -i "s/listen  *80;/listen 8080;/" /etc/nginx/conf.d/default.conf\n'
+    with apps_on(ctx) as apps:
+        _need_railpack(ctx)
+        a = apps.create(_folder(ctx, NODE), port=8080)
+        _built(apps, a, a["deployment"]["id"], "folder")
+        refused = _release(apps, a, {"source": _folder(ctx, legacy)})
+        d = apps.ended(a["id"], refused)
+        if d["status"] != "failed" or "nixpacks.toml" not in str(d.get("error")):
+            raise Fail(f"a folder with a nixpacks.toml ended {d['status']}: {d.get('error')}")
+        log = _log(apps, a["id"], refused)
+        if PLAN in log or NIXPACKS in log:
+            raise Fail(f"a folder with a nixpacks.toml was built: {log[:1000]!r}")
+        own = _release(apps, a, {"source": _folder(ctx, {**legacy, "Dockerfile": dockerfile})})
+        apps.live(a["id"], own)
+        if PLAN in _log(apps, a["id"], own):
+            raise Fail("a folder with a Dockerfile was planned by Railpack")
+        _until("the Dockerfile's app to answer", lambda: _answer(apps, a).startswith("railpack-fixture dockerfile"), 60)
+
+
+@check("apps.cli_railpack_folder", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_railpack_folder(ctx):
+    """pt app deploy <folder> takes a folder with no Dockerfile, says that Railpack builds it, and the app answers."""
+    slug = f"giga-railpack-{int(time.time())}"
+    with _cli() as cli, tempfile.TemporaryDirectory(prefix="giga-app-") as tmp, apps_on(ctx) as apps:
+        _need_railpack(ctx)
+        for name, text in NODE.items():
+            (Path(tmp) / name).write_text(text)
+        code, said = _pt(ctx, cli, "deploy", tmp, "--app", slug, "--port", "8080", "--wait")
+        a = _named(apps, slug)
+        if code or not a or "Railpack builds the folder" not in said:
+            raise Fail(f"pt app deploy <folder with no Dockerfile> exited {code}: {said[-300:]}")
+        _built(apps, a, apps.call("GET", f"/{a['id']}/deployments")[0]["id"], "folder")

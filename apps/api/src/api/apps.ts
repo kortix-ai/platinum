@@ -27,8 +27,8 @@ import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
-  AppGone, RestoreRefused, SourceMoving, act, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
-  maskSource, mustNotRestore, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
+  AppGone, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
+  maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
 import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVerificationToken, normalizeCustomDomain, type DnsVerdict } from '../apps/domains';
@@ -53,7 +53,7 @@ import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED, accessRule, fitsHead
 import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
-import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
+import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, githubWebhookSecret, sentByApp, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit, auditAs } from '../audit';
 import { orgScope } from './_helpers';
 import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
@@ -82,7 +82,7 @@ const SourceZ = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('source'), context_s3_key: buildContextKeyField(), dockerfile: z.string().min(1).max(256).optional() }),
   // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir
   // scopes a monorepo package; dockerfile forces a path, else auto (Dockerfile
-  // if present, otherwise nixpacks framework detection).
+  // if present, otherwise Railpack plans the build).
   z.object({
     kind: z.literal('git'),
     repo: z.string().min(1).max(512).regex(/^https?:\/\/.+/i, 'repo must be an http(s) git URL'),
@@ -314,6 +314,15 @@ function gitWebhookInfo(a: typeof apps.$inferSelect) {
   return { path: `/v1/apps/${a.id}/git-push`, secret: gitWebhookSecret(a), content_type: 'application/json', events: ['push'] };
 }
 
+/** Whether the GitHub App is set up to send the app's pushes, so that no webhook of the repository's own should be needed. */
+async function pushesByApp(a: AppRow): Promise<boolean> {
+  const repo = a.source.kind === 'git' && a.source.connection_id ? gitHubName(a.source.repo) : null;
+  if (!repo || a.source.kind !== 'git') return false;
+  const [conn] = await db.select().from(gitConnections)
+    .where(and(eq(gitConnections.id, a.source.connection_id!), eq(gitConnections.orgId, a.orgId), isNull(gitConnections.deletedAt))).limit(1);
+  return !!conn && sentByApp(conn, repo);
+}
+
 // The spend gates a push must pass, because nothing else on its path asks them
 // (security review M5). This route sits before the /v1 middleware, so the
 // tombstone / suspension / hard-limit / per-user-cap checks in server.ts never
@@ -434,6 +443,35 @@ function pushCommit(payload: any, branch: string): DeployCommit | null {
 }
 const clip = (v: unknown, n: number): string | null => (typeof v === 'string' && v ? v.slice(0, n) : null);
 
+/** GitHub waits 10 s for an answer to a push. The branch has `answerMs` to give its own, and is asked again after `againMs`. */
+export const PUSH = { answerMs: 7_000, againMs: 500 };
+/**
+ * The commit the pushed branch holds. Deliveries come late, out of order, and again when someone redelivers one, so what
+ * a push says is never enough to deploy it: the branch decides. When it does not say by `until`, the push is refused,
+ * which marks the delivery failed on GitHub, to be sent again.
+ */
+async function commitOfPush(app: AppRow, payload: any, branch: string, until: number): Promise<DeployCommit> {
+  const said = pushCommit(payload, branch);
+  for (let behind = false; ;) {
+    const left = until - Date.now();
+    const now = left > 0 ? await Promise.race([resolveCommit(app.orgId, app.source, said), Bun.sleep(left).then(() => null)]) : null;
+    if (!now) {
+      throw behind ? new GitSourceError(502, 'push_not_found', `branch ${branch} is still where this push started: nothing was deployed`)
+        : new GitSourceError(502, 'git_unreachable', `the repository did not say in time what branch ${branch} holds: nothing was deployed; send the push again`);
+    }
+    // Where the push started: the git server has yet to catch up with its own webhook, or the branch was put back since.
+    behind = now.sha === payload.before && now.sha !== said?.sha;
+    if (!behind) return now;
+    await Bun.sleep(PUSH.againMs);
+  }
+}
+
+/** Whether GitHub signed the delivery with the secret `hmacHex` was made with. */
+function signedAs(c: any, hmacHex: string): boolean {
+  const got = Buffer.from(c.req.header('x-hub-signature-256') || ''), want = Buffer.from(`sha256=${hmacHex}`);
+  return got.length === want.length && timingSafeEqual(got, want);
+}
+
 const gitPushTooLarge = (c: any) =>
   c.json({ error: 'request body too large', code: 'payload_too_large', max_bytes: GIT_PUSH_MAX_BYTES }, 413);
 
@@ -447,10 +485,7 @@ export async function handleGitPush(c: any): Promise<Response> {
   if (!app || !appsEnabled(app.orgId) || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
   const read = await readGitPushBody(c.req.raw, gitWebhookSecret(app));
   if (!read.ok) return gitPushTooLarge(c);
-  const sig = c.req.header('x-hub-signature-256') || '';
-  const expected = 'sha256=' + read.hmacHex;
-  const a = Buffer.from(sig), b = Buffer.from(expected);
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return c.json({ error: 'bad signature' }, 401);
+  if (!signedAs(c, read.hmacHex)) return c.json({ error: 'bad signature' }, 401);
   const event = c.req.header('x-github-event') || 'push';
   if (event === 'ping') return c.json({ ok: true, pong: true });
   if (event !== 'push') return c.json({ ok: true, ignored: event });
@@ -465,6 +500,11 @@ export async function handleGitPush(c: any): Promise<Response> {
     if (ref === null) return gitPushTooLarge(c);
     payload = { ref };
   }
+  return deployPush(c, app, payload, true);
+}
+
+/** Deploy what a verified push delivery moved, if the app follows that branch. `itsMounts`: the signature was over the mounts the app had. */
+async function deployPush(c: any, app: AppRow, payload: any, itsMounts: boolean): Promise<Response> {
   const push = pushTo(app, payload);
   if (push.ignored) return c.json({ ok: true, ignored: push.ignored });
   const branch = push.branch!;
@@ -473,17 +513,77 @@ export async function handleGitPush(c: any): Promise<Response> {
     console.warn(`[apps] webhook redeploy ${app.id} refused for org ${app.orgId}: ${refused.body.code}`);
     return c.json(refused.body, refused.status);
   }
-  // A delivery too long to keep does not say which commit: ask the repository,
-  // and failing that the build takes the branch as it finds it.
-  const commit = pushCommit(payload, branch) ?? await resolveCommit(app.orgId, app.source).catch(() => null);
-  return refusals(c, () => act(app.id, async (x) => {
-    // The commit is of the repository that was pushed to.
-    const now = pushTo(x.app, payload, app.source);
-    if (now.ignored) return c.json({ ok: true, ignored: now.ignored });
-    // Its signature covers the mounts the app had, and no others.
-    if (!sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
-    return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ by: null, trigger: 'push', createdBy: null, commit })) });
+  const until = Date.now() + PUSH.answerMs;
+  return refusals(c, async () => {
+    for (;;) {
+      const seen = (await newestRelease(app.id, db))?.id;
+      const commit = await commitOfPush(app, payload, branch, until);
+      const answer = await act(app.id, async (x): Promise<Response | null> => {
+        // The commit is of the repository that was pushed to.
+        const now = pushTo(x.app, payload, app.source);
+        if (now.ignored) return c.json({ ok: true, ignored: now.ignored });
+        // Its signature covers the mounts the app had, and no others.
+        if (itsMounts && !sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
+        if (await alreadyShips(x, commit)) return c.json({ ok: true, ignored: `commit ${commit.sha.slice(0, 7)} is deployed already` });
+        // Another release was queued since the branch was read, maybe of a newer commit: read it again, out of the lock.
+        if ((await newestRelease(app.id, x.tx))?.id !== seen) return null;
+        return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ by: null, trigger: 'push', createdBy: null, commit })) });
+      });
+      if (answer) return answer;
+    }
+  });
+}
+
+/**
+ * A delivery's payload. Of one longer than is kept, what comes before its commits: the ref, both ends of the push, the
+ * repository, and not its message. (Inside a string the quotes would be escaped, so the first match is the key.)
+ */
+export function pushPayload(read: { head: string; complete: boolean }): any {
+  const cut = read.complete ? -1 : read.head.indexOf('"commits":[');
+  if (!read.complete && cut < 0) return null;
+  try { return JSON.parse(read.complete ? read.head : `${read.head.slice(0, cut).replace(/,\s*$/, '')}}`); } catch { return null; }
+}
+
+/** owner/name of a github.com address, as GitHub compares them. */
+const gitHubName = (repo: string): string | null => /^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?\/*$/i.exec(repo)?.[1]?.toLowerCase() ?? null;
+
+/** The apps built from this repository through this installation: one in a monorepo has several, and so can other orgs. */
+async function appsOfPush(installationId: number, fullName: string): Promise<AppRow[]> {
+  const rows = await db.select({ app: apps }).from(apps).innerJoin(gitConnections, and(
+    eq(gitConnections.id, sqlExpr`${apps.source}->>'connection_id'`), eq(gitConnections.orgId, apps.orgId),
+  )).where(and(isNull(apps.deletedAt), isNull(gitConnections.deletedAt), eq(gitConnections.kind, 'github_app_installation'), eq(gitConnections.installationId, installationId)));
+  return rows.map((r) => r.app).filter((a) => a.source.kind === 'git' && gitHubName(a.source.repo) === fullName.toLowerCase() && appsEnabled(a.orgId));
+}
+
+// PUBLIC, like handleGitPush: the GitHub App's own webhook. GitHub sends it the pushes to every repository the App was
+// given, so an app connected that way deploys on push with nothing to set up in the repository. Signed with
+// github.webhook_secret. An app that no push can be queued for does not keep the others from theirs.
+export async function handleGithubAppWebhook(c: any): Promise<Response> {
+  if (!cfgBool(K.APPS_ENABLED)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
+  const secret = githubWebhookSecret();
+  if (!secret) return c.json({ error: 'set github.webhook_secret to receive the GitHub App\'s pushes', code: 'github_app_unconfigured' }, 503);
+  const read = await readGitPushBody(c.req.raw, secret);
+  if (!read.ok) return gitPushTooLarge(c);
+  if (!signedAs(c, read.hmacHex)) return c.json({ error: 'bad signature', code: 'bad_signature' }, 401);
+  const event = c.req.header('x-github-event') || '';
+  if (event === 'ping') return c.json({ ok: true, pong: true });
+  if (event !== 'push') return c.json({ ok: true, ignored: event });
+  const payload = pushPayload(read);
+  const installation = Number(payload?.installation?.id), repo = payload?.repository?.full_name;
+  if (!Number.isSafeInteger(installation) || typeof repo !== 'string') {
+    return read.complete ? c.json({ error: 'the delivery names no installation or no repository', code: 'bad_request' }, 400) : gitPushTooLarge(c);
+  }
+  const results = await Promise.all((await appsOfPush(installation, repo)).map(async (app) => {
+    try {
+      const r = await deployPush(c, app, payload, false);
+      return { app: app.id, status: r.status, ...await r.json() as object };
+    } catch (e: any) {
+      console.error(`[apps] push to ${app.id}: ${e?.message ?? e}`);
+      return { app: app.id, status: 500, error: 'the push could not be applied: redeliver it' };
+    }
   }));
+  // Marked failed on GitHub when it was our fault. Sent again, it deploys only the apps that missed it.
+  return c.json({ ok: results.every((r) => r.status < 500), apps: results }, results.some((r) => r.status >= 500) ? 500 : 200);
 }
 
 /** Whether a push (to the repository of `from`) deploys the app, and which branch it moved. */
@@ -912,7 +1012,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/github/install', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
-    if (!githubAppConfigured() || !githubAppSlug()) return c.json({ error: 'GitHub App not configured on this instance', code: 'github_app_unconfigured' }, 400);
+    if (!githubAppConfigured()) return c.json({ error: 'GitHub App not configured on this instance', code: 'github_app_unconfigured' }, 400);
     // Only a signed-in person can finish the install (the callback checks the
     // browser's session against this state), so a key with no user cannot start one.
     if (!auth.userId) return c.json({ error: 'connect GitHub from the dashboard, signed in as yourself', code: 'user_required' }, 400);
@@ -931,7 +1031,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The secret signs a redeploy, so a credential that cannot write apps (an
     // apps:read key or OAuth token) gets the path without it. A session (no
     // scopes) and an apps:write key still see it.
-    const hook = gitWebhookInfo(app);
+    // `via_github_app`: the App is set up to send the pushes. Whether they arrive, GitHub does not say.
+    const info = gitWebhookInfo(app), hook = info && { ...info, via_github_app: await pushesByApp(app) };
     const auth = c.get('auth') as AuthCtx;
     // A push deploys the app's mounts: the secret also needs the scope to mount them.
     const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);

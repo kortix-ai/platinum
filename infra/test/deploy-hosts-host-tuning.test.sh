@@ -206,6 +206,17 @@ apply "$H" >/dev/null
 grep -qxF "$FLEET_CMDLINE" "$ENVF" || fail "guard: a token stayed after the host stopped qualifying"
 pass "guest tokens are left out (and taken back) wherever SMT, IBPB or a host mitigation does not hold"
 
+# ── the teardown keys a host may run (teardown_yield.go, teardown_idle.go) ──
+reset_host
+tsv "$H PT_TEARDOWN_YIELD 1" "$H PT_TEARDOWN_YIELD_MAX_MS 5000" "$H PT_TEARDOWN_IDLE_WEIGHT 1"
+out=$(apply "$H")
+grep -qx 'PT_TEARDOWN_YIELD=1' "$ENVF" && grep -qx 'PT_TEARDOWN_YIELD_MAX_MS=5000' "$ENVF" && grep -qx 'PT_TEARDOWN_IDLE_WEIGHT=1' "$ENVF" \
+  && [ "$(count PT_TEARDOWN_YIELD)" = 1 ] || fail "teardown keys not written once: $(grep '^PT_TEARDOWN' "$ENVF")"
+tsv "$H PT_TEARDOWN_IDLE_WEIGHT 1"
+apply "$H" >/dev/null
+! grep -q '^PT_TEARDOWN_YIELD' "$ENVF" && grep -qx 'PT_TEARDOWN_IDLE_WEIGHT=1' "$ENVF" || fail "a deleted PT_TEARDOWN_YIELD row stayed: $(grep '^PT_TEARDOWN' "$ENVF")"
+pass "PT_TEARDOWN_YIELD, its bound and PT_TEARDOWN_IDLE_WEIGHT are host tuning keys, and a deleted row goes"
+
 # ── anything outside the allowlist refuses the whole file, before any write ──
 reset_host
 refuse() {  # $@=rows
@@ -220,7 +231,9 @@ for row in "PT_CAS_COMPRESS zstd" "PT_LIVE_RESIZE all" "PT_FOO 1" "CONTROL_PLANE
            "PT_GUEST_CMDLINE_EXTRA mitigations=off" "PT_GUEST_CMDLINE_EXTRA spec_rstack_overflow=microcode" \
            "PT_GUEST_CMDLINE_EXTRA init=/bin/sh" "PT_GUEST_CMDLINE_EXTRA retbleed=auto" "PT_GUEST_CMDLINE_EXTRA nospectre_v2" \
            "kernel.randomize_va_space 0" "net.ipv4.tcp_slow_start_after_idle 2" \
-           "PT_CH_ZERO_PUNCH 1 extra" "PT_CH_ZERO_PUNCH"; do
+           "PT_CH_ZERO_PUNCH 1 extra" "PT_CH_ZERO_PUNCH" \
+           "PT_TEARDOWN_YIELD 2" "PT_TEARDOWN_YIELD on" "PT_TEARDOWN_IDLE_WEIGHT 20" \
+           "PT_TEARDOWN_YIELD_MAX_MS 100" "PT_TEARDOWN_YIELD_MAX_MS 60001" "PT_TEARDOWN_YIELD_MAX_MS 05000" "PT_TEARDOWN_YIELD_MAX_MS 5s"; do
   refuse "$H $row"
 done
 for ip in 023.29.127.142 300.1.1.1 node1 192.0.2 2001:DB8::1 2001:db8::1 \
@@ -356,6 +369,12 @@ grep -q 'os.Getenv("PT_GUEST_CMDLINE_EXTRA")' "$HA/main.go" && grep -q 'guestSys
   || fail "main.go no longer appends PT_GUEST_CMDLINE_EXTRA last on the guest command line"
 grep -q "PT_GUEST_CMDLINE_EXTRA) echo" "$ROOT/infra/scripts/host-install.sh" || fail "the fleet profile no longer sets PT_GUEST_CMDLINE_EXTRA; the merge rule can be revisited"
 grep -q 'guestSRSOToken = "spec_rstack_overflow=microcode"' "$HA/guest_srso.go" || fail "guest_srso.go no longer owns spec_rstack_overflow"
+grep -q 'envTeardownYield      = "PT_TEARDOWN_YIELD"' "$HA/teardown_yield.go" && grep -q 'os.Getenv(envTeardownYield)) == "1"' "$HA/teardown_yield.go" \
+  || fail "teardown_yield.go no longer reads PT_TEARDOWN_YIELD as on at exactly 1"
+grep -q 'envTeardownYieldMaxMs = "PT_TEARDOWN_YIELD_MAX_MS"' "$HA/teardown_yield.go" && grep -q 'teardownYieldMinMax     = 250 \* time.Millisecond' "$HA/teardown_yield.go" \
+  && grep -q 'teardownYieldMaxMax     = 60 \* time.Second' "$HA/teardown_yield.go" || fail "teardown_yield.go's PT_TEARDOWN_YIELD_MAX_MS clamp moved; re-check the allowed range"
+grep -q 'const envTeardownIdleWeight = "PT_TEARDOWN_IDLE_WEIGHT"' "$HA/teardown_idle.go" && grep -q 'os.Getenv(envTeardownIdleWeight)) == "1"' "$HA/teardown_idle.go" \
+  || fail "teardown_idle.go no longer reads PT_TEARDOWN_IDLE_WEIGHT as on at exactly 1"
 pass "every key's reader still reads it"
 
 # ── the roll runs it, before the governor pin and the agent restart ──────────

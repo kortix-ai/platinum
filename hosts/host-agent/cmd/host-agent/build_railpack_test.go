@@ -3,58 +3,275 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestRailpackSuits(t *testing.T) {
+// An app's own nixpacks settings are not dropped, and a secret is not printed as a
+// setting. Nothing else is refused here: not a second language either.
+func TestRailpackRefusal(t *testing.T) {
+	nixpacksVar := buildEnv{Vars: map[string]string{"NIXPACKS_NODE_VERSION": "20"}}
 	for _, c := range []struct {
 		name  string
-		files []string
+		files map[string]string
 		env   buildEnv
 		want  string // of the reason; "" is Railpack
 	}{
-		{name: "node", files: []string{"package.json", "package-lock.json"}},
-		{name: "node with its own config", files: []string{"package.json", "railpack.json"}},
-		{name: "python", files: []string{"requirements.txt", "app.py"}},
-		{name: "nixpacks config", files: []string{"package.json", "nixpacks.toml"}, want: "nixpacks.toml"},
-		{name: "nixpacks json config", files: []string{"requirements.txt", "nixpacks.json"}, want: "nixpacks.json"},
-		{name: "procfile", files: []string{"requirements.txt", "Procfile"}, want: "Procfile"},
-		{name: "ignore file only buildah reads", files: []string{"package.json", ".containerignore"}, want: ".containerignore"},
-		{name: "gradle", files: []string{"build.gradle.kts"}, want: "build.gradle.kts"},
-		{name: "a second language", files: []string{"package.json", "composer.json"}, want: "composer.json"},
-		{name: "both", files: []string{"package.json", "requirements.txt"}, want: "both"},
-		{name: "only in a directory below", files: []string{"web/package.json"}, want: "neither"},
-		{name: "only a railpack.json", files: []string{"railpack.json"}, want: "neither"},
-		{name: "build variables", files: []string{"package.json"}, env: buildEnv{Vars: map[string]string{"A": "b"}}, want: "build variables"},
+		{name: "node", files: map[string]string{"package.json": "", "package-lock.json": ""}},
+		{name: "python", files: map[string]string{"requirements.txt": "", "app.py": ""}},
+		{name: "python, uv", files: map[string]string{"pyproject.toml": "", "uv.lock": ""}},
+		{name: "python, poetry", files: map[string]string{"pyproject.toml": "", "poetry.lock": ""}},
+		{name: "python, tool settings only", files: map[string]string{"pyproject.toml": "", "requirements.txt": ""}},
+		{name: "python with no lock", files: map[string]string{"pyproject.toml": "", "main.py": ""}},
+		{name: "python, setup.py", files: map[string]string{"setup.py": "", "main.py": ""}},
+		{name: "go", files: map[string]string{"go.mod": "", "main.go": ""}},
+		{name: "maven", files: map[string]string{"pom.xml": ""}},
+		{name: "build variables", files: map[string]string{"package.json": ""}, env: buildEnv{Vars: map[string]string{"A": "b"}}},
+		{name: "nothing it knows is Railpack's to say", files: map[string]string{"README.md": ""}},
+		{name: "nixpacks.toml", files: map[string]string{"package.json": "", "nixpacks.toml": ""}, want: "nixpacks.toml"},
+		{name: "nixpacks.json", files: map[string]string{"requirements.txt": "", "nixpacks.json": ""}, want: "nixpacks.json"},
+		{name: "moved to railpack.json", files: map[string]string{"package.json": "", "nixpacks.toml": "", "railpack.json": "{}"}},
+		{name: "moved to a file it names", files: map[string]string{"package.json": "", "nixpacks.toml": "", "deploy/rp.json": "{}"}, env: buildEnv{Vars: map[string]string{"RAILPACK_CONFIG_FILE": "deploy/rp.json"}}},
+		{name: "a secret setting", files: map[string]string{"package.json": ""}, env: buildEnv{Vars: map[string]string{"RAILPACK_BUILD_CMD": "x"}, Secrets: []string{"RAILPACK_BUILD_CMD"}}, want: "RAILPACK_BUILD_CMD is marked secret"},
+		{name: "a plain setting and a secret", files: map[string]string{"package.json": ""}, env: buildEnv{Vars: map[string]string{"RAILPACK_BUILD_CMD": "x", "TOKEN": "y"}, Secrets: []string{"TOKEN"}}},
+		{name: "a nixpacks variable", files: map[string]string{"package.json": ""}, env: nixpacksVar, want: "NIXPACKS_NODE_VERSION"},
+		{name: "a nixpacks variable and a railpack.json", files: map[string]string{"package.json": "", "railpack.json": "{}"}, env: nixpacksVar, want: "NIXPACKS_NODE_VERSION"},
+		{name: "Procfile", files: map[string]string{"package.json": "", "Procfile": "web: node index.js\n"}},
+		{name: "Procfile with a release line", files: map[string]string{"package.json": "", "Procfile": "web: node index.js\nrelease: node migrate.js\n"}},
+		{name: "two languages", files: map[string]string{"package.json": "", "requirements.txt": ""}},
+		{name: "go and a frontend", files: map[string]string{"package.json": "", "go.mod": ""}},
+		{name: "gradle and a frontend", files: map[string]string{"package.json": "", "build.gradle.kts": ""}},
+		{name: "php and its frontend", files: map[string]string{"package.json": "", "composer.json": ""}},
+		{name: "only in a directory below", files: map[string]string{"go.mod": "", "web/package.json": ""}},
 	} {
 		dir := t.TempDir()
-		for _, f := range c.files {
-			p := filepath.Join(dir, f)
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(p, nil, 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		got := railpackSuits(dir, c.env)
+		writeFiles(t, dir, c.files)
+		got := railpackRefusal(dir, c.env)
 		if (got == "") != (c.want == "") || !strings.Contains(got, c.want) {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
 		}
 	}
 }
 
+func writeFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for f, body := range files {
+		p := filepath.Join(dir, f)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAdaptForRailpack(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "outside")
+	writeFiles(t, filepath.Dir(outside), map[string]string{"outside": "release: x\n"})
+	for _, c := range []struct {
+		name   string
+		files  map[string]string
+		links  map[string]string
+		subdir string
+		want   map[string]string // the files after; "" is gone
+		note   string            // "" is none
+		err    string
+	}{
+		{name: "nothing to change", files: map[string]string{"Procfile": "web: a\n", ".dockerignore": "x"}, want: map[string]string{"Procfile": "web: a\n", ".dockerignore": "x"}},
+		{name: ".containerignore", files: map[string]string{".containerignore": "secret"}, want: map[string]string{".dockerignore": "secret", ".containerignore": ""}},
+		{name: ".containerignore goes first, as with podman", files: map[string]string{".containerignore": "secret", ".dockerignore": "x"}, want: map[string]string{".dockerignore": "secret"}},
+		{name: "the app's own, not the root's", subdir: "web", files: map[string]string{".containerignore": "root", "web/.containerignore": "web"}, want: map[string]string{".containerignore": "root", "web/.dockerignore": "web", ".dockerignore": ""}},
+		{name: ".containerignore is a link", links: map[string]string{".containerignore": outside}, err: "not a regular file"},
+		{name: ".containerignore is a directory", files: map[string]string{".containerignore/x": "y"}, err: "not a regular file"},
+		{name: "release beside web", files: map[string]string{"Procfile": "release: migrate\nweb: a: b\n"}, want: map[string]string{"Procfile": "\nweb: a: b\n"}, note: "release line"},
+		{name: "release alone never starts the app", files: map[string]string{"Procfile": "  release: migrate"}, want: map[string]string{"Procfile": "\n"}, note: "release line"},
+		{name: "through a link in the source", files: map[string]string{"ops/Procfile": "release: migrate\n"}, links: map[string]string{"Procfile": "ops/Procfile"}, want: map[string]string{"Procfile": "\n", "ops/Procfile": "release: migrate\n"}, note: "release line"},
+		{name: "a link out of the source", links: map[string]string{"Procfile": outside}},
+		{name: "the directory is a link out of the source", links: map[string]string{"web": filepath.Dir(outside)}, subdir: "web", err: "escapes"},
+		{name: "a workspace's lock is above", subdir: "web", files: map[string]string{"pnpm-lock.yaml": "", "web/package.json": "{}"}, note: "pnpm-lock.yaml above it"},
+		{name: "its own lock", subdir: "web", files: map[string]string{"pnpm-lock.yaml": "", "web/package-lock.json": ""}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFiles(t, dir, c.files)
+			for name, to := range c.links {
+				if err := os.Symlink(to, filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			notes, err := adaptForRailpack(dir, c.subdir)
+			if (err == nil) != (c.err == "") || err != nil && !strings.Contains(err.Error(), c.err) {
+				t.Fatalf("got %v, want %q", err, c.err)
+			}
+			if got := strings.Join(notes, "\n"); (got == "") != (c.note == "") || !strings.Contains(got, c.note) {
+				t.Errorf("noted %q, want %q", got, c.note)
+			}
+			for name, want := range c.want {
+				if b, _ := os.ReadFile(filepath.Join(dir, name)); strings.TrimSpace(string(b)) != strings.TrimSpace(want) {
+					t.Errorf("%s: %q, want %q", name, b, want)
+				}
+			}
+			if b, err := os.ReadFile(outside); err != nil || string(b) != "release: x\n" {
+				t.Errorf("a file outside the source changed: %q, %v", b, err)
+			}
+		})
+	}
+}
+
+func TestReviewRailpackPlan(t *testing.T) {
+	const upstream = `java $JAVA_OPTS -jar -Dserver.port=$PORT $(ls -1 */build/libs/*jar | grep -v plain)`
+	for _, c := range []struct {
+		name, provider, start string
+		files                 map[string]string
+		env                   map[string]string
+		wantStart, note       string
+	}{
+		{name: "python with no lock", provider: "python", files: map[string]string{"pyproject.toml": ""}, note: "lock file"},
+		{name: "python with uv", provider: "python", files: map[string]string{"pyproject.toml": "", "uv.lock": ""}},
+		{name: "python that says how", provider: "python", files: map[string]string{"pyproject.toml": ""}, env: map[string]string{"RAILPACK_INSTALL_CMD": "pip install ."}},
+		{name: "node with python tools", provider: "node", files: map[string]string{"pyproject.toml": "", "package.json": ""}},
+		{name: "gradle", provider: "java", start: upstream, wantStart: gradleStart, note: "first jar"},
+		{name: "gradle, no Spring Boot in the root", provider: "java", start: strings.Replace(upstream, "-Dserver.port=$PORT", "", 1), wantStart: gradleStart, note: "first jar"},
+		{name: "gradle with its own start", provider: "java", start: "java -jar app/build/libs/app.jar"},
+		{name: "maven", provider: "java", start: "java -Dserver.port=$PORT $JAVA_OPTS -jar target/*jar"},
+	} {
+		dir, app := t.TempDir(), t.TempDir()
+		writeFiles(t, app, c.files)
+		plan := func(start string) string {
+			return `{"deploy":{"startCommand":` + strconv.Quote(start) + `},"steps":[{"name":"build"}]}`
+		}
+		writeFiles(t, dir, map[string]string{"info.json": `{"success":true,"detectedProviders":["` + c.provider + `"]}`, "railpack-plan.json": plan(c.start)})
+		notes, err := reviewRailpackPlan(dir, app, buildEnv{Vars: c.env})
+		if got := strings.Join(notes, "\n"); err != nil || (got == "") != (c.note == "") || !strings.Contains(got, c.note) {
+			t.Errorf("%s: %q, %v, want %q", c.name, got, err, c.note)
+		}
+		var got, want any
+		b, _ := os.ReadFile(filepath.Join(dir, "railpack-plan.json"))
+		if json.Unmarshal(b, &got) != nil || json.Unmarshal([]byte(plan(cmp.Or(c.wantStart, c.start))), &want) != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: plan %s", c.name, b)
+		}
+	}
+}
+
+// The jar a Gradle app starts with: its own or a module's, never the plain one.
+func TestGradleStart(t *testing.T) {
+	for want, files := range map[string][]string{
+		"build/libs/explain-1.jar":   {"build/libs/explain-1.jar", "build/libs/explain-1-plain.jar"},
+		"app/build/libs/app-1.jar":   {"app/build/libs/app-1.jar", "app/build/libs/app-1-plain.jar"},
+		"web/build/libs/web one.jar": {"web/build/libs/web one.jar"},
+	} {
+		dir := t.TempDir()
+		for _, f := range files {
+			writeFiles(t, dir, map[string]string{f: ""})
+		}
+		writeFiles(t, dir, map[string]string{"bin/java": "#!/bin/sh\nprintf '%s|' \"$@\"\n"})
+		_ = os.Chmod(filepath.Join(dir, "bin/java"), 0o755)
+		cmd := exec.Command("bash", "-c", gradleStart)
+		cmd.Dir, cmd.Env = dir, []string{"PORT=9191", "JAVA_OPTS=-Xmx64m -Xms8m", "PATH=" + filepath.Join(dir, "bin") + ":/usr/bin:/bin"}
+		if out, err := cmd.Output(); err != nil || string(out) != "-Xmx64m|-Xms8m|-Dserver.port=9191|-jar|"+want+"|" {
+			t.Errorf("%s: %q, %v", want, out, err)
+		}
+	}
+}
+
+// A build nobody follows has no sink (buildLogSink("")), and notes all the same.
+func TestSayNotes(t *testing.T) {
+	var said string
+	for _, sink := range []func([]byte){nil, func(b []byte) { said += string(b) }} {
+		if logs := sayNotes(sink, []string{"one", "two"}); !strings.Contains(logs, "one\n") || !strings.Contains(logs, "two\n") || sink != nil && said != logs {
+			t.Errorf("logged %q, said %q", logs, said)
+		}
+	}
+}
+
+// What the host says it can at register is what a build there then finds.
+func TestRailpackCapability(t *testing.T) {
+	old := useBuildSliceV.Load()
+	t.Cleanup(func() { useBuildSliceV.Store(old) })
+	for _, c := range []struct {
+		rootless string
+		slice    bool
+		egress   string
+		want     int
+	}{{"1", true, "", railpackWireVersion}, {"1", true, "audit", 0}, {"1", false, "", 0}, {"", true, "", 0}} {
+		t.Setenv(buildRootlessEnv, c.rootless)
+		t.Setenv("PT_BUILD_EGRESS", c.egress)
+		useBuildSliceV.Store(c.slice)
+		if got := railpackCapability(); got != c.want {
+			t.Errorf("%+v: %d", c, got)
+		}
+	}
+}
+
+// Values reach both containers in files: never an argv, which anyone on the host
+// can read. A shell gives back exactly what was set.
+func TestRailpackEnv(t *testing.T) {
+	vars := map[string]string{
+		"TOKEN": "s3cr3t", "EMPTY": "", "QUOTES": "it's \"$HOME\" `x`\nand more\n", "plan": "v",
+		"PATH": "/s3cr3t", "LD_PRELOAD": "s3cr3t", "REDIS_URL": "redis://s3cr3t@h", "REDIS_HOST": "",
+		"RAILPACK_BUILD_CMD": "it's $TOKEN", "CGO_ENABLED": "1",
+	}
+	dir := filepath.Join(t.TempDir(), "env")
+	names, flags, err := railpackEnv(dir, buildEnv{Vars: vars})
+	if err != nil || !slices.Equal(names, slices.Sorted(maps.Keys(vars))) {
+		t.Fatalf("%q, %v", names, err)
+	}
+	for k, v := range vars {
+		if b, err := os.ReadFile(filepath.Join(dir, "secrets", k)); err != nil || string(b) != v {
+			t.Errorf("%s: %q, %v", k, b, err)
+		}
+	}
+	// The planner's own process: the values it reads, and no other.
+	cmd := exec.Command("sh", "-c", `. "$1/plan"; /usr/bin/env`, "sh", dir)
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(string(out), "\n")
+	for _, want := range []string{"PATH=/usr/bin:/bin", "CGO_ENABLED=1", "REDIS_URL=set", "REDIS_HOST=", "RAILPACK_BUILD_CMD=it's $TOKEN"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("the planner has no %s:\n%s", want, out)
+		}
+	}
+	if strings.Contains(string(out), "s3cr3t") || strings.Contains(string(out), "LD_PRELOAD") {
+		t.Errorf("the planner has a value it does not read:\n%s", out)
+	}
+	plan, build := railpackPlanArgs("n", "/r", "/p", "/e", "/src", flags), railpackBuildArgs("n", "/r", "/p", "/e", "/o", "/src", names)
+	for _, args := range [][]string{plan, build} {
+		if strings.Contains(strings.Join(args, " "), "s3cr3t") || slices.Contains(args, "/e:/env:ro") && &args[0] == &plan[0] {
+			t.Errorf("a value is within reach: %q", args)
+		}
+	}
+	for _, want := range []string{"--env TOKEN=set ", "--env EMPTY=set ", "--env PATH=set ", "--env RAILPACK_BUILD_CMD ", "--env REDIS_URL "} {
+		if !strings.Contains(strings.Join(plan, " "), want) {
+			t.Errorf("the plan is not told %s: %q", want, plan)
+		}
+	}
+	if !slices.Contains(build, "id=TOKEN,src=/env/secrets/TOKEN") {
+		t.Errorf("a variable is not passed on: %q", build)
+	}
+	if _, _, err := railpackEnv(dir, buildEnv{Vars: map[string]string{"../x": ""}}); err == nil {
+		t.Error("a variable's name is a path")
+	}
+}
+
 func TestRailpackRefusesASharedBuilder(t *testing.T) {
 	t.Setenv(buildRootlessEnv, "")
-	if _, err := buildWithRailpack(&railpackBuild{}, "tpl", t.TempDir(), t.TempDir(), "", "tag", nil); err == nil || !strings.Contains(err.Error(), "refusing to run BuildKit") {
+	if _, err := buildWithRailpack(&railpackBuild{}, "tpl", t.TempDir(), t.TempDir(), "", "tag", buildEnv{}, nil); err == nil || !strings.Contains(err.Error(), "refusing to run BuildKit") {
 		t.Fatalf("a host that builds as root ran it: %v", err)
 	}
 }
@@ -174,18 +391,20 @@ func TestGitBuildPicksItsBuilder(t *testing.T) {
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	t.Setenv(buildRootlessEnv, "")
 	for _, c := range []struct {
-		name, builder string
-		files         []string
-		env           buildEnv
-		want          string
+		name, builder, fence string
+		files                []string
+		env                  buildEnv
+		want                 string
 	}{
-		{name: "not enrolled", files: []string{"package.json"}, want: "nixpacks"},
-		{name: "not enrolled, with a railpack.json", files: []string{"package.json", "railpack.json"}, want: "nixpacks"},
+		{name: "a plain template", files: []string{"package.json"}, want: "nixpacks"},
+		{name: "a plain template, with a railpack.json", files: []string{"package.json", "railpack.json"}, want: "nixpacks"},
 		{name: "a builder this host does not know", builder: "other", files: []string{"package.json"}, want: "none"},
-		{name: "enrolled", builder: "railpack", files: []string{"package.json"}, want: "railpack"},
-		{name: "enrolled, with a nixpacks.toml", builder: "railpack", files: []string{"package.json", "nixpacks.toml"}, want: "nixpacks"},
-		{name: "enrolled, with a Procfile", builder: "railpack", files: []string{"requirements.txt", "Procfile"}, want: "nixpacks"},
-		{name: "enrolled, with a Dockerfile", builder: "railpack", files: []string{"package.json", "Dockerfile"}, want: "podman"},
+		{name: "an app", builder: "railpack", files: []string{"package.json"}, want: "railpack"},
+		{name: "an app, from the control plane of the trial", builder: "railpack", fence: railpackTrialFence, files: []string{"package.json"}, want: "railpack"},
+		{name: "an app with build variables", builder: "railpack", files: []string{"package.json"}, env: buildEnv{Vars: map[string]string{"A": "b"}}, want: "railpack"},
+		{name: "an app with a nixpacks.toml", builder: "railpack", files: []string{"package.json", "nixpacks.toml"}, want: "refused"},
+		{name: "an app with a Dockerfile", builder: "railpack", files: []string{"package.json", "Dockerfile"}, want: "podman"},
+		{name: "an app with a Dockerfile and a nixpacks.toml", builder: "railpack", files: []string{"nixpacks.toml", "Dockerfile"}, want: "podman"},
 	} {
 		repo := t.TempDir()
 		for _, f := range c.files {
@@ -202,9 +421,9 @@ func TestGitBuildPicksItsBuilder(t *testing.T) {
 		}
 		dockerfile := ""
 		if c.builder == railpackBuilder {
-			dockerfile = railpackFence // as the control plane sends it
+			dockerfile = cmp.Or(c.fence, railpackFence) // as the control plane sends it
 		}
-		railpack, done, err := startGitBuilder(context.Background(), "", c.builder)
+		railpack, done, err := startBuilder(context.Background(), "", c.builder)
 		var logs string
 		if err == nil {
 			logs, err = buildTemplateFromGit(context.Background(), "", "", "t", "file://"+repo, "", "", "", dockerfile, "", railpack, c.env, 0, 0, filepath.Join(t.TempDir(), "rootfs.ext4"))
@@ -219,6 +438,8 @@ func TestGitBuildPicksItsBuilder(t *testing.T) {
 			got = "nixpacks"
 		case strings.Contains(err.Error(), "refusing to run BuildKit"):
 			got = "railpack"
+		case strings.HasPrefix(err.Error(), railpackFailedPrefix+": "):
+			got = "refused"
 		case strings.Contains(err.Error(), "does not know the builder"):
 			got = "none"
 		}
@@ -228,7 +449,7 @@ func TestGitBuildPicksItsBuilder(t *testing.T) {
 	}
 }
 
-// What a host agent without the trial does with an enrolled build: it takes the
+// What a host agent that does not know "builder" does with an app's build: it takes the
 // fence for a Dockerfile, and refuses it from any subdir.
 func TestRailpackFenceStopsAnOlderAgent(t *testing.T) {
 	for _, subdir := range []string{"", "web", strings.Repeat("a/", 100)} {
@@ -257,7 +478,7 @@ func TestRailpackNeedsTheEgressGuard(t *testing.T) {
 // A cancel that comes while no command of the build runs still ends it.
 func TestRailpackCancelIsRemembered(t *testing.T) {
 	const tpl = "tpl-cancel"
-	b, done, err := startGitBuilder(context.Background(), tpl, railpackBuilder)
+	b, done, err := startBuilder(context.Background(), tpl, railpackBuilder)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +497,7 @@ func TestRailpackCancelIsRemembered(t *testing.T) {
 		t.Errorf("the archive was read on after the cancel: %v", err)
 	}
 	// The build itself was over: its rootfs is neither booted nor uploaded.
-	if _, err := finishGitBuild(context.Background(), b, tpl, filepath.Join(t.TempDir(), "none"), ""); !errors.Is(err, errBuildCancelled) {
+	if _, err := finishBuild(context.Background(), b, tpl, filepath.Join(t.TempDir(), "none"), ""); !errors.Is(err, errBuildCancelled) {
 		t.Errorf("a finished build went on after the cancel: %v", err)
 	}
 	done()
@@ -319,13 +540,13 @@ func TestRailpackKillIsConfirmed(t *testing.T) {
 }
 
 func TestRailpackContainers(t *testing.T) {
-	plan := strings.Join(railpackPlanArgs("n", "/w/repo", "/w/plan", "/src/a b"), "\x00") + "\x00"
+	plan := strings.Join(railpackPlanArgs("n", "/w/repo", "/w/plan", "/w/env", "/src/a b", nil), "\x00") + "\x00"
 	for _, want := range []string{"--cap-drop=all", "--read-only", "/w/repo:/src:ro", "--error-missing-start"} {
 		if !strings.Contains(plan, want+"\x00") {
 			t.Errorf("plan: no %s", want)
 		}
 	}
-	build := railpackBuildArgs("n", "/w/repo", "/w/plan", "/w/out", "/src/a b")
+	build := railpackBuildArgs("n", "/w/repo", "/w/plan", "/w/env", "/w/out", "/src/a b", nil)
 	if build[len(build)-1] != "/src/a b" {
 		t.Errorf("the app's directory is not its own argument: %q", build)
 	}

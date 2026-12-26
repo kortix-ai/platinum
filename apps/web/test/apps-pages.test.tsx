@@ -391,3 +391,16 @@ test('a static site\'s pages show nothing that needs a VM, and offer to roll it 
   const image = { ...app, deployments: [{ ...app.deployments![0], source: APP.source }] };
   assert.deepEqual((await seen(image)).tabs, ['Overview', 'Deployments', 'Logs', 'Variables', 'Settings']);
 });
+
+test('an app the GitHub App is set up for is not asked for a webhook, and can still add one; any other is asked', async () => {
+  const git = { ...APP, source: { kind: 'git', repo: 'https://github.com/acme/web' }, auto_deploy: true } as App, hook = { path: '/v1/apps/app_1/git-push', secret: 's3cret' };
+  for (const via_github_app of [true, false, undefined]) {
+    await mount({ get: reads(() => ({ ...git, git_webhook: { ...hook, via_github_app } })) }, page('settings'), async ({ node, press }) => {
+      assert.equal(/Payload URL/.test(node.textContent), !via_github_app);
+      assert.equal(/The GitHub App is set up to send/.test(node.textContent), !!via_github_app);
+      if (!via_github_app) return;
+      await press(/^Add a webhook instead$/);
+      assert.match(node.textContent, /Payload URL/);
+    });
+  }
+});

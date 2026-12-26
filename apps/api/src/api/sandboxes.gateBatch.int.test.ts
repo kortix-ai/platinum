@@ -22,6 +22,8 @@ import { flushAudit } from '../audit';
 import { admitBatchCounters } from '../spawnInflightGate';
 import { reservationBatchCounters } from '../scheduler';
 import * as pipeline from '../db/pipeline';
+import { db } from '../db/client';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { sandboxesRoute } from './sandboxes';
 
 const pg = intPg();
@@ -29,7 +31,7 @@ const POOL = `gatebatch-${process.pid}`;
 let org = '', tpl = '', seq = 0;
 const fleet: string[] = [];
 const templateName = `gate-batch-${process.pid}`;
-const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED, K.CREATE_GATE_BATCH];
+const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED, K.CREATE_GATE_BATCH, K.CREATE_ADMIT_SETWISE];
 let saved: any[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, scopes: undefined, apiKeyId: 'key-gate-batch' }); await next(); });
@@ -41,10 +43,10 @@ const create = () => app.request('/v1/sandboxes', {
     wait: false, pool: POOL, pool_fallback: 'none' }),
 });
 /** The org's settings: the spread pick on (a burst create's path), the batch per `batch`, and its in-flight cap. */
-const setting = (batch: boolean | null, inflight = 1000) => setConfig(K.ORG_OVERRIDES, {
+const setting = (batch: boolean | null, inflight = 1000, extra: Record<string, unknown> = {}) => setConfig(K.ORG_OVERRIDES, {
   ...(saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {}),
   [org]: { tier: 'enterprise', inflight, pools: [POOL], schedBurstSpread: true, spawnIpBurst: 200, spawnBurst: 300,
-    ...(batch === null ? {} : { createGateBatch: batch }) },
+    ...(batch === null ? {} : { createGateBatch: batch }), ...extra },
 }, 'gate-batch-test');
 
 async function reset() {
@@ -81,8 +83,12 @@ beforeAll(async () => {
     await setConfig(key, key !== K.BILLING_ENFORCED, 'gate-batch-test');
   }
   await setConfig(K.CREATE_GATE_BATCH, false, 'gate-batch-test');
+  await setConfig(K.CREATE_ADMIT_SETWISE, false, 'gate-batch-test');
 });
-afterEach(async () => { __resetBucketsForTest(); if (DB_READY) await reset(); });
+afterEach(async () => {
+  __resetBucketsForTest();
+  if (DB_READY) { await reset(); await setConfig(K.CREATE_ADMIT_SETWISE, false, 'gate-batch-test'); }
+});
 afterAll(async () => {
   if (!DB_READY) return pg.end();
   await flushAudit();
@@ -306,3 +312,137 @@ dbTest('setting on: a reservation batch whose COMMIT answer was lost is not run 
   } finally { fail.mockRestore(); signal.mockRestore(); }
 }, T);
 
+
+// flags.create_admit_setwise: the org's queued admissions go out as ONE statement
+// (sandbox_spawn_admit_pool_batch), not a transaction of one statement each. Every
+// limit holds exactly as it does one create at a time, and its failures are judged
+// as the transaction's were.
+
+/** While `fn` runs: admission batch transactions sent (pipelinedTransaction calls whose rows are admissions;
+ *  settleLostBatch's first row is its lock, not an admission) and set-wise admission statements sent. */
+async function admissionTransactions<T>(fn: () => Promise<T>): Promise<{ out: T; transactions: number; setwise: number }> {
+  const real = pipeline.pipelinedTransaction;
+  const realExecute = db.execute.bind(db);
+  const dialect = new PgDialect();
+  let transactions = 0, setwise = 0;
+  const spy = spyOn(pipeline, 'pipelinedTransaction').mockImplementation((async (d: any, run: any, opts: any) => {
+    const out = await real(d, run, opts);
+    if (Array.isArray(out) && out.length >= 2 && out[0]?.[0] && 'admitted' in out[0][0]) transactions++;
+    return out;
+  }) as any);
+  const exec = spyOn(db, 'execute').mockImplementation((async (q: any) => {
+    try { if (dialect.sqlToQuery(q).sql.includes('sandbox_spawn_admit_pool_batch')) setwise++; } catch { /* not a drizzle sql */ }
+    return realExecute(q);
+  }) as any);
+  try { const out = await fn(); return { out, transactions, setwise }; } finally { spy.mockRestore(); exec.mockRestore(); }
+}
+
+dbTest('set-wise on: 24 creates at once admit in batches with no admission transaction, all placed, nothing left over', async () => {
+  await setting(true);
+  await setConfig(K.CREATE_ADMIT_SETWISE, true, 'gate-batch-test');
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const a0 = admitBatchCounters();
+    const { out: rs, transactions, setwise } = await admissionTransactions(() => burstBehindLocks(24));
+    for (const r of rs) expect(r.status, await r.clone().text()).toBe(201);
+    const adm = delta(a0, admitBatchCounters());
+    expect(adm.items).toBe(24);
+    expect(adm.batches, JSON.stringify(adm)).toBeLessThan(24);
+    // Every batch of more than one admission was the one statement: no batch transaction.
+    expect(transactions).toBe(0);
+    expect(setwise).toBeGreaterThanOrEqual(1);
+    expect(admitBatchCounters().failures - a0.failures).toBe(0);
+    expect(await ledger()).toEqual({ sandboxes: 24, sandboxCpu: 24, allocatedCpu: 24, admissions: 0 });
+  } finally { signal.mockRestore(); }
+}, T);
+
+dbTest('set-wise on: the in-flight cap admits exactly the cap of 20 creates sent at once', async () => {
+  await setting(true, 7);
+  await setConfig(K.CREATE_ADMIT_SETWISE, true, 'gate-batch-test');
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const a0 = admitBatchCounters();
+    const { out: rs, transactions, setwise } = await admissionTransactions(() => burstBehindLocks(20));
+    const codes = rs.map((r) => r.status);
+    expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(7);
+    expect(codes.filter((c) => c === 429).length, JSON.stringify(codes)).toBe(13);
+    const adm = delta(a0, admitBatchCounters());
+    expect(adm.items).toBe(20);
+    expect(adm.batches, JSON.stringify(adm)).toBeLessThanOrEqual(6);
+    expect(transactions).toBe(0);
+    expect(setwise).toBeGreaterThanOrEqual(1);
+    expect(admitBatchCounters().failures - a0.failures).toBe(0);
+    expect(await ledger()).toEqual({ sandboxes: 7, sandboxCpu: 7, allocatedCpu: 7, admissions: 0 });
+  } finally { signal.mockRestore(); }
+}, T);
+
+dbTest('set-wise on: the org pool admits exactly what fits of 12 two-vCPU creates sent at once, the rest refused for cpu', async () => {
+  await setting(true, 1000, { maxTotalCpu: 9 });
+  await setConfig(K.CREATE_ADMIT_SETWISE, true, 'gate-batch-test');
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  const two = () => app.request('/v1/sandboxes', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ template: templateName, name: `gate-batch-${process.pid}-${++seq}`, cpu: 2, ram_mb: 512, disk_gb: 2,
+      wait: false, pool: POOL, pool_fallback: 'none' }),
+  });
+  const held = await pg.reserve();
+  try {
+    await held`BEGIN`;
+    await held`SELECT pg_advisory_xact_lock(hashtext(${`sbx-admit:${org}`}))`;
+    const a0 = admitBatchCounters();
+    const { out: rs, setwise } = await admissionTransactions(async () => {
+      const sent = Promise.all(Array.from({ length: 12 }, () => two()));
+      await Bun.sleep(1_000);
+      await held`COMMIT`;
+      return sent;
+    });
+    // The refusals below were judged inside a set-wise statement, not by a fallback.
+    expect(setwise).toBeGreaterThanOrEqual(1);
+    expect(admitBatchCounters().failures - a0.failures).toBe(0);
+    const bodies = await Promise.all(rs.map(async (r) => ({ status: r.status, body: await r.json().catch(() => null) as any })));
+    // 9 vCPU of pool: four 2-vCPU creates (8), the fifth would make 10.
+    expect(bodies.filter((b) => b.status === 201).length, JSON.stringify(bodies.map((b) => b.status))).toBe(4);
+    const refused = bodies.filter((b) => b.status !== 201);
+    expect(refused.length).toBe(8);
+    for (const b of refused) expect([b.status, JSON.stringify(b.body)]).toEqual([429, expect.stringContaining('cpu')]);
+    expect(await ledger()).toEqual({ sandboxes: 4, sandboxCpu: 8, allocatedCpu: 8, admissions: 0 });
+  } finally {
+    await held`ROLLBACK`.catch(() => {});
+    held.release();
+    signal.mockRestore();
+  }
+}, T);
+
+/** Fail the first set-wise admission statement: refused by the server (nothing ran), its answer lost after it committed, or its connection dropped before it ran. */
+function failSetwise(how: 'refused' | 'lost' | 'dropped') {
+  const real = db.execute.bind(db);
+  const dialect = new PgDialect();
+  let armed = true;
+  return spyOn(db, 'execute').mockImplementation((async (q: any) => {
+    const text = (() => { try { return dialect.sqlToQuery(q).sql; } catch { return ''; } })();
+    if (!armed || !text.includes('sandbox_spawn_admit_pool_batch')) return real(q);
+    armed = false;
+    if (how === 'refused') throw Object.assign(new Error('deadlock detected'), { name: 'PostgresError', code: '40P01' });
+    if (how === 'dropped') throw Object.assign(new Error('write CONNECTION_CLOSED'), { code: 'CONNECTION_CLOSED' });
+    await real(q);
+    throw Object.assign(new Error('write CONNECTION_CLOSED'), { code: 'CONNECTION_CLOSED' });
+  }) as any);
+}
+
+for (const how of ['refused', 'lost', 'dropped'] as const) {
+  dbTest(`set-wise on: a set-wise admission ${how === 'refused' ? 'the server refused' : how === 'lost' ? 'whose answer was lost after it committed' : 'whose connection dropped before it ran'} still admits exactly the cap, no admission left`, async () => {
+    await setting(true, 7);
+    await setConfig(K.CREATE_ADMIT_SETWISE, true, 'gate-batch-test');
+    const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+    const fail = failSetwise(how);
+    try {
+      const a0 = admitBatchCounters();
+      const rs = await burstBehindLocks(20);
+      const codes = rs.map((r) => r.status);
+      expect(admitBatchCounters().failures - a0.failures).toBe(1);
+      expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(7);
+      expect(codes.filter((c) => c === 429).length, JSON.stringify(codes)).toBe(13);
+      expect(await ledger()).toEqual({ sandboxes: 7, sandboxCpu: 7, allocatedCpu: 7, admissions: 0 });
+    } finally { fail.mockRestore(); signal.mockRestore(); }
+  }, T);
+}

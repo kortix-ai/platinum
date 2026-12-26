@@ -19,13 +19,22 @@ class FakeCP:
 
     def __init__(self, *, flag=None, window=None, hot=True, miss=0, spill_saved=True, has_flag=True,
                  patch_answer_old=None, patch_fails_after=False, runs_on_delete=False, overrides_hidden=False,
-                 hot_resume=True, wrong_restore=False, delete_fails=False, key=True, gets_to_spill=3):
+                 hot_resume=True, wrong_restore=False, delete_fails=False, key=True, gets_to_spill=3,
+                 stop_opt_in=None, stop_disk_only=False, knows_stop_field=True, set_put_back_fails=False,
+                 knows_fast_field=True, running_after=True):
         f = tempfile.NamedTemporaryFile("w", delete=False)
         f.write("operator-key")
         f.close()
         self.t = types.SimpleNamespace(meta={"admin_key_file": f.name if key else "/nonexistent/key"})
         self.flag = flag                      # None: never stored (its default, off)
         self.entry = {} if window is None else {c.FIELD: window, "inflight": 5}
+        if stop_opt_in is not None:
+            self.entry[c.STOP_FIELD] = stop_opt_in
+        self.stop_disk_only = stop_disk_only   # a /stop that saved only the disk (memory_saved false)
+        self.knows_stop_field = knows_stop_field  # False: an API that predates the opt-in refuses the field
+        self.set_put_back_fails = set_put_back_fails
+        self.knows_fast_field = knows_fast_field
+        self.running_after = running_after  # False: GET after a resume still says stopped (a broken resume)
         self.hot, self.miss, self.spill_saved, self.has_flag = hot, miss, spill_saved, has_flag
         self.hot_resume, self.wrong_restore, self.delete_fails = hot_resume, wrong_restore, delete_fails
         self.gets_to_spill = gets_to_spill
@@ -61,6 +70,13 @@ class FakeCP:
             self.flag = None
             return 200, {"ok": True}, 3
         if base == f"/internal/admin/org-overrides/{ORG}":
+            fields = list((body.get("set") or {})) + list(body.get("unset") or [])
+            if not self.knows_stop_field and c.STOP_FIELD in fields:
+                return 400, {"error": f'field "{c.STOP_FIELD}" is not patchable'}, 3
+            if not self.knows_fast_field and c.FAST_FIELD in fields:
+                return 400, {"error": f'field "{c.FAST_FIELD}" is not patchable'}, 3
+            if self.set_put_back_fails and self.patches >= 1:
+                return 500, {"error": "boom"}, 3
             self.patches += 1
             old = dict(self.entry)
             for k, v in (body.get("set") or {}).items():
@@ -91,6 +107,15 @@ class FakeCP:
                              "hot_pause_until": UNTIL}, 41
             b.update(state="stopped", hot=False, saved=True)
             return 200, {"id": sid, "state": "stopped", "memory_saved": True}, 900
+        if base.endswith("/stop"):
+            # A /stop pauses in place only for a granted org that also opted its /stop in (hotPauseStop).
+            granted = self.flag is True and (self.entry.get(c.FIELD) or 0) > 0 and self.entry.get(c.STOP_FIELD) is True
+            if granted and self.hot and not self.stop_disk_only:
+                b.update(state="stopped", hot=True, gets=0, saved=None)
+                return 200, {"id": sid, "state": "stopped", "memory_saved": None, "memory_in_place": True,
+                             "hot_pause_until": UNTIL}, 44
+            b.update(state="stopped", hot=False, saved=not self.stop_disk_only)
+            return 200, {"id": sid, "state": "stopped", "memory_saved": not self.stop_disk_only}, 900
         if base.endswith("/resume"):
             was_hot = b["hot"]
             b.update(state="running", hot=False)
@@ -110,7 +135,8 @@ class FakeCP:
                 b["gets"] += 1
                 if b["gets"] >= self.gets_to_spill:   # the window ran out: the host stopped it and reported it
                     b.update(hot=False, saved=self.spill_saved)
-            return 200, {"id": sid, "state": b["state"], "hotPausedUntil": UNTIL if b["hot"] else None,
+            state = b["state"] if self.running_after or b["state"] != "running" else "stopped"
+            return 200, {"id": sid, "state": state, "hotPausedUntil": UNTIL if b["hot"] else None,
                          "memory_saved": b.get("saved")}, 3
         return 404, {}, 3
 
@@ -270,6 +296,141 @@ class HotPauseCheck(unittest.TestCase):
         self.assertTrue(c.is_hot({"memory_saved": None, "memory_in_place": True, "hot_pause_until": UNTIL}))
         self.assertFalse(c.is_hot({"memory_saved": True}))
         self.assertFalse(c.is_hot({"memory_saved": True, "memory_in_place": True, "hot_pause_until": UNTIL}))
+
+
+def run_stop(cp):
+    return REGISTRY["lifecycle.hot_pause_stop"].fn(cp)
+
+
+class HotPauseStopCheck(unittest.TestCase):
+    def setUp(self):
+        self._sleep = c._sleep
+        c._sleep = lambda ctx, s: None
+
+    def tearDown(self):
+        c._sleep = self._sleep
+
+    def test_registered_serial_and_heavy(self):
+        k = REGISTRY["lifecycle.hot_pause_stop"]
+        self.assertTrue(k.serial)
+        self.assertEqual(k.cost, "heavy")
+
+    def test_a_plain_stop_in_place_then_hot_resume_and_everything_put_back(self):
+        cp = FakeCP()
+        run_stop(cp)
+        self.assertEqual(cp.times["hot_stop_api"], [44])
+        self.assertEqual(cp.times["hot_stop_resume_api"], [38])
+        self.assertIn(("PATCH", f"/internal/admin/org-overrides/{ORG}", {"set": {c.FIELD: c.WINDOW_S, c.STOP_FIELD: True}}), cp.calls)
+        self.assertIsNone(cp.flag)
+        self.assertEqual(cp.entry, {})
+
+    def test_puts_back_an_earlier_window_and_opt_in(self):
+        cp = FakeCP(flag=True, window=30, stop_opt_in=False)
+        run_stop(cp)
+        self.assertIs(cp.flag, True)
+        self.assertEqual(cp.entry, {c.FIELD: 30, "inflight": 5, c.STOP_FIELD: False})
+
+    def test_a_stop_never_in_place_fails(self):
+        cp = FakeCP(hot=False)
+        with self.assertRaises(Fail) as e:
+            run_stop(cp)
+        self.assertIn(f"no /stop of {c.PAUSE_TRIES}", str(e.exception))
+        self.assertIsNone(cp.flag)
+        self.assertEqual(cp.entry, {})
+
+    def test_a_stop_that_saved_only_the_disk_fails_at_once(self):
+        cp = FakeCP(stop_disk_only=True)
+        with self.assertRaises(Fail) as e:
+            run_stop(cp)
+        self.assertIn("memory_saved false", str(e.exception))
+        self.assertEqual(cp.entry, {})
+
+    def test_a_resume_in_the_window_must_say_hot_resume(self):
+        with self.assertRaises(Fail) as e:
+            run_stop(FakeCP(hot_resume=False))
+        self.assertIn("hot_resume", str(e.exception))
+
+    def test_no_operator_credential_skips(self):
+        with self.assertRaises(Skip):
+            run_stop(FakeCP(key=False))
+
+    def test_an_api_without_the_opt_in_skips_and_changes_nothing(self):
+        cp = FakeCP(knows_stop_field=False)
+        with self.assertRaises(Skip):
+            run_stop(cp)
+        self.assertIsNone(cp.flag)
+        self.assertEqual(cp.entry, {})
+        self.assertFalse([x for x in cp.calls if x[0] == "PUT"])
+
+    def test_put_back_is_one_patch_of_both_fields(self):
+        cp = FakeCP(window=30)
+        run_stop(cp)
+        self.assertEqual(cp.entry, {c.FIELD: 30, "inflight": 5})
+        last = [x for x in cp.calls if x[0] == "PATCH"][-1]
+        self.assertEqual(last[2], {"set": {c.FIELD: 30}, "unset": [c.STOP_FIELD]})
+
+    def test_a_failed_put_back_fails_the_check(self):
+        with self.assertRaises(Fail) as e:
+            run_stop(FakeCP(set_put_back_fails=True))
+        self.assertIn("not put back", str(e.exception))
+
+
+def run_fast(cp):
+    return REGISTRY["lifecycle.hot_resume_fast"].fn(cp)
+
+
+class HotResumeFastCheck(unittest.TestCase):
+    def setUp(self):
+        self._sleep = c._sleep
+        c._sleep = lambda ctx, s: None
+
+    def tearDown(self):
+        c._sleep = self._sleep
+
+    def test_registered_serial_and_heavy(self):
+        k = REGISTRY["lifecycle.hot_resume_fast"]
+        self.assertTrue(k.serial)
+        self.assertEqual(k.cost, "heavy")
+
+    def test_a_hot_resume_and_everything_put_back(self):
+        cp = FakeCP()
+        run_fast(cp)
+        self.assertEqual(cp.times["hot_fast_resume_api"], [38])
+        self.assertIn(("PATCH", f"/internal/admin/org-overrides/{ORG}",
+                       {"set": {c.FIELD: c.WINDOW_S, c.VIA_START: True, c.FAST_FIELD: True}}), cp.calls)
+        self.assertIsNone(cp.flag)
+        self.assertEqual(cp.entry, {})
+
+    def test_puts_back_what_the_org_had(self):
+        cp = FakeCP(flag=True, window=30)
+        cp.entry[c.VIA_START] = True
+        run_fast(cp)
+        self.assertIs(cp.flag, True)
+        self.assertEqual(cp.entry, {c.FIELD: 30, "inflight": 5, c.VIA_START: True})
+        last = [x for x in cp.calls if x[0] == "PATCH"][-1]
+        self.assertEqual(last[2], {"set": {c.FIELD: 30, c.VIA_START: True}, "unset": [c.FAST_FIELD]})
+
+    def test_a_resume_that_is_not_hot_fails(self):
+        with self.assertRaises(Fail) as e:
+            run_fast(FakeCP(hot_resume=False))
+        self.assertIn("hot_resume", str(e.exception))
+
+    def test_a_box_not_running_after_fails(self):
+        with self.assertRaises(Fail) as e:
+            run_fast(FakeCP(running_after=False))
+        self.assertIn("state=", str(e.exception))
+
+    def test_an_api_without_the_setting_skips_and_changes_nothing(self):
+        cp = FakeCP(knows_fast_field=False)
+        with self.assertRaises(Skip):
+            run_fast(cp)
+        self.assertIsNone(cp.flag)
+        self.assertEqual(cp.entry, {})
+        self.assertFalse([x for x in cp.calls if x[0] == "PUT"])
+
+    def test_no_operator_credential_skips(self):
+        with self.assertRaises(Skip):
+            run_fast(FakeCP(key=False))
 
 
 if __name__ == "__main__":

@@ -105,7 +105,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         <Textarea aria-label="Release command" className="ap-cmd" rows={Math.min(8, d.release.split('\n').length)} value={d.release} placeholder="npm run migrate" spellCheck={false} autoComplete="off" autoCapitalize="off" onChange={(e) => change({ release: e.target.value })} /></section>}
       {hasVm && app.volumes !== undefined && <section><h2 className="ap-h">Volumes</h2>
         <VolumesEditor rows={d.volumes} org={org} onChange={(volumes) => change({ volumes })} />
-        {isGit && body.volumes !== undefined && <p className="ap-sub" role="status">The push webhook’s secret changes with the mounts. After saving, update the secret in the repository’s webhook settings.</p>}</section>}
+        {isGit && body.volumes !== undefined && !app.git_webhook?.via_github_app && <p className="ap-sub" role="status">The push webhook’s secret changes with the mounts. After saving, update the secret in the repository’s webhook settings.</p>}</section>}
       {hasVm && app.sleep_after_minutes !== undefined && <section><h2 className="ap-h">Sleep when idle</h2>
         <SleepFields key={resets} value={d.sleep} onChange={(sleep) => change({ sleep })} /></section>}
       {app.access_mode !== undefined && <section><h2 className="ap-h">Who can open it</h2>
@@ -235,11 +235,18 @@ function KindMark({ kind }: { kind: SourceForm['kind'] }) {
 /** What to paste into the repository's webhook settings. A reader without write access gets no secret. */
 function Webhook({ hook }: { hook: NonNullable<App['git_webhook']> }) {
   const { ui } = useApps();
-  const [show, setShow] = useState(false);
+  const [show, setShow] = useState(false), [own, setOwn] = useState(false);
   const url = window.location.origin + hook.path;
   const copy = (v: string, what: string) => navigator.clipboard.writeText(v).then(() => ui.toast.success(`${what} copied`)).catch(() => {});
   const row = (label: string, value: string, shown: ReactNode, more?: ReactNode) => (
     <div className="ap-hook"><span>{label}</span><code>{shown}</code><span className="flex">{more}<Button variant="ghost" size="sm" icon aria-label={`Copy ${label.toLowerCase()}`} onClick={() => copy(value, label)}><CopySimple aria-hidden /></Button></span></div>
+  );
+  // GitHub does not say whether the App's webhook is on, so the repository's own stays at hand.
+  if (hook.via_github_app && !own) return (
+    <div className="ap-hooks">
+      <p className="ap-sub">The GitHub App is set up to send this repository’s pushes. If they do not arrive, its webhook may be off.</p>
+      <div><Button variant="ghost" size="sm" onClick={() => setOwn(true)}>Add a webhook instead</Button></div>
+    </div>
   );
   return (
     <div className="ap-hooks">
