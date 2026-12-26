@@ -243,6 +243,8 @@ func (w *prefaultIdleWatch) run(start time.Time) {
 			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 				w.end = "ch-exited"
 			} else {
+				// The put-back lists the same directory again: it helps when the
+				// error passed (EMFILE), and the start sweep covers the rest.
 				w.end, w.err = "proc-error", err
 				w.putBack = prefaultThreadsNormal(w.pid)
 			}

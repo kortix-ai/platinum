@@ -446,7 +446,8 @@ func TestPrefaultSchedIdleWatchEndsWhenEverySwitchFails(t *testing.T) {
 }
 
 // A task list that cannot be read for another reason than CH's exit ends the
-// watch with the threads put back.
+// watch (and tries the put-back; here the directory stays unreadable, so only
+// the end is checked).
 func TestPrefaultSchedIdleWatchPutsBackOnAProcError(t *testing.T) {
 	f := withPrefaultIdle(t)
 	chThreads(t, 100)
