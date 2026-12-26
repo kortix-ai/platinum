@@ -107,6 +107,7 @@ import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { APP_WEBHOOK_PATH } from './apps/github';
 import { appsRoute, handleGitPush, handleGithubAppWebhook, handleGithubCallback } from './api/apps';
+import { appAlertsRoute } from './api/observe/alerts';
 import { agentsRoute, sessionsRoute, agentWorkerRoute } from './api/agents';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
@@ -2512,6 +2513,7 @@ app.route('/v1/deploy', deployRoute);
 app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/apps', appsRoute);
+app.route('/v1/apps', appAlertsRoute);
 // EXPERIMENTAL Platinum Agents (flags.agents_enabled, api/agents.ts). Off for
 // the caller (globally, or limits.org_overrides[org].agents = false): both
 // namespaces 404 before any agents handler, service or query runs.

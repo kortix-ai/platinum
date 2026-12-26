@@ -4,6 +4,22 @@
  */
 
 export interface paths {
+    "/v1/apps/{id}/alerts/{kind}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["putV1AppsIdAlertsKind"];
+        post?: never;
+        delete: operations["deleteV1AppsIdAlertsKind"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/oidc/trusts/{id}": {
         parameters: {
             query?: never;
@@ -488,6 +504,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getHealth"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/alerts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdAlerts"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2796,6 +2828,53 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AppAlert: {
+            /** @enum {string} */
+            kind: "app_down" | "deploy_failed";
+            on: boolean;
+            /** @description Nothing about it was changed, or it was changed back. */
+            is_default: boolean;
+            /** @description The limit, in `unit`; null for a kind that measures no number. */
+            threshold: number | null;
+            unit: string | null;
+            /** @description How long it lasts before it is told of; null for a kind that is a moment. */
+            for_minutes: number | null;
+            /** @description Told to the organization's owners and admins by mail. */
+            email: boolean;
+            /** @description Told to the organization's webhooks. */
+            webhook: boolean;
+            /**
+             * @description `no_data`: nothing has been measured yet to judge by.
+             * @enum {string}
+             */
+            state: "ok" | "firing" | "off" | "no_data";
+            /**
+             * Format: date-time
+             * @description Since when it is in that state, where that is known.
+             */
+            since: string | null;
+            /** @description What was measured when it fired. */
+            value: number | null;
+        };
+        AppAlertEvent: {
+            id: string;
+            /** @enum {string} */
+            kind: "app_down" | "deploy_failed";
+            /** @description For `deploy_failed`, the deployment that failed. */
+            ref: string | null;
+            /** Format: date-time */
+            fired_at: string;
+            /** Format: date-time */
+            resolved_at: string | null;
+            /**
+             * @description Why it is over; null while it lasts.
+             * @enum {string|null}
+             */
+            resolution: "recovered" | "asleep" | "stopped" | "off" | null;
+            value: number | null;
+            limit: number | null;
+            detail: string | null;
+        };
         /** @description Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, gpu_type, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at a cap while its first try committed. */
         RunnerSpec: {
             /**
@@ -5075,6 +5154,79 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    putV1AppsIdAlertsKind: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                kind: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    on?: boolean;
+                    /**
+                     * @description Not for `deploy_failed`.
+                     * @enum {integer}
+                     */
+                    for_minutes?: 1 | 2 | 5 | 10 | 15 | 30;
+                    email?: boolean;
+                    webhook?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppAlert"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1AppsIdAlertsKind: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                kind: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppAlert"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1AuthOidcTrustsId: {
         parameters: {
             query?: never;
@@ -7284,6 +7436,45 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Health"];
                 };
+            };
+        };
+    };
+    getV1AppsIdAlerts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description One of each kind that can be told of this app: a static site has no `app_down`. */
+                        alerts: components["schemas"]["AppAlert"][];
+                        /** @description The last 50 that fired, newest first. */
+                        events: components["schemas"]["AppAlertEvent"][];
+                        /** @description What can be sent to now: false when mail is not set up, or no webhook of the organization would get it. */
+                        channels: {
+                            email: boolean;
+                            webhook: boolean;
+                        };
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

@@ -1,0 +1,48 @@
+// What an app can be alerted about, and what its owner chose (GET /v1/apps/:id/alerts).
+//
+// An app keeps only what was chosen, in apps.alerts, one entry per kind; the rest
+// is the default here. So a default changed here changes it for every app that never
+// chose otherwise.
+
+import { and, eq, isNull, sql } from 'drizzle-orm';
+import { dbGlobal } from '../db/global';
+import { apps, type AppAlertKind, type AppAlertSetting, type AppAlertSettings } from './schema';
+
+/** How long trouble may be asked to last before it is told of, in minutes. */
+export const FOR_MINUTES = [1, 2, 5, 10, 15, 30] as const;
+
+/** `for_minutes` null: the kind is a moment, not a stretch. Neither kind measures a number, so neither has a threshold. */
+const DEFAULTS: Record<AppAlertKind, { on: boolean; for_minutes: number | null }> = {
+  app_down: { on: true, for_minutes: 2 },
+  deploy_failed: { on: true, for_minutes: null },
+};
+export const ALERT_KINDS = Object.keys(DEFAULTS) as AppAlertKind[];
+export const isAlertKind = (k: string): k is AppAlertKind => Object.hasOwn(DEFAULTS, k);
+
+export type AlertRule = { on: boolean; threshold: number | null; for_minutes: number | null; email: boolean; webhook: boolean };
+
+/** One alert of an app as it is now, the owner's choice over the default. */
+export function ruleOf(settings: AppAlertSettings, kind: AppAlertKind): AlertRule {
+  const { on, for_minutes, email, webhook } = { ...DEFAULTS[kind], email: true, webhook: true, ...settings[kind] };
+  return { on, threshold: null, for_minutes, email, webhook };
+}
+
+export const isDefault = (settings: AppAlertSettings, kind: AppAlertKind) => Bun.deepEquals(ruleOf(settings, kind), ruleOf({}, kind));
+
+/**
+ * Change some fields of one alert, or with null all of them back to the default.
+ * One statement on the one entry, so two people changing two alerts, or two fields
+ * of one, both get what they asked for. Turning it on is stamped: what failed
+ * while it was off is not told of now. No part of a release and of no use to the
+ * proxy, so updated_at is left alone. Null: the app is gone.
+ */
+export async function changeRule(app: { id: string; orgId: string }, kind: AppAlertKind, change: Omit<AppAlertSetting, 'on_since'> | null): Promise<AppAlertSettings | null> {
+  const was = sql`coalesce(${apps.alerts} -> ${kind}::text, '{}'::jsonb)`;
+  const next = change ? sql`(${was} || ${JSON.stringify(change)}::text::jsonb)` : sql`'{}'::jsonb`;
+  const isOn = (entry: typeof was) => sql`coalesce((${entry} ->> 'on')::boolean, ${DEFAULTS[kind].on}::boolean)`;
+  const [row] = await dbGlobal.update(apps).set({
+    alerts: sql`${apps.alerts} || jsonb_build_object(${kind}::text, ${next}
+      || CASE WHEN ${isOn(next)} AND NOT ${isOn(was)} THEN jsonb_build_object('on_since', now()) ELSE '{}'::jsonb END)`,
+  }).where(and(eq(apps.id, app.id), eq(apps.orgId, app.orgId), isNull(apps.deletedAt))).returning({ alerts: apps.alerts });
+  return row?.alerts ?? null;
+}

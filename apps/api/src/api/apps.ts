@@ -596,13 +596,13 @@ function pushTo(app: AppRow, payload: any, from: AppSource = app.source): Return
 
 // Defense-in-depth gate — even though server.ts 404s the whole namespace when
 // the flag is off, re-check per request so a misconfigured mount can't leak.
-function gate(c: any): Response | null {
+export function gate(c: any): Response | null {
   const auth = c.get('auth') as AuthCtx;
   if (!appsEnabled(auth.orgId)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   return null;
 }
 
-async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefined; auth: AuthCtx; id: string }> {
+export async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefined; auth: AuthCtx; id: string }> {
   const auth = c.get('auth') as AuthCtx;
   const id = c.req.param('id');
   const [app] = await db.select().from(apps).where(and(
