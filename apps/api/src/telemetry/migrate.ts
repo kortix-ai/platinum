@@ -1,8 +1,9 @@
 // Brings the telemetry store to the schema this release was written for: clickhouse/*.sql, in order, each once.
 //
 // Everything here may run again at any time, and twice at once, and then changes nothing. A file is recorded only
-// after what it makes was looked for and the whole store passed its self-test, so a run cut short anywhere is
-// finished by the next one. Runs with the owner's login, which only a deploy has.
+// after every table was compared with what the files make and the whole store passed its self-test, so a run cut short
+// anywhere is finished by the next one, and a table changed by hand is told. Runs with the owner's login, which only a
+// deploy has.
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -63,6 +64,8 @@ export async function migrateStore(o: MigrateOptions): Promise<number[]> {
   await login(owner, o.readUrl, READER, o.signal);
   await login(owner, o.writeUrl, WRITER, o.signal);
   await verify(owner, o, files);
+  // A newer release's files may have changed these tables since; it checked them against all of its own.
+  if (Math.max(0, ...known.keys()) <= files.length) await matches(owner, files);
   if (!known.has(0) || (o.region && !theirs)) await record(owner, 0, 'region', '', o.region);
   for (const f of todo) await record(owner, f.version, f.name, f.sha256, o.region);
   return todo.map((f) => f.version);
@@ -113,4 +116,68 @@ async function verify(owner: Owner, o: MigrateOptions, files: SchemaFile[]): Pro
   if (unseen.length) throw new Error(`the read login may not read ${unseen.join(', ')}`);
   // An insert of nothing asks for the same right as a real one.
   for (const table of want) await statement(o.writeUrl, `INSERT INTO ${table} (org_id) SELECT '' WHERE 0`, { signal: o.signal, timeoutMs: 10_000 });
+}
+
+const TRIAL = 'expected_';
+const TRIAL_OLD_MS = 10 * 60_000;
+
+/**
+ * Every table and row policy is what the files say, or this throws with each difference. IF NOT EXISTS passes over a
+ * table that is there but lacks a column, its expiry or its order. So the files make their tables once more, empty and
+ * under names of their own, and the store is asked to describe both.
+ */
+async function matches(owner: Owner, files: SchemaFile[]): Promise<void> {
+  const mark = `${TRIAL}${Date.now()}_${crypto.randomUUID().slice(0, 4)}_`;
+  const statements = files.flatMap((f) => f.statements), tables = files.flatMap((f) => f.tables);
+  const drop = async (names: string[]) => { for (const t of names) await owner(`DROP TABLE IF EXISTS ${t}`); };
+  const trials = (await owner(`SELECT name FROM system.tables WHERE database = currentDatabase() AND startsWith(name, '${TRIAL}') FORMAT TSVRaw`)).split('\n').filter(Boolean);
+  // Left by a run that was killed.
+  await drop(trials.filter((t) => Date.now() - Number(t.split('_')[1]) > TRIAL_OLD_MS));
+  const wrong: string[] = [];
+  try {
+    for (const s of statements) if (/^(CREATE|ALTER) TABLE /.test(s)) await owner(s.replace(/^(CREATE TABLE IF NOT EXISTS|ALTER TABLE) (\w+)/, `$1 ${mark}$2`));
+    const all = await describe(owner);
+    for (const t of tables) {
+      const has = all.get(t) ?? new Map<string, string>();
+      // Of the table's settings only those the files name: the rest are the server's own defaults, which it may change.
+      const named = new Set(statements.filter((s) => new RegExp(`^(CREATE TABLE IF NOT EXISTS|ALTER TABLE) ${t}\\b`).test(s)).flatMap((s) => [...s.slice(s.search(/\bSETTINGS\b/)).matchAll(/(\w+) = /g)].map((m) => `setting ${m[1]}`)));
+      for (const [what, want] of all.get(`${mark}${t}`) ?? []) {
+        if (what.startsWith('setting ') && !named.has(what)) continue;
+        const is = has.get(what);
+        if (is === undefined) wrong.push(`${t} has no ${what}`);
+        else if (is !== want) wrong.push(`${t}: ${what} is ${is || 'empty'}, not ${want || 'empty'}`);
+      }
+    }
+  } finally {
+    await drop(tables.map((t) => `${mark}${t}`)).catch(() => {});
+  }
+  const plain = (s: string) => s.replace(/[\s()]/g, '');
+  const wanted = new Set(statements.flatMap((s) => { const m = /^CREATE ROW POLICY IF NOT EXISTS (\w+) ON (\w+) USING (.+) TO (\w+)$/s.exec(s); return m ? [`${m[1]} ON ${m[2]} USING ${plain(m[3]!)} TO ${m[4]}`] : []; }));
+  const found = (await owner(`SELECT short_name, table, select_filter, if(apply_to_all, 'everybody', arrayStringConcat(apply_to_list, ',')) FROM system.row_policies WHERE database = currentDatabase() FORMAT TSVRaw`))
+    .split('\n').filter(Boolean).map((l) => l.split('\t')).filter(([, t]) => tables.includes(t!)).map(([name, t, filter, to]) => `${name} ON ${t} USING ${plain(filter!)} TO ${to}`);
+  for (const p of wanted) if (!found.includes(p)) wrong.push(`no row policy ${p}`);
+  // Policies widen each other: one more could show the reader another org's rows.
+  for (const p of found) if (!wanted.has(p)) wrong.push(`a row policy no file makes: ${p}`);
+  if (wrong.length) throw new Error(`the store differs from the files: ${wrong.slice(0, 10).join('; ')}${wrong.length > 10 ? `; and ${wrong.length - 10} more` : ''}`);
+}
+
+/** Each table's columns, indexes, keys, expiry and settings, as this server writes them. */
+async function describe(owner: Owner): Promise<Map<string, Map<string, string>>> {
+  const all = new Map<string, Map<string, string>>();
+  const note = (t: string, what: string, is: string) => { if (!all.has(t)) all.set(t, new Map()); all.get(t)!.set(what, is); };
+  const ask = async (sql: string) => (await owner(`${sql} FORMAT JSONCompactEachRow`)).split('\n').filter(Boolean).map((l) => JSON.parse(l) as string[]);
+  const [tables, columns, indexes] = await Promise.all([
+    ask(`SELECT name, engine_full, partition_key, sorting_key, primary_key FROM system.tables WHERE database = currentDatabase()`),
+    ask(`SELECT table, name, concat(type, ' ', default_kind, ' ', default_expression, ' ', compression_codec) FROM system.columns WHERE database = currentDatabase()`),
+    ask(`SELECT table, name, concat(type_full, ' ', expr, ' ', toString(granularity)) FROM system.data_skipping_indices WHERE database = currentDatabase()`),
+  ]);
+  for (const [t, full, partition, sort, primary] of tables) {
+    note(t!, 'engine', full!.split(/ (?:PARTITION|PRIMARY|ORDER) BY /)[0]!);
+    note(t!, 'partition key', partition!); note(t!, 'sort key', sort!); note(t!, 'primary key', primary!);
+    note(t!, 'expiry', / TTL (.+?)(?: SETTINGS |$)/s.exec(full!)?.[1] ?? '');
+    for (const m of (full!.split(' SETTINGS ')[1] ?? '').matchAll(/(\w+) = ('[^']*'|[^,]+)/g)) note(t!, `setting ${m[1]}`, m[2]!);
+  }
+  for (const [t, name, is] of columns) note(t!, `column ${name}`, is!.trim());
+  for (const [t, name, is] of indexes) note(t!, `index ${name}`, is!);
+  return all;
 }

@@ -47,7 +47,7 @@ test('without a store: off, silent, and nothing is contacted', async () => {
 test('the org is bound twice, the request is read-only, and the limits go with it', async () => {
   expect(await ask()).toEqual([{ signal: 'logs', rows: 2 }]);
   const { q, headers } = asked.at(-1)!;
-  expect(Object.fromEntries(q)).toMatchObject({ SQL_org_id: 'org_1', param_org: 'org_1', readonly: '1', max_execution_time: '5', max_result_rows: String(MAX_ROWS), result_overflow_mode: 'throw', use_query_cache: '0', param_since: '1000', param_until: '2000' });
+  expect(Object.fromEntries(q)).toMatchObject({ SQL_org_id: 'org_1', param_org: 'org_1', readonly: '1', max_execution_time: '5', max_result_rows: String(MAX_ROWS), result_overflow_mode: 'throw', use_query_cache: '0', param_since: '0000001000', param_until: '0000002000' });
   expect([headers.get('x-clickhouse-user'), headers.get('x-clickhouse-key')]).toEqual(['reader', 'p@ss']);
   expect([...q.values()].join()).not.toContain('p@ss');
 });
@@ -73,6 +73,22 @@ test('a question too big is the asker\'s, everything else is the store\'s', asyn
   // The server's own memory, not this query's.
   use((_q, sql) => (sql.includes('app_usage') ? exception(241, '(total) memory limit exceeded') : undefined)); await expect(ask()).rejects.toThrow(TelemetryUnavailable);
   for (const code of [60, 202, 516, 47]) { use((_q, sql) => (sql.includes('app_usage') ? exception(code) : undefined)); await expect(ask()).rejects.toThrow(TelemetryUnavailable); }
+});
+
+test('an answer is counted as it arrives: past 2 MiB the rest is not read, and the caller hears it was the answer', async () => {
+  let sent = 0, ended = false;
+  const line = `${JSON.stringify({ line: '\u0001'.repeat(16_384) })}\n`;
+  use((_q, sql) => (sql.includes('app_usage') ? new Response(new ReadableStream({
+    pull(c) { sent += line.length; c.enqueue(new TextEncoder().encode(line)); },
+    cancel() { ended = true; },
+  })) : undefined));
+  const e = await ask().catch((x) => x);
+  expect([e instanceof TooBroad, e.answer]).toEqual([true, true]);
+  for (let i = 0; i < 100 && !ended; i++) await Bun.sleep(10);
+  // What was on its way when the reader left, and no more: this answer has no end.
+  expect([ended, sent < 16 * 1024 * 1024]).toEqual([true, true]);
+  use((_q, sql) => (sql.includes('app_usage') ? exception(159) : undefined));
+  expect((await ask().catch((x) => x)).answer).toBe(false);
 });
 
 test('nothing is asked before the store has proven itself, and one that fails stays closed', async () => {
@@ -116,8 +132,8 @@ test('values are written so the store reads them back as they were', () => {
   expect(paramText('a\tb\nc\\d')).toBe('a\\tb\\nc\\\\d');
   expect(paramText(["it's", 'a\\b'])).toBe("['it\\'s','a\\\\b']");
   expect(paramText([1, 2])).toBe('[1,2]');
-  expect(paramText(new Date(1500), 'DateTime64')).toBe('1.500');
-  expect(paramText(new Date(1500), 'DateTime')).toBe('1');
+  expect(paramText(new Date(1500), 'DateTime64')).toBe('0000000001.500');
+  expect(paramText(new Date(1500), 'DateTime')).toBe('0000000001');
 });
 
 test('no error repeats the password, the address or the SQL', async () => {
