@@ -72,5 +72,9 @@ export const READS_ORG = 4, READS_ALL = 32, RATE_ORG = MiB, RATE_ALL = 4 * MiB;
 export const TRICKLE_MS = 10 * 60_000, TRICKLE_APP = MiB, TRICKLE_ORG = 3 * MiB;
 /** Of a log nobody has read: the end that is kept. Further behind than BEHIND, reading goes on at its last BEHIND_KEEP. */
 export const FIRST = 4 * MiB, BEHIND = 32 * MiB, BEHIND_KEEP = MiB;
+/** The end of a log that is read before its VM goes, and how long that may take. Whoever waits for it waits no longer. */
+export const LAST = 8 * MiB, LAST_MS = 3_000;
 /** Most of the list of VMs that a control plane sends, with the secrets of the releases that are new to it. */
 export const FEED_BYTES = 8 * MiB;
+/** Most of what says that one VM is about to go, with its release's secrets. */
+export const LAST_BYTES = 4 * MiB;

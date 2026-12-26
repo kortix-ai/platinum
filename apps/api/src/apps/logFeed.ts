@@ -9,15 +9,15 @@
 //
 // Nothing waits for it. It is one query over VMs that run, and none at all where
 // no store is configured.
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { type SQL, and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hosts, sandboxes } from '../db/schema';
 import { hostDialIp } from '../invmAgent';
 import { myDatacenters } from '../regions';
 import type { FeedVm, Secrets } from '../telemetry/logReader';
 import { handOver } from '../telemetry/client';
-import { MiB } from '../telemetry/limits';
-import { LOG_FEED, type LogFeed, type LogFeedAnswer } from '../telemetry/logs';
+import { LAST_MS, MiB } from '../telemetry/limits';
+import { LAST_LINES, LOG_FEED, type LastLines, type LogFeed, type LogFeedAnswer } from '../telemetry/logs';
 import { VSOCK_PROXY_PORT_EXPORT } from '../vsockTls';
 import { releaseSecrets } from './env';
 import { appDeployments, appVms } from './schema';
@@ -31,20 +31,22 @@ const MAX_RELEASES = 200, MAX_SECRETS = 4 * MiB;
 /** Every VM of an app that runs in this region. A release command's VM is none: its output is the release's log. */
 export async function vmsToRead(): Promise<FeedVm[]> {
   const dcs = myDatacenters();
+  return (await vmsWhere(and(eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt), dcs ? inArray(hosts.region, dcs) : undefined))).map((r) => r.vm);
+}
+async function vmsWhere(which: SQL | undefined): Promise<{ vm: FeedVm; runs: boolean }[]> {
   const rows = await db.select({
     sandbox: sandboxes.id, org: appDeployments.orgId, app: appVms.appId, release: appDeployments.seq, deployment: appDeployments.id,
-    started: sql<string>`coalesce(${sandboxes.startedAt}, ${sandboxes.createdAt})::text`,
+    started: sql<string>`coalesce(${sandboxes.startedAt}, ${sandboxes.createdAt})::text`, leaving: sql<boolean>`${appVms.state} = 'draining'`, state: sandboxes.state,
     public_ip: hosts.publicIp, internal_ip: hosts.internalIp, proxy_via: sql<string | null>`${hosts}.proxy_via`,
   }).from(appVms)
     .innerJoin(appDeployments, and(eq(appDeployments.id, appVms.deploymentId), eq(appDeployments.appId, appVms.appId)))
     // The VM's own org as well: a row that names another org's VM is not read.
     .innerJoin(sandboxes, and(eq(sandboxes.id, appVms.sandboxId), eq(sandboxes.orgId, appDeployments.orgId)))
     .innerJoin(hosts, eq(hosts.id, sandboxes.hostId))
-    .where(and(eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt), dcs ? inArray(hosts.region, dcs) : undefined))
-    .orderBy(appVms.createdAt).limit(MAX_VMS);
-  return rows.map(({ public_ip, internal_ip, proxy_via, ...vm }) => {
+    .where(which).orderBy(appVms.createdAt).limit(MAX_VMS);
+  return rows.map(({ public_ip, internal_ip, proxy_via, state, ...vm }) => {
     const ip = hostDialIp({ public_ip, internal_ip, proxy_via });
-    return { ...vm, host: ip ? `https://${ip}:${VSOCK_PROXY_PORT_EXPORT}` : null };
+    return { vm: { ...vm, host: ip ? `https://${ip}:${VSOCK_PROXY_PORT_EXPORT}` : null }, runs: state === 'running' };
   });
 }
 
@@ -71,11 +73,27 @@ export async function feedLogs(send: (feed: LogFeed) => Promise<LogFeedAnswer>):
 }
 
 /** To the telemetry process beside this one. */
-async function toProcess(feed: LogFeed): Promise<LogFeedAnswer> {
-  const res = await handOver(LOG_FEED, Buffer.from(JSON.stringify(feed)), { timeoutMs: FEED_EVERY_MS });
+async function toProcess<T>(route: string, what: object, timeoutMs: number): Promise<T> {
+  const res = await handOver(route, Buffer.from(JSON.stringify(what)), { timeoutMs });
   if (!res) throw new Error('the telemetry process cannot be reached');
   if (!res.ok) { await res.body?.cancel(); throw new Error(`the telemetry process answered HTTP ${res.status}`); }
-  return await res.json() as LogFeedAnswer;
+  return await res.json() as T;
+}
+
+/**
+ * A VM is about to be deleted, or stopped so that it boots anew: have what it printed last read first. It ends within
+ * LAST_MS whatever is slow or dead, and never throws. Only a failed release's VM is worth waiting for: its last lines
+ * say why. Everyone else goes on at once, and the read races with the VM's end.
+ */
+export async function lastLines(sandboxId: string): Promise<void> {
+  if (!process.env.PT_TELEMETRY_WRITE_URL) return;
+  const read = (async () => {
+    const [at] = await vmsWhere(eq(sandboxes.id, sandboxId));
+    if (!at) return;
+    const secrets = (await secretsFor([at.vm.deployment]))[at.vm.deployment] ?? null;
+    await toProcess(LAST_LINES, { ...at, secrets } satisfies LastLines, LAST_MS);
+  })().catch((e) => console.warn(`[apps] the last lines of ${sandboxId}: ${`${e?.message ?? e}`.slice(0, 200)}`));
+  await Promise.race([read, Bun.sleep(LAST_MS)]);
 }
 
 export function startLogFeed(isLeader: () => boolean): void {
@@ -84,7 +102,7 @@ export function startLogFeed(isLeader: () => boolean): void {
   setInterval(() => {
     if (feeding || !isLeader()) return;
     feeding = true;
-    void feedLogs(toProcess).then(() => { said = ''; }, (e) => {
+    void feedLogs((feed) => toProcess(LOG_FEED, feed, FEED_EVERY_MS)).then(() => { said = ''; }, (e) => {
       // The process restarts, or is not there: the logs wait in the VMs. Once for each fault.
       const why = `${e?.message ?? e}`.slice(0, 200);
       if (why !== said) console.warn(`[apps] log feed: ${said = why}`);

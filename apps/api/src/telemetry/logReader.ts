@@ -18,7 +18,7 @@
 // bytes, sizes and the boot's name, and those tell its own lines apart and
 // nobody else's. How much is read is in logBudget.ts.
 import type { GuestVm, readPiece, readSmall } from './guestFile';
-import { BEHIND, BEHIND_KEEP, FIRST, READ_MAX, READ_MIN } from './limits';
+import { BEHIND, BEHIND_KEEP, FIRST, LAST, LAST_MS, READ_MAX, READ_MIN } from './limits';
 import { type Grant, type Left, LogBudget } from './logBudget';
 import { readLine } from './logLevel';
 import { CONTEXT, lastLines, takeLines } from './logLines';
@@ -35,6 +35,8 @@ export type FeedVm = GuestVm & {
   deployment: string;
   /** Changes with every start, also one that resumes. */
   started: string;
+  /** Its release was replaced or given up: it will be deleted soon. */
+  leaving?: boolean;
 };
 /** The secrets of releases. null: they cannot be read, so nothing that release prints may be stored. */
 export type Secrets = Record<string, string[] | null>;
@@ -54,6 +56,7 @@ export type Deps = {
   progress(vm: FeedVm, boot: string): Promise<number>;
   tell(rows: ProgressRow[]): Promise<unknown>;
   now(): number;
+  sleep(ms: number): Promise<unknown>;
 };
 
 /** A feed older than this says nothing any more: another box may be reading. */
@@ -94,15 +97,23 @@ type Cursor = {
   told: number; toldAt: number; usedAt: number;
   /** The last thing said of it in the log, by its key. */
   said: string;
+  /** What of the file was not read when it was last looked at. */
+  unread: number;
 };
 type Vm = {
-  f: FeedVm; c: Cursor | null; busy: boolean;
+  f: FeedVm; c: Cursor | null;
+  /** The look under way, until its lines are on the disk. */
+  busy: Promise<void> | null;
   since: number; nextAt: number; every: number; fails: number; bootAt: number;
   /** The file's size, as the guest last said. */
   size: number;
   want: number;
   /** Since when a line has been unfinished, or 0. */
   waiting: number;
+  /** When it was last read to its end, or 0. */
+  endAt: number;
+  /** The read of its last lines, which is under way. */
+  last: Promise<boolean> | null;
 };
 type State = { v: 1; vms: [sandbox: string, boot: string, next: number, stored: Range[], usedAt: number][] };
 
@@ -134,9 +145,10 @@ export class LogReader {
       there.add(f.sandbox);
       releases.add(f.deployment);
       const v = this.vms.get(f.sandbox);
-      if (!v) this.vms.set(f.sandbox, { f, c: this.kept.get(f.sandbox) ?? null, busy: false, since: now, nextAt: now, every: DATA_MS, fails: 0, bootAt: 0, size: 0, want: READ_MIN, waiting: 0 });
+      if (!v) this.vms.set(f.sandbox, this.met(f, now));
       else {
         if (v.f.started !== f.started) Object.assign(v, { since: now, nextAt: Math.min(v.nextAt, now), every: DATA_MS, fails: 0, bootAt: 0 });
+        else if (f.leaving && !v.f.leaving) v.nextAt = Math.min(v.nextAt, now);
         v.f = f;
       }
     }
@@ -145,11 +157,56 @@ export class LogReader {
     return [...releases].filter((id) => !this.secrets.has(id));
   }
 
+  private met(f: FeedVm, now: number): Vm {
+    return { f, c: this.kept.get(f.sandbox) ?? null, busy: null, since: now, nextAt: now, every: DATA_MS, fails: 0, bootAt: 0, size: 0, want: READ_MIN, waiting: 0, endAt: 0, last: null };
+  }
+
+  /**
+   * This VM is about to go for good: read it to its end now. True once it was, false after LAST_MS without; then what
+   * is missing is counted, and said in the log. `runs`: whether there is anybody to ask. It need not be in a feed: the
+   * VM can be as new as that, or read by another box.
+   */
+  async last(f: FeedVm, secrets: string[] | null, runs = true): Promise<boolean> {
+    const known = this.vms.get(f.sandbox);
+    if (!runs) {
+      // Asleep. Its file cannot be read, and what it printed last was read before, or not.
+      const c = this.kept.get(f.sandbox), unread = c?.unread ?? 0;
+      if (unread) this.gone(known ?? this.met(f, this.d.now()), c!, unread, 'this VM was deleted while it slept, before its last lines were read');
+      return !unread;
+    }
+    const v = known ?? this.met(f, this.d.now());
+    this.secrets.set(f.deployment, secrets);
+    const read = await (v.last ??= this.toTheEnd(v).finally(() => { v.last = null; }));
+    if (!read) {
+      const since = v.endAt ? `up to ${Math.max(1, Math.round((this.d.now() - v.endAt) / 1000))} s of lines are missing` : 'they are missing';
+      this.gone(v, v.c, v.c ? Math.max(0, v.size - v.c.next) : 0, `this VM ended before its last lines were read; ${since}`);
+    }
+    return read;
+  }
+  private gone(v: Vm, c: Cursor | null, unread: number, text: string): void {
+    this.count(v.f, 'missed', 0, unread);
+    if (c) c.unread = 0;
+    this.say(v, c, `ended:${v.f.sandbox}:${c?.boot ?? ''}`, text);
+  }
+  private async toTheEnd(v: Vm): Promise<boolean> {
+    const until = this.d.now() + LAST_MS, left = () => until - this.d.now();
+    while (left() > 0) {
+      // A look from before may have been too early for the last line.
+      if (v.busy) { await Promise.race([v.busy, this.d.sleep(left())]); continue; }
+      const began = this.d.now();
+      if (!this.turn(v, began, true)) { await this.d.sleep(Math.min(50, left())); continue; }
+      await Promise.race([v.busy, this.d.sleep(left())]);
+      if (v.endAt >= began) return true;
+      if (v.fails) await this.d.sleep(Math.min(250, left()));
+    }
+    return false;
+  }
+
   /** Start every look that is due and has room. Called several times a second; returns at once. */
   tick(): void {
     const now = this.d.now();
     if (now - this.feedAt > FEED_MS) return;
-    const due = [...this.vms.values()].filter((v) => v.nextAt <= now && !v.busy);
+    const due = [...this.vms.values()].filter((v) => v.nextAt <= now && !v.busy && !v.last);
     // Whose org had least of late goes first, so nobody waits for one that floods.
     const rank = new Map<string, number>();
     for (const v of due) if (!rank.has(v.f.org)) rank.set(v.f.org, this.budget.rank(v.f.org, now));
@@ -157,21 +214,20 @@ export class LogReader {
     for (const v of due) this.turn(v, now);
   }
 
-  /** One look at one VM, if there is room for it. */
-  private turn(v: Vm, now: number): void {
+  /** One look at one VM, if there is room for it. False: there is none now. */
+  private turn(v: Vm, now: number, last = false): boolean {
     // Not told yet. The next feed says.
-    if (!this.secrets.has(v.f.deployment)) return;
+    if (!this.secrets.has(v.f.deployment)) return false;
     let siblings = 0;
     for (const o of this.vms.values()) if (o.f.app === v.f.app) siblings++;
-    const grant = this.budget.ask(v.f, v.want, now, this.d.left(v.f.org, v.f.app), 1 / siblings);
-    if (!grant) return;
+    const grant = this.budget.ask(v.f, v.want, now, this.d.left(v.f.org, v.f.app), 1 / Math.max(1, siblings), last);
+    if (!grant) return false;
     const free = this.d.reserve(grant.bytes * HOLDS);
-    if (!free) { grant.done(0, 0, now); return; }
-    v.busy = true;
-    void (async () => {
+    if (!free) { grant.done(0, 0, now); return false; }
+    v.busy = (async () => {
       const did = { read: 0, cost: 0 };
       let handOn: (() => Promise<void>) | null = null;
-      try { handOn = await this.look(v, grant, did); v.fails = 0; }
+      try { handOn = await this.look(v, grant, did, last); v.fails = 0; }
       catch {
         v.fails++;
         v.nextAt = this.d.now() + (v.fails >= 3 && now - v.since >= NEW_MS ? FAILED_MS : DATA_MS);
@@ -184,12 +240,14 @@ export class LogReader {
       const handed = handOn?.();
       free();
       await handed;
-      v.busy = false;
+      if (v.c) { v.c.unread = Math.max(0, v.size - v.c.next); if (!v.c.unread && !v.fails) v.endAt = now; }
+      v.busy = null;
     })();
+    return true;
   }
 
   /** Reads what is new and cuts it into lines. Returns what hands them on, or null: there are none. */
-  private async look(v: Vm, grant: Grant, did: { read: number; cost: number }): Promise<(() => Promise<void>) | null> {
+  private async look(v: Vm, grant: Grant, did: { read: number; cost: number }, last: boolean): Promise<(() => Promise<void>) | null> {
     const began = this.d.now(), signal = AbortSignal.timeout(LOOK_MS), f = v.f, secrets = this.secrets.get(f.deployment) ?? null;
     if (!v.c || began - v.bootAt >= BOOT_MS) await this.sameBoot(v, signal);
     const c = v.c!;
@@ -208,10 +266,10 @@ export class LogReader {
         return null;
       }
       if (grant.over) this.leaveOut(v, c, size - grant.bytes, grant.over);
-      else if (this.tooFar(c, size)) {
+      else if (this.tooFar(c, size, last)) {
         // Somebody may have read most of it. The store says, once it answers.
-        if (c.fresh && !c.asked) { v.nextAt = began + STORE_MS; return null; }
-        this.leaveOut(v, c, size - (c.fresh ? FIRST : BEHIND_KEEP), c.fresh ? 'start' : 'behind');
+        if (c.fresh && !c.asked && !last) { v.nextAt = began + STORE_MS; return null; }
+        this.leaveOut(v, c, size - (last ? LAST : c.fresh ? FIRST : BEHIND_KEEP), c.fresh && !last ? 'start' : 'behind');
       }
     }
 
@@ -231,7 +289,7 @@ export class LogReader {
       // Short lines count more than their bytes: of what came, the last that there is room for.
       this.leaveOut(v, c, from + lastLines(r.bytes.subarray(had), grant.bytes), grant.over);
       from = c.next;
-    } else if (this.tooFar(c, r.size)) { v.want = READ_MAX; return null; }
+    } else if (this.tooFar(c, r.size, last)) { v.want = READ_MAX; return null; }
 
     const full = got >= grant.bytes;
     const take = (whole: boolean) => takeLines(r.bytes, at, from, secrets, { whole, seek: c.seek !== null, room: grant.bytes });
@@ -239,7 +297,7 @@ export class LogReader {
     if (t.next === from) {
       // Not one line is finished. Its end is further on than this read went, or not there yet.
       if (!full) v.waiting ||= began;
-      if ((full && v.want >= READ_MAX) || (v.waiting && began - v.waiting >= LINE_MS)) t = take(true);
+      if ((full && v.want >= READ_MAX) || (v.waiting && (last || began - v.waiting >= LINE_MS))) t = take(true);
     }
     const moved = t.next > from;
     if (moved) v.waiting = !full && at + r.bytes.length > t.next ? began : 0;
@@ -270,13 +328,13 @@ export class LogReader {
   }
   /** When this VM is looked at again. */
   private later(v: Vm, grant: Grant, began: number, moved: boolean): void {
-    v.every = began - v.since < NEW_MS ? SOON_MS : moved ? DATA_MS : Math.min(QUIET_MS, v.every * 1.5);
+    v.every = v.f.leaving || began - v.since < NEW_MS ? SOON_MS : moved ? DATA_MS : Math.min(QUIET_MS, v.every * 1.5);
     v.nextAt = grant.over ? this.budget.again(began) : began + v.every;
     if (v.waiting && !grant.over) v.nextAt = Math.min(v.nextAt, Math.max(began + SOON_MS, v.waiting + LINE_MS));
   }
 
   /** So far behind that it goes on near the end. */
-  private tooFar(c: Cursor, size: number): boolean { return size - c.next > (c.fresh ? FIRST : BEHIND); }
+  private tooFar(c: Cursor, size: number, last: boolean): boolean { return size - c.next > (last ? LAST : c.fresh ? FIRST : BEHIND); }
   /** Go on at `to`, if that is further, and count what is passed over. */
   private leaveOut(v: Vm, c: Cursor, to: number, why: string): void {
     if (to <= c.next) return;
@@ -305,7 +363,7 @@ export class LogReader {
     v.bootAt = this.d.now();
     if (v.c?.boot === boot) return true;
     const old = v.c;
-    v.c = { boot, next: 0, stored: [], open: false, seek: null, fresh: true, asked: false, told: 0, toldAt: 0, usedAt: v.bootAt, said: '' };
+    v.c = { boot, next: 0, stored: [], open: false, seek: null, fresh: true, asked: false, told: 0, toldAt: 0, usedAt: v.bootAt, said: '', unread: 0 };
     this.kept.set(v.f.sandbox, v.c);
     this.dirty = true;
     v.nextAt = v.bootAt;
@@ -313,7 +371,7 @@ export class LogReader {
       this.count(v.f, 'missed', 0, Math.max(0, v.size - old.next));
       this.say(v, v.c, `restarted:${v.f.sandbox}:${boot}`, `this VM restarted; up to ${QUIET_MS / 1000} s of lines before it may be missing`);
     }
-    v.size = v.waiting = 0;
+    v.size = v.waiting = v.endAt = 0;
     return false;
   }
 
@@ -332,12 +390,12 @@ export class LogReader {
   }
 
   /** A line of our own. The same event has the same key, whoever says it and however often. */
-  private say(v: Vm, c: Cursor, key: string, text: string): void {
-    if (c.said === key) return;
-    c.said = key;
+  private say(v: Vm, c: Cursor | null, key: string, text: string): void {
+    if (c?.said === key) return;
+    if (c) c.said = key;
     const f = v.f;
     this.d.ship([{ org_id: f.org, app_id: f.app, ts: new Date(this.d.now()).toISOString(), sandbox_id: f.sandbox, event_key: key, release: f.release, source: 'platform', level: 'warn', line: `platinum: ${text}` }])
-      .catch(() => { c.said = ''; });
+      .catch(() => { if (c) c.said = ''; });
   }
   private count(f: { org: string; app: string }, reason: string, rows: number, bytes: number): void {
     const minute = minuteOf(this.d.now()), key = `${f.app} ${reason} ${minute}`, u = this.counts.get(key);
@@ -375,7 +433,7 @@ export class LogReader {
     let s: State;
     try { s = JSON.parse(saved); } catch { return; }
     if (s?.v !== 1) return;
-    for (const [id, boot, next, stored, usedAt] of s.vms) this.kept.set(id, { boot, next, stored, open: true, seek: null, fresh: next === 0, asked: false, told: 0, toldAt: 0, usedAt, said: '' });
+    for (const [id, boot, next, stored, usedAt] of s.vms) this.kept.set(id, { boot, next, stored, open: true, seek: null, fresh: next === 0, asked: false, told: 0, toldAt: 0, usedAt, said: '', unread: 0 });
   }
 
   /** Whether lines are on their way to this machine's disk, or a guest is being read. */

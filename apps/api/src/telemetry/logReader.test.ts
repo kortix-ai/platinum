@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { BEHIND, BEHIND_KEEP, DAY, FIRST, LINE_COST, TRICKLE_APP, TRICKLE_MS } from './limits';
+import { BEHIND, BEHIND_KEEP, DAY, FIRST, LAST, LINE_COST, TRICKLE_APP, TRICKLE_MS } from './limits';
 import { BOOT_FILE, type Deps, FEED_MS, type FeedVm, LOG_FILE, LogReader, type Note } from './logReader';
 import { doneTo, joined, type Range } from './ranges';
 import type { LogRow, ProgressRow, UsageRow } from './rows';
@@ -40,7 +40,7 @@ class World {
       reserve: (n) => { if (n > this.memory) return null; this.memory -= n; return () => { this.memory += n; }; },
       left: (_, app) => ({ bytes: this.left.get(app) ?? DAY.logs.app.bytes, by: 'app_day' }),
       progress: async (vm, boot) => { if (!this.storeUp) throw new Error('down'); return this.stored.get(`${vm.sandbox} ${boot}`) ?? 0; },
-      now: () => this.now,
+      now: () => this.now, sleep: (ms) => this.sleep(ms),
     };
     const r = new LogReader(d, saved);
     this.readers.push(r);
@@ -401,6 +401,84 @@ test('short lines count with their rows: of a trickle the last of them are kept'
   expect(seen.at(-1)! - seen[0]!).toBe(seen.length - 1);
   // Up to the last there was when it was looked at.
   expect(n - seen.at(-1)!).toBeLessThanOrEqual(2000 * 31);
+});
+
+test('a VM that is about to go is read to its end at once, also one that no feed has named, and one that floods', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a', ['swordfish']);
+  g.print(text(numbered(0, 10)));
+  await w.pass(r, 60_000);
+  g.print('panic: swordfish\nno newline at its en');
+  const read: boolean[] = [];
+  void r.last(g.vm, ['swordfish']).then((x) => { read.push(x); });
+  await w.pass(r, 500);
+  expect(read).toEqual([true]);
+  expect(w.lines('s').slice(10)).toEqual(['panic: [REDACTED]', 'no newline at its en']);
+  g.runs = false;
+  // Its release failed before the first feed named it.
+  const h = new Guest(w, 'h', 'o', 'b');
+  h.runs = false;
+  h.print('Error: no DATABASE_URL\n');
+  void r.last(h.vm, []).then((x) => { read.push(x); });
+  await w.pass(r, 500);
+  expect([read, w.lines('h')]).toEqual([[true, true], ['Error: no DATABASE_URL']]);
+  // 20 MiB wait in one that floods, beside others of its org. The last 8 are kept, and another org does not wait for that.
+  const f = new Guest(w, 'f', 'loud', 'c'), calm = new Guest(w, 'calm', 'quiet', 'd'), row = `${'x'.repeat(1023)}\n`;
+  await w.pass(r, 40_000);
+  f.print(row.repeat(20 * 1024));
+  void r.last(f.vm, []).then((x) => { read.push(x); });
+  calm.print('still here\n');
+  await w.pass(r, 3_250);
+  expect(read).toEqual([true, true, true]);
+  expect(w.lines('f').length * 1024).toBeGreaterThan(LAST - 2048);
+  await r.settle(true);
+  expect(w.used('c', 'behind').bytes + w.lines('f').length * 1024).toBe(f.file.length);
+  await w.pass(r, 7_000);
+  expect(w.lines('calm')).toEqual(['still here']);
+  expect(w.lines('s', 'platform').concat(w.lines('h', 'platform'), w.lines('f', 'platform'))).toEqual([]);
+}, 20_000);
+
+test('a VM that does not answer any more is given up after three seconds; what is missing is counted and said once', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a');
+  g.print('one\n');
+  await w.pass(r, 40_000);
+  g.before = () => w.sleep(60_000);
+  const at = w.now, ends: number[] = [];
+  for (let i = 0; i < 2; i++) void r.last(g.vm, []).then((x) => { expect(x).toBe(false); ends.push(w.now - at); });
+  await w.pass(r, 4_000);
+  expect(ends).toEqual([3_000, 3_000]);
+  expect(w.lines('s', 'platform')).toEqual([expect.stringMatching(/^platinum: this VM ended before its last lines were read; up to 1?\d s of lines are missing$/)]);
+  expect(w.shipped.flatMap((s) => s.rows).filter((x) => x.source === 'platform')).toHaveLength(1);
+  expect(w.shipped.at(-1)!.rows[0]).toMatchObject({ event_key: `ended:s:${g.boot}`, level: 'warn' });
+
+  // Asleep: nothing is said of one that was read to its end, and it is of one that was not.
+  const z = new Guest(w, 'z', 'o', 'b');
+  z.print('zzz\n');
+  await w.pass(r, 5_000);
+  z.runs = false;
+  await w.pass(r, 10_000);
+  expect(await r.last(z.vm, [], false)).toBe(true);
+  expect(w.lines('z', 'platform')).toEqual([]);
+  z.runs = true;
+  w.diskUp = false;
+  z.print('more\n');
+  await w.pass(r, 20_000);
+  z.runs = false;
+  await w.pass(r, 10_000);
+  w.diskUp = true;
+  expect(await r.last(z.vm, [], false)).toBe(false);
+  expect(w.lines('z', 'platform')).toEqual(['platinum: this VM was deleted while it slept, before its last lines were read']);
+  await r.settle(true);
+  expect(w.used('b', 'missed').bytes).toBe(5);
+});
+
+test('a VM whose release was replaced is looked at every second until it goes', async () => {
+  const w = new World(), r = w.reader(), g = new Guest(w, 's', 'o', 'a');
+  await w.pass(r, 60_000);
+  g.vm = { ...g.vm, leaving: true };
+  await w.pass(r, 5_000);
+  const reads = g.reads;
+  await w.pass(r, 20_000);
+  expect(g.reads - reads).toBeGreaterThanOrEqual(18);
 });
 
 test('a guest that lies hurts nobody but itself', async () => {

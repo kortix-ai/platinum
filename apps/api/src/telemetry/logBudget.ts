@@ -6,7 +6,7 @@
 //              first, so one that floods waits, and the others do not
 //   a day      what the process says is left (books.ts). That is the limit; here
 //              an app is slowed down before it, to a trickle that lasts the day
-import { RATE_ALL, RATE_ORG, READS_ALL, READS_ORG, READ_MAX, READ_MIN, TRICKLE_APP, TRICKLE_MS, TRICKLE_ORG } from './limits';
+import { LAST, RATE_ALL, RATE_ORG, READS_ALL, READS_ORG, READ_MAX, READ_MIN, TRICKLE_APP, TRICKLE_MS, TRICKLE_ORG } from './limits';
 
 const DAY_MS = 86_400_000;
 
@@ -53,8 +53,12 @@ export class LogBudget {
     return h ? h.n * 2 ** ((h.at - now) / 10_000) : 0;
   }
 
-  /** Room for a read of `want` bytes, or null: not now. In a trickle it is all there is for these ten minutes, of which the VM gets `share`. */
-  ask(v: { org: string; app: string }, want: number, now: number, left: Left, share = 1): Grant | null {
+  /**
+   * Room for a read of `want` bytes, or null: not now. In a trickle it is all there is for these ten minutes, of which
+   * the VM gets `share`. `last`: of a VM that is about to go, which cannot wait. It is given ahead of what its org may
+   * read in a second, never of what all may, and its org waits for that afterwards.
+   */
+  ask(v: { org: string; app: string }, want: number, now: number, left: Left, share = 1, last = false): Grant | null {
     const { org, app } = v, window = Math.floor(now / TRICKLE_MS), day = Math.floor(now / DAY_MS);
     if (day !== this.day) { this.day = day; this.overs.clear(); }
     if (window !== this.window) {
@@ -70,8 +74,8 @@ export class LogBudget {
     const keep = (DAY_MS / TRICKLE_MS - window % (DAY_MS / TRICKLE_MS)) * (left.by === 'org_day' ? TRICKLE_ORG : TRICKLE_APP);
     const over = this.overs.get(app) ?? (left.bytes - keep < READ_MIN ? left.by : null);
     if (over) this.overs.set(app, over);
-    const bytes = Math.floor(Math.min(rate.now(now), this.all.now(now), READ_MAX, over
-      ? Math.min(left.bytes, Math.max(READ_MIN, TRICKLE_APP * share), TRICKLE_APP - (this.apps.get(app) ?? 0), TRICKLE_ORG - (this.orgs.get(org) ?? 0))
+    const bytes = Math.floor(Math.min(rate.now(now) + (last ? LAST : 0), this.all.now(now), READ_MAX, over
+      ? Math.min(left.bytes, Math.max(READ_MIN, TRICKLE_APP * share), ...(last ? [] : [TRICKLE_APP - (this.apps.get(app) ?? 0), TRICKLE_ORG - (this.orgs.get(org) ?? 0)]))
       : Math.min(want, left.bytes - keep)));
     if (bytes < READ_MIN) return null;
 

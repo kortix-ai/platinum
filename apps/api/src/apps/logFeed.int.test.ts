@@ -35,12 +35,15 @@ async function app(o: { org?: string; state?: string; env?: any; sandboxOrg?: st
 dbTest('the VMs of apps that run are told, under their own org, app and release, with the address of their host', async () => {
   const a = await app(), b = await app(), asleep = await app({ state: 'stopped' });
   const mine = (await feed.vmsToRead()).filter((v) => orgs.includes(v.org));
-  expect(mine).toEqual([a, b].map((x) => ({ sandbox: x.vm, org: x.org, app: x.id, release: x.seq, deployment: x.d, started: expect.any(String), host: 'https://10.9.8.7:18048' })));
+  expect(mine).toEqual([a, b].map((x) => ({ sandbox: x.vm, org: x.org, app: x.id, release: x.seq, deployment: x.d, started: expect.any(String), leaving: false, host: 'https://10.9.8.7:18048' })));
   expect(mine.some((v) => v.sandbox === asleep.vm)).toBe(false);
   // A new start is another one, so the reader looks which boot it is.
   const was = mine[0]!.started;
   await pg`UPDATE sandboxes SET started_at = now() + interval '1 second' WHERE id = ${a.vm}`;
   expect((await feed.vmsToRead()).find((v) => v.sandbox === a.vm)!.started).not.toBe(was);
+  // Its release was replaced: it is read more often until it goes.
+  await pg`UPDATE app_vms SET state = 'draining' WHERE sandbox_id = ${b.vm}`;
+  expect((await feed.vmsToRead()).find((v) => v.sandbox === b.vm)!.leaving).toBe(true);
   await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${b.vm}`;
   expect((await feed.vmsToRead()).some((v) => v.sandbox === b.vm)).toBe(false);
 });

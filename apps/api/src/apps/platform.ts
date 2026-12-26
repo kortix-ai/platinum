@@ -28,6 +28,7 @@ import { decryptEnv, secretNames } from './env';
 import { connectionToken } from './github';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
+import { lastLines } from './logFeed';
 import { redactError } from './redact';
 import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
@@ -409,8 +410,10 @@ export const platform = {
     return k?.id ?? null;
   },
 
-  /** Delete a release's VM. Throws until it is gone, so the caller tries again. */
-  async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string): Promise<void> {
+  /** Delete a release's VM. Throws until it is gone, so the caller tries again. `wait`: up to 3 s, until its last lines are read. */
+  async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string, wait = false): Promise<void> {
+    const last = lastLines(sandboxId);
+    if (wait) await last;
     const { sandboxesRoute } = await import('../api/sandboxes');
     // DESTROY(app-retire-vm): a release that was replaced, failed, cancelled, or whose app the owner deleted.
     const r = await loopback(sandboxesRoute, releaseAuth(d), 'DELETE', `/${sandboxId}`);
@@ -419,6 +422,8 @@ export const platform = {
 
   /** Stop without the memory image, so the next start is a fresh boot of the app. */
   async stopVm(d: DeploymentRow, sandboxId: string): Promise<LoopbackResult> {
+    // Its log goes with the next boot. Nobody waits.
+    void lastLines(sandboxId);
     const { sandboxesRoute } = await import('../api/sandboxes');
     return loopback(sandboxesRoute, releaseAuth(d), 'POST', `/${sandboxId}/stop?memory=discard`);
   },

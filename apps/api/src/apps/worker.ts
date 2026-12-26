@@ -814,7 +814,8 @@ async function again(c: Claim, v: VmRow, said: string): Promise<number> {
 /** Delete a draining row's VM, then the row. False = not yet: the row stays, and says why and how often. */
 async function discard(c: Claim, v: VmRow): Promise<boolean> {
   await db.transaction((tx) => c.hold(tx));
-  try { if (v.sandboxId) await on.deleteVm(c.d, v.sandboxId); }
+  // What a failed release printed last says why it failed: worth a wait, once.
+  try { if (v.sandboxId) await on.deleteVm(c.d, v.sandboxId, c.d.status === 'failed' && !v.deleteFailures); }
   catch (e: any) {
     await setVm(v, { deleteFailures: v.deleteFailures + 1, error: storable(String(e?.message ?? e).slice(0, 500), c.d) });
     console.warn(`[apps] ${v.appId}: ${e?.message ?? e}`);

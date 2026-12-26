@@ -58,3 +58,22 @@ def logs_outlive_vm(ctx):
                 raise Fail(f"a line of release 1 in {vm} is kept as {str(l)[:300]}")
             if secret in l["text"] or "[REDACTED]" not in l["text"]:
                 raise Fail("a secret of the app is in its kept log")
+
+
+@check("apps.last_log_lines", "lifecycle", kind="correctness", cost="light", serial=True)
+def last_log_lines(ctx):
+    """The last thing a release printed before it failed, and its VM was deleted, is kept."""
+    with apps_on(ctx) as apps:
+        word = _word()
+        a = apps.create({"kind": "image", "image": IMAGE}, health_path=f"/{word}")  # it has no such file, and prints that at each look
+        _kept(ctx, a, "")
+        d = apps.ended(a["id"], a["deployment"]["id"])
+        if d["status"] != "failed":
+            raise Fail(f"a release whose health check answers 404 ended {d['status']}")
+        log = apps.call("GET", f"/{a['id']}/deployments/{d['id']}/logs?cursor=0")
+        printed = [l.strip() for l in str(log.get("text")).splitlines() if word in l and "open()" in l]
+        if not printed:
+            raise Fail(f"the release's own log does not show what the app printed: {str(log)[-300:]}")
+        t0 = time.monotonic()
+        _until("the last line the release printed to be kept", lambda: any(l["text"].strip() == printed[-1] for l in _kept(ctx, a, word, release=1)), STORED_S, 1)
+        ctx.metric("apps_last_line_kept_s", round(time.monotonic() - t0, 1))
