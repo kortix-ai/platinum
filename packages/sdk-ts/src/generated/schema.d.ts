@@ -560,6 +560,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/{id}/requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdRequests"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}/vms/{vm}/logs": {
         parameters: {
             query?: never;
@@ -7657,6 +7673,131 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getV1AppsIdRequests: {
+        parameters: {
+            query?: {
+                range?: "1h" | "6h" | "24h" | "7d" | "30d";
+                vm?: string;
+                release?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: date-time */
+                        from: string;
+                        /** Format: date-time */
+                        to: string;
+                        /** @description Seconds a step lasts. */
+                        step_s: number;
+                        /** @description Every step, the oldest first, those without a visit too. The last one is still going on. */
+                        points: {
+                            /**
+                             * Format: date-time
+                             * @description Its start.
+                             */
+                            t: string;
+                            requests: number;
+                            /** @description Answered 2xx. */
+                            s2: number;
+                            s3: number;
+                            /** @description Answered 4xx, and visitors who left before an answer. */
+                            s4: number;
+                            /** @description Answered 5xx by the app. */
+                            s5: number;
+                            /** @description The app's VM did not answer, and the platform answered 502, 503 or 504 for it. */
+                            no_answer: number;
+                            /** @description Of `requests`, those that found the app asleep. In no latency. */
+                            wakes: number;
+                            /** @description Time to the first byte, within 9.1 %. Null: nothing was measured. */
+                            p50_ms: number | null;
+                            p95_ms: number | null;
+                            p99_ms: number | null;
+                            /** @description Sent by visitors, over WebSockets too. */
+                            bytes_in: number;
+                            /** @description Sent to visitors, over WebSockets too. */
+                            bytes_out: number;
+                        }[];
+                        total: {
+                            requests: number;
+                            /** @description `s5` and `no_answer` together. */
+                            errors: number;
+                            p95_ms: number | null;
+                        };
+                        /** @description Releases that went live in this time, the oldest first. */
+                        releases: {
+                            number: number;
+                            id: string;
+                            /** Format: date-time */
+                            at: string;
+                        }[];
+                        /** @description Requests of the whole app that were served and not counted, for want of room. `until` is ahead of now while that goes on. */
+                        capped: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                            requests: number;
+                        } | null;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

@@ -6,6 +6,7 @@
 // Give every time range two ends, and never read past what a table promises to keep: expiry runs late.
 
 import { LOG_QUERIES } from './queries/logs';
+import { REQUEST_QUERIES } from './queries/requests';
 
 export type Query = {
   sql: string;
@@ -25,6 +26,7 @@ GROUP BY signal, reason
 ORDER BY signal, reason`,
   },
   ...LOG_QUERIES,
+  ...REQUEST_QUERIES,
 } satisfies Record<string, Query>;
 
 export type QueryName = keyof typeof QUERIES;

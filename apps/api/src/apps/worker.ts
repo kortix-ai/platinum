@@ -1010,7 +1010,7 @@ async function keptReleases(d: DeploymentRow, tx: Tx): Promise<{ id: string; tem
   return kept;
 }
 /** Superseded after serving, not while it waited. A release from before steps were recorded had served. */
-const servedOnce = (r: Pick<DeploymentRow, 'steps'>) => !r.steps.length || r.steps.some((s) => s.name === 'switch' && s.status === 'done');
+export const servedOnce = (r: Pick<DeploymentRow, 'steps'>) => !r.steps.length || r.steps.some((s) => s.name === 'switch' && s.status === 'done');
 
 /** Keep the logs of the app's newest releases. Whatever way a release ends, it comes by here. */
 async function pruneLogs(appId: string): Promise<void> {

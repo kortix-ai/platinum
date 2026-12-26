@@ -22,7 +22,7 @@ try {
     const ms: number[] = []; let last: any;
     for (let i = 0; i < n; i++) { const t = performance.now(); last = await on.get(`${app}/${path}`, params); ms.push(performance.now() - t); }
     ms.sort((a, b) => a - b);
-    console.log(JSON.stringify({ name, n, p50: Math.round(ms[n >> 1]!), max: Math.round(ms.at(-1)!), status: last.status, lines: last.body.lines?.length, total: last.body.total, older: last.body.older === undefined ? undefined : !!last.body.older, searched_to: last.body.searched_to, code: last.body.code }));
+    console.log(JSON.stringify({ name, n, p50: Math.round(ms[n >> 1]!), max: Math.round(ms.at(-1)!), status: last.status, lines: last.body.lines?.length, total: last.body.total?.requests ?? last.body.total, older: last.body.older === undefined ? undefined : !!last.body.older, searched_to: last.body.searched_to, code: last.body.code }));
   };
   const week = new Date(now - 6.6 * DAY).toISOString();
   await time('the last hour, newest 200', 'logs/search', {});
@@ -36,5 +36,13 @@ try {
   await time('live, nothing new', 'logs/search', { tail: sealLive(next(fromNow(Date.now()), [], false, Date.now() + 3_600_000)) });
   await on.store.insert('logs', Array.from({ length: 500 }, (_, i) => ({ org_id: org!, app_id: app, ts: new Date().toISOString(), sandbox_id: 'sbx_0', boot: 'c', pos: i * 120, release: 1, line: `GET /orders/${i} status=200 duration=12ms agent=Mozilla/5.0` })));
   await time('live, 200 new lines', 'logs/search', { tail: sealLive(fromNow(Date.now())) });
+  if (!only || only.startsWith('requests')) {
+    // A month of an app with 10 VMs that answer 3 statuses, in one process that hands its counts over four times a minute.
+    for (let day = 0; day < 30; day++) await on.store.owner(`INSERT INTO app_requests (org_id, app_id, minute, writer, flush, row, release, sandbox_id, status, requests, bytes_in, bytes_out, bucket, bucket_count)
+      SELECT '${org}', '${app}', toDateTime(${Math.floor(now / 1000)} - ${day} * 86400 - intDiv(number, 120) * 60, 'UTC'), 'w', intDiv(number, 30) + ${day} * 5760, number % 30, 1, concat('sbx_', toString(number % 10)),
+        [200, 404, 500][number % 3 + 1], 50, 5000, 500000, [10, 20, 30, 40, 50], [10, 10, 10, 10, 10] FROM numbers(172800)`);
+    console.log(JSON.stringify((await on.store.rows(`SELECT sum(rows) AS request_rows, round(sum(data_compressed_bytes) / 1048576) AS mib FROM system.parts WHERE active AND database = currentDatabase() AND table = 'app_requests'`))[0]));
+    for (const range of ['1h', '24h', '7d', '30d']) await time(`requests of ${range}`, 'requests', { range });
+  }
 } finally { await on.down(); await pg.end(); }
 process.exit(0);
