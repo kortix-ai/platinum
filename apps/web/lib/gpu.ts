@@ -1,6 +1,5 @@
-// How the dashboard writes a GPU model. The API names one by its type ('h100') or, for a card nobody named and in
-// sandboxes.gpu_model, by its PCI id ('10de:2330'): apps/api/src/gpuModels.ts, which gpuModels.web.test.ts
-// beside it holds this table to. An id or type that is not here still shows, as the API wrote it.
+// How the dashboard writes a GPU model. The API names one by its type ('h100') or, for a card nobody named, by
+// its PCI id ('10de:2330'): apps/api/src/gpuModels.ts, which gpuModels.web.test.ts beside it holds this table to. An id or type that is not here still shows, as the API wrote it.
 
 export type GpuModel = { name: string; vramGb: number; ids: readonly string[] };
 
@@ -34,7 +33,7 @@ export const gpuModel = (type: string | null | undefined): GpuModel | null => {
 /** 'H100'; a model not in the table reads as the API wrote it; no model at all reads 'GPU'. */
 export const gpuName = (type: string | null | undefined) => gpuModel(type)?.name ?? (type ? type.toUpperCase() : 'GPU');
 
-export type GpuRow = { gpus?: number | null; gpuModel?: string | null; gpuType?: string | null };
+export type GpuRow = { gpus?: number | null; gpu_model?: string | null; gpuType?: string | null };
 
-/** A sandbox's GPUs in one line: the model it started on (gpuModel), else the one it asked for, else just the count. */
-export const gpuText = (s: GpuRow) => (Number(s.gpus) > 0 ? `${s.gpus}× ${gpuName(s.gpuModel || s.gpuType)}` : '');
+/** A sandbox's GPUs in one line: the model it started on (gpu_model), else the one it asked for, else just the count. */
+export const gpuText = (s: GpuRow) => (Number(s.gpus) > 0 ? `${s.gpus}× ${gpuName(s.gpu_model || s.gpuType)}` : '');
