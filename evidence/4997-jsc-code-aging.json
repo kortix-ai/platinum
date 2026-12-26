@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "jsc-code-aging",
  "pr": 4997,
- "commit": "9fdd18c8926401f620386633125ed613b02683c5",
+ "commit": "a856f416b1aa780eef2a227910adcb51e569f189",
  "claim": "The control plane keeps its JIT code through a lull: a warm process's 50-create burst after 30 min idle, mean 387 -> 271 ms of CPU (4 runs each); bursts every 20 s unchanged (160 -> 166 ms).",
  "metrics": [
   {
@@ -39,7 +39,7 @@
    "after": 250,
    "n": 12,
    "where": "local",
-   "source": "the same periodic-burst runs; it also dropped baseline code 5-15 s after compiling it even while it ran (no renewal); after 30 min idle it took 250, 257, 279 ms, as low as the shipped pair"
+   "source": "the same periodic-burst runs; it also dropped baseline code 5-15 s after compiling it even while it ran (no renewal); after 30 min idle it took 250, 257, 279, 264 ms (4 processes), as low as the shipped pair"
   },
   {
    "name": "RSS of the process: defaults vs the unit's two options",
@@ -86,16 +86,16 @@
  "eval": [
   {
    "kind": "load",
-   "commit": "9fdd18c8926401f620386633125ed613b02683c5",
+   "commit": "a856f416b1aa780eef2a227910adcb51e569f189",
    "result": "pass",
    "detail": "one warm process per run, 50 creates per burst, every create 201: after 30 min idle the defaults took 380/417/352/397 ms of CPU (p50 138/113/127/145), the two options 244/334/269/235 ms (p50 105/103/106/97); bursts every 20 s, median CPU 160 (defaults), 166 (the two options), 250 (execution-count aging off, rejected)",
    "source": "apps/api/scripts/cp-burst.sh (CPB_TRACE=1 CPB_RTT_MS=7 PT_DB_POOL_MAX=16 PT_DB_POOL_MIN=16 CPB_N=50, the warm-on-open cap applied); the JSC options set on the burst process only (a bun wrapper)"
   },
   {
    "kind": "giga",
-   "commit": "9fdd18c8926401f620386633125ed613b02683c5",
+   "commit": "a856f416b1aa780eef2a227910adcb51e569f189",
    "result": "pass",
-   "detail": "cp.jsc_code_aging on Development main, as-is (the Dev target has no operator key, and Dev's release has no /internal/admin/runtime before this merges): GET /health answered; run 20261226T004328-ba6f32. The check's branches (options as the unit, none, a wrong value, a stray option, some missing, 404, 500) were run against a scripted answer: pass, pass with a note, fail, fail, fail, pass as-is, fail",
+   "detail": "cp.jsc_code_aging on Development (release git:8d7a1eb6b159, before the route; the Dev target has no operator key): GET /health answered, run 20261226T022101-ea9890. Its branches against a scripted answer: options as the unit pass; none inside platinum-control-plane@ fail; none outside it pass with a note; a wrong value, a stray option, a partial set, a body without jsc, a 500 fail; a 404 from this head (a release with the route) fails, from git:8d7a1eb6b159 or an unknown sha passes as-is",
    "source": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check cp.jsc_code_aging --cost light"
   }
  ],
