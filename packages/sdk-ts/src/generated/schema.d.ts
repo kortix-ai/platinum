@@ -7556,6 +7556,13 @@ export interface operations {
                             error: number;
                         }[];
                         total: number;
+                        /** @description When some were left out, whatever the reason, the oldest first. What is counted there is too low, and a zero says nothing. Outside of them a zero is a zero. */
+                        missing: {
+                            /** Format: date-time */
+                            since: string;
+                            /** Format: date-time */
+                            until: string;
+                        }[];
                         /** @description At most 50 VMs with such lines, whichever `vm` was asked for, the last to print first. */
                         vms: {
                             id: string;
