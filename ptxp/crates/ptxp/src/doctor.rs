@@ -89,7 +89,7 @@ pub fn checks() -> Vec<Check> {
         // still past 90 % means nothing more was safe to remove, or it cannot grow.
         c("Disk room", DISK_ROOM, "ptxp doctor <box> --fix   (cleans finished worktrees, unused package caches and Docker cache now; never anything with work in it)", None),
         c("ptxp on the box", "/usr/local/bin/ptxp --version", "ptxp up   (installs it)", None),
-        c("Box signed in", dev!("ptxp whoami -o json >/dev/null && echo the box has its own key"), "ptxp onboard --yes   (writes the box's key)", None),
+        c("Box signed in", dev!("ptxp whoami -o json >/dev/null && echo the box has its own key"), "ptxp verify --fix   (writes the box's key and hands it to the box; without it the box cannot say it is in use, and sleeps under you)", None),
         c(
             "Preinstalled",
             dev!("m=; for t in tmux zsh git gh aws node bun python3 uv claude codex opencode pi; do command -v $t >/dev/null || m=\"$m $t\"; done; if [ -n \"$m\" ]; then echo missing:$m; exit 1; fi; echo tmux zsh git gh aws node bun python uv and the agents"),

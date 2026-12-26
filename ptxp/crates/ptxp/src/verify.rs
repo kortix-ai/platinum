@@ -713,6 +713,11 @@ pub async fn run(ctx: &Ctx, b: &DevBox, fix: bool, max_rounds: u32, ui: &Ui) -> 
                     tr.set("the box's key on your home, and the box's view of it");
                     let made = crate::onboard::refresh_box_key(ctx, &b.home_volume()).await;
                     crate::setup::pull_home(ctx, b).await;
+                    // A key already on the home can still be root's (the files
+                    // API wrote it): the box reads it only once it is dev's.
+                    if !matches!(made, Ok(true)) {
+                        crate::onboard::own_box_key(ctx, &b.home_volume()).await;
+                    }
                     match made {
                         Ok(true) => vec!["minted a new box key and pulled the home on the box".into()],
                         Ok(false) => vec!["the key was on the home: pulled it onto the box".into()],
