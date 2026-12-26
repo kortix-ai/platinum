@@ -19,6 +19,8 @@ const ASK: Record<string, Record<string, Param>> = {
     ...range, after: range.since, after_ts: range.since, after_vm: '', after_boot: '', after_pos: '0', after_event: '', seen: [], older_at: new Date(0), older_ms: new Date(0), limit: 10, ...any,
   },
   logs_first: { app: range.app, from: range.since, until: range.until, pos_min: '0', pos_max: '9', ids: [] },
+  logs_counted: { ...range, step: 60, ...any },
+  logs_vms: { ...range, limit: 10, ...any },
   logs_capped: range,
 };
 const tables = schemaFiles().flatMap((f) => f.tables);
