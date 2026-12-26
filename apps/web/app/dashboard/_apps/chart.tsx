@@ -29,12 +29,15 @@ function placed(marks: Array<Mark & { at: number }>): Array<Mark & { at: number;
   return out;
 }
 
-export function Chart<P extends { t: number }>({ label, over, points, bucket, from, to, max, series, fmt, note, whole, marks = [], named, missing = [], picked, onPick, at, onAt }: {
+export function Chart<P extends { t: number }>({ label, over, points, step, bucket, from, to, max, series, fmt, note, whole, marks = [], named, missing = [], picked, onPick, at, onAt }: {
   label: string;
   /** The range in words, for a screen reader: `last hour`. */
   over: string;
   /** In time order. */
   points: P[]; from: number; to: number; max: number; series: Series<P>[];
+  /** How long from one sample to the next (ms). A longer wait is a gap. The latest sample is of now only within it, by the
+   *  clock: `to` stays where it was while nothing new can be read. */
+  step?: number;
   /** How long each of them counted for (ms), where they are counts. */
   bucket?: number;
   fmt: (v: number) => string;
@@ -55,25 +58,26 @@ export function Chart<P extends { t: number }>({ label, over, points, bucket, fr
   const x = (t: number) => ((t - from) / (to - from)) * W;
   const y = (v: number) => H - Math.min(1, v / (max || 1)) * (H - 2) - 1;
   // A gap in the samples (the app was down) breaks the line instead of bridging it.
-  const gap = last > 0 ? 3 * ((seen[last].t - seen[0].t) / last) : Infinity;
+  const gap = step ? Math.max(1.5 * step, 180_000) : last > 0 ? 3 * ((seen[last].t - seen[0].t) / last) : Infinity;
   const line = (value: Series<P>['value']) => {
-    let d = '', prev: P | null = null;
+    const runs: string[][] = [];
+    let prev: P | null = null;
     for (const p of seen) {
       const v = value(p);
       if (v == null) { prev = null; continue; }
-      // `h0`: a sample with none beside it is a dot, where a line would not show.
-      const starts = !prev || p.t - prev.t > gap;
-      d += `${starts ? 'M' : 'L'}${x(p.t).toFixed(1)} ${y(v).toFixed(1)}${starts ? 'h0' : ''}`;
+      if (!prev || p.t - prev.t > gap) runs.push([]);
+      runs.at(-1)!.push(`${x(p.t).toFixed(1)} ${y(v).toFixed(1)}`);
       prev = p;
     }
-    return d;
+    return runs;
   };
   const nearest = (t: number) => seen.reduce((best, p, k) => (Math.abs(p.t - t) < Math.abs(seen[best].t - t) ? k : best), 0);
   const i = at == null ? last : nearest(at), cur = seen[i] as P | undefined;
   const all = at == null ? whole : undefined, days = to - from > 20 * 3_600_000, clock = (t: number) => fmtAt(t, days ? Infinity : to);
   const values = all ? all.values : cur ? series.map((s) => s.value(cur)) : [], sampled = values.some((v) => v != null);
   const after = !sampled ? '' : all ? all.note : cur && note?.(cur);
-  const when = at != null && cur ? clock(cur.t) : all ? '' : 'Now';
+  const old = at == null && !all && step && cur && Date.now() - cur.t > gap;
+  const when = at != null && cur ? clock(cur.t) : all ? '' : old ? `Last at ${fmtAt(cur.t, days ? Infinity : Date.now())}` : 'Now';
   const said = sampled ? series.map((s, k) => `${s.label ? `${s.label} ` : ''}${values[k] == null ? 'no sample' : fmt(values[k])}`).join(', ') + (after ? ` ${after}` : '') : 'no sample';
   const known = seen.flatMap((p) => series.map((s) => s.value(p)).filter((v) => v != null)), peak = known.length ? `, peak ${fmt(Math.max(0, ...known))}` : '';
 
@@ -96,7 +100,7 @@ export function Chart<P extends { t: number }>({ label, over, points, bucket, fr
   const key = (e: KeyboardEvent) => {
     const next = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: last }[e.key];
     if (e.key === 'Escape') onAt(null);
-    else if (e.key === 'Enter' && onPick && at != null && cur) onPick([cur.t, Math.max(cur.t + 1, Math.min(cur.t + (bucket ?? Infinity), seen[i + 1]?.t ?? to, to) - 1)]);
+    else if (e.key === 'Enter' && onPick && at != null && cur) onPick([cur.t, Math.max(cur.t + 1, Math.min(cur.t + (bucket ?? step ?? Infinity), seen[i + 1]?.t ?? to, to) - 1)]);
     else if (next != null && seen.length) { e.preventDefault(); onAt(seen[Math.min(last, Math.max(0, next))].t); }
   };
   const left = cur ? `${(x(cur.t) / W) * 100}%` : 0, shown = drawn ?? picked, pct = (t: number) => (Math.min(W, Math.max(0, x(t))) / W) * 100;
@@ -110,7 +114,7 @@ export function Chart<P extends { t: number }>({ label, over, points, bucket, fr
             {values[k] != null ? fmt(values[k]) : all ? '' : 'No sample'}{k === series.length - 1 && after && <small> {after}</small>}
           </span>
         ))}
-        <span className="ap-chart-t tabular-nums">{when}</span>
+        <span className="ap-chart-t tabular-nums" data-rest={(at == null && !old) || undefined}>{when}</span>
       </figcaption>
       {/* A slider over the samples, so a screen reader says each one it is moved to. */}
       <div className="ap-plot" tabIndex={0} role="slider" aria-label={`${label}, ${over}${peak}`}
@@ -122,7 +126,12 @@ export function Chart<P extends { t: number }>({ label, over, points, bucket, fr
           <span key={m.t} className="ap-mark tabular-nums" data-left={m.left || undefined} style={{ left: `${m.at}%` }} aria-hidden>{named && m.said && m.label}</span>
         ))}
         <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden>
-          {series.map((s, k) => <path key={k} d={line(s.value)} data-look={s.look} fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="square" vectorEffect="non-scaling-stroke" />)}
+          {series.map((s, k) => {
+            const runs = line(s.value), look = { 'data-look': s.look, fill: 'none', stroke: 'currentColor', vectorEffect: 'non-scaling-stroke' };
+            // A sample with none beside it is a dot: a line would not show.
+            const lines = runs.filter((r) => r.length > 1).map((r) => `M${r.join('L')}`).join(''), dots = runs.filter((r) => r.length === 1).map(([p]) => `M${p}h0`).join('');
+            return <g key={k}>{lines && <path {...look} d={lines} strokeWidth={1.5} strokeLinecap="square" />}{dots && <path {...look} d={dots} className="ap-lone" strokeWidth={4} strokeLinecap="round" />}</g>;
+          })}
         </svg>
         {at != null && sampled && <span className="ap-cross" style={{ left }} />}
         {at != null && values.map((v, k) => v != null && <span key={k} className="ap-dot" data-look={series[k].look} style={{ left, top: `calc(var(--ap-head) + (100% - var(--ap-head)) * ${y(v) / H})` }} />)}

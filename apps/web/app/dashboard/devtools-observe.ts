@@ -57,7 +57,7 @@ function* matching(o: Observed, q: URLSearchParams, from: number, to: number, no
     }
   }
 }
-const down = () => new MockReply(503, { error: 'telemetry is not available right now', code: 'telemetry_unavailable' });
+export const down = () => new MockReply(503, { error: 'telemetry is not available right now', code: 'telemetry_unavailable' });
 const shown = (l: Line) => ({ ...l, t: iso(l.t), cut: 0 });
 
 /** An app over its daily limit has been so for this long. */
@@ -83,7 +83,7 @@ export function logSummary(o: Observed, q: URLSearchParams, now: number): any {
   return { step_s: step / S, not_counted: none, buckets: none ? [] : [...buckets.values()], total: none ? null : total, missing: leftOut(o, now), vms: [...vms.values()].slice(-50) };
 }
 
-const STEP: Record<string, [span: number, step: number]> = { '1h': [HOUR, MIN], '6h': [6 * HOUR, 5 * MIN], '24h': [DAY, 15 * MIN], '7d': [7 * DAY, HOUR], '30d': [30 * DAY, 6 * HOUR] };
+export const STEP: Record<string, [span: number, step: number]> = { '1h': [HOUR, MIN], '6h': [6 * HOUR, 5 * MIN], '24h': [DAY, 15 * MIN], '7d': [7 * DAY, HOUR], '30d': [30 * DAY, 6 * HOUR] };
 /** The visits its proxy counted: a day has its busy hours, a bad quarter of an hour is slow and fails, and an app that sleeps has none. */
 export function requestCounts(o: Observed, q: URLSearchParams, now: number): any {
   if (o.saved === 'down') return down();
