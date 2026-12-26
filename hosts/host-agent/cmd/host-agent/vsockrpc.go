@@ -317,6 +317,16 @@ func startVsockRPCProxy(addr string) {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
 			return
 		}
+		// The control plane asked for a gzip-encoded payload (vsockrpc_gzip.go).
+		if wantsPayloadGzip(r.Header) {
+			if err := relayReadFileGzip(w, conn, sandboxID, maxReadFileBytes); err != nil {
+				// Cut, never ended cleanly: the control plane and the client must
+				// read a short body, not a complete-looking gzip member.
+				log.Printf("[vsock-rpc-stream] %s: %v", sandboxID, err)
+				panic(http.ErrAbortHandler)
+			}
+			return
+		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("X-Pt-Sandbox", sandboxID)
 		w.WriteHeader(http.StatusOK)

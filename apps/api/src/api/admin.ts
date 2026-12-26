@@ -5,6 +5,7 @@
 // which now hits the .json variants directly. Removed ~110 LOC of duplicate
 // SQL + Tailwind <table> markup.
 
+import { readFileSync } from 'node:fs';
 import { Hono } from 'hono';
 import { writeHeapSnapshot, heapSnapshotDir } from '../memoryWatch';
 import { hostname } from 'node:os';
@@ -649,6 +650,17 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       cpuProfileInFlight = false;
     }
   })
+
+  // GET /internal/admin/runtime — this colour's Bun and the JavaScriptCore options its environment gave it (BUN_JSC_*,
+  // set by the systemd unit, infra/systemd/platinum-control-plane@.service): what a process actually runs with, which
+  // `systemctl show` does not say once a node.env override applies (verify/giga/checks_cp_runtime.py).
+  // `unit`: the systemd unit the process runs in (its cgroup), e.g. platinum-control-plane@blue.service, or null.
+  .get('/runtime', (c) => c.json({
+    pid: process.pid,
+    bun: Bun.version,
+    unit: runtimeUnit(),
+    jsc: Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith('BUN_JSC_')).sort(([a], [b]) => a.localeCompare(b))),
+  }))
 
   // GET /internal/admin/create-timing?org=&since=&limit= — the [create-timing]
   // lines of this colour's recent cold creates, newest first (createTimingLog.ts).
@@ -3881,3 +3893,13 @@ setInterval(() => {
   const cutoff = Date.now() - RESEND_THROTTLE_MS;
   for (const [k, v] of resendThrottle) if (v < cutoff) resendThrottle.delete(k);
 }, RESEND_THROTTLE_MS).unref();
+
+/** The systemd unit this process runs in, from its cgroup (/proc/self/cgroup's last *.service segment), or null. */
+export function runtimeUnit(cgroup?: string): string | null {
+  let text = cgroup;
+  if (text === undefined) {
+    try { text = readFileSync('/proc/self/cgroup', 'utf8'); } catch { return null; }
+  }
+  const units = text.match(/[A-Za-z0-9@:._\\-]+\.service/g);
+  return units ? units[units.length - 1]! : null;
+}

@@ -27,7 +27,9 @@ export const BOOT_ORG_MAX = 100_000;
 export const BOOT_HINT_OPS = new Set(['sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.clone']);
 
 // op: the noted command's op, once its command is known (a clone's report is also gated on the clone setting).
-type Hint = { orgId: string; commandId: string | null; at: number; op?: string };
+// hot: the boot is a hot-paused box's fast resume (flags.hot_resume_fast): its report carries result.hotPause,
+// which the one-trip path takes only for a boot noted as one.
+type Hint = { orgId: string; commandId: string | null; at: number; op?: string; hot?: true };
 const hints = new Map<string, Hint>();
 
 function put(sandboxId: string, h: Hint): void {
@@ -41,9 +43,21 @@ function put(sandboxId: string, h: Hint): void {
 }
 
 /** A boot of `sandboxId` for `orgId` (an org with the setting) is being sent; its command, when known. */
-export function noteBoot(sandboxId: string | null | undefined, orgId: string | null | undefined, commandId: string | null = null, now = Date.now()): void {
+export function noteBoot(sandboxId: string | null | undefined, orgId: string | null | undefined, commandId: string | null = null, now = Date.now(), hot = false): void {
   if (!sandboxId || !orgId) return;
-  put(sandboxId, { orgId, commandId, at: now });
+  put(sandboxId, { orgId, commandId, at: now, ...(hot ? { hot: true as const } : {}) });
+}
+
+/** A noted boot that will not be sent after all (a hot resume handed to /resume's own handler): its entry goes,
+ *  so the command another handler sends instead is not taken for it. */
+export function forgetBoot(sandboxId: string | null | undefined): void {
+  if (sandboxId) hints.delete(sandboxId);
+}
+
+/** Whether `commandId` is the command of a boot noted as a hot resume (noteBoot hot). The entry is left. */
+export function bootHintIsHot(sandboxId: string, commandId: string, now = Date.now()): boolean {
+  const h = hints.get(sandboxId);
+  return !!h && h.hot === true && h.commandId === commandId && now - h.at <= BOOT_ORG_TTL_MS;
 }
 
 /** The command a noted boot sends (hostCommandPolicy.ts mints it): only onto an entry a route made. */
@@ -51,7 +65,7 @@ export function noteBootCommand(sandboxId: string | null | undefined, op: string
   if (!sandboxId || !BOOT_HINT_OPS.has(op)) return;
   const h = hints.get(sandboxId);
   if (!h || now - h.at > BOOT_ORG_TTL_MS) return;
-  put(sandboxId, { orgId: h.orgId, commandId, at: now, op });
+  put(sandboxId, { orgId: h.orgId, commandId, at: now, op, ...(h.hot ? { hot: true as const } : {}) });
 }
 
 /** The completion of `commandId`: the boot's org and its command's op when this is the noted boot's command,

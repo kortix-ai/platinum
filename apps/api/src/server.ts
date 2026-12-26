@@ -104,7 +104,7 @@ import { inferenceRoute, refreshBoxModels } from './api/inference';
 import { startPromotionExpiry } from './promotionExpiry';
 import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
-import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
+import { appsRoute, handleGitPush, handleGithubAppWebhook, handleGithubCallback } from './api/apps';
 import { agentsRoute, sessionsRoute, agentWorkerRoute } from './api/agents';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
@@ -273,6 +273,12 @@ app.use('*', async (c: any, next: any) => {
   const started = performance.now();
   // Request arrival, for the inference hot-path phase timings (api/inference.ts).
   c.set('reqStart', started);
+  // A request a client sent this server. One the control plane sends a route in process (a loopback app) is a new
+  // request that never passes here, and one it re-enters this app with (app.fetch of an internalRequest(): the
+  // volume S3 front, browser compat, the volume lifecycle loop) carries the internal credential: neither is a
+  // client's. A route that serves a client differently from the control plane reads this (api/sandboxes.ts
+  // /stop's hot pause, hotPauseStop).
+  c.set('clientRequest', internalAuth(c.req.raw) === undefined);
   // A sandbox files request that asked (x-pt-timing: 1) is told where its time went (filesTiming.ts).
   filesTimingStart(c, started);
   try {
@@ -2054,6 +2060,9 @@ app.post('/v1/apps/:id/git-push', handleGitPush);
 // installs the App; the org is carried in a signed state param, verified in the
 // handler). 404s when apps / the App are unconfigured.
 app.get('/v1/apps/github/callback', handleGithubCallback);
+// The GitHub App's own webhook, PUBLIC like the two above: signed with
+// github.webhook_secret, 503 until that is set.
+app.post('/v1/apps/github/webhook', handleGithubAppWebhook);
 
 // Web Bot Auth — PUBLIC, registered BEFORE the /v1/* authMiddleware: the key
 // directories verifiers fetch (the platform's at

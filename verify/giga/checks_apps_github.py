@@ -1,0 +1,82 @@
+"""A push GitHub sends to its App deploys the app built from that repository. Beside checks_apps.py, whose rules hold here too.
+
+No target has a GitHub account with an App installed, so a copy of the control plane (cp_copy.py) gets a GitHub App of
+its own and a stand-in for GitHub that knows one made-up repository. The repository's code cannot be fetched, so the
+releases it queues end failed at their build: this check is about which commit is queued for which app. That the commit
+is then built and served is apps.build_variables and githubFlow.int.test.ts, and against GitHub itself verify/apps_github_live.py.
+"""
+from checks_apps import apps_on
+from core import Fail, Skip, check
+from cp_copy import refuse_production, with_copy
+
+# The App's settings, one connection as an install leaves it, and GitHub's answers about the one repository. The git
+# server is dialled by address, so its name is in the Host header.
+STANDIN = r"""
+import { createVerify, generateKeyPairSync } from 'node:crypto';
+const G = process.env.GIGA_GITHUB_TOKEN!, REPO = `${G}/web`, INSTALL = 2_000_000_000, keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
+Object.assign(process.env, { GITHUB_APP_ID: G, GITHUB_APP_SLUG: G, GITHUB_APP_CLIENT_ID: G, GITHUB_APP_CLIENT_SECRET: G, GITHUB_WEBHOOK_SECRET: G,
+  GITHUB_APP_PRIVATE_KEY: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }) });
+const sql = new Bun.SQL(process.env.DATABASE_URL!, { max: 1 });
+await sql`INSERT INTO git_connections (id, org_id, provider, kind, installation_id) VALUES (${'gc_' + G}, ${process.env.GIGA_ORG!}, 'github', 'github_app_installation', ${INSTALL})`;
+await sql.end();
+const ours = (jwt: string) => { const [h, p, s] = jwt.split('.'); return !!s && createVerify('RSA-SHA256').update(`${h}.${p}`).verify(keys.publicKey, s, 'base64url'); };
+const line = (s: string) => (s.length + 4).toString(16).padStart(4, '0') + s;
+let head = '1'; // The branch moves to '2' once the app's first deploy has read it.
+const real = globalThis.fetch;
+globalThis.fetch = Object.assign(async (to: any, init?: any) => {
+  const u = new URL(to?.url ?? String(to)), h = new Headers(init?.headers), sent = (h.get('authorization') ?? '').replace(/^Bearer /, ''), host = h.get('host') ?? u.hostname;
+  if (host === 'github.com' && u.pathname === `/${REPO}/info/refs`) {
+    const sha = head.repeat(40);
+    head = '2';
+    return new Response(`${line('# service=git-upload-pack\n')}0000${line(`${sha} HEAD\0symref=HEAD:refs/heads/main\n`)}${line(`${sha} refs/heads/main\n`)}0000`);
+  }
+  if (host !== 'api.github.com') return real(to, init);
+  if (u.pathname === `/app/installations/${INSTALL}/access_tokens` && ours(sent)) return Response.json({ token: G, expires_at: new Date(Date.now() + 3600_000).toISOString() });
+  if (u.pathname.startsWith(`/repos/${REPO}/commits/`) && sent === G) return Response.json({ commit: { message: 'giga' }, author: { login: 'giga' } });
+  return Response.json({ message: 'Not Found' }, { status: 404 });
+}, real);
+"""
+
+DRIVE = r"""
+import hashlib, hmac
+one, two, repo, app = '1' * 40, '2' * 40, token + '/web', None
+def deliver(full_name=repo, installation=2_000_000_000, secret=token):
+    raw = json.dumps({'ref': 'refs/heads/main', 'before': one, 'after': two, 'deleted': False, 'installation': {'id': installation},
+                      'repository': {'full_name': full_name, 'default_branch': 'main'}, 'commits': []}).encode()
+    r = urllib.request.Request('http://127.0.0.1:%d/v1/apps/github/webhook' % port, method='POST', data=raw, headers={
+        'x-github-event': 'push', 'x-hub-signature-256': 'sha256=' + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()})
+    try:
+        with urllib.request.urlopen(r, timeout=20) as x: return x.status, json.loads(x.read())
+    except urllib.error.HTTPError as e: return e.code, None
+try:
+    code, b = call('GET', '/v1/apps/connections')
+    seen['app'] = b['github_app']['slug'] == token
+    if seen['app']:
+        code, b = call('POST', '/v1/apps', {'slug': 'giga-' + token[5:21], 'port': 80, 'source': {'kind': 'git', 'repo': 'https://github.com/' + repo, 'connection_id': 'gc_' + token}})
+        if code not in (200, 201, 202): end('create answered %s %s' % (code, word(b)))
+        app = b['id']
+        seen['unsigned'] = deliver(secret='guessed')[0]
+        seen['others'] = [deliver(full_name=token + '/other'), deliver(installation=1)]
+        code, b = deliver()
+        seen['push'] = [code, [[x['app'] == app, x.get('deploying')] for x in (b or {}).get('apps', [])]]
+        seen['deployments'] = [[x['trigger'], (x.get('commit') or {}).get('sha', '')[:1]] for x in reversed(call('GET', '/v1/apps/%s/deployments' % app)[1])]
+finally:
+    if app: call('DELETE', '/v1/apps/' + app)
+    call('DELETE', '/v1/apps/connections/gc_' + token)
+"""
+
+
+@check("apps.github_push", "lifecycle", kind="correctness", cost="light", serial=True)
+def github_push(ctx):
+    """A push signed for the GitHub App queues its commit for the app built from that repository; one for another repository or installation, or with another signature, queues nothing."""
+    refuse_production(ctx)
+    with apps_on(ctx):
+        org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
+        seen = with_copy(ctx, STANDIN, DRIVE, env={"GIGA_ORG": org})
+    if not seen["app"]:
+        raise Skip("this target has a GitHub App of its own in its settings; verify/apps_github_live.py checks a real one")
+    ctx.metrics.update(push_deployments=sum(t == "push" for t, _ in seen["deployments"]))
+    if seen["push"] != [200, [[True, True]]] or seen["deployments"] != [["create", "1"], ["push", "2"]]:
+        raise Fail(f"the push answered {seen['push']} and the app has {seen['deployments']}")
+    if seen["unsigned"] != 401 or seen["others"] != [[200, {"ok": True, "apps": []}]] * 2:
+        raise Fail(f"a push that is not the app's: unsigned {seen['unsigned']}, another repository and installation {seen['others']}")

@@ -58,6 +58,7 @@ import { db } from './db/client';
 import { pipelinedTransaction } from './db/pipeline';
 import { ADMIT_BATCH_MAX, fulfilled, KeyedBatcher, logBatchFailure, provenRolledBack } from './gateBatch';
 import { sandboxSpawnAdmissions } from './db/schema';
+import { cfgBool, K } from './config';
 
 /**
  * How long an admission counts without its create committing or giving it back.
@@ -151,11 +152,53 @@ function failOpen(item: AdmitItem, e: any): InflightAdmission {
   return { admitted: true, id: item.id, inflight: -1, gated: false };
 }
 
+/** A Postgres array literal of integers (each sent as text, as a lone statement's parameter is). */
+const intArray = (xs: readonly number[]) => `{${xs.map((x) => String(x)).join(',')}}`;
+/** A Postgres array literal of text values, each quoted. */
+const textArray = (xs: readonly string[]) => `{${xs.map((x) => `"${x.replace(/["\\]/g, '\\$&')}"`).join(',')}}`;
+
+/**
+ * One org's queued admissions as ONE autocommit statement (flags.create_admit_setwise, drizzle 0284):
+ * sandbox_spawn_admit_pool_batch takes the org's lock once, counts the org once, and answers each item
+ * what its own sandbox_spawn_admit_pool would have, one after the other in this order. Every item has
+ * its pool (only the pool form batches, admitInflight).
+ */
+export const setwiseAdmitStatement = (org: string, items: readonly AdmitItem[]) => sql`
+  SELECT ord, admitted, inflight, resource, used, cap FROM sandbox_spawn_admit_pool_batch(
+    ${org}, ${ADMISSION_TTL_S},
+    ${textArray(items.map((i) => i.id))}::text[],
+    ${intArray(items.map((i) => i.cap))}::integer[],
+    ${intArray(items.map((i) => i.pool!.cpu))}::integer[],
+    ${intArray(items.map((i) => i.pool!.ramMb))}::integer[],
+    ${intArray(items.map((i) => i.pool!.diskGb))}::integer[],
+    ${intArray(items.map((i) => i.pool!.maxTotalCpu))}::bigint[],
+    ${intArray(items.map((i) => i.pool!.maxTotalRamMb))}::bigint[],
+    ${intArray(items.map((i) => i.pool!.maxTotalDiskGb))}::bigint[])
+`;
+
+/** The set-wise statement's rows, one per item in order (each row names its item: ord). */
+async function admitSetwise(org: string, items: readonly AdmitItem[]): Promise<AdmitRow[][]> {
+  const out = await db.execute(setwiseAdmitStatement(org, items)) as unknown as Array<AdmitRow & { ord: number | string }>;
+  const rows: AdmitRow[][] = items.map(() => []);
+  for (const r of out) {
+    const i = Number(r.ord);
+    if (Number.isInteger(i) && i >= 0 && i < rows.length) rows[i] = [r];
+  }
+  return rows;
+}
+
 /**
  * One org's admissions that queued behind its batches in flight, as one
  * transaction: the same statements in order, so each counts the ones ahead of
  * it (the transaction's own writes) under the org's advisory lock, taken once
  * and held to the one COMMIT. A lone admission keeps its own statement.
+ *
+ * With flags.create_admit_setwise the batch is instead ONE autocommit statement
+ * (admitSetwise) that answers the same: no BEGIN or COMMIT, so it needs no
+ * connection to itself and goes out on any the pool has, and its server time is
+ * one count, not one per admission. Its failures are judged exactly as the
+ * transaction's: a statement the server refused committed nothing; a lost
+ * connection may have committed it (settleLostBatch).
  *
  * A batch that failed: when the rollback is proven (gateBatch.ts
  * provenRolledBack) each admission runs again on its own, with its own id.
@@ -165,9 +208,13 @@ function failOpen(item: AdmitItem, e: any): InflightAdmission {
  */
 const admitBatcher = new KeyedBatcher<AdmitItem, InflightAdmission>(async (org, items) => {
   if (items.length === 1) return fulfilled([await admitOne(items[0]!)]);
+  let setwise = false;
+  try { setwise = cfgBool(K.CREATE_ADMIT_SETWISE); } catch { /* config unreadable: the transaction, as before */ }
   let rows: AdmitRow[][];
   try {
-    rows = await pipelinedTransaction(db, (t) => t.send(items.map(admitStatement), { commit: true })) as AdmitRow[][];
+    rows = setwise
+      ? await admitSetwise(org, items)
+      : await pipelinedTransaction(db, (t) => t.send(items.map(admitStatement), { commit: true })) as AdmitRow[][];
   } catch (e) {
     admitBatcher.noteFailure();
     const rerun = provenRolledBack(e);
