@@ -1,0 +1,131 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "request-counts",
+  "pr": 5060,
+  "commit": "4ff3c9a1cbe544b53dfb0e4642a503580ef9babc",
+  "claim": "With a telemetry store set, each visit to an app is counted once by its final status, also after a retry on a 2nd VM; 32 visits at once took 4.41 ms at p50 with counting, 4.30 ms without.",
+  "metrics": [
+    {
+      "name": "a visit through the proxy, 32 at once, p50 (before = not counted, after = counted)",
+      "unit": "ms",
+      "before": 4.2954,
+      "after": 4.41,
+      "n": 64000,
+      "where": "local",
+      "source": "cd apps/api && bun test ./src/telemetry/visitCost.bench.ts on a shared 16-CPU Linux build machine, bun 1.4.3, 2026-12-26: the real proxy, a stand-in edge on loopback, stubbed database, 2 KiB answers, blocks with and without counting by turns"
+    },
+    {
+      "name": "a visit through the proxy, 32 at once, p99 (before = not counted, after = counted)",
+      "unit": "ms",
+      "before": 13.8182,
+      "after": 15.0315,
+      "n": 64000,
+      "where": "local",
+      "source": "cd apps/api && bun test ./src/telemetry/visitCost.bench.ts on a shared 16-CPU Linux build machine, bun 1.4.3, 2026-12-26: the real proxy, a stand-in edge on loopback, stubbed database, 2 KiB answers, blocks with and without counting by turns"
+    },
+    {
+      "name": "a visit through the proxy, 1 at a time, p50 (before = not counted, after = counted)",
+      "unit": "ms",
+      "before": 0.342,
+      "after": 0.3504,
+      "n": 20000,
+      "where": "local",
+      "source": "cd apps/api && bun test ./src/telemetry/visitCost.bench.ts on a shared 16-CPU Linux build machine, bun 1.4.3, 2026-12-26: the real proxy, a stand-in edge on loopback, stubbed database, 2 KiB answers, blocks with and without counting by turns"
+    },
+    {
+      "name": "a visit through the proxy, 1 at a time, p99 (before = not counted, after = counted)",
+      "unit": "ms",
+      "before": 2.0841,
+      "after": 2.0833,
+      "n": 20000,
+      "where": "local",
+      "source": "cd apps/api && bun test ./src/telemetry/visitCost.bench.ts on a shared 16-CPU Linux build machine, bun 1.4.3, 2026-12-26: the real proxy, a stand-in edge on loopback, stubbed database, 2 KiB answers, blocks with and without counting by turns"
+    },
+    {
+      "name": "noise of the machine: 32 at once, p50, neither half counted",
+      "unit": "ms",
+      "before": 5.6608,
+      "after": 5.6467,
+      "n": 64000,
+      "where": "local",
+      "source": "the same bench with telemetryOn() false in both halves, run right after it, under a higher load from other work"
+    },
+    {
+      "name": "counting one visit, 2,000 counters in use",
+      "unit": "ns",
+      "after": 536,
+      "n": 1000000,
+      "where": "local",
+      "source": "the same bench, 3 rounds: 537, 536 and 526 ns"
+    },
+    {
+      "name": "what a request pays without a store: telemetryOn()",
+      "unit": "ns",
+      "after": 3,
+      "n": 1000000,
+      "where": "local",
+      "source": "the same bench, 3 rounds: 3, 3 and 2 ns"
+    },
+    {
+      "name": "a flush of 20,000 rows, the most a process holds, worst of 5",
+      "unit": "ms",
+      "after": 36.3,
+      "n": 5,
+      "where": "local",
+      "source": "the same bench: 29.9, 23.9, 36.3, 24.8 and 34.6 ms, once in 15 s"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/telemetry/requests.int.test.ts: releases, a retry on a second VM, a wake, a static site, and the sums in a real store with a batch stored twice",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(migrated postgres:16) PT_INT_TELEMETRY_URL=(ClickHouse 26.3 container) bun test src/telemetry/requests.int.test.ts: 5 pass; 9 of 9 runs pass with 6 at once, a database each",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with sandboxProxy.ts of main 4 of 5 fail: no row is offered where 40 visits with status 200 and 10 with status 500 are expected; the fifth tests the store's sums and does not use the proxy"
+    },
+    {
+      "id": "apps/api/src/sandboxProxy.counts.test.ts: exact status, who answered, bytes, retries, wakes, who is not counted, a visitor who leaves, no store",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/sandboxProxy.counts.test.ts: 9 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with sandboxProxy.ts of main 7 of 9 fail; the 2 that pass assert that nothing is counted"
+    },
+    {
+      "id": "apps/api/src/telemetry/requests.test.ts: limits, daily bytes, what the store's writer refuses, late bytes, row length",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/telemetry/requests.test.ts: 11 pass",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "4ff3c9a1cbe544b53dfb0e4642a503580ef9babc",
+      "result": "pass",
+      "detail": "Proxy latency with and without counting at this commit, and tsc --noEmit of apps/api exits 0. The other sandboxProxy tests pass; sandboxProxy.fastCdpConnect.int.test.ts, which has time limits, failed once under two suites on one database and passed 3 of 3 alone.",
+      "source": "cd apps/api && bun test ./src/telemetry/visitCost.bench.ts on a shared 16-CPU Linux build machine, bun 1.4.3, 2026-12-26: the real proxy, a stand-in edge on loopback, stubbed database, 2 KiB answers, blocks with and without counting by turns"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the counts against a live API",
+      "why": "No route reads the counts at this commit and offer() accepts no rows until the process that ships them is merged. The check comes with the requests route."
+    },
+    {
+      "what": "rows shipped by a running control plane to a store",
+      "why": "offer() returns 0 at this commit. The tests insert the offered rows with the writer's login of a real store container and read them back."
+    },
+    {
+      "what": "the pre-prod gate, Development and a managed store",
+      "why": "The author did not run the gate, and neither Development nor the lane has a store."
+    },
+    {
+      "what": "proxy latency on a quiet machine",
+      "why": "The build machine is shared. At 1 visit at a time, runs differ among themselves by more than counting adds."
+    }
+  ],
+  "rollback": "Unset PT_TELEMETRY_READ_URL, or revert the PR. No control-plane table changes; rows in the store expire by its own retention."
+}

@@ -45,7 +45,7 @@ const vmsOf = (apps: string): TemplateStringsArray => template(`
          (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
          s.deleted_at AS deleted_at,
          -- The port of the release the VM runs: an edited app.port is the next one's.
-         COALESCE((d.config->>'port')::int, a.port) AS app_port,
+         COALESCE((d.config->>'port')::int, a.port) AS app_port, d.seq AS release,
          (a.stopped_at IS NOT NULL) AS app_stopped, a.sleep_after_minutes AS app_sleep,
          a.id AS app_id, a.access_mode AS access_mode, a.access_secret_enc AS access_secret_enc,
          h.metadata->'edgeTls' AS edge_tls,
