@@ -146,7 +146,7 @@ storeTest('a secret added since a line was stored is not shown, and cannot be se
   const app = await on.app(undefined, { KEY: { secret: encrypt('hunter2-hunter2') }, PIN: { secret: encrypt('xyzw') } });
   await put([row(app, Date.now() - MIN, 0, 'key is hunter2-hunter2 ok'), row(app, Date.now() - MIN, 1, 'pin xyzw'), row(app, Date.now() - MIN, 2, 'fine')]);
   expect(texts((await search(app)).lines)).toEqual(['fine', 'pin [REDACTED]', 'key is [REDACTED] ok']);
-  for (const q of ['hunter2-hunter2', 'hunter2-h', 'xyzw', 'xyz']) {
+  for (const q of ['hunter2-hunter2', 'hunter2-h', 'nter2-hu', 'xyzw', 'xyz']) {
     const r = await search(app, { q });
     expect([q, r.lines, r.older]).toEqual([q, [], null]);
   }
@@ -294,5 +294,6 @@ test('lines are cleaned in one pass, and stay as many as they were', () => {
   expect(redactLines(['a abcdefghijkl b', '}', '', '-----BEGIN KEY-----'], [key])).toEqual(['a [REDACTED] b', '}', '', '[REDACTED]']);
   expect(redactLines(['x ab y', 'cab'], ['ab'])).toEqual(['x [REDACTED] y', 'cab']);
   expect(asksForSecret('order 12', ['tok-123456'])).toBe(false);
-  expect(asksForSecret('tok-12', ['tok-123456'])).toBe(true);
+  expect(asksForSecret('is tok-123456 it', ['tok-123456\n'])).toBe(true);
+  expect(asksForSecret('tok-12', ['tok-123456'])).toBe(false);
 });

@@ -142,8 +142,8 @@ export function redactLines(lines: string[], secrets: string[]): string[] {
   return out.length === lines.length ? out : lines.map((l) => redact(l, single));
 }
 
-/** A text that holds a secret of the app's, or a part of one, finds nothing: neither lines nor how many there are. */
-export const asksForSecret = (q: string, secrets: string[] | null): boolean => !!q && !!secrets && redact(q, secrets) !== q;
+/** A text that holds a whole secret of the app's finds nothing, and does not reach the store. A part of one is asked for like any text: shown() drops what it finds only there. */
+export const asksForSecret = (q: string, secrets: string[] | null): boolean => !!secrets?.some((s) => s.trim().length >= 4 && q.includes(s.trim()));
 
 async function cappedIn(app: AppRow, { since, until }: { since: number; until: number }, signal: AbortSignal): Promise<LogSearch['capped']> {
   const [r] = await query<{ first_s: number; last_s: number; left_out: number; seen: number }>(app.orgId, 'logs_capped', { app: app.id, since: new Date(since - (since % MIN)), until: new Date(until) }, { signal });
