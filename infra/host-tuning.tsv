@@ -39,4 +39,4 @@
 # of 110 on 2026-12-26): no helper process per TAP, measured there before any
 # prod host. A 50-restore burst on prod OVH (2026-12-26) ran 130 ip, 108
 # networkctl and 200 chrony processes for its TAPs. Decided 2026-12-26.
-51.159.110.159  PT_NET_NOSPAWN                      1    # net_nospawn.go; the Dev before/after is in evidence/*-net-nospawn.json
+51.159.110.159  PT_NET_NOSPAWN                      1    # net_nospawn.go; Dev before/after: evidence/5010-net-nospawn.json

@@ -1,0 +1,167 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "net-nospawn",
+  "pr": 5010,
+  "commit": "eb74d0928ea47af8810bfb8f39a614be9ed46994",
+  "claim": "With PT_NET_NOSPAWN=1 a restore starts 0 network helper processes (prod before: 4.85 per restore, 17.28 per delete); tapup p50 68 to 25 ms on a loaded kernel (n=250).",
+  "metrics": [
+    {
+      "name": "network helper processes per restore (ip, nft, tc, networkctl, chrony-onoffline, chronyc), 50-restore burst",
+      "unit": "processes",
+      "before": 4.85,
+      "after": 0,
+      "n_before": 49,
+      "n_after": 1,
+      "where_before": "prod",
+      "where_after": "local",
+      "window": "2026-12-26T17:43Z/PT34S",
+      "source": "before: perf record -a -g -F 199 on the prod OVH host, perf script --show-task-events, COMM exec events in the burst's restore seconds (49 cloud-hypervisor execs): ip 69, nft 6, tc 7, networkctl 54, chrony-onoffline 51, chronyc 51; after: TestNetNoSpawnNetns spawn shim on a real kernel (restore tapup, join, neighbour read: 0 ip) plus TestNetQuietDispatcher (networkd-dispatcher stopped)"
+    },
+    {
+      "name": "ip processes per TAP delete",
+      "unit": "processes",
+      "before": 1.0,
+      "after": 0,
+      "n_before": 47,
+      "n_after": 2,
+      "where_before": "prod",
+      "where_after": "local",
+      "window": "2026-12-26T17:43Z/PT34S",
+      "source": "before: the same perf task events, the burst's delete seconds (47 TAP removals): ip 47; after: TestNetNoSpawnNetns, delete link, 0 ip for 2 links"
+    },
+    {
+      "name": "tc processes per delete from the fair-share-off IFB scan (a guest still redirecting)",
+      "unit": "processes",
+      "before": 7.15,
+      "after": 0,
+      "n_before": 47,
+      "n_after": 20,
+      "where_before": "prod",
+      "where_after": "local",
+      "window": "2026-12-26T17:43Z/PT34S",
+      "source": "before: the same perf task events, delete seconds: tc 336 for 47 deletes (pt-clo-26661 still redirects into pt-fair-tx, journal 'keeping the IFB'); after: TestFairOffWakeSkipsTheScanWhileTheBlockerStands/on, 20 teardown wakes, 0 tc reads"
+    },
+    {
+      "name": "restore tapup, 50 restores at once, 32 busy loops on 16 vCPUs, p50",
+      "unit": "ms",
+      "before": 68.39,
+      "after": 24.85,
+      "n": 250,
+      "where": "local",
+      "source": "sudo PT_NOSPAWN_NETNS_TEST=1 PT_NOSPAWN_NETNS_BURN=32 PT_NOSPAWN_NETNS_ROUNDS=5 unshare -n -m sh -c '... ./host-agent.test -test.run TestNetNoSpawnNetns -test.v' (flag off vs on, alternating rounds)"
+    },
+    {
+      "name": "restore tapup, 50 restores at once, 32 busy loops on 16 vCPUs, p95",
+      "unit": "ms",
+      "before": 135.2,
+      "after": 58.98,
+      "n": 250,
+      "where": "local",
+      "source": "the same run"
+    },
+    {
+      "name": "restore tapup, one at a time, p50",
+      "unit": "ms",
+      "before": 2.57,
+      "after": 0.56,
+      "n": 30,
+      "where": "local",
+      "source": "the same run, serial phase"
+    },
+    {
+      "name": "restore tapup, 50 restores at once, otherwise busy box (load 10-19), p50",
+      "unit": "ms",
+      "before": 18.46,
+      "after": 19.0,
+      "n": 300,
+      "where": "local",
+      "source": "PT_NOSPAWN_NETNS_BURN=0 PT_NOSPAWN_NETNS_ROUNDS=6 (second run; first run 18.46 vs 21.34, p95 27.8-67.7 vs 27.5-79.9 across runs): the kernel's RTNL lock serializes the creates either way"
+    },
+    {
+      "name": "Dev h3 restoreClone tapup p50 / p95 (3 bursts of 50 restores)",
+      "unit": "ms",
+      "before": 17,
+      "n_before": 105,
+      "where": "dev",
+      "window": "2026-12-26T18:11Z/PT6M",
+      "source": "host-diagnostics.yml run 51990317922 (Development, 51.159.110.159, grep restoreClone), [perf] restoreClone TOTAL lines of the burst's sandboxes; p95 186 ms; net p50 286 / p95 1036 ms; TOTAL p50 1469 / p95 3151 ms; attach-steps: join=(ip) 113 of 113"
+    },
+    {
+      "name": "prod OVH restoreClone tapup p50 (3 bursts of about 50 restores)",
+      "unit": "ms",
+      "before": 18,
+      "n_before": 148,
+      "where": "prod",
+      "window": "2026-12-26T17:41Z/PT6M",
+      "source": "journalctl -u platinum-host-agent on 40.160.19.203 (read-only), restoreClone TOTAL lines 17:41, 17:43, 17:46: tapup p95 59, net p50 142 / p95 390, TOTAL p50 521 / p95 804 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/vm_fairshare_nospawn_test.go: TestFairOffWakeSkipsTheScanWhileTheBlockerStands",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=3 -run TestFairOffWakeSkipsTheScanWhileTheBlockerStands ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main: with PT_NET_NOSPAWN=1, 20 teardown wakes ran 75 tc reads while the redirecting guest stood, want 0"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/net_nospawn_netns_test.go: TestNetNoSpawnNetns (real kernel, root in a private netns)",
+      "kind": "integration",
+      "command": "sudo PT_NOSPAWN_NETNS_TEST=1 unshare -n -m sh -c 'mount -t sysfs sysfs /sys && mount -t tmpfs tmpfs /run && ip link set lo up && ./host-agent.test -test.run TestNetNoSpawnNetns -test.v'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main: with PT_NET_NOSPAWN=1, restore tapup started \"ip -batch -\", the neighbour read started \"ip neigh show 10.42.1.2 dev pt-br0\", boot tap+join and delete link started ip (7 errors); with the change: links, nft ruleset, tc classes and filters and the neighbour read identical off vs on"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/net_nospawn_test.go: TestNetNoSpawnOffRunsTheCommands, TestNetNoSpawnOnAsksTheKernel, TestNetNoSpawnFallsBackToTheCommand, TestNetNoSpawnReachesTheCallers, TestLinkRequestBytes, TestFormatNeighReadsAsIPDoes, TestNetHelpersLine, TestNetQuietDispatcher",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=3 -run 'TestNetNoSpawn|TestLinkRequestBytes|TestFormatNeigh|TestNetHelpersLine|TestNetQuietDispatcher|TestSetupTAPBindsBeforeBridgeJoin' ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "infra/test/deploy-hosts-host-tuning.test.sh: PT_NET_NOSPAWN is a host tuning key, and a deleted row goes",
+      "kind": "shell",
+      "command": "bash infra/test/deploy-hosts-host-tuning.test.sh",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_net_nospawn.py::network.restore_burst_nospawn",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check network.restore_burst_nospawn (dev target: api-dev, key_file ~/.config/pt-climb/dev.key, template pdev-net-nospawn-node22)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "eb74d0928ea47af8810bfb8f39a614be9ed46994",
+      "result": "pass",
+      "detail": "giga run 20261226T185748-ae65d8 against Development (main 90c53364a, flag not deployed): 8 of 8 restores at once created (p50 913 ms), 8 of 8 reached the internet, deletes accepted; hosts not read (no Dev host access from this box)",
+      "source": "python3 giga.py run --target dev --check network.restore_burst_nospawn --out giga-dev-before.jsonl"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Dev h3 restore phases and helper processes per restore with the flag on",
+      "why": "Development deploys from main only; the 51.159.110.159 row in infra/host-tuning.tsv turns the flag on at the merge's Dev roll, and the after numbers (restoreClone TOTAL and [perf] net-helpers lines via host-diagnostics) follow in a follow-up commit"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the gate runs the lane with the flag off (its host.env has no PT_NET_NOSPAWN), so it measures the unchanged command path; the dynamic check runs there in every release from now on"
+    },
+    {
+      "what": "a delete's nft processes (about 6 per delete: meter and anti-spoof binding releases) and the per-TAP udev helpers (3 per add, 1 per remove)",
+      "why": "not changed by this PR: the nft releases are on the teardown path #5007 schedules; the udev helpers come from package rules (open-iscsi, bridge-utils, systemd)"
+    }
+  ],
+  "rollback": "Remove the PT_NET_NOSPAWN row and roll the host: every step runs its ip command again, and the agent restarts networkd-dispatcher if its /run marker says it stopped it. On a git revert, take the flag off first.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/net_nospawn.go",
+    "hosts/host-agent/cmd/host-agent/net_dispatcher.go",
+    "https://github.com/kortix-ai/platinum/pull/5008"
+  ]
+}
