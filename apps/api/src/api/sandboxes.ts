@@ -134,7 +134,7 @@ import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poo
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
 import { scopeAllows, workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from '../oauth';
-import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest, resolveOrgDefaultTemplate, withoutGpuTemplate } from '../defaultTemplate';
+import { DEFAULT_TEMPLATE_ALIAS, defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest, resolveOrgDefaultTemplate, withoutGpuTemplate } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation, lookupGlobalReadyTemplate, lookupReadyGpuTemplate, lookupTemplateAhead } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
@@ -6272,15 +6272,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!raw.image && isDefaultTemplateRequest(raw.template)) {
       platformTemplate = true;
       const named = raw.template?.trim() || defaultTemplateName();
+      // `pt-base` is the documented word for "the default". Any other name the caller sent is that template, also where
+      // it is the environment's default: no default stands in for it, only the image when there is no such template.
+      const byName = !!raw.template?.trim() && named.toLowerCase() !== DEFAULT_TEMPLATE_ALIAS;
       // One org's own default (its defaultTemplate setting; none = exactly as
       // before): the same lookup, its own row first, then a global one, never
       // another org's. A name with nothing usable behind it falls through to
       // the environment's default. A bare ADMIN_TOKEN create has no org of its own.
-      // Without GPUs no default is a GPU template; one the caller names (the environment's default can be one) is.
-      const gpuFits = !!raw.gpus || GPU_TEMPLATE_NAME.test(raw.template?.trim() ?? '');
-      const orgOwn = isCrossOrgActor(auth) ? null
+      // Without GPUs no default is a GPU template.
+      const gpuFits = !!raw.gpus;
+      const orgOwn = byName || isCrossOrgActor(auth) ? null
         : await resolveOrgDefaultTemplate(auth.orgId, orgDefaultTemplate(auth.orgId), lookupTpl, Date.now, gpuFits);
-      const envDefault = async () => { const row = await lookupTpl(defaultTemplateName()); return gpuFits ? row : withoutGpuTemplate(row); };
+      const envDefault = async () => { const row = await lookupTpl(defaultTemplateName()); return gpuFits || byName ? row : withoutGpuTemplate(row); };
       // GPUs and no template: one with the driver (gpuTemplate.ts) or nothing. The org's own default only when it is
       // such a one by name: another would hold a GPU it cannot use, and so would every default below.
       if (raw.gpus && !raw.template?.trim()) {

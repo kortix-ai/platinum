@@ -73,7 +73,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   HOST = await makeHost(pg, { state: 'ready', region: 'fr-par' });
-  await pg`UPDATE hosts SET cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 1000, gpu_total = 1,
+  await pg`UPDATE hosts SET cpu_total = 512, ram_total_mb = 2097152, disk_total_gb = 8000, gpu_total = 1,
              metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true', gpus: [{ bdf: '0000:01:00.0', model: '10de:2330', state: 'free' }] })}
            WHERE id = ${HOST}`;
 });
@@ -211,6 +211,26 @@ dbTest('nor does it where the environment\'s default is a GPU template', async (
     // Naming none, the default image, built before.
     const image = await template(`inline-${defaultImageHash()}`, a);
     expect(await boots(a, {})).toBe(image);
+  } finally {
+    if (before === undefined) delete process.env.PT_DEFAULT_TEMPLATE; else process.env.PT_DEFAULT_TEMPLATE = before;
+  }
+});
+
+dbTest('a template the caller names is the one it boots, also where it is the environment\'s default', async () => {
+  const before = process.env.PT_DEFAULT_TEMPLATE;
+  process.env.PT_DEFAULT_TEMPLATE = 'cuda';
+  try {
+    for (const orgDefault of [GPU_TEMPLATE_VERSION, 'team']) {
+      const a = await org(true, 't3', { defaultTemplate: orgDefault });
+      const cuda = await template('cuda', a), own = await template(orgDefault, a);
+      for (const body of [{ template: 'cuda' }, { template: ' CUDA ' }, { template: 'cuda', gpus: 1 }]) {
+        expect([orgDefault, body, await boots(a, body)]).toEqual([orgDefault, body, cuda]);
+      }
+      // `pt-base` still means the default, which here is the organization's; a GPU template only with GPUs.
+      expect(await boots(a, { template: 'pt-base', gpus: 1 })).toBe(own);
+      if (orgDefault === 'team') expect(await boots(a, {})).toBe(own);
+      await removeTemplates();
+    }
   } finally {
     if (before === undefined) delete process.env.PT_DEFAULT_TEMPLATE; else process.env.PT_DEFAULT_TEMPLATE = before;
   }
