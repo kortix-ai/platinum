@@ -5,14 +5,15 @@ import { NOT_SHOWN } from '../../apps/log';
 import { redact } from '../../apps/redact';
 import { liveRelease } from '../../apps/deploys';
 import type { AppRow } from '../../apps/state';
-import { TooBroad, TooMany, query } from '../../telemetry/store';
+import { TelemetryUnavailable, TooBroad, TooMany, query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
 import { ReleaseZ, VmZ, cursorZ, isoOf, keptSince, nextDay, observe, sealCursor } from './read';
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
-/** How far back each next look goes, while there are not enough lines; the last one again and again. */
-const STEPS = [15 * MIN, HOUR, 4 * HOUR, 16 * HOUR, DAY];
-/** Look no further once this long has gone by. */
+/** How far back the first look goes. While there are not enough lines each next one goes four times as far, up to a day. */
+const SPAN = 15 * MIN;
+const SPAN_MIN = 1_000;
+/** For everything one answer asks the store. */
 export const LOOK_MS = { max: 4_000 };
 const SPAN_MAX = 31 * DAY;
 /** The most lines one query returns: at 16 KiB a line, just under the 2 MiB the store may answer (telemetry/store.ts). */
@@ -89,13 +90,13 @@ export function rangeOf(p: { since?: number; until?: number }, now: number): { s
 const before = (ms: number): Place => [ms, '', '', '0', ''];
 const placeOf = (r: Row): Place => [r.at_ms, r.vm, r.vm_boot, r.place, r.event];
 
-/** Without the lines that were read, or stored, before: those are the same line again. */
-async function firsts(app: AppRow, rows: Row[], signal: AbortSignal, by: 'at_ms' | 'arrived_ms'): Promise<Row[]> {
+/** Without the lines that were read, or stored, before: those are the same line again. A copy from before `kept` is none: nothing shows it. */
+async function firsts(app: AppRow, rows: Row[], kept: number, signal: AbortSignal, by: 'at_ms' | 'arrived_ms'): Promise<Row[]> {
   if (!rows.length) return rows;
   const times = rows.map((r) => r.at_ms), places = rows.map((r) => BigInt(r.place));
   const least = (of: bigint[]) => of.reduce((a, b) => (b < a ? b : a)), most = (of: bigint[]) => of.reduce((a, b) => (b > a ? b : a));
   const seen = await query<{ id: string; at_ms: number; arrived_ms: number }>(app.orgId, 'logs_first', {
-    app: app.id, from: new Date(Math.min(...times) - AGAIN_MS), until: new Date(Math.max(...times)), ids: rows.map((r) => r.id), pos_min: String(least(places)), pos_max: String(most(places)),
+    app: app.id, from: new Date(Math.max(kept, Math.min(...times) - AGAIN_MS)), until: new Date(Math.max(...times)), ids: rows.map((r) => r.id), pos_min: String(least(places)), pos_max: String(most(places)),
   }, { signal });
   const first = new Map(seen.map((s) => [s.id, s[by]]));
   return rows.filter((r) => r[by] <= (first.get(r.id) ?? Infinity));
@@ -135,6 +136,12 @@ async function cappedIn(app: AppRow, { since, until }: { since: number; until: n
   return r?.seen ? { since: isoOf(Math.max(r.first_s * 1000, since)), until: isoOf(nextDay(r.last_s * 1000)), bytes: r.left_out } : null;
 }
 
+/** Out of time, and not because whoever asked has left: to them that is a store that is too slow. */
+const late = (e: unknown, time: AbortSignal, signal: AbortSignal): unknown => (time.aborted && !signal.aborted ? new TelemetryUnavailable() : e);
+async function inTime<T>(time: AbortSignal, signal: AbortSignal, ask: () => Promise<T>): Promise<T> {
+  try { return await ask(); } catch (e) { throw late(e, time, signal); }
+}
+
 async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSignal): Promise<LogSearch> {
   const now = Date.now(), kept = keptSince('logs', now);
   const { since, until } = p.cursor ? { since: Math.max(p.cursor.s, kept), until: p.cursor.u } : rangeOf(p, now);
@@ -143,21 +150,20 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
   // Everything asked for is after `at` or in `lines`.
   let at: Place = p.cursor?.p ?? before(until + 1), taken = 0, bytes = 0, full = false;
   const all = () => at[0] < since || (at[0] === since && at.join() === before(since).join());
-  const capped = p.cursor ? null : await cappedIn(app, { since, until }, signal);
-  const deadline = AbortSignal.timeout(LOOK_MS.max);
-  let looked = false;
-  if (!asksForSecret(filters.q, secrets)) for (let step = 0, from = at[0]; !full && !all();) {
-    if (from >= at[0]) from = Math.max(since, at[0] - STEPS[Math.min(step++, STEPS.length - 1)]!);
-    const limit = Math.min(CHUNK, p.limit - lines.length);
+  const time = AbortSignal.timeout(LOOK_MS.max), by = AbortSignal.any([signal, time]);
+  const capped = p.cursor ? null : await inTime(time, signal, () => cappedIn(app, { since, until }, by));
+  let looked = false, span = SPAN, spanMax = DAY, page = CHUNK;
+  if (!asksForSecret(filters.q, secrets)) while (!full && !all()) {
+    const from = Math.max(since, at[0] - span), limit = Math.min(page, p.limit - lines.length);
     let rows: Row[], news: Row[];
-    // The first look has all the time a query has; those after it stop with what there is.
-    const by = looked ? AbortSignal.any([signal, deadline]) : signal;
     try {
       rows = await query<Row>(app.orgId, 'logs_before', { app: app.id, from: new Date(from), at: new Date(at[0]), at_vm: at[1], at_boot: at[2], at_pos: at[3], at_event: at[4], limit, ...filters }, { signal: by });
-      news = await firsts(app, rows, by, 'at_ms');
+      news = await firsts(app, rows, kept, by, 'at_ms');
     } catch (e) {
-      if (!looked || !(deadline.aborted || e instanceof TooBroad || e instanceof TooMany)) throw e;
-      break;
+      // Too much for one question: ask for less, of a shorter time.
+      if (e instanceof TooBroad && !time.aborted && (page > 1 || span > SPAN_MIN)) { page = Math.ceil(page / 4); span = spanMax = Math.max(SPAN_MIN, span / 4); continue; }
+      if (looked && (time.aborted || e instanceof TooBroad || e instanceof TooMany)) break;
+      throw late(e, time, signal);
     }
     looked = true;
     // As many of them as may be masked in one answer, and one at least.
@@ -178,10 +184,11 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
       at = placeOf(places.get(l.id)!);
     }
     if (cut) { if (n) at = placeOf(news[n - 1]!); break; }
-    // Fewer than there is room for: that was all of this step.
-    at = rows.length === limit ? placeOf(rows.at(-1)!) : before(from);
+    // Fewer than there is room for: that was all of this time.
+    if (rows.length === limit) at = placeOf(rows.at(-1)!);
+    else { at = before(from); span = Math.min(span * 4, spanMax); }
     full = lines.length >= p.limit;
-    if (deadline.aborted) break;
+    if (time.aborted) break;
   }
   else at = before(since);
   return {
