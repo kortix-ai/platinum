@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-trace-drawer",
+  "pr": 5095,
+  "commit": "aa52442839f36ab463f9214c97df114eb6add491",
+  "claim": "A request in the dashboard opens step by step: 41 of 41 stored steps are shown, where before a request could not be opened.",
+  "metrics": [
+    {
+      "name": "steps shown of a stored request with 41 steps",
+      "unit": "steps",
+      "before": 0,
+      "after": 41,
+      "n": 1,
+      "where": "local",
+      "source": "headless Chromium on the top of this PR's stack and a running control plane with GET /v1/apps/:id/traces/:trace (branch apps/trace-read, 852f7b427) and its store: a trace of 41 spans was inserted, its row was opened and the drawer's count was read; before: the parent's rows do not open"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent's pages: the dashboard lacks ['Its first step has not arrived. These are the steps so far.']"
+    },
+    {
+      "id": "apps/web/test/app-traces.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/app-traces.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the parent has no trace-drawer.tsx, and lib/appTraces.ts has no stepRows or wholeTrace"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "aa52442839f36ab463f9214c97df114eb6add491",
+      "result": "pass",
+      "detail": "web.apps_pages passed in 162.8 s on a production build of this commit's pages. It was built before the branch took the last fix of the request charts, which touches none of this PR's files.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app that sends its own traces",
+      "why": "the endpoint and the address given to apps are other PRs that are not merged; the rows were put into the store by the script"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. It only reads: there is no setting and no migration."
+}
