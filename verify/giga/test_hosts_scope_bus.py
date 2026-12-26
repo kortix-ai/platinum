@@ -34,6 +34,17 @@ class ParseHost(unittest.TestCase):
         self.assertTrue(h["opened"])
         self.assertFalse(h["opened_first"])
 
+    def test_the_head_and_tail_overlap_counts_each_sandbox_once(self):
+        h = s.parse_host("\n".join(["on", OPENED, admitted("sbx_A"), admitted("sbx_B"), OPENED, admitted("sbx_A"), admitted("sbx_B")]))
+        self.assertEqual(h["admitted"], ["sbx_A", "sbx_B"])
+        self.assertTrue(h["opened_first"])
+
+    def test_a_flagged_host_without_native_admission_is_not_judged(self):
+        h = s.parse_host("\n".join(["on", "2026/12/26 16:31:02 [host-agent] native scope bus: not opened at start "
+                                     "(PT_SCOPE_BUS_PREWARM=1, but no native admission here: prelaunch=true pt-vms.slice=false)"]))
+        self.assertFalse(h["flag"])
+        self.assertEqual(s.judge({"h1": h}, set())["flag_off_hosts"], 1)
+
     def test_a_host_that_answered_nothing_fails(self):
         with self.assertRaises(Fail):
             s.parse_host("")

@@ -350,7 +350,7 @@ func TestScopeBusKeeperDrainsIdleSignalsAndReopensADroppedConnection(t *testing.
 	}
 	waitScopeBus(t, func() bool {
 		client.tend(time.Second)
-		return runtime.NumGoroutine() < base+20
+		return runtime.NumGoroutine() < base+50 // 472 parked before the drain
 	}, "the parked signals to be drained")
 
 	f.dropAll() // PID 1 re-executed: every private connection closed

@@ -10,7 +10,8 @@ the setup was not answered within the 5 s, and all 25 (then 24) restores fell ba
 the agent opens the connection before it reports ready and a keeper holds it open (chscope_native_warm.go).
 
 The check sends BURST creates at once and waits for each to run. With host access it reads, for each host, the
-current agent's own journal (_PID of the unit's main process, so only lines since its start): on a host whose agent
+current agent's own journal (this boot, _PID of the unit's main process, so only lines since its start; its first
+50 scope bus lines and its last 400): on a host whose agent
 runs with the flag in effect (PT_SCOPE_BUS_PREWARM=1 and not PT_CH_PRELAUNCH=0) the agent must have logged
 "native scope bus: opened before ready" ahead of its first native admission, and none of the burst's sandboxes may
 have fallen back ("native ... scope unavailable"). A host without the flag reports its counts as the baseline. The
@@ -30,33 +31,41 @@ BURST = 8
 HOST_READ = ("pid=$(systemctl show -p MainPID --value platinum-host-agent); env=$(tr '\\0' '\\n' < /proc/$pid/environ); "
              "if echo \"$env\" | grep -qx 'PT_SCOPE_BUS_PREWARM=1' && ! echo \"$env\" | grep -qx 'PT_CH_PRELAUNCH=0'; "
              "then echo on; else echo off; fi; "
-             "journalctl -u platinum-host-agent _PID=$pid --no-pager -o cat "
-             "| grep -E 'native scope bus: |native [A-Z]+ scope (admitted|unavailable)' | head -400 || true")
+             "lines() { journalctl -b -u platinum-host-agent _PID=$pid --no-pager -o cat "
+             "| grep -E 'native scope bus: |native [A-Z]+ scope (admitted|unavailable)'; }; "
+             "{ lines | head -50; lines | tail -400; } || true")
 OPENED = "native scope bus: opened before ready"
+NOT_NATIVE = "native scope bus: not opened at start (PT_SCOPE_BUS_PREWARM=1, but no native admission here"
 ADMITTED = re.compile(r"(sbx_[0-9A-Za-z]+) native [A-Z]+ scope admitted")
 FELL_BACK = re.compile(r"(sbx_[0-9A-Za-z]+) native [A-Z]+ scope unavailable, using systemd-run: (.*)$")
 
 
 def parse_host(out):
-    """{flag, opened_first, opened, admitted: [sid], fell_back: {sid: reason}} for one host's HOST_READ output, in
-    the agent's own order: opened_first says the start's open came before the first admission or fallback."""
+    """{flag, opened_first, opened, admitted: [sid], fell_back: {sid: reason}} for one host's HOST_READ output: the
+    agent's first 50 lines (opened_first: the start's open came before its first admission or fallback), then its
+    last 400 (the burst's), which may repeat some of them."""
     lines = (out or "").splitlines()
     if not lines or lines[0].strip() not in ("on", "off"):
         raise Fail(f"host read answered {(out or '')[:80]!r}: want on/off, then the agent's scope bus lines")
     opened, opened_first, admitted, fell_back = False, False, [], {}
+    flag = lines[0].strip() == "on"
     for line in lines[1:]:
+        if NOT_NATIVE in line:  # the flag is set, but this host admits nothing natively (no pt-vms.slice)
+            flag = False
+            continue
         if OPENED in line:
             opened_first = opened_first or not (admitted or fell_back)
             opened = True
             continue
         m = ADMITTED.search(line)
         if m:
-            admitted.append(m.group(1))
+            if m.group(1) not in admitted:
+                admitted.append(m.group(1))
             continue
         m = FELL_BACK.search(line)
         if m:
             fell_back[m.group(1)] = m.group(2).strip()
-    return {"flag": lines[0].strip() == "on", "opened": opened, "opened_first": opened_first,
+    return {"flag": flag, "opened": opened, "opened_first": opened_first,
             "admitted": admitted, "fell_back": fell_back}
 
 

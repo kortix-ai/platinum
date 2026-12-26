@@ -20,8 +20,8 @@ package main
 // the other host of the same burst. PID 1 started each fallback's scope ~30 ms
 // after it asked. The third restart's burst (06:35:58) differed only in its
 // first restore arriving 110 ms before the rest: the connection was set up in
-// 24 ms and all 26 were admitted natively, as were the 125 restores of the
-// bursts on an open connection in between (0 fallbacks).
+// 24 ms and all 26 were admitted natively, as were the 103 restores of the
+// four bursts in between, each on an already open connection (0 fallbacks).
 //
 // So with the flag the agent opens and subscribes the connection while it is
 // idle, before POST /state ready (main.go), each attempt bounded by
@@ -135,14 +135,17 @@ func keepScopeBus(ctx context.Context, client *nativeScopeClient, every, timeout
 			return
 		case <-t.C:
 		}
-		_, reopened, err := client.tend(timeout)
+		busy, reopened, err := client.tend(timeout)
 		switch {
+		case busy: // an admission holds the bus; it opens a dead one itself
 		case err != nil && !failing:
 			failing = true
 			log.Printf("[host-agent] native scope bus: reopen failed: %v (retried every %s; an admission opens it itself, systemd-run stays the fallback)", err, every)
-		case err == nil && (reopened || failing):
+		case err == nil && reopened:
 			failing = false
 			log.Printf("[host-agent] native scope bus: reopened by the keeper")
+		case err == nil:
+			failing = false
 		}
 	}
 }
