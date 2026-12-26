@@ -1,0 +1,151 @@
+// The telemetry process as a program of its own, a real store, and real reads over VMs' sockets: what an app printed is
+// found in the store after its VM is gone, once, also when the process was killed or the store away in between.
+import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout } from 'bun:test';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { FeedVm } from './logReader';
+import { progressOf } from './logStore';
+import { LOG_FEED, type LogFeed, type LogFeedAnswer } from './logs';
+import { type TestStore, haveStore, storeTest, testStore } from './testStore';
+
+setDefaultTimeout(55_000);
+const root = mkdtempSync(join(tmpdir(), 'logs-'));
+const SECRET = 'swordfish-of-the-app';
+let store: TestStore, away = false, door: ReturnType<typeof Bun.serve>;
+beforeAll(async () => {
+  if (!haveStore) return;
+  store = await testStore();
+  // The way to the store, which can be shut.
+  const to = new URL(store.writeUrl);
+  door = Bun.serve({ port: 0, idleTimeout: 60, fetch: async (req) => {
+    if (away) return new Response('no', { status: 503 });
+    const u = new URL(req.url); u.protocol = to.protocol; u.host = to.host;
+    const r = await fetch(u, { method: req.method, headers: req.headers, body: await req.arrayBuffer() });
+    const headers = new Headers(r.headers);
+    // It was unpacked on the way in.
+    headers.delete('content-encoding'); headers.delete('content-length');
+    return new Response(await r.arrayBuffer(), { status: r.status, headers });
+  } });
+});
+afterEach(async () => { away = false; for (const p of running.splice(0)) { p.child.kill('SIGKILL'); await p.child.exited; } });
+afterAll(async () => { door?.stop(true); await store?.stop(); rmSync(root, { recursive: true, force: true }); });
+
+/** A VM's guest agent on its socket, with the log file and the boot it is in. */
+class Vm {
+  file = Buffer.alloc(0); boot: string = crypto.randomUUID();
+  readonly f: FeedVm;
+  private sock: { stop(force?: boolean): void };
+  constructor(sandbox: string, org: string, app: string, release = 1) {
+    this.f = { sandbox, host: null, org, app, release, deployment: `dpl_${sandbox}`, started: '1' };
+    mkdirSync(join(root, 'vms', sandbox), { recursive: true });
+    const self = this;
+    const send = (s: Bun.Socket<{ open: boolean; rest: Buffer | null }>) => { const b = s.data.rest; if (!b) return; const n = s.write(b); if (n < b.length) { s.data.rest = b.subarray(n); return; } s.data.rest = null; s.end(); };
+    this.sock = Bun.listen<{ open: boolean; rest: Buffer | null }>({ unix: join(root, 'vms', sandbox, 'vsock.sock'), socket: {
+      open(s) { s.data = { open: false, rest: null }; },
+      data(s, d) {
+        if (!s.data.open) { s.data.open = true; s.write('OK 1\n'); d = d.subarray(d.indexOf(10) + 1); if (!d.length) return; }
+        const q = JSON.parse(d.toString('utf8', 4)), boot = q.path.endsWith('boot_id');
+        const bytes = boot ? Buffer.from(`${self.boot}\n`) : self.file.subarray(q.offset ?? 0, (q.offset ?? 0) + q.limit);
+        const a = Buffer.from(JSON.stringify(boot ? { ok: true } : { ok: true, size: self.file.length, returned: bytes.length, eof: true })), h = Buffer.alloc(4);
+        h.writeUInt32BE(a.length);
+        s.data.rest = Buffer.concat([h, a, bytes]);
+        send(s);
+      },
+      drain: send,
+    } });
+  }
+  print(...lines: string[]): void { this.file = Buffer.concat([this.file, Buffer.from(lines.map((l) => `${l}\n`).join(''))]); }
+  gone(): void { this.sock.stop(true); }
+}
+
+let boxes = 0;
+class Box {
+  child!: Bun.Subprocess<'ignore', 'pipe', 'inherit'>;
+  readonly socket = join(root, `box${++boxes}.sock`);
+  constructor(readonly dir = mkdtempSync(join(root, 'box-'))) {}
+  async up(): Promise<this> {
+    const to = new URL(store.writeUrl); to.host = `127.0.0.1:${door.port}`;
+    this.child = Bun.spawn(['bun', join(import.meta.dir, 'logs.fixture.ts'), this.dir, this.socket], { stdout: 'pipe', stderr: 'inherit', stdin: 'ignore', env: { ...process.env, PT_TELEMETRY_WRITE_URL: to.href, PT_VM_DATA_ROOT: join(root, 'vms') } });
+    running.push(this);
+    await until('the process', async () => existsSync(this.socket));
+    return this;
+  }
+  async call<T>(name: string, body: unknown): Promise<T> { return await (await fetch(`http://telemetry/v1/call/${name}`, { unix: this.socket, method: 'POST', body: JSON.stringify(body) })).json() as T; }
+  /** As the control plane's leader does it every few seconds. */
+  async feed(...vms: Vm[]): Promise<void> {
+    const list = vms.map((v) => v.f), { need } = await this.call<LogFeedAnswer>(LOG_FEED, { vms: list } satisfies LogFeed);
+    if (need.length) await this.call(LOG_FEED, { vms: list, secrets: Object.fromEntries(need.map((d) => [d, [SECRET]])) } satisfies LogFeed);
+  }
+  /** Without a last word. */
+  async kill(): Promise<void> { this.child.kill('SIGKILL'); await this.child.exited; running.splice(running.indexOf(this), 1); }
+  async stop(): Promise<void> { this.child.kill('SIGTERM'); await this.child.exited; running.splice(running.indexOf(this), 1); }
+  waiting(): number { return readdirSync(join(this.dir, 'spool', 'logs')).length; }
+}
+const running: Box[] = [];
+const until = async (what: string, ok: () => Promise<boolean>) => { for (const t = Date.now(); !await ok(); await Bun.sleep(100)) if (Date.now() - t > 15_000) throw new Error(`waited in vain for ${what}`); };
+/** As a page reads them: each line once, by its place. */
+const lines = async (app: string): Promise<string[]> =>
+  (await store.rows(`SELECT any(line) AS line FROM app_logs WHERE app_id = '${app}' AND source = 'app' GROUP BY sandbox_id, boot, pos, event_key ORDER BY sandbox_id, boot, pos`)).map((r) => r.line);
+const everyFile = (dir: string): string => readdirSync(dir, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => { const b = readFileSync(join(f.parentPath, f.name)); const at = b.indexOf(Buffer.from([0x1f, 0x8b])); return b.toString('latin1') + (at < 0 ? '' : Buffer.from(Bun.gunzipSync(new Uint8Array(b.subarray(at)))).toString()); }).join('\n');
+
+storeTest('what an app printed is in the store after its VM is gone, masked, under its own org, and once', async () => {
+  const p = await new Box().up(), a = new Vm('sbx_a', 'org_a', 'app_a', 7), b = new Vm('sbx_b', 'org_b', 'app_b');
+  a.print('first', `key ${SECRET}`, '{"level":"error","msg":"tëxt ✓"}');
+  b.print('of another org');
+  await p.feed(a, b);
+  await until('the lines', async () => (await lines('app_a')).length === 3 && (await lines('app_b')).length === 1);
+  a.gone(); b.gone();
+  const got = await lines('app_a');
+  expect(got[0]).toBe('first');
+  expect(got[1]).not.toContain('swordfish');
+  expect(got[2]).toBe('{"level":"error","msg":"tëxt ✓"}');
+  const rows = await store.rows(`SELECT org_id, release, sandbox_id, boot, toUInt32(pos) AS pos, level, source, cut_bytes FROM app_logs WHERE app_id = 'app_a' ORDER BY pos`);
+  expect(rows).toHaveLength(3);
+  expect(rows[2]).toEqual({ org_id: 'org_a', release: 7, sandbox_id: 'sbx_a', boot: a.boot, pos: 6 + 5 + SECRET.length, level: 'error', source: 'app', cut_bytes: 0 });
+  await p.stop();
+  // How far it is was written down for the next reader, and to no other org.
+  expect(await progressOf(a.f, a.boot)).toBe(a.file.length);
+  expect(await progressOf({ ...a.f, org: 'org_b' }, a.boot)).toBe(0);
+  const [used] = await store.rows(`SELECT sum(rows) AS n FROM app_usage FINAL WHERE app_id = 'app_a' AND signal = 'logs' AND reason = 'stored'`);
+  expect(Number(used.n)).toBe(3);
+});
+
+storeTest('a process that is killed, a store that is away and another box in its place lose no line and show none twice', async () => {
+  const vm = new Vm('sbx_c', 'org_c', 'app_c'), one = await new Box().up(), all: string[] = [];
+  const print = (k: number) => { const more = Array.from({ length: k }, (_, i) => `line ${all.length + i} ${SECRET}`); all.push(...more.map((l) => l.replace(SECRET, '••••••'))); vm.print(...more); };
+  print(200);
+  await one.feed(vm);
+  await until('the first lines', async () => (await lines('app_c')).length === 200);
+  // The store goes away: batches stay on this machine, and the reader goes on. Then the process is killed.
+  away = true;
+  print(200);
+  await until('the next batch', async () => everyFile(one.dir).includes('line 399'));
+  await one.kill();
+  expect(everyFile(one.dir)).not.toContain('swordfish');
+  const again = await new Box(one.dir).up();
+  print(200);
+  await again.feed(vm);
+  await until('one more', async () => everyFile(one.dir).includes('line 599'));
+  await again.kill();
+  // Another box, with nothing of the first but what the store was told of it.
+  away = false;
+  const other = await new Box().up();
+  await other.feed(vm);
+  await until('all lines', async () => (await lines('app_c')).length === 600);
+  const masked = await lines('app_c');
+  expect(masked.map((l) => l.replace(/ \S+$/, ''))).toEqual(all.map((l) => l.replace(/ \S+$/, '')));
+  expect(masked.join()).not.toContain('swordfish');
+  // The first box comes back, and its batches with it.
+  await new Box(one.dir).up();
+  await until('the late batches', async () => one.waiting() === 0);
+  expect(await lines('app_c')).toEqual(masked);
+  expect(Number((await store.rows(`SELECT count() AS n FROM app_logs WHERE app_id = 'app_c'`))[0].n)).toBeGreaterThan(600);
+  vm.gone();
+});
+
+storeTest('the write login reads how far logs are, and no line', async () => {
+  const { statement } = await import('./http');
+  expect(await progressOf({ org: 'org_none', app: 'a', sandbox: 's' }, 'b')).toBe(0);
+  await expect(statement(store.writeUrl, 'SELECT count() FROM app_logs', { timeoutMs: 5_000 })).rejects.toThrow('refused');
+});

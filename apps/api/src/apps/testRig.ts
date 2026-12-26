@@ -50,6 +50,8 @@ export class Rig {
   hints: { sandboxId: string; state: string; autoResume: boolean | undefined; activity: string | null }[] = [];
   /** What each /resume the edge sent was answered, newest last. */
   wakes: { sandboxId: string; status: number; code: string | null }[] = [];
+  /** What the app in a VM answers a path with, where no plan says. */
+  answer: (sandboxId: string, req: Request) => number = () => 200;
   api!: Hono<{ Variables: { auth: any } }>;
   private edge!: ReturnType<typeof Bun.serve>;
   private agent: ReturnType<typeof setInterval> | null = null;
@@ -58,29 +60,35 @@ export class Rig {
 
   constructor(readonly pg: Pg) {}
 
-  async up(): Promise<void> {
-    this.edge = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req, srv) => this.serve(req, srv), idleTimeout: 60, websocket: { message(ws, m) { ws.send(m); } } });
+  /** The host of an org: its row, its edge on `port`, its agent. Alone it serves a control plane that is another process (standInHost.fixture.ts). */
+  async upHost(org: string, port = 0): Promise<void> {
+    this.org = org;
+    this.edge = Bun.serve({ port, hostname: '127.0.0.1', fetch: (req, srv) => this.serve(req, srv), idleTimeout: 60, websocket: { message(ws, m) { ws.send(m); } } });
     process.env.PT_EDGE_PORT = String(this.edge.port);
-    const { appsRoute } = await import('../api/apps');
-    const { apiOnError } = await import('../apiOnError');
     const { K, setConfig } = await import('../config');
-    this.org = await makeOrg(this.pg);
     const pg = this.pg;
     await pg`INSERT INTO credit_accounts (org_id, balance_micros, updated_at) VALUES (${this.org}, 1000000000000, now())`;
     await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, proxy_reachable, metadata)
              VALUES (${this.host}, 'fr-par', 'tz', '127.0.0.1', 'ready', 100000, 100000000, 10000000, now(), now(), true,
                      ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, netPolicyV: 3 })})`;
-    await setConfig(K.APPS_ENABLED, true, 'apps-rig');
     await setConfig(K.ORG_OVERRIDES, { [this.org]: { tier: 'enterprise', apps: 20, templates: 2, inflight: 1000, maxTotalCpu: 100000, maxTotalRamMb: 100000000, maxTotalDiskGb: 10000000, spawnRatePerS: 1000, spawnBurst: 1000 } }, 'apps-rig');
+    this.agent = setInterval(() => {
+      this.working ??= this.work().catch((e) => console.error('[rig]', e)).finally(() => { this.working = null; });
+    }, 40);
+  }
+
+  async up(): Promise<void> {
+    await this.upHost(await makeOrg(this.pg));
+    const { appsRoute } = await import('../api/apps');
+    const { apiOnError } = await import('../apiOnError');
+    const { K, setConfig } = await import('../config');
+    await setConfig(K.APPS_ENABLED, true, 'apps-rig');
     this.api = new Hono();
     this.api.use('*', async (c, next) => { c.set('auth', { orgId: this.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
     this.api.route('/', appsRoute);
     this.api.onError(apiOnError);
     const { __setAppsPlatformForTests } = await import('./worker');
     __setAppsPlatformForTests({ runReleaseCmd: (id, cmd) => this.runReleaseCmd(id, cmd) });
-    this.agent = setInterval(() => {
-      this.working ??= this.work().catch((e) => console.error('[rig]', e)).finally(() => { this.working = null; });
-    }, 40);
   }
 
   async down(): Promise<void> {
@@ -199,7 +207,7 @@ export class Rig {
     this.seen.push({ sandboxId: hint.id, path: new URL(req.url).pathname, host: fwd.get('host'), forwardedHost: fwd.get('x-forwarded-host'), received: Object.fromEntries(req.headers), body: req.body ? await req.text() : '' });
     // The app echoes what a WebSocket sends it.
     if (req.headers.get('upgrade') && srv.upgrade(req, { data: undefined })) return undefined as unknown as Response;
-    return new Response(`sandbox ${hint.id}`, { status: plan.status ?? 200, headers: { 'x-pt-edge-served': '1' } });
+    return new Response(`sandbox ${hint.id}`, { status: plan.status ?? this.answer(hint.id, req), headers: { 'x-pt-edge-served': '1' } });
   }
 
   /** A call to /v1/sandboxes as the organization's owner makes it. */

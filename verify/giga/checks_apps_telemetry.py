@@ -1,0 +1,60 @@
+"""An app's log as it is kept: read from its VMs, stored, and still there when they are gone.
+
+The lines are looked for where an app's owner looks, GET /v1/apps/:id/logs/search. An installation that keeps none
+answers 404 there (telemetry_off), and so does one from before that route; then there is nothing to check: Skip.
+"""
+import time
+import uuid
+from urllib.parse import urlencode
+
+from checks_apps import IMAGE, _until, apps_on
+from core import Fail, Skip, check
+
+STORED_S = 90  # a line is read from its VM, stored, and found
+
+
+def _kept(ctx, app, q, **more):
+    """The newest kept lines of this app that hold `q`."""
+    code, b, _ = ctx.req("GET", f"/v1/apps/{app['id']}/logs/search?{urlencode({'q': q, **more})}", retry_503=False)
+    if code == 404:
+        raise Skip("this installation has no store for the logs of apps (404 telemetry_off, as it should be)" if (b or {}).get("code") == "telemetry_off"
+                   else f"this API has no search of kept logs yet: {str(b)[:120]}")
+    if code == 503:  # the store is slow, or away: a line that stays away is what fails a check
+        return []
+    if code != 200:
+        raise Fail(f"GET logs/search -> HTTP {code}: {str(b)[:200]}")
+    return b["lines"]
+
+
+def _app(ctx, apps, **extra):
+    """An app that is live and prints each request, and an error for each file it has not got."""
+    a = apps.create({"kind": "image", "image": IMAGE}, **extra)
+    _kept(ctx, a, "")  # nothing is kept here: say so before anything is built
+    apps.live(a["id"], a["deployment"]["id"])
+    return a
+
+
+def _word():
+    return f"giga-{uuid.uuid4().hex[:12]}"
+
+
+@check("apps.logs_outlive_vm", "lifecycle", kind="correctness", cost="light", serial=True)
+def logs_outlive_vm(ctx):
+    """What an app printed is found once its VM is gone, with the VM and release it came from and without the app's secrets."""
+    with apps_on(ctx) as apps:
+        secret = uuid.uuid4().hex
+        a = _app(ctx, apps, runtime_env={"GIGA_SECRET": {"value": secret, "secret": True}})
+        vm, word = apps.call("GET", f"/{a['id']}")["currentSandboxId"], _word()
+        t0 = time.monotonic()
+        apps.visit(a, f"/{word}/{secret}")
+        _until(f"a kept line with {word}", lambda: _kept(ctx, a, word), STORED_S, 1)
+        ctx.metric("apps_log_line_kept_s", round(time.monotonic() - t0, 1))
+        d = apps.call("POST", f"/{a['id']}/deploy", {"source": {"kind": "image", "image": "nginx:1.26-alpine"}})["deployment"]
+        apps.live(a["id"], d["id"])
+        _until("the first VM to be deleted", lambda: ctx.req("GET", f"/v1/sandboxes/{vm}", retry_503=False)[0] == 404, 180, 3)
+        lines = _until("the line of the VM that is gone", lambda: _kept(ctx, a, word, vm=vm, release=1), 30, 2)
+        for l in lines:
+            if (l["vm"], l["release"], l["source"]) != (vm, 1, "app"):
+                raise Fail(f"a line of release 1 in {vm} is kept as {str(l)[:300]}")
+            if secret in l["text"] or "[REDACTED]" not in l["text"]:
+                raise Fail("a secret of the app is in its kept log")

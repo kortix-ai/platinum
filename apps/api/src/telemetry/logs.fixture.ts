@@ -1,0 +1,14 @@
+// The telemetry process with the log reader in it, for logs.int.test.ts to run and to kill.
+// Run: bun src/telemetry/logs.fixture.ts <dir> <socket>, with PT_TELEMETRY_WRITE_URL and PT_VM_DATA_ROOT.
+import { startLogs } from './logs';
+import { openTelemetry } from './process';
+
+const [dir, socket] = process.argv.slice(2);
+const t = await openTelemetry({ writeUrl: process.env.PT_TELEMETRY_WRITE_URL!, dir: dir!, lingerMs: 100, paceMs: 20, backoffMs: 200, tellMs: 1_000, saveMs: 200 });
+const logs = startLogs(t);
+await t.listen(socket!);
+process.on('SIGTERM', async () => { await logs.stop(); await t.stop(); process.exit(0); });
+setInterval(() => { peak = Math.max(peak, process.memoryUsage.rss()); }, 50);
+let peak = 0;
+t.route('test-status', 1024, () => ({ logs: logs.status(), process: t.status(), peak }));
+console.log('ready');

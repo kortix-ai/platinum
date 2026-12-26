@@ -37,7 +37,7 @@ export const NOTE_BYTES = 16 * KiB;
  *  it over. A box hears what the others took within ten minutes, so two boxes can go over it by as much as that long. */
 export type Allowance = { rows: number; bytes: number };
 export const DAY: Record<Kind, { app: Allowance; org: Allowance }> = {
-  // Behind the log reader's own limit on text: the reader slows an app down there, this ends it.
+  // The log reader keeps inside this by itself, and thins an app's lines out as it comes near (TRICKLE_MS).
   logs: { app: { rows: 20_000_000, bytes: 2 * GiB }, org: { rows: 60_000_000, bytes: 6 * GiB } },
   spans: { app: { rows: 1_000_000, bytes: 256 * MiB }, org: { rows: 4_000_000, bytes: 1 * GiB } },
   requests: { app: { rows: 3_000_000, bytes: 1.5 * GiB }, org: { rows: 15_000_000, bytes: 6 * GiB } },
@@ -56,3 +56,21 @@ export const OFFER: Record<Kind, number> = { requests: 3 * MiB, spans: 2 * MiB, 
 /** How often the process tells the usage table what was left out, and in every fifth round what was stored: one row an
  *  app, signal and reason each time. So an app has at most 288 rows a day, box and signal for what was stored. */
 export const TELL_MS = 60_000, TELL_STORED_EVERY = 5;
+
+// ── the log reader (logReader.ts) ──
+/** Most of one line kept, and what a line counts as beside its text: its row says where, when and whose it is. */
+export const LINE_MAX = 16 * KiB, LINE_COST = 320;
+/** The most and the least one read of a log takes. A line longer than the most is taken in parts. */
+export const READ_MAX = MiB, READ_MIN = 4 * LINE_MAX;
+/** Reads at once, and lines a second as they count: of one org, and of all of them on one box. */
+export const READS_ORG = 4, READS_ALL = 32, RATE_ORG = MiB, RATE_ALL = 4 * MiB;
+/**
+ * An app whose day's allowance (DAY) is used up but for this much of every ten minutes that are left keeps that: the
+ * last lines of each ten minutes, until midnight UTC. So it never goes over the allowance, and whoever looks later
+ * still finds new lines.
+ */
+export const TRICKLE_MS = 10 * 60_000, TRICKLE_APP = MiB, TRICKLE_ORG = 3 * MiB;
+/** Of a log nobody has read: the end that is kept. Further behind than BEHIND, reading goes on at its last BEHIND_KEEP. */
+export const FIRST = 4 * MiB, BEHIND = 32 * MiB, BEHIND_KEEP = MiB;
+/** Most of the list of VMs that a control plane sends, with the secrets of the releases that are new to it. */
+export const FEED_BYTES = 8 * MiB;

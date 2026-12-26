@@ -1,0 +1,60 @@
+// The log reader (logReader.ts) as a part of the telemetry process (process.ts):
+// its clock, its place on disk, and the call by which the control plane tells it
+// what to read (apps/logFeed.ts).
+import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
+import { join } from 'node:path';
+import { readPiece, readSmall } from './guestFile';
+import { FEED_BYTES } from './limits';
+import { type FeedVm, LogReader, type Note, type Secrets } from './logReader';
+import { progressOf, writeProgress } from './logStore';
+import type { Telemetry } from './process';
+
+/** What the control plane sends every few seconds, and what it is answered. A field that is not known is left alone: the two can be of two releases. */
+export type LogFeed = { vms: FeedVm[]; secrets?: Secrets };
+export type LogFeedAnswer = { need: string[] };
+export const LOG_FEED = 'log-feed';
+
+/** Every tick starts as many reads as there may be at once (READS_ALL), so this is also how many VMs are looked at in a
+ *  second: 640. At four ticks a second 200 calm VMs took every place, and an app that printed a lot had none. */
+const TICK_MS = 50, SAVE_MS = 5_000;
+
+/** Call it before the process listens: batches from before a restart are told to it as well. */
+export function startLogs(t: Pick<Telemetry, 'ship' | 'onStored' | 'route' | 'reserve' | 'dayLeft' | 'stateDir'>): { stop(): Promise<void>; status(): ReturnType<LogReader['status']> } {
+  const file = join(t.stateDir, 'log-reader.json');
+  let saved: string | null = null;
+  // Not there on a first start. Without it the store is asked where to go on.
+  try { saved = readFileSync(file, 'utf8'); } catch {}
+  const reader = new LogReader({
+    piece: readPiece, small: readSmall, progress: progressOf, tell: writeProgress, now: Date.now,
+    ship: (rows, note) => t.ship('logs', rows, note),
+    usage: (rows) => t.ship('usage', rows),
+    reserve: (bytes) => t.reserve(bytes),
+    left: (org, app) => t.dayLeft('logs', org, app),
+  }, saved);
+  t.onStored('logs', (note) => { if (note) reader.confirmed(note as Note); });
+  t.route(LOG_FEED, FEED_BYTES, ({ bytes }): LogFeedAnswer => { const f = JSON.parse(new TextDecoder().decode(bytes)) as LogFeed; return { need: reader.feed(f.vms, f.secrets) }; });
+
+  const save = () => {
+    const text = reader.state();
+    if (text === null) return;
+    const fd = openSync(`${file}.tmp`, 'w', 0o600);
+    try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
+    renameSync(`${file}.tmp`, file);
+  };
+  let failed = '';
+  const settle = async (all = false) => {
+    await reader.settle(all);
+    // A full disk costs reading lines twice after a restart, and nothing now.
+    try { save(); failed = ''; } catch (e: any) { if (failed !== e?.code) console.warn(`[telemetry] the log reader's place cannot be written: ${failed = e?.code ?? 'error'}`); }
+  };
+  const ticks = setInterval(() => reader.tick(), TICK_MS), saves = setInterval(() => void settle(), SAVE_MS);
+  return {
+    /** Before the process itself stops. What is under way is waited for, or it would be read twice. */
+    stop: async () => {
+      clearInterval(ticks); clearInterval(saves);
+      for (let i = 0; i < 40 && reader.busy; i++) await Bun.sleep(50);
+      await settle(true);
+    },
+    status: () => reader.status(),
+  };
+}

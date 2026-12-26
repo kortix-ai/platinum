@@ -168,7 +168,7 @@ storeTest('a table, policy, right or login that is not what the files make is to
     ['GRANT SELECT ON system.query_log TO READER', /a right no file gives: SELECT ON elsewhere query_log TO \w+_reader/],
     ['GRANT SELECT(line) ON app_logs TO WRITER', /a right no file gives: SELECT ON app_logs \(in part, or to pass on\) TO \w+_writer/],
     ['GRANT READER TO WRITER', /a right no file gives: the role \w+_reader ON elsewhere/],
-    ['GRANT WRITER TO READER', /one org sees another's rows in app_usage/],
+    ['GRANT WRITER TO READER', /one org sees another's rows in app_log_progress, app_usage/],
     // The logins themselves: their one role, and nothing else.
     ['GRANT SELECT ON DATABASE.* TO READ_LOGIN', /_reader login has rights of its own \(SELECT\)/],
     ['GRANT ALL ON DATABASE.* TO WRITE_LOGIN', /_writer login has rights of its own \(/],
