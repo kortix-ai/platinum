@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "gpu-usage-api",
   "pr": 5077,
-  "commit": "e679a24763dc494b11aa1603fa8e189c1feaf7b1",
+  "commit": "398daa1eab2e28f91e8799b78d403cf8360e9f6c",
   "claim": "GET /v1/gpu/capacity names each GPU model with its counts and its price per GPU-hour: 1 of 1 models on the test host, 0 before, with a null price because every shipped price is 0.",
   "metrics": [
     {
@@ -69,7 +69,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "e679a24763dc494b11aa1603fa8e189c1feaf7b1",
+      "commit": "398daa1eab2e28f91e8799b78d403cf8360e9f6c",
       "result": "pass",
       "detail": "billing.gpu_capacity_prices and billing.gpu_seconds_in_usage against a live local API from this commit: 2 pass, 0 fail.",
       "source": "a control plane from the commit (bun src/server.ts) on Postgres 17 with one host row listing 2 GPUs and no host agent; cd verify/giga && GIGA_TARGETS=(that API) python3 giga.py run --target rig --check billing.gpu_capacity_prices,billing.gpu_seconds_in_usage"
