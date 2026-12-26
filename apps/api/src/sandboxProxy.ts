@@ -70,6 +70,8 @@ import { appRouteKey, cacheRoute, forgetAppRoute, forgetPreviewRoute, forgetRout
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
 import { edgeLeg, noteEdgeTlsFailure, parseEdgeTlsPin, type EdgeTlsPin } from './edgeTls';
 import { serveStaticSite, type StaticSiteRoute } from './apps/siteServe';
+import { Visit } from './telemetry/requests';
+import { telemetryOn } from './telemetry/store';
 import { EDGE_TLS_HANDSHAKE_TIMEOUT_MS, EdgeTlsUnverified, handshakeFailure, pinnedTlsOptions, type EdgeLegTls } from '../../edge/src/guestWebSocket';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
@@ -273,7 +275,7 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
  * appRouteOf leaves that out: probeAppVm's health check is not a visitor.
  */
 const appVisitOf = (r: any) => ({
-  ...appRouteOf(r, Number(r.app_port)), well: r.well === true, stopped: r.app_stopped === true, appAccess: appAccessOf(r),
+  ...appRouteOf(r, Number(r.app_port)), release: Number(r.release ?? 0), well: r.well === true, stopped: r.app_stopped === true, appAccess: appAccessOf(r),
   ...(r.site_id ? { sbxId: '', staticSite: { siteId: r.site_id, orgId: r.org_id, spa: r.spa === true } } : {}),
 });
 
@@ -539,6 +541,8 @@ type RouteRow = {
   appAccess?: AppAccess;
   /** App routes: the VMs one of which each request goes to, when there is more than one (lookupAppRoute). */
   vms?: RouteRow[];
+  /** App routes: the number of the release that answers. */
+  release?: number;
   /** App routes: how many VMs this one was picked from; absent for the only one. */
   among?: number;
   /** Custom-domain routes: the hostname. Its sockets are held to it as well as to the app's rule. */
@@ -1922,8 +1926,18 @@ const repeatable = (req: Request) => (req.method === 'GET' || req.method === 'HE
 /** The VM of an app that did not answer a request, and what the request is answered when there is no other to send it to. */
 type Tried = { sbxId: string; appId: string; orgId: string; answer: () => Response; dropAuthorization: boolean };
 
-/** `tried`: this request goes to another VM of the same app. Once. */
-export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void, tried?: Tried): Promise<Response> {
+/** A request to a sandbox's preview or to an app. A visit to an app is counted (telemetry/requests.ts), when there is a store for it. */
+export function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void): Promise<Response> {
+  if (!telemetryOn()) return proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout);
+  const visit = new Visit();
+  return proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit).then(
+    (res) => { visit.answered(res.status); return res; },
+    (e) => { visit.answered(500); throw e; },
+  );
+}
+
+/** `tried`: this request goes to another VM of the same app. Once, and it is still the same `visit`. */
+async function proxyOnce(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void, visit?: Visit, tried?: Tried): Promise<Response> {
   const marks: { start: number; route?: number; denial?: number; hint?: number; dial?: number; connected?: number; headers?: number } = { start: performance.now() };
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
@@ -1950,12 +1964,19 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   // An app's own gate (apps/access.ts), before the route is signed or the host
   // dialled: a visitor turned away here never reaches, wakes or bills the app.
   const access = await checkAppAccess(req, route.appAccess, url);
+  // Whom the app's gate turns away, or its owner by stopping it, did not visit it.
+  if (visit) visit.to = access.kind === 'respond' || route.stopped ? undefined : route;
   if (access.kind === 'respond') return access.response;
   if (route.stopped)      return notFound('app-stopped', 503, 'This app is stopped.');
   if (route.staticSite) {
     const { appId, mode } = route.appAccess!, { orgId } = route.staticSite;
     return serveStaticSite(req, route.staticSite, mode === 'public', { signal, suspendIdle: suspendIdleTimeout, admit: () => acquireStaticStream(appId, orgId) })
-      .catch((e) => (e instanceof ProxyAdmissionRefused ? overloaded(e) : routeUnavailable(e)));
+      .then((res) => { visit?.site(res.status, req.method === 'HEAD' ? null : res.headers.get('content-length')); return res; })
+      .catch((e) => {
+        if (!(e instanceof ProxyAdmissionRefused)) return routeUnavailable(e);
+        if (visit) visit.to = undefined;
+        return overloaded(e);
+      });
   }
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
   const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
@@ -2098,6 +2119,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   } catch (e) {
     if (!(e instanceof ProxyAdmissionRefused)) throw e;
     void reqBodyStream?.cancel(e).catch(() => {});
+    if (visit) visit.to = undefined;
     return overloaded(e);
   }
 
@@ -2107,6 +2129,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   } catch (e: any) {
     releaseTransfer();
     void req.body?.cancel(e).catch(() => {});
+    if (visit) visit.to = undefined;
     return new Response('Sandbox request meter is temporarily overloaded.', {
       status: 503, headers: { 'retry-after': '1', 'content-type': 'text/plain; charset=utf-8' },
     });
@@ -2120,6 +2143,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   // response head at 61 s (PROXY_RESPONSE_HEAD_TIMEOUT_S). An open response body
   // re-arms it through `idle`.
   holdServerTimeout?.(PROXY_RESPONSE_HEAD_TIMEOUT_S);
+  visit?.sending();
   try {
     const res = await forwardOverTcp({
       hostname: route.publicIp!,
@@ -2128,13 +2152,14 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
       onServed: () => reservation.served(),
       // Debounced (see touchActivity) so a busy preview doesn't hammer the hot
       // sandboxes table; fire-and-forget, never blocks the proxy hot path.
-      onActivity: () => touchActivity(sbxId),
+      onActivity: () => { touchActivity(sbxId); if (visit) visit.byApp = true; },
+      moved: visit,
       requestMethod: req.method,
       reqBytes: reqHead,
       reqBodyBytes: null,
       reqBodyStream,
       requestBodyLength,
-      onTransferSettled: releaseTransfer,
+      onTransferSettled: visit ? () => { releaseTransfer(); visit.sent(); } : releaseTransfer,
       signal,
       idle: suspendIdleTimeout && { suspend: suspendIdleTimeout, upstreamIdleMs: PROXY_UPSTREAM_IDLE_MS },
       timing,
@@ -2153,7 +2178,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
       if (gone && tried === undefined && repeatable(req)) {
         void res.body?.cancel().catch(() => {});
         reservation.release();
-        return await proxySandboxRequest(req, signal, suspendIdleTimeout, holdServerTimeout, { sbxId, appId, orgId, answer: () => appVmGone(verdict), dropAuthorization: access.dropAuthorization });
+        return await proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit, { sbxId, appId, orgId, answer: () => appVmGone(verdict), dropAuthorization: access.dropAuthorization });
       }
     }
     if (gone) { void res.body?.cancel().catch(() => {}); return appVmGone(verdict); }
@@ -2167,7 +2192,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
       // Nothing was sent, and the body was not read.
       shun(sbxId);
       reservation.release();
-      return await proxySandboxRequest(req, signal, suspendIdleTimeout, holdServerTimeout, { sbxId, appId, orgId, answer: () => notFound(e.message, e.status), dropAuthorization: access.dropAuthorization || !!tried?.dropAuthorization });
+      return await proxyOnce(req, signal, suspendIdleTimeout, holdServerTimeout, visit, { sbxId, appId, orgId, answer: () => notFound(e.message, e.status), dropAuthorization: access.dropAuthorization || !!tried?.dropAuthorization });
     }
     throw e;
   } finally {
@@ -2252,6 +2277,8 @@ export function forwardOverTcp(opts: {
    * errors or is cancelled.
    */
   onTransferSettled?: () => void;
+  /** Body bytes are added to these as they pass. */
+  moved?: { bytesIn: number; bytesOut: number };
   requestMethod?: string;
   hostname: string;
   port: number;
@@ -2438,6 +2465,7 @@ export function forwardOverTcp(opts: {
           }
           const chunk = read.value;
           requestBodySeen += chunk.byteLength;
+          if (opts.moved) opts.moved.bytesIn += chunk.byteLength;
           if (opts.requestBodyLength != null && requestBodySeen > opts.requestBodyLength) {
             return fail('request-content-length-mismatch', 400);
           }
@@ -2471,6 +2499,7 @@ export function forwardOverTcp(opts: {
     // socket read can overshoot the high-water mark; nothing more.
     const emit = (data: Uint8Array) => {
       if (body !== 'open' || data.length === 0) return;
+      if (opts.moved) opts.moved.bytesOut += data.length;
       for (let off = 0; off < data.length; off += PROXY_RESPONSE_MAX_CHUNK_BYTES) {
         controller!.enqueue(data.slice(off, Math.min(data.length, off + PROXY_RESPONSE_MAX_CHUNK_BYTES)));
       }

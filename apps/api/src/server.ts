@@ -149,6 +149,7 @@ import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { chunkReportsDrained } from './vol/chunks';
 import { automationIngress, automationRoute } from './automationPolicy';
 import { userAgentCollector, userAgentMetricsLines } from './userAgentTelemetry';
+import { flushRequestCounts } from './telemetry/requests';
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestMeterStreamCapacity } from './requestMeter';
 import { startUsageExport, startBacklogSampler, drainUsageExport, usageExportDiagnostics } from './openmeter/runtime';
 import { stripeWebhookHandler } from './api/stripeWebhook';
@@ -4950,6 +4951,7 @@ async function gracefulShutdown(signal: string) {
   // Stop metering admission, join any running flush, and drain with a hard deadline.
   // Remaining memory is explicitly reported; SIGKILL/outages are not crash-durable.
   await drainRequestUsage(5_000);
+  flushRequestCounts();
   // Shadow delivery drains after native settlement, never before: an abandoned
   // export lease is reclaimed by the next worker, but unsettled usage is money.
   try { await drainUsageExport(5_000); } catch {}

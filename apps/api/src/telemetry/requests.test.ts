@@ -1,0 +1,155 @@
+// The counters of visits: what adds up, what is left out past a limit, and that nothing is held without bound.
+import { afterEach, beforeEach, expect, mock, setSystemTime, test } from 'bun:test';
+
+const sent: { kind: string; rows: any[] }[] = [];
+/** How many rows of a kind the store's writer takes. */
+let takes = (_kind: string) => Infinity;
+mock.module('./client', () => ({ offer: (kind: string, rows: any[]) => { const n = Math.min(rows.length, takes(kind)); sent.push({ kind, rows: rows.slice(0, n) }); return n; } }));
+const { bucketMs, COUNTERS_MAX, DAY_MAX_BYTES, flushRequestCounts, latencyBucket, LATENCY_BUCKETS, requestCountsHeld, Visit } = await import('./requests');
+
+const to = (over: Record<string, unknown> = {}) => ({ orgId: 'org_a', sbxId: 'sbx_1', state: 'running', autoResume: false, release: 3, appAccess: { appId: 'app_a' }, ...over });
+const visit = (status = 200, over: Record<string, unknown> = {}, byApp = true) => {
+  const v = new Visit();
+  v.to = to(over); v.byApp = byApp;
+  v.answered(status);
+  return v;
+};
+const flush = () => {
+  sent.length = 0;
+  flushRequestCounts();
+  const of = (kind: string) => sent.filter((s) => s.kind === kind).flatMap((s) => s.rows);
+  return { rows: of('requests'), usage: of('usage') };
+};
+let day = Date.UTC(2026, 11, 1);
+const minute = (n = 0) => new Date(day + n * 60_000).toISOString().slice(0, 19).replace('T', ' ');
+beforeEach(() => { takes = () => Infinity; setSystemTime(new Date(day += 86_400_000)); flush(); });
+afterEach(() => { setSystemTime(); });
+
+test('visits of one kind are one row, and a flush starts again at zero', () => {
+  for (let i = 0; i < 40; i++) visit(200);
+  for (let i = 0; i < 10; i++) visit(503);
+  const { rows, usage } = flush();
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toMatchObject({ org_id: 'org_a', app_id: 'app_a', minute: minute(), release: 3, sandbox_id: 'sbx_1', kind: 'http', answered_by: 'app', status: 200, requests: 40 });
+  expect(rows[1]).toMatchObject({ status: 503, requests: 10 });
+  expect(rows[0].bucket_count.reduce((a: number, b: number) => a + b)).toBe(40);
+  expect(usage).toEqual([]);
+  expect(flush()).toEqual({ rows: [], usage: [] });
+});
+
+test('who answered, and what the visit found, are kept apart', () => {
+  visit(502); visit(502, {}, false);
+  visit(200, { autoResume: true, state: 'stopped' });
+  visit(503, { autoResume: false, state: 'stopped' }, false); // it is down, not asleep
+  visit(200, { sbxId: '', staticSite: {} });
+  expect(flush().rows.map((r) => [r.kind, r.answered_by, r.status])).toEqual([
+    ['http', 'app', 502], ['http', 'platform', 502], ['wake', 'app', 200], ['http', 'platform', 503], ['static', 'app', 200]]);
+});
+
+test('no app was visited: nothing is counted', () => {
+  const v = new Visit();
+  v.sending(); v.bytesOut = 9; v.sent(); v.answered(200);
+  const preview = new Visit();
+  preview.to = to({ appAccess: undefined }); preview.answered(200);
+  expect(requestCountsHeld()).toMatchObject({ counters: 0, open: 0 });
+});
+
+test('bytes that move after the answer are added when they do, in their own minute, and never as another visit', () => {
+  const v = new Visit();
+  v.to = to(); v.byApp = true;
+  v.bytesOut = 999;                       // of a VM that did not answer
+  v.sending();
+  v.bytesIn = 5; v.bytesOut = 10;
+  v.answered(200);
+  expect(flush().rows).toMatchObject([{ requests: 1, bytes_in: 5, bytes_out: 10 }]);
+  setSystemTime(new Date(day + 60_000));
+  v.bytesOut += 100;
+  expect(flush().rows).toMatchObject([{ requests: 0, bytes_out: 100, bucket: [], minute: minute(1) }]);
+  expect(flush().rows).toEqual([]);       // open, and nothing moved
+  v.bytesOut += 7;
+  v.sent();
+  expect(requestCountsHeld().open).toBe(0);
+  expect(flush().rows).toMatchObject([{ requests: 0, bytes_out: 7 }]);
+  expect(requestCountsHeld().armed).toBe(false);
+});
+
+test('a visitor who left has no latency', () => {
+  visit(499, {}, false);
+  expect(flush().rows).toMatchObject([{ status: 499, requests: 1, latency_ms_sum: 0, bucket: [] }]);
+});
+
+test('latency: any up to the longest wait lands in a bucket within a tenth of it', () => {
+  for (let ms = 1; ms <= 150_000; ms *= 1.01) {
+    const b = latencyBucket(ms);
+    expect(b).toBeLessThan(LATENCY_BUCKETS);
+    expect(Math.abs(bucketMs(b) - ms) / ms).toBeLessThan(0.0911);
+  }
+  expect([0, 0.99, 1, 1e12].map(latencyBucket)).toEqual([0, 0, 1, LATENCY_BUCKETS - 1]);
+});
+
+test('an app that answers with ever more statuses keeps to its own room, and what is left out is said', () => {
+  for (let vm = 0; vm < 10; vm++) for (let status = 200; status < 300; status++) visit(status, { sbxId: `sbx_${vm}` });
+  visit(200, { appAccess: { appId: 'app_b' } });
+  expect(requestCountsHeld().counters).toBe(COUNTERS_MAX.app + 1);
+  const { rows, usage } = flush();
+  expect(rows).toHaveLength(COUNTERS_MAX.app + 1);
+  expect(usage).toEqual([expect.objectContaining({ org_id: 'org_a', app_id: 'app_a', signal: 'requests', reason: 'series', minute: minute(), rows: 1000 - COUNTERS_MAX.app })]);
+  // A status it already has is still counted.
+  for (let i = 0; i < 600; i++) visit(200 + i % 2);
+  expect(flush().rows.map((r) => r.requests)).toEqual([300, 300]);
+});
+
+test('an organization, and the process, are held to theirs', () => {
+  for (let i = 0; i < 3000; i++) visit(200, { appAccess: { appId: `app_${i}` } });
+  expect(requestCountsHeld().counters).toBe(COUNTERS_MAX.org);
+  for (let i = 0; i < 30_000; i++) visit(200, { orgId: `org_${i % 20}`, appAccess: { appId: `app_${i}` } });
+  expect(requestCountsHeld().counters).toBe(COUNTERS_MAX.process);
+  const { rows, usage } = flush();
+  expect(rows).toHaveLength(COUNTERS_MAX.process);
+  expect(rows.reduce((n, r) => n + r.requests, 0) + usage.reduce((n, u) => n + u.rows, 0)).toBe(33_000);
+});
+
+test('a day has room for so many bytes of an app: then its rows are left out until the next', () => {
+  const was = DAY_MAX_BYTES.app;
+  DAY_MAX_BYTES.app = 5_000;
+  try {
+    for (let i = 0; i < 30; i++) visit(200 + i);
+    visit(200, { appAccess: { appId: 'app_b' } });
+    const { rows, usage } = flush();
+    expect(JSON.stringify(rows.filter((r) => r.app_id === 'app_a')).length).toBeLessThan(DAY_MAX_BYTES.app);
+    const kept = rows.filter((r) => r.app_id === 'app_a').length;
+    expect(kept).toBeGreaterThan(5);
+    expect(rows.some((r) => r.app_id === 'app_b')).toBe(true);
+    expect(usage).toEqual([expect.objectContaining({ app_id: 'app_a', reason: 'app_day', rows: 30 - kept })]);
+    setSystemTime(new Date(day + 86_400_000));
+    visit(200);
+    expect(flush().rows).toHaveLength(1);
+  } finally { DAY_MAX_BYTES.app = was; }
+});
+
+test('what the store\'s writer refuses is counted, said as soon as it takes that, and never held without bound', () => {
+  takes = (kind) => (kind === 'requests' ? 1 : 0);
+  visit(200); visit(200); visit(404); visit(404); visit(404);
+  expect(flush()).toEqual({ rows: [expect.objectContaining({ status: 200, requests: 2 })], usage: [] });
+  expect(requestCountsHeld()).toMatchObject({ counters: 0, leftOut: 1, armed: true });
+  takes = () => Infinity;
+  setSystemTime(new Date(day + 60_000));
+  expect(flush().usage).toEqual([{ org_id: 'org_a', app_id: 'app_a', minute: minute(), signal: 'requests', reason: 'behind', rows: 3, bytes: 0 }]);
+  expect(requestCountsHeld()).toMatchObject({ leftOut: 0, armed: false });
+  takes = () => 0;
+  for (let i = 0; i < 25_000; i++) { visit(200, { orgId: `org_${i}`, appAccess: { appId: `app_${i}` } }); if (i % 10_000 === 0) flush(); }
+  flush();
+  expect(requestCountsHeld()).toMatchObject({ counters: 0, leftOut: 20_000 });
+  takes = () => Infinity;
+  flush();
+  expect(requestCountsHeld().leftOut).toBe(0);
+});
+
+test('a row is never longer than it is charged for', () => {
+  const v = new Visit();
+  v.to = to({ orgId: `org_${'a'.repeat(26)}`, sbxId: `sbx_${'b'.repeat(26)}`, release: 999_999, appAccess: { appId: `app_${'c'.repeat(26)}` } });
+  v.bytesIn = v.bytesOut = Number.MAX_SAFE_INTEGER;
+  v.answered(503);
+  const row = { ...flush().rows[0], kind: 'websocket', requests: 4e9, messages: 4e9, sockets_open: 4e9, latency_ms_sum: Number.MAX_SAFE_INTEGER, writer: 'w'.repeat(26), flush: 4e9, row: 20_000, bucket: [], bucket_count: [] };
+  expect(JSON.stringify(row).length).toBeLessThan(520);
+});
