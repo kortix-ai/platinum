@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-preview-names-kept",
+  "pr": 5093,
+  "commit": "928854311f54a936f9190261c0fd235b10ed2912",
+  "claim": "POST /v1/apps answers 400 and makes 0 apps for a name that ends like -pr-12-1a2b3c4d, which is kept for pull request previews; every other name is taken as before.",
+  "metrics": [
+    {
+      "name": "apps made by one create under a name that the preview of a pull request would have",
+      "unit": "apps",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.preview_names, on this commit and on its parent"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.preview_names",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.preview_names",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane of the parent commit: an app named giga-a1a163-28822-pr-12-1a2b3c4d -> HTTP 201, want 400 and why"
+    },
+    {
+      "id": "apps/api/src/api/apps.slughold.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/apps.slughold.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the parent commit's create route: 4 pass, 1 fail; the create answers 201 where the test wants 400"
+    },
+    {
+      "id": "apps/api/src/apps/previewName.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/previewName.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent commit there is no apps/previewName.ts to import: 0 pass, 1 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "928854311f54a936f9190261c0fd235b10ed2912",
+      "result": "pass",
+      "detail": "apps.preview_names passed in 45.1 s against a local control plane on Postgres with no hosts: the reserved name got a 400 that says why and made no app, and the same name without its last part was taken.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.preview_names, run 20261226T234616-77982b"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a preview that takes one of these names",
+      "why": "nothing makes a preview yet; this only keeps their names free"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration, and an app keeps the name it was made with."
+}
