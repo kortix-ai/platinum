@@ -77,6 +77,11 @@ The stop saved memory, and the start resumed it. Processes that ran before the s
 
 Stop a `running` sandbox. It keeps its memory, processes and disk.
 
+```sandbox-motion
+stop
+A stop saves memory and processes beside the disk. While the sandbox is stopped, only the disk bills.
+```
+
 ```ts
 await sbx.stop({ waitForStopped: true });
 ```
@@ -147,6 +152,11 @@ A start that cold-booted also adds a `memory_not_restored` [event](sandboxes-eve
 
 Archive a `stopped` sandbox to move its disk to cold storage. An archived sandbox bills its disk at the archived rate.
 
+```sandbox-motion
+archive
+An archive moves the disk to cold storage. A start brings the disk back, then starts the sandbox.
+```
+
 In the dashboard, open the menu of a stopped sandbox and click **Archive**.
 
 ```ts
@@ -168,6 +178,11 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/archive" -H "Authorization: Bear
 ## Resume a sandbox on a call
 
 Pass `resume` to the call that needs a running sandbox. The call starts a stopped or archived sandbox, then runs.
+
+```sandbox-motion
+wake
+A call with `resume=true` starts the stopped sandbox, then runs and answers.
+```
 
 ```ts
 const r = await sbx.exec(["python3", "-c", "print(42)"], { resume: true });
