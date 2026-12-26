@@ -6816,7 +6816,7 @@ function BillingBySandboxTable({ rows, error = '', truncated = false, runners = 
     ram_gb_hours: r.ram_gb_hours || 0,
     disk_gb_hours: r.disk_gb_hours || 0,
     gpu_hours: gpuHoursOf(r),
-    gpu: gpuHoursOf(r) > 0 ? gpuText({ gpus: r.gpus, gpuModel: r.gpu_model }) || gpuName(r.gpu_model) : '',
+    gpu: gpuHoursOf(r) > 0 ? gpuText(r) || gpuName(r.gpu_model) : '',
     cost_usd: r.cost_usd || 0,
     requests: r.requests || 0,
   })), [rows]);

@@ -30,7 +30,7 @@ test('the card leads with the GPU cost, its hours and the GPUs in use', async ()
   const u = await open({
     features: { gpuEnabled: true }, gpus: { used: 2, cap: 4 }, points: [{ bucket: day(1), gpu_hours: 12, cost_usd: 40 }],
     byEvent: { 'sandbox.uptime/gpu': { units: 184.5 * 3600, micros: 553_500_000 } },
-    sandboxes: [sbx('train', { gpu_hours: 184.5, gpu_model: '10de:2330', cost_usd: 553.5 }), sbx('web')],
+    sandboxes: [sbx('train', { gpu_hours: 184.5, gpu_model: 'h100', cost_usd: 553.5 }), sbx('web')],
   });
   expect(u.card.querySelector('.dx-gpu-figure').textContent).toBe('$553.50');
   expect(u.card.textContent).toContain('184.5 GPU-hours in 30 days');
