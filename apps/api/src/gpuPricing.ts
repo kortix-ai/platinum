@@ -32,7 +32,7 @@ export type GpuCapacityModel = { type: string; total: number; allocated: number;
  * gpuTypeGate). Boards of one type that are priced apart are a line each.
  */
 export function gpuCapacityModels(hosts: Array<{ gpus: unknown; gpu_total: number; gpu_allocated: number }>): GpuCapacityModel[] {
-  const prices = { cpu: 0, ram: 0, storage: 0, gpuHour: gpuHourPrices() };
+  const prices = { gpuHour: gpuHourPrices() };
   const lines = new Map<string, GpuCapacityModel>();
   for (const h of hosts) {
     const gpus = hostGpus(h) ?? [];

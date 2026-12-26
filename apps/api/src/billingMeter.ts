@@ -146,7 +146,7 @@ export function storagePriceFor(state: string | null | undefined, prices: Sample
  * The per-GPU-hour price of a model (sandboxes.gpu_model, a PCI id); an unknown one is priced at the default.
  * 0 = not priced: its GPU-seconds are only recorded.
  */
-export function gpuPriceFor(model: string | null | undefined, prices: SamplePrices): number {
+export function gpuPriceFor(model: string | null | undefined, prices: Pick<SamplePrices, 'gpuHour'>): number {
   const table = prices.gpuHour;
   if (!table) return 0;
   return num(model && Object.hasOwn(table, model) ? table[model] : table.default);

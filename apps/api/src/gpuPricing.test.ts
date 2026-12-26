@@ -39,7 +39,7 @@ describe('the price of a model', () => {
   test('what is not a positive number of whole micros never reaches a bill', () => {
     const p = priced({ default: Number.NaN, h100: -5, a100: 'x', l4: 1.6 });
     expect(p.gpuHour).toEqual({ default: 0, '10de:27b8': 2 });
-    expect(gpuPriceFor(H100, { cpu: 1, ram: 1, storage: 1, requests: 0 })).toBe(0);
+    expect(gpuPriceFor(H100, {})).toBe(0);
   });
 });
 
