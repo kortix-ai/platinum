@@ -38,6 +38,7 @@ class Parsing(unittest.TestCase):
 
     def test_parse(self):
         self.assertIsNone(c.parse_flag(""))
+        self.assertIsNone(c.parse_flag(f"{c.READ_OK}\n"), "no FLAG line: the agent was not read, not 'off'")
         self.assertTrue(c.parse_flag(f"{c.READ_OK}\nFLAG=1\n"))
         self.assertFalse(c.parse_flag(f"{c.READ_OK}\nFLAG=0\n"))
         self.assertEqual(c.parse_restored(f"x [perf] {A} restoreClone TOTAL=812ms\n[perf] {B} restoreCloneX"), {A})
@@ -45,12 +46,20 @@ class Parsing(unittest.TestCase):
         self.assertEqual(c.parse_samples(f"PF {A} 11 uffd-prefault 0:2,5:40\nPF {A} 12 uffd-prefault-1 5:30\n"
                                          f"PF {B} 13 uffd-prefault 0:9\nSAMPLER_DONE\n"),
                          {A: {0: 2, 5: 70}, B: {0: 9}})
+        self.assertEqual(c.parse_samples(f"PF {A} 11 uffd-prefault 5:3\nXI {A} 9 vcpu0 2\nSAMPLER_DONE\n"),
+                         {A: {5: 3, ("other", "vcpu0"): 2}})
+        self.assertEqual(c.journal_cmd(["sbx_A1", "sbx_x;rm -rf /", "$(id)"]).count(" -e "), 1,
+                         "only well-formed sandbox ids reach the root shell")
+        self.assertNotIn("journalctl", c.journal_cmd(["$(id)"]))
 
     def test_verdict(self):
         on = ("on", 2, "prefault-ended")
         self.assertIsNone(c.verdict(True, on, {0: 1, 5: 40}))
         self.assertIsNone(c.verdict(True, on, {}), "a prefault the sampler missed is not judged")
         self.assertIn("never SCHED_IDLE", c.verdict(True, on, {0: 40}))
+        self.assertIsNone(c.verdict(True, on, {0: 1}), "one sample, before the switch, is not judged")
+        self.assertIn("not prefault threads", c.verdict(True, on, {5: 40, ("other", "vcpu0"): 1}))
+        self.assertIn("not prefault threads", c.verdict(False, None, {0: 4, ("other", "uffd-handler"): 2}))
         self.assertIsNone(c.verdict(True, ("on", 0, "not-found"), {0: 5}))
         self.assertIn("switched none", c.verdict(True, ("on", 0, "not-found"), {5: 5}))
         self.assertIsNone(c.verdict(True, ("off(recording the wake-up list)",), {0: 5}))
@@ -92,7 +101,8 @@ class SamplerOnThisKernel(unittest.TestCase):
                 with open(sampler, "w") as f:
                     f.write(c.SAMPLER)
                 out = os.path.join(d, "s.out")
-                subprocess.run([sys.executable, "-I", sampler, "0.5", out, os.path.join(d, "stop")], check=True, timeout=30)
+                subprocess.run([sys.executable, "-I", sampler, "0.5", out, os.path.join(d, "stop"), "cmdline"],
+                               check=True, timeout=30)
                 with open(out) as f:
                     got = f.read()
             finally:
@@ -102,9 +112,11 @@ class SamplerOnThisKernel(unittest.TestCase):
         pols = c.parse_samples(got)
         self.assertIsNotNone(pols, got)
         self.assertEqual(set(pols), {"sbx_T"}, got)
-        self.assertEqual(set(pols["sbx_T"]), {c.SCHED_IDLE}, got)
+        self.assertEqual({k for k in pols["sbx_T"] if not isinstance(k, tuple)}, {c.SCHED_IDLE}, got)
         self.assertEqual(len([l for l in got.splitlines() if l.startswith("PF ")]), 1,
-                         "only the uffd-prefault thread is sampled, not uffd-handler or vcpu0")
+                         "only the uffd-prefault thread is sampled as a prefault thread, not uffd-handler or vcpu0")
+        self.assertEqual({k for k in pols["sbx_T"] if isinstance(k, tuple)}, {("other", "uffd-handler")},
+                         "the idle uffd-handler is reported, the vcpu0 at SCHED_OTHER is not")
 
 
 class FakeCtx:
@@ -185,6 +197,28 @@ class CheckRun(unittest.TestCase):
                                   samples=f"PF {A} 11 uffd-prefault 0:3,5:1\nSAMPLER_DONE\n")
         self.assertIsInstance(err, c.Fail)
         self.assertIn("with the flag off", str(err))
+
+    def test_a_host_that_times_out_still_lets_the_others_clean_up(self):
+        stops = []
+        def ssh(host, key, cmd, timeout):
+            if host == "ubuntu@slow":
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            if "base64 -d" in cmd:
+                out = f"{c.READ_OK}\nFLAG=1\n"
+            elif "journalctl" in cmd:
+                out = f"{c.READ_OK}\n{self.RESTORED}[perf] {A} prefault-sched-idle threads=1 window=9ms end=prefault-ended put_back=0\n" \
+                      f"[perf] {B} prefault-sched-idle threads=1 window=9ms end=prefault-ended put_back=0\n"
+            else:
+                stops.append(host)
+                out = f"{c.READ_OK}\nPF {A} 11 uffd-prefault 5:9\nSAMPLER_DONE\n"
+            return types.SimpleNamespace(stdout=out, returncode=0)
+        g._ssh = ssh
+        g.target_hosts = lambda ctx: [("ubuntu@slow", "/k"), ("ubuntu@host", "/k")]
+        ctx = FakeCtx()
+        out = REGISTRY["lifecycle.prefault_sched_idle"].fn(ctx)
+        self.assertEqual(out["seen_idle"], 1)
+        self.assertEqual(stops, ["ubuntu@host"])
+        self.assertTrue(any("TimeoutExpired" in n for n in ctx.notes))
 
     def test_skips(self):
         _, _, err = self.run_with(sudo=False)

@@ -15,7 +15,7 @@ import (
 // The real sched_setscheduler/sched_getscheduler on a thread of this test: the
 // policy reads back as SCHED_IDLE (5), and the thread's nice value is kept.
 // Back to SCHED_OTHER needs CAP_SYS_NICE (the agent is root), so that half runs
-// only as root.
+// only where it is held.
 func TestLinuxThreadSchedSwitchesARealThread(t *testing.T) {
 	type result struct {
 		idle, back, niceIdle int
@@ -45,11 +45,9 @@ func TestLinuxThreadSchedSwitchesARealThread(t *testing.T) {
 	if r.idle != schedIdle || r.niceIdle != 5 {
 		t.Fatalf("policy %d nice %d after the switch, want SCHED_IDLE (%d) and nice 5 kept", r.idle, r.niceIdle, schedIdle)
 	}
-	if os.Geteuid() != 0 {
-		if !errors.Is(r.errBack, syscall.EPERM) && r.errBack != nil {
-			t.Fatalf("back to SCHED_OTHER unprivileged: %v", r.errBack)
-		}
-		t.Log("back to SCHED_OTHER needs CAP_SYS_NICE (EPERM here, unprivileged): checked as root only")
+	if errors.Is(r.errBack, syscall.EPERM) {
+		// Unprivileged, or root without CAP_SYS_NICE (a container): the agent has it.
+		t.Logf("back to SCHED_OTHER needs CAP_SYS_NICE (EPERM here, euid %d): checked where it is held", os.Geteuid())
 		return
 	}
 	if r.errBack != nil || r.back != schedOther {

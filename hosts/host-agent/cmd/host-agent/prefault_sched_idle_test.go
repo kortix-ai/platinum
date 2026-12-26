@@ -22,6 +22,7 @@ type fakeSched struct {
 	sets  [][2]int // {tid, policy} in order
 	onSet func(tid, policy int)
 	gone  map[int]bool // threads that answer ESRCH
+	fail  error        // every switch fails with this (EPERM: a CH the agent may not change)
 }
 
 func (f *fakeSched) setPolicy(tid, policy int) error {
@@ -29,6 +30,10 @@ func (f *fakeSched) setPolicy(tid, policy int) error {
 	if f.gone[tid] {
 		f.mu.Unlock()
 		return syscall.ESRCH
+	}
+	if f.fail != nil {
+		f.mu.Unlock()
+		return f.fail
 	}
 	f.pol[tid] = policy
 	f.sets = append(f.sets, [2]int{tid, policy})
@@ -386,4 +391,101 @@ func TestPrefaultThreadsNormalPutsBackOnlyIdlePrefaultThreads(t *testing.T) {
 	if prefaultThreadsNormal(0) != 0 || prefaultThreadsNormal(999) != 0 {
 		t.Fatal("a missing pid put something back")
 	}
+}
+
+// The orphan sweep's deferral pauses the vCPUs and leaves the prefault to
+// finish: at SCHED_OTHER.
+func TestOrphanDeferralPutsAnIdlePrefaultBack(t *testing.T) {
+	withPrefaultSeams(t, "30")
+	f, w, jail := idlePrefault(t)
+	t.Cleanup(func() { orphanPrefaultSeen.Delete(100) })
+	if !deferOrphanKill(100, jail, time.Now()) {
+		t.Fatal("first sighting mid prefault was killed")
+	}
+	if f.get(120) != schedOther {
+		t.Fatalf("policy %d after the deferral, want SCHED_OTHER", f.get(120))
+	}
+	waitDone(t, w, time.Second)
+}
+
+// At agent start every CH's idle prefault threads go back, found by comm
+// alone; a process that is not CH is not touched, whatever its threads' names.
+func TestSweepPrefaultSchedIdlePutsBackWhatAPreviousAgentLeft(t *testing.T) {
+	f := withPrefaultIdle(t)
+	chThreads(t, 100)
+	procThread(t, 100, 120, "uffd-prefault")
+	procThread(t, 300, 300, "bash")
+	procThread(t, 300, 320, "uffd-prefault")
+	for pid, comm := range map[int]string{100: "cloud-hyperviso", 300: "bash"} {
+		if err := os.WriteFile(filepath.Join(prefaultProcRoot, strconv.Itoa(pid), "comm"), []byte(comm+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = f.setPolicy(120, schedIdle)
+	_ = f.setPolicy(320, schedIdle)
+	t.Setenv(envPrefaultSchedIdle, "") // whatever the flag says now
+	sweepPrefaultSchedIdle()
+	if f.get(120) != schedOther || f.get(320) != schedIdle {
+		t.Fatalf("policies CH %d, not-CH %d: want the CH's prefault thread back and the other process untouched", f.get(120), f.get(320))
+	}
+}
+
+// A watch whose switches all fail still ends at the bound: it never polls for
+// as long as the prefault lasts.
+func TestPrefaultSchedIdleWatchEndsWhenEverySwitchFails(t *testing.T) {
+	f := withPrefaultIdle(t)
+	prefaultIdleMax = 100 * time.Millisecond
+	f.fail = syscall.EPERM
+	chThreads(t, 100)
+	procThread(t, 100, 120, "uffd-prefault")
+	w := startPrefaultSchedIdle("sbx_a", restoringJail(t), 100, false)
+	waitDone(t, w, 2*time.Second)
+	if w.end != "bound" || w.switched != 0 || w.err == nil {
+		t.Fatalf("end=%q switched=%d err=%v", w.end, w.switched, w.err)
+	}
+}
+
+// A task list that cannot be read for another reason than CH's exit ends the
+// watch with the threads put back.
+func TestPrefaultSchedIdleWatchPutsBackOnAProcError(t *testing.T) {
+	f := withPrefaultIdle(t)
+	chThreads(t, 100)
+	procThread(t, 100, 120, "uffd-prefault")
+	w := startPrefaultSchedIdle("sbx_a", restoringJail(t), 100, false)
+	waitUntil(t, "the prefault thread at SCHED_IDLE", func() bool { return f.get(120) == schedIdle })
+	task := filepath.Join(prefaultProcRoot, "100", "task")
+	if err := os.Rename(task, task+".gone"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(task, nil, 0o644); err != nil { // listing it now fails with ENOTDIR
+		t.Fatal(err)
+	}
+	waitDone(t, w, 2*time.Second)
+	if w.end != "proc-error" {
+		t.Fatalf("end=%q, want proc-error", w.end)
+	}
+}
+
+// A second restore into the same jail (a retry, a new CH) ends the first
+// watch and puts back what it switched.
+func TestPrefaultSchedIdleSecondRestoreInTheJailPutsTheFirstBack(t *testing.T) {
+	f := withPrefaultIdle(t)
+	chThreads(t, 100)
+	procThread(t, 100, 120, "uffd-prefault")
+	chThreads(t, 200)
+	jail := restoringJail(t)
+	first := startPrefaultSchedIdle("sbx_a", jail, 100, false)
+	waitUntil(t, "the first CH's prefault thread at SCHED_IDLE", func() bool { return f.get(120) == schedIdle })
+	second := startPrefaultSchedIdle("sbx_a", jail, 200, false)
+	waitDone(t, first, time.Second)
+	if f.get(120) != schedOther {
+		t.Fatal("the first session's prefault thread stayed at SCHED_IDLE")
+	}
+	prefaultIdleMu.Lock()
+	cur := prefaultIdleWatches[jail]
+	prefaultIdleMu.Unlock()
+	if cur != second {
+		t.Fatal("the jail's watch is not the second restore's")
+	}
+	second.halt()
 }

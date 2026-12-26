@@ -7,11 +7,14 @@ switches the restored CH's uffd-prefault and uffd-prefault-<n> threads to SCHED_
 thread.
 
 lifecycle.prefault_sched_idle starts a sampler on each of the target's hosts (root, bounded, stopped by the check) that
-reads, every 5 ms, the scheduling policy (/proc/<pid>/task/<tid>/stat field 41) of every uffd-prefault* thread of
-every cloud-hypervisor and the sandbox it serves; then makes BURST sandboxes at once and reads, per sandbox, the
-agent's `[perf] <sid> prefault-sched-idle ...` line and whether its create was a restore. Per restore:
+reads every 5 ms the scheduling policy (/proc/<pid>/task/<tid>/stat field 41) of every uffd-prefault* thread of every
+cloud-hypervisor, and every 50 ms that of the other threads of a CH while it prefaults; the sandbox comes from the
+CH's cgroup scope. It reads the agent's flag from the running agent's own environment, makes BURST sandboxes at once,
+and reads, per sandbox, the agent's `[perf] <sid> prefault-sched-idle ...` line and whether its create was a restore.
+Per restore:
+  - any thread of its CH that is not a prefault thread reading SCHED_IDLE fails;
   - a host whose agent runs with the flag and switched threads (`threads=N`, N >= 1): its prefault threads must read
-    SCHED_IDLE (policy 5) in the samples;
+    SCHED_IDLE (policy 5) in the samples (judged from MIN_SAMPLES samples on);
   - with the flag, a restore it did not switch (`threads=0`: none found, or "prefault done" first; or
     `off(recording the wake-up list)`): no sample at SCHED_IDLE;
   - with the flag, no line at all: the watch did not end (or never started) for a restore: fail;
@@ -22,6 +25,7 @@ is a Skip.
 import base64
 import re
 import secrets
+import subprocess
 import time
 
 import gutil as g
@@ -35,17 +39,29 @@ READ_OK = "__giga_prefault_idle_read__"
 AGENT = re.compile(r"\[perf\] (sbx_[0-9A-Za-z]+) prefault-sched-idle (?:threads=(\d+) window=\d+ms end=([a-z-]+)|(off\([^)]*\)))")
 RESTORE = re.compile(r"\[perf\] (sbx_[0-9A-Za-z]+) restoreClone TOTAL=")
 SAMPLE = re.compile(r"^PF (sbx_[0-9A-Za-z]+) (\d+) (\S+) ((?:\d+:\d+,?)+)$")
+OTHER_IDLE = re.compile(r"^XI (sbx_[0-9A-Za-z]+) (\d+) (\S+) (\d+)$")
+SID = re.compile(r"^sbx_[0-9A-Za-z]+$")
+MIN_SAMPLES = 2
 _sleep = time.sleep  # a seam for the offline run (test_lifecycle_prefault_sched_idle.py)
 
-# The sampler: argv secs, out, stop. Every 50 ms the CH processes and the sandbox each serves (its --api-socket's
-# directory); every 5 ms the policy of each of their uffd-prefault* threads. Ends at secs or when stop exists, and
-# writes one line per thread seen: PF <sid> <tid> <comm> <policy>:<samples>,...
+# The sampler: argv secs, out, stop [cmdline]. Every 50 ms the CH processes (by comm) and the sandbox each serves,
+# from its cgroup (pt-vm-<sid>-<n>.scope; no cmdline read, which a CH wedged in its own exit would hold; "cmdline"
+# reads --api-socket's directory instead, for the offline test). Every 5 ms each CH's thread list; a thread's name is
+# read once (again while it still reads uffd-handler: a new thread carries its creator's name until it names itself),
+# and the policy of each uffd-prefault* thread is read; every 50 ms, in a CH with a prefault thread, the policy of its
+# other threads too. Ends at secs or when stop exists, and writes PF <sid> <tid> <comm> <policy>:<samples>,... per
+# prefault thread and XI <sid> <tid> <comm> <samples> per other thread seen at SCHED_IDLE.
 SAMPLER = r'''
-import os, sys, time
+import os, re, sys, time
 secs, out, stop = float(sys.argv[1]), sys.argv[2], sys.argv[3]
-end, seen, chs, last = time.time() + secs, {}, {}, 0.0
+by_cmdline = len(sys.argv) > 4 and sys.argv[4] == 'cmdline'
+SCOPE = re.compile(r'/pt-vm-(sbx_[0-9A-Za-z]+)-\d+\.scope')
+end, seen, other, chs, comms, last, lastx = time.time() + secs, {}, {}, {}, {}, 0.0, {}
 def sid_of(pid):
     try:
+        if not by_cmdline:
+            m = SCOPE.search(open('/proc/%s/cgroup' % pid).read())
+            return m.group(1) if m else None
         argv = open('/proc/%s/cmdline' % pid, 'rb').read().split(b'\0')
     except OSError:
         return None
@@ -54,8 +70,14 @@ def sid_of(pid):
             parts = argv[i + 1].decode('utf-8', 'replace').split('/')
             return parts[-2] if len(parts) >= 2 and parts[-2].startswith('sbx_') else None
     return None
+def is_pf(comm):
+    return comm == 'uffd-prefault' or (comm.startswith('uffd-prefault-') and comm[14:].isdigit())
+def policy(p, t):
+    st = open('/proc/%s/task/%s/stat' % (p, t)).read()
+    return int(st[st.rindex(')') + 2:].split()[38])
 while time.time() < end and not os.path.exists(stop):
-    if time.time() - last >= 0.05:
+    now = time.time()
+    if now - last >= 0.05:
         cur = {}
         for p in os.listdir('/proc'):
             if p.isdigit():
@@ -64,7 +86,7 @@ while time.time() < end and not os.path.exists(stop):
                         cur[p] = chs[p] if p in chs else sid_of(p)
                 except OSError:
                     pass
-        chs, last = cur, time.time()
+        chs, last = cur, now
     for p, sid in chs.items():
         if not sid:
             continue
@@ -72,21 +94,41 @@ while time.time() < end and not os.path.exists(stop):
             tids = os.listdir('/proc/%s/task' % p)
         except OSError:
             continue
+        pfs = []
         for t in tids:
-            try:
-                comm = open('/proc/%s/task/%s/comm' % (p, t)).read().strip()
-                if comm != 'uffd-prefault' and not comm.startswith('uffd-prefault-'):
+            comm = comms.get((p, t))
+            if comm is None or comm == 'uffd-handler':
+                try:
+                    comm = comms[(p, t)] = open('/proc/%s/task/%s/comm' % (p, t)).read().strip()
+                except OSError:
                     continue
-                st = open('/proc/%s/task/%s/stat' % (p, t)).read()
-                pol = int(st[st.rindex(')') + 2:].split()[38])
+            if is_pf(comm):
+                pfs.append((t, comm))
+        for t, comm in pfs:
+            try:
+                pol = policy(p, t)
             except (OSError, ValueError, IndexError):
                 continue
             e = seen.setdefault((sid, t), [comm, {}])
             e[1][pol] = e[1].get(pol, 0) + 1
+        if pfs and now - lastx.get(p, 0.0) >= 0.05:
+            lastx[p] = now
+            for t in tids:
+                comm = comms.get((p, t))
+                if comm is None or is_pf(comm):
+                    continue
+                try:
+                    if policy(p, t) == 5:
+                        k = (sid, t, comm)
+                        other[k] = other.get(k, 0) + 1
+                except (OSError, ValueError, IndexError):
+                    continue
     time.sleep(0.005)
 with open(out + '.tmp', 'w') as f:
     for (sid, t), (comm, pols) in sorted(seen.items()):
         f.write('PF %s %s %s %s\n' % (sid, t, comm, ','.join('%d:%d' % kv for kv in sorted(pols.items()))))
+    for (sid, t, comm), n in sorted(other.items()):
+        f.write('XI %s %s %s %d\n' % (sid, t, comm, n))
     f.write('SAMPLER_DONE\n')
 os.replace(out + '.tmp', out)
 '''
@@ -106,6 +148,9 @@ def start_cmd(base):
 
 
 def journal_cmd(sids):
+    sids = [s for s in sids if SID.match(s)]  # they go into a root shell command
+    if not sids:
+        return f"echo {READ_OK}"
     pats = " ".join(f"-e {s}" for s in sids)
     return (f"echo {READ_OK}; sudo -n journalctl -u platinum-host-agent --since '-15min' --no-pager -o cat | "
             f"grep -F {pats} | grep -E 'prefault-sched-idle|restoreClone TOTAL='")
@@ -118,10 +163,11 @@ def stop_cmd(base):
 
 
 def parse_flag(out):
-    """The agent's flag from start_cmd's answer: True, False, or None when the host was not read."""
-    if READ_OK not in (out or ""):
+    """The agent's flag from start_cmd's answer: True, False, or None when the host or its agent was not read."""
+    words = (out or "").split()
+    if READ_OK not in words or not {"FLAG=0", "FLAG=1"} & set(words):
         return None
-    return "FLAG=1" in (out or "").split()
+    return "FLAG=1" in words
 
 
 def parse_agent(out):
@@ -139,11 +185,16 @@ def parse_restored(out):
 
 
 def parse_samples(out):
-    """{sid: {policy: samples}} over the sid's prefault threads, or None when the sampler's file was not read."""
+    """{sid: {policy: samples}} over the sid's prefault threads, or None when the sampler's file was not read. A
+    thread of sid that is not a prefault thread and read SCHED_IDLE counts under the key ("other", comm)."""
     if "SAMPLER_DONE" not in (out or ""):
         return None
     got = {}
     for line in out.splitlines():
+        x = OTHER_IDLE.match(line.strip())
+        if x:
+            got.setdefault(x.group(1), {})[("other", x.group(3))] = int(x.group(4))
+            continue
         m = SAMPLE.match(line.strip())
         if not m:
             continue
@@ -158,6 +209,9 @@ def parse_samples(out):
 def verdict(flag, agent, pols):
     """What is wrong with one restore, by its host's flag, its agent line and its prefault threads' sampled policies
     ({} when the sampler saw none), or None."""
+    others = sorted(k[1] for k in pols if isinstance(k, tuple))
+    if others:
+        return f"threads that are not prefault threads read SCHED_IDLE: {others}"
     idle = pols.get(SCHED_IDLE, 0)
     if not flag:
         if agent:
@@ -167,10 +221,19 @@ def verdict(flag, agent, pols):
         return "the host runs with the flag, but the agent logged no prefault-sched-idle line for this restore"
     if agent[0] != "on" or agent[1] == 0:
         return f"a prefault thread read SCHED_IDLE {idle} times though the agent switched none ({agent})" if idle else None
-    if pols and not idle:
+    if sum(pols.values()) >= MIN_SAMPLES and not idle:
         return (f"the agent switched {agent[1]} prefault thread(s) (end={agent[2]}), but every sample read "
                 f"policy {sorted(pols)} ({sum(pols.values())} samples), never SCHED_IDLE")
     return None
+
+
+def _run(ctx, host, key, cmd):
+    """A host command's stdout; "" (noted) when ssh fails or times out, so one host never stops the others' cleanup."""
+    try:
+        return g._ssh(host, key, cmd, 60).stdout or ""
+    except (subprocess.TimeoutExpired, OSError) as e:
+        ctx.note(f"{host}: {type(e).__name__}: {str(e)[:120]}")
+        return ""
 
 
 @check("lifecycle.prefault_sched_idle", "lifecycle", kind="correctness", cost="heavy", serial=True)
@@ -181,23 +244,24 @@ def prefault_sched_idle(ctx):
     if not hosts:
         raise Skip("no host access (meta.hosts_ssh / meta.host_ssh / TWIN_HOST): the threads' policy is host-side")
     base = f"/tmp/giga-prefault-idle-{secrets.token_hex(6)}"
-    flags = {}
-    for host, key in hosts:
-        out = g._ssh(host, key, start_cmd(base), 60).stdout
-        flag = parse_flag(out)
-        if flag is None:
-            ctx.note(f"{host}: sampler not started (ssh or sudo refused: {(out or '').strip()[:120]!r})")
-        else:
-            flags[(host, key)] = flag
-    if not flags:
-        raise Skip("no host's sampler started (ssh or sudo refused)")
+    flags, started = {}, []
     agent, restored, samples = {}, {}, {}
     try:
+        for host, key in hosts:
+            out = _run(ctx, host, key, start_cmd(base))
+            started.append((host, key))  # stopped and cleaned up below whatever it answered
+            flag = parse_flag(out)
+            if flag is None:
+                ctx.note(f"{host}: sampler or agent not read (ssh, sudo or systemctl refused: {(out or '').strip()[:120]!r})")
+            else:
+                flags[(host, key)] = flag
+        if not flags:
+            raise Skip("no host's sampler started (ssh or sudo refused)")
         made = g.parallel(BURST, lambda i: ctx.create(metadata={"giga_prefault_idle": str(i)})[0])
         deadline = time.monotonic() + LINE_WAIT_S
         while True:
             for (host, key), flag in flags.items():
-                out = g._ssh(host, key, journal_cmd(made), 60).stdout or ""
+                out = _run(ctx, host, key, journal_cmd(made))
                 if READ_OK not in out:
                     continue
                 for sid in parse_restored(out):
@@ -208,11 +272,11 @@ def prefault_sched_idle(ctx):
                 break
             _sleep(2)
     finally:
-        for (host, key) in flags:
-            got = parse_samples(g._ssh(host, key, stop_cmd(base), 60).stdout)
+        for (host, key) in started:
+            got = parse_samples(_run(ctx, host, key, stop_cmd(base)))
             if got is None:
                 ctx.note(f"{host}: the sampler's file was not read")
-            else:
+            elif (host, key) in flags:
                 samples[(host, key)] = got
     for sid in made:
         if sid not in restored:
@@ -222,7 +286,7 @@ def prefault_sched_idle(ctx):
         if h not in samples:
             continue
         pols = samples[h].get(sid, {})
-        seen += bool(pols)
+        seen += any(not isinstance(k, tuple) for k in pols)
         idle_seen += bool(pols.get(SCHED_IDLE))
         on += bool(flags[h])
         why = verdict(flags[h], agent.get(sid), pols)

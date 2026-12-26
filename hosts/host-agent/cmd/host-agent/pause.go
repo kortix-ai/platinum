@@ -2708,15 +2708,17 @@ func waitForUFFDPrefault(jailDir string, timeout time.Duration) bool {
 	chLog := filepath.Join(jailDir, "ch.log")
 	deadline := time.Now().Add(timeout)
 	tStart := time.Now()
-	if !chLogHasPrefaultDone(jailDir) {
-		prefaultSchedNormalBeforeWait(jailDir, 0, "the stop's snapshot gate")
-	}
+	raised := false
 	for {
 		if data, err := os.ReadFile(chLog); err == nil {
 			if strings.Contains(string(data), "UFFD handler: prefault done") {
 				log.Printf("[host-agent] UFFD prefault drained in %dms (jail=%s)", time.Since(tStart).Milliseconds(), jailDir)
 				return true
 			}
+		}
+		if !raised {
+			prefaultSchedNormalBeforeWait(jailDir, 0, "the stop's snapshot gate")
+			raised = true
 		}
 		if time.Now().After(deadline) {
 			log.Printf("[host-agent] UFFD prefault NOT confirmed after %s (jail=%s) — caller degrades to disk-only stop", timeout, jailDir)

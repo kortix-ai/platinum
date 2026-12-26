@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -50,10 +51,17 @@ import (
 //     prefaultIdleHoldPoll, and ends when every prefault thread has exited (the
 //     prefault is over), CH exits, or CH logs "prefault done" before any
 //     appeared (a mapped restore, restore_mmap.go, has none).
-//   - Starvation: prefaultIdleMax after the first switch the threads go back to
-//     SCHED_OTHER, whatever the guest is doing. Pages are never withheld (the
-//     handler serves every fault at normal priority); the bound limits how long
-//     a busy guest keeps faulting pages in one by one.
+//   - Starvation: prefaultIdleMax after a prefault thread is first seen the
+//     threads go back to SCHED_OTHER, whatever the guest is doing, and the
+//     watch ends. Pages are never withheld (the handler serves every fault at
+//     normal priority); the bound limits how long a busy guest keeps faulting
+//     pages in one by one. A watch that cannot list the threads any more for
+//     another reason than CH's exit puts them back as it ends.
+//   - An idle prefault preempted inside UFFDIO_COPY (mfill_atomic yields per
+//     page) holds its mm's mmap_lock for read; a writer queued behind it would
+//     hold the vCPUs' and the handler's faults. That is self-limiting: once they
+//     block, the idle thread is the only runnable task in its scope and runs on
+//     the scope's share; and the bound above caps it.
 //   - Every wait for the prefault first ends the watch and puts the threads back
 //     to SCHED_OTHER (prefaultSchedNormalBeforeWait): pauseAndSave's snapshot
 //     gate (waitForUFFDPrefault, which waits while the guest still runs: a guest
@@ -61,7 +69,9 @@ import (
 //     ran out and the stop discarded the guest's RAM), the kill gate
 //     (awaitUFFDPrefaultBeforeKill) and an orphan's deferred kill.
 //   - An agent restarted inside a watch leaves its threads at SCHED_IDLE; the
-//     next agent puts back every one it finds at start (sweepPrefaultSchedIdle).
+//     next agent puts back every one it finds at start (sweepPrefaultSchedIdle,
+//     over the hypervisors' threads, found by comm alone). A second restore
+//     into the same jail puts back what an earlier session's watch left.
 //   - Not for a restore that records its template's wake-up list or its misses
 //     (template_hot.go): that list is the faults the guest took while the
 //     prefault ran, and a slower prefault would put pages on it that every later
@@ -198,6 +208,9 @@ func startPrefaultSchedIdle(sandboxID, jailDir string, pid int, recording bool) 
 	prefaultIdleMu.Unlock()
 	if prev != nil {
 		prev.halt() // an earlier session's CH in this jail (a retry): gone or going
+		if prev.pid != pid {
+			prefaultThreadsNormal(prev.pid)
+		}
 	}
 	go w.run(time.Now())
 	return w
@@ -222,12 +235,17 @@ func (w *prefaultIdleWatch) run(start time.Time) {
 	taskDir := filepath.Join(prefaultProcRoot, strconv.Itoa(w.pid), "task")
 	chLog := &prefaultWatch{path: filepath.Join(w.jailDir, "ch.log")}
 	prefault := map[int]bool{} // tid -> a prefault thread (false: never one)
-	var first time.Time        // the first switch
+	var first time.Time        // when a prefault thread was first seen
 	seen := false              // a prefault thread was seen
 	for polls := 0; ; polls++ {
 		tids, err := readTids(taskDir)
 		if err != nil {
-			w.end = "ch-exited"
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+				w.end = "ch-exited"
+			} else {
+				w.end, w.err = "proc-error", err
+				w.putBack = prefaultThreadsNormal(w.pid)
+			}
 			break
 		}
 		live := 0
@@ -250,6 +268,9 @@ func (w *prefaultIdleWatch) run(start time.Time) {
 			}
 			prefault[tid], seen = true, true
 			live++
+			if first.IsZero() {
+				first = time.Now()
+			}
 			if err := prefaultSched.setPolicy(tid, schedIdle); err != nil {
 				if w.err == nil && !errors.Is(err, syscall.ESRCH) {
 					w.err = err
@@ -257,15 +278,12 @@ func (w *prefaultIdleWatch) run(start time.Time) {
 				continue
 			}
 			w.switched++
-			if first.IsZero() {
-				first = time.Now()
-			}
 		}
 		now := time.Now()
 		switch {
 		case seen && live == 0:
 			w.end = "prefault-ended"
-		case !first.IsZero() && now.Sub(first) >= prefaultIdleMax:
+		case seen && now.Sub(first) >= prefaultIdleMax:
 			w.end = "bound"
 			w.putBack = prefaultThreadsNormal(w.pid)
 		case !seen && polls%prefaultChLogEvery == 0 && chLog.done():
@@ -292,7 +310,7 @@ func (w *prefaultIdleWatch) run(start time.Time) {
 		}
 	}
 	window := int64(0)
-	if !first.IsZero() {
+	if seen {
 		window = time.Since(first).Milliseconds()
 	}
 	errNote := ""
@@ -305,8 +323,23 @@ func (w *prefaultIdleWatch) run(start time.Time) {
 
 // prefaultThreadsNormal puts each prefault thread of CH pid that runs at
 // SCHED_IDLE back to SCHED_OTHER and says how many it put back. It reads the
-// threads' own policy, so it needs no record of which were switched.
+// threads' own policy, so it needs no record of which were switched. A helper
+// an idle uffd-prefault spawns between a listing and its parent's put-back
+// starts at SCHED_IDLE too, so it passes again until a pass finds none (3 at
+// most).
 func prefaultThreadsNormal(pid int) int {
+	n := 0
+	for pass := 0; pass < 3; pass++ {
+		k := prefaultThreadsNormalOnce(pid)
+		n += k
+		if k == 0 {
+			break
+		}
+	}
+	return n
+}
+
+func prefaultThreadsNormalOnce(pid int) int {
 	if pid <= 0 {
 		return 0
 	}
@@ -365,15 +398,19 @@ func prefaultSchedNormalBeforeWait(jailDir string, pid int, why string) {
 // sweepPrefaultSchedIdle puts back, at agent start, every prefault thread a
 // previous agent left at SCHED_IDLE (restarted inside a watch, or with the
 // flag since turned off): no watch of this process knows them. Once per start,
-// over the hypervisors' own threads.
+// over the threads of each process whose comm is CH's: no cmdline is read (a
+// hypervisor wedged in its own exit would hold that read, procread.go).
 func sweepPrefaultSchedIdle() {
-	idx, ok := scanCHProcs()
-	if !ok {
+	names, err := readTids(prefaultProcRoot)
+	if err != nil {
+		log.Printf("[host-agent] WARN prefault-sched-idle: start sweep could not list %s: %v", prefaultProcRoot, err)
 		return
 	}
 	n := 0
-	for _, pid := range idx {
-		n += prefaultThreadsNormal(pid)
+	for _, pid := range names {
+		if comm, ok := procCommAt(prefaultProcRoot, strconv.Itoa(pid)); ok && commMayBeCH(comm) {
+			n += prefaultThreadsNormal(pid)
+		}
 	}
 	if n > 0 {
 		log.Printf("[host-agent] prefault-sched-idle: %d prefault thread(s) a previous agent left at SCHED_IDLE put back to SCHED_OTHER", n)
