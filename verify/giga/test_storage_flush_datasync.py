@@ -157,5 +157,17 @@ class Probe(unittest.TestCase):
         self.assertFalse(set("{}") & set(s.PROBE))
 
 
+class HostProbeIsBounded(unittest.TestCase):
+    # The 2026-12-25 pre-prod gate: `journalctl -u platinum-host-agent -b` read a whole boot's agent journal on a lane
+    # host and the ssh timed out at 120 s (an ERR that fails the gate's light proof). The probe reads only since the
+    # agent's own start, under a timeout.
+    def test_the_agent_journal_is_read_since_the_agent_started_and_under_a_timeout(self):
+        cmd = s.host_probe("sbx_X")
+        self.assertNotIn("platinum-host-agent -b ", cmd)
+        self.assertIn("--since", cmd)
+        self.assertRegex(cmd, r"timeout \d+ .*journalctl")
+        self.assertIn("s=@$(( $(date +%s) - up - 5 ))", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()

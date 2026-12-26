@@ -15,7 +15,7 @@ import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
 
 // A deploy source is a tagged union. image + source (build-from-context) +
-// git (clone → Dockerfile if present, else nixpacks framework auto-detect).
+// git (clone). Either is built from its Dockerfile, or without one by Railpack.
 // Stored as jsonb so adding a kind never migrates.
 export type AppSource =
   | { kind: 'image'; image: string }

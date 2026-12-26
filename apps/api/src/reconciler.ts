@@ -6321,6 +6321,7 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
     const host = budgetLeft && !carriedSecret
       ? await pickHealthyBuildHost(replacementRegion, deadHostId, {
           avoidHostIds: await lineageAvoidHosts(row.org_id, row.template_name),
+          railpack: (row.payload as Record<string, unknown> | null)?.builder === 'railpack' ? 'require' : undefined,
         })
       : null;
 

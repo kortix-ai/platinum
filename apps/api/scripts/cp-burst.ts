@@ -74,6 +74,98 @@ console.info = sink;
 
 const { Hono } = await import('hono');
 const postgres = (await import('postgres')).default;
+
+// CPB_TRACE=1: where each create gate's time went, per statement, in the driver (postgres.js Query):
+//   pool wait  from the statement reaching the pool to being written on a connection (no idle
+//              connection, a connection opening, a transaction waiting for one of its own);
+//   behind     from being written to the answer of the statement ahead of it on that connection
+//              (pipelined head-of-line);
+//   own        the rest: its own round trip and server time.
+// A gate is a lone statement, or a transaction from its BEGIN to its last statement.
+type TraceQ = { text: string; kind: string; handle: number; written: number; done: number; conn: number; pid: number };
+const TRACE = process.env.CPB_TRACE === '1';
+const traced: TraceQ[] = [];
+/** Each database backend (pid) and when this process first wrote a statement to it: a connection opened then. */
+const pidFirstUsed = new Map<number, number>();
+if (TRACE) {
+  const { dirname: dn } = await import('node:path');
+  const { Query } = await import(join(dn(Bun.resolveSync('postgres', API_DIR)), 'query.js'));
+  const conns = new WeakMap<object, number>();
+  let nextConn = 0;
+  const STATE = Symbol('cpbState'), REC = Symbol('cpbRec');
+  const handle = Query.prototype.handle;
+  Query.prototype.handle = function (this: any) {
+    if (!this.executed && !this[REC]) {
+      const s = Array.isArray(this.strings) ? this.strings.join('$') : String(this.strings ?? '');
+      const kind = s.includes('sandbox_spawn_admit') ? 'admit' : s.includes('pt.reserve_pick') ? 'reserve'
+        : s.includes('AS k_no_gpu') ? 'rank' : /insert into "?(sandboxes|host_commands)"?\b/i.test(s) ? 'spawn' : 'other';
+      const r: TraceQ = { text: s.replace(/\s+/g, ' ').trim().slice(0, 120), kind, handle: performance.now(), written: NaN, done: NaN, conn: -1, pid: 0 };
+      this[REC] = r;
+      traced.push(r);
+      const resolve = this.resolve, reject = this.reject;
+      this.resolve = (x: unknown) => { r.done = performance.now(); return resolve(x); };
+      this.reject = (x: unknown) => { r.done = performance.now(); return reject(x); };
+    }
+    return handle.call(this);
+  };
+  Object.defineProperty(Query.prototype, 'state', {
+    configurable: true,
+    get() { return this[STATE]; },
+    set(v) {
+      this[STATE] = v;
+      const r: TraceQ | undefined = this[REC];
+      if (v && r && Number.isNaN(r.written)) {
+        r.written = performance.now();
+        // The connection's backend (pid and key): one object per connection.
+        if (typeof v === 'object' && !conns.has(v)) conns.set(v, nextConn++);
+        r.conn = typeof v === 'object' ? conns.get(v)! : -1;
+        r.pid = Number((v as any)?.pid) || 0;
+        if (r.pid && !pidFirstUsed.has(r.pid)) pidFirstUsed.set(r.pid, r.written);
+      }
+    },
+  });
+}
+
+/** The burst's gates, from the traced statements (CPB_TRACE): per kind, p50/p90 of pool wait, behind, own, total. */
+function gateReport(from: number, to: number): string[] {
+  const qs = traced.filter((q) => q.handle >= from && q.handle <= to && !Number.isNaN(q.written) && !Number.isNaN(q.done));
+  const byConn = new Map<number, TraceQ[]>();
+  for (const q of qs) { const l = byConn.get(q.conn) ?? []; l.push(q); byConn.set(q.conn, l); }
+  type Gate = { kind: string; wait: number; behind: number; own: number; total: number; n: number };
+  const gates: Gate[] = [];
+  const kindOf = (stmts: TraceQ[]): string => {
+    const k = ['admit', 'reserve', 'rank', 'spawn', 'other'].find((x) => stmts.some((s) => s.kind === x))!;
+    return stmts.length > 1 ? `${k}-tx` : k;
+  };
+  for (const list of byConn.values()) {
+    list.sort((a, b) => a.written - b.written);
+    let i = 0;
+    while (i < list.length) {
+      const first = list[i]!;
+      let j = i + 1;
+      if (/^begin\b/i.test(first.text)) {
+        while (j < list.length && !/^(commit|rollback)\b/i.test(list[j - 1]!.text) && !/^begin\b/i.test(list[j]!.text)) j++;
+      }
+      const stmts = list.slice(i, j);
+      const prevDone = Math.max(-Infinity, ...list.slice(0, i).map((p) => p.done));
+      const start = Math.max(first.written, prevDone);
+      const last = Math.max(...stmts.map((s) => s.done));
+      gates.push({ kind: kindOf(stmts), wait: first.written - first.handle, behind: Math.max(0, prevDone - first.written), own: last - start, total: last - first.handle, n: stmts.length });
+      i = j;
+    }
+  }
+  const out: string[] = [];
+  const kinds = [...new Set(gates.map((g) => g.kind))].sort();
+  const f = (xs: number[]) => `${Math.round(q(xs, 0.5))}/${Math.round(q(xs, 0.9))}`;
+  for (const k of kinds) {
+    const g = gates.filter((x) => x.kind === k);
+    out.push(`     ${k.padEnd(10)} n=${String(g.length).padStart(4)} stmts/gate p50 ${q(g.map((x) => x.n), 0.5)}`
+      + ` | pool wait ${f(g.map((x) => x.wait))} behind ${f(g.map((x) => x.behind))} own ${f(g.map((x) => x.own))} total ${f(g.map((x) => x.total))} (p50/p90 ms)`);
+  }
+  const opened = [...pidFirstUsed.values()].filter((t) => t >= from && t <= to).length;
+  out.push(`     statements ${qs.length} on ${byConn.size} connections, ${opened} of them opened during the burst`);
+  return out;
+}
 await import('../src/db/client');
 const { loadConfig } = await import('../src/config');
 const { authenticateRequest } = await import('../src/auth');
@@ -229,7 +321,18 @@ for (const [i, arm] of ARMS.entries()) {
   await pg`UPDATE hosts SET last_heartbeat = now() WHERE id IN ${pg(HOSTS)}`;
   lines.length = 0;
   await pg`SELECT pg_stat_statements_reset()`.catch(() => {});
+  // What the request pool holds as the burst starts (its backends at the server, platinum-cp-<pid>): after the idle
+  // pause the driver has closed idle connections (idle_timeout) and retired old ones (max_lifetime), down to what
+  // the floor's pings keep open.
+  const [held] = await pg`SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = ${`platinum-cp-${process.pid}`}` as any[];
   const before = batchCounts();
+  traced.length = 0;
+  // With CPB_TRACE: this process's CPU (all its threads) during the burst, and how late a 1 ms timer fires
+  // (event-loop lag). Off by default: the timer is ~1000 callbacks a second on the loop the creates run on.
+  const cpu0 = process.cpuUsage();
+  const lags: number[] = [];
+  let tick = performance.now();
+  const lagTimer = TRACE ? setInterval(() => { const now = performance.now(); lags.push(Math.max(0, now - tick - 1)); tick = now; }, 1) : null;
   const t0 = performance.now();
   const res = await Promise.all(Array.from({ length: N }, async () => {
     const s = performance.now();
@@ -239,6 +342,10 @@ for (const [i, arm] of ARMS.entries()) {
     return { status: r.status, ms, host: body?.host_id ?? body?.hostId ?? null, code: body?.code ?? body?.error ?? null };
   }));
   const wall = performance.now() - t0;
+  if (lagTimer) clearInterval(lagTimer);
+  const cpuUsed = process.cpuUsage(cpu0);
+  const cpuMs = (cpuUsed.user + cpuUsed.system) / 1000;
+  const t1 = performance.now();
   await Bun.sleep(500);
   const ok = res.filter((r) => r.status === 201);
   const codes = [...new Set(res.filter((r) => r.status !== 201).map((r) => `${r.status} ${r.code}`))];
@@ -252,10 +359,18 @@ for (const [i, arm] of ARMS.entries()) {
     + ` | answer p50/p95/p99 ${Math.round(q(ms, 0.5))}/${Math.round(q(ms, 0.95))}/${Math.round(q(ms, 0.99))}`
     + ` | cp total ${ph('total')} reserve ${ph('reserve')} admit~ ${ph('admit~')} resv~ ${ph('resv~')} slot_wait ${ph('slot_wait')} slot_begin ${ph('slot_begin')}`
     + ` w_pending ${ph('w_pending')} enq_insert ${ph('enq_insert')} commit ${ph('commit')} post ${ph('post')} | hosts ${[...hosts].map(([h, n]) => `${h}:${n}`).join(' ')}`
-    + ` | batches adm/resv (sent/items/largest, cumulative) ${before} -> ${batchCounts()}`;
+    + ` | batches adm/resv (sent/items/largest, cumulative) ${before} -> ${batchCounts()} | request pool at start ${held?.n ?? '?'}`
+    + (TRACE ? ` | process cpu ${Math.round(cpuMs)} ms (${Math.round(100 * cpuMs / wall)}% of wall), loop lag p50/p95/max ${Math.round(q(lags, 0.5))}/${Math.round(q(lags, 0.95))}/${Math.round(Math.max(0, ...lags))} ms` : '');
   summary.push(line);
   emit(line);
   appendFileSync(join(linesDir, 'summary.txt'), line + '\n');
+  if (TRACE) {
+    for (const l of gateReport(t0, t1)) { emit(l); appendFileSync(join(linesDir, 'summary.txt'), l + '\n'); }
+    // Every traced statement of the burst, ms from its start, for reading offline.
+    writeFileSync(join(linesDir, `${i + 1}-${arm}.trace.jsonl`), traced.filter((r) => r.handle >= t0 && r.handle <= t1)
+      .map((r) => JSON.stringify({ ...r, handle: r.handle - t0, written: r.written - t0, done: r.done - t0 })).join('\n') + '\n');
+    traced.length = 0;
+  }
   if (process.env.CPB_STATEMENTS === '1') {
     const st = await pg`SELECT calls, round(total_exec_time::numeric, 1) AS total_ms, round(mean_exec_time::numeric, 3) AS mean_ms,
                                round(max_exec_time::numeric, 1) AS max_ms, left(regexp_replace(query, '\\s+', ' ', 'g'), 110) AS q

@@ -639,6 +639,19 @@ func netconf6Reconfigure(iface string, r req) {
 	}
 }
 
+// netconf6ReconfigureLive is netconf6Reconfigure for a move without a link
+// bounce (netmove.go). A bounce used to remove every IPv6 address and route
+// on the link; without one, a clone told to clear IPv6 also loses a default
+// route its template had with no global address.
+func netconf6ReconfigureLive(iface string, r req) {
+	netconf6Reconfigure(iface, r)
+	if r.IP6 == "" && r.ClearIP6 {
+		if ifi, err := net.InterfaceByName(iface); err == nil {
+			_ = route6Default(ifi.Index, netip.Addr{}, true)
+		}
+	}
+}
+
 // cmdlineNet is the network half of the kernel command line.
 type cmdlineNet struct {
 	ip, gw, ip6, gw6 string

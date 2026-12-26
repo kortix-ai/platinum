@@ -1,0 +1,29 @@
+# Per-host tuning the canonical host roll applies: infra/deploy-hosts.sh runs
+# infra/scripts/apply-host-tuning.sh on every host it rolls, before the agent
+# restart. A host's tuning is a reviewed row here, never a hand edit on the box.
+#
+#   <host public IP>  <KEY>  <value>   # why, measured where, decided when
+#
+# The whole vocabulary (anything else refuses the whole file, on every host):
+#   PT_CH_ZERO_PUNCH                    0 | 1   Cloud Hypervisor punches whole zero blocks (ch/patches/0015)
+#   PT_TEMPLATE_EVICT_AFTER_HOURS       1..8760 idle template rootfs/snapshot eviction (reaper.go; default 72)
+#   PT_CPU_GOVERNOR                     performance | schedutil | ondemand | conservative | powersave
+#                                               (pin-cpu-performance.sh; set one only where it was measured)
+#   PT_GUEST_CMDLINE_EXTRA              one token per row: retbleed=off | spectre_v2=off | spectre_v2_user=off
+#                                               added to the host's own value, which keeps the fleet profile's
+#                                               tokens; only on a host whose own mitigations hold (see the script)
+#   net.ipv4.tcp_slow_start_after_idle  0 | 1   host sysctl, now and at boot
+#
+# A host this file does not name is never touched. Deleting a row takes the
+# setting off the host at its next roll (a sysctl returns to the host's other
+# sysctl.d files, else the kernel default). Env keys take effect at the agent
+# restart in the same roll; guest cmdline tokens only for guests cold-booted
+# after it (restores keep the kernel state their snapshot booted with, so
+# re-capture the host's templates); sysctls at once.
+
+# us-node1 (Hivelocity us-east, AMD EPYC 7452, Zen 2): the settings the OVH
+# us-east host already runs, so the two hosts serving the region differ only
+# in hardware. Decided 2026-12-26.
+23.29.127.142  PT_CH_ZERO_PUNCH                    1    # zero writes become holes, as on OVH
+23.29.127.142  PT_TEMPLATE_EVICT_AFTER_HOURS       168  # idle templates kept a week, as on OVH (default 72)
+23.29.127.142  net.ipv4.tcp_slow_start_after_idle  0    # no cwnd reset after idle, as on OVH and the CPs

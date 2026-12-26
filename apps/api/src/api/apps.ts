@@ -82,7 +82,7 @@ const SourceZ = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('source'), context_s3_key: buildContextKeyField(), dockerfile: z.string().min(1).max(256).optional() }),
   // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir
   // scopes a monorepo package; dockerfile forces a path, else auto (Dockerfile
-  // if present, otherwise nixpacks framework detection).
+  // if present, otherwise Railpack plans the build).
   z.object({
     kind: z.literal('git'),
     repo: z.string().min(1).max(512).regex(/^https?:\/\/.+/i, 'repo must be an http(s) git URL'),
@@ -1012,7 +1012,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/github/install', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
-    if (!githubAppConfigured() || !githubAppSlug()) return c.json({ error: 'GitHub App not configured on this instance', code: 'github_app_unconfigured' }, 400);
+    if (!githubAppConfigured()) return c.json({ error: 'GitHub App not configured on this instance', code: 'github_app_unconfigured' }, 400);
     // Only a signed-in person can finish the install (the callback checks the
     // browser's session against this state), so a key with no user cannot start one.
     if (!auth.userId) return c.json({ error: 'connect GitHub from the dashboard, signed in as yourself', code: 'user_required' }, 400);
