@@ -1,0 +1,63 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-resource-samples",
+  "pr": 5085,
+  "commit": "64da708559bc5e6a08eb99e4fe3c1507dd3a1836",
+  "claim": "With a telemetry store set, the apps monitor hands over 1 row a minute for each VM that serves an app, with its CPU, memory and disk: 3 rows for 3 VMs looked at 6 times in a minute, 0 before.",
+  "metrics": [
+    {
+      "name": "rows handed over in one minute for an app with 3 VMs, looked at every 10 s",
+      "unit": "rows",
+      "before": 0,
+      "after": 3,
+      "n": 6,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=(migrated postgres:16) PT_INT_TELEMETRY_URL=(ClickHouse 26.3 container) bun test src/telemetry/samples.int.test.ts, its first test, on a shared 16-CPU Linux build machine, postgres:16 and ClickHouse 26.3 in containers, 2026-12-26; before: the same test with apps/monitor.ts of the parent commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/telemetry/samples.int.test.ts: a row a VM and minute under its release, null for what was not said, disk alone, stopped or quiet VMs, no store, numbers a column cannot hold, a minute handed over twice",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(migrated postgres:16) PT_INT_TELEMETRY_URL=(ClickHouse 26.3 container) bun test src/telemetry/samples.int.test.ts: 4 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/monitor.ts of the parent commit 2 of 4 fail: no row is handed over where 3 and 1 are expected; the other 2 test the rows themselves and the store"
+    },
+    {
+      "id": "apps/api/src/apps/vmChoice.int.test.ts, monitor.int.test.ts and replicas.int.test.ts: the charts kept without a store, health and recovery",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(migrated postgres:16) bun test on each of the 3 files: 6, 11 and 7 pass",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "result": "pass",
+      "detail": "tsc --noEmit of apps/api exits 0, and the 28 tests of the 4 files above pass at this commit.",
+      "source": "cd apps/api && bunx tsc --noEmit -p . and the commands above, on a shared 16-CPU Linux build machine, postgres:16 and ClickHouse 26.3 in containers, 2026-12-26",
+      "commit": "64da708559bc5e6a08eb99e4fe3c1507dd3a1836"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the samples against a live API",
+      "why": "No route reads these rows at this commit and offer() accepts none until the process that ships them is merged. The check apps.metrics_history comes with the route."
+    },
+    {
+      "what": "rows shipped by a running control plane to a store",
+      "why": "offer() returns 0 at this commit. The test inserts the rows with the writer's login of a real store container and reads them back."
+    },
+    {
+      "what": "network traffic of a VM and memory as the guest counts it",
+      "why": "Hosts do not report them; those columns stay null."
+    },
+    {
+      "what": "the pre-prod gate, Development and a managed store",
+      "why": "The author did not run the gate, and neither Development nor the lane has a store."
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}
