@@ -13,8 +13,12 @@ const unit = readFileSync(join(ROOT, 'infra', 'systemd', 'platinum-control-plane
 const jscOptions = [...unit.matchAll(/^Environment=(BUN_JSC_\w+)=(\S+)\s*$/gm)].map((m) => ({ name: m[1]!, value: m[2]! }));
 const cpBun = readFileSync(join(ROOT, 'infra', 'deploy-bundle.sh'), 'utf8').match(/^PT_CP_BUN_VERSION="\$\{PT_CP_BUN_VERSION:-([0-9.]+)\}"$/m)?.[1];
 
-test('the unit keeps optimized code across idle (BUN_JSC_optimizedCodeAgingQuietSeconds)', () => {
+test('the unit keeps optimized code across idle (BUN_JSC_optimizedCodeAgingQuietSeconds), and every BUN_JSC_ it sets is checked below', () => {
   expect(jscOptions.map((o) => o.name)).toContain('BUN_JSC_optimizedCodeAgingQuietSeconds');
+  // Each one on its own line, `Environment=BUN_JSC_<name>=<value>`: a form the parse above skips (two in one line,
+  // quoted, indented) would otherwise ship unchecked.
+  const named = unit.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n').match(/BUN_JSC_\w+/g) ?? [];
+  expect(named.length).toBe(jscOptions.length);
 });
 
 test('this job runs the Bun the deploy installs, so the next test proves what the control plane will run', () => {
@@ -29,7 +33,7 @@ test('that Bun starts with the unit\'s JSC options, applies each one, and serves
 const r = await fetch('http://127.0.0.1:' + s.port + '/health');
 console.log('served ' + (await r.text()));
 s.stop(true);`;
-  const run = Bun.spawnSync([process.execPath, '-e', script], { env, stdout: 'pipe', stderr: 'pipe' });
+  const run = Bun.spawnSync([process.execPath, '-e', script], { env, stdout: 'pipe', stderr: 'pipe', timeout: 30_000 });
   const out = run.stdout.toString() + run.stderr.toString();
   expect([run.exitCode, out.includes('invalid JSC environment variable')]).toEqual([0, false]);
   expect(out).toContain('served ok');
