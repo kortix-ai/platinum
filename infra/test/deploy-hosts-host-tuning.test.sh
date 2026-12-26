@@ -4,6 +4,7 @@
 # other host), takes back a deleted row, refuses anything outside its allowlist,
 # adds guest mitigation tokens only where the host's own state holds, and the
 # roll runs it before the agent restart.
+# shellcheck disable=SC2015,SC2016 # `a && b || fail` chains are assertions; single-quoted $ are literal patterns
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 APPLY="$ROOT/infra/scripts/apply-host-tuning.sh"
@@ -22,6 +23,8 @@ bash -n "$DEPLOY"
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 export PT_SYSCTL_DIR="$T/sysctl.d" PT_PROC_SYS="$T/proc/sys" PT_SYS_CPU="$T/cpu"
+# Hermetic: no lower sysctl.d directories and no host addresses of this machine.
+export PT_SYSCTL_LOWER_DIRS="$T/lib-sysctl.d" PT_HOST_TUNING_ADDRS=""
 ENVF="$T/host.env"
 SLOW="$T/proc/sys/net/ipv4/tcp_slow_start_after_idle"
 CONF="$T/sysctl.d/99-zz-platinum-host-tuning.conf"
@@ -29,18 +32,19 @@ H=192.0.2.10
 OTHER=198.51.100.7
 FLEET_CMDLINE='PT_GUEST_CMDLINE_EXTRA="8250.nr_uarts=1 initcall_blacklist=jent_mod_init"'
 
-# The host state us-node1 reports: Zen 2, SMT off, the host's own mitigations on.
+# A Zen 2 host the guard accepts: SMT off in firmware, IBPB always-on (the
+# fleet's spectre_v2=on), its own retbleed and SRSO mitigated (Linux 6.8 wording).
 zen2_host() {
   echo 0 > "$T/cpu/smt/active"
   echo notsupported > "$T/cpu/smt/control"
-  echo 'Mitigation: Retpolines; IBPB: conditional; STIBP: disabled; RSB filling; PBRSB-eIBRS: Not affected; BHI: Not affected' > "$T/cpu/vulnerabilities/spectre_v2"
+  echo 'Mitigation: Retpolines; IBPB: always-on; STIBP: disabled; RSB filling; PBRSB-eIBRS: Not affected; BHI: Not affected' > "$T/cpu/vulnerabilities/spectre_v2"
   echo 'Mitigation: untrained return thunk; SMT disabled' > "$T/cpu/vulnerabilities/retbleed"
-  echo 'Not affected' > "$T/cpu/vulnerabilities/spec_rstack_overflow"
+  echo 'Mitigation: SMT disabled' > "$T/cpu/vulnerabilities/spec_rstack_overflow"
 }
 # A host with the fleet profile and credentials, nothing tuned.
 reset_host() {
-  rm -rf "$T/sysctl.d" "$T/proc" "$T/cpu"
-  mkdir -p "$T/sysctl.d" "$T/proc/sys/net/ipv4" "$T/cpu/smt" "$T/cpu/vulnerabilities"
+  rm -rf "$T/sysctl.d" "$T/lib-sysctl.d" "$T/proc" "$T/cpu"
+  mkdir -p "$T/sysctl.d" "$T/lib-sysctl.d" "$T/proc/sys/net/ipv4" "$T/cpu/smt" "$T/cpu/vulnerabilities"
   echo 1 > "$SLOW"
   printf 'net.core.somaxconn = 4096\n' > "$T/sysctl.d/90-other.conf"
   zen2_host
@@ -183,8 +187,10 @@ guard_case() {  # $1=sysfs file $2=its content $3=what
   grep -qx 'PT_CH_ZERO_PUNCH=1' "$ENVF" || fail "guard ($3): the other rows did not apply"
 }
 guard_case smt/active 1 'SMT active'
-guard_case smt/control on 'SMT can be turned on'
+guard_case smt/control on 'SMT on'
+guard_case smt/control off 'plain nosmt: SMT can be switched back on at runtime'
 guard_case vulnerabilities/spectre_v2 'Mitigation: Retpolines; IBPB: disabled; STIBP: disabled; RSB filling' 'IBPB off: KVM barrier is a no-op'
+guard_case vulnerabilities/spectre_v2 'Mitigation: Retpolines; IBPB: conditional; STIBP: disabled; RSB filling' 'IBPB conditional: no barrier between processes that did not ask'
 guard_case vulnerabilities/spectre_v2 'Vulnerable' 'host spectre_v2 off'
 guard_case vulnerabilities/retbleed 'Vulnerable' 'host retbleed off'
 guard_case vulnerabilities/spec_rstack_overflow 'Vulnerable: Safe RET, no microcode' 'no IBPB-extending microcode'
@@ -217,7 +223,7 @@ for row in "PT_CAS_COMPRESS zstd" "PT_LIVE_RESIZE all" "PT_FOO 1" "CONTROL_PLANE
            "PT_CH_ZERO_PUNCH 1 extra" "PT_CH_ZERO_PUNCH"; do
   refuse "$H $row"
 done
-for ip in 023.29.127.142 300.1.1.1 node1 192.0.2 2001:DB8::1; do refuse "$ip PT_CH_ZERO_PUNCH 1"; done
+for ip in 023.29.127.142 300.1.1.1 node1 192.0.2 2001:DB8::1 2001:db8::1; do refuse "$ip PT_CH_ZERO_PUNCH 1"; done
 refuse "$H PT_CH_ZERO_PUNCH 1" "$H PT_CH_ZERO_PUNCH 0"
 refuse "$H PT_GUEST_CMDLINE_EXTRA retbleed=off" "$H PT_GUEST_CMDLINE_EXTRA retbleed=off"
 refuse "$H PT_CH_ZERO_PUNCH 1" "$OTHER PT_FOO 1"   # a bad row for another host refuses this one too
@@ -246,6 +252,83 @@ out=$(PT_HOST_TUNING_ADDRS="10.0.0.5" bash "$APPLY" pt-alias "$T/t.tsv" "$ENVF")
 cmp -s "$ENVF" "$T/after.env" && grep -q untouched <<<"$out" || fail "alias: a host it could not identify was changed: $out"
 pass "an alias roll uses the host's own address, and changes nothing when none matches"
 
+# ── a block holding a key host tuning never writes is refused, value unsaid ──
+reset_host
+tsv "$H PT_CH_ZERO_PUNCH 1"
+apply "$H" >/dev/null
+awk '$0 == "# <<< host tuning" { print "PT_S3_SECRET_KEY=rotated-secret-value" } { print }' "$ENVF" > "$T/x" && cat "$T/x" > "$ENVF"
+cp "$ENVF" "$T/hand.env"
+if apply "$H" > "$T/out" 2> "$T/err"; then fail "a block holding PT_S3_SECRET_KEY was rewritten (the key would be deleted)"; fi
+cmp -s "$ENVF" "$T/hand.env" || fail "a block holding a foreign key was touched"
+grep -q 'holds PT_S3_SECRET_KEY' "$T/err" || fail "the refusal does not name the key: $(cat "$T/err")"
+! grep -q 'rotated-secret-value' "$T/out" "$T/err" || fail "a credential's value reached the roll log"
+pass "a managed block holding a foreign key is refused untouched, and its value is never printed"
+
+# ── a tuned host rolled by another address keeps its tuning ──────────────────
+reset_host
+tsv "$H PT_CH_ZERO_PUNCH 1" "$H net.ipv4.tcp_slow_start_after_idle 0"
+apply "$H" >/dev/null
+cp "$ENVF" "$T/after.env"
+out=$(PT_HOST_TUNING_ADDRS="172.16.8.10 $H" bash "$APPLY" 172.16.8.10 "$T/t.tsv" "$ENVF")
+cmp -s "$ENVF" "$T/after.env" && [ "$(cat "$SLOW")" = 0 ] && grep -q "own address $H is in" <<<"$out" \
+  || fail "rolled by its private address, the host did not keep its public address's rows: $out"
+out=$(PT_HOST_TUNING_ADDRS="172.16.8.10" bash "$APPLY" 172.16.8.10 "$T/t.tsv" "$ENVF")
+cmp -s "$ENVF" "$T/after.env" && [ "$(cat "$SLOW")" = 0 ] && [ -e "$CONF" ] && grep -q "tuned as $H" <<<"$out" \
+  || fail "rolled by an address it cannot tie to $H, the host's tuning was stripped: $out"
+pass "a tuned host rolled by another address keeps its tuning (its own address, else untouched)"
+
+# ── no cmdline row, now or last roll: the guest cmdline is not touched ───────
+reset_host
+sed -i.bak 's/^PT_GUEST_CMDLINE_EXTRA=.*/PT_GUEST_CMDLINE_EXTRA="8250.nr_uarts=1 spectre_v2=off retbleed=off spec_rstack_overflow=microcode"/' "$ENVF"
+echo 'PT_GUEST_CMDLINE_EXTRA="retbleed=off"' >> "$ENVF"
+grep '^PT_GUEST_CMDLINE_EXTRA=' "$ENVF" > "$T/cmd.before"
+tsv "$H PT_CH_ZERO_PUNCH 1"
+apply "$H" >/dev/null
+grep '^PT_GUEST_CMDLINE_EXTRA=' "$ENVF" | cmp -s - "$T/cmd.before" || fail "a host with no cmdline row had its cmdline rewritten: $(grep CMDLINE "$ENVF")"
+pass "a named host with no cmdline row keeps its PT_GUEST_CMDLINE_EXTRA lines as they are"
+
+# A line that held only a replaced token keeps its key (the fleet gate reads it).
+reset_host
+sed -i.bak 's/^PT_GUEST_CMDLINE_EXTRA=.*/PT_GUEST_CMDLINE_EXTRA="retbleed=auto"/' "$ENVF"
+tsv "$H PT_GUEST_CMDLINE_EXTRA retbleed=off"
+apply "$H" >/dev/null
+grep -qx 'PT_GUEST_CMDLINE_EXTRA="retbleed=off"' "$ENVF" || fail "retbleed=auto not replaced: $(grep CMDLINE "$ENVF")"
+tsv "$OTHER PT_CH_ZERO_PUNCH 1"
+apply "$H" >/dev/null
+grep -qx 'PT_GUEST_CMDLINE_EXTRA=""' "$ENVF" || fail "a pre-existing line was dropped: $(grep CMDLINE "$ENVF" || echo none)"
+pass "removing the last token of a line host tuning did not add keeps the line"
+
+# ── host.env does not grow across rolls beside the CAS and live-resize blocks ─
+reset_host
+tsv "$H PT_CH_ZERO_PUNCH 1" "$H PT_TEMPLATE_EVICT_AFTER_HOURS 168"
+for i in 1 2 3; do
+  bash "$ROOT/infra/scripts/apply-host-cas-env.sh" zstd "$ENVF" >/dev/null
+  bash "$ROOT/infra/scripts/apply-host-live-resize-env.sh" off "" "" off "$ENVF" >/dev/null
+  apply "$H" >/dev/null
+  cp "$ENVF" "$T/roll$i.env"
+done
+cmp -s "$T/roll2.env" "$T/roll3.env" || fail "host.env changed between two identical rolls: $(diff "$T/roll2.env" "$T/roll3.env")"
+awk 'prev == "" && $0 == "" && NR > 1 { exit 1 } { prev = $0 }' "$ENVF" || fail "host.env carries a run of blank lines after a roll"
+pass "three full rolls leave host.env byte-stable, with no run of blank lines"
+
+# ── a deleted sysctl follows systemd's sysctl.d order across directories ─────
+reset_host
+tsv "$H net.ipv4.tcp_slow_start_after_idle 0"
+apply "$H" >/dev/null
+printf -- '-net/ipv4/tcp_slow_start_after_idle = 0\n' > "$T/lib-sysctl.d/50-vendor.conf"
+tsv "$OTHER PT_CH_ZERO_PUNCH 1"
+out=$(apply "$H")
+[ "$(cat "$SLOW")" = 0 ] && grep -q 'lib-sysctl.d/50-vendor.conf' <<<"$out" || fail "a lower sysctl.d directory's value (slash form) was ignored: $out"
+reset_host
+tsv "$H net.ipv4.tcp_slow_start_after_idle 0"
+apply "$H" >/dev/null
+printf 'net.ipv4.tcp_slow_start_after_idle = 0\n' > "$T/lib-sysctl.d/50-vendor.conf"
+printf 'net.ipv4.tcp_slow_start_after_idle = 1\n' > "$T/sysctl.d/50-vendor.conf"
+tsv "$OTHER PT_CH_ZERO_PUNCH 1"
+apply "$H" >/dev/null
+[ "$(cat "$SLOW")" = 1 ] || fail "a same-named /etc file did not mask the lower one"
+pass "a deleted sysctl returns to what systemd-sysctl would apply at boot"
+
 # ── the readers still read what the file writes ──────────────────────────────
 grep -q '"PT_CH_ZERO_PUNCH": true' "$HA/cgroup.go" || fail "cgroup.go no longer passes PT_CH_ZERO_PUNCH to Cloud Hypervisor"
 grep -q 'strconv.Atoi(os.Getenv("PT_TEMPLATE_EVICT_AFTER_HOURS"))' "$HA/reaper.go" && grep -q 'evictAfterH <= 0' "$HA/reaper.go" \
@@ -262,6 +345,7 @@ grep -Fq "host_tuning_addr='\${H##*@}'" "$DEPLOY" || fail "deploy-hosts.sh does 
 call=$(grep -n 'apply-host-tuning.sh \\"\\$host_tuning_addr\\" /opt/platinum/infra/host-tuning.tsv /etc/platinum/host.env' "$DEPLOY" | head -1 | cut -d: -f1)
 [ -n "$call" ] || fail "deploy-hosts.sh does not run apply-host-tuning.sh on the host"
 grep -Fq 'GATE FAIL: host tuning did not apply' "$DEPLOY" && grep -q 'see above)\\"; exit 40' "$DEPLOY" || fail "deploy-hosts.sh does not gate the apply"
+grep -Fq '*REFUSED*) echo \"::warning::host tuning on' "$DEPLOY" || fail "deploy-hosts.sh does not surface a refused guest token as a run warning"
 sync_line=$(grep -n '/tmp/pt-staging/ /opt/platinum/' "$DEPLOY" | head -1 | cut -d: -f1)
 pin_line=$(grep -n 'pin-cpu-performance.sh 2>&1' "$DEPLOY" | head -1 | cut -d: -f1)
 restart_line=$(grep -n 'sudo systemctl restart platinum-host-agent' "$DEPLOY" | head -1 | cut -d: -f1)

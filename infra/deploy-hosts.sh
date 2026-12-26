@@ -337,6 +337,9 @@ for H in "${HOSTS[@]}"; do
       echo \"    GATE FAIL: host tuning did not apply (infra/host-tuning.tsv, see above)\"; exit 40
     fi
     printf '%s\n' \"\$tuning_out\" | sed 's/^/    /'
+    # A refused guest token is the safe direction (guests keep their mitigations),
+    # but not what the file asked for: say so where the run summary shows it.
+    case \"\$tuning_out\" in *REFUSED*) echo \"::warning::host tuning on \$host_tuning_addr: guest cmdline tokens REFUSED by the host-state guard; its guests keep their mitigations (see the roll log)\" ;; esac
     # Install from /tmp/pt-staging/dist, NOT /opt/platinum/dist. The rsync
     # above carries --filter='protect dist' (to avoid wiping host-side dist
     # cruft), which also means /opt/platinum/dist stays at whatever was

@@ -7,9 +7,11 @@
 #   apply-host-tuning.sh <host-address> [tuning-file] [host-env]
 #   apply-host-tuning.sh --check [tuning-file]     validate the file, change nothing
 #
-# <host-address> is the address the roll reached the host at (a public IP, as
-# deploy-hosts.yml rolls). Anything else (an ssh alias from an operator's
-# config) is matched against the host's own addresses instead.
+# <host-address> is the address the roll reached the host at (a public IPv4,
+# as deploy-hosts.yml rolls). When the file does not name it (an operator's ssh
+# alias, a private address), the host's own addresses are tried. A host the
+# file no longer names is cleaned up only when it is the one the managed block
+# says was tuned; any doubt about which host this is changes nothing.
 #
 # WHY A FILE. A per-host setting was a hand edit on the box: nobody reviewed
 # it, nothing re-asserted it, a reinstall or a new host lost it, and hosts on
@@ -24,15 +26,17 @@
 #     a hand-set line of the same key elsewhere is replaced; the block is
 #     rewritten from the file on every roll, so a deleted row's key goes;
 #   - PT_GUEST_CMDLINE_EXTRA belongs to the fleet profile (host-install.sh
-#     fleet_default), so it is never replaced: every token of a family the
-#     allowlist owns (retbleed=, spectre_v2=, spectre_v2_user=) is removed and
-#     the file's tokens are added, so a deleted row takes its token away and
-#     the fleet's own tokens stay;
+#     fleet_default), so it is never replaced, and it is touched only on a host
+#     with cmdline rows now or on the last roll (the block records the tokens
+#     it added): a token of a family the file sets now is replaced by the
+#     file's, a token the block recorded and the file no longer has is removed,
+#     and every other token stays;
 #   - sysctls go to /etc/sysctl.d/99-zz-platinum-host-tuning.conf (it sorts
 #     after 99-sysctl.conf, so it wins at boot) and are set now; a deleted
-#     row's sysctl goes back to what the host's other sysctl.d files say, else
-#     the kernel default.
-# A host whose rows are all deleted is cleaned up the same way.
+#     row's sysctl goes back to what the host's other sysctl.d files set at
+#     boot, else the kernel default.
+# A host whose rows are all deleted is cleaned up the same way. Runs of blank
+# lines in a named host's host.env are collapsed to one.
 #
 # WHEN IT TAKES EFFECT. Env keys at the agent restart later in the same roll
 # (Cloud Hypervisor started after it gets PT_CH_ZERO_PUNCH; running VMs keep
@@ -41,28 +45,36 @@
 # next boot. Guest kernel tokens only at a COLD BOOT after the restart: a
 # restore keeps the kernel state its snapshot booted with, so a template must
 # be re-captured on the host before its restores carry a token. Sysctls at once.
+# A reinstall (host-install.sh rewrites host.env) drops the block; the next roll
+# writes it again.
 #
 # The allowlist below is the whole vocabulary. An unknown key, a value outside
 # its range, a non-canonical address, a duplicate or a stray field refuses the
 # WHOLE file before anything is written, on every host: a typo cannot
-# half-apply, and CI runs --check on the committed file.
+# half-apply, and CI runs --check on the committed file. A managed block that is
+# broken, or holds a key this script never writes, is refused the same way
+# (and that key's value is never printed: host.env carries credentials).
 #
 # GUEST MITIGATION TOKENS. retbleed=off, spectre_v2=off and spectre_v2_user=off
 # drop a defence the guest kernel keeps against its own processes. A guest is
 # kept apart from other guests and from the host by the HOST's state, so the
 # tokens are added only where that state is read back, on every roll, as:
-#   - SMT off: smt/active 0 and smt/control off, forceoff or notsupported (no
-#     sibling thread runs another guest at the same time);
-#   - the host's spectre_v2 says "IBPB: conditional" or "IBPB: always-on":
-#     X86_FEATURE_USE_IBPB is set, without which KVM's barrier when a CPU loads
-#     another vCPU (svm_vcpu_load, Linux 6.8) writes nothing;
+#   - SMT off for good: smt/active 0 and smt/control forceoff or notsupported
+#     (no sibling thread runs another guest at the same time, and none can be
+#     switched on at runtime: plain nosmt reads "off" and can);
+#   - the host's spectre_v2 says "IBPB: always-on" (spectre_v2=on, the fleet's
+#     01-bootstrap.sh line): a barrier on every switch between processes, so
+#     between two VMs' hypervisor processes whatever KVM's own per-vCPU barrier
+#     (svm_vcpu_load, Linux 6.8) tracks, and after any host process ran.
+#     "conditional" barriers only processes that asked for it;
 #   - its spectre_v2, retbleed and spec_rstack_overflow are mitigated or not
-#     affected, never Vulnerable (the host keeps all its own mitigations, and
-#     on Zen 1/2 a non-Vulnerable SRSO means the IBPB-extending microcode).
-# Otherwise the tokens are left out (guests keep their kernel's defaults), the
-# roll prints REFUSED and why, and every other row still applies.
-# spec_rstack_overflow= is NOT in the allowlist: the control plane chooses it
-# per org and per sandbox (host-agent guest_srso.go).
+#     affected, never Vulnerable (the host keeps all its own mitigations).
+# The guard runs at the roll, not at each boot: a host whose state changes
+# between rolls keeps the token until its next roll takes it back.
+# Otherwise the tokens are left out (taken back if an earlier roll added them,
+# so guests keep their kernel's defaults), the roll prints REFUSED and why, and
+# every other row still applies. spec_rstack_overflow= is NOT in the allowlist:
+# the control plane chooses it per org and per sandbox (host-agent guest_srso.go).
 set -euo pipefail
 
 die() { echo "apply-host-tuning: $*" >&2; exit 1; }
@@ -72,8 +84,14 @@ SYSCTL_DIR=${PT_SYSCTL_DIR:-/etc/sysctl.d}
 PROC_SYS=${PT_PROC_SYS:-/proc/sys}
 SYS_CPU=${PT_SYS_CPU:-/sys/devices/system/cpu}
 SYSCTL_CONF="$SYSCTL_DIR/99-zz-platinum-host-tuning.conf"
+# Where systemd-sysctl also reads sysctl.d files (a same-named file in an
+# earlier directory masks a later one); read only to restore a deleted row.
+SYSCTL_LOWER_DIRS=${PT_SYSCTL_LOWER_DIRS-/run/sysctl.d /usr/local/lib/sysctl.d /usr/lib/sysctl.d}
 BEGIN_MARK='# >>> host tuning: infra/host-tuning.tsv via infra/scripts/apply-host-tuning.sh (edit that file, not these lines)'
 END_MARK='# <<< host tuning'
+HOST_MARK='# host '
+TOKENS_MARK='# and in PT_GUEST_CMDLINE_EXTRA: '
+ADDED_MARK='# PT_GUEST_CMDLINE_EXTRA line added by host tuning'
 DEFAULT_FILE="$(cd "$(dirname "$0")/.." && pwd)/host-tuning.tsv"
 
 # ── the allowlist ────────────────────────────────────────────────────────────
@@ -94,9 +112,8 @@ env_value_ok() {  # $1=key $2=value
   esac
 }
 # Guest kernel command line tokens, one per row, all of them guest mitigations
-# switched off (see GUEST MITIGATION TOKENS above). The families are what a
-# tuned host's PT_GUEST_CMDLINE_EXTRA loses before the file's tokens are added.
-CMDLINE_FAMILIES="retbleed spectre_v2 spectre_v2_user"
+# switched off (see GUEST MITIGATION TOKENS above). Their family is the part
+# before '=': one token per family per host.
 cmdline_token_ok() {
   case "$1" in retbleed=off|spectre_v2=off|spectre_v2_user=off) return 0 ;; esac
   return 1
@@ -111,15 +128,13 @@ sysctl_default() {
   case "$1" in net.ipv4.tcp_slow_start_after_idle) echo 1 ;; esac
 }
 
-# A canonical IPv4 (no leading zeros: the roll's address is compared as a
-# string, so 023.29.127.142 would silently match nothing) or a lower-case IPv6.
+# A canonical IPv4: no leading zeros, because the roll's address is compared as
+# a string and 023.29.127.142 would silently match nothing. (IPv6 has several
+# spellings of one address; the fleet is rolled by IPv4.)
 valid_ip() {
   local o
-  if [[ "$1" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]]; then
-    for o in "${BASH_REMATCH[@]:1}"; do [ "$o" -le 255 ] || return 1; done
-    return 0
-  fi
-  [[ "$1" == *:* && "$1" =~ ^[0-9a-f:]+$ ]]
+  [[ "$1" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
+  for o in "${BASH_REMATCH[@]:1}"; do [ "$o" -le 255 ] || return 1; done
 }
 
 # ── parse + validate the whole file ─────────────────────────────────────────
@@ -138,7 +153,7 @@ parse_file() {
     [ "$#" -eq 0 ] && continue
     if [ "$#" -ne 3 ]; then errs+="  line $n: want <host-ip> <KEY> <value>, got $# fields: $raw"$'\n'; continue; fi
     ip=$1 key=$2 value=$3 why=""
-    valid_ip "$ip" || why="'$ip' is not a canonical IPv4 or lower-case IPv6 address"
+    valid_ip "$ip" || why="'$ip' is not a canonical IPv4 address"
     if [ -z "$why" ]; then
       if env_key "$key"; then
         env_value_ok "$key" "$value" || why="$key does not take '$value'"
@@ -177,34 +192,7 @@ FILE=${2:-$DEFAULT_FILE}
 TARGET=${3:-/etc/platinum/host.env}
 parse_file "$FILE"
 
-# ── which host this is ──────────────────────────────────────────────────────
-HOST=""
-if valid_ip "$ADDR"; then
-  HOST=$ADDR
-else
-  own=${PT_HOST_TUNING_ADDRS:-$(hostname -I 2>/dev/null || true)}
-  matches=""
-  for a in $own; do
-    printf '%s' "$ROWS" | cut -f1 | grep -qxF -- "$a" && matches+="$a "
-  done
-  set -f
-  # shellcheck disable=SC2086
-  set -- $matches
-  set +f
-  [ "$#" -le 1 ] || die "'$ADDR' is not an address and this host has several the file names ($matches): roll it by its public IP"
-  HOST=${1:-}
-  if [ -z "$HOST" ]; then
-    # Not knowing which host this is is never a reason to change it: a host
-    # tuned when it was rolled by IP keeps its tuning through an alias roll.
-    say "'$ADDR' is not an address and none of this host's own addresses is in $(basename "$FILE"): untouched (roll it by its public IP)"
-    exit 0
-  fi
-  say "'$ADDR' is not an address; this host's own address $HOST is in the file"
-fi
-
 [ -f "$TARGET" ] && [ ! -L "$TARGET" ] || die "target must be a regular, non-symlink file"
-
-host_rows=$(printf '%s' "$ROWS" | awk -F'\t' -v h="$HOST" '$1 == h')
 
 # The managed block must be whole: a begin with no end would make the rewrite
 # below drop every line after it, credentials included.
@@ -216,12 +204,54 @@ fi
 if [ "$begins" -eq 1 ] && ! awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0 == b { s = NR } $0 == e { f = NR } END { exit !(s < f) }' "$TARGET"; then
   die "$TARGET has its host-tuning end marker before its begin marker; fix it by hand (nothing was changed)"
 fi
+block_lines() { awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0 == b { i = 1; next } $0 == e { i = 0; next } i' "$TARGET"; }
+old_block=$(block_lines | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' || true)
+# The block is rewritten from the file, and dropped when the host's rows go: a
+# key in it that this script never writes would be deleted with it. Stop, and
+# name only the key: its value may be a credential.
+while IFS='=' read -r k _; do
+  [ -n "$k" ] || continue
+  env_key "$k" || die "the host-tuning block in $TARGET holds $k, which host tuning never writes; move that line out of the block by hand (nothing was changed)"
+done <<<"$old_block"
+recorded=$(block_lines | sed -n "s/^$HOST_MARK//p" | head -1)
+if [ -z "$recorded" ] && [ -f "$SYSCTL_CONF" ]; then recorded=$(sed -n "s/^$HOST_MARK//p" "$SYSCTL_CONF" | head -1); fi
 
-if [ -z "$host_rows" ] && [ "$begins" -eq 0 ] && [ ! -e "$SYSCTL_CONF" ]; then
-  say "$HOST is not in $(basename "$FILE") and was never tuned: untouched"
-  exit 0
+# ── which host this is ──────────────────────────────────────────────────────
+in_file() { printf '%s' "$ROWS" | cut -f1 | grep -qxF -- "$1"; }
+own=${PT_HOST_TUNING_ADDRS-$(hostname -I 2>/dev/null || true)}
+HOST=""
+if valid_ip "$ADDR" && in_file "$ADDR"; then
+  HOST=$ADDR
+else
+  matches=""
+  for a in $own; do
+    if in_file "$a"; then case " $matches " in *" $a "*) ;; *) matches+="$a " ;; esac; fi
+  done
+  set -f
+  # shellcheck disable=SC2086
+  set -- $matches
+  set +f
+  [ "$#" -le 1 ] || die "rolled as '$ADDR', and this host has several addresses the file names ($matches): roll it by its public IP"
+  if [ "$#" -eq 1 ]; then
+    HOST=$1
+    say "rolled as '$ADDR'; this host's own address $HOST is in $(basename "$FILE")"
+  fi
 fi
-
+if [ -z "$HOST" ]; then
+  # Not named. Clean up only the host the block (or the sysctl file) says was
+  # tuned, and only when this roll reached that host: a tuned host rolled by
+  # another address keeps its tuning.
+  if [ -z "$recorded" ]; then
+    say "$ADDR is not in $(basename "$FILE") and was never tuned: untouched"
+    exit 0
+  fi
+  if [ "$recorded" != "$ADDR" ] && case " $own " in *" $recorded "*) false ;; *) true ;; esac; then
+    say "this host was tuned as $recorded but rolled as '$ADDR', and none of its own addresses is $recorded: untouched (roll it by $recorded)"
+    exit 0
+  fi
+  HOST=$recorded
+fi
+host_rows=$(printf '%s' "$ROWS" | awk -F'\t' -v h="$HOST" '$1 == h')
 say "$HOST: $(printf '%s' "$host_rows" | grep -c . || true) rows in $(basename "$FILE")"
 changed=0 unchanged=0 removed=0
 
@@ -242,10 +272,10 @@ mitigation_guard() {
   rb=$(read_sys vulnerabilities/retbleed)
   srso=$(read_sys vulnerabilities/spec_rstack_overflow)
   [ "$active" = 0 ] || { guard_reason="SMT is active (smt/active='${active:-unreadable}')"; return 1; }
-  case "$control" in off|forceoff|notsupported) ;; *) guard_reason="SMT control is '${control:-unreadable}'"; return 1 ;; esac
+  case "$control" in forceoff|notsupported) ;; *) guard_reason="SMT control is '${control:-unreadable}' (want forceoff or notsupported: SMT that cannot come back at runtime)"; return 1 ;; esac
   case "$v2" in ''|Vulnerable*) guard_reason="host spectre_v2 is '${v2:-unreadable}'"; return 1 ;; esac
-  case "$v2" in *"IBPB: conditional"*|*"IBPB: always-on"*) ;;
-    *) guard_reason="host IBPB is not on (spectre_v2 '$v2'): KVM's barrier between vCPUs would write nothing"; return 1 ;;
+  case "$v2" in *"IBPB: always-on"*) ;;
+    *) guard_reason="host IBPB is not always-on (spectre_v2 '$v2'; boot the host with spectre_v2=on)"; return 1 ;;
   esac
   case "$rb" in ''|Vulnerable*) guard_reason="host retbleed is '${rb:-unreadable}'"; return 1 ;; esac
   case "$srso" in ''|Vulnerable*) guard_reason="host spec_rstack_overflow is '${srso:-unreadable}'"; return 1 ;; esac
@@ -260,32 +290,42 @@ fi
 last_value() {  # $1=key → its last value in $TARGET (systemd's, the last line wins), or nothing
   sed -n "s/^$1=//p" "$TARGET" | tail -1
 }
-old_block=$(awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0 == b { i = 1; next } $0 == e { i = 0; next } i && /^[A-Z_][A-Z0-9_]*=/' "$TARGET")
 
-# PT_GUEST_CMDLINE_EXTRA: the last line outside the block (the one systemd uses)
-# loses the allowlist's families and gains the file's tokens.
+# PT_GUEST_CMDLINE_EXTRA: only with cmdline rows now or recorded from the last
+# roll. The last line outside the block (the one systemd uses) loses the tokens
+# the block recorded and every token of a family the file sets now, then gains
+# the file's tokens; every other token stays.
+before_tokens=$(block_lines | sed -n "s/^$TOKENS_MARK//p" | head -1)
+added_before=0
+block_lines | grep -qxF -- "$ADDED_MARK" && added_before=1
 cmd_last=$(awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0 == b { i = 1; next } $0 == e { i = 0; next } !i && /^PT_GUEST_CMDLINE_EXTRA=/ { n = NR } END { print n + 0 }' "$TARGET")
 cmd_count=$(grep -c '^PT_GUEST_CMDLINE_EXTRA=' "$TARGET" || true)
 old_cmd=$(last_value PT_GUEST_CMDLINE_EXTRA)
-old_cmd_unq=$old_cmd
-case "$old_cmd_unq" in \"*\") old_cmd_unq=${old_cmd_unq#\"}; old_cmd_unq=${old_cmd_unq%\"} ;; \'*\') old_cmd_unq=${old_cmd_unq#\'}; old_cmd_unq=${old_cmd_unq%\'} ;; esac
-new_tokens=""
-set -f
-for t in $old_cmd_unq; do
-  fam=${t%%=*}
-  case " $CMDLINE_FAMILIES " in *" $fam "*) continue ;; esac
-  new_tokens+="$t "
-done
-for t in $want_tokens; do
-  case " $new_tokens " in *" $t "*) ;; *) new_tokens+="$t " ;; esac
-done
-set +f
-new_tokens=${new_tokens% }
-# shellcheck disable=SC2086 # splitting the old value into its tokens is the point
-old_tokens=$(set -f; printf '%s ' $old_cmd_unq); old_tokens=${old_tokens% }
-cmd_mode=keep cmd_line=""
-if [ "$new_tokens" != "$old_tokens" ] || [ "$cmd_count" -gt 1 ]; then
-  if [ -n "$new_tokens" ]; then cmd_mode="set"; cmd_line="PT_GUEST_CMDLINE_EXTRA=\"$new_tokens\""; else cmd_mode="drop"; fi
+cmd_mode=keep cmd_line="" added_now=0
+if [ -n "$want_tokens" ] || [ -n "$before_tokens" ]; then
+  old_cmd_unq=$old_cmd
+  case "$old_cmd_unq" in \"*\") old_cmd_unq=${old_cmd_unq#\"}; old_cmd_unq=${old_cmd_unq%\"} ;; \'*\') old_cmd_unq=${old_cmd_unq#\'}; old_cmd_unq=${old_cmd_unq%\'} ;; esac
+  want_fams=""
+  for t in $want_tokens; do want_fams+="${t%%=*} "; done
+  new_tokens="" old_tokens=""
+  set -f
+  for t in $old_cmd_unq; do
+    old_tokens+="$t "
+    case " $before_tokens " in *" $t "*) continue ;; esac
+    case " $want_fams " in *" ${t%%=*} "*) continue ;; esac
+    new_tokens+="$t "
+  done
+  for t in $want_tokens; do
+    case " $new_tokens " in *" $t "*) ;; *) new_tokens+="$t " ;; esac
+  done
+  set +f
+  new_tokens=${new_tokens% } old_tokens=${old_tokens% }
+  if [ -n "$want_tokens" ] && { [ "$cmd_count" -eq 0 ] || [ "$added_before" = 1 ]; }; then added_now=1; fi
+  if [ "$new_tokens" != "$old_tokens" ] || [ "$cmd_count" -gt 1 ]; then
+    if [ -n "$new_tokens" ]; then cmd_mode="set"; cmd_line="PT_GUEST_CMDLINE_EXTRA=\"$new_tokens\""
+    elif [ "$added_before" = 1 ] || [ "$cmd_count" -eq 0 ]; then cmd_mode="drop"
+    else cmd_mode="set"; cmd_line='PT_GUEST_CMDLINE_EXTRA=""'; fi
+  fi
 fi
 
 target_dir="$(dirname "$TARGET")"
@@ -293,25 +333,29 @@ tmp="$(mktemp "$target_dir/.host.env.tuning.XXXXXX")"
 cleanup() { rm -f "$tmp" "${sysctl_tmp:-}"; }
 trap cleanup EXIT
 umask 077
-awk -v b="$BEGIN_MARK" -v e="$END_MARK" -v keys="$want_keys " \
-    -v mode="$cmd_mode" -v line="$cmd_line" -v last="$cmd_last" '
-  function emit(l) { while (blanks > 0) { print ""; blanks-- }; print l }
+# The cmdline line goes through the environment, not -v, which would read its
+# backslashes as escapes.
+PT_TUNING_CMD_LINE="$cmd_line" awk -v b="$BEGIN_MARK" -v e="$END_MARK" -v keys="$want_keys " \
+    -v mode="$cmd_mode" -v last="$cmd_last" '
+  function emit(l) { if (blanks > 0) print ""; blanks = 0; print l }
   $0 == b { inblock = 1; next }
   inblock { if ($0 == e) inblock = 0; next }
   /^[A-Za-z_][A-Za-z0-9_]*=/ { k = $0; sub(/=.*/, "", k); if (index(keys, " " k " ")) next }
-  /^PT_GUEST_CMDLINE_EXTRA=/ && mode != "keep" { if (mode == "set" && NR == last) emit(line); next }
+  /^PT_GUEST_CMDLINE_EXTRA=/ && mode != "keep" { if (mode == "set" && NR == last) emit(ENVIRON["PT_TUNING_CMD_LINE"]); next }
   /^[[:space:]]*$/ { blanks++; next }
   { emit($0) }
-  END { if (mode == "set" && last == 0) emit(line) }
+  END { if (mode == "set" && last == 0) emit(ENVIRON["PT_TUNING_CMD_LINE"]) }
 ' "$TARGET" > "$tmp"
 # The block is written whenever the file names this host, even with no env key
-# in it: it is how a later roll knows the host was tuned and takes a deleted
-# row's token or sysctl back off it.
+# in it: it records which host was tuned and the tokens it added, so a later
+# roll takes a deleted row's key, token or sysctl back off the right host.
 if [ -n "$host_rows" ]; then
   {
     echo; echo "$BEGIN_MARK"
+    echo "$HOST_MARK$HOST"
     [ -z "$want_env" ] || printf '%s\n' "$want_env"
-    [ -z "$want_tokens" ] || echo "# and in PT_GUEST_CMDLINE_EXTRA: $want_tokens"
+    [ -z "$want_tokens" ] || echo "$TOKENS_MARK$want_tokens"
+    [ "$added_now" = 0 ] || echo "$ADDED_MARK"
     echo "$END_MARK"
   } >> "$tmp"
 fi
@@ -338,8 +382,11 @@ if [ "$cmd_mode" = keep ]; then
   [ -z "$want_tokens" ] || { unchanged=$((unchanged + 1)); say "PT_GUEST_CMDLINE_EXTRA carries '$want_tokens' already"; }
 else
   changed=$((changed + 1))
-  say "PT_GUEST_CMDLINE_EXTRA: ${old_cmd:-unset} -> ${cmd_line#PT_GUEST_CMDLINE_EXTRA=}${cmd_line:+ }(guests cold-booted after the agent restart; restores keep the kernel state their snapshot booted with)"
-  [ "$cmd_mode" = drop ] && say "PT_GUEST_CMDLINE_EXTRA removed: no token left"
+  if [ "$cmd_mode" = drop ]; then
+    say "PT_GUEST_CMDLINE_EXTRA: ${old_cmd:-unset} -> removed (host tuning had added the line; no token left)"
+  else
+    say "PT_GUEST_CMDLINE_EXTRA: ${old_cmd:-unset} -> ${cmd_line#PT_GUEST_CMDLINE_EXTRA=} (guests cold-booted after the agent restart; restores keep the kernel state their snapshot booted with)"
+  fi
 fi
 
 if ! cmp -s "$tmp" "$TARGET"; then
@@ -368,12 +415,35 @@ sysctl_set() {  # $1=name $2=value: now, read back
   [ "$(tr -d '\n' < "$p")" = "$2" ] || printf '%s\n' "$2" > "$p" || die "$1: could not write $2"
   [ "$(tr -d '\n' < "$p")" = "$2" ] || die "$1 reads $(tr -d '\n' < "$p") after writing $2"
 }
+# What the host's other sysctl.d files set for $1 at boot: "value<TAB>file", or
+# nothing. As systemd-sysctl: a file name in an earlier directory masks the same
+# name in a later one, the files apply in name order, the last assignment wins;
+# a key may be written with dots or slashes, and with a leading '-'.
+sysctl_boot_value() {
+  local d f b seen=$'\n' list="" re
+  re="^[[:space:]]*-\\?$(printf '%s' "$1" | sed 's/\./[.\/]/g')[[:space:]]*=[[:space:]]*\\([^[:space:]]*\\).*"
+  # shellcheck disable=SC2086 # the lower directories are a space-separated list
+  for d in "$SYSCTL_DIR" $SYSCTL_LOWER_DIRS; do
+    for f in "$d"/*.conf; do
+      [ -f "$f" ] || continue
+      b=${f##*/}
+      [ "$f" != "$SYSCTL_CONF" ] || continue
+      case "$seen" in *$'\n'"$b"$'\n'*) continue ;; esac
+      seen+="$b"$'\n'
+      list+="$b"$'\t'"$f"$'\n'
+    done
+  done
+  printf '%s' "$list" | LC_ALL=C sort -t$'\t' -k1,1 | cut -f2 | while IFS= read -r f; do
+    sed -n "s/$re/\\1/p" "$f" | tail -1 | sed "s|\$|	$f|"
+  done | tail -1
+}
 old_sysctl=""
 [ ! -f "$SYSCTL_CONF" ] || old_sysctl=$(sed -n 's/^[[:space:]]*\([a-z0-9_.]*\)[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1=\2/p' "$SYSCTL_CONF")
 if [ -n "$want_sysctl" ]; then
   sysctl_tmp=$(mktemp "$SYSCTL_DIR/.host-tuning.XXXXXX")
   {
     echo "# Managed by infra/scripts/apply-host-tuning.sh from infra/host-tuning.tsv (the canonical host roll); edit that file."
+    echo "$HOST_MARK$HOST"
     printf '%s\n' "$want_sysctl" | sed 's/=/ = /'
   } > "$sysctl_tmp"
   chmod 0644 "$sysctl_tmp"
@@ -391,15 +461,9 @@ done <<<"$want_sysctl"
 while IFS='=' read -r k v; do
   [ -n "$k" ] || continue
   case $'\n'"$want_sysctl"$'\n' in *$'\n'"$k="*) continue ;; esac
-  # What the host's other sysctl.d files set at boot (the last file in name
-  # order wins, as systemd-sysctl applies them), else the kernel default.
-  back="" from="the kernel default"
-  for f in "$SYSCTL_DIR"/*.conf; do
-    [ -f "$f" ] && [ "$f" != "$SYSCTL_CONF" ] || continue
-    x=$(sed -n "s/^[[:space:]]*${k//./\\.}[[:space:]]*=[[:space:]]*\\([^[:space:]]*\\).*/\\1/p" "$f" | tail -1)
-    [ -z "$x" ] || { back=$x; from=$f; }
-  done
-  [ -n "$back" ] || back=$(sysctl_default "$k")
+  boot=$(sysctl_boot_value "$k")
+  if [ -n "$boot" ]; then back=${boot%%$'\t'*} from=${boot#*$'\t'}
+  else back=$(sysctl_default "$k") from="the kernel default"; fi
   sysctl_set "$k" "$back"
   removed=$((removed + 1))
   say "$k removed (was $v; no longer in $(basename "$FILE")): back to $back, $from"
