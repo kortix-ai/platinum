@@ -222,15 +222,18 @@ block_lines() { awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0 == b { i = 1; next }
 # The block is rewritten from the file, and dropped when the host's rows go:
 # any line in it this script did not write (a credential pasted there, an
 # indented assignment systemd still reads) would be deleted with it. Stop, and
-# never print such a line: its value may be a credential.
+# print no part of such a line, only where it is: it may be a credential.
 n=0
 while IFS= read -r l; do
   n=$((n + 1))
   case "$l" in
     "$HOST_MARK"*) valid_ip "${l#"$HOST_MARK"}" && continue ;;
-    "$TOKENS_MARK"*|"$ADDED_MARK") continue ;;
-    [A-Z]*=*) env_key "${l%%=*}" && continue
-      die "the host-tuning block in $TARGET holds ${l%%=*}, which host tuning never writes; move that line out of the block by hand (nothing was changed)" ;;
+    "$ADDED_MARK") continue ;;
+    "$TOKENS_MARK"*)
+      ok=1
+      for t in ${l#"$TOKENS_MARK"}; do cmdline_token_ok "$t" || ok=0; done
+      [ "$ok" = 0 ] || continue ;;
+    [A-Z]*=*) env_key "${l%%=*}" && continue ;;
   esac
   die "line $n of the host-tuning block in $TARGET is not one host tuning writes; move it out of the block by hand (nothing was changed)"
 done < <(block_lines)
