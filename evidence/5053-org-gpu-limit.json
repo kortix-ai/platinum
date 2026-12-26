@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "org-gpu-limit",
   "pr": 5053,
-  "commit": "7da03889e2b2e553d4ded19aa86f41eae8e923aa",
+  "commit": "9aaaf773837fde02e1abbf7faca52054371f1414",
   "claim": "Every organization has a GPU limit, maxTotalGpus, that is never empty and never 0, and GET /v1/auth/orgs/quota shows it beside the GPUs in use. Nothing refuses on it in this change.",
   "metrics": [
     {
@@ -19,10 +19,10 @@
     {
       "id": "verify/giga/checks_gpu_limits.py::gpu.org_limit_shown",
       "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check gpu.org_limit_shown (a local API server, no host agent; run 20261226T225940-056d89)",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check gpu.org_limit_shown (a local API server, no host agent; run 20261226T235659-14a5fe)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "Same check against the server at 6e4008122: quota -> HTTP 200, pool.gpus is None (run 20261226T225939-7f3fce)."
+      "without_change": "Same check against the server at 6e4008122: quota -> HTTP 200, pool.gpus is None (run 20261226T235658-099c6d)."
     },
     {
       "id": "apps/api/src/spawnLockSkip.test.ts",
@@ -38,7 +38,7 @@
       "command": "cd apps/api && bun test src/orgPool.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "At 6e4008122, 1 of 8 fails: the share of the region has no GPU ceiling."
+      "without_change": "With the share of the region applied to GPUs, as at 69be28a86, 1 of 8 fails: two hosts of one GPU each and a limit of 2 give 1."
     },
     {
       "id": "apps/api/src/api/auth.quota-capability.int.test.ts",
@@ -52,7 +52,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "7da03889e2b2e553d4ded19aa86f41eae8e923aa",
+      "commit": "9aaaf773837fde02e1abbf7faca52054371f1414",
       "result": "pass",
       "detail": "gpu.org_limit_shown passed on a local API server of this commit's code and failed on its base's.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check gpu.org_limit_shown"
