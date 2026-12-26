@@ -122,8 +122,12 @@ func TestHeldSurvivorUsesExistingDiagnosticAlert(t *testing.T) {
 	if got := wedgedSandboxIDs(); !reflect.DeepEqual(got, []string{"sbx_test"}) {
 		t.Fatalf("heartbeat lost the survivor: %v", got)
 	}
+	holdGuestIPForSurvivingCH("sbx_test", "10.42.1.9", []int{4242}, "force-kill")
+	if len(tr.events) != 1 || tr.events[0].Tags["where"] != "ch-survived-sigkill" {
+		t.Fatalf("force-kill must keep its direct exception: %+v", tr.events)
+	}
 	chStuckAlert(chStuckExit{SandboxID: "sbx_test", PID: 4242, Wchan: "io_wq_put_and_exit", ThreadsInD: 2})
-	if len(tr.events) != 1 || tr.events[0].Tags["where"] != "ch.stuck_exit" {
+	if len(tr.events) != 2 || tr.events[1].Tags["where"] != "ch.stuck_exit" {
 		t.Fatalf("diagnostic alert must remain enabled: %+v", tr.events)
 	}
 }
