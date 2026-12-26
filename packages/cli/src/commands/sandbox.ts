@@ -369,10 +369,14 @@ export async function createRetryingBuild(ctx: Ctx, body: Record<string, unknown
   if (!body.image) return ctx.client.post('/v1/sandboxes', body, query);
   const headers = { 'idempotency-key': `cli-${randomUUID()}` };
   const until = Date.now() + 15 * 60_000;
+  // A build in progress is waited out; a lost answer (502, 504, no connection) is tried again a few times only:
+  // the same refusal every time is not a build.
+  let lost = 0;
   for (;;) {
     try { return await ctx.client.request('POST', '/v1/sandboxes', { body, query, headers }); }
     catch (e) {
-      const later = e instanceof ApiError && (e.code === 'image_build_pending' || e.status === 502 || e.status === 504 || e.status === 0);
+      const building = e instanceof ApiError && e.code === 'image_build_pending';
+      const later = building || (e instanceof ApiError && (e.status === 502 || e.status === 504 || e.status === 0) && ++lost <= 4);
       if (!later || Date.now() > until) throw e;
       await pause(Math.max(1, Number(((e as ApiError).body as any)?.retry_after) || 5) * 1000);
     }

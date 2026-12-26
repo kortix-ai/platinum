@@ -87,6 +87,8 @@ export async function deploy(plan: DeployPlan, keys: Record<string, string>, api
     let body: Record<string, unknown> = { ...plan.sandbox, name, ...(attach.length ? { secrets: attach } : {}) };
     let residential: Started['residential'] = plan.residential_proxy ? 'on' : 'none';
     let r: { status: number; body: any };
+    // A build in progress is waited out; a lost answer (502, 504) is tried again a few times only.
+    let lost = 0;
     for (;;) {
       r = await api('POST', '/v1/sandboxes?wait_for_state=running&wait_timeout_ms=60000', body, { 'Idempotency-Key': key });
       if (r.status >= 400 && RESIDENTIAL_UNAVAILABLE.has(r.body?.code) && body.network) {
@@ -95,7 +97,7 @@ export async function deploy(plan: DeployPlan, keys: Record<string, string>, api
         continue;
       }
       const building = r.status === 503 && (r.body?.code === 'image_build_pending' || r.body?.retryable === true);
-      if ((building || r.status === 502 || r.status === 504) && Date.now() < until) { await pause(Math.max(1, Number(r.body?.retry_after) || 5) * 1000); continue; }
+      if ((building || ((r.status === 502 || r.status === 504) && ++lost <= 4)) && Date.now() < until) { await pause(Math.max(1, Number(r.body?.retry_after) || 5) * 1000); continue; }
       break;
     }
     if (r.status >= 300) throw new DeployError(say(r.body, r.status), r.body?.code ?? 'create_refused');

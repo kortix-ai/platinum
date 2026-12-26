@@ -131,10 +131,12 @@ export const deployCommand = defineCommand({
       if (ctx.noInput || !process.stdin.isTTY) throw new CliError('nothing was started: deploying costs money, so it needs a yes', 'pass --yes');
       if (!(await confirm('Deploy it?'))) throw new CliError('cancelled: nothing was started');
     }
-    const sp = spinner('storing your keys as secrets');
+    // A terminal gets a spinner; anything else (an agent, CI) a line per step, so a long first build shows where it is.
+    const tty = !!process.stderr.isTTY && !process.env.NO_COLOR;
+    const sp = tty ? spinner('storing your keys as secrets') : null;
     let started: Started;
-    try { started = await startPlan(ctx, plan, keys, { say: (s) => sp.update(s) }); }
-    finally { sp.stop(); }
+    try { started = await startPlan(ctx, plan, keys, { say: (s) => (sp ? sp.update(s) : note(ctx, `${s}…`)) }); }
+    finally { sp?.stop(); }
     if (started.residential === 'skipped') note(ctx, paint.yellow('!') + ' started without the residential IP, which needs bought credit. Turn it on later with `pt sandbox network ' + started.id + ' --residential-proxy on`');
     if (ctx.output !== 'table') return render({ ...started, repo: plan.repo, commit: plan.commit }, ctx.output);
     note(ctx, `${paint.green('✓')} ${termSafe(plan.repo)} is running as ${started.name} (${started.id})${plan.sleep_after_minutes ? `; it sleeps after ${plan.sleep_after_minutes} idle minutes and the link wakes it` : ''}`);

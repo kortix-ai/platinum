@@ -20,7 +20,7 @@ const PLAN = {
 
 type Seen = { method: string; path: string; query: string; body: any; idem: string | null };
 let seen: Seen[] = [];
-let script: { pending: number; residentialRefused: boolean; createFails: boolean } = { pending: 0, residentialRefused: false, createFails: false };
+let script: { pending: number; residentialRefused: boolean; createFails: boolean; bare502?: boolean } = { pending: 0, residentialRefused: false, createFails: false };
 let server: ReturnType<typeof Bun.serve>;
 let apiUrl = '';
 
@@ -36,6 +36,7 @@ beforeAll(() => {
       if (u.pathname.startsWith('/v1/secrets/') && req.method === 'DELETE') return Response.json({ deleted: true });
       if (u.pathname === '/v1/sandboxes' && req.method === 'POST') {
         if (script.residentialRefused && body.network) return Response.json({ error: 'buy credits', code: 'residential_proxy_requires_payment' }, { status: 402 });
+        if (script.bare502) return new Response('error code: 502', { status: 502 });
         if (script.pending-- > 0) return Response.json({ error: 'building', code: 'image_build_pending', retryable: true, retry_after: 0 }, { status: 503 });
         if (script.createFails) return Response.json({ error: 'insufficient credits', code: 'insufficient_credits' }, { status: 402 });
         return Response.json({ id: 'sbx_1', state: 'running', ...(body.expose ? { exposed: body.expose.map((e: any) => ({ port: e.port, url: `https://${e.port}-sbx.example/?t=x`, public: false })) } : {}) }, { status: 201 });
@@ -120,6 +121,15 @@ describe('pt deploy', () => {
     expect(new Set(creates.map((c) => c.idem)).size).toBe(1);
     expect(creates[0].idem).toMatch(/^cli-/);
   });
+
+  test('the same 502 every time is given up after a few tries; each step is a line without a terminal', async () => {
+    reset({ bare502: true });
+    const r = await pt(['deploy', 'kubet/kap', '--key', 'OPENAI_API_KEY', '--yes'], { OPENAI_API_KEY: 'sk-test' });
+    expect(r.code).not.toBe(0);
+    expect(sent('POST', '/v1/sandboxes').length).toBe(5);
+    expect(r.err).toContain('preparing the image');
+    expect(sent('DELETE', '/v1/secrets/sec_2').length).toBe(1);
+  }, 60_000);
 
   test('no bought credit: it starts without the residential IP and says so', async () => {
     reset({ residentialRefused: true });

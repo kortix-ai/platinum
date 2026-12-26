@@ -54,7 +54,9 @@ export default function DeployClient({ plan, here }: { plan: DeployPlan; here: s
       const d = e instanceof DeployError ? e : null;
       setView({
         kind: 'failed', email, sandboxId: d?.sandboxId,
-        error: d?.code === 'insufficient_credits' ? 'Your account has no credit left. Add credit in the dashboard, then deploy again.' : (e as Error).message,
+        error: d?.code === 'insufficient_credits' ? 'Your account has no credit. Verify your email in the dashboard for free credit, or add credit, then deploy again.'
+          : d?.code === 'org_template_quota_exceeded' ? 'Your organization has as many templates as it may keep. Delete one in the dashboard, then deploy again.'
+          : (e as Error).message,
       });
     }
   };

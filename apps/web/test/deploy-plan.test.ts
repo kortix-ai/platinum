@@ -73,6 +73,13 @@ test('a build in progress and a lost answer are retried with the same Idempotenc
   assert.equal(new Set(creates.map((c) => c.headers?.['Idempotency-Key'])).size, 1);
 });
 
+test('the same 502 every time is given up after a few tries, not for 15 minutes', async () => {
+  const { api, sent } = fakeApi([(s) => (s.path.startsWith('/v1/sandboxes?') ? { status: 502, body: {} } : undefined)]);
+  await assert.rejects(deploy(PLAN, { OPENAI_API_KEY: 'sk-1' }, api, () => {}, noWait));
+  assert.equal(sent.filter((s) => s.path.startsWith('/v1/sandboxes?')).length, 5);
+  assert.equal(sent.filter((s) => s.method === 'DELETE').length, 1);   // and its secret is gone
+});
+
 test('no bought credit: the residential IP is dropped and the app starts without it', async () => {
   const { api, sent } = fakeApi([(s) => (s.path.startsWith('/v1/sandboxes?') && s.body?.network
     ? { status: 402, body: { code: 'residential_proxy_requires_payment', error: 'buy credits' } } : undefined)]);
