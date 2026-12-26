@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { makeOrg, makeHost, cleanupOrg } from '../test/factories';
+import { makeOrg, makeHost, makeTemplate, cleanupOrg } from '../test/factories';
 import { K, loadConfig, setConfig } from '../config';
 import { sandboxesRoute } from './sandboxes';
 import { resolveImageSpecToTemplate } from './templates';
@@ -154,4 +154,26 @@ dbTest('POST /v1/sandboxes with an untagged image: 400 floating_tag_rejected (it
     rejected: 'alpine',
   });
   expect(await commandsOnHost()).toBe(0);
+}, 20_000);
+
+dbTest('an org at its template quota: 429 org_template_quota_exceeded, JSON, not a 502', async () => {
+  // Dev 2026-11-27: with the org at 40/40 templates, an inline-image create answered `502 "error code: 502"` in
+  // 0.08 s while POST /v1/templates/from-spec answered the 429. The admission refusal was thrown as a plain Error.
+  ORG = await freshOrg();
+  const tpl = await makeTemplate(pg!, { state: 'ready' });
+  await pg!`UPDATE templates SET org_id = ${ORG} WHERE id = ${tpl}`;
+  await setConfig(K.ORG_OVERRIDES, { [ORG]: { templates: 1 } }, 'inline-spec-rejected.int');
+  await loadConfig();
+  try {
+    const r = await create({ image: { base_image: 'python:3.13-slim', steps: [{ op: 'env', key: 'LOG_LEVEL', value: 'info' }] } });
+    const text = await r.text();
+    expect(r.status, text.slice(0, 300)).toBe(429);
+    expect(r.headers.get('content-type') ?? '').toContain('application/json');
+    expect(JSON.parse(text)).toMatchObject({ code: 'org_template_quota_exceeded', quota: 1, used: 1 });
+    expect(await templatesOf(ORG)).toBe(1);   // nothing new built
+    expect(await commandsOnHost()).toBe(0);
+  } finally {
+    await pg!`DELETE FROM app_config WHERE key = ${K.ORG_OVERRIDES}`;
+    await loadConfig();
+  }
 }, 20_000);

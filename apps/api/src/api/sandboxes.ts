@@ -6333,6 +6333,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // template_size_cap_exceeded): the same status and body a template
         // build route answers. The platform's default spec refused is ours.
         if (e instanceof InlineSpecRejectedError) {
+          // A 429 (the org's template quota, build pacing) is the caller's even for the default image.
+          if (e.status === 429) {
+            const retry = Number(e.body.retry_after_s);
+            if (Number.isFinite(retry) && retry > 0) c.header('Retry-After', String(retry));
+            return c.json(e.body, 429);
+          }
           if (!defaultedImage) return c.json(e.body, e.status as any);
           return c.json({ error, code: 'image_build_unavailable', retryable: false, detail: e.body.error ?? e.message }, 503);
         }
