@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-slow-requests-chart",
+  "pr": 5096,
+  "commit": "5bbd878a545507ea9672ef64ae1185b2bca2c9ca",
+  "claim": "The latency chart shows each slow request as a dot that opens it: 50 for a fixture app and 1 of 1 stored, where before it showed none.",
+  "metrics": [
+    {
+      "name": "slow requests that can be opened from the latency chart, for a fixture app with three VMs",
+      "unit": "dots",
+      "before": 0,
+      "after": 50,
+      "n": 1,
+      "where": "local",
+      "source": "the dashboard over a fixture API in headless Chromium: open the page, count the dots, click the last one and read the drawer's title; before: the parent's chart has lines only"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent's pages: the dashboard lacks ['Slow requests']"
+    },
+    {
+      "id": "apps/web/test/app-traces.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/app-traces.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the parent's chart takes no dots"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "5bbd878a545507ea9672ef64ae1185b2bca2c9ca",
+      "result": "pass",
+      "detail": "web.apps_pages passed in 94.4 s on a production build of this commit's pages. It was built before the branch took the last fix of the request charts; the unit tests ran after it.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the charts' real route and the trace routes together",
+      "why": "they are on two branches; the dots were checked on the real trace route with made-up numbers for the lines"
+    },
+    {
+      "what": "an app that sends its own traces",
+      "why": "the endpoint and the address given to apps are other PRs that are not merged; the rows were put into the store by the script"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. It only reads: there is no setting and no migration."
+}
