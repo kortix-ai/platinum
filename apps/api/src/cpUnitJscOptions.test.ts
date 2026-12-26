@@ -13,9 +13,11 @@ const unit = readFileSync(join(ROOT, 'infra', 'systemd', 'platinum-control-plane
 const jscOptions = [...unit.matchAll(/^Environment=(BUN_JSC_\w+)=(\S+)\s*$/gm)].map((m) => ({ name: m[1]!, value: m[2]! }));
 const cpBun = readFileSync(join(ROOT, 'infra', 'deploy-bundle.sh'), 'utf8').match(/^PT_CP_BUN_VERSION="\$\{PT_CP_BUN_VERSION:-([0-9.]+)\}"$/m)?.[1];
 
-test('the unit keeps optimized code across idle (quiet window, no execution-count aging), and every BUN_JSC_ it sets is checked below', () => {
-  expect(jscOptions.map((o) => o.name)).toContain('BUN_JSC_optimizedCodeAgingQuietSeconds');
-  expect(jscOptions.map((o) => o.name)).toContain('BUN_JSC_useExecutionCountForCodeBlockAging');
+test('the unit keeps compiled code across idle (quiet window and lease), and every BUN_JSC_ it sets is checked below', () => {
+  expect(jscOptions).toEqual([
+    { name: 'BUN_JSC_optimizedCodeAgingQuietSeconds', value: '86400' },
+    { name: 'BUN_JSC_codeBlockAgingLeaseMultiplier', value: '17280' },
+  ]);
   // Each one on its own line, `Environment=BUN_JSC_<name>=<value>`: a form the parse above skips (two in one line,
   // quoted, indented) would otherwise ship unchecked.
   const named = unit.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n').match(/BUN_JSC_\w+/g) ?? [];

@@ -21,24 +21,32 @@ EnvironmentFile=/etc/platinum.env
 EnvironmentFile=-/etc/platinum/node.env
 # Per-color overrides (PT_HEALTH_PORT). Optional (-) so a missing file is fine.
 EnvironmentFile=-/etc/platinum/cp-%i.env
-# JIT CODE KEPT ACROSS IDLE. When the process has been quiet for
-# optimizedCodeAgingQuietSeconds (default 30 s; an idle collection that finds
-# more than optimizedCodeAgingQuietAllocationMB allocated counts as activity),
-# JavaScriptCore throws away its FTL code (and DFG code without a tier-up
-# counter), and useExecutionCountForCodeBlockAging ages code by how little it
-# ran: after a quiet spell the create path runs in the lower tiers again until it
-# re-optimizes, on a main thread a burst already saturates. A warm process's
-# 50-create burst after 30 min idle (scripts/cp-burst.sh, 7 ms from the
-# database): 380 ms of process CPU and p50 138 ms; quiet 86400 alone 362 ms and
-# 113 ms; with execution-count aging off as well 250 ms and 113 ms, the CPU of a
-# burst 35 s after the last (~275 ms). Bun refuses to start on an option its JSC does not know;
-# cpUnitJscOptions.test.ts runs the Bun the deploy installs (deploy-bundle.sh
-# PT_CP_BUN_VERSION) with exactly these. Settings in the EnvironmentFile= files
-# above override this one (systemd.exec): BUN_JSC_optimizedCodeAgingQuietSeconds=30
-# in node.env goes back on a node (systemctl show keeps printing this line; read
-# /proc/<pid>/environ for what the process got).
+# JIT CODE KEPT ACROSS IDLE. JavaScriptCore drops compiled code it thinks is no
+# longer used, two ways (Bun's WebKit, CodeBlock::shouldJettisonDueToOldAge):
+#  - FTL code, and DFG code without a tier-up counter, once the whole process has
+#    been quiet for optimizedCodeAgingQuietSeconds (default 30 s);
+#  - every other code block a lease after it last ran: codeBlockAgingLeaseMultiplier
+#    (default 3) times its tier's time to live (5 s interpreter, 15 s baseline,
+#    20 s DFG), so 15 s to 60 s by default.
+# After a lull the create path then runs in its lower tiers again until it
+# re-tiers, on a main thread a burst already saturates. 86400 and 17280 keep
+# both for a day or more after code last ran. Code that keeps running is renewed
+# exactly as before (useExecutionCountForCodeBlockAging stays on), and the code
+# of functions that are no longer reachable is collected as before.
+# Measured (scripts/cp-burst.sh, one warm process per arm, 50 creates, 7 ms from
+# the database): a burst after 30 min idle took 352-417 ms of process CPU with
+# the defaults and 244 ms with these two; bursts every 20 s took the same CPU
+# with and without them (median 160 and 166 ms). Bun refuses to start on an
+# option its JSC does not know; cpUnitJscOptions.test.ts runs the Bun the deploy
+# installs (deploy-bundle.sh PT_CP_BUN_VERSION) with exactly these, and the giga
+# check cp.jsc_code_aging reads what the serving process got
+# (GET /internal/admin/runtime). Settings in the EnvironmentFile= files above
+# override these (systemd.exec): to go back on one node, set both
+# BUN_JSC_optimizedCodeAgingQuietSeconds=30 and BUN_JSC_codeBlockAgingLeaseMultiplier=3
+# in node.env (systemctl show keeps printing these lines; /proc/<pid>/environ
+# shows what the process got).
 Environment=BUN_JSC_optimizedCodeAgingQuietSeconds=86400
-Environment=BUN_JSC_useExecutionCountForCodeBlockAging=false
+Environment=BUN_JSC_codeBlockAgingLeaseMultiplier=17280
 WorkingDirectory=/opt/platinum/apps/api
 ExecStart=/root/.bun/bin/bun run src/server.ts
 # ── Plaintext-never-hits-disk ───────────────────────────────────────────────
