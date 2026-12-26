@@ -123,7 +123,7 @@ func TestHeldSurvivorUsesExistingDiagnosticAlert(t *testing.T) {
 		t.Fatalf("heartbeat lost the survivor: %v", got)
 	}
 	holdGuestIPForSurvivingCH("sbx_test", "10.42.1.9", []int{4242}, "force-kill")
-	if len(tr.events) != 1 || tr.events[0].Tags["where"] != "ch-survived-sigkill" {
+	if len(tr.events) != 1 || tr.events[0].Tags["where"] != "force-kill" {
 		t.Fatalf("force-kill must keep its direct exception: %+v", tr.events)
 	}
 	chStuckAlert(chStuckExit{SandboxID: "sbx_test", PID: 4242, Wchan: "io_wq_put_and_exit", ThreadsInD: 2})
