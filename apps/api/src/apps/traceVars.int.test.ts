@@ -52,9 +52,30 @@ dbTest('each VM of a release that says so gets a key of its own, a second try th
   expect(ours(await envOf(rig.ran.at(-1)!.sandboxId))).toEqual([]);
 });
 
-dbTest('a release that does not say so tells its VM nothing', async () => {
+dbTest('without a store a release says nothing, and neither does its VM', async () => {
   const a = await rig.create('web:tv0', 'tv0');
   const d = await rig.ended(a.d);
   expect([d.status, d.config.traces_to]).toEqual(['live', undefined]);
   expect(ours(await envOf(d.sandbox_id))).toEqual([]);
+});
+
+dbTest('with one every release says so, unless its owner said where the traces go; it is no edit of the app', async () => {
+  process.env.PT_TELEMETRY_READ_URL = 'http://r:p@127.0.0.1:1/t';
+  try {
+    const of = async (name: string, env: Record<string, { value: string; secret?: boolean }> = {}) => {
+      const a = await rig.create(`web:${name}`, name, { runtime_env: { RELEASE: { value: name }, ...env } }), d = await rig.ended(a.d);
+      expect(d.status).toBe('live');
+      return { ...a, told: ours(await envOf(d.sandbox_id)), config: d.config.traces_to, env: await envOf(d.sandbox_id) };
+    };
+    const plain = await of('tv1', { OTEL_SERVICE_NAME: { value: 'shop' } });
+    expect([plain.told, plain.config]).toEqual([[...VARS, 'OTEL_SERVICE_NAME'].sort(), expect.stringMatching(/^https:.*[^/]\/v1\/otlp\/v1\/traces$/)]);
+    // The page does not say there is something to deploy.
+    const [{ editedSince }, { db }, { apps, appDeployments }, { eq }] = await Promise.all([import('./deploys'), import('../db/client'), import('./schema'), import('drizzle-orm')]);
+    const [app] = await db.select().from(apps).where(eq(apps.id, plain.id)), [d] = await db.select().from(appDeployments).where(eq(appDeployments.id, plain.d));
+    expect(editedSince(d!, app!)).toBe(false);
+    for (const [name, own] of [['tv2', 'OTEL_EXPORTER_OTLP_ENDPOINT'], ['tv3', 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'], ['tv4', 'OTEL_EXPORTER_OTLP_TRACES_HEADERS'], ['tv5', 'OTEL_TRACES_EXPORTER']] as const) {
+      const a = await of(name, { [own]: { value: 'theirs', secret: true } });
+      expect([a.told, a.config, a.env[own]]).toEqual([[own], undefined, 'theirs']);
+    }
+  } finally { delete process.env.PT_TELEMETRY_READ_URL; }
 });

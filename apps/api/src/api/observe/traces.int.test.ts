@@ -153,6 +153,15 @@ storeTest('a page asks the store two questions, one after the other, and a curso
   expect(most).toBe(1);
 });
 
+storeTest('it says whether what is live was told to send its traces here', async () => {
+  const app = await on.app(), told = `${app}_told`.replace('app_', 'dpl_'), not = `${app}_not`.replace('app_', 'dpl_');
+  for (const [i, [d, config]] of ([[told, { traces_to: 'https://api.example.test/v1/otlp/v1/traces' }], [not, {}]] as const).entries()) {
+    await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, config) VALUES (${d}, ${app}, ${on.orgs[0]!}, ${i + 1}, ${pg.json({ kind: 'image', image: 'web:1' })}, 'superseded', ${pg.json(config)})`;
+    await pg`UPDATE apps SET current_deployment_id = ${d} WHERE id = ${app}`;
+    expect([i, (await list(app)).sends]).toEqual([i, d === told]);
+  }
+});
+
 storeTest('another organization sees nothing of it: not by the app, a cursor, or the same trace id in its own', async () => {
   const theirs = on.orgs[1]!, app = await on.app(), other = await on.app(theirs), t = Date.now() - MIN;
   await put([request(app, 1, t), request(app, 2, t + 1), step(app, 1, 1, t)]);

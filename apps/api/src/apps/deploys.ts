@@ -14,6 +14,7 @@ import { uploadExpired } from './siteUpload';
 import { maskEnv } from './env';
 import { resolveCommit } from './git';
 import { apps, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
+import { tracesTo } from './traceVars';
 import type { AuthCtx } from '../auth';
 import { admitAppVolumes } from './volumes';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
@@ -312,6 +313,8 @@ export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<
 async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> {
   if (o.restore && await mustNotRestore(o.restore, app, tx)) throw new RestoreRefused();
   const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app);
+  // Said anew for each release, one that is brought back included: its VMs are new ones.
+  const { traces_to: _then, ...shape } = made.config, config = { ...shape, ...(made.source.kind === 'static' ? {} : tracesTo(made.envSnapshot)) };
   await admitAppVolumes(app.orgId, o.by, mountsOf(made.source, made.config), tx);
   const commit = o.commit ?? null;
   const last = await newestRelease(app.id, tx);
@@ -324,7 +327,7 @@ async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> 
     // A rollback brings the release's sleep policy too, as it goes live: what serves until then sleeps
     // and wakes by its own. One from before the policy was always on. Booting the live release again
     // changes nothing about the app: its policy stays what the owner last set, in place.
-    config: o.restore && o.rollbackOf ? { ...made.config, sleep_after_minutes: made.config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : made.config,
+    config: o.restore && o.rollbackOf ? { ...config, sleep_after_minutes: config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : config,
     buildKey: buildKeyOf(made.source, commit, made.buildEnv),
     templateId: o.restore?.templateId ?? null, sandboxId: adopted, siteId, rollbackOf: o.rollbackOf ?? null, restoreOf: o.restore?.id ?? null,
     status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,
