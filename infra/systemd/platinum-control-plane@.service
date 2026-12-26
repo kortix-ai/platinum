@@ -35,8 +35,9 @@ EnvironmentFile=-/etc/platinum/cp-%i.env
 # exactly as before (useExecutionCountForCodeBlockAging stays on), and the code
 # of functions that are no longer reachable is collected as before.
 # Measured (scripts/cp-burst.sh, one warm process per arm, 50 creates, 7 ms from
-# the database): a burst after 30 min idle took 352-417 ms of process CPU with
-# the defaults and 244 ms with these two; bursts every 20 s took the same CPU
+# the database, 4 processes per arm): a burst after 30 min idle took 352-417 ms
+# of process CPU with the defaults and 235-334 ms with these two (means 387 and
+# 271); bursts every 20 s took the same CPU
 # with and without them (median 160 and 166 ms). Bun refuses to start on an
 # option its JSC does not know; cpUnitJscOptions.test.ts runs the Bun the deploy
 # installs (deploy-bundle.sh PT_CP_BUN_VERSION) with exactly these, and the giga
