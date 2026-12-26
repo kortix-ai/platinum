@@ -11582,7 +11582,24 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "1h",
+                "6h",
+                "24h",
+                "7d",
+                "30d"
+              ],
+              "description": "Default 1h."
+            }
+          },
+          {
+            "name": "vm",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "What this VM used, one that is gone too."
             }
           }
         ],
@@ -11598,16 +11615,17 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "CPU is the average over the app's VMs, memory is the sum of theirs: do not read one as the other.",
+                  "description": "CPU is the average over the app's VMs, memory is the sum of theirs, and disk is that of the fullest: do not read one as the other.",
                   "properties": {
                     "points": {
                       "type": "array",
+                      "description": "The oldest first. A time nothing was measured in, as while the app was asleep, has none.",
                       "items": {
                         "type": "object",
                         "properties": {
                           "t": {
                             "type": "integer",
-                            "description": "Epoch seconds."
+                            "description": "Epoch seconds. Past 24 h, and of one VM, the start of its step; CPU and memory are then averages over it."
                           },
                           "cpu_pct": {
                             "type": [
@@ -11633,14 +11651,34 @@
                               "null"
                             ],
                             "description": "What those VMs could hold together. Read this point's mem_mb against it; absent on points from before this was kept."
+                          },
+                          "disk_used_mb": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "description": "Of the VM whose disk was fullest in this step. Null: not known."
+                          },
+                          "disk_limit_mb": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "description": "The size of that disk."
                           }
                         },
                         "required": [
                           "t",
                           "cpu_pct",
-                          "mem_mb"
+                          "mem_mb",
+                          "disk_used_mb",
+                          "disk_limit_mb"
                         ]
                       }
+                    },
+                    "step_s": {
+                      "type": "integer",
+                      "description": "Seconds between two points, while the app runs."
                     },
                     "mem_limit_mb": {
                       "type": [
@@ -11656,6 +11694,7 @@
                   },
                   "required": [
                     "points",
+                    "step_s",
                     "mem_limit_mb",
                     "vms"
                   ]
@@ -11663,8 +11702,41 @@
               }
             }
           },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "A parameter is wrong. An installation that keeps no telemetry has only 1h and 24h, and no `vm`."
+                }
+              }
+            }
+          },
           "401": {
             "description": "Unauthorized"
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`rate_limited`: wait as long as Retry-After says. Not for 1h and 24h without `vm`."
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`telemetry_unavailable`: not available right now, ask again. Not for 1h and 24h without `vm`."
+                }
+              }
+            }
           }
         }
       }

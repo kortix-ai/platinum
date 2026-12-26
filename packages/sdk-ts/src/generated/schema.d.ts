@@ -7631,7 +7631,8 @@ export interface operations {
     getV1AppsIdMetrics: {
         parameters: {
             query?: {
-                range?: string;
+                range?: "1h" | "6h" | "24h" | "7d" | "30d";
+                vm?: string;
             };
             header?: never;
             path: {
@@ -7648,8 +7649,9 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        /** @description The oldest first. A time nothing was measured in, as while the app was asleep, has none. */
                         points: {
-                            /** @description Epoch seconds. */
+                            /** @description Epoch seconds. Past 24 h, and of one VM, the start of its step; CPU and memory are then averages over it. */
                             t: number;
                             /** @description Percent of a VM's CPU, averaged over the VMs that ran. */
                             cpu_pct: number | null;
@@ -7659,12 +7661,27 @@ export interface operations {
                             vms?: number;
                             /** @description What those VMs could hold together. Read this point's mem_mb against it; absent on points from before this was kept. */
                             mem_limit_mb?: number | null;
+                            /** @description Of the VM whose disk was fullest in this step. Null: not known. */
+                            disk_used_mb: number | null;
+                            /** @description The size of that disk. */
+                            disk_limit_mb: number | null;
                         }[];
+                        /** @description Seconds between two points, while the app runs. */
+                        step_s: number;
                         /** @description What the VMs that run now can hold together. */
                         mem_limit_mb: number | null;
                         /** @description How many VMs run now. */
                         vms: number;
                     };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -7673,6 +7690,24 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

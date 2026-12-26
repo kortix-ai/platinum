@@ -3664,17 +3664,24 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     logs: { type: 'string' }, exit_code: { type: 'integer' },
     vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
   }, required: ['logs', 'vm', 'other_vms'] } },
-  'GET /v1/apps/{id}/metrics': { '200': { type: 'object', description: 'CPU is the average over the app\'s VMs, memory is the sum of theirs: do not read one as the other.', properties: {
-    points: { type: 'array', items: { type: 'object', properties: {
-      t: { type: 'integer', description: 'Epoch seconds.' },
+  'GET /v1/apps/{id}/metrics': { '200': { type: 'object', description: 'CPU is the average over the app\'s VMs, memory is the sum of theirs, and disk is that of the fullest: do not read one as the other.', properties: {
+    points: { type: 'array', description: 'The oldest first. A time nothing was measured in, as while the app was asleep, has none.', items: { type: 'object', properties: {
+      t: { type: 'integer', description: 'Epoch seconds. Past 24 h, and of one VM, the start of its step; CPU and memory are then averages over it.' },
       cpu_pct: { type: ['number', 'null'], description: 'Percent of a VM\'s CPU, averaged over the VMs that ran.' },
       mem_mb: { type: ['number', 'null'], description: 'Memory in use, added up over the VMs that ran.' },
       vms: { type: 'integer', description: 'How many VMs the memory is of; absent on points from before this was kept.' },
       mem_limit_mb: { type: ['number', 'null'], description: 'What those VMs could hold together. Read this point\'s mem_mb against it; absent on points from before this was kept.' },
-    }, required: ['t', 'cpu_pct', 'mem_mb'] } },
+      disk_used_mb: { type: ['integer', 'null'], description: 'Of the VM whose disk was fullest in this step. Null: not known.' },
+      disk_limit_mb: { type: ['integer', 'null'], description: 'The size of that disk.' },
+    }, required: ['t', 'cpu_pct', 'mem_mb', 'disk_used_mb', 'disk_limit_mb'] } },
+    step_s: { type: 'integer', description: 'Seconds between two points, while the app runs.' },
     mem_limit_mb: { type: ['number', 'null'], description: 'What the VMs that run now can hold together.' },
     vms: { type: 'integer', description: 'How many VMs run now.' },
-  }, required: ['points', 'mem_limit_mb', 'vms'] } },
+  }, required: ['points', 'step_s', 'mem_limit_mb', 'vms'] },
+    '400': { ...ref('ApiError'), description: 'A parameter is wrong. An installation that keeps no telemetry has only 1h and 24h, and no `vm`.' } as JSON,
+    '429': { ...ref('ApiError'), description: '`rate_limited`: wait as long as Retry-After says. Not for 1h and 24h without `vm`.' } as JSON,
+    '503': { ...ref('ApiError'), description: '`telemetry_unavailable`: not available right now, ask again. Not for 1h and 24h without `vm`.' } as JSON,
+  },
   'POST /v1/sandboxes/{id}/exec': { '200': ref('ExecResponse') },
   'POST /v1/sandboxes/{id}/run-code': { '200': ref('RunCodeResult') },
   'POST /v1/sandboxes/{id}/processes': {
@@ -4232,7 +4239,10 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('vm', 'string', false, { description: 'What this VM answered. None of a static site\'s.' }),
     q('release', 'integer', false, { minimum: 1, description: 'What the release with this number answered.' }),
   ],
-  'GET /v1/apps/{id}/metrics': [q('range', 'string')],
+  'GET /v1/apps/{id}/metrics': [
+    q('range', 'string', false, { enum: ['1h', '6h', '24h', '7d', '30d'], description: 'Default 1h.' }),
+    q('vm', 'string', false, { description: 'What this VM used, one that is gone too.' }),
+  ],
   'GET /v1/runners/live': [
     q('regions', 'string', false, { description: '`all` counts every region the organization may use; without it, this region only.' }),
   ],

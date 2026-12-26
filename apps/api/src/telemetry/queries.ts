@@ -7,6 +7,7 @@
 
 import { LOG_QUERIES } from './queries/logs';
 import { REQUEST_QUERIES } from './queries/requests';
+import { SAMPLE_QUERIES } from './queries/samples';
 
 export type Query = {
   sql: string;
@@ -27,6 +28,7 @@ ORDER BY signal, reason`,
   },
   ...LOG_QUERIES,
   ...REQUEST_QUERIES,
+  ...SAMPLE_QUERIES,
 } satisfies Record<string, Query>;
 
 export type QueryName = keyof typeof QUERIES;

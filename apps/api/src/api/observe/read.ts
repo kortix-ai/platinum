@@ -20,9 +20,14 @@ export async function observe<T extends object>(c: any, read: (app: AppRow, sign
   const { app } = await loadApp(c);
   if (!app) return c.json({ error: 'app not found' }, 404);
   if (!telemetryOn()) return refusal(c, 404, 'telemetry_off', 'this installation keeps no logs or metrics of apps');
+  return answer(c, app, (signal) => read(app, signal));
+}
+
+/** Answer with what `read` gets from the store, which there is, for the caller's own `app`. */
+export async function answer<T extends object>(c: any, app: AppRow, read: (signal: AbortSignal) => Promise<T>): Promise<Response> {
   const rate = rateCheck(`observe:${app.orgId}`, RATE.perS, RATE.burst);
   if (!rate.ok) return refusal(c, 429, 'rate_limited', 'too many requests for logs and metrics', rate.retryAfterS);
-  try { return c.json(await read(app, c.req.raw.signal)); }
+  try { return c.json(await read(c.req.raw.signal)); }
   catch (e) {
     // Whoever asked is gone, and so is the query.
     if (c.req.raw.signal.aborted) return new Response(null, { status: 499 });

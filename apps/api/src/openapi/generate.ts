@@ -166,7 +166,7 @@ const SUMMARIES: Record<string, string> = {
   'GET /v1/apps/{id}/requests':            'Requests, errors and latency of an app over time',
   'POST /v1/apps/{id}/vms/{vm}/exec':      'Run a command in this VM of an app',
   'GET /v1/apps/{id}/vms/{vm}/logs':       'Read the end of what an app printed in this VM',
-  'GET /v1/apps/{id}/metrics':             'Get an app\'s CPU (average over its VMs) and memory (their sum)',
+  'GET /v1/apps/{id}/metrics':             'Get an app\'s CPU (average over its VMs), memory (their sum) and disk (the fullest)',
   'GET /v1/sandboxes/{id}/usage':          'Get billed resource usage for a sandbox',
   'GET /v1/sandboxes/{id}/agent':          'Get guest agent version and status',
   'POST /v1/sandboxes/{id}/agent/upgrade': 'Upgrade the guest agent inside a sandbox',

@@ -323,7 +323,10 @@ export interface AppLogs { logs: string; exit_code?: number }
 export interface AppDeploymentLogPage { text: string; cursor: number; done: boolean }
 
 export interface AppMetrics {
-  points: Array<{ t: number; cpu_pct: number | null; mem_mb: number | null }>;
+  /** `disk_*`: of the VM whose disk was fullest; null when not known, absent from an older control plane. */
+  points: Array<{ t: number; cpu_pct: number | null; mem_mb: number | null; disk_used_mb?: number | null; disk_limit_mb?: number | null }>;
+  /** Seconds between two points, while the app runs. */
+  step_s?: number;
   mem_limit_mb: number | null;
 }
 
@@ -582,9 +585,12 @@ export class AppsClient {
     return this.read(`${this.base(id)}/deployments/${resourceIdSegment(deploymentId, 'deployment id')}/logs`, { cursor: opts?.cursor });
   }
 
-  /** GET /v1/apps/:id/metrics — CPU and memory over the last hour (default) or day. */
-  async metrics(id: string, opts?: { range?: '1h' | '24h' }): Promise<AppMetrics> {
-    return this.read(`${this.base(id)}/metrics`, { range: opts?.range });
+  /**
+   * GET /v1/apps/:id/metrics — CPU, memory and disk over the last hour (default) or longer, of all VMs or of one.
+   * An installation that keeps no telemetry has only `1h` and `24h`, and no `vm`.
+   */
+  async metrics(id: string, opts?: { range?: '1h' | '6h' | '24h' | '7d' | '30d'; vm?: string }): Promise<AppMetrics> {
+    return this.read(`${this.base(id)}/metrics`, { range: opts?.range, vm: opts?.vm });
   }
 
   /**

@@ -216,3 +216,35 @@ def requests_metrics(ctx):
         if apps.call("GET", f"/{p.app['id']}/requests?release=2")["total"]["requests"]:
             raise Fail("release 2 never ran and has requests")
         return p.how.replace("lines", "visits")
+
+
+@check("apps.metrics_history", "lifecycle", kind="correctness", cost="light", serial=True)
+def metrics_history(ctx):
+    """What an app's VMs used comes back over 6 hours and a month: CPU on average, memory added up, the fullest disk, and one VM alone."""
+    with apps_on(ctx) as apps:
+        empty, _ = _needs_store(ctx, apps, "requests")
+        b = apps.call("GET", f"/{empty['id']}/metrics?range=6h")
+        if b["points"] or b["step_s"] != 300:
+            raise Fail(f"an app that never ran has measurements: {str(b)[:200]}")
+        p = Printing(ctx, apps, empty)
+        if p.direct:
+            row = {"org_id": p.org, "app_id": p.app["id"], "minute": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:00"), "release": 1, "disk_total_mb": 1000}
+            rows = [row | {"sandbox_id": p.vm, "cpu_pct": 10, "mem_mb": 100, "mem_limit_mb": 512, "disk_used_mb": 400}, row | {"sandbox_id": p.vm + "2", "cpu_pct": 30, "mem_mb": 200, "mem_limit_mb": 512, "disk_used_mb": 700}]
+            for _ in range(2):  # an insert whose answer was lost is sent again
+                _store(ctx, "app_vm_samples", rows)
+
+        def read(query):
+            return apps.call("GET", f"/{p.app['id']}/metrics?{query}")
+        all_ = _until("a measurement of the app", lambda: (lambda r: r if r["points"] and r["points"][-1]["mem_mb"] else None)(read("range=6h")), 240, 5)["points"][-1]
+        if p.direct:
+            got = {k: all_[k] for k in ("cpu_pct", "mem_mb", "vms", "mem_limit_mb", "disk_used_mb", "disk_limit_mb")}
+            if got != {"cpu_pct": 20, "mem_mb": 300, "vms": 2, "mem_limit_mb": 1024, "disk_used_mb": 700, "disk_limit_mb": 1000}:
+                raise Fail(f"two VMs, at 10 and 30 % CPU with 100 and 200 MB and disks 400 and 700 of 1000 MB full, read as {got}")
+        elif not all_["mem_limit_mb"] or all_["mem_mb"] > all_["mem_limit_mb"]:
+            raise Fail(f"memory in use does not fit its limit: {all_}")
+        one = read(f"range=30d&vm={p.vm}")
+        if not one["points"] or one["points"][-1]["vms"] != 1:
+            raise Fail(f"one VM alone over a month: {str(one)[:300]}")
+        if read("range=30d&vm=sbx_none")["points"]:
+            raise Fail("a VM the app never had has measurements")
+        return p.how.replace("lines", "samples")

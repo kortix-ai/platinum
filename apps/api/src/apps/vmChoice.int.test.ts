@@ -34,6 +34,8 @@ async function live(n: number): Promise<{ id: string; d: string; vms: string[] }
   const vms = await rig.until(`${n} healthy VMs`, async () => { await monitorPass(); const v = await vmsOf(a.id); return v.length === n && v.every((x) => x.state === 'running' && x.health === 'healthy') && v.map((x) => x.id); });
   return { ...a, vms };
 }
+/** Without a telemetry store nothing says how full the disks are. */
+const noDisk = { disk_used_mb: null, disk_limit_mb: null };
 /** What a VM's host last reported of it. */
 const uses = (vm: string, cpuPct: number, memMb: number, limitMb: number) => pg`
   UPDATE sandboxes SET metadata = COALESCE(metadata, '{}') || ${pg.json({ res: { cpuPct, memCurrentBytes: memMb * 1048576, memLimitBytes: limitMb * 1048576, at: new Date().toISOString() } })} WHERE id = ${vm}`;
@@ -47,7 +49,7 @@ dbTest('an app with one VM: as before, and the answer names it', async () => {
   await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`;
   await monitorPass();
   const m = (await rig.call('GET', `/${a.id}/metrics`)).body;
-  expect(m).toEqual({ points: [{ t: expect.any(Number), cpu_pct: 40, mem_mb: 100, vms: 1, mem_limit_mb: 512 }], mem_limit_mb: 512, vms: 1 });
+  expect(m).toEqual({ points: [{ t: expect.any(Number), cpu_pct: 40, mem_mb: 100, vms: 1, mem_limit_mb: 512, ...noDisk }], step_s: 60, mem_limit_mb: 512, vms: 1 });
   await rig.call('DELETE', `/${a.id}`);
 });
 
@@ -126,22 +128,22 @@ dbTest('the metrics of three: their memory and its limit together, their CPU on 
   for (const [i, vm] of a.vms.entries()) await uses(vm, 30 * (i + 1), 100 * (i + 1), 512);
   await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`;
   await monitorPass();
-  const three = { t: expect.any(Number), cpu_pct: 60, mem_mb: 600, vms: 3, mem_limit_mb: 1536 };
-  expect((await rig.call('GET', `/${a.id}/metrics`)).body).toEqual({ points: [three], mem_limit_mb: 1536, vms: 3 });
+  const three = { t: expect.any(Number), cpu_pct: 60, mem_mb: 600, vms: 3, mem_limit_mb: 1536, ...noDisk };
+  expect((await rig.call('GET', `/${a.id}/metrics`)).body).toEqual({ points: [three], step_s: 60, mem_limit_mb: 1536, vms: 3 });
   // One of them goes: the limit is what runs now, and an earlier point still says what it was of.
   await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${a.vms[2]!}`;
-  expect((await rig.call('GET', `/${a.id}/metrics`)).body).toEqual({ points: [three], mem_limit_mb: 1024, vms: 2 });
+  expect((await rig.call('GET', `/${a.id}/metrics`)).body).toEqual({ points: [three], step_s: 60, mem_limit_mb: 1024, vms: 2 });
   // One reports no memory: that part of the point is of those that do, and its limit theirs.
   await pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ res: { cpuPct: 10, at: new Date().toISOString() } })} WHERE id = ${a.vms[1]!}`;
   await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`;
   await uses(a.vms[0]!, 30, 100, 512);
   await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${a.vms[2]!}`;
   await monitorPass();
-  expect((await rig.call('GET', `/${a.id}/metrics`)).body.points).toEqual([{ t: expect.any(Number), cpu_pct: 43.33, mem_mb: 400, vms: 2, mem_limit_mb: 1024 }]);
+  expect((await rig.call('GET', `/${a.id}/metrics`)).body.points).toEqual([{ t: expect.any(Number), cpu_pct: 43.33, mem_mb: 400, vms: 2, mem_limit_mb: 1024, ...noDisk }]);
   // None of them does: the point is of no VM's memory.
   for (const vm of a.vms) await pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ res: { cpuPct: 10, at: new Date().toISOString() } })} WHERE id = ${vm}`;
   await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`;
   await monitorPass();
-  expect((await rig.call('GET', `/${a.id}/metrics`)).body.points).toEqual([{ t: expect.any(Number), cpu_pct: 10, mem_mb: null, vms: 0, mem_limit_mb: null }]);
+  expect((await rig.call('GET', `/${a.id}/metrics`)).body.points).toEqual([{ t: expect.any(Number), cpu_pct: 10, mem_mb: null, vms: 0, mem_limit_mb: null, ...noDisk }]);
   await rig.call('DELETE', `/${a.id}`);
 });
