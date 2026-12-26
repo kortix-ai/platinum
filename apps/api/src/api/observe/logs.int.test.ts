@@ -182,6 +182,13 @@ storeTest('a store that is slow all along is one that is not there, within the t
   });
 });
 
+storeTest('lines that JSON makes six times as long still fit the answers of the store', async () => {
+  const app = await on.app(), t = Date.now() - MIN;
+  await put(Array.from({ length: 40 }, (_, i) => row(app, t + i, i, `${i}${'\u0001'.repeat(16_000)}`)));
+  const { lines } = await all(app, { limit: 1000 });
+  expect([lines.length, new Set(lines.map((l) => l.id)).size]).toEqual([40, 40]);
+});
+
 storeTest('out of time after some lines, it answers those and where to go on', async () => {
   const app = await on.app(), now = Date.now(), since = new Date(now - 6 * HOUR).toISOString();
   await put([row(app, now - 3 * HOUR, 0, 'three hours ago'), row(app, now - MIN, 9, 'now')]);
@@ -205,13 +212,13 @@ storeTest('too much for one question is asked for in smaller ones', async () => 
     if (!p.has('param_limit')) return;
     const seconds = Number(p.get('param_at')) - Number(p.get('param_from'));
     asked.push(`${p.get('param_limit')} in ${Math.round(seconds)} s`);
-    return Number(p.get('param_limit')) > 40 || seconds > 300 ? Observed.tooBroad() : undefined;
+    return seconds > 300 ? Observed.tooBroad('reads') : Number(p.get('param_limit')) > 40 ? Observed.tooBroad('answers') : undefined;
   }, async () => {
     const r = await all(app);
-    expect([asked[0], r.lines.length, new Set(texts(r.lines)).size]).toEqual(['120 in 900 s', 150, 150]);
+    expect([asked.slice(0, 4), r.lines.length, new Set(texts(r.lines)).size]).toEqual([['120 in 900 s', '120 in 225 s', '60 in 225 s', '30 in 225 s'], 150, 150]);
   });
   // And one that is too much however little it asks for says so.
-  await on.through((p) => p.has('param_limit') ? Observed.tooBroad() : undefined, async () => {
+  await on.through((p) => p.has('param_limit') ? Observed.tooBroad('reads') : undefined, async () => {
     const r = await on.get(`${app}/logs/search`);
     expect([r.status, r.body.code]).toEqual([400, 'too_broad']);
   });

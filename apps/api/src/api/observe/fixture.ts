@@ -64,8 +64,8 @@ export class Observed {
     process.env.PT_TELEMETRY_READ_URL = through.href;
     try { await run(); } finally { process.env.PT_TELEMETRY_READ_URL = was; await between.stop(true); }
   }
-  /** What the store says of a question that reads or answers too much. */
-  static tooBroad = (): Response => new Response('Code: 396. DB::Exception: Limit for result exceeded (TOO_MANY_ROWS_OR_BYTES)', { status: 500, headers: { 'x-clickhouse-exception-code': '396' } });
+  /** What the store says of a question that answers too much, or reads too much. */
+  static tooBroad = (what: 'answers' | 'reads'): Response => new Response('', { status: 500, headers: { 'x-clickhouse-exception-code': what === 'answers' ? '396' : '241' } });
   /** GET as an organization, its request budget as full as after a quiet while. */
   async get(path: string, params: Record<string, string | number> = {}, org = this.orgs[0]!): Promise<Answer> {
     (await import('../../rateLimit')).__resetBucketsForTest();

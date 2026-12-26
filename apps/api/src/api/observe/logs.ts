@@ -16,7 +16,7 @@ const SPAN_MIN = 1_000;
 /** For everything one answer asks the store. */
 export const LOOK_MS = { max: 4_000 };
 const SPAN_MAX = 31 * DAY;
-/** The most lines one query returns: at 16 KiB a line, just under the 2 MiB the store may answer (telemetry/store.ts). */
+/** The most lines one query returns. At 16 KiB a line that is just under the 2 MiB the store may answer; JSON can make them longer, and then fewer are asked for. */
 const CHUNK = 120;
 /** The most bytes of lines in one answer, as JSON: taking the secrets out of them holds up everyone else here. */
 export const ANSWER_MAX = 512 * 1024;
@@ -160,8 +160,11 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
       rows = await query<Row>(app.orgId, 'logs_before', { app: app.id, from: new Date(from), at: new Date(at[0]), at_vm: at[1], at_boot: at[2], at_pos: at[3], at_event: at[4], limit, ...filters }, { signal: by });
       news = await firsts(app, rows, kept, by, 'at_ms');
     } catch (e) {
-      // Too much for one question: ask for less, of a shorter time.
-      if (e instanceof TooBroad && !time.aborted && (page > 1 || span > SPAN_MIN)) { page = Math.ceil(page / 4); span = spanMax = Math.max(SPAN_MIN, span / 4); continue; }
+      // Too much for one question: ask for fewer lines, or for those of a shorter time.
+      if (e instanceof TooBroad && !time.aborted && (e.answer ? page > 1 : span > SPAN_MIN)) {
+        if (e.answer) page = Math.ceil(page / 2); else span = spanMax = Math.max(SPAN_MIN, span / 4);
+        continue;
+      }
       if (looked && (time.aborted || e instanceof TooBroad || e instanceof TooMany)) break;
       throw late(e, time, signal);
     }
