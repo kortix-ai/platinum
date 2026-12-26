@@ -1,0 +1,68 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-runner-usage-repos",
+  "pr": 4867,
+  "commit": "10c9964ab3e02f2bb514f9b7549cb711c34498b4",
+  "claim": "pt runner usage gives the API's count of finished jobs for a month, 32 of 32 on Dev, and pt runner repos ls shows 1 of 1 repositories with its switch.",
+  "metrics": [
+    {
+      "name": "finished jobs of December 2026 that pt runner usage counted",
+      "unit": "jobs",
+      "before": 0,
+      "after": 32,
+      "n": 32,
+      "where": "dev",
+      "source": "cli.runner_usage, run 20261223T124000-2ad3b6; before is run 20261223T114320-8abdac, with the CLI source of main at e5e683184: unknown command \"usage\""
+    },
+    {
+      "name": "repositories that pt runner repos ls showed with their switch",
+      "unit": "repositories",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "cli.runner_usage, run 20261223T124000-2ad3b6; before is run 20261223T114320-8abdac, with the CLI source of main at e5e683184: unknown command \"usage\""
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_runner_usage.py::cli.runner_usage",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_usage",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run 20261223T114320-8abdac, with the CLI source of main at e5e683184: unknown command \"usage\" for \"pt runner\""
+    },
+    {
+      "id": "packages/cli/test/runner-usage.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/runner-usage.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "10c9964ab3e02f2bb514f9b7549cb711c34498b4",
+      "result": "pass",
+      "detail": "32 jobs and 1 repository, each equal to the API's own answer",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target dev --check cli.runner_usage, run 20261223T124000-2ad3b6"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "repos sync, enable and disable on a live API",
+      "why": "they write. The evidence is from a mock, which includes the question disable asks on a terminal. One repos sync was sent to Dev before this rule was set; the list was the same after it"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commits. The API and the dashboard are unchanged."
+}

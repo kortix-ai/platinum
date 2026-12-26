@@ -103,7 +103,7 @@ func neighResolved(last string) bool {
 
 // fastVerifyResult is what one fast verify did, for the restore's log line.
 type fastVerifyResult struct {
-	how     string // "dial" (the guest answered) or "neigh" (a resolved entry)
+	how     string // "dial" (the guest answered), "neigh" (a resolved entry) or "garp" (its announcement, restore_one_trip.go)
 	dials   int
 	probes  int
 	resends int
@@ -114,6 +114,29 @@ type fastVerifyResult struct {
 // milliseconds while the dial waits, and no sleep between rounds (file comment).
 // The proof and the deadline are verifyGuestOnIP's.
 func verifyGuestOnIPFast(sandboxID, tapName, newIP, newMac string, refuseIP6 bool, deadline time.Duration) (res fastVerifyResult, err error) {
+	return verifyGuestOnIPFastOpts(sandboxID, tapName, newIP, newMac, refuseIP6, deadline, fastVerifyOpts{})
+}
+
+// fastVerifyOpts are flags.restore_one_trip's additions to the fast verify
+// (restore_one_trip.go). The zero value is verifyGuestOnIPFast.
+type fastVerifyOpts struct {
+	// announced is closed once the guest's own ARP for newIP from newMac was
+	// seen on its TAP (garpWatch): the verify passes then ("garp"), as it
+	// does on a dial the guest answered.
+	announced <-chan struct{}
+	// portReady, when set, must hold for an announcement to count (the TAP's
+	// bridge port forwards: tapForwarding); until it does the verify goes on
+	// with its dial and probes, and looks at the port again at each probe.
+	// It proves the port's state, not that the bridge's nft rules pass the
+	// guest's frames: attachTAPBridge has installed its bindings by then.
+	portReady func() bool
+	// liveMAC: a re-send asks for the move without a link bounce
+	// (reconfigure_net live_mac), as the one-trip move was made.
+	liveMAC bool
+}
+
+// verifyGuestOnIPFastOpts is verifyGuestOnIPFast with o.
+func verifyGuestOnIPFastOpts(sandboxID, tapName, newIP, newMac string, refuseIP6 bool, deadline time.Duration, o fastVerifyOpts) (res fastVerifyResult, err error) {
 	start := time.Now()
 	defer func() { res.took = time.Since(start) }()
 	end := start.Add(deadline)
@@ -128,7 +151,18 @@ func verifyGuestOnIPFast(sandboxID, tapName, newIP, newMac string, refuseIP6 boo
 	// The caller sent reconfigure_net just before the attach.
 	lastSend := start
 	var last string
+	seen := false // the guest's announcement came (fastVerifyOpts.announced)
 	for time.Now().Before(end) {
+		select {
+		case <-o.announced:
+			seen = true
+			o.announced = nil
+		default:
+		}
+		if seen && (o.portReady == nil || o.portReady()) {
+			res.how = "garp"
+			return res, nil
+		}
 		res.dials++
 		done := make(chan error, 1)
 		go func() {
@@ -148,7 +182,22 @@ func verifyGuestOnIPFast(sandboxID, tapName, newIP, newMac string, refuseIP6 boo
 			case derr = <-done:
 				tick.Stop()
 				break wait
+			case <-o.announced:
+				seen = true
+				o.announced = nil
+				if o.portReady != nil && !o.portReady() {
+					continue // the port does not forward yet: the next probe looks again
+				}
+				// The guest announced newIP itself; the dial left behind ends on
+				// its own timeout.
+				tick.Stop()
+				res.how = "garp"
+				return res, nil
 			case <-tick.C:
+				if seen && o.portReady != nil && o.portReady() {
+					res.how = "garp"
+					return res, nil
+				}
 				if probe() == nil {
 					res.probes++
 				}
@@ -171,7 +220,11 @@ func verifyGuestOnIPFast(sandboxID, tapName, newIP, newMac string, refuseIP6 boo
 		// than the old rounds did (a duplicate the guest serialises behind the
 		// first one only costs it a vsock round trip).
 		if time.Since(lastSend) >= fastVerifyResendGap {
-			verifyResend(sandboxID, newIP, newMac, refuseIP6)
+			if o.liveMAC {
+				verifyResendLive(sandboxID, newIP, newMac, refuseIP6)
+			} else {
+				verifyResend(sandboxID, newIP, newMac, refuseIP6)
+			}
 			res.resends++
 			lastSend = time.Now()
 		}

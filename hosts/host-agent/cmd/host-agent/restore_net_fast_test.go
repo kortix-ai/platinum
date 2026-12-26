@@ -414,7 +414,7 @@ func TestRestoreCloneStartsTheSettleAtTheReconfigureBehindTheFlag(t *testing.T) 
 		return i
 	}
 	reconf, flag := at("tReconf := time.Now()"), at("fastNetMove := restoreNetFastVerify.Load()")
-	sends := at("reconfSends, err := guestSendRetryN(sandboxID, cfg, reconfigureNetBudget)")
+	sends := at("if reconfSends, err = guestSendRetryN(sandboxID, cfg, reconfigureNetBudget); err != nil {")
 	start, attach := at("earlySettle = startGuestNetSettleEarly(sandboxID, newIP, reconfSends)"), at("attachTAPBridge(tapName, binds...)")
 	if !(sends < reconf && reconf < flag && flag < start && start < attach) {
 		t.Fatal("the early settle must start after reconfigure_net replies and before the TAP joins the bridge")
