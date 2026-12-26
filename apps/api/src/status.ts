@@ -16,7 +16,7 @@ import { requestScope } from './db/backgroundStatements';
 import { isDatabaseUnavailableError } from './dbErrors';
 import { sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
-import { hostHealthGate, ramAllocRatioSql } from './scheduler';
+import { cpuAllocRatio, hostHealthGate, ramAllocRatioSql } from './scheduler';
 
 export type Level = 'operational' | 'degraded' | 'partial_outage' | 'major_outage';
 const RANK: Record<Level, number> = { operational: 0, degraded: 1, partial_outage: 2, major_outage: 3 };
@@ -47,6 +47,17 @@ const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.fo
 // the reconciler already expects no heartbeat from them (EXPECTS_HEARTBEAT).
 export const COUNTED_HOST = sql`state NOT IN ('gone', 'installing', 'verifying')
   AND NOT (state = 'draining' AND last_heartbeat > now() - interval '60 seconds')`;
+
+/** A host the scheduler would still place a sandbox on: ready, fresh heartbeat, room under the
+ *  scheduler's own allocation ceilings, and hostHealthGate(). vCPU room is cpu_total × cpu_alloc_ratio,
+ *  as the scheduler reserves it: prod us-east (cpu_alloc_ratio 1.5) had both hosts at or past 1:1
+ *  (160/160 and 107/80 vCPU) on 2026-12-20 with 80 and 13 vCPU still placeable, and the raw
+ *  cpu_total - cpu_allocated read "at capacity" (507 alerts since 2026-11-19). */
+export const PLACEABLE_HOST = () => sql`state = 'ready' AND last_heartbeat > now() - interval '60 seconds'
+  AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated) > 0
+  AND (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) > 0
+  AND (disk_total_gb - disk_allocated_gb) > 0
+  AND ${hostHealthGate()}`;
 
 /** What a sample saw beyond the public detail: the API probe's timings and the counted hosts
  *  that were not ready. Logged and alerted by the sampler, never served (the public page must not
@@ -180,11 +191,7 @@ export async function computeComponents(diag?: StatusDiag, opts: { recheckMs?: n
     const f = ((await statusDb().execute(sql`
     SELECT count(*) FILTER (WHERE ${COUNTED_HOST})                                                    AS known,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds')  AS ready,
-           count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds'
-                              AND (cpu_total - cpu_allocated) > 0
-                              AND (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) > 0
-                              AND (disk_total_gb - disk_allocated_gb) > 0
-                              AND ${hostHealthGate()}) AS placeable
+           count(*) FILTER (WHERE ${PLACEABLE_HOST()}) AS placeable
       FROM hosts
   `)) as any[])[0];
     return { known: Number(f.known), ready: Number(f.ready), placeable: Number(f.placeable) };
