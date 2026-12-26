@@ -44,6 +44,10 @@
   ],
   "not_measured": [
     {
+      "what": "the model name on a live list row nobody asked a model for",
+      "why": "the API does not put gpu_model on sandbox rows yet; the column reads 2× GPU until it does, and the model name when a gpu_type was asked for"
+    },
+    {
       "what": "a real GPU sandbox in the dashboard",
       "why": "GPUs are off on Dev, so the data was a local stand-in"
     },
