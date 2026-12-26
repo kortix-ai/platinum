@@ -138,10 +138,10 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "eb74d0928ea47af8810bfb8f39a614be9ed46994",
+      "commit": "0493ebba544a197cba33d9f34385c37f8f3562eb",
       "result": "pass",
-      "detail": "giga run 20261226T185748-ae65d8 against Development (main 90c53364a, flag not deployed): 8 of 8 restores at once created (p50 913 ms), 8 of 8 reached the internet, deletes accepted; hosts not read (no Dev host access from this box)",
-      "source": "python3 giga.py run --target dev --check network.restore_burst_nospawn --out giga-dev-before.jsonl"
+      "detail": "giga run 20261226T211318-54e7c1 against Development (flag not deployed there yet): 8 of 8 creates at once came up, 8 of 8 reached the internet, deletes accepted, no skip; hosts not read (no Dev host access from this box)",
+      "source": "python3 giga.py run --target dev --check network.restore_burst_nospawn"
     }
   ],
   "not_measured": [
@@ -156,6 +156,10 @@
     {
       "what": "a delete's nft processes (about 6 per delete: meter and anti-spoof binding releases) and the per-TAP udev helpers (3 per add, 1 per remove)",
       "why": "not changed by this PR: the nft releases are on the teardown path #5007 schedules; the udev helpers come from package rules (open-iscsi, bridge-utils, systemd)"
+    },
+    {
+      "what": "the host half of the dynamic test (guest TAP ports and the agents' counts) on a live host",
+      "why": "no Dev host access from this box; its port read ran against a real bridge and TAP in a netns (0x1802 persistent TAP, up, state 3) and its judgement in test_net_nospawn.py (17 cases, flag on and off); the lane gate runs it with the flag off on every release"
     }
   ],
   "rollback": "Remove the PT_NET_NOSPAWN row and roll the host: every step runs its ip command again, and the agent restarts networkd-dispatcher if its /run marker says it stopped it. On a git revert, take the flag off first.",
