@@ -47,6 +47,8 @@ const HERO: Array<[string, string]> = ([
     ['app down', { kind: 'app_down', step: 'fired', detail: '/ answered <500>', untold: 2 }],
     ['app up again', { kind: 'app_down', step: 'resolved', detail: null, untold: 0 }],
     ['deploy failed', { kind: 'deploy_failed', step: 'fired', detail: 'the build failed', untold: 0 }],
+    ['cpu high', { kind: 'cpu', step: 'fired', detail: null, value: 97.4, limit: 90, untold: 0 }],
+    ['disk fine again', { kind: 'disk', step: 'resolved', detail: null, value: 88, limit: 80, untold: 0 }],
   ] as Array<[string, any]>)
     .map(([n, p]) => [n, renderAppAlertEmail({
       ...p, app: 'web', firedAt: new Date('2026-12-26T10:05:00Z'), resolvedAt: new Date('2026-12-26T10:12:00Z'), url: manageUrl, recipientEmail,

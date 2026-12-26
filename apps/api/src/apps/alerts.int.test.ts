@@ -195,6 +195,79 @@ describe('a deploy failed', () => {
   });
 });
 
+describe('CPU and disk', () => {
+  /** What the VMs last reported at `ms`: CPU for the app as a whole, disk for each VM. */
+  const measured = async (id: string, ms: number, cpu: number, disk: number[] = [10]) => {
+    await pg`UPDATE app_runtime SET metrics = ${pg.json([{ t: Math.floor(at(ms).getTime() / 1000), cpu_pct: cpu, mem_mb: 100 }])} WHERE app_id = ${id}`;
+    const vms = await pg`SELECT sandbox_id FROM app_vms WHERE app_id = ${id} AND state = 'serving' ORDER BY id`;
+    for (const [i, v] of vms.entries()) await pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ vmDisk: { usedPct: disk[i] ?? 0, at: at(ms).toISOString() } })} WHERE id = ${v.sandbox_id}`;
+  };
+  const during = async (id: string, from: number, to: number, cpu: number, disk?: number[]) => { for (let t = from; t <= to; t += 30 * S) { await measured(id, t, cpu, disk); await alerts.alertsPass(at(t)); } };
+  const told = async (id: string) => (await pg`SELECT kind, value, threshold, resolution FROM app_alert_events WHERE app_id = ${id} ORDER BY fired_at`).map((e) => ({ ...e }));
+
+  dbTest('off unless asked for; then told of after the time and above the limit its owner chose, and over after two minutes back under it', async () => {
+    const a = await live('busy');
+    await during(a.id, 0, 12 * MIN, 99, [95]);
+    expect(await told(a.id)).toEqual([]);
+    expect((await rig.call('GET', `/${a.id}/alerts`)).body.alerts.slice(2)).toMatchObject([
+      { kind: 'cpu', on: false, threshold: 90, unit: '%', for_minutes: 10, state: 'off' }, { kind: 'disk', on: false, threshold: 80, unit: '%', for_minutes: 10, state: 'off' }]);
+
+    expect((await rig.call('PUT', `/${a.id}/alerts/cpu`, { on: true, threshold: 50, for_minutes: 5 })).body).toMatchObject({ on: true, threshold: 50, for_minutes: 5, state: 'no_data' });
+    // One look under the limit, and the five minutes start again.
+    await during(a.id, 20 * MIN, 24 * MIN, 80); await during(a.id, 24 * MIN + 30 * S, 25 * MIN, 50); await during(a.id, 25 * MIN + 30 * S, 30 * MIN, 97.44);
+    expect(await told(a.id)).toEqual([]);
+    await during(a.id, 30 * MIN + 30 * S, 33 * MIN, 97.44);
+    expect(await told(a.id)).toEqual([{ kind: 'cpu', value: 97.4, threshold: 50, resolution: null }]);
+    expect((await rig.call('GET', `/${a.id}/alerts`)).body.alerts[2]).toMatchObject({ kind: 'cpu', state: 'firing', value: 97.4 });
+    // Up and down around the limit is one alert.
+    await during(a.id, 34 * MIN, 35 * MIN, 20); await during(a.id, 35 * MIN + 30 * S, 36 * MIN, 90); await during(a.id, 37 * MIN, 38 * MIN, 20);
+    expect(await told(a.id)).toHaveLength(1);
+    expect((await told(a.id))[0]!.resolution).toBeNull();
+    await during(a.id, 38 * MIN + 30 * S, 39 * MIN + 30 * S, 20);
+    expect((await told(a.id))[0]!.resolution).toBe('recovered');
+    await remove(a.id);
+  });
+
+  dbTest('old numbers say nothing: they start no alert, end none, and a stretch with a hole in it starts again', async () => {
+    const a = await live('quietly');
+    for (const kind of ['cpu', 'disk']) await rig.call('PUT', `/${a.id}/alerts/${kind}`, { on: true, threshold: 50, for_minutes: 1 });
+    const looks = async (from: number, to: number) => { for (let t = from; t <= to; t += 30 * S) await alerts.alertsPass(at(t)); };
+    await measured(a.id, -10 * MIN, 99, [99]);
+    await looks(0, 5 * MIN);
+    expect(await told(a.id)).toEqual([]);
+    // (The disk's age is read by the real clock, so from here only the CPU's is played with.)
+    await rig.call('PUT', `/${a.id}/alerts/disk`, { on: false });
+    await during(a.id, 6 * MIN, 6 * MIN + 30 * S, 99);
+    await looks(9 * MIN, 12 * MIN);
+    await during(a.id, 13 * MIN, 13 * MIN + 30 * S, 99);
+    expect(await told(a.id)).toEqual([]);
+    await during(a.id, 14 * MIN, 14 * MIN + 30 * S, 99);
+    expect(await told(a.id)).toHaveLength(1);
+    await looks(20 * MIN, 25 * MIN);
+    expect((await told(a.id))[0]!.resolution).toBeNull();
+    // Files alone, from here on: there is no CPU to be busy.
+    await pg`UPDATE app_deployments SET site_id = 'site' WHERE id = ${(await rig.app(a.id)).current_deployment_id}`;
+    await looks(26 * MIN, 28 * MIN);
+    expect((await told(a.id))[0]!.resolution).toBe('recovered');
+    await remove(a.id);
+  });
+
+  dbTest('disk is its fullest VM\'s; asleep, stopped or silenced, what was told of ends without a word', async () => {
+    const full = async (name: string, extra = {}) => { const a = await live(name, extra); await rig.call('PUT', `/${a.id}/alerts/disk`, { on: true, for_minutes: 1 }); await during(a.id, 0, 2 * MIN, 1, [5, 91]); return a; };
+    const [a, b] = [await full('two', { replicas: 2 }), await live('dozer', { sleep_after_minutes: 5 })];
+    expect(await told(a.id)).toEqual([{ kind: 'disk', value: 91, threshold: 80, resolution: null }]);
+    await rig.call('PUT', `/${b.id}/alerts/disk`, { on: true, for_minutes: 1 });
+    await during(b.id, 0, 2 * MIN, 1, [85]);
+    expect(await told(b.id)).toHaveLength(1);
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${(await rig.app(b.id)).current_sandbox_id}`;
+    await rig.call('PUT', `/${a.id}/alerts/disk`, { on: false });
+    await look(3 * MIN);
+    await alerts.alertsPass(at(3 * MIN + 30 * S));
+    expect([(await told(a.id))[0]!.resolution, (await told(b.id))[0]!.resolution]).toEqual(['off', 'asleep']);
+    for (const x of [a, b]) await remove(x.id);
+  });
+});
+
 dbTest('kept: the newest 200 of an app and 30 days, never an outage that goes on or an alert not told of yet', async () => {
   const a = await live('kept');
   const day = 24 * 60 * MIN, name = (id: string) => `${id}_${a.id}`;

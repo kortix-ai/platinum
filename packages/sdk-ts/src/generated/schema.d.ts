@@ -2830,7 +2830,7 @@ export interface components {
     schemas: {
         AppAlert: {
             /** @enum {string} */
-            kind: "app_down" | "deploy_failed";
+            kind: "app_down" | "deploy_failed" | "cpu" | "disk";
             on: boolean;
             /** @description Nothing about it was changed, or it was changed back. */
             is_default: boolean;
@@ -2859,7 +2859,7 @@ export interface components {
         AppAlertEvent: {
             id: string;
             /** @enum {string} */
-            kind: "app_down" | "deploy_failed";
+            kind: "app_down" | "deploy_failed" | "cpu" | "disk";
             /** @description For `deploy_failed`, the deployment that failed. */
             ref: string | null;
             /** Format: date-time */
@@ -5183,6 +5183,8 @@ export interface operations {
             content: {
                 "application/json": {
                     on?: boolean;
+                    /** @description Percent, for `cpu` (the average over the app's VMs) and `disk` (its fullest VM). It fires above it. */
+                    threshold?: number;
                     /**
                      * @description Not for `deploy_failed`.
                      * @enum {integer}
@@ -7472,7 +7474,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        /** @description One of each kind that can be told of this app: a static site has no `app_down`. */
+                        /** @description One of each kind that can be told of this app: a static site has only `deploy_failed`. */
                         alerts: components["schemas"]["AppAlert"][];
                         /** @description The last 50 that fired, newest first. */
                         events: components["schemas"]["AppAlertEvent"][];

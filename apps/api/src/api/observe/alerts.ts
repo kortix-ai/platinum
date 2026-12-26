@@ -18,9 +18,12 @@ const EVENTS = 50;
 const NO_APP = { error: 'app not found' };
 
 const Common = { on: z.boolean(), email: z.boolean(), webhook: z.boolean() };
+const Lasting = { ...Common, for_minutes: z.literal([...FOR_MINUTES]) };
+const Level = z.strictObject({ ...Lasting, threshold: z.number().min(1).max(100) }).partial();
 const CHANGE = {
-  app_down: z.strictObject({ ...Common, for_minutes: z.literal([...FOR_MINUTES]) }).partial(),
+  app_down: z.strictObject(Lasting).partial(),
   deploy_failed: z.strictObject(Common).partial(),
+  cpu: Level, disk: Level,
 } satisfies Record<AppAlertKind, z.ZodType>;
 
 const eventView = (e: typeof appAlertEvents.$inferSelect) => ({
@@ -42,7 +45,7 @@ async function alertsOf({ id: appId, alerts: settings, currentDeploymentId }: Ap
     // Of deploys there is nothing to say before the first that went live.
     const known = kind === 'deploy_failed' ? !!currentDeploymentId : !!seen;
     return {
-      kind, on, is_default: isDefault(settings, kind), threshold, unit: null, for_minutes, email, webhook,
+      kind, on, is_default: isDefault(settings, kind), threshold, unit: threshold === null ? null : '%', for_minutes, email, webhook,
       ...(!on ? { state: 'off', since: null } : fired ? { state: 'firing', since: fired.firedAt }
         : known ? { state: 'ok', since: seen?.state === 'ok' ? seen.since : null } : { state: 'no_data', since: null }),
       value: on ? fired?.value ?? null : null,
@@ -71,8 +74,8 @@ export const appAlertsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (unknown !== undefined) return c.json({ error: `unknown parameter ${unknown}`, code: 'bad_request' }, 400);
     const { app } = await loadApp(c);
     if (!app) return c.json(NO_APP, 404);
-    // A static site has no VM to be down.
-    const kinds = (await liveRelease(app))?.siteId ? ALERT_KINDS.filter((k) => k !== 'app_down') : ALERT_KINDS;
+    // A static site has no VM to be down, or full.
+    const kinds: AppAlertKind[] = (await liveRelease(app))?.siteId ? ['deploy_failed'] : ALERT_KINDS;
     const [alerts, events, webhook] = await Promise.all([
       alertsOf(app, kinds),
       db.select().from(appAlertEvents).where(eq(appAlertEvents.appId, app.id)).orderBy(desc(appAlertEvents.firedAt), desc(appAlertEvents.id)).limit(EVENTS),

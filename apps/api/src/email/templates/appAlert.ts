@@ -2,13 +2,17 @@
 //
 // Made only of what is in the alert's record, never of the time it is sent: a
 // mail that is sent twice reads the same, so a provider can tell it is one.
+import type { AppAlertKind } from '../../apps/schema';
 import { esc, note, para, renderFrame, strong } from './layout';
 
 export type AppAlertEmailProps = {
-  kind: 'app_down' | 'deploy_failed';
+  kind: AppAlertKind;
   step: 'fired' | 'resolved';
   app: string;
   detail: string | null;
+  /** What was measured as it fired and its limit, in percent; null for a kind without a number. */
+  value: number | null;
+  limit: number | null;
   firedAt: Date;
   resolvedAt: Date | null;
   /** How many alerts like it, in the last day, were not mailed. */
@@ -21,10 +25,19 @@ const RED = { color: '#ef4444', tint: '#321719', glyph: '▲' }, GREEN = { color
 const at = (d: Date) => d.toLocaleString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) + ' UTC';
 const took = (ms: number) => { const m = Math.max(1, Math.round(ms / 60_000)), h = Math.floor(m / 60); return h ? `${h} h ${m % 60} min` : `${m} min`; };
 
+function level(p: AppAlertEmailProps, over: Date | null) {
+  const what = p.kind === 'cpu' ? 'CPU' : 'disk', label = p.kind === 'cpu' ? 'of its cpu' : 'of its disk';
+  const whose = p.kind === 'cpu' ? 'its CPU, on average over its VMs' : 'the disk of its fullest VM';
+  return over
+    ? { subject: `${p.app} is back under its ${what} limit`, figure: `< ${p.limit}%`, label, body: ['', ` uses less than ${p.limit}% of ${whose} again, since ${at(over)}. The alert lasted ${took(over.getTime() - p.firedAt.getTime())}.`], cta: 'Open the app' }
+    : { subject: `${p.app} uses ${p.value}% of its ${what}`, figure: `${p.value}%`, label, body: ['', ` uses ${p.value}% of ${whose}, and its limit is ${p.limit}%. The alert is from ${at(p.firedAt)}.`], cta: 'Open the app' };
+}
+
 export function renderAppAlertEmail(p: AppAlertEmailProps): { subject: string; html: string; text: string } {
   const over = p.step === 'resolved' && p.resolvedAt ? p.resolvedAt : null;
   const says = p.kind === 'deploy_failed'
     ? { subject: `A deploy of ${p.app} failed`, figure: 'Failed', label: 'deploy', body: ['A deploy of ', ` failed on ${at(p.firedAt)}. What was live before it still is.`], cta: 'See the deploy' }
+    : p.kind !== 'app_down' ? level(p, over)
     : over
       ? { subject: `${p.app} is up again`, figure: 'Up', label: 'app', body: ['', ` answers its health check again, since ${at(over)}. The alert lasted ${took(over.getTime() - p.firedAt.getTime())}.`], cta: 'Open the app' }
       : { subject: `${p.app} is down`, figure: 'Down', label: 'app', body: ['', ` does not answer its health check. The alert is from ${at(p.firedAt)}.`], cta: 'Open the app' };

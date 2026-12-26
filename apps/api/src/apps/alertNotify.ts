@@ -109,7 +109,7 @@ async function sendAll(e: Event, step: Step, app: AppRow, stopAt: number): Promi
   for (const p of await contacts(e.orgId, n.to!.filter((id) => !n.sent!.includes(id)))) {
     if (Date.now() > stopAt) return; // a slow provider: the rest after another claim
     const m = renderAppAlertEmail({
-      kind: e.kind, step, app: app.name ?? app.slug, detail: e.detail, firedAt: e.firedAt, resolvedAt: e.resolvedAt, untold: n.untold ?? 0,
+      kind: e.kind, step, app: app.name ?? app.slug, detail: e.detail, value: e.value, limit: e.threshold, firedAt: e.firedAt, resolvedAt: e.resolvedAt, untold: n.untold ?? 0,
       url: `${appBaseUrl()}/dashboard#apps/${app.id}${e.ref ? `/deployments/${e.ref}` : ''}`, recipientEmail: p.email,
     });
     const r = await mail.send({ to: p.email, ...m, category: 'app-alert', idempotencyKey: `app-alert/${e.id}/${step}/${p.id}` });

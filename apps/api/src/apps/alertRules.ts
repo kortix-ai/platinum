@@ -11,10 +11,13 @@ import { apps, type AppAlertKind, type AppAlertSetting, type AppAlertSettings } 
 /** How long trouble may be asked to last before it is told of, in minutes. */
 export const FOR_MINUTES = [1, 2, 5, 10, 15, 30] as const;
 
-/** `for_minutes` null: the kind is a moment, not a stretch. Neither kind measures a number, so neither has a threshold. */
-const DEFAULTS: Record<AppAlertKind, { on: boolean; for_minutes: number | null }> = {
-  app_down: { on: true, for_minutes: 2 },
-  deploy_failed: { on: true, for_minutes: null },
+/** `for_minutes` null: the kind is a moment, not a stretch. `threshold` null: it measures no number. Otherwise in percent. */
+const DEFAULTS: Record<AppAlertKind, { on: boolean; for_minutes: number | null; threshold: number | null }> = {
+  app_down: { on: true, for_minutes: 2, threshold: null },
+  deploy_failed: { on: true, for_minutes: null, threshold: null },
+  // How much is too much is the app's own: only its owner turns these on.
+  cpu: { on: false, for_minutes: 10, threshold: 90 },
+  disk: { on: false, for_minutes: 10, threshold: 80 },
 };
 export const ALERT_KINDS = Object.keys(DEFAULTS) as AppAlertKind[];
 export const isAlertKind = (k: string): k is AppAlertKind => Object.hasOwn(DEFAULTS, k);
@@ -23,8 +26,8 @@ export type AlertRule = { on: boolean; threshold: number | null; for_minutes: nu
 
 /** One alert of an app as it is now, the owner's choice over the default. */
 export function ruleOf(settings: AppAlertSettings, kind: AppAlertKind): AlertRule {
-  const { on, for_minutes, email, webhook } = { ...DEFAULTS[kind], email: true, webhook: true, ...settings[kind] };
-  return { on, threshold: null, for_minutes, email, webhook };
+  const { on, threshold, for_minutes, email, webhook } = { ...DEFAULTS[kind], email: true, webhook: true, ...settings[kind] };
+  return { on, threshold, for_minutes, email, webhook };
 }
 
 export const isDefault = (settings: AppAlertSettings, kind: AppAlertKind) => Bun.deepEquals(ruleOf(settings, kind), ruleOf({}, kind));

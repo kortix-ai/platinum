@@ -24,7 +24,9 @@
             "type": "string",
             "enum": [
               "app_down",
-              "deploy_failed"
+              "deploy_failed",
+              "cpu",
+              "disk"
             ]
           },
           "on": {
@@ -112,7 +114,9 @@
             "type": "string",
             "enum": [
               "app_down",
-              "deploy_failed"
+              "deploy_failed",
+              "cpu",
+              "disk"
             ]
           },
           "ref": {
@@ -7711,6 +7715,12 @@
                   "on": {
                     "type": "boolean"
                   },
+                  "threshold": {
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Percent, for `cpu` (the average over the app's VMs) and `disk` (its fullest VM). It fires above it."
+                  },
                   "for_minutes": {
                     "type": "integer",
                     "enum": [
@@ -11234,7 +11244,7 @@
                       "items": {
                         "$ref": "#/components/schemas/AppAlert"
                       },
-                      "description": "One of each kind that can be told of this app: a static site has no `app_down`."
+                      "description": "One of each kind that can be told of this app: a static site has only `deploy_failed`."
                     },
                     "events": {
                       "type": "array",

@@ -65,7 +65,7 @@ A webhook gets every event (`["*"]`) unless you name events. Name them exactly: 
 | `billing.credits_low` | The balance drops below the low-balance threshold. Again only after it recovers. | `balance_micros, balance_usd, threshold_usd` |
 | `billing.credits_exhausted` | The balance goes below zero | `balance_micros, balance_usd, threshold_usd, negative_since, grace_minutes, grace_deadline, action` |
 | `billing.auto_topup_paused` | Auto top-up stops charging the saved card. Once per pause. | `cause, reason, balance_micros, balance_usd, resumes_automatically` |
-| `app.alert_fired` | An app is in trouble: one of its alerts fired. Once per alert. | `app_id, app_name, alert_id, kind` (`app_down` or `deploy_failed`), `ref` (the failed deployment), `value, limit, detail, fired_at, resolved_at` |
+| `app.alert_fired` | An app is in trouble: one of its alerts fired. Once per alert. | `app_id, app_name, alert_id, kind` (`app_down`, `deploy_failed`, `cpu`, or `disk`), `ref` (the failed deployment), `value` and `limit` (percent, for `cpu` and `disk`), `detail, fired_at, resolved_at` |
 | `app.alert_resolved` | That trouble is over by itself, or a newer deploy is live. Not sent when the app went to sleep, or you stopped it or turned the alert off. | The same, with `resolved_at` set |
 | `browser.created` | A browser create has made its sandbox | One [browser event](#order-browser-events) |
 | `browser.ready` | A browser's Chromium answers and its create returns | One browser event |
