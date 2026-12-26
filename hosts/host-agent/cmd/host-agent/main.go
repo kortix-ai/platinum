@@ -1129,6 +1129,10 @@ func main() {
 	// by default): host qdiscs, then every recovered guest's TAP. AFTER
 	// recoverRunningVMs (it reads vms[]) and BEFORE the poll loop boots any VM.
 	fairShareStartup()
+	// PT_NET_NOSPAWN (net_nospawn.go, net_dispatcher.go; off by default): stops
+	// networkd-dispatcher in the background, and starts the minute's count of
+	// network helper processes.
+	netNoSpawnStartup()
 	// 1.52. PHASE B of cross-tenant isolation: seed the per-TAP anti-spoof sets
 	// from the VMs we just recovered, then arm the anti-spoof rules. This can
 	// only run HERE, never in the capability check: the check runs before
