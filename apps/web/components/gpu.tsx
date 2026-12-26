@@ -22,3 +22,12 @@ export function GpuTag({ children }: { children: ReactNode }) {
 export function GpuCell({ text }: { text: string }) {
   return text ? <GpuTag>{text}</GpuTag> : <span className="text-zinc-600">—</span>;
 }
+
+/** One block per GPU of a limit, filled for each in use; all of them red at the limit. */
+export function GpuPips({ used, cap }: { used: number; cap: number }) {
+  return (
+    <span className="gpu-pips" data-hot={used >= cap ? '' : undefined} role="meter" aria-label="GPUs in use" aria-valuemin={0} aria-valuemax={cap} aria-valuenow={used}>
+      {Array.from({ length: cap }, (_, i) => <i key={i} data-on={i < used ? '' : undefined} />)}
+    </span>
+  );
+}
