@@ -2,7 +2,7 @@
 // makes a sandbox hold GPUs counts them once, two requests for the last one admit
 // one, a refusal changes nothing, and a sandbox without GPUs never meets it. The
 // hosts are a pool of their own with GPUs to spare, so only the limit refuses.
-import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { ZodError } from 'zod';
@@ -11,7 +11,7 @@ import { cleanupOrg, makeHost, makeOrg, makeTemplate } from '../test/factories';
 import { invalidateSbx, sandboxesRoute } from './sandboxes';
 import { K, __setConfigValueForTest } from '../config';
 import { hostsRoute, oneTripCompletionCounts } from './hosts';
-import { orgGpusHeld, orgGpuViolation } from '../orgPool';
+import { orgGpusHeld, orgGpuViolation, resetRegionSupplyCache } from '../orgPool';
 import { db } from '../db/client';
 import { flushAudit } from '../audit';
 import { __resetBucketsForTest } from '../rateLimit';
@@ -260,6 +260,15 @@ dbTest('a boot written off frees its GPU once its host says it failed, or once t
   await answer(a!, cmd, false);
   expect(await stateOf(a!)).toBe('failed-start');
   expect((await create()).status).toBe(201);
+});
+
+dbTest('the count under the lock asks for no second connection', async () => {
+  resetRegionSupplyCache();
+  const second = spyOn(db, 'execute');
+  try {
+    expect(await db.transaction((tx) => orgGpuViolation(tx, ORG, 3))).toMatchObject({ used: 0, cap: 2, share_ceiling: null });
+    expect(second).not.toHaveBeenCalled();
+  } finally { second.mockRestore(); }
 });
 
 dbTest('a sandbox without GPUs sends no count', async () => {
