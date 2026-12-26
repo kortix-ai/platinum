@@ -67,10 +67,16 @@ func TestFairOffWakeSkipsTheScanWhileTheBlockerStands(t *testing.T) {
 				fairShareDetachTap("pt-clo-40898")
 				time.Sleep(2 * time.Millisecond)
 			}
-			time.Sleep(50 * time.Millisecond)
-			mu.Lock()
-			extra := reads - first
-			mu.Unlock()
+			// Without the flag the wakes scan: wait (bounded) for the first of them.
+			extra := 0
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				mu.Lock()
+				extra = reads - first
+				mu.Unlock()
+				if extra > 0 || time.Now().After(deadline) || on && time.Now().After(deadline.Add(-4800*time.Millisecond)) {
+					break
+				}
+			}
 			if on && extra != 0 {
 				t.Errorf("with %s=1, 20 teardown wakes ran %d tc reads while the redirecting guest stood, want 0", "PT_NET_NOSPAWN", extra)
 			}

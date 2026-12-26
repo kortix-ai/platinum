@@ -21,8 +21,12 @@ package main
 // someone relies on it, and it is left running). It is stopped, not disabled
 // or masked: a reboot starts it again, and the agent stops it again. A marker
 // in /run records that the agent stopped it; an agent started without the
-// flag starts it again, only then. Best effort and off the start's path: a
-// failure is logged and costs only the processes.
+// flag starts it again, only then, and so does one that finds a hook other
+// than chrony's has been added. After the stop the agent runs the hook's
+// command once (chronyc onoffline), so chronyd's sources match the routes as
+// they are. Best effort and off the start's path: a failure is logged and
+// costs only the processes. Rolling back to an agent without this file leaves
+// the daemon stopped until a reboot: take the flag off (and roll) first.
 
 import (
 	"context"
@@ -45,6 +49,15 @@ var (
 		defer cancel()
 		return exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
 	}
+	// runChronyOnoffline is the hook's one command (no chronyd, nothing to do).
+	runChronyOnoffline = func() ([]byte, error) {
+		if _, err := exec.LookPath("chronyc"); err != nil {
+			return nil, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return exec.CommandContext(ctx, "chronyc", "onoffline").CombinedOutput()
+	}
 )
 
 // dispatcherOwnHook is the one hook the daemon may carry for the agent to stop
@@ -66,10 +79,14 @@ func dispatcherForeignHooks() []string {
 			continue
 		}
 		for _, st := range states {
-			if !st.IsDir() {
+			sub := filepath.Join(dir, st.Name())
+			// Followed, as the daemon follows it: a state directory may be a link.
+			if fi, err := os.Stat(sub); err != nil || !fi.IsDir() {
+				if err != nil {
+					other = append(other, sub+" (unreadable)")
+				}
 				continue
 			}
-			sub := filepath.Join(dir, st.Name())
 			hooks, err := os.ReadDir(sub)
 			if err != nil {
 				other = append(other, sub+" (unreadable)")
@@ -101,13 +118,23 @@ func netQuietDispatcher(on bool) {
 		log.Printf("[host-agent] %s is off: started %s again (the agent had stopped it)", envNetNoSpawn, dispatcherUnit)
 		return
 	}
-	if _, err := runSystemctl("is-active", "--quiet", dispatcherUnit); err != nil {
-		return // not running: nothing spawns per TAP, nothing to undo later
-	}
-	if other := dispatcherForeignHooks(); len(other) > 0 {
+	other := dispatcherForeignHooks()
+	if len(other) > 0 {
+		// A hook added since the agent stopped it (a package install) gets its
+		// daemon back.
+		if _, err := os.Stat(dispatcherMarker); err == nil {
+			if out, err := runSystemctl("start", dispatcherUnit); err != nil {
+				log.Printf("[host-agent] WARN %s=1: start %s again for its new hooks: %v: %s", envNetNoSpawn, dispatcherUnit, err, strings.TrimSpace(string(out)))
+				return
+			}
+			os.Remove(dispatcherMarker)
+		}
 		log.Printf("[host-agent] %s=1: %s left running: it has hooks other than %s (%s)",
 			envNetNoSpawn, dispatcherUnit, dispatcherOwnHook, strings.Join(other, ", "))
 		return
+	}
+	if _, err := runSystemctl("is-active", "--quiet", dispatcherUnit); err != nil {
+		return // not running: nothing spawns per TAP, nothing to undo later
 	}
 	// The marker first: an agent that dies between the two still knows to
 	// start it again when the flag goes.
@@ -122,6 +149,11 @@ func netQuietDispatcher(on bool) {
 	if out, err := runSystemctl("stop", dispatcherUnit); err != nil {
 		log.Printf("[host-agent] WARN %s=1: stop %s: %v: %s", envNetNoSpawn, dispatcherUnit, err, strings.TrimSpace(string(out)))
 		return
+	}
+	// What the hook would do next, once, so chronyd's sources match the routes
+	// as they are now rather than as the last TAP event left them.
+	if out, err := runChronyOnoffline(); err != nil {
+		log.Printf("[host-agent] %s=1: chronyc onoffline after the stop: %v: %s", envNetNoSpawn, err, strings.TrimSpace(string(out)))
 	}
 	log.Printf("[host-agent] %s=1: stopped %s (its only hook is %s; it ran networkctl and chronyc for every guest TAP)",
 		envNetNoSpawn, dispatcherUnit, dispatcherOwnHook)

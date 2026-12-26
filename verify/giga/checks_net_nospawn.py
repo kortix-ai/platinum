@@ -30,10 +30,12 @@ REACH = ("for ip in 1.1.1.1 8.8.8.8 9.9.9.9; do "
          "else echo NOTOOL; exit 0; fi; done; echo NONE")
 
 HOST_OK = "__giga_nospawn_host_read__"
-# The line net_nospawn.go logs when a native step fails and its command runs instead (at most once a minute per
-# step), and the minute's count of helper processes.
-FALLBACK_LINE = "PT_NET_NOSPAWN=1: native"
+# The lines net_nospawn.go (at most once a minute per step) and restore_attach_fast.go log when a native step fails
+# and its command runs instead, and the minute's count of helper processes.
+FALLBACK_LINES = ("PT_NET_NOSPAWN=1: native", "native bridge join failed")
 HELPERS_LINE = "[perf] net-helpers 60s"
+# The steps a restore and a delete take; fairtc is the fair-share-off IFB scan's minute tick, not theirs.
+BURST_STEPS = ("tap", "join", "del", "neigh")
 
 
 def host_cmd(since):
@@ -43,7 +45,7 @@ def host_cmd(since):
     return ("PID=$(systemctl show -p MainPID --value platinum-host-agent) && sudo -n true && "
             f"echo {HOST_OK}; "
             "sudo -n cat /proc/$PID/environ 2>/dev/null | tr '\\0' '\\n' | grep -qx 'PT_NET_NOSPAWN=1' && echo NOSPAWN_ON; "
-            f"echo FALLBACKS=$({j} | grep -cF '{FALLBACK_LINE}'); "
+            f"echo FALLBACKS=$({j} | grep -cF {' '.join(f'-e {chr(39)}{x}{chr(39)}' for x in FALLBACK_LINES)}); "
             f"{j} | grep -F '{HELPERS_LINE}' | tail -n 20; "
             "echo DISPATCHER=$(systemctl is-active networkd-dispatcher 2>/dev/null)")
 
@@ -73,13 +75,20 @@ def parse_host(out):
 
 
 def judge_host(st):
-    """Metrics from one read host; Fail when the flag is on and a native step fell back (the commands then ran,
-    so the guests work, but the host spawns what the flag exists to stop)."""
-    m = {"nospawn_on": st["on"], "native_fallbacks": st["fallbacks"],
-         "helper_spawned": sum(st["spawned"].values()), "helper_native": sum(st["native"].values()),
-         "networkd_dispatcher": st["dispatcher"] or "unknown"}
-    if st["on"] and st["fallbacks"]:
-        raise Fail(f"PT_NET_NOSPAWN=1 but {st['fallbacks']} native network step(s) fell back to their command")
+    """Metrics from one read host. With the flag on it Fails when a native step fell back, when a restore's or a
+    delete's step still started a process, or when no step ran natively at all (the burst's steps were not
+    counted): the guests work either way, but the host then spawns what the flag exists to stop."""
+    spawned = sum(st["spawned"].get(k, 0) for k in BURST_STEPS)
+    native = sum(st["native"].get(k, 0) for k in BURST_STEPS)
+    m = {"nospawn_on": st["on"], "native_fallbacks": st["fallbacks"], "helper_spawned": spawned,
+         "helper_native": native, "networkd_dispatcher": st["dispatcher"] or "unknown"}
+    if st["on"]:
+        if st["fallbacks"]:
+            raise Fail(f"PT_NET_NOSPAWN=1 but {st['fallbacks']} native network step(s) fell back to their command")
+        if spawned:
+            raise Fail(f"PT_NET_NOSPAWN=1 but the burst's network steps started {spawned} ip process(es): {st['spawned']}")
+        if not native:
+            raise Fail("PT_NET_NOSPAWN=1 but no native network step was counted for the burst")
     return m
 
 

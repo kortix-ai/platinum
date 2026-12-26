@@ -861,7 +861,10 @@ func fairIFBInUse() string {
 		if n == fairTxDev {
 			continue
 		}
-		idx := fairLinkIfindex(n)
+		idx := ""
+		if netNoSpawn() {
+			idx = fairLinkIfindex(n) // for fairOffBlocker, read only with the flag
+		}
 		out, err := tcShowErr("filter", "show", "dev", n, "ingress")
 		netStepFairTC.spawned.Add(1)
 		if err != nil {

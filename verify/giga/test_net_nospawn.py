@@ -38,6 +38,21 @@ class JudgeHost(unittest.TestCase):
         self.assertEqual(judge_host(st), {"nospawn_on": True, "native_fallbacks": 0, "helper_spawned": 0,
                                           "helper_native": 26, "networkd_dispatcher": "inactive"})
 
+    def test_a_process_with_the_flag_on_fails(self):
+        st = parse_host("\n".join([HOST_OK, "NOSPAWN_ON", "FALLBACKS=0", helpers((3, 8), (0, 2)), "DISPATCHER=inactive"]))
+        with self.assertRaisesRegex(Fail, "started 3 ip process"):
+            judge_host(st)
+
+    def test_nothing_native_with_the_flag_on_fails(self):
+        st = parse_host("\n".join([HOST_OK, "NOSPAWN_ON", "FALLBACKS=0", "DISPATCHER=inactive"]))
+        with self.assertRaisesRegex(Fail, "no native network step"):
+            judge_host(st)
+
+    def test_the_fair_share_scan_is_not_the_bursts(self):
+        line = helpers((0, 8), (0, 2)).replace("fairtc=0/0/0", "fairtc=7/0/0")
+        st = parse_host("\n".join([HOST_OK, "NOSPAWN_ON", "FALLBACKS=0", line, "DISPATCHER=inactive"]))
+        self.assertEqual(judge_host(st)["helper_spawned"], 0)
+
     def test_a_fallback_with_the_flag_on_fails(self):
         st = parse_host("\n".join([HOST_OK, "NOSPAWN_ON", "FALLBACKS=2", "DISPATCHER=inactive"]))
         with self.assertRaisesRegex(Fail, "2 native network step"):

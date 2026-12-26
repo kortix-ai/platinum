@@ -273,9 +273,10 @@ func TestNetHelpersLine(t *testing.T) {
 // the agent's marker says the agent stopped it.
 func TestNetQuietDispatcher(t *testing.T) {
 	type world struct {
-		active bool
-		hooks  []string // <dir index>/<state>.d/<name>
-		marker bool
+		active  bool
+		hooks   []string // <dir index>/<state>.d/<name>
+		marker  bool
+		linkDir bool // lib/routable.d is a link to a directory holding a foreign hook
 	}
 	for _, tc := range []struct {
 		name       string
@@ -284,9 +285,12 @@ func TestNetQuietDispatcher(t *testing.T) {
 		wantCalls  string
 		wantMarker bool
 	}{
-		{"on, chrony's hook only", true, world{active: true, hooks: []string{"1/off.d/chrony-onoffline", "1/routable.d/chrony-onoffline"}}, "is-active --quiet networkd-dispatcher.service|stop networkd-dispatcher.service", true},
-		{"on, no hooks", true, world{active: true}, "is-active --quiet networkd-dispatcher.service|stop networkd-dispatcher.service", true},
-		{"on, another hook", true, world{active: true, hooks: []string{"1/off.d/chrony-onoffline", "0/routable.d/50-ifup-hooks"}}, "is-active --quiet networkd-dispatcher.service", false},
+		{"on, chrony's hook only", true, world{active: true, hooks: []string{"1/off.d/chrony-onoffline", "1/carrier.d/chrony-onoffline"}}, "is-active --quiet networkd-dispatcher.service|stop networkd-dispatcher.service|chronyc onoffline", true},
+		{"on, no hooks", true, world{active: true}, "is-active --quiet networkd-dispatcher.service|stop networkd-dispatcher.service|chronyc onoffline", true},
+		{"on, another hook", true, world{active: true, hooks: []string{"1/off.d/chrony-onoffline", "0/routable.d/50-ifup-hooks"}}, "", false},
+		{"on, another hook behind a linked state directory", true, world{active: true, linkDir: true}, "", false},
+		{"on, a hook added after the agent stopped it", true, world{active: false, marker: true, hooks: []string{"0/routable.d/50-ifup-hooks"}}, "start networkd-dispatcher.service", false},
+		{"on, already stopped by the agent", true, world{active: false, marker: true, hooks: []string{"1/off.d/chrony-onoffline"}}, "is-active --quiet networkd-dispatcher.service", true},
 		{"on, not running", true, world{active: false}, "is-active --quiet networkd-dispatcher.service", false},
 		{"off, the agent stopped it", false, world{marker: true}, "start networkd-dispatcher.service", false},
 		{"off, someone else stopped it", false, world{}, "", false},
@@ -296,6 +300,13 @@ func TestNetQuietDispatcher(t *testing.T) {
 			dirs := []string{filepath.Join(root, "etc"), filepath.Join(root, "lib")}
 			for _, d := range dirs {
 				for _, st := range []string{"off.d", "routable.d", "carrier.d"} {
+					if tc.w.linkDir && d == dirs[1] && st == "routable.d" {
+						elsewhere := filepath.Join(root, "elsewhere")
+						os.MkdirAll(elsewhere, 0o755)
+						os.WriteFile(filepath.Join(elsewhere, "50-ifup-hooks"), nil, 0o755)
+						os.Symlink(elsewhere, filepath.Join(d, st))
+						continue
+					}
 					os.MkdirAll(filepath.Join(d, st), 0o755)
 				}
 			}
@@ -309,8 +320,9 @@ func TestNetQuietDispatcher(t *testing.T) {
 				os.WriteFile(marker, nil, 0o644)
 			}
 			var calls []string
-			oldDirs, oldMarker, oldRun := dispatcherHookDirs, dispatcherMarker, runSystemctl
+			oldDirs, oldMarker, oldRun, oldChrony := dispatcherHookDirs, dispatcherMarker, runSystemctl, runChronyOnoffline
 			dispatcherHookDirs, dispatcherMarker = dirs, marker
+			runChronyOnoffline = func() ([]byte, error) { calls = append(calls, "chronyc onoffline"); return nil, nil }
 			runSystemctl = func(args ...string) ([]byte, error) {
 				calls = append(calls, strings.Join(args, " "))
 				if args[0] == "is-active" && !tc.w.active {
@@ -318,7 +330,9 @@ func TestNetQuietDispatcher(t *testing.T) {
 				}
 				return nil, nil
 			}
-			t.Cleanup(func() { dispatcherHookDirs, dispatcherMarker, runSystemctl = oldDirs, oldMarker, oldRun })
+			t.Cleanup(func() {
+				dispatcherHookDirs, dispatcherMarker, runSystemctl, runChronyOnoffline = oldDirs, oldMarker, oldRun, oldChrony
+			})
 			netQuietDispatcher(tc.on)
 			if got := strings.Join(calls, "|"); got != tc.wantCalls {
 				t.Errorf("systemctl %q, want %q", got, tc.wantCalls)
