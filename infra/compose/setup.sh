@@ -314,6 +314,16 @@ if has_profile s3; then
   secret PT_S3_ACCESS_KEY "$(rand_hex 16)"
   secret PT_S3_SECRET_KEY "$(rand_hex 32)"
 fi
+# Drives keep file contents in object storage, so they come with it: the bundled
+# store, or your own once its settings are in .env.
+if [ -n "$(env_get PT_S3_BUCKET)" ] && [ -n "$(env_get PT_S3_ACCESS_KEY)" ] && { has_profile s3 || [ -n "$(env_get PT_S3_ENDPOINT)" ]; }; then
+  secret PT_SHAREDFS_FILES_TOKEN "$(rand_hex 32)"
+  add_profile drives
+else
+  # Not deleted: it is the key of any Drives this install already has.
+  del_profile drives
+fi
+env_set COMPOSE_PROFILES "$profiles"
 
 # The console and the API on sibling names share the session cookie, which the
 # console's terminal needs (it connects to the API directly).
@@ -347,7 +357,8 @@ say "  profiles:   $(or_else COMPOSE_PROFILES '(none)')"
 case ":$compose_files:" in *:docker-compose.single-server.yml:*) PUBLISHED=0 ;; *) PUBLISHED=1 ;; esac
 if [ "$PUBLISHED" = 1 ] && ! is_private_ipv4 "$PRIVATE_IP" && [ "$PRIVATE_IP" != "127.0.0.1" ]; then
   say ""
-  s3note=""; if has_profile s3; then s3note=" and the S3 store (:$(or_else PT_S3_PORT 9000))"; fi
+  s3note=""; if has_profile s3; then s3note=", the S3 store (:$(or_else PT_S3_PORT 9000))"; fi
+  if has_profile drives; then s3note="$s3note, Drive metadata (:7600, :7601)"; fi
   say "NOTE: $PRIVATE_IP is a public address. Postgres (:$(or_else PT_POSTGRES_PORT 5432))$s3note"
   say "are published on it so sandbox hosts can reach them. Docker-published ports bypass ufw:"
   say "allow only your hosts in the DOCKER-USER chain, or use a private network (WireGuard,"

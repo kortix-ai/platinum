@@ -104,6 +104,8 @@ Without a provider, the server logs the subject and recipient of each message an
 | `PT_S3_PREFIX` | empty | A key prefix inside the bucket |
 | `PT_S3_ACCESS_KEY`, `PT_S3_SECRET_KEY` | generated for the bundled store | The store's keys |
 | `PT_S3_PORT` | `9000` | The port the bundled store is published on |
+| `PT_SHAREDFS_FILES_TOKEN` | generated with object storage | Turns [Drives](object-storage.md#run-drives) on, and signs each host's access to them |
+| `PT_SHAREDFS_CACHE_MAX` | `20G` | The Drive service's local cache on the control plane's disk |
 | `PT_CAS_GC_IN_PROCESS` | `1` | Runs the nightly storage garbage collection inside the server |
 
 The installer copies the `PT_S3_*` values to each host. Volumes are on whenever these are set.
