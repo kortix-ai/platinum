@@ -217,6 +217,16 @@ apply "$H" >/dev/null
 ! grep -q '^PT_TEARDOWN_YIELD' "$ENVF" && grep -qx 'PT_TEARDOWN_IDLE_WEIGHT=1' "$ENVF" || fail "a deleted PT_TEARDOWN_YIELD row stayed: $(grep '^PT_TEARDOWN' "$ENVF")"
 pass "PT_TEARDOWN_YIELD, its bound and PT_TEARDOWN_IDLE_WEIGHT are host tuning keys, and a deleted row goes"
 
+# ── the network helper key (net_nospawn.go) ─────────────────────────────────
+reset_host
+tsv "$H PT_NET_NOSPAWN 1"
+apply "$H" >/dev/null
+grep -qx 'PT_NET_NOSPAWN=1' "$ENVF" && [ "$(count PT_NET_NOSPAWN)" = 1 ] || fail "PT_NET_NOSPAWN not written once: $(grep '^PT_NET_NOSPAWN' "$ENVF")"
+tsv "$H PT_CH_ZERO_PUNCH 1"
+apply "$H" >/dev/null
+! grep -q '^PT_NET_NOSPAWN' "$ENVF" || fail "a deleted PT_NET_NOSPAWN row stayed: $(grep '^PT_NET_NOSPAWN' "$ENVF")"
+pass "PT_NET_NOSPAWN is a host tuning key, and a deleted row goes"
+
 # ── anything outside the allowlist refuses the whole file, before any write ──
 reset_host
 refuse() {  # $@=rows
@@ -233,7 +243,8 @@ for row in "PT_CAS_COMPRESS zstd" "PT_LIVE_RESIZE all" "PT_FOO 1" "CONTROL_PLANE
            "kernel.randomize_va_space 0" "net.ipv4.tcp_slow_start_after_idle 2" \
            "PT_CH_ZERO_PUNCH 1 extra" "PT_CH_ZERO_PUNCH" \
            "PT_TEARDOWN_YIELD 2" "PT_TEARDOWN_YIELD on" "PT_TEARDOWN_IDLE_WEIGHT 20" \
-           "PT_TEARDOWN_YIELD_MAX_MS 100" "PT_TEARDOWN_YIELD_MAX_MS 60001" "PT_TEARDOWN_YIELD_MAX_MS 05000" "PT_TEARDOWN_YIELD_MAX_MS 5s"; do
+           "PT_TEARDOWN_YIELD_MAX_MS 100" "PT_TEARDOWN_YIELD_MAX_MS 60001" "PT_TEARDOWN_YIELD_MAX_MS 05000" "PT_TEARDOWN_YIELD_MAX_MS 5s" \
+           "PT_NET_NOSPAWN 2" "PT_NET_NOSPAWN on" "PT_NET_NOSPAWN true"; do
   refuse "$H $row"
 done
 for ip in 023.29.127.142 300.1.1.1 node1 192.0.2 2001:DB8::1 2001:db8::1 \
@@ -375,6 +386,8 @@ grep -q 'envTeardownYieldMaxMs = "PT_TEARDOWN_YIELD_MAX_MS"' "$HA/teardown_yield
   && grep -q 'teardownYieldMaxMax     = 60 \* time.Second' "$HA/teardown_yield.go" || fail "teardown_yield.go's PT_TEARDOWN_YIELD_MAX_MS clamp moved; re-check the allowed range"
 grep -q 'const envTeardownIdleWeight = "PT_TEARDOWN_IDLE_WEIGHT"' "$HA/teardown_idle.go" && grep -q 'os.Getenv(envTeardownIdleWeight)) == "1"' "$HA/teardown_idle.go" \
   || fail "teardown_idle.go no longer reads PT_TEARDOWN_IDLE_WEIGHT as on at exactly 1"
+grep -q 'const envNetNoSpawn = "PT_NET_NOSPAWN"' "$HA/net_nospawn.go" && grep -q 'os.Getenv(envNetNoSpawn)) == "1"' "$HA/net_nospawn.go" \
+  || fail "net_nospawn.go no longer reads PT_NET_NOSPAWN as on at exactly 1"
 pass "every key's reader still reads it"
 
 # ── the roll runs it, before the governor pin and the agent restart ──────────

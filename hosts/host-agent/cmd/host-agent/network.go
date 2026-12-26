@@ -303,7 +303,8 @@ func createTapLink(tapName string) error {
 	// first, so it can never reach this new TAP.
 	claimDeferredTeardown(tapName)
 	delLinkIfPresent(tapName)
-	if out, err := exec.Command("ip", "tuntap", "add", "dev", tapName, "mode", "tap").CombinedOutput(); err != nil {
+	// `ip tuntap add`, or the same TAP made natively with PT_NET_NOSPAWN=1 (net_nospawn.go).
+	if out, err := tapCreate(tapName, false); err != nil {
 		return fmt.Errorf("ip tuntap add %s: %w: %s", tapName, err, out)
 	}
 	return nil
@@ -313,11 +314,9 @@ func createTapLink(tapName string) error {
 // already be staged: from here on its frames cross the bridge.
 func joinTapBridge(tapName string) error {
 	// One `ip` process runs both, in order: master, then up. `ip -batch` stops at
-	// the first failing line and exits non-zero.
-	if out, err := ipBatch(
-		fmt.Sprintf("link set dev %s master %s", tapName, bridgeName),
-		fmt.Sprintf("link set dev %s up", tapName),
-	); err != nil {
+	// the first failing line and exits non-zero. With PT_NET_NOSPAWN=1 the two are
+	// rtnetlink requests in the same order (net_nospawn.go).
+	if out, err := tapJoinUp(tapName); err != nil {
 		return fmt.Errorf("join %s to %s: %w: %s", tapName, bridgeName, err, out)
 	}
 	return nil
@@ -425,7 +424,7 @@ func linkExists(name string) bool {
 // then setupTAP) inside its network_setup phase (lane p50 77 ms, 2026-10-28).
 func delLinkIfPresent(name string) {
 	if linkExists(name) {
-		exec.Command("ip", "link", "del", "dev", name).Run()
+		linkDel(name) // `ip link del`, or RTM_DELLINK with PT_NET_NOSPAWN=1 (net_nospawn.go)
 	}
 }
 
@@ -448,10 +447,9 @@ func ipBatch(lines ...string) ([]byte, error) {
 func setupTAPDetached(tapName, mac string) error {
 	claimDeferredTeardown(tapName) // teardown_yield.go, as createTapLink
 	delLinkIfPresent(tapName)
-	if out, err := ipBatch(
-		fmt.Sprintf("tuntap add dev %s mode tap", tapName),
-		fmt.Sprintf("link set dev %s up", tapName),
-	); err != nil {
+	// One `ip -batch` (tuntap add, then up), or the same two natively with
+	// PT_NET_NOSPAWN=1 (net_nospawn.go): this is a restore's tapup=.
+	if out, err := tapCreate(tapName, true); err != nil {
 		return fmt.Errorf("create detached %s: %w: %s", tapName, err, out)
 	}
 	if err := fairShareAttachTap(tapName, mac); err != nil {
