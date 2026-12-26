@@ -28,7 +28,10 @@ def log_file_bounded(ctx):
             return size, blocks * 512
 
         def last(base, size):
-            lines = apps.call("GET", f"/{made[base]['id']}/logs?lines=3")["logs"].split("\n")
+            r = apps.call("GET", f"/{made[base]['id']}/logs?lines=3")
+            lines = r["logs"].split("\n")
+            if r["truncated"] is not True:
+                raise Fail(f"{base}: 3 lines of {size // 100} were not said to be cut: {r['truncated']}")
             if len(lines) != 4 or [int(x) for x in lines[:3]] != list(range(int(lines[0]), int(lines[0]) + 3)) or int(lines[2]) < size // 100 - 1:
                 raise Fail(f"{base}: the last 3 lines of {size // 100} are {[x[-12:] for x in lines]}")
 
