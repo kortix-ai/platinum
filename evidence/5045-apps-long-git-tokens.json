@@ -1,0 +1,76 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-long-git-tokens",
+  "pr": 5045,
+  "commit": "14dd07ad8ee94402f98bcafa887213a4b6b6a94b",
+  "claim": "An app connected through the GitHub App builds again: git access tokens of up to 4096 characters are taken, where the API refused any over 512.",
+  "metrics": [
+    {
+      "name": "builds started by the first release of an app connected through the GitHub App, with a token of the length GitHub mints",
+      "unit": "builds",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push, runs 20261226T224731-2aef84 (before) and 20261226T224731-957d47 (after)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_github.py::apps.github_push",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the first release started no build with the App's token: status and error code ['failed', 'build_failed']"
+    },
+    {
+      "id": "apps/api/src/gitToken.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/gitToken.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "0 pass, 2 fail: POST /v1/templates/from-git refuses the token GitHub mints"
+    },
+    {
+      "id": "apps/api/src/apps/githubFlow.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/githubFlow.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "2 pass, 2 fail: the first release gets no build, and POST /v1/apps/connections answers 400 to a token of that length"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/buildio_redact_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run Redact",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "both new tests fail: the installation token stays readable in the masked text and in the streamed build log"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "14dd07ad8ee94402f98bcafa887213a4b6b6a94b",
+      "result": "pass",
+      "detail": "apps.github_push passed in 48.6 s against a local control plane on Postgres with no real host, with GitHub stood in for: the first release started a build with a token of the length GitHub mints.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push, run 20261226T224731-957d47"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a build against github.com itself on a real host",
+      "why": "no GitHub App is set up for Apps on any lane; verify/apps_github_live.py is the check to run once one is"
+    },
+    {
+      "what": "the pre-prod gate and a live Dev eval",
+      "why": "both need a deployed control plane; the gate runs apps.github_push on staging's head before the release"
+    },
+    {
+      "what": "log masking on a host in service",
+      "why": "it takes effect once a host runs the new host agent; it is covered by Go tests only"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}
