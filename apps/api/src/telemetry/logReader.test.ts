@@ -342,6 +342,7 @@ test('far behind, it goes on near the end and counts what it passed over', async
   expect(stored).toBeLessThanOrEqual(BEHIND_KEEP / 1024);
   await w.pass(r, 60_000);
   expect(w.used('a', 'behind').bytes + stored * 1024).toBe(BEHIND + MiB);
+  expect(w.lines('s', 'platform')).toEqual([expect.stringMatching(/^platinum: 32\.\d MiB of lines are left out here: they came faster than they are read$/)]);
   // One nobody ever read keeps its last 4 MiB, once the store has said that nobody did.
   const h = new Guest(w, 'h', 'o', 'b');
   h.print(row.repeat((FIRST + MiB) / 1024));
@@ -353,6 +354,7 @@ test('far behind, it goes on near the end and counts what it passed over', async
   await w.pass(two, 100_000);
   expect(w.lines('h').length).toBeGreaterThanOrEqual(FIRST / 1024 - 1);
   expect(w.used('b', 'start').bytes + w.lines('h').length * 1024).toBe(FIRST + MiB);
+  expect(w.lines('h', 'platform')).toEqual(['platinum: 1.0 MiB of lines are left out here: they are from before this log was read for the first time']);
 }, 30_000);
 
 test('an app whose day is used up keeps the last lines of every ten minutes, never goes over, and says what is missing', async () => {
@@ -369,6 +371,17 @@ test('an app whose day is used up keeps the last lines of every ten minutes, nev
   // Every byte is stored, or counted as left out, or not looked at yet.
   await r.settle(true);
   expect(w.used('a', 'app_day').bytes + kept * 1024).toBe(JSON.parse(r.state()!).vms[0][2]);
+  // The log says it once that day, and at each gap how much is missing there: together all of it.
+  const said = w.shipped.flatMap((s) => s.rows).filter((x) => x.source === 'platform'), gaps = said.filter((x) => x.event_key === 'left_out:app_day');
+  expect(said.filter((x) => x.event_key!.startsWith('log_limit:')).map((x) => [x.sandbox_id, x.line])).toEqual([[undefined, 'platinum: today\'s 2 GiB of stored logs of this app are used up. Until 00:00 UTC the last lines of every 10 minutes are stored, at most 1 MiB. The live log shows all lines']]);
+  expect(gaps.length).toBeGreaterThanOrEqual(2);
+  expect(gaps.reduce((n, x) => n + Number(x.line.match(/^platinum: ([\d.]+) MiB of lines are left out here: /)![1]), 0) * MiB / w.used('a', 'app_day').bytes).toBeCloseTo(1, 2);
+  // Each is between the line before the gap and the one after it.
+  for (const x of gaps) {
+    const all = w.shipped.flatMap((s) => s.rows).filter((y) => y.source === 'app').map((y) => y.pos!), next = Math.min(...all.filter((p) => p >= x.pos!));
+    expect(Math.max(...all.filter((p) => p < x.pos!)) + 1024).toBe(x.pos!);
+    expect(next).toBeGreaterThan(x.pos!);
+  }
   // What is kept of a window is its end: the last line there was when it was looked at.
   const last = w.shipped.at(-1)!.rows.at(-1)!;
   g.print('the newest\n');
@@ -386,6 +399,8 @@ test('an app whose day is used up keeps the last lines of every ten minutes, nev
   w.left.delete('a');
   await w.pass(r, 11 * 60_000);
   expect(w.lines('s').at(-1)).toBe('not today');
+  // The next day has its own.
+  expect(w.lines('t', 'platform')).toEqual([]);
 }, 30_000);
 
 test('short lines count with their rows: of a trickle the last of them are kept', async () => {
@@ -393,7 +408,7 @@ test('short lines count with their rows: of a trickle the last of them are kept'
   w.left.set('a', Math.ceil((86_400_000 - (T0 % 86_400_000)) / TRICKLE_MS) * TRICKLE_APP);
   let n = 0;
   await w.pass(r, 11 * 60_000, () => { if (w.now % 2_000 === 0) { g.print(text(numbered(n, 2000))); n += 2000; } });
-  const at = w.shipped.filter((s) => s.rows[0]!.source === 'app');
+  const at = w.shipped.map((s) => ({ rows: s.rows.filter((x) => x.source === 'app') })).filter((s) => s.rows.length);
   expect(at.length).toBeLessThanOrEqual(3);
   for (const s of at) expect(s.rows.length * LINE_COST).toBeLessThanOrEqual(TRICKLE_APP);
   expect(at.at(-1)!.rows.length).toBeGreaterThan(2000);
@@ -434,7 +449,8 @@ test('a VM that is about to go is read to its end at once, also one that no feed
   expect(w.used('c', 'behind').bytes + w.lines('f').length * 1024).toBe(f.file.length);
   await w.pass(r, 7_000);
   expect(w.lines('calm')).toEqual(['still here']);
-  expect(w.lines('s', 'platform').concat(w.lines('h', 'platform'), w.lines('f', 'platform'))).toEqual([]);
+  expect(w.lines('s', 'platform').concat(w.lines('h', 'platform'))).toEqual([]);
+  expect(w.lines('f', 'platform')).toEqual(['platinum: 12.0 MiB of lines are left out here: they came faster than they are read']);
 }, 20_000);
 
 test('a VM that does not answer any more is given up after three seconds; what is missing is counted and said once', async () => {

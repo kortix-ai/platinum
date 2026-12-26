@@ -18,8 +18,8 @@
 // bytes, sizes and the boot's name, and those tell its own lines apart and
 // nobody else's. How much is read is in logBudget.ts.
 import type { GuestVm, readPiece, readSmall } from './guestFile';
-import { BEHIND, BEHIND_KEEP, FIRST, LAST, LAST_MS, READ_MAX, READ_MIN } from './limits';
-import { type Grant, type Left, LogBudget } from './logBudget';
+import { BEHIND, BEHIND_KEEP, DAY, FIRST, GiB, LAST, LAST_MS, MiB, READ_MAX, READ_MIN, TRICKLE_APP, TRICKLE_MS, TRICKLE_ORG } from './limits';
+import { type Grant, type Left, LogBudget, type Over } from './logBudget';
 import { readLine } from './logLevel';
 import { CONTEXT, lastLines, takeLines } from './logLines';
 import { doneTo, joined, type Range } from './ranges';
@@ -80,6 +80,15 @@ const REMEMBERED = 20_000, REMEMBER_MS = 8 * 86_400_000;
 /** What a read holds in memory for each of its bytes, until its lines are handed on: the bytes, the text, the rows and their JSON. Measured: at most 15. */
 const HOLDS = 16;
 
+/** Why lines are left out, as the app's log says it where they are missing. */
+const LEFT_OUT: Record<string, string> = {
+  app_day: 'today\'s stored logs of this app are used up',
+  org_day: 'today\'s stored logs of this organization are used up',
+  behind: 'they came faster than they are read',
+  start: 'they are from before this log was read for the first time',
+};
+const mib = (bytes: number) => (bytes < MiB / 10 ? `${Math.ceil(bytes / 1024)} KiB` : `${(bytes / MiB).toFixed(1)} MiB`);
+
 type Cursor = {
   boot: string;
   /** Every byte before this is dealt with: its line is on this machine's disk, or was left out. */
@@ -88,8 +97,8 @@ type Cursor = {
   stored: Range[];
   /** The next read has to begin before `next` (logLines.ts Taken.open). */
   open: boolean;
-  /** `next` is in a line whose beginning was left out, for this reason. */
-  seek: string | null;
+  /** `next` is in a line whose beginning was left out, for this reason; and from where on lines were. */
+  seek: string | null; gap: number;
   /** Nobody is known to have read this boot. */
   fresh: boolean;
   /** The store was asked about it since this reader began, or began again. */
@@ -126,6 +135,9 @@ export class LogReader {
   private counts = new Map<string, UsageRow>();
   /** The store is not asked before this. */
   private storeAt = -Infinity;
+  /** The day it is, and the apps whose log says that its allowance is used up. */
+  private day = '';
+  private limited = new Set<string>();
   private dirty = false;
 
   constructor(private d: Deps, saved?: string | null) {
@@ -265,8 +277,10 @@ export class LogReader {
         v.nextAt = began + QUIET_MS;
         return null;
       }
-      if (grant.over) this.leaveOut(v, c, size - grant.bytes, grant.over);
-      else if (this.tooFar(c, size, last)) {
+      if (grant.over) {
+        this.leaveOut(v, c, size - grant.bytes, grant.over);
+        this.sayLimit(v, grant.over, began);
+      } else if (this.tooFar(c, size, last)) {
         // Somebody may have read most of it. The store says, once it answers.
         if (c.fresh && !c.asked && !last) { v.nextAt = began + STORE_MS; return null; }
         this.leaveOut(v, c, size - (last ? LAST : c.fresh ? FIRST : BEHIND_KEEP), c.fresh && !last ? 'start' : 'behind');
@@ -312,6 +326,10 @@ export class LogReader {
       return { org_id: f.org, app_id: f.app, ts, sandbox_id: f.sandbox, boot: c.boot, pos: l.pos, release: f.release, source: 'app', level, trace_id: trace, line: l.text, cut_bytes: l.cut };
     });
     const { skipped, health, next, open } = t;
+    // Where lines are missing, how much and why. It has the place of the first of them.
+    if (rows.length && c.seek && LEFT_OUT[c.seek]) {
+      rows.unshift({ org_id: f.org, app_id: f.app, ts, sandbox_id: f.sandbox, boot: c.boot, pos: c.gap, event_key: `left_out:${c.seek}`, release: f.release, source: 'platform', level: 'warn', line: `platinum: ${mib(rows[0]!.pos! - c.gap)} of lines are left out here: ${LEFT_OUT[c.seek]}` });
+    }
     return async () => {
       if (rows.length) {
         // Not taken: nothing moved, so they are read again.
@@ -339,6 +357,7 @@ export class LogReader {
   private leaveOut(v: Vm, c: Cursor, to: number, why: string): void {
     if (to <= c.next) return;
     this.count(v.f, why, 0, to - c.next);
+    if (c.seek === null) c.gap = c.next;
     c.stored = joined(c.stored, [[c.next, to]]);
     c.next = to;
     c.open = true;
@@ -363,7 +382,7 @@ export class LogReader {
     v.bootAt = this.d.now();
     if (v.c?.boot === boot) return true;
     const old = v.c;
-    v.c = { boot, next: 0, stored: [], open: false, seek: null, fresh: true, asked: false, told: 0, toldAt: 0, usedAt: v.bootAt, said: '', unread: 0 };
+    v.c = { boot, next: 0, stored: [], open: false, seek: null, gap: 0, fresh: true, asked: false, told: 0, toldAt: 0, usedAt: v.bootAt, said: '', unread: 0 };
     this.kept.set(v.f.sandbox, v.c);
     this.dirty = true;
     v.nextAt = v.bootAt;
@@ -396,6 +415,16 @@ export class LogReader {
     const f = v.f;
     this.d.ship([{ org_id: f.org, app_id: f.app, ts: new Date(this.d.now()).toISOString(), sandbox_id: f.sandbox, event_key: key, release: f.release, source: 'platform', level: 'warn', line: `platinum: ${text}` }])
       .catch(() => { if (c) c.said = ''; });
+  }
+  /** Once a day for each app, as its allowance is used up. */
+  private sayLimit(v: Vm, over: Over, now: number): void {
+    const day = new Date(now).toISOString().slice(0, 10), { org, app } = v.f;
+    if (day !== this.day) { this.day = day; this.limited.clear(); }
+    if (this.limited.has(app)) return;
+    this.limited.add(app);
+    const [whose, most, trickle] = over === 'org_day' ? ['this organization', DAY.logs.org.bytes, `${TRICKLE_ORG / MiB} MiB of all its apps together`] : ['this app', DAY.logs.app.bytes, `${TRICKLE_APP / MiB} MiB`];
+    this.d.ship([{ org_id: org, app_id: app, ts: new Date(now).toISOString(), event_key: `log_limit:${day}`, source: 'platform', level: 'warn', line: `platinum: today's ${most / GiB} GiB of stored logs of ${whose} are used up. Until 00:00 UTC the last lines of every ${TRICKLE_MS / 60_000} minutes are stored, at most ${trickle}. The live log shows all lines` }])
+      .catch(() => { this.limited.delete(app); });
   }
   private count(f: { org: string; app: string }, reason: string, rows: number, bytes: number): void {
     const minute = minuteOf(this.d.now()), key = `${f.app} ${reason} ${minute}`, u = this.counts.get(key);
@@ -433,7 +462,7 @@ export class LogReader {
     let s: State;
     try { s = JSON.parse(saved); } catch { return; }
     if (s?.v !== 1) return;
-    for (const [id, boot, next, stored, usedAt] of s.vms) this.kept.set(id, { boot, next, stored, open: true, seek: null, fresh: next === 0, asked: false, told: 0, toldAt: 0, usedAt, said: '', unread: 0 });
+    for (const [id, boot, next, stored, usedAt] of s.vms) this.kept.set(id, { boot, next, stored, open: true, seek: null, gap: 0, fresh: next === 0, asked: false, told: 0, toldAt: 0, usedAt, said: '', unread: 0 });
   }
 
   /** Whether lines are on their way to this machine's disk, or a guest is being read. */

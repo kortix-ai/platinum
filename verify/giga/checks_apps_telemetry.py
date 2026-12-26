@@ -77,3 +77,25 @@ def last_log_lines(ctx):
         t0 = time.monotonic()
         _until("the last line the release printed to be kept", lambda: any(l["text"].strip() == printed[-1] for l in _kept(ctx, a, word, release=1)), STORED_S, 1)
         ctx.metric("apps_last_line_kept_s", round(time.monotonic() - t0, 1))
+
+
+@check("apps.log_limits", "lifecycle", kind="correctness", cost="light", serial=True)
+def log_limits(ctx):
+    """An app that prints more than is read of it is told so in its log, keeps its newest lines, and holds up no other app's."""
+    with apps_on(ctx) as apps:
+        loud, calm = _app(ctx, apps), _app(ctx, apps)
+        first, last, word = _word(), _word(), _word()
+        flood = f"echo {first}; yes 'a line of an app that prints far too many of them' | head -c 60000000; echo; echo {last}"
+        r = apps.call("POST", f"/{loud['id']}/exec", {"cmd": ["sh", "-c", f"({flood}) >> /var/log/pt-app.log"], "timeout_ms": 60_000})
+        if r.get("exit_code") != 0:
+            raise Fail(f"the app could not print: {str(r)[:300]}")
+        t0 = time.monotonic()
+        apps.visit(calm, f"/{word}")
+        _until("the other app's line to be kept", lambda: _kept(ctx, calm, word), STORED_S, 1)
+        ctx.metric("apps_log_line_kept_beside_a_flood_s", round(time.monotonic() - t0, 1))
+        _until("the newest line of the app that prints too much", lambda: _kept(ctx, loud, last), STORED_S, 1)
+        said = _until("its log to say that lines are left out", lambda: _kept(ctx, loud, "of lines are left out here"), STORED_S, 1)
+        if any(l["source"] != "platform" for l in said):
+            raise Fail(f"the lines that say so are not the platform's: {str(said)[:300]}")
+        if _kept(ctx, calm, "of lines are left out here"):
+            raise Fail("lines of the other app were left out")
