@@ -25,6 +25,7 @@ const ASK: Record<string, Record<string, Param>> = {
   requests_by_time: { ...range, step: 60, vm: '', release: 0 },
   requests_capped: range,
   samples_by_time: { ...range, step: 60, vm: '' },
+  usage_by_signal: range,
 };
 const tables = schemaFiles().flatMap((f) => f.tables);
 let store: TestStore;

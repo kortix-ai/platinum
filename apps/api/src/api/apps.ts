@@ -75,6 +75,7 @@ import { logsSearch } from './observe/logs';
 import { logsSummary } from './observe/logSummary';
 import { appMetrics } from './observe/metrics';
 import { appRequests } from './observe/requests';
+import { appTelemetry } from './observe/usage';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
@@ -1402,6 +1403,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/logs/search', (c) => logsSearch(c))
   .get('/:id/logs/summary', (c) => logsSummary(c))
   .get('/:id/requests', (c) => appRequests(c))
+  .get('/:id/telemetry', (c) => appTelemetry(c))
   .get('/:id/vms/:vm/logs', (c) => appLogs(c, c.req.param('vm')))
   // One command in the live VM, answered when it ends. Not retried: the command may have run. The audit row names the
   // app only, never the command or env.
