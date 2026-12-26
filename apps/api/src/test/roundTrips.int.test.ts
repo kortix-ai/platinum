@@ -6,7 +6,7 @@ import { roundTrips } from './roundTrips';
 dbTest('a slow statement beside a fast branch adds no round trip; sequential ones each add one', async () => {
   const pg = intPg(4);
   try {
-    const slowThenOne = async () => { await pg`SELECT pg_sleep(0.1)`; await pg`SELECT 1`; };
+    const slowThenOne = async () => { await pg`SELECT pg_sleep(0.03)`; await pg`SELECT 1`; };
     const two = async () => { await pg`SELECT 2`; await pg`SELECT 3`; };
     expect((await roundTrips(() => Promise.all([slowThenOne(), two()]))).rt).toBe(2);
     expect((await roundTrips(async () => { await two(); await two(); })).rt).toBe(4);
