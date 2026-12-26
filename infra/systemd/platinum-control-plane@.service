@@ -23,11 +23,12 @@ EnvironmentFile=-/etc/platinum/node.env
 EnvironmentFile=-/etc/platinum/cp-%i.env
 # JIT CODE KEPT ACROSS IDLE. JavaScriptCore drops compiled code it thinks is no
 # longer used, two ways (Bun's WebKit, CodeBlock::shouldJettisonDueToOldAge):
-#  - FTL code, and DFG code without a tier-up counter, once the whole process has
-#    been quiet for optimizedCodeAgingQuietSeconds (default 30 s);
-#  - every other code block a lease after it last ran: codeBlockAgingLeaseMultiplier
-#    (default 3) times its tier's time to live (5 s interpreter, 15 s baseline,
-#    20 s DFG), so 15 s to 60 s by default.
+#  - FTL code, and DFG code without a tier-up counter, at an idle collection once
+#    no collection has seen the process allocating for optimizedCodeAgingQuietSeconds
+#    (default 30 s);
+#  - every other code block a lease after a collection last saw it run:
+#    codeBlockAgingLeaseMultiplier (default 3) times its tier's time to live (5 s
+#    interpreter, 15 s baseline, 20 s DFG), so 15 s to 60 s by default.
 # After a lull the create path then runs in its lower tiers again until it
 # re-tiers, on a main thread a burst already saturates. 86400 and 17280 keep
 # both for a day or more after code last ran. Code that keeps running is renewed

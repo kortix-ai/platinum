@@ -5,7 +5,10 @@ import { adminRoute, runtimeUnit } from './admin';
 // sets (infra/systemd/platinum-control-plane@.service) and a node.env can override. The admin credential is enforced
 // where the router is mounted.
 const saved = { ...process.env };
-afterEach(() => { for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; });
+afterEach(() => {
+  for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+  for (const [k, v] of Object.entries(saved)) if (process.env[k] !== v) process.env[k] = v;
+});
 
 test('answers the Bun version and exactly the BUN_JSC_* options of the environment', async () => {
   process.env.BUN_JSC_optimizedCodeAgingQuietSeconds = '86400';
@@ -16,7 +19,9 @@ test('answers the Bun version and exactly the BUN_JSC_* options of the environme
   expect(body.pid).toBe(process.pid);
   expect(body.bun).toBe(Bun.version);
   expect(body.unit).toBe(runtimeUnit());
-  expect(body.jsc).toEqual(Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith('BUN_JSC_')).sort()));
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) if (k.startsWith('BUN_JSC_') && v !== undefined) env[k] = v;
+  expect(body.jsc).toEqual(env);
   expect(body.jsc.BUN_JSC_optimizedCodeAgingQuietSeconds).toBe('86400');
   expect(body.jsc.BUN_JSC_codeBlockAgingLeaseMultiplier).toBe('17280');
   expect(Object.keys(body.jsc).every((k) => k.startsWith('BUN_JSC_'))).toBe(true);

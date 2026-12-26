@@ -12,23 +12,41 @@ override), or only some of them; and when a process inside the unit (GET /intern
 platinum-control-plane@*) runs none of them, which is the options lost on the way to the process. A process outside
 that unit (the load lane's platinum-lane-cp, a local stack) running none of them is reported, not failed: it runs Bun's
 defaults, which is what it ran before. A target that overrides the options on purpose (node.env) fails here: say so in
-its meta.not_applicable. On an API without the route (a release before it), or without the operator key
+its meta.not_applicable. On an API without the route (a release before it, read from this checkout's git by the
+sourceVersion GET / names; a release that has the route and answers 404 fails), or without the operator key
 (meta.admin_key_file), it records why and passes on the answer of GET /health alone. It changes nothing.
 """
 from __future__ import annotations
 
 import os
 import re
+import subprocess
 
 from core import Fail, check
 
-UNIT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "infra", "systemd",
-                    "platinum-control-plane@.service")
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+UNIT = os.path.join(ROOT, "infra", "systemd", "platinum-control-plane@.service")
+
+
+def _release_has_route(version):
+    """Whether the release GET / names (sourceVersion "git:<sha>") serves GET /internal/admin/runtime, read from
+    this checkout's git; None when the commit is not known here."""
+    sha = version[4:] if isinstance(version, str) and version.startswith("git:") else ""
+    if not re.fullmatch(r"[0-9a-f]{7,40}", sha):
+        return None
+    try:
+        src = subprocess.run(["git", "-C", ROOT, "show", f"{sha}:apps/api/src/api/admin.ts"], capture_output=True,
+                             text=True, timeout=20)
+    except Exception:
+        return None
+    if src.returncode != 0:
+        return None
+    return ".get('/runtime'" in src.stdout
 
 
 def _admin(ctx):
     p = ctx.t.meta.get("admin_key_file")
-    return open(os.path.expanduser(p)).read().strip() if p and os.path.exists(os.path.expanduser(p)) else None
+    return (open(os.path.expanduser(p)).read().strip() or None) if p and os.path.exists(os.path.expanduser(p)) else None
 
 
 def _unit_options():
@@ -54,8 +72,14 @@ def cp_jsc_code_aging(ctx):
         return "as-is: no operator key (meta.admin_key_file) to read the process's runtime; /health answered"
     code, b, _ = ctx.req("GET", "/internal/admin/runtime", timeout=20, headers={"Authorization": f"Bearer {admin}"})
     if code == 404:
+        # A release that has the route and answers 404 has lost it: only one this checkout cannot name, or one from
+        # before the route, passes as-is.
+        has = _release_has_route(getattr(ctx.t, "version", ""))
+        if has:
+            raise Fail(f"GET /internal/admin/runtime -> 404 on {ctx.t.version}, a release that serves it")
         ctx.metric("mode", "as-is")
-        return "as-is: GET /internal/admin/runtime is not on this API (a release before it)"
+        why = "a release before it" if has is False else "a release this checkout cannot name"
+        return f"as-is: GET /internal/admin/runtime is not on this API ({getattr(ctx.t, 'version', '') or 'unknown release'}, {why})"
     if code != 200 or not isinstance(b, dict) or not isinstance(b.get("jsc"), dict):
         raise Fail(f"GET /internal/admin/runtime -> {code}: {str(b)[:160]}")
     got = b["jsc"]
