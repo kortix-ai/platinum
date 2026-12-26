@@ -2406,7 +2406,6 @@ const hasAppId = (sbx: { metadata: unknown }) => typeof (sbx.metadata as { app_i
 const appWakeOf = async (sbx: { id: string; orgId: string; templateId: string | null; metadata: unknown }) =>
   (hasAppId(sbx) ? (await import('../apps/sleep')).appWake(sbx) : null);
 
-/** Give the claim back (default: to 'stopped'). false = the row is no longer ours; nothing was written. */
 /** How long a hot resume's start waits, once, for a lock its publication lost (sandboxStartClaim.ts retryLockMs). */
 const HOT_PUBLISH_LOCK_WAIT_MS = 2000;
 
@@ -2434,6 +2433,7 @@ async function dropHotStartClaim(id: string, claim: StartClaim): Promise<boolean
   return dropped;
 }
 
+/** Give the claim back (default: to 'stopped'). false = the row is no longer ours; nothing was written. */
 async function dropStartClaim(id: string, claim: StartClaim, to: SandboxState = 'stopped'): Promise<boolean> {
   const dropped = await transitionSandboxState(db, id, { from: claim.state, to, claimToken: claim.token });
   invalidateSbx(id);

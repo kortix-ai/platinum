@@ -403,6 +403,46 @@ describe('the window ending, a crash, the host gone', () => {
     expect(allocOn).toEqual({ cpu: 1, ram: 512, disk: 2 });
   });
 
+  dbTest('a real end report racing a claim whose start is held off: under 2 s it goes out as before; past it the room goes back once', async () => {
+    // The host's own end report (its own transaction and row lock), landing once the claim committed, while another
+    // transaction holds the row (KEY SHARE: the claim passes, the publication's lock does not) for holdMs.
+    const run = async (on: boolean, holdMs: number) => {
+      settings(on);
+      const host = await readyHost();
+      const { id, capture } = await hotPaused(host);
+      let release!: () => void, lockedNow!: () => void;
+      const held = new Promise<void>((r) => { release = r; });
+      const locked = new Promise<void>((r) => { lockedNow = r; });
+      const holder = pg!.begin(async (tx) => { await tx`SELECT 1 FROM sandboxes WHERE id = ${id} FOR KEY SHARE`; lockedNow(); await held; });
+      await locked;
+      const { result: r, way } = await fastWay(async () => {
+        const resP = resume(id);
+        let endedBody: any = null;
+        for (let i = 0; i < 1000 && !endedBody; i++) {
+          if ((await rowOf(id)).state === 'starting') endedBody = await (await ended(host, id, { captureToken: capture, memorySaved: true })).json();
+          else await Bun.sleep(2);
+        }
+        expect(endedBody).toMatchObject({ ended: true, released: false }); // the box was starting: nothing given back
+        await Bun.sleep(holdMs);
+        release();
+        await holder;
+        return resP;
+      });
+      return { way, answer: answer(r, id, host), row: await rowOf(id), alloc: await alloc(host), holds: await holds(host) };
+    };
+    const short = { off: await run(false, 250), on: await run(true, 250) };
+    expect(short.on.way).toEqual({ published: 1 });
+    const { way: _w1, ...shortOff } = short.off;
+    const { way: _w2, ...shortOn } = short.on;
+    expect(shortOff).toMatchObject({ answer: { status: 200, body: { state: 'starting' } }, alloc: { cpu: 1, ram: 512, disk: 2 }, holds: [] });
+    expect(shortOn).toEqual(shortOff);
+    // Past the 2 s wait: the claim goes back with the room (once), and /resume's own handler resumes the box, no
+    // longer hot, in place, booking nothing: the state the old way reaches when the report lands before its claim.
+    const long = await run(true, 2600);
+    expect(long.way).toEqual({ notPublished: 1 });
+    expect(long).toMatchObject({ answer: { status: 200, body: { state: 'starting' } }, row: { hot: false }, alloc: { cpu: 0, ram: 0, disk: 0 }, holds: [] });
+  }, 30_000);
+
   dbTest('the VM lost to a host crash inside the window: a disk-only start, counted once', async () => {
     const out: Record<string, any> = {};
     for (const on of [false, true]) {
