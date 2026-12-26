@@ -54,7 +54,9 @@ SANDBOX_ID = re.compile(r"^sbx_[0-9A-Za-z]{20,40}$")
 BDF = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
 UUID = re.compile(r"^GPU-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 FAILED_STATES = {"failed-start", "deleted", "lost"}
-SCRUB_COVERAGE = 90    # percent of a card's memory a scrub must reach
+# Percent of the memory.total that nvidia-smi gives for a card that a scrub must reach. It
+# never is all: the driver and CUDA keep some for themselves, about 1 GiB and 1%.
+SCRUB_COVERAGE = 90
 # journalctl -o short-unix, and in it the line of the host agent (gpu_scrub_vm.go) for one card cleared.
 JOURNAL = re.compile(r"^(\d+\.\d+) \S+ [^\s\[]+\[\d+\]: (?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d(?:\.\d+)? )?(.*)$")
 RECEIPT = re.compile(r"^\[gpu\] (\S+) memory cleared: (\d+) of (\d+) MiB written and read back in \d+ ms \((GPU-[0-9a-f-]{36})\)$")
@@ -308,34 +310,51 @@ print(json.dumps({"now": time.time(), "command": env.get("PT_GPU_SCRUB_CMD", "")
 # the agent's own scrub VM is not a command, so with it they are not cleared until
 # "mend", whose restart clears every idle card again. The setting
 # is a drop-in under /run, so host.env is not touched and a reboot forgets it;
-# the script itself is not there because /run is often mounted noexec.
+# the script itself is not there because /run is often mounted noexec. A file that
+# is already there stops "break" before it changes anything. Each new file names
+# the run that made it, and appears whole or not at all; "mend" takes only those.
+# The script is the first to come and the last to go: without it nothing is changed.
 DRILL = r'''
 import os, shlex, subprocess, sys
 root = os.environ.get("PT_ROOT", "")
 cmd, var, unit = "/usr/local/sbin/pt-gpu-scrub-drill", "/run/pt-gpu-drill.env", "/run/systemd/system/platinum-host-agent.service.d/zz-gpu-drill.conf"
 def ctl(*a): return subprocess.run(["systemctl", *a], capture_output=True, text=True, check=True).stdout.strip()
+op, tag = sys.argv[1], sys.argv[2]
+mark = f"# {tag}\n"
 def write(path, text, mode):
     os.makedirs(os.path.dirname(root + path), exist_ok=True)
-    with open(root + path, "w") as f: f.write(text)
-    os.chmod(root + path, mode)
-if sys.argv[1] == "break":
+    new = f"{root}{path}.{tag}"
+    with open(new, "w") as f: f.write(text)
+    os.chmod(new, mode)
+    try: os.link(new, root + path)   # unlike a rename, never over another file
+    finally: os.remove(new)
+def ours(path):
+    try:
+        with open(root + path) as f: return mark in f.readlines()
+    except FileNotFoundError: return False
+if op == "break":
     with open(f"{root}/proc/{ctl('show', '-p', 'MainPID', '--value', 'platinum-host-agent')}/environ") as f:
         real = dict(v.split("=", 1) for v in f.read().split("\0") if "=" in v).get("PT_GPU_SCRUB_CMD", "")
-    if real == cmd: raise SystemExit("an earlier drill was not undone")
-    write(cmd, f"#!/bin/sh\nif [ \"$1\" = {shlex.quote(sys.argv[2])} ]; then echo 'quarantine drill'; exit 1; fi\n" + (f"exec {shlex.quote(real)} \"$@\"\n" if real else "exit 0\n"), 0o755)
-    write(var, f"PT_GPU_SCRUB_CMD={cmd}\n", 0o600)
-    write(unit, f"[Service]\nEnvironmentFile={var}\n", 0o644)
+    there = [f for f in (cmd, var, unit) if os.path.lexists(root + f)]
+    if real == cmd or there: raise SystemExit(f"an earlier drill was not undone (DEPLOY.md, GPU support): {' '.join(there) or real}")
+    write(cmd, f"#!/bin/sh\n{mark}if [ \"$1\" = {shlex.quote(sys.argv[3])} ]; then echo 'quarantine drill'; exit 1; fi\n" + (f"exec {shlex.quote(real)} \"$@\"\n" if real else "exit 0\n"), 0o755)
+    write(var, f"{mark}PT_GPU_SCRUB_CMD={cmd}\n", 0o600)
+    write(unit, f"{mark}[Service]\nEnvironmentFile={var}\n", 0o644)
+elif not ours(cmd):
+    raise SystemExit(0)
 else:
-    for f in (unit, var, cmd):
-        if os.path.exists(root + f): os.remove(root + f)
+    for f in (unit, var):
+        if ours(f): os.remove(root + f)
 ctl("daemon-reload"); ctl("restart", "platinum-host-agent")
+if op == "mend": os.remove(root + cmd)
 '''
 
 
 def gpu_names():
     """{PCI id: its gpu_type name}, from the control plane's own table."""
     try:
-        rows = re.findall(r"^  \['([a-z0-9-]+)', \[([^\]]*)\]\]", open(MODELS).read(), re.M)
+        with open(MODELS) as f:
+            rows = re.findall(r"^  \['([a-z0-9-]+)', \[([^\]]*)\]\]", f.read(), re.M)
     except OSError as e:
         raise Bad(f"the table of gpu_type names: {e}")
     names = {i: name for name, ids in rows for i in re.findall(r"[0-9a-f]{4}:[0-9a-f]{4}", ids)}
@@ -406,6 +425,7 @@ class Run:
         self.began = time.time()
         self.n = {"PASS": 0, "FAIL": 0, "INCONCLUSIVE": 0, "SKIPPED": 0, "NOT HERE": 0}
         self.absent = []
+        self.memory = {}   # card → MiB, by nvidia-smi in a guest
 
     # ── reporting
     def clean(self, text):
@@ -459,8 +479,13 @@ class Run:
                 self.say("FAIL", f"could not put back {what}: {e}")
 
     # ── the API
-    def api(self, method, path, body=None, timeout=120, headers={}):
-        """(status, JSON object). Never raises: no answer at all is status 0."""
+    def api(self, *a, **k):
+        """(status, JSON object), as call(). An answer that is no object is none at all."""
+        code, v = self.call(*a, **k)
+        return (code, v) if isinstance(v, dict) else (code if code >= 400 else 0, {"error": f"not a JSON object: {str(v)[:120]}"})
+
+    def call(self, method, path, body=None, timeout=120, headers={}):
+        """(status, JSON of whatever type it is). Never raises: no answer at all is status 0."""
         req = urllib.request.Request(self.url + path, method=method, data=None if body is None else json.dumps(body).encode(),
                                      headers={"Authorization": f"Bearer {self.key}", "Content-Type": "application/json",
                                               "User-Agent": "platinum-gpu-e2e", **headers})
@@ -477,7 +502,7 @@ class Run:
         except ValueError:
             v = {"error": "not JSON: " + raw[:120]}
             code = code if code >= 400 else 0
-        return code, v if isinstance(v, dict) else {"list": v}
+        return code, v
 
     def good(self, method, path, body=None, want=(200, 201, 202), timeout=120):
         code, b = self.api(method, path, body, timeout)
@@ -492,25 +517,29 @@ class Run:
             raise Bad(f"{method} {path} with PT_ADMIN_TOKEN → HTTP {code or 'no answer'}")
         return b
 
-    def rows(self, body, what, *fields):
-        """The objects of an answer that must be a JSON list, each with these fields as strings."""
-        rows = body.get("list")
-        if set(body) != {"list"} or not isinstance(rows, list) or not all(isinstance(r, dict) and all(isinstance(r.get(f), str) for f in fields) for r in rows):
-            raise Bad(f"{what} is not a list of objects with {', '.join(fields)}")
+    def rows(self, path, *fields, admin=False):
+        """The objects of an answer that must be a JSON array, each with these fields as strings."""
+        code, rows = self.call("GET", path, headers={"Authorization": f"Bearer {self.admin}"} if admin else {})
+        if code != 200:
+            raise Bad(f"GET {path} → HTTP {code or 'no answer'}" + ("" if admin else f": {str(rows)[:300]}"))
+        if not isinstance(rows, list) or not all(isinstance(r, dict) and all(isinstance(r.get(f), str) for f in fields) for r in rows):
+            raise Bad(f"{path} is not a JSON array of objects with {', '.join(fields)}")
         return rows
 
     def limit(self):
         """The organization's GPUs in use and its limit (None: no limit), or None on a control plane without one."""
         pool = self.good("GET", "/v1/auth/orgs/quota").get("pool")
+        def entry(k):
+            g = pool.get(k)
+            used, cap = (g.get("used"), g.get("cap", 0)) if isinstance(g, dict) else (None, 0)
+            if type(used) is not int or used < 0 or not (cap is None or type(cap) is int and cap > 0):
+                raise Bad(f"/v1/auth/orgs/quota: pool.{k} is {g!r}")
+            return used, cap
         if not isinstance(pool, dict):
             raise Bad(f"/v1/auth/orgs/quota has no pool: {pool!r}")
-        if "gpus" not in pool:
-            return None
-        g = pool["gpus"]
-        used, cap = (g.get("used"), g.get("cap")) if isinstance(g, dict) else (None, None)
-        if type(used) is not int or not isinstance(g, dict) or "cap" not in g or not (cap is None or type(cap) is int and cap > 0):
-            raise Bad(f"/v1/auth/orgs/quota: pool.gpus is {g!r}")
-        return used, cap
+        for k in ("cpu", "ramMb", "diskGb"):   # every control plane has these: without them it is no pool, not one without GPUs
+            entry(k)
+        return entry("gpus") if "gpus" in pool else None
 
     def poll(self, what, seconds, fn):
         """fn() until it answers something, or Bad. Three failed calls in a row end it too."""
@@ -735,6 +764,7 @@ class Run:
         got = self.smi(sid)
         for u, (name, mib, drv) in got.items():
             print(f"    {u}  {name}  {mib} MiB  driver {drv}")
+            self.memory[u] = mib
         self.check(f"nvidia-smi shows {gpus} GPU(s)", len(got) == gpus, len(got))
         return set(got)
 
@@ -964,7 +994,9 @@ class Run:
                        scrub["now"], self.on_host_json(SCRUB)["now"])
         self.check(f"the agent's journal has a receipt for each of the {self.total} GPUs between tenant A and tenant B",
                    len(got) == self.total and set(got) == self.devices and {u for _, _, u in got.values()} == self.cards, got or "none")
-        self.check(f"each says that at least {SCRUB_COVERAGE}% of the card was cleared", bool(got) and all(0 < n <= of and 100 * n >= SCRUB_COVERAGE * of for n, of, _ in got.values()), got)
+        size = {u: self.memory.get(u, 0) for _, _, u in got.values()}   # not the receipt's own total: that would prove itself
+        self.check(f"each says that at least {SCRUB_COVERAGE}% of the memory nvidia-smi shows was cleared",
+                   bool(got) and all(0 < n <= of and SCRUB_COVERAGE * size[u] <= 100 * n <= 100 * size[u] for n, of, u in got.values()), (got, size))
 
     def gpu_type(self):
         """The card by name and by PCI id: placed, kept over a stop and a start. What no host has: refused."""
@@ -1014,7 +1046,7 @@ class Run:
             return self.not_here("PyTorch", "not an NVIDIA GPU")
         # The published one is listed under the name of its version, cuda-pytorch-<version>, and a create may leave that out.
         ours = lambda t: t == name or name == "cuda-pytorch" and t.startswith("cuda-pytorch-")
-        rows = [r for r in self.rows(self.good("GET", "/v1/templates"), "/v1/templates", "name", "state") if ours(r["name"])]
+        rows = [r for r in self.rows("/v1/templates", "name", "state") if ours(r["name"])]
         if not rows and not self.torch:
             return self.not_here("PyTorch", f"there is no template {name}")
         if not any(r["state"] == "ready" for r in rows):
@@ -1157,25 +1189,26 @@ class Run:
         path = f"/internal/admin/org-overrides/{org}"
 
         def stored():
-            """The organization's own maxTotalGpus. What cannot be read for sure is not touched."""
-            conf = self.as_admin("GET", "/internal/admin/config.json").get("config")
-            every = [c.get("value") for c in conf if isinstance(c, dict) and c.get("key") == "limits.org_overrides"] if isinstance(conf, list) else []
-            if len(every) != 1 or not isinstance(every[0], dict):
-                raise Bad("/internal/admin/config.json: no readable limits.org_overrides")
-            return override(every[0].get(org, {}), "/internal/admin/config.json")
-        # The answer to the change says what it replaced. What was read before it only serves when that answer is lost.
-        was = [stored()]
-        what = lambda: f"the organization's maxTotalGpus (PATCH {path}, {'unset it' if was[0] is None else f'set it to {was[0]}'})"
+            """The organization's own maxTotalGpus, as the database has it. config.json answers from a cache that can be
+            behind; a PATCH reads the row under its lock and answers with it as `old`. This one removes a field nobody has."""
+            return override(self.as_admin("PATCH", path, {"unset": ["gpuE2eReadsOnly"]}).get("old"), f"PATCH {path}")
+        # Known before the change, because the answer to the change can be lost. When it is not, it says what it replaced.
+        was, answered = stored(), False
+        change = lambda: json.dumps({"unset": ["maxTotalGpus"]} if was is None else {"set": {"maxTotalGpus": was}})
+        what = lambda: f"the organization's maxTotalGpus: PATCH {path} {change()}"
 
         def back():
-            r = self.as_admin("PATCH", path, {"unset": ["maxTotalGpus"]} if was[0] is None else {"set": {"maxTotalGpus": was[0]}})
-            if override(r.get("entry") or {}, f"PATCH {path}") != was[0]:
+            if not answered:   # the change may still be on its way
+                time.sleep(SETTLE)
+            self.as_admin("PATCH", path, json.loads(change()))
+            if stored() != was:
                 raise Bad(f"the control plane did not store {what()}")
-            self.poll(f"the stored {what()}", 90, lambda: stored() == was[0])
             self.limit_is(cap)
         self.undo[what()] = back
+        print(f"    should this run be killed, undo {what()}", flush=True)
         r = self.as_admin("PATCH", path, {"set": {"maxTotalGpus": 1}})
-        was[0] = override(r.get("old"), f"PATCH {path}, what it replaced")
+        was = override(r.get("old"), f"PATCH {path}, what it replaced")
+        answered = True
         self.undo = {what(): back}   # by its final name; nothing else is changed here
         self.limit_is(1)
 
@@ -1212,7 +1245,7 @@ class Run:
         bdf = sorted(self.devices)[0]
 
         def states():
-            rows = self.rows(self.as_admin("GET", "/internal/admin/hosts.json"), "/internal/admin/hosts.json", "state")
+            rows = self.rows("/internal/admin/hosts.json", "state", admin=True)
             lists = [{g.get("bdf"): {k: g.get(k) for k in ("state", "why")} for g in (h.get("metadata") or {}).get("gpus") or []} for h in rows if h["state"] == "ready"]
             ours = [g for g in lists if set(g) == self.devices]
             if len(ours) != 1:
@@ -1220,10 +1253,10 @@ class Run:
             return ours[0]
 
         def mend():
-            self.on_host_py(DRILL, "mend")
+            self.on_host_py(DRILL, "mend", self.tag)
             self.agent_up()
         self.undo[f"the scrub of {bdf} on the host (systemd drop-in zz-gpu-drill.conf)"] = mend
-        self.on_host_py(DRILL, "break", bdf)
+        self.on_host_py(DRILL, "break", self.tag, bdf)
         self.agent_up()
         self.poll(f"{bdf} quarantined", 300, lambda: states()[bdf].get("state") == "quarantined")
         now = states()
@@ -1284,14 +1317,14 @@ class Run:
         for body in self.lost.values():
             self.say("FAIL", f"a create's answer was lost and a sandbox named {body['name']} may be running: look at it and delete it by hand")
         for page in range(50):   # only to tell a person
-            code, b = self.api("GET", f"/v1/sandboxes?limit=200&offset={200 * page}")
-            rows = b.get("list") or next((v for v in b.values() if isinstance(v, list)), [])
-            if code != 200:
-                self.say("FAIL", f"could not look for copies of this run's sandboxes: HTTP {code}")
+            code, rows = self.call("GET", f"/v1/sandboxes?limit=200&offset={200 * page}")
+            if code != 200 or not isinstance(rows, list):
+                self.say("FAIL", f"could not look for copies of this run's sandboxes: HTTP {code}, {type(rows).__name__}")
+                break
             for row in rows:
                 if isinstance(row, dict) and self.copy_of_ours(row):
                     self.say("INCONCLUSIVE", f"{row.get('id')} says it is a copy of a sandbox of this run: NOT deleted, look at it and delete it by hand")
-            if code != 200 or len(rows) < 200:
+            if len(rows) < 200:
                 break
 
     def main(self):

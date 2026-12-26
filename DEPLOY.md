@@ -561,7 +561,8 @@ It needs every GPU idle, and two of them. If the organization has a GPU limit
 - stop and start, an agent restart under a live GPU sandbox and a `kill -9` of
   one hypervisor;
 - the memory check above, and in the agent's journal that its own scrub cleared
-  at least 90% of every card between the two tenants. With `PT_GPU_SCRUB_CMD`
+  at least 90% of every card's memory, as `nvidia-smi` shows it (the driver keeps
+  the rest), between the two tenants. With `PT_GPU_SCRUB_CMD`
   set there is no such record: the check is skipped, and `--strict` fails;
 - `gpu_type` by name and by PCI id, kept over a stop and start, and refused for a
   model that is not there. A host that mixes models skips this;
@@ -582,8 +583,9 @@ skip is printed. A feature this version does not have, or a GPU price that is no
 set, is `NOT HERE`: it fails nothing, and the result line names it. Read that line:
 only `RESULT: PASSED` with nothing after it means that all of the above was proven.
 
-If the run is killed before its cleanup, unset the organization's `maxTotalGpus`
-(or restore its value), and after a drill run this on the host:
+If the run is killed before its cleanup, send the `PATCH` it printed before it
+lowered the limit. After a drill, run this on the host; until then the next drill
+refuses to start:
 
 ```
 rm -f /run/systemd/system/platinum-host-agent.service.d/zz-gpu-drill.conf \
