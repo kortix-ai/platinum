@@ -317,7 +317,8 @@ export interface AppExecResult {
 }
 
 /** The tail of the app's own output. */
-export interface AppLogs { logs: string; exit_code?: number }
+/** `truncated`: the app printed more than this. Absent from an API older than it. */
+export interface AppLogs { logs: string; truncated?: boolean; exit_code?: number }
 
 /** One page of a release's build log: pass `cursor` back for what comes next; `done` once the release ended. */
 export interface AppDeploymentLogPage { text: string; cursor: number; done: boolean }

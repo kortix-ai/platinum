@@ -6,6 +6,7 @@ import { RUNTIMES } from './runtimes';
 import { requiredCapability } from './runtimeGate';
 import {
   LOG_SOURCES, DEFAULT_TAIL, MAX_TAIL, LOG_MISSING_EXIT,
+  LOG_WINDOW_BYTES, appLogEnd, appTailArgv,
   logSourcesFor, resolveLogSource, parseTailQuery, tailArgv, parseLogTail,
 } from './sandboxLogs';
 
@@ -111,3 +112,67 @@ test('parseLogTail: keeps the LAST n lines, drops the trailing newline and CRs, 
   // a blank line INSIDE the log is content
   expect(parseLogTail('a\n\nb\n', 5)).toEqual({ lines: ['a', '', 'b'], truncated: false });
 });
+
+// ── an app's log ────────────────────────────────────────────────────────────
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync, appendFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const withDir = (fn: (dir: string) => void) => { const dir = mkdtempSync(join(tmpdir(), 'pt-applog-')); try { fn(dir); } finally { rmSync(dir, { recursive: true, force: true }); } };
+const run = (file: string, n: number, env?: Record<string, string>) => {
+  const p = Bun.spawnSync(appTailArgv(file, n), env ? { env } : undefined);
+  return { exit_code: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
+};
+const read = (file: string, n: number) => appLogEnd(run(file, n), n);
+
+test('an app log without a hole is read whole, NULs the app printed included', () => withDir((dir) => {
+  const file = join(dir, 'log');
+  writeFileSync(file, 'one\r\nt\0wo\nthr');
+  expect(read(file, 5)).toEqual({ text: 'one\r\nt\0wo\nthr', truncated: false });
+  expect(read(file, 2)).toEqual({ text: 't\0wo\nthr', truncated: true });
+  // Longer than the window, and still whole: nothing but a hole sends a read there.
+  const long = `${'x'.repeat(LOG_WINDOW_BYTES + 10)}\nend\n`;
+  writeFileSync(file, long);
+  expect(read(file, 5)).toEqual({ text: long, truncated: false });
+  expect(read(join(dir, 'none'), 5)).toBeNull();
+}));
+
+// The guest is Linux; `stat -c` is not on a Mac.
+test.skipIf(process.platform !== 'linux')('an app log with a hole is read from its last bytes only, and says that it was cut', () => withDir((dir) => {
+  const file = join(dir, 'log');
+  const holed = (tail: string) => { writeFileSync(file, ''); truncateSync(file, 64 << 20); appendFileSync(file, tail); };
+  const line = (i: number) => `line ${i} ${'x'.repeat(1000)}`;
+  const lines = Array.from({ length: 5000 }, (_, i) => line(i));
+  holed(`${lines.join('\n')}\n`);
+  expect(read(file, 3)).toEqual({ text: `${lines.slice(-3).join('\n')}\n`, truncated: true });
+  // More lines than the window holds: whole ones only, and never the hole.
+  const all = read(file, 4900)!;
+  const got = all.text.split('\n').slice(0, -1);
+  expect(all.truncated).toBe(true);
+  expect(got.length).toBeGreaterThan(4000);
+  expect(got).toEqual(lines.slice(-got.length));
+  // A NUL the app printed stays.
+  holed(`a\n${lines.join('\n')}\nz\0z\n`);
+  expect(read(file, 1)!.text).toBe('z\0z\n');
+  // One line longer than the window: its end, marked, from a whole word on.
+  holed('s3cret '.repeat(LOG_WINDOW_BYTES / 4));
+  expect(read(file, 5)!.text).toMatch(/^…(s3cret )+$/);
+  holed('y'.repeat(LOG_WINDOW_BYTES + 5));
+  expect(read(file, 5)).toEqual({ text: `…${'y'.repeat(LOG_WINDOW_BYTES)}`, truncated: true });
+}));
+
+test('an app log that cannot be read is an error, never an empty log', () => withDir((dir) => {
+  mkdirSync(join(dir, 'd')); writeFileSync(join(dir, 'd', 'other'), 'not the log\n'); symlinkSync('d', join(dir, 'link'));
+  for (const path of ['d', 'link']) expect(() => read(join(dir, path), 5), path).toThrow('not a regular file');
+  expect(() => appLogEnd({ exit_code: -1, error: 'killed: timeout' }, 5)).toThrow('killed: timeout');
+}));
+
+// Each `tail` of the holed read, broken in turn.
+test.skipIf(process.platform !== 'linux').each(['-c', '-n'])('a holed read whose `tail %s` fails is an error', (broken) => withDir((dir) => {
+  const file = join(dir, 'log'), bin = join(dir, 'bin');
+  writeFileSync(file, ''); truncateSync(file, 64 << 20); appendFileSync(file, 'last\n');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'tail'), `#!/bin/sh\n[ "$1" = "${broken}" ] && { echo "tail: I/O error" >&2; exit 1; }\nPATH=/usr/bin:/bin exec tail "$@"\n`, { mode: 0o755 });
+  const r = run(file, 5, { PATH: `${bin}:/usr/bin:/bin` });
+  expect(() => appLogEnd(r, 5)).toThrow('I/O error');
+}));
