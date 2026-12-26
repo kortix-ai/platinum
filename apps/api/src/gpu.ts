@@ -11,6 +11,7 @@ import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hosts } from './db/schema';
 import { gpuModelsOf, hostGpus, hostServesGpuType } from './gpuModels';
+import { GPU_TEMPLATE_NAME } from './gpuTemplate';
 import { resolveRegionToDatacenters } from './regions';
 import { pgTextArray } from './scheduler';
 
@@ -41,7 +42,7 @@ export const gpuBootAllowedSql = () => sql`(s.gpus = 0 OR EXISTS (
  * Whether rows of a template list are for `orgId`: a global GPU template (`cuda`, `cuda-pytorch-...`, gpuTemplate.ts)
  * is listed only to an org with access. An org's own templates, whatever their name, are always its to see.
  */
-export const gpuTemplateListedSql = (orgId: string) => sql`(NOT (org_id IS NULL AND (name = 'cuda' OR name LIKE 'cuda-%'))
+export const gpuTemplateListedSql = (orgId: string) => sql`(NOT (org_id IS NULL AND name ~ ${GPU_TEMPLATE_NAME.source})
   OR EXISTS (SELECT 1 FROM bauth_organization o WHERE o.id = ${orgId} AND o.metadata->>'gpuEnabled' = 'true'))`;
 
 /**
@@ -56,6 +57,13 @@ export async function gpuAccessRefusal(sbx: Sbx, bypass = false) {
     code: 'gpu_not_enabled', requested_gpus: sbx.gpus,
   } as const;
 }
+
+/** The 409 body of a create with GPUs and no template, where no template with the driver is ready. */
+export const GPU_TEMPLATE_UNAVAILABLE = {
+  error: 'No GPU template is ready here, so nothing was started: a sandbox from the usual default would hold a GPU without its driver. '
+    + 'Name a template with the NVIDIA driver in `template`, or ask the operator to publish cuda-pytorch.',
+  code: 'gpu_template_unavailable',
+} as const;
 
 /** The 409 body of an operation a sandbox with GPUs cannot do, or null. `instead`: what does work. */
 export function gpuUnsupported(sbx: Pick<Sbx, 'gpus'>, what: string, instead: string) {

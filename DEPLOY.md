@@ -513,13 +513,18 @@ token from a checkout of the version you run. The same command again builds noth
 until the files change; then it builds the new version beside the old one:
 
 ```sh
-cd apps/api && PT_API_URL="$API" PT_ADMIN_TOKEN="$ADMIN_TOKEN" bun scripts/gpu-template.ts
+cd apps/api && PT_API_URL="$API" PT_ADMIN_TOKEN="$ADMIN_TOKEN" bun scripts/gpu-template.ts --production
 ```
+
+`--production` says that you mean this address: without it the script talks only to
+`localhost` and Platinum's own test deployments.
 
 With hosts in several regions add `--region` with the GPU hosts' one: a sandbox that
 names no region starts where its template is. The template is named
 `cuda-pytorch-<PyTorch version>-<hash>`, and `cuda-pytorch` means the version your
-control plane was released with. A sandbox with `gpus` and no `template` boots it.
+control plane was released with. A sandbox with `gpus` and no `template` boots it, or
+a template named `cuda` where it is not ready. With neither the create answers
+`409 gpu_template_unavailable`: a sandbox without the driver could not use its GPU.
 Only organizations with GPU access are listed it.
 
 Old versions stay, about 7 GB each. Delete one with `DELETE /v1/templates/:id` once no
@@ -532,8 +537,7 @@ guest tells: `ok`, one line on what went wrong, or no file while it still loads.
 
 An admin turns GPUs on for one organization at a time, on a self-hosted install
 too. Off by default; `POST /v1/sandboxes` with `gpus` answers
-`403 gpu_not_enabled`, or `400 spec_over_tier_cap` first when the size is over
-the organization's limits. Starting a stopped GPU sandbox once access is taken
+`403 gpu_not_enabled`. Starting a stopped GPU sandbox once access is taken
 away answers the same 403. What is running keeps running. The admin token can
 create anywhere.
 
@@ -548,7 +552,9 @@ curl -X POST "$API/internal/admin/orgs/$ORG_ID/gpu-enabled" \
 ```
 
 An organization without a plan gets 2 vCPUs, 2 GB of RAM and a 10 GB disk per
-sandbox, too little for the template above. Raise its limits as well. A GPU
+sandbox. The two templates above need at least 4 vCPUs, 16384 MB of RAM and a 40 GB
+disk, so the organization's `maxCpu`, `maxRamMb` and `maxDiskGb` must be that or more;
+below it a create answers `400 spec_over_tier_cap`. Raise the limits as well. A GPU
 sandbox may have up to 64 vCPUs and 256 GB. Its disk may have up to 100 GB, as
 any sandbox's; one whose root disk is a volume keeps the limit of root volumes.
 `maxTotal` is for all of the organization's sandboxes together:

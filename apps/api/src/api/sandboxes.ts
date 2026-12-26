@@ -136,7 +136,7 @@ import { scopeAllows, workerAccessAllowed, workerScopeRefusal } from '../scopes'
 import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from '../oauth';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest, resolveOrgDefaultTemplate } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
-import { lookupFreshTemplate, hasFreshTemplateObservation, lookupGlobalReadyTemplate, lookupTemplateAhead } from '../templateLookup';
+import { lookupFreshTemplate, hasFreshTemplateObservation, lookupGlobalReadyTemplate, lookupReadyGpuTemplate, lookupTemplateAhead } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
 import { snapshotRefusal } from '../snapshotRefusal';
 import { JsonBodyTooLargeError, readTextCapped } from '../jsonBodyCap';
@@ -241,9 +241,9 @@ import {
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { stopMemoryOption } from '../stopMemoryOption';
-import { CPU_MAX_WITHOUT_GPU, gpuAccessRefusal, gpuTypeRefusal, gpuUnsupported, RAM_MAX_MB_WITHOUT_GPU } from '../gpu';
+import { CPU_MAX_WITHOUT_GPU, GPU_TEMPLATE_UNAVAILABLE, gpuAccessRefusal, gpuTypeRefusal, gpuUnsupported, RAM_MAX_MB_WITHOUT_GPU } from '../gpu';
 import { GPU_TYPE_RE, hostServesGpuType } from '../gpuModels';
-import { GPU_DEFAULT_TEMPLATES } from '../gpuTemplate';
+import { GPU_TEMPLATE_NAME } from '../gpuTemplate';
 import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
@@ -6245,6 +6245,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({ error: 'gpu_type is only meaningful with gpus', code: 'bad_request' }, 400);
     }
 
+    // The org's GPU access (gpu.ts), before a template is chosen or an image built for it. Cluster-wide capacity
+    // (gpu_total - gpu_allocated) is the scheduler's, so this is an access gate, not a quota.
+    if (raw.gpus) {
+      const refused = await gpuAccessRefusal({ orgId: auth.orgId, gpus: raw.gpus }, auth.role === 'admin');
+      if (refused) return c.json(refused, 403);
+    }
+
     // A cell's runner is managed: no template means the cell runner template,
     // not the microVM default below (which cellTemplateRefusal would refuse).
     const cellTpl = defaultCellTemplate(runtime, raw.template, raw.image);
@@ -6261,6 +6268,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // sent, not from naming an org template. A `sandbox:<id>` key may boot
     // those (see the template confinement below the parent check).
     let platformTemplate = false;
+    let gpuTpl: Awaited<ReturnType<typeof lookupReadyGpuTemplate>> = null;
     if (!raw.image && isDefaultTemplateRequest(raw.template)) {
       platformTemplate = true;
       const named = raw.template?.trim() || defaultTemplateName();
@@ -6270,20 +6278,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // the environment's default. A bare ADMIN_TOKEN create has no org of its own.
       const orgOwn = isCrossOrgActor(auth) ? null
         : await resolveOrgDefaultTemplate(auth.orgId, orgDefaultTemplate(auth.orgId), lookupTpl);
-      // GPUs and no template: the one with the driver and PyTorch (gpuTemplate.ts),
-      // where there is one. An org without access skips this and is refused as before.
-      let gpuTpl: typeof orgOwn = null;
-      if (raw.gpus && !orgOwn && !raw.template?.trim()
-        && !await gpuAccessRefusal({ orgId: auth.orgId, gpus: raw.gpus }, auth.role === 'admin')) {
-        for (const name of GPU_DEFAULT_TEMPLATES) {
-          const row = await lookupTpl(name);
-          if (row && (row.orgId == null || row.orgId === auth.orgId)) { gpuTpl = row; break; }
-        }
+      // GPUs and no template: one with the driver (gpuTemplate.ts) or nothing. The org's own default only when it is
+      // such a one by name: another would hold a GPU it cannot use, and so would every default below.
+      if (raw.gpus && !raw.template?.trim()) {
+        gpuTpl = orgOwn?.state === 'ready' && GPU_TEMPLATE_NAME.test(orgOwn.name) ? orgOwn : await lookupReadyGpuTemplate(auth.orgId);
+        if (!gpuTpl) return c.json(GPU_TEMPLATE_UNAVAILABLE, 409);
       }
       // The org's own template stays an org template for a sandbox-scoped key
       // (the confinement below the parent check), whoever made it the default.
-      if ((orgOwn ?? gpuTpl)?.orgId) platformTemplate = false;
-      const registered = orgOwn ?? gpuTpl ?? await lookupTpl(defaultTemplateName())
+      if ((gpuTpl ?? orgOwn)?.orgId) platformTemplate = false;
+      const registered = gpuTpl ?? orgOwn ?? await lookupTpl(defaultTemplateName())
         ?? (named !== defaultTemplateName() ? await lookupTpl(named) : null);
       // A registered default that is still building answers as before (409
       // not ready); only a missing or dead one falls back to the image.
@@ -6409,7 +6413,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Resolve template by name OR id (E2B SDK passes templateID, which may be either).
     // Org-scoped: by-name resolves to the CALLER's own-org row or a global one —
     // never a different org's same-named template (per-org names, #88).
-    let tpl = await (tplEarly && raw.template === tplEarlyKey ? tplEarly
+    let tpl = await (gpuTpl ? gpuTpl : tplEarly && raw.template === tplEarlyKey ? tplEarly
       : createOpening && raw.template === createOpening.key ? createOpening.template()
         : fewerRoundTrips ? lookupTemplateAhead(raw.template, auth, true) : lookupTemplate(raw.template, auth));
     if (!tpl) {
@@ -6599,6 +6603,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Refuse if the requested specs are below the template's minimums — we'd
     // rather 400 with a clear message than start something that immediately
     // OOMs / fills disk and looks like a platform bug.
+    // A GPU template (4 vCPU, 16 GB, 40 GB) is past the small plans: no size would do, so neither "too small" below nor
+    // "request a smaller sandbox" after it.
+    if (body.gpus > 0 && auth.role !== 'admin' && GPU_TEMPLATE_NAME.test(tpl.name)) {
+      const over = overSpecCap(auth.orgId, tpl.defaultCpu, tpl.defaultRamMb, tpl.defaultDiskGb, !!raw.root_volume);
+      if (over) return c.json({
+        error: `the GPU template ${tpl.name} needs at least ${tpl.defaultCpu} vCPU, ${tpl.defaultRamMb} MB of RAM and ${tpl.defaultDiskGb} GB of disk; `
+          + `your plan allows ${over.field}=${over.cap} per sandbox. Move to a bigger plan, or ask the operator to raise the organization's limits`,
+        code: 'spec_over_tier_cap', field: over.field, requested: over.value, cap: over.cap, template: tpl.name,
+      }, 400);
+    }
     if (tpl.defaultCpu && body.cpu < tpl.defaultCpu) {
       return c.json({
         error: `cpu=${body.cpu} is below the template minimum (${tpl.defaultCpu})`,
@@ -6628,13 +6642,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         error: `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap}) — request a smaller sandbox or ask the operator to raise your tier`,
         code: 'spec_over_tier_cap', field: over.field, requested: over.value, cap: over.cap,
       }, 400);
-    }
-
-    // The org's GPU access (gpu.ts). Cluster-wide capacity (gpu_total - gpu_allocated)
-    // is the scheduler's, so this is an access gate, not a quota.
-    if (body.gpus > 0) {
-      const refused = await gpuAccessRefusal({ orgId: auth.orgId, gpus: body.gpus }, auth.role === 'admin');
-      if (refused) return c.json(refused, 403);
     }
 
     // The org's burst RAM grant for this create (BURST RAM, below the warm-snapshot locality): not for a

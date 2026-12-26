@@ -45,7 +45,7 @@ async function defaultTemplate(ctx: Ctx, given: string | undefined, gpus = 0): P
   if (gpus > 0) return undefined;
   // Browsers on, the list also holds the images the browser service builds for itself.
   // A GPU template (cuda, cuda-pytorch-...) is 20 GB of driver and CUDA for nothing without a GPU.
-  const ready = (await readyTemplates(ctx)).filter((t) => !/^(headful-)?browser-[0-9a-f]{8}-[0-9a-f]{8}$|^cuda(-|$)/.test(String(t.name)));
+  const ready = (await readyTemplates(ctx)).filter((t) => !/^(headful-)?browser-[0-9a-f]{8}-[0-9a-f]{8}$|^cuda(-pytorch(-[0-9][0-9.]*-[0-9a-f]{8})?)?$/.test(String(t.name)));
   if (!ready.length) {
     note(ctx, paint.dim('no ready template yet: this first create builds the default one (a few minutes)'));
     return undefined;

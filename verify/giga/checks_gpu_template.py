@@ -4,7 +4,11 @@ three parts of the driver are one version; and the published ones are listed onl
 Needs no GPU: the template boots without one and skips loading the driver. Only a GPU host shows that PyTorch computes on
 the card; that is verify/p1-wave11-gpu-sandbox-e2e.sh's job. A target without the template has nothing to boot, and the
 note says so."""
+import re
+
 from core import Fail, check
+
+GPU_TEMPLATE = re.compile(r"cuda(-pytorch(-[0-9][0-9.]*-[0-9a-f]{8})?)?")  # GPU_TEMPLATE_NAME in apps/api/src/gpuTemplate.ts
 
 # Metadata only for the modules: they load where a GPU is attached.
 PROBE = r"""
@@ -59,7 +63,7 @@ def gpu_builtin_template(ctx):
     if code != 200 or not isinstance(rows, list):
         raise Fail(f"template list -> HTTP {code}: {str(rows)[:200]}")
     names = [str(t.get("name")) for t in rows if t.get("global")]
-    gpu = [n for n in names if n == "cuda" or n.startswith("cuda-")]
+    gpu = [n for n in names if GPU_TEMPLATE.fullmatch(n)]
     ctx.metric("global_templates_seen", len(names))
     ctx.metric("global_gpu_templates_seen", len(gpu))
     if on:

@@ -76,7 +76,15 @@ async function open(extra = {}) {
     b.click();
     await new Promise(r => setTimeout(r, 0));
   });
-  return { text, runtimeSelect, pick, create, posts };
+  const type = async (label, value) => {
+    const input = [...doc.querySelectorAll('label')].find(l => l.querySelector('span')?.textContent === label).querySelector('input');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, value);
+      input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    });
+    await act(async () => { input.dispatchEvent(new window.FocusEvent('focusout', { bubbles: true })); });
+  };
+  return { text, runtimeSelect, pick, create, type, posts };
 }
 
 test('the runtime picker offers what can be created, and labels the beta', async () => {
@@ -110,6 +118,35 @@ test('a GPU template is offered but never preselected', async () => {
   const beside = await open({ templates: [gpu, { ...TEMPLATES[0], name: 'mine' }] });
   await beside.create();
   expect(beside.posts[0].template).toBe('mine');
+});
+
+test('GPUs take the GPU template and its size, and a size the user typed stays', async () => {
+  const gpu = { ...TEMPLATES[0], id: 'tpl_2', name: 'cuda-pytorch-2.16.0-9d7b363f', defaultCpu: 4, defaultRamMb: 16384, defaultDiskGb: 40 };
+  const f = await open({ templates: [...TEMPLATES, gpu] });
+  await f.type('GPUs', '1');
+  await f.create();
+  expect(f.posts[0]).toMatchObject({ template: gpu.name, cpu: 4, ram_mb: 16384, disk_gb: 40, gpus: 1 });
+  // Without GPUs again, the usual default.
+  await f.type('GPUs', '0');
+  await f.create();
+  expect(f.posts[1]).toMatchObject({ template: 'pt-base', cpu: 1, ram_mb: 512, disk_gb: 4 });
+  const typed = await open({ templates: [...TEMPLATES, gpu] });
+  await typed.type('CPU · cores', '8');
+  await typed.type('GPUs', '1');
+  await typed.create();
+  expect(typed.posts[0]).toMatchObject({ template: gpu.name, cpu: 8, ram_mb: 16384, disk_gb: 40 });
+});
+
+test('GPUs with no GPU template listed send no template and no size but a typed one', async () => {
+  const f = await open();
+  await f.type('GPUs', '1');
+  await f.create();
+  expect(f.posts[0].gpus).toBe(1);
+  for (const k of ['template', 'cpu', 'ram_mb', 'disk_gb']) expect(f.posts[0]).not.toHaveProperty(k);
+  await f.type('Disk · GiB', '80');
+  await f.create();
+  expect(f.posts[1].disk_gb).toBe(80);
+  expect(f.posts[1]).not.toHaveProperty('cpu');
 });
 
 test('a durable cell asks for a Worker and nothing about its managed runner', async () => {

@@ -14,5 +14,9 @@ export const GPU_TEMPLATE = 'cuda-pytorch';
 /** The version this control plane uses. Changing infra/templates/cuda-pytorch changes it: gpu-template.test.ts prints the new one. */
 export const GPU_TEMPLATE_VERSION = 'cuda-pytorch-2.16.0-9d7b363f';
 
-/** What a create with GPUs that names no template boots: the first of these the org has. `cuda` is one built by hand from infra/templates/cuda. */
-export const GPU_DEFAULT_TEMPLATES = [GPU_TEMPLATE, 'cuda'] as const;
+/** One built by hand from infra/templates/cuda: the driver alone. */
+export const GPU_DRIVER_TEMPLATE = 'cuda';
+
+/** The name of a published version of `cuda-pytorch`, and of any template known to hold the driver. Read by Postgres (`~`) too. */
+export const GPU_VERSION_NAME = /^cuda-pytorch-[0-9]+[0-9.]*-[0-9a-f]{8}$/;
+export const GPU_TEMPLATE_NAME = /^(cuda|cuda-pytorch|cuda-pytorch-[0-9]+[0-9.]*-[0-9a-f]{8})$/;

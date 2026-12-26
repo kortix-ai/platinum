@@ -62,9 +62,9 @@ jobs:
           case "$INPUT_ENVIRONMENT" in
             development) PT_API_URL=https://api-dev.platinum.dev ;;
             staging)     PT_API_URL=https://api-staging.platinum.dev ;;
-            production)  PT_API_URL=https://api.platinum.dev ;;
+            production)  PT_API_URL=https://api.platinum.dev; set -- --production ;;
             *) echo "::error::invalid environment"; exit 1 ;;
           esac
           [ -n "$PT_ADMIN_TOKEN" ] || { echo "::error::PT_ADMIN_TOKEN is not set in the selected GitHub Environment"; exit 1; }
           export PT_API_URL
-          bun --no-install scripts/gpu-template.ts --region "$INPUT_REGION"
+          bun --no-install scripts/gpu-template.ts --region "$INPUT_REGION" "$@"
