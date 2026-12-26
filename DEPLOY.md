@@ -500,6 +500,14 @@ pt template build cuda --repo https://github.com/kortix-ai/platinum \
   --subdir infra/templates/cuda --cpu 4 --ram 16384 --disk 40 --size-mb 12288 --wait
 ```
 
+`infra/templates/cuda-pytorch` is the same with PyTorch for CUDA installed, every
+package pinned. `import torch` works in `python3`, and `pip install` adds to it:
+
+```
+pt template build cuda-pytorch --repo https://github.com/kortix-ai/platinum \
+  --subdir infra/templates/cuda-pytorch --cpu 4 --ram 16384 --disk 40 --size-mb 20480 --wait
+```
+
 A sandbox is `running` a little before its driver is loaded. `/dev/pt-gpu` in the
 guest tells: `ok`, one line on what went wrong, or no file while it still loads.
 

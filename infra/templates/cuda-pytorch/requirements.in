@@ -1,0 +1,9 @@
+# What the image installs with pip. requirements.txt is this list resolved, with
+# every version and hash pinned. After a change here:
+#
+#   uv pip compile requirements.in -o requirements.txt --generate-hashes --no-header --no-annotate \
+#     --python-version 3.12 --python-platform x86_64-manylinux_2_39 --emit-index-url \
+#     --index https://download.pytorch.org/whl/cu132 --index-strategy unsafe-best-match
+torch==2.16.0+cu132
+torchvision==0.29.1+cu132
+numpy
