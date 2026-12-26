@@ -3,24 +3,29 @@
 // An app's saved log lines, newest first: search them, read further back, open one to see where it came from, and
 // download what matches. A read that fails leaves what is shown, says so, and asks again.
 
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { CopySimple, DownloadSimple, MagnifyingGlass, Pause, Play, Terminal, X } from '@phosphor-icons/react';
 import { Button, Segmented } from '@/components/ui/button';
 import { Alert } from '@/components/ui/feedback';
 import { NativeSelect } from '@/components/ui/field';
 import {
-  cappedAt, DOWNLOAD, filtered, fmtAt, fmtBytes, logPage, logText, newLines, nextIn, NO_FILTER, problemOf, RANGES, rangeBackTo, readBack, readSaved, searchPath, vmName, vmRuns, withNewer, withOlder, withWaiting, type LogFilter, type LogLine, type LogPage, type Problem, type Range, type Span,
+  barSpan, cappedAt, countsPath, DOWNLOAD, filtered, fmtAt, fmtBytes, fmtSpan, linesIn, logCounts, logPage, logText, mayBeLow, newLines, nextIn, NO_FILTER, problemOf, rangeBackTo, RANGES, readBack, readSaved, searchPath, vmName, vmRuns, withNewer, withOlder, withWaiting, type LogBar, type LogCounts, type LogFilter, type LogLine, type LogPage, type Problem, type Range, type Span,
 } from '@/lib/appObserve';
 import { appsHref, errText, isAsleep, type App } from '@/lib/apps';
 import { useApps } from './parts';
+import { useSaved } from './use-saved';
 
 /* ── the search ───────────────────────────────────────────────────────────── */
 
-type Found = { key: string; /** counts the searches answered */ n: number; page?: LogPage; fresh: LogLine[]; /** following fell too far behind, and went on from now */ skipped: boolean; problem: Problem | null; asking: boolean; further: boolean };
-export type LogSearch = Omit<Found, 'key' | 'n'> & { more: () => void; take: () => void; retry: () => void };
+type Found = { key: string; /** counts the searches answered */ n: number; /** what its lines are of, whatever their level, and up to when */ about: string; at: number; /** that goes on */ on: boolean; page?: LogPage; fresh: LogLine[]; /** following fell too far behind, and went on from now */ skipped: boolean; problem: Problem | null; asking: boolean; further: boolean };
+export type LogSearch = Omit<Found, 'key' | 'n' | 'about' | 'at' | 'on'> & { /** the time its lines are of; null: up to now */ during: [from: number, to: number | null]; more: () => void; take: () => void; retry: () => void };
 
 /** Asked for by hand, a read that meets a busy API waits for it this many times. */
 const TRIES = 5;
+/** After this long the last hour is another one. */
+const AGED_MS = 60_000;
+/** A line can be printed this long after a search was asked for, and still be in its answer. */
+const READ_MS = 10_000;
 /** How often a followed log is asked for more; while there is more at once, the shorter one. */
 const LIVE_MS = 2000, MORE_MS = 250;
 
@@ -29,31 +34,34 @@ const LIVE_MS = 2000, MORE_MS = 250;
  *  in `fresh` until it is taken up. */
 export function useLogSearch(app: string, filter: LogFilter, range: Range, span: Span | null, live = false): LogSearch {
   const { api, ui } = useApps();
-  const key = JSON.stringify([app, filter, range, span]);
-  const [s, setS] = useState<Found>({ key, n: 0, fresh: [], skipped: false, problem: null, asking: true, further: false });
+  const key = JSON.stringify([app, filter, range, span]), about = JSON.stringify([app, { ...filter, level: '' }, range, span]);
+  const [s, setS] = useState<Found>({ key, n: 0, about, at: 0, on: false, fresh: [], skipped: false, problem: null, asking: true, further: false });
   const [again, setAgain] = useState(0);
   const reads = useRef<AbortController>(null), failures = useRef(0);
+  // Another level is looked for in the same time, so that the counts, which are of every level, stay.
+  const opened = useMemo(() => (s.about === about && Date.now() - s.at < AGED_MS ? s.at : Date.now()), [key]), began = useRef('');
   useEffect(() => {
     // A new question ends the reads of the last one, so that they do not take its place at the API.
     const mine = (reads.current = new AbortController()), { signal } = mine;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const ask = async () => {
-      if (document.hidden) { timer = setTimeout(ask, 1000); return; }
+    const ask = async (now: number) => {
+      if (document.hidden) { timer = setTimeout(() => ask(Date.now()), 1000); return; }
       try {
-        const now = Date.now(), from = span ? span[0] : now - RANGES[range];
+        const from = span ? span[0] : now - RANGES[range];
         const page = { ...logPage(await readSaved(api, searchPath(app, filter, { span, range, now }), signal)), from };
         if (signal.aborted) return;
         failures.current = 0;
-        setS((v) => ({ key, n: v.n + 1, page, fresh: [], skipped: v.key === key && v.skipped, problem: null, asking: false, further: false }));
+        setS((v) => ({ key, n: v.n + 1, about, at: now, on: live, page, fresh: [], skipped: v.key === key && v.skipped, problem: null, asking: false, further: false }));
       } catch (e) {
         if (signal.aborted) return;
         const problem = problemOf(e), wait = nextIn(problem, ++failures.current);
         setS((v) => ({ ...v, key, page: v.key === key ? v.page : undefined, problem, asking: false, further: false }));
-        if (wait != null) timer = setTimeout(ask, wait);
+        if (wait != null) timer = setTimeout(() => ask(Date.now()), wait);
       }
     };
     setS((v) => ({ ...v, asking: true, further: false }));
-    ask();
+    ask(began.current === key ? Date.now() : opened);
+    began.current = key;
     return () => { mine.abort(); clearTimeout(timer); };
   }, [key, again]);
 
@@ -66,6 +74,7 @@ export function useLogSearch(app: string, filter: LogFilter, range: Range, span:
     let at = tail, timer: ReturnType<typeof setTimeout>;
     const ask = async () => {
       if (document.hidden) { timer = setTimeout(ask, 1000); return; }
+      const now = Date.now();
       let wait = LIVE_MS;
       try {
         const r = await readSaved(api, searchPath(app, filter, { tail: at }), signal);
@@ -76,7 +85,7 @@ export function useLogSearch(app: string, filter: LogFilter, range: Range, span:
         at = r?.tail || at;
         if (r?.more) wait = MORE_MS;
         // Who reads one line for long misses some as well: what no longer fits is further back, and is said the same way.
-        setS((v) => { const { fresh, over } = withWaiting(v.fresh, newLines(r, [...v.fresh, ...(v.page?.lines ?? [])])); return { ...v, problem: null, fresh, skipped: v.skipped || over }; });
+        setS((v) => { const { fresh, over } = withWaiting(v.fresh, newLines(r, [...v.fresh, ...(v.page?.lines ?? [])])); return { ...v, at: now, problem: null, fresh, skipped: v.skipped || over }; });
       } catch (e) {
         if (signal.aborted) return;
         const problem = problemOf(e), later = nextIn(problem, ++failures.current);
@@ -104,30 +113,60 @@ export function useLogSearch(app: string, filter: LogFilter, range: Range, span:
       ui.toast.error(`Could not look further back: ${errText(e)}`);
     }
   };
-  return { page: s.page, fresh: s.fresh, take, skipped: s.skipped && s.key === key, problem: s.problem, asking: s.asking || s.key !== key, further: s.further, more, retry: () => setAgain((n) => n + 1) };
+  const page = s.key === key ? s.page : undefined, from = page?.from ?? (span ? span[0] : opened - RANGES[range]);
+  // This clock can be behind the one its lines were stamped with. Some seconds are the time it took to read them.
+  const newest = page?.lines[0]?.t ?? 0, to = !page ? opened : newest > s.at + READ_MS ? newest : s.at;
+  return { during: [from, live && (!page || s.on) ? null : span ? Math.min(span[1], to) : to], page: s.page, fresh: s.fresh, take, skipped: s.skipped && s.key === key, problem: s.problem, asking: s.asking || s.key !== key, further: s.further, more, retry: () => setAgain((n) => n + 1) };
+}
+
+/** How many lines match, by level, over the time the lines are of: when that moves, they are counted anew. No count is
+ *  no reason to hold back the lines: they are asked for apart, and where there is none the page goes without. */
+function useLogCounts(app: string, filter: LogFilter, range: Range, span: Span | null, [from, to]: LogSearch['during']) {
+  const asked = useRef({ from, to, during: [from, from] as Span, at: 0 });
+  const { data: counts, asking, problem, reload } = useSaved(JSON.stringify(['counts', app, { ...filter, level: '' }, range, span]), () => {
+    const at = Date.now(), during: Span = [Math.max(from, at - RANGES['30d']), to ?? at];
+    asked.current = { from, to, during, at };
+    return countsPath(app, filter, during[0], to);
+  }, (r) => ({ ...logCounts(r, asked.current.during), at: asked.current.at }), () => (to == null ? 10_000 : null));
+  useEffect(() => { if (asked.current.from !== from || asked.current.to !== to) reload(); }, [from, to, reload]);
+  return { counts, counting: asking, /** they could not be read again: they are of `at` */ stale: !!problem && !!counts };
 }
 
 /* ── the list ─────────────────────────────────────────────────────────────── */
 
-export function ObserveLogs({ app, filter, onFilter, range, span, search, live, onLive, onRange, onAround, onVmLog }: {
-  app: App; filter: LogFilter; onFilter: (f: LogFilter) => void; range: Range; span: Span | null; search: LogSearch; live: boolean; onLive: (on: boolean) => void;
+export function ObserveLogs({ app, filter, settled, onFilter, range, span, onSpan, search, live, onLive, onRange, onAround, onVmLog }: {
+  app: App; filter: LogFilter; /** what is searched for: the filter once the typing stops */ settled: LogFilter; onFilter: (f: LogFilter) => void;
+  range: Range; span: Span | null; onSpan: (s: Span) => void; search: LogSearch; live: boolean; onLive: (on: boolean) => void;
   onRange: (r: Range) => void; onAround: (l: LogLine) => void; onVmLog: () => void;
 }) {
   const { api, ui } = useApps();
   const [open, setOpen] = useState('');
   const [saving, setSaving] = useState(false);
   const { page, problem, asking, fresh, take } = search;
+  const { counts, counting, stale } = useLogCounts(app.id, settled, range, span, search.during);
+  const [tip, setTip] = useState('');
+  const matching = counts && !stale ? linesIn(counts.bars, filter.level) : null;
   const box = useRef<HTMLDivElement>(null);
   // Who reads further down, or has a line open, keeps it where it is: the new lines wait.
   const catchUp = () => { if (fresh.length && !open && (box.current?.scrollTop ?? 0) < 8) take(); };
   useEffect(catchUp, [fresh, open]);
-  const now = Date.now(), from = span ? span[0] : now - RANGES[range], lines = page?.lines ?? [], leftOut = (page?.capped ?? []).reduce((n, c) => n + c.bytes, 0);
+  const [from, to] = search.during;
+  // Who comes back to it later finds the last hour as it is now, unless they are still at a line of the one before.
+  useEffect(() => {
+    const back = () => { if (!document.hidden && !span && to != null && Date.now() - to > AGED_MS && !open && (box.current?.scrollTop ?? 0) < 8) search.retry(); };
+    document.addEventListener('visibilitychange', back);
+    return () => document.removeEventListener('visibilitychange', back);
+  });
+  const now = Date.now(), lines = page?.lines ?? [], leftOut = (page?.capped ?? []).reduce((n, c) => n + c.bytes, 0);
   // It looked past the last line it found, and ran out of time before the range ended.
   const lookedTo = page?.searchedTo != null && !page.cutAt && lines.length > 0 && page.searchedTo < lines[lines.length - 1].t - 1000 ? page.searchedTo : null;
   const set = (f: Partial<LogFilter>) => { setOpen(''); onFilter({ ...filter, ...f }); };
 
-  const running = (app.vms ?? []).map((v) => v.id);
-  const retired = [...new Set([...lines.map((l) => l.vm), filter.vm])].filter((v) => v && !running.includes(v));
+  // Every VM that was seen here stays to pick, whatever the filter leaves of them.
+  const seen = useRef(new Map<string, number | null>()).current;
+  for (const v of [...(counts?.vms ?? []), ...lines.map((l) => ({ id: l.vm, release: l.release }))]) if (v.id) seen.set(v.id, v.release ?? seen.get(v.id) ?? null);
+  const running = (app.vms ?? []).map((v) => v.id), retired = [...seen.keys()].filter((v) => !running.includes(v)).slice(0, 50);
+  const vmOption = (v: string) => <option key={v} value={v}>{vmName(v)}{seen.get(v) != null && ` (#${seen.get(v)})`}</option>;
   const up = !!app.currentDeploymentId && app.state !== 'stopped' && !isAsleep(app);
 
   const saves = useRef<AbortController>(null);
@@ -172,13 +211,16 @@ export function ObserveLogs({ app, filter, onFilter, range, span, search, live, 
           {(running.length > 1 || retired.length > 0) && (
             <NativeSelect className="ob-vm" aria-label="VM" value={filter.vm} onChange={(e) => set({ vm: e.target.value })}>
               <option value="">All VMs</option>
-              {running.length > 0 && <optgroup label="Running">{running.map((v) => <option key={v} value={v}>{vmName(v)}</option>)}</optgroup>}
-              {retired.length > 0 && <optgroup label="Retired">{retired.map((v) => <option key={v} value={v}>{vmName(v)}</option>)}</optgroup>}
+              {running.length > 0 && <optgroup label="Running">{running.map(vmOption)}</optgroup>}
+              {retired.length > 0 && <optgroup label="Retired">{retired.map(vmOption)}</optgroup>}
             </NativeSelect>
           )}
         </div>
+        {page && (counting || (!!counts && (linesIn(counts.bars, '') > 0 || counts.bars.some((b) => b.part)))) && <Bars counts={counts} counting={counting} stale={stale} now={now} onTip={setTip} onPick={(b) => { setTip(''); setOpen(''); onSpan(barSpan(counts!, b)); }} />}
         {(page || !['down', 'failed'].includes(problem?.kind ?? '')) && <div className="ob-count tabular-nums" role="status">
-          <span>{problem && !['down', 'failed'].includes(problem.kind) && page ? problem.says : asking ? 'Searching…' : page ? `${count(lines.length)}${lines.length > 1 ? ', newest first' : ''}` : ''}</span>
+          <span>{problem && !['down', 'failed'].includes(problem.kind) && page ? problem.says : tip || (asking ? 'Searching…' : !page ? '' : matching == null && lines.length > 0 && (page.older || page.cutAt) ? `Newest ${count(lines.length)}` : `${count(Math.max(lines.length, matching ?? 0))}${lines.length > 1 ? ', newest first' : ''}`)}</span>
+          {counts?.unsure != null && <span>{mayBeLow(counts.unsure, now)}</span>}
+          {stale && <span>Counted at {fmtAt(counts!.at, now)}</span>}
           {search.skipped && <span className="ob-skipped">Fell behind and skipped to now. The lines between are further back.</span>}
           {fresh.length > 0 && <button type="button" className="ap-link" onClick={() => { setOpen(''); box.current?.scrollTo(0, 0); take(); }}>{fresh.length.toLocaleString()} new</button>}
           {page?.keptSince != null && page.keptSince > from && <span>Kept since {fmtAt(page.keptSince, now)}</span>}
@@ -216,6 +258,26 @@ export function ObserveLogs({ app, filter, onFilter, range, span, search, live, 
 }
 
 const count = (n: number) => `${n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)} M` : n.toLocaleString()} ${n === 1 ? 'line' : 'lines'}`;
+
+/** The lines over time, by level. A bar says its time and counts, and picks that time. The arrow keys go along them. */
+function Bars({ counts, counting, stale, now, onTip, onPick }: { counts?: LogCounts; counting: boolean; stale: boolean; now: number; onTip: (s: string) => void; onPick: (b: LogBar) => void }) {
+  const [on, setOn] = useState(0);
+  const bars = counts?.bars ?? [], most = Math.max(1, ...bars.map((b) => linesIn([b], '')));
+  const says = (b: LogBar) => `${fmtSpan([b.t, b.t + counts!.step], now)}: ${count(linesIn([b], ''))}, ${b.warn} ${b.warn === 1 ? 'warning' : 'warnings'}, ${b.error} ${b.error === 1 ? 'error' : 'errors'}${b.part ? ', some lines were left out' : ''}`;
+  const key = (e: KeyboardEvent<HTMLDivElement>) => {
+    const to = { ArrowLeft: on - 1, ArrowRight: on + 1, Home: 0, End: bars.length - 1 }[e.key], bar = to == null ? null : e.currentTarget.children[to];
+    if (bar) { e.preventDefault(); (bar as HTMLElement).focus(); }
+  };
+  return (
+    <div className="ob-bars" role="group" aria-label="Lines over time" aria-busy={counting} data-stale={stale || undefined} onKeyDown={key} onPointerLeave={() => onTip('')} onBlur={() => onTip('')}>
+      {bars.map((b, i) => (
+        <button key={b.t} type="button" data-part={b.part || undefined} tabIndex={i === Math.min(on, bars.length - 1) ? 0 : -1} aria-label={says(b)} onFocus={() => { setOn(i); onTip(says(b)); }} onPointerEnter={() => onTip(says(b))} onClick={() => onPick(b)}>
+          {(['info', 'warn', 'error'] as const).map((l) => b[l] > 0 && <i key={l} data-level={l} style={{ height: `${(b[l] / most) * 100}%` }} />)}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 function Release({ app, n }: { app: App; n: number }) {
   const d = app.deployments?.find((x) => x.seq === n);
