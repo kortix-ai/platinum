@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+- `pt deploy OWNER/NAME [--ref] [--dir] [--key NAME] [--yes]` runs a GitHub repository that has a `platinum.json`, as the
+  Deploy to Platinum button does: it shows what runs and what it costs, asks for each key at a hidden prompt (or reads the
+  environment variable of each `--key NAME`, never one the manifest picks), stores it as a secret only its hosts receive,
+  starts the sandbox and prints its private link.
+- `pt sandbox create --image REF` starts from an image instead of a template (the first create builds it), `--expose 8080`
+  opens ports behind private links and prints them, and `--auto-stop 10m` stops it after that long idle.
+- `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
+
 ### Changed
 - `pt app set --sleep-after` also says that background jobs stop while the app sleeps.
 

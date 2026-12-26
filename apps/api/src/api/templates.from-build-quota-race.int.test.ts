@@ -7,7 +7,7 @@ import { orgLimits } from '../config';
 import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { db } from '../db/client';
-import { resolveImageSpecToTemplate, templatesRoute } from './templates';
+import { InlineSpecRejectedError, resolveImageSpecToTemplate, templatesRoute } from './templates';
 
 let pg: ReturnType<typeof postgres> | null = null;
 const orgIds: string[] = [];
@@ -414,8 +414,11 @@ dbTest('parallel unique inline image builds cannot exceed the organization templ
 
   expect(outcomes.filter(({ status }) => status === 'fulfilled')).toHaveLength(1);
   expect(outcomes.filter(({ status }) => status === 'rejected')).toHaveLength(5);
-  expect(outcomes.filter(({ status }) => status === 'rejected').every((outcome) =>
-    String((outcome as PromiseRejectedResult).reason).includes('org_template_quota_exceeded'))).toBe(true);
+  // A refusal the create answers as 429 org_template_quota_exceeded, never its 502 catch-all.
+  expect(outcomes.filter(({ status }) => status === 'rejected').every((outcome) => {
+    const reason = (outcome as PromiseRejectedResult).reason;
+    return reason instanceof InlineSpecRejectedError && reason.status === 429 && reason.body.code === 'org_template_quota_exceeded';
+  })).toBe(true);
   expect(await baseTemplateCount(orgId)).toBe(cap);
   expect(await buildCommandCount(orgId)).toBe(1);
 });

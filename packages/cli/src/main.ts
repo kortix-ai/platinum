@@ -40,6 +40,7 @@ import { mcpCommand } from './commands/mcp';
 import { openCommand } from './commands/open';
 import { completionCommand } from './commands/completion';
 import { updateCommand } from './commands/update';
+import { deployCommand } from './commands/deploy';
 // Internal-only commands (PTXP) are one import; the public build gets null (internal.public.ts).
 import { INTERNAL } from './internal';
 
@@ -60,6 +61,7 @@ const main = defineCommand({
     template: templateCommand,
     worker: workerCommand,
     regions: regionsCommand,
+    deploy: deployCommand,
     app: appListing,   // a listing is only for the list of commands: runStrict, below, reads and runs these
     member: memberListing,
     key: keyCommand,
@@ -111,6 +113,10 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt api /v1/sandboxes', 'authenticated call to any API endpoint'],
   ],
   ...INTERNAL?.examples,
+  'pt deploy': [
+    ['pt deploy kubet/kap', 'show what it runs and costs, ask for its keys, start it, print its private link'],
+    ['OPENAI_API_KEY=sk-… pt deploy kubet/kap --key OPENAI_API_KEY --yes', 'no terminal: each --key is read from its environment variable, no prompt'],
+  ],
   'pt sandbox': [
     ['pt sandbox create', 'create + wait until running (--no-wait to return at once)'],
     ["pt sandbox exec <id> 'uname -a'", 'run a shell command inside'],
