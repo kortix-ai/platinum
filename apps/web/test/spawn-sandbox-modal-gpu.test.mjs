@@ -238,7 +238,6 @@ test('back on CPU the form is as it was left: the default image and the size tha
   await f.type(f.field('Disk'), '7');
   await f.gpuMode();
   await f.press(f.count(2));
-  await f.press(f.button('Use'));
   await f.press(f.button('CPU'));
   await f.create();
   expect(f.posts[0]).toMatchObject({ cpu: 3, ram_mb: 3072, disk_gb: 7 });
@@ -270,7 +269,7 @@ test('nothing can be created until both the GPUs and the limits have answered', 
   for (const wait of [{ gpuCapacity: undefined }, { gpuQuota: undefined }]) {
     const f = await open(wait);
     await f.gpuMode();
-    expect(f.node.querySelector('.gpu-line')).toBeNull();
+    expect(f.node.querySelectorAll('.gpu-line')).toHaveLength(0);
     expect(f.button('Create sandbox').disabled).toBe(true);
     await f.show({ gpuCapacity: CAPACITY, gpuQuota: { gpus: { used: 0, cap: 8 } } });
     expect(f.line('L40S').getAttribute('aria-pressed')).toBe('true');
