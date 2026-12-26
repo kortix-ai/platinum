@@ -591,8 +591,9 @@ const INSTALL_BUNDLE_SNAPSHOT = (() => {
     fs.chmodSync(p.join(binStage, 'invm-agent'), 0o755);
     // pt-volfs (the volume helper) and pt-ka (the guest RX keepalive that
     // template builds bake in). Optional so a CP whose dist/ predates them
-    // still serves an installer; a host without pt-volfs takes no volumes.
-    for (const extra of ['pt-volfs', 'pt-ka']) {
+    // still serves an installer; a host without pt-volfs takes no volumes, and
+    // one without pt-sharedfs (the Drive client) takes no Drives.
+    for (const extra of ['pt-volfs', 'pt-ka', 'pt-sharedfs']) {
       const src = p.join(distDir, extra);
       if (fs.existsSync(src)) {
         fs.copyFileSync(src, p.join(binStage, extra));
@@ -660,6 +661,7 @@ const INSTALL_BUNDLE_SNAPSHOT = (() => {
 //   ./bin/host-agent            statically-linked, linux/amd64
 //   ./bin/invm-agent            statically-linked, linux/amd64
 //   ./bin/pt-volfs, ./bin/pt-ka  volume helper + guest keepalive (when the CP has them)
+//   ./bin/pt-sharedfs           the Drive client (when the CP has it)
 //   ./infra/                    bootstrap scripts (01-, 02-, 03-, ch/)
 //   ./infra/systemd/            platinum-*.service unit templates
 //   ./infra/scripts/            template-from-docker.sh + helpers
@@ -1258,6 +1260,15 @@ if [ -s "$INSTALL_DIR/bin/pt-volfs" ]; then
 else
   echo "[install] WARNING: bundle has no pt-volfs; this host will not take sandboxes with volumes"
 fi
+# pt-sharedfs: the Drive client. Renamed into place, never written over: on a
+# re-install the running agent hashes this file to move its clients to a new one.
+if [ -s "$INSTALL_DIR/bin/pt-sharedfs" ]; then
+  install -m 0755 "$INSTALL_DIR/bin/pt-sharedfs" /usr/local/bin/.pt-sharedfs.new
+  mv -f /usr/local/bin/.pt-sharedfs.new /usr/local/bin/pt-sharedfs
+  echo "[install] pt-sharedfs installed at /usr/local/bin/pt-sharedfs"
+else
+  echo "[install] WARNING: bundle has no pt-sharedfs; this host will not serve Drives"
+fi
 
 cd "$INSTALL_DIR"
 
@@ -1451,6 +1462,9 @@ ${[
   ['PT_S3_ACCESS_KEY', process.env.PT_S3_ACCESS_KEY],
   ['PT_S3_SECRET_KEY', process.env.PT_S3_SECRET_KEY],
   ['PT_S3_PREFIX',     process.env.PT_S3_PREFIX],
+  // Where this host's Drive clients reach the metadata service (host:7600, a
+  // comma list). Unset, the host reports no Drive support and gets none.
+  ['PT_SHAREDFS_METAD', process.env.PT_SHAREDFS_METAD?.trim()],
   // Observability, forwarded from the CP so a whole fleet inherits one config
   // (host-install.sh does the same). Without PT_SENTRY_ENV every prod host
   // reported errors as env=dev until 2026-09-16, because only the manual

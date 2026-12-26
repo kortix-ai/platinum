@@ -91,11 +91,11 @@ curl -fsS -D "$HDRS" -H "Authorization: Bearer $HTOK" -H "X-Platinum-Expected-Ve
 BUNDLE_VERSION="$(awk -F': ' 'tolower($1)=="x-platinum-version"{gsub("\r","",$2); print $2}' "$HDRS")"
 [ "$BUNDLE_VERSION" = "$SRC_VERSION" ] || fail "bundle version $BUNDLE_VERSION != server $SRC_VERSION"
 mkdir -p "$WORK/bundle" && tar -xzf "$WORK/bundle.tgz" -C "$WORK/bundle"
-for b in host-agent invm-agent pt-volfs pt-ka vmlinux; do
+for b in host-agent invm-agent pt-volfs pt-ka pt-sharedfs vmlinux; do
   [ -s "$WORK/bundle/bin/$b" ] || fail "bundle has no bin/$b"
 done
 grep -qaF "$SRC_VERSION" "$WORK/bundle/bin/host-agent" || fail "host-agent is not stamped $SRC_VERSION"
-echo "smoke: host bundle $BUNDLE_VERSION carries host-agent, invm-agent, pt-volfs, pt-ka, vmlinux"
+echo "smoke: host bundle $BUNDLE_VERSION carries host-agent, invm-agent, pt-volfs, pt-ka, pt-sharedfs, vmlinux"
 
 docker run -d --name "$WEB_CONTAINER" -e NEXT_PUBLIC_API_ORIGIN="$API" -p "127.0.0.1:$WEB_PORT:3001" \
   "$PT_WEB_IMAGE:$PLATINUM_VERSION" >/dev/null
