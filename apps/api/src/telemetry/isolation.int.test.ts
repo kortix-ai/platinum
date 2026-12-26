@@ -28,6 +28,7 @@ beforeAll(async () => {
     await store.insert('logs', [{ org_id: org, app_id: 'app_1', ts: now(), sandbox_id: 'sbx_1', boot: 'b', pos: 0, line: `the secret of ${org}` }]);
     await store.insert('requests', [{ org_id: org, app_id: 'app_1', minute: minute(), release: 1, sandbox_id: 'sbx_1', kind: 'http', answered_by: 'app', status: 200, requests: 3, bytes_in: 1, bytes_out: 1, writer: org, flush: 1, row: 0 }]);
     await store.insert('samples', [{ org_id: org, app_id: 'app_1', minute: minute(), sandbox_id: 'sbx_1', release: 1, cpu_pct: 5 }]);
+    await store.insert('spans', [{ org_id: org, app_id: 'app_1', received: now(), started: now(), trace_id: 'a'.repeat(32), span_id: 'b'.repeat(16), name: `a request of ${org}`, kind: 'server', duration_us: 1, sandbox_id: 'sbx_1', release: 1 }]);
     await store.insert('usage', [{ org_id: org, app_id: 'app_1', minute: minute(), signal: 'logs', reason: 'stored', rows: org === A ? 1 : 1000, bytes: 10, writer: org, flush: 1, row: 0 }]);
   }
 });
@@ -52,7 +53,7 @@ describe('the store itself, with SQL that never mentions an org', () => {
       expect([t, await read(`SELECT count(), min(org_id), max(org_id) FROM ${t}`)]).toEqual([t, `1\t${A}\t${A}`]);
       expect([t, await read(`SELECT count() FROM ${t} WHERE org_id = '${B}' OR 1`)]).toEqual([t, '1']);
     }
-    for (const t of ['app_requests', 'app_vm_samples', 'app_usage']) expect(await read(`SELECT count(), any(org_id) FROM ${t} FINAL`)).toBe(`1\t${A}`);
+    for (const t of ['app_requests', 'app_vm_samples', 'app_spans', 'app_usage']) expect(await read(`SELECT count(), any(org_id) FROM ${t} FINAL`)).toBe(`1\t${A}`);
   });
   storeTest('unions, joins, subqueries and table functions are of one org too', async () => {
     expect(await read(`SELECT DISTINCT org_id FROM (SELECT org_id FROM app_logs UNION ALL SELECT org_id FROM app_usage)`)).toBe(A);
@@ -97,7 +98,7 @@ describe('the store itself, with SQL that never mentions an org', () => {
   });
   storeTest('the write login reads no line, no request and no sample, and changes no table', async () => {
     const write = (sql: string) => statement(store.writeUrl, sql, { settings: { SQL_org_id: A }, timeoutMs: 10_000 });
-    for (const t of ['app_logs', 'app_requests', 'app_vm_samples']) for (const sql of [`SELECT * FROM ${t}`, `SELECT count() FROM ${t}`, `SELECT org_id FROM ${t}`]) expect([sql, await refusal(write(sql))]).toEqual([sql, 497]);
+    for (const t of ['app_logs', 'app_requests', 'app_vm_samples', 'app_spans']) for (const sql of [`SELECT * FROM ${t}`, `SELECT count() FROM ${t}`, `SELECT org_id FROM ${t}`]) expect([sql, await refusal(write(sql))]).toEqual([sql, 497]);
     for (const sql of ['TRUNCATE TABLE app_logs', 'DROP TABLE app_usage', 'ALTER TABLE app_logs DELETE WHERE 1', `SET ROLE ${store.reader}`]) expect([sql, [497, 512].includes((await refusal(write(sql)))!)]).toEqual([sql, true]);
   });
   storeTest('the same text asked for two orgs in turn never answers from the other', async () => {
