@@ -33,6 +33,13 @@
 //                   vCPUs; result.hotPause marks the start's record (hot_resume).
 //                   A start that arrives while the host is stopping the box
 //                   waits for that stop, then restores what it saved.
+//                   flags.hot_resume_fast (per org hotResumeFast): a client's
+//                   resume (or /start) of it takes /start's fast path instead,
+//                   with the same rule: its claim takes the box only while it
+//                   is still hot, and its command goes out behind that claim
+//                   booking nothing (sandboxStartTerminal.ts
+//                   prepareHotResidentTerminal); its report may commit in one
+//                   round trip. Anything else goes /resume's own way.
 //   window ends     the host runs the stop the pause would have been (pauseAndSave
 //   (or pressure,   with the pause's token) and reports POST /internal/hosts/:id/
 //   agent restart,  sandboxes/:sbx/hot-pause-ended: hot_paused_until is cleared,
