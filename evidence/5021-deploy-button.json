@@ -100,8 +100,8 @@
       "kind": "live-dev",
       "commit": "2bb3402bd10f3f8b57cbd4c0cbbf436d4571fc17",
       "result": "pass",
-      "detail": "pt deploy kubet/kap --ref platinum-deploy (kap's platinum.json at 8cd0d6b49014) on Development, this head's plan route in front: kap-ead2 running, kap's reader answered 200 (title kap) on the private link, the bare link 404,  held OPENAI_API_KEY=pt_secret_; sandbox and secret deleted after. An earlier try met the Dev org's template quota as a bare 502, which this head's templates.ts answers as 429 org_template_quota_exceeded",
-      "source": "bun packages/cli/src/main.ts deploy kubet/kap --ref platinum-deploy --key OPENAI_API_KEY --yes --api-url http://127.0.0.1:8811 -o json; curl the url; POST /v1/sandboxes/:id/exec to read /proc/<pid>/environ of kap open"
+      "detail": "pt deploy kubet/kap --ref platinum-deploy (kap's platinum.json at 8cd0d6b49014) on Development, this head's plan route in front: kap-ead2 running, kap's reader answered 200 (title kap) on the private link, the bare link 404, the kap open process held OPENAI_API_KEY=pt_secret_; sandbox and secret deleted after. An earlier try met the Dev org's template quota as a bare 502, which this head's templates.ts answers as 429 org_template_quota_exceeded",
+      "source": "bun packages/cli/src/main.ts deploy kubet/kap --ref platinum-deploy --key OPENAI_API_KEY --yes --api-url http://127.0.0.1:8811 -o json; curl the url; POST /v1/sandboxes/:id/exec reading /proc/PID/environ of each kap open process"
     },
     {
       "kind": "live-prod",
