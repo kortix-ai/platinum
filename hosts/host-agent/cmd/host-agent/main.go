@@ -3571,6 +3571,11 @@ func handle(ctx context.Context, c hostCommand) {
 			// "user" for POST /:id/snapshot; absent for a fork's own snapshot,
 			// whose clone follows at once and is never warm-captured.
 			SnapshotKind string `json:"snapshotKind,omitempty"`
+			// CopyRamMb: the RAM a create from this snapshot boots at when it is
+			// not the snapshot's own (a burst RAM sandbox's copies boot at its
+			// ask: the control plane's diskCopyRam), named only while
+			// flags.snapshot_warm_capture is on. Its warm image is captured at it.
+			CopyRamMb int `json:"copyRamMb,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Per-source mutex: parallel /fork calls each post their own
@@ -3591,7 +3596,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// snapshot's disk, built in the background by a VM of its own
 			// (snapshot_warm.go). The user's VM is not touched again.
 			if p.SnapshotKind == "user" {
-				startWarmCapture(p.SandboxID, p.SnapshotID)
+				startWarmCapture(p.SandboxID, p.SnapshotID, p.CopyRamMb)
 			}
 		}
 
@@ -5930,9 +5935,14 @@ func handle(ctx context.Context, c hostCommand) {
 			HotRefine int `json:"hotRefine,omitempty"`
 			// The org the sandbox is for: a mapped restore maps that org's own image (restore_mmap.go).
 			OrgID string `json:"orgId,omitempty"`
+			// The org's one-trip restore (CP restoreOneTripPayload): the guest's
+			// reseed, network move, env and identity in one restore_init, the move
+			// without a link bounce (restore_one_trip.go). Absent = false = the
+			// requests as before.
+			OneTrip bool `json:"oneTrip,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine, p.OrgID)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine, p.OrgID, p.OneTrip)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}

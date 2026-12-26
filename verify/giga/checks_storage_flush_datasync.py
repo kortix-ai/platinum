@@ -109,7 +109,10 @@ def host_probe(sid):
         "a=$(systemctl show -p MainPID --value platinum-host-agent 2>/dev/null); "
         "if [ -n \"$a\" ] && [ \"$a\" != 0 ] && up=$(ps -o etimes= -p \"$a\" | tr -d ' ') && [ -n \"$up\" ] "
         f"&& m=$(stat -c %Y {CH_BIN} 2>/dev/null); then echo agent_after_ch=$(( $(date +%s) - up >= m ? 1 : 0 )); fi; "
-        "journalctl -u platinum-host-agent -b -o cat 2>/dev/null | "
+        # Only since the agent's own start (its start-up line is the one wanted): a whole boot's agent journal on a
+        # long-lived host takes minutes to read (the 2026-12-25 pre-prod gate: TimeoutExpired at 120 s, an ERR).
+        "s=-6h; [ -n \"$up\" ] && s=@$(( $(date +%s) - up - 5 )); "
+        f"timeout 60 {SUDO} journalctl -u platinum-host-agent --since \"$s\" -o cat --no-pager 2>/dev/null | "
         "grep -oE '\\[host-agent\\] flush-datasync (on|off\\(ch cannot\\))' | tail -1"
     )
 

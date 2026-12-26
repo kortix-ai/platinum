@@ -83,6 +83,9 @@ on:
       - 'infra/restart-edge-proxy.sh'
       - 'infra/scripts/apply-host-live-resize-env.sh'
       - 'infra/test/deploy-hosts-live-resize-env.test.sh'
+      - 'infra/host-tuning.tsv'                    # per-host tuning the roll applies
+      - 'infra/scripts/apply-host-tuning.sh'
+      - 'infra/test/deploy-hosts-host-tuning.test.sh'
       - 'infra/scripts/host-install.sh'
       - 'infra/scripts/install-registry-mirror.sh'  # the roll installs the Docker Hub mirror
       - 'infra/registry-mirror/**'

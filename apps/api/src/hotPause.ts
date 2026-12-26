@@ -6,6 +6,12 @@
 // needed); nothing changes for any other org. The host side is hosts/host-agent
 // hot_pause.go.
 //
+// A granted org may also opt its plain POST /stop in (limits.org_overrides[org].
+// hotPauseStop true, config.ts hotPauseStopSecondsFor): a /stop that keeps memory
+// then pauses in place and answers exactly as /pause does below. For a client
+// whose pause is an SDK's stop() (it keeps memory by default). Every stop the
+// control plane makes on its own stays a full stop (hotPause.test.ts pins both).
+//
 // ── the lifecycle ──────────────────────────────────────────────────────────
 //
 //   POST /pause     claimAndEnqueueSandboxStop with hint hotPauseS → sandbox.stop
@@ -27,6 +33,13 @@
 //                   vCPUs; result.hotPause marks the start's record (hot_resume).
 //                   A start that arrives while the host is stopping the box
 //                   waits for that stop, then restores what it saved.
+//                   flags.hot_resume_fast (per org hotResumeFast): a client's
+//                   resume (or /start) of it takes /start's fast path instead,
+//                   with the same rule: its claim takes the box only while it
+//                   is still hot, and its command goes out behind that claim
+//                   booking nothing (sandboxStartTerminal.ts
+//                   prepareHotResidentTerminal); its report may commit in one
+//                   round trip. Anything else goes /resume's own way.
 //   window ends     the host runs the stop the pause would have been (pauseAndSave
 //   (or pressure,   with the pause's token) and reports POST /internal/hosts/:id/
 //   agent restart,  sandboxes/:sbx/hot-pause-ended: hot_paused_until is cleared,

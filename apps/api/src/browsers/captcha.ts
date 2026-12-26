@@ -40,7 +40,7 @@ import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { browsers, browserCaptchaSolves } from './schema';
 import {
-  billingSinks, browsersEnabled, captchaExitMoveEnabled, captchaSolvingEnabled, cfgJson, cfgNumber, configLoaded, K, orgCaptchaCaps,
+  billingSinks, browsersEnabled, captchaExitMoveEnabled, captchaHedgeTasks, captchaSolvingEnabled, cfgJson, cfgNumber, configLoaded, K, orgCaptchaCaps,
 } from '../config';
 import { execInvm, writeFile } from '../invmAgent';
 import { publicApiUrl } from '../publicUrl';
@@ -423,7 +423,7 @@ export function __setCaptchaSleepForTests(f: ((ms: number) => Promise<void>) | n
 }
 
 /** The caps, then the pending row, in one transaction under the org's lock. */
-async function reserve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode, price: { price: number; provider: number }, viaExit: boolean):
+async function reserve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode, price: { price: number; provider: number }, viaExit: boolean, tasks = 1):
   Promise<{ id: string } | { scope: 'browser' | 'org'; what: 'solves' | 'spend' | 'attempts'; limit: number }> {
   return db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`browser-captcha:${b.orgId}`}, 0))`);
@@ -450,7 +450,7 @@ async function reserve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode, price:
     const id = `cap_${ulid()}`;
     await tx.insert(browserCaptchaSolves).values({
       id, orgId: b.orgId, browserId: b.id, sandboxId: b.sandboxId, type: ch.type, host: hostOf(ch.url), mode, status: 'pending',
-      viaExit, priceMicros: price.price, providerMicros: price.provider,
+      viaExit, priceMicros: price.price, providerMicros: price.provider * tasks,
     });
     return { id };
   });
@@ -506,6 +506,8 @@ export async function settleSolved(id: string, solution: Solution, now: Date = n
  * followed waits a delay first, as before, so the asks stay within the solver's 120 per task.
  */
 async function follow(row: SolveRow, untilMs: number, askNow = false): Promise<SolveOutcome> {
+  const ids = taskIdsOf(row.taskId);
+  if (ids.length > 1) return followHedged(row, ids, untilMs, askNow);
   const type = row.type as CaptchaType;
   const born = new Date(row.createdAt).getTime();
   let next = askNow ? Date.now() : Date.now() + pollDelayMs(Date.now() - born);
@@ -528,6 +530,66 @@ async function follow(row: SolveRow, untilMs: number, askNow = false): Promise<S
       await fail(row, st.code, st.error);
       return { id: row.id, status: 'failed', type, code: st.code, error: st.error };
     }
+  }
+  return { id: row.id, status: 'pending', type };
+}
+
+/**
+ * A hedged solve's row holds the ids of all its tasks, comma-joined (the solver's ids are UUIDs): one id is a solve as
+ * before. Whitespace and empty parts are dropped.
+ */
+export const taskIdsOf = (taskId: string | null | undefined): string[] =>
+  (taskId ?? '').split(',').map((t) => t.trim()).filter(Boolean);
+
+/** The first of `ps` to resolve non-null, or null once all resolved null; the first rejection rejects. */
+function firstOf<T>(ps: Promise<T | null>[]): Promise<T | null> {
+  return new Promise((resolve, reject) => {
+    let left = ps.length;
+    if (!left) resolve(null);
+    for (const p of ps) p.then((v) => { if (v !== null) resolve(v); else if (--left === 0) resolve(null); }, reject);
+  });
+}
+
+/**
+ * follow for a hedged solve (browsers.captcha_hedge): each task is asked about on its own, paced as follow paces one
+ * (so each stays within the solver's 120 asks), and the first that is ready is the solve's answer, settled (and billed)
+ * once. A task the solver failed drops out; the row fails only when every task failed (with the last one's code).
+ * Past `untilMs` with none ready and some still working: pending, as for one task.
+ */
+async function followHedged(row: SolveRow, ids: string[], untilMs: number, askNow: boolean): Promise<SolveOutcome> {
+  const type = row.type as CaptchaType;
+  const born = new Date(row.createdAt).getTime();
+  let over = false;
+  const failures: Array<{ code: SolverCode; error: string }> = [];
+  const one = async (taskId: string): Promise<{ solution: Solution } | null> => {
+    let next = askNow ? Date.now() : Date.now() + pollDelayMs(Date.now() - born);
+    while (!over && Date.now() < untilMs) {
+      if (next > Date.now()) await sleep(next - Date.now());
+      if (over) return null;
+      const sent = Date.now();
+      next = sent + pollDelayMs(sent - born);
+      let st;
+      try { st = await taskResult(type, taskId); }
+      catch (e) {
+        if (e instanceof SolverError) continue;
+        throw e;
+      }
+      if (st.status === 'ready') return { solution: st.solution };
+      if (st.status === 'failed') { failures.push({ code: st.code, error: st.error }); return null; }
+    }
+    return null;
+  };
+  let won: { solution: Solution } | null;
+  try { won = await firstOf(ids.map(one)); }
+  finally { over = true; }
+  if (won) {
+    await settleSolved(row.id, won.solution);
+    return outcomeOf(row.id);
+  }
+  if (failures.length === ids.length) {
+    const last = failures[failures.length - 1];
+    await fail(row, last.code, last.error);
+    return { id: row.id, status: 'failed', type, code: last.code, error: last.error };
   }
   return { id: row.id, status: 'pending', type };
 }
@@ -566,7 +628,9 @@ export async function askSolve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode
       return refuse('needs_own_exit', `${ch.type} is bound to the browser's IP: it is solved only through a proxy of your own with captcha.share_custom_proxy (a managed exit is never given to the solver)`);
     }
   }
-  const r = await reserve(b, ch, mode, price, !!proxy);
+  // Hedged (browsers.captcha_hedge, the org's captchaHedge): this many tasks for the one CAPTCHA, the first answer taken.
+  const tasks = captchaHedgeTasks(b.orgId, ch.type);
+  const r = await reserve(b, ch, mode, price, !!proxy, tasks);
   if (!('id' in r)) {
     const error = `the ${r.scope}'s CAPTCHA ${r.what === 'solves' ? 'solve' : r.what === 'attempts' ? 'attempt' : 'spend'} limit (${r.what === 'spend' ? `$${(r.limit / 1e6).toFixed(4)}` : r.limit}${r.scope === 'org' ? ' per day' : ''}) is reached`;
     emit(b, 'browser.captcha_limit_reached', { type: ch.type, host: hostOf(ch.url), scope: r.scope, limit: r.what, value: r.what === 'spend' ? r.limit / 1e6 : r.limit });
@@ -574,7 +638,19 @@ export async function askSolve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode
   }
   const base = { id: r.id, orgId: b.orgId, browserId: b.id, sandboxId: b.sandboxId, type: ch.type, host: hostOf(ch.url) };
   let task: Awaited<ReturnType<typeof createTask>>;
-  try { task = await createTask(ch, proxy); }
+  let others: Array<Awaited<ReturnType<typeof createTask>>> = [];
+  try {
+    if (tasks <= 1) task = await createTask(ch, proxy);
+    else {
+      // Every task asked at once; the solve goes on with those the solver took, and fails only when it took none.
+      const made = await Promise.allSettled(Array.from({ length: tasks }, () => createTask(ch, proxy)));
+      const took = made.flatMap((m) => (m.status === 'fulfilled' ? [m.value] : []));
+      if (!took.length) throw (made[0] as PromiseRejectedResult).reason;
+      // A task the solver refused beside one it took still says why (out of balance, rate-limited, key refused).
+      for (const m of made) if (m.status === 'rejected') solverDown(m.reason instanceof SolverError ? m.reason.code : 'solver_unavailable');
+      [task, ...others] = took;
+    }
+  }
   catch (e) {
     const code = e instanceof SolverError ? e.code : 'solver_unavailable';
     const error = e instanceof SolverError ? e.message : 'the solver is unavailable';
@@ -582,8 +658,12 @@ export async function askSolve(b: TokenBrowser, ch: Challenge, mode: CaptchaMode
     await fail(base, code, error);
     return { id: r.id, status: 'failed', type: ch.type, code, error };
   }
-  await db.update(browserCaptchaSolves).set({ taskId: task.taskId || null, updatedAt: new Date() }).where(eq(browserCaptchaSolves.id, r.id));
-  if (task.solution) { await settleSolved(r.id, task.solution); return outcomeOf(r.id); }
+  const ids = [task, ...others].map((t) => t.taskId).filter(Boolean);
+  // The most the provider can charge: one solve per task it took (reserve wrote it for every task asked).
+  const charged = others.length + 1 < tasks ? { providerMicros: price.provider * (others.length + 1) } : {};
+  await db.update(browserCaptchaSolves).set({ taskId: ids.join(',') || null, ...charged, updatedAt: new Date() }).where(eq(browserCaptchaSolves.id, r.id));
+  const atOnce = [task, ...others].find((t) => t.solution);
+  if (atOnce) { await settleSolved(r.id, atOnce.solution!); return outcomeOf(r.id); }
   const [row] = await db.select().from(browserCaptchaSolves).where(eq(browserCaptchaSolves.id, r.id)).limit(1);
   return follow(row, Date.now() + HOLD_MS, true);
 }
@@ -595,6 +675,19 @@ export async function pollSolve(b: TokenBrowser, id: string): Promise<SolveOutco
   if (!row) return null;
   if (row.status !== 'pending' || !row.taskId) return outcomeOf(id);
   return follow(row, Date.now() + HOLD_MS);
+}
+
+/** Where a hedged solve's tasks are, for the sweep: ready when one is, failed when every one is (the last code),
+ *  processing otherwise; a task the solver did not answer about throws, as one task's ask does (asked again next pass). */
+async function hedgedState(type: CaptchaType, ids: string[]): Promise<Awaited<ReturnType<typeof taskResult>>> {
+  const sts = await Promise.allSettled(ids.map((id) => taskResult(type, id)));
+  const ready = sts.find((x) => x.status === 'fulfilled' && x.value.status === 'ready');
+  if (ready) return (ready as PromiseFulfilledResult<Awaited<ReturnType<typeof taskResult>>>).value;
+  const unanswered = sts.find((x) => x.status === 'rejected');
+  if (unanswered) throw (unanswered as PromiseRejectedResult).reason;
+  const failed = sts.filter((x) => x.status === 'fulfilled' && x.value.status === 'failed');
+  if (failed.length === ids.length) return (failed[failed.length - 1] as PromiseFulfilledResult<Awaited<ReturnType<typeof taskResult>>>).value;
+  return { status: 'processing' };
 }
 
 /**
@@ -617,7 +710,8 @@ export async function sweepCaptchaSolves(now = Date.now()): Promise<{ settled: n
     }
     if (age > PENDING_MAX_MS) { if (await fail(row, 'solver_timeout', 'the solver took too long')) out.failed++; continue; }
     try {
-      const st = await taskResult(row.type as CaptchaType, row.taskId);
+      const ids = taskIdsOf(row.taskId);
+      const st = ids.length > 1 ? await hedgedState(row.type as CaptchaType, ids) : await taskResult(row.type as CaptchaType, row.taskId);
       if (st.status === 'ready') { if (await settleSolved(row.id, st.solution)) out.settled++; }
       else if (st.status === 'failed') { if (await fail(row, st.code, st.error)) out.failed++; }
       else await db.update(browserCaptchaSolves).set({ updatedAt: new Date() }).where(and(eq(browserCaptchaSolves.id, row.id), eq(browserCaptchaSolves.status, 'pending')));

@@ -1264,6 +1264,130 @@ function payloadStream(
   return { stream, fail };
 }
 
+// ── A read_file payload the host sent gzip-encoded ──
+//
+// readFileStream({ gzip: true }) asks the host for the payload as one gzip
+// member (host-agent vsockrpc_gzip.go: Huffman coding only, so text crosses the
+// host's and this process's NICs 0.64-0.75 of its size and random bytes pass
+// as stored blocks). Prod us-east 2026-12-26: a 179 MB read (128 MiB of
+// base64) took 1.6-1.9 s through hosts whose NIC is 1000 Mb/s, while the vsock
+// leg alone reads 1.7-2.8 GB/s. The host answers `x-pt-payload-encoding: gzip`
+// when it encoded; an older host ignores the ask and answers the plain wire,
+// so only that response header says which one arrived.
+//
+// The member is passed to the caller as it arrives, never decoded here (the
+// caller's client decodes it): this process holds the same few chunks as for a
+// plain read and spends no CPU on the bytes. What is checked on the way:
+// the member's magic, its length against a bound of the payload's size, and its
+// trailer's ISIZE against the payload length the ack stated, so a host that
+// sends a short or padded member errors the stream instead of ending it.
+/** Request and response header of an encoded read_file payload. */
+export const PAYLOAD_ENCODING_HEADER = 'x-pt-payload-encoding';
+/**
+ * The most bytes a gzip member of an `n`-byte payload may take: deflate's
+ * stored blocks cost 5 bytes per 64 KiB at worst and the member 18; this
+ * allows 1 per KiB plus 1 KiB.
+ */
+export function maxGzipMemberBytes(n: number): number {
+  return n + Math.ceil(n / 1024) + 1024;
+}
+const GZIP_MAGIC = [0x1f, 0x8b, 0x08] as const;
+const GZIP_MIN_MEMBER_BYTES = 18;
+
+/**
+ * An encoded payload (one gzip member of `decodedBytes` bytes) as a pull
+ * stream, passed through as it arrives. Ends with an error, never cleanly,
+ * when the member is not gzip, runs past maxGzipMemberBytes, or ends with a
+ * trailer whose ISIZE is not `decodedBytes` (mod 2^32). Timers, teardown and
+ * release behave as payloadStream's.
+ */
+function encodedPayloadStream(
+  read: () => Promise<Uint8Array | null>,
+  decodedBytes: number,
+  teardown: (aborted: boolean, reason?: unknown) => void,
+  release: (() => void) | undefined,
+  opts: PayloadStreamOpts = {},
+): { stream: ReadableStream<Uint8Array>; fail: (error: Error) => void } {
+  const idleMs = opts.idleMs ?? STREAM_IDLE_MS;
+  const consumerIdleMs = opts.consumerIdleMs ?? STREAM_CONSUMER_IDLE_MS;
+  const maxBytes = maxGzipMemberBytes(decodedBytes);
+  let got = 0;
+  // The member's first 3 and last 8 bytes, wherever the chunks split them.
+  const head: number[] = [];
+  let tail = new Uint8Array(0);
+  let finished = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+  const finish = (aborted: boolean, reason?: unknown) => {
+    if (finished) return;
+    finished = true;
+    if (timer) { clearTimeout(timer); timer = null; }
+    try { teardown(aborted, reason); } catch {}
+    try { release?.(); } catch {}
+  };
+  const fail = (error: Error) => {
+    if (finished) return;
+    try { ctrl.error(error); } catch {}
+    finish(true, error);
+  };
+  const arm = (ms: number, what: string) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => fail(new Error(`file stream stalled: ${what} idle for ${ms} ms at ${got} encoded bytes`)), ms);
+  };
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) { ctrl = c; arm(consumerIdleMs, 'client'); },
+    async pull(c) {
+      if (finished) return;
+      try {
+        let chunk: Uint8Array | null;
+        do {
+          arm(idleMs, 'upstream');
+          chunk = await read();
+          if (finished) return;
+        } while (chunk !== null && !chunk.length);
+        if (chunk === null) {
+          const isize = tail.length === 8 ? new DataView(tail.buffer, tail.byteOffset, 8).getUint32(4, true) : -1;
+          if (got < GZIP_MIN_MEMBER_BYTES || isize !== decodedBytes % 0x1_0000_0000) {
+            fail(new Error(`encoded rpc body ended at ${got} bytes without a gzip trailer for ${decodedBytes} bytes`));
+            return;
+          }
+          c.close();
+          finish(false);
+          return;
+        }
+        got += chunk.length;
+        if (got > maxBytes) { fail(new Error(`encoded rpc body over ${maxBytes} bytes for a ${decodedBytes}-byte payload`)); return; }
+        for (let i = 0; head.length < GZIP_MAGIC.length && i < chunk.length; i++) {
+          head.push(chunk[i]);
+          if (chunk[i] !== GZIP_MAGIC[head.length - 1]) { fail(new Error('encoded rpc body is not a gzip member')); return; }
+        }
+        const keep = new Uint8Array(Math.min(8, tail.length + chunk.length));
+        const fromChunk = Math.min(keep.length, chunk.length);
+        keep.set(tail.subarray(tail.length - (keep.length - fromChunk)), 0);
+        keep.set(chunk.subarray(chunk.length - fromChunk), keep.length - fromChunk);
+        tail = keep;
+        // Copy whenever this is a view, so an enqueued chunk never pins a larger upstream buffer.
+        const whole = chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength;
+        c.enqueue(whole ? chunk : chunk.slice());
+        arm(consumerIdleMs, 'client');
+      } catch (e) { fail(asError(e)); }
+    },
+    cancel(reason) { finish(true, reason); },
+  });
+  return { stream, fail };
+}
+
+/** A chunk source as a ReadableStream (for DecompressionStream); cancelling it runs `cancel`. */
+function chunkSourceStream(read: () => Promise<Uint8Array | null>, cancel: (reason?: unknown) => void): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    async pull(c) {
+      const chunk = await read();
+      if (chunk === null) c.close(); else c.enqueue(chunk);
+    },
+    cancel(reason) { cancel(reason); },
+  });
+}
+
 type ChunkReader = Pick<ReadableStreamDefaultReader<Uint8Array>, 'read' | 'cancel'>;
 type FramedAck<A> = { ack: A; reader: ChunkReader; leftover: Uint8Array };
 
@@ -1378,7 +1502,15 @@ export type ReadFileStreamResult = {
   eof: boolean;
   /** Present iff `admit` was given; idempotent and also called when `body` settles. */
   release?: () => void;
+  /**
+   * 'gzip': `body` is ONE gzip member of the payload, not the payload (asked for
+   * with `gzip: true` and encoded by the host); `returned` is still the decoded
+   * length. Absent: `body` is the payload itself.
+   */
+  encoding?: 'gzip';
 };
+/** readFileStream options. `gzip`: ask the host for the payload as one gzip member (the caller passes it to a client that decodes it). */
+export type ReadFileStreamOpts = { gzip?: boolean };
 type ReadFileAck = { ok: boolean; size?: number; mode?: number; returned?: number; eof?: boolean; error?: string };
 
 /**
@@ -1413,11 +1545,12 @@ function planRead(ack: ReadFileAck, range?: { offset: number; length: number }) 
  */
 export async function readFileStream(
   sandboxId: string, path: string, timeoutMs = 120000, admit?: AdmitBytes,
-  range?: { offset: number; length: number }, signal?: AbortSignal,
+  range?: { offset: number; length: number }, signal?: AbortSignal, opts: ReadFileStreamOpts = {},
 ): Promise<ReadFileStreamResult> {
   if (signal?.aborted) throw abortError('file read aborted');
   const req = jsonHeader({ op: 'read_file', path, ...(range ? { offset: range.offset, limit: range.length } : {}) });
-  if (viaProxy(sandboxId)) return readFileStreamViaProxy(sandboxId, req, timeoutMs, admit, range, signal);
+  // Only the host proxy encodes; a same-box session reads the guest directly.
+  if (viaProxy(sandboxId)) return readFileStreamViaProxy(sandboxId, req, timeoutMs, admit, range, signal, opts.gzip === true);
 
   const sess = await openSession(sandboxId, timeoutMs, signal);
   let release: (() => void) | undefined;
@@ -1447,7 +1580,7 @@ export async function readFileStream(
 
 async function readFileStreamViaProxy(
   sandboxId: string, req: Uint8Array, timeoutMs: number, admit: AdmitBytes | undefined,
-  range: { offset: number; length: number } | undefined, signal: AbortSignal | undefined,
+  range: { offset: number; length: number } | undefined, signal: AbortSignal | undefined, gzip = false,
 ): Promise<ReadFileStreamResult> {
   const ctl = new AbortController();
   let fail: ((error: Error) => void) | null = null;
@@ -1466,26 +1599,61 @@ async function readFileStreamViaProxy(
     if (signal?.aborted) throw abortError('file read aborted');
     const r = await fetch(`${proxyURL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${VSOCK_PROXY_TOKEN}`, 'content-type': 'application/octet-stream' },
+      headers: {
+        authorization: `Bearer ${VSOCK_PROXY_TOKEN}`, 'content-type': 'application/octet-stream',
+        ...(gzip ? { [PAYLOAD_ENCODING_HEADER]: 'gzip' } : {}),
+      },
       body: req,
       signal: ctl.signal,
+      // The host's encoding is the payload's, under the framed ack: never decoded by fetch.
+      decompress: false,
       // @ts-ignore Bun pin
       tls: tlsOpts,
     });
     if (!r.ok) throw new Error(`vsock read_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
+    // Only an ask makes an encoded answer acceptable: a host that encodes unasked is refused.
+    const encodedAnswer = (r.headers.get(PAYLOAD_ENCODING_HEADER) ?? '').trim().toLowerCase();
+    if (encodedAnswer && !(gzip && encodedAnswer === 'gzip')) {
+      throw new Error(`vsock read_file proxy: payload encoding ${encodedAnswer} not asked for`);
+    }
+    const encoded = encodedAnswer === 'gzip';
     const framed = await readFramedAck<ReadFileAck>(r);
     reader = framed.reader;
     const plan = planRead(framed.ack, range);
+    if (encoded && plan.sourceBytes === 0) throw new Error('vsock read_file proxy: an encoded answer for an empty payload');
     if (admit) release = onceFn(await admit(Math.min(plan.sourceBytes, STREAM_WINDOW_BYTES)));
     if (signal?.aborted || timedOut) throw abortError('file read aborted');
     clearTimeout(ackTimer);
-    const payload = payloadStream(proxyChunkReader(framed.reader, framed.leftover), plan.skip, plan.returned, (abort, reason) => {
+    const upstream = proxyChunkReader(framed.reader, framed.leftover);
+    const teardown = (abort: boolean, reason?: unknown) => {
       detach();
       framed.reader.cancel(reason).catch(() => {});
       if (abort) ctl.abort();
-    }, release);
+    };
+    const mode = framed.ack.mode ?? 0o644;
+    // Passed through only when the member is exactly the answer: a guest without
+    // native ranges sends the whole file even for offset 0 (skip 0, returned < size).
+    if (encoded && plan.skip === 0 && plan.returned === plan.sourceBytes) {
+      // Passed through as one gzip member; the caller's client decodes it.
+      const payload = encodedPayloadStream(upstream, plan.sourceBytes, teardown, release);
+      fail = payload.fail;
+      return { size: plan.size, mode, body: payload.stream, stream: payload.stream,
+        returned: plan.returned, eof: plan.eof, release, encoding: 'gzip' };
+    }
+    let read = upstream;
+    let end = teardown;
+    if (encoded) {
+      // A guest without native ranges sent the whole file: decode it here so
+      // the window can be cut out of it (DecompressionStream checks the trailer
+      // of a member read to its end; a window that ends early cancels the rest).
+      const decoded = chunkSourceStream(upstream, (reason) => { framed.reader.cancel(reason).catch(() => {}); })
+        .pipeThrough(new DecompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>).getReader();
+      read = async () => { const { value, done } = await decoded.read(); return done ? null : value; };
+      end = (abort, reason) => { decoded.cancel(reason).catch(() => {}); teardown(abort, reason); };
+    }
+    const payload = payloadStream(read, plan.skip, plan.returned, end, release);
     fail = payload.fail;
-    return { size: plan.size, mode: framed.ack.mode ?? 0o644, body: payload.stream, stream: payload.stream,
+    return { size: plan.size, mode, body: payload.stream, stream: payload.stream,
       returned: plan.returned, eof: plan.eof, release };
   } catch (e) {
     detach();
