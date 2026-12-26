@@ -841,6 +841,14 @@ html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly]:focus { box-shad
  * row hover, which is the raised tone too). The hairline frame alone separates the card. */
 .dx-bcard { padding: 20px; border: 1px solid var(--dx-line); background: var(--dx-page); }
 .dx-bcard .border-zinc-900 { border-color: var(--dx-line); }
+/* Billing > Usage: the GPU card, the figure on the left and its days on the right. */
+.dx-gpu-card { display: grid; gap: 20px 40px; align-items: end; }
+.dx-gpu-figure { margin-top: 14px; font-size: 34px; line-height: 40px; letter-spacing: -0.01em; color: var(--dx-text); }
+.dx-gpu-note { margin-top: 6px; font-size: 12px; line-height: 16px; color: var(--dx-muted); }
+.dx-gpu-now { display: flex; align-items: center; gap: 12px; margin-top: 18px; font-size: 13px; line-height: 16px; color: var(--ui-body); }
+@media (min-width: 768px) { .dx-gpu-card { grid-template-columns: minmax(200px, auto) minmax(0, 1fr); } }
+/* With GPUs the cost total grows by digits: it gets the wider tile, so it is never cut off. */
+@media (min-width: 1024px) { .dx-kpis-gpu { grid-template-columns: minmax(0, 1.4fr) repeat(4, minmax(0, 1fr)); } }
 .dx-bcard-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 12px; margin-bottom: 16px; }
 /* Status pills in sentence case ("Paid", "Running") without touching each label. */
 html:is(.pt-dash-dark, .pt-boot-light) .badge::first-letter { text-transform: uppercase; }
