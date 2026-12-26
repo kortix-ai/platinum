@@ -369,6 +369,18 @@ func reclaimUnderDiskPressure() {
 		log.Printf("[disk-reclaim] S3 not configured — skipping casGC (chunks can't be safely GC'd without the live manifest set)")
 	}
 
+	// 3a) Warm images of user snapshots (snapshot_warm.go), oldest first, down
+	//     to diskPressureTargetPct: a cache of a cold boot, needed by nothing
+	//     but a faster create from its snapshot. After the steps above, which
+	//     free only garbage (a disk they bring back under the mark keeps every
+	//     image); before scratch disks and the caches every sandbox reads. Step
+	//     0's pushed stop-snaps still go first, as before this step existed:
+	//     they are the bulk of a full disk, and their order is not this one's
+	//     to change.
+	if usedPct, ok := dataDiskUsedPct(); ok && usedPct >= diskPressureHighWaterPct {
+		evictWarmImagesUnderPressure()
+	}
+
 	// 3b) Stopped sandboxes' scratch disks, oldest stop first (scratch_disk.go):
 	//     rebuildable by definition, and nothing reads them until their box
 	//     starts again. Before the caches, which every sandbox on the host reads.

@@ -42,7 +42,10 @@ type ResidentStartFacts = Awaited<ReturnType<typeof residentStartFacts>>[number]
 // No application work runs between claim and read. Errors in either statement
 // roll back both; the caller registers its claim guard immediately on return.
 // Pool reads and booking stay AFTER this batch's COMMIT.
-export async function claimResidentStart(id: string, claim: SQL, afterCommitFacts = false, publication?: (token: string) => SQL | Promise<SQL>): Promise<{ claimed: any[]; facts: ResidentStartFacts | undefined; ready?: ResidentReady; publication?: PromiseSettledResult<any[]> }> {
+// retryLockMs: how long the one retry of a publication that lost a lock race (55P03) waits for that lock. A hot
+// resume's (hotPause.ts) waits longer: the lock it most likely lost to is its pause's end report, a short
+// transaction, and its start must then still go out in place, as /resume's own handler would send it.
+export async function claimResidentStart(id: string, claim: SQL, afterCommitFacts = false, publication?: (token: string) => SQL | Promise<SQL>, retryLockMs = 100): Promise<{ claimed: any[]; facts: ResidentStartFacts | undefined; ready?: ResidentReady; publication?: PromiseSettledResult<any[]> }> {
   let tail: Promise<PromiseSettledResult<any>[]> | undefined;
   const token = crypto.randomUUID();
   const publicationSQL = publication ? await publication(token) : undefined;
@@ -76,7 +79,7 @@ export async function claimResidentStart(id: string, claim: SQL, afterCommitFact
         const retrySQL = await publication(retryToken);
         const rows = await pipelinedTransaction(db, async tx => {
           const answers = await tx.send([
-            sql`SET LOCAL lock_timeout = '100ms'`,
+            sql`SELECT set_config('lock_timeout', ${`${Math.max(1, Math.round(retryLockMs))}ms`}, true)`,
             sql`WITH owned AS MATERIALIZED (SELECT id, lifecycle_claimed_at FROM sandboxes
               WHERE id = ${id} AND state = 'starting' AND deleted_at IS NULL
                 AND extract(epoch from lifecycle_claimed_at)::text = ${result.claimed[0].claim_token}

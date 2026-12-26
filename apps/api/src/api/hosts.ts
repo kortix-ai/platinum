@@ -78,7 +78,7 @@ import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
 import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled, completePipelinedEnabled, completePipelinedCloneEnabled, completePipelinedOrgs } from '../config';
 import { templatePresenceSql } from '../hostTemplatePresence';
-import { takeBootHint } from '../bootOrgHint';
+import { bootHintIsHot, takeBootHint } from '../bootOrgHint';
 import { takeStopCommand } from '../stopCompletionHint';
 import { completePipelinedStopEnabled, billingSinks } from '../config';
 import type { ExecRoutePrime } from './sandboxes';
@@ -1210,7 +1210,7 @@ type CompleteBodyT = z.infer<typeof CompleteBody>;
  * volume refusal (result.guestCaps / code / volumeMountFailed), a delete's unflushed mounts
  * (result.volUnflushed), a synthetic death report. Which command it completes is checked in SQL.
  */
-export function oneTripCompletionEligible(body: CompleteBodyT): boolean {
+export function oneTripCompletionEligible(body: CompleteBodyT, hotResume = false): boolean {
   const u = body.sandboxStateUpdate;
   if (body.status !== 'done' || !u || u.state !== 'running' || !u.sandboxId) return false;
   if (body.commandId.startsWith('synthetic-')) return false;
@@ -1219,8 +1219,10 @@ export function oneTripCompletionEligible(body: CompleteBodyT): boolean {
     if (Array.isArray(r.volMounted) && r.volMounted.length > 0) return false;
     if (Array.isArray(r.guestCaps) || r.code === 'template_lacks_volume_support' || r.volumeMountFailed === true
       || Array.isArray(r.volUnflushed)) return false;
-    // A hot pause's resume (hotPause.ts): the ordinary path also takes the pause's capacity hold away.
-    if (r.hotPause === true) return false;
+    // A hot pause's resume (hotPause.ts): the ordinary path, unless this control plane sent it as a fast hot
+    // resume (hotResume: flags.hot_resume_fast, bootOrgHint.ts bootHintIsHot). This path clears the mark and
+    // takes the pause's capacity hold away too (the DELETE in its batch), and books nothing, as the ordinary one.
+    if (r.hotPause === true && !hotResume) return false;
   }
   return true;
 }
@@ -4446,7 +4448,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     // hosts.complete_pipelined: a running report of a create, restore or start in one round trip
     // (completeRunningInOneTrip). Null: nothing was kept, and the ordinary path below takes it.
-    if (oneTripCompletionEligible(body) && oneTripWanted(body.sandboxStateUpdate!.sandboxId, body.commandId)) {
+    const hotResume = (body.result as any)?.hotPause === true && !!body.sandboxStateUpdate?.sandboxId
+      && bootHintIsHot(body.sandboxStateUpdate.sandboxId, body.commandId);
+    if (oneTripCompletionEligible(body, hotResume) && oneTripWanted(body.sandboxStateUpdate!.sandboxId, body.commandId)) {
       const answered = await completeRunningInOneTrip(c, hostId, body);
       if (answered) return answered;
     }
