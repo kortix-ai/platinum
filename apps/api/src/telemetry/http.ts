@@ -27,7 +27,7 @@ export type StatementOptions = {
   params?: Record<string, Param>;
   settings?: Record<string, string | number>;
   /** Rows to insert, already encoded: `sql` is then the INSERT ... FORMAT part. */
-  body?: BodyInit;
+  body?: Bun.BodyInit;
   gzip?: boolean;
   signal?: AbortSignal;
   timeoutMs: number;
