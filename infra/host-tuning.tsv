@@ -16,6 +16,8 @@
 #   PT_NET_NOSPAWN                      0 | 1   TAPs, bridge joins, link deletes and the IP verify's neighbour
 #                                               read by netlink, no `ip` process; networkd-dispatcher stopped
 #                                               while chrony's is its only hook (net_nospawn.go)
+#   PT_PREFAULT_SCHED_IDLE              0 | 1   a restore's uffd-prefault threads at SCHED_IDLE
+#                                               (host-agent prefault_sched_idle.go)
 #   PT_GUEST_CMDLINE_EXTRA              one token per row: retbleed=off | spectre_v2=off | spectre_v2_user=off
 #                                               added to the host's own value, which keeps the fleet profile's
 #                                               tokens; only on a host whose own mitigations hold (see the script)
