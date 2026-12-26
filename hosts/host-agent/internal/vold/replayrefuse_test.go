@@ -142,3 +142,92 @@ func TestReplayWalksPastEveryFailedStart(t *testing.T) {
 	}
 	sameImage(t, "after 40 failed starts", deviceImage(t, m), r.acked)
 }
+
+// refused fails the test unless the open was refused as incomplete, twice: a
+// retry of the same generation is no way around it.
+func (r *lostHost) refused(t *testing.T, spec MountSpec) {
+	t.Helper()
+	for try := 1; try <= 2; try++ {
+		m, err := r.open(t, spec)
+		if err == nil {
+			sameImage(t, "an open that went on", deviceImage(t, m), r.acked)
+			t.Fatal("the open went on")
+		}
+		var ce *CodedError
+		if !errors.As(err, &ce) || ce.Code != ErrCodeReplayIncomplete {
+			t.Fatalf("try %d: %v, want %s", try, err, ErrCodeReplayIncomplete)
+		}
+	}
+}
+
+// A store that keeps no chains cannot say what the lost generation
+// acknowledged. A later start on a host that can read them has it all.
+func TestReplayWithoutAChainStoreIsRefused(t *testing.T) {
+	r := newLostHost(t)
+	r.d.cfg.Store = r.store
+	r.refused(t, replaySpec(t, r.m, r.head, 2, 1, 1))
+	r.d.cfg.Store = r.chain
+	m, err := r.open(t, replaySpec(t, r.m, r.head, 3, 2, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameImage(t, "after a refused start", deviceImage(t, m), r.acked)
+}
+
+// The head is a commit the lost generation neither made nor opened on: the
+// start is refused, also when failed starts lie between them. After a user's
+// restore (not strict) the head is what they asked for, and it boots.
+func TestReplayOverAForeignHead(t *testing.T) {
+	r := newLostHost(t)
+	moved := r.head
+	moved.CommitID = "vc_moved"
+	for gen := 2; gen <= 4; gen++ {
+		spec := replaySpec(t, r.m, moved, gen, gen-1, 1)
+		spec.Replay.Strict = true
+		r.refused(t, spec)
+	}
+	m, err := r.open(t, replaySpec(t, r.m, moved, 5, 4, 1))
+	if err != nil {
+		t.Fatalf("after a restore: %v", err)
+	}
+	if got := deviceImage(t, m); got[2*BlockSize] != 0 {
+		t.Fatal("flushes a restore replaced were laid over it")
+	}
+}
+
+// A generation that took the chain over, laid nothing (its commit marker is
+// all it left) and made the head: the start goes on, strict or not.
+func TestReplayAfterALaterGenerationMadeTheHead(t *testing.T) {
+	r := newLostHost(t)
+	next := r.head
+	next.CommitID = "vc_next"
+	if err := r.chain.PutFlushCommit(context.Background(), r.m.org(), r.m.st.VolumeID, r.m.st.MountID, 2, next.CommitID, []byte(`{"v":1,"epoch":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	spec := replaySpec(t, r.m, next, 4, 3, 1)
+	spec.Replay.Strict = true
+	if _, err := r.open(t, spec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The head moved past the mount's last commit (a file written through the
+// API): with every flush in that commit the start goes on; with one after it,
+// it is refused.
+func TestReplayUnderAHeadPastTheLastCommit(t *testing.T) {
+	r := newLostHost(t)
+	moved := r.head
+	moved.CommitID = "vc_api"
+	spec := func(gen int, last string) MountSpec {
+		s := replaySpec(t, r.m, moved, gen, gen-1, 1)
+		s.Replay.Strict, s.Replay.LastCommit = true, last
+		return s
+	}
+	r.refused(t, spec(2, r.head.CommitID))
+	if err := r.chain.PutFlushCommit(context.Background(), r.m.org(), r.m.st.VolumeID, r.m.st.MountID, 1, "vc_last", []byte(`{"v":1,"epoch":2}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.open(t, spec(3, "vc_last")); err != nil {
+		t.Fatal(err)
+	}
+}

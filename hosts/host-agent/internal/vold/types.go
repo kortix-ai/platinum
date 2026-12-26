@@ -307,7 +307,10 @@ const (
 // and upload on the host, cmd/host-agent vol_reports.go), each item answered
 // as its own route answers it; the old routes stay for hosts below 17 and for
 // a control plane without the batched one.
-const VolCapability = 17
+// 18: a replay that cannot give the guest every acknowledged flush refuses the
+// open (replay_incomplete): it looks at every generation down to its floor,
+// and takes FlushReplay.Strict.
+const VolCapability = 18
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
 // ladder (beside vol_v, so it never races other volume work for a step).

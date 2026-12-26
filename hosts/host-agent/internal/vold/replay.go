@@ -53,6 +53,39 @@ type FlushReplay struct {
 	// Floor is the lowest generation to look at (the generation that cut the
 	// head commit, when this mount cut it). 0: Generation only.
 	Floor int `json:"floor,omitempty"`
+	// Strict: nobody chose to put the head in place of what the mount wrote,
+	// so a chain that does not fit it refuses the open. Not set after a user
+	// restored the volume: the head is then the version they asked for, and
+	// the flushes it replaced are not laid over it.
+	Strict bool `json:"strict,omitempty"`
+	// LastCommit is the newest commit this mount cut on the head's history. A
+	// chain with no flush past it lost nothing, whatever the head is now (a
+	// file written through the API after a clean stop).
+	LastCommit string `json:"lastCommit,omitempty"`
+}
+
+// ErrCodeReplayIncomplete refuses an open that cannot give the guest every
+// flush the lost generation acknowledged.
+const ErrCodeReplayIncomplete = "replay_incomplete"
+
+// replayRefused is that refusal: why, and what to do about it. The chain stays
+// as it is, so refusing loses nothing.
+func (m *Mount) replayRefused(why, instead string) error {
+	err := &CodedError{Code: ErrCodeReplayIncomplete, Msg: fmt.Sprintf("the start of volume %s is refused: %s. %s", m.st.VolumeID, why, instead)}
+	m.d.alert("vold.replay_refused", err, map[string]string{"mountId": m.st.MountID, "volumeId": m.st.VolumeID})
+	return err
+}
+
+// takenOver reports whether a generation after gen, up to the last one
+// started, made the head commit: it replayed gen's chain before its guest
+// booted, so the head holds it.
+func takenOver(ctx context.Context, cs volimg.FlushChainStore, org, volumeID string, r *FlushReplay, gen int, head string) (bool, error) {
+	for g := r.Generation; g > gen; g-- {
+		if _, found, err := commitEpochOf(ctx, cs, org, volumeID, r.MountID, g, head); err != nil || found {
+			return found, err
+		}
+	}
+	return false, nil
 }
 
 // sealedChain is one generation a replay sealed, and the link pruning keeps:
@@ -255,10 +288,13 @@ func replayBaseEpoch(mfs []*FlushManifest, headCommitID string) (epoch int, ok b
 // replayLostGeneration runs the replay on a freshly created mount.
 func (m *Mount) replayLostGeneration(ctx context.Context, r *FlushReplay) (ReplayResult, error) {
 	var res ReplayResult
-	cs, ok := m.d.cfg.Store.(volimg.FlushChainStore)
-	if !ok || r == nil || r.Generation <= 0 || !m.st.writable() {
-		res.Skipped = "no chain store, no generation, or a read-only mount"
+	if r == nil || r.Generation <= 0 || !m.st.writable() {
+		res.Skipped = "no generation, or a read-only mount"
 		return res, nil
+	}
+	cs, ok := m.d.cfg.Store.(volimg.FlushChainStore)
+	if !ok {
+		return res, m.replayRefused("this host cannot read what the last one acknowledged (its object store keeps no flush chains)", "Start it on a host that can")
 	}
 	ctx, cancel := context.WithTimeout(ctx, replayTimeout)
 	defer cancel()
@@ -291,6 +327,10 @@ func (m *Mount) replayLostGeneration(ctx context.Context, r *FlushReplay) (Repla
 	after := 0
 	if headFound {
 		after = headEpoch
+	} else if r.LastCommit != "" {
+		if after, _, err = commitEpochOf(ctx, cs, org, m.st.VolumeID, r.MountID, gen, r.LastCommit); err != nil {
+			return res, fmt.Errorf("replay: the last commit's marker: %w", err)
+		}
 	}
 	mfs, err := replayFlushChain(ctx, cs, get, org, m.st.VolumeID, r.MountID, gen, by, after)
 	if err != nil {
@@ -308,6 +348,14 @@ func (m *Mount) replayLostGeneration(ctx context.Context, r *FlushReplay) (Repla
 	}
 	if !ok {
 		res.Skipped = fmt.Sprintf("head %s is not a commit of generation %d", m.st.BaseCommitID, gen)
+		taken, err := takenOver(ctx, cs, org, m.st.VolumeID, r, gen, m.st.BaseCommitID)
+		if err != nil {
+			return res, fmt.Errorf("replay: who made the head: %w", err)
+		}
+		if r.Strict && !taken {
+			return res, m.replayRefused(fmt.Sprintf("generation %d acknowledged writes that the head %s does not hold, and they do not fit on it", gen, m.st.BaseCommitID),
+				"They are kept. To start without them, restore the volume to a version, or fork it")
+		}
 		if gen < r.Generation {
 			// Found by walking past empty generations: a later generation
 			// took this chain over and committed it (its own chain was

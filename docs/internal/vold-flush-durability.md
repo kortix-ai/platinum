@@ -102,6 +102,14 @@ Hosts at vol_v 15 keep a `peer` mount's chain in object storage
   host seals that chain (a link at the next seq), loads its manifests, lays
   every acknowledged block the head lacks into the new generation's first
   epoch, and runs one durable flush at `peer` before the guest boots.
+- An open that cannot have every acknowledged flush is refused
+  (`replay_incomplete`, alert `vold.replay_refused`; hosts from vol_v 18): the
+  store keeps no chains, or, with `replay.strict`, the newest chain has flushes
+  past the mount's last commit (`replay.lastCommit`), does not belong to the
+  head, and no later generation made the head. The chain is kept.
+  To get out: start on a host that can read the chain; restore the volume to a
+  version, which starts at that version without the flushes; or fork it, which
+  copies the head and leaves this volume as it is.
 - The old host's next flush cannot create its link, fails with EIO and
   alerts `vold.flush_sealed`.
 - A retired generation's chain is deleted in the background.
