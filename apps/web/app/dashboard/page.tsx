@@ -12,7 +12,7 @@
 import { PlatinumSelect } from '@/components/platinum-select';
 import { ToneBadge } from '@/components/tone-badge';
 import { GpuCell, GpuPips, NvidiaLogo } from '@/components/gpu';
-import { gpuName, gpuText } from '@/lib/gpu';
+import { gpuName, gpuText, gpuTotal } from '@/lib/gpu';
 import { reportPageError } from '@/lib/page-error';
 import { envPairsFrom, mergeEnvPairs } from '@/lib/dotenv';
 import { InlineError } from '@/components/inline-error';
@@ -4957,7 +4957,7 @@ function BillingStat({ label, value, hint, tone = 'text-zinc-100', className = '
     h('div', { className: 'dx-kpi-label truncate' }, label),
     value == null
       ? h('span', { className: 'skeleton', style: { display: 'block', width: '84px', height: '1.75rem', marginTop: '0.5rem' } })
-      : h('div', { className: 'dx-kpi-value tabular-nums truncate ' + tone }, value),
+      : h('div', { className: 'dx-kpi-value tabular-nums truncate ' + tone, style: { '--len': String(value).length } }, value),
     hint && h('div', { className: 'dx-kpi-hint truncate' }, hint));
 }
 
@@ -6718,11 +6718,9 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   // Counted server-side from the sandboxes table; no billing event marks a create.
   sbxCreated = Number(usage?.sandboxes_created ?? 0);
   const ready = usage != null;
-  // GPU time: the roll-up's own line, or what the sandboxes add up to (seconds metered before GPUs had a line are only
-  // there). An org with neither GPU access nor GPU time sees none of it.
+  // An org with neither GPU access nor GPU time sees nothing of GPUs.
   const gpuUse = byEvent['sandbox.uptime/gpu'];
-  const gpuSec = Math.max(gpuUse?.units || 0, 3600 * ((bySandbox && bySandbox.by_sandbox) || []).reduce((a, r) => a + gpuHoursOf(r), 0));
-  const showGpu = !!me?.features?.gpuEnabled || gpuSec > 0;
+  const showGpu = !!me?.features?.gpuEnabled || gpuTotal({ units: gpuUse?.units, bySandbox }).seconds > 0;
 
   // Usage — the history chart renders at once (its own fetch); the totals and
   // tables below it fill in from the roll-up, each skeletoned at its final
@@ -6730,7 +6728,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   return h(React.Fragment, null,
     banners,
     tabBar,
-    showGpu && !err && h(GpuUsageCard, { api, authedAt, seconds: ready && (bySandbox || bySandboxErr) ? gpuSec : null, micros: gpuUse?.micros || 0 }),
+    showGpu && !err && h(GpuUsageCard, { api, authedAt, ready: ready && !!(bySandbox || bySandboxErr), units: gpuUse?.units, micros: gpuUse?.micros || 0, bySandbox }),
     h(UsageHistoryChart, { api, authedAt }),
     err
       ? h(UiAlert, { variant: 'destructive', className: 'mb-4' }, err)
@@ -6758,7 +6756,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
 // The org's GPUs over the last 30 days, on top of Usage: what they cost (their hours while GPUs have no price), a bar
 // a day, and how many of the org's limit are in use now. The bars are hours: the series has no cost of its own per
 // resource. Whatever the server does not send yet (hours by day, the limit) is left out.
-function GpuUsageCard({ api, authedAt, seconds, micros }) {
+function GpuUsageCard({ api, authedAt, ready, units, micros, bySandbox }) {
   const ct = chartTheme(React.useContext(ChartThemeCtx));
   const [points, setPoints] = useState(null);
   const [gpus, setGpus] = useState(null);
@@ -6772,8 +6770,9 @@ function GpuUsageCard({ api, authedAt, seconds, micros }) {
     return () => { alive = false; };
   }, [api, authedAt]);
   const data = useMemo(() => usageGapFill(points, range.bucket, range.windowMs)
-    .map(p => ({ label: usageBucketLabel(p.bucket, range.bucket), value: p.gpu_hours ?? (p.gpu_seconds || 0) / 3600 })), [points]);
-  const hours = seconds == null ? null : fmtQty(seconds / 3600);
+    .map(p => ({ label: usageBucketLabel(p.bucket, range.bucket), value: (p.gpu_seconds || 0) / 3600 })), [points]);
+  const { seconds, partial } = gpuTotal({ units, bySandbox, points });
+  const hours = !ready ? null : partial && !seconds ? '—' : (partial ? '≥ ' : '') + fmtQty(seconds / 3600);
   const unpriced = seconds > 0 && !(micros > 0);
   const capped = gpus && gpus.cap > 0;
   return h('section', { className: 'dx-bcard dx-gpu-card mb-4', 'aria-label': 'GPU usage' },
@@ -6781,9 +6780,12 @@ function GpuUsageCard({ api, authedAt, seconds, micros }) {
       h('h2', { className: 'dx-card-title flex items-center gap-2' }, h(NvidiaLogo, { size: 18 }), 'GPU'),
       hours == null
         ? h('span', { className: 'skeleton block', style: { width: 140, height: 40, marginTop: 14 } })
-        : h('div', { className: 'dx-gpu-figure tabular-nums' }, micros > 0 ? '$' + fmtUsd(micros / 1e6) : hours + ' h'),
+        : h('div', { className: 'dx-gpu-figure tabular-nums' }, micros > 0 ? '$' + fmtUsd(micros / 1e6) : hours === '—' ? hours : hours + ' h'),
       hours != null && h('div', { className: 'dx-gpu-note' },
         micros > 0 ? `${hours} GPU-hours in 30 days` : 'GPU-hours in 30 days' + (unpriced ? ', price not set' : '')),
+      hours != null && partial && h('div', { className: 'dx-gpu-note' }, bySandbox
+        ? 'Counted from your 200 costliest sandboxes. There may be more.'
+        : 'Hours per sandbox are unavailable right now. There may be more.'),
       gpus && h('div', { className: 'dx-gpu-now' },
         capped && gpus.cap <= 16 && h(GpuPips, { used: gpus.used, cap: gpus.cap }),
         h('span', { className: 'tabular-nums whitespace-nowrap' }, capped ? `${gpus.used} of ${gpus.cap} in use` : `${gpus.used} in use`))),
@@ -6937,7 +6939,7 @@ const usageResourceOf = (k) => USAGE_RESOURCES.find(r => r.match(k)) || {
   label: (() => { const ev = String(k).split('/')[0].split('.').pop() || 'Other'; return ev.charAt(0).toUpperCase() + ev.slice(1).replace(/_/g, ' '); })(),
   unit: '', qty: u => u,
 };
-// GPU-hours of one row of the per-sandbox usage: gpu_seconds is what older servers send.
+// GPU-hours of one row of the per-sandbox usage; a server without GPU prices sends only the seconds.
 const gpuHoursOf = (r) => r.gpu_hours ?? (r.gpu_seconds || 0) / 3600;
 const fmtQty = (n) => Number(n).toLocaleString(undefined, { maximumFractionDigits: n < 10 ? 2 : n < 1000 ? 1 : 0 });
 

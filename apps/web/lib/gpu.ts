@@ -38,3 +38,26 @@ export type GpuRow = { gpus?: number | null; gpu_model?: string | null; gpuType?
 
 /** A sandbox's GPUs in one line: the model it started on (gpu_model), else the one it asked for, else just the count. */
 export const gpuText = (s: GpuRow) => (Number(s.gpus) > 0 ? `${s.gpus}× ${gpuName(s.gpu_model || s.gpuType)}` : '');
+
+/** What GET /v1/billing/usage says of GPU time, in its three answers: the roll-up's own line, a row a sandbox, a point a day. */
+export type GpuUsage = {
+  units?: number;
+  bySandbox?: { truncated?: boolean; by_sandbox?: { gpu_seconds?: number; gpu_cost_usd?: number }[] } | null;
+  points?: { gpu_seconds?: number }[] | null;
+};
+
+/**
+ * An org's GPU-seconds, and whether there may be more. The roll-up's line counts every sandbox but only time that had a
+ * price; the rows count all time but stop at the costliest 200 sandboxes. `partial`: the rows were cut off and GPU
+ * time without a price is about, so what the other sandboxes used is not known.
+ */
+export function gpuTotal({ units = 0, bySandbox, points }: GpuUsage) {
+  const sum = (list: { gpu_seconds?: number }[] | null | undefined) => (list ?? []).reduce((a, r) => a + (r.gpu_seconds || 0), 0);
+  const rows = bySandbox?.by_sandbox ?? [];
+  const [listed, daily] = [sum(rows), sum(points)];
+  const wholeOrg = Math.max(units, daily);
+  const unpriced = rows.some((r) => (r.gpu_seconds ?? 0) > 0 && !r.gpu_cost_usd);
+  // Each row is rounded to a second.
+  const partial = !bySandbox || (!!bySandbox.truncated && (listed > wholeOrg + rows.length || (unpriced && daily <= units)));
+  return { seconds: Math.max(wholeOrg, listed), partial };
+}

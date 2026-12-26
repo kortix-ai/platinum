@@ -2,35 +2,42 @@
 import { afterEach, expect, test } from 'bun:test';
 import { act } from 'react';
 import { meOf, mountDashboard } from './dash-rig.mjs';
+import { chrome, layout } from './layout-rig.mjs';
+import { gpuTotal } from '../lib/gpu.ts';
 
 let page;
 afterEach(async () => { await page?.close(); page = null; });
 
 const day = (n) => new Date(Math.floor(Date.now() / 864e5) * 864e5 - n * 864e5).toISOString();
-const sbx = (id, extra = {}) => ({ sandbox_id: id, sandbox_name: id, runner: null, cpu_hours: 10, ram_gb_hours: 20, disk_gb_hours: 30, requests: 4, cost_usd: 1.5, ...extra });
+// The fields apps/api/src/billing.ts sends (getOrgUsageBySandbox, getOrgUsageSeries), GPU ones for a server that has them.
+const sbx = (id, { gpuSeconds = 0, model = null, gpuCost = 0, cost = 1.5 } = {}) => ({
+  sandbox_id: id, sandbox_name: id, runner: null, cpu_seconds: 36000, requests: 4, gpu_seconds: gpuSeconds, gpu_hours: +(gpuSeconds / 3600).toFixed(4),
+  gpu_model: model, gpu_cost_usd: gpuCost, cpu_hours: 10, ram_gb_hours: 20, disk_gb_hours: 30, residential_bytes: 0, cost_usd: cost,
+});
+const point = (n, extra = {}) => ({ bucket: day(n), cpu_seconds: 3600, ram_gib_seconds: 7200, requests: 4, cost_usd: 40, ...extra });
 const USAGE = { since: day(30), total_usd: 555, sandboxes_created: 3, by_event: { 'sandbox.uptime/cpu': { units: 72000, micros: 648000 } } };
 
-const open = async ({ features = {}, byEvent = {}, sandboxes = [sbx('web')], points = [], gpus } = {}) => {
+const open = async ({ features = {}, byEvent = {}, sandboxes = [sbx('web')], points = [point(1)], truncated = false, usage = {}, gpus } = {}) => {
   page = await mountDashboard('billing', {
     '/v1/auth/me': meOf(features), '/v1/auth/orgs/quota': { pool: gpus ? { gpus } : {} },
     '/v1/billing/usage': (url) => url.searchParams.get('series') ? { points }
-      : url.searchParams.get('group') ? { by_sandbox: sandboxes, truncated: false } : { ...USAGE, by_event: { ...USAGE.by_event, ...byEvent } },
+      : url.searchParams.get('group') ? (sandboxes ? { since: day(30), truncated, runners: { sandboxes: 0, cost_usd: 0 }, by_sandbox: sandboxes } : undefined) : { ...USAGE, ...usage, by_event: { ...USAGE.by_event, ...byEvent } },
   });
   await act(async () => [...page.node.querySelectorAll('[role=tab]')].find(t => t.textContent === 'Usage').click());
   await page.settle();
   const table = [...page.node.querySelectorAll('table')].find(t => t.textContent.includes('core-h'));
   return {
     card: page.node.querySelector('.dx-gpu-card'),
-    heads: [...table.querySelectorAll('th')].map(t => t.textContent.replace(/[\s↓↑]+$/, '')),
-    rows: [...table.querySelectorAll('tbody tr')].map(r => [...r.querySelectorAll('td')].map(c => c.textContent.trim())),
+    heads: !table ? [] : [...table.querySelectorAll('th')].map(t => t.textContent.replace(/[\s↓↑]+$/, '')),
+    rows: !table ? [] : [...table.querySelectorAll('tbody tr')].map(r => [...r.querySelectorAll('td')].map(c => c.textContent.trim())),
   };
 };
 
 test('the card leads with the GPU cost, its hours and the GPUs in use', async () => {
   const u = await open({
-    features: { gpuEnabled: true }, gpus: { used: 2, cap: 4 }, points: [{ bucket: day(1), gpu_hours: 12, cost_usd: 40 }],
+    features: { gpuEnabled: true }, gpus: { used: 2, cap: 4 }, points: [point(1, { gpu_seconds: 43200 })],
     byEvent: { 'sandbox.uptime/gpu': { units: 184.5 * 3600, micros: 553_500_000 } },
-    sandboxes: [sbx('train', { gpu_hours: 184.5, gpu_model: 'h100', cost_usd: 553.5 }), sbx('web')],
+    sandboxes: [sbx('train', { gpuSeconds: 184.5 * 3600, model: 'h100', gpuCost: 553.5, cost: 560 }), sbx('web')],
   });
   expect(u.card.querySelector('.dx-gpu-figure').textContent).toBe('$553.50');
   expect(u.card.textContent).toContain('184.5 GPU-hours in 30 days');
@@ -43,11 +50,10 @@ test('the card leads with the GPU cost, its hours and the GPUs in use', async ()
 });
 
 test('GPUs without a price show their hours and say so', async () => {
-  const u = await open({ features: { gpuEnabled: true }, sandboxes: [sbx('train', { gpu_seconds: 7200 })] });
+  const u = await open({ features: { gpuEnabled: true }, sandboxes: [sbx('train', { gpuSeconds: 7200 })] });
   expect(u.card.querySelector('.dx-gpu-figure').textContent).toBe('2 h');
   expect(u.card.textContent).toContain('GPU-hours in 30 days, price not set');
   expect(u.card.textContent).not.toContain('$');
-  expect(u.card.querySelector('[role=img]')).toBeNull();   // no hours by day from this server
   expect(u.card.textContent).not.toContain('in use');      // and no limit
   expect(u.rows[0][2]).toBe('GPU');
 });
@@ -60,7 +66,7 @@ test('access and no GPU use yet: the card reads zero and claims nothing about th
 });
 
 test('an org without GPU access or GPU use sees the page it had', async () => {
-  const u = await open({ sandboxes: [sbx('web', { gpu_seconds: 0, gpu_hours: 0, gpu_model: null })] });
+  const u = await open({ sandboxes: [sbx('web')] });
   expect(u.card).toBeNull();
   expect(u.heads).toEqual(['sandbox', 'name', 'cpu · core-h', 'memory · GiB-h', 'disk · GiB-h', 'requests', 'cost']);
   expect(u.rows[0]).toHaveLength(7);
@@ -72,3 +78,50 @@ test('an org whose access was switched off still sees what its GPUs cost', async
   const u = await open({ byEvent: { 'sandbox.uptime/gpu': { units: 3600, micros: 3_000_000 } } });
   expect(u.card.querySelector('.dx-gpu-figure').textContent).toBe('$3.00');
 });
+
+test('the chart is there only when the server sends GPU time by day', async () => {
+  const gpu = { features: { gpuEnabled: true }, byEvent: { 'sandbox.uptime/gpu': { units: 3600, micros: 3_000_000 } } };
+  expect((await open({ ...gpu, points: [point(2), point(1)] })).card.querySelector('[role=img]')).toBeNull();
+  await page.close();
+  const u = await open({ ...gpu, points: [point(2), point(1, { gpu_seconds: 3600 })] });
+  expect(u.card.querySelector('[role=img]').getAttribute('aria-label')).toBe('GPU-hours per day, last 30 days');
+});
+
+test('hours come from the whole org, and a list cut at 200 sandboxes says there may be more', async () => {
+  const features = { gpuEnabled: true };
+  const priced = sbx('train', { gpuSeconds: 7200, model: 'h100', gpuCost: 6 }), free = sbx('try', { gpuSeconds: 7200 });
+  const all = await open({ features, truncated: true, sandboxes: [priced], byEvent: { 'sandbox.uptime/gpu': { units: 36000, micros: 30_000_000 } } });
+  expect(all.card.textContent).toContain('$30.0010 GPU-hours in 30 days');
+  expect(all.card.textContent).not.toContain('There may be more');
+  await page.close();
+  const some = await open({ features, truncated: true, sandboxes: [free] });
+  expect(some.card.querySelector('.dx-gpu-figure').textContent).toBe('≥ 2 h');
+  expect(some.card.textContent).toContain('Counted from your 200 costliest sandboxes. There may be more.');
+  await page.close();
+  const failed = await open({ features, sandboxes: null });
+  expect(failed.card.querySelector('.dx-gpu-figure').textContent).toBe('—');
+});
+
+test('which answer the total comes from', () => {
+  const rows = (truncated, ...by_sandbox) => ({ truncated, by_sandbox });
+  const paid = { gpu_seconds: 100, gpu_cost_usd: 1 }, free = { gpu_seconds: 100, gpu_cost_usd: 0 };
+  expect(gpuTotal({ units: 100, bySandbox: rows(false, paid, free) })).toEqual({ seconds: 200, partial: false });
+  expect(gpuTotal({ units: 500, bySandbox: rows(true, paid) })).toEqual({ seconds: 500, partial: false });
+  expect(gpuTotal({ units: 500, bySandbox: rows(true, paid, free) })).toEqual({ seconds: 500, partial: true });
+  // Days that also count unpriced time are the whole org's.
+  expect(gpuTotal({ units: 500, bySandbox: rows(true, paid, free), points: [{ gpu_seconds: 700 }] })).toEqual({ seconds: 700, partial: false });
+  expect(gpuTotal({ units: 500, bySandbox: null })).toEqual({ seconds: 500, partial: true });
+});
+
+test.skipIf(!chrome)('large totals are never cut off, in any of the five tiles', async () => {
+  await open({
+    features: { gpuEnabled: true }, gpus: { used: 12, cap: 16 },
+    usage: { total_usd: 1234567.89, sandboxes_created: 1234567 },
+    byEvent: Object.fromEntries(['cpu', 'ram_gib', 'storage', 'gpu'].map(k => ['sandbox.uptime/' + k, { units: 12_345_678 * 3600, micros: 1e12 }])),
+  });
+  const got = await layout(page.node.innerHTML, [320, 375, 768, 1024, 1279, 1280, 1440], '.dx-kpis-gpu .dx-kpi-value');
+  for (const [width, found] of Object.entries(got)) {
+    expect(found.map(e => e.text)).toEqual(['$1,234,567.89', '1,234,567', '12,345,678', '12,345,678', '12,345,678']);
+    expect([width, found.filter(e => e.clipped || e.left < 0 || e.right > Number(width)).map(e => e.text)]).toEqual([width, []]);
+  }
+}, 60_000);

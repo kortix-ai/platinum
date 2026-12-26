@@ -847,8 +847,18 @@ html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly]:focus { box-shad
 .dx-gpu-note { margin-top: 6px; font-size: 12px; line-height: 16px; color: var(--dx-muted); }
 .dx-gpu-now { display: flex; align-items: center; gap: 12px; margin-top: 18px; font-size: 13px; line-height: 16px; color: var(--ui-body); }
 @media (min-width: 768px) { .dx-gpu-card { grid-template-columns: minmax(200px, auto) minmax(0, 1fr); } }
-/* With GPUs the cost total grows by digits: it gets the wider tile, so it is never cut off. */
-@media (min-width: 1024px) { .dx-kpis-gpu { grid-template-columns: minmax(0, 1.4fr) repeat(4, minmax(0, 1fr)); } }
+/* With GPUs the totals grow by digits. The cost gets a row of its own until there is width for a wider tile beside the
+ * other four, and a figure longer than its tile (--len characters) is set smaller instead of cut off. */
+@media (min-width: 1024px) {
+  .dx-kpis-gpu { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .dx-kpis-gpu > :first-child { grid-column: 1 / -1; }
+}
+@media (min-width: 1280px) {
+  .dx-kpis-gpu { grid-template-columns: minmax(0, 1.4fr) repeat(4, minmax(0, 1fr)); }
+  .dx-kpis-gpu > :first-child { grid-column: auto; }
+}
+.dx-kpis-gpu > .dx-kpi { container-type: inline-size; }
+.dx-kpis-gpu .dx-kpi-value { font-size: min(28px, calc(100cqi / (var(--len) * .62))); }
 .dx-bcard-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 12px; margin-bottom: 16px; }
 /* Status pills in sentence case ("Paid", "Running") without touching each label. */
 html:is(.pt-dash-dark, .pt-boot-light) .badge::first-letter { text-transform: uppercase; }
