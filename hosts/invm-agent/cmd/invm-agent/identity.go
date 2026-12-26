@@ -151,45 +151,68 @@ func reseedGuest(entropy []byte, identity string, newIdentity bool, provided map
 	t0 := time.Now()
 	res := &reseedResult{}
 	defer func() { res.TookUs = time.Since(t0).Microseconds() }()
-	if len(entropy) < reseedMinEntropy || len(entropy) > reseedMaxEntropy {
-		return res, fmt.Errorf("entropy must be %d-%d bytes, got %d", reseedMinEntropy, reseedMaxEntropy, len(entropy))
-	}
-	if err := rngAddEntropy(entropy); err != nil {
-		return res, fmt.Errorf("RNDADDENTROPY: %w", err)
-	}
-	if err := rngReseed(); err != nil {
-		return res, fmt.Errorf("RNDRESEEDCRNG: %w", err)
+	if err := crngReseed(entropy); err != nil {
+		return res, err
 	}
 	res.Reseeded = true
 	if identity == "" {
-		marker, _ := os.ReadFile(identityRoot + identityMarkerPath)
-		res.Marker = strings.TrimSpace(string(marker))
-		if _, err := os.Stat(identityRoot + "/etc/ssh/ssh_host_rsa_key"); err == nil {
-			res.RSAHostBits = rsaKeyBits(identityRoot + "/etc/ssh/ssh_host_rsa_key.pub")
-			if res.RSAHostBits == 0 {
-				res.RSAHostBits = -1 // a key whose size cannot be read: generated here
-			}
-		}
+		res.Marker, res.RSAHostBits = identityFacts()
 		return res, nil
 	}
+	return res, applyIdentity(res, identity, newIdentity, provided)
+}
+
+// crngReseed credits entropy to the kernel's input pool and forces a CRNG
+// reseed: every read after it returns comes from a key no other copy holds.
+func crngReseed(entropy []byte) error {
+	if len(entropy) < reseedMinEntropy || len(entropy) > reseedMaxEntropy {
+		return fmt.Errorf("entropy must be %d-%d bytes, got %d", reseedMinEntropy, reseedMaxEntropy, len(entropy))
+	}
+	if err := rngAddEntropy(entropy); err != nil {
+		return fmt.Errorf("RNDADDENTROPY: %w", err)
+	}
+	if err := rngReseed(); err != nil {
+		return fmt.Errorf("RNDRESEEDCRNG: %w", err)
+	}
+	return nil
+}
+
+// identityFacts is what an identity step would find on the disk: its marker,
+// and the size of its RSA host key (0: none; -1: one whose size cannot be read).
+func identityFacts() (marker string, rsaBits int) {
+	m, _ := os.ReadFile(identityRoot + identityMarkerPath)
+	marker = strings.TrimSpace(string(m))
+	if _, err := os.Stat(identityRoot + "/etc/ssh/ssh_host_rsa_key"); err == nil {
+		rsaBits = rsaKeyBits(identityRoot + "/etc/ssh/ssh_host_rsa_key.pub")
+		if rsaBits == 0 {
+			rsaBits = -1 // a key whose size cannot be read: generated here
+		}
+	}
+	return marker, rsaBits
+}
+
+// applyIdentity is the identity half: the disk's machine-id and SSH host keys,
+// made this sandbox's unless they already are. What it could not do comes back
+// as warnings; only a malformed identity is an error.
+func applyIdentity(res *reseedResult, identity string, newIdentity bool, provided map[string]providedKey) error {
 	if strings.ContainsAny(identity, "/\x00\n") || len(identity) > 128 {
-		return res, fmt.Errorf("bad identity %q", identity)
+		return fmt.Errorf("bad identity %q", identity)
 	}
 	marker, _ := os.ReadFile(identityRoot + identityMarkerPath)
 	have := strings.TrimSpace(string(marker))
 	switch {
 	case have == identity:
-		return res, nil // this disk is already this sandbox's: a retry, or a resume
+		return nil // this disk is already this sandbox's: a retry, or a resume
 	case have == "" && !newIdentity:
 		// A disk that predates the marker, booted as itself: adopt it.
 		res.Warnings = appendErr(res.Warnings, "marker", writeFileReplace(identityRoot+identityMarkerPath, []byte(identity+"\n"), 0o644))
-		return res, nil
+		return nil
 	}
 	regenerateIdentity(res, provided)
 	// Last, so an interrupted regeneration is redone by the next attempt.
 	res.Warnings = appendErr(res.Warnings, "marker", writeFileReplace(identityRoot+identityMarkerPath, []byte(identity+"\n"), 0o644))
 	res.IdentityChanged = true
-	return res, nil
+	return nil
 }
 
 func appendErr(w []string, what string, err error) []string {

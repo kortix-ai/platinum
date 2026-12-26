@@ -1,0 +1,117 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "jsc-code-aging",
+ "pr": 4997,
+ "commit": "a856f416b1aa780eef2a227910adcb51e569f189",
+ "claim": "The control plane keeps its JIT code through a lull: a warm process's 50-create burst after 30 min idle, mean 387 -> 271 ms of CPU (4 runs each); bursts every 20 s unchanged (160 -> 166 ms).",
+ "metrics": [
+  {
+   "name": "Process CPU of a 50-create burst after 30 min idle, warm process (2 bursts first): defaults vs the unit's two options",
+   "unit": "ms",
+   "before": 387,
+   "after": 271,
+   "n": 4,
+   "where": "local",
+   "source": "apps/api/scripts/cp-burst.sh (CPB_TRACE=1 CPB_RTT_MS=7 PT_DB_POOL_MAX=16 PT_DB_POOL_MIN=16 CPB_N=50, the warm-on-open cap applied); the JSC options set on the burst process only (a bun wrapper); CPB_ARMS=w,w,base[,base] CPB_IDLE_LIST=35,35,1800[,1800]; defaults 380, 417, 352, 397 ms (4 processes), the two options 244, 334, 269, 235 ms (4 processes); a burst 35 s after the previous one in the same processes ~265-320 ms"
+  },
+  {
+   "name": "Create p50 ([create-timing] total) of that burst: defaults vs the unit's two options",
+   "unit": "ms p50",
+   "before": 133,
+   "after": 104,
+   "n": 200,
+   "where": "local",
+   "source": "the same runs, median of the 4 bursts' p50: defaults 138, 113, 127, 145; the two options 105, 103, 106, 97"
+  },
+  {
+   "name": "Process CPU per 50-create burst, bursts every 20 s: defaults vs the unit's two options",
+   "unit": "ms median",
+   "before": 160,
+   "after": 166,
+   "n": 12,
+   "where": "local",
+   "source": "apps/api/scripts/cp-burst.sh (CPB_TRACE=1 CPB_RTT_MS=7 PT_DB_POOL_MAX=16 PT_DB_POOL_MIN=16 CPB_N=50, the warm-on-open cap applied); the JSC options set on the burst process only (a bun wrapper); CPB_ARMS=w + 12 x base, CPB_IDLE_S=20; means 191 vs 176 ms; create p50 medians 85 vs 82 ms"
+  },
+  {
+   "name": "Rejected: useExecutionCountForCodeBlockAging=false, CPU per burst with bursts every 20 s",
+   "unit": "ms median",
+   "before": 160,
+   "after": 250,
+   "n": 12,
+   "where": "local",
+   "source": "the same periodic-burst runs; it also dropped baseline code 5-15 s after compiling it even while it ran (no renewal); after 30 min idle it took 250, 257, 279, 264 ms (4 processes), as low as the shipped pair"
+  },
+  {
+   "name": "RSS of the process: defaults vs the unit's two options",
+   "unit": "MB",
+   "before": 138,
+   "after": 152,
+   "n": 60,
+   "where": "local",
+   "source": "/proc/PID/status VmRSS every 30 s (rss-sampler): through the 30 min idle 131-150 vs 131-152 MB, last 138 vs 152; through the 20 s bursts max 176 vs 182, last 161 vs 178"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/cpUnitJscOptions.test.ts: the unit sets exactly the two options; the job's Bun is the deploy's pin; that Bun starts with them, applies each (dumpOptions), serves HTTP; every BUN_JSC_ name in the unit is checked",
+   "kind": "unit",
+   "command": "cd apps/api && PT_SKIP_INT_TESTS=1 bun test src/cpUnitJscOptions.test.ts (bun 1.4.2)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the unit lines the first test fails (Expected the two options, Received []); with bun 1.3.14 (not the deploy's pin) 2 of 3 fail and Bun refuses BUN_JSC_codeBlockAgingLeaseMultiplier (invalid JSC environment variable); an unknown option in the unit makes the start test fail (Bun exits 1)"
+  },
+  {
+   "id": "apps/api/src/api/admin.runtime.test.ts: GET /internal/admin/runtime answers the process's Bun, its systemd unit (cgroup) and exactly its BUN_JSC_* environment; runtimeUnit parses a cgroup",
+   "kind": "unit",
+   "command": "cd apps/api && PT_SKIP_INT_TESTS=1 bun test src/api/admin.runtime.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the route the request answers 404 (Expected 200)"
+  },
+  {
+   "id": "infra/test/cp-swap.test.sh case 2: a colour that never reports healthy is stopped and the serving colour keeps serving",
+   "kind": "shell",
+   "command": "bash infra/test/cp-swap.test.sh",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_cp_runtime.py::cp.jsc_code_aging",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check cp.jsc_code_aging --cost light",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "load",
+   "commit": "a856f416b1aa780eef2a227910adcb51e569f189",
+   "result": "pass",
+   "detail": "one warm process per run, 50 creates per burst, every create 201: after 30 min idle the defaults took 380/417/352/397 ms of CPU (p50 138/113/127/145), the two options 244/334/269/235 ms (p50 105/103/106/97); bursts every 20 s, median CPU 160 (defaults), 166 (the two options), 250 (execution-count aging off, rejected)",
+   "source": "apps/api/scripts/cp-burst.sh (CPB_TRACE=1 CPB_RTT_MS=7 PT_DB_POOL_MAX=16 PT_DB_POOL_MIN=16 CPB_N=50, the warm-on-open cap applied); the JSC options set on the burst process only (a bun wrapper)"
+  },
+  {
+   "kind": "giga",
+   "commit": "a856f416b1aa780eef2a227910adcb51e569f189",
+   "result": "pass",
+   "detail": "cp.jsc_code_aging on Development (release git:8d7a1eb6b159, before the route; the Dev target has no operator key): GET /health answered, run 20261226T022101-ea9890. Its branches against a scripted answer: options as the unit pass; none inside platinum-control-plane@ fail; none outside it pass with a note; a wrong value, a stray option, a partial set, a body without jsc, a 500 fail; a 404 from this head (a release with the route) fails, from git:8d7a1eb6b159 or an unknown sha passes as-is",
+   "source": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check cp.jsc_code_aging --cost light"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the gate's lane bursts after short idle gaps, where code has not aged; the effect is on a burst after a long quiet period"
+  },
+  {
+   "what": "RSS over a day of a production control plane with the options",
+   "why": "35 min locally (+14 MB). Kept code is bounded by the program: compiled code of live functions that ran, unreachable code still collected. Each deploy and memory handover starts a fresh process (MemoryMax=7G)."
+  },
+  {
+   "what": "prod effect",
+   "why": "takes effect at the next deploy; by default JSC drops FTL code after 30 s of process-wide quiet and other code 15-60 s after it last ran, so prod loses it in any lull, not only overnight; measured locally only"
+  }
+ ],
+ "rollback": "Revert, or on one node set BUN_JSC_optimizedCodeAgingQuietSeconds=30 and BUN_JSC_codeBlockAgingLeaseMultiplier=3 in /etc/platinum/node.env (overrides Environment=) and swap colours; cp.jsc_code_aging then fails there until meta.not_applicable names it."
+}

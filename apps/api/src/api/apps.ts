@@ -27,8 +27,8 @@ import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
-  AppGone, RestoreRefused, SourceMoving, act, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
-  maskSource, mustNotRestore, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
+  AppGone, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
+  maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
 import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVerificationToken, normalizeCustomDomain, type DnsVerdict } from '../apps/domains';
@@ -434,6 +434,29 @@ function pushCommit(payload: any, branch: string): DeployCommit | null {
 }
 const clip = (v: unknown, n: number): string | null => (typeof v === 'string' && v ? v.slice(0, n) : null);
 
+/** GitHub waits 10 s for an answer to a push. The branch has `answerMs` to give its own, and is asked again after `againMs`. */
+export const PUSH = { answerMs: 7_000, againMs: 500 };
+/**
+ * The commit the pushed branch holds. Deliveries come late, out of order, and again when someone redelivers one, so what
+ * a push says is never enough to deploy it: the branch decides. When it does not say by `until`, the push is refused,
+ * which marks the delivery failed on GitHub, to be sent again.
+ */
+async function commitOfPush(app: AppRow, payload: any, branch: string, until: number): Promise<DeployCommit> {
+  const said = pushCommit(payload, branch);
+  for (let behind = false; ;) {
+    const left = until - Date.now();
+    const now = left > 0 ? await Promise.race([resolveCommit(app.orgId, app.source, said), Bun.sleep(left).then(() => null)]) : null;
+    if (!now) {
+      throw behind ? new GitSourceError(502, 'push_not_found', `branch ${branch} is still where this push started: nothing was deployed`)
+        : new GitSourceError(502, 'git_unreachable', `the repository did not say in time what branch ${branch} holds: nothing was deployed; send the push again`);
+    }
+    // Where the push started: the git server has yet to catch up with its own webhook, or the branch was put back since.
+    behind = now.sha === payload.before && now.sha !== said?.sha;
+    if (!behind) return now;
+    await Bun.sleep(PUSH.againMs);
+  }
+}
+
 const gitPushTooLarge = (c: any) =>
   c.json({ error: 'request body too large', code: 'payload_too_large', max_bytes: GIT_PUSH_MAX_BYTES }, 413);
 
@@ -473,17 +496,25 @@ export async function handleGitPush(c: any): Promise<Response> {
     console.warn(`[apps] webhook redeploy ${app.id} refused for org ${app.orgId}: ${refused.body.code}`);
     return c.json(refused.body, refused.status);
   }
-  // A delivery too long to keep does not say which commit: ask the repository,
-  // and failing that the build takes the branch as it finds it.
-  const commit = pushCommit(payload, branch) ?? await resolveCommit(app.orgId, app.source).catch(() => null);
-  return refusals(c, () => act(app.id, async (x) => {
-    // The commit is of the repository that was pushed to.
-    const now = pushTo(x.app, payload, app.source);
-    if (now.ignored) return c.json({ ok: true, ignored: now.ignored });
-    // Its signature covers the mounts the app had, and no others.
-    if (!sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
-    return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ by: null, trigger: 'push', createdBy: null, commit })) });
-  }));
+  const until = Date.now() + PUSH.answerMs;
+  return refusals(c, async () => {
+    for (;;) {
+      const seen = (await newestRelease(app.id, db))?.id;
+      const commit = await commitOfPush(app, payload, branch, until);
+      const answer = await act(app.id, async (x): Promise<Response | null> => {
+        // The commit is of the repository that was pushed to.
+        const now = pushTo(x.app, payload, app.source);
+        if (now.ignored) return c.json({ ok: true, ignored: now.ignored });
+        // Its signature covers the mounts the app had, and no others.
+        if (!sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
+        if (await alreadyShips(x, commit)) return c.json({ ok: true, ignored: `commit ${commit.sha.slice(0, 7)} is deployed already` });
+        // Another release was queued since the branch was read, maybe of a newer commit: read it again, out of the lock.
+        if ((await newestRelease(app.id, x.tx))?.id !== seen) return null;
+        return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ by: null, trigger: 'push', createdBy: null, commit })) });
+      });
+      if (answer) return answer;
+    }
+  });
 }
 
 /** Whether a push (to the repository of `from`) deploys the app, and which branch it moved. */
@@ -912,7 +943,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/github/install', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
-    if (!githubAppConfigured() || !githubAppSlug()) return c.json({ error: 'GitHub App not configured on this instance', code: 'github_app_unconfigured' }, 400);
+    if (!githubAppConfigured()) return c.json({ error: 'GitHub App not configured on this instance', code: 'github_app_unconfigured' }, 400);
     // Only a signed-in person can finish the install (the callback checks the
     // browser's session against this state), so a key with no user cannot start one.
     if (!auth.userId) return c.json({ error: 'connect GitHub from the dashboard, signed in as yourself', code: 'user_required' }, 400);

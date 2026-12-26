@@ -18,7 +18,8 @@
 // Env: CPU_N (100) clients per burst, CPU_BURSTS (3), CPU_IDLE_S (10) pause before
 // each burst, CPU_BOOT_MS (150) the fake host's boot, CPU_PROF_DIR (unset): run
 // the server under `bun --cpu-prof` and write the profile there, with the burst
-// windows (ms since the server process started) in windows.json beside it, CPU_PRELOAD (unset): a
+// windows (ms since the server process started) in windows.json beside it, CPU_PROF_INTERVAL_US (1000) its sampling
+// interval, CPU_PRELOAD (unset): a
 // script the server preloads (bun --preload), e.g. to time what it builds,
 // CPU_APP_CONFIG ('{"k":v}') more app_config, CPU_ORG_OVERRIDE ('{"k":v}') more of
 // the org's override, CPU_KEEP=1 keeps the server's log. stdout is the summary only.
@@ -163,7 +164,7 @@ const env: Record<string, string> = {
   PT_VSOCK_PROXY_CA: join(work, 'ca.pem'), PT_VSOCK_PROXY_PORT: String(vsock.port), PT_VSOCK_PROXY_TOKEN: 'cp-cpu-proxy',
   NODE_ENV: 'production',
 };
-const args = ['--no-env-file', ...(PROF_DIR ? ['--cpu-prof', `--cpu-prof-dir=${PROF_DIR}`] : []),
+const args = ['--no-env-file', ...(PROF_DIR ? ['--cpu-prof', `--cpu-prof-dir=${PROF_DIR}`, ...(process.env.CPU_PROF_INTERVAL_US ? [`--cpu-prof-interval=${process.env.CPU_PROF_INTERVAL_US}`] : [])] : []),
   ...(process.env.CPU_PRELOAD ? ['--preload', process.env.CPU_PRELOAD] : []), 'src/server.ts'];
 const srvLog = createWriteStream(join(work, 'server.log'));
 const srvStart = performance.now();

@@ -1439,10 +1439,13 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
     // The caller supplies the post-COMMIT owner/pool/input guards. Held
     // context uses the same NOWAIT layout validation and atomic repoints as
     // insertStartIfClaim; preparing it never writes or wakes the host.
-    terminalStartSQL: async (claimWhere: SQL, reserve: CapacityReservation, prefix?: SQL): Promise<SQL> => {
+    // reserve null: a start that books nothing (a hot-paused box's resume: its pause still holds its room,
+    // hotPause.ts). Its caller's prefix carries every guard the booking's eligibility would have.
+    terminalStartSQL: async (claimWhere: SQL, reserve: CapacityReservation | null, prefix?: SQL): Promise<SQL> => {
       if (!snapshot || !opts.readOnlyStart || args.op !== 'sandbox.start') throw new Error('invalid terminal START');
+      if (!reserve && (atomicHeld || !prefix)) throw new Error('an unbooked terminal START needs its own guard and no held mounts');
       const command = (await ready())!;
-      return publicationSQL(command, claimWhere, reserve, atomicHeld ? heldSnapshot : undefined, prefix, true);
+      return publicationSQL(command, claimWhere, reserve ?? undefined, atomicHeld ? heldSnapshot : undefined, prefix, true);
     },
     insert: async () => {
       if (atomicHeld) throw new Error('atomic held preparation requires booking and claim');

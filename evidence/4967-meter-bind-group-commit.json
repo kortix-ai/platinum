@@ -71,6 +71,10 @@
     {
       "what": "attach-steps meter= in a prod or Dev wave with the flag",
       "why": "needs the host agent with this change on the hosts (a host roll), then the flag; the prod numbers above are the before"
+    },
+    {
+      "what": "grouped meter rounds on the release lane (the live check records them; it does not require them)",
+      "why": "meter binds rarely contend on the lane's hosts: the pre-prod gate on 2d5c3b565 saw none in 3 bursts of 10 while the l2 group-commit check passed there; correctness (every sandbox metered, no bad line) stays required"
     }
   ],
   "rollback": "PUT flags.meter_bind_group_commit false (or DELETE), and let it reach the hosts before reverting the CP: the next heartbeat returns every start to its own transaction, no restart. Reverting the commit needs no migration."

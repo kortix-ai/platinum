@@ -109,6 +109,9 @@
 // resume                   POST /v1/sandboxes/:id/resume?wait_for_state=running, the same stopped
 //                         sandbox as start (the E2B-style SDKs' resume()). Same checks as start, with
 //                         a sandbox.resume audit row.
+// resume_hot               the same resume of a hot-paused sandbox (hotPause.ts: its mark set, its room held by a
+//                         hold), which its host resumes in place (result.hotPause). With flags.resume_via_start
+//                         its /start handler hands it to /resume's own unless flags.hot_resume_fast.
 // snapshot                 POST /v1/sandboxes/:id/snapshot of a running sandbox, which waits for its host.
 // start, stop, resume, snapshot and from_snapshot_wait also print <s>_complete_db_rt / _stmts: the host
 //                         report's own round trips before the waiting request answered.
@@ -365,7 +368,7 @@ const { sealSecret } = await import('../src/orgSecrets/crypto');
 // sandboxRegionRouter. The org write limiter and the API-key scope gate are
 // in-memory for a '*' key and are left out.
 function v1Middleware(app: any) {
-  app.use('*', async (c: any, next: any) => { c.set('reqStart', performance.now()); await next(); });
+  app.use('*', async (c: any, next: any) => { c.set('reqStart', performance.now()); c.set('clientRequest', true); await next(); });
   app.use('/v1/*', async (c: any, next: any) => {
     const auth = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
     if (!auth) return c.json({ error: 'unauthorized' }, 401);
@@ -533,6 +536,15 @@ async function stoppedSandbox(t: Tenant): Promise<string> {
   return id;
 }
 
+/** A stopped sandbox whose host holds it hot-paused (hotPause.ts): its mark, and the hold that keeps its room. */
+async function hotPausedSandbox(t: Tenant): Promise<string> {
+  const id = await stoppedSandbox(t);
+  await pg`UPDATE sandboxes SET hot_paused_until = now() + interval '60 seconds' WHERE id = ${id}`;
+  await pg`INSERT INTO host_recent_reservations (host_id, cpu, ram_mb, disk_gb, gpus, sandbox_id, at)
+           VALUES (${HOST}, 1, 512, 2, 0, ${id}, clock_timestamp() + interval '1260 seconds')`;
+  return id;
+}
+
 /** A drive volume of the tenant's at one init commit on head, its gateway on HOST. */
 async function mountedVolume(t: Tenant): Promise<string> {
   const vol = newVolumeId();
@@ -574,7 +586,7 @@ async function hostCompletes(sandboxId: string, timeoutMs = 5_000, completion?: 
       WHERE sandbox_id = ${sandboxId} AND status = 'pending' ORDER BY created_at LIMIT 1` as any[];
     if (cmd) {
       await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now(), attempts = attempts + 1 WHERE id = ${cmd.id}`;
-      const [row] = await pg`SELECT internal_ip FROM sandboxes WHERE id = ${sandboxId}` as any[];
+      const [row] = await pg`SELECT internal_ip, hot_paused_until IS NOT NULL AS hot FROM sandboxes WHERE id = ${sandboxId}` as any[];
       hostAuth = { orgId: 'org_admin', apiKeyId: 'key_cprt_host', role: 'host', hostId: HOST, scopes: ['host:*'] };
       const report = () => hostApp.request(`/internal/hosts/${HOST}/commands/complete`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
@@ -596,7 +608,8 @@ async function hostCompletes(sandboxId: string, timeoutMs = 5_000, completion?: 
           // What a current agent reports for a start it resumed from memory
           // (host-agent snapshotStartCompletionResult): the restore it did.
           commandId: cmd.id, status: 'done',
-          result: cmd.op === 'sandbox.start' ? { ok: true, restore: 'memory', ramRestored: true } : { ok: true },
+          // A hot-paused box's start: the host ran the paused VM again in place (host-agent hot_pause.go).
+          result: cmd.op === 'sandbox.start' ? { ok: true, restore: 'memory', ramRestored: true, ...(row?.hot ? { hotPause: true } : {}) } : { ok: true },
           sandboxStateUpdate: { sandboxId, state: 'running', internalIp: row?.internal_ip ?? '10.77.250.1' },
         }),
       });
@@ -1101,11 +1114,11 @@ async function stoppedMountedSandbox(t: Tenant): Promise<string> {
 const KINDS = ['start', 'stop', 'get', 'list', 'delete', 'create', 'create_idem', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath',
   'create_named', 'create_named_idem', 'create_named_idem_mounts', 'start_mounts',
   'create_wait', 'create_named_wait', 'create_named_idem_mounts_wait', 'create_kortix_shape', 'create_named_secrets',
-  'from_snapshot_wait', 'resume', 'snapshot'] as const;
+  'from_snapshot_wait', 'resume', 'resume_hot', 'snapshot'] as const;
 type Kind = typeof KINDS[number];
 const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
   kind === 'from_snapshot_wait' ? fromSnapshotOnce(label, t, sbx)
-    : kind === 'resume' ? startOnce(label, t, sbx, false, 'resume')
+    : kind === 'resume' || kind === 'resume_hot' ? startOnce(label, t, sbx, false, 'resume')
     : kind === 'snapshot' ? snapshotOnce(label, t, sbx)
     : kind === 'create_named_secrets' ? createOnce(label, t, true, true, false, true)
     : kind === 'start_mounts' ? startOnce(label, t, sbx, true)
@@ -1124,7 +1137,7 @@ const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
 /** One measured request: an org that made the same request GAP ago, on a busy CP. */
 async function iteration(kind: Kind, label: string): Promise<Result> {
   const me = await freshTenant();
-  const fixture = (t: Tenant) => kind === 'from_snapshot_wait' ? snapshottedSandbox(t) : kind === 'start_mounts' ? stoppedMountedSandbox(t) : kind === 'start' || kind === 'resume' ? stoppedSandbox(t) : kind === 'stop' || kind === 'get' || kind === 'list' || kind === 'delete' || kind === 'snapshot' ? runningSandbox(t) : Promise.resolve('');
+  const fixture = (t: Tenant) => kind === 'from_snapshot_wait' ? snapshottedSandbox(t) : kind === 'start_mounts' ? stoppedMountedSandbox(t) : kind === 'start' || kind === 'resume' ? stoppedSandbox(t) : kind === 'resume_hot' ? hotPausedSandbox(t) : kind === 'stop' || kind === 'get' || kind === 'list' || kind === 'delete' || kind === 'snapshot' ? runningSandbox(t) : Promise.resolve('');
   const sbx = await fixture(me);
   // The org's previous call, on another of its sandboxes: whatever that path
   // caches per org or per key is now cached.
