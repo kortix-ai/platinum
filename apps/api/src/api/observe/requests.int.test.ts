@@ -21,7 +21,7 @@ const MIN = 60_000, DAY = 1440 * MIN;
 const VM = ['sbx_01A', 'sbx_01B'];
 let flush = 0;
 /** Counted `ago` ms ago: `n` requests that each waited `ms`. */
-const row = (app: string, ago: number, n: number, x: Partial<RequestRow> & { ms?: number } = {}) => {
+const row = (app: string, ago: number, n: number, x: Partial<RequestRow> & { ms?: number; writer?: string } = {}) => {
   const { ms = 100, ...rest } = x;
   return {
     org_id: on.orgs[0]!, app_id: app, minute: new Date(Math.floor((Date.now() - ago) / MIN) * MIN).toISOString(), release: 1, sandbox_id: VM[0]!, kind: 'http' as const, answered_by: 'app' as const, status: 200,
