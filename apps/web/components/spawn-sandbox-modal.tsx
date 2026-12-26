@@ -20,7 +20,7 @@ import React, { useState, useEffect } from 'react';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
 import { ComputeSwitch, GpuPicker, HourTotal } from '@/components/gpu-picker';
-import { cudaTemplates, gpuOffer, gpuPicked, gpuSize, hourUsd, type GpuCapacity, type GpuPick, type GpuPool } from '@/lib/gpu-offer';
+import { cudaTemplates, GPU_IMAGE_MIN, gpuOffer, gpuPicked, gpuSizeMax, gpuSizeProblem, gpuSuggestion, hourUsd, isGpuImage, type GpuCapacity, type GpuPick, type GpuQuota, type Size } from '@/lib/gpu-offer';
 import { buildMountMap, suggestMountPath, VOL_MAX_MOUNTS, type MountRow } from '@/lib/volumes';
 const h = React.createElement as any;
 
@@ -85,8 +85,8 @@ export interface SpawnSandboxModalProps {
   gpuEnabled?: boolean;
   /** GET /v1/gpu/capacity: undefined while it loads, null when it could not be read. */
   gpuCapacity?: GpuCapacity | null;
-  /** The org's GPUs in use and its limit: pool.gpus of GET /v1/auth/orgs/quota. */
-  gpuPool?: GpuPool | null;
+  /** The org's GPU limit and its per-sandbox caps (GET /v1/auth/orgs/quota): undefined while it loads, null when unknown. */
+  gpuQuota?: GpuQuota | null;
   /** The deployment offers network.residential_proxy (GET /v1/auth/me features). */
   residentialProxyEnabled?: boolean;
   templatesLoaded?: boolean;  // false while the caller's /v1/templates fetch is in flight
@@ -172,7 +172,7 @@ export function SpawnSandboxModal({
   secrets = [],
   gpuEnabled = false,
   gpuCapacity,
-  gpuPool,
+  gpuQuota,
   residentialProxyEnabled = false,
   templatesLoaded = true,
   volumes = [],
@@ -183,10 +183,11 @@ export function SpawnSandboxModal({
   // ONE shared template a new org saw — so it was preselected for every first
   // microVM. It never belongs here: a cell picks its runner by itself.
   const ready = (templates || []).filter(t => t.state === 'ready' && !CELL_RUNNER.test(t.name));
+  // Nor is a GPU image preselected for a CPU sandbox: it is big, and holds nothing that one uses.
   const initialTpl = (
     ready.find(t => t.name === 'kortix-computer') ??
     ready.find(t => t.name === 'pt-base') ??
-    ready[0]
+    ready.find(t => !isGpuImage(t.name))
   )?.name ?? DEFAULT_TPL;
 
   const [name, setName] = useState('');
@@ -197,11 +198,12 @@ export function SpawnSandboxModal({
   const [cpu,  setCpu]  = useState<number | string>(1);
   const [ram,  setRam]  = useState<number | string>(256);
   const [disk, setDisk] = useState<number | string>(2);
-  // GPU mode: which model and how many were asked for (gpuPicked says what of it can be had), and the template to go
-  // back to when it is left.
+  // GPU mode has a form of its own, so the CPU one above is as it was left: which model and how many were asked for
+  // (gpuPicked says what of it can be had), the image, and the size that was chosen, field by field.
   const [gpuMode, setGpuMode] = useState(false);
   const [gpuPick, setGpuPick] = useState<GpuPick>({ type: null, count: 1 });
-  const [cpuTpl,  setCpuTpl]  = useState<string | null>(null);
+  const [gpuTpl,  setGpuTpl]  = useState<string>(DEFAULT_TPL);
+  const [gpuEdit, setGpuEdit] = useState<Partial<Record<keyof Size, number | string>>>({});
   // Attached org secrets. Both overrides start empty and stay empty for the
   // common attach — the placeholder shows the default instead of pre-filling it,
   // so an untouched row is provably untouched and never lands on the wire.
@@ -264,31 +266,41 @@ export function SpawnSandboxModal({
   const canArchive = rt?.capabilities?.snapshot !== false;   // archiving stores a snapshot
   const canPickGpu = gpuEnabled && canGpu && !managed;
   const onGpu      = canPickGpu && gpuMode;
-  const gpuChoices = gpuOffer(gpuCapacity, gpuPool);
+  const gpuChoices = gpuOffer(gpuCapacity, gpuQuota);
   const gpu        = onGpu ? gpuPicked(gpuChoices, gpuPick) : null;
   const gpus       = gpu?.count ?? 0;
-  const tplOptions = onGpu ? cudaTemplates(ready) : ready;
-  const switchGpu  = (on: boolean) => {
-    setGpuMode(on);
-    if (on) { setCpuTpl(tpl); setTpl(cudaTemplates(ready)[0]?.name ?? DEFAULT_TPL); }
-    else setTpl(ready.some(t => t.name === cpuTpl) ? cpuTpl! : initialTpl);
-  };
-  const tplRegion  = ready.find(t => t.name === tpl)?.region;
+  const cuda       = cudaTemplates(ready);
+  const bootTpl    = onGpu ? (cuda.some(t => t.name === gpuTpl) ? gpuTpl : DEFAULT_TPL) : tpl;
+  const tplRegion  = ready.find(t => t.name === bootTpl)?.region;
+  const specOf = (t: Template): Size => ({
+    cpu:    t.defaultCpu    ?? t.default_cpu     ?? 1,
+    ramMb:  t.defaultRamMb  ?? t.default_ram_mb  ?? 256,
+    diskGb: t.defaultDiskGb ?? t.default_disk_gb ?? 2,
+  });
+  // GPU mode names no image unless one was picked: the API boots the one its release is pinned to, which only it knows.
+  // Nor does it send a size nobody chose: the sandbox gets the image's own, so that is the one on screen.
+  const gpuImage = onGpu ? cuda.find(t => t.name === bootTpl) : undefined;
+  const gpuMin = gpuImage ? specOf(gpuImage) : GPU_IMAGE_MIN;
+  const gpuMax = gpuSizeMax(gpuQuota?.perSandbox);
+  const size: Record<keyof Size, number | string> = gpu ? { ...gpuMin, ...gpuEdit } : { cpu, ramMb: ram, diskGb: disk };
+  const spec: Size = { cpu: Number(size.cpu), ramMb: Number(size.ramMb), diskGb: Number(size.diskGb) };
+  const setSize = (key: keyof Size, v: number | string) =>
+    onGpu ? setGpuEdit(e => ({ ...e, [key]: v })) : ({ cpu: setCpu, ramMb: setRam, diskGb: setDisk })[key](v);
+  const sizeProblem = gpu ? gpuSizeProblem(spec, gpuMin, gpuMax) : '';
+  const suggested = gpuSuggestion(gpus, gpuMin, gpuMax);
+  const suggestion = gpu && !sizeProblem && (Object.keys(suggested) as (keyof Size)[]).some(k => spec[k] < suggested[k]) ? suggested : null;
+  const sizeText = (s: Record<keyof Size, number | string>) => `${s.cpu} vCPU · ${+(Number(s.ramMb) / 1024).toFixed(1)} GiB RAM · ${s.diskGb} GiB disk`;
+  // A size chosen for two GPUs says nothing about four.
+  const pickGpu = (pick: GpuPick) => { if (pick.count !== gpus) setGpuEdit({}); setGpuPick(pick); };
 
-  // Snap CPU/RAM/disk to chosen template defaults whenever it changes, and to
-  // what the number of GPUs calls for in GPU mode.
+  // Snap CPU/RAM/disk to chosen template defaults whenever it changes.
   useEffect(() => {
     const t = ready.find(x => x.name === tpl);
     if (!t && tpl !== DEFAULT_TPL) return;
-    const own = t ? {
-      cpu:    t.defaultCpu    ?? t.default_cpu     ?? 1,
-      ramMb:  t.defaultRamMb  ?? t.default_ram_mb  ?? 256,
-      diskGb: t.defaultDiskGb ?? t.default_disk_gb ?? 2,
-    } : DEFAULT_SPEC;
-    const size = gpus ? gpuSize(gpus, own) : own;
-    setCpu(size.cpu); setRam(size.ramMb); setDisk(size.diskGb);
+    const own = t ? specOf(t) : DEFAULT_SPEC;
+    setCpu(own.cpu); setRam(own.ramMb); setDisk(own.diskGb);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tpl, ready.length, gpus]);
+  }, [tpl, ready.length]);
 
   // This modal stays mounted while the caller's `templates` fetch is still in
   // flight, so `tpl` can initialize to '' (no ready templates yet) and then
@@ -297,8 +309,7 @@ export function SpawnSandboxModal({
   // (disabled: busy || !tpl) so the click silently no-ops. Re-sync to a valid
   // default once templates load, without clobbering an explicit user pick.
   useEffect(() => {
-    if (onGpu) { if (!tplOptions.some(t => t.name === tpl)) setTpl(tplOptions[0]?.name ?? DEFAULT_TPL); }
-    else if (tpl !== DEFAULT_TPL && !ready.some(t => t.name === tpl)) setTpl(initialTpl);
+    if (tpl !== DEFAULT_TPL && !ready.some(t => t.name === tpl)) setTpl(initialTpl);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready.length]);
 
@@ -310,8 +321,7 @@ export function SpawnSandboxModal({
   // mode: the next sandbox never gets a GPU nobody asked for.
   useEffect(() => {
     if (!open) {
-      if (gpuMode) switchGpu(false);
-      setGpuPick({ type: null, count: 1 });
+      setGpuMode(false); setGpuPick({ type: null, count: 1 }); setGpuTpl(DEFAULT_TPL); setGpuEdit({});
       setErr(''); setName(''); setSecretSel([]); setOpenEgress(true); setMounts([]);
     }
   }, [open]);
@@ -424,7 +434,7 @@ export function SpawnSandboxModal({
   };
 
   const submit = async () => {
-    if (onGpu && !gpu) return;   // Enter in the name field comes here past the disabled button
+    if (onGpu && (!gpu || sizeProblem)) return;   // Enter in the name field comes here past the disabled button
     // Create is a button, not a form submit: refuse a field the browser would (a RAM value off its step, a CPU over
     // the max) the way a form would, instead of sending it.
     if (reportInvalidFields(document.querySelector('[role="dialog"]'))) return;
@@ -452,7 +462,7 @@ export function SpawnSandboxModal({
     try {
       const body = {
         // A sandbox runs where its template is: there is no region to send.
-        ...(managed || tpl === DEFAULT_TPL ? {} : { template: tpl }),
+        ...(managed || bootTpl === DEFAULT_TPL ? {} : { template: bootTpl }),
         // Omitted for the default so a request from this modal is byte-identical
         // to one from before runtimes existed; the API defaults to microvm.
         ...(runtime && runtime !== 'microvm' ? { runtime } : {}),
@@ -460,7 +470,11 @@ export function SpawnSandboxModal({
         // Optional display name — omit when blank so the API leaves it unset
         // (the id is shown instead). Trimmed; the API re-validates + dedupes.
         ...(name.trim() ? { name: name.trim() } : {}),
-        ...(managed ? {} : { cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk) }),
+        ...(managed ? {} : onGpu ? {
+          ...(gpuEdit.cpu    != null ? { cpu: spec.cpu }         : {}),
+          ...(gpuEdit.ramMb  != null ? { ram_mb: spec.ramMb }    : {}),
+          ...(gpuEdit.diskGb != null ? { disk_gb: spec.diskGb }  : {}),
+        } : { cpu: spec.cpu, ram_mb: spec.ramMb, disk_gb: spec.diskGb }),
         auto_stop_minutes: Number(autoStopMin)    || 0,
         auto_archive_days: canArchive ? Number(autoArchiveDay) || 0 : 0,
         auto_delete_days:  Number(autoDeleteDay)  || 0,
@@ -507,26 +521,25 @@ export function SpawnSandboxModal({
     h('label', { className: 'flex flex-col gap-1' },
       h('span', { className: labelCls }, 'CPU · cores'),
       h(NumberField, {
-        min: 1, max: gpus > 0 ? 64 : 16, value: cpu,
-        onChange: (e: any) => setCpu(e.target.value),
+        min: gpu ? gpuMin.cpu : 1, max: gpu ? gpuMax.cpu : 16, value: size.cpu,
+        onChange: (e: any) => setSize('cpu', e.target.value),
       }),
     ),
     h('label', { className: 'flex flex-col gap-1' },
       h('span', { className: labelCls }, 'RAM · MiB'),
       h(NumberField, {
-        min: 64, max: gpus > 0 ? 262144 : 32768, step: 256, value: ram,
-        onChange: (e: any) => setRam(e.target.value),
+        min: gpu ? gpuMin.ramMb : 64, max: gpu ? gpuMax.ramMb : 32768, step: 256, value: size.ramMb,
+        onChange: (e: any) => setSize('ramMb', e.target.value),
       }),
     ),
     h('label', { className: 'flex flex-col gap-1' },
       h('span', { className: labelCls }, 'Disk · GiB'),
       h(NumberField, {
-        min: 1, max: 100, value: disk,
-        onChange: (e: any) => setDisk(e.target.value),
+        min: gpu ? gpuMin.diskGb : 1, max: gpu ? gpuMax.diskGb : 100, value: size.diskGb,
+        onChange: (e: any) => setSize('diskGb', e.target.value),
       }),
     ),
   );
-  const size = { cpu: Number(cpu), ramMb: Number(ram), diskGb: Number(disk) };
 
   return h(Modal, {
     title: 'New sandbox',
@@ -535,7 +548,7 @@ export function SpawnSandboxModal({
     panel: true,
     footer: h(React.Fragment, null,
       canPickGpu && (!onGpu || gpu) && h(HourTotal, {
-        usdHour: !gpu ? hourUsd(size) : gpu.line.usdHour == null ? null : hourUsd(size, gpu.line.usdHour, gpus),
+        base: hourUsd(spec), gpu: gpu ? gpu.line.usdHour : { min: 0, max: 0 }, gpus,
       }),
       h(Button, {
         variant: 'secondary',
@@ -546,7 +559,7 @@ export function SpawnSandboxModal({
       h(Button, {
         variant: 'accent',
         onClick: submit,
-        disabled: busy || (onGpu && !gpu) || (!managed && !tpl) || (canVolumes && !!mountPlan.error),
+        disabled: busy || (onGpu && (!gpu || !!sizeProblem)) || (!managed && !tpl) || (canVolumes && !!mountPlan.error),
       }, h(BusyLabel, { busy, idle: 'Create sandbox', working: 'creating…' })),
     ),
   },
@@ -607,24 +620,24 @@ export function SpawnSandboxModal({
       ) : null,
 
       // CPU or GPU, for an org with GPU access: what follows is the form for that choice.
-      canPickGpu && h(ComputeSwitch, { gpu: gpuMode, onChange: switchGpu }),
+      canPickGpu && h(ComputeSwitch, { gpu: gpuMode, onChange: setGpuMode }),
 
       // ── 2. Template — what a microVM boots, and where it runs ────────────
       !managed && h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: labelCls }, 'Template'),
         h(PlatinumSelect, {
-          value: tpl,
-          onChange: (e: any) => setTpl(e.target.value),
+          value: bootTpl,
+          onChange: (e: any) => { if (onGpu) { setGpuTpl(e.target.value); setGpuEdit({}); } else setTpl(e.target.value); },
           className: fieldCls,
         },
-          (!onGpu || !tplOptions.length) && h('option', { key: DEFAULT_TPL, value: DEFAULT_TPL }, 'Platinum default image'),
+          h('option', { key: DEFAULT_TPL, value: DEFAULT_TPL }, onGpu ? 'Platinum GPU image' : 'Platinum default image'),
           // Name only: long ppwarm-<uuid> names already reach the edge. The
           // region shows under the field instead.
-          ...tplOptions.map(t => h('option', { key: t.id, value: t.name }, t.name)),
+          ...(onGpu ? cuda : ready).map(t => h('option', { key: t.id, value: t.name }, t.name)),
         ),
-        tpl === DEFAULT_TPL
+        bootTpl === DEFAULT_TPL
           ? h('span', { className: hintCls }, onGpu
-              ? 'No CUDA template yet, and this image has no GPU driver. Build one in Templates.'
+              ? 'PyTorch with the NVIDIA driver, ready to use.'
               : 'A general-purpose Linux image. Build your own in Templates.')
           : tplRegion && h('span', { className: hintCls }, `Runs in ${tplRegion}, the template’s region.`),
       ),
@@ -655,8 +668,9 @@ export function SpawnSandboxModal({
 
       // ── 4. Resources — a microVM's size (a cell's runner is sized for it) ──
       onGpu ? h(GpuPicker, {
-        offer: gpuChoices, picked: gpu, onPick: setGpuPick,
-        size: `${cpu} vCPU · ${Math.round(size.ramMb / 1024)} GiB RAM · ${disk} GiB disk`,
+        offer: gpuChoices, picked: gpu, onPick: pickGpu, problem: sizeProblem,
+        size: sizeText(size),
+        suggestion: suggestion && { size: sizeText(suggestion), use: () => setGpuEdit({ ...suggestion }) },
       }, sizeFields) : sizeFields,
 
       // ── 5. Network access ──────────────────────────────────────────────

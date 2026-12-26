@@ -1615,6 +1615,7 @@ const NewSandboxModal = ({ token, templates, onClose, onCreated }) => {
     regions,
     gpuEnabled: true,  // admins can request GPU on any spawn (backend gates)
     gpuCapacity,
+    gpuQuota: null,    // the operator is held to no org's limits
   });
 };
 

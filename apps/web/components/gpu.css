@@ -45,6 +45,13 @@
 
 /* CPU, RAM, disk: RAM is the widest number (16384 and up) and was cut off in three equal columns. */
 .gpu-sizes { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) minmax(0, 1fr); }
+/* A phone has no room for three numbers with their steppers side by side, nor for a model on one line. */
+@media (max-width: 480px) {
+  .gpu-sizes { grid-template-columns: minmax(0, 1fr); }
+  .gpu-line, .gpu-lines[data-unpriced] .gpu-line { height: auto; padding-block: 8px; grid-template-columns: 16px 16px minmax(0, 1fr) auto; row-gap: 0; }
+  .gpu-line > :nth-child(4) { grid-area: 2 / 3; text-align: left; }
+  .gpu-line > :nth-child(5) { grid-area: 1 / 4; }
+}
 
 .gpu-foot { margin-right: auto; display: flex; align-items: baseline; gap: 6px; }
 .gpu-total { font-size: 20px; line-height: 24px; color: var(--ui-head); font-variant-numeric: tabular-nums; }
