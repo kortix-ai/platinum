@@ -87,3 +87,43 @@ func TestNoteIgnoresEmptyInput(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+// The teardown adapter must retain the live address and heartbeat report without
+// paging again: chStuckAlert owns the diagnostic alert for the same survivor.
+func TestHeldSurvivorUsesExistingDiagnosticAlert(t *testing.T) {
+	resetWedged(t, map[int]bool{4242: true})
+	tr := initWithCapture(t)
+	ipMu.Lock()
+	oldUsed, oldHeld, oldOwner := usedIPs, liveHeldIP, stoppedIPOwner
+	usedIPs = map[int]bool{}
+	liveHeldIP = map[int]struct{}{}
+	stoppedIPOwner = map[int]map[string]struct{}{265: {"sbx_test": {}}}
+	ipMu.Unlock()
+	t.Cleanup(func() {
+		ipMu.Lock()
+		usedIPs, liveHeldIP, stoppedIPOwner = oldUsed, oldHeld, oldOwner
+		ipMu.Unlock()
+	})
+	for _, ip := range []string{"10.42.1.9", ""} {
+		holdGuestIPForSurvivingCH("sbx_test", ip, []int{4242}, "teardown")
+	}
+	if len(tr.events) != 0 {
+		t.Fatalf("held-IP bookkeeping duplicated the diagnostic alert: %d events", len(tr.events))
+	}
+	if !usedIPs[265] {
+		t.Fatal("survivor address was released")
+	}
+	if _, ok := liveHeldIP[265]; !ok {
+		t.Fatal("survivor address lost its live hold")
+	}
+	if _, ok := stoppedIPOwner[265]; ok {
+		t.Fatal("live address kept a stopped-owner exemption")
+	}
+	if got := wedgedSandboxIDs(); !reflect.DeepEqual(got, []string{"sbx_test"}) {
+		t.Fatalf("heartbeat lost the survivor: %v", got)
+	}
+	chStuckAlert(chStuckExit{SandboxID: "sbx_test", PID: 4242, Wchan: "io_wq_put_and_exit", ThreadsInD: 2})
+	if len(tr.events) != 1 || tr.events[0].Tags["where"] != "ch.stuck_exit" {
+		t.Fatalf("diagnostic alert must remain enabled: %+v", tr.events)
+	}
+}

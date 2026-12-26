@@ -1929,13 +1929,9 @@ func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where stri
 	log.Printf("[host-agent] sandbox %s: cloud-hypervisor pid(s) %v SURVIVED SIGKILL (%s) — "+
 		"guest IP %q stays reserved; the VM is still running",
 		sandboxID, survivors, where, ip)
-	captureErr(fmt.Errorf("cloud-hypervisor pid(s) %v survived SIGKILL for sandbox %s; its guest IP %q "+
-		"is HELD (not released) because the VM is still running — a stop reported here would free an "+
-		"address a live VM answers on (duplicate guest IP: DNS resolves, TCP dies)", survivors, sandboxID, ip),
-		"ch-survived-sigkill", map[string]string{
-			"host": hostID, "sandbox": sandboxID, "where": where,
-			"survivors": strconv.Itoa(len(survivors)),
-		})
+	// killCHAndWait already registered every survivor with watchKilledCHExit.
+	// Its ch.stuck_exit report owns the diagnostic alert (wchan and D-state
+	// threads); IP bookkeeping must not page again with a per-sandbox message.
 }
 
 // reclaimGuestIP re-reserves the guest address a stopped sandbox is resuming
