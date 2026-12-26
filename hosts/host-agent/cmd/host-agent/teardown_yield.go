@@ -21,9 +21,10 @@ import (
 // (restoreClone TOTAL lines joined with the deletes in flight on the host):
 //
 //   - a restore's attach= (meterBindTap, stageTapBindings, the bridge join) was
-//     p50 3 / p95 6-30 ms in the bursts whose deletes came after, and p50 79-110
-//     / p95 186-259 ms in the bursts deleted during: l2= 12-40 ms, meter= 1-29 ms
-//     and join= 2-56 ms at the median, each waiting behind a teardown;
+//     p50 2 / p90 10 ms (n=452) in the bursts whose deletes came after, and
+//     p50 73 / p90 225 ms (n=500) in the bursts deleted during; per burst l2=
+//     12-40 ms, meter= 1-29 ms and join= 2-56 ms at the median, each waiting
+//     behind a teardown;
 //   - a delete took p50 117-280 ms from its arrival to "stopped" on a quiet
 //     host, p50 624-845 / p95 1218-1483 ms inside a burst.
 //
