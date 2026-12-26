@@ -20,6 +20,8 @@ docker compose up -d
 
 Sign-in, invite and reset links then point at `https://app.example.com`.
 
+On a private network without TLS, pass `http://` with the name. The name must not be under `PT_SBX_DOMAIN`: sign-in is refused from every name under the preview domain. With previews on `10.0.0.5.nip.io`, `http://app.10-0-0-5.nip.io` works.
+
 ## Sign in
 
 Open `https://app.example.com/dashboard`.
