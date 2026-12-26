@@ -1,7 +1,7 @@
 // What is taken out of text a build or an app printed, and what it costs.
 // Run: bun test src/apps/redact.test.ts
 import { describe, expect, test } from 'bun:test';
-import { redact, redactError } from './redact';
+import { mark, redact, redactError } from './redact';
 
 describe('the credentials of a URL', () => {
   test('any userinfo of an http URL, a password of any other, and nothing else', () => {
@@ -136,6 +136,37 @@ test('what is marked stays as it is when it is read again, also for a value that
     expect(redactError(once, s)).toBe(once);
   }
   expect(redact('a REDACTED b', ['REDACTED'])).toBe('a [REDACTED] b');
+});
+
+describe('a text that is marked once and then cut', () => {
+  const lines = (text: string, secrets: string[], growing = false) => {
+    const m = mark(text, secrets, growing), out: string[] = [];
+    for (let from = 0, nl = 0; (nl = text.indexOf('\n', from)) >= 0 && nl < m.settled; from = nl + 1) out.push(m.slice(from, nl));
+    return out;
+  };
+  test('a credential that goes over several lines is gone from each, also from one that is too short to look for', () => {
+    const pem = '-----BEGIN-----\nline-one-of-it\nQ==\n-----END-----';
+    expect(lines(`key=${pem} ok\nnext Q==\n`, [pem])).toEqual(['key=[REDACTED]', '[REDACTED]', '[REDACTED]', '[REDACTED] ok', 'next Q==']);
+    // A line by itself says nothing of what it is a part of.
+    expect(redact('Q==', [pem])).toBe('Q==');
+  });
+  test('the lines are those of the whole answer, when no credential goes over a line', () => {
+    const s = ['tok-123456', 'abc'], text = 'a tok-123456\nhttps://bob:pw@h/x\n\npin abc\n[REDACTED]\nplain\n';
+    expect(`${lines(text, s).join('\n')}\n`).toBe(redact(text, s));
+  });
+  test('one that has begun at the end of what there is so far is not settled', () => {
+    const s = ['first line\nsecond line'];
+    expect(lines('ok\nis first line\n', s, true)).toEqual(['ok']);
+    expect(lines('ok\nis first line\nsecond line\n', s, true)).toEqual(['ok', 'is [REDACTED]', '[REDACTED]']);
+  });
+  test('cutting it into many lines costs what the text does', () => {
+    const text = 'x\n'.repeat(512 * 1024), at = performance.now();
+    expect(lines(text, ['tok-123456']).length).toBe(512 * 1024);
+    const ms = performance.now() - at;
+    console.log(`1 MiB as ${512 * 1024} lines: ${Math.round(ms)} ms`);
+    // One search a line would allocate 32 GiB of tables.
+    expect(ms).toBeLessThan(3000);
+  });
 });
 
 test('hostile text and secrets cost time in proportion to their size', () => {
