@@ -256,7 +256,8 @@ storeTest('live: what came in since, oldest first and once, a late line of anoth
   expect(texts(first.lines)).toEqual(['shown']);
   let r = await follow(app, first.tail!);
   expect([r.lines, r.more, r.skipped]).toEqual([[], false, false]);
-  await put([row(app, t + 2, 20, 'second', came(1_000)), row(app, t + 1, 10, 'first', came(1_000))]);
+  const together = came(1_000);
+  await put([row(app, t + 2, 20, 'second', together), row(app, t + 1, 10, 'first', together)]);
   r = await follow(app, r.tail);
   expect(texts(r.lines)).toEqual(['first', 'second']);
   expect(r.lines[0]).toEqual({ id: expect.any(String), t: new Date(t + 1).toISOString(), level: 'info', source: 'app', text: 'first', vm: VM[0]!, release: 1, trace: null, cut: 0 });
