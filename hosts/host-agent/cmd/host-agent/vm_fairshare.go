@@ -71,6 +71,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -784,6 +785,7 @@ func fairShareInstallHost(c *fairShareCfg) error {
 // TX, and removing only its filter would lift its TX ceiling.
 func fairShareOffCleanup() bool {
 	fairRemoveRxRoot()
+	netStepFairTC.spawned.Add(1) // its `tc qdisc show` (net_nospawn.go's count)
 	if !fairLinkExists(fairTxDev) {
 		return true
 	}
@@ -820,9 +822,19 @@ func fairOffRetryLoop() {
 	t := time.NewTicker(fairOffRetryEvery)
 	defer t.Stop()
 	for {
+		woke := false
 		select {
 		case <-fairOffWake:
+			woke = true
 		case <-t.C:
+		}
+		// A TAP teardown's wake, with PT_NET_NOSPAWN=1 (net_nospawn.go): while the
+		// link that kept the IFB on the last scan is still the same link (its
+		// ifindex), the guest that redirects has not gone, and the scan (a tc
+		// process per link, 7 per delete on the prod OVH host) would find it
+		// again. The minute tick still scans every link.
+		if woke && netNoSpawn() && fairOffBlockerStands() {
+			continue
 		}
 		if fairShareOffCleanup() {
 			fairOffPending.Store(false)
@@ -837,6 +849,7 @@ func fairOffRetryLoop() {
 // missed (reading a link's filters changes nothing on it). A read that fails
 // counts as in use, unless the link has gone meanwhile.
 func fairIFBInUse() string {
+	fairOffBlocker = fairOffLink{}
 	links, err := fairListLinks()
 	if err != nil {
 		return fmt.Sprintf("the links cannot be listed (%v)", err)
@@ -848,7 +861,9 @@ func fairIFBInUse() string {
 		if n == fairTxDev {
 			continue
 		}
+		idx := fairLinkIfindex(n)
 		out, err := tcShowErr("filter", "show", "dev", n, "ingress")
+		netStepFairTC.spawned.Add(1)
 		if err != nil {
 			if !fairLinkExists(n) {
 				continue // gone between the listing and the read
@@ -856,10 +871,43 @@ func fairIFBInUse() string {
 			return fmt.Sprintf("%s's ingress filters cannot be read (%v: %s)", n, err, strings.TrimSpace(out))
 		}
 		if strings.Contains(out, fairTxDev) {
+			// The same link before and after the read: a teardown's wake can look
+			// at it alone (fairOffBlockerStands).
+			if idx != "" && fairLinkIfindex(n) == idx {
+				fairOffBlocker = fairOffLink{name: n, ifindex: idx}
+			}
 			return fmt.Sprintf("%s still redirects to %s", n, fairTxDev)
 		}
 	}
 	return ""
+}
+
+// fairOffLink is a link by name and ifindex: the kernel does not hand an
+// ifindex out again while the counter has not wrapped, so the same name and
+// index is the same link.
+type fairOffLink struct{ name, ifindex string }
+
+// fairOffBlocker is the link the last fairIFBInUse found still redirecting
+// into the IFB; zero when the last scan ended any other way. Read and written
+// only by fairShareOffCleanup's single caller at a time, as fairOffLastWhy.
+var fairOffBlocker fairOffLink
+
+// fairOffBlockerStands reports whether that link is still there, as the same
+// link. While fair sharing is off nothing in the agent changes a TAP's ingress
+// filters, so its redirect is still there too.
+func fairOffBlockerStands() bool {
+	b := fairOffBlocker
+	return b.name != "" && b.ifindex != "" && fairLinkIfindex(b.name) == b.ifindex
+}
+
+// fairLinkIfindex is a link's ifindex as sysfs prints it, "" when it is gone.
+// A var for tests.
+var fairLinkIfindex = func(name string) string {
+	b, err := os.ReadFile(filepath.Join(netClassDir, name, "ifindex"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 // fairListLinks lists every network interface. A var for tests.

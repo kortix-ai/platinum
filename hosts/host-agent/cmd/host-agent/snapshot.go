@@ -1086,10 +1086,9 @@ var (
 	verifyDial = func(addr string) (net.Conn, error) {
 		return net.DialTimeout("tcp", addr, 150*time.Millisecond)
 	}
-	verifyNeigh = func(ip string) string {
-		out, _ := exec.Command("ip", "neigh", "show", ip, "dev", bridgeName).CombinedOutput()
-		return string(out)
-	}
+	// `ip neigh show <ip> dev pt-br0`, or one RTM_GETNEIGH with PT_NET_NOSPAWN=1
+	// (net_nospawn.go).
+	verifyNeigh = neighShow
 )
 
 // verifyResend re-issues reconfigure_net from a verify round (verifyGuestOnIP and
