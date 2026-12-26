@@ -142,7 +142,7 @@ import { snapshotRefusal } from '../snapshotRefusal';
 import { JsonBodyTooLargeError, readTextCapped } from '../jsonBodyCap';
 import { allSnapshotLimitRefusal, countAllSnapshots, countUserSnapshots, snapshotLimitRefusal, SnapshotLimitError } from '../snapshotLimits';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
-import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
+import { APP_LOG, appLogEnd, appTailArgv, resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset, ENV_KEY_RE } from '../sandboxEnvExec';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { previewHostname, previewRegionLabel } from '../previewHost';
@@ -9966,17 +9966,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (execFlood(id, auth)) { await brakeShed('ratelimit'); c.header('Retry-After', String(spreadRetryAfterSeconds(1))); return err(c, 429, 'rate_limited', 'log reads rate limit exceeded for this sandbox'); }
 
     let r: Awaited<ReturnType<typeof execInvm>>;
-    try { r = await execInvm(sbx.id, tailArgv(resolved.path, tail + 1), 15000); }
+    const isApp = resolved.path === APP_LOG;
+    try { r = await execInvm(sbx.id, (isApp ? appTailArgv : tailArgv)(resolved.path, tail), 15000); }
     catch (e: any) { return guestTransportError(c, e); }
     const base = { source: resolved.source, path: resolved.path, sources: resolved.sources };
     if (r.exit_code === LOG_MISSING_EXIT) {
       return c.json({ ...base, exists: false, lines: [], truncated: false });
     }
+    if (isApp) {
+      let end: ReturnType<typeof appLogEnd>;
+      try { end = appLogEnd(r, tail); }
+      catch (e: any) { return err(c, 502, 'guest_command_failed', e.message); }
+      return c.json({ ...base, exists: true, lines: parseLogTail(end!.text, tail).lines, truncated: end!.truncated });
+    }
     if (!r.ok || (r.exit_code ?? 0) !== 0) {
       return err(c, 502, 'guest_command_failed',
         `could not read ${resolved.path} in the guest (exit ${r.exit_code ?? '?'}): ${(r.stderr ?? r.error ?? '').trim().slice(0, 300)}`);
     }
-    const { lines, truncated } = parseLogTail(r.stdout ?? '', tail, r.stderr);
+    const { lines, truncated } = parseLogTail(r.stdout ?? '', tail);
     return c.json({ ...base, exists: true, lines, truncated });
   })
 

@@ -693,9 +693,9 @@ export async function pingInvm(sandboxId: string, timeoutMs = 1000): Promise<Pin
 // a timeout.
 const GUEST_VOLUME_WAIT_MS = 10_000;
 
-export async function statFile(sandboxId: string, path: string, timeoutMs = 5000 + GUEST_VOLUME_WAIT_MS) {
+export async function statFile(sandboxId: string, path: string) {
   return await rpcJSON<{ ok: boolean; size?: number; mode?: number; is_dir?: boolean; mtime?: number; error?: string }>(
-    sandboxId, { op: "stat_file", path }, timeoutMs);
+    sandboxId, { op: "stat_file", path }, 5000 + GUEST_VOLUME_WAIT_MS);
 }
 export async function listDir(sandboxId: string, path: string) {
   return await rpcJSON<{ ok: boolean; entries?: Array<{ name: string; size: number; mode: number; is_dir: boolean }>; error?: string }>(

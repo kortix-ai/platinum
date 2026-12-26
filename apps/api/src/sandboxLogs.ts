@@ -20,13 +20,13 @@
 // else. runtimeGate.test.ts pins /:id/logs as ungated for every runtime.
 import { DEFAULT_RUNTIME } from './runtimes';
 
-/** What the image's own command prints, both streams, opened anew at each boot (infra/scripts/template-from-docker.sh pt-app-launch). */
-export const APP_LOG = '/var/log/pt-app.log';
-
 interface LogSource {
   path: string;
   description: string;
 }
+
+/** What an app's process prints, in its VM. */
+export const APP_LOG = '/var/log/pt-app.log';
 
 export const LOG_SOURCES: Record<string, Record<string, LogSource>> = {
   cell: {
@@ -106,29 +106,69 @@ export const LOG_MISSING_EXIT = 44;
 // arrive as POSITIONAL PARAMETERS, not by interpolation: nothing user-controlled
 // reaches this function, and keeping it that way means nothing needs quoting.
 //
-// The start of the file can be a hole, gigabytes of zeros that take no disk
-// (apps/logTrim.ts). `tail -n` alone reads back through it when the lines after
-// it are too few, so it is given only the last LOG_READ_BYTES, without the NULs.
-// When the file is longer than that, CUT on stderr says so.
-const LOG_READ_BYTES = 4 * 1024 * 1024;
-const CUT = 'pt-logs: cut';
-const TAIL = `[ -e "$1" ] || exit ${LOG_MISSING_EXIT}
-[ -z "$(find -L "$1" -size +${LOG_READ_BYTES}c 2>/dev/null)" ] || echo '${CUT}' >&2
-tail -c ${LOG_READ_BYTES} -- "$1" | LC_ALL=C tr -d '\\000' | tail -n "$2"`;
-/** The last `lines` lines of the file. */
-export function tailArgv(path: string, lines: number): string[] {
-  return ['sh', '-c', TAIL, 'pt-logs', path, String(lines)];
+// tail is asked for ONE MORE line than the caller wants: if it arrives, the
+// file has more than `n` lines and parseLogTail reports truncated:true.
+export function tailArgv(path: string, n: number): string[] {
+  return ['sh', '-c', `[ -e "$1" ] || exit ${LOG_MISSING_EXIT}; exec tail -n "$2" -- "$1"`, 'pt-logs', path, String(n + 1)];
 }
 
 // Split what tail returned into at most `n` lines. The trailing newline is not
-// an empty line; a CR before it is not content. Asked for one line more than
-// `n`, a file that has more is truncated:true; so is one of which only the end
-// was read, said on stderr.
-export function parseLogTail(text: string, n: number, stderr = ''): { lines: string[]; truncated: boolean } {
-  if (text === '') return { lines: [], truncated: stderr.includes(CUT) };
+// an empty line; a CR before it is not content.
+export function parseLogTail(text: string, n: number): { lines: string[]; truncated: boolean } {
+  if (text === '') return { lines: [], truncated: false };
   const all = text.split('\n');
   if (all[all.length - 1] === '') all.pop();
   const lines = all.map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
-  if (lines.length <= n) return { lines, truncated: stderr.includes(CUT) };
+  if (lines.length <= n) return { lines, truncated: false };
   return { lines: lines.slice(-n), truncated: true };
+}
+
+// ── an app's log ────────────────────────────────────────────────────────────
+//
+// It can have a hole at its start: length without content. `tail` asked for more lines than there are after the hole
+// goes on through it and prints it all as NULs, hundreds of MiB for one poll of a dashboard. So a file with a hole is
+// read from its last LOG_WINDOW_BYTES and no further, and the script says so by how it exits. Any other file is read by
+// `tail` as a cell's is.
+export const LOG_WINDOW_BYTES = 4 * 1024 * 1024;
+/** The script's own exits: read from the window only; what is at the path is no file. */
+const LOG_WINDOW_EXIT = 46, LOG_NOT_A_FILE_EXIT = 45;
+
+// $r is how the first tail of the pipe ended, which a shell without pipefail does not tell. A guest without `stat` is
+// read whole.
+const APP_TAIL = `[ -e "$1" ] || exit ${LOG_MISSING_EXIT}
+[ -f "$1" ] || { echo "not a regular file" >&2; exit ${LOG_NOT_A_FILE_EXIT}; }
+set -- "$1" "$2" "$3" $(stat -L -c '%s %b' -- "$1" 2>/dev/null)
+if [ "\${4:-0}" -le "$3" ] || [ "$(( \${5:-0} * 512 ))" -ge "$4" ]; then exec tail -n "$2" -- "$1"; fi
+exec 4>&1
+r=$({ { tail -c "$3" -- "$1"; echo "$?" >&3; } | tail -n "$2" >&4; } 3>&1) || exit 1
+[ "$r" = 0 ] || exit 1
+exit ${LOG_WINDOW_EXIT}`;
+
+/** As tailArgv, one line more than asked for included. */
+export function appTailArgv(path: string, n: number): string[] {
+  return ['sh', '-c', APP_TAIL, 'pt-logs', path, String(n + 1), String(LOG_WINDOW_BYTES)];
+}
+
+export interface AppLogEnd {
+  /** At most the lines asked for, as printed. */
+  text: string;
+  /** The log has more than this: earlier lines, or bytes past the window. */
+  truncated: boolean;
+}
+
+/** What appTailArgv's command answered; null = there is no log. Throws, with why, when it could not be read. */
+export function appLogEnd(r: { exit_code?: number; stdout?: string; stderr?: string; error?: string }, n: number): AppLogEnd | null {
+  if (r.exit_code === LOG_MISSING_EXIT) return null;
+  const window = r.exit_code === LOG_WINDOW_EXIT;
+  if (r.error || (!window && (r.exit_code ?? 0) !== 0)) {
+    throw new Error(`could not read ${APP_LOG} in the guest (exit ${r.exit_code ?? '?'}): ${(r.stderr || r.error || '').trim().slice(0, 300)}`);
+  }
+  const text = r.stdout ?? '';
+  const lines = text.split('\n');
+  const count = lines.length - (lines.at(-1) === '' ? 1 : 0);
+  if (count > n) return { text: lines.slice(count - n).join('\n'), truncated: true };
+  if (!window) return { text, truncated: false };
+  // Fewer lines than asked for: the first is from where the window starts, which can be the middle of one. When it is
+  // the only one its end is kept, marked, from its first whole word on: half a secret is not found to be taken out.
+  return { text: count > 1 ? lines.slice(1).join('\n') : `…${text.replace(/^\S*\s/, '')}`, truncated: true };
 }
