@@ -42,10 +42,10 @@
       "name": "wait for an answer when the store takes 2.5 s for each question",
       "unit": "ms",
       "before": 6562,
-      "after": 4000,
+      "after": 4104,
       "n": 1,
       "where": "local",
-      "source": "bun test src/api/observe/logs.int.test.ts, the test of a store that is slow all along; before: this branch at 17f08dbea; after: the limit it now ends at, asserted within 1,000 ms"
+      "source": "bun test src/api/observe/logs.int.test.ts, the test of a store that is slow all along; before: this branch at 17f08dbea"
     }
   ],
   "tests": [
