@@ -78,7 +78,7 @@ describe('the store itself, with SQL that never mentions an org', () => {
   storeTest('the read login can change nothing, grant nothing and reach nowhere else', async () => {
     const tries = [
       `INSERT INTO app_logs (org_id) VALUES ('${A}')`, 'TRUNCATE TABLE app_logs', 'DROP TABLE app_logs', 'DROP ROW POLICY one_org ON app_logs', `ALTER TABLE app_logs DELETE WHERE 1`,
-      `CREATE ROW POLICY open ON app_logs USING 1 TO telemetry_reader`, 'GRANT telemetry_writer TO CURRENT_USER', 'SET ROLE telemetry_writer', `CREATE VIEW v AS SELECT * FROM app_logs`,
+      `CREATE ROW POLICY open ON app_logs USING 1 TO ${store.reader}`, `GRANT ${store.writer} TO CURRENT_USER`, `SET ROLE ${store.writer}`, `CREATE VIEW v AS SELECT * FROM app_logs`,
       `SELECT * FROM system.query_log`, `SELECT * FROM remote('127.0.0.1', currentDatabase(), 'app_logs')`, `SELECT * FROM url('http://127.0.0.1:1/', 'CSV', 'a String')`, `SELECT * FROM file('/etc/passwd', 'CSV', 'a String')`,
     ];
     for (const settings of [{ readonly: 1 }, {}] as Record<string, number>[]) for (const sql of tries) {
@@ -86,10 +86,19 @@ describe('the store itself, with SQL that never mentions an org', () => {
       expect([sql, code !== null && [164, 291, 497, 511, 512, 60].includes(code), code]).toEqual([sql, true, code]);
     }
   });
+  storeTest('two stores on one server: neither login reaches the other store', async () => {
+    const other = await testStore();
+    try {
+      for (const t of [...tables, 'schema_version']) for (const url of [store.readUrl, store.writeUrl]) {
+        const code = await refusal(statement(url, `SELECT count() FROM ${other.database}.${t}`, { settings: { SQL_org_id: A }, timeoutMs: 10_000 }));
+        expect([t, code]).toEqual([t, 497]);
+      }
+    } finally { await other.stop(); }
+  });
   storeTest('the write login reads no line, no request and no sample, and changes no table', async () => {
     const write = (sql: string) => statement(store.writeUrl, sql, { settings: { SQL_org_id: A }, timeoutMs: 10_000 });
     for (const t of ['app_logs', 'app_requests', 'app_vm_samples']) for (const sql of [`SELECT * FROM ${t}`, `SELECT count() FROM ${t}`, `SELECT org_id FROM ${t}`]) expect([sql, await refusal(write(sql))]).toEqual([sql, 497]);
-    for (const sql of ['TRUNCATE TABLE app_logs', 'DROP TABLE app_usage', 'ALTER TABLE app_logs DELETE WHERE 1', 'SET ROLE telemetry_reader']) expect([sql, [497, 512].includes((await refusal(write(sql)))!)]).toEqual([sql, true]);
+    for (const sql of ['TRUNCATE TABLE app_logs', 'DROP TABLE app_usage', 'ALTER TABLE app_logs DELETE WHERE 1', `SET ROLE ${store.reader}`]) expect([sql, [497, 512].includes((await refusal(write(sql)))!)]).toEqual([sql, true]);
   });
   storeTest('the same text asked for two orgs in turn never answers from the other', async () => {
     const sql = `SELECT line FROM app_logs WHERE line LIKE '%secret%'`;
@@ -128,11 +137,11 @@ describe('a store that does not keep orgs apart is read by nobody', () => {
     await on();
     await store.owner('DROP ROW POLICY one_org ON app_vm_samples');
     await off(/another's rows in app_vm_samples/);
-    await store.owner(`CREATE ROW POLICY one_org ON app_vm_samples USING org_id = getSetting('SQL_org_id') TO telemetry_reader`);
+    await store.owner(`CREATE ROW POLICY one_org ON app_vm_samples USING org_id = getSetting('SQL_org_id') TO ${store.reader}`);
     await on();
   });
   storeTest('a second policy opens a table', async () => {
-    await store.owner('CREATE ROW POLICY open ON app_logs USING 1 TO telemetry_reader');
+    await store.owner(`CREATE ROW POLICY open ON app_logs USING 1 TO ${store.reader}`);
     await off(/another's rows in app_logs/);
     await store.owner('DROP ROW POLICY open ON app_logs');
     await on();
@@ -140,20 +149,61 @@ describe('a store that does not keep orgs apart is read by nobody', () => {
   storeTest('a new table is readable and has no policy', async () => {
     await store.owner(`CREATE TABLE app_new (org_id String, app_id String, ts DateTime('UTC')) ENGINE = MergeTree PARTITION BY toDate(ts) ORDER BY org_id`);
     await store.owner(`INSERT INTO app_new VALUES ${TEST_ORGS.map((o) => `('${o}', '', '2100-01-01 00:00:00')`).join(',')}`);
-    await store.owner('GRANT SELECT ON app_new TO telemetry_reader');
+    await store.owner(`GRANT SELECT ON app_new TO ${store.reader}`);
     await off(/another's rows in app_new/);
     await store.owner('DROP TABLE app_new');
-    await store.owner('REVOKE SELECT ON app_new FROM telemetry_reader');
+    await store.owner(`REVOKE SELECT ON app_new FROM ${store.reader}`);
     await on();
   });
   storeTest('a policy that lets a request without an org through', async () => {
     await store.owner('DROP ROW POLICY one_org ON app_usage');
-    await store.owner(`CREATE ROW POLICY one_org ON app_usage USING org_id = getSettingOrDefault('SQL_org_id', '') TO telemetry_reader`);
-    // The other tables still refuse, and one refusal is enough for the union: this table alone is asked as well.
-    const alone = await read('SELECT count() FROM app_usage', null);
-    expect(alone).toBe('0');
+    await store.owner(`CREATE ROW POLICY one_org ON app_usage USING org_id = getSettingOrDefault('SQL_org_id', '') TO ${store.reader}`);
+    // The other tables still refuse, and one refusal is enough for the union: only this policy's text tells.
+    expect(await read('SELECT count() FROM app_usage', null)).toBe('0');
+    await off(/row policies of app_usage are not the one/);
     await store.owner('DROP ROW POLICY one_org ON app_usage');
-    await store.owner(`CREATE ROW POLICY one_org ON app_usage USING org_id = getSetting('SQL_org_id') TO telemetry_reader`);
+    await store.owner(`CREATE ROW POLICY one_org ON app_usage USING org_id = getSetting('SQL_org_id') TO ${store.reader}`);
+    await on();
+  });
+  storeTest('a policy that treats the test rows well and others not', async () => {
+    await store.owner(`ALTER ROW POLICY one_org ON app_logs USING org_id = getSetting('SQL_org_id') OR app_id != ''`);
+    expect(await read('SELECT uniqExact(org_id) FROM app_logs')).toBe('2');
+    await off(/row policies of app_logs are not the one/);
+    await store.owner(`ALTER ROW POLICY one_org ON app_logs USING org_id = getSetting('SQL_org_id')`);
+    await on();
+  });
+  storeTest('a policy on the whole database, or on the read login by name', async () => {
+    const login = new URL(store.readUrl).username;
+    for (const [where, to] of [[`${store.database}.*`, store.reader], ['app_logs', login], ['app_logs', 'ALL']]) {
+      await store.owner(`CREATE ROW POLICY more ON ${where} USING 0 TO ${to}`);
+      // It shows nobody anything, so only its being there tells.
+      await off(/row policies of (app_logs|app_logs, .*app_usage.*) are not the one/);
+      await store.owner(`DROP ROW POLICY more ON ${where}`);
+      await on();
+    }
+  });
+  storeTest('the self-test fails with an error of the store: an earlier proof is no answer to it', async () => {
+    await store.owner(`CREATE VIEW app_view AS SELECT app_id FROM app_logs`);
+    await store.owner(`GRANT SELECT ON app_view TO ${store.reader}`);
+    await off(/refused a statement .*code 47/);
+    await store.owner(`REVOKE SELECT ON app_view FROM ${store.reader}`);
+    await store.owner('DROP VIEW app_view');
+    await on();
+  });
+  storeTest('a policy that goes after the proof: the next answer is not given out, and the one after not asked for', async () => {
+    await on();
+    const ask = () => query(A, 'app_usage', { app: 'app_1', since: new Date(Date.now() - 3600_000), until: new Date(Date.now() + 60_000) });
+    expect(await ask()).toHaveLength(1);
+    // Of a table this question does not read: its answer is as good as before.
+    await store.owner('DROP ROW POLICY one_org ON app_logs');
+    expect(await ask()).toHaveLength(1);
+    await store.owner(`CREATE ROW POLICY one_org ON app_logs USING org_id = getSetting('SQL_org_id') TO ${store.reader}`);
+    await store.owner('DROP ROW POLICY one_org ON app_usage');
+    expect(telemetryStatus().ready).toBe(true);
+    await expect(ask()).rejects.toThrow(TelemetryUnavailable);
+    await proveStore();
+    expect(telemetryStatus()).toMatchObject({ ready: false, reason: expect.stringMatching(/another's rows in app_usage/) });
+    await store.owner(`CREATE ROW POLICY one_org ON app_usage USING org_id = getSetting('SQL_org_id') TO ${store.reader}`);
     await on();
   });
   storeTest('the read URL names the owner', async () => {
