@@ -2,7 +2,7 @@
 // Postgres (apps/testRig.ts), deployed, moved to a new release, asleep and
 // static. With a store to test against (testStore.ts) they go through it too.
 // Run: bun test src/telemetry/requests.int.test.ts
-import { afterAll, beforeAll, beforeEach, expect, mock, setDefaultTimeout } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect, mock, setDefaultTimeout, setSystemTime } from 'bun:test';
 import { ulid } from 'ulid';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 
@@ -11,7 +11,7 @@ const realStore = { ...(await import('./store')) };
 mock.module('./store', () => ({ ...realStore, telemetryOn: () => true }));
 mock.module('./client', () => ({ markLost: () => true, offer: (kind: string, rows: any[]) => { if (kind === 'requests') offered.push(...rows); return rows.length; } }));
 const { haveStore, storeTest, testStore } = await import('./testStore');
-const { Rig } = await import('../apps/testRig');
+const { openAppSocket, Rig, serveAppSockets } = await import('../apps/testRig');
 const { flushRequestCounts } = await import('./requests');
 const { memoryStorage } = await import('../apps/siteStorage.fixture');
 const { __setSiteStorageForTests } = await import('../apps/siteStore');
@@ -85,6 +85,32 @@ dbTest('a visit that wakes the app is a wake, and the next one is not', async ()
   await rig.call('DELETE', `/${a.id}`);
 });
 
+dbTest('WebSockets: opened and refused, their messages both ways, and how many are open', async () => {
+  const a = await rig.create('web:1', 'v1');
+  const { sandbox_id: vm } = await rig.ended(a.d);
+  await rig.settled(a.id); // it is live a moment before its route is forgotten, which closes a socket that is just opening
+  await counted();
+  const srv = await serveAppSockets();
+  try {
+    const [one, two] = [await openAppSocket(srv.port!, a.slug), await openAppSocket(srv.port!, a.slug)];
+    await one.echo('hello'); await one.echo('grüß'); await two.echo('x');
+    const of = { app_id: a.id, sandbox_id: vm, release: 1, kind: 'websocket' };
+    expect(await counted()).toMatchObject([{ ...of, answered_by: 'app', status: 101, requests: 2, messages: 6, bytes_in: 12, bytes_out: 12, sockets_open: 2 }]);
+    expect(await counted()).toMatchObject([{ ...of, status: 101, requests: 0, messages: 0, sockets_open: 2 }]);
+    // Its owner turns its visitors away: open ones are closed, and one turned away is no visit.
+    await rig.call('PATCH', `/${a.id}`, { access_mode: 'token', access_secret: ['made', 'up', 'for', 'this', 'test'].join('-') });
+    await rig.until('both to close', async () => one.closed && two.closed);
+    await expect(openAppSocket(srv.port!, a.slug)).rejects.toThrow();
+    expect(await counted()).toMatchObject([{ ...of, status: 101, requests: 0, sockets_open: 0 }]);
+    await rig.call('PATCH', `/${a.id}`, { access_mode: 'public' });
+    rig.answers.set('v1', { down: true });
+    await expect(openAppSocket(srv.port!, a.slug)).rejects.toThrow();
+    rig.answers.clear();
+    expect(await counted()).toMatchObject([{ ...of, answered_by: 'platform', status: 502, requests: 1 }]);
+  } finally { await srv.stop(true); }
+  await rig.call('DELETE', `/${a.id}`);
+});
+
 dbTest('a static site has no VM, and its bytes are those its answers say they have', async () => {
   const key = uploadKey(rig.org, ulid());
   mem.objects.set(key, tarball(files({ 'index.html': 'hello' })));
@@ -131,4 +157,51 @@ storeTest('the rows add up in the store: visits, bytes, and latency within a ten
     const p95 = bucketMs(buckets.find((_, i) => (seen += Number(counts[i])) >= 190)!);
     expect(Math.abs(p95 - 95) / 95).toBeLessThan(0.1);
   } finally { await store.stop(); }
+});
+
+storeTest('open WebSockets in the store: the last each process said of a VM, for 30 seconds from when it was so', async () => {
+  if (!DB_READY || !haveStore) return;
+  const store = await testStore();
+  try {
+    const { Visit } = await import('./requests');
+    const zero = Math.floor(Date.now() / 1000) * 1000 - 120_000;
+    /** The rows of a process that has these open at `s` seconds. */
+    const saysAt = async (s: number, writer: string, flush: number, vms: string[]) => {
+      const held = vms.map((sbxId) => {
+        const v = new Visit(true);
+        v.to = { orgId: 'org_a', sbxId, state: 'running', autoResume: false, release: 3, appAccess: { appId: 'app_a' } };
+        v.opened();
+        return v;
+      });
+      setSystemTime(new Date(zero + s * 1000));
+      const rows = (await counted()).map((r, row) => ({ ...r, writer, flush, row }));
+      setSystemTime();
+      for (const v of held) v.sent();
+      await counted();
+      return rows;
+    };
+    const openAt = async (s: number) => {
+      const at = `toDateTime(${zero / 1000 + s}, 'UTC')`;
+      const [now] = await store.rows(`SELECT toUInt32(sum(n)) AS open FROM (
+        SELECT argMax(sockets_open, flush) AS n FROM app_requests FINAL
+        WHERE org_id = 'org_a' AND app_id = 'app_a' AND kind = 'websocket' AND status = 101
+          AND minute >= ${at} - INTERVAL 2 MINUTE AND open_at >= ${at} - INTERVAL 30 SECOND AND open_at <= ${at}
+        GROUP BY writer, sandbox_id, release)`);
+      return now.open;
+    };
+    await counted();
+    // One process, at 0 s, and then no more word of it.
+    const gone = await saysAt(0, 'gone', 1, ['sbx_1', 'sbx_1', 'sbx_2']);
+    // The one that takes its place: the second thing it says arrives before the first.
+    const [first, second] = [await saysAt(20, 'new', 1, ['sbx_1']), await saysAt(35, 'new', 2, ['sbx_1', 'sbx_2', 'sbx_2'])];
+    await store.insert('requests', gone);
+    expect([await openAt(0), await openAt(30), await openAt(31)]).toEqual([3, 3, 0]);
+    await store.insert('requests', second);
+    await store.insert('requests', first);
+    expect([await openAt(19), await openAt(20), await openAt(30), await openAt(31)]).toEqual([3, 4, 4, 1]);
+    expect([await openAt(35), await openAt(65), await openAt(66)]).toEqual([3, 3, 0]);
+    // What waited on a disk for a minute and arrives now is as old as when it was said.
+    await store.insert('requests', await saysAt(10, 'late', 1, ['sbx_1']));
+    expect([await openAt(40), await openAt(41), await openAt(66)]).toEqual([4, 3, 0]);
+  } finally { setSystemTime(); await store.stop(); }
 });

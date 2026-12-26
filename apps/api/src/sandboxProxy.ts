@@ -1046,6 +1046,8 @@ export type SandboxProxyWSData = {
    * header does.
    */
   plumbing?: boolean;
+  /** App hosts, when there is a store for it: this connection, as a visit (telemetry/requests.ts). */
+  visit?: Visit;
 };
 
 const SANDBOX_PROXY_PENDING_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -1177,10 +1179,17 @@ export async function signedPreviewGrant(req: Request): Promise<{ sbxId: string;
 
 /** `early`: this request's revocation read, started before its route was read (previewRevocation.ts
  *  startRevocationRead); judged at its usual place, after the route. */
-export async function resolveSandboxWebSocketUpgrade(req: Request, early?: EarlyRevocation): Promise<
-  | { kind: 'response'; response: Response }
-  | { kind: 'upgrade'; data: SandboxProxyWSData }
-> {
+export function resolveSandboxWebSocketUpgrade(req: Request, early?: EarlyRevocation): Promise<UpgradeVerdict> {
+  if (!telemetryOn()) return resolveUpgrade(req, early);
+  const visit = new Visit(true);
+  return resolveUpgrade(req, early, visit).then((r) => {
+    if (r.kind === 'response') visit.answered(r.response.status);
+    else if (visit.to?.appAccess) r.data.visit = visit;
+    return r;
+  });
+}
+type UpgradeVerdict = { kind: 'response'; response: Response } | { kind: 'upgrade'; data: SandboxProxyWSData };
+async function resolveUpgrade(req: Request, early?: EarlyRevocation, visit?: Visit): Promise<UpgradeVerdict> {
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
   // App-slug host (<slug>.apps.<domain>) or a custom domain resolves to the
@@ -1201,6 +1210,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
   // An app's own gate, before anything counts this as activity or reaches its host.
   const access = await checkAppAccess(req, route.appAccess, url);
+  if (visit) visit.to = access.kind === 'respond' || route.stopped ? undefined : route;
   if (access.kind === 'respond') return { kind: 'response', response: access.response };
   if (route.stopped)   return { kind: 'response', response: notFound('app-stopped', 503, 'This app is stopped.') };
   if (route.staticSite) return { kind: 'response', response: notFound('static-site-no-websocket', 400, 'This app serves static files only.') };
@@ -1305,6 +1315,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
     release = acquireProxyWebSocket(route.sbxId, previewClientKey(req.headers));
   } catch (e) {
     if (!(e instanceof ProxyAdmissionRefused)) throw e;
+    if (visit) visit.to = undefined;
     const r = notFound('proxy-websockets-overloaded', 503);
     r.headers.set('retry-after', String(e.retryAfterS));
     return { kind: 'response', response: r };
@@ -1679,15 +1690,18 @@ export async function prepareSandboxProxyUpstream(data: SandboxProxyWSData, sign
     // The client's next try goes to another VM of the app. (A 502 here is also how the edge tells of an app that refused
     // the socket, so it stays one, and says nothing of the VM.)
     if (data.appId !== undefined && (status === undefined || status === 404 || status === 503)) shun(data.sbxId);
-    if (data.appId !== undefined && status === 404) return { ok: false, response: appVmGone('edge-refused-upgrade') };
-    return { ok: false, response: notFound(relay ? 'edge-refused-upgrade' : 'upstream-websocket-unavailable', relay ? status : 502) };
+    const response = data.appId !== undefined && status === 404 ? appVmGone('edge-refused-upgrade')
+      : notFound(relay ? 'edge-refused-upgrade' : 'upstream-websocket-unavailable', relay ? status : 502);
+    data.visit?.answered(signal?.aborted ? 499 : response.status);
+    return { ok: false, response };
   }
 }
 
-/** The browser's upgrade failed after the edge leg was prepared: close it, count nothing. */
-export function abandonSandboxProxyUpstream(data: SandboxProxyWSData): void {
+/** The browser's upgrade failed after the edge leg was prepared, and is answered 500 (server.ts): close it, meter nothing. */
+export function abandonSandboxProxyUpstream(data: SandboxProxyWSData, signal?: AbortSignal): void {
   data.meterFinish?.(false);
   data.meterFinish = undefined;
+  data.visit?.answered(signal?.aborted ? 499 : 500);
   try { data.prepared?.close(1011, 'client upgrade failed'); } catch {}
   data.prepared = undefined;
 }
@@ -1711,7 +1725,8 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     // as on Cloudflare. A rejected upgrade never opens and is never counted.
     data.meterFinish?.(true);
     data.meterFinish = undefined;
-    data.prepared.attach((data.wrapClient?.(ws) ?? ws) as any);
+    data.visit?.opened();
+    data.prepared.attach(clientOf(ws) as any);
     return;
   }
   // Reserve before the edge is dialled. A refused reservation is an explicit
@@ -1742,8 +1757,9 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
   }
   prepareGuestWebSocket(target, edgeLegLimits(), edgeLegOpts(data)).then((prepared) => {
     if (data.clientClosed) {
-      // The client left while the edge was accepting: never counted.
+      // The client left while the edge was accepting: never metered.
       finish(false);
+      data.visit?.answered(499);
       prepared.close(data.clientClosed.code, data.clientClosed.reason);
       return;
     }
@@ -1751,7 +1767,8 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     // as on Cloudflare. A rejected upgrade never opens and is never counted.
     finish(true);
     data.prepared = prepared;
-    prepared.attach((data.wrapClient?.(ws) ?? ws) as any);
+    data.visit?.opened();
+    prepared.attach(clientOf(ws) as any);
     for (const msg of data.pendingFromClient) {
       try { data.upstream?.send(msg as any); } catch {}
     }
@@ -1759,12 +1776,30 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     data.pendingBytes = 0;
   }, (e: any) => {
     finish(false);
+    data.visit?.answered(data.clientClosed ? 499 : 502);
     noteWsLegFailure(data, e);
     data.pendingFromClient = [];
     data.pendingBytes = 0;
     console.log(`[sbx-proxy-ws] ${data.sbxId}: edge refused the upgrade: ${e?.message ?? e}`);
     if (!data.clientClosed) try { ws.close(1011, 'upstream error'); } catch {}
   });
+}
+
+/** What the edge leg delivers the guest's messages to: the browser's socket, by way of whoever reads or counts them. */
+function clientOf(ws: ProxySocket): unknown {
+  const to = (ws.data.wrapClient?.(ws) ?? ws) as Pick<ProxySocket, 'send' | 'close'>, { visit } = ws.data;
+  if (!visit) return to;
+  return {
+    data: ws.data,
+    send(m: string | Uint8Array) {
+      const sent = to.send(m);
+      if (sent !== 0) { visit.messages++; visit.bytesOut += wsMessageBytes(m); } // 0: dropped; -1: it waits, and goes
+      return sent;
+    },
+    close: (code?: number, reason?: string) => to.close(code, reason),
+    // A guest held back for a slow browser is let go on by this (guestWebSocket.ts drain).
+    getBufferedAmount: () => ws.getBufferedAmount(),
+  };
 }
 
 /** The browser drained its send buffer: resume reading the edge leg (Bun.serve websocket.drain). */
@@ -1815,6 +1850,8 @@ export function forwardSandboxProxyMessage(
   msg: string | Buffer | ArrayBuffer | Uint8Array,
 ): void {
   if (!ws.data.plumbing) touchActivity(ws.data.sbxId);
+  const { visit } = ws.data;
+  if (visit) { visit.messages++; visit.bytesIn += wsMessageBytes(msg); }
   const upstream = ws.data.upstream;
   if (upstream && upstream.readyState === WebSocket.OPEN) {
     if (upstream.bufferedAmount > SANDBOX_PROXY_WS_MAX_UPSTREAM_BUFFERED_BYTES) {
@@ -1851,6 +1888,7 @@ export function forwardSandboxProxyMessage(
 
 export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>, code?: number, reason?: string): void {
   untrackProxySocket(ws);
+  ws.data.visit?.sent();
   ws.data.pendingFromClient = [];
   ws.data.pendingBytes = 0;
   ws.data.clientClosed ??= { code, reason };

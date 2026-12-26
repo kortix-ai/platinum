@@ -76,6 +76,58 @@ test('bytes that move after the answer are added when they do, in their own minu
   expect(requestCountsHeld().armed).toBe(false);
 });
 
+test('a WebSocket: one visit, its messages as they pass, and how many are open as long as any is', async () => {
+  const open = () => { const v = new Visit(true); v.to = to(); v.opened(); return v; };
+  const [a, b] = [open(), open()];
+  a.messages = 3; a.bytesIn = 30; b.messages = 1; b.bytesOut = 4;
+  expect((await flush()).rows).toMatchObject([{ kind: 'websocket', status: 101, answered_by: 'app', requests: 2, messages: 4, bytes_in: 30, bytes_out: 4, sockets_open: 2, latency_ms_sum: 0, bucket: [] }]);
+  expect((await flush()).rows).toMatchObject([{ requests: 0, messages: 0, sockets_open: 2 }]); // quiet, and still open
+  // Over a change of minute: every row of a flush says how many are open at that flush.
+  a.sent(); a.sent();
+  setSystemTime(new Date(day + 60_000));
+  expect((await flush()).rows).toMatchObject([{ minute: minute(), sockets_open: 1, open_at: minute(1) }, { minute: minute(1), sockets_open: 1, open_at: minute(1) }]);
+  b.sent();
+  expect((await flush()).rows).toMatchObject([{ requests: 0, sockets_open: 0 }]);
+  expect((await flush()).rows).toEqual([]);
+  expect(requestCountsHeld()).toMatchObject({ open: 0, armed: false });
+});
+
+test('a WebSocket opened when its app has no room is said to be missing, and is there as soon as there is room', async () => {
+  for (let status = 0; status < COUNTERS_MAX.app; status++) visit(status);
+  const v = new Visit(true);
+  v.to = to({ sbxId: 'sbx_2' }); v.opened();
+  v.messages = 5; v.bytesIn = 50;
+  const full = await flush();
+  expect(full.rows.some((r) => r.kind === 'websocket')).toBe(false);
+  expect(full.usage).toMatchObject([{ app_id: 'app_a', reason: 'series', rows: 1 }]);
+  v.messages += 2; v.bytesIn += 20;
+  const at = { kind: 'websocket', sandbox_id: 'sbx_2', status: 101, requests: 0 };
+  expect((await flush()).rows).toMatchObject([{ ...at, messages: 2, bytes_in: 20, sockets_open: 1 }]);
+  expect((await flush()).rows).toMatchObject([{ ...at, messages: 0, sockets_open: 1 }]);
+  v.sent();
+  expect((await flush()).rows).toMatchObject([{ ...at, sockets_open: 0 }]);
+  expect(requestCountsHeld()).toMatchObject({ open: 0, armed: false });
+});
+
+test('sockets that open and close while a flush runs are in its count or out of it, and the next one is exact', async () => {
+  const open = () => { const v = new Visit(true); v.to = to(); v.opened(); return v; };
+  const held = Array.from({ length: 1000 }, open);
+  const running = flush();
+  for (let i = 0; i < 4; i++) { await new Promise((r) => setImmediate(r)); held.pop()!.sent(); held.push(open(), open()); }
+  await running;
+  expect((await flush()).rows).toMatchObject([{ sockets_open: 1004 }]);
+  for (const v of held) v.sent();
+  expect((await flush()).rows).toMatchObject([{ sockets_open: 0 }]);
+});
+
+test('a WebSocket that did not open is one visit, and none is open', async () => {
+  const v = new Visit(true);
+  v.to = to({ autoResume: true, state: 'stopped' });
+  v.answered(502);
+  expect((await flush()).rows).toMatchObject([{ kind: 'websocket', status: 502, answered_by: 'platform', requests: 1 }]);
+  expect((await flush()).rows).toEqual([]);
+});
+
 test('a visitor who left has no latency', async () => {
   visit(499, {}, false);
   expect((await flush()).rows).toMatchObject([{ status: 499, requests: 1, latency_ms_sum: 0, bucket: [] }]);
@@ -233,6 +285,6 @@ test('a row is never longer than it is charged for', async () => {
   v.to = to({ orgId: `org_${'a'.repeat(26)}`, sbxId: `sbx_${'b'.repeat(26)}`, release: 999_999, appAccess: { appId: `app_${'c'.repeat(26)}` } });
   v.bytesIn = v.bytesOut = Number.MAX_SAFE_INTEGER;
   v.answered(503);
-  const row = { ...(await flush()).rows[0], kind: 'websocket', requests: 4e9, messages: 4e9, sockets_open: 4e9, latency_ms_sum: Number.MAX_SAFE_INTEGER, writer: 'w'.repeat(26), flush: 4e9, row: 20_000, bucket: [], bucket_count: [] };
-  expect(JSON.stringify(row).length).toBeLessThan(520);
+  const row = { ...(await flush()).rows[0], kind: 'websocket', requests: 4e9, messages: 4e9, sockets_open: 4e9, open_at: minute(), latency_ms_sum: Number.MAX_SAFE_INTEGER, writer: 'w'.repeat(26), flush: 4e9, row: 20_000, bucket: [], bucket_count: [] };
+  expect(JSON.stringify(row).length).toBeLessThan(560);
 });
