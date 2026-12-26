@@ -2555,7 +2555,12 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       const fb = await headRefFor(updated, ex);
       if (fb) {
         vm.reopen = true;
-        vm.fallback = volMountPayload({ ...updated, generation: updated.generation + 1, baseCommitId: fb.base }, fb.ref, volV, mode, format, vinfo?.durability, vinfo?.fork);
+        // vold opens it when this host no longer has the generation. That says
+        // nothing of whether its last fsyncs reached a commit, so it replays
+        // them like any start on a new generation.
+        const next = { ...updated, generation: updated.generation + 1, baseCommitId: fb.base };
+        vm.fallback = withReplay(volMountPayload(next, fb.ref, volV, mode, format, vinfo?.durability, vinfo?.fork), next,
+          vinfo?.head?.id === fb.base ? vinfo.head : await commitById(fb.base, ex));
       }
       out.push(vm); privateDisks++;
       continue;

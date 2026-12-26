@@ -71,6 +71,22 @@ dbTest("a start's boot of an fsync volume's exclusive mount replays the generati
   expect(vm.replay).toEqual({ mountId, generation: 4, floor: 1 });
 });
 
+// A memory resume on the host that still held the last session's writes: it
+// reopens that generation, or, when the host no longer has it, opens the next.
+dbTest('the fallback of a reopened generation replays it, on an fsync volume only', async () => {
+  const { volMountsForCommand } = await import('./mounts');
+  const { db } = await import('../db/client');
+  for (const durability of ['fsync', 'async'] as const) {
+    const { sandboxId, mountId } = await exclusiveMount(durability, 5);
+    await pg`UPDATE volume_mounts SET state = 'unflushed' WHERE id = ${mountId}`;
+    const boot = await db.transaction((tx: any) => volMountsForCommand(tx, sandboxId, hostId, 'sandbox.start', true));
+    const vm = (boot.volMounts as Array<import('./mounts').VolMount>).find((m) => m.mountId === mountId)!;
+    expect([vm.reopen, vm.generation, vm.replay]).toEqual([true, 5, undefined]);
+    expect(vm.fallback!.generation).toBe(6);
+    expect(vm.fallback!.replay).toEqual(durability === 'fsync' ? { mountId, generation: 5, floor: 1 } : undefined);
+  }
+});
+
 dbTest('the boot of an async volume, or of a first generation, carries no replay', async () => {
   const a = await exclusiveMount('async', 5);
   expect((await bootPayload(a.sandboxId, a.mountId)).replay).toBeUndefined();
