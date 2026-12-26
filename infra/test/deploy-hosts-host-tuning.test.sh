@@ -261,15 +261,16 @@ awk '$0 == "# <<< host tuning" { print "PT_S3_SECRET_KEY=rotated-secret-value" }
 cp "$ENVF" "$T/hand.env"
 if apply "$H" > "$T/out" 2> "$T/err"; then fail "a block holding PT_S3_SECRET_KEY was rewritten (the key would be deleted)"; fi
 cmp -s "$ENVF" "$T/hand.env" || fail "a block holding a foreign key was touched"
-grep -q 'holds PT_S3_SECRET_KEY' "$T/err" || fail "the refusal does not name the key: $(cat "$T/err")"
+grep -q 'line 3 of the host-tuning block' "$T/err" || fail "the refusal does not say where: $(cat "$T/err")"
 ! grep -q 'rotated-secret-value' "$T/out" "$T/err" || fail "a credential's value reached the roll log"
-for line in '  PT_S3_ACCESS_KEY=indented-secret-value' 'export PT_FOO=indented-secret-value' 'pt_lower=indented-secret-value' '# host not-an-address'; do
+for line in '  PT_S3_ACCESS_KEY=indented-secret-value' 'export PT_FOO=indented-secret-value' 'pt_lower=indented-secret-value' '# host not-an-address' \
+            'INDENTED_SECRET_VALUE==' '# and in PT_GUEST_CMDLINE_EXTRA: initcall_blacklist=jent_mod_init'; do
   reset_host; tsv "$H PT_CH_ZERO_PUNCH 1"; apply "$H" >/dev/null
   L="$line" awk '$0 == "# <<< host tuning" { print ENVIRON["L"] } { print }' "$ENVF" > "$T/x" && cat "$T/x" > "$ENVF"
   cp "$ENVF" "$T/hand.env"
   if apply "$H" > "$T/out" 2> "$T/err"; then fail "a block holding '$line' was rewritten (the line would be lost)"; fi
   cmp -s "$ENVF" "$T/hand.env" || fail "a block holding '$line' was touched"
-  ! grep -q 'indented-secret-value' "$T/out" "$T/err" || fail "a foreign block line reached the roll log"
+  ! grep -qi 'indented.secret.value\|jent_mod_init' "$T/out" "$T/err" || fail "a foreign block line reached the roll log"
 done
 pass "a managed block holding a foreign key or line is refused untouched, and its value is never printed"
 
