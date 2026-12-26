@@ -15,6 +15,9 @@ const any = { q: '', vm: '', release: 0, trace: '', levels: [] };
 const ASK: Record<string, Record<string, Param>> = {
   app_usage: range,
   logs_before: { app: range.app, from: range.since, at: range.until, at_vm: '', at_boot: '', at_pos: '0', at_event: '', limit: 10, ...any },
+  logs_after: {
+    ...range, after: range.since, after_ts: range.since, after_vm: '', after_boot: '', after_pos: '0', after_event: '', seen: [], older_at: new Date(0), older_ms: new Date(0), limit: 10, ...any,
+  },
   logs_first: { app: range.app, from: range.since, until: range.until, pos_min: '0', pos_max: '9', ids: [] },
   logs_capped: range,
 };
