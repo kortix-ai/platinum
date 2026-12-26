@@ -70,12 +70,10 @@ Then set `DNS_API_TOKEN` in `.env`. In the `Caddyfile` preview block, replace `o
 On a private network, preview URLs can use plain HTTP and `nip.io`. Preview tokens then travel in clear text.
 
 ```bash
-# in /opt/platinum/infra/compose/.env
-PT_SBX_DOMAIN=10.0.0.5.nip.io
-PT_SBX_PUBLIC_PORT=80
+# on the control plane, in /opt/platinum/infra/compose
+./setup.sh --sbx-domain http://10.0.0.5.nip.io
+docker compose up -d
 ```
-
-Then uncomment the plain-HTTP preview block at the end of the `Caddyfile`, and run `docker compose up -d`.
 
 ## Keep the proxy settings
 

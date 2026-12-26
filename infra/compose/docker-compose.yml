@@ -119,6 +119,7 @@ services:
       # (.invalid never resolves; console.localhost is plain HTTP on loopback names),
       # so the Caddyfile needs no editing to turn them on or off.
       PT_SBX_DOMAIN: ${PT_SBX_DOMAIN:-sbx.invalid}
+      PT_SBX_HTTP_SITE: ${PT_SBX_HTTP_SITE:-http://sbx-http.invalid}
       PT_CONSOLE_SITE: ${PT_CONSOLE_DOMAIN:-http://console.localhost}
       # Public name for the bundled store (the optional block at the end of the Caddyfile).
       PT_S3_PUBLIC_DOMAIN: ${PT_S3_PUBLIC_DOMAIN:-}
