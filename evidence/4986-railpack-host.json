@@ -114,9 +114,16 @@
   ],
   "tests": [
     {
-      "id": "verify/giga/checks_apps_railpack.py::apps.railpack_enrolled",
+      "id": "verify/giga/checks_apps_railpack.py::apps.railpack_builds",
       "kind": "giga",
-      "command": "cd verify/giga && GIGA_RAILPACK_REF=feat/apps-railpack-host python3 giga.py run --target lab --check apps.railpack_enrolled",
+      "command": "cd verify/giga && python3 giga.py run --target lane --check apps.railpack_builds",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_apps_railpack.py::apps.railpack_languages",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target lane --check apps.railpack_languages",
       "result": "pass",
       "fails_without_change": false
     },
@@ -191,6 +198,13 @@
       "result": "pass",
       "detail": "apps.railpack_enrolled passed over HTTP with this agent and the control plane of e51c499b9: Node, Flask and Node went live and answered, and 1 deploy cancelled in the build left Flask serving. TestRailpackE2E in the same KVM lab VM: 9 of 10 subtests passed in one run; in the tenth, 9 of 10 apps built and Next.js ran out of space on the VM RAM disk, then built in a second run with space freed.",
       "source": "the commands in tests[]"
+    },
+    {
+      "kind": "giga",
+      "commit": "90c53364a801c0b917ab05987ec3482b07ac5b03",
+      "result": "pass",
+      "detail": "#4987 replaced apps.railpack_enrolled, so tests[] names the checks that took over what it proved: apps.railpack_builds (Node, a deploy cancelled in the build, what serves goes on) passed in 134.9 s, and apps.railpack_languages (Flask, FastAPI, Go, Maven) in 312.9 s, on the load lane's 2 hosts.",
+      "source": "load lane runs 20261226T173154-be9ff2 and 20261226T183416-bdf359"
     }
   ],
   "not_measured": [
