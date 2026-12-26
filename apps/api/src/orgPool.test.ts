@@ -38,14 +38,14 @@ test('the 2026-11-02 region: an ultra org (2 TB pool) is held to 40% of 5 hosts'
 });
 
 test('never below one host; in a one-host region the ceiling is the whole region, so it does not bind', () => {
-  const one = { cpu: 240, ramMb: 502193, diskGb: 3500, maxHost: { cpu: 240, ramMb: 502193, diskGb: 3500 }, hosts: 1 };
+  const one = { cpu: 240, ramMb: 502193, diskGb: 3500, gpus: 0, maxHost: { cpu: 240, ramMb: 502193, diskGb: 3500, gpus: 0 }, hosts: 1 };
   expect(shareCeiling(one, 'ramMb', 40)).toBeNull();
-  const two = { cpu: 480, ramMb: 1004386, diskGb: 7000, maxHost: { cpu: 240, ramMb: 502193, diskGb: 3500 }, hosts: 2 };
+  const two = { cpu: 480, ramMb: 1004386, diskGb: 7000, gpus: 0, maxHost: { cpu: 240, ramMb: 502193, diskGb: 3500, gpus: 0 }, hosts: 2 };
   expect(shareCeiling(two, 'ramMb', 40)).toBe(502193);
 });
 
 test('a configured pool below the ceiling is enforced as written', () => {
-  const supply = { cpu: 1200, ramMb: 2510965, diskGb: 17500, maxHost: { cpu: 240, ramMb: 502193, diskGb: 3500 }, hosts: 5 };
+  const supply = { cpu: 1200, ramMb: 2510965, diskGb: 17500, gpus: 0, maxHost: { cpu: 240, ramMb: 502193, diskGb: 3500, gpus: 0 }, hosts: 5 };
   cfgRows = [{ key: 'limits.org_overrides', value: { [ORG]: { tier: 'pro' } } }];
   return loadConfig().then(() => {
     const p = effectiveOrgPool(ORG, supply);
@@ -93,5 +93,20 @@ test('a GPU host supplies its raw RAM only, whatever the ratio', async () => {
   const supply = await regionSupply();
   expect(supply!.ramMb).toBe(Math.floor(386303 * 1.3) + 1_031_000);
   expect(supply!.maxHost.ramMb).toBe(1_031_000);
+  resetRegionSupplyCache();
+});
+
+test('GPUs: the share of the region binds only where several hosts have some', async () => {
+  cfgRows = [{ key: 'limits.org_overrides', value: { [ORG]: { tier: 'ultra' } } }];
+  await loadConfig();
+  const cap = async (...gpuHosts: number[]) => {
+    hostRows = [host(), ...gpuHosts.map((gpu_total) => ({ ...host(), gpu_total }))];
+    resetRegionSupplyCache();
+    return effectiveOrgPool(ORG, await regionSupply()).maxTotalGpus;
+  };
+  expect(await cap()).toBe(32);           // none: the host check answers, not a cap of 0
+  expect(await cap(8)).toBe(32);          // one host: nothing to share
+  expect(await cap(8, 8)).toBe(8);        // 40% of 16, never under one host
+  expect(await cap(8, 8, 8, 8)).toBe(12); // 40% of 32
   resetRegionSupplyCache();
 });

@@ -190,7 +190,7 @@ function validateEligibilityStartedAt(v: unknown): string | null {
 // not an exhaustive schema: see the note on unknown fields below.
 const TIER_NUMERIC_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
-  'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb',
+  'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxTotalGpus',
   'maxRetentionDays', 'auditMaxRows', 'auditMaxAgeDays',
   // Without this, validateTiers/validateOrgOverrides accept a string or a
   // boolean here, and orgTemplateSizeCapMb's Number() coercion turns `true`
@@ -327,7 +327,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // Browser saved logins, off unless granted (credentialsEnabled).
   'credentials',
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
-  'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
+  'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxTotalGpus', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
   // Live runner VMs one org may have at once (orgMaxRunners).
   'maxRunners',
@@ -1919,7 +1919,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // its configured pool and this share of the region's placeable supply (ready
   // hosts x allocation ratios), and never less than one host. Applies to every
   // org, internal ones included, on every path that allocates compute.
-  'limits.org_max_fleet_share_pct': { type: 'number', default: 40, min: 1, max: 100, category: 'limits', description: 'Max share (%) of a region\'s placeable CPU, RAM and disk that ONE org may hold allocated, whatever its tier or override says; never less than one host. Every org, internal ones included, on create, start, resume, resize, clone and fork. The org caps out with 429 pool_exceeded instead of starving the region. Read live.' },
+  'limits.org_max_fleet_share_pct': { type: 'number', default: 40, min: 1, max: 100, category: 'limits', description: 'Max share (%) of a region\'s placeable CPU, RAM, disk and GPUs that ONE org may hold allocated, whatever its tier or override says; never less than one host. Every org, internal ones included, on create, start, resume, resize, clone and fork. The org caps out with 429 pool_exceeded instead of starving the region. Read live.' },
   // PERF lever for create pickup. The create tx takes pg_advisory_xact_lock
   // on sbx-spawn:<org>:<region> (api/sandboxes.ts), which SERIALIZES same-org
   // same-region creates — the measured source of create-pickup p90 for one
@@ -1995,23 +1995,23 @@ export const REGISTRY: Record<string, CfgDef> = {
   // for existing manual assignments and are NOT part of the auto-ladder — the
   // engine never touches an org sitting on a non-ladder tier.
   'limits.tiers':             { type: 'json',   default: {
-    free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320 },
-    t1: { inflight: 15, templates: 20, maxCpu: 4, maxRamMb: 4096, maxDiskGb: 20, maxTotalCpu: 48, maxTotalRamMb: 98304, maxTotalDiskGb: 480 },
+    free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320, maxTotalGpus: 2 },
+    t1: { inflight: 15, templates: 20, maxCpu: 4, maxRamMb: 4096, maxDiskGb: 20, maxTotalCpu: 48, maxTotalRamMb: 98304, maxTotalDiskGb: 480, maxTotalGpus: 2 },
     // From t2 up each rung doubles the pool. t3..t5 hold what t2..t4 held before
     // 2026-12-10, so an org that moved up one rung with the new thresholds kept
     // its pool; t2 is the new 64 vCPU step between t1 and that.
-    t2: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 64, maxTotalRamMb: 131072, maxTotalDiskGb: 1000 },
-    t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 },
-    t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000 },
-    t5: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000 },
-    pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 },
+    t2: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 64, maxTotalRamMb: 131072, maxTotalDiskGb: 1000, maxTotalGpus: 4 },
+    t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000, maxTotalGpus: 8 },
+    t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000, maxTotalGpus: 8 },
+    t5: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000, maxTotalGpus: 16 },
+    pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000, maxTotalGpus: 4 },
     // Every tier has a FINITE aggregate pool. An org that needs more gets a
     // larger custom tier or explicit numbers, sized against the fleet on the
     // admin Capacity page — never "unlimited".
-    enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 16000 },
+    enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 16000, maxTotalGpus: 16 },
     // Manual top tier (never on the auto-ladder). Its volume bundle
     // (VOL_TIER_DEFAULTS.ultra) has no volume-count cap.
-    ultra: { inflight: 100, templates: 1000, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 1024, maxTotalRamMb: 2097152, maxTotalDiskGb: 32000 },
+    ultra: { inflight: 100, templates: 1000, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 1024, maxTotalRamMb: 2097152, maxTotalDiskGb: 32000, maxTotalGpus: 32 },
   }, validate: validateTiers, category: 'limits', description: 'Named resource tiers: per-sandbox and aggregate compute caps plus inflight/template/sandbox counts.' },
   'limits.org_overrides':     { type: 'json',   default: {},  validate: validateOrgOverrides, category: 'limits', description: 'EXPERIMENTAL Apps: apps grants access only with flags.apps_enabled also on (appsEnabled, api/apps.ts). GPU sandbox prototype uses its existing admin-only organization metadata.gpuEnabled grant instead; POST /internal/admin/orgs/:id/gpu-enabled, absent/false = off (gpu.ts). Managed PI keeps flags.agents_enabled and the agents grant. Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
   // Retention: how many days a STOPPED sandbox may sit on local host disk
@@ -2902,7 +2902,9 @@ export const RETENTION_CEILING_DAYS = 30;
 // Explicit numeric limit fields a manual override may carry. Their presence (or a
 // `tier`) marks an org as ADMIN-managed, so the auto-tier engine leaves it alone
 // and the manual entry wins in the resolvers. Orthogonal booleans (apps
-// dark-launch) are deliberately NOT here — they don't express tier intent.
+// dark-launch) are deliberately NOT here — they don't express tier intent. Nor
+// is maxTotalGpus: raising one org's GPUs must not take it off the tier it paid
+// for (orgPoolLimits reads the entry's number either way).
 const MANUAL_NUMERIC_KEYS = ['inflight','templates','maxCpu','maxRamMb','maxDiskGb','maxTotalCpu','maxTotalRamMb','maxTotalDiskGb','maxRetentionDays','auditMaxRows','auditMaxAgeDays'] as const;
 
 // Does a manual override entry express a TIER or an explicit LIMIT (vs only an
@@ -3107,16 +3109,21 @@ export function orgTemplateSizeCapMb(orgId: string): number {
 //   3. that tier's bundle in the code registry (so a stored legacy 0 on
 //      `enterprise` resolves to the registry's finite enterprise pool, not to
 //      the small global default),
-//   4. the global default (limits.org_max_total_*, min 1).
+//   4. the global default (limits.org_max_total_*, min 1; DEFAULT_ORG_MAX_TOTAL_GPUS).
 // A 0, a negative, an absent or a non-numeric value at any layer is skipped.
 // Writes refuse a 0 (unlimitedPoolWriteError); migration 0169 rewrote the 0s
 // stored before this rule. Prod 2026-11-02: three orgs resolved to 0 =
 // "unlimited", and one of them took 1.3 TB of the shared fleet.
-const POOL_FIELDS = ['maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb'] as const;
+// maxTotalGpus follows the same rule: a 0 is skipped, never "unlimited" and never
+// "none". An org gets no GPUs by its GPU access being off (gpu.ts), not by this.
+const POOL_FIELDS = ['maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxTotalGpus'] as const;
 type PoolField = typeof POOL_FIELDS[number];
-export type PoolLimits = { maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number };
+export type PoolLimits = Record<PoolField, number>;
 
-const POOL_DEFAULT_KEY: Record<PoolField, string> = {
+/** The GPUs an org may hold at once when neither its entry nor its tier names a number. */
+const DEFAULT_ORG_MAX_TOTAL_GPUS = 2;
+
+const POOL_DEFAULT_KEY: Record<Exclude<PoolField, 'maxTotalGpus'>, string> = {
   maxTotalCpu: K.ORG_MAX_TOTAL_CPU, maxTotalRamMb: K.ORG_MAX_TOTAL_RAM_MB, maxTotalDiskGb: K.ORG_MAX_TOTAL_DISK_GB,
 };
 
@@ -3136,6 +3143,7 @@ export function tierPoolCap(tier: unknown, field: PoolField): number {
     const fromRegistry = positive((REGISTRY[K.TIERS]?.default as Record<string, any> | undefined)?.[name]?.[field]);
     if (fromRegistry) return fromRegistry;
   }
+  if (field === 'maxTotalGpus') return DEFAULT_ORG_MAX_TOTAL_GPUS;
   return positive(cfgNumber(POOL_DEFAULT_KEY[field]))
     ?? positive(REGISTRY[POOL_DEFAULT_KEY[field]]?.default) ?? 1;
 }
@@ -3144,7 +3152,7 @@ export function orgPoolLimits(orgId: string): PoolLimits {
   let o: { tier?: string } & Partial<Record<PoolField, unknown>> = {};
   try { o = (resolveOrgEntry(orgId) as typeof o | undefined) ?? {}; } catch { o = {}; }
   const pick = (k: PoolField): number => positive(o[k]) ?? tierPoolCap(o.tier, k);
-  return { maxTotalCpu: pick('maxTotalCpu'), maxTotalRamMb: pick('maxTotalRamMb'), maxTotalDiskGb: pick('maxTotalDiskGb') };
+  return { maxTotalCpu: pick('maxTotalCpu'), maxTotalRamMb: pick('maxTotalRamMb'), maxTotalDiskGb: pick('maxTotalDiskGb'), maxTotalGpus: pick('maxTotalGpus') };
 }
 
 /**
@@ -3159,7 +3167,7 @@ export function unlimitedPoolWriteError(at: string, entry: unknown): string | nu
     if (!Object.hasOwn(entry, f)) continue;
     const v = (entry as Record<string, unknown>)[f];
     if (positive(v) === null) {
-      return `${at}.${f} must be a positive integer: Platinum has no unlimited pool. Size it on the admin Capacity page, got ${JSON.stringify(v)}`;
+      return `${at}.${f} must be a positive integer: Platinum has no unlimited pool. ${f === 'maxTotalGpus' ? 'To give an org no GPUs, turn its GPU access off' : 'Size it on the admin Capacity page'}, got ${JSON.stringify(v)}`;
     }
   }
   return null;

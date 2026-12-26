@@ -637,12 +637,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // enforcement + per-host cpu_allocated use — stopped/archived free it).
     const poolUsed = (async () => {
       const rows = await db.execute<any>(sql`
-        SELECT COALESCE(SUM(cpu),0)::int AS cpu, COALESCE(SUM(GREATEST(ram_mb, COALESCE(burst_ram_mb, 0))),0)::int AS ram_mb, COALESCE(SUM(disk_gb),0)::int AS disk_gb
+        SELECT COALESCE(SUM(cpu),0)::int AS cpu, COALESCE(SUM(GREATEST(ram_mb, COALESCE(burst_ram_mb, 0))),0)::int AS ram_mb, COALESCE(SUM(disk_gb),0)::int AS disk_gb, COALESCE(SUM(gpus),0)::int AS gpus
           FROM sandboxes
          WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
            AND state NOT IN ('failed-start','archived','archiving','stopped','deleted')`);
-      const r = (rows as any[])[0] ?? { cpu: 0, ram_mb: 0, disk_gb: 0 };
-      return { cpu: Number(r.cpu), ramMb: Number(r.ram_mb), diskGb: Number(r.disk_gb) };
+      const r = (rows as any[])[0] ?? { cpu: 0, ram_mb: 0, disk_gb: 0, gpus: 0 };
+      return { cpu: Number(r.cpu), ramMb: Number(r.ram_mb), diskGb: Number(r.disk_gb), gpus: Number(r.gpus) };
     })();
     // Independent counts — run concurrently (mirrors the enforcement queries in
     // sandboxes.ts cap/inflight gates and contractRebuild.ts, the templates of the limit).
@@ -689,6 +689,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cpu:    { used: used.cpu,    cap: pool.maxTotalCpu    > 0 ? pool.maxTotalCpu    : null },
         ramMb:  { used: used.ramMb,  cap: pool.maxTotalRamMb  > 0 ? pool.maxTotalRamMb  : null },
         diskGb: { used: used.diskGb, cap: pool.maxTotalDiskGb > 0 ? pool.maxTotalDiskGb : null },
+        gpus:   { used: used.gpus,   cap: pool.maxTotalGpus },
       },
     });
   })
