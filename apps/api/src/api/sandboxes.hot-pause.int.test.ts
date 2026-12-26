@@ -39,6 +39,16 @@ userApp.use('*', async (c, next) => {
 });
 userApp.route('/v1/sandboxes', sandboxesRoute);
 
+// A client's own request: server.ts marks every request it receives (clientRequest). userApp's requests carry
+// no mark, as the control plane's in-process calls of these routes do not.
+const clientApp = new Hono<{ Variables: { auth: any; clientRequest?: boolean } }>();
+clientApp.use('*', async (c, next) => {
+  c.set('auth', { role: 'user', orgId, orgRole: 'owner', apiKeyId: null, userId: null });
+  c.set('clientRequest', true);
+  await next();
+});
+clientApp.route('/v1/sandboxes', sandboxesRoute);
+
 const asHost = () => { hostAuth = { orgId: 'org_admin', apiKeyId: 'k', role: 'host', hostId, scopes: ['host:*'] }; };
 const complete = (body: any) => {
   asHost();
@@ -184,6 +194,51 @@ describe('who gets a hot pause', () => {
     const e = await runningBox();
     await userApp.request(`/v1/sandboxes/${e}/pause`, { method: 'POST' });
     expect((await claim(e, 'sandbox.stop')).payload).not.toHaveProperty('hotPauseSec');
+  });
+});
+
+describe('a /stop that pauses in place (hotPauseStop)', () => {
+  dbTest('an org that opted its /stop in gets /pause\'s hot pause and answer; a discard stop never does', async () => {
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: { hotPause: 30, hotPauseStop: true } });
+    const a = await runningBox();
+    const resP = clientApp.request(`/v1/sandboxes/${a}/stop?wait_for_state=stopped&wait_timeout_ms=5000`, { method: 'POST' });
+    const cmd = await claim(a, 'sandbox.stop');
+    expect(cmd.payload).toMatchObject({ sandboxId: a, hotPauseSec: 30 });
+    const t0 = Date.now();
+    const done = await complete({
+      commandId: cmd.id, status: 'done', result: HOT(30),
+      sandboxStateUpdate: { sandboxId: a, state: 'stopped', snapCaptureToken: cmd.id },
+    });
+    expect(done.status).toBe(200);
+    const answer = await resP;
+    expect(answer.status).toBe(200);
+    const body = await answer.json() as any;
+    // An SDK's stop() that keeps memory reads memory_saved === false as "only the disk was saved": never that here.
+    expect(body).toMatchObject({ id: a, state: 'stopped', memory_saved: null, memory_in_place: true });
+    expect(Date.parse(body.hot_pause_until)).toBeGreaterThanOrEqual(t0 + 29_000);
+    expect((await row(a)).hot_paused_until).not.toBeNull();
+
+    const b = await runningBox();
+    await clientApp.request(`/v1/sandboxes/${b}/stop`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memory: 'discard' }),
+    });
+    const pb = (await claim(b, 'sandbox.stop')).payload;
+    expect(pb).toMatchObject({ discardMemory: true });
+    expect(pb).not.toHaveProperty('hotPauseSec');
+
+    // The control plane's own /stop in process (a live memory fork's, a schedule's, an agent worker's: a new
+    // request with no client mark, body '{}' as they send it): a full stop, opt-in or not.
+    const e = await runningBox();
+    await userApp.request(`/v1/sandboxes/${e}/stop?wait_for_state=stopped&wait_timeout_ms=1`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    });
+    expect((await claim(e, 'sandbox.stop')).payload).not.toHaveProperty('hotPauseSec');
+
+    // The opt-in without the flag: a full stop.
+    __setConfigValueForTest(K.HOT_PAUSE, false);
+    const d = await runningBox();
+    await clientApp.request(`/v1/sandboxes/${d}/stop`, { method: 'POST' });
+    expect((await claim(d, 'sandbox.stop')).payload).not.toHaveProperty('hotPauseSec');
   });
 });
 

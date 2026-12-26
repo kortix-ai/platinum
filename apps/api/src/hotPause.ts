@@ -6,6 +6,12 @@
 // needed); nothing changes for any other org. The host side is hosts/host-agent
 // hot_pause.go.
 //
+// A granted org may also opt its plain POST /stop in (limits.org_overrides[org].
+// hotPauseStop true, config.ts hotPauseStopSecondsFor): a /stop that keeps memory
+// then pauses in place and answers exactly as /pause does below. For a client
+// whose pause is an SDK's stop() (it keeps memory by default). Every stop the
+// control plane makes on its own stays a full stop (hotPause.test.ts pins both).
+//
 // ── the lifecycle ──────────────────────────────────────────────────────────
 //
 //   POST /pause     claimAndEnqueueSandboxStop with hint hotPauseS → sandbox.stop

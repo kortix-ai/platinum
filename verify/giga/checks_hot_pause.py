@@ -25,6 +25,10 @@ API without the flag (it predates the hot pause) or a target without an operator
 
 Timed: hot_pause_api, hot_resume_api, spilled_resume_api, hot_spill_reported. Serial: the grant is the org's,
 so no other check's pause may run while it is set.
+
+lifecycle.hot_pause_stop: the same grant plus the org's hotPauseStop opt-in makes a plain /stop (an SDK's stop(),
+which keeps memory) pause in place as /pause does, and answers as /pause does (memory_saved null, never false: an
+SDK that pauses with stop() reads false as "only the disk was saved"). Timed: hot_stop_api, hot_stop_resume_api.
 """
 import shlex
 import time
@@ -37,6 +41,7 @@ from checks_browsers_warm_pool import _override
 FLAG = "flags.hot_pause"
 OVERRIDES = "limits.org_overrides"
 FIELD = "hotPause"
+STOP_FIELD = "hotPauseStop"
 WINDOW_S = 4
 # app_config reaches every control-plane process within its ~20 s refresh; the writing process at once.
 CONFIG_SETTLE_S = 25
@@ -269,5 +274,116 @@ def hot_pause_resume(ctx):
             ctx.note(p)
         # What the check changed and could not put back fails it (other checks' pauses would be hot); a failure
         # already on its way out is not replaced.
+        if problems and done:
+            raise Fail("; ".join(problems))
+
+
+def _org_entry(ctx, admin, org):
+    """The org's own limits.org_overrides entry as it is now ({} when it has none)."""
+    code, b, _ = ctx.req("GET", "/internal/admin/config.json", timeout=30, retry_503=False, headers=_as(admin))
+    rows = (b or {}).get("config") if code == 200 and isinstance(b, dict) else None
+    ov = next((r for r in rows or [] if isinstance(r, dict) and r.get("key") == OVERRIDES), None)
+    if ov is None or not isinstance(ov.get("value"), dict):
+        raise Fail(f"GET /internal/admin/config.json -> {code}: no readable {OVERRIDES}, the org's entry could not be put back")
+    entry = ov["value"].get(org)
+    return entry if isinstance(entry, dict) else {}
+
+
+def _stop(ctx, sid):
+    code, b, ms = ctx.req("POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped&wait_timeout_ms=30000", {}, timeout=60)
+    if code != 200 or not isinstance(b, dict) or b.get("state") != "stopped":
+        raise Fail(f"stop -> {code}: {str(b)[:200]}, wanted 200 stopped")
+    return b, ms
+
+
+@check("lifecycle.hot_pause_stop", "lifecycle", kind="correctness", cost="heavy", serial=True)
+def hot_pause_stop(ctx):
+    """With flags.hot_pause on, the org granted and its hotPauseStop opt-in: a plain /stop (no body, as an SDK's
+    stop() sends) pauses in place and answers memory_saved null (never false), memory_in_place and
+    hot_pause_until; the resume runs the same process again (hot_resume). Puts the flag and both fields back."""
+    admin = _operator_key(ctx)
+    if not admin:
+        raise Skip("no operator credential for this target: the hot pause is turned on and granted by an operator")
+    org = (ctx.req("GET", "/v1/me")[1] or {}).get("orgId")
+    if not org:
+        raise Fail("GET /v1/me named no orgId")
+    (flag_was_set, flag_old), _ = _settings(ctx, admin, org)
+    entry = _org_entry(ctx, admin, org)
+    flag_put = override_set = done = False
+    since = time.time() - 5
+    try:
+        # The grant first: an API that predates the opt-in refuses the field, and the check skips with nothing
+        # changed. A grant without the flag does nothing.
+        override_set = True  # before the PATCH: one that lands and then errors is still put back
+        try:
+            r = _override(ctx, admin, org, {"set": {FIELD: WINDOW_S, STOP_FIELD: True}})
+        except Fail as e:
+            if f'"{STOP_FIELD}" is not patchable' in str(e):
+                override_set = False  # refused whole: nothing was written
+                raise Skip(f"{STOP_FIELD} is not an org override of this API: it predates the /stop opt-in") from e
+            raise
+        got = r.get("entry") or {}
+        if got.get(FIELD) != WINDOW_S or got.get(STOP_FIELD) is not True:
+            raise Fail(f"PATCH org-overrides set {FIELD}={WINDOW_S} {STOP_FIELD}=true, the entry reads {got}")
+        flag_put = True  # before the PUT: one that lands and then errors is still put back
+        _put_flag(ctx, admin, True)
+        t_set = time.monotonic()
+        sid, _ = ctx.create()
+        ctx.exec(sid, "echo kept > /root/hp.txt && sync")
+        _sleep(ctx, max(0.0, CONFIG_SETTLE_S - (time.monotonic() - t_set)))
+
+        misses = []
+        for i in range(PAUSE_TRIES):
+            pid = ctx.exec(sid, COUNTER)[0].strip()
+            _sleep(ctx, 0.3)
+            if ctx.exec(sid, f"kill -0 {pid} && echo alive")[0].strip() != "alive":
+                raise Fail(f"the counter process {pid} died before any stop: the check's own probe, not the hot pause")
+            b, ms = _stop(ctx, sid)
+            if b.get("memory_saved") is False:
+                raise Fail(f"a /stop with the opt-in answered memory_saved false: {b}")
+            if is_hot(b):
+                break
+            if b.get("memory_in_place") is not None or b.get("hot_pause_until") is not None:
+                raise Fail(f"an opted-in /stop answered {b}: half a hot pause")
+            misses.append(f"try {i + 1}: memory_saved={b.get('memory_saved')!r}")
+            _resume(ctx, sid)
+            if i + 1 < PAUSE_TRIES:
+                _sleep(ctx, RETRY_GAP_S)
+        else:
+            raise Fail(f"no /stop of {PAUSE_TRIES} was kept in place with the grant and the opt-in set "
+                       f"({'; '.join(misses)}); the hosts logged: {host_lines(ctx, sid, since) or 'nothing readable'}")
+        ctx.time("hot_stop_api", ms)
+        g1 = _get(ctx, sid)
+        if g1.get("state") != "stopped" or not g1.get("hotPausedUntil"):
+            raise Fail(f"GET after a hot /stop reads state={g1.get('state')!r} hotPausedUntil={g1.get('hotPausedUntil')!r}")
+        rb, ms = _resume(ctx, sid)
+        ctx.time("hot_stop_resume_api", ms)
+        if rb.get("hot_resume") is not True or rb.get("restore") != "memory":
+            raise Fail(f"a resume inside the window of a hot /stop answered {rb}, wanted restore memory and hot_resume true")
+        if ctx.exec(sid, f"kill -0 {pid} && echo alive")[0].strip() != "alive":
+            raise Fail(f"process {pid} started before the hot /stop is gone after its resume")
+        if ctx.exec(sid, "cat /root/hp.txt")[0].strip() != "kept":
+            raise Fail("a file written before the hot /stop is gone after its resume")
+        done = True
+    finally:
+        problems = []
+        if override_set:
+            # One PATCH, set and unset together (applied as one write): both fields back as they were, or neither.
+            put = {k: entry[k] for k in (FIELD, STOP_FIELD) if k in entry}
+            gone = [k for k in (FIELD, STOP_FIELD) if k not in entry]
+            try:
+                _override(ctx, admin, org, {**({"set": put} if put else {}), **({"unset": gone} if gone else {})})
+            except Fail as e:
+                problems.append(f"the org overrides {FIELD}/{STOP_FIELD} were not put back: {e}")
+        if flag_put:
+            try:
+                if flag_was_set:
+                    _put_flag(ctx, admin, flag_old)
+                else:
+                    _delete_flag(ctx, admin)
+            except Fail as e:
+                problems.append(f"{FLAG} was not put back: {e}")
+        for p in problems:
+            ctx.note(p)
         if problems and done:
             raise Fail("; ".join(problems))
