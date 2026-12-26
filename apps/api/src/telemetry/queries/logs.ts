@@ -25,6 +25,17 @@ WHERE ${OF_APP} AND ts >= {from:DateTime64(3, 'UTC')} AND ts <= {at:DateTime64(3
 ORDER BY ts DESC, sandbox_id DESC, boot DESC, pos DESC, event_key DESC
 LIMIT {limit:UInt32}`,
   },
+  /** The lines after a place among those that arrived, less those already seen. */
+  logs_after: {
+    sql: `SELECT ${COLUMNS}
+FROM app_logs
+WHERE ${OF_APP} AND ts >= {since:DateTime64(3, 'UTC')} AND ts <= {until:DateTime64(3, 'UTC')} AND ingested_at >= {after:DateTime64(3, 'UTC')}
+  AND (ingested_at, ts, sandbox_id, boot, pos, event_key) > ({after:DateTime64(3, 'UTC')}, {after_ts:DateTime64(3, 'UTC')}, {after_vm:String}, {after_boot:String}, {after_pos:UInt64}, {after_event:String})
+  AND NOT has({seen:Array(UInt32)}, toUInt32(${ID}))
+  AND ${ASKED}
+ORDER BY ingested_at, ts, sandbox_id, boot, pos, event_key
+LIMIT {limit:UInt32}`,
+  },
   /** When each of these lines was first read, and first stored. */
   logs_first: {
     sql: `SELECT toString(${ID}) AS id, toUnixTimestamp64Milli(min(ts)) AS at_ms, toUnixTimestamp64Milli(min(ingested_at)) AS arrived_ms

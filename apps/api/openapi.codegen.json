@@ -11036,6 +11036,15 @@
               "type": "string",
               "description": "`older` of the answer before. It holds the time range, so `since` and `until` have no effect with it."
             }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`tail` of an answer before: what came in since. Not with `since`, `until` or `cursor`."
+            }
           }
         ],
         "security": [
@@ -11049,130 +11058,239 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "What the app printed, over all its VMs, those that are gone included. Newest first.",
-                  "properties": {
-                    "lines": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "string",
-                            "description": "The same for one line however often it is asked for."
-                          },
-                          "t": {
-                            "type": "string",
-                            "format": "date-time",
-                            "description": "When it was read from the VM, usually within seconds of being printed."
-                          },
-                          "level": {
-                            "type": "string",
-                            "enum": [
-                              "info",
-                              "warn",
-                              "error"
-                            ],
-                            "description": "As the line says it; one that says nothing is info."
-                          },
-                          "source": {
-                            "type": "string",
-                            "enum": [
-                              "app",
-                              "platform"
-                            ],
-                            "description": "`platform`: said about the app, not printed by it."
-                          },
-                          "text": {
-                            "type": "string"
-                          },
-                          "vm": {
-                            "type": [
-                              "string",
-                              "null"
-                            ],
-                            "description": "Null when it is about the app and not one VM."
-                          },
-                          "release": {
-                            "type": [
-                              "integer",
-                              "null"
-                            ],
-                            "description": "The release's number."
-                          },
-                          "trace": {
-                            "type": [
-                              "string",
-                              "null"
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "description": "What the app printed, over all its VMs, those that are gone included. Newest first.",
+                      "properties": {
+                        "lines": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "description": "The same for one line however often it is asked for."
+                              },
+                              "t": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": "When it was read from the VM, usually within seconds of being printed."
+                              },
+                              "level": {
+                                "type": "string",
+                                "enum": [
+                                  "info",
+                                  "warn",
+                                  "error"
+                                ],
+                                "description": "As the line says it; one that says nothing is info."
+                              },
+                              "source": {
+                                "type": "string",
+                                "enum": [
+                                  "app",
+                                  "platform"
+                                ],
+                                "description": "`platform`: said about the app, not printed by it."
+                              },
+                              "text": {
+                                "type": "string"
+                              },
+                              "vm": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "description": "Null when it is about the app and not one VM."
+                              },
+                              "release": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ],
+                                "description": "The release's number."
+                              },
+                              "trace": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "cut": {
+                                "type": "integer",
+                                "description": "Bytes left out at the end of a line too long to keep."
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "t",
+                              "level",
+                              "source",
+                              "text",
+                              "vm",
+                              "release",
+                              "trace",
+                              "cut"
                             ]
-                          },
-                          "cut": {
-                            "type": "integer",
-                            "description": "Bytes left out at the end of a line too long to keep."
                           }
                         },
-                        "required": [
-                          "id",
-                          "t",
-                          "level",
-                          "source",
-                          "text",
-                          "vm",
-                          "release",
-                          "trace",
-                          "cut"
-                        ]
-                      }
-                    },
-                    "older": {
-                      "type": [
-                        "string",
-                        "null"
-                      ],
-                      "description": "Send it back as `cursor`, with the same filters, for the lines before these. An answer can hold few lines, or none, and still have one: `searched_to` says how far back it looked. Null: that is all."
-                    },
-                    "searched_to": {
-                      "type": "string",
-                      "format": "date-time"
-                    },
-                    "kept_since": {
-                      "type": "string",
-                      "format": "date-time",
-                      "description": "Nothing from before this is kept."
-                    },
-                    "capped": {
-                      "type": [
-                        "object",
-                        "null"
-                      ],
-                      "description": "What was left out of the time asked for, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when nothing was, and on the pages after the first.",
-                      "properties": {
-                        "since": {
+                        "older": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Send it back as `cursor`, with the same filters, for the lines before these. An answer can hold few lines, or none, and still have one: `searched_to` says how far back it looked. Null: that is all."
+                        },
+                        "searched_to": {
                           "type": "string",
                           "format": "date-time"
                         },
-                        "until": {
-                          "type": "string",
-                          "format": "date-time"
+                        "tail": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Send it back as `tail`, with the same filters, for what comes in from now on. Null with `until` or `cursor`."
                         },
-                        "bytes": {
-                          "type": "integer",
-                          "description": "Bytes of log text left out."
+                        "kept_since": {
+                          "type": "string",
+                          "format": "date-time",
+                          "description": "Nothing from before this is kept."
+                        },
+                        "capped": {
+                          "type": [
+                            "object",
+                            "null"
+                          ],
+                          "description": "What was left out of the time asked for, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when nothing was, and on the pages after the first.",
+                          "properties": {
+                            "since": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "until": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "bytes": {
+                              "type": "integer",
+                              "description": "Bytes of log text left out."
+                            }
+                          },
+                          "required": [
+                            "since",
+                            "until",
+                            "bytes"
+                          ]
                         }
                       },
                       "required": [
-                        "since",
-                        "until",
-                        "bytes"
+                        "lines",
+                        "older",
+                        "searched_to",
+                        "tail",
+                        "kept_since",
+                        "capped"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "description": "With `tail`: what came in since, oldest first, in the order it arrived. A line can come late, after newer ones.",
+                      "properties": {
+                        "lines": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "description": "The same for one line however often it is asked for."
+                              },
+                              "t": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": "When it was read from the VM, usually within seconds of being printed."
+                              },
+                              "level": {
+                                "type": "string",
+                                "enum": [
+                                  "info",
+                                  "warn",
+                                  "error"
+                                ],
+                                "description": "As the line says it; one that says nothing is info."
+                              },
+                              "source": {
+                                "type": "string",
+                                "enum": [
+                                  "app",
+                                  "platform"
+                                ],
+                                "description": "`platform`: said about the app, not printed by it."
+                              },
+                              "text": {
+                                "type": "string"
+                              },
+                              "vm": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "description": "Null when it is about the app and not one VM."
+                              },
+                              "release": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ],
+                                "description": "The release's number."
+                              },
+                              "trace": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "cut": {
+                                "type": "integer",
+                                "description": "Bytes left out at the end of a line too long to keep."
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "t",
+                              "level",
+                              "source",
+                              "text",
+                              "vm",
+                              "release",
+                              "trace",
+                              "cut"
+                            ]
+                          },
+                          "description": "One can come twice; its `id` is then the same."
+                        },
+                        "tail": {
+                          "type": "string",
+                          "description": "For the next time. Ask every two seconds or so."
+                        },
+                        "more": {
+                          "type": "boolean",
+                          "description": "There are others already: ask again at once."
+                        },
+                        "skipped": {
+                          "type": "boolean",
+                          "description": "It was more than 30 s behind and goes on from now: lines before these were left out. The search has them."
+                        }
+                      },
+                      "required": [
+                        "lines",
+                        "tail",
+                        "more",
+                        "skipped"
                       ]
                     }
-                  },
-                  "required": [
-                    "lines",
-                    "older",
-                    "searched_to",
-                    "kept_since",
-                    "capped"
                   ]
                 }
               }

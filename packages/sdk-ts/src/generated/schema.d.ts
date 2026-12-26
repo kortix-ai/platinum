@@ -7353,6 +7353,7 @@ export interface operations {
                 trace?: string;
                 limit?: number;
                 cursor?: string;
+                tail?: string;
             };
             header?: never;
             path: {
@@ -7400,6 +7401,8 @@ export interface operations {
                         older: string | null;
                         /** Format: date-time */
                         searched_to: string;
+                        /** @description Send it back as `tail`, with the same filters, for what comes in from now on. Null with `until` or `cursor`. */
+                        tail: string | null;
                         /**
                          * Format: date-time
                          * @description Nothing from before this is kept.
@@ -7414,6 +7417,41 @@ export interface operations {
                             /** @description Bytes of log text left out. */
                             bytes: number;
                         } | null;
+                    } | {
+                        /** @description One can come twice; its `id` is then the same. */
+                        lines: {
+                            /** @description The same for one line however often it is asked for. */
+                            id: string;
+                            /**
+                             * Format: date-time
+                             * @description When it was read from the VM, usually within seconds of being printed.
+                             */
+                            t: string;
+                            /**
+                             * @description As the line says it; one that says nothing is info.
+                             * @enum {string}
+                             */
+                            level: "info" | "warn" | "error";
+                            /**
+                             * @description `platform`: said about the app, not printed by it.
+                             * @enum {string}
+                             */
+                            source: "app" | "platform";
+                            text: string;
+                            /** @description Null when it is about the app and not one VM. */
+                            vm: string | null;
+                            /** @description The release's number. */
+                            release: number | null;
+                            trace: string | null;
+                            /** @description Bytes left out at the end of a line too long to keep. */
+                            cut: number;
+                        }[];
+                        /** @description For the next time. Ask every two seconds or so. */
+                        tail: string;
+                        /** @description There are others already: ask again at once. */
+                        more: boolean;
+                        /** @description It was more than 30 s behind and goes on from now: lines before these were left out. The search has them. */
+                        skipped: boolean;
                     };
                 };
             };

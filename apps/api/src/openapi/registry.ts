@@ -3614,15 +3614,21 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     logs: { type: 'string' }, exit_code: { type: 'integer' },
     vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
   }, required: ['logs', 'vm', 'other_vms'] } },
-  'GET /v1/apps/{id}/logs/search': { '200': { type: 'object', description: 'What the app printed, over all its VMs, those that are gone included. Newest first.', properties: {
+  'GET /v1/apps/{id}/logs/search': { '200': { oneOf: [{ type: 'object', description: 'What the app printed, over all its VMs, those that are gone included. Newest first.', properties: {
     lines: { type: 'array', items: APP_LOG_LINE },
     older: { type: ['string', 'null'], description: 'Send it back as `cursor`, with the same filters, for the lines before these. An answer can hold few lines, or none, and still have one: `searched_to` says how far back it looked. Null: that is all.' },
     searched_to: { type: 'string', format: 'date-time' },
+    tail: { type: ['string', 'null'], description: 'Send it back as `tail`, with the same filters, for what comes in from now on. Null with `until` or `cursor`.' },
     kept_since: { type: 'string', format: 'date-time', description: 'Nothing from before this is kept.' },
     capped: { type: ['object', 'null'], description: 'What was left out of the time asked for, because the app or its organization had used up its day. `until` is ahead of now while that goes on. Null when nothing was, and on the pages after the first.', properties: {
       since: { type: 'string', format: 'date-time' }, until: { type: 'string', format: 'date-time' }, bytes: { type: 'integer', description: 'Bytes of log text left out.' },
     }, required: ['since', 'until', 'bytes'] },
-  }, required: ['lines', 'older', 'searched_to', 'kept_since', 'capped'] }, ...OBSERVE_REFUSALS },
+  }, required: ['lines', 'older', 'searched_to', 'tail', 'kept_since', 'capped'] }, { type: 'object', description: 'With `tail`: what came in since, oldest first, in the order it arrived. A line can come late, after newer ones.', properties: {
+    lines: { type: 'array', items: APP_LOG_LINE, description: 'One can come twice; its `id` is then the same.' },
+    tail: { type: 'string', description: 'For the next time. Ask every two seconds or so.' },
+    more: { type: 'boolean', description: 'There are others already: ask again at once.' },
+    skipped: { type: 'boolean', description: 'It was more than 30 s behind and goes on from now: lines before these were left out. The search has them.' },
+  }, required: ['lines', 'tail', 'more', 'skipped'] }] }, ...OBSERVE_REFUSALS },
   'POST /v1/apps/{id}/vms/{vm}/exec': { '200': { type: 'object', properties: {
     exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
     truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
@@ -4188,6 +4194,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     ...LOG_FILTERS,
     q('limit', 'integer', false, { minimum: 1, maximum: 1000, description: 'Default 200.' }),
     q('cursor', 'string', false, { description: '`older` of the answer before. It holds the time range, so `since` and `until` have no effect with it.' }),
+    q('tail', 'string', false, { description: '`tail` of an answer before: what came in since. Not with `since`, `until` or `cursor`.' }),
   ],
   'GET /v1/apps/{id}/metrics': [q('range', 'string')],
   'GET /v1/runners/live': [

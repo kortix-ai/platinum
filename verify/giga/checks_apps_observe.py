@@ -55,3 +55,35 @@ def logs_search(ctx):
         code, b, _ = ctx.req("GET", f"/v1/apps/{a['id']}/logs/search?levl=error", retry_503=False)
         if code != 400:
             raise Fail(f"an unknown parameter -> HTTP {code}: {str(b)[:160]}")
+
+
+@check("apps.logs_tail", "lifecycle", kind="correctness", cost="light", serial=True)
+def logs_tail(ctx):
+    """A live view gives a line an app prints within seconds, once, and never one from before it began."""
+    with apps_on(ctx) as apps:
+        _needs_store(ctx, apps, "logs/search")
+        a = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(a["id"], a["deployment"]["id"])
+        before, word = (f"giga-{uuid.uuid4().hex[:12]}" for _ in range(2))
+        apps.visit(a, f"/{before}")
+        _until(f"a line with {before}", lambda: apps.call("GET", f"/{a['id']}/logs/search?q={before}")["lines"], STORED_S, 2)
+        tail, got = apps.call("GET", f"/{a['id']}/logs/search")["tail"], []
+
+        def news():
+            nonlocal tail
+            r = apps.call("GET", f"/{a['id']}/logs/search?tail={tail}")
+            tail = r["tail"]
+            got.extend(r["lines"])
+            return any(word in l["text"] for l in got)
+        t0 = time.monotonic()
+        apps.visit(a, f"/{word}")
+        _until(f"{word} to come in", news, STORED_S, 1)
+        ctx.metric("apps_log_line_live_s", round(time.monotonic() - t0, 1))
+        for _ in range(6):  # what it read again must not come again
+            time.sleep(2)
+            news()
+        ids = [l["id"] for l in got]
+        if len(ids) != len(set(ids)):
+            raise Fail(f"{len(ids) - len(set(ids))} of {len(ids)} lines came twice")
+        if any(before in l["text"] for l in got):
+            raise Fail("a line from before the view began came in")

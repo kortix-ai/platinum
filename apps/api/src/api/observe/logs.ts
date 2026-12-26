@@ -1,5 +1,6 @@
 // GET /v1/apps/:id/logs/search: what an app printed, as the store keeps it, over
-// all its VMs, gone ones included. Newest first, a page at a time.
+// all its VMs, gone ones included. Newest first, a page at a time; or, with
+// ?tail=, what came in since, oldest first.
 import { z } from 'zod';
 import { NOT_SHOWN } from '../../apps/log';
 import { redact } from '../../apps/redact';
@@ -7,6 +8,7 @@ import { liveRelease } from '../../apps/deploys';
 import type { AppRow } from '../../apps/state';
 import { TooBroad, TooMany, query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
+import { type Live, BEHIND_MS, LiveZ, begin, fromNow, next, sealLive } from './live';
 import { ReleaseZ, VmZ, cursorZ, isoOf, keptSince, nextDay, observe, sealCursor } from './read';
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
@@ -21,6 +23,8 @@ const CHUNK = 120;
 export const ANSWER_MAX = 512 * 1024;
 /** A line read again after this long shows twice. */
 const AGAIN_MS = DAY;
+/** A live view leaves out what was read longer ago than this: it is no news. */
+const NEWS_MS = 15 * MIN;
 
 export type LogLine = {
   /** The same for one line however often it is asked for. */
@@ -45,9 +49,20 @@ export type LogSearch = {
   older: string | null;
   /** How far back this answer looked. */
   searched_to: string;
+  /** Send it back as `tail` for what comes in from now on. Null for a time that has an end. */
+  tail: string | null;
   kept_since: string;
   /** Log text of the range asked for that was left out, over a daily limit: `until` is still ahead while that goes on. */
   capped: { since: string; until: string; bytes: number } | null;
+};
+
+export type LogTail = {
+  lines: LogLine[];
+  tail: string;
+  /** There are others already: ask again at once. */
+  more: boolean;
+  /** It was so far behind that it goes on from now: lines before these were left out. */
+  skipped: boolean;
 };
 
 type Row = { id: string; at_ms: number; arrived_ms: number; vm: string; vm_boot: string; place: string; event: string; release_seq: number; said_by: 'app' | 'platform'; tone: string; trace: string; body: string; cut: number };
@@ -67,11 +82,12 @@ export const FILTERS = {
 };
 const TimeZ = z.iso.datetime({ offset: true }).transform((s) => Date.parse(s));
 export const RANGE = { since: TimeZ.optional(), until: TimeZ.optional() };
+const limit = z.string().regex(/^\d{1,4}$/).transform(Number).pipe(z.number().int().min(1).max(1000)).default(200);
 const Search = z.strictObject({
-  ...RANGE, ...FILTERS,
-  limit: z.string().regex(/^\d{1,4}$/).transform(Number).pipe(z.number().int().min(1).max(1000)).default(200),
+  ...RANGE, ...FILTERS, limit,
   cursor: cursorZ(Older).optional(),
 });
+const Follow = z.strictObject({ ...FILTERS, limit, tail: LiveZ });
 type Filters = { q?: string; level?: ('info' | 'warn' | 'error')[]; vm?: string; release?: number; trace?: string };
 /** A line that names no level reads as info, and so does one for debugging: each line has one of the three. */
 const LEVELS = { info: ['unknown', 'debug', 'info'], warn: ['warn'], error: ['error'] };
@@ -139,7 +155,7 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
   const now = Date.now(), kept = keptSince('logs', now);
   const { since, until } = p.cursor ? { since: Math.max(p.cursor.s, kept), until: p.cursor.u } : rangeOf(p, now);
   const secrets = appSecrets(app, await liveRelease(app)), filters = filterParams(p);
-  const lines: LogLine[] = [], ids = new Set<string>();
+  const lines: LogLine[] = [], ids = new Set<string>(), read: Row[] = [];
   // Everything asked for is after `at` or in `lines`.
   let at: Place = p.cursor?.p ?? before(until + 1), taken = 0, bytes = 0, full = false;
   const all = () => at[0] < since || (at[0] === since && at.join() === before(since).join());
@@ -160,6 +176,7 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
       break;
     }
     looked = true;
+    read.push(...rows);
     // As many of them as may be masked in one answer, and one at least.
     let n = 0;
     for (; n < news.length; n++) {
@@ -186,13 +203,67 @@ async function search(app: AppRow, p: z.infer<typeof Search>, signal: AbortSigna
   else at = before(since);
   return {
     lines, older: all() ? null : sealCursor({ s: since, u: until, p: at } satisfies z.infer<typeof Older>),
+    tail: p.cursor || p.until !== undefined ? null : sealLive(begin(read, !all(), now)),
     searched_to: isoOf(Math.max(since, Math.min(at[0], until))), kept_since: isoOf(kept),
     capped,
   };
 }
 
+/** The lines still to come of a live view, as they arrived, up to `max` and what one answer may mask. `news`: those that are no copy. */
+async function arrived(app: AppRow, v: Live, max: number, filters: ReturnType<typeof filterParams>, now: number, signal: AbortSignal): Promise<{ read: Row[]; news: Set<string>; more: boolean }> {
+  const read: Row[] = [], news = new Set<string>(), deadline = AbortSignal.timeout(LOOK_MS.max);
+  for (let from = v.from, bytes = 0; ;) {
+    const limit = Math.min(CHUNK, max - read.length), by = read.length ? AbortSignal.any([signal, deadline]) : signal;
+    let rows: Row[], firstOf: Row[];
+    try {
+      rows = await query<Row>(app.orgId, 'logs_after', {
+        app: app.id, since: new Date(now - NEWS_MS), until: new Date(now + DAY), after: new Date(from[0]), after_ts: new Date(from[1]), after_vm: from[2], after_boot: from[3], after_pos: from[4], after_event: from[5],
+        seen: v.seen.map(([, hash]) => hash), limit, ...filters,
+      }, { signal: by });
+      firstOf = await firsts(app, rows, by, 'arrived_ms');
+    } catch (e) {
+      if (!read.length || !(deadline.aborted || e instanceof TooBroad || e instanceof TooMany)) throw e;
+      return { read, news, more: true };
+    }
+    const first = new Set(firstOf);
+    for (const r of rows) {
+      const size = encoded(r.body);
+      if (read.length && bytes + size > ANSWER_MAX) return { read, news, more: true };
+      read.push(r); bytes += size;
+      if (first.has(r)) news.add(r.id);
+    }
+    if (rows.length < limit) return { read, news, more: false };
+    if (read.length >= max) return { read, news, more: true };
+    const last = rows.at(-1)!;
+    from = [last.arrived_ms, last.at_ms, ...(placeOf(last).slice(1) as [string, string, string, string])];
+  }
+}
+
+async function follow(app: AppRow, p: z.infer<typeof Follow>, signal: AbortSignal): Promise<LogTail> {
+  const now = Date.now(), secrets = appSecrets(app, await liveRelease(app)), filters = filterParams(p);
+  if (asksForSecret(filters.q, secrets)) return { lines: [], tail: sealLive(next(p.tail, [], false, now)), more: false, skipped: false };
+  let from = p.tail, skipped = false, { read, news, more } = await arrived(app, from, p.limit, filters, now, signal);
+  if (more && read.at(-1)!.arrived_ms < now - BEHIND_MS) {
+    from = fromNow(now); skipped = true;
+    ({ read, news, more } = await arrived(app, from, p.limit, filters, now, signal));
+  }
+  const lines: LogLine[] = [];
+  let bytes = 0;
+  for (const l of shown(read.filter((r) => news.has(r.id)), secrets, filters.q)) {
+    if (!news.delete(l.id)) continue; // twice in one answer
+    // Masking can make a line longer.
+    const size = encoded(l);
+    if (lines.length && bytes + size > ANSWER_MAX) { read = read.slice(0, read.findIndex((r) => r.id === l.id)); more = true; break; }
+    lines.push(l); bytes += size;
+  }
+  return { lines, tail: sealLive(next(from, read, more, now)), more, skipped };
+}
+
 const encoded = (v: unknown): number => Buffer.byteLength(JSON.stringify(v)) + 1;
 
 export async function logsSearch(c: any): Promise<Response> {
-  return observe(c, (app, signal) => search(app, Search.parse(c.req.query()), signal));
+  return observe<LogSearch | LogTail>(c, (app, signal) => {
+    const p = c.req.query();
+    return 'tail' in p ? follow(app, Follow.parse(p), signal) : search(app, Search.parse(p), signal);
+  });
 }
