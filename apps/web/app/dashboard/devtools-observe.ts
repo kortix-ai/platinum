@@ -1,6 +1,6 @@
 // Dev tools fake data for the Observability page: what the store would have kept of a mock app (devtools-apps.ts).
 // LOCAL ONLY, like the rest. Every line and number is computed from its time, so a read answers the same twice, and
-// nothing is kept here. The bodies follow the API's contract for /v1/apps/:id/logs/search.
+// nothing is kept here. The bodies follow the API's contract for /v1/apps/:id/logs.
 
 /** A mock answer with a status of its own (devtools.tsx turns it into the response). */
 export class MockReply { constructor(readonly status: number, readonly body: any) {} }
@@ -56,6 +56,22 @@ function* matching(o: Observed, q: URLSearchParams, from: number, to: number, no
 }
 const down = () => new MockReply(503, { error: 'telemetry is not available right now', code: 'telemetry_unavailable' });
 const shown = (l: Line) => ({ ...l, t: iso(l.t), cut: 0 });
+
+/** Seconds a bucket can last. */
+const STEPS = [15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10_800, 14_400, 21_600, 43_200, 86_400];
+export function logSummary(o: Observed, q: URLSearchParams, now: number): any {
+  if (o.saved === 'down') return down();
+  const until = Math.min(now, Date.parse(q.get('until') ?? iso(now))), since = Math.max(Date.parse(q.get('since')!), Math.floor(now / DAY - 7) * DAY);
+  const first = (step: number) => Math.floor(since / step) * step, step = STEPS.map((s) => s * S).find((s) => (until - first(s)) / s < 48)!;
+  const buckets = new Map<number, any>(), vms = new Map<string, any>();
+  for (let t = first(step); t <= until; t += step) buckets.set(t, { t: iso(t), info: 0, warn: 0, error: 0 });
+  let total = 0;
+  for (const l of matching(o, q, since, until, now)) {
+    buckets.get(Math.floor(l.t / step) * step)[l.level]++; total++;
+    vms.set(l.vm, { id: l.vm, release: l.release, last_at: iso(l.t) });
+  }
+  return { step_s: step / S, buckets: [...buckets.values()], total, vms: [...vms.values()].slice(-50) };
+}
 
 /** It looks back a day at a time, so a search for something rare stops on the way, as the real one does. */
 export function savedLogs(o: Observed, q: URLSearchParams, now: number): any {

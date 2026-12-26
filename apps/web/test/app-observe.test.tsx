@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { act, type ReactNode } from 'react';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { AppsProvider, useApps } from '../app/dashboard/_apps/parts';
-import { AT_ONCE, fmtBytes, fmtSpan, logPage, logText, newLines, NO_FILTER, problemOf, rangeBackTo, readBack, readSaved, searchPath, vmName, withNewer, withOlder, withWaiting } from '../lib/appObserve';
+import { AT_ONCE, countsPath, fmtBytes, fmtSpan, linesIn, logCounts, logPage, logText, newLines, NO_FILTER, problemOf, rangeBackTo, readBack, readSaved, searchPath, vmName, withNewer, withOlder, withWaiting } from '../lib/appObserve';
 import type { App, AppTab } from '../lib/apps';
 import { held, mount, type Page } from './apps-rig';
 
@@ -22,13 +22,14 @@ const refused = (status: number, code = '', more = {}) => Object.assign(new Erro
 function Saved({ children }: { children: ReactNode }) { return <AppsProvider value={{ ...useApps(), telemetry: true }}>{children}</AppsProvider>; }
 const at = (tab: AppTab) => <Saved><AppPage route={{ page: 'app', id: 'app_1', tab }} /></Saved>;
 /** Mounts it over `search`, which gets each search's parameters. Everything asked for is in `asked`. */
-async function observe(search: (q: URLSearchParams, signal?: AbortSignal) => any, run: (p: Page & { asked: string[] }) => Promise<void>, { app = APP, tab = 'observability' as AppTab } = {}) {
+async function observe(search: (q: URLSearchParams, signal?: AbortSignal) => any, run: (p: Page & { asked: string[] }) => Promise<void>, { app = APP, tab = 'observability' as AppTab, summary = (_: URLSearchParams): any => { throw refused(501); } } = {}) {
   const asked: string[] = [];
   const get = async (path: string, o?: { signal?: AbortSignal }) => {
     asked.push(path);
     const u = new URL(path, 'http://x');
     if (u.pathname === '/v1/apps/app_1') return app;
     if (u.pathname.endsWith('/logs/search')) return search(u.searchParams, o?.signal);
+    if (u.pathname.endsWith('/logs/summary')) return summary(u.searchParams);
     return u.pathname.endsWith('/logs') ? { logs: 'from inside the VM' } : [];
   };
   await mount({ get }, at(tab), (p) => run({ ...p, asked }));
@@ -178,7 +179,7 @@ test('a new app says there is no output yet; an old quiet one offers everything 
 
 test('a line opens to its VM, release and trace, and to what happened around it; several VMs can be told apart', async () => {
   await observe(() => page([line(1, { trace: 'ab'.repeat(16) }), line(2, { vm: OLD, release: 1 })]), async ({ node, asked, press, text }) => {
-    assert.deepEqual([...node.querySelectorAll('.ob-vm option')].map((o: any) => o.textContent), ['All VMs', 'AAAAA1', 'AAAAB2']);
+    assert.deepEqual([...node.querySelectorAll('.ob-vm option')].map((o: any) => o.textContent), ['All VMs', 'AAAAA1 (#2)', 'AAAAB2 (#1)']);
     assert.deepEqual([...node.querySelectorAll('.ob-vm optgroup')].map((o: any) => o.getAttribute('label')), ['Running', 'Retired']);
     const time = node.querySelectorAll('.ob-line button');
     await act(async () => time[1].click());
@@ -369,4 +370,69 @@ test('behind the VM\'s own log nothing is followed, and what was looked for is s
     const was = searches(asked).length; await wait(2300); assert.equal(searches(asked).length, was);
     await press(/^Saved logs$/); button(/^Pause$/); assert.equal(searches(asked).at(-1)!.get('level'), 'error');
   });
+});
+
+const bucket = (n: number, info = 0, warn = 0, error = 0, step = 60_000) => ({ t: iso((Math.floor(NOW / step) - n) * step), info, warn, error });
+/** As the API answers: every bucket of the time, whether or not a line is in it. */
+const summary = { step_s: 60, buckets: Array.from({ length: 48 }, (_, i) => (i === 38 ? bucket(9, 300, 2, 1) : i === 44 ? bucket(3, 40, 5, 10) : bucket(47 - i))), total: 358, vms: [{ id: VM, release: 2, last_at: iso(NOW) }, { id: OLD, release: 1, last_at: iso(NOW - 1e6) }] };
+
+test('the count is over every level, and its bars are those the API answers with', () => {
+  const q = Object.fromEntries(new URL(countsPath('app_1', { q: 'x', level: 'error', vm: VM, trace: '' }, { span: null, range: '1h', now: NOW }), 'http://x').searchParams);
+  assert.deepEqual(q, { since: iso(NOW - 3_600_000), q: 'x', vm: VM }, 'and no limit, which it does not know');
+  const c = logCounts(summary);
+  assert.deepEqual([c.bars.length, c.step, c.bars.map((b) => iso(b.t))], [48, 60_000, summary.buckets.map((b) => b.t)]);
+  assert.deepEqual([linesIn(c.bars, ''), linesIn(c.bars, 'warn'), linesIn(c.bars, 'error')], [358, 18, 11]);
+  assert.deepEqual(logCounts({}).bars, []);
+  const some = logCounts({ ...summary, missing: [{ since: summary.buckets[10].t, until: summary.buckets[12].t }] });
+  assert.deepEqual(some.bars.flatMap((b, i) => (b.part ? [i] : [])), [10, 11], 'a time that was left out is not a quiet one');
+});
+
+test('30 days show the days that are kept: yesterday\'s lines are in a bar, and the bar picks its own time', async () => {
+  const H6 = 21_600_000, days = { ...summary, step_s: H6 / 1000, buckets: Array.from({ length: 31 }, (_, i) => bucket(30 - i, i === 26 ? 70 : 0, 0, 0, H6)) };
+  await observe(() => page([line(1)], { older: 'c' }), async ({ node, text, press, asked }) => {
+    await press(/^30d$/); await wait(20); assert.match(text(), /70 lines/);
+    const bars = [...node.querySelectorAll('.ob-bars button')] as any[]; assert.equal(bars.length, 31);
+    await act(async () => bars[26].click());
+    const t = Date.parse(days.buckets[26].t); assert.deepEqual([searches(asked).at(-1)!.get('since'), searches(asked).at(-1)!.get('until')], [iso(t), iso(t + H6 - 1)]);
+  }, { summary: () => days });
+});
+
+test('counts that could not be read again say of when they are, and are no total any more', async () => {
+  let counted = 0;
+  await observe((q) => (q.get('tail') ? { lines: [], tail: 'b' } : page([line(1), line(2)], { older: 'c', tail: 'a' })), async ({ node, text, press }) => {
+    await wait(20); assert.match(text(), /358 lines, newest first/);
+    await press(/^Live$/); await wait(20);
+    assert.match(text(), /Newest 2 lines/); assert.match(text(), /Counted at \d\d:\d\d/); assert.doesNotMatch(text(), /358 lines/); assert.ok(node.querySelector('.ob-bars[data-stale]'));
+  }, { summary: () => { if (counted++) throw refused(503); return summary; } });
+});
+
+test('the bars say how many lines match, by level, without asking again; one of them picks its time', async () => {
+  let counted = 0;
+  await observe(() => page([line(1)], { older: 'c', tail: 'a' }), async ({ node, text, press, asked, button }) => {
+    await wait(20); assert.match(text(), /358 lines/);
+    await press(/^Errors$/); assert.match(text(), /11 lines/); assert.equal(counted, 1);
+    await press(/^Live$/); assert.equal(counted, 2, 'following, the count is kept up');
+    const bars = [...node.querySelectorAll('.ob-bars button')] as any[], bar = bars.find((b) => /15 warnings|55 lines/.test(b.getAttribute('aria-label')))!;
+    assert.match(bar.getAttribute('aria-label'), /^\d\d:\d\d:\d\d to \d\d:\d\d:\d\d: 55 lines, 5 warnings, 10 errors$/); assert.equal(bar.children.length, 3);
+    assert.equal(bars.filter((b) => b.tabIndex === 0).length, 1, 'one stop for the Tab key');
+    await act(async () => bar.focus()); assert.match(text(), /55 lines, 5 warnings/);
+    await act(async () => bar.click());
+    const q = searches(asked).at(-1)!, t = Date.parse(bucket(3, 0).t);
+    assert.deepEqual([q.get('since'), q.get('until'), q.get('level')], [iso(t), iso(t + 59_999), 'error']); button(/^Live$/);
+  }, { summary: () => { counted++; return summary; } });
+});
+
+test('a VM that printed nothing on this page can still be picked, with its release, and stays once it is', async () => {
+  await observe(() => page([line(1)]), async ({ node }) => {
+    await wait(20);
+    const options = () => [...node.querySelectorAll('.ob-vm option')].map((o: any) => o.textContent);
+    assert.deepEqual(options(), ['All VMs', 'AAAAA1 (#2)', 'AAAAB2 (#1)']);
+    const vm = node.querySelector('.ob-vm select, select.ob-vm');
+    await act(async () => { vm.value = OLD; vm.dispatchEvent(new (globalThis as any).window.Event('change', { bubbles: true })); });
+    await wait(20); assert.deepEqual(options(), ['All VMs', 'AAAAA1 (#2)', 'AAAAB2 (#1)']);
+  }, { summary: (q) => (q.get('vm') ? { ...summary, vms: [summary.vms[1]] } : summary) });
+});
+
+test('without a count the lines are there all the same', async () => {
+  await observe(() => page([line(1)]), async ({ node, text }) => { await wait(20); assert.deepEqual(texts(node), ['line 1']); assert.match(text(), /1 line/); assert.equal(node.querySelector('.ob-bars'), null); });
 });

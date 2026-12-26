@@ -52,6 +52,9 @@ export type LogPage = {
   from?: number;
 };
 
+/** The times in an answer's `missing`: something of them was not stored. */
+const spans = (v: unknown): Span[] => (Array.isArray(v) ? v : []).flatMap((x) => { const a = ms(x?.since), b = ms(x?.until); return a == null || b == null ? [] : [[a, b] as Span]; });
+const touches = (all: Span[], from: number, to: number) => all.some(([a, b]) => a < to && b > from);
 const ms = (v: unknown): number | null => { const t = typeof v === 'string' ? Date.parse(v) : NaN; return Number.isNaN(t) ? null : t; };
 
 export const logLine = (l: any): LogLine => ({
@@ -98,22 +101,52 @@ export function withNewer(shown: LogPage, fresh: LogLine[], max = LIVE_MAX): Log
 
 /** The search's address. A `cursor` holds its own range, so what is shown does not slide while someone reads back; a
  *  `tail` asks for what came in since. */
-export function searchPath(app: string, f: LogFilter, at: { span: Span | null; range: Range; now: number; limit?: number } | { cursor: string; limit?: number } | { tail: string; limit?: number }): string {
+export function searchPath(app: string, f: LogFilter, at: During & { limit?: number } | { cursor: string; limit?: number } | { tail: string; limit?: number }): string {
   const p = new URLSearchParams();
   if ('cursor' in at) p.set('cursor', at.cursor);
   else if ('tail' in at) p.set('tail', at.tail);
-  else {
-    p.set('since', new Date(at.span ? at.span[0] : at.now - RANGES[at.range]).toISOString());
-    if (at.span) p.set('until', new Date(at.span[1]).toISOString());
-  }
+  else setTime(p, at);
+  setFilter(p, f);
+  p.set('limit', String(at.limit ?? 200));
+  return `/v1/apps/${encodeURIComponent(app)}/logs/search?${p}`;
+}
+type During = { span: Span | null; range: Range; now: number };
+function setTime(p: URLSearchParams, { span, range, now }: During) {
+  p.set('since', new Date(span ? span[0] : now - RANGES[range]).toISOString());
+  if (span) p.set('until', new Date(span[1]).toISOString());
+}
+function setFilter(p: URLSearchParams, f: LogFilter) {
   const q = f.q.trim().slice(0, 256);
   if (q) p.set('q', q);
   if (f.level) p.set('level', f.level === 'warn' ? 'warn,error' : 'error');
   if (f.vm) p.set('vm', f.vm);
   if (f.trace) p.set('trace', f.trace);
-  p.set('limit', String(at.limit ?? 200));
-  return `/v1/apps/${encodeURIComponent(app)}/logs/search?${p}`;
 }
+
+/* ── how many lines, and when: GET /v1/apps/:id/logs/summary ──────────────── */
+
+export type LogBar = { t: number; info: number; warn: number; error: number; /** lines of this time were left out: there were more, or some where it has none */ part: boolean };
+export type LogCounts = { step: number; bars: LogBar[]; vms: Array<{ id: string; release: number | null }> };
+/** Counted over every level, so that picking one changes no bar and asks for nothing. */
+export function countsPath(app: string, f: LogFilter, during: During): string {
+  const p = new URLSearchParams();
+  setTime(p, during);
+  setFilter(p, { ...f, level: '' });
+  return `/v1/apps/${encodeURIComponent(app)}/logs/summary?${p}`;
+}
+/** The bars as the API has them: one for every step of the time it counted, which begins no earlier than what is kept. */
+export function logCounts(raw: any): LogCounts {
+  const list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
+  const step = (Number(raw?.step_s) || 0) * 1000, missing = spans(raw?.missing);
+  return {
+    step,
+    bars: list(raw?.buckets).flatMap((b) => { const t = ms(b.t); return t == null ? [] : [{ t, info: Number(b.info) || 0, warn: Number(b.warn) || 0, error: Number(b.error) || 0, part: touches(missing, t, t + step) }]; }),
+    vms: list(raw?.vms).map((v) => ({ id: String(v.id), release: typeof v.release === 'number' ? v.release : null })),
+  };
+}
+/** The lines of a bar, or of all, that a level shows. */
+export const linesIn = (bars: LogBar[], level: LogFilter['level']): number =>
+  bars.reduce((n, b) => n + b.error + (level === 'error' ? 0 : b.warn) + (level ? 0 : b.info), 0);
 
 /** The shortest range that goes back to `since`. */
 export const rangeBackTo = (since: number | null, now: number): Range =>

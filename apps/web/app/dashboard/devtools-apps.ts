@@ -7,7 +7,7 @@
 // a deploy, rollback, cancel, save, stop or delete changes what the next read returns. A page reload starts over.
 // To watch a deploy fail, put `fail-build`, `fail-boot` or `fail-health` in the branch, the image or the repository.
 
-import { MockReply, savedLogs, type Observed } from './devtools-observe';
+import { logSummary, MockReply, savedLogs, type Observed } from './devtools-observe';
 
 export { MockReply };
 
@@ -424,8 +424,8 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
 
   const dom = p.match(/^\/v1\/apps\/([^/]+)\/domains$/);
   if (dom) { const a = store().find((x) => x.id === dom[1]); return a ? (a.domains ?? []).map((d) => domainView(a, d)) : refuse(404, 'not_found', 'app not found'); }
-  const saved = p.match(/^\/v1\/apps\/([^/]+)\/logs\/search$/);
-  if (saved) { const a = store().find((x) => x.id === saved[1]); return a ? savedLogs(observed(a, now), url.searchParams, now) : refuse(404, 'not_found', 'app not found'); }
+  const saved = p.match(/^\/v1\/apps\/([^/]+)\/logs\/(search|summary)$/);
+  if (saved) { const a = store().find((x) => x.id === saved[1]); return a ? (saved[2] === 'search' ? savedLogs : logSummary)(observed(a, now), url.searchParams, now) : refuse(404, 'not_found', 'app not found'); }
   const m = p.match(/^\/v1\/apps\/([^/]+)(?:\/(deployments|logs|metrics)(?:\/([^/]+)(\/logs)?)?)?$/);
   if (!m) return undefined;
   const a = store().find((x) => x.id === m[1]);
