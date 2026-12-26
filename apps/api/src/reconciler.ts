@@ -58,6 +58,7 @@ import { wakeHost } from './commandWake';
 import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import { gpuAccessRefusal, gpuBootAllowedSql } from './gpu';
+import { lockOrgGpus, orgGpuViolation } from './orgPool';
 import { persistBrowserSandboxSql } from './browsers/persistSql';
 import { reapSandboxBudgets } from './sandboxBudget';
 import { metadataEnteringLost } from './hostState';
@@ -886,6 +887,28 @@ const RECOVERABLE_MARKS_SQL = sql`(
 // row when the bound finally drops one.
 const FAILED_START_KEEP_DAYS = 30;
 const FAILED_START_KEEP_MAX = 200;
+
+// THE ORG'S GPU LIMIT (orgPool.ts) ON A RECOVERY. A sandbox the org has no GPU left for is not booted again, and is
+// not asked about on every pass either: its recovery ends there, with the reason on its row, and whoever frees a GPU
+// brings it back. The sandbox's own GPUs are never counted against it: a restoring or lost one still holds them.
+type GpuRow = { id: string; org_id: string; gpus: number | null };
+/** Why the org has no room for this sandbox's GPUs, or null. */
+async function gpuLimitReached(row: GpuRow): Promise<string | null> {
+  const over = await orgGpuViolation(db, row.org_id, row.gpus ?? 0, row.id);
+  return over && `this organization is at its GPU limit (${over.used} of ${over.cap} in use, this sandbox needs ${over.adding})`;
+}
+/** The same question, final: first in the transaction that boots a sandbox holding no GPU yet (lockOrgGpus). */
+async function gpuRoomLocked(tx: any, row: GpuRow): Promise<boolean> {
+  if (!((row.gpus ?? 0) > 0)) return true;
+  await lockOrgGpus(tx, row.org_id);
+  return !await orgGpuViolation(tx, row.org_id, row.gpus!, row.id);
+}
+const FREE_A_GPU = 'Stop a sandbox with GPUs, then restore this one with POST /v1/sandboxes/:id/restore-from-backup';
+async function recordGpuLimit(row: GpuRow & { host_id: string | null }, message: string): Promise<void> {
+  const { recordHostEvent } = await import('./hostEvents');
+  recordHostEvent({ hostId: row.host_id ?? 'unknown', sandboxId: row.id, kind: 'gpu_org_limit', severity: 'warn', message });
+  console.warn(`[reconciler] ${row.id}: ${message}`);
+}
 
 // Per-sandbox consecutive-failure counter so a single transient ping miss
 // doesn't trip a reconcile.
@@ -4516,6 +4539,16 @@ export async function restorePhantomReaped(): Promise<void> {
         continue;
       }
     }
+    const atLimit = await gpuLimitReached(row);
+    if (atLimit) {
+      // This reap's one attempt is spent (autoRestoredAt), and its mark stays in front: what reads the marks still knows it.
+      await db.update(sandboxes).set({
+        errorMessage: sql`${sandboxes.errorMessage} || ${`; its backup was not restored: ${atLimit}. ${FREE_A_GPU}`}`,
+        metadata: sql`COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())`,
+      }).where(and(eq(sandboxes.id, sbxId), eq(sandboxes.state, 'failed-start'), isNull(sandboxes.deletedAt)));
+      await recordGpuLimit(row, `not restored from its backup: ${atLimit}`);
+      continue;
+    }
     const { schedule } = await import('./scheduler');
     // The template first: its guest kernel bounds the hosts this can go to.
     const { templates: tpl } = await import('./db/schema');
@@ -4545,6 +4578,7 @@ export async function restorePhantomReaped(): Promise<void> {
     let claimed = false;
     try {
       await db.transaction(async (tx) => {
+        if (!await gpuRoomLocked(tx, row)) return; // taken meanwhile: the next pass says so
         const locked = await tx.execute(sql`
           SELECT state, host_id, stopped_at
             FROM ${sandboxes}
@@ -5823,11 +5857,14 @@ export async function reconcileRestoringFailures(): Promise<void> {
     const mdPatch = JSON.stringify({ restoreFailedHosts: failedHosts, restoreFailedSince: failedSince });
     // An org whose GPU access ended starts nothing: the restore ends here, its GPU free for others.
     const noGpuAccess = !!await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus });
+    // Nor does one past its GPU limit, which was lowered under the restore: this one holds its GPU already.
+    const atLimit = noGpuAccess || expired || failedHosts.length >= maxAttempts ? null : await gpuLimitReached(row);
     const why = noGpuAccess ? 'stopped, GPU access is off for this organization'
+      : atLimit ? `stopped, ${atLimit}`
       : failedHosts.length >= maxAttempts ? `exhausted ${failedHosts.length} hosts`
       : `found no other host in ${RESTORE_RETRY_WINDOW_MS / 60_000} minutes`;
 
-    if (failedHosts.length >= maxAttempts || expired || noGpuAccess) {
+    if (failedHosts.length >= maxAttempts || expired || noGpuAccess || atLimit) {
       let flipped = false;
       try {
         await db.transaction(async (tx) => {
@@ -6062,6 +6099,17 @@ export async function reconcileFailedColdBoots(): Promise<void> {
       continue;
     }
 
+    const atLimit = await gpuLimitReached(row);
+    if (atLimit) {
+      // Without the boot's own error (it is in the command): BOOT_RETRYABLE_RE would take the row up again.
+      await db.update(sandboxes).set({
+        errorMessage: `not booted on another host: ${atLimit}. Stop a sandbox with GPUs, then create this one again`,
+        metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
+      }).where(and(eq(sandboxes.id, row.id), eq(sandboxes.state, 'failed-start'), isNull(sandboxes.deletedAt)));
+      await recordGpuLimit(row, `failed boot not retried on another host: ${atLimit}`);
+      continue;
+    }
+
     // Pick a host that hasn't already failed this boot.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) continue;
@@ -6087,6 +6135,7 @@ export async function reconcileFailedColdBoots(): Promise<void> {
     const prevHostId = row.host_id;
     try {
       await db.transaction(async (tx) => {
+        if (!await gpuRoomLocked(tx, row)) throw new Error('the organization reached its GPU limit meanwhile');
         // Flip state so a stale duplicate completion from the OLD host can't
         // win against the retry (the state WHERE guards the update).
         const moved = await tx.update(sandboxes).set({
@@ -6120,6 +6169,7 @@ export async function reconcileFailedColdBoots(): Promise<void> {
       // enqueueHostCommand stays silent (row invisible until COMMIT). Signal here.
       wakeHost(sched.hostId);
     } catch (e: any) {
+      await releaseCapacity(sched.hostId, row.cpu, guestRam, row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] boot-retry for ${row.id} failed: ${e?.message ?? e}`);
       continue;
     }
@@ -6899,6 +6949,15 @@ export async function restoreLostStopSnap(): Promise<void> {
       console.warn(`[reconciler] lost stop-snap ${sbxId}: backup ${age} — refusing to auto-restore`);
       continue;
     }
+    const atLimit = await gpuLimitReached(row);
+    if (atLimit) {
+      // Worded past both anchors of the SELECT above: this pass is done with the row.
+      await db.update(sandboxes).set({
+        errorMessage: `stop snapshot was lost, so this sandbox cannot resume where it left off. Its backup was not restored: ${atLimit}. ${FREE_A_GPU}`,
+      }).where(and(eq(sandboxes.id, sbxId), eq(sandboxes.state, 'failed-start'), isNull(sandboxes.deletedAt)));
+      await recordGpuLimit(row, `not restored from its backup: ${atLimit}`);
+      continue;
+    }
 
     // The template first: its guest kernel bounds the hosts this can go to.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
@@ -6926,6 +6985,7 @@ export async function restoreLostStopSnap(): Promise<void> {
     let claimed = false;
     try {
       await db.transaction(async (tx) => {
+        if (!await gpuRoomLocked(tx, row)) return; // taken meanwhile: the next pass says so
         const [locked] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId })
           .from(sandboxes).where(and(eq(sandboxes.id, sbxId), sql`${sandboxes.deletedAt} IS NULL`)).for('update');
         if (!locked || locked.state !== 'failed-start') return;
@@ -7142,7 +7202,9 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
     // An org whose GPU access ended starts nothing. The branch below marks the box and settles what it ran, all the
     // same; restorePhantomReaped brings it back from its backup if access does.
     const noGpuAccess = !!await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus });
-    if (hasBackup && !noGpuAccess) {
+    // Nor does one past its GPU limit. That is final (autoRestoredAt below): only the org can free a GPU.
+    const atLimit = hasBackup && !noGpuAccess ? await gpuLimitReached(row) : null;
+    if (hasBackup && !noGpuAccess && !atLimit) {
       // Try to schedule onto a fresh host (NOT the lost one). Skip if no
       // capacity — we'll try again next cycle.
       const { schedule } = await import('./scheduler');
@@ -7259,8 +7321,10 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
            SET state = 'failed-start',
                stopped_at = NOW(),
                error_message = ${(noGpuAccess ? 'host hardware unreachable > 10 min; its backup was not restored: GPU access is off for this organization '
+                 : atLimit ? `host hardware unreachable > 10 min; its backup was not restored: ${atLimit}. ${FREE_A_GPU} `
                  : 'host hardware unreachable > 10 min; no backup configured to restore ')
                  + '(disk left INTACT on that host — recoverable if it returns)'}
+               ${atLimit ? sql`, metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())` : sql``}
          WHERE ${asSelected}
         RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
       `)))[0];
@@ -7271,11 +7335,12 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
           cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
           endAt: new Date(lost.stopped_at),
           computeUntil: isComputeState(lost.prev_state),
-          label: noGpuAccess ? 'host-loss (no GPU access)' : 'host-loss (no backup)',
+          label: noGpuAccess ? 'host-loss (no GPU access)' : atLimit ? 'host-loss (GPU limit)' : 'host-loss (no backup)',
         });
       }
+      if (atLimit) await recordGpuLimit(row, `not restored from its backup after its host was lost: ${atLimit}`);
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-      console.log(`[reconciler] auto-failover ${sbxId}: ${noGpuAccess ? 'NO GPU ACCESS' : 'NO BACKUP'} — flipped to failed-start`);
+      console.log(`[reconciler] auto-failover ${sbxId}: ${noGpuAccess ? 'NO GPU ACCESS' : atLimit ? 'GPU LIMIT' : 'NO BACKUP'} — flipped to failed-start`);
     }
   }
 }
