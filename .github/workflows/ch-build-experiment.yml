@@ -1,0 +1,31 @@
+# TEMPORARY (perf/ch-hot-cap experiment): build the patched Cloud Hypervisor on
+# an x86_64 runner and keep it as an artifact, for a load-lane A/B before any
+# host gets it. Removed before this branch merges.
+name: ch-build-experiment
+on:
+  pull_request:
+    paths:
+      - 'infra/ch/patches/**'
+      - '.github/workflows/ch-build-experiment.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.head_ref == 'perf/ch-hot-cap'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build the patched Cloud Hypervisor
+        run: |
+          set -euo pipefail
+          RUNTIME=docker bash infra/ch/build-patched-ch.sh
+          test -x infra/ch/cloud-hypervisor
+          sha256sum infra/ch/cloud-hypervisor
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cloud-hypervisor-hot-cap
+          path: infra/ch/cloud-hypervisor
+          retention-days: 7
