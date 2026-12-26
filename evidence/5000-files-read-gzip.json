@@ -1,0 +1,148 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "files-read-gzip",
+ "pr": 5000,
+ "commit": "2059451ff531c9d28f0a5ff8481e6093ea89f98a",
+ "claim": "With filesReadGzip on, a 179 MB base64 file read over 1 Gbit/s links takes 1262 ms p50 instead of 1610 ms (0.752 of the bytes on the wire); off by default.",
+ "metrics": [
+  {
+   "name": "read of a 179 MB base64 file (the benchmark's 128 MiB size), start to last byte, 1 Gbit/s links",
+   "unit": "ms p50",
+   "before": 1610,
+   "after": 1262,
+   "n_before": 4,
+   "n_after": 4,
+   "where": "local",
+   "source": "local rig on this commit (scratchpad rig/): netns host and client, veths netem rate 1gbit, 2 ms / 7 ms RTT; host = this commit's vsockrpc_gzip.go verbatim before a stand-in guest (handleReadFile's ack + window over a socketpair); CP = this commit's GET /files route (bun 1.4.2, DB stubbed); node 22 fetch, 16 MiB windows 8 in flight, sha256 verified; rounds off/on/off/on, 2 reads each; off 1618/1580/1607/1614 ms, on 1282/1242/1318/1243 ms"
+  },
+  {
+   "name": "read of an 89.5 MB base64 file (64 MiB size), same rig",
+   "unit": "ms p50",
+   "before": 832,
+   "after": 648,
+   "n_before": 4,
+   "n_after": 4,
+   "where": "local",
+   "source": "same run: off 860/824/840/824 ms (104-109 MB/s), on 652/644/653/642 ms (137-139 MB/s)"
+  },
+  {
+   "name": "read of a 22.4 MB base64 file (16 MiB size), same rig",
+   "unit": "ms p50",
+   "before": 258,
+   "after": 230,
+   "n_before": 4,
+   "n_after": 4,
+   "where": "local",
+   "source": "same run: off 375/206/299/216 ms, on 267/192/270/177 ms (the first read of each round opens 2 connections)"
+  },
+  {
+   "name": "bytes on the wire per byte of base64 payload, GET /files window taking gzip",
+   "unit": "ratio",
+   "before": 1.0,
+   "after": 0.752,
+   "n": 1,
+   "where": "local",
+   "source": "curl -H 'accept-encoding: gzip' to the rig CP, 1,000,000-byte window: 1000000 bytes with org_rig_off, 752018 with org_rig_on; Go test TestRelayReadFileGzipEncodesExactPayload asserts <= 0.78 for a 3 MiB base64 window"
+  },
+  {
+   "name": "Dev: read of a 179 MB base64 file from a 4 vCPU Dev sandbox, 16 MiB windows 8 in flight (main, no encoding)",
+   "unit": "ms p50",
+   "before": 1668,
+   "n_before": 5,
+   "where": "dev",
+   "source": "bench2.py https://api-dev.platinum.dev identity in Dev sandbox sbx_01MAR35G5NXAW28FJWQHQ9JVP0, target 1 vCPU/1 GiB on the same host, 2026-12-26 02:4x-03:1xZ: 1668/1682/1690/1625/1643 ms (106-110 MB/s); 89.5 MB 896/907/906/879/854 ms; 22.4 MB 406/288/312/272/302 ms; all sha256 verified"
+  },
+  {
+   "name": "prod us-east: the guest's vsock leg alone, read_file of 16-128 MiB straight on the host's vsock.sock (no CP, no NIC)",
+   "unit": "MB/s",
+   "before": 1720,
+   "n_before": 6,
+   "where": "prod",
+   "source": "OVH host 40.160.19.203 (NIC 1000 Mb/s by ethtool), sudo python3 vsockprobe.py /var/platinum/data/vms/sbx_01MAD2B4E8K3ZSWTG13K8R9ASS (bench-lab runner)/vsock.sock: 1720/1798/1802 MB/s (16 MiB), 2160/2558/2766 (128 MiB); write_file 833-1010 MB/s; read-only on a bench-lab sandbox"
+  },
+  {
+   "name": "prod us-east: 179 MB base64 read through the API (8 windows in flight) from a us-east sandbox on the same host",
+   "unit": "MB/s",
+   "before": 93,
+   "n_before": 1,
+   "where_before": "prod",
+   "source": "bench1.py via the NYC CP 23.227.187.215, 2026-12-26 02:2xZ: 1925 ms (93 MB/s); via the Ashburn CP 1607 ms (111 MB/s); the same sweep's writes 92-96 MB/s; CP CPU at ~104 MB/s one stream on Ashburn: bun main ~30%, fetch thread ~15%, caddy ~30%"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/host-agent/cmd/host-agent/vsockrpc_gzip_test.go (5 tests, 16 subtests)",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run 'PayloadGzip|RelayReadFileGzip' -count=1 -v: all pass (exact payload for a window, a whole file, random bytes and 1 byte; plain wire for a failed ack, an empty window, an empty file and a payload over the cap; 502 on bad acks; a short guest payload is an error and reaches an HTTP client as a failed body)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the short-payload check weakened (copied > payload): --- FAIL: TestRelayReadFileGzipShortPayloadIsACut, vsockrpc_gzip_test.go:177: a short payload relayed without an error; without vsockrpc_gzip.go the package does not build"
+  },
+  {
+   "id": "apps/api/src/api/sandboxFiles.readGzip.test.ts (15 tests)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/sandboxFiles.readGzip.test.ts (bun 1.4.2): 15 pass, the real GET /files route and read path against a TLS stand-in host agent",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the trailer ISIZE check disabled: 14 pass, 1 fail ('a complete gzip member of fewer bytes than the ack declared': body failed=false, a short member decoded as a whole answer); at main the file does not load (filesReadGzipEnabled, acceptsGzip, maxGzipMemberBytes missing)"
+  },
+  {
+   "id": "apps/api related suites (32 files) and source fences (67 files)",
+   "kind": "unit",
+   "command": "cd apps/api && bash scripts/test-files.sh /tmp/tl/logs 8 < list (sandboxFiles.*, invmAgent.*, exec.replyCut, exec.timeoutcap, config.*, filePutStream, filesFastPathFlag): 0 failed; the 67 files that read invmAgent.ts, sandboxes.ts, config.ts or vsockrpc.go: 803 pass, 0 fail; bunx tsc --noEmit clean",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_files_read_gzip.py::files.read_gzip",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 -m unittest test_files_read_gzip: 5 OK, the registered check against a fake control plane: passes on gzip windows decoding to the written 64 MiB plus a plain window; fails on plain, other bytes, Content-Length with gzip, an unshrunk member, gzip unasked; setting put back; live: the gate",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "bench",
+   "commit": "2059451ff531c9d28f0a5ff8481e6093ea89f98a",
+   "result": "pass",
+   "detail": "the commit's host relay and CP route behind 1 Gbit/s links: 16 reads per arm, every one sha256-equal to the file; 89.5 MB 832 -> 648 ms p50, 179 MB 1610 -> 1262 ms p50; with the setting off the answers are identity and byte-identical to main's",
+   "source": "local rig on this commit (scratchpad rig/): netns host and client, veths netem rate 1gbit, 2 ms / 7 ms RTT; host = this commit's vsockrpc_gzip.go verbatim before a stand-in guest (handleReadFile's ack + window over a socketpair); CP = this commit's GET /files route (bun 1.4.2, DB stubbed); node 22 fetch, 16 MiB windows 8 in flight, sha256 verified; rounds off/on/off/on, 2 reads each; off 1618/1580/1607/1614 ms, on 1282/1242/1318/1243 ms"
+  },
+  {
+   "kind": "ci",
+   "commit": "2059451ff531c9d28f0a5ff8481e6093ea89f98a",
+   "result": "pass",
+   "detail": "local CI-equivalent runs on this commit, not by the CI service: host-agent go test (gzip relay), go vet and gofmt clean; API bun 1.4.2: the new integration file 15 pass, 32 related files and 67 source-fence files 0 failed; tsc --noEmit clean",
+   "source": "go test ./cmd/host-agent/ -run 'PayloadGzip|RelayReadFileGzip'; bash apps/api/scripts/test-files.sh; bunx tsc --noEmit"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test files.read_gzip live on the lane",
+   "why": "it needs host agents with vsockrpc_gzip.go and the lane's operator key; the pre-prod gate runs it on the release that carries this commit"
+  },
+  {
+   "what": "Dev after: the same Dev sweep with filesReadGzip on",
+   "why": "Dev runs main and its hosts take the agent on the push to main; this box holds no Dev operator credential to set the org override"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "PRs merge on CI and rules; the gate runs on staging's head with every merged change"
+  },
+  {
+   "what": "prod effect on the files benchmark with the setting on",
+   "why": "needs a prod host roll and the org override, both outside a development agent's writes"
+  },
+  {
+   "what": "writes",
+   "why": "unchanged: an encoded upload needs the client to send Content-Encoding"
+  }
+ ],
+ "rollback": "PATCH /internal/admin/org-overrides/{org id} {\"unset\":[\"filesReadGzip\"]} (or flags.files_read_gzip false): reads are answered plain within the ~20 s config refresh; or revert the commit on main. Old host agents ignore the ask.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/5000",
+  "hosts/host-agent/cmd/host-agent/vsockrpc_gzip.go",
+  "apps/api/src/fileReadGzip.ts"
+ ]
+}

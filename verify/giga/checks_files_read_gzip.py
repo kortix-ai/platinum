@@ -40,7 +40,8 @@ def _key(ctx, meta_key, env=None):
     k = os.environ.get(env, "") if env else ""
     p = ctx.t.meta.get(meta_key)
     if not k and p and os.path.exists(os.path.expanduser(p)):
-        k = open(os.path.expanduser(p)).read().strip()
+        with open(os.path.expanduser(p)) as f:
+            k = f.read().strip()
     return k or None
 
 
@@ -52,7 +53,7 @@ def _as(ctx, key, method, path, body=None, data=None, timeout=180, headers=None,
     return g.raw(ctx, method, path, data=data, auth=False, timeout=timeout, headers=h, response_headers=response_headers)
 
 
-@check("files.read_gzip", "files", needs=("fleet",))
+@check("files.read_gzip", "files", kind="correctness", cost="heavy", needs=("fleet",))
 def read_gzip(ctx):
     """With filesReadGzip on, a 64 MiB base64 file written with one PUT reads back in 16 MiB windows as
     gzip (Content-Encoding: gzip, Vary: Accept-Encoding, wire <= 0.8 of the bytes) that decodes byte for
