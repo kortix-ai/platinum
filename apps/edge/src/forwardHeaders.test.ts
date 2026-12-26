@@ -24,7 +24,7 @@
 // change a test that states why.
 
 import { test, expect, describe } from 'bun:test';
-import { buildForwardHeaders, buildForwardHeadersWs, isInternalEdgeHeader } from './forwardHeaders';
+import { buildForwardHeaders, buildForwardHeadersWs, isInternalEdgeHeader, WEBHOOK_DELIVERY_HEADERS } from './forwardHeaders';
 
 const TARGET = { port: 9099, shortId: '01kz7e5bz35hgm46b8p8sxacme' };
 const HOST = '9099-01kz7e5bz35hgm46b8p8sxacme.eu-west.sbx.platinum.dev';
@@ -230,6 +230,60 @@ describe('platform-internal headers never reach the guest', () => {
   test('isInternalEdgeHeader is case-insensitive', () => {
     expect(isInternalEdgeHeader('X-PT-Route')).toBe(true);
     expect(isInternalEdgeHeader('X-Daytona-Preview-Token')).toBe(true);
+  });
+});
+
+// A webhook receiver the user runs in a sandbox is reached through this edge.
+// The prefix strip above also removed the four headers of our own webhook
+// deliveries, so from 2026-10-20 every receiver hosted on Platinum got the body
+// with no x-pt-signature to verify it against. Found 2026-11-16: on Dev the giga
+// check webhooks.signed_complete_and_filtered timed out with the delivery
+// recorded "success 200", while the receiver's log held the POST with no x-pt-*
+// header at all.
+describe('webhook deliveries keep their headers', () => {
+  const delivery = {
+    'x-pt-event': 'ping',
+    'x-pt-delivery-webhook-id': 'wh_01K0000000000000000000000',
+    'x-pt-delivery-id': 'whd_01K000000000000000000000',
+    'x-pt-signature': 'sha256=' + 'ab'.repeat(32),
+  };
+
+  test('the four delivery headers reach the receiver byte for byte', () => {
+    const out = buildForwardHeaders(req({ ...delivery, 'content-type': 'application/json' }), HOST, TARGET, IP);
+    for (const [h, v] of Object.entries(delivery)) expect(out.get(h), `${h} stripped from a webhook delivery`).toBe(v);
+  });
+
+  test('a delivery carrying a route hint still loses the hint', () => {
+    const out = buildForwardHeaders(req({ ...delivery, 'x-pt-route': 'eyJpcCI6IjEwLjAuMC41In0', 'x-pt-token': 'tok.mac' }), HOST, TARGET, IP);
+    expect(out.get('x-pt-route')).toBeNull();
+    expect(out.get('x-pt-token')).toBeNull();
+    expect(out.get('x-pt-signature')).toBe(delivery['x-pt-signature']);
+  });
+
+  test('the exemption is exactly the x-pt-* headers the webhook emitter sends', async () => {
+    // If the emitter gains or renames a header, this fails: decide here whether
+    // a receiver needs it, instead of the edge silently dropping it.
+    const src = await Bun.file(new URL('../../api/src/webhookEmitter.ts', import.meta.url)).text();
+    const sent = new Set([...src.matchAll(/'(x-pt-[a-z-]+)':/g)].map((m) => m[1]));
+    expect(sent.size).toBeGreaterThan(0);
+    expect([...WEBHOOK_DELIVERY_HEADERS].sort()).toEqual([...sent].sort());
+  });
+
+  test('no hop of ours uses a delivery header name', async () => {
+    // The exemption is safe only while these names carry nothing between our
+    // own hops. The edge's source must not read or set any of them.
+    const glob = new Bun.Glob('*.ts');
+    for await (const f of glob.scan({ cwd: import.meta.dir })) {
+      if (f.endsWith('.test.ts') || f === 'forwardHeaders.ts') continue;
+      const src = await Bun.file(`${import.meta.dir}/${f}`).text();
+      for (const h of WEBHOOK_DELIVERY_HEADERS) expect(src.includes(h), `${f} uses ${h}`).toBe(false);
+    }
+  });
+
+  test('the predicate says so, case-insensitively', () => {
+    expect(isInternalEdgeHeader('X-PT-Signature')).toBe(false);
+    expect(isInternalEdgeHeader('x-pt-delivery-id')).toBe(false);
+    expect(isInternalEdgeHeader('x-pt-signature-v2')).toBe(true);
   });
 });
 
