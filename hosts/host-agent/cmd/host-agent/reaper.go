@@ -179,6 +179,11 @@ func sweepOrphanTaps() {
 		if inUse[name] {
 			continue
 		}
+		// A deleted VM's TAP whose teardown a burst held back: its queue owns it
+		// (teardown_yield.go).
+		if deferredTeardownPending(name) {
+			continue
+		}
 		if st, err := os.Stat(filepath.Join("/sys/class/net", name)); err == nil {
 			if time.Since(st.ModTime()) < 60*time.Second {
 				skippedYoung++

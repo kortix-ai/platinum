@@ -185,6 +185,14 @@ func sweepJailTrash() (deleted int) {
 			log.Printf("[jail-trash] leaving unexpected entry %s", name)
 			continue
 		}
+		// PT_TEARDOWN_YIELD=1: freeing a jail's extents waits while VMs are
+		// coming up on this host, bounded from when it was trashed
+		// (teardown_yield.go).
+		if at, ok := tombstoneTrashedAt(name); ok {
+			awaitTeardownTurn(at)
+		} else {
+			awaitTeardownTurn(time.Now())
+		}
 		start := time.Now()
 		if err := os.RemoveAll(filepath.Join(trash, name)); err != nil {
 			log.Printf("[jail-trash] %s not deleted (will retry): %v", name, err)

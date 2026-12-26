@@ -141,7 +141,9 @@ func allocIP() (int, string, string, error) {
 			if lo == 0 || lo == 255 {
 				continue
 			}
-			if usedIPs[n] {
+			// deferredIPs: a deleted VM's address whose TAP teardown a burst
+			// held back (teardown_yield.go); usedIPs holds it too.
+			if usedIPs[n] || deferredIPs[n] {
 				continue
 			}
 			// An address a resumable sandbox's stop-snap still carries is not free,
@@ -296,6 +298,10 @@ func createTapLink(tapName string) error {
 	// create whose cleanup didn't run), delete it first. Avoids EBUSY collisions
 	// under burst load. Anything actively using a TAP with this exact name was
 	// already broken — its CH process needs cleanup anyway.
+	//
+	// A deleted VM's teardown that a burst held back (teardown_yield.go) runs
+	// first, so it can never reach this new TAP.
+	claimDeferredTeardown(tapName)
 	delLinkIfPresent(tapName)
 	if out, err := exec.Command("ip", "tuntap", "add", "dev", tapName, "mode", "tap").CombinedOutput(); err != nil {
 		return fmt.Errorf("ip tuntap add %s: %w: %s", tapName, err, out)
@@ -361,6 +367,9 @@ var tapNet = struct {
 func prepareTapNetwork(sandboxID, tap, mac, ip string, egress *egresspolicy.Wire, clearZombies bool) (linkErr, policyErr error) {
 	// A new run of the guest starts its blocked log over (egressblocked.go).
 	forgetBlocked(sandboxID)
+	// A held-back teardown of this TAP name (teardown_yield.go) finishes before
+	// any of the steps below, which run side by side.
+	claimDeferredTeardown(tap)
 	if clearZombies {
 		// The link first, then the meter's final read of it, as teardownTAP does.
 		delLinkIfPresent(tap)
@@ -437,6 +446,7 @@ func ipBatch(lines ...string) ([]byte, error) {
 // Keeping the tap OFF the bridge until reconfigure_net completes removes the
 // collision entirely, so clones run fully in parallel with no lock.
 func setupTAPDetached(tapName, mac string) error {
+	claimDeferredTeardown(tapName) // teardown_yield.go, as createTapLink
 	delLinkIfPresent(tapName)
 	if out, err := ipBatch(
 		fmt.Sprintf("tuntap add dev %s mode tap", tapName),

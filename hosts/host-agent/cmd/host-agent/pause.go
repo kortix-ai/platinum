@@ -2012,6 +2012,9 @@ func precheckArrivingResumeIP(sandboxID, ip string) error {
 // precheckArrivingResumeIP's: answer as if the box already held the claim its
 // fetched stop-meta will register. It never takes an address.
 func claimGuestIP(sandboxID, ip string, commit, arriving bool) (int, error) {
+	// A deleted VM's address whose teardown a burst held back
+	// (teardown_yield.go) is released first: it is free, only late.
+	claimDeferredTeardownIP(ip)
 	arriving = arriving && !commit
 	var hi, lo int
 	if n, _ := fmt.Sscanf(ip, "10.42.%d.%d", &hi, &lo); n != 2 {
