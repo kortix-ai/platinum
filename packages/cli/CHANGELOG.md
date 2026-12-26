@@ -2,8 +2,6 @@
 
 ## Unreleased
 
-## 0.12.0
-
 ### Added
 - `pt deploy OWNER/NAME [--ref] [--dir] [--key NAME] [--yes]` runs a GitHub repository that has a `platinum.json`, as the
   Deploy to Platinum button does: it shows what runs and what it costs, asks for each key at a hidden prompt (or reads the
@@ -12,6 +10,10 @@
 - `pt sandbox create --image REF` starts from an image instead of a template (the first create builds it), `--expose 8080`
   opens ports behind private links and prints them, and `--auto-stop 10m` stops it after that long idle.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
+
+## 0.12.0
+
+### Added
 - `pt browser handoff start ID --mode drive`: the person's live page also has an address bar and opens and closes tabs.
 - `pt member invite EMAIL [--role admin]`, `pt member role MEMBER ROLE`, `pt member rm MEMBER` and `pt member invites revoke EMAIL`
   manage who is in your organization. A member is an email or a user id. `rm`, `revoke` and making an owner ask
