@@ -24,7 +24,7 @@ import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
 import { heldAs } from './deploys';
-import { decryptEnv } from './env';
+import { decryptEnv, secretNames } from './env';
 import { connectionToken } from './github';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { NOT_SHOWN, maskedLog, type Tx } from './log';
@@ -218,7 +218,8 @@ export const platform = {
     const region = cfg.region ?? undefined;
     const src = d.source;
     const env = decryptEnv(d.buildEnv);
-    const appBuild: AppBuild = { appId: app.id, commit: d.commit?.sha ?? null, env, envKey: buildEnvKey(env) };
+    const appBuild: AppBuild = { appId: app.id, commit: d.commit?.sha ?? null, env, envKey: buildEnvKey(env), secrets: secretNames(d.buildEnv),
+      railpack: (src.kind === 'git' || src.kind === 'source') && !src.dockerfile };
     // A template's default size is also the least a VM of it may have. Its own is 512 MB, which
     // a smaller app was refused for; the app's size is the VM's to say (vmCreateBody).
     const min = smallest();
@@ -238,7 +239,9 @@ export const platform = {
       // The branch is for a host agent that does not read `commit` yet. A commit named
       // as the ref is not one: such a host would look for a branch of that name.
       const ref = d.commit && src.ref === d.commit.sha ? undefined : src.ref;
-      r = await send('/from-git', { repo: src.repo, ref, subdir: src.subdir, dockerfile: src.dockerfile, token });
+      // Named even when the app names none: a host without Railpack then builds the one that is
+      // there or refuses (NO_DOCKERFILE in worker.ts), and never plans the build with nixpacks.
+      r = await send('/from-git', { repo: src.repo, ref, subdir: src.subdir, dockerfile: src.dockerfile ?? 'Dockerfile', token });
     }
     if (r.status >= 400) refuse(r, 'build_failed');
     return r.body.id as string;

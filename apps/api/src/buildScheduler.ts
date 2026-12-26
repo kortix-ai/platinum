@@ -157,7 +157,8 @@ async function readLineageAvoidHosts(orgId: string | null | undefined, name: str
  * it; a retry that leaves a healthy host for one of those would likely stall.
  */
 export async function buildMoveTarget(
-  build: { orgId: string | null | undefined; name: string; region: string | null | undefined },
+  // `builder`: as its command says. Railpack's moves only to a host that has it.
+  build: { orgId: string | null | undefined; name: string; region: string | null | undefined; builder?: unknown },
   srcHostId: string,
   opts: { sourceCanRun?: boolean } = {},
 ): Promise<string | null> {
@@ -165,10 +166,23 @@ export async function buildMoveTarget(
   const { pickHealthyBuildHost } = await import('./api/templates');
   // The pick counts pending builds as load, so each move is seen by the next.
   // forMove: a full or avoided host without a GPU never hides a GPU host with a free slot.
-  const target = await pickHealthyBuildHost(build.region ?? undefined, srcHostId, { avoidHostIds: avoid, forMove: true });
+  const target = await pickHealthyBuildHost(build.region ?? undefined, srcHostId, {
+    avoidHostIds: avoid, forMove: true, railpack: build.builder === 'railpack' ? 'require' : undefined,
+  });
   if (!target || target.freeSlots <= 0 || avoid.includes(target.id)) return null;
   if (opts.sourceCanRun && (target.cordoned || target.stale)) return null;
   return target.id;
+}
+
+/** The host for an app's build that `hostId` refused for want of Railpack: one that has it, busy or not. */
+export async function railpackHostFor(templateId: unknown, hostId: string): Promise<string | null> {
+  if (typeof templateId !== 'string') return null;
+  const [t] = await db.execute(sql`
+    SELECT COALESCE(t.region, h.region) AS region FROM templates t, hosts h
+     WHERE t.id = ${templateId} AND h.id = ${hostId} AND t.state = 'building'`) as any[];
+  if (!t) return null;
+  const { pickHealthyBuildHost } = await import('./api/templates');
+  return (await pickHealthyBuildHost(t.region ?? undefined, null, { railpack: 'require' }))?.id ?? null;
 }
 
 /**
@@ -191,7 +205,7 @@ export async function followMovedBuild(templateId: string, srcHostId: string, ta
  */
 export async function reconcileQueuedBuilds(): Promise<void> {
   const rows = await db.execute(sql`
-    SELECT hc.id AS cmd_id, hc.host_id AS src_host_id, hosts.region AS src_region,
+    SELECT hc.id AS cmd_id, hc.host_id AS src_host_id, hosts.region AS src_region, hc.payload->>'builder' AS builder,
            t.id AS template_id, t.org_id, t.name AS template_name, t.region AS template_region
       FROM host_commands hc
       JOIN hosts ON hosts.id = hc.host_id
@@ -217,7 +231,7 @@ export async function reconcileQueuedBuilds(): Promise<void> {
   const { recordHostEvent } = await import('./hostEvents');
   for (const row of rows as any[]) {
     const target = await buildMoveTarget(
-      { orgId: row.org_id, name: row.template_name, region: row.template_region ?? row.src_region },
+      { orgId: row.org_id, name: row.template_name, region: row.template_region ?? row.src_region, builder: row.builder },
       row.src_host_id,
     );
     if (!target) continue;

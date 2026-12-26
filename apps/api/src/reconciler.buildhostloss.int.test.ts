@@ -101,6 +101,21 @@ dbTest('re-enqueues onto a fresh healthy host and moves the template host pin', 
   expect(evs.length).toBeGreaterThanOrEqual(1);
 });
 
+dbTest('a Railpack build whose host was lost is taken over only by a host that has Railpack', async () => {
+  const deadHost = await host({ state: 'lost', lastHeartbeat: agoDate(20 * MIN_MS) });
+  const rolled = await host({ state: 'ready', lastHeartbeat: agoDate(20_000), region: 'fr-par' });
+  await host({ state: 'ready', lastHeartbeat: new Date(), region: 'fr-par' });   // fresher, and cannot
+  await pg!`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"railpackV":1}'::jsonb WHERE id = ${rolled}`;
+  const t = await tpl({ state: 'building', hostId: deadHost, region: 'fr-par' });
+  const cmd = await makeHostCommand(pg!, { hostId: deadHost, templateId: t }, { op: 'template.build_from_git' });
+  await pg!`UPDATE host_commands SET payload = payload || '{"builder":"railpack"}'::jsonb WHERE id = ${cmd}`;
+
+  await reconcileWedgedTemplateBuilds();
+
+  const next = await pg!`SELECT host_id, payload->>'builder' AS builder FROM host_commands WHERE payload->>'templateId' = ${t} AND id <> ${cmd}`;
+  expect(next.map((c: any) => [c.host_id, c.builder])).toEqual([[rolled, 'railpack']]);
+});
+
 dbTest('a build that carried variables fails instead of running elsewhere without them, and they are scrubbed', async () => {
   const deadHost = await host({ state: 'lost', lastHeartbeat: agoDate(20 * MIN_MS) });
   await host({ state: 'ready', lastHeartbeat: new Date(), region: 'fr-par' });

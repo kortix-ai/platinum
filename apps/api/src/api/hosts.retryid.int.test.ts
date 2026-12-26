@@ -316,6 +316,51 @@ describe('the final build retry', () => {
     expect((await lastFailsOn(src)).host_id).toBe(src);
   });
 
+  // A host that was not rolled, or was rolled back, refuses an app that has no
+  // Dockerfile. Not the app's fault: a host with Railpack builds it, busy or not.
+  dbTest('a build refused for want of Railpack goes to a host that has it, or ends saying so', async () => {
+    const { RAILPACK_FENCE } = await import('./templates');
+    const { NO_RAILPACK_HOST } = await import('../buildRetry');
+    const src = await readyHost(), plain = await readyHost(), rolled = await readyHost();
+    await isolate(src, plain, rolled);
+    const roll = (id: string, v: number | null) => pg!`UPDATE hosts SET metadata = ${pg!.json(v ? { railpackV: v } : {})} WHERE id = ${id}`;
+    const refused = async (op: string, payload: Record<string, unknown>, said: string, attempts = 0) => {
+      const { tpl, cmd } = await buildOn(src, attempts);
+      await pg!`UPDATE host_commands SET op = ${op}, payload = payload || ${pg!.json(payload as any)} WHERE id = ${cmd}`;
+      const res = await (await complete(src, { commandId: cmd, status: 'failed', errorMessage: said, result: { templateId: tpl, buildLogs: `cloned\n${said}` } })).json() as any;
+      const [r] = await pg!`SELECT hc.host_id, hc.status, hc.payload, hc.error_message, t.state, t.build_logs, t.host_id AS tpl_host
+        FROM host_commands hc JOIN templates t ON t.id = hc.payload->>'templateId' WHERE t.id = ${tpl}`;
+      return { retry: res.retry === true, ...r } as any;
+    };
+    const none = 'Containerfile refused: there is no "web/Dockerfile" in the repository';
+    const fence = `dockerfile "${RAILPACK_FENCE}" escapes the build context`;
+    const wants = { noDockerfile: true, dockerfile: 'Dockerfile' };
+
+    await roll(rolled, 1);
+    for (let i = 0; i < DEFAULT_HOST_BUILD_SLOTS; i++) await buildOn(rolled, 0);
+    const git = await refused('template.build_from_git', wants, none);
+    expect(git).toMatchObject({ retry: true, host_id: rolled, tpl_host: rolled, status: 'pending', state: 'building', error_message: NO_RAILPACK_HOST, payload: { builder: 'railpack', dockerfile: RAILPACK_FENCE } });
+    const folder = await refused('template.build_from_context', wants, none.replace('web/Dockerfile" in the repository', 'Dockerfile" in the uploaded context'));
+    expect(folder).toMatchObject({ retry: true, host_id: rolled, payload: { builder: 'railpack', dockerfile: 'Dockerfile' } });
+    // Queued for Railpack, then its host was rolled back.
+    const back = await refused('template.build_from_git', { ...wants, builder: 'railpack', dockerfile: RAILPACK_FENCE }, fence);
+    expect(back).toMatchObject({ retry: true, host_id: rolled, error_message: NO_RAILPACK_HOST });
+    // The host itself was rolled since.
+    await roll(src, 1); await roll(rolled, null);
+    expect(await refused('template.build_from_git', wants, none)).toMatchObject({ retry: true, host_id: src, tpl_host: src, payload: { builder: 'railpack' } });
+    await roll(src, null);
+
+    // Nobody can: no attempt is spent on a host that will refuse it too.
+    for (const said of [none, fence]) {
+      const over = await refused('template.build_from_git', wants, said);
+      expect(over).toMatchObject({ retry: false, status: 'failed', state: 'failed', error_message: NO_RAILPACK_HOST });
+      expect(over.build_logs).toBe(`cloned\n${NO_RAILPACK_HOST}\n\n[build failed] ${NO_RAILPACK_HOST}`);
+    }
+    // The app names a Dockerfile that is not there: its mistake, on every host.
+    await roll(rolled, 1);
+    expect(await refused('template.build_from_git', { dockerfile: 'web/Dockerfile' }, none)).toMatchObject({ retry: false, status: 'failed', error_message: none });
+  });
+
   // The moved row ends on the target, so it alone would say the lineage builds
   // fine everywhere it ran. The host it left failed two attempts.
   dbTest('the host it left still counts against the lineage', async () => {

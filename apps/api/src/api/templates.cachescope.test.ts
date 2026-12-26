@@ -15,8 +15,10 @@ import { Hono } from 'hono';
 
 const enqueued: any[] = [];
 
+/** The host every pick finds. */
+const host = { count: 0, id: 'host_test', region: 'fr-par', state: 'ready', railpack: false };
 mock.module('../db/client', () => {
-  const row = { count: 0, id: 'host_test', region: 'fr-par', state: 'ready' };
+  const row = host;
   const selectChain: any = {
     from() { return this; },
     where() { return this; },
@@ -37,13 +39,15 @@ mock.module('../hostCommandPolicy', () => ({
   policyFor: () => ({}),
 }));
 
-const { templatesRoute, resolveImageSpecToTemplate, railpackTrial, RAILPACK_FENCE } = await import('./templates');
+const { templatesRoute, resolveImageSpecToTemplate, RAILPACK_FENCE } = await import('./templates');
 const { buildCacheScope } = await import('../buildCacheScope');
 const { buildPathError } = await import('../buildPaths');
 
 let currentAuth: any;
-const app = new Hono<{ Variables: { auth: any } }>();
-app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
+/** What an app's deploy adds, in process only (apps/platform.ts). */
+let appBuild: any;
+const app = new Hono<{ Variables: { auth: any; appBuild?: any } }>();
+app.use('*', async (c, next) => { c.set('auth', currentAuth); if (appBuild) c.set('appBuild', appBuild); await next(); });
 app.route('/', templatesRoute);
 
 async function post(auth: any, path: string, body: Record<string, unknown>) {
@@ -100,18 +104,27 @@ test('inline image build (POST /v1/sandboxes with image) carries the org\'s cach
   expect(enqueued[0].payload.cacheScope).toBe(buildCacheScope('org_test'));
 });
 
-test('only an app enrolled in the Railpack trial is built with it, never a plain git build', async () => {
-  const app = (appId: string) => ({ appId, commit: 'c', env: {}, envKey: '' }) as any;
-  expect(railpackTrial(app('app_a'), undefined, 'app_b, app_a')).toEqual({ builder: 'railpack', dockerfile: RAILPACK_FENCE });
-  for (const [b, dockerfile, apps] of [[app('app_a'), undefined, 'app_b'], [app('app_a'), undefined, ''], [app('app_a'), undefined, undefined], [app('app'), undefined, 'app_a'],
-    [app(''), undefined, ','], [undefined, undefined, 'app_a'], [app('app_a'), 'deploy/Dockerfile', 'app_a']] as const)
-    expect(railpackTrial(b, dockerfile, apps)).toEqual({});
-  // Outside the clone from any subdir a build may name: what a host agent without the trial refuses it for.
+test('Railpack is said for an app\'s build that names no Dockerfile, on a host that has it, and never by a request', async () => {
+  // Outside the clone from any subdir a build may name: what a host agent that does not know `builder` refuses it for.
   for (const subdir of ['', 'a', 'a/'.repeat(100)]) expect(buildPathError(RAILPACK_FENCE, subdir)).not.toBeNull();
-  process.env.PT_RAILPACK_TRIAL_APPS = 'app_a';
-  try {
-    const { cmd } = await post(ORG, '/from-git', { name: 'rp-git', repo: 'https://github.com/example/repo', size_mb: 256, builder: 'railpack' });
-    expect(cmd.payload).not.toHaveProperty('builder');
-    expect(cmd.payload.dockerfile).toBe('');
-  } finally { delete process.env.PT_RAILPACK_TRIAL_APPS; }
+  const said = async (path: string, body: Record<string, unknown>, railpack?: boolean, can = true) => {
+    host.railpack = can; appBuild = railpack === undefined ? undefined : { appId: 'app_a', commit: null, env: {}, envKey: '', secrets: [], railpack };
+    try {
+      const { payload } = (await post(ORG, path, body)).cmd;
+      expect(payload.noDockerfile).toBe(railpack || undefined);
+      return [payload.builder, payload.dockerfile];
+    } finally { host.railpack = false; appBuild = undefined; }
+  };
+  const git = { name: 'rp-git', repo: 'https://github.com/example/repo', size_mb: 256 };
+  const folder = { name: 'rp-ctx', context_s3_key: 'build-contexts/x.tar.gz', size_mb: 256, dockerfile: 'Dockerfile' };
+  expect(await said('/from-git', git, true)).toEqual(['railpack', RAILPACK_FENCE]);
+  expect(await said('/from-build', folder, true)).toEqual(['railpack', 'Dockerfile']);
+  // A host that was not rolled: the Dockerfile the app layer names, so nixpacks never plans it.
+  expect(await said('/from-git', { ...git, dockerfile: 'Dockerfile' }, true, false)).toEqual([undefined, 'Dockerfile']);
+  expect(await said('/from-build', folder, true, false)).toEqual([undefined, 'Dockerfile']);
+  // The app names a Dockerfile.
+  expect(await said('/from-git', { ...git, dockerfile: 'deploy/Dockerfile' }, false)).toEqual([undefined, 'deploy/Dockerfile']);
+  // Not an app's: a plain template build, whatever its body says.
+  expect(await said('/from-git', { ...git, builder: 'railpack', railpack: true })).toEqual([undefined, '']);
+  expect(await said('/from-build', { ...folder, builder: 'railpack' })).toEqual([undefined, 'Dockerfile']);
 });

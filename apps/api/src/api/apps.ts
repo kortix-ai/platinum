@@ -82,7 +82,7 @@ const SourceZ = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('source'), context_s3_key: buildContextKeyField(), dockerfile: z.string().min(1).max(256).optional() }),
   // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir
   // scopes a monorepo package; dockerfile forces a path, else auto (Dockerfile
-  // if present, otherwise nixpacks framework detection).
+  // if present, otherwise Railpack plans the build).
   z.object({
     kind: z.literal('git'),
     repo: z.string().min(1).max(512).regex(/^https?:\/\/.+/i, 'repo must be an http(s) git URL'),
