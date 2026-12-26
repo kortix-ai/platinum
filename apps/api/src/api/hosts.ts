@@ -5285,7 +5285,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             ),
             true
           )`,
-        }).where(eq(hosts.id, hostId));
+        }).where(and(
+          eq(hosts.id, hostId),
+          // Locality is advisory: legacy non-object metadata must not roll back
+          // a completed command or be replaced (it may contain cordon data).
+          sql`(${hosts.metadata} IS NULL OR jsonb_typeof(${hosts.metadata}) = 'object')`,
+        ));
       }
 
       if (body.sandboxStateUpdate && sandboxStateUpdateCausallyOwned) {
