@@ -72,12 +72,14 @@ func trackCommandStart(c hostCommand) {
 	activeCmds.Store(c.ID, c.Op)
 	activeCmdsSince.Store(c.ID, time.Now())
 	activeCmdCount.Add(1)
+	noteBringUpStart(c.Op) // teardown_yield.go: a VM coming up
 }
 
 func trackCommandDone(c hostCommand) {
 	if _, loaded := activeCmds.LoadAndDelete(c.ID); loaded {
 		activeCmdsSince.Delete(c.ID)
 		activeCmdCount.Add(-1)
+		noteBringUpDone(c.Op)
 	}
 }
 

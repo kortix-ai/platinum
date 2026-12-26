@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -179,11 +180,31 @@ func sweepJailTrash() (deleted int) {
 		}
 		return 0
 	}
+	// Under PT_TEARDOWN_YIELD a sandbox tombstone may wait (below), so the ones
+	// that never wait go first and the rest oldest first: a template's eviction
+	// is never held behind a burst's deletes, and each wait is the oldest's.
+	if teardownYieldOn() {
+		sort.SliceStable(entries, func(a, b int) bool {
+			ta, oka := tombstoneTrashedAt(entries[a].Name())
+			tb, okb := tombstoneTrashedAt(entries[b].Name())
+			if oka != okb {
+				return !oka
+			}
+			return oka && ta.Before(tb)
+		})
+	}
 	for _, e := range entries {
 		name := e.Name()
 		if !jailTombstoneRe.MatchString(name) && !templateTombstoneRe.MatchString(name) {
 			log.Printf("[jail-trash] leaving unexpected entry %s", name)
 			continue
+		}
+		// PT_TEARDOWN_YIELD=1: freeing a sandbox jail's extents waits while VMs
+		// are coming up on this host, bounded from when it was trashed
+		// (teardown_yield.go). A template's tombstone (eviction under disk
+		// pressure) never waits.
+		if at, ok := tombstoneTrashedAt(name); ok {
+			awaitTeardownTurn(at)
 		}
 		start := time.Now()
 		if err := os.RemoveAll(filepath.Join(trash, name)); err != nil {

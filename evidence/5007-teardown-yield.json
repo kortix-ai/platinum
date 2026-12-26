@@ -1,0 +1,138 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "teardown-yield",
+  "pr": 5007,
+  "commit": "7308074722c198661a2c34e1918ef3d875f64044",
+  "claim": "PT_TEARDOWN_YIELD=1: VM network bring-up beside 40 deletes p50 517 -> 6 ms, p95 703 -> 7 ms (real kernel, prod ruleset); a delete's TAP, address and jail wait at most 5 s.",
+  "metrics": [
+    {
+      "name": "VM network bring-up (tapup+attach) of 50 starts beside 40 deletes, real kernel netns, OVH prod ruleset",
+      "unit": "ms p50",
+      "before": 517,
+      "after": 6,
+      "n_before": 150,
+      "n_after": 150,
+      "where": "local",
+      "source": "sudo PT_TEARDOWN_YIELD_NETNS_TEST=1 PT_TEARDOWN_YIELD_RULESET=ovh-ruleset.nft unshare -n -m sh -c 'mount -t tmpfs tmpfs /run && mount -t sysfs sysfs /sys && ip link set lo up && ./host-agent.test -test.run TestTeardownYieldBurstNetns -test.v' (PT_TEARDOWN_YIELD 0 vs 1, 3 rounds each, 120 live TAPs, netlocks=first): YIELD TOTAL inline/yield lines"
+    },
+    {
+      "name": "VM network bring-up (tapup+attach) of 50 starts beside 40 deletes, real kernel netns, OVH prod ruleset",
+      "unit": "ms p95",
+      "before": 703,
+      "after": 7,
+      "n_before": 150,
+      "n_after": 150,
+      "where": "local",
+      "source": "same runs as above: inline p95 703 / max 752 ms, yield p95 7 / max 8 ms; every held TAP gone 2.6 s after the burst ended"
+    },
+    {
+      "name": "Same bring-up with 16 busy CPU loops beside it (PT_TEARDOWN_YIELD_SPIN=16)",
+      "unit": "ms p95",
+      "before": 983,
+      "after": 23,
+      "n_before": 150,
+      "n_after": 150,
+      "where": "local",
+      "source": "PT_TEARDOWN_YIELD_SPIN=16 sudo PT_TEARDOWN_YIELD_NETNS_TEST=1 PT_TEARDOWN_YIELD_RULESET=ovh-ruleset.nft unshare -n -m sh -c 'mount -t tmpfs tmpfs /run && mount -t sysfs sysfs /sys && ip link set lo up && ./host-agent.test -test.run TestTeardownYieldBurstNetns -test.v': inline p50 715 / p95 983 ms, yield p50 15 / p95 23 ms"
+    },
+    {
+      "name": "Prod restore attach= in bursts whose deletes land during the restores (problem)",
+      "unit": "ms p90",
+      "before": 225,
+      "after": null,
+      "n_before": 500,
+      "where": "prod",
+      "source": "journalctl -u platinum-host-agent on pt-us-east-fast-1, 2026-12-26 15:36-16:38Z, restoreClone TOTAL attach= of 19 bursts split by deletes landing during the burst (p50 73 / p90 225 ms, n=500) vs after it (p50 2 / p90 10 ms, n=452)"
+    },
+    {
+      "name": "Prod delete arrival to stopped inside a burst vs a quiet host",
+      "unit": "ms p50",
+      "before": 770,
+      "after": null,
+      "n_before": 500,
+      "where": "prod",
+      "source": "same journal: op=sandbox.delete to 'stopped (released' per sandbox, burst medians 624-845 ms during restores, 109-280 ms on a quiet host"
+    },
+    {
+      "name": "CPU of one delete's TAP teardown alone (the agent and its ip/nft processes), 120 TAPs on the bridge",
+      "unit": "ms",
+      "before": 46.4,
+      "after": null,
+      "n_before": 20,
+      "where": "local",
+      "source": "TestTeardownYieldBurstNetns YIELD COST line (getrusage self + children over 20 sequential teardowns, quiet netns): agent 8.9 + ip/nft 37.5 ms, wall p50 107 ms"
+    },
+    {
+      "name": "CPU of rm -rf of one deleted jail (reflink clone of a 41-extent template + 16 MiB copy-on-write), XFS",
+      "unit": "ms",
+      "before": 1.4,
+      "after": null,
+      "n_before": 20,
+      "where": "local",
+      "source": "scratch xfs_rm_cost.sh 40 20 16 on an XFS loop (reflink=1): wall p50 2.8 ms, 20 KiB written per jail; 1,801-extent template: 1.2 ms CPU, 378 KiB written"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/teardown_yield_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -count=8 -run 'TestTeardownYield' ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With takeDeleteTeardownPlan ignoring the delete's deferNet: TestTeardownYieldHoldsTheTAPAndAddressWhileAVMComesUp 'a delete beside a restore in flight tore down inline (yield=true deferred=false why=bringups=1)'; TestTeardownYieldWaitIsBounded 'ran after 5.408µs with a VM still coming up, before its 400 ms bound'."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/teardown_yield_netns_test.go",
+      "kind": "integration",
+      "command": "sudo PT_TEARDOWN_YIELD_NETNS_TEST=1 PT_TEARDOWN_YIELD_RULESET=ovh-ruleset.nft unshare -n -m sh -c 'mount -t tmpfs tmpfs /run && mount -t sysfs sysfs /sys && ip link set lo up && ./host-agent.test -test.run TestTeardownYieldBurstNetns -test.v'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "infra/test/deploy-hosts-host-tuning.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/deploy-hosts-host-tuning.test.sh && bash infra/test/host-install-hardening-carry.test.sh",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's apply-host-tuning.sh the new rows are refused: line 1: 'PT_TEARDOWN_YIELD' is not a host tuning key (allowed: PT_CH_ZERO_PUNCH, PT_TEMPLATE_EVICT_AFTER_HOURS, ...)."
+    },
+    {
+      "id": "verify/giga/checks_teardown_yield.py::sandbox.delete_beside_restores_frees",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json (target dev: https://api-dev.platinum.dev, key_file ~/.config/pt-climb/dev.key) python3 -I giga.py run --target dev --check sandbox.delete_beside_restores_frees; python3 -m pytest -q test_teardown_yield.py",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "7308074722c198661a2c34e1918ef3d875f64044",
+      "result": "pass",
+      "detail": "sandbox.delete_beside_restores_frees PASS on Dev, run 20261226T174853-9eb35b (16 sandboxes, main's host agent, flag absent: the default path); unit, netns and infra tests pass; go vet and gofmt clean.",
+      "source": "cd verify/giga && python3 -I giga.py run --target dev --check sandbox.delete_beside_restores_frees"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Dev restoreClone TOTAL p50/p95 in a burst with concurrent deletes, PT_TEARDOWN_YIELD off vs on",
+      "why": "the Dev hosts' SSH key is only on the owner's Mac and the PTXP link to it was down for the whole session; Dev hosts roll only from main, so this code reaches no Dev host before merge"
+    },
+    {
+      "what": "Prod restore and TTI with PT_TEARDOWN_YIELD=1",
+      "why": "needs this release on the us-east hosts and the host.env line; this PR makes no Production write"
+    },
+    {
+      "what": "XFS background inode inactivation CPU of a deleted jail",
+      "why": "it runs in kernel workers, and the shared PTXP box carries about 5 CPUs of other work, so system-wide accounting could not isolate it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after merge"
+    }
+  ],
+  "rollback": "Remove PT_TEARDOWN_YIELD from host.env (or set 0) and restart the agent; held teardowns run at its shutdown. Or revert the PR.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/5007"
+  ]
+}
