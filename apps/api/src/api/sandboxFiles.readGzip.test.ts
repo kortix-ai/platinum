@@ -98,7 +98,9 @@ type HostMode =
   /** The member cut before its trailer, then the connection dropped. */
   | 'cut-member'
   /** Bytes that are not a gzip member. */
-  | 'not-gzip';
+  | 'not-gzip'
+  /** A whole member whose first byte is not gzip's (its trailer still states the right length). */
+  | 'bad-magic';
 let mode: HostMode = 'current';
 let asked: string[] = [];
 const host = createHttpsServer({ cert: hostA_CERT, key: hostA_KEY }, (req, res) => {
@@ -129,6 +131,7 @@ const host = createHttpsServer({ cert: hostA_CERT, key: hostA_KEY }, (req, res) 
     if (mode === 'short-member') { res.end(huffman(payload.subarray(0, payload.length - 1000))); return; }
     if (mode === 'not-gzip') { res.end(Buffer.from('this is not a gzip member at all, just bytes')); return; }
     const member = huffman(payload);
+    if (mode === 'bad-magic') { member[0] = 0x1e; res.end(member); return; }
     if (mode === 'cut-member') {
       res.write(member.subarray(0, member.length - 6), () => setTimeout(() => req.socket.destroy(), 20));
       return;
@@ -166,6 +169,7 @@ describe('acceptsGzip', () => {
       ['gzip', true], ['gzip, deflate, br', true], ['br, gzip;q=0.5', true], ['x-gzip', true], ['*', true], ['GZIP', true],
       [undefined, false], ['', false], ['identity', false], ['br, deflate', false], ['gzip;q=0', false], ['gzip; q=0.000', false],
       ['*;q=0', false], ['*, gzip;q=0', false], ['identity, *;q=0.1', true],
+      ['gzip;q=', false], ['gzip;q=abc', false], ['gzip;q=-1', false], ['gzip;q=1.5', false], ['gzip;q=0.0001', false], ['gzip;q=1.000', true],
     ] as const) expect([h, acceptsGzip(h)]).toEqual([h, want]);
   });
 });
@@ -196,6 +200,7 @@ describe('GET /files with filesReadGzip on', () => {
     expect(asked).toEqual(['gzip']);
     expect(wire).toBe('gzip');
     expect(res.headers.get('content-length')).toBeNull();
+    expect(res.headers.get('x-pt-content-length')).toBe(String(2 * MiB));
     expect(res.headers.get('vary')).toBe('accept-encoding');
     expect(res.headers.get('x-total-bytes')).toBe(String(file.length));
     expect(res.headers.get('x-pt-eof')).toBe('false');
@@ -208,6 +213,7 @@ describe('GET /files with filesReadGzip on', () => {
     const raw = Buffer.from(await res.arrayBuffer());
     expect(res.status).toBe(200);
     expect(res.headers.get('content-encoding')).toBe('gzip');
+    expect(res.headers.get('x-pt-content-length')).toBe(String(file.length));
     expect(gunzipSync(raw).equals(file)).toBe(true);
     expect(raw.length / file.length).toBeLessThan(0.78);
   });
@@ -249,17 +255,23 @@ describe('GET /files with filesReadGzip on', () => {
 
   test('a guest that ignores the range: the encoded whole file is decoded here and the window cut, plain', async () => {
     mode = 'legacy-guest';
-    const res = await get(`&offset=${MiB}&limit=${MiB}`);
-    expect(res.status).toBe(206);
-    expect(res.headers.get('content-encoding')).toBeNull();
-    expect(res.headers.get('content-length')).toBe(String(MiB));
-    expect(Buffer.from(await res.arrayBuffer()).equals(file.subarray(MiB, 2 * MiB))).toBe(true);
+    for (const off of [MiB, 0]) {
+      const res = await get(`&offset=${off}&limit=${MiB}`);
+      const body = Buffer.from(await res.arrayBuffer());
+      console.log(`[read-gzip] legacy guest offset=${off} -> status=${res.status} encoding=${res.headers.get('content-encoding')} bytes=${body.length}`);
+      expect(res.status).toBe(206);
+      expect(res.headers.get('content-encoding')).toBeNull();
+      expect(res.headers.get('content-length')).toBe(String(MiB));
+      expect(res.headers.get('x-pt-eof')).toBe('false');
+      expect(body.equals(file.subarray(off, off + MiB))).toBe(true);
+    }
   });
 
   for (const [m, what] of [
     ['short-member', 'a complete gzip member of fewer bytes than the ack declared'],
     ['cut-member', 'a member cut before its trailer'],
     ['not-gzip', 'bytes that are not gzip'],
+    ['bad-magic', 'a member that does not start as gzip, with a right trailer'],
   ] as const) {
     test(`${what}: the body errors, never ends as a whole answer`, async () => {
       mode = m;

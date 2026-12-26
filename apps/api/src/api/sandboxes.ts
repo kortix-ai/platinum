@@ -10599,9 +10599,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const mode = (file.mode ?? 0o644).toString(8);
       // An encoded body's length is not known up front: it goes chunked, and
       // the decoded length is the plain answer's (x-total-bytes, x-pt-eof).
+      // x-pt-content-length states the decoded length, as the volume file reads do, so a client
+      // (or a proxy that decodes for it) can check the bytes it decoded against it.
+      const decodedLength = String(range ? file.returned : file.size);
       const length: Record<string, string> = file.encoding === 'gzip'
-        ? { 'content-encoding': 'gzip' }
-        : { 'content-length': String(range ? file.returned : file.size) };
+        ? { 'content-encoding': 'gzip', 'x-pt-content-length': decodedLength }
+        : { 'content-length': decodedLength };
       const vary: Record<string, string> = gzipOn ? { vary: 'accept-encoding' } : {};
       if (range) {
         return new Response(body, { status: 206, headers: {

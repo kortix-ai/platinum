@@ -56,7 +56,7 @@ def _as(ctx, key, method, path, body=None, data=None, timeout=180, headers=None,
 @check("files.read_gzip", "files", kind="correctness", cost="heavy", needs=("fleet",))
 def read_gzip(ctx):
     """With filesReadGzip on, a 64 MiB base64 file written with one PUT reads back in 16 MiB windows as
-    gzip (Content-Encoding: gzip, Vary: Accept-Encoding, wire <= 0.8 of the bytes) that decodes byte for
+    gzip (Content-Encoding: gzip, x-pt-content-length, Vary: Accept-Encoding, wire <= 0.8 of the bytes) that decodes byte for
     byte, a window read without gzip is plain, and the write and the read each move >= 10 MB/s."""
     admin = _key(ctx, "admin_key_file")
     kb = _key(ctx, "other_key_file", "GIGA_OTHER_KEY")
@@ -102,8 +102,10 @@ def read_gzip(ctx):
                 raise Fail(f"GET window {off} taking gzip -> {code}: {b[:200]!r}")
             if hdrs.get("content-encoding") != "gzip":
                 raise Fail(f"window {off}: content-encoding {hdrs.get('content-encoding')!r}, wanted gzip with filesReadGzip on")
-            if "content-length" in hdrs or "accept-encoding" not in hdrs.get("vary", "").lower():
-                raise Fail(f"window {off}: content-length {hdrs.get('content-length')!r}, vary {hdrs.get('vary')!r}")
+            if "content-length" in hdrs or "accept-encoding" not in hdrs.get("vary", "").lower() \
+                    or hdrs.get("x-pt-content-length") != str(WINDOW):
+                raise Fail(f"window {off}: content-length {hdrs.get('content-length')!r}, vary {hdrs.get('vary')!r}, "
+                           f"x-pt-content-length {hdrs.get('x-pt-content-length')!r} (wanted none, accept-encoding, {WINDOW})")
             want_eof = "true" if off + WINDOW >= BODY else "false"
             if hdrs.get("x-total-bytes") != str(BODY) or hdrs.get("x-pt-eof") != want_eof:
                 raise Fail(f"window {off}: x-total-bytes {hdrs.get('x-total-bytes')!r}, x-pt-eof {hdrs.get('x-pt-eof')!r}")
@@ -126,7 +128,9 @@ def read_gzip(ctx):
         hdrs = {}
         code, b = _as(ctx, kb, "GET", f"{base}&offset={WINDOW}&limit={WINDOW}",
                       headers={"Accept-Encoding": "identity"}, response_headers=hdrs)
-        if code != 206 or "content-encoding" in hdrs or hdrs.get("content-length") != str(WINDOW):
+        # Behind a proxy that asks the origin for gzip on every request (Cloudflare), the proxy decodes
+        # this one and sends it chunked: the length is then the decoded one, not a Content-Length.
+        if code != 206 or "content-encoding" in hdrs or hdrs.get("content-length", str(WINDOW)) != str(WINDOW):
             raise Fail(f"a window not taking gzip -> {code}, content-encoding {hdrs.get('content-encoding')!r}, "
                        f"content-length {hdrs.get('content-length')!r}: wanted the plain answer")
         if b != data[WINDOW:2 * WINDOW]:

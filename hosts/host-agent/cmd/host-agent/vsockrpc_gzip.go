@@ -57,25 +57,28 @@ type readFileAck struct {
 	EOF      bool   `json:"eof"`
 }
 
-// readReadFileFrame reads the guest's framed read_file ack: the frame exactly
-// as received, and the payload length that follows it (0 for a failed ack).
+// readReadFileFrame reads the guest's framed read_file ack. It returns the
+// bytes it took from conn (the frame exactly as received, or as much of it as
+// arrived) and the payload length that follows (0 for a failed ack). An error
+// means the ack is missing or malformed: the bytes taken are still returned,
+// so the caller can relay them on the plain wire as if it had never looked.
 func readReadFileFrame(conn io.Reader) ([]byte, int64, error) {
 	var prefix [4]byte
-	if _, err := io.ReadFull(conn, prefix[:]); err != nil {
-		return nil, 0, fmt.Errorf("read ack length: %w", err)
+	if n, err := io.ReadFull(conn, prefix[:]); err != nil {
+		return prefix[:n], 0, fmt.Errorf("read ack length: %w", err)
 	}
 	n := binary.BigEndian.Uint32(prefix[:])
 	if n == 0 || n > maxReadFileAckBytes {
-		return nil, 0, fmt.Errorf("invalid ack length %d", n)
+		return prefix[:], 0, fmt.Errorf("invalid ack length %d", n)
 	}
 	frame := make([]byte, 4+int(n))
 	copy(frame, prefix[:])
-	if _, err := io.ReadFull(conn, frame[4:]); err != nil {
-		return nil, 0, fmt.Errorf("read ack: %w", err)
+	if got, err := io.ReadFull(conn, frame[4:]); err != nil {
+		return frame[:4+got], 0, fmt.Errorf("read ack: %w", err)
 	}
 	var ack readFileAck
 	if err := json.Unmarshal(frame[4:], &ack); err != nil {
-		return nil, 0, fmt.Errorf("parse ack: %w", err)
+		return frame, 0, fmt.Errorf("parse ack: %w", err)
 	}
 	if !ack.OK {
 		return frame, 0, nil
@@ -90,21 +93,20 @@ func readReadFileFrame(conn io.Reader) ([]byte, int64, error) {
 		payload = ack.Size
 	}
 	if payload < 0 {
-		return nil, 0, fmt.Errorf("invalid payload length %d", payload)
+		return frame, 0, fmt.Errorf("invalid payload length %d", payload)
 	}
 	return frame, payload, nil
 }
 
 // relayReadFileGzip answers a read_file whose payload the control plane asked
 // to have gzip-encoded. It writes the status itself; a non-nil error after
-// that means the body was cut and the caller must abort the response.
+// that means the body was cut and the caller must abort the response. An ack
+// it cannot read is not encoded: the bytes taken and the rest go on the plain
+// wire, so the control plane meets the same short or malformed reply, and
+// answers the same way, as when it did not ask.
 func relayReadFileGzip(w http.ResponseWriter, conn io.Reader, sandboxID string, maxPayload int64) error {
 	frame, payload, err := readReadFileFrame(conn)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("vsock read_file ack: %v", err), http.StatusBadGateway)
-		return nil
-	}
-	encode := payload > 0 && payload <= maxPayload
+	encode := err == nil && payload > 0 && payload <= maxPayload
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Pt-Sandbox", sandboxID)
 	if encode {

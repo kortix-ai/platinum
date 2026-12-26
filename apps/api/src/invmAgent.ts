@@ -1631,7 +1631,9 @@ async function readFileStreamViaProxy(
       if (abort) ctl.abort();
     };
     const mode = framed.ack.mode ?? 0o644;
-    if (encoded && plan.skip === 0) {
+    // Passed through only when the member is exactly the answer: a guest without
+    // native ranges sends the whole file even for offset 0 (skip 0, returned < size).
+    if (encoded && plan.skip === 0 && plan.returned === plan.sourceBytes) {
       // Passed through as one gzip member; the caller's client decodes it.
       const payload = encodedPayloadStream(upstream, plan.sourceBytes, teardown, release);
       fail = payload.fail;
@@ -1642,7 +1644,8 @@ async function readFileStreamViaProxy(
     let end = teardown;
     if (encoded) {
       // A guest without native ranges sent the whole file: decode it here so
-      // the window can be cut out of it (DecompressionStream checks the trailer).
+      // the window can be cut out of it (DecompressionStream checks the trailer
+      // of a member read to its end; a window that ends early cancels the rest).
       const decoded = chunkSourceStream(upstream, (reason) => { framed.reader.cancel(reason).catch(() => {}); })
         .pipeThrough(new DecompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>).getReader();
       read = async () => { const { value, done } = await decoded.read(); return done ? null : value; };

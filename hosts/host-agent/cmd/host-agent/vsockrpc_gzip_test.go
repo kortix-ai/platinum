@@ -145,22 +145,28 @@ func TestRelayReadFileGzipPlainWhenNothingToEncode(t *testing.T) {
 	}
 }
 
-func TestRelayReadFileGzipRefusesBadAck(t *testing.T) {
+// An ack the host cannot read is not encoded: the guest's bytes go on the plain
+// wire, so the control plane meets the reply it meets when it does not ask.
+func TestRelayReadFileGzipBadAckGoesPlain(t *testing.T) {
 	for name, guest := range map[string][]byte{
 		"no ack":          nil,
+		"short length":    {0, 0},
 		"zero length":     {0, 0, 0, 0},
-		"oversized ack":   {0, 2, 0, 0},
+		"oversized ack":   {0, 2, 0, 0, 'x', 'y'},
 		"truncated ack":   {0, 0, 0, 10, '{'},
 		"not json":        append([]byte{0, 0, 0, 3}, "abc"...),
-		"negative window": guestReadReply(t, map[string]any{"ok": true, "size": 5, "returned": -1}, nil),
+		"negative window": guestReadReply(t, map[string]any{"ok": true, "size": 5, "returned": -1}, []byte("tail")),
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			if err := relayReadFileGzip(rec, bytes.NewReader(guest), "sbx_test", 256<<20); err != nil {
-				t.Fatalf("an ack refusal is an answer, not a cut: %v", err)
+				t.Fatalf("relay: %v", err)
 			}
-			if rec.Code != http.StatusBadGateway {
-				t.Fatalf("status %d, want 502", rec.Code)
+			if rec.Code != http.StatusOK || rec.Header().Get(payloadEncodingHeader) != "" {
+				t.Fatalf("status %d, encoding %q: want the plain wire", rec.Code, rec.Header().Get(payloadEncodingHeader))
+			}
+			if !bytes.Equal(rec.Body.Bytes(), guest) {
+				t.Fatalf("relayed %q, want the guest's bytes %q", rec.Body.Bytes(), guest)
 			}
 		})
 	}

@@ -2,11 +2,16 @@
 //
 // The host agent sends the read_file payload as one gzip member coded with
 // Huffman only, and the route passes it to the client undecoded with
-// Content-Encoding: gzip (invmAgent.ts readFileStream `gzip`, host-agent
-// vsockrpc_gzip.go). Only a client that takes gzip gets it: every HTTP client
-// that sends Accept-Encoding: gzip (Node and Bun fetch, Python requests, a
-// browser) decodes it before the caller sees a byte; curl without --compressed
-// sends none and is answered plain.
+// Content-Encoding: gzip and x-pt-content-length (the decoded length)
+// (invmAgent.ts readFileStream `gzip`, host-agent vsockrpc_gzip.go). Only a
+// request whose Accept-Encoding takes gzip gets it. Fetch (Node, Bun, browsers),
+// the SDKs, Python requests' .content and httpx's .read decode it; a caller that
+// sends Accept-Encoding: gzip and saves the raw bytes (requests' r.raw, httpx's
+// iter_raw, curl -H 'Accept-Encoding: gzip' without --compressed) saves the gzip
+// member, which is what HTTP says it asked for. curl without --compressed sends
+// no Accept-Encoding and is answered plain. Behind a proxy that asks the origin
+// for gzip on every request (Cloudflare does), the proxy decides: it decodes for
+// a client that did not ask.
 
 /**
  * Whether an Accept-Encoding value takes gzip (RFC 9110 §12.5.3): `gzip` or
@@ -23,8 +28,9 @@ export function acceptsGzip(header: string | null | undefined): boolean {
     if (!name) continue;
     let q = 1;
     for (const p of params) {
-      const m = /^\s*q\s*=\s*([0-9.]+)\s*$/i.exec(p);
-      if (m) { const v = Number(m[1]); q = Number.isFinite(v) ? v : 0; }
+      const m = /^\s*q\s*=\s*(.*?)\s*$/i.exec(p);
+      // A weight that is not a qvalue (0 to 1, at most 3 decimals) refuses the coding: never guess "take it".
+      if (m) q = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(m[1]) ? Number(m[1]) : 0;
     }
     if (name === 'gzip' || name === 'x-gzip') named = Math.max(named ?? 0, q);
     else if (name === '*') star = Math.max(star ?? 0, q);

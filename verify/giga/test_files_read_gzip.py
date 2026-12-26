@@ -20,7 +20,7 @@ MiB = 1024 * 1024
 
 class FakeCP:
     """`mode`: "ok" (this change), "plain" (the host agent predates it), "wrong" (decodes to other bytes),
-    "length" (gzip with Content-Length), "stored" (a member as large as the bytes), "always" (gzip even
+    "length" (gzip with Content-Length), "nolength" (gzip without x-pt-content-length), "stored" (a member as large as the bytes), "always" (gzip even
     when the read does not take it). `old`: org B's filesReadGzip before the check."""
 
     def __init__(self, mode="ok", old=None):
@@ -66,6 +66,8 @@ class FakeCP:
                 level = 0 if self.mode == "stored" else 1
                 body = gzip.compress(win, compresslevel=level)
                 h["content-encoding"] = "gzip"
+                if self.mode != "nolength":
+                    h["x-pt-content-length"] = str(len(win))
                 if self.mode == "length":
                     h["content-length"] = str(len(body))
             else:
@@ -129,7 +131,8 @@ class ReadGzipCheck(unittest.TestCase):
 
     def test_fails_on_a_wrong_answer(self):
         for mode, words in (("plain", "content-encoding"), ("wrong", "differ"), ("length", "content-length"),
-                            ("stored", "on the wire"), ("always", "not taking gzip")):
+                            ("stored", "on the wire"), ("always", "not taking gzip"),
+                            ("nolength", "x-pt-content-length")):
             with self.subTest(mode=mode):
                 cp = FakeCP(mode)
                 with self.assertRaises(Fail) as e:
