@@ -69,7 +69,7 @@ storeTest('known traffic gives known numbers, and a row sent twice counts once',
   expect(b!.p99_ms!).toBeLessThan(4);
   expect(r.total).toMatchObject({ requests: 136, errors: 11 });
   expect(r.points[0]).toMatchObject({ requests: 0, p50_ms: null, bytes_out: 0 });
-  expect([r.capped, r.releases]).toEqual([null, []]);
+  expect([r.capped, r.missing, r.releases]).toEqual([null, [], []]);
 });
 
 storeTest('two processes that count at once add up, and every range holds what is in it', async () => {
@@ -86,12 +86,17 @@ storeTest('by VM and by release', async () => {
 });
 
 storeTest('what was served and not counted is said, not shown as a dip', async () => {
-  const app = await on.app(), m = (ago: number) => Math.floor((Date.now() - ago) / MIN) * MIN;
+  const app = await on.app(), now = Date.now(), m = (ago: number) => Math.floor((now - ago) / MIN) * MIN;
   const usage = (ago: number, reason: string, rows: number) => ({ org_id: on.orgs[0]!, app_id: app, minute: new Date(m(ago)).toISOString(), signal: 'requests' as const, reason, rows, bytes: 0, writer: 'w1', flush: ++flush, row: 0 });
-  const rows = [usage(20 * MIN, 'series', 30), usage(10 * MIN, 'series', 12), usage(10 * MIN, 'stored', 999)];
+  // The last: more bytes of visits that were counted.
+  const rows = [usage(20 * MIN, 'behind', 30), usage(10 * MIN, 'series', 12), usage(10 * MIN, 'stored', 999), { ...usage(15 * MIN, 'app_day', 0), bytes: 9 }];
   await on.store.insert('usage', rows);
   await on.store.insert('usage', rows);
-  expect((await read(app)).capped).toEqual({ since: new Date(m(20 * MIN)).toISOString(), until: new Date(m(10 * MIN) + MIN).toISOString(), requests: 42 });
+  const iso = (ms: number) => new Date(ms).toISOString(), some = await read(app);
+  expect(some.capped).toEqual({ since: iso(m(20 * MIN)), until: iso(m(10 * MIN) + MIN), requests: 42 });
+  // The steps in between are zeros too, and those are true.
+  expect(some.missing).toEqual([{ since: iso(m(20 * MIN)), until: iso(m(20 * MIN) + MIN) }, { since: iso(m(10 * MIN)), until: iso(m(10 * MIN) + MIN) }]);
+  expect(some.total.requests).toBe(0);
   await on.store.insert('usage', [usage(2 * MIN, 'app_day', 5)]);
   expect((await read(app)).capped).toMatchObject({ requests: 47, until: new Date(Math.floor(m(2 * MIN) / DAY) * DAY + DAY).toISOString() });
 });

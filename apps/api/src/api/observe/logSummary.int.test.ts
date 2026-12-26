@@ -55,6 +55,21 @@ storeTest('each line counts once, at its level and in its time, however often it
   expect(r.vms).toEqual([{ id: VM[1]!, release: 2, last_at: new Date(at + 10 * MIN).toISOString() }, { id: VM[0]!, release: 1, last_at: new Date(at).toISOString() }]);
 });
 
+storeTest('a time in which lines were left out is named, so that its empty buckets are not read as quiet', async () => {
+  const app = await on.app(), other = await on.app(), minute = Math.floor((Date.now() - 50 * MIN) / MIN) * MIN, iso = (ms: number) => new Date(ms).toISOString();
+  const lost = (of: string, ms: number, row: number, x: object = {}) => ({ org_id: on.orgs[0]!, app_id: of, minute: iso(ms), signal: 'logs' as const, reason: 'behind', rows: 3, bytes: 90, writer: 'w', flush: 1, row, ...x });
+  expect((await summary(app)).missing).toEqual([]);
+  await on.store.insert('usage', [
+    lost(app, minute, 0), lost(app, minute + MIN, 1, { reason: 'app_day', rows: 0 }), lost(app, minute + 2 * MIN, 2), lost(app, minute + 20 * MIN, 3),
+    // Not these: stored, of requests, of another app, from before.
+    lost(app, minute + 30 * MIN, 4, { reason: 'stored' }), lost(app, minute + 31 * MIN, 5, { signal: 'requests' }), lost(other, minute + 32 * MIN, 6), lost(app, minute - HOUR, 7),
+  ]);
+  const r = await summary(app);
+  expect(r.missing).toEqual([{ since: iso(minute), until: iso(minute + 3 * MIN) }, { since: iso(minute + 20 * MIN), until: iso(minute + 21 * MIN) }]);
+  expect([r.total, sums(r)]).toEqual([0, [0, 0, 0]]);
+  expect((await summary(app, { since: iso(minute + 30_000), until: iso(minute + 90_000) })).missing).toEqual([{ since: iso(minute + 30_000), until: iso(minute + 90_000) }]);
+});
+
 storeTest('it counts what the search finds with the same filters, and names the other VMs too', async () => {
   const app = await on.app(), t = Date.now() - 5 * MIN;
   await put(Array.from({ length: 90 }, (_, i) => row(app, t + i, i, { line: i % 3 ? 'plain' : 'Payment failed', level: i % 2 ? 'warn' : 'info', sandbox_id: VM[i % 2], release: 1 + (i % 2) })));

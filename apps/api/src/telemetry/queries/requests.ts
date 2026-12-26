@@ -19,10 +19,4 @@ WHERE org_id = {org:String} AND app_id = {app:String} AND minute >= {since:DateT
 GROUP BY t_s
 ORDER BY t_s`,
   },
-  /** Requests that were served and not counted, for want of room: a day's limit, or a moment's. */
-  requests_capped: {
-    sql: `SELECT toUnixTimestamp(min(minute)) AS first_s, toUnixTimestamp(max(minute)) AS last_s, toUnixTimestamp(maxIf(minute, endsWith(reason, '_day'))) AS last_day_s, sum(rows) AS left_out
-FROM app_usage FINAL
-WHERE org_id = {org:String} AND app_id = {app:String} AND minute >= {since:DateTime('UTC')} AND minute < {until:DateTime('UTC')} AND signal = 'requests' AND reason != 'stored' AND rows > 0`,
-  },
 } satisfies Record<string, Query>;
