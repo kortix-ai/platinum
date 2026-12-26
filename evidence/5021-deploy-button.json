@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "deploy-button",
   "pr": 5021,
-  "commit": "5e37729faac37d6d88da5eb2531b76e4a8e91222",
+  "commit": "2bb3402bd10f3f8b57cbd4c0cbbf436d4571fc17",
   "claim": "A public GitHub repository runs in a visitor's own account from one click or one pt deploy: its 14-line platinum.json replaces the 103 lines of setup code kap carried.",
   "metrics": [
     {
@@ -29,6 +29,14 @@
       "n": 1,
       "where": "dev",
       "source": "the same giga command at e91cd4443, run 20261226T192336-d43ec9, timing create_to_link_200"
+    },
+    {
+      "name": "pt deploy kubet/kap@platinum-deploy to kap's reader answering 200 on its private link, Development, image already built",
+      "unit": "s",
+      "after": 2,
+      "n": 1,
+      "where": "dev",
+      "source": "PLATINUM_API_KEY=(Dev key) OPENAI_API_KEY=(a fake key) bun packages/cli/src/main.ts deploy kubet/kap --ref platinum-deploy --key OPENAI_API_KEY --yes --api-url http://127.0.0.1:8811 -o json, the plan route of this head in front of api-dev; then curl the link: 200, title kap"
     },
     {
       "name": "kap first deploy in an org: keys stored to its private link serving",
@@ -67,7 +75,7 @@
     {
       "id": "packages/cli/test/deploy.test.ts: pt deploy, pt sandbox create --image --expose --auto-stop, pt sandbox expose --ttl",
       "kind": "unit",
-      "command": "cd packages/cli && bun test test/deploy.test.ts (bun 1.3.14): 14 pass",
+      "command": "cd packages/cli && bun test test/deploy.test.ts (bun 1.3.14): 15 pass",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "with e91cd4443's deploy.ts, 'a key the manifest names is never read from the environment unless --key names it' fails: pt deploy took OPENAI_API_KEY from the environment and exited 0"
@@ -75,7 +83,7 @@
     {
       "id": "apps/web/test/deploy-plan.test.ts: the Deploy click's requests, retries, residential fallback, cleanup, and the printed command",
       "kind": "unit",
-      "command": "cd apps/web && bun test test/deploy-plan.test.ts: 8 pass",
+      "command": "cd apps/web && bun test test/deploy-plan.test.ts: 9 pass",
       "result": "pass",
       "fails_without_change": false
     }
@@ -83,10 +91,17 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "5e37729faac37d6d88da5eb2531b76e4a8e91222",
+      "commit": "2bb3402bd10f3f8b57cbd4c0cbbf436d4571fc17",
       "result": "pass",
       "detail": "deploy.button_runs_repo on Development with this head's plan route in front (run 20261226T195704-7040f1): plan answered without a key at the fixture's commit, a secret stored in env-token mode, the inline python:3.13-alpine create, a private link serving the app's /env.txt in 3.9 s, the bare link refused, the app's process holding DEPLOY_CHECK=yes and DEPLOY_CHECK_KEY as pt_secret_ (never the value)",
       "source": "GIGA_DEPLOY_REF=feat/deploy-button python3 verify/giga/giga.py run --target devproxy --check deploy.button_runs_repo --cost heavy"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "2bb3402bd10f3f8b57cbd4c0cbbf436d4571fc17",
+      "result": "pass",
+      "detail": "pt deploy kubet/kap --ref platinum-deploy (kap's platinum.json at 8cd0d6b49014) on Development, this head's plan route in front: kap-ead2 running, kap's reader answered 200 (title kap) on the private link, the bare link 404,  held OPENAI_API_KEY=pt_secret_; sandbox and secret deleted after. An earlier try met the Dev org's template quota as a bare 502, which this head's templates.ts answers as 429 org_template_quota_exceeded",
+      "source": "bun packages/cli/src/main.ts deploy kubet/kap --ref platinum-deploy --key OPENAI_API_KEY --yes --api-url http://127.0.0.1:8811 -o json; curl the url; POST /v1/sandboxes/:id/exec to read /proc/<pid>/environ of kap open"
     },
     {
       "kind": "live-prod",
