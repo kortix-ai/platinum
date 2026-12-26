@@ -650,6 +650,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
   })
 
+  // GET /internal/admin/runtime — this colour's Bun and the JavaScriptCore options its environment gave it (BUN_JSC_*,
+  // set by the systemd unit, infra/systemd/platinum-control-plane@.service): what a process actually runs with, which
+  // `systemctl show` does not say once a node.env override applies (verify/giga/checks_cp_runtime.py).
+  .get('/runtime', (c) => c.json({
+    pid: process.pid,
+    bun: Bun.version,
+    jsc: Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith('BUN_JSC_')).sort(([a], [b]) => a.localeCompare(b))),
+  }))
+
   // GET /internal/admin/create-timing?org=&since=&limit= — the [create-timing]
   // lines of this colour's recent cold creates, newest first (createTimingLog.ts).
   .get('/create-timing', async (c) => {
