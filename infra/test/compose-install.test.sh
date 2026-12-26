@@ -165,6 +165,11 @@ GOT=$(con http://app.corp.test/)
 [ "$GOT" = "http://app.corp.test|http://app.corp.test" ] && pass "an http:// console writes its own origin" || fail "got $GOT"
 GOT=$(con https://app.corp.test)
 [ "$GOT" = "app.corp.test|" ] && pass "moving the console to https drops the http origin" || fail "got $GOT"
+# ── The private address of an http:// install ─────────────────────────────
+PI="$T/privip"; mkdir -p "$PI"; cp "$HERE/compose/setup.sh" "$HERE/compose/docker-compose.yml" "$PI/"
+priv() { rm -f "$PI/.env"; ( ip() { echo "1.1.1.1 via 10.0.2.2 dev ens3 src 10.0.2.15 uid 0"; }; export -f ip; bash "$PI/setup.sh" --version edge "$@" </dev/null >/dev/null 2>&1 ); envv PT_PRIVATE_IP "$PI/.env"; }
+[ "$(priv --domain http://10.77.0.1)" = 10.77.0.1 ] && pass "an address in --domain is the private address, not the default route's" || fail "got $(priv --domain http://10.77.0.1)"
+[ "$(priv --domain api.corp.test)|$(priv --domain http://203.0.113.9)|$(priv --domain http://10.77.0.1 --private-ip 10.9.9.9)" = "10.0.2.15|10.0.2.15|10.9.9.9" ] && pass "a name or a public address falls back to the default route; --private-ip wins" || fail "fallback"
 
 # ── Refusals ──────────────────────────────────────────────────────────────
 OUT=$(PATH="$BIN:$PATH" bash "$HERE/compose/install.sh" --dir "$T/fresh" --yes --domain api.test.example </dev/null 2>&1); RC=$?

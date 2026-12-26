@@ -225,7 +225,10 @@ IP_NOTE=""
 if [ -n "$PRIVATE_IP" ]; then
   env_set PT_PRIVATE_IP "$PRIVATE_IP"
 elif [ -z "$OLD_IP" ]; then
-  PRIVATE_IP="$(detect_ip)"
+  # An address in --domain is the one hosts are given. The default route can be
+  # on another network of this machine.
+  PRIVATE_IP="${DOMAIN#http://}"; PRIVATE_IP="${PRIVATE_IP%:*}"
+  { is_ipv4 "$PRIVATE_IP" && is_private_ipv4 "$PRIVATE_IP"; } || PRIVATE_IP="$(detect_ip)"
   [ -n "$PRIVATE_IP" ] || die "could not detect this machine's address; pass --private-ip"
   env_set PT_PRIVATE_IP "$PRIVATE_IP"
   IP_NOTE="detected"
