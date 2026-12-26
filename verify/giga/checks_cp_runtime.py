@@ -36,7 +36,8 @@ def _release_has_route(version):
         return None
     try:
         src = subprocess.run(["git", "-C", ROOT, "show", f"{sha}:apps/api/src/api/admin.ts"], capture_output=True,
-                             text=True, timeout=20)
+                             text=True, timeout=20, stdin=subprocess.DEVNULL,
+                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     except Exception:
         return None
     if src.returncode != 0:
