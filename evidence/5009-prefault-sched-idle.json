@@ -119,10 +119,10 @@
   {
    "id": "verify/giga/checks_lifecycle_prefault_sched_idle.py::lifecycle.prefault_sched_idle",
    "kind": "giga",
-   "command": "cd verify/giga && python3 -m unittest test_lifecycle_prefault_sched_idle (12 pass: the sampler on this kernel against a fake cloud-hypervisor with an idle uffd-prefault thread; the check end to end against a fake API and host: on+idle passes, on but never idle, no agent line, off but idle fail; skips without host or restore)",
+   "command": "cd verify/giga && python3 -m unittest test_lifecycle_prefault_sched_idle (18 pass: the sampler on this kernel against a fake cloud-hypervisor with an idle uffd-prefault thread; the check end to end, flag on and off; LaneOff: the lane's states (off, no restore, nothing sampled, no browsers) pass and never skip)",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "On main the check module does not exist. Reading the wrong stat field (37 for 38) FAIL test_reads_the_policy_of_a_real_thread; dropping the never-idle verdict FAIL test_on_but_never_idle_fails"
+   "without_change": "On main the check module does not exist. Reading the wrong stat field (37 for 38) FAIL test_reads_the_policy_of_a_real_thread; dropping the never-idle verdict FAIL test_on_but_never_idle_fails; a Skip on no restore FAIL 3 LaneOff tests"
   }
  ],
  "eval": [

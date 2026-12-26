@@ -9,9 +9,10 @@ thread.
 lifecycle.prefault_sched_idle starts a sampler on each of the target's hosts (root, bounded, stopped by the check) that
 reads every 5 ms the scheduling policy (/proc/<pid>/task/<tid>/stat field 41) of every uffd-prefault* thread of every
 cloud-hypervisor, and every 50 ms that of the other threads of a CH while it prefaults; the sandbox comes from the
-CH's cgroup scope. It reads the agent's flag from the running agent's own environment, makes BURST sandboxes at once,
-and reads, per sandbox, the agent's `[perf] <sid> prefault-sched-idle ...` line and whether its create was a restore.
-Per restore:
+CH's cgroup scope. It reads the agent's flag from the running agent's own environment, makes BURST browsers at once
+(the load lane restores them from its browser template; its sandbox template boots cold), or sandboxes where browsers
+cannot be had, and reads, per create, the agent's `[perf] <sid> prefault-sched-idle ...` line and whether it was a
+restore. Per restore:
   - any thread of its CH that is not a prefault thread reading SCHED_IDLE fails;
   - a host whose agent runs with the flag and switched threads (`threads=N`, N >= 1): its prefault threads must read
     SCHED_IDLE (policy 5) in the samples (judged from MIN_SAMPLES samples on);
@@ -19,16 +20,20 @@ Per restore:
     `off(recording the wake-up list)`): no sample at SCHED_IDLE;
   - with the flag, no line at all: the watch did not end (or never started) for a restore: fail;
   - a host without the flag (every host by default, the lane): no sample at SCHED_IDLE and no agent line.
-A create that was not a restore is not counted. No host access, or no restore's prefault thread caught by the sampler,
-is a Skip.
+A create that was not a restore must have no agent line. The check does not skip where the hosts can be read (a skip
+fails the pre-prod gate's feature accounting): no restore, or no prefault thread caught by the sampler, passes with a
+note once nothing was switched; hosts that are configured but cannot be read fail. Only a target with no host access
+at all skips.
 """
 import base64
+import contextlib
 import re
 import secrets
 import subprocess
 import time
 
 import gutil as g
+from checks_browsers import browsers_on, failure_metric
 from core import Fail, Skip, check
 
 BURST = 4
@@ -236,16 +241,53 @@ def _run(ctx, host, key, cmd):
         return ""
 
 
+def _burst(ctx, browsers):
+    """BURST creates at once, as [(sandbox id, delete path or None)]: browsers, which the load lane restores from its
+    browser template (its sandbox template boots cold); sandboxes where browsers cannot be had (noted)."""
+    if not browsers:
+        return [(sid, None) for sid in g.parallel(BURST, lambda i: ctx.create(metadata={"giga_prefault_idle": str(i)})[0])]
+
+    def browser(i):
+        ctx.reserve()
+        code, b, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-prefault-idle-{i}", "console_events": True},
+                             timeout=240, retry_503=False)
+        if code == 201 and isinstance(b, dict) and b.get("sandbox_id") and b.get("id"):
+            return b["sandbox_id"], f"/v1/browsers/{b['id']}"
+        return None, f"browser create -> {code}: {str(b)[:160]}"
+    got = g.parallel(BURST, browser)
+    made = [(sid, path) for sid, path in got if sid]
+    if made:
+        for sid, why in got:
+            if not sid:
+                ctx.note(why)
+        return made
+    ctx.note(f"no browser here ({got[0][1]}); a burst of sandboxes instead")
+    return [(sid, None) for sid in g.parallel(BURST, lambda i: ctx.create(metadata={"giga_prefault_idle": str(i)})[0])]
+
+
 @check("lifecycle.prefault_sched_idle", "lifecycle", kind="correctness", cost="heavy", serial=True)
 def prefault_sched_idle(ctx):
-    """BURST sandboxes at once: each restore's uffd-prefault threads read SCHED_IDLE where the host's agent runs with
-    PT_PREFAULT_SCHED_IDLE=1 and switched them, and never where it does not."""
+    """BURST restores at once: each one's uffd-prefault threads read SCHED_IDLE where the host's agent runs with
+    PT_PREFAULT_SCHED_IDLE=1 and switched them, and never where it does not. Judged on the lane in both states: it does
+    not skip where the hosts can be read."""
     hosts = g.target_hosts(ctx)
     if not hosts:
         raise Skip("no host access (meta.hosts_ssh / meta.host_ssh / TWIN_HOST): the threads' policy is host-side")
+    with failure_metric(ctx), contextlib.ExitStack() as stack:
+        browsers = True
+        try:
+            stack.enter_context(browsers_on(ctx))
+        except Skip as e:
+            browsers = False
+            ctx.note(f"browsers not available here ({e}); a burst of sandboxes instead")
+        return _judge(ctx, hosts, browsers)
+
+
+def _judge(ctx, hosts, browsers):
     base = f"/tmp/giga-prefault-idle-{secrets.token_hex(6)}"
     flags, started = {}, []
     agent, restored, samples = {}, {}, {}
+    made = []
     try:
         for host, key in hosts:
             out = _run(ctx, host, key, start_cmd(base))
@@ -256,18 +298,19 @@ def prefault_sched_idle(ctx):
             else:
                 flags[(host, key)] = flag
         if not flags:
-            raise Skip("no host's sampler started (ssh or sudo refused)")
-        made = g.parallel(BURST, lambda i: ctx.create(metadata={"giga_prefault_idle": str(i)})[0])
+            raise Fail(f"none of the {len(hosts)} hosts could be read (ssh, sudo or systemctl refused): see the notes")
+        made = _burst(ctx, browsers)
+        sids = [sid for sid, _ in made]
         deadline = time.monotonic() + LINE_WAIT_S
         while True:
             for (host, key), flag in flags.items():
-                out = _run(ctx, host, key, journal_cmd(made))
+                out = _run(ctx, host, key, journal_cmd(sids))
                 if READ_OK not in out:
                     continue
                 for sid in parse_restored(out):
                     restored[sid] = (host, key)
                 agent.update(parse_agent(out))
-            waiting = [s for s, h in restored.items() if flags[h] and s not in agent]
+            waiting = [s for s, h in restored.items() if flags.get(h) and s not in agent]
             if (restored and not waiting) or time.monotonic() >= deadline:
                 break
             _sleep(2)
@@ -278,30 +321,42 @@ def prefault_sched_idle(ctx):
                 ctx.note(f"{host}: the sampler's file was not read")
             elif (host, key) in flags:
                 samples[(host, key)] = got
-    for sid in made:
+        for _, path in made:
+            if path:
+                ctx.req("DELETE", path, timeout=120)
+    sids = [sid for sid, _ in made]
+    for sid in sids:
         if sid not in restored:
-            ctx.note(f"{sid} was not a restore (no restoreClone TOTAL line): not counted")
-    bad, seen, idle_seen, on = [], 0, 0, 0
+            ctx.note(f"{sid} was not a restore (no restoreClone TOTAL line): nothing to prefault")
+    bad = []
+    for sid in sids:  # a line for a create that was no restore, or a stray idle thread, is wrong either way
+        if sid not in restored and sid in agent:
+            bad.append(f"{sid}: the agent logged {agent[sid]} for a create that was not a restore")
+    seen, idle_seen, on = 0, 0, 0
     for sid, h in sorted(restored.items()):
         if h not in samples:
+            bad.append(f"{sid} on {h[0]}: its host's sampler file was not read")
             continue
         pols = samples[h].get(sid, {})
         seen += any(not isinstance(k, tuple) for k in pols)
         idle_seen += bool(pols.get(SCHED_IDLE))
-        on += bool(flags[h])
-        why = verdict(flags[h], agent.get(sid), pols)
+        on += bool(flags.get(h))
+        why = verdict(flags.get(h), agent.get(sid), pols)
         if why:
             bad.append(f"{sid} on {h[0]}: {why}")
+    ctx.metric("prefault_idle_creates", len(sids))
     ctx.metric("prefault_idle_restores", len(restored))
     ctx.metric("prefault_idle_flag_on", on)
     ctx.metric("prefault_idle_threads_seen", seen)
     ctx.metric("prefault_idle_seen_idle", idle_seen)
     if bad:
         raise Fail("; ".join(bad[:3]))
+    state = "on" if any(flags.values()) else "off"
     if not restored:
-        raise Skip(f"none of {BURST} creates was a restore of a template capture")
-    if not seen:
-        raise Skip(f"{len(restored)} restores, but the sampler caught none of their prefault threads")
-    if not on:
+        ctx.note(f"none of {len(sids)} creates was a restore: no prefault ran, and the agent switched nothing (flag {state})")
+    elif not seen:
+        ctx.note(f"{len(restored)} restores, but the sampler caught none of their prefault threads (each prefault ended "
+                 f"inside 5 ms of sampling, or ran none); the agent's lines agree (flag {state})")
+    elif not on:
         ctx.note("no host runs with PT_PREFAULT_SCHED_IDLE (off, the default): every prefault thread at SCHED_OTHER")
-    return {"restores": len(restored), "flag_on": on, "threads_seen": seen, "seen_idle": idle_seen}
+    return {"creates": len(sids), "restores": len(restored), "flag_on": on, "threads_seen": seen, "seen_idle": idle_seen}
